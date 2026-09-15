@@ -45,6 +45,8 @@ public final class SegmentStates {
   final boolean[] _enabledBySlot;
   private final Set<String> _servingInstances;
   private final TableReplicaHealth _replicaHealth;
+  // Whether any group is fail-open eligible, so that the query threads can skip the per-segment check otherwise
+  private final boolean _hasFailOpenEligibleSegments;
   // Number of segments with at least one enabled candidate. With the per-slot fields below, a hint to presize the
   // per-query segment lists of each slot.
   final int _numRoutableSegments;
@@ -80,10 +82,13 @@ public final class SegmentStates {
     int[][] firstGroupSlotsBySlot = new int[numSlots][];
     double[] numSpreadSegmentsBySlot = new double[numSlots];
     int numGroups = routings.length;
+    boolean hasFailOpenEligibleSegments = false;
     for (int groupId = 0; groupId < numGroups; groupId++) {
       GroupRouting routing = routings[groupId];
       int numCandidates = routing.getNumCandidates();
-      if (numCandidates > 0) {
+      if (numCandidates == 0) {
+        hasFailOpenEligibleSegments |= isFailOpenEligible(groupId);
+      } else {
         int groupSize = segmentGroups._groupSizes[groupId];
         numRoutableSegments += groupSize;
         int[] slots = routing._slots;
@@ -100,6 +105,7 @@ public final class SegmentStates {
         }
       }
     }
+    _hasFailOpenEligibleSegments = hasFailOpenEligibleSegments;
     _numRoutableSegments = numRoutableSegments;
     _numHostedSegmentsBySlot = numHostedSegmentsBySlot;
     _mirroredBySlot = mirroredBySlot;
@@ -163,5 +169,13 @@ public final class SegmentStates {
   /// Returns how well the segments are replicated across the enabled instances.
   public TableReplicaHealth getReplicaHealth() {
     return _replicaHealth;
+  }
+
+  boolean isFailOpenEligible(int groupId) {
+    return isUnavailable(groupId) && _segmentGroups._groups[groupId]._routing.getNumCandidates() > 0;
+  }
+
+  boolean hasFailOpenEligibleSegments() {
+    return _hasFailOpenEligibleSegments;
   }
 }
