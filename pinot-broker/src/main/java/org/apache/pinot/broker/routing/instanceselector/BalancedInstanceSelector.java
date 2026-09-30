@@ -40,6 +40,12 @@ import org.apache.pinot.broker.routing.adaptiveserverselector.ServerSelectionCon
 /// light-weight and will do best effort to balance the number of segments served by each selected server instance.
 public class BalancedInstanceSelector extends BaseInstanceSelector {
 
+  /// Spreads the fail-open segments over all their candidates, round-robin.
+  @Override
+  protected int getFailOpenRotation(Map<String, String> queryOptions) {
+    return UNBOUNDED_FAIL_OPEN_ROTATION;
+  }
+
   @Override
   public SelectionResult select(Collection<String> segments, int requestId, SegmentStates segmentStates,
       Map<String, String> queryOptions) {
