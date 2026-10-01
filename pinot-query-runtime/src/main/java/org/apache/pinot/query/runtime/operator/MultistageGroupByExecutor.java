@@ -42,6 +42,7 @@ import org.apache.pinot.common.utils.config.QueryOptionsUtils;
 import org.apache.pinot.core.common.BlockValSet;
 import org.apache.pinot.core.query.aggregation.function.AggregationFunction;
 import org.apache.pinot.core.query.aggregation.function.AggregationFunctionUtils;
+import org.apache.pinot.core.query.aggregation.function.AnyValueAggregationFunction;
 import org.apache.pinot.core.query.aggregation.groupby.GroupByResultHolder;
 import org.apache.pinot.core.query.aggregation.groupby.GroupKeyGenerator;
 import org.apache.pinot.core.util.DataBlockExtractUtils;
@@ -68,6 +69,8 @@ import org.roaringbitmap.RoaringBitmap;
 /// several MV keys give the cartesian product. The MV mode only accepts raw input (LEAF and DIRECT aggregations).
 @SuppressWarnings({"rawtypes", "unchecked"})
 public class MultistageGroupByExecutor {
+  private static final String EXPORT_SPILL_ROWS_SCOPE = "MultistageGroupByExecutor#getIntermediateResultIterator";
+
   private static final Object UNINITIALIZED_SORT_VALUE = new Object();
 
   private static final int[] NO_GROUP_IDS = new int[0];
@@ -229,8 +232,56 @@ public class MultistageGroupByExecutor {
     if (!_aggType.isInputIntermediateFormat()) {
       processAggregate(block);
     } else {
-      processMerge(block);
+      processMerge(block, false);
     }
+  }
+
+  /// Returns all current groups with mergeable aggregation intermediate states.
+  Iterator<Object[]> getIntermediateResultIterator() {
+    int numKeys = _groupKeyIds.length;
+    int numFunctions = _aggFunctions.length;
+    Iterator<GroupIdGenerator.GroupKey> groupKeyIterator =
+        _groupIdGenerator.getGroupKeyIterator(numKeys + numFunctions);
+    return new Iterator<>() {
+      private int _numGroupsProcessed;
+
+      @Override
+      public boolean hasNext() {
+        return groupKeyIterator.hasNext();
+      }
+
+      @Override
+      public Object[] next() {
+        QueryThreadContext.checkTerminationAndSampleUsagePeriodically(_numGroupsProcessed++,
+            EXPORT_SPILL_ROWS_SCOPE);
+        GroupIdGenerator.GroupKey groupKey = groupKeyIterator.next();
+        Object[] row = groupKey._row;
+        int groupId = groupKey._groupId;
+        for (int i = 0; i < numFunctions; i++) {
+          row[numKeys + i] = _aggregateResultHolders != null
+              ? _aggFunctions[i].extractGroupByResult(_aggregateResultHolders[i], groupId)
+              : _mergeResultHolder.get(groupId)[i];
+        }
+        return row;
+      }
+    };
+  }
+
+  DataSchema getSpillSchema() {
+    ColumnDataType[] types = _resultSchema.getColumnDataTypes().clone();
+    for (int i = 0; i < _aggFunctions.length; i++) {
+      // A merge-only ANY_VALUE cannot infer its value type from raw input. Its OBJECT serde carries the type.
+      AggregationFunction function = _aggFunctions[i];
+      types[_groupKeyIds.length + i] = function instanceof AnyValueAggregationFunction
+          ? ColumnDataType.OBJECT
+          : function.getIntermediateResultColumnType();
+    }
+    return new DataSchema(_resultSchema.getColumnNames(), types);
+  }
+
+  /// Spill rows always put intermediate states immediately after the keys, regardless of the original input layout.
+  void processSpillBlock(MseBlock.Data block) {
+    processMerge(block, true);
   }
 
   /// Select up to `maxRows` groups using `collations` and native final aggregate values for intermediate rows.
@@ -510,24 +561,25 @@ public class MultistageGroupByExecutor {
     }
   }
 
-  private void processMerge(MseBlock.Data block) {
+  private void processMerge(MseBlock.Data block, boolean fromSpill) {
     int[] groupByKeys = generateGroupByKeys(block);
-    int numRows = groupByKeys.length;
     int numFunctions = _aggFunctions.length;
     Object[][] intermediateResults = new Object[numFunctions][];
     // Serialized custom object intermediate results are merged straight from the data block (see mergeSerialized).
     DataBlock[] serializedResults = new DataBlock[numFunctions];
     int[] serializedResultColIds = new int[numFunctions];
     for (int i = 0; i < numFunctions; i++) {
+      int colId = fromSpill ? _groupKeyIds.length + i : AggregateOperator.getIntermediateResultColId(_aggFunctions[i]);
       if (!_leafReturnFinalResult) {
-        serializedResults[i] = AggregateOperator.getSerializedIntermediateResults(_aggFunctions[i], block);
+        serializedResults[i] = AggregateOperator.getSerializedIntermediateResults(block, colId);
       }
       if (serializedResults[i] != null) {
-        serializedResultColIds[i] = AggregateOperator.getIntermediateResultColId(_aggFunctions[i]);
+        serializedResultColIds[i] = colId;
       } else {
-        intermediateResults[i] = AggregateOperator.getIntermediateResults(_aggFunctions[i], block);
+        intermediateResults[i] = AggregateOperator.getIntermediateResults(_aggFunctions[i], block, colId);
       }
     }
+    int numRows = groupByKeys.length;
     if (_leafReturnFinalResult) {
       for (int i = 0; i < numRows; i++) {
         int groupByKey = groupByKeys[i];

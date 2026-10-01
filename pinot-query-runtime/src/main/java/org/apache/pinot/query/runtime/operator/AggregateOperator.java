@@ -490,22 +490,21 @@ public class AggregateOperator extends MultiStageOperator {
     return fromIdentifierToColId(firstArgument.getIdentifier());
   }
 
-  /// Returns the serialized data block of `block` when the intermediate results of `aggFunction` are serialized
+  /// Returns the serialized data block of `block` when the intermediate results in `colId` are serialized
   /// custom objects in it, or `null` otherwise. Merging such a block with
   /// `AggregationFunctionUtils.mergeSerialized` skips deserializing each intermediate result into a separate object.
   @Nullable
-  static DataBlock getSerializedIntermediateResults(AggregationFunction<?, ?> aggFunction, MseBlock.Data block) {
+  static DataBlock getSerializedIntermediateResults(MseBlock.Data block, int colId) {
     if (block.isRowHeap()) {
       return null;
     }
     DataBlock dataBlock = block.asSerialized().getDataBlock();
     ColumnDataType storedType =
-        dataBlock.getDataSchema().getColumnDataType(getIntermediateResultColId(aggFunction)).getStoredType();
+        dataBlock.getDataSchema().getColumnDataType(colId).getStoredType();
     return storedType == ColumnDataType.OBJECT ? dataBlock : null;
   }
 
-  static Object[] getIntermediateResults(AggregationFunction<?, ?> aggFunction, MseBlock.Data block) {
-    int colId = getIntermediateResultColId(aggFunction);
+  static Object[] getIntermediateResults(AggregationFunction<?, ?> aggFunction, MseBlock.Data block, int colId) {
     int numRows = block.getNumRows();
     if (block.isRowHeap()) {
       Object[] values = new Object[numRows];

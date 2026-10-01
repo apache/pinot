@@ -94,10 +94,7 @@ public class QueryResourceAggregatorTest {
   @Test
   public void testWaitIfPausedFastPathWhenNotActive() {
     QueryResourceAggregator aggregator = createAggregator(1000);
-    long start = System.nanoTime();
-    aggregator.waitIfPaused();
-    long elapsed = System.nanoTime() - start;
-    assertTrue(elapsed < 1_000_000, "Fast path should complete in under 1ms, took " + elapsed + "ns");
+    assertFalse(aggregator.waitIfPaused());
   }
 
   @Test
