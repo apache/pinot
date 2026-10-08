@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.apache.pinot.calcite.rel.hint.PinotHintOptions;
+import org.apache.pinot.query.planner.plannode.BaseMailboxReceiveNode;
 import org.apache.pinot.query.planner.plannode.MailboxMergeReceiveNode;
 import org.apache.pinot.query.planner.plannode.MailboxReceiveNode;
 import org.apache.pinot.query.planner.plannode.MailboxSendNode;
@@ -38,7 +39,7 @@ import org.apache.pinot.query.planner.plannode.TableScanNode;
 /// Given a [org.apache.pinot.query.planner.plannode.PlanNode] and a
 /// [GroupedStages], modifies the plan node to replace equivalent stages.
 ///
-/// For each [MailboxReceiveNode] in the plan, if the sender is not the leader of the group,
+/// For each [BaseMailboxReceiveNode] in the plan, if the sender is not the leader of the group,
 /// replaces the sender with the leader.
 /// The leader is also updated to include the receiver in its list of receivers.
 ///
@@ -91,7 +92,7 @@ public class EquivalentStagesReplacer {
     private final boolean _guarded;
     private final List<SpoolSubstitution> _substitutions = new ArrayList<>();
     /// A stage can be visited more than once (for example the leader of a group), so a receive is decided only once.
-    private final Set<MailboxReceiveNode> _visitedReceives = Collections.newSetFromMap(new IdentityHashMap<>());
+    private final Set<BaseMailboxReceiveNode> _visitedReceives = Collections.newSetFromMap(new IdentityHashMap<>());
 
     public Replacer(PlanNode root, OnSubstitution listener, boolean guarded) {
       _root = root;
@@ -101,6 +102,15 @@ public class EquivalentStagesReplacer {
 
     @Override
     public Void visitMailboxReceive(MailboxReceiveNode node, GroupedStages equivalenceGroups) {
+      return visitReceive(node, equivalenceGroups);
+    }
+
+    @Override
+    public Void visitMailboxMergeReceive(MailboxMergeReceiveNode node, GroupedStages equivalenceGroups) {
+      return visitReceive(node, equivalenceGroups);
+    }
+
+    private Void visitReceive(BaseMailboxReceiveNode node, GroupedStages equivalenceGroups) {
       if (!_visitedReceives.add(node)) {
         return null;
       }
@@ -146,11 +156,6 @@ public class EquivalentStagesReplacer {
       return null;
     }
 
-    @Override
-    public Void visitMailboxMergeReceive(MailboxMergeReceiveNode node, GroupedStages equivalenceGroups) {
-      return visitMailboxSend(node.getSender(), equivalenceGroups);
-    }
-
     /// Returns true if the stage whose root is `stageRoot` scans a table hinted with
     /// `tableOptions(is_replicated='true')`. The walk stops at the receives of the stage.
     private static boolean scansReplicatedTable(PlanNode stageRoot) {
@@ -164,7 +169,7 @@ public class EquivalentStagesReplacer {
 
     /// Returns true if `node` or one of its inputs in the same stage scans a replicated table.
     private static boolean subtreeScansReplicatedTable(PlanNode node) {
-      if (node instanceof MailboxReceiveNode || node instanceof MailboxMergeReceiveNode) {
+      if (node instanceof BaseMailboxReceiveNode) {
         return false;
       }
       if (node instanceof TableScanNode) {
