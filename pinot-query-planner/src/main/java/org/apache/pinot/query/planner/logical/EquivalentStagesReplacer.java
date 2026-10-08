@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.apache.pinot.calcite.rel.hint.PinotHintOptions;
+import org.apache.pinot.query.planner.plannode.MailboxMergeReceiveNode;
 import org.apache.pinot.query.planner.plannode.MailboxReceiveNode;
 import org.apache.pinot.query.planner.plannode.MailboxSendNode;
 import org.apache.pinot.query.planner.plannode.PlanNode;
@@ -145,6 +146,11 @@ public class EquivalentStagesReplacer {
       return null;
     }
 
+    @Override
+    public Void visitMailboxMergeReceive(MailboxMergeReceiveNode node, GroupedStages equivalenceGroups) {
+      return visitMailboxSend(node.getSender(), equivalenceGroups);
+    }
+
     /// Returns true if the stage whose root is `stageRoot` scans a table hinted with
     /// `tableOptions(is_replicated='true')`. The walk stops at the receives of the stage.
     private static boolean scansReplicatedTable(PlanNode stageRoot) {
@@ -158,7 +164,7 @@ public class EquivalentStagesReplacer {
 
     /// Returns true if `node` or one of its inputs in the same stage scans a replicated table.
     private static boolean subtreeScansReplicatedTable(PlanNode node) {
-      if (node instanceof MailboxReceiveNode) {
+      if (node instanceof MailboxReceiveNode || node instanceof MailboxMergeReceiveNode) {
         return false;
       }
       if (node instanceof TableScanNode) {
