@@ -41,7 +41,6 @@ public class MailboxSendNode extends BasePlanNode {
   private final List<Integer> _keys;
   private final boolean _prePartitioned;
   private final List<RelFieldCollation> _collations;
-  @Deprecated
   private final boolean _sort;
   private final String _hashFunction;
   /// The explicit specs, by receiver stage id. A receiver without an entry uses [#getDefaultReceiverSpec(int)].
@@ -152,19 +151,15 @@ public class MailboxSendNode extends BasePlanNode {
     return _receiverStages.nextSetBit(0);
   }
 
-  public void addReceiver(MailboxReceiveNode node) {
-    addReceiver(node.getStageId());
-  }
-
-  public void addReceiver(int stageId) {
-    if (_receiverStages.get(stageId)) {
-      throw new IllegalStateException("Receiver already added: " + stageId);
+  public void addReceiver(BaseMailboxReceiveNode node) {
+    if (_receiverStages.get(node.getStageId())) {
+      throw new IllegalStateException("Receiver already added: " + node.getStageId());
     }
-    _receiverStages.set(stageId);
+    _receiverStages.set(node.getStageId());
   }
 
-  /// Undoes [#addReceiver(MailboxReceiveNode)]. It also removes the spec of that receiver, if any.
-  public void removeReceiver(MailboxReceiveNode node) {
+  /// Undoes [#addReceiver(BaseMailboxReceiveNode)]. It also removes the spec of that receiver, if any.
+  public void removeReceiver(BaseMailboxReceiveNode node) {
     if (!_receiverStages.get(node.getStageId())) {
       throw new IllegalStateException("Receiver not present: " + node.getStageId());
     }
@@ -260,8 +255,8 @@ public class MailboxSendNode extends BasePlanNode {
     return _collations;
   }
 
-  /// @deprecated Current plans establish sender ordering with an explicit SortNode.
-  @Deprecated
+  /// @deprecated Current senders transport the ordering established by upstream plan nodes.
+  @Deprecated(since = "1.6.0")
   public boolean isSort() {
     return _sort;
   }
