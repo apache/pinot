@@ -19,6 +19,7 @@
 package org.apache.pinot.query.runtime.blocks;
 
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.PriorityQueue;
 import java.util.concurrent.CyclicBarrier;
@@ -31,13 +32,20 @@ import org.apache.pinot.common.request.Literal;
 import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
+import org.apache.pinot.core.data.table.Record;
+import org.apache.pinot.core.data.table.Table;
 import org.apache.pinot.core.query.aggregation.function.AggregationFunction;
 import org.apache.pinot.core.query.aggregation.function.funnel.FunnelStepEvent;
 import org.apache.pinot.core.query.aggregation.function.funnel.window.FunnelMaxStepAggregationFunction;
 import org.apache.pinot.core.util.DataBlockExtractUtils;
 import org.testng.annotations.Test;
 
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotSame;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
@@ -91,6 +99,37 @@ public class RowHeapDataBlockProjectionTest {
       assertEquals(rows.get(i), new Object[]{i});
     }
     assertRows(DataBlockExtractUtils.extractRows(viewOfView.asSerialized().getDataBlock()), rows);
+  }
+
+  @Test
+  public void projectionAndListReadersShareTheTableRows()
+      throws Exception {
+    List<Record> records = List.of(new Record(new Object[]{1, "s", 10L}), new Record(new Object[]{2, "t", 20L}));
+    Table table = mock(Table.class);
+    when(table.size()).thenReturn(records.size());
+    when(table.iterator()).thenAnswer(inv -> records.iterator());
+    RowHeapDataBlock block = new RowHeapDataBlock(table, SCHEMA, null);
+    Iterator<Object[]> cursor = block.getRowIterator();
+
+    CyclicBarrier barrier = new CyclicBarrier(2);
+    try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
+      Future<List<Object[]>> rows = executor.submit(() -> {
+        barrier.await(10, TimeUnit.SECONDS);
+        return block.getRows();
+      });
+      barrier.await(10, TimeUnit.SECONDS);
+      RowHeapDataBlock view = block.project(new int[]{2, 0}, PROJECTED);
+      assertSame(rows.get(10, TimeUnit.SECONDS), block.getRows());
+      assertFalse(block.isTableBacked());
+      assertFalse(view.isTableBacked());
+      assertRows(DataBlockExtractUtils.extractRows(view.asSerialized().getDataBlock()),
+          List.of(new Object[]{10L, 1}, new Object[]{20L, 2}));
+      assertEquals(view.getRowIterator().next(), new Object[]{10L, 1});
+    }
+    // The earlier cursor stays valid after the block drops the table. Only one other scan built the list.
+    assertSame(cursor.next(), records.get(0).getValues());
+    assertSame(cursor.next(), records.get(1).getValues());
+    verify(table, times(2)).iterator();
   }
 
   @Test
