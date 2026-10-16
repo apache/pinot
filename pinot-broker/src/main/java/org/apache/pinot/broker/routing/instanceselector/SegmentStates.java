@@ -171,10 +171,13 @@ public final class SegmentStates {
     return _replicaHealth;
   }
 
+  /// Returns whether the segments of the given group are fail-open eligible: unavailable, but with candidates that are
+  /// all excluded, as opposed to old segments without any candidate.
   boolean isFailOpenEligible(int groupId) {
     return isUnavailable(groupId) && _segmentGroups._groups[groupId]._routing.getNumCandidates() > 0;
   }
 
+  /// Returns whether any segment is fail-open eligible (see [#isFailOpenEligible]).
   boolean hasFailOpenEligibleSegments() {
     return _hasFailOpenEligibleSegments;
   }
