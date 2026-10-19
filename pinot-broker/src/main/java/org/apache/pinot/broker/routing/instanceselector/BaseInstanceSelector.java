@@ -27,6 +27,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 import javax.annotation.Nullable;
 import org.apache.helix.AccessOption;
 import org.apache.helix.model.ExternalView;
@@ -123,6 +124,9 @@ public abstract class BaseInstanceSelector implements InstanceSelector {
 
   // _segmentStates is needed for instance selection (multi-threaded), so it is made volatile.
   protected volatile SegmentStates _segmentStates;
+  // Last request counted as fail-open eligible, so that a request routing this table more than once (e.g. one routing
+  // per leaf scan in a multi-stage self-join, or a pruned routing retried unpruned) is counted once
+  private final AtomicLong _lastFailOpenEligibleRequestId = new AtomicLong(Long.MIN_VALUE);
   protected Map<String, ServerInstance> _enabledServerStore;
 
   @Override
@@ -321,6 +325,7 @@ public abstract class BaseInstanceSelector implements InstanceSelector {
                 + "{} are disabled, counting segments as unavailable)", groupSize, group._sampleSegment,
             _tableNameWithType, getCandidateInstances(group));
         if (group._routing.getNumCandidates() > 0) {
+          // Counts only the transition into the fail-open eligible state, not every refresh that finds it there
           if (previousEnabledBySlot != null) {
             // Same segment groups, so the group was fail-open eligible before iff its segments were
             if (!previousSegmentStates.isFailOpenEligible(groupId)) {
@@ -342,12 +347,9 @@ public abstract class BaseInstanceSelector implements InstanceSelector {
       numNewFailOpenEligibleSegments +=
           countNewFailOpenEligibleSegments(segmentGroups, failOpenEligibleGroups, previousSegmentStates);
     }
-    if (numNewFailOpenEligibleSegments > 0) {
-      _brokerMetrics.addMeteredTableValue(_tableNameWithType, BrokerMeter.FAIL_OPEN_ELIGIBLE_SEGMENTS,
-          numNewFailOpenEligibleSegments);
-    }
     SegmentStates segmentStates = new SegmentStates(segmentGroups, routings, enabledBySlot,
-        new TableReplicaHealth(minPercentOfReplicas, numSegmentsAtMinPercentOfReplicas, numUnavailableSegments));
+        new TableReplicaHealth(minPercentOfReplicas, numSegmentsAtMinPercentOfReplicas, numUnavailableSegments,
+            numNewFailOpenEligibleSegments));
     if (numUnavailableSegments > 0 && LOGGER.isDebugEnabled()) {
       List<String> unavailableSegments = new ArrayList<>(numUnavailableSegments);
       segmentGroups._segmentToGroupId.object2IntEntrySet().fastForEach(entry -> {
@@ -462,11 +464,12 @@ public abstract class BaseInstanceSelector implements InstanceSelector {
     int requestIdInt = (int) (requestId % MAX_REQUEST_ID);
     // Read the volatile reference once, so that the whole selection has a consistent view of the state
     SegmentStates segmentStates = _segmentStates;
-    SelectionResult selectionResult = select(segments, requestIdInt, segmentStates, queryOptions);
-    if (segmentStates.hasFailOpenEligibleSegments() && hasFailOpenEligibleSegment(segments, segmentStates)) {
+    // Count before subclass selection, which can throw on unavailable segments (e.g. multi-stage replica-group)
+    if (segmentStates.hasFailOpenEligibleSegments() && hasFailOpenEligibleSegment(segments, segmentStates)
+        && _lastFailOpenEligibleRequestId.getAndSet(requestId) != requestId) {
       _brokerMetrics.addMeteredGlobalValue(BrokerMeter.FAIL_OPEN_ELIGIBLE_REQUESTS, 1);
     }
-    return selectionResult;
+    return select(segments, requestIdInt, segmentStates, queryOptions);
   }
 
   private static boolean hasFailOpenEligibleSegment(Collection<String> segments, SegmentStates segmentStates) {
