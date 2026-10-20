@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.broker.routing.instanceselector;
 
+import com.google.common.util.concurrent.RateLimiter;
 import it.unimi.dsi.fastutil.ints.Int2IntMap;
 import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
@@ -49,7 +50,6 @@ import org.apache.pinot.common.metrics.BrokerMeter;
 import org.apache.pinot.common.metrics.BrokerMetrics;
 import org.apache.pinot.common.request.BrokerRequest;
 import org.apache.pinot.common.utils.SegmentUtils;
-import org.apache.pinot.common.utils.config.QueryOptionsUtils;
 import org.apache.pinot.core.routing.SegmentsToQuery;
 import org.apache.pinot.core.transport.ServerInstance;
 import org.apache.pinot.spi.config.table.TableConfig;
@@ -116,6 +116,14 @@ public abstract class BaseInstanceSelector implements InstanceSelector {
   static final int MAX_TABLE_NAME_HASH = 2_095_133_040;
   /// Value of [#getFailOpenRotation] to rotate over all the fail-open candidates of each segment.
   protected static final int UNBOUNDED_FAIL_OPEN_ROTATION = Integer.MAX_VALUE;
+  // Shared across all tables to bound log volume during an outage, but FAIL_OPEN_ROUTING_FAILURES meter still
+  // tracks the full failure count regardless of throttling, and FAIL_OPEN_ELIGIBLE_SEGMENTS still records which
+  // tables had unavailable segments.
+  // TODO(STREAMANALYTICS-4865): consider reusing the broker's query-log rate limiter instead.
+  private static final RateLimiter FAIL_OPEN_ROUTING_FAILURE_LOG_RATE_LIMITER = RateLimiter.create(1);
+  // Caps the number of unavailable segment names included in the fail-open failure warning log so that log line
+  // size doesn't scale with the number of unavailable segments.
+  private static final int MAX_LOGGED_UNAVAILABLE_SEGMENTS = 5;
 
   protected TableConfig _tableConfig;
   protected String _tableNameWithType;
@@ -509,13 +517,25 @@ public abstract class BaseInstanceSelector implements InstanceSelector {
       _brokerMetrics.addMeteredGlobalValue(BrokerMeter.FAIL_OPEN_ELIGIBLE_REQUESTS, 1);
     }
     SelectionResult selectionResult = select(segments, requestIdInt, segmentStates, queryOptions);
-    // TODO: Remove the multi-stage query gate when fail-open routing is supported by MSE.
-    if (!failOpenEligible || selectionResult.getUnavailableSegments().isEmpty() || !_failOpenPolicy.isEnabled()
-        || QueryOptionsUtils.isUseMultistageEngine(queryOptions)) {
+    List<String> unavailableSegments = selectionResult.getUnavailableSegments();
+    if (!failOpenEligible || unavailableSegments.isEmpty() || !_failOpenPolicy.isEnabled()) {
       return selectionResult;
     }
-    SelectionResult failOpenResult = selectFailOpen(selectionResult, requestIdInt, segmentStates, queryOptions);
-    return failOpenResult != null ? failOpenResult : selectionResult;
+    SelectionResult failOpenResult =
+        selectFailOpen(segments, selectionResult, requestIdInt, segmentStates, queryOptions);
+    if (failOpenResult != null) {
+      _brokerMetrics.addMeteredGlobalValue(BrokerMeter.FAIL_OPEN_ROUTING_SUCCESSES, 1);
+      return failOpenResult;
+    }
+    _brokerMetrics.addMeteredGlobalValue(BrokerMeter.FAIL_OPEN_ROUTING_FAILURES, 1);
+    if (FAIL_OPEN_ROUTING_FAILURE_LOG_RATE_LIMITER.tryAcquire()) {
+      List<String> loggedUnavailableSegments = unavailableSegments.size() > MAX_LOGGED_UNAVAILABLE_SEGMENTS
+          ? unavailableSegments.subList(0, MAX_LOGGED_UNAVAILABLE_SEGMENTS)
+          : unavailableSegments;
+      LOGGER.warn("Fail-open routing failed for table: {} with {} unavailable segments (sample: {})",
+          _tableNameWithType, unavailableSegments.size(), loggedUnavailableSegments);
+    }
+    return selectionResult;
   }
 
   /// Attempts to route the unavailable segments of the given selection to their fail-open candidates: the candidates
@@ -525,11 +545,16 @@ public abstract class BaseInstanceSelector implements InstanceSelector {
   /// fail-open candidates are routed to the same instance, unless [#getFailOpenRotation] spreads them. This ignores
   /// the sticky and adaptive preferences of the normal selection.
   ///
-  /// @return the given selection completed with all of its unavailable segments, or `null` when one of them has no
-  ///         fail-open candidate
+  /// A selector whose selection of a segment depends on the other queried segments overrides this to select again
+  /// for all the queried segments (see [MultiStageReplicaGroupSelector]).
+  ///
+  /// @param segments the queried segments, as given to the normal selection
+  /// @param selectionResult the normal selection, which has unavailable segments
+  /// @return a selection without unavailable segment, or `null` when an unavailable segment cannot be routed, in
+  ///         which case the normal selection is used
   @Nullable
-  private SelectionResult selectFailOpen(SelectionResult selectionResult, int requestId, SegmentStates segmentStates,
-      Map<String, String> queryOptions) {
+  protected SelectionResult selectFailOpen(Collection<String> segments, SelectionResult selectionResult,
+      int requestId, SegmentStates segmentStates, Map<String, String> queryOptions) {
     List<String> unavailableSegments = selectionResult.getUnavailableSegments();
     Set<String> unhealthyServers = Set.copyOf(_failureDetector.getUnhealthyServers());
     int numSegments = unavailableSegments.size();

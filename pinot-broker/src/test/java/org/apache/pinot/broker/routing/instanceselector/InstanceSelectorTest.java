@@ -54,6 +54,7 @@ import org.apache.pinot.common.metrics.BrokerMeter;
 import org.apache.pinot.common.metrics.BrokerMetrics;
 import org.apache.pinot.common.request.BrokerRequest;
 import org.apache.pinot.common.request.PinotQuery;
+import org.apache.pinot.common.utils.LLCSegmentName;
 import org.apache.pinot.common.utils.TestClock;
 import org.apache.pinot.core.routing.SegmentsToQuery;
 import org.apache.pinot.core.transport.ServerInstance;
@@ -76,6 +77,7 @@ import static org.apache.pinot.broker.routing.instanceselector.SelectionResultTe
 import static org.apache.pinot.broker.routing.instanceselector.SelectionResultTestUtils.getSegmentToInstanceMap;
 import static org.apache.pinot.spi.config.table.RoutingConfig.REPLICA_GROUP_INSTANCE_SELECTOR_TYPE;
 import static org.apache.pinot.spi.config.table.RoutingConfig.STRICT_REPLICA_GROUP_INSTANCE_SELECTOR_TYPE;
+import static org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey.NUM_REPLICA_GROUPS_TO_QUERY;
 import static org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey.ORDERED_PREFERRED_POOLS;
 import static org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey.USE_FIXED_REPLICA;
 import static org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey.USE_MULTISTAGE_ENGINE;
@@ -1682,6 +1684,9 @@ public class InstanceSelectorTest {
     assertEquals(getSegmentToInstanceMap(repeated), getSegmentToInstanceMap(first));
     assertEquals(getSegmentToInstanceMap(second), Map.of(segment, instance1));
     assertTrue(first.getUnavailableSegments().isEmpty());
+    // All three select() calls above found a fail-open candidate.
+    verify(_brokerMetrics, times(3)).addMeteredGlobalValue(BrokerMeter.FAIL_OPEN_ROUTING_SUCCESSES, 1);
+    verify(_brokerMetrics, never()).addMeteredGlobalValue(BrokerMeter.FAIL_OPEN_ROUTING_FAILURES, 1);
   }
 
   @Test
@@ -1759,6 +1764,9 @@ public class InstanceSelectorTest {
     assertSame(thrown, failure);
   }
 
+  // Scenario: both segments of a single partition share two fail-open-eligible instances. Verifies that fail-open
+  // selection moves the whole partition together as requestId changes (segment0 and segment1 always land on the
+  // same instance as each other), rather than reselecting each segment independently.
   @Test
   public void testStrictReplicaGroupFailOpenPreservesReplicaGroup() {
     String segment0 = "segment0";
@@ -1786,6 +1794,49 @@ public class InstanceSelectorTest {
     assertTrue(second.getUnavailableSegments().isEmpty());
   }
 
+  // Scenario: three segments of a single partition share three fail-open-eligible instances. Extends
+  // testStrictReplicaGroupFailOpenPreservesReplicaGroup beyond a 2-instance pool (where a same-instance match across
+  // segments has a 50% chance of being coincidental) to a 3-instance pool, where every one of the 3 segments landing
+  // on the identical instance for every requestId is overwhelmingly unlikely unless the selector is deliberately
+  // picking one instance for the whole partition rather than independently "best attempt" redirecting each segment.
+  @Test
+  public void testStrictReplicaGroupFailOpenNeverSplitsAcrossMultipleCandidates() {
+    String segment0 = "segment0";
+    String segment1 = "segment1";
+    String segment2 = "segment2";
+    String instance0 = "instance0";
+    String instance1 = "instance1";
+    String instance2 = "instance2";
+    List<String> segments = List.of(segment0, segment1, segment2);
+    Set<String> onlineSegments = Set.copyOf(segments);
+    List<Pair<String, String>> assignments =
+        List.of(Pair.of(instance0, ONLINE), Pair.of(instance1, ONLINE), Pair.of(instance2, ONLINE));
+    Map<String, List<Pair<String, String>>> assignmentsBySegment =
+        Map.of(segment0, assignments, segment1, assignments, segment2, assignments);
+    IdealState idealState = createIdealState(assignmentsBySegment);
+    ExternalView externalView = createExternalView(assignmentsBySegment);
+    FailureDetector failureDetector = mock(FailureDetector.class);
+    when(failureDetector.getUnhealthyServers()).thenReturn(Set.of(instance0, instance1, instance2));
+    Map<String, ServerInstance> enabledServerMap = Map.of(instance0, mock(ServerInstance.class), instance1,
+        mock(ServerInstance.class), instance2, mock(ServerInstance.class));
+    InstanceSelector selector = createTestInstanceSelector(STRICT_REPLICA_GROUP_INSTANCE_SELECTOR_TYPE, Set.of(),
+        enabledServerMap, idealState, externalView, onlineSegments, new FailOpenPolicy(true), failureDetector);
+
+    for (int requestId = 0; requestId < 3; requestId++) {
+      InstanceSelector.SelectionResult result = selector.select(_brokerRequest, segments, requestId);
+      Map<String, String> segmentToInstanceMap = getSegmentToInstanceMap(result);
+      String selectedInstance = segmentToInstanceMap.get(segment0);
+      assertTrue(Set.of(instance0, instance1, instance2).contains(selectedInstance));
+      assertEquals(segmentToInstanceMap.get(segment1), selectedInstance);
+      assertEquals(segmentToInstanceMap.get(segment2), selectedInstance);
+      assertTrue(result.getUnavailableSegments().isEmpty());
+    }
+  }
+
+  // Scenario: segment0 is online on both instances, but segment1 (same partition) is online only on instance1.
+  // Verifies fail-open finds the single instance common to every segment's candidate set when one exists, and
+  // rejects the whole partition (no partial/per-segment selection) when the only fail-open-eligible instance isn't
+  // common to all segments.
   @Test
   public void testStrictReplicaGroupFailOpenUsesCommonEligibleReplica() {
     String segment0 = "segment0";
@@ -1813,6 +1864,194 @@ public class InstanceSelectorTest {
     InstanceSelector.SelectionResult rejected = selector.select(_brokerRequest, List.of(segment0, segment1), 0);
     assertTrue(getSegmentToInstanceMap(rejected).isEmpty());
     assertEquals(Set.copyOf(rejected.getUnavailableSegments()), onlineSegments);
+    // The first select() above found a fail-open candidate (success); the second could not (failure).
+    verify(_brokerMetrics).addMeteredGlobalValue(BrokerMeter.FAIL_OPEN_ROUTING_SUCCESSES, 1);
+    verify(_brokerMetrics).addMeteredGlobalValue(BrokerMeter.FAIL_OPEN_ROUTING_FAILURES, 1);
+  }
+
+  // Scenario: segment0 is fully unavailable (its only ideal-state instance, instanceA, is unhealthy), forcing fail-open
+  // to fire. segment1 also lists unhealthy instanceA, but still has healthy instanceB and instanceC. Verifies that
+  // fail-open keeps segment1 on the instance the ideal pass picked (it has a healthy route, so it must not be moved
+  // onto the unhealthy server), and that POOL_SEG_QUERIES reflects each segment's final instance/pool.
+  @Test
+  public void testStrictReplicaGroupFailOpenKeepsHealthySegmentOnHealthyServer() {
+    String unavailableSegment = "segment0";
+    String healthySegment = "segment1";
+    String instanceA = "instanceA";
+    String instanceB = "instanceB";
+    String instanceC = "instanceC";
+    IdealState idealState = createIdealState(Map.of(
+        unavailableSegment, List.of(Pair.of(instanceA, ONLINE)),
+        healthySegment, List.of(Pair.of(instanceA, ONLINE), Pair.of(instanceB, ONLINE), Pair.of(instanceC, ONLINE))));
+    ExternalView externalView = createExternalView(Map.of(
+        unavailableSegment, List.of(Pair.of(instanceA, ONLINE)),
+        healthySegment, List.of(Pair.of(instanceA, ONLINE), Pair.of(instanceB, ONLINE), Pair.of(instanceC, ONLINE))));
+    Set<String> onlineSegments = Set.of(unavailableSegment, healthySegment);
+    // instanceA is fail-open eligible (present in enabledServerMap, i.e. not disabled by an operator) but not routable
+    // (excluded from enabledInstances, simulating failure-detection exclusion) and reported unhealthy, so it's a valid
+    // fail-open target.
+    FailureDetector failureDetector = mock(FailureDetector.class);
+    when(failureDetector.getUnhealthyServers()).thenReturn(Set.of(instanceA));
+    ServerInstance serverA = mock(ServerInstance.class);
+    when(serverA.getPool()).thenReturn(1);
+    ServerInstance serverB = mock(ServerInstance.class);
+    when(serverB.getPool()).thenReturn(2);
+    ServerInstance serverC = mock(ServerInstance.class);
+    when(serverC.getPool()).thenReturn(3);
+    Map<String, ServerInstance> enabledServerMap =
+        Map.of(instanceA, serverA, instanceB, serverB, instanceC, serverC);
+    InstanceSelector selector = createTestInstanceSelector(STRICT_REPLICA_GROUP_INSTANCE_SELECTOR_TYPE,
+        Set.of(instanceB, instanceC), enabledServerMap, idealState, externalView, onlineSegments,
+        new FailOpenPolicy(true), failureDetector);
+    clearInvocations(_brokerMetrics);
+
+    // requestId=0: the ideal pass picks instanceB (pool2) for healthySegment from its 2 enabled candidates
+    // [instanceB, instanceC]. Fail-open only routes unavailableSegment to instanceA (pool1).
+    InstanceSelector.SelectionResult result =
+        selector.select(_brokerRequest, List.of(unavailableSegment, healthySegment), 0);
+
+    assertEquals(getSegmentToInstanceMap(result), Map.of(unavailableSegment, instanceA, healthySegment, instanceB));
+    assertTrue(result.getUnavailableSegments().isEmpty());
+    verify(_brokerMetrics).addMeteredValue(BrokerMeter.POOL_SEG_QUERIES, 1L,
+        BrokerMetrics.getTagForPreferredPool(null), "1");
+    verify(_brokerMetrics).addMeteredValue(BrokerMeter.POOL_SEG_QUERIES, 1L,
+        BrokerMetrics.getTagForPreferredPool(null), "2");
+  }
+
+  // Scenario: healthySegment's group {instanceA, instanceB} has unhealthy instanceB, while unavailableSegment's group
+  // {instanceC, instanceD} is entirely unhealthy, forcing fail-open. Verifies that across request ids, with both round
+  // robin and fixed-replica routing, healthySegment stays on its only healthy server instanceA instead of being moved
+  // onto unhealthy instanceB, and unavailableSegment still fails open.
+  @Test
+  public void testStrictReplicaGroupFailOpenDoesNotMoveHealthyGroupOntoUnhealthyServer() {
+    String healthySegment = "segment0";
+    String unavailableSegment = "segment1";
+    String instanceA = "instanceA";
+    String instanceB = "instanceB";
+    String instanceC = "instanceC";
+    String instanceD = "instanceD";
+    Map<String, List<Pair<String, String>>> assignment = Map.of(
+        healthySegment, List.of(Pair.of(instanceA, ONLINE), Pair.of(instanceB, ONLINE)),
+        unavailableSegment, List.of(Pair.of(instanceC, ONLINE), Pair.of(instanceD, ONLINE)));
+    FailureDetector failureDetector = mock(FailureDetector.class);
+    when(failureDetector.getUnhealthyServers()).thenReturn(Set.of(instanceB, instanceC, instanceD));
+    Map<String, ServerInstance> enabledServerMap = Map.of(instanceA, mock(ServerInstance.class), instanceB,
+        mock(ServerInstance.class), instanceC, mock(ServerInstance.class), instanceD, mock(ServerInstance.class));
+    InstanceSelector selector = createTestInstanceSelector(STRICT_REPLICA_GROUP_INSTANCE_SELECTOR_TYPE,
+        Set.of(instanceA), enabledServerMap, createIdealState(assignment), createExternalView(assignment),
+        Set.of(healthySegment, unavailableSegment), new FailOpenPolicy(true), failureDetector);
+
+    for (boolean useFixedReplica : new boolean[]{false, true}) {
+      when(_pinotQuery.getQueryOptions()).thenReturn(
+          useFixedReplica ? Map.of(USE_FIXED_REPLICA, Boolean.TRUE.toString()) : null);
+      for (int requestId = 0; requestId < 4; requestId++) {
+        InstanceSelector.SelectionResult result =
+            selector.select(_brokerRequest, List.of(healthySegment, unavailableSegment), requestId);
+
+        String context = "useFixedReplica=" + useFixedReplica + ", requestId=" + requestId;
+        assertEquals(getSegmentToInstanceMap(result).get(healthySegment), instanceA, context);
+        // Fail-open ignores fixed-replica routing: it rotates over the fail-open candidates [instanceC, instanceD],
+        // in sorted ideal-state order.
+        assertEquals(getSegmentToInstanceMap(result).get(unavailableSegment),
+            requestId % 2 == 0 ? instanceC : instanceD, context);
+        assertTrue(result.getUnavailableSegments().isEmpty());
+      }
+    }
+  }
+
+  // Scenario: fail-open is enabled on the selector, but nothing is actually unhealthy. Verifies that merely having
+  // fail-open configured doesn't change routing versus a selector with fail-open disabled entirely - fail-open must
+  // be a no-op when it's never needed, across multiple requestIds.
+  @Test
+  public void testStrictReplicaGroupFailOpenMatchesIdealWhenAllHealthy() {
+    String segment0 = "segment0";
+    String segment1 = "segment1";
+    String instance0 = "instance0";
+    String instance1 = "instance1";
+    Set<String> onlineSegments = Set.of(segment0, segment1);
+    List<Pair<String, String>> assignments =
+        List.of(Pair.of(instance0, ONLINE), Pair.of(instance1, ONLINE));
+    IdealState idealState = createIdealState(Map.of(segment0, assignments, segment1, assignments));
+    ExternalView externalView = createExternalView(Map.of(segment0, assignments, segment1, assignments));
+    Map<String, ServerInstance> enabledServerMap =
+        Map.of(instance0, mock(ServerInstance.class), instance1, mock(ServerInstance.class));
+
+    // Nothing is unhealthy, so the fail-open-enabled selector must produce exactly the same mapping as a selector
+    // with fail-open disabled: enabling fail-open must not perturb routing when it is never actually needed.
+    FailureDetector failureDetector = mock(FailureDetector.class);
+    when(failureDetector.getUnhealthyServers()).thenReturn(Set.of());
+    InstanceSelector failOpenSelector = createTestInstanceSelector(STRICT_REPLICA_GROUP_INSTANCE_SELECTOR_TYPE,
+        Set.of(instance0, instance1), enabledServerMap, idealState, externalView, onlineSegments,
+        new FailOpenPolicy(true), failureDetector);
+    InstanceSelector idealSelector = createTestInstanceSelector(STRICT_REPLICA_GROUP_INSTANCE_SELECTOR_TYPE,
+        Set.of(instance0, instance1), idealState, externalView, onlineSegments);
+
+    for (int requestId = 0; requestId < 4; requestId++) {
+      InstanceSelector.SelectionResult failOpenResult =
+          failOpenSelector.select(_brokerRequest, List.of(segment0, segment1), requestId);
+      InstanceSelector.SelectionResult idealResult =
+          idealSelector.select(_brokerRequest, List.of(segment0, segment1), requestId);
+      assertEquals(getSegmentToInstanceMap(failOpenResult), getSegmentToInstanceMap(idealResult));
+      assertTrue(failOpenResult.getUnavailableSegments().isEmpty());
+      assertTrue(idealResult.getUnavailableSegments().isEmpty());
+    }
+  }
+
+  // Scenario: two independent partitions (disjoint ideal-state instance sets) in the same request - one fully
+  // healthy, one fully degraded and relying on fail-open. Verifies the degraded partition's fail-open reselection
+  // obeys the strict guarantee (both its segments land on the same instance) without leaking into or perturbing the
+  // healthy partition's normal, non-fail-open mapping.
+  @Test
+  public void testStrictReplicaGroupFailOpenIsolatedToHealthyPartition() {
+    String healthySegment0 = "healthySegment0";
+    String healthySegment1 = "healthySegment1";
+    String degradedSegment0 = "degradedSegment0";
+    String degradedSegment1 = "degradedSegment1";
+    String healthyInstance0 = "healthyInstance0";
+    String healthyInstance1 = "healthyInstance1";
+    String degradedInstance0 = "degradedInstance0";
+    String degradedInstance1 = "degradedInstance1";
+    Set<String> onlineSegments =
+        Set.of(healthySegment0, healthySegment1, degradedSegment0, degradedSegment1);
+    // Two independent partitions: segments are grouped by their ideal-state instance set, not by name, so giving
+    // each pair a disjoint instance set makes them independent partitions for strict routing purposes.
+    List<Pair<String, String>> healthyAssignments =
+        List.of(Pair.of(healthyInstance0, ONLINE), Pair.of(healthyInstance1, ONLINE));
+    List<Pair<String, String>> degradedAssignments =
+        List.of(Pair.of(degradedInstance0, ONLINE), Pair.of(degradedInstance1, ONLINE));
+    IdealState idealState = createIdealState(Map.of(
+        healthySegment0, healthyAssignments, healthySegment1, healthyAssignments,
+        degradedSegment0, degradedAssignments, degradedSegment1, degradedAssignments));
+    ExternalView externalView = createExternalView(Map.of(
+        healthySegment0, healthyAssignments, healthySegment1, healthyAssignments,
+        degradedSegment0, degradedAssignments, degradedSegment1, degradedAssignments));
+    Map<String, ServerInstance> enabledServerMap = Map.of(
+        healthyInstance0, mock(ServerInstance.class), healthyInstance1, mock(ServerInstance.class),
+        degradedInstance0, mock(ServerInstance.class), degradedInstance1, mock(ServerInstance.class));
+    // Only the healthy partition's instances are "enabled" (routable), so its segments are always served by normal,
+    // non-fail-open selection. The degraded partition's instances are never enabled, so its segments always need
+    // fail-open; only degradedInstance1 is reported as a usable fail-open target, so it must be the only candidate
+    // the degraded partition can resolve to.
+    FailureDetector failureDetector = mock(FailureDetector.class);
+    when(failureDetector.getUnhealthyServers()).thenReturn(Set.of(degradedInstance1));
+    InstanceSelector selector = createTestInstanceSelector(STRICT_REPLICA_GROUP_INSTANCE_SELECTOR_TYPE,
+        Set.of(healthyInstance0, healthyInstance1), enabledServerMap, idealState, externalView, onlineSegments,
+        new FailOpenPolicy(true), failureDetector);
+
+    List<String> allSegments =
+        List.of(healthySegment0, healthySegment1, degradedSegment0, degradedSegment1);
+    InstanceSelector.SelectionResult result = selector.select(_brokerRequest, allSegments, 0);
+
+    // The healthy partition is served normally (no fail-open needed) and consistently within its own partition,
+    // exactly as the ideal condition would select it.
+    String healthyInstanceSelected = getSegmentToInstanceMap(result).get(healthySegment0);
+    assertTrue(Set.of(healthyInstance0, healthyInstance1).contains(healthyInstanceSelected));
+    assertEquals(getSegmentToInstanceMap(result).get(healthySegment1), healthyInstanceSelected);
+    // The degraded partition still obeys the strict guarantee: both its segments resolve to the same fail-open
+    // instance, and fail-open on the degraded partition never leaks into or alters the healthy partition's mapping.
+    assertEquals(getSegmentToInstanceMap(result).get(degradedSegment0), degradedInstance1);
+    assertEquals(getSegmentToInstanceMap(result).get(degradedSegment1), degradedInstance1);
+    assertTrue(result.getUnavailableSegments().isEmpty());
   }
 
   @Test(dataProvider = "selectorType")
@@ -1885,11 +2124,14 @@ public class InstanceSelectorTest {
 
     assertTrue(getSegmentToInstanceMap(result).isEmpty());
     assertEquals(result.getUnavailableSegments(), List.of(segment));
+    verify(_brokerMetrics).addMeteredGlobalValue(BrokerMeter.FAIL_OPEN_ELIGIBLE_REQUESTS, 1);
+    verify(_brokerMetrics, never()).addMeteredGlobalValue(BrokerMeter.FAIL_OPEN_ROUTING_SUCCESSES, 1);
+    verify(_brokerMetrics, never()).addMeteredGlobalValue(BrokerMeter.FAIL_OPEN_ROUTING_FAILURES, 1);
     verify(failureDetector, never()).getUnhealthyServers();
   }
 
   @Test(dataProvider = "selectorType")
-  public void testFailOpenDisabledForMultiStageQuery(String selectorType) {
+  public void testFailOpenEnabledForMultiStageQuery(String selectorType) {
     String segment = "segment0";
     String instance = "instance0";
     Set<String> onlineSegments = Set.of(segment);
@@ -1904,9 +2146,37 @@ public class InstanceSelectorTest {
 
     InstanceSelector.SelectionResult result = selector.select(_brokerRequest, List.of(segment), 0);
 
-    assertTrue(getSegmentToInstanceMap(result).isEmpty());
-    assertEquals(result.getUnavailableSegments(), List.of(segment));
-    verify(failureDetector, never()).getUnhealthyServers();
+    assertEquals(getSegmentToInstanceMap(result), Map.of(segment, instance));
+    assertTrue(result.getUnavailableSegments().isEmpty());
+    verify(failureDetector).getUnhealthyServers();
+    verify(failureDetector, never()).markServerHealthy(anyString(), any());
+    verify(failureDetector, never()).markServerUnhealthy(anyString(), any());
+  }
+
+  @Test(dataProvider = "selectorType")
+  public void testMultiStageFailOpenSkipsCandidateLessNewLLCSegment(String selectorType) {
+    String oldSegment = "segment0";
+    String newSegment = new LLCSegmentName("testTable", 0, 1, _mutableClock.millis()).getSegmentName();
+    String unhealthyInstance = "instance0";
+    String administrativelyDisabledInstance = "instance1";
+    createSegments(List.of(Pair.of(newSegment, _mutableClock.millis())));
+    Set<String> onlineSegments = Set.of(oldSegment, newSegment);
+    IdealState idealState = createIdealState(Map.of(oldSegment, List.of(Pair.of(unhealthyInstance, ONLINE)),
+        newSegment, List.of(Pair.of(administrativelyDisabledInstance, CONSUMING))));
+    ExternalView externalView = createExternalView(Map.of(oldSegment, List.of(Pair.of(unhealthyInstance, ONLINE)),
+        newSegment, List.of()));
+    FailureDetector failureDetector = mock(FailureDetector.class);
+    when(failureDetector.getUnhealthyServers()).thenReturn(Set.of(unhealthyInstance));
+    InstanceSelector selector = createTestInstanceSelector(selectorType, Set.of(),
+        Map.of(unhealthyInstance, mock(ServerInstance.class)), idealState, externalView, onlineSegments,
+        new FailOpenPolicy(true), failureDetector);
+    when(_pinotQuery.getQueryOptions()).thenReturn(Map.of(USE_MULTISTAGE_ENGINE, Boolean.TRUE.toString()));
+
+    InstanceSelector.SelectionResult result =
+        selector.select(_brokerRequest, List.of(oldSegment, newSegment), 0);
+
+    assertEquals(getSegmentToInstanceMap(result), Map.of(oldSegment, unhealthyInstance));
+    assertTrue(result.getUnavailableSegments().isEmpty());
   }
 
   @Test(dataProvider = "selectorType")
@@ -1930,6 +2200,9 @@ public class InstanceSelectorTest {
 
     assertTrue(getSegmentToInstanceMap(result).isEmpty());
     assertEquals(Set.copyOf(result.getUnavailableSegments()), onlineSegments);
+    // Fail-open was attempted (eligible and enabled) but could not cover every segment.
+    verify(_brokerMetrics, never()).addMeteredGlobalValue(BrokerMeter.FAIL_OPEN_ROUTING_SUCCESSES, 1);
+    verify(_brokerMetrics).addMeteredGlobalValue(BrokerMeter.FAIL_OPEN_ROUTING_FAILURES, 1);
   }
 
   @Test(dataProvider = "selectorType")
@@ -2792,9 +3065,15 @@ public class InstanceSelectorTest {
     Map<String, List<SegmentInstanceCandidate>> candidates = new HashMap<>();
     Map<String, String> expectedInstances = new HashMap<>();
     List<String> segments = new ArrayList<>();
-    // Exercise the fallback pool, the primitive-map zero key, and IDs/counts outside the Integer cache.
+    // Pool metrics are recorded from the final mapping, resolving each instance's pool through the server store.
+    Map<String, ServerInstance> serverStore = new HashMap<>();
+    selector._enabledServerStore = serverStore;
+    // Exercise the fallback pool, the zero key, and IDs/counts outside the Integer cache.
     for (int pool : new int[]{-1, 0, 128}) {
       String instance = "instance" + pool;
+      ServerInstance server = mock(ServerInstance.class);
+      when(server.getPool()).thenReturn(pool);
+      serverStore.put(instance, server);
       for (int i = 0; i < 129; i++) {
         String segment = "segment_" + pool + "_" + i;
         candidates.put(segment, List.of(new SegmentInstanceCandidate(instance, true, pool, 0)));
@@ -3048,5 +3327,139 @@ public class InstanceSelectorTest {
       descriptions.add(candidate.getInstance() + "/" + candidate.getIdealStateReplicaId() + "/" + candidate.isOnline());
     }
     return descriptions;
+  }
+
+  // Scenario: a second, uncached segment is unavailable and fail-open-eligible, but the request only asks for a
+  // separate, fully healthy segment. Expected: fail-open must only engage for segments that are actually part of the
+  // current request - the unrequested unavailable segment must not trigger a FailureDetector lookup or any fail-open
+  // bookkeeping, and the result must be the plain healthy mapping.
+  @Test(dataProvider = "selectorType")
+  public void testFailOpenNotInvokedForUnavailableSegmentOutsideRequest(String selectorType) {
+    String requestedSegment = "segment0";
+    String unrequestedSegment = "segment1";
+    String healthyInstance = "instance0";
+    String unavailableInstance = "instance1";
+    Set<String> onlineSegments = Set.of(requestedSegment, unrequestedSegment);
+    IdealState idealState = createIdealState(Map.of(
+        requestedSegment, List.of(Pair.of(healthyInstance, ONLINE)),
+        unrequestedSegment, List.of(Pair.of(unavailableInstance, ONLINE))));
+    ExternalView externalView = createExternalView(Map.of(
+        requestedSegment, List.of(Pair.of(healthyInstance, ONLINE)),
+        unrequestedSegment, List.of(Pair.of(unavailableInstance, ONLINE))));
+    FailureDetector failureDetector = mock(FailureDetector.class);
+    when(failureDetector.getUnhealthyServers()).thenReturn(Set.of(unavailableInstance));
+    Map<String, ServerInstance> enabledServerMap = Map.of(
+        healthyInstance, mock(ServerInstance.class), unavailableInstance, mock(ServerInstance.class));
+    InstanceSelector selector = createTestInstanceSelector(selectorType, Set.of(healthyInstance), enabledServerMap,
+        idealState, externalView, onlineSegments, new FailOpenPolicy(true), failureDetector);
+
+    InstanceSelector.SelectionResult result = selector.select(_brokerRequest, List.of(requestedSegment), 0);
+
+    assertEquals(getSegmentToInstanceMap(result), Map.of(requestedSegment, healthyInstance));
+    assertTrue(result.getUnavailableSegments().isEmpty());
+    verify(failureDetector, never()).getUnhealthyServers();
+    verify(_brokerMetrics, never()).addMeteredGlobalValue(BrokerMeter.FAIL_OPEN_ROUTING_SUCCESSES, 1);
+    verify(_brokerMetrics, never()).addMeteredGlobalValue(BrokerMeter.FAIL_OPEN_ROUTING_FAILURES, 1);
+  }
+
+  // Scenario: NUM_REPLICA_GROUPS_TO_QUERY (5) exceeds the number of fail-open candidates available (2). Mirrors
+  // ReplicaGroupSelectorTest#testReplicaGroupInstanceSelectorNumReplicaGroupsToQueryGreaterThanReplicas, but under
+  // fail-open. Expected: selectServers() clamps numReplicaGroups down to the candidate count (2) instead of trying
+  // to cycle through replicaOffsets the candidate list can't satisfy, so the two segments still fan out across
+  // exactly the two available instances (offset 0 then 1), the same as if NUM_REPLICA_GROUPS_TO_QUERY had been
+  // requested as 2.
+  @Test
+  public void testReplicaGroupFailOpenNumReplicaGroupsToQueryGreaterThanReplicas() {
+    String segment0 = "segment0";
+    String segment1 = "segment1";
+    String instance0 = "instance0";
+    String instance1 = "instance1";
+    Set<String> onlineSegments = Set.of(segment0, segment1);
+    List<Pair<String, String>> assignments = List.of(Pair.of(instance0, ONLINE), Pair.of(instance1, ONLINE));
+    IdealState idealState = createIdealState(Map.of(segment0, assignments, segment1, assignments));
+    ExternalView externalView = createExternalView(Map.of(segment0, assignments, segment1, assignments));
+    FailureDetector failureDetector = mock(FailureDetector.class);
+    when(failureDetector.getUnhealthyServers()).thenReturn(Set.of(instance0, instance1));
+    Map<String, ServerInstance> enabledServerMap =
+        Map.of(instance0, mock(ServerInstance.class), instance1, mock(ServerInstance.class));
+    InstanceSelector selector = createTestInstanceSelector(REPLICA_GROUP_INSTANCE_SELECTOR_TYPE, Set.of(),
+        enabledServerMap, idealState, externalView, onlineSegments, new FailOpenPolicy(true),
+        failureDetector);
+    when(_pinotQuery.getQueryOptions()).thenReturn(Map.of(NUM_REPLICA_GROUPS_TO_QUERY, "5"));
+
+    InstanceSelector.SelectionResult result = selector.select(_brokerRequest, List.of(segment0, segment1), 0);
+
+    assertEquals(getSegmentToInstanceMap(result), Map.of(segment0, instance0, segment1, instance1));
+    assertTrue(result.getUnavailableSegments().isEmpty());
+  }
+
+  // Scenario: NUM_REPLICA_GROUPS_TO_QUERY is set on a strict replica-group selector whose whole partition needs
+  // fail-open. As StrictReplicaGroupInstanceSelector#select() documents, this option fans the segments across
+  // replica groups, and fail-open routing follows it (see ReplicaGroupInstanceSelector#getFailOpenRotation) by
+  // advancing the candidate once per segment, which intentionally contradicts the strict same-instance-per-partition
+  // guarantee. Expected: with 2 candidates and NUM_REPLICA_GROUPS_TO_QUERY=2, the two same-partition segments land
+  // on different instances (offset 0 then 1) during fail-open, documenting this known, intentional contradiction
+  // rather than silently masking it.
+  @Test
+  public void testStrictReplicaGroupFailOpenWithNumReplicaGroupsToQuery() {
+    String segment0 = "segment0";
+    String segment1 = "segment1";
+    String instance0 = "instance0";
+    String instance1 = "instance1";
+    Set<String> onlineSegments = Set.of(segment0, segment1);
+    List<Pair<String, String>> assignments = List.of(Pair.of(instance0, ONLINE), Pair.of(instance1, ONLINE));
+    IdealState idealState = createIdealState(Map.of(segment0, assignments, segment1, assignments));
+    ExternalView externalView = createExternalView(Map.of(segment0, assignments, segment1, assignments));
+    FailureDetector failureDetector = mock(FailureDetector.class);
+    when(failureDetector.getUnhealthyServers()).thenReturn(Set.of(instance0, instance1));
+    Map<String, ServerInstance> enabledServerMap =
+        Map.of(instance0, mock(ServerInstance.class), instance1, mock(ServerInstance.class));
+    InstanceSelector selector = createTestInstanceSelector(STRICT_REPLICA_GROUP_INSTANCE_SELECTOR_TYPE, Set.of(),
+        enabledServerMap, idealState, externalView, onlineSegments, new FailOpenPolicy(true),
+        failureDetector);
+    when(_pinotQuery.getQueryOptions()).thenReturn(Map.of(NUM_REPLICA_GROUPS_TO_QUERY, "2"));
+
+    InstanceSelector.SelectionResult result = selector.select(_brokerRequest, List.of(segment0, segment1), 0);
+
+    assertEquals(getSegmentToInstanceMap(result), Map.of(segment0, instance0, segment1, instance1));
+    assertTrue(result.getUnavailableSegments().isEmpty());
+  }
+
+  // Scenario: segment0 is normally routable (healthy); segment1 is unavailable, and its only fail-open-eligible
+  // candidate is never reported unhealthy by the FailureDetector, so fail-open cannot find an eligible replacement
+  // for it. Expected: fail-open fails safely for the whole query (selectFailOpen returns null internally), so the
+  // final result falls back to the original ideal mapping - segment0's normal, healthy assignment is preserved -
+  // rather than being wiped out just because segment1 could not be fail-opened. Only segment1 is reported
+  // unavailable, and FAIL_OPEN_ROUTING_FAILURES increments while FAIL_OPEN_ROUTING_SUCCESSES does not. The two
+  // segments use disjoint instance sets (independent partitions), so retaining the healthy segment is legal even
+  // for the strict replica-group parameterization.
+  @Test(dataProvider = "selectorType")
+  public void testFailedFailOpenPreservesPartialNormalAssignment(String selectorType) {
+    String healthySegment = "segment0";
+    String failedSegment = "segment1";
+    String healthyInstance = "instance0";
+    String failOpenEligibleInstance = "instance1";
+    Set<String> onlineSegments = Set.of(healthySegment, failedSegment);
+    IdealState idealState = createIdealState(Map.of(
+        healthySegment, List.of(Pair.of(healthyInstance, ONLINE)),
+        failedSegment, List.of(Pair.of(failOpenEligibleInstance, ONLINE))));
+    ExternalView externalView = createExternalView(Map.of(
+        healthySegment, List.of(Pair.of(healthyInstance, ONLINE)),
+        failedSegment, List.of(Pair.of(failOpenEligibleInstance, ONLINE))));
+    // failOpenEligibleInstance is never reported unhealthy, so fail-open has no eligible candidate for failedSegment.
+    FailureDetector failureDetector = mock(FailureDetector.class);
+    when(failureDetector.getUnhealthyServers()).thenReturn(Set.of());
+    Map<String, ServerInstance> enabledServerMap = Map.of(
+        healthyInstance, mock(ServerInstance.class), failOpenEligibleInstance, mock(ServerInstance.class));
+    InstanceSelector selector = createTestInstanceSelector(selectorType, Set.of(healthyInstance), enabledServerMap,
+        idealState, externalView, onlineSegments, new FailOpenPolicy(true), failureDetector);
+
+    InstanceSelector.SelectionResult result =
+        selector.select(_brokerRequest, List.of(healthySegment, failedSegment), 0);
+
+    assertEquals(getSegmentToInstanceMap(result), Map.of(healthySegment, healthyInstance));
+    assertEquals(result.getUnavailableSegments(), List.of(failedSegment));
+    verify(_brokerMetrics, never()).addMeteredGlobalValue(BrokerMeter.FAIL_OPEN_ROUTING_SUCCESSES, 1);
+    verify(_brokerMetrics).addMeteredGlobalValue(BrokerMeter.FAIL_OPEN_ROUTING_FAILURES, 1);
   }
 }

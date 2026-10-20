@@ -225,6 +225,20 @@ public class BrokerMeter implements AbstractMetrics.Meter {
   public static final BrokerMeter FAIL_OPEN_ELIGIBLE_REQUESTS =
       create("FAIL_OPEN_ELIGIBLE_REQUESTS", "failOpenEligibleRequests", true);
 
+  /// Number of table routings of a request that fail-open routing completed: every unavailable segment of the request
+  /// was routed to a fail-open candidate.
+  ///
+  /// This metric is global.
+  public static final BrokerMeter FAIL_OPEN_ROUTING_SUCCESSES =
+      create("FAIL_OPEN_ROUTING_SUCCESSES", "failOpenRoutingSuccesses", true);
+
+  /// Number of table routings of a request that fail-open routing attempted but could not complete, so the
+  /// unavailable segments of the request stayed unavailable.
+  ///
+  /// This metric is global.
+  public static final BrokerMeter FAIL_OPEN_ROUTING_FAILURES =
+      create("FAIL_OPEN_ROUTING_FAILURES", "failOpenRoutingFailures", true);
+
   /// Number of times a segment became eligible for fail-open routing. Counted once when the segment enters the state,
   /// not on every routing refresh, and only from the table's own routing, not from its table samplers.
   ///

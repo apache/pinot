@@ -20,7 +20,9 @@ package org.apache.pinot.broker.routing.instanceselector;
 
 import com.google.common.collect.Sets;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Set;
 import javax.annotation.concurrent.Immutable;
 
@@ -158,6 +160,32 @@ public final class SegmentStates {
       }
     }
     return failOpenSlots.toIntArray();
+  }
+
+  /// Returns the routing over the candidates of the given group that fail-open routing can use, in instance order:
+  /// the ones whose instance is excluded from the enabled instances without being administratively disabled, and is
+  /// among the given unhealthy instances. Unlike [#getFailOpenSlots], this also applies to a group that still has
+  /// enabled candidates, whose fail-open candidates are a last resort for a selection that must keep several groups
+  /// on the same instances (see [MultiStageReplicaGroupSelector]).
+  GroupRouting getFailOpenRouting(int groupId, Set<String> unhealthyInstances) {
+    GroupRouting routing = _segmentGroups._groups[groupId]._routing;
+    int numCandidates = routing.getNumCandidates();
+    List<SegmentInstanceCandidate> failOpenCandidates = null;
+    IntArrayList failOpenSlots = null;
+    for (int i = 0; i < numCandidates; i++) {
+      int slot = routing.getSlot(i);
+      if (!_enabledBySlot[slot] && _failOpenEligibleBySlot[slot]
+          && unhealthyInstances.contains(_segmentGroups._slotInstances[slot])) {
+        if (failOpenCandidates == null) {
+          failOpenCandidates = new ArrayList<>(numCandidates);
+          failOpenSlots = new IntArrayList(numCandidates);
+        }
+        failOpenCandidates.add(routing.getCandidates().get(i));
+        failOpenSlots.add(slot);
+      }
+    }
+    return failOpenCandidates != null ? new GroupRouting(failOpenCandidates, failOpenSlots.toIntArray())
+        : GroupRouting.EMPTY;
   }
 
   /// Returns whether the given segment is a new segment that an enabled instance might not have loaded yet: it is not
