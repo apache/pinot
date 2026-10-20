@@ -321,10 +321,13 @@ public abstract class BaseInstanceSelector implements InstanceSelector {
       }
       if (numServingReplicas == 0) {
         numUnavailableSegments += groupSize;
-        LOGGER.warn("Failed to find servers hosting {} old segments (e.g. {}) for table: {} (all candidate instances: "
-                + "{} are disabled, counting segments as unavailable)", groupSize, group._sampleSegment,
-            _tableNameWithType, getCandidateInstances(group));
-        if (group._routing.getNumCandidates() > 0) {
+        if (group._routing.getNumCandidates() == 0) {
+          LOGGER.warn("Failed to find servers hosting {} old segments (e.g. {}) for table: {} (no candidate instances, "
+              + "counting segments as unavailable)", groupSize, group._sampleSegment, _tableNameWithType);
+        } else {
+          LOGGER.warn("Failed to find servers hosting {} old segments (e.g. {}) for table: {} (all candidate "
+                  + "instances: {} are disabled, counting segments as unavailable)", groupSize, group._sampleSegment,
+              _tableNameWithType, getCandidateInstances(group));
           // Counts only the transition into the fail-open eligible state, not every refresh that finds it there
           if (previousEnabledBySlot != null) {
             // Same segment groups, so the group was fail-open eligible before iff its segments were
