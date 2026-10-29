@@ -30,6 +30,7 @@ import io.swagger.annotations.SecurityDefinition;
 import io.swagger.annotations.SwaggerDefinition;
 import java.io.IOException;
 import java.util.Collections;
+import java.util.ConcurrentModificationException;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
@@ -51,6 +52,7 @@ import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.MediaType;
 import javax.ws.rs.core.Response;
 import org.apache.commons.lang3.tuple.Pair;
+import org.apache.pinot.common.exception.SchemaAlreadyExistsException;
 import org.apache.pinot.common.exception.TableConfigBackwardIncompatibleException;
 import org.apache.pinot.common.metadata.ZKMetadataProvider;
 import org.apache.pinot.common.metrics.ControllerMeter;
@@ -248,24 +250,23 @@ public class TableConfigsRestletResource {
           PinotTableRestletResource.tableTasksValidation(realtimeTableConfig, _pinotHelixTaskResourceManager);
         }
       }
-      try {
-        _pinotHelixResourceManager.addSchema(schema, false, false);
-        LOGGER.info("Added schema: {}", schema.getSchemaName());
-        if (offlineTableConfig != null) {
-          _pinotHelixResourceManager.addTable(offlineTableConfig);
-          LOGGER.info("Added offline table config: {}", offlineTableConfig.getTableName());
-        }
-        if (realtimeTableConfig != null) {
-          _pinotHelixResourceManager.addTable(realtimeTableConfig);
-          LOGGER.info("Added realtime table config: {}", realtimeTableConfig.getTableName());
-        }
-      } catch (Exception e) {
-        // In case of exception when adding any of the above configs, revert all configs added
-        // Invoke delete on tables whether they exist or not, to account for metadata/segments etc.
-        _pinotHelixResourceManager.deleteRealtimeTable(rawTableName);
-        _pinotHelixResourceManager.deleteOfflineTable(rawTableName);
-        _pinotHelixResourceManager.deleteSchema(schema.getSchemaName());
-        throw e;
+      // Another request may already be using a newly created definition. As in DDL creation, surface the
+      // failure and retain partial definitions; deleting either table or the shared schema by name is unsafe.
+      _pinotHelixResourceManager.addSchema(schema, false, false);
+      LOGGER.info("Added schema: {}", schema.getSchemaName());
+      int generation = _pinotHelixResourceManager.getConfigMigrationGeneration(schema.getSchemaName());
+      if (offlineTableConfig != null) {
+        _pinotHelixResourceManager.prepareTableConfigUpdate(offlineTableConfig.getTableName());
+        int schemaVersion = TableConfigValidationUtils.getValidatedSchemaVersion(_pinotHelixResourceManager, schema);
+        _pinotHelixResourceManager.addTable(offlineTableConfig, List.of(), schemaVersion, generation);
+        generation++;
+        LOGGER.info("Added offline table config: {}", offlineTableConfig.getTableName());
+      }
+      if (realtimeTableConfig != null) {
+        _pinotHelixResourceManager.prepareTableConfigUpdate(realtimeTableConfig.getTableName());
+        int schemaVersion = TableConfigValidationUtils.getValidatedSchemaVersion(_pinotHelixResourceManager, schema);
+        _pinotHelixResourceManager.addTable(realtimeTableConfig, List.of(), schemaVersion, generation);
+        LOGGER.info("Added realtime table config: {}", realtimeTableConfig.getTableName());
       }
 
       return new ConfigSuccessResponse("TableConfigs " + rawTableName + " successfully added",
@@ -275,8 +276,11 @@ public class TableConfigsRestletResource {
       if (e instanceof InvalidTableConfigException) {
         throw new ControllerApplicationException(LOGGER, String.format("Invalid TableConfigs: %s. Reason: %s",
             rawTableName, e.getMessage()), Response.Status.BAD_REQUEST, e);
-      } else if (e instanceof TableAlreadyExistsException) {
-        throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.CONFLICT, e);
+      } else if (e instanceof TableAlreadyExistsException || e instanceof SchemaAlreadyExistsException
+          || e instanceof ConcurrentModificationException) {
+        throw new ControllerApplicationException(LOGGER, e.getMessage() + ". Check the stored definitions. Use PUT "
+            + "/tableConfigs/" + rawTableName + " if a table exists, or POST /tables if only the schema exists.",
+            Response.Status.CONFLICT, e);
       } else if (e instanceof WebApplicationException) {
         throw e;
       } else {
@@ -371,15 +375,27 @@ public class TableConfigsRestletResource {
     tableName = DatabaseUtils.translateTableName(tableName, databaseName);
     Pair<TableConfigs, Map<String, Object>> tableConfigsAndUnrecognizedProps;
     TableConfigs tableConfigs;
+    int generation;
+    Pair<TableConfig, Integer> existingOfflineAndVersion;
+    Pair<TableConfig, Integer> existingRealtimeAndVersion;
     try {
       tableConfigsAndUnrecognizedProps =
           JsonUtils.stringToObjectAndUnrecognizedProperties(tableConfigsStr, TableConfigs.class);
       tableConfigs = tableConfigsAndUnrecognizedProps.getLeft();
+      _pinotHelixResourceManager.prepareTableConfigUpdate(TableNameBuilder.OFFLINE.tableNameWithType(tableName));
+      _pinotHelixResourceManager.prepareTableConfigUpdate(TableNameBuilder.REALTIME.tableNameWithType(tableName));
+      generation = _pinotHelixResourceManager.getConfigMigrationGeneration(tableName);
+      existingOfflineAndVersion = ZKMetadataProvider.getTableConfigForUpdate(
+          _pinotHelixResourceManager.getPropertyStore(), TableNameBuilder.OFFLINE.tableNameWithType(tableName));
+      existingRealtimeAndVersion = ZKMetadataProvider.getTableConfigForUpdate(
+          _pinotHelixResourceManager.getPropertyStore(), TableNameBuilder.REALTIME.tableNameWithType(tableName));
       validateConfig(tableConfigs, databaseName, skipTypes, headers);
       Preconditions.checkState(
           DatabaseUtils.translateTableName(tableConfigs.getTableName(), databaseName).equals(tableName),
           "'tableName' in TableConfigs: %s must match provided tableName: %s", tableConfigs.getTableName(), tableName);
       tableConfigs.setTableName(tableName);
+    } catch (ConcurrentModificationException e) {
+      throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.CONFLICT, e);
     } catch (WebApplicationException e) {
       throw e;
     } catch (Exception e) {
@@ -412,36 +428,46 @@ public class TableConfigsRestletResource {
           _accessControlFactory);
 
       // Check for creation conflicts before writing the schema or either table config.
-      if (offlineTableConfig != null && !hasOfflineTable) {
+      boolean updateOfflineTable = hasOfflineTable && existingOfflineAndVersion != null;
+      boolean updateRealtimeTable = hasRealtimeTable && existingRealtimeAndVersion != null;
+      if (offlineTableConfig != null && !updateOfflineTable) {
         _pinotHelixResourceManager.checkTableCreationConflicts(offlineTableConfig);
       }
-      if (realtimeTableConfig != null && !hasRealtimeTable) {
+      if (realtimeTableConfig != null && !updateRealtimeTable) {
         _pinotHelixResourceManager.checkTableCreationConflicts(realtimeTableConfig);
       }
       _pinotHelixResourceManager.updateSchema(schema, reload, forceTableSchemaUpdate);
       LOGGER.info("Updated schema: {}", tableName);
-
       if (offlineTableConfig != null) {
-        if (hasOfflineTable) {
-          _pinotHelixResourceManager.updateTableConfig(offlineTableConfig, forceTableSchemaUpdate);
+        int schemaVersion = TableConfigValidationUtils.getValidatedSchemaVersion(_pinotHelixResourceManager, schema);
+        if (updateOfflineTable) {
+          _pinotHelixResourceManager.updateTableConfig(offlineTableConfig, forceTableSchemaUpdate,
+              existingOfflineAndVersion.getRight(), schemaVersion, generation);
           LOGGER.info("Updated offline table config: {}", tableName);
         } else {
-          _pinotHelixResourceManager.addTable(offlineTableConfig);
+          _pinotHelixResourceManager.addTable(offlineTableConfig, List.of(), schemaVersion, generation);
+          generation++;
           LOGGER.info("Created offline table config: {}", tableName);
         }
       }
       if (realtimeTableConfig != null) {
-        if (hasRealtimeTable) {
-          _pinotHelixResourceManager.updateTableConfig(realtimeTableConfig, forceTableSchemaUpdate);
+        int schemaVersion = TableConfigValidationUtils.getValidatedSchemaVersion(_pinotHelixResourceManager, schema);
+        if (updateRealtimeTable) {
+          _pinotHelixResourceManager.updateTableConfig(realtimeTableConfig, forceTableSchemaUpdate,
+              existingRealtimeAndVersion.getRight(), schemaVersion, generation);
           LOGGER.info("Updated realtime table config: {}", tableName);
         } else {
-          _pinotHelixResourceManager.addTable(realtimeTableConfig);
+          _pinotHelixResourceManager.addTable(realtimeTableConfig, List.of(), schemaVersion, generation);
           LOGGER.info("Created realtime table config: {}", tableName);
         }
       }
     } catch (TableAlreadyExistsException e) {
       _controllerMetrics.addMeteredGlobalValue(ControllerMeter.CONTROLLER_TABLE_UPDATE_ERROR, 1L);
       throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.CONFLICT, e);
+    } catch (ConcurrentModificationException e) {
+      _controllerMetrics.addMeteredGlobalValue(ControllerMeter.CONTROLLER_TABLE_UPDATE_ERROR, 1L);
+      throw new ControllerApplicationException(LOGGER,
+          String.format("TableConfigs changed for: %s; retry the request", tableName), Response.Status.CONFLICT, e);
     } catch (TableConfigBackwardIncompatibleException e) {
       _controllerMetrics.addMeteredGlobalValue(ControllerMeter.CONTROLLER_TABLE_UPDATE_ERROR, 1L);
       throw new ControllerApplicationException(LOGGER,
