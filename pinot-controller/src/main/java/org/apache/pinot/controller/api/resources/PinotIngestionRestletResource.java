@@ -221,13 +221,14 @@ public class PinotIngestionRestletResource {
         .checkState(tableType != null, "Must provide table name with type suffix for table: %s", tableNameWithType);
     Preconditions
         .checkState(TableType.REALTIME != tableType, "Cannot ingest file into REALTIME table: %s", tableNameWithType);
+    // Read the schema first so a concurrent migration cannot return an old table config after clearing its schema
+    // transforms. An old schema paired with the migrated table config retains the transforms in both definitions.
+    Schema schema = _pinotHelixResourceManager.getTableSchema(tableNameWithType);
     TableConfig tableConfig = _pinotHelixResourceManager.getTableConfig(tableNameWithType);
     Preconditions.checkState(tableConfig != null, "Table: %s not found", tableNameWithType);
     Map<String, String> batchConfigMap =
         JsonUtils.stringToObject(batchConfigMapStr, new TypeReference<Map<String, String>>() {
         });
-    Schema schema = _pinotHelixResourceManager.getTableSchema(tableNameWithType);
-
     AuthProvider authProvider = AuthProviderUtils.extractAuthProvider(_controllerConf,
         CommonConstants.Controller.PREFIX_OF_CONFIG_OF_SEGMENT_FETCHER_FACTORY + ".auth");
 

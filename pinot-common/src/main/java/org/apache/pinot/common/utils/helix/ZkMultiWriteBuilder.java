@@ -71,7 +71,7 @@ public final class ZkMultiWriteBuilder {
   /// @param zkClient ZK client used to serialize records and submit the transaction.
   /// @param propertyStoreRoot absolute ZK path that all op paths are prefixed with (typically
   ///     `/{clusterName}/PROPERTYSTORE`). Must start with `/` and not end with `/`.
-  ///     Pass `""` to operate on raw absolute paths (test-only).
+  ///     Pass `""` for absolute paths spanning the current and legacy property-store roots.
   public ZkMultiWriteBuilder(ZkClient zkClient, String propertyStoreRoot) {
     _zkClient = Preconditions.checkNotNull(zkClient, "zkClient");
     Preconditions.checkNotNull(propertyStoreRoot, "propertyStoreRoot");

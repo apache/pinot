@@ -26,6 +26,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.TimeGranularitySpec.TimeFormat;
 import org.apache.pinot.spi.utils.BytesUtils;
 import org.apache.pinot.spi.utils.CommonConstants;
@@ -38,6 +39,9 @@ import org.testng.annotations.Test;
 import org.testng.collections.Lists;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertTrue;
 
 
 @SuppressWarnings("deprecation")
@@ -464,13 +468,13 @@ public class SchemaTest {
     actualDateTimeFieldSpec = Schema.convertToDateTimeFieldSpec(timeFieldSpec);
     Assert.assertEquals(actualDateTimeFieldSpec, expectedDateTimeFieldSpec);
 
-    // millis to hours
+    // millis to hours, with a quoted source identifier
     timeFieldSpec =
-        new TimeFieldSpec(new TimeGranularitySpec(FieldSpec.DataType.LONG, TimeUnit.MILLISECONDS, "incoming"),
+        new TimeFieldSpec(new TimeGranularitySpec(FieldSpec.DataType.LONG, TimeUnit.MILLISECONDS, "in-\"coming"),
             new TimeGranularitySpec(FieldSpec.DataType.LONG, TimeUnit.HOURS, "outgoing"));
     expectedDateTimeFieldSpec =
         new DateTimeFieldSpec("outgoing", FieldSpec.DataType.LONG, "1:HOURS:EPOCH", "1:HOURS", null,
-            "toEpochHours(incoming)");
+            "toEpochHours(\"in-\"\"coming\")");
     actualDateTimeFieldSpec = Schema.convertToDateTimeFieldSpec(timeFieldSpec);
     Assert.assertEquals(actualDateTimeFieldSpec, expectedDateTimeFieldSpec);
 
@@ -480,7 +484,7 @@ public class SchemaTest {
             new TimeGranularitySpec(FieldSpec.DataType.LONG, 10, TimeUnit.MINUTES, "outgoing"));
     expectedDateTimeFieldSpec =
         new DateTimeFieldSpec("outgoing", FieldSpec.DataType.LONG, "10:MINUTES:EPOCH", "10:MINUTES", null,
-            "toEpochMinutesBucket(incoming, 10)");
+            "toEpochMinutesBucket(\"incoming\", 10)");
     actualDateTimeFieldSpec = Schema.convertToDateTimeFieldSpec(timeFieldSpec);
     Assert.assertEquals(actualDateTimeFieldSpec, expectedDateTimeFieldSpec);
 
@@ -489,7 +493,7 @@ public class SchemaTest {
         new TimeGranularitySpec(FieldSpec.DataType.LONG, TimeUnit.MILLISECONDS, "outgoing"));
     expectedDateTimeFieldSpec =
         new DateTimeFieldSpec("outgoing", FieldSpec.DataType.LONG, "1:MILLISECONDS:EPOCH", "1:MILLISECONDS", null,
-            "fromEpochDays(incoming)");
+            "fromEpochDays(\"incoming\")");
     actualDateTimeFieldSpec = Schema.convertToDateTimeFieldSpec(timeFieldSpec);
     Assert.assertEquals(actualDateTimeFieldSpec, expectedDateTimeFieldSpec);
 
@@ -498,7 +502,7 @@ public class SchemaTest {
         new TimeGranularitySpec(FieldSpec.DataType.LONG, TimeUnit.MILLISECONDS, "outgoing"));
     expectedDateTimeFieldSpec =
         new DateTimeFieldSpec("outgoing", FieldSpec.DataType.LONG, "1:MILLISECONDS:EPOCH", "1:MILLISECONDS", null,
-            "fromEpochMinutesBucket(incoming, 5)");
+            "fromEpochMinutesBucket(\"incoming\", 5)");
     actualDateTimeFieldSpec = Schema.convertToDateTimeFieldSpec(timeFieldSpec);
     Assert.assertEquals(actualDateTimeFieldSpec, expectedDateTimeFieldSpec);
 
@@ -507,7 +511,7 @@ public class SchemaTest {
         new TimeGranularitySpec(FieldSpec.DataType.INT, TimeUnit.DAYS, "outgoing"));
     expectedDateTimeFieldSpec =
         new DateTimeFieldSpec("outgoing", FieldSpec.DataType.INT, "1:DAYS:EPOCH", "1:DAYS", null,
-            "toEpochDays(fromEpochHours(incoming))");
+            "toEpochDays(fromEpochHours(\"incoming\"))");
     actualDateTimeFieldSpec = Schema.convertToDateTimeFieldSpec(timeFieldSpec);
     Assert.assertEquals(actualDateTimeFieldSpec, expectedDateTimeFieldSpec);
 
@@ -516,7 +520,7 @@ public class SchemaTest {
         new TimeGranularitySpec(FieldSpec.DataType.LONG, TimeUnit.HOURS, "outgoing"));
     expectedDateTimeFieldSpec =
         new DateTimeFieldSpec("outgoing", FieldSpec.DataType.LONG, "1:HOURS:EPOCH", "1:HOURS", null,
-            "toEpochHours(fromEpochMinutes(incoming))");
+            "toEpochHours(fromEpochMinutes(\"incoming\"))");
     actualDateTimeFieldSpec = Schema.convertToDateTimeFieldSpec(timeFieldSpec);
     Assert.assertEquals(actualDateTimeFieldSpec, expectedDateTimeFieldSpec);
 
@@ -526,7 +530,7 @@ public class SchemaTest {
             new TimeGranularitySpec(FieldSpec.DataType.LONG, TimeUnit.DAYS, "outgoing"));
     expectedDateTimeFieldSpec =
         new DateTimeFieldSpec("outgoing", FieldSpec.DataType.LONG, "1:DAYS:EPOCH", "1:DAYS", null,
-            "toEpochDays(fromEpochMinutesBucket(incoming, 10))");
+            "toEpochDays(fromEpochMinutesBucket(\"incoming\", 10))");
     actualDateTimeFieldSpec = Schema.convertToDateTimeFieldSpec(timeFieldSpec);
     Assert.assertEquals(actualDateTimeFieldSpec, expectedDateTimeFieldSpec);
 
@@ -535,7 +539,7 @@ public class SchemaTest {
         new TimeGranularitySpec(FieldSpec.DataType.LONG, 5, TimeUnit.MINUTES, "outgoing"));
     expectedDateTimeFieldSpec =
         new DateTimeFieldSpec("outgoing", FieldSpec.DataType.LONG, "5:MINUTES:EPOCH", "5:MINUTES", null,
-            "toEpochMinutesBucket(fromEpochSeconds(incoming), 5)");
+            "toEpochMinutesBucket(fromEpochSeconds(\"incoming\"), 5)");
     actualDateTimeFieldSpec = Schema.convertToDateTimeFieldSpec(timeFieldSpec);
     Assert.assertEquals(actualDateTimeFieldSpec, expectedDateTimeFieldSpec);
 
@@ -840,5 +844,41 @@ public class SchemaTest {
     Assert.assertEquals(fs.getDataType(), FieldSpec.DataType.OPEN_STRUCT);
     ComplexFieldSpec cfs = (ComplexFieldSpec) fs;
     Assert.assertEquals(cfs.getChildFieldSpec("count").getDataType(), FieldSpec.DataType.INT);
+  }
+
+  @Test
+  public void testConfigMigrationVersionMarker()
+      throws Exception {
+    Schema schema = new Schema.SchemaBuilder().setSchemaName("test")
+        .addSingleValueDimension("svDimension", DataType.INT)
+        .build();
+    // Default marker is 0 and is not emitted, so schemas that predate the framework serialize unchanged. Assert via
+    // both toJsonObject() and the full objectToString() path (Schema uses @JsonValue, so both go through toJsonObject).
+    assertEquals(schema.getConfigMigrationVersion(), 0);
+    assertFalse(schema.toJsonObject().has("configMigrationVersion"));
+    assertFalse(JsonUtils.objectToString(schema).contains("configMigrationVersion"));
+
+    schema.setConfigMigrationVersion(2);
+    assertTrue(schema.toJsonObject().has("configMigrationVersion"));
+    assertTrue(JsonUtils.objectToString(schema).contains("configMigrationVersion"));
+
+    // The marker survives a JSON round-trip.
+    Schema deserialized = JsonUtils.stringToObject(JsonUtils.objectToString(schema), Schema.class);
+    assertEquals(deserialized.getConfigMigrationVersion(), 2);
+
+    // Backward/forward compatibility: JSON carrying the marker plus an unknown future field still deserializes
+    // (older readers ignore both via @JsonIgnoreProperties(ignoreUnknown = true)).
+    String json = "{\"schemaName\":\"test\",\"configMigrationVersion\":4,\"someFutureField\":\"x\","
+        + "\"dimensionFieldSpecs\":[{\"name\":\"svDimension\",\"dataType\":\"INT\"}]}";
+    Schema fromFutureJson = JsonUtils.stringToObject(json, Schema.class);
+    assertEquals(fromFutureJson.getConfigMigrationVersion(), 4);
+
+    // The marker is bookkeeping, not identity: two schemas differing only by marker are equal.
+    Schema other = new Schema.SchemaBuilder().setSchemaName("test")
+        .addSingleValueDimension("svDimension", DataType.INT)
+        .build();
+    other.setConfigMigrationVersion(5);
+    assertEquals(schema, other);
+    assertEquals(schema.hashCode(), other.hashCode());
   }
 }

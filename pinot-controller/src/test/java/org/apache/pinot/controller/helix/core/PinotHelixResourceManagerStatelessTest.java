@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.controller.helix.core;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.collect.BiMap;
 import java.lang.management.LockInfo;
 import java.lang.management.ManagementFactory;
@@ -25,7 +26,9 @@ import java.lang.management.ThreadInfo;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collection;
+import java.util.ConcurrentModificationException;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -40,17 +43,22 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import org.apache.commons.lang3.tuple.Pair;
 import org.apache.helix.AccessOption;
 import org.apache.helix.HelixAdmin;
 import org.apache.helix.PropertyPathBuilder;
 import org.apache.helix.controller.dataproviders.ResourceControllerDataProvider;
 import org.apache.helix.controller.rebalancer.strategy.CrushEdRebalanceStrategy;
+import org.apache.helix.manager.zk.ZkBaseDataAccessor;
 import org.apache.helix.model.ClusterConfig;
 import org.apache.helix.model.ExternalView;
 import org.apache.helix.model.IdealState;
 import org.apache.helix.model.InstanceConfig;
 import org.apache.helix.model.MasterSlaveSMD;
+import org.apache.helix.store.zk.AutoFallbackPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
+import org.apache.helix.zookeeper.datamodel.serializer.ZNRecordSerializer;
+import org.apache.helix.zookeeper.impl.client.ZkClient;
 import org.apache.helix.zookeeper.zkclient.exception.ZkBadVersionException;
 import org.apache.pinot.common.assignment.PartitionAssignmentUtils;
 import org.apache.pinot.common.exception.InvalidConfigException;
@@ -65,9 +73,12 @@ import org.apache.pinot.common.tier.TierFactory;
 import org.apache.pinot.common.utils.LLCSegmentName;
 import org.apache.pinot.common.utils.URIUtils;
 import org.apache.pinot.common.utils.config.InstanceUtils;
+import org.apache.pinot.common.utils.config.SchemaSerDeUtils;
+import org.apache.pinot.common.utils.config.TableConfigSerDeUtils;
 import org.apache.pinot.common.utils.config.TagNameUtils;
 import org.apache.pinot.common.utils.helix.HelixHelper;
 import org.apache.pinot.common.utils.helix.LeadControllerUtils;
+import org.apache.pinot.common.utils.helix.ZkMultiWriteBuilder;
 import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.api.exception.InvalidTableConfigException;
 import org.apache.pinot.controller.api.resources.InstanceInfo;
@@ -76,6 +87,7 @@ import org.apache.pinot.controller.helix.core.realtime.PinotLLCRealtimeSegmentMa
 import org.apache.pinot.controller.utils.SegmentMetadataMockUtils;
 import org.apache.pinot.core.common.MinionConstants;
 import org.apache.pinot.core.realtime.impl.fakestream.FakeStreamConfigUtils;
+import org.apache.pinot.segment.local.utils.TableConfigUtils;
 import org.apache.pinot.spi.config.instance.Instance;
 import org.apache.pinot.spi.config.instance.InstanceType;
 import org.apache.pinot.spi.config.table.QueryConfig;
@@ -87,11 +99,13 @@ import org.apache.pinot.spi.config.table.TenantConfig;
 import org.apache.pinot.spi.config.table.TierConfig;
 import org.apache.pinot.spi.config.table.ingestion.BatchIngestionConfig;
 import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
+import org.apache.pinot.spi.config.table.ingestion.TransformConfig;
 import org.apache.pinot.spi.config.tenant.Tenant;
 import org.apache.pinot.spi.config.tenant.TenantRole;
 import org.apache.pinot.spi.data.DateTimeFieldSpec;
 import org.apache.pinot.spi.data.DimensionFieldSpec;
 import org.apache.pinot.spi.data.FieldSpec;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.LogicalTableConfig;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.stream.LongMsgOffset;
@@ -103,6 +117,7 @@ import org.apache.pinot.spi.stream.StreamPartitionMsgOffset;
 import org.apache.pinot.spi.utils.CommonConstants.Helix;
 import org.apache.pinot.spi.utils.CommonConstants.Segment;
 import org.apache.pinot.spi.utils.CommonConstants.Server;
+import org.apache.pinot.spi.utils.JsonUtils;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.util.TestUtils;
@@ -115,11 +130,15 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.*;
@@ -1186,6 +1205,708 @@ public class PinotHelixResourceManagerStatelessTest extends ControllerTest {
 
       assertEquals(resourceManager.getSchema(rawTableName), schema);
       verify(resourceManager).sendTableConfigSchemaRefreshMessage(offlineTableName);
+    } finally {
+      _helixResourceManager.deleteOfflineTable(rawTableName);
+      deleteSchema(rawTableName);
+    }
+  }
+
+  @Test
+  public void testVersionedSchemaUpdatePreservesConcurrentEditsAndDeletes()
+      throws Exception {
+    String schemaName = "versionedSchemaUpdate";
+    addDummySchema(schemaName);
+    try {
+      var propertyStore = _helixResourceManager.getPropertyStore();
+      var original = ZKMetadataProvider.getSchemaWithVersion(propertyStore, schemaName);
+      assertNotNull(original);
+      Schema migrated = createDummySchema(schemaName);
+      migrated.addField(new DimensionFieldSpec("migrated", DataType.STRING, true));
+      PinotHelixResourceManager resourceManager = spy(_helixResourceManager);
+      String tableNameWithType = TableNameBuilder.OFFLINE.tableNameWithType(schemaName);
+      doReturn(List.of(tableNameWithType)).when(resourceManager).getExistingTableNamesWithType(schemaName, null);
+      doNothing().when(resourceManager).sendTableConfigSchemaRefreshMessage(tableNameWithType);
+      int generation = resourceManager.getConfigMigrationGeneration(schemaName);
+      assertTrue(resourceManager.updateSchema(migrated, original.getRight(), generation));
+      verify(resourceManager).sendTableConfigSchemaRefreshMessage(tableNameWithType);
+      var updated = ZKMetadataProvider.getSchemaWithVersion(propertyStore, schemaName);
+      assertNotNull(updated);
+      assertEquals(updated.getLeft(), migrated);
+      assertEquals(updated.getRight().intValue(), original.getRight() + 1);
+
+      Schema stale = createDummySchema(schemaName);
+      stale.addField(new DimensionFieldSpec("stale", DataType.STRING, true));
+      assertFalse(resourceManager.updateSchema(stale, original.getRight(), generation));
+      assertEquals(_helixResourceManager.getSchema(schemaName), migrated);
+
+      assertTrue(_helixResourceManager.deleteSchema(schemaName));
+      // A replacement schema starts at the same version as the first snapshot.
+      ZKMetadataProvider.setSchema(propertyStore, original.getLeft());
+      assertEquals(ZKMetadataProvider.getSchemaWithVersion(propertyStore, schemaName).getRight(), original.getRight());
+      assertFalse(resourceManager.updateSchema(stale, original.getRight(), generation));
+      assertEquals(_helixResourceManager.getSchema(schemaName), original.getLeft());
+      assertTrue(_helixResourceManager.deleteSchema(schemaName));
+      assertFalse(resourceManager.updateSchema(migrated, updated.getRight(), generation));
+      assertNull(ZKMetadataProvider.getSchemaWithVersion(propertyStore, schemaName));
+      verify(resourceManager).sendTableConfigSchemaRefreshMessage(tableNameWithType);
+    } finally {
+      if (ZKMetadataProvider.isSchemaExists(_helixResourceManager.getPropertyStore(), schemaName)) {
+        deleteSchema(schemaName);
+      }
+    }
+  }
+
+  @Test
+  public void testFailedVersionedSchemaWriteDoesNotRefresh()
+      throws Exception {
+    String schemaName = "failedSchemaMigration";
+    addDummySchema(schemaName);
+    try {
+      var original = ZKMetadataProvider.getSchemaWithVersion(_propertyStore, schemaName);
+      Schema migrated = createDummySchema(schemaName);
+      migrated.addField(new DimensionFieldSpec("migrated", DataType.STRING, true));
+      PinotHelixResourceManager resourceManager = spy(_helixResourceManager);
+      int staleGeneration = resourceManager.getConfigMigrationGeneration(schemaName) + 1;
+      assertFalse(resourceManager.updateSchema(migrated, original.getRight(), staleGeneration));
+      assertEquals(ZKMetadataProvider.getSchemaWithVersion(_propertyStore, schemaName), original);
+      verify(resourceManager, never()).sendTableConfigSchemaRefreshMessage(anyString());
+    } finally {
+      deleteSchema(schemaName);
+    }
+  }
+
+  @Test
+  @SuppressWarnings("deprecation") // Reproduce a stored schema transform before moving it into the table config.
+  public void testCoordinatedSchemaMigrationChecksTableVersionsAtomically()
+      throws Exception {
+    String schemaName = "coordinatedSchemaMigration";
+    String tableName = TableNameBuilder.OFFLINE.tableNameWithType(schemaName);
+    addDummySchema(schemaName);
+    TableConfig originalTable = new TableConfigBuilder(TableType.OFFLINE).setTableName(schemaName)
+        .setBrokerTenant(BROKER_TENANT_NAME).setServerTenant(SERVER_TENANT_NAME).build();
+    waitForEVToDisappear(tableName);
+    _helixResourceManager.addTable(originalTable);
+    int generation = _helixResourceManager.getConfigMigrationGeneration(schemaName);
+    var propertyStore = _helixResourceManager.getPropertyStore();
+    String tablePath = ZKMetadataProvider.constructPropertyStorePathForResourceConfig(tableName);
+    try {
+      Schema original = createDummySchema(schemaName);
+      original.getFieldSpecFor("dimA").setTransformFunction("lower(sourceDimA)");
+      ZKMetadataProvider.setSchema(propertyStore, original);
+      var schemaAndVersion = ZKMetadataProvider.getSchemaWithVersion(propertyStore, schemaName);
+      assertNotNull(schemaAndVersion);
+      Schema migrated = createDummySchema(schemaName);
+      TableConfig migratedTable = new TableConfig(originalTable);
+      IngestionConfig ingestion = new IngestionConfig();
+      ingestion.setTransformConfigs(List.of(new TransformConfig("dimA", "lower(sourceDimA)")));
+      migratedTable.setIngestionConfig(ingestion);
+      PinotHelixResourceManager resourceManager = spy(_helixResourceManager);
+      doNothing().when(resourceManager).sendTableConfigRefreshMessage(tableName);
+      doNothing().when(resourceManager).sendTableConfigSchemaRefreshMessage(tableName);
+
+      String unreadableTableName = TableNameBuilder.REALTIME.tableNameWithType(schemaName);
+      String unreadableTablePath = ZKMetadataProvider.constructPropertyStorePathForResourceConfig(unreadableTableName);
+      ZNRecord unreadableTable = new ZNRecord(unreadableTableName);
+      assertTrue(propertyStore.set(unreadableTablePath, unreadableTable, AccessOption.PERSISTENT));
+      try {
+        var tableAndVersion = ZKMetadataProvider.getTableConfigWithVersion(propertyStore, tableName, false, false);
+        assertNotNull(tableAndVersion);
+        assertFalse(resourceManager.updateSchemaAndTableConfigs(migrated, schemaAndVersion.getRight(),
+            Map.of(tableName, Pair.of(migratedTable, tableAndVersion.getRight())), generation));
+        assertEquals(ZKMetadataProvider.getSchemaWithVersion(propertyStore, schemaName), schemaAndVersion);
+        assertEquals(ZKMetadataProvider.getTableConfigWithVersion(propertyStore, tableName, false, false),
+            tableAndVersion);
+        assertEquals(propertyStore.get(unreadableTablePath, null, AccessOption.PERSISTENT), unreadableTable);
+      } finally {
+        assertTrue(propertyStore.remove(unreadableTablePath, AccessOption.PERSISTENT));
+      }
+
+      for (boolean delete : List.of(false, true)) {
+        assertTrue(ZKMetadataProvider.setTableConfig(propertyStore, originalTable, -1));
+        var tableAndVersion = ZKMetadataProvider.getTableConfigWithVersion(propertyStore, tableName, false, false);
+        assertNotNull(tableAndVersion);
+        doAnswer(invocation -> {
+          ZkMultiWriteBuilder transaction = spy(_helixResourceManager.multiWriteZK());
+          doAnswer(execute -> {
+            if (delete) {
+              assertTrue(propertyStore.remove(tablePath, AccessOption.PERSISTENT));
+            } else {
+              assertTrue(ZKMetadataProvider.setTableConfig(propertyStore, originalTable, -1));
+            }
+            return execute.callRealMethod();
+          }).when(transaction).execute();
+          return transaction;
+        }).when(resourceManager).multiWriteZK();
+
+        assertFalse(resourceManager.updateSchemaAndTableConfigs(migrated, schemaAndVersion.getRight(),
+            Map.of(tableName, Pair.of(migratedTable, tableAndVersion.getRight())), generation));
+        assertEquals(ZKMetadataProvider.getSchemaWithVersion(propertyStore, schemaName), schemaAndVersion);
+        assertEquals(ZKMetadataProvider.getTableConfig(propertyStore, tableName, false, false),
+            delete ? null : originalTable);
+      }
+      assertTrue(ZKMetadataProvider.setTableConfig(propertyStore, originalTable, -1));
+      var tableAndVersion = ZKMetadataProvider.getTableConfigWithVersion(propertyStore, tableName, false, false);
+      assertNotNull(tableAndVersion);
+      TableConfig counterpart = new TableConfigBuilder(TableType.REALTIME).setTableName(schemaName).build();
+      String counterpartPath =
+          ZKMetadataProvider.constructPropertyStorePathForResourceConfig(counterpart.getTableName());
+      doAnswer(invocation -> {
+        ZkMultiWriteBuilder transaction = spy(_helixResourceManager.multiWriteZK());
+        doAnswer(execute -> {
+          _helixResourceManager.createTableConfigWithSchemaVersion(counterpart);
+          return execute.callRealMethod();
+        }).when(transaction).execute();
+        return transaction;
+      }).when(resourceManager).multiWriteZK();
+      try {
+        assertFalse(resourceManager.updateSchemaAndTableConfigs(migrated, schemaAndVersion.getRight(),
+            Map.of(tableName, Pair.of(migratedTable, tableAndVersion.getRight())), generation));
+        assertEquals(ZKMetadataProvider.getSchemaWithVersion(propertyStore, schemaName).getLeft(), original);
+        assertEquals(ZKMetadataProvider.getTableConfigWithVersion(propertyStore, tableName, false, false),
+            tableAndVersion);
+      } finally {
+        assertTrue(propertyStore.remove(counterpartPath, AccessOption.PERSISTENT));
+      }
+      verify(resourceManager, never()).sendTableConfigRefreshMessage(anyString());
+      verify(resourceManager, never()).sendTableConfigSchemaRefreshMessage(anyString());
+      generation = resourceManager.getConfigMigrationGeneration(schemaName);
+      schemaAndVersion = ZKMetadataProvider.getSchemaWithVersion(propertyStore, schemaName);
+      assertNotNull(schemaAndVersion);
+      doAnswer(invocation -> _helixResourceManager.multiWriteZK()).when(resourceManager).multiWriteZK();
+      assertTrue(resourceManager.updateSchemaAndTableConfigs(migrated, schemaAndVersion.getRight(),
+          Map.of(tableName, Pair.of(migratedTable, tableAndVersion.getRight())), generation));
+      var updatedTable = ZKMetadataProvider.getTableConfigWithVersion(propertyStore, tableName, false, false);
+      assertNotNull(updatedTable);
+      assertEquals(updatedTable.getRight().intValue(), tableAndVersion.getRight() + 1);
+      assertEquals(updatedTable.getLeft().getIngestionConfig().getTransformConfigs(), ingestion.getTransformConfigs());
+      assertNull(_helixResourceManager.getSchema(schemaName).getFieldSpecFor("dimA").getTransformFunction());
+
+      Schema extended = createDummySchema(schemaName);
+      extended.addField(new DimensionFieldSpec("extra", DataType.STRING, true));
+      assertTrue(resourceManager.updateSchemaAndTableConfigs(extended, schemaAndVersion.getRight() + 1,
+          Map.of(tableName, updatedTable), generation));
+      assertEquals(ZKMetadataProvider.getTableConfigWithVersion(propertyStore, tableName, false, false).getRight(),
+          updatedTable.getRight());
+      verify(resourceManager).sendTableConfigRefreshMessage(tableName);
+      verify(resourceManager, times(2)).sendTableConfigSchemaRefreshMessage(tableName);
+    } finally {
+      _helixResourceManager.deleteOfflineTable(schemaName);
+      deleteSchema(schemaName);
+    }
+  }
+
+  @Test
+  @SuppressWarnings("deprecation") // Reproduce schema transforms persisted before table ingestion configs.
+  public void testTableUpdateRejectsConcurrentSchemaMigration()
+      throws Exception {
+    for (boolean hasOverride : List.of(false, true)) {
+      String schemaName = "tableUpdateSchemaMigration" + hasOverride;
+      String tableName = TableNameBuilder.OFFLINE.tableNameWithType(schemaName);
+      addDummySchema(schemaName);
+      TableConfig originalTable = new TableConfigBuilder(TableType.OFFLINE).setTableName(schemaName)
+          .setBrokerTenant(BROKER_TENANT_NAME).setServerTenant(SERVER_TENANT_NAME).build();
+      IngestionConfig ingestion = new IngestionConfig();
+      ingestion.setTransformConfigs(List.of(new TransformConfig("dimA", "lower(sourceDimA)")));
+      if (hasOverride) {
+        originalTable.setIngestionConfig(ingestion);
+      }
+      waitForEVToDisappear(tableName);
+      _helixResourceManager.addTable(originalTable);
+      int generation = _helixResourceManager.getConfigMigrationGeneration(schemaName);
+      var propertyStore = _helixResourceManager.getPropertyStore();
+      try {
+        Schema original = createDummySchema(schemaName);
+        original.getFieldSpecFor("dimA").setTransformFunction("lower(sourceDimA)");
+        ZKMetadataProvider.setSchema(propertyStore, original);
+        var schemaAndVersion = ZKMetadataProvider.getSchemaWithVersion(propertyStore, schemaName);
+        var tableAndVersion = ZKMetadataProvider.getTableConfigWithVersion(propertyStore, tableName, false, false);
+        assertNotNull(schemaAndVersion);
+        assertNotNull(tableAndVersion);
+        TableConfig candidate = JsonUtils.stringToObject(tableAndVersion.getLeft().toJsonString(), TableConfig.class);
+        candidate.getValidationConfig().setRetentionTimeUnit("DAYS");
+        candidate.getValidationConfig().setRetentionTimeValue("10");
+        TableConfigUtils.validate(candidate, schemaAndVersion.getLeft(), null, tableAndVersion.getLeft());
+        Schema migratedSchema = createDummySchema(schemaName);
+        TableConfig migratedTable = new TableConfig(tableAndVersion.getLeft());
+        if (!hasOverride) {
+          migratedTable.setIngestionConfig(ingestion);
+        }
+        PinotHelixResourceManager migrationManager = spy(_helixResourceManager);
+        doNothing().when(migrationManager).sendTableConfigRefreshMessage(tableName);
+        doNothing().when(migrationManager).sendTableConfigSchemaRefreshMessage(tableName);
+        PinotHelixResourceManager updateManager = spy(_helixResourceManager);
+        doNothing().when(updateManager).sendTableConfigRefreshMessage(tableName);
+        doNothing().when(updateManager).sendTableConfigSchemaRefreshMessage(tableName);
+        doAnswer(invocation -> {
+          ZkMultiWriteBuilder transaction = spy(_helixResourceManager.multiWriteZK());
+          doAnswer(execute -> {
+            assertTrue(migrationManager.updateSchemaAndTableConfigs(migratedSchema, schemaAndVersion.getRight(),
+                Map.of(tableName, Pair.of(migratedTable, tableAndVersion.getRight())), generation));
+            return execute.callRealMethod();
+          }).when(transaction).execute();
+          return transaction;
+        }).when(updateManager).multiWriteZK();
+
+        assertThrows(ConcurrentModificationException.class,
+            () -> updateManager.updateTableConfig(candidate, false, tableAndVersion.getRight(),
+                schemaAndVersion.getRight(), generation));
+        var updatedSchema = ZKMetadataProvider.getSchemaWithVersion(propertyStore, schemaName);
+        var updatedTable = ZKMetadataProvider.getTableConfigWithVersion(propertyStore, tableName, false, false);
+        assertNotNull(updatedSchema);
+        assertNotNull(updatedTable);
+        assertNull(updatedSchema.getLeft().getFieldSpecFor("dimA").getTransformFunction());
+        assertEquals(updatedTable.getLeft().getIngestionConfig().getTransformConfigs(),
+            ingestion.getTransformConfigs());
+        assertEquals(updatedTable.getRight().intValue(), tableAndVersion.getRight() + (hasOverride ? 0 : 1));
+        assertNotEquals(updatedTable.getLeft().getValidationConfig().getRetentionTimeValue(), "10");
+        verify(updateManager, never()).sendTableConfigRefreshMessage(anyString());
+        verify(updateManager, never()).sendTableConfigSchemaRefreshMessage(anyString());
+
+        TableConfig staleCounterpart = new TableConfigBuilder(TableType.REALTIME).setTableName(schemaName)
+            .setBrokerTenant(BROKER_TENANT_NAME).setServerTenant(SERVER_TENANT_NAME).build();
+        assertThrows(ConcurrentModificationException.class,
+            () -> _helixResourceManager.addTable(staleCounterpart, List.of(), schemaAndVersion.getRight(), generation));
+        assertFalse(ZKMetadataProvider.isTableConfigExists(propertyStore, staleCounterpart.getTableName()));
+
+        TableConfig freshCandidate = new TableConfig(updatedTable.getLeft());
+        freshCandidate.getValidationConfig().setRetentionTimeUnit("DAYS");
+        freshCandidate.getValidationConfig().setRetentionTimeValue("10");
+        TableConfigUtils.validate(freshCandidate, updatedSchema.getLeft(), null, updatedTable.getLeft());
+        doAnswer(invocation -> _helixResourceManager.multiWriteZK()).when(updateManager).multiWriteZK();
+        updateManager.updateTableConfig(freshCandidate, false, updatedTable.getRight(), updatedSchema.getRight(),
+            generation);
+        TableConfig stored = ZKMetadataProvider.getTableConfig(propertyStore, tableName, false, false);
+        assertNotNull(stored);
+        assertEquals(stored.getValidationConfig().getRetentionTimeValue(), "10");
+        assertEquals(stored.getIngestionConfig().getTransformConfigs(), ingestion.getTransformConfigs());
+        verify(updateManager).sendTableConfigRefreshMessage(tableName);
+        verify(updateManager).sendTableConfigSchemaRefreshMessage(tableName);
+      } finally {
+        _helixResourceManager.deleteOfflineTable(schemaName);
+        deleteSchema(schemaName);
+      }
+    }
+  }
+
+  @Test
+  public void testTableCreationRejectsUnreadableSchema()
+      throws Exception {
+    String schemaName = "unreadableSchemaCreation";
+    String schemaPath = ZKMetadataProvider.constructPropertyStorePathForSchema(schemaName);
+    TableConfig table = new TableConfigBuilder(TableType.OFFLINE).setTableName(schemaName).build();
+    String tablePath = ZKMetadataProvider.constructPropertyStorePathForResourceConfig(table.getTableName());
+    var propertyStore = _helixResourceManager.getPropertyStore();
+    ZNRecord stored = new ZNRecord(schemaName);
+    try {
+      for (String schemaJson : List.of("{", "null")) {
+        stored.setSimpleField("schemaJSON", schemaJson);
+        assertTrue(propertyStore.set(schemaPath, stored, AccessOption.PERSISTENT));
+        Stat before = new Stat();
+        propertyStore.get(schemaPath, before, AccessOption.PERSISTENT);
+        assertThrows(InvalidTableConfigException.class,
+            () -> _helixResourceManager.createTableConfigWithSchemaVersion(table));
+        Stat after = new Stat();
+        assertEquals(propertyStore.get(schemaPath, after, AccessOption.PERSISTENT), stored);
+        assertEquals(after.getVersion(), before.getVersion());
+        assertFalse(propertyStore.exists(tablePath, AccessOption.PERSISTENT));
+      }
+    } finally {
+      propertyStore.remove(tablePath, AccessOption.PERSISTENT);
+      propertyStore.remove(schemaPath, AccessOption.PERSISTENT);
+    }
+  }
+
+  @Test
+  public void testCreateAndUpdateRejectRecreatedSchemaAtSameVersion()
+      throws Exception {
+    String schemaName = "resetSchemaVersion";
+    String tableName = TableNameBuilder.OFFLINE.tableNameWithType(schemaName);
+    Schema schema = createDummySchema(schemaName);
+    ZKMetadataProvider.setSchema(_propertyStore, schema);
+    TableConfig candidate = new TableConfigBuilder(TableType.OFFLINE).setTableName(schemaName)
+        .setBrokerTenant(BROKER_TENANT_NAME).setServerTenant(SERVER_TENANT_NAME)
+        .setRetentionTimeUnit("DAYS").setRetentionTimeValue("7").build();
+    int firstGeneration = _helixResourceManager.getConfigMigrationGeneration(schemaName);
+    var firstSchema = ZKMetadataProvider.getSchemaWithVersion(_propertyStore, schemaName);
+    TableConfigUtils.validate(candidate, firstSchema.getLeft(), null, null);
+
+    try {
+      assertTrue(_helixResourceManager.deleteSchema(schemaName));
+      schema.addField(new DimensionFieldSpec("newDimension", DataType.STRING, true));
+      ZKMetadataProvider.setSchema(_propertyStore, schema);
+      var secondSchema = ZKMetadataProvider.getSchemaWithVersion(_propertyStore, schemaName);
+      assertEquals(secondSchema.getRight(), firstSchema.getRight());
+      assertThrows(ConcurrentModificationException.class,
+          () -> _helixResourceManager.addTable(candidate, List.of(), firstSchema.getRight(), firstGeneration));
+      assertFalse(ZKMetadataProvider.isTableConfigExists(_propertyStore, tableName));
+
+      _helixResourceManager.addTable(candidate);
+      int secondGeneration = _helixResourceManager.getConfigMigrationGeneration(schemaName);
+      var firstTable = ZKMetadataProvider.getTableConfigWithVersion(_propertyStore, tableName);
+      TableConfigUtils.validate(candidate, secondSchema.getLeft(), null, firstTable.getLeft());
+      _helixResourceManager.deleteOfflineTable(schemaName);
+      waitForEVToDisappear(tableName);
+      assertTrue(_helixResourceManager.deleteSchema(schemaName));
+      ZKMetadataProvider.setSchema(_propertyStore, createDummySchema(schemaName));
+      TableConfig replacement = new TableConfigBuilder(TableType.OFFLINE).setTableName(schemaName)
+          .setBrokerTenant(BROKER_TENANT_NAME).setServerTenant(SERVER_TENANT_NAME)
+          .setRetentionTimeUnit("DAYS").setRetentionTimeValue("365").build();
+      _helixResourceManager.addTable(replacement);
+      assertEquals(ZKMetadataProvider.getSchemaWithVersion(_propertyStore, schemaName).getRight(),
+          secondSchema.getRight());
+      var replacementSnapshot = ZKMetadataProvider.getTableConfigWithVersion(_propertyStore, tableName);
+      assertEquals(replacementSnapshot.getRight(), firstTable.getRight());
+      assertThrows(ConcurrentModificationException.class,
+          () -> _helixResourceManager.updateTableConfig(candidate, false, firstTable.getRight(),
+              secondSchema.getRight(), secondGeneration));
+      assertThrows(ConcurrentModificationException.class,
+          () -> _helixResourceManager.updateTableConfigAtVersion(candidate, false, firstTable.getRight(),
+              secondGeneration));
+      assertEquals(ZKMetadataProvider.getTableConfigWithVersion(_propertyStore, tableName), replacementSnapshot);
+    } finally {
+      if (ZKMetadataProvider.isTableConfigExists(_propertyStore, tableName)) {
+        _helixResourceManager.deleteOfflineTable(schemaName);
+      }
+      deleteSchema(schemaName);
+    }
+  }
+
+  @Test
+  public void testTableCreationWithLargeSchemaAndTable()
+      throws Exception {
+    String schemaName = "largeSchemaTableCreation";
+    // Two incompressible records each fit in a ZooKeeper request but exceed the default packet limit together.
+    byte[] data = new byte[570_000];
+    ThreadLocalRandom.current().nextBytes(data);
+    String description = Base64.getEncoder().encodeToString(data);
+    Schema schema = createDummySchema(schemaName);
+    schema.setDescription(description);
+    ZKMetadataProvider.setSchema(_propertyStore, schema);
+    var original = ZKMetadataProvider.getSchemaWithVersion(_propertyStore, schemaName);
+    TableConfig table = new TableConfigBuilder(TableType.OFFLINE).setTableName(schemaName)
+        .setDescription(description).build();
+    String tablePath = ZKMetadataProvider.constructPropertyStorePathForResourceConfig(table.getTableName());
+    try {
+      _helixResourceManager.createTableConfigWithSchemaVersion(table);
+      assertEquals(ZKMetadataProvider.getSchemaWithVersion(_propertyStore, schemaName), original);
+      assertEquals(ZKMetadataProvider.getTableConfig(_propertyStore, table.getTableName()).getDescription(),
+          description);
+    } finally {
+      _propertyStore.remove(tablePath, AccessOption.PERSISTENT);
+      deleteSchema(schemaName);
+    }
+  }
+
+  @Test
+  public void testTableCreationPromotesFallbackSchemaWithoutLosingStoredFields()
+      throws Exception {
+    String schemaName = "fallbackSchemaCreation";
+    String schemaPath = ZKMetadataProvider.constructPropertyStorePathForSchema(schemaName);
+    String clusterRoot = "/" + _helixResourceManager.getHelixClusterName();
+    String currentSchemaPath =
+        PropertyPathBuilder.propertyStore(_helixResourceManager.getHelixClusterName()) + schemaPath;
+    String legacySchemaPath = clusterRoot + "/HELIX_PROPERTYSTORE" + schemaPath;
+    var accessor = _helixResourceManager.getHelixZkManager().getHelixDataAccessor().getBaseDataAccessor();
+    ZNRecord stored = SchemaSerDeUtils.toZNRecord(createDummySchema(schemaName));
+    ObjectNode schemaJson = (ObjectNode) JsonUtils.stringToJsonNode(stored.getSimpleField("schemaJSON"));
+    schemaJson.put("futureSchemaSetting", "preserve");
+    stored.setSimpleField("schemaJSON", schemaJson.toString());
+    stored.setMapField("futureRecordSetting", Map.of("key", "preserve"));
+    TableConfig table = new TableConfigBuilder(TableType.OFFLINE).setTableName(schemaName).build();
+    String tablePath = PropertyPathBuilder.propertyStore(_helixResourceManager.getHelixClusterName())
+        + ZKMetadataProvider.constructPropertyStorePathForResourceConfig(table.getTableName());
+    assertFalse(accessor.exists(currentSchemaPath, AccessOption.PERSISTENT));
+    assertTrue(accessor.create(legacySchemaPath, stored, AccessOption.PERSISTENT));
+    try {
+      AutoFallbackPropertyStore<ZNRecord> propertyStore = new AutoFallbackPropertyStore<>(
+          (ZkBaseDataAccessor<ZNRecord>) accessor,
+          PropertyPathBuilder.propertyStore(_helixResourceManager.getHelixClusterName()),
+          clusterRoot + "/HELIX_PROPERTYSTORE");
+      PinotHelixResourceManager resourceManager = spy(_helixResourceManager);
+      Field propertyStoreField = PinotHelixResourceManager.class.getDeclaredField("_propertyStore");
+      propertyStoreField.setAccessible(true);
+      propertyStoreField.set(resourceManager, propertyStore);
+      doAnswer(invocation -> _helixResourceManager.multiWriteZK()).when(resourceManager).multiWriteZK();
+      assertNotNull(resourceManager.getSchema(schemaName));
+      resourceManager.createTableConfigWithSchemaVersion(table);
+      ZNRecord promoted = accessor.get(currentSchemaPath, null, AccessOption.PERSISTENT);
+      assertNotNull(promoted);
+      assertEquals(promoted.getSimpleFields(), stored.getSimpleFields());
+      assertEquals(promoted.getMapFields(), stored.getMapFields());
+      assertNotNull(accessor.get(tablePath, null, AccessOption.PERSISTENT));
+    } finally {
+      accessor.remove(tablePath, AccessOption.PERSISTENT);
+      accessor.remove(currentSchemaPath, AccessOption.PERSISTENT);
+      accessor.remove(legacySchemaPath, AccessOption.PERSISTENT);
+    }
+  }
+
+  @Test
+  public void testTableCreationWithFallbackOnlyTableParent()
+      throws Exception {
+    String schemaName = "fallbackTableParentCreation";
+    String testRoot = "/" + _helixResourceManager.getHelixClusterName() + "/" + schemaName;
+    String currentRoot = testRoot + "/PROPERTYSTORE";
+    String fallbackRoot = testRoot + "/HELIX_PROPERTYSTORE";
+    String schemaPath = ZKMetadataProvider.constructPropertyStorePathForSchema(schemaName);
+    TableConfig table = new TableConfigBuilder(TableType.OFFLINE).setTableName(schemaName).build();
+    String tablePath = ZKMetadataProvider.constructPropertyStorePathForResourceConfig(table.getTableName());
+    String tableParent = tablePath.substring(0, tablePath.lastIndexOf('/'));
+    var accessor = _helixResourceManager.getHelixZkManager().getHelixDataAccessor().getBaseDataAccessor();
+    ZNRecord stored = SchemaSerDeUtils.toZNRecord(createDummySchema(schemaName));
+    assertTrue(accessor.create(fallbackRoot + schemaPath, stored, AccessOption.PERSISTENT));
+    assertTrue(accessor.create(fallbackRoot + tableParent, new ZNRecord("TABLE"), AccessOption.PERSISTENT));
+    ZkClient zkClient = new ZkClient.Builder()
+        .setZkServer(_helixResourceManager.getHelixZkManager().getMetadataStoreConnectionString())
+        .setZkSerializer(new ZNRecordSerializer()).build();
+    try {
+      AutoFallbackPropertyStore<ZNRecord> propertyStore = new AutoFallbackPropertyStore<>(
+          (ZkBaseDataAccessor<ZNRecord>) accessor, currentRoot, fallbackRoot);
+      PinotHelixResourceManager resourceManager = spy(_helixResourceManager);
+      Field propertyStoreField = PinotHelixResourceManager.class.getDeclaredField("_propertyStore");
+      propertyStoreField.setAccessible(true);
+      propertyStoreField.set(resourceManager, propertyStore);
+      doAnswer(invocation -> new ZkMultiWriteBuilder(zkClient, currentRoot)).when(resourceManager).multiWriteZK();
+      assertTrue(propertyStore.exists(tableParent, AccessOption.PERSISTENT));
+      assertFalse(accessor.exists(currentRoot + tableParent, AccessOption.PERSISTENT));
+
+      resourceManager.createTableConfigWithSchemaVersion(table);
+
+      assertNotNull(accessor.get(currentRoot + tablePath, null, AccessOption.PERSISTENT));
+      assertEquals(accessor.get(currentRoot + schemaPath, null, AccessOption.PERSISTENT).getSimpleFields(),
+          stored.getSimpleFields());
+      assertNotNull(accessor.get(fallbackRoot + tableParent, null, AccessOption.PERSISTENT));
+    } finally {
+      zkClient.close();
+      accessor.remove(testRoot, AccessOption.PERSISTENT);
+    }
+  }
+
+  @Test
+  @SuppressWarnings("deprecation") // Reproduce legacy schema transforms before current-root promotion and migration.
+  public void testTableUpdatePromotesFallbackDefinitions()
+      throws Exception {
+    String schemaName = "fallbackTableUpdate";
+    String tableName = TableNameBuilder.OFFLINE.tableNameWithType(schemaName);
+    addDummySchema(schemaName);
+    TableConfig originalTable = new TableConfigBuilder(TableType.OFFLINE).setTableName(schemaName)
+        .setBrokerTenant(BROKER_TENANT_NAME).setServerTenant(SERVER_TENANT_NAME).build();
+    IngestionConfig ingestion = new IngestionConfig();
+    ingestion.setTransformConfigs(List.of(new TransformConfig("dimA", "lower(sourceDimA)")));
+    waitForEVToDisappear(tableName);
+    _helixResourceManager.addTable(originalTable);
+    String testRoot = "/" + _helixResourceManager.getHelixClusterName() + "/" + schemaName;
+    String currentRoot = testRoot + "/PROPERTYSTORE";
+    String fallbackRoot = testRoot + "/HELIX_PROPERTYSTORE";
+    String schemaPath = ZKMetadataProvider.constructPropertyStorePathForSchema(schemaName);
+    String tablePath = ZKMetadataProvider.constructPropertyStorePathForResourceConfig(tableName);
+    var accessor = _helixResourceManager.getHelixZkManager().getHelixDataAccessor().getBaseDataAccessor();
+    Schema legacySchema = createDummySchema(schemaName);
+    legacySchema.getFieldSpecFor("dimA").setTransformFunction("lower(sourceDimA)");
+    ZNRecord storedSchema = SchemaSerDeUtils.toZNRecord(legacySchema);
+    storedSchema.setSimpleField("futureSchemaSetting", "preserve");
+    ZNRecord storedTable = _helixResourceManager.getPropertyStore().get(tablePath, null, AccessOption.PERSISTENT);
+    ZkClient zkClient = new ZkClient.Builder()
+        .setZkServer(_helixResourceManager.getHelixZkManager().getMetadataStoreConnectionString())
+        .setZkSerializer(new ZNRecordSerializer()).build();
+    try {
+      assertTrue(accessor.create(fallbackRoot + schemaPath, storedSchema, AccessOption.PERSISTENT));
+      assertTrue(accessor.create(fallbackRoot + tablePath, storedTable, AccessOption.PERSISTENT));
+      assertTrue(accessor.set(fallbackRoot + schemaPath, storedSchema, AccessOption.PERSISTENT));
+      assertTrue(accessor.set(fallbackRoot + tablePath, storedTable, AccessOption.PERSISTENT));
+      AutoFallbackPropertyStore<ZNRecord> propertyStore = spy(new AutoFallbackPropertyStore<>(
+          (ZkBaseDataAccessor<ZNRecord>) accessor, currentRoot, fallbackRoot));
+      PinotHelixResourceManager resourceManager = spy(_helixResourceManager);
+      doReturn(testRoot.substring(1)).when(resourceManager).getHelixClusterName();
+      Field propertyStoreField = PinotHelixResourceManager.class.getDeclaredField("_propertyStore");
+      propertyStoreField.setAccessible(true);
+      propertyStoreField.set(resourceManager, propertyStore);
+      doAnswer(invocation -> new ZkMultiWriteBuilder(zkClient, currentRoot)).when(resourceManager).multiWriteZK();
+      doNothing().when(resourceManager).sendTableConfigRefreshMessage(tableName);
+      doNothing().when(resourceManager).sendTableConfigSchemaRefreshMessage(tableName);
+      String schemaParent = schemaPath.substring(0, schemaPath.lastIndexOf('/'));
+      doAnswer(invocation -> {
+        // Remove the legacy definition after the helper reads it and before its promotion transaction executes.
+        assertTrue(accessor.remove(fallbackRoot + schemaPath, AccessOption.PERSISTENT));
+        return invocation.callRealMethod();
+      }).when(propertyStore).create(eq(schemaParent), any(ZNRecord.class), eq(AccessOption.PERSISTENT));
+      assertThrows(ConcurrentModificationException.class, () -> resourceManager.prepareTableConfigUpdate(tableName));
+      assertFalse(accessor.exists(currentRoot + schemaPath, AccessOption.PERSISTENT));
+      assertFalse(accessor.exists(currentRoot + tablePath, AccessOption.PERSISTENT));
+      assertFalse(accessor.exists(fallbackRoot + schemaPath, AccessOption.PERSISTENT));
+      doAnswer(invocation -> invocation.callRealMethod()).when(propertyStore)
+          .create(eq(schemaParent), any(ZNRecord.class), eq(AccessOption.PERSISTENT));
+      assertTrue(accessor.create(fallbackRoot + schemaPath, storedSchema, AccessOption.PERSISTENT));
+      assertTrue(accessor.set(fallbackRoot + schemaPath, storedSchema, AccessOption.PERSISTENT));
+      var legacySchemaAndVersion = ZKMetadataProvider.getSchemaWithVersion(propertyStore, schemaName);
+      var legacyTableAndVersion = ZKMetadataProvider.getTableConfigWithVersion(propertyStore, tableName, false, false);
+      assertNotNull(legacySchemaAndVersion);
+      assertNotNull(legacyTableAndVersion);
+      assertTrue(legacySchemaAndVersion.getRight() > 0);
+      assertTrue(legacyTableAndVersion.getRight() > 0);
+      resourceManager.prepareTableConfigUpdate(tableName);
+      int generation = resourceManager.getConfigMigrationGeneration(schemaName);
+      var schemaAndVersion = ZKMetadataProvider.getSchemaWithVersion(propertyStore, schemaName);
+      var tableAndVersion = ZKMetadataProvider.getTableConfigWithVersion(propertyStore, tableName, false, false);
+      assertNotNull(schemaAndVersion);
+      assertNotNull(tableAndVersion);
+      assertEquals(schemaAndVersion.getRight().intValue(), 0);
+      assertEquals(tableAndVersion.getRight().intValue(), 0);
+      ZNRecord promotedSchema = accessor.get(currentRoot + schemaPath, null, AccessOption.PERSISTENT);
+      assertNotNull(promotedSchema);
+      assertEquals(promotedSchema.getSimpleFields(), storedSchema.getSimpleFields());
+      TableConfig candidate = new TableConfig(tableAndVersion.getLeft());
+      candidate.getValidationConfig().setRetentionTimeUnit("DAYS");
+      candidate.getValidationConfig().setRetentionTimeValue("10");
+      TableConfigUtils.validate(candidate, schemaAndVersion.getLeft(), null, tableAndVersion.getLeft());
+      TableConfig migratedTable = new TableConfig(tableAndVersion.getLeft());
+      migratedTable.setIngestionConfig(ingestion);
+      ZNRecord migratedSchema = SchemaSerDeUtils.toZNRecord(createDummySchema(schemaName));
+      migratedSchema.setSimpleField("futureSchemaSetting", "preserve");
+      // The migrated current-root versions now equal the old fallback versions. Captured versions must use the
+      // promoted root so that this equality cannot make the stale candidate appear current.
+      new ZkMultiWriteBuilder(zkClient, currentRoot)
+          .set(schemaPath, migratedSchema, 0)
+          .set(tablePath, TableConfigSerDeUtils.toZNRecord(migratedTable), 0).execute();
+      var migratedSchemaAndVersion = ZKMetadataProvider.getSchemaWithVersion(propertyStore, schemaName);
+      var migratedTableAndVersion =
+          ZKMetadataProvider.getTableConfigWithVersion(propertyStore, tableName, false, false);
+      assertNotNull(migratedSchemaAndVersion);
+      assertNotNull(migratedTableAndVersion);
+      assertEquals(migratedSchemaAndVersion.getRight(), legacySchemaAndVersion.getRight());
+      assertEquals(migratedTableAndVersion.getRight(), legacyTableAndVersion.getRight());
+      assertThrows(ConcurrentModificationException.class,
+          () -> resourceManager.updateTableConfig(candidate, false, tableAndVersion.getRight(),
+              schemaAndVersion.getRight(), generation));
+      assertEquals(ZKMetadataProvider.getTableConfig(propertyStore, tableName, false, false), migratedTable);
+      verify(resourceManager, never()).sendTableConfigRefreshMessage(anyString());
+      verify(resourceManager, never()).sendTableConfigSchemaRefreshMessage(anyString());
+
+      TableConfig freshCandidate = new TableConfig(migratedTableAndVersion.getLeft());
+      freshCandidate.getValidationConfig().setRetentionTimeUnit("DAYS");
+      freshCandidate.getValidationConfig().setRetentionTimeValue("10");
+      resourceManager.updateTableConfig(freshCandidate, false, migratedTableAndVersion.getRight(),
+          migratedSchemaAndVersion.getRight(), generation);
+
+      ZNRecord updatedTable = accessor.get(currentRoot + tablePath, null, AccessOption.PERSISTENT);
+      assertNotNull(updatedTable);
+      TableConfig updated = TableConfigSerDeUtils.fromZNRecord(updatedTable);
+      assertEquals(updated.getValidationConfig().getRetentionTimeValue(), "10");
+      assertEquals(updated.getIngestionConfig().getTransformConfigs(), ingestion.getTransformConfigs());
+      assertEquals(accessor.get(fallbackRoot + tablePath, null, AccessOption.PERSISTENT).getSimpleFields(),
+          storedTable.getSimpleFields());
+      verify(resourceManager).sendTableConfigRefreshMessage(tableName);
+      verify(resourceManager).sendTableConfigSchemaRefreshMessage(tableName);
+    } finally {
+      zkClient.close();
+      accessor.remove(testRoot, AccessOption.PERSISTENT);
+      _helixResourceManager.deleteOfflineTable(schemaName);
+      deleteSchema(schemaName);
+    }
+  }
+
+  @Test
+  public void testTableConfigMigrationPreservesRawTemplates()
+      throws Exception {
+    String rawTableName = "rawTableConfigMigration";
+    String offlineTableName = TableNameBuilder.OFFLINE.tableNameWithType(rawTableName);
+    addDummySchema(rawTableName);
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(rawTableName)
+        .setBrokerTenant(BROKER_TENANT_NAME).setServerTenant(SERVER_TENANT_NAME).build();
+    waitForEVToDisappear(offlineTableName);
+    _helixResourceManager.addTable(tableConfig);
+    String previousTenant = System.getProperty("MIGRATION_SERVER_TENANT");
+    System.setProperty("MIGRATION_SERVER_TENANT", SERVER_TENANT_NAME);
+    try {
+      var configAndVersion = ZKMetadataProvider.getTableConfigWithVersion(
+          _helixResourceManager.getPropertyStore(), offlineTableName, false, false);
+      assertNotNull(configAndVersion);
+      TableConfig rawConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(rawTableName)
+          .setBrokerTenant(BROKER_TENANT_NAME).setServerTenant("${MIGRATION_SERVER_TENANT}").build();
+      PinotHelixResourceManager resourceManager = spy(_helixResourceManager);
+      doNothing().when(resourceManager).sendTableConfigRefreshMessage(offlineTableName);
+      doNothing().when(resourceManager).sendTableConfigSchemaRefreshMessage(offlineTableName);
+      resourceManager.updateTableConfigForMigration(rawConfig, tableConfig, configAndVersion.getRight(),
+          resourceManager.getConfigMigrationGeneration(rawTableName));
+
+      TableConfig stored = ZKMetadataProvider.getTableConfig(
+          _helixResourceManager.getPropertyStore(), offlineTableName, false, false);
+      assertNotNull(stored);
+      assertEquals(stored.getTenantConfig().getServer(), "${MIGRATION_SERVER_TENANT}");
+      verify(resourceManager).sendTableConfigRefreshMessage(offlineTableName);
+      verify(resourceManager).sendTableConfigSchemaRefreshMessage(offlineTableName);
+    } finally {
+      _helixResourceManager.deleteOfflineTable(rawTableName);
+      deleteSchema(rawTableName);
+      if (previousTenant == null) {
+        System.clearProperty("MIGRATION_SERVER_TENANT");
+      } else {
+        System.setProperty("MIGRATION_SERVER_TENANT", previousTenant);
+      }
+    }
+  }
+
+  @Test
+  public void testAutomaticMigrationRejectsUnknownStoredFields()
+      throws Exception {
+    String rawTableName = "unknownMigrationFields";
+    String offlineTableName = TableNameBuilder.OFFLINE.tableNameWithType(rawTableName);
+    addDummySchema(rawTableName);
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(rawTableName)
+        .setBrokerTenant(BROKER_TENANT_NAME).setServerTenant(SERVER_TENANT_NAME).build();
+    waitForEVToDisappear(offlineTableName);
+    _helixResourceManager.addTable(tableConfig);
+    int generation = _helixResourceManager.getConfigMigrationGeneration(rawTableName);
+    var propertyStore = _helixResourceManager.getPropertyStore();
+    String schemaPath = ZKMetadataProvider.constructPropertyStorePathForSchema(rawTableName);
+    String tablePath = ZKMetadataProvider.constructPropertyStorePathForResourceConfig(offlineTableName);
+    PinotHelixResourceManager resourceManager = spy(_helixResourceManager);
+    doNothing().when(resourceManager).sendTableConfigRefreshMessage(offlineTableName);
+    doNothing().when(resourceManager).sendTableConfigSchemaRefreshMessage(offlineTableName);
+    try {
+      Schema original = createDummySchema(rawTableName);
+      Schema migrated = createDummySchema(rawTableName);
+      migrated.addField(new DimensionFieldSpec("migrated", DataType.STRING, true));
+      for (int i = 0; i < 3; i++) {
+        ZNRecord storedSchema = SchemaSerDeUtils.toZNRecord(original);
+        ObjectNode schemaJson = (ObjectNode) JsonUtils.stringToJsonNode(storedSchema.getSimpleField("schemaJSON"));
+        ObjectNode field = (ObjectNode) schemaJson.get("dimensionFieldSpecs").get(0);
+        if (i == 0) {
+          field.putObject("futureOptions");
+        } else if (i == 1) {
+          field.putArray("futureOptions");
+        } else {
+          storedSchema.setSimpleField("futureSetting", "retained");
+          storedSchema.setMapField("futureMap", Map.of());
+          storedSchema.setListField("futureList", List.of());
+        }
+        storedSchema.setSimpleField("schemaJSON", schemaJson.toString());
+        assertTrue(propertyStore.set(schemaPath, storedSchema, AccessOption.PERSISTENT));
+        Stat stat = new Stat();
+        propertyStore.get(schemaPath, stat, AccessOption.PERSISTENT);
+        assertFalse(resourceManager.updateSchema(migrated, stat.getVersion(), generation));
+        assertEquals(propertyStore.get(schemaPath, null, AccessOption.PERSISTENT), storedSchema);
+
+        ZNRecord storedTable = TableConfigSerDeUtils.toZNRecord(tableConfig);
+        ObjectNode indexing =
+            (ObjectNode) JsonUtils.stringToJsonNode(storedTable.getSimpleField(TableConfig.INDEXING_CONFIG_KEY));
+        if (i == 0) {
+          indexing.putObject("futureOptions");
+        } else if (i == 1) {
+          indexing.putArray("futureOptions");
+        } else {
+          storedTable.setListField("futureList", List.of());
+        }
+        storedTable.setSimpleField(TableConfig.INDEXING_CONFIG_KEY, indexing.toString());
+        assertTrue(propertyStore.set(tablePath, storedTable, AccessOption.PERSISTENT));
+        propertyStore.get(tablePath, stat, AccessOption.PERSISTENT);
+        assertThrows(IllegalStateException.class,
+            () -> resourceManager.updateTableConfigForMigration(tableConfig, tableConfig, stat.getVersion(),
+                generation));
+        assertEquals(propertyStore.get(tablePath, null, AccessOption.PERSISTENT), storedTable);
+      }
+      verify(resourceManager, never()).sendTableConfigRefreshMessage(offlineTableName);
+      verify(resourceManager, never()).sendTableConfigSchemaRefreshMessage(offlineTableName);
     } finally {
       _helixResourceManager.deleteOfflineTable(rawTableName);
       deleteSchema(rawTableName);
