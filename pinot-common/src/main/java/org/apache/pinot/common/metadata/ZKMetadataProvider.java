@@ -512,14 +512,29 @@ public class ZKMetadataProvider {
   public static ImmutablePair<TableConfig, Integer> getTableConfigWithVersion(
       ZkHelixPropertyStore<ZNRecord> propertyStore, String tableNameWithType, boolean replaceVariables,
       boolean applyDecorator) {
-    Stat tableConfigStat = new Stat();
-    TableConfig tableConfig = toTableConfig(propertyStore.get(
-        constructPropertyStorePathForResourceConfig(tableNameWithType), tableConfigStat, AccessOption.PERSISTENT),
-        replaceVariables, applyDecorator);
-    if (tableConfig == null) {
-      return null;
-    }
-    return ImmutablePair.of(tableConfig, tableConfigStat.getVersion());
+    ImmutablePair<TableConfig, Integer> configAndVersion =
+        readTableConfigWithVersion(propertyStore, tableNameWithType, replaceVariables, applyDecorator);
+    return configAndVersion != null && configAndVersion.getLeft() != null ? configAndVersion : null;
+  }
+
+  /// Returns null for an absent table record. A present record always carries its version, even when its raw
+  /// config cannot be decoded. This lets an explicit PUT repair that record with a version-checked write.
+  @Nullable
+  public static ImmutablePair<TableConfig, Integer> getTableConfigForUpdate(
+      ZkHelixPropertyStore<ZNRecord> propertyStore, String tableNameWithType) {
+    return readTableConfigWithVersion(propertyStore, tableNameWithType, false, false);
+  }
+
+  @Nullable
+  private static ImmutablePair<TableConfig, Integer> readTableConfigWithVersion(
+      ZkHelixPropertyStore<ZNRecord> propertyStore, String tableNameWithType, boolean replaceVariables,
+      boolean applyDecorator) {
+    Stat stat = new Stat();
+    ZNRecord record = propertyStore.get(constructPropertyStorePathForResourceConfig(tableNameWithType), stat,
+        AccessOption.PERSISTENT);
+    return record == null
+        ? null
+        : ImmutablePair.of(toTableConfig(record, replaceVariables, applyDecorator), stat.getVersion());
   }
 
   /// Get the offline table config for the given table name. Any environment variables and system properties will be
@@ -604,7 +619,7 @@ public class ZKMetadataProvider {
       TableConfig tableConfig = TableConfigSerDeUtils.fromZNRecord(znRecord);
       TableConfig processedTableConfig = replaceVariables
           ? ConfigUtils.applyConfigWithEnvVariablesAndSystemProperties(tableConfig) : tableConfig;
-      return applyDecorator ? TableConfigDecoratorRegistry.applyDecorator(processedTableConfig) : tableConfig;
+      return applyDecorator ? TableConfigDecoratorRegistry.applyDecorator(processedTableConfig) : processedTableConfig;
     } catch (Exception e) {
       LOGGER.error("Caught exception while creating table config from ZNRecord: {}", znRecord.getId(), e);
       return null;

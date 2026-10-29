@@ -2727,6 +2727,23 @@ public class SegmentPreProcessorTest implements PinotBuffersAfterClassCheckRule 
     validateIndexExists(StandardIndexes.dictionary(), NEWLY_ADDED_FORWARD_INDEX_DISABLED_COL_MV);
   }
 
+  @Test(dataProvider = "bothV1AndV3")
+  public void testIngestionOnlyTransformKeepsDefaultOnSegmentReload(SegmentVersion segmentVersion)
+      throws Exception {
+    buildSegment(segmentVersion);
+    _ingestionConfig.setTransformConfigs(List.of(
+        new TransformConfig(NEW_INT_SV_DIMENSION_COLUMN_NAME, "plus(column1, 1)", true),
+        new TransformConfig(NEW_INT_METRIC_COLUMN_NAME, "plus(column1, 1)")));
+    runPreProcessor(_newColumnsSchema1);
+
+    SegmentMetadataImpl metadata = new SegmentMetadataImpl(INDEX_DIR);
+    ColumnMetadata migrated = metadata.getColumnMetadataFor(NEW_INT_SV_DIMENSION_COLUMN_NAME);
+    assertEquals(migrated.getCardinality(), 1);
+    assertEquals(migrated.getMinValue(), Integer.MIN_VALUE);
+    ColumnMetadata ordinary = metadata.getColumnMetadataFor(NEW_INT_METRIC_COLUMN_NAME);
+    assertEquals(ordinary.getMinValue(), (Integer) metadata.getColumnMetadataFor(COLUMN1_NAME).getMinValue() + 1);
+  }
+
   /// A derived column whose argument is another derived column added in the same reload. The transform configs are
   /// listed dependent-first on purpose: the handler has to order them by dependency, not by config order.
   @Test(dataProvider = "bothV1AndV3")

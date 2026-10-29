@@ -249,8 +249,9 @@ public class TableConfigRedactionResourceTest {
         Mockito.argThat(configs -> {
           assertRestoredCredentialAndEdit(configs.get(TableType.OFFLINE));
           return configs.size() == 1;
-        }), eq(Map.of(TableType.OFFLINE, OFFLINE_CONFIG_VERSION)), eq(false));
-    verify(resourceManager, Mockito.times(2)).getTableConfigWithVersion(OFFLINE_TABLE_NAME, false, false);
+        }), eq(Map.of(TableType.OFFLINE, OFFLINE_CONFIG_VERSION)), eq(false), eq(0));
+    verify(resourceManager).getTableConfigWithVersion(OFFLINE_TABLE_NAME, false, false);
+    verify(resourceManager).getTableConfigForUpdate(OFFLINE_TABLE_NAME);
   }
 
   @Test
@@ -279,8 +280,9 @@ public class TableConfigRedactionResourceTest {
         Mockito.argThat(configs -> {
           assertRestoredCredentialAndEdit(configs.get(TableType.OFFLINE));
           return configs.size() == 1;
-        }), eq(Map.of(TableType.OFFLINE, OFFLINE_CONFIG_VERSION)), eq(false), eq(false));
-    verify(resourceManager, Mockito.times(2)).getTableConfigWithVersion(OFFLINE_TABLE_NAME, false, false);
+        }), eq(Map.of(TableType.OFFLINE, OFFLINE_CONFIG_VERSION)), eq(false), eq(false), eq(0));
+    verify(resourceManager).getTableConfigWithVersion(OFFLINE_TABLE_NAME, false, false);
+    verify(resourceManager).getTableConfigForUpdate(OFFLINE_TABLE_NAME);
   }
 
   @Test
@@ -313,11 +315,12 @@ public class TableConfigRedactionResourceTest {
             RAW_TABLE_NAME, null, false, false, extractedTableConfigs, headersWithoutDatabase()));
     assertEquals(combinedError.getResponse().getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
     assertEquals(combinedError.getMessage(), expectedMessage);
-    verify(resourceManager, never()).updateTableConfig(Mockito.any(TableConfig.class), Mockito.anyInt(), eq(false));
+    verify(resourceManager, never()).updateTableConfig(Mockito.any(TableConfig.class), eq(false),
+        Mockito.anyInt(), Mockito.anyInt(), Mockito.anyInt());
     verify(resourceManager, never()).updateTableConfigsAtomically(Mockito.any(Schema.class), Mockito.anyInt(),
-        Mockito.anyMap(), Mockito.anyMap(), eq(false), eq(false));
+        Mockito.anyMap(), Mockito.anyMap(), eq(false), eq(false), eq(0));
     verify(resourceManager, never()).updateTableConfigsAtomicallyWithSchemaCheck(Mockito.any(Schema.class),
-        Mockito.anyInt(), Mockito.anyMap(), Mockito.anyMap(), eq(false));
+        Mockito.anyInt(), Mockito.anyMap(), Mockito.anyMap(), eq(false), eq(0));
   }
 
   @Test
@@ -336,7 +339,7 @@ public class TableConfigRedactionResourceTest {
           RAW_TABLE_NAME, null, false, headersWithoutDatabase(), literalUpdate.toJsonString());
     }
     verify(tableResourceManager).updateTableConfig(
-        Mockito.any(TableConfig.class), eq(OFFLINE_CONFIG_VERSION), eq(false));
+        Mockito.any(TableConfig.class), eq(false), eq(OFFLINE_CONFIG_VERSION), eq(SCHEMA_VERSION), eq(0));
 
     PinotHelixResourceManager combinedResourceManager = mockResourceManager(stored);
     TableConfigsRestletResource combinedResource = new TableConfigsRestletResource();
@@ -356,7 +359,7 @@ public class TableConfigRedactionResourceTest {
     verify(combinedResourceManager).updateTableConfigsAtomically(
         Mockito.any(Schema.class), eq(SCHEMA_VERSION),
         Mockito.argThat(configs -> configs.size() == 1 && configs.containsKey(TableType.OFFLINE)),
-        eq(Map.of(TableType.OFFLINE, OFFLINE_CONFIG_VERSION)), eq(false), eq(false));
+        eq(Map.of(TableType.OFFLINE, OFFLINE_CONFIG_VERSION)), eq(false), eq(false), eq(0));
   }
 
   @Test
@@ -374,7 +377,8 @@ public class TableConfigRedactionResourceTest {
             tableConfigEnvelope(maskedEditedConfig(stored), OFFLINE_CONFIG_VERSION - 1)));
 
     assertEquals(error.getResponse().getStatus(), Response.Status.CONFLICT.getStatusCode());
-    verify(resourceManager, never()).updateTableConfig(Mockito.any(TableConfig.class), Mockito.anyInt(), eq(false));
+    verify(resourceManager, never()).updateTableConfig(Mockito.any(TableConfig.class), eq(false),
+        Mockito.anyInt(), Mockito.anyInt(), Mockito.anyInt());
   }
 
   @Test
@@ -393,7 +397,8 @@ public class TableConfigRedactionResourceTest {
 
     assertEquals(error.getResponse().getStatus(), Response.Status.CONFLICT.getStatusCode());
     verify(resourceManager, never()).updateSchema(Mockito.any(Schema.class), eq(false), eq(false));
-    verify(resourceManager, never()).updateTableConfig(Mockito.any(TableConfig.class), Mockito.anyInt(), eq(false));
+    verify(resourceManager, never()).updateTableConfig(Mockito.any(TableConfig.class), eq(false),
+        Mockito.anyInt(), Mockito.anyInt(), Mockito.anyInt());
   }
 
   @Test
@@ -459,7 +464,7 @@ public class TableConfigRedactionResourceTest {
         Mockito.argThat(configs -> {
           assertRestoredCredentialAndEdit(configs.get(TableType.REALTIME));
           return configs.size() == 1;
-        }), eq(Map.of(TableType.REALTIME, REALTIME_CONFIG_VERSION)), eq(false));
+        }), eq(Map.of(TableType.REALTIME, REALTIME_CONFIG_VERSION)), eq(false), eq(0));
     verify(resourceManager, Mockito.atLeastOnce()).getTableConfigWithVersion(REALTIME_TABLE_NAME, false, false);
 
     combinedResource._controllerConf = mock(ControllerConf.class);
@@ -478,7 +483,7 @@ public class TableConfigRedactionResourceTest {
         Mockito.argThat(configs -> {
           assertRestoredCredentialAndEdit(configs.get(TableType.REALTIME));
           return configs.size() == 1;
-        }), eq(Map.of(TableType.REALTIME, REALTIME_CONFIG_VERSION)), eq(false), eq(false));
+        }), eq(Map.of(TableType.REALTIME, REALTIME_CONFIG_VERSION)), eq(false), eq(false), eq(0));
   }
 
   @Test
@@ -488,7 +493,7 @@ public class TableConfigRedactionResourceTest {
     PinotHelixResourceManager resourceManager = mockResourceManager(stored);
     Mockito.doThrow(new TableConfigVersionMismatchException()).when(resourceManager)
         .updateTableConfigsAtomicallyWithSchemaCheck(Mockito.any(Schema.class), eq(SCHEMA_VERSION), Mockito.anyMap(),
-            Mockito.anyMap(), eq(false));
+            Mockito.anyMap(), eq(false), eq(0));
     PinotTableRestletResource resource = new PinotTableRestletResource();
     resource._pinotHelixResourceManager = resourceManager;
     resource._controllerConf = mock(ControllerConf.class);
@@ -505,7 +510,7 @@ public class TableConfigRedactionResourceTest {
     assertEquals(error.getResponse().getStatus(), Response.Status.CONFLICT.getStatusCode());
     assertFalse(error.getMessage().contains(LITERAL_PASSWORD));
     verify(resourceManager).updateTableConfigsAtomicallyWithSchemaCheck(Mockito.any(Schema.class), eq(SCHEMA_VERSION),
-        Mockito.anyMap(), eq(Map.of(TableType.OFFLINE, OFFLINE_CONFIG_VERSION)), eq(false));
+        Mockito.anyMap(), eq(Map.of(TableType.OFFLINE, OFFLINE_CONFIG_VERSION)), eq(false), eq(0));
     verify(resourceManager, never()).updateTableConfig(Mockito.any(TableConfig.class), eq(false));
   }
 
@@ -516,7 +521,7 @@ public class TableConfigRedactionResourceTest {
     PinotHelixResourceManager resourceManager = mockResourceManager(stored);
     Mockito.doThrow(new TableConfigVersionMismatchException()).when(resourceManager)
         .updateTableConfigsAtomically(Mockito.any(Schema.class), eq(SCHEMA_VERSION), Mockito.anyMap(), Mockito.anyMap(),
-            eq(false), eq(false));
+            eq(false), eq(false), eq(0));
     TableConfigsRestletResource resource = new TableConfigsRestletResource();
     resource._pinotHelixResourceManager = resourceManager;
     resource._controllerConf = mock(ControllerConf.class);
@@ -540,7 +545,7 @@ public class TableConfigRedactionResourceTest {
     assertEquals(error.getResponse().getStatus(), Response.Status.CONFLICT.getStatusCode());
     assertFalse(error.getMessage().contains(LITERAL_PASSWORD));
     verify(resourceManager).updateTableConfigsAtomically(Mockito.any(Schema.class), eq(SCHEMA_VERSION),
-        Mockito.anyMap(), eq(Map.of(TableType.OFFLINE, OFFLINE_CONFIG_VERSION)), eq(false), eq(false));
+        Mockito.anyMap(), eq(Map.of(TableType.OFFLINE, OFFLINE_CONFIG_VERSION)), eq(false), eq(false), eq(0));
     verify(resourceManager, never()).updateTableConfig(Mockito.any(TableConfig.class), eq(false));
   }
 
@@ -570,7 +575,7 @@ public class TableConfigRedactionResourceTest {
           assertRestoredCredentialAndEdit(configs.get(TableType.REALTIME));
           return true;
         }), eq(Map.of(TableType.OFFLINE, OFFLINE_CONFIG_VERSION,
-            TableType.REALTIME, REALTIME_CONFIG_VERSION)), eq(false));
+            TableType.REALTIME, REALTIME_CONFIG_VERSION)), eq(false), eq(0));
   }
 
   @Test
@@ -591,7 +596,7 @@ public class TableConfigRedactionResourceTest {
 
     assertEquals(error.getResponse().getStatus(), Response.Status.CONFLICT.getStatusCode());
     verify(resourceManager, never()).updateTableConfigsAtomically(Mockito.any(Schema.class), Mockito.anyInt(),
-        Mockito.anyMap(), Mockito.anyMap(), eq(false), eq(false));
+        Mockito.anyMap(), Mockito.anyMap(), eq(false), eq(false), eq(0));
     verify(resourceManager, never()).updateSchema(Mockito.any(Schema.class), eq(false), eq(false));
   }
 
@@ -622,7 +627,7 @@ public class TableConfigRedactionResourceTest {
 
     assertEquals(error.getResponse().getStatus(), Response.Status.CONFLICT.getStatusCode());
     verify(resourceManager, never()).updateTableConfigsAtomically(Mockito.any(Schema.class), Mockito.anyInt(),
-        Mockito.anyMap(), Mockito.anyMap(), Mockito.anyBoolean(), Mockito.anyBoolean());
+        Mockito.anyMap(), Mockito.anyMap(), Mockito.anyBoolean(), Mockito.anyBoolean(), eq(0));
     verify(resourceManager, never()).addTable(Mockito.any(TableConfig.class));
   }
 
@@ -724,8 +729,9 @@ public class TableConfigRedactionResourceTest {
         REALTIME_TABLE_NAME, false, resourceManager, taskResourceManager);
 
     ArgumentCaptor<TableConfig> updatedConfig = ArgumentCaptor.forClass(TableConfig.class);
-    verify(resourceManager).updateTableConfig(updatedConfig.capture());
-    verify(resourceManager).getRealtimeTableConfig(RAW_TABLE_NAME, false, false);
+    verify(resourceManager).updateTableConfigAtVersion(updatedConfig.capture(), eq(false),
+        eq(REALTIME_CONFIG_VERSION), eq(0));
+    verify(resourceManager).getTableConfigWithVersion(REALTIME_TABLE_NAME, false, false);
     verify(resourceManager, never()).getTableConfig(REALTIME_TABLE_NAME);
     assertEquals(updatedConfig.getValue().getCustomConfig().getCustomConfigs().get(LITERAL_PASSWORD_KEY),
         PASSWORD_PLACEHOLDER);
@@ -778,6 +784,8 @@ public class TableConfigRedactionResourceTest {
     when(resourceManager.getOfflineTableConfig(anyString(), eq(false), eq(false))).thenReturn(stored);
     when(resourceManager.getTableConfigWithVersion(OFFLINE_TABLE_NAME, false, false))
         .thenReturn(Pair.of(stored, OFFLINE_CONFIG_VERSION));
+    when(resourceManager.getTableConfigForUpdate(OFFLINE_TABLE_NAME))
+        .thenReturn(Pair.of(stored, OFFLINE_CONFIG_VERSION));
     when(resourceManager.getTableConfig(OFFLINE_TABLE_NAME)).thenReturn(stored);
     when(resourceManager.getTableSchema(anyString())).thenReturn(schema());
     when(resourceManager.getSchema(RAW_TABLE_NAME)).thenReturn(schema());
@@ -793,6 +801,8 @@ public class TableConfigRedactionResourceTest {
     when(resourceManager.hasTable(REALTIME_TABLE_NAME)).thenReturn(true);
     when(resourceManager.getRealtimeTableConfig(anyString(), eq(false), eq(false))).thenReturn(stored);
     when(resourceManager.getTableConfigWithVersion(REALTIME_TABLE_NAME, false, false))
+        .thenReturn(Pair.of(stored, REALTIME_CONFIG_VERSION));
+    when(resourceManager.getTableConfigForUpdate(REALTIME_TABLE_NAME))
         .thenReturn(Pair.of(stored, REALTIME_CONFIG_VERSION));
     when(resourceManager.getTableSchema(anyString())).thenReturn(schema());
     when(resourceManager.getSchema(RAW_TABLE_NAME)).thenReturn(schema());
@@ -811,7 +821,11 @@ public class TableConfigRedactionResourceTest {
     when(resourceManager.hasTable(REALTIME_TABLE_NAME)).thenReturn(true);
     when(resourceManager.getTableConfigWithVersion(OFFLINE_TABLE_NAME, false, false))
         .thenReturn(Pair.of(storedOffline, OFFLINE_CONFIG_VERSION));
+    when(resourceManager.getTableConfigForUpdate(OFFLINE_TABLE_NAME))
+        .thenReturn(Pair.of(storedOffline, OFFLINE_CONFIG_VERSION));
     when(resourceManager.getTableConfigWithVersion(REALTIME_TABLE_NAME, false, false))
+        .thenReturn(Pair.of(storedRealtime, REALTIME_CONFIG_VERSION));
+    when(resourceManager.getTableConfigForUpdate(REALTIME_TABLE_NAME))
         .thenReturn(Pair.of(storedRealtime, REALTIME_CONFIG_VERSION));
     when(resourceManager.getSchemaWithVersion(RAW_TABLE_NAME)).thenReturn(Pair.of(schema(), SCHEMA_VERSION));
     return resourceManager;

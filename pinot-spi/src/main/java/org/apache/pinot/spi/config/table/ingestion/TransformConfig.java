@@ -19,6 +19,7 @@
 package org.apache.pinot.spi.config.table.ingestion;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.annotation.JsonPropertyDescription;
 import org.apache.pinot.spi.config.BaseJsonConfig;
@@ -33,11 +34,19 @@ public class TransformConfig extends BaseJsonConfig {
   @JsonPropertyDescription("Transformation function string")
   private final String _transformFunction;
 
+  private final boolean _ingestionOnly;
+
+  public TransformConfig(String columnName, String transformFunction) {
+    this(columnName, transformFunction, false);
+  }
+
   @JsonCreator
   public TransformConfig(@JsonProperty("columnName") String columnName,
-      @JsonProperty("transformFunction") String transformFunction) {
+      @JsonProperty("transformFunction") String transformFunction,
+      @JsonProperty("ingestionOnly") boolean ingestionOnly) {
     _columnName = columnName;
     _transformFunction = transformFunction;
+    _ingestionOnly = ingestionOnly;
   }
 
   public String getColumnName() {
@@ -46,5 +55,11 @@ public class TransformConfig extends BaseJsonConfig {
 
   public String getTransformFunction() {
     return _transformFunction;
+  }
+
+  /// Schema-field transforms run during record ingestion and do not backfill missing columns on segment reload.
+  @JsonInclude(JsonInclude.Include.NON_DEFAULT)
+  public boolean isIngestionOnly() {
+    return _ingestionOnly;
   }
 }

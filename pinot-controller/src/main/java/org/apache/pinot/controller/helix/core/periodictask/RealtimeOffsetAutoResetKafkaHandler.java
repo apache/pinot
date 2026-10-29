@@ -19,7 +19,6 @@
 package org.apache.pinot.controller.helix.core.periodictask;
 
 import com.google.common.base.Preconditions;
-import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -27,7 +26,9 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
+import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pinot.common.exception.TableConfigBackwardIncompatibleException;
+import org.apache.pinot.common.metadata.ZKMetadataProvider;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
 import org.apache.pinot.controller.helix.core.realtime.PinotLLCRealtimeSegmentManager;
 import org.apache.pinot.spi.config.table.TableConfig;
@@ -84,13 +85,16 @@ public abstract class RealtimeOffsetAutoResetKafkaHandler implements RealtimeOff
     }
     try {
       // Add the new topic to the table config.
-      TableConfig currentTableConfig = _pinotHelixResourceManager.getTableConfig(tableNameWithType);
-      if (getOrAddBackfillTopic(newTopicStreamConfig, currentTableConfig)) {
-        _pinotHelixResourceManager.setExistingTableConfig(currentTableConfig);
+      _pinotHelixResourceManager.prepareTableConfigUpdate(tableNameWithType);
+      Pair<TableConfig, Integer> tableAndVersion = ZKMetadataProvider.getTableConfigWithVersion(
+          _pinotHelixResourceManager.getPropertyStore(), tableNameWithType);
+      if (tableAndVersion == null) {
+        return false;
       }
-    } catch (IOException e) {
-      LOGGER.error("Cannot add backfill topic to the table config", e);
-      return false;
+      TableConfig currentTableConfig = tableAndVersion.getLeft();
+      if (getOrAddBackfillTopic(newTopicStreamConfig, currentTableConfig)) {
+        _pinotHelixResourceManager.setExistingTableConfig(currentTableConfig, tableAndVersion.getRight());
+      }
     } catch (TableConfigBackwardIncompatibleException e) {
       LOGGER.error("Cannot change backfill job to the table config", e);
       return false;
