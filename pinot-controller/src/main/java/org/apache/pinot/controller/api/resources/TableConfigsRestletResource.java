@@ -824,7 +824,8 @@ public class TableConfigsRestletResource {
             ? existingTableConfigs._offline : _pinotHelixResourceManager.getOfflineTableConfig(rawTableName, false,
                 false);
         TableConfigUtils.validate(offlineTableConfig, schema, skipTypes,
-            existingOfflineTableConfig);
+            existingOfflineTableConfig,
+            _controllerConf.isAutoMigrateLegacyFieldConfigsEnabled());
         TaskConfigUtils.validateTaskConfigs(tableConfigs.getOffline(), schema, _pinotTaskManager, skipTypes);
         TableConfigValidatorRegistry.validate(offlineTableConfig, schema);
       }
@@ -838,7 +839,8 @@ public class TableConfigsRestletResource {
             ? existingTableConfigs._realtime : _pinotHelixResourceManager.getRealtimeTableConfig(rawTableName, false,
                 false);
         TableConfigUtils.validate(realtimeTableConfig, schema, skipTypes,
-            existingRealtimeTableConfig);
+            existingRealtimeTableConfig,
+            _controllerConf.isAutoMigrateLegacyFieldConfigsEnabled());
         TaskConfigUtils.validateTaskConfigs(tableConfigs.getRealtime(), schema, _pinotTaskManager, skipTypes);
         TableConfigValidatorRegistry.validate(realtimeTableConfig, schema);
       }
