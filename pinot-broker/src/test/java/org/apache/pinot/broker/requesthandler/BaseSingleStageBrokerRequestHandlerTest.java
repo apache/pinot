@@ -91,6 +91,7 @@ import org.apache.pinot.spi.utils.JsonUtils;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.sql.FilterKind;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
+import org.apache.pinot.sql.parsers.rewriter.RlsUtils;
 import org.apache.pinot.util.TestUtils;
 import org.mockito.Mockito;
 import org.slf4j.MDC;
@@ -975,17 +976,10 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     };
   }
 
-  /// Bug: FULL_REWRITE overwrites tableName to the materialized view table name, so
-  /// accessControl.getRowColFilters(requesterIdentity, tableName) fetches RLS
-  /// policy for the materialized view table instead of the base table.
-  ///
-  /// Before fix: getRowColFilters is called with the materialized view table name
-  /// "mv_baseTable_OFFLINE".
-  ///
-  /// After fix: getRowColFilters is called with the original base table
-  /// name "baseTable_OFFLINE".
+  /// A query with an RLS filter skips the MV rewrite: the broker looks up the RLS filter of the base table
+  /// "baseTable_OFFLINE", and the query runs on the base table with that filter in its options.
   @Test
-  public void testMaterializedViewFullRewriteRlsLookupUsesBaseTable()
+  public void testMaterializedViewRewriteSkippedUnderRls()
       throws Exception {
     String baseOfflineTable = "baseTable_OFFLINE";
     String materializedViewOfflineTable = "mv_baseTable_OFFLINE";
@@ -1040,6 +1034,7 @@ public class BaseSingleStageBrokerRequestHandlerTest {
             new SegmentsToQuery(List.of("seg01"), List.of())));
     when(routingManager.getRoutingTable(any(), Mockito.anyLong())).thenReturn(rt);
 
+    AtomicReference<BrokerRequest> capturedServerRequest = new AtomicReference<>();
     QueryQuotaManager quotaManager = mock(QueryQuotaManager.class);
     when(quotaManager.acquire(anyString())).thenReturn(true);
     when(quotaManager.acquireDatabase(anyString())).thenReturn(true);
@@ -1096,6 +1091,7 @@ public class BaseSingleStageBrokerRequestHandlerTest {
               BrokerRequest originalBrokerRequest, BrokerRequest serverBrokerRequest,
               TableRouteInfo route, long timeoutMs, ServerStats serverStats,
               RequestContext requestContext) {
+            capturedServerRequest.set(serverBrokerRequest);
             return BrokerResponseNative.empty();
           }
 
@@ -1123,11 +1119,13 @@ public class BaseSingleStageBrokerRequestHandlerTest {
         "RLS filter lookup must use base table '" + baseRawTable
             + "' not materialized view table, but got: " + rlsTable);
     Assert.assertTrue(response.getRLSFiltersApplied(), "response should report that RLS filters were applied");
-    PinotQuery rewriteInput = querySeenByMaterializedViewRewrite.get();
-    Assert.assertNotNull(rewriteInput, "MV rewrite should see the server query after RLS rewrite");
-    Assert.assertNotNull(rewriteInput.getFilterExpression(), "MV rewrite input must carry the base-table RLS filter");
-    Assert.assertTrue(rewriteInput.getFilterExpression().toString().contains("allowed"),
-        "MV rewrite input must include the RLS predicate, got: " + rewriteInput.getFilterExpression());
+    /// The server applies the RLS filter from the `rlsFilters-<rawTableName>` query option, so a query with an RLS
+    /// filter must not be rewritten onto the MV: it runs on the base table, with the option of the base table.
+    Assert.assertNull(querySeenByMaterializedViewRewrite.get(), "A query with an RLS filter must skip the MV rewrite");
+    PinotQuery serverQuery = capturedServerRequest.get().getPinotQuery();
+    Assert.assertEquals(serverQuery.getDataSource().getTableName(), baseOfflineTable);
+    Assert.assertEquals(serverQuery.getQueryOptions().get(RlsUtils.buildRlsFilterKey(baseRawTable)),
+        "( ts = 'allowed' )");
   }
 
   /// The split-mode time-boundary filter attach helpers moved to

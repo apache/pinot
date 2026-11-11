@@ -33,10 +33,12 @@ import javax.annotation.Nullable;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.lang3.tuple.Pair;
+import org.apache.pinot.common.request.Expression;
 import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.request.context.FilterContext;
 import org.apache.pinot.common.request.context.FunctionContext;
 import org.apache.pinot.common.request.context.OrderByExpressionContext;
+import org.apache.pinot.common.request.context.RequestContextUtils;
 import org.apache.pinot.common.request.context.predicate.Predicate;
 import org.apache.pinot.common.utils.config.QueryOptionsUtils;
 import org.apache.pinot.core.plan.AcquireReleaseColumnsSegmentPlanNode;
@@ -53,6 +55,7 @@ import org.apache.pinot.core.plan.StreamingInstanceResponsePlanNode;
 import org.apache.pinot.core.plan.StreamingSelectionPlanNode;
 import org.apache.pinot.core.query.aggregation.function.AggregationFunction;
 import org.apache.pinot.core.query.executor.ResultsBlockStreamer;
+import org.apache.pinot.core.query.optimizer.QueryOptimizer;
 import org.apache.pinot.core.query.prefetch.FetchPlanner;
 import org.apache.pinot.core.query.prefetch.FetchPlannerRegistry;
 import org.apache.pinot.core.query.request.context.QueryContext;
@@ -61,8 +64,10 @@ import org.apache.pinot.segment.spi.FetchContext;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.SegmentContext;
 import org.apache.pinot.spi.env.PinotConfiguration;
+import org.apache.pinot.spi.exception.BadQueryRequestException;
 import org.apache.pinot.spi.utils.CommonConstants.Server;
 import org.apache.pinot.spi.utils.CommonConstants.Server.AndRestrictionPushdownMode;
+import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -107,6 +112,7 @@ public class InstancePlanMakerImplV2 implements PlanMaker {
   public static final int DEFAULT_GROUPBY_TRIM_THRESHOLD = Server.DEFAULT_QUERY_EXECUTOR_GROUPBY_TRIM_THRESHOLD;
 
   private static final Logger LOGGER = LoggerFactory.getLogger(InstancePlanMakerImplV2.class);
+  private static final QueryOptimizer QUERY_OPTIMIZER = new QueryOptimizer();
 
   private final FetchPlanner _fetchPlanner = FetchPlannerRegistry.getPlanner();
   private int _maxExecutionThreads = Server.DEFAULT_QUERY_EXECUTOR_MAX_EXECUTION_THREADS;
@@ -216,8 +222,8 @@ public class InstancePlanMakerImplV2 implements PlanMaker {
   @Override
   public Plan makeInstancePlan(List<SegmentContext> segmentContexts, QueryContext queryContext,
       ExecutorService executorService) {
-    rewriteQueryContextWithHints(queryContext, segmentContexts);
     applyQueryOptions(queryContext);
+    rewriteQueryContextWithHints(queryContext, segmentContexts);
 
     int numSegments = segmentContexts.size();
     List<PlanNode> planNodes = new ArrayList<>(numSegments);
@@ -273,6 +279,39 @@ public class InstancePlanMakerImplV2 implements PlanMaker {
     }
   }
 
+  /// Optimizes the row-level security (RLS) filter with the schema of the table, as the WHERE clause that holds the
+  /// same filter. Then the RLS bitmap and the WHERE clause evaluate the same predicate: for example, the optimizer
+  /// turns `intColumn = 2.0` into `intColumn = 2`, which the dictionary of an INT column can look up.
+  ///
+  /// Always starts from the filter that the broker sent, so a second call gives the same result. Fails the query when
+  /// the optimizer fails, because the query must not run without the RLS filter.
+  private static void optimizeRowFilter(QueryContext queryContext) {
+    Expression rowFilterExpression = queryContext.getRowFilterExpression();
+    if (rowFilterExpression == null) {
+      return;
+    }
+    FilterContext rowFilter;
+    try {
+      // Match the broker's order: optimize the policy before the physical table overrides, then optimize again.
+      // Start from the original every time, so repeated planning does not follow chains of overrides.
+      rowFilterExpression = QUERY_OPTIMIZER.optimizeFilter(rowFilterExpression.deepCopy(), queryContext.getSchema());
+      Map<Expression, Expression> expressionOverrideMap = queryContext.getRowFilterExpressionOverrideMap();
+      if (expressionOverrideMap != null) {
+        rowFilterExpression =
+            QueryOptimizer.applyExpressionOverrideToFilterOperands(rowFilterExpression, expressionOverrideMap);
+        rowFilterExpression = QUERY_OPTIMIZER.optimizeFilter(rowFilterExpression, queryContext.getSchema());
+      }
+      rowFilter = RequestContextUtils.getFilter(rowFilterExpression);
+    } catch (Exception e) {
+      // Do not put the filter or the error in the message: they can show the RLS policy to the user
+      throw new BadQueryRequestException(
+          "Cannot apply the row-level security filter for table: " + TableNameBuilder.extractRawTableName(
+              queryContext.getTableName()));
+    }
+    queryContext.setRowFilter(rowFilter);
+    queryContext.prepareForExecution(Set.of());
+  }
+
   @VisibleForTesting
   void applyQueryOptions(QueryContext queryContext) {
     Map<String, String> queryOptions = queryContext.getQueryOptions();
@@ -290,7 +329,10 @@ public class InstancePlanMakerImplV2 implements PlanMaker {
     // Set skipScanFilterReorder
     queryContext.setSkipScanFilterReorder(QueryOptionsUtils.isSkipScanFilterReorder(queryOptions));
 
-    // Set andRestrictionPushdown, letting the query option override the server default
+    optimizeRowFilter(queryContext);
+
+    // Set andRestrictionPushdown, letting the query option override the server default. A query with a row-level
+    // security filter always pushes down, see QueryContext#isAndRestrictionPushdownEnabled().
     AndRestrictionPushdownMode andRestrictionPushdownMode =
         QueryOptionsUtils.getAndRestrictionPushdownMode(queryOptions);
     queryContext.setAndRestrictionPushdownEnabled(isAndRestrictionPushdownEnabled(
@@ -421,8 +463,8 @@ public class InstancePlanMakerImplV2 implements PlanMaker {
   @Override
   public Plan makeStreamingInstancePlan(List<SegmentContext> segmentContexts, QueryContext queryContext,
       ExecutorService executorService, ResultsBlockStreamer streamer) {
-    rewriteQueryContextWithHints(queryContext, segmentContexts);
     applyQueryOptions(queryContext);
+    rewriteQueryContextWithHints(queryContext, segmentContexts);
 
     int numSegments = segmentContexts.size();
     List<PlanNode> planNodes = new ArrayList<>(numSegments);
@@ -584,6 +626,9 @@ public class InstancePlanMakerImplV2 implements PlanMaker {
     }
     if (queryContext.getFilter() != null) {
       overrideWithExpressionHints(queryContext.getFilter(), hints, hintFunctionArities, changedFunctions);
+    }
+    if (queryContext.getRowFilter() != null) {
+      overrideWithExpressionHints(queryContext.getRowFilter(), hints, hintFunctionArities, changedFunctions);
     }
     if (queryContext.getHavingFilter() != null) {
       overrideWithExpressionHints(queryContext.getHavingFilter(), hints, hintFunctionArities, changedFunctions);
