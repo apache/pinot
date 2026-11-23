@@ -246,12 +246,6 @@ public abstract class BaseControllerStarter implements ServiceStartable {
   public void init(PinotConfiguration pinotConfiguration)
       throws Exception {
     _config = new ControllerConf(pinotConfiguration.toMap());
-    _clusterConfigChangeHandler = new DefaultClusterConfigChangeHandler();
-    _clusterConfigChangeHandler.registerClusterConfigChangeListener((changedConfigs, clusterConfigs) -> {
-      boolean disabled = CommonConstants.Groovy.isControllerIngestionGroovyDisabled(clusterConfigs);
-      TableConfigUtils.setDisableGroovy(disabled);
-      _config.setClusterIngestionGroovyDisabled(disabled);
-    });
     _helixZkURL = HelixConfig.getAbsoluteZkPathForHelix(_config.getZkStr());
     _helixClusterName = _config.getHelixClusterName();
     _controllerMode = _config.getControllerMode();
@@ -259,12 +253,22 @@ public abstract class BaseControllerStarter implements ServiceStartable {
         || _controllerMode == ControllerConf.ControllerMode.HELIX_ONLY) {
       HelixSetupUtils.setupHelixClusterWithDefaultConfigs(_helixZkURL, _helixClusterName, getDefaultClusterConfigs());
     }
-    ServiceStartableUtils.applyClusterConfig(_config, _helixZkURL, _helixClusterName, ServiceRole.CONTROLLER);
-    // Preserve the authoritative cluster policy across custom instance configuration hooks.
-    boolean ingestionGroovyDisabled = _config.getProperty(ControllerConf.DISABLE_GROOVY,
-        ControllerConf.DEFAULT_DISABLE_GROOVY);
+    boolean clusterDisablesGroovy = ServiceStartableUtils.applyControllerClusterConfig(_config, _helixZkURL,
+        _helixClusterName);
+    boolean configuredVeto = hasLocalIngestionGroovyVeto();
     applyCustomConfigs(_config);
-    _config.setClusterIngestionGroovyDisabled(ingestionGroovyDisabled);
+
+    // A controller-local restriction in 1.6 takes precedence even after a live cluster update.
+    boolean localDisablesGroovy = configuredVeto || hasLocalIngestionGroovyVeto();
+    if (_config.containsKey(ControllerConf.DISABLE_GROOVY) && !localDisablesGroovy && clusterDisablesGroovy) {
+      LOGGER.warn("Ingestion Groovy is enabled locally but disabled in the cluster. To enable it on ingestion workers, "
+          + "set {}=false in cluster configuration", ControllerConf.DISABLE_GROOVY);
+    }
+    _clusterConfigChangeHandler = new DefaultClusterConfigChangeHandler();
+    _clusterConfigChangeHandler.registerClusterConfigChangeListener((changedConfigs, clusterConfigs) ->
+        applyIngestionGroovyPolicy(CommonConstants.Groovy.isIngestionGroovyDisabled(clusterConfigs),
+            localDisablesGroovy));
+    applyIngestionGroovyPolicy(clusterDisablesGroovy, localDisablesGroovy);
 
     PinotInsecureMode.setPinotInInsecureMode(_config.getProperty(CommonConstants.CONFIG_OF_PINOT_INSECURE_MODE, false));
     PinotMd5Mode.setPinotMd5Disabled(_config.getProperty(CommonConstants.CONFIG_OF_PINOT_MD5_DISABLED,
@@ -315,7 +319,6 @@ public abstract class BaseControllerStarter implements ServiceStartable {
     // Initialize the table config tuner registry.
     TableConfigTunerRegistry.init(_config.getTableConfigTunerPackages());
 
-    TableConfigUtils.setDisableGroovy(_config.isDisableIngestionGroovy());
     TableConfigUtils.setEnforcePoolBasedAssignment(_config.isEnforcePoolBasedAssignmentEnabled());
 
     ControllerJobTypes.init(_config);
@@ -1010,16 +1013,27 @@ public abstract class BaseControllerStarter implements ServiceStartable {
     }
   }
 
+  private boolean hasLocalIngestionGroovyVeto() {
+    String value = _config.getProperty(ControllerConf.DISABLE_GROOVY);
+    return value != null && CommonConstants.Groovy.isIngestionGroovyDisabled(value);
+  }
+
+  private void applyIngestionGroovyPolicy(boolean clusterDisabled, boolean localVeto) {
+    // Controllers can build segments locally. Colocated ingestion roles share this compiler.
+    GroovyFunctionEvaluator.setIngestionGroovyDisabled(clusterDisabled);
+    boolean admissionDisabled = clusterDisabled || localVeto;
+    TableConfigUtils.setDisableGroovy(admissionDisabled);
+    _config.setClusterIngestionGroovyDisabled(admissionDisabled);
+  }
+
   @VisibleForTesting
   void subscribeToClusterConfig() {
-    _clusterConfigChangeHandler.subscribe(_helixParticipantManager, () -> {
-      TableConfigUtils.setDisableGroovy(true);
-      _config.setClusterIngestionGroovyDisabled(true);
-    }, () -> {
-      if (_helixControllerManager != null) {
-        stopHelixController();
-      }
-    }, _executorService::shutdownNow);
+    _clusterConfigChangeHandler.subscribe(_helixParticipantManager, () -> applyIngestionGroovyPolicy(true, true),
+        () -> {
+          if (_helixControllerManager != null) {
+            stopHelixController();
+          }
+        }, _executorService::shutdownNow);
   }
 
   private void updateInstanceConfigIfNeeded() {

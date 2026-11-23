@@ -24,7 +24,7 @@ import java.util.concurrent.TimeUnit;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.helix.zookeeper.datamodel.serializer.ZNRecordSerializer;
 import org.apache.helix.zookeeper.impl.client.ZkClient;
-import org.apache.pinot.common.utils.config.IngestionGroovyConfigListener;
+import org.apache.pinot.common.evaluator.GroovyFunctionEvaluator;
 import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.segment.spi.index.ForwardIndexConfig;
 import org.apache.pinot.spi.data.FieldSpec;
@@ -54,6 +54,17 @@ public class ServiceStartableUtils {
   /// - pinot.all.\* will be replaced to role specific config, e.g. pinot.controller.\* for controllers
   public static void applyClusterConfig(PinotConfiguration instanceConfig, String zkAddress, String clusterName,
       ServiceRole serviceRole) {
+    applyClusterConfig(instanceConfig, zkAddress, clusterName, serviceRole, false);
+  }
+
+  /// Applies controller defaults while keeping its local Groovy restriction separate. Returns the raw cluster policy.
+  public static boolean applyControllerClusterConfig(PinotConfiguration instanceConfig, String zkAddress,
+      String clusterName) {
+    return applyClusterConfig(instanceConfig, zkAddress, clusterName, ServiceRole.CONTROLLER, true);
+  }
+
+  private static boolean applyClusterConfig(PinotConfiguration instanceConfig, String zkAddress, String clusterName,
+      ServiceRole serviceRole, boolean keepLocalGroovyPolicy) {
     int zkClientSessionConfig =
         instanceConfig.getProperty(CommonConstants.Helix.ZkClient.ZK_CLIENT_SESSION_TIMEOUT_MS_CONFIG,
             CommonConstants.Helix.ZkClient.DEFAULT_SESSION_TIMEOUT_MS);
@@ -68,24 +79,32 @@ public class ServiceStartableUtils {
         .build();
     zkClient.waitUntilConnected(zkClientConnectionTimeoutMs, TimeUnit.MILLISECONDS);
 
+    boolean ingestionGroovyDisabled;
     try {
       ZNRecord clusterConfigZNRecord =
           zkClient.readData(String.format(CLUSTER_CONFIG_ZK_PATH_TEMPLATE, clusterName, clusterName), true);
+      Map<String, String> clusterConfigs =
+          clusterConfigZNRecord == null ? Map.of() : clusterConfigZNRecord.getSimpleFields();
+      ingestionGroovyDisabled = CommonConstants.Groovy.isIngestionGroovyDisabled(clusterConfigs);
+      if (serviceRole == ServiceRole.SERVER || serviceRole == ServiceRole.MINION) {
+        GroovyFunctionEvaluator.setIngestionGroovyDisabled(ingestionGroovyDisabled);
+      }
       if (clusterConfigZNRecord == null) {
-        applyIngestionGroovyConfig(instanceConfig, serviceRole, Map.of());
         LOGGER.warn("Failed to find cluster config for cluster: {}, skipping applying cluster config", clusterName);
         setTimezone(instanceConfig);
         initForwardIndexConfig(instanceConfig);
         initFieldSpecConfig(instanceConfig);
-        return;
+        return ingestionGroovyDisabled;
       }
 
-      Map<String, String> clusterConfigs = clusterConfigZNRecord.getSimpleFields();
-      applyIngestionGroovyConfig(instanceConfig, serviceRole, clusterConfigs);
       String instanceConfigKeyPrefix =
           String.format(PINOT_INSTANCE_CONFIG_KEY_PREFIX_TEMPLATE, serviceRole.name().toLowerCase());
       for (Map.Entry<String, String> entry : clusterConfigs.entrySet()) {
         String key = entry.getKey();
+        if (keepLocalGroovyPolicy && key.equals(CommonConstants.Groovy.DISABLE_INGESTION_GROOVY)) {
+          // Keep the controller-local restriction separate from the live cluster policy.
+          continue;
+        }
         String value = entry.getValue();
         if (key.startsWith(PINOT_ALL_CONFIG_KEY_PREFIX)) {
           String instanceConfigKey = instanceConfigKeyPrefix + key.substring(PINOT_ALL_CONFIG_KEY_PREFIX.length());
@@ -103,16 +122,7 @@ public class ServiceStartableUtils {
     initForwardIndexConfig(instanceConfig);
     initFieldSpecConfig(instanceConfig);
     initRequestUtilsConfig(instanceConfig);
-  }
-
-  private static void applyIngestionGroovyConfig(PinotConfiguration instanceConfig, ServiceRole serviceRole,
-      Map<String, String> clusterConfigs) {
-    if (serviceRole == ServiceRole.CONTROLLER) {
-      instanceConfig.setProperty(CommonConstants.Groovy.DISABLE_INGESTION_GROOVY,
-          CommonConstants.Groovy.isControllerIngestionGroovyDisabled(clusterConfigs));
-    } else if (serviceRole == ServiceRole.SERVER || serviceRole == ServiceRole.MINION) {
-      IngestionGroovyConfigListener.applyClusterConfig(clusterConfigs);
-    }
+    return ingestionGroovyDisabled;
   }
 
   private static void addConfigIfNotExists(PinotConfiguration instanceConfig, String key, String value) {

@@ -27,6 +27,7 @@ import org.apache.helix.HelixManager;
 import org.apache.helix.model.ClusterConfig;
 import org.apache.helix.model.InstanceConfig;
 import org.apache.pinot.common.config.DefaultClusterConfigChangeHandler;
+import org.apache.pinot.common.evaluator.GroovyFunctionEvaluator;
 import org.apache.pinot.common.utils.helix.HelixHelper;
 import org.apache.pinot.controller.helix.ControllerTest;
 import org.apache.pinot.segment.local.utils.TableConfigUtils;
@@ -39,12 +40,12 @@ import static org.apache.pinot.controller.ControllerConf.CONTROLLER_HOST;
 import static org.apache.pinot.controller.ControllerConf.CONTROLLER_PORT;
 import static org.apache.pinot.controller.ControllerConf.DISABLE_GROOVY;
 import static org.apache.pinot.spi.utils.CommonConstants.Controller.CONFIG_OF_INSTANCE_ID;
-import static org.apache.pinot.spi.utils.CommonConstants.Groovy.INGESTION_GROOVY_DISABLED;
 import static org.apache.pinot.spi.utils.CommonConstants.Helix.CONTROLLER_INSTANCE;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
@@ -61,21 +62,17 @@ public class ControllerStarterStatelessTest extends ControllerTest {
 
   @Test
   public void testClusterIngestionGroovyPolicyAtStartup() {
-    record Policy(Map<String, String> settings, boolean disabled) {
+    record Policy(Boolean clusterDisabled, Boolean localDisabled, Boolean customDisabled, boolean disabledAtStartup,
+                  boolean disabledWhenClusterAllows) {
     }
 
     List<Policy> policies = List.of(
-        new Policy(Map.of(), true),
-        new Policy(Map.of(DISABLE_GROOVY, " FaLsE "), false),
-        new Policy(Map.of(DISABLE_GROOVY, "true"), true),
-        new Policy(Map.of(DISABLE_GROOVY, "invalid"), true),
-        new Policy(Map.of(DISABLE_GROOVY, "${other.flag}"), true),
-        new Policy(Map.of("CONTROLLER.DISABLE.INGESTION.GROOVY", "false"), true),
-        new Policy(Map.of(INGESTION_GROOVY_DISABLED, "false"), false),
-        new Policy(Map.of(INGESTION_GROOVY_DISABLED, "false", DISABLE_GROOVY, "true"), false),
-        new Policy(Map.of(INGESTION_GROOVY_DISABLED, "true", DISABLE_GROOVY, "false"), true),
-        new Policy(Map.of(INGESTION_GROOVY_DISABLED, "invalid", DISABLE_GROOVY, "false"), true),
-        new Policy(Map.of(INGESTION_GROOVY_DISABLED, "", DISABLE_GROOVY, "false"), true));
+        new Policy(null, false, null, true, false),
+        new Policy(false, null, null, false, false),
+        new Policy(true, false, null, true, false),
+        new Policy(false, true, false, true, true),
+        new Policy(false, null, true, true, true));
+    boolean compilerWasDisabled = isIngestionCompilationDisabled();
     _configOverride.clear();
     startZk();
     try {
@@ -85,35 +82,44 @@ public class ControllerStarterStatelessTest extends ControllerTest {
           @Override
           protected Map<String, String> getDefaultClusterConfigs() {
             Map<String, String> configs = super.getDefaultClusterConfigs();
-            configs.putAll(policy.settings());
+            if (policy.clusterDisabled() != null) {
+              configs.put(DISABLE_GROOVY, policy.clusterDisabled().toString());
+            }
             return configs;
           }
 
           @Override
           protected void applyCustomConfigs(ControllerConf config) {
-            config.setProperty(DISABLE_GROOVY, !policy.disabled());
-            config.setProperty(INGESTION_GROOVY_DISABLED, !policy.disabled());
+            if (policy.customDisabled() != null) {
+              config.setProperty(DISABLE_GROOVY, policy.customDisabled());
+            }
           }
         };
         Map<String, Object> config = getDefaultControllerConfiguration();
         config.put(ControllerConf.HELIX_CLUSTER_NAME, getHelixClusterName() + "Groovy" + i);
         config.put(ControllerConf.CONTROLLER_MODE, ControllerConf.ControllerMode.HELIX_ONLY.name());
-        config.put(DISABLE_GROOVY, !policy.disabled());
-        config.put(INGESTION_GROOVY_DISABLED, !policy.disabled());
-        config.put("other.flag", "false");
+        if (policy.localDisabled() != null) {
+          config.put(DISABLE_GROOVY, policy.localDisabled());
+        }
         runWithHelixMock(() -> starter.init(new PinotConfiguration(config)));
-        assertEquals(starter.getConfig().isDisableIngestionGroovy(), policy.disabled(), policy.toString());
+        assertEquals(starter.getConfig().isDisableIngestionGroovy(), policy.disabledAtStartup(), policy.toString());
 
-        // Replacing a previous snapshot may remove either or both keys.
+        assertEquals(isIngestionCompilationDisabled(), !Boolean.FALSE.equals(policy.clusterDisabled()),
+            policy.toString());
+
         ClusterConfig snapshot = new ClusterConfig(getHelixClusterName());
-        snapshot.getRecord().setSimpleField(INGESTION_GROOVY_DISABLED, Boolean.toString(!policy.disabled()));
+        snapshot.getRecord().setSimpleField(DISABLE_GROOVY, "false");
         starter._clusterConfigChangeHandler.onClusterConfigChange(snapshot, null);
-        assertEquals(starter.getConfig().isDisableIngestionGroovy(), !policy.disabled(), policy.toString());
-        snapshot.getRecord().setSimpleFields(new HashMap<>(policy.settings()));
+        assertEquals(starter.getConfig().isDisableIngestionGroovy(), policy.disabledWhenClusterAllows(),
+            policy.toString());
+        assertFalse(isIngestionCompilationDisabled(), policy.toString());
+        snapshot.getRecord().getSimpleFields().remove(DISABLE_GROOVY);
         starter._clusterConfigChangeHandler.onClusterConfigChange(snapshot, null);
-        assertEquals(starter.getConfig().isDisableIngestionGroovy(), policy.disabled(), policy.toString());
+        assertTrue(starter.getConfig().isDisableIngestionGroovy(), policy.toString());
+        assertTrue(isIngestionCompilationDisabled(), policy.toString());
       }
     } finally {
+      GroovyFunctionEvaluator.setIngestionGroovyDisabled(compilerWasDisabled);
       TableConfigUtils.setDisableGroovy(false);
       _controllerPort = 0;
       stopZk();
@@ -130,15 +136,29 @@ public class ControllerStarterStatelessTest extends ControllerTest {
     starter._helixControllerManager = mock(HelixManager.class);
     starter._executorService = mock(ExecutorService.class);
     starter._metricsRegistry = mock(PinotMetricsRegistry.class);
+    boolean compilerWasDisabled = isIngestionCompilationDisabled();
     try {
+      GroovyFunctionEvaluator.setIngestionGroovyDisabled(false);
       expectThrows(IllegalStateException.class, starter::subscribeToClusterConfig);
       assertTrue(starter.getConfig().isDisableIngestionGroovy());
+      assertTrue(isIngestionCompilationDisabled());
       verify(starter._helixParticipantManager).disconnect();
       verify(starter._helixControllerManager).disconnect();
       verify(starter._executorService).shutdownNow();
       verifyNoInteractions(starter._metricsRegistry);
     } finally {
+      GroovyFunctionEvaluator.setIngestionGroovyDisabled(compilerWasDisabled);
       TableConfigUtils.setDisableGroovy(false);
+    }
+  }
+
+  private static boolean isIngestionCompilationDisabled() {
+    try {
+      GroovyFunctionEvaluator.parseGroovyScript("Groovy({1})");
+      return false;
+    } catch (IllegalStateException e) {
+      assertEquals(e.getMessage(), "Groovy ingestion compilation is disabled");
+      return true;
     }
   }
 

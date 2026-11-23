@@ -90,6 +90,20 @@ Rolling upgrades of a cluster are the recommended path. If you have skipped
 several releases, review the incompatibility notes for the whole range and
 plan downtime if required.
 
+### Upgrading from 1.6.0 to 1.6.1 with ingestion Groovy
+
+Ingestion Groovy is disabled by default. If your tables intentionally use Groovy
+during ingestion, set `controller.disable.ingestion.groovy=false` in **cluster
+configuration before the rolling upgrade**. In 1.6.0 this setting could be local
+to a controller. Upgraded servers and minions read it from the cluster. An
+explicit local `true` continues to disable Groovy admission on that controller.
+
+To keep ingestion Groovy disabled, leave the cluster setting absent or set it
+to `true`. Upgrade every controller, server and minion for enforcement across
+the cluster. A live policy change governs new compilations. Previously compiled
+transforms can continue until their evaluators are replaced. Standalone
+ingestion jobs in separate JVMs do not subscribe to the cluster policy.
+
 ## Runtime support
 
 Published documentation currently states:
