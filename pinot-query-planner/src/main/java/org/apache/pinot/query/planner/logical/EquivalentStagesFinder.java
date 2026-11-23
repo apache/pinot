@@ -437,8 +437,8 @@ public class EquivalentStagesFinder {
         // already visited, so they are equivalent only if they are in the same group.
         Preconditions.checkState(
             _equivalentStages.containsStage(node1Sender) && _equivalentStages.containsStage(node2Sender),
-            "The senders of stages %s and %s were not visited yet", node1.getStageId(), node2.getStageId());
-        if (!_equivalentStages.getGroup(node1Sender).contains(node2Sender) || !sameHints(node1, node2)) {
+            "The senders of stages %s and %s were not visited yet", node1.getStageId(), that.getStageId());
+        if (!_equivalentStages.getGroup(node1Sender).contains(node2Sender) || !sameHints(node1, that)) {
           return null;
         }
         List<Object> ids1 = spoolColumnIds(node1Sender);
