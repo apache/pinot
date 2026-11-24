@@ -415,16 +415,17 @@ public class PinotClientRequest {
         }
       });
 
+      HttpRequesterIdentity requesterIdentity = makeHttpIdentity(requestCtx);
       if (isExplainMode(requestJson)) {
         BrokerResponse explainResponse = _requestHandler.handleExplainTimeSeriesRequest(language, queryString,
-            queryParams);
+            queryParams, requesterIdentity, httpHeaders);
         asyncResponse.resume(explainResponse);
         return;
       }
 
       try (RequestScope requestContext = Tracing.getTracer().createRequestScope()) {
         TimeSeriesBlock timeSeriesBlock = executeTimeSeriesQuery(language, queryString, queryParams,
-            requestContext, makeHttpIdentity(requestCtx), httpHeaders);
+            requestContext, requesterIdentity, httpHeaders);
         asyncResponse.resume(TimeSeriesResponseMapper.toBrokerResponse(timeSeriesBlock));
       }
     } catch (BadRequestException bre) {
@@ -467,6 +468,8 @@ public class PinotClientRequest {
       }
     } catch (QueryException e) {
       asyncResponse.resume(PinotBrokerTimeSeriesResponse.fromException(e));
+    } catch (WebApplicationException e) {
+      asyncResponse.resume(e);
     } catch (Exception e) {
       LOGGER.error("Caught exception while processing GET request", e);
       _brokerMetrics.addMeteredGlobalValue(BrokerMeter.UNCAUGHT_POST_EXCEPTIONS, 1L);

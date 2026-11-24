@@ -20,11 +20,14 @@ package org.apache.pinot.tsdb.planner;
 
 import com.google.common.base.Preconditions;
 import java.lang.reflect.Constructor;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 import org.apache.pinot.common.config.provider.TableCache;
 import org.apache.pinot.core.routing.ImplicitHybridTableRouteProvider;
 import org.apache.pinot.core.routing.RoutingManager;
@@ -39,6 +42,7 @@ import org.apache.pinot.tsdb.spi.TimeSeriesLogicalPlanResult;
 import org.apache.pinot.tsdb.spi.TimeSeriesLogicalPlanner;
 import org.apache.pinot.tsdb.spi.TimeSeriesMetadata;
 import org.apache.pinot.tsdb.spi.plan.BaseTimeSeriesPlanNode;
+import org.apache.pinot.tsdb.spi.plan.LeafTimeSeriesPlanNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -96,10 +100,8 @@ public class TimeSeriesQueryEnvironment {
   }
 
   public TimeSeriesDispatchablePlan buildPhysicalPlan(RangeTimeSeriesRequest timeSeriesRequest,
-      RequestContext requestContext, TimeSeriesLogicalPlanResult logicalPlan) {
-    // Step-0: Add table type info to the logical plan.
-    logicalPlan = new TimeSeriesLogicalPlanResult(TableScanVisitor.INSTANCE.addTableTypeInfoToPlan(
-      logicalPlan.getPlanNode(), requestContext), logicalPlan.getTimeBuckets());
+      RequestContext requestContext, TimeSeriesLogicalPlanResult logicalPlan, Consumer<List<String>> tableAuthorizer) {
+    logicalPlan = resolveAndAuthorizeTables(logicalPlan, requestContext, tableAuthorizer);
     // Step-1: Assign segments to servers for each leaf node.
     TableScanVisitor.Context scanVisitorContext = TableScanVisitor.createContext(requestContext.getRequestId());
     TableScanVisitor.INSTANCE.assignSegmentsToPlan(logicalPlan.getPlanNode(), logicalPlan.getTimeBuckets(),
@@ -115,6 +117,30 @@ public class TimeSeriesQueryEnvironment {
         fragments.subList(1, fragments.size()), logicalPlan.getTimeBuckets(),
         scanVisitorContext.getLeafIdToSegmentsByInstanceId(), numServersForExchangePlanNode,
       scanVisitorContext.getTableNames());
+  }
+
+  /// Resolves and checks the same physical table names for execution, empty results and EXPLAIN.
+  public TimeSeriesLogicalPlanResult resolveAndAuthorizeTables(TimeSeriesLogicalPlanResult plan,
+      RequestContext requestContext, Consumer<List<String>> tableAuthorizer) {
+    BaseTimeSeriesPlanNode root = TableScanVisitor.INSTANCE.addTableTypeInfoToPlan(plan.getPlanNode(), requestContext);
+    tableAuthorizer.accept(leafTableNames(root));
+    return new TimeSeriesLogicalPlanResult(root, plan.getTimeBuckets());
+  }
+
+  /// The distinct tables the plan's leaves scan, in plan order.
+  public static List<String> leafTableNames(BaseTimeSeriesPlanNode planNode) {
+    Set<String> tableNames = new LinkedHashSet<>();
+    collectLeafTableNames(planNode, tableNames);
+    return new ArrayList<>(tableNames);
+  }
+
+  private static void collectLeafTableNames(BaseTimeSeriesPlanNode planNode, Set<String> tableNames) {
+    if (planNode instanceof LeafTimeSeriesPlanNode) {
+      tableNames.add(((LeafTimeSeriesPlanNode) planNode).getTableName());
+    }
+    for (BaseTimeSeriesPlanNode input : planNode.getInputs()) {
+      collectLeafTableNames(input, tableNames);
+    }
   }
 
   private Map<String, Integer> computeNumServersForExchangePlanNode(List<TimeSeriesQueryServerInstance> serverInstances,
