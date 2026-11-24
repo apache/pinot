@@ -27,7 +27,6 @@ import org.apache.calcite.rel.rules.AggregateProjectPullUpConstantsRule;
 import org.apache.calcite.rel.rules.AggregateRemoveRule;
 import org.apache.calcite.rel.rules.AggregateUnionAggregateRule;
 import org.apache.calcite.rel.rules.CoreRules;
-import org.apache.calcite.rel.rules.FilterAggregateTransposeRule;
 import org.apache.calcite.rel.rules.FilterMergeRule;
 import org.apache.calcite.rel.rules.FilterProjectTransposeRule;
 import org.apache.calcite.rel.rules.FilterSetOpTransposeRule;
@@ -71,8 +70,8 @@ public class PinotQueryRuleSets {
       PinotFilterIntoJoinRule
           .instanceWithDescription(PlannerRuleNames.FILTER_INTO_JOIN),
       // push filter through an aggregation
-      FilterAggregateTransposeRule.Config.DEFAULT
-          .withDescription(PlannerRuleNames.FILTER_AGGREGATE_TRANSPOSE).toRule(),
+      PinotFilterAggregateTransposeRule
+          .instanceWithDescription(PlannerRuleNames.FILTER_AGGREGATE_TRANSPOSE),
       // push filter through set operation
       FilterSetOpTransposeRule.Config.DEFAULT
           .withDescription(PlannerRuleNames.FILTER_SET_OP_TRANSPOSE).toRule(),
@@ -175,14 +174,15 @@ public class PinotQueryRuleSets {
       PinotAggregateFunctionRewriteRule
           .instanceWithDescription(PlannerRuleNames.AGGREGATE_FUNCTION_REWRITE),
 
-      // Must stay ahead of PinotAggregateExchangeNodeInsertRule (POST_LOGICAL), which fixes the leaf-to-final
-      // intermediate result format from the function name.
-      PinotApproximateAggregateRewriteRule.INSTANCE,
-
       // convert CASE-style filtered aggregates into true filtered aggregates
       // put it after AGGREGATE_REDUCE_FUNCTIONS where SUM is converted to SUM0
+      // put it before APPROXIMATE_AGGREGATE_REWRITE, see PinotApproximateAggregateRewriteRule
       AggregateCaseToFilterRule.Config.DEFAULT
-          .withDescription(PlannerRuleNames.AGGREGATE_CASE_TO_FILTER).toRule()
+          .withDescription(PlannerRuleNames.AGGREGATE_CASE_TO_FILTER).toRule(),
+
+      // Must run after AGGREGATE_CASE_TO_FILTER and before PinotAggregateExchangeNodeInsertRule (POST_LOGICAL). The
+      // rule's class doc says why.
+      PinotApproximateAggregateRewriteRule.INSTANCE
   );
 
   // Filter pushdown rules run using a RuleCollection since we want to push down a filter as much as possible in a
@@ -190,8 +190,8 @@ public class PinotQueryRuleSets {
   public static final List<RelOptRule> FILTER_PUSHDOWN_RULES = List.of(
       PinotFilterIntoJoinRule
           .instanceWithDescription(PlannerRuleNames.FILTER_INTO_JOIN),
-      FilterAggregateTransposeRule.Config.DEFAULT
-          .withDescription(PlannerRuleNames.FILTER_AGGREGATE_TRANSPOSE).toRule(),
+      PinotFilterAggregateTransposeRule
+          .instanceWithDescription(PlannerRuleNames.FILTER_AGGREGATE_TRANSPOSE),
       FilterSetOpTransposeRule.Config.DEFAULT
           .withDescription(PlannerRuleNames.FILTER_SET_OP_TRANSPOSE).toRule(),
       FilterProjectTransposeRule.Config.DEFAULT

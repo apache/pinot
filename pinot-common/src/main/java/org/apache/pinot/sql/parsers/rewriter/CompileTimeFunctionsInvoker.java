@@ -36,6 +36,7 @@ import org.apache.pinot.sql.parsers.SqlCompilationException;
 
 
 public class CompileTimeFunctionsInvoker implements QueryRewriter {
+  private static final String JSON_EXTRACT_SCALAR_FUNCTION_NAME = "jsonextractscalar";
 
   @Override
   public PinotQuery rewrite(PinotQuery pinotQuery) {
@@ -94,6 +95,12 @@ public class CompileTimeFunctionsInvoker implements QueryRewriter {
       }
     }
     if (!compilable) {
+      return expression;
+    }
+    // The legacy request literal has no place to retain jsonExtractScalar's resultType-driven logical type. Folding
+    // BOOLEAN, TIMESTAMP_ARRAY, BOOLEAN_ARRAY, or BIG_DECIMAL_ARRAY here would replace the transform with a literal
+    // inferred only from its Java storage class. The typed multi-stage planner performs its own safe literal folding.
+    if (JSON_EXTRACT_SCALAR_FUNCTION_NAME.equals(canonicalName)) {
       return expression;
     }
     if (isArrayConstructor) {

@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.core.operator.transform.function;
 
+import com.google.common.collect.Maps;
 import it.unimi.dsi.fastutil.ints.IntLinkedOpenHashSet;
 import it.unimi.dsi.fastutil.objects.ObjectLinkedOpenHashSet;
 import java.math.BigDecimal;
@@ -30,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.UUID;
+import java.util.function.IntToLongFunction;
 import org.apache.commons.codec.digest.DigestUtils;
 import org.apache.commons.lang3.ArrayUtils;
 import org.apache.commons.lang3.StringUtils;
@@ -41,8 +43,11 @@ import org.apache.pinot.common.function.scalar.StringFunctions;
 import org.apache.pinot.common.function.scalar.uuid.UuidToStringScalarFunction;
 import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.request.context.RequestContextUtils;
+import org.apache.pinot.core.operator.ColumnContext;
 import org.apache.pinot.core.operator.blocks.ValueBlock;
 import org.apache.pinot.core.operator.transform.TransformResultMetadata;
+import org.apache.pinot.core.query.request.context.QueryContext;
+import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
 import org.apache.pinot.spi.annotations.ScalarFunction;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.utils.ArrayCopyUtils;
@@ -50,14 +55,49 @@ import org.apache.pinot.spi.utils.BigDecimalUtils;
 import org.apache.pinot.spi.utils.CommonConstants.NullValuePlaceHolder;
 import org.apache.pinot.spi.utils.UuidUtils;
 import org.roaringbitmap.RoaringBitmap;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 
 
 public class ScalarTransformFunctionWrapperTest extends BaseTransformFunctionTest {
+
+  @Test
+  public void testPrimitiveBitwiseFunctions() {
+    assertBitwise("bitAnd(33, intSVNull)", DataType.INT, i -> 33 & _intSVValues[i]);
+    assertBitwise("bit_or(intSVNull, longSV)", DataType.LONG, i -> _intSVValues[i] | _longSVValues[i]);
+    assertBitwise("bitXor(longSV, intSVNull < 0)", DataType.LONG,
+        i -> _longSVValues[i] ^ (_intSVValues[i] < 0 ? 1 : 0));
+    assertBitwise("bitAnd(TRUE, intSVNull < 0)", DataType.INT, i -> _intSVValues[i] < 0 ? 1 : 0);
+    assertBitwise("bitNot(intSVNull < 0)", DataType.INT, i -> _intSVValues[i] < 0 ? -2 : -1);
+    assertBitwise("bitShiftLeft(intSVNull, longSV)", DataType.INT, i -> _intSVValues[i] << _longSVValues[i]);
+    assertBitwise("bitShiftRight(longSV, intSVNull)", DataType.LONG, i -> _longSVValues[i] >> _intSVValues[i]);
+    assertBitwise("bitShiftRightLogical(intSVNull, 33)", DataType.INT, i -> _intSVValues[i] >>> 1);
+    assertBitwise("bitMask(bitAnd(intSVNull, 63))", DataType.LONG, i -> 1L << (_intSVValues[i] & 63));
+    assertBitwise("extractBit(longSV, bitAnd(intSVNull, 63))", DataType.INT,
+        i -> (_longSVValues[i] >>> (_intSVValues[i] & 63)) & 1);
+    assertBitwise("bitExtract(intSVNull, 4294967296)", DataType.INT, i -> 0);
+    assertBitwise("bitCount(intSVNull)", DataType.INT, i -> Long.bitCount(_intSVValues[i]));
+  }
+
+  private void assertBitwise(String sql, DataType type, IntToLongFunction expected) {
+    TransformFunction function = TransformFunctionFactory.getNullHandlingEnabled(
+        RequestContextUtils.getExpression(sql), _dataSourceMap);
+    assertTrue(function instanceof BitwiseTransformFunction, sql);
+    assertEquals(function.getResultMetadata().getDataType(), type, sql);
+    RoaringBitmap nulls = function.getNullBitmap(_projectionBlock);
+    long[] values = function.transformToLongValuesSV(_projectionBlock);
+    for (int i = 0; i < NUM_ROWS; i++) {
+      assertEquals(nulls.contains(i), isNullRow(i), sql);
+      if (!isNullRow(i)) {
+        assertEquals(values[i], expected.applyAsLong(i), sql);
+      }
+    }
+  }
 
   @Test
   public void testStringLowerTransformFunction() {
@@ -71,6 +111,32 @@ public class ScalarTransformFunctionWrapperTest extends BaseTransformFunctionTes
       expectedValues[i] = _stringAlphaNumericSVValues[i].toLowerCase();
     }
     testTransformFunction(transformFunction, expectedValues);
+  }
+
+  @Test
+  public void testGenerateArrayOnColumnsTransformFunction() {
+    // GenerateArrayTransformFunction takes only literals, so a call on columns must use the scalar function.
+    ExpressionContext expression =
+        RequestContextUtils.getExpression(String.format("generateArray(%s, %s, 1)", INT_SV_COLUMN, INT_SV_COLUMN));
+    TransformFunction transformFunction = TransformFunctionFactory.get(expression, _dataSourceMap);
+    assertTrue(transformFunction instanceof ScalarTransformFunctionWrapper);
+    assertEquals(transformFunction.getResultMetadata().getDataType(), DataType.INT);
+    int[][] expectedIntValues = new int[NUM_ROWS][];
+    for (int i = 0; i < NUM_ROWS; i++) {
+      expectedIntValues[i] = new int[]{_intSVValues[i]};
+    }
+    testTransformFunctionMV(transformFunction, expectedIntValues);
+
+    expression =
+        RequestContextUtils.getExpression(String.format("generateArray(%s, %s)", LONG_SV_COLUMN, LONG_SV_COLUMN));
+    transformFunction = TransformFunctionFactory.get(expression, _dataSourceMap);
+    assertTrue(transformFunction instanceof ScalarTransformFunctionWrapper);
+    assertEquals(transformFunction.getResultMetadata().getDataType(), DataType.LONG);
+    long[][] expectedLongValues = new long[NUM_ROWS][];
+    for (int i = 0; i < NUM_ROWS; i++) {
+      expectedLongValues[i] = new long[]{_longSVValues[i]};
+    }
+    testTransformFunctionMV(transformFunction, expectedLongValues);
   }
 
   @Test
@@ -1280,6 +1346,66 @@ public class ScalarTransformFunctionWrapperTest extends BaseTransformFunctionTes
   }
 
   @Test
+  public void testNullArgumentsWithNullHandling() {
+    String expression = String.format("prefixesWithPrefix(%s, 3, %s)", STRING_SV_COLUMN, STRING_SV_NULL_COLUMN);
+    TransformFunction transformFunction = getTransformFunctionWithNullHandling(expression);
+    assertTrue(transformFunction instanceof ScalarTransformFunctionWrapper);
+    assertNull(transformFunction.getNullBitmap(_projectionBlock));
+    String[][] values = transformFunction.transformToStringValuesMV(_projectionBlock);
+    for (int i = 0; i < NUM_ROWS; i++) {
+      String prefix = isNullRow(i) ? null : _stringSVValues[i];
+      assertEquals(values[i], StringFunctions.prefixesWithPrefix(_stringSVValues[i], 3, prefix));
+    }
+
+    // Without null handling, a null argument makes the row null
+    transformFunction = TransformFunctionFactory.get(RequestContextUtils.getExpression(expression), _dataSourceMap);
+    assertEquals(transformFunction.getNullBitmap(_projectionBlock), getNullRows());
+  }
+
+  @Test
+  public void testNullLiteralArgumentWithNullHandling() {
+    TransformFunction transformFunction =
+        getTransformFunctionWithNullHandling(String.format("prefixesWithPrefix(%s, 3, null)", STRING_SV_COLUMN));
+    assertNull(transformFunction.getNullBitmap(_projectionBlock));
+    String[][] values = transformFunction.transformToStringValuesMV(_projectionBlock);
+    for (int i = 0; i < NUM_ROWS; i++) {
+      assertEquals(values[i], StringFunctions.prefixes(_stringSVValues[i], 3));
+    }
+  }
+
+  @Test
+  public void testNullResultsWithNullHandling() {
+    TransformFunction transformFunction =
+        getTransformFunctionWithNullHandling(String.format("prefixesWithPrefix(%s, 3, '^')", STRING_SV_NULL_COLUMN));
+    String[][] values = transformFunction.transformToStringValuesMV(_projectionBlock);
+    for (int i = 0; i < NUM_ROWS; i++) {
+      String[] expectedValues = isNullRow(i) ? NullValuePlaceHolder.STRING_ARRAY
+          : StringFunctions.prefixesWithPrefix(_stringSVValues[i], 3, "^");
+      assertEquals(values[i], expectedValues);
+    }
+    assertEquals(transformFunction.getNullBitmap(_projectionBlock), getNullRows());
+  }
+
+  private TransformFunction getTransformFunctionWithNullHandling(String expression) {
+    Map<String, ColumnContext> columnContextMap = Maps.newHashMapWithExpectedSize(_dataSourceMap.size());
+    _dataSourceMap.forEach(
+        (column, dataSource) -> columnContextMap.put(column, ColumnContext.fromDataSource(dataSource)));
+    QueryContext queryContext =
+        QueryContextConverterUtils.getQueryContext("SET enableNullHandling=true; SELECT * FROM testTable");
+    return TransformFunctionFactory.get(RequestContextUtils.getExpression(expression), columnContextMap, queryContext);
+  }
+
+  private RoaringBitmap getNullRows() {
+    RoaringBitmap nullRows = new RoaringBitmap();
+    for (int i = 0; i < NUM_ROWS; i++) {
+      if (isNullRow(i)) {
+        nullRows.add(i);
+      }
+    }
+    return nullRows;
+  }
+
+  @Test
   public void testCbrtTransformFunction() {
     ExpressionContext expression =
         RequestContextUtils.getExpression(String.format("cbrt(%s)", DOUBLE_SV_COLUMN));
@@ -1376,7 +1502,7 @@ public class ScalarTransformFunctionWrapperTest extends BaseTransformFunctionTes
     ExpressionContext expression =
         RequestContextUtils.getExpression(String.format("bitCount(%s)", LONG_SV_COLUMN));
     TransformFunction transformFunction = TransformFunctionFactory.get(expression, _dataSourceMap);
-    assertTrue(transformFunction instanceof ScalarTransformFunctionWrapper);
+    assertTrue(transformFunction instanceof BitwiseTransformFunction);
     assertEquals(transformFunction.getName(), "bitCount");
     int[] expectedValues = new int[NUM_ROWS];
     for (int i = 0; i < NUM_ROWS; i++) {
@@ -1782,6 +1908,51 @@ public class ScalarTransformFunctionWrapperTest extends BaseTransformFunctionTes
     }
   }
 
+  // Test-only scalar function with an `Object` parameter, registered the same way as the ones above. It returns the
+  // Java class of the argument, so the test below can check which class an `Object` parameter receives per type.
+
+  @ScalarFunction
+  public static String objectArgumentClass(Object value) {
+    return value.getClass().getSimpleName();
+  }
+
+  @DataProvider
+  public static Object[][] objectArgumentClassDataProvider() {
+    // The argument should be the external Java value, the same as ColumnDataType.toExternal() in the multi-stage
+    // engine FunctionOperand.
+    return new Object[][]{
+        {INT_SV_COLUMN, "Integer"},
+        {LONG_SV_COLUMN, "Long"},
+        {FLOAT_SV_COLUMN, "Float"},
+        {DOUBLE_SV_COLUMN, "Double"},
+        {BIG_DECIMAL_SV_COLUMN, "BigDecimal"},
+        {String.format("CAST(%s AS BOOLEAN)", INT_SV_COLUMN), "Boolean"},
+        {TIMESTAMP_COLUMN, "Timestamp"},
+        {STRING_SV_COLUMN, "String"},
+        {JSON_COLUMN, "String"},
+        {BYTES_SV_COLUMN, "byte[]"},
+        {UUID_SV_COLUMN, "UUID"},
+        {INT_MV_COLUMN, "int[]"},
+        {LONG_MV_COLUMN, "long[]"},
+        {FLOAT_MV_COLUMN, "float[]"},
+        {DOUBLE_MV_COLUMN, "double[]"},
+        {String.format("CAST(%s AS BIG_DECIMAL)", INT_MV_COLUMN), "BigDecimal[]"},
+        {String.format("CAST(%s AS BOOLEAN)", INT_MV_COLUMN), "boolean[]"},
+        {String.format("CAST(%s AS TIMESTAMP)", LONG_MV_COLUMN), "Timestamp[]"},
+        {STRING_MV_COLUMN, "String[]"}
+    };
+  }
+
+  @Test(dataProvider = "objectArgumentClassDataProvider")
+  public void testObjectParameter(String argument, String expectedClass) {
+    ExpressionContext expression =
+        RequestContextUtils.getExpression(String.format("objectArgumentClass(%s)", argument));
+    TransformFunction transformFunction = TransformFunctionFactory.get(expression, _dataSourceMap);
+    assertTrue(transformFunction instanceof ScalarTransformFunctionWrapper);
+    String[] expectedValues = new String[NUM_ROWS];
+    Arrays.fill(expectedValues, expectedClass);
+    testTransformFunction(transformFunction, expectedValues);
+  }
   private static class StaticUuidTransformFunction extends BaseTransformFunction {
     private static final TransformResultMetadata RESULT_METADATA =
         new TransformResultMetadata(DataType.UUID, true, false);

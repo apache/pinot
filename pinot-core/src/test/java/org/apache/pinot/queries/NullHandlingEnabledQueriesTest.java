@@ -27,6 +27,10 @@ import java.util.Set;
 import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.common.response.broker.ResultTable;
+import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
+import org.apache.pinot.core.operator.BaseOperator;
+import org.apache.pinot.core.operator.blocks.results.SelectionResultsBlock;
+import org.apache.pinot.core.operator.query.SelectionPartiallyOrderedByDescOperation;
 import org.apache.pinot.core.plan.DocIdSetPlanNode;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl;
@@ -78,6 +82,7 @@ public class NullHandlingEnabledQueriesTest extends BaseQueriesTest {
           .setNoDictionaryColumns(List.of(COLUMN1))
           .setRangeIndexColumns(List.of(COLUMN1))
           .build();
+  private static final TableConfig TABLE_CONFIG_WITH_LEGACY_RANGE_INDEX_COLUMN = getTableConfigWithLegacyRangeIndex();
   private static final int NUM_OF_SEGMENT_COPIES = 4;
   private static final Map<String, String> QUERY_OPTIONS = Map.of("enableNullHandling", "true");
 
@@ -333,6 +338,30 @@ public class NullHandlingEnabledQueriesTest extends BaseQueriesTest {
         COLUMN1, COLUMN2)).get(0)[0], (long) NUM_OF_SEGMENT_COPIES);
   }
 
+  /// A scalar function that accepts null arguments gets null for the null row, and returns its default value there,
+  /// also when nested inside another function.
+  @Test
+  public void testScalarFunctionWithNullableParameters()
+      throws Exception {
+    initializeRows();
+    insertRow("{\"a\":\"x\",\"b\":1}");
+    insertRow(null);
+    Schema schema = schemaBuilder().addSingleValueDimension(COLUMN1, DataType.STRING).build();
+    setUpSegments(TABLE_CONFIG, schema);
+
+    List<Object[]> rows = getRows(String.format(
+        "SELECT jsonPathString(%s, '$.a', 'none'), COUNT(*) FROM testTable GROUP BY 1 ORDER BY 1", COLUMN1));
+    assertEquals(rows.size(), 2);
+    assertEquals(rows.get(0), new Object[]{"none", (long) NUM_OF_SEGMENT_COPIES});
+    assertEquals(rows.get(1), new Object[]{"x", (long) NUM_OF_SEGMENT_COPIES});
+
+    rows = getRows(String.format(
+        "SELECT jsonPathLong(%s, '$.b', 5) + 0, COUNT(*) FROM testTable GROUP BY 1 ORDER BY 1", COLUMN1));
+    assertEquals(rows.size(), 2);
+    assertEquals(rows.get(0), new Object[]{1.0, (long) NUM_OF_SEGMENT_COPIES});
+    assertEquals(rows.get(1), new Object[]{5.0, (long) NUM_OF_SEGMENT_COPIES});
+  }
+
   /// A multi-value column's null row is stored as a single default value, and its posting lists overlap across values,
   /// so the count is taken over their union.
   @Test
@@ -352,6 +381,72 @@ public class NullHandlingEnabledQueriesTest extends BaseQueriesTest {
     assertEquals(getRows(String.format("SELECT COUNT(*) FROM testTable WHERE %s IN (2, 3)", COLUMN1)).get(0)[0],
         (long) 2 * NUM_OF_SEGMENT_COPIES);
     assertEquals(getRows(String.format("SELECT COUNT(*) FROM testTable WHERE NOT (%s = 2)", COLUMN1)).get(0)[0], 0L);
+  }
+
+  /// A multi-value column always gets the legacy range index, which is not exact: the documents of a range that the
+  /// predicate covers only in part are found by a scan. The null row is left out once, from the combined result.
+  @Test
+  public void testRangeFilterOnMultiValueColumnWithLegacyRangeIndex()
+      throws Exception {
+    initializeRows();
+    for (int i = 0; i < 30; i++) {
+      insertRow(new Object[]{i, i + 1});
+    }
+    insertRow(null);
+    Schema schema = schemaBuilder().addMultiValueDimension(COLUMN1, DataType.INT).build();
+    setUpSegments(TABLE_CONFIG_WITH_RANGE_INDEX_COLUMN, schema);
+
+    // Rows 4 to 29 hold a value above 4
+    assertEquals(getRows(String.format("SELECT COUNT(*) FROM testTable WHERE %s > 4", COLUMN1)).get(0)[0],
+        (long) 26 * NUM_OF_SEGMENT_COPIES);
+    // Rows 0 to 3 hold no value above 4, and the null row is UNKNOWN
+    assertEquals(getRows(String.format("SELECT COUNT(*) FROM testTable WHERE NOT (%s > 4)", COLUMN1)).get(0)[0],
+        (long) 4 * NUM_OF_SEGMENT_COPIES);
+    // Rows 4 to 20 hold a value from 5 to 20
+    assertEquals(
+        getRows(String.format("SELECT COUNT(*) FROM testTable WHERE %s BETWEEN 5 AND 20", COLUMN1)).get(0)[0],
+        (long) 17 * NUM_OF_SEGMENT_COPIES);
+    // Rows 0 to 4 hold a value below 5. The default value stored for the null row is below 5 as well, so this checks
+    // that the null row is left out of the combined result.
+    assertEquals(getRows(String.format("SELECT COUNT(*) FROM testTable WHERE %s < 5", COLUMN1)).get(0)[0],
+        (long) 5 * NUM_OF_SEGMENT_COPIES);
+  }
+
+  /// A single-value column gets the legacy range index when the table sets `rangeIndexVersion` to 1, and goes through
+  /// the same partial range scan as a multi-value column.
+  @Test
+  public void testRangeFilterOnSingleValueColumnWithLegacyRangeIndex()
+      throws Exception {
+    initializeRows();
+    for (int i = 0; i < 30; i++) {
+      insertRow(i);
+    }
+    insertRow(null);
+    Schema schema = schemaBuilder().addSingleValueDimension(COLUMN1, DataType.INT).build();
+    setUpSegments(TABLE_CONFIG_WITH_LEGACY_RANGE_INDEX_COLUMN, schema);
+
+    // Rows 5 to 29 hold a value above 4
+    assertEquals(getRows(String.format("SELECT COUNT(*) FROM testTable WHERE %s > 4", COLUMN1)).get(0)[0],
+        (long) 25 * NUM_OF_SEGMENT_COPIES);
+    // Rows 0 to 4 hold a value of at most 4, and the null row is UNKNOWN
+    assertEquals(getRows(String.format("SELECT COUNT(*) FROM testTable WHERE NOT (%s > 4)", COLUMN1)).get(0)[0],
+        (long) 5 * NUM_OF_SEGMENT_COPIES);
+    // Rows 5 to 20 hold a value from 5 to 20
+    assertEquals(
+        getRows(String.format("SELECT COUNT(*) FROM testTable WHERE %s BETWEEN 5 AND 20", COLUMN1)).get(0)[0],
+        (long) 16 * NUM_OF_SEGMENT_COPIES);
+    // Rows 0 to 4 hold a value below 5. The default value stored for the null row is below 5 as well, so this checks
+    // that the null row is left out of the combined result.
+    assertEquals(getRows(String.format("SELECT COUNT(*) FROM testTable WHERE %s < 5", COLUMN1)).get(0)[0],
+        (long) 5 * NUM_OF_SEGMENT_COPIES);
+  }
+
+  private static TableConfig getTableConfigWithLegacyRangeIndex() {
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME)
+        .setRangeIndexColumns(List.of(COLUMN1))
+        .build();
+    tableConfig.getIndexingConfig().setRangeIndexVersion(1);
+    return tableConfig;
   }
 
   /// A consuming segment reports its null rows through a vector that grows with ingestion and hands out a copy on each
@@ -2077,5 +2172,70 @@ public class NullHandlingEnabledQueriesTest extends BaseQueriesTest {
   @AfterMethod
   public void destroySegments() {
     _indexSegment.destroy();
+  }
+
+  @DataProvider
+  public Object[][] sortedOrderByDirections() {
+    return new Object[][]{{true, false}, {false, false}, {false, true}};
+  }
+
+  @Test(dataProvider = "sortedOrderByDirections")
+  public void testLateMaterializationPreservesNullsInDeferredColumns(boolean ascending, boolean allowReverseOrder)
+      throws Exception {
+    initializeRows();
+    insertRowWithTwoColumns(1, null);
+    insertRowWithTwoColumns(2, 20);
+    insertRowWithTwoColumns(3, null);
+    insertRowWithTwoColumns(4, 40);
+    Schema schema = schemaBuilder()
+        .addSingleValueDimension(COLUMN1, DataType.INT)
+        .addSingleValueDimension(COLUMN2, DataType.INT)
+        .build();
+    setUpSegments(TABLE_CONFIG_WITH_SORTED_COLUMN, schema);
+
+    String direction = ascending ? "ASC" : "DESC";
+    String query = String.format(
+        "SET allowReverseOrder = %s; SELECT %s, %s FROM testTable ORDER BY %s %s LIMIT 8 OFFSET 4",
+        allowReverseOrder, COLUMN1, COLUMN2, COLUMN1, direction);
+    List<Object[]> rows = getRows(query);
+    assertEquals(rows.size(), 8);
+    for (int i = 0; i < rows.size(); i++) {
+      int value = ascending ? 2 + i / NUM_OF_SEGMENT_COPIES : 3 - i / NUM_OF_SEGMENT_COPIES;
+      assertEquals(rows.get(i), new Object[]{value, value == 2 ? 20 : null});
+    }
+  }
+
+  @Test
+  public void testLateMaterializationAcrossBlocksWithSparseDocIds()
+      throws Exception {
+    initializeRows();
+    for (int i = 0; i < 22010; i++) {
+      insertRowWithTwoColumns(i, i % 3 == 0 ? null : i * 10);
+    }
+    Schema schema = schemaBuilder()
+        .addSingleValueDimension(COLUMN1, DataType.INT)
+        .addSingleValueDimension(COLUMN2, DataType.INT)
+        .build();
+    setUpSegments(TABLE_CONFIG_WITH_SORTED_COLUMN, schema);
+
+    BaseOperator<SelectionResultsBlock> operator = getOperator(
+        "SET enableNullHandling = true; SET allowReverseOrder = false; "
+            + "SELECT column1, column2, ADD(column2, 1) FROM testTable WHERE MOD(column1, 2) = 0 "
+            + "ORDER BY column1 DESC LIMIT 10001 OFFSET 3");
+    assertTrue(operator instanceof SelectionPartiallyOrderedByDescOperation);
+    SelectionResultsBlock block = operator.nextBlock();
+    assertEquals(block.getDataSchema().getColumnNames(), new String[]{"column1", "column2", "add(column2,'1')"});
+    assertEquals(block.getDataSchema().getColumnDataTypes(),
+        new ColumnDataType[]{ColumnDataType.INT, ColumnDataType.INT, ColumnDataType.DOUBLE});
+    List<Object[]> rows = block.getRows();
+    // Both the initial scan and the deferred fetch span the 10000-document block boundary.
+    assertEquals(rows.size(), 10004);
+    for (int i = 0; i < rows.size(); i++) {
+      int value = 22008 - 2 * i;
+      assertEquals(rows.get(i),
+          new Object[]{value, value % 3 == 0 ? null : value * 10, value % 3 == 0 ? null : value * 10.0 + 1});
+    }
+    assertEquals(operator.getExecutionStatistics().getNumDocsScanned(), 11005L);
+    assertEquals(operator.getExecutionStatistics().getNumEntriesScannedPostFilter(), 11005L + 10004L);
   }
 }

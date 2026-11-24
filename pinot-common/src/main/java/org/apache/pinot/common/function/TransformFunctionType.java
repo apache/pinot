@@ -96,6 +96,11 @@ public enum TransformFunctionType {
   TEXT_MATCH("textMatch", ReturnTypes.BOOLEAN, OperandTypes.family(
       List.of(SqlTypeFamily.CHARACTER, SqlTypeFamily.CHARACTER, SqlTypeFamily.CHARACTER),
       i -> i >= 2)),
+  // Relevance score (BM25 by default) of each document for a text search query; 0 for non-matching documents.
+  // Optional 4th argument: global statistics from TEXT_SCORE_STATS, to score with corpus-wide IDF / average length
+  TEXT_SCORE("textScore", ReturnTypes.DOUBLE, OperandTypes.family(
+      List.of(SqlTypeFamily.CHARACTER, SqlTypeFamily.CHARACTER, SqlTypeFamily.CHARACTER, SqlTypeFamily.CHARACTER),
+      i -> i >= 2)),
 
   // date type conversion functions
   CAST("cast"),
@@ -176,8 +181,14 @@ public enum TransformFunctionType {
   MAP_VALUE("mapValue",
       ReturnTypes.cascade(opBinding -> positionalComponentType(opBinding, 2), SqlTypeTransforms.FORCE_NULLABLE),
       OperandTypes.family(List.of(SqlTypeFamily.ARRAY, SqlTypeFamily.ANY, SqlTypeFamily.ARRAY))),
-  IN_ID_SET("inIdSet", ReturnTypes.BOOLEAN, OperandTypes.family(SqlTypeFamily.ANY, SqlTypeFamily.CHARACTER)),
+  // Nullable: both the transform and the scalar function return NULL for a NULL value, unless the IdSet is empty. The
+  // multi-stage planner also uses this operator for the inIdSet scalar function (see IdSetFunctions).
+  IN_ID_SET("inIdSet", ReturnTypes.BOOLEAN_NULLABLE, OperandTypes.family(SqlTypeFamily.ANY, SqlTypeFamily.CHARACTER)),
+  // Reads another table: a DELETE predicate rejects it, see DeleteStatement#CROSS_TABLE_FUNCTIONS, which lists the
+  // functions by hand and must gain any new function that reads another table
   LOOKUP("lookUp"),
+  // Runs a script: a DELETE predicate rejects it, see DeleteStatement#SCRIPT_FUNCTIONS, which must gain any new
+  // script function
   GROOVY("groovy"),
   SCALAR("scalar"),
 
@@ -298,6 +309,12 @@ public enum TransformFunctionType {
 
   public SqlOperandTypeChecker getOperandTypeChecker() {
     return _operandTypeChecker;
+  }
+
+  /// Returns whether the canonicalized function name belongs to the `jsonExtractScalar` family.
+  public static boolean isJsonExtractScalar(String canonicalName) {
+    return canonicalName.equals("jsonextractscalar") || canonicalName.equals("jsonextractscalarfast")
+        || canonicalName.equals("jsonextractscalarfirstmatch") || canonicalName.equals("jsonextractscalarfory");
   }
 
   /// Returns the optional explicit returning type specification.

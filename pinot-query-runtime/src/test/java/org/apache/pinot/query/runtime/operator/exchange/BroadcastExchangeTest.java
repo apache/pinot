@@ -20,12 +20,13 @@ package org.apache.pinot.query.runtime.operator.exchange;
 
 import java.util.List;
 import java.util.PriorityQueue;
-import org.apache.pinot.common.CustomObject;
+import org.apache.pinot.common.request.Literal;
+import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
-import org.apache.pinot.core.common.ObjectSerDeUtils;
 import org.apache.pinot.core.query.aggregation.function.AggregationFunction;
 import org.apache.pinot.core.query.aggregation.function.funnel.FunnelStepEvent;
+import org.apache.pinot.core.query.aggregation.function.funnel.window.FunnelMaxStepAggregationFunction;
 import org.apache.pinot.query.mailbox.SendingMailbox;
 import org.apache.pinot.query.runtime.blocks.BlockSplitter;
 import org.apache.pinot.query.runtime.blocks.MseBlock;
@@ -39,11 +40,7 @@ import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertNotSame;
-import static org.testng.Assert.assertSame;
-import static org.testng.Assert.assertThrows;
-import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.*;
 
 
 public class BroadcastExchangeTest {
@@ -63,9 +60,12 @@ public class BroadcastExchangeTest {
   @BeforeMethod
   public void setUp() {
     _mocks = MockitoAnnotations.openMocks(this);
+    // In-memory mailboxes take blocks whole and hand them to the receiver by reference
     Mockito.when(_mailbox1.isLocal()).thenReturn(true);
     Mockito.when(_mailbox2.isLocal()).thenReturn(true);
-    _aggFunction = mockFunnelAggFunction();
+    Mockito.when(_mailbox1.deliversByReference()).thenReturn(true);
+    Mockito.when(_mailbox2.deliversByReference()).thenReturn(true);
+    _aggFunction = funnelAggFunction();
   }
 
   @AfterMethod
@@ -89,7 +89,7 @@ public class BroadcastExchangeTest {
   // getAggFunctions() is deprecated, but the copy must preserve it for downstream serialization, so assert on it
   @SuppressWarnings("deprecation")
   @Test
-  public void shouldCopyBlocksWithObjectColumnsForAllLocalDestinationsButOne() {
+  public void shouldCopyBlocksWithObjectColumnsForAllByReferenceDestinationsButOne() {
     // Given:
     PriorityQueue<FunnelStepEvent> stepEvents = stepEvents(new FunnelStepEvent(1000L, 0),
         new FunnelStepEvent(2000L, 1));
@@ -124,16 +124,16 @@ public class BroadcastExchangeTest {
   }
 
   @Test
-  public void shouldSendOriginalBlockToRemoteDestinationsBeforeTheLocalOne() {
-    // Given: a remote destination between two local ones
-    SendingMailbox remoteMailbox = Mockito.mock(SendingMailbox.class);
+  public void shouldSendOriginalBlockToOtherDestinationsBeforeTheByReferenceOne() {
+    // Given: a destination that reads the block within send, between two that deliver it by reference
+    SendingMailbox remoteMailbox = remoteMailbox();
     RowHeapDataBlock block = funnelBlock(stepEvents(new FunnelStepEvent(1000L, 0)));
 
     // When:
     route(block, remoteMailbox, _mailbox1, _mailbox2);
 
-    // Then: the remote destination serializes the original, the first local destination receives the original by
-    // reference after all other reads of it, and the extra local destination receives a copy
+    // Then: the remote destination serializes the original, the first by-reference destination receives the original
+    // after all other reads of it, and the extra by-reference destination receives a copy
     assertSame(capturedBlock(remoteMailbox), block);
     assertSame(capturedBlock(_mailbox1), block);
     assertNotSame(capturedBlock(_mailbox2), block);
@@ -144,11 +144,51 @@ public class BroadcastExchangeTest {
   }
 
   @Test
+  public void shouldNotCopyBlocksForSpoolStagesWithoutByReferenceWorkers() {
+    // Given: two receiver stages of a multi-send (spool) node, each fanning out to workers on other servers
+    SendingMailbox remoteMailbox1 = remoteMailbox();
+    SendingMailbox remoteMailbox2 = remoteMailbox();
+    RowHeapDataBlock block = funnelBlock(stepEvents(new FunnelStepEvent(1000L, 0)));
+
+    // When:
+    route(block, spoolStageMailbox(remoteMailbox1), spoolStageMailbox(remoteMailbox2));
+
+    // Then: no copies are made, because every worker of both stages serializes the block
+    Mockito.verify(_aggFunction, Mockito.never()).serializeIntermediateResult(Mockito.any());
+    assertSame(capturedBlock(remoteMailbox1), block);
+    assertSame(capturedBlock(remoteMailbox2), block);
+  }
+
+  @Test
+  public void shouldCopyBlocksForSpoolStagesWithAByReferenceWorker() {
+    // Given: two receiver stages of a multi-send (spool) node. The second one has a worker on this server, next to
+    // a worker on another server
+    SendingMailbox remoteMailbox = remoteMailbox();
+    RowHeapDataBlock block = funnelBlock(stepEvents(new FunnelStepEvent(1000L, 0)));
+
+    // When:
+    route(block, spoolStageMailbox(_mailbox1), spoolStageMailbox(remoteMailbox, _mailbox2));
+
+    // Then: one copy is made, because a single by-reference worker makes the whole stage share the block
+    Mockito.verify(_aggFunction, Mockito.times(1)).serializeIntermediateResult(Mockito.any());
+    assertSame(capturedBlock(_mailbox1), block);
+    MseBlock.Data copiedBlock = capturedBlock(_mailbox2);
+    assertNotSame(copiedBlock, block);
+    // Within that stage the copy is shared again: only one of its workers keeps a reference to it
+    assertSame(capturedBlock(remoteMailbox), copiedBlock);
+    // The original block reaches its receiver last, after every other destination has read it
+    InOrder inOrder = Mockito.inOrder(remoteMailbox, _mailbox2, _mailbox1);
+    inOrder.verify(remoteMailbox).send(Mockito.any(MseBlock.Data.class));
+    inOrder.verify(_mailbox2).send(Mockito.any(MseBlock.Data.class));
+    inOrder.verify(_mailbox1).send(Mockito.any(MseBlock.Data.class));
+  }
+
+  @Test
   @SuppressWarnings("unchecked")
   public void shouldShareBlocksWithObjectColumnsWithRemoteOnlyDestinations() {
     // Given: only remote destinations, which serialize the block instead of delivering it by reference
-    SendingMailbox remoteMailbox1 = Mockito.mock(SendingMailbox.class);
-    SendingMailbox remoteMailbox2 = Mockito.mock(SendingMailbox.class);
+    SendingMailbox remoteMailbox1 = remoteMailbox();
+    SendingMailbox remoteMailbox2 = remoteMailbox();
     RowHeapDataBlock block = funnelBlock(stepEvents(new FunnelStepEvent(1000L, 0)));
 
     // When:
@@ -178,7 +218,7 @@ public class BroadcastExchangeTest {
     // Given: a block with one key column and two OBJECT columns, each backed by its own aggregation function
     DataSchema schema = new DataSchema(new String[]{"key", "funnel1", "funnel2"},
         new ColumnDataType[]{ColumnDataType.STRING, ColumnDataType.OBJECT, ColumnDataType.OBJECT});
-    AggregationFunction otherAggFunction = mockFunnelAggFunction();
+    AggregationFunction otherAggFunction = funnelAggFunction();
     PriorityQueue<FunnelStepEvent> stepEvents1 = stepEvents(new FunnelStepEvent(1000L, 0));
     PriorityQueue<FunnelStepEvent> stepEvents2 = stepEvents(new FunnelStepEvent(2000L, 1));
     RowHeapDataBlock block = new RowHeapDataBlock(List.<Object[]>of(new Object[]{"user0", stepEvents1, stepEvents2}),
@@ -226,18 +266,12 @@ public class BroadcastExchangeTest {
     assertSame(capturedBlock(_mailbox1), block);
   }
 
-  /// Mocks an aggregation function whose intermediate result serde is the funnel step event accumulator serde.
-  @SuppressWarnings({"rawtypes", "unchecked"})
-  private static AggregationFunction mockFunnelAggFunction() {
-    AggregationFunction aggFunction = Mockito.mock(AggregationFunction.class);
-    Mockito.when(aggFunction.serializeIntermediateResult(Mockito.any())).thenAnswer(
-        invocation -> new AggregationFunction.SerializedIntermediateResult(
-            ObjectSerDeUtils.ObjectType.FunnelStepEventAccumulator.getValue(),
-            ObjectSerDeUtils.FUNNEL_STEP_EVENT_ACCUMULATOR_SER_DE.serialize(invocation.getArgument(0))));
-    Mockito.when(aggFunction.deserializeIntermediateResult(Mockito.any())).thenAnswer(
-        invocation -> ObjectSerDeUtils.FUNNEL_STEP_EVENT_ACCUMULATOR_SER_DE.deserialize(
-            ((CustomObject) invocation.getArgument(0)).getBuffer()));
-    return aggFunction;
+  /// Returns a spy on an aggregation function whose intermediate result is a queue of funnel step events.
+  @SuppressWarnings("rawtypes")
+  private static AggregationFunction funnelAggFunction() {
+    return Mockito.spy(new FunnelMaxStepAggregationFunction(List.of(ExpressionContext.forIdentifier("ts"),
+        ExpressionContext.forLiteral(Literal.longValue(1000L)), ExpressionContext.forLiteral(Literal.intValue(2)),
+        ExpressionContext.forIdentifier("step0"), ExpressionContext.forIdentifier("step1")), false));
   }
 
   private static PriorityQueue<FunnelStepEvent> stepEvents(FunnelStepEvent... events) {
@@ -253,6 +287,20 @@ public class BroadcastExchangeTest {
   private static void route(MseBlock.Data block, SendingMailbox... destinations) {
     List<SendingMailbox> destinationList = List.of(destinations);
     new BroadcastExchange(destinationList, BlockSplitter.NO_OP).route(destinationList, block);
+  }
+
+  /// Wraps the mailboxes of one receiver stage the way a multi-send (spool) node does: an inner exchange per stage,
+  /// exposed to the outer exchange as a single sending mailbox.
+  private static SendingMailbox spoolStageMailbox(SendingMailbox... innerMailboxes) {
+    return new BroadcastExchange(List.of(innerMailboxes), BlockSplitter.NO_OP).asSendingMailbox("1");
+  }
+
+  /// A mailbox to a worker on another server. It reads the block within send instead of giving it to the receiver.
+  private static SendingMailbox remoteMailbox() {
+    SendingMailbox mailbox = Mockito.mock(SendingMailbox.class);
+    Mockito.when(mailbox.isLocal()).thenReturn(false);
+    Mockito.when(mailbox.deliversByReference()).thenReturn(false);
+    return mailbox;
   }
 
   private static MseBlock.Data capturedBlock(SendingMailbox mailbox) {

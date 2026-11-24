@@ -21,7 +21,6 @@ package org.apache.pinot.sql.parsers;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableSet;
-import java.io.StringReader;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -38,6 +37,7 @@ import org.apache.calcite.avatica.util.Casing;
 import org.apache.calcite.sql.SqlBasicCall;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlDataTypeSpec;
+import org.apache.calcite.sql.SqlDelete;
 import org.apache.calcite.sql.SqlExplain;
 import org.apache.calcite.sql.SqlIdentifier;
 import org.apache.calcite.sql.SqlJoin;
@@ -55,6 +55,7 @@ import org.apache.calcite.sql.fun.SqlBetweenOperator;
 import org.apache.calcite.sql.fun.SqlCase;
 import org.apache.calcite.sql.fun.SqlLikeOperator;
 import org.apache.calcite.sql.parser.SqlAbstractParserImpl;
+import org.apache.calcite.sql.parser.SqlParserPos;
 import org.apache.calcite.sql.validate.SqlConformanceEnum;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.pinot.common.function.scalar.arithmetic.NegateScalarFunction;
@@ -72,8 +73,10 @@ import org.apache.pinot.common.utils.config.QueryOptionsUtils.SqlOptionsMode;
 import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.segment.spi.AggregationFunctionType;
 import org.apache.pinot.sql.FilterKind;
+import org.apache.pinot.sql.parsers.parser.GrowingCharStream;
 import org.apache.pinot.sql.parsers.parser.SqlInsertFromFile;
 import org.apache.pinot.sql.parsers.parser.SqlParserImpl;
+import org.apache.pinot.sql.parsers.parser.SqlParserImplConstants;
 import org.apache.pinot.sql.parsers.parser.SqlPinotCreateMaterializedView;
 import org.apache.pinot.sql.parsers.parser.SqlPinotCreateTable;
 import org.apache.pinot.sql.parsers.parser.SqlPinotDropMaterializedView;
@@ -82,6 +85,7 @@ import org.apache.pinot.sql.parsers.parser.SqlPinotShowCreateMaterializedView;
 import org.apache.pinot.sql.parsers.parser.SqlPinotShowCreateTable;
 import org.apache.pinot.sql.parsers.parser.SqlPinotShowMaterializedViews;
 import org.apache.pinot.sql.parsers.parser.SqlPinotShowTables;
+import org.apache.pinot.sql.parsers.parser.Token;
 import org.apache.pinot.sql.parsers.rewriter.QueryRewriter;
 import org.apache.pinot.sql.parsers.rewriter.QueryRewriterFactory;
 import org.slf4j.Logger;
@@ -112,8 +116,9 @@ public class CalciteSqlParser {
   //
   // Multiple OPTIONs is also supported by:
   // `OPTION (<k1> = <v1>, <k2> = <v2>, <k3> = <v3>)`
+  // Start at OPTION itself so the unanchored search does not rescan leading whitespace.
   private static final Pattern OPTIONS_REGEX_PATTEN =
-      Pattern.compile("\\s*option\\s*\\(([^)]+)\\)\\s*;?\\s*\\Z", Pattern.CASE_INSENSITIVE);
+      Pattern.compile("option\\s*+\\(([^)]++)\\)\\s*+;?\\s*+\\Z", Pattern.CASE_INSENSITIVE);
 
   public static SqlNodeAndOptions compileToSqlNodeAndOptions(String sql)
       throws SqlCompilationException {
@@ -122,10 +127,23 @@ public class CalciteSqlParser {
     sql = ParserUtils.sanitizeSql(sql);
 
     // extract and remove OPTIONS string
-    List<String> options = List.of();
     SqlOptionsMode legacyOptionSyntaxMode = QueryOptionsUtils.getLegacyOptionSyntaxMode();
+    List<String> options = List.of();
+    // Where the suffix dropped in IGNORE mode sits in the original statement, kept only to fail a DELETE (its options
+    // configure it) without materializing the option text for the statements that discard it
+    String originalSql = sql;
+    int ignoredOptionsStart = -1;
+    int ignoredOptionsEnd = -1;
     if (legacyOptionSyntaxMode == SqlOptionsMode.IGNORE) {
-      sql = removeOptionsFromSql(sql);
+      // IGNORE differs from the other modes: the options are never applied, so a single regex pass both detects and
+      // strips the suffix, which is anchored to the end of the statement and so matches at most once, and the common
+      // no-suffix path pays for one scan without materializing an option list
+      Matcher matcher = OPTIONS_REGEX_PATTEN.matcher(sql);
+      if (matcher.find()) {
+        ignoredOptionsStart = matcher.start(1);
+        ignoredOptionsEnd = matcher.end(1);
+        sql = stripLegacyOptionSuffix(sql, matcher.start());
+      }
     } else {
       options = extractOptionsFromSql(sql);
       if (!options.isEmpty()) {
@@ -137,11 +155,18 @@ public class CalciteSqlParser {
       }
     }
 
-    try (StringReader inStream = new StringReader(sql)) {
-      SqlParserImpl sqlParser = newSqlParser(inStream);
+    try {
+      SqlParserImpl sqlParser = newSqlParser(sql);
       SqlNodeList sqlNodeList = sqlParser.parseSqlStmtList();
+      sqlNodeList = (SqlNodeList) PostgreSqlCastRewriter.rewrite(sqlNodeList);
       // Extract OPTION statements from sql.
       SqlNodeAndOptions sqlNodeAndOptions = extractSqlNodeAndOptions(sqlNodeList);
+      // Dropping a DELETE option (e.g. dryRun) would change its effect
+      if (ignoredOptionsStart >= 0 && sqlNodeAndOptions.getSqlNode() instanceof SqlDelete) {
+        throw new SqlCompilationException("Legacy OPTION(...) options are ignored on this cluster, use "
+            + "'SET <key> = <value>;' statements to configure DELETE: OPTION("
+            + originalSql.substring(ignoredOptionsStart, ignoredOptionsEnd) + ")");
+      }
       // add legacy OPTIONS keyword-based options
       if (!options.isEmpty()) {
         Map<String, String> optionMap = extractOptionsMap(options);
@@ -159,13 +184,112 @@ public class CalciteSqlParser {
     }
   }
 
+  /// Extracts SQL `SET` statements and the legacy `OPTION(...)` suffix without building the executable statement's AST.
+  /// Uses the same lexer and option parser as [#compileToSqlNodeAndOptions(String)], including quoted identifiers,
+  /// literals, comments, and scoped `ALTER SESSION/SYSTEM SET` statements. `SET` options take precedence over `OPTION`.
+  ///
+  /// This is not SQL validation: executable statements and broker query-option policies must still be validated by the
+  /// broker. In particular, successfully extracting options does not mean the SQL is executable.
+  public static Map<String, String> extractQueryOptions(String sql) {
+    sql = ParserUtils.sanitizeSql(sql);
+    List<String> legacyOptions = List.of();
+    Matcher matcher = OPTIONS_REGEX_PATTEN.matcher(sql);
+    if (matcher.find()) {
+      SqlOptionsMode legacyOptionSyntaxMode = QueryOptionsUtils.getLegacyOptionSyntaxMode();
+      if (legacyOptionSyntaxMode != SqlOptionsMode.IGNORE) {
+        legacyOptions = List.of(matcher.group(1));
+        if (legacyOptionSyntaxMode == SqlOptionsMode.REJECT) {
+          throw new SqlCompilationException("Legacy OPTION(...) query options are not allowed on this cluster, use "
+              + "'SET <key> = <value>;' statements instead: " + legacyOptions);
+        }
+      }
+      sql = stripLegacyOptionSuffix(sql, matcher.start());
+    }
+    try {
+      Map<String, String> options = new HashMap<>();
+      SqlParserImpl sqlParser = newSqlParser(sql);
+      SqlParserPos lastSeparator = findLastInternalSeparator(sql);
+      Token token = sqlParser.getToken(1);
+      while (token.kind != SqlParserImplConstants.EOF) {
+        if (token.kind == SqlParserImplConstants.SET || token.kind == SqlParserImplConstants.RESET
+            || (token.kind == SqlParserImplConstants.ALTER
+                && (sqlParser.getToken(2).kind == SqlParserImplConstants.SESSION
+                    || sqlParser.getToken(2).kind == SqlParserImplConstants.SYSTEM)
+                && (sqlParser.getToken(3).kind == SqlParserImplConstants.SET
+                    || sqlParser.getToken(3).kind == SqlParserImplConstants.RESET))) {
+          extractSetOption((SqlSetOption) sqlParser.SqlStmt(), options);
+          token = sqlParser.getToken(1);
+          if (token.kind != SqlParserImplConstants.EOF && token.kind != SqlParserImplConstants.SEMICOLON) {
+            throw new SqlCompilationException("Expected ';' after SET query option");
+          }
+        } else {
+          // Skip the body if no later SET can follow. Otherwise use the lexer to distinguish statement separators
+          // from semicolons in literals and comments.
+          if (token.beginLine > lastSeparator.getLineNum()
+              || (token.beginLine == lastSeparator.getLineNum()
+                  && token.beginColumn > lastSeparator.getColumnNum())) {
+            break;
+          }
+          while (token.kind != SqlParserImplConstants.EOF && token.kind != SqlParserImplConstants.SEMICOLON) {
+            sqlParser.getNextToken();
+            token = sqlParser.getToken(1);
+          }
+        }
+        if (token.kind == SqlParserImplConstants.EOF) {
+          break;
+        }
+        sqlParser.getNextToken();
+        token = sqlParser.getToken(1);
+      }
+      Map<String, String> resolvedOptions = QueryOptionsUtils.resolveCaseInsensitiveOptions(options);
+      if (!legacyOptions.isEmpty()) {
+        QueryOptionsUtils.resolveCaseInsensitiveOptions(extractOptionsMap(legacyOptions))
+            .forEach(resolvedOptions::putIfAbsent);
+      }
+      return resolvedOptions;
+    } catch (Throwable e) {
+      throw new SqlCompilationException(
+          "Caught exception while extracting query options: " + sql + ": " + e.getMessage(), e);
+    }
+  }
+
+  private static SqlParserPos findLastInternalSeparator(String sql) {
+    // A terminal semicolon cannot introduce another statement.
+    int offset = sql.lastIndexOf(';', sql.length() - 2);
+    if (offset < 0) {
+      return SqlParserPos.ZERO;
+    }
+    // Match JavaCC's CR, LF and CRLF line endings. newSqlParser sets the tab size to one.
+    int line = 1;
+    int lineStart = 0;
+    for (int i = 0; i < offset; i++) {
+      char c = sql.charAt(i);
+      if (c == '\n' || (c == '\r' && sql.charAt(i + 1) != '\n')) {
+        line++;
+        lineStart = i + 1;
+      }
+    }
+    return new SqlParserPos(line, offset - lineStart + 1);
+  }
+
+  private static void extractSetOption(SqlSetOption sqlNode, Map<String, String> options) {
+    List<SqlNode> operandList = sqlNode.getOperandList();
+    SqlIdentifier key = (SqlIdentifier) operandList.get(1);
+    SqlLiteral value = (SqlLiteral) operandList.get(2);
+    options.put(key.getSimple(), value.toValue());
+  }
+
   private static SqlNodeAndOptions extractSqlNodeAndOptions(SqlNodeList sqlNodeList) {
     PinotSqlType sqlType = null;
     SqlNode statementNode = null;
     Map<String, String> options = new HashMap<>();
     for (SqlNode sqlNode : sqlNodeList) {
-      if (sqlNode instanceof SqlInsertFromFile) {
-        // extract insert statement (execution statement)
+      if (sqlNode instanceof SqlExplain && ((SqlExplain) sqlNode).getExplicandum() instanceof SqlDelete) {
+        // Otherwise classified as a query, which fails later with a cast error when the DELETE is compiled
+        throw new SqlCompilationException("EXPLAIN is not supported for DELETE");
+      }
+      if (sqlNode instanceof SqlInsertFromFile || sqlNode instanceof SqlDelete) {
+        // extract DML statement (execution statement)
         if (sqlType == null) {
           sqlType = PinotSqlType.DML;
           statementNode = sqlNode;
@@ -191,10 +315,7 @@ public class CalciteSqlParser {
         }
       } else if (sqlNode instanceof SqlSetOption) {
         // extract options, these are non-execution statements
-        List<SqlNode> operandList = ((SqlSetOption) sqlNode).getOperandList();
-        SqlIdentifier key = (SqlIdentifier) operandList.get(1);
-        SqlLiteral value = (SqlLiteral) operandList.get(2);
-        options.put(key.getSimple(), value.toValue());
+        extractSetOption((SqlSetOption) sqlNode, options);
       } else {
         // default extract query statement (execution statement)
         if (sqlType == null) {
@@ -666,18 +787,32 @@ public class CalciteSqlParser {
   /// @throws SqlCompilationException if String is not a valid expression.
   public static Expression compileToExpression(String expression) {
     SqlNode sqlNode;
-    try (StringReader inStream = new StringReader(expression)) {
-      SqlParserImpl sqlParser = newSqlParser(inStream);
+    try {
+      SqlParserImpl sqlParser = newSqlParser(expression);
       sqlNode = sqlParser.parseSqlExpressionEof();
     } catch (Throwable e) {
       throw new SqlCompilationException("Caught exception while parsing expression: " + expression, e);
     }
+    // Outside the try: the rewriter already throws SqlCompilationException, and wrapping it would drop its message.
+    sqlNode = PostgreSqlCastRewriter.rewrite(sqlNode);
     return toExpression(sqlNode);
   }
 
+  /// Compiles an expression that is already parsed, e.g. the condition of a parsed statement, into [Expression].
+  ///
+  /// The node is normalized like the String expression of [#compileToExpression(String)] (PostgreSQL `::` casts are
+  /// rewritten in place, see `PostgreSqlCastRewriter`), so both overloads compile the same SQL into the same
+  /// [Expression]. The rewrite is idempotent, so a node from [#compileToSqlNodeAndOptions] is left unchanged.
+  ///
+  /// @throws SqlCompilationException if the node is not a supported expression.
+  public static Expression compileToExpression(SqlNode sqlNode) {
+    return toExpression(PostgreSqlCastRewriter.rewrite(sqlNode));
+  }
+
   @VisibleForTesting
-  static SqlParserImpl newSqlParser(StringReader inStream) {
-    SqlParserImpl sqlParser = new SqlParserImpl(inStream);
+  static SqlParserImpl newSqlParser(String sql) {
+    // Reads long tokens, e.g. a multi-MB IdSet literal, in linear time
+    SqlParserImpl sqlParser = GrowingCharStream.newParser(sql);
     sqlParser.switchTo(SqlAbstractParserImpl.LexicalState.DQID);
     // TODO: convert to MySQL conformance once we retired most of the un-tested BABEL tokens
     sqlParser.setConformance(SqlConformanceEnum.BABEL);
@@ -868,7 +1003,19 @@ public class CalciteSqlParser {
   @Deprecated
   private static String removeOptionsFromSql(String sql) {
     Matcher matcher = OPTIONS_REGEX_PATTEN.matcher(sql);
-    return matcher.replaceAll("");
+    return matcher.find() ? stripLegacyOptionSuffix(sql, matcher.start()) : sql;
+  }
+
+  private static String stripLegacyOptionSuffix(String sql, int optionStart) {
+    // Preserve the same ASCII whitespace removal as the old leading \s* in the suffix matcher.
+    while (optionStart > 0) {
+      char c = sql.charAt(optionStart - 1);
+      if (c != ' ' && (c < '\t' || c > '\r')) {
+        break;
+      }
+      optionStart--;
+    }
+    return sql.substring(0, optionStart);
   }
 
   @Deprecated
@@ -1267,6 +1414,17 @@ public class CalciteSqlParser {
         }
       } else {
         operands.add(toExpression(childNode));
+      }
+    }
+    if (functionKind == SqlKind.ARRAY_AGG && functionNode.getFunctionQuantifier() != null
+        && "DISTINCT".equals(functionNode.getFunctionQuantifier().toString())) {
+      Expression distinct = RequestUtils.getLiteralExpression(true);
+      int lastIndex = operands.size() - 1;
+      if ((operands.size() == 2 || operands.size() == 3) && operands.get(lastIndex).isSetLiteral()
+          && operands.get(lastIndex).getLiteral().isSetBoolValue()) {
+        operands.set(lastIndex, distinct);
+      } else if (operands.size() == 1 || operands.size() == 2) {
+        operands.add(distinct);
       }
     }
     ParserUtils.validateFunction(canonicalName, operands);

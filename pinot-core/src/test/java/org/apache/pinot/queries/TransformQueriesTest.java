@@ -289,7 +289,7 @@ public class TransformQueriesTest extends BaseQueriesTest {
   }
 
   @Test
-  public void testArrayLiteralQueries() {
+  public void testBasicArrayLiteralQueries() {
     String query = "SELECT ARRAY[1, 2], ARRAY['a', 'b'], ARRAY[TRUE, FALSE], ARRAY[1.5, 2.5] FROM testTable LIMIT 1";
     ResultTable resultTable = getBrokerResponse(query).getResultTable();
     assertEquals(resultTable.getRows().size(), 1);
@@ -307,26 +307,30 @@ public class TransformQueriesTest extends BaseQueriesTest {
 
     assertEquals(dataSchema.getColumnDataType(3), ColumnDataType.DOUBLE_ARRAY);
     assertEquals(row[3], new double[]{1.5, 2.5});
+  }
 
-    // Regression test for array alias
-    query = "SELECT array(1, 2) FROM testTable LIMIT 1";
-    resultTable = getBrokerResponse(query).getResultTable();
+  @Test
+  public void testArrayLiteralAliasQueries() {
+    String query = "SELECT array(1, 2) FROM testTable LIMIT 1";
+    ResultTable resultTable = getBrokerResponse(query).getResultTable();
     assertEquals(resultTable.getRows().size(), 1);
-    row = resultTable.getRows().get(0);
-    dataSchema = resultTable.getDataSchema();
+    Object[] row = resultTable.getRows().get(0);
+    DataSchema dataSchema = resultTable.getDataSchema();
 
     assertEquals(dataSchema.getColumnDataType(0), ColumnDataType.INT_ARRAY);
     assertEquals(row[0], new int[]{1, 2});
+  }
 
-    // Logical array types with CAST (TIMESTAMP, UUID)
-    query = "SELECT ARRAY[CAST('2020-01-01 00:00:00' AS TIMESTAMP), CAST('2020-01-02 00:00:00' AS TIMESTAMP)], "
+  @Test
+  public void testLogicalTypeArrayLiteralQueries() {
+    String query = "SELECT ARRAY[CAST('2020-01-01 00:00:00' AS TIMESTAMP), CAST('2020-01-02 00:00:00' AS TIMESTAMP)], "
         + "ARRAY[CAST('550e8400-e29b-41d4-a716-446655440000' AS UUID)], "
         + "array(CAST('2020-01-01 00:00:00' AS TIMESTAMP)), "
         + "array(CAST('550e8400-e29b-41d4-a716-446655440000' AS UUID)) FROM testTable LIMIT 1";
-    resultTable = getBrokerResponse(query).getResultTable();
+    ResultTable resultTable = getBrokerResponse(query).getResultTable();
     assertEquals(resultTable.getRows().size(), 1);
-    row = resultTable.getRows().get(0);
-    dataSchema = resultTable.getDataSchema();
+    Object[] row = resultTable.getRows().get(0);
+    DataSchema dataSchema = resultTable.getDataSchema();
 
     assertEquals(dataSchema.getColumnDataType(0), ColumnDataType.TIMESTAMP_ARRAY);
     assertEquals(row[0], new String[]{"2020-01-01 00:00:00.0", "2020-01-02 00:00:00.0"});
@@ -339,22 +343,26 @@ public class TransformQueriesTest extends BaseQueriesTest {
 
     assertEquals(dataSchema.getColumnDataType(3), ColumnDataType.UUID_ARRAY);
     assertEquals(row[3], new String[]{"550e8400-e29b-41d4-a716-446655440000"});
+  }
 
-    // Trimmed whitespace in logical array literals
-    query = "SELECT ARRAY[CAST(' 1577865600000 ' AS TIMESTAMP)], "
+  @Test
+  public void testArrayLiteralWhitespaceHandlingQueries() {
+    String query = "SELECT ARRAY[CAST(' 1577865600000 ' AS TIMESTAMP)], "
         + "ARRAY[CAST(' 550e8400-e29b-41d4-a716-446655440000 ' AS UUID)] FROM testTable LIMIT 1";
-    resultTable = getBrokerResponse(query).getResultTable();
+    ResultTable resultTable = getBrokerResponse(query).getResultTable();
     assertEquals(resultTable.getRows().size(), 1);
-    row = resultTable.getRows().get(0);
-    dataSchema = resultTable.getDataSchema();
+    Object[] row = resultTable.getRows().get(0);
+    DataSchema dataSchema = resultTable.getDataSchema();
 
     assertEquals(dataSchema.getColumnDataType(0), ColumnDataType.TIMESTAMP_ARRAY);
     assertEquals(row[0], new String[]{new Timestamp(1577865600000L).toString()});
 
     assertEquals(dataSchema.getColumnDataType(1), ColumnDataType.UUID_ARRAY);
     assertEquals(row[1], new String[]{"550e8400-e29b-41d4-a716-446655440000"});
+  }
 
-    // Reject null elements in array literals
+  @Test
+  public void testArrayLiteralNullRejectionQueries() {
     assertThrows(IllegalArgumentException.class,
         () -> getBrokerResponse("SELECT ARRAY[CAST(NULL AS TIMESTAMP)] FROM testTable LIMIT 1"));
     assertThrows(IllegalArgumentException.class,

@@ -89,7 +89,8 @@ public class MailboxSendOperator extends MultiStageOperator {
   /// 1. One inner exchange is created for each receiver stage, using the method mentioned above and keeping the
   ///    distribution type specified in the [MailboxSendNode].
   /// 2. Then, a single outer broadcast exchange is created to fan out the data to all the inner exchanges. It copies
-  ///    blocks that carry aggregation intermediate results so that no two receiver stages share them.
+  ///    blocks that carry aggregation intermediate results, so that no two receiver stages share them. Stages whose
+  ///    workers all read the block within [SendingMailbox#send(MseBlock.Data)] do not need a copy.
   ///
   /// @see BlockExchange#asSendingMailbox(String)
   private static BlockExchange getBlockExchange(OpChainExecutionContext ctx, MailboxSendNode node,
@@ -164,7 +165,8 @@ public class MailboxSendOperator extends MultiStageOperator {
         MailboxIdUtils.toRoutingInfos(requestId, context.getStageId(), context.getWorkerId(), receiverStageId,
             mailboxInfos);
     List<SendingMailbox> sendingMailboxes = routingInfos.stream()
-        .map(v -> mailboxService.getSendingMailbox(v.getHostname(), v.getPort(), v.getMailboxId(), deadlineMs, statMap))
+        .map(v -> mailboxService.getSendingMailbox(v.getHostname(), v.getPort(), v.getReceiverInstanceIdHash(),
+            v.getMailboxId(), deadlineMs, statMap))
         .collect(Collectors.toList());
     statMap.merge(StatKey.FAN_OUT, sendingMailboxes.size());
     return BlockExchange.getExchange(sendingMailboxes, distributionType, node.getKeys(), splitter,

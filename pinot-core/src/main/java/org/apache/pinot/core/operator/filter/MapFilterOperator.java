@@ -31,6 +31,7 @@ import org.apache.pinot.common.request.context.predicate.NotEqPredicate;
 import org.apache.pinot.common.request.context.predicate.NotInPredicate;
 import org.apache.pinot.common.request.context.predicate.Predicate;
 import org.apache.pinot.common.request.context.predicate.RangePredicate;
+import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.core.common.BlockDocIdSet;
 import org.apache.pinot.core.common.Operator;
 import org.apache.pinot.core.operator.ExplainAttributeBuilder;
@@ -39,6 +40,7 @@ import org.apache.pinot.core.operator.filter.predicate.PredicateEvaluatorProvide
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.datasource.DataSource;
+import org.apache.pinot.segment.spi.datasource.DataSourceMetadata;
 import org.apache.pinot.segment.spi.datasource.OpenStructDataSource;
 import org.apache.pinot.segment.spi.index.IndexService;
 import org.apache.pinot.segment.spi.index.IndexType;
@@ -55,6 +57,9 @@ import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 /// 3. JSON index (JsonMatchFilterOperator)
 /// 4. Expression scan fallback (ExpressionFilterOperator)
 public class MapFilterOperator extends BaseFilterOperator {
+  /// A key's JSON path, in the form an index's configured paths are written in ("$.user_tier").
+  private static final String JSON_PATH_PREFIX = "$.";
+
   private static final String EXPLAIN_NAME = "FILTER_MAP";
 
   private enum DelegateType {
@@ -73,8 +78,8 @@ public class MapFilterOperator extends BaseFilterOperator {
     _predicate = predicate;
 
     List<ExpressionContext> arguments = predicate.getLhs().getFunction().getArguments();
-    if (arguments.size() != 2) {
-      throw new IllegalStateException("Expected two arguments (column name and key name), found: " + arguments.size());
+    if (arguments.size() != 2 && arguments.size() != 3) {
+      throw new IllegalStateException("Expected column, key and optional result type, found: " + arguments.size());
     }
 
     _columnName = arguments.get(0).getIdentifier();
@@ -83,13 +88,14 @@ public class MapFilterOperator extends BaseFilterOperator {
     // Try dispatch paths in priority order
     DataSource columnDs = indexSegment.getDataSourceNullable(_columnName);
 
-    BaseFilterOperator perKey = tryPerKeyIndex(columnDs, queryContext, numDocs);
+    String plannedType = arguments.size() == 3 ? arguments.get(2).getLiteral().getStringValue() : null;
+    BaseFilterOperator perKey = tryPerKeyIndex(columnDs, queryContext, numDocs, plannedType);
     if (perKey != null) {
       _delegate = perKey;
       return;
     }
 
-    JsonMatchFilterOperator jsonOp = tryJsonIndex(columnDs, numDocs);
+    JsonMatchFilterOperator jsonOp = plannedType == null ? tryJsonIndex(columnDs, numDocs) : null;
     if (jsonOp != null) {
       _delegate = jsonOp;
       _delegateType = DelegateType.JSON_MATCH;
@@ -101,12 +107,20 @@ public class MapFilterOperator extends BaseFilterOperator {
   }
 
   @Nullable
-  private BaseFilterOperator tryPerKeyIndex(@Nullable DataSource columnDs, QueryContext queryContext, int numDocs) {
+  private BaseFilterOperator tryPerKeyIndex(@Nullable DataSource columnDs, QueryContext queryContext, int numDocs,
+      @Nullable String plannedType) {
     if (!(columnDs instanceof OpenStructDataSource)) {
       return null;
     }
     OpenStructDataSource osDs = (OpenStructDataSource) columnDs;
     DataSource keyDs = osDs.getDataSource(_keyName);
+    if (plannedType != null) {
+      DataSourceMetadata metadata = keyDs.getDataSourceMetadata();
+      if (!ColumnDataType.fromDataType(metadata.getDataType(), metadata.isSingleValue()).name().equals(plannedType)) {
+        // Per-key indexes compare the segment type. The expression scan converts each key to its planned type first.
+        return null;
+      }
+    }
     // Among unmaterialized keys only a sparse virtual source lacks a dictionary; an absent key folds through its
     // single-entry dictionary, which is cheaper on the per-key path than consulting the blob's JSON index
     if (!osDs.isMaterialized(_keyName) && keyDs.getDictionary() == null) {
@@ -160,11 +174,17 @@ public class MapFilterOperator extends BaseFilterOperator {
   @Nullable
   private BaseFilterOperator trySparseJsonIndex(OpenStructDataSource osDs, DataSource sparseKeyDs,
       QueryContext queryContext, int numDocs) {
-    JsonIndexReader jsonIndex = osDs.getSparseJsonIndex();
-    if (jsonIndex == null) {
+    JsonIndexReader jsonIndex = osDs.getSparseJsonIndex(_keyName);
+    if (jsonIndex == null || !servesKey(jsonIndex)) {
       return null;
     }
     if (sparseKeyDs.getDataSourceMetadata().getDataType().getStoredType() != FieldSpec.DataType.STRING) {
+      return null;
+    }
+    if (!sparseKeyDs.getDataSourceMetadata().isSingleValue()) {
+      // The blob holds a multi-value key as a JSON array, and the index flattens an array element-wise, while
+      // the predicate here names the key itself -- so the postings answer a different question than the scan
+      // over the key's values does. A multi-value key never takes the fast path.
       return null;
     }
     List<String> values;
@@ -244,11 +264,21 @@ public class MapFilterOperator extends BaseFilterOperator {
         jsonIndex = (JsonIndexReader) dataSource.getIndex(compositeIndex.get());
       }
     }
-    if (jsonIndex == null) {
+    if (jsonIndex == null || !servesKey(jsonIndex)) {
       return null;
     }
     FilterContext filterContext = createFilterContext();
     return new JsonMatchFilterOperator(jsonIndex, filterContext, numDocs);
+  }
+
+  /// Whether this index actually holds postings for the key being filtered on.
+  ///
+  /// An index that indexes every path -- the standard JSON index -- always does. One that indexes a configured
+  /// subset answers an unindexed path with an empty bitmap, which is indistinguishable from "no document matches":
+  /// the query returns zero rows and nothing says why. Asking first turns that into a scan, which is slower and
+  /// right.
+  private boolean servesKey(JsonIndexReader jsonIndex) {
+    return jsonIndex.isPathIndexed(JSON_PATH_PREFIX + _keyName);
   }
 
   private FilterContext createFilterContext() {
@@ -265,9 +295,10 @@ public class MapFilterOperator extends BaseFilterOperator {
   }
 
   /// Forwarded so three-valued logic survives the delegation. `NotFilterOperator.getTrues()` reads
-  /// `getFalses()`, and `And`/`OrFilterOperator.getFalses()` read `getNulls()`; leaving these on the
-  /// base implementation would report an absent key's UNKNOWN docs as FALSE, so
-  /// `NOT (col['key'] = v)` would match every doc missing the key.
+  /// `getFalses()`, and `And`/`OrFilterOperator.getNotFalses()` read their children's `getNotFalses()`;
+  /// leaving these on the base implementation would report an absent key's UNKNOWN docs as FALSE, so
+  /// `NOT (col['key'] = v)` would match every doc missing the key. `getNulls()` is forwarded too, so
+  /// that it stays consistent with the other three.
   @Override
   protected BlockDocIdSet getNulls() {
     return _delegate.getNulls();

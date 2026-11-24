@@ -18,6 +18,8 @@
  */
 package org.apache.pinot.core.query.aggregation.function;
 
+import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -25,15 +27,16 @@ import javax.annotation.Nullable;
 import org.apache.pinot.common.CustomObject;
 import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
+import org.apache.pinot.common.utils.RoaringBitmapUnion;
 import org.apache.pinot.common.utils.RoaringBitmapUtils;
 import org.apache.pinot.core.common.BlockValSet;
-import org.apache.pinot.core.common.ObjectSerDeUtils;
 import org.apache.pinot.core.query.aggregation.AggregationResultHolder;
 import org.apache.pinot.core.query.aggregation.ObjectAggregationResultHolder;
 import org.apache.pinot.core.query.aggregation.groupby.GroupByResultHolder;
 import org.apache.pinot.core.query.aggregation.groupby.ObjectGroupByResultHolder;
 import org.apache.pinot.segment.spi.AggregationFunctionType;
 import org.apache.pinot.segment.spi.index.reader.Dictionary;
+import org.apache.pinot.segment.spi.memory.PinotOutputStream;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.roaringbitmap.PeekableIntIterator;
 import org.roaringbitmap.RoaringBitmap;
@@ -43,6 +46,7 @@ import org.roaringbitmap.RoaringBitmap;
 /// multi-value expression using RoaringBitmap. The bitmap stores the actual values for `INT` expression, or hash code
 /// of the values for other data types (values with the same hash code will only be counted once).
 public class DistinctCountBitmapAggregationFunction extends BaseSingleInputAggregationFunction<RoaringBitmap, Integer> {
+  private static final int ROARING_BITMAP_TYPE = 14;
 
   public DistinctCountBitmapAggregationFunction(List<ExpressionContext> arguments, boolean nullHandlingEnabled) {
     this(verifySingleArgument(arguments, "DISTINCT_COUNT_BITMAP"), nullHandlingEnabled);
@@ -78,19 +82,14 @@ public class DistinctCountBitmapAggregationFunction extends BaseSingleInputAggre
       // Logical BYTES is a serialized RoaringBitmap and always uses the single-value representation.
       byte[][] bytesValues = blockValSet.getBytesValuesSV();
       forEachNotNull(length, blockValSet, (from, to) -> {
-        int i = from;
-        RoaringBitmap valueBitmap = aggregationResultHolder.getResult();
-        if (valueBitmap == null) {
-          if (i == to) {
-            return;
-          }
-          // The first bitmap read becomes the accumulator instead of being merged into a fresh one
-          valueBitmap = RoaringBitmapUtils.deserialize(bytesValues[i++]);
-          aggregationResultHolder.setValue(valueBitmap);
+        Object result = aggregationResultHolder.getResult();
+        for (int i = from; i < to; i++) {
+          // The first bitmap read is deserialized straight into the accumulator instead of being merged into a fresh
+          // one; later ones are unioned lazily, and extractAggregationResult() finalizes the accumulator exactly once
+          result = result == null ? RoaringBitmapUtils.deserializeToUnion(bytesValues[i])
+              : addBitmap(result, RoaringBitmapUtils.deserialize(bytesValues[i]));
         }
-        for (; i < to; i++) {
-          valueBitmap.or(RoaringBitmapUtils.deserialize(bytesValues[i]));
-        }
+        aggregationResultHolder.setValue(result);
       });
       return;
     }
@@ -271,14 +270,11 @@ public class DistinctCountBitmapAggregationFunction extends BaseSingleInputAggre
       byte[][] bytesValues = blockValSet.getBytesValuesSV();
       forEachNotNull(length, blockValSet, (from, to) -> {
         for (int i = from; i < to; i++) {
-          RoaringBitmap value = RoaringBitmapUtils.deserialize(bytesValues[i]);
           int groupKey = groupKeyArray[i];
-          RoaringBitmap valueBitmap = groupByResultHolder.getResult(groupKey);
-          if (valueBitmap != null) {
-            valueBitmap.or(value);
-          } else {
-            groupByResultHolder.setValueForKey(groupKey, value);
-          }
+          Object result = groupByResultHolder.getResult(groupKey);
+          groupByResultHolder.setValueForKey(groupKey,
+              result == null ? RoaringBitmapUtils.deserializeToUnion(bytesValues[i])
+                  : addBitmap(result, RoaringBitmapUtils.deserialize(bytesValues[i])));
         }
       });
       return;
@@ -461,12 +457,12 @@ public class DistinctCountBitmapAggregationFunction extends BaseSingleInputAggre
         for (int i = from; i < to; i++) {
           RoaringBitmap value = RoaringBitmapUtils.deserialize(bytesValues[i]);
           for (int groupKey : groupKeysArray[i]) {
-            RoaringBitmap bitmap = groupByResultHolder.getResult(groupKey);
-            if (bitmap != null) {
-              bitmap.or(value);
+            Object result = groupByResultHolder.getResult(groupKey);
+            if (result != null) {
+              groupByResultHolder.setValueForKey(groupKey, addBitmap(result, value));
             } else {
-              // Clone a bitmap for the group
-              groupByResultHolder.setValueForKey(groupKey, value.clone());
+              // Each group owns an independent accumulator: the same input is added to every group of the row
+              groupByResultHolder.setValueForKey(groupKey, addBitmap(new RoaringBitmapUnion(), value));
             }
           }
         }
@@ -661,10 +657,16 @@ public class DistinctCountBitmapAggregationFunction extends BaseSingleInputAggre
     if (result instanceof DictIdsWrapper) {
       // For dictionary-encoded expression, convert dictionary ids to hash code of the values
       return convertToValueBitmap((DictIdsWrapper) result);
-    } else {
-      // For serialized RoaringBitmap and non-dictionary-encoded expression, directly return the value bitmap
-      return (RoaringBitmap) result;
     }
+    if (result instanceof RoaringBitmapUnion) {
+      // Serialized RoaringBitmap expression: finalize the lazy accumulator once and publish the plain bitmap, so
+      // repeated extraction returns the same instance and the union no longer references it
+      RoaringBitmap bitmap = ((RoaringBitmapUnion) result).take();
+      aggregationResultHolder.setValue(bitmap);
+      return bitmap;
+    }
+    // For non-dictionary-encoded expression (or an already published bitmap), directly return the value bitmap
+    return (RoaringBitmap) result;
   }
 
   @Override
@@ -677,10 +679,31 @@ public class DistinctCountBitmapAggregationFunction extends BaseSingleInputAggre
     if (result instanceof DictIdsWrapper) {
       // For dictionary-encoded expression, convert dictionary ids to hash code of the values
       return convertToValueBitmap((DictIdsWrapper) result);
-    } else {
-      // For serialized RoaringBitmap and non-dictionary-encoded expression, directly return the value bitmap
-      return (RoaringBitmap) result;
     }
+    if (result instanceof RoaringBitmapUnion) {
+      // See extractAggregationResult()
+      RoaringBitmap bitmap = ((RoaringBitmapUnion) result).take();
+      groupByResultHolder.setValueForKey(groupKey, bitmap);
+      return bitmap;
+    }
+    // For non-dictionary-encoded expression (or an already published bitmap), directly return the value bitmap
+    return (RoaringBitmap) result;
+  }
+
+  /// Unions a deserialized bitmap into the accumulator of a serialized-bitmap aggregation. The accumulator is a
+  /// [RoaringBitmapUnion] while aggregating; a plain [RoaringBitmap] means the result was already published by
+  /// extraction (no operator aggregates again after extracting today, so this path only keeps a published bitmap
+  /// immutable), in which case a fresh accumulator is started from a copy of it.
+  private static RoaringBitmapUnion addBitmap(Object result, RoaringBitmap input) {
+    RoaringBitmapUnion union;
+    if (result instanceof RoaringBitmapUnion) {
+      union = (RoaringBitmapUnion) result;
+    } else {
+      union = new RoaringBitmapUnion();
+      union.add((RoaringBitmap) result);
+    }
+    union.add(input);
+    return union;
   }
 
   @Override
@@ -695,14 +718,13 @@ public class DistinctCountBitmapAggregationFunction extends BaseSingleInputAggre
   }
 
   @Override
-  public SerializedIntermediateResult serializeIntermediateResult(RoaringBitmap roaringBitmap) {
-    return new SerializedIntermediateResult(ObjectSerDeUtils.ObjectType.RoaringBitmap.getValue(),
-        ObjectSerDeUtils.ROARING_BITMAP_SER_DE.serialize(roaringBitmap));
+  public SerializedResult serializeIntermediateResult(RoaringBitmap roaringBitmap) {
+    return new SerializedBitmap(roaringBitmap);
   }
 
   @Override
   public RoaringBitmap deserializeIntermediateResult(CustomObject customObject) {
-    return ObjectSerDeUtils.ROARING_BITMAP_SER_DE.deserialize(customObject.getBuffer());
+    return RoaringBitmapUtils.deserialize(customObject.getBuffer());
   }
 
   @Override
@@ -830,6 +852,41 @@ public class DistinctCountBitmapAggregationFunction extends BaseSingleInputAggre
     private DictIdsWrapper(Dictionary dictionary) {
       _dictionary = dictionary;
       _dictIdBitmap = new RoaringBitmap();
+    }
+  }
+
+  /// The serialized bitmap, written on demand, so the bitmap must not change until written.
+  private static final class SerializedBitmap implements SerializedResult {
+    private final RoaringBitmap _bitmap;
+
+    SerializedBitmap(RoaringBitmap bitmap) {
+      _bitmap = bitmap;
+    }
+
+    @Override
+    public int getType() {
+      return ROARING_BITMAP_TYPE;
+    }
+
+    @Override
+    public int getSize() {
+      return _bitmap.serializedSizeInBytes();
+    }
+
+    @Override
+    public byte[] getBytes() {
+      return RoaringBitmapUtils.serialize(_bitmap);
+    }
+
+    @Override
+    public void writeTo(ByteBuffer buffer) {
+      RoaringBitmapUtils.serialize(_bitmap, buffer);
+    }
+
+    @Override
+    public void writeTo(PinotOutputStream output)
+        throws IOException {
+      output.write(getBytes());
     }
   }
 }

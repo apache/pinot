@@ -42,6 +42,7 @@ import org.apache.pinot.core.operator.transform.function.ItemTransformFunction;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.segment.local.segment.index.datasource.NullDataSource;
 import org.apache.pinot.segment.local.segment.index.openstruct.FakeStringForwardIndex;
+import org.apache.pinot.segment.local.segment.index.openstruct.ImmutableOpenStructDataSource;
 import org.apache.pinot.segment.local.segment.index.openstruct.OpenStructSparseBlobReader;
 import org.apache.pinot.segment.local.segment.index.openstruct.SparseKeyDataSource;
 import org.apache.pinot.segment.spi.Constants;
@@ -65,6 +66,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.*;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 
 
@@ -164,6 +166,11 @@ public class MapFilterOperatorOpenStructTest {
 
   private static OpenStructDataSource mockSparseSegmentSource(@Nullable List<String> manifest,
       Map<String, FieldSpec> children, String[] blobs) {
+    return mockSparseSegmentSource(manifest, children, blobs, 0);
+  }
+
+  private static OpenStructDataSource mockSparseSegmentSource(@Nullable List<String> manifest,
+      Map<String, FieldSpec> children, String[] blobs, int maxNumValuesPerMVEntry) {
     OpenStructSparseBlobReader blob = new OpenStructSparseBlobReader(
         new FakeStringForwardIndex(blobs), FakeStringForwardIndex.nullVector(blobs), NUM_DOCS);
     OpenStructDataSource osDs = mockOpenStructSource(children);
@@ -178,7 +185,7 @@ public class MapFilterOperatorOpenStructTest {
       if (manifest != null && !manifest.contains(key)) {
         return new NullDataSource(childSpec, NUM_DOCS);
       }
-      return new SparseKeyDataSource(childSpec, blob);
+      return new SparseKeyDataSource(childSpec, blob, maxNumValuesPerMVEntry);
     });
     return osDs;
   }
@@ -226,6 +233,13 @@ public class MapFilterOperatorOpenStructTest {
 
     MapFilterOperator op = new MapFilterOperator(segment, predicate, qc, NUM_DOCS);
     assertTrue(op.toExplainString().contains("delegateTo:per_key_index"));
+
+    // MSE carries the planned type. A matching key can use the same inverted index.
+    ExpressionContext typedItem = ExpressionContext.forFunction(new FunctionContext(FunctionContext.Type.TRANSFORM,
+        ItemTransformFunction.FUNCTION_NAME, List.of(ExpressionContext.forIdentifier(COLUMN),
+        ExpressionContext.forLiteral(DataType.STRING, KEY), ExpressionContext.forLiteral(DataType.STRING, "STRING"))));
+    MapFilterOperator typed = new MapFilterOperator(segment, new EqPredicate(typedItem, "active"), qc, NUM_DOCS);
+    assertTrue(typed.toExplainString().contains("delegateTo:per_key_index"));
   }
 
   /// Absent key on a fully materialized segment with EQ → no doc matches (getTrues returns EOF).
@@ -599,6 +613,8 @@ public class MapFilterOperatorOpenStructTest {
   private static OpenStructDataSource withSparseJsonIndex(OpenStructDataSource osDs,
       JsonIndexReader jsonIndex) {
     when(osDs.getSparseJsonIndex()).thenReturn(jsonIndex);
+    when(osDs.getSparseJsonIndex(anyString())).thenCallRealMethod();
+    when(osDs.hasUnambiguousSparseJsonPath(anyString())).thenCallRealMethod();
     return osDs;
   }
 
@@ -609,6 +625,8 @@ public class MapFilterOperatorOpenStructTest {
     postings.add(0);
     postings.add(4);
     when(jsonIndex.getMatchingDocIds(any(FilterContext.class))).thenReturn(postings);
+    // Mockito answers false for an unstubbed boolean, including an interface default that returns true.
+    when(jsonIndex.isPathIndexed(anyString())).thenReturn(true);
 
     OpenStructDataSource osDs = withSparseJsonIndex(mockSparseSegmentSource(List.of("region"), Map.of()), jsonIndex);
     MapFilterOperator op = new MapFilterOperator(mockSegment(osDs),
@@ -619,11 +637,54 @@ public class MapFilterOperatorOpenStructTest {
   }
 
   @Test
+  public void testSparseJsonIndexScansAmbiguousKeys() {
+    String[] blobs = new String[NUM_DOCS];
+    blobs[0] = "{\"a.b\":{\"c\":\"first\"},\"a\":{\"b.c\":\"second\"},"
+        + "\"x[0]\":\"first\",\"$x\":\"first\",\"x[\":\"first\"}";
+    JsonIndexReader jsonIndex = mock(JsonIndexReader.class);
+    when(jsonIndex.isPathIndexed(anyString())).thenReturn(true);
+    // The JSON index retains the second value where the OPEN_STRUCT reader resolves the first.
+    when(jsonIndex.getMatchingDocIds(any(FilterContext.class))).thenReturn(new MutableRoaringBitmap());
+    OpenStructDataSource osDs = withSparseJsonIndex(mockSparseSegmentSource(null, Map.of(), blobs), jsonIndex);
+
+    for (String key : List.of("a.b.c", "x[0]", "$x", "x[")) {
+      MapFilterOperator op = new MapFilterOperator(mockSegment(osDs),
+          makeEqPredicate(COLUMN, key, "first"), mockQueryContext(), NUM_DOCS);
+      assertEquals(collect(op.getTrues()), List.of(0), key);
+    }
+    verify(jsonIndex, never()).getMatchingDocIds(any(FilterContext.class));
+  }
+
+  @Test
+  public void testSparseJsonIndexUsesNativeDottedString() {
+    String[] blobs = {"{\"device\":\"{}\",\"device.os\":\"linux\",\"tags\":[\"a\",\"b\"],\"tags.$index\":\"custom\"}"};
+    JsonIndexReader jsonIndex = mock(JsonIndexReader.class);
+    when(jsonIndex.isPathIndexed("$.device.os")).thenReturn(true);
+    when(jsonIndex.getMatchingDocIds(any(FilterContext.class))).thenReturn(MutableRoaringBitmap.bitmapOf(0));
+    DataSource sparse = mock(DataSource.class);
+    doReturn(new FakeStringForwardIndex(blobs)).when(sparse).getForwardIndex();
+    when(sparse.getJsonIndex()).thenReturn(jsonIndex);
+    Map<String, DataType> types = Map.of("device", DataType.STRING, "device.os", DataType.STRING,
+        "tags", DataType.STRING, "tags.$index", DataType.STRING);
+    OpenStructDataSource osDs = new ImmutableOpenStructDataSource(
+        new ComplexFieldSpec(COLUMN, DataType.OPEN_STRUCT, true, Map.of()), Map.of(), sparse, blobs.length,
+        List.copyOf(types.keySet()), Map.of("tags", 2), types);
+
+    MapFilterOperator op = new MapFilterOperator(mockSegment(osDs),
+        makeEqPredicate(COLUMN, "device.os", "linux"), mockQueryContext(), blobs.length);
+    assertTrue(op.toExplainString().contains("delegateTo:json_match"));
+    assertEquals(collect(op.getTrues()), List.of(0));
+    assertNull(osDs.getSparseJsonIndex("tags.$index"), "the array index and the literal key share a posting key");
+  }
+
+  @Test
   public void testSparseJsonIndexNotEqComplementsPostings() {
     JsonIndexReader jsonIndex = mock(JsonIndexReader.class);
     MutableRoaringBitmap postings = new MutableRoaringBitmap();
     postings.add(0);
     when(jsonIndex.getMatchingDocIds(any(FilterContext.class))).thenReturn(postings);
+    // Mockito answers false for an unstubbed boolean, including an interface default that returns true.
+    when(jsonIndex.isPathIndexed(anyString())).thenReturn(true);
 
     OpenStructDataSource osDs = withSparseJsonIndex(mockSparseSegmentSource(List.of("region"), Map.of()), jsonIndex);
     MapFilterOperator op = new MapFilterOperator(mockSegment(osDs),
@@ -631,6 +692,24 @@ public class MapFilterOperatorOpenStructTest {
 
     assertTrue(op.toExplainString().contains("delegateTo:json_match"));
     assertEquals(countMatches(op), NUM_DOCS - 1);
+  }
+
+  /// An index that holds postings for only some paths answers an unindexed one with an empty bitmap, which reads
+  /// exactly like "nothing matched". Taking that answer would return zero rows and report no reason, so the key
+  /// has to fall back to the scan instead.
+  @Test
+  public void testSparseJsonIndexIsRefusedForAnUnindexedKey() {
+    JsonIndexReader jsonIndex = mock(JsonIndexReader.class);
+    when(jsonIndex.getMatchingDocIds(any(FilterContext.class))).thenReturn(new MutableRoaringBitmap());
+    when(jsonIndex.isPathIndexed(anyString())).thenReturn(false);
+
+    OpenStructDataSource osDs =
+        withSparseJsonIndex(mockSparseSegmentSource(List.of("region"), Map.of()), jsonIndex);
+    MapFilterOperator op = new MapFilterOperator(mockSegment(osDs),
+        makeEqPredicate(COLUMN, "region", "us"), mockQueryContext(), NUM_DOCS);
+
+    assertFalse(op.toExplainString().contains("delegateTo:json_match"),
+        "an index without postings for this key must not be asked");
   }
 
   @Test
@@ -673,6 +752,29 @@ public class MapFilterOperatorOpenStructTest {
     assertTrue(opD.toExplainString().contains("delegateTo:per_key_index"));
     assertEquals(countMatches(opD), NUM_DOCS);
 
+    verify(jsonIndex, never()).getMatchingDocIds(any(FilterContext.class));
+  }
+
+  /// A multi-value key's values live in the blob as a JSON array, so `key = 'a'` has to compare against each
+  /// element. The scan does; the JSON index, which flattens an array element-wise, answers a different
+  /// question -- so the fast path is refused and the two cannot disagree.
+  @Test
+  public void testSparseMultiValueKeyScansInsteadOfUsingTheJsonIndex() {
+    JsonIndexReader jsonIndex = mock(JsonIndexReader.class);
+    String[] blobs = new String[NUM_DOCS];
+    for (int i = 0; i < NUM_DOCS; i++) {
+      // Every fourth doc holds "a" among its values, the rest of the even docs do not, odd docs lack the key.
+      blobs[i] = i % 2 != 0 ? null : i % 4 == 0 ? "{\"tags\":[\"a\",\"b\"]}" : "{\"tags\":[\"c\"]}";
+    }
+    Map<String, FieldSpec> children = Map.of("tags", new DimensionFieldSpec("tags", DataType.STRING, false));
+    OpenStructDataSource osDs = withSparseJsonIndex(
+        mockSparseSegmentSource(List.of("tags"), children, blobs, 2), jsonIndex);
+
+    MapFilterOperator op = new MapFilterOperator(mockSegment(osDs),
+        makeEqPredicate(COLUMN, "tags", "a"), mockQueryContext(), NUM_DOCS);
+
+    assertTrue(op.toExplainString().contains("delegateTo:per_key_index"));
+    assertEquals(countMatches(op), NUM_DOCS / 4);
     verify(jsonIndex, never()).getMatchingDocIds(any(FilterContext.class));
   }
 }

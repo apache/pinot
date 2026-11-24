@@ -26,6 +26,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import org.apache.pinot.common.function.scalar.DataTypeConversionFunctions;
 import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.request.context.FunctionContext;
 import org.apache.pinot.common.request.context.LiteralContext;
@@ -34,9 +35,7 @@ import org.apache.pinot.core.operator.blocks.ValueBlock;
 import org.apache.pinot.core.operator.transform.TransformResultMetadata;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.utils.BigDecimalUtils;
-import org.apache.pinot.spi.utils.BooleanUtils;
 import org.apache.pinot.spi.utils.BytesUtils;
-import org.apache.pinot.spi.utils.TimestampUtils;
 import org.apache.pinot.spi.utils.UuidUtils;
 import org.roaringbitmap.RoaringBitmap;
 
@@ -246,9 +245,7 @@ public class ArrayLiteralTransformFunction implements TransformFunction {
     }
     List<LiteralContext> contexts = new ArrayList<>(literalContexts.size());
     for (ExpressionContext literalContext : literalContexts) {
-      LiteralContext context = toLiteralContext(literalContext);
-      Preconditions.checkArgument(!context.isNull(), "Null element in array literal is not supported");
-      contexts.add(context);
+      contexts.add(toLiteralContext(literalContext));
     }
     _dataType = contexts.get(0).getType();
     switch (_dataType) {
@@ -393,96 +390,71 @@ public class ArrayLiteralTransformFunction implements TransformFunction {
   }
 
   private static LiteralContext castLiteralContext(LiteralContext source, String targetType) {
-    Preconditions.checkArgument(!source.isNull(), "Null element in array literal is not supported");
     switch (targetType) {
       case "INT":
       case "INTEGER":
         if (source.getType() == DataType.INT) {
           return source;
         }
-        if (source.getType() == DataType.STRING) {
-          return new LiteralContext(DataType.INT, Integer.parseInt(source.getStringValue().trim()));
-        }
-        return new LiteralContext(DataType.INT, source.getIntValue());
+        return new LiteralContext(DataType.INT, DataTypeConversionFunctions.cast(source.getValue(), "INT"));
       case "LONG":
       case "BIGINT":
         if (source.getType() == DataType.LONG) {
           return source;
         }
-        if (source.getType() == DataType.STRING) {
-          return new LiteralContext(DataType.LONG, Long.parseLong(source.getStringValue().trim()));
-        }
-        return new LiteralContext(DataType.LONG, source.getLongValue());
+        return new LiteralContext(DataType.LONG, DataTypeConversionFunctions.cast(source.getValue(), "LONG"));
       case "FLOAT":
         if (source.getType() == DataType.FLOAT) {
           return source;
         }
-        if (source.getType() == DataType.STRING) {
-          return new LiteralContext(DataType.FLOAT, Float.parseFloat(source.getStringValue().trim()));
-        }
-        return new LiteralContext(DataType.FLOAT, source.getFloatValue());
+        return new LiteralContext(DataType.FLOAT, DataTypeConversionFunctions.cast(source.getValue(), "FLOAT"));
       case "DOUBLE":
         if (source.getType() == DataType.DOUBLE) {
           return source;
         }
-        if (source.getType() == DataType.STRING) {
-          return new LiteralContext(DataType.DOUBLE, Double.parseDouble(source.getStringValue().trim()));
-        }
-        return new LiteralContext(DataType.DOUBLE, source.getDoubleValue());
+        return new LiteralContext(DataType.DOUBLE, DataTypeConversionFunctions.cast(source.getValue(), "DOUBLE"));
       case "BIG_DECIMAL":
       case "DECIMAL":
       case "NUMERIC":
         if (source.getType() == DataType.BIG_DECIMAL) {
           return source;
         }
-        if (source.getType() == DataType.STRING) {
-          return new LiteralContext(DataType.BIG_DECIMAL, new BigDecimal(source.getStringValue().trim()));
-        }
-        return new LiteralContext(DataType.BIG_DECIMAL, source.getBigDecimalValue());
+        return new LiteralContext(DataType.BIG_DECIMAL,
+            DataTypeConversionFunctions.cast(source.getValue(), "DECIMAL"));
       case "BOOLEAN":
       case "BOOL":
         if (source.getType() == DataType.BOOLEAN) {
           return source;
         }
-        if (source.getType() == DataType.STRING) {
-          return new LiteralContext(DataType.BOOLEAN, BooleanUtils.toBoolean(source.getStringValue().trim()));
-        }
-        return new LiteralContext(DataType.BOOLEAN, source.getBooleanValue());
+        return new LiteralContext(DataType.BOOLEAN,
+            DataTypeConversionFunctions.cast(source.getValue(), "BOOLEAN"));
       case "TIMESTAMP":
         if (source.getType() == DataType.TIMESTAMP) {
           return source;
         }
-        if (source.getType() == DataType.STRING) {
-          return new LiteralContext(DataType.TIMESTAMP, TimestampUtils.toTimestamp(source.getStringValue().trim()));
-        }
-        return new LiteralContext(DataType.TIMESTAMP, new Timestamp(source.getLongValue()));
+        return new LiteralContext(DataType.TIMESTAMP,
+            DataTypeConversionFunctions.cast(source.getValue(), "TIMESTAMP"));
       case "STRING":
       case "VARCHAR":
         if (source.getType() == DataType.STRING) {
           return source;
         }
-        return new LiteralContext(DataType.STRING, source.getStringValue());
+        return new LiteralContext(DataType.STRING,
+            DataTypeConversionFunctions.cast(source.getValue(), "STRING"));
       case "BYTES":
       case "BINARY":
       case "VARBINARY":
         if (source.getType() == DataType.BYTES) {
           return source;
         }
-        if (source.getType() == DataType.STRING) {
-          return new LiteralContext(DataType.BYTES, BytesUtils.toBytes(source.getStringValue().trim()));
-        }
-        return new LiteralContext(DataType.BYTES, source.getBytesValue());
+        return new LiteralContext(DataType.BYTES,
+            DataTypeConversionFunctions.cast(source.getValue(), "BYTES"));
       case "UUID":
         if (source.getType() == DataType.UUID) {
           return source;
         }
-        if (source.getType() == DataType.STRING) {
-          return new LiteralContext(DataType.UUID, UuidUtils.toUUID(source.getStringValue().trim()));
-        }
-        if (source.getType() == DataType.BYTES) {
-          return new LiteralContext(DataType.UUID, UuidUtils.toUUID(source.getBytesValue()));
-        }
-        throw new IllegalArgumentException("Cannot cast type: " + source.getType() + " to UUID");
+        return new LiteralContext(DataType.UUID,
+            DataTypeConversionFunctions.cast(source.getValue(), "UUID"));
       default:
         throw new IllegalArgumentException("Unsupported cast target type: " + targetType);
     }
@@ -681,49 +653,54 @@ public class ArrayLiteralTransformFunction implements TransformFunction {
     float[][] floatArrayResult = _floatArrayResult;
     if (floatArrayResult == null || floatArrayResult.length < numDocs) {
       floatArrayResult = new float[numDocs][];
-      float[] floatArrayLiteral = _floatArrayLiteral;
-      if (floatArrayLiteral == null) {
-        switch (_dataType) {
-          case INT:
-          case BOOLEAN:
-            floatArrayLiteral = new float[_intArrayLiteral.length];
-            for (int i = 0; i < _intArrayLiteral.length; i++) {
-              floatArrayLiteral[i] = _intArrayLiteral[i];
-            }
-            break;
-          case LONG:
-          case TIMESTAMP:
-            floatArrayLiteral = new float[_longArrayLiteral.length];
-            for (int i = 0; i < _longArrayLiteral.length; i++) {
-              floatArrayLiteral[i] = (float) _longArrayLiteral[i];
-            }
-            break;
-          case DOUBLE:
-            floatArrayLiteral = new float[_doubleArrayLiteral.length];
-            for (int i = 0; i < _doubleArrayLiteral.length; i++) {
-              floatArrayLiteral[i] = (float) _doubleArrayLiteral[i];
-            }
-            break;
-          case BIG_DECIMAL:
-            floatArrayLiteral = new float[_bigDecimalArrayLiteral.length];
-            for (int i = 0; i < _bigDecimalArrayLiteral.length; i++) {
-              floatArrayLiteral[i] = _bigDecimalArrayLiteral[i].floatValue();
-            }
-            break;
-          case STRING:
-            floatArrayLiteral = new float[_stringArrayLiteral.length];
-            for (int i = 0; i < _stringArrayLiteral.length; i++) {
-              floatArrayLiteral[i] = Float.parseFloat(_stringArrayLiteral[i]);
-            }
-            break;
-          default:
-            throw new IllegalStateException("Unable to convert data type: " + _dataType + " to float array");
-        }
-      }
-      Arrays.fill(floatArrayResult, floatArrayLiteral);
+      Arrays.fill(floatArrayResult, getFloatArrayValue());
       _floatArrayResult = floatArrayResult;
     }
     return floatArrayResult;
+  }
+
+  /// Returns the literal with the same float conversion used by the multi-value transform.
+  float[] getFloatArrayValue() {
+    float[] floatArrayLiteral = _floatArrayLiteral;
+    if (floatArrayLiteral == null) {
+      switch (_dataType) {
+        case INT:
+        case BOOLEAN:
+          floatArrayLiteral = new float[_intArrayLiteral.length];
+          for (int i = 0; i < _intArrayLiteral.length; i++) {
+            floatArrayLiteral[i] = _intArrayLiteral[i];
+          }
+          break;
+        case LONG:
+        case TIMESTAMP:
+          floatArrayLiteral = new float[_longArrayLiteral.length];
+          for (int i = 0; i < _longArrayLiteral.length; i++) {
+            floatArrayLiteral[i] = (float) _longArrayLiteral[i];
+          }
+          break;
+        case DOUBLE:
+          floatArrayLiteral = new float[_doubleArrayLiteral.length];
+          for (int i = 0; i < _doubleArrayLiteral.length; i++) {
+            floatArrayLiteral[i] = (float) _doubleArrayLiteral[i];
+          }
+          break;
+        case BIG_DECIMAL:
+          floatArrayLiteral = new float[_bigDecimalArrayLiteral.length];
+          for (int i = 0; i < _bigDecimalArrayLiteral.length; i++) {
+            floatArrayLiteral[i] = _bigDecimalArrayLiteral[i].floatValue();
+          }
+          break;
+        case STRING:
+          floatArrayLiteral = new float[_stringArrayLiteral.length];
+          for (int i = 0; i < _stringArrayLiteral.length; i++) {
+            floatArrayLiteral[i] = Float.parseFloat(_stringArrayLiteral[i]);
+          }
+          break;
+        default:
+          throw new IllegalStateException("Unable to convert data type: " + _dataType + " to float array");
+      }
+    }
+    return floatArrayLiteral;
   }
 
   @Override
@@ -870,7 +847,7 @@ public class ArrayLiteralTransformFunction implements TransformFunction {
           case BOOLEAN:
             stringArrayLiteral = new String[_intArrayLiteral.length];
             for (int i = 0; i < _intArrayLiteral.length; i++) {
-              stringArrayLiteral[i] = Boolean.toString(_intArrayLiteral[i] == 1);
+              stringArrayLiteral[i] = Boolean.toString(_intArrayLiteral[i] != 0);
             }
             break;
           case TIMESTAMP:
