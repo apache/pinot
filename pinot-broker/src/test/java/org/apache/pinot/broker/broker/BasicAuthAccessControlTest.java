@@ -22,6 +22,7 @@ import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.Multimap;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import javax.ws.rs.WebApplicationException;
@@ -40,6 +41,8 @@ public class BasicAuthAccessControlTest {
   private static final String TOKEN_USER = "Basic dXNlcjpzZWNyZXQ"; // user:secret
   private static final String TOKEN_ADMIN = "Basic YWRtaW46dmVyeXNlY3JldA"; // admin:verysecret
 
+  private static final String TOKEN_EXCLUDER = "Basic ZXhjbHVkZXI6ZXhjbHNlY3JldA=="; // excluder:exclsecret
+  private static final String TOKEN_TYPED_DELETER = "Basic dHlwZWREZWxldGVyOnR5cGVkc2VjcmV0";
   private static final String HEADER_AUTHORIZATION = "authorization";
 
   private AccessControl _accessControl;
@@ -49,10 +52,16 @@ public class BasicAuthAccessControlTest {
   @BeforeClass
   public void setup() {
     Map<String, Object> config = new HashMap<>();
-    config.put("principals", "admin,user");
+    config.put("principals", "admin,user,excluder,typedDeleter");
     config.put("principals.admin.password", "verysecret");
     config.put("principals.user.password", "secret");
     config.put("principals.user.tables", "lessImportantStuff,lesserImportantStuff,leastImportantStuff");
+    config.put("principals.user.lessImportantStuff_OFFLINE.rls", "true");
+    config.put("principals.excluder.password", "exclsecret");
+    config.put("principals.excluder.excludeTables", "billing,internal_OFFLINE");
+    config.put("principals.typedDeleter.password", "typedsecret");
+    config.put("principals.typedDeleter.tables", "lessImportantStuff_OFFLINE");
+    config.put("principals.typedDeleter.lessImportantStuff.rls", "true");
 
     _tableNames = new HashSet<>();
     _tableNames.add("lessImportantStuff");
@@ -198,5 +207,28 @@ public class BasicAuthAccessControlTest {
 
     Assert.assertTrue(_accessControl.authorize(identity, request).hasAccess());
     Assert.assertTrue(_accessControl.authorize(identity, _tableNames).hasAccess());
+  }
+
+  @Test
+  public void testLookupAuthorizationUsesBothPolicyNames() {
+    String table = "lessImportantStuff_OFFLINE";
+    HttpRequesterIdentity identity = new HttpRequesterIdentity();
+    Multimap<String, String> headers = ArrayListMultimap.create();
+    identity.setHttpHeaders(headers);
+
+    headers.put(HEADER_AUTHORIZATION, TOKEN_USER);
+    Assert.assertTrue(_accessControl.authorizeLookupTables(identity, Set.of(table)).hasAccess());
+    Assert.assertFalse(_accessControl.authorize(identity, Set.of(table)).hasAccess());
+    Assert.assertTrue(_accessControl.hasLookupTableRowFilters(identity, table));
+
+    headers.replaceValues(HEADER_AUTHORIZATION, List.of(TOKEN_TYPED_DELETER));
+    Assert.assertTrue(_accessControl.authorizeLookupTables(identity, Set.of(table)).hasAccess());
+    Assert.assertTrue(_accessControl.hasLookupTableRowFilters(identity, table));
+
+    headers.replaceValues(HEADER_AUTHORIZATION, List.of(TOKEN_EXCLUDER));
+    Set<String> lookupTables = Set.of("billing_OFFLINE", "internal_OFFLINE", table);
+    Assert.assertEquals(_accessControl.authorizeLookupTables(identity, lookupTables).getFailedTables(),
+        Set.of("billing_OFFLINE", "internal_OFFLINE"));
+    Assert.assertFalse(_accessControl.hasLookupTableRowFilters(identity, table));
   }
 }

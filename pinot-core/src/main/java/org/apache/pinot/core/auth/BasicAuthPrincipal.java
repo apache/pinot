@@ -26,6 +26,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
+import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 
 
 /// Container object for basic auth principal
@@ -72,6 +73,13 @@ public class BasicAuthPrincipal {
 
   public boolean hasTable(String tableName) {
     return isTableIncluded(tableName) && isTableNotExcluded(tableName);
+  }
+
+  /// Checks both grant names for the same physical OFFLINE table. A denial on either name takes precedence.
+  public boolean hasLookupTable(String offlineTableName) {
+    String rawTableName = TableNameBuilder.extractRawTableName(offlineTableName);
+    return (isTableIncluded(offlineTableName) || isTableIncluded(rawTableName))
+        && isTableNotExcluded(offlineTableName) && isTableNotExcluded(rawTableName);
   }
 
   /// Returns whether this principal is scoped to every table, i.e. it carries neither an allow-list nor an

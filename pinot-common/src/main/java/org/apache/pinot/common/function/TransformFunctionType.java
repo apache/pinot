@@ -177,6 +177,7 @@ public enum TransformFunctionType {
       ReturnTypes.cascade(opBinding -> positionalComponentType(opBinding, 2), SqlTypeTransforms.FORCE_NULLABLE),
       OperandTypes.family(List.of(SqlTypeFamily.ARRAY, SqlTypeFamily.ANY, SqlTypeFamily.ARRAY))),
   IN_ID_SET("inIdSet", ReturnTypes.BOOLEAN, OperandTypes.family(SqlTypeFamily.ANY, SqlTypeFamily.CHARACTER)),
+  // Reads another table. Register any new table-reading transform in RequestUtils.CrossTableFunction as well.
   LOOKUP("lookUp"),
   GROOVY("groovy"),
   SCALAR("scalar"),
