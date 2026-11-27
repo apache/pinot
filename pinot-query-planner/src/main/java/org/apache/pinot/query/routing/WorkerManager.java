@@ -1321,13 +1321,17 @@ public class WorkerManager implements LeafStageSegmentFilter {
   ///
   /// A [SegmentsToQuery] holds the optional segments of the worker next to its segments, and the server queries the
   /// optional segments it has loaded, so an override has to filter both lists.
+  ///
+  /// This hook is only called by the V1 worker assignment. The V2 physical optimizer calls
+  /// [#filterTableScanSegments(TableScanMetadata, Map)] instead, so an extension that must apply to both engines
+  /// overrides both.
   protected void filterLeafStageSegments(DispatchablePlanContext context, DispatchablePlanMetadata metadata) {
   }
 
   /// Extension point to filter the leaf-stage segments assigned by the V2 physical optimizer; no-op by default. See
   /// [LeafStageSegmentFilter] for the contract an override must follow.
   @Override
-  public TableScanMetadata filterLeafStageSegments(TableScanMetadata metadata, Map<String, String> queryOptions) {
+  public TableScanMetadata filterTableScanSegments(TableScanMetadata metadata, Map<String, String> queryOptions) {
     return metadata;
   }
 
