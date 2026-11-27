@@ -22,6 +22,7 @@ import it.unimi.dsi.fastutil.booleans.BooleanArrayList;
 import it.unimi.dsi.fastutil.ints.Int2FloatMap;
 import java.io.File;
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -42,6 +43,7 @@ import org.apache.pinot.common.metrics.ServerMetrics;
 import org.apache.pinot.segment.local.segment.index.text.TextIndexConfigBuilder;
 import org.apache.pinot.segment.local.utils.LuceneIndexTestUtils;
 import org.apache.pinot.segment.spi.index.TextIndexConfig;
+import org.apache.pinot.segment.spi.index.reader.TextIndexReader;
 import org.apache.pinot.segment.spi.index.reader.TextScoreStats;
 import org.apache.pinot.spi.config.table.MultiColumnTextIndexConfig;
 import org.apache.pinot.spi.query.QueryThreadContext;
@@ -318,6 +320,67 @@ public class LuceneMutableTextIndexTest {
       assertTrue(scores.get(0) > scores.get(1));
       // Non-matching documents are absent and read as 0
       assertEquals(scores.get(4), 0f);
+
+      // Verify createDocScorer matches getDocScores across multiple blocks
+      TextIndexReader.DocScorer scorer = index.createDocScorer("usb", null, null, 5);
+      double[] block1Out = {99.0, 99.0, 99.0};
+      scorer.scoreDocs(new int[]{0, 2, 4}, 3, block1Out);
+      assertEquals(block1Out, new double[]{scores.get(0), scores.get(2), 0.0});
+
+      double[] block2Out = {99.0, 99.0, 99.0, 99.0};
+      scorer.scoreDocs(new int[]{3, 1, 1, 99}, 4, block2Out);
+      assertEquals(block2Out, new double[]{scores.get(3), scores.get(1), scores.get(1), 0.0});
+
+      // Verify global stats parity through createDocScorer
+      TextScoreStats stats = index.getTextScoreStats("usb", null);
+      TextIndexReader.DocScorer globalScorer = index.createDocScorer("usb", null, stats, 5);
+      double[] globalOut = new double[5];
+      Arrays.fill(globalOut, -1.0);
+      globalScorer.scoreDocs(new int[]{4, 3, 2, 1, 0}, 5, globalOut);
+      for (int i = 0; i < 5; i++) {
+        assertEquals(globalOut[i], (double) scores.get(4 - i), 0.0);
+      }
+    } finally {
+      index.close();
+    }
+  }
+
+  /// A realtime `DocScorer` must preserve a single Lucene searcher snapshot across blocks so that concurrent ingestion
+  /// and searcher refreshes between short blocks (e.g. `STREAMING` restriction pushdown) cannot shift BM25 scores for
+  /// unchanged documents mid-query.
+  @Test
+  public void testCreateDocScorerPreservesSingleSnapshotAcrossRefresh()
+      throws IOException {
+    TextIndexConfig config = new TextIndexConfigBuilder().withUseANDForMultiTermQueries(false).build();
+    RealtimeLuceneTextIndex index = new RealtimeLuceneTextIndex(TEXT_COLUMN_NAME, INDEX_DIR,
+        "table__0__" + SEGMENT_NAME_SUFFIX_COUNTER.getAndIncrement() + "__20240601T1818Z", config);
+    try {
+      index.add("usb charger");
+      index.add("usb charger");
+      index.add("hdmi cable");
+      index.getSearcherManager().maybeRefreshBlocking();
+
+      TextIndexReader.DocScorer scorer = index.createDocScorer("usb", null, null, 3);
+      double[] block1 = {-1.0};
+      scorer.scoreDocs(new int[]{0}, 1, block1);
+      assertTrue(block1[0] > 0.0);
+
+      // Ingest documents that change BM25 corpus statistics and refresh before scoring the second short block
+      for (int i = 0; i < 10; i++) {
+        index.add("hdmi monitor cable adapter dock");
+      }
+      index.add("usb charger");
+      index.getSearcherManager().maybeRefreshBlocking();
+
+      double[] block2 = {-1.0, -1.0, -1.0};
+      scorer.scoreDocs(new int[]{1, 0, 13}, 3, block2);
+      assertEquals(block2[0], block1[0], 0.0, "Identical doc in Block 2 must match Block 1 snapshot score");
+      assertEquals(block2[1], block1[0], 0.0, "Re-scoring Block 1 doc must match Block 1 snapshot score");
+      assertEquals(block2[2], 0.0, 0.0, "Documents ingested past numDocs must not be scored");
+
+      // Confirm the refresh actually changed BM25 scores for a fresh query
+      float postRefreshScore = index.getDocScores("usb", null, 14).get(0);
+      assertNotEquals((double) postRefreshScore, block1[0], "Refresh should have changed live BM25 statistics");
     } finally {
       index.close();
     }
@@ -350,6 +413,60 @@ public class LuceneMutableTextIndexTest {
       TextScoreStats stats = index.getTextScoreStats("title", "usb", null);
       assertEquals(index.getDocScores("title", "usb", null, stats, 5), scores,
           "A segment's own statistics must reproduce its per-segment scores");
+
+      // Verify createDocScorer on multi-column consuming index across multiple blocks
+      TextIndexReader.DocScorer titleScorer = index.createDocScorer("title", "usb", null, null, 5);
+      double[] block1Out = {99.0, 99.0, 99.0};
+      titleScorer.scoreDocs(new int[]{0, 2, 4}, 3, block1Out);
+      assertEquals(block1Out, new double[]{scores.get(0), scores.get(2), 0.0});
+
+      double[] block2Out = {99.0, 99.0, 99.0};
+      titleScorer.scoreDocs(new int[]{3, 1, 4}, 3, block2Out);
+      assertEquals(block2Out, new double[]{scores.get(3), scores.get(1), 0.0});
+
+      Int2FloatMap bodyScores = index.getDocScores("body", "usb", (String) null, 5);
+      TextIndexReader.DocScorer bodyScorer = index.createDocScorer("body", "usb", null, null, 5);
+      double[] bodyOut = {99.0, 99.0};
+      bodyScorer.scoreDocs(new int[]{0, 4}, 2, bodyOut);
+      assertEquals(bodyOut, new double[]{0.0, bodyScores.get(4)});
+    } finally {
+      index.close();
+    }
+  }
+
+  /// Multi-column realtime `DocScorer` counterpart of [#testCreateDocScorerPreservesSingleSnapshotAcrossRefresh].
+  @Test
+  public void testMultiColumnCreateDocScorerPreservesSingleSnapshotAcrossRefresh()
+      throws IOException {
+    MultiColumnRealtimeLuceneTextIndex index = new MultiColumnRealtimeLuceneTextIndex(List.of("title", "body"),
+        new BooleanArrayList(new boolean[]{true, true}), INDEX_DIR,
+        "table__0__" + SEGMENT_NAME_SUFFIX_COUNTER.getAndIncrement() + "__20240601T1818Z",
+        new MultiColumnTextIndexConfig(List.of("title", "body")));
+    try {
+      index.add(List.of("usb charger", "adapter"));
+      index.add(List.of("usb charger", "adapter"));
+      index.add(List.of("hdmi cable", "display"));
+      index.getSearcherManager().maybeRefreshBlocking();
+
+      TextIndexReader.DocScorer scorer = index.createDocScorer("title", "usb", null, null, 3);
+      double[] block1 = {-1.0};
+      scorer.scoreDocs(new int[]{0}, 1, block1);
+      assertTrue(block1[0] > 0.0);
+
+      for (int i = 0; i < 10; i++) {
+        index.add(List.of("hdmi monitor cable adapter dock", "display"));
+      }
+      index.add(List.of("usb charger", "adapter"));
+      index.getSearcherManager().maybeRefreshBlocking();
+
+      double[] block2 = {-1.0, -1.0, -1.0};
+      scorer.scoreDocs(new int[]{1, 0, 13}, 3, block2);
+      assertEquals(block2[0], block1[0], 0.0, "Identical doc in Block 2 must match Block 1 snapshot score");
+      assertEquals(block2[1], block1[0], 0.0, "Re-scoring Block 1 doc must match Block 1 snapshot score");
+      assertEquals(block2[2], 0.0, 0.0, "Documents ingested past numDocs must not be scored");
+
+      float postRefreshScore = index.getDocScores("title", "usb", (String) null, 14).get(0);
+      assertNotEquals((double) postRefreshScore, block1[0], "Refresh should have changed live BM25 statistics");
     } finally {
       index.close();
     }
