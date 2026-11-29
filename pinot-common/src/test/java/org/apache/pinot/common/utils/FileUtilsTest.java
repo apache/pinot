@@ -22,10 +22,19 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
+import java.util.Set;
+import org.mockito.MockedStatic;
 import org.testng.annotations.Test;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.mockStatic;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 
@@ -92,6 +101,70 @@ public class FileUtilsTest {
       assertTrue(Files.isDirectory(root.resolve("empty")));
     } finally {
       org.apache.commons.io.FileUtils.deleteQuietly(root.toFile());
+    }
+  }
+
+  @Test
+  public void testSyncDirectoryRecursivelySyncsEveryEntryBottomUpAndSkipsSymlinks()
+      throws IOException {
+    Path root = Files.createTempDirectory("FileUtilsTest");
+    Path outside = Files.createTempFile("FileUtilsTest-outside", null);
+    try {
+      Path top = Files.writeString(root.resolve("top"), "top");
+      Path a = Files.createDirectory(root.resolve("a"));
+      Path b = Files.createDirectory(a.resolve("b"));
+      Path leaf = Files.writeString(b.resolve("leaf"), "leaf");
+      Path empty = Files.createDirectory(root.resolve("empty"));
+      Path link = root.resolve("link");
+      boolean hasLink;
+      try {
+        Files.createSymbolicLink(link, outside);
+        hasLink = true;
+      } catch (IOException | UnsupportedOperationException e) {
+        // Creating symlinks needs extra privileges on some platforms (e.g. Windows); the rest still applies.
+        hasLink = false;
+      }
+
+      // Record every file and directory sync, in order, while still running the real syncs.
+      List<Path> syncedFiles = new ArrayList<>();
+      List<Path> syncOrder = new ArrayList<>();
+      try (MockedStatic<FileUtils> fileUtils = mockStatic(FileUtils.class, CALLS_REAL_METHODS)) {
+        fileUtils.when(() -> FileUtils.syncFile(any(File.class))).thenAnswer(invocation -> {
+          Path path = invocation.<File>getArgument(0).toPath();
+          syncedFiles.add(path);
+          syncOrder.add(path);
+          return invocation.callRealMethod();
+        });
+        fileUtils.when(() -> FileUtils.syncDirectory(any(File.class))).thenAnswer(invocation -> {
+          syncOrder.add(invocation.<File>getArgument(0).toPath());
+          return invocation.callRealMethod();
+        });
+        FileUtils.syncDirectoryRecursively(root.toFile());
+      }
+
+      // Every regular file is synced; the symlink and its target outside the tree are not.
+      assertEquals(new HashSet<>(syncedFiles), Set.of(top, leaf));
+      if (hasLink) {
+        assertFalse(syncOrder.contains(link));
+        assertFalse(syncOrder.contains(outside));
+      }
+
+      // Every directory is synced exactly once, after every entry inside it, and the root last.
+      List<Path> dirs = List.of(root, a, b, empty);
+      for (Path dir : dirs) {
+        assertEquals(syncOrder.stream().filter(dir::equals).count(), 1L, "Directory synced once: " + dir);
+      }
+      for (Path entry : syncOrder) {
+        if (!entry.equals(root)) {
+          assertTrue(syncOrder.indexOf(entry) < syncOrder.indexOf(entry.getParent()),
+              "Entry: " + entry + " must be synced before its parent directory");
+        }
+      }
+      assertEquals(syncOrder.get(syncOrder.size() - 1), root);
+      assertEquals(syncOrder.size(), 6);
+    } finally {
+      org.apache.commons.io.FileUtils.deleteQuietly(root.toFile());
+      Files.deleteIfExists(outside);
     }
   }
 
