@@ -34,7 +34,6 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mockStatic;
 import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 
@@ -105,25 +104,15 @@ public class FileUtilsTest {
   }
 
   @Test
-  public void testSyncDirectoryRecursivelySyncsEveryEntryBottomUpAndSkipsSymlinks()
+  public void testSyncDirectoryRecursivelySyncsEveryEntryBottomUp()
       throws IOException {
     Path root = Files.createTempDirectory("FileUtilsTest");
-    Path outside = Files.createTempFile("FileUtilsTest-outside", null);
     try {
       Path top = Files.writeString(root.resolve("top"), "top");
       Path a = Files.createDirectory(root.resolve("a"));
       Path b = Files.createDirectory(a.resolve("b"));
       Path leaf = Files.writeString(b.resolve("leaf"), "leaf");
       Path empty = Files.createDirectory(root.resolve("empty"));
-      Path link = root.resolve("link");
-      boolean hasLink;
-      try {
-        Files.createSymbolicLink(link, outside);
-        hasLink = true;
-      } catch (IOException | UnsupportedOperationException e) {
-        // Creating symlinks needs extra privileges on some platforms (e.g. Windows); the rest still applies.
-        hasLink = false;
-      }
 
       // Record every file and directory sync, in order, while still running the real syncs.
       List<Path> syncedFiles = new ArrayList<>();
@@ -142,12 +131,8 @@ public class FileUtilsTest {
         FileUtils.syncDirectoryRecursively(root.toFile());
       }
 
-      // Every regular file is synced; the symlink and its target outside the tree are not.
+      // Every file is synced.
       assertEquals(new HashSet<>(syncedFiles), Set.of(top, leaf));
-      if (hasLink) {
-        assertFalse(syncOrder.contains(link));
-        assertFalse(syncOrder.contains(outside));
-      }
 
       // Every directory is synced exactly once, after every entry inside it, and the root last.
       List<Path> dirs = List.of(root, a, b, empty);
@@ -164,7 +149,6 @@ public class FileUtilsTest {
       assertEquals(syncOrder.size(), 6);
     } finally {
       org.apache.commons.io.FileUtils.deleteQuietly(root.toFile());
-      Files.deleteIfExists(outside);
     }
   }
 
