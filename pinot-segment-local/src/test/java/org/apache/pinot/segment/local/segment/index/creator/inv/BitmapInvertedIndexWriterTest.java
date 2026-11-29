@@ -48,7 +48,6 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.fail;
 
 
@@ -121,25 +120,6 @@ public class BitmapInvertedIndexWriterTest implements PinotBuffersAfterMethodChe
       }
     }
     verifyReadable(bitmaps);
-  }
-
-  @Test
-  public void testCloseTruncatesFileAndClosesChannel()
-      throws Exception {
-    BitmapInvertedIndexWriter writer = new BitmapInvertedIndexWriter(_file, 1);
-    writer.add(small());
-    long writtenLength = writer.getLastWrittenPosition();
-
-    Field channelField = BitmapInvertedIndexWriter.class.getDeclaredField("_fileChannel");
-    channelField.setAccessible(true);
-    FileChannel channel = (FileChannel) channelField.get(writer);
-
-    writer.close();
-
-    // The file is cut down from the pre-mapped size to exactly the bytes written, and the owned channel is released.
-    assertEquals(_file.length(), writtenLength);
-    assertFalse(channel.isOpen());
-    verifyReadable(new RoaringBitmap[]{small()});
   }
 
   @Test

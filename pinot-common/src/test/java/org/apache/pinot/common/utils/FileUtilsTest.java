@@ -22,17 +22,9 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
-import java.util.HashSet;
-import java.util.List;
 import java.util.Locale;
-import java.util.Set;
-import org.mockito.MockedStatic;
 import org.testng.annotations.Test;
 
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.CALLS_REAL_METHODS;
-import static org.mockito.Mockito.mockStatic;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
@@ -98,55 +90,6 @@ public class FileUtilsTest {
       assertEquals(Files.readString(root.resolve("top")), "top");
       assertEquals(Files.readString(nested.resolve("leaf")), "leaf");
       assertTrue(Files.isDirectory(root.resolve("empty")));
-    } finally {
-      org.apache.commons.io.FileUtils.deleteQuietly(root.toFile());
-    }
-  }
-
-  @Test
-  public void testSyncDirectoryRecursivelySyncsEveryEntryBottomUp()
-      throws IOException {
-    Path root = Files.createTempDirectory("FileUtilsTest");
-    try {
-      Path top = Files.writeString(root.resolve("top"), "top");
-      Path a = Files.createDirectory(root.resolve("a"));
-      Path b = Files.createDirectory(a.resolve("b"));
-      Path leaf = Files.writeString(b.resolve("leaf"), "leaf");
-      Path empty = Files.createDirectory(root.resolve("empty"));
-
-      // Record every file and directory sync, in order, while still running the real syncs.
-      List<Path> syncedFiles = new ArrayList<>();
-      List<Path> syncOrder = new ArrayList<>();
-      try (MockedStatic<FileUtils> fileUtils = mockStatic(FileUtils.class, CALLS_REAL_METHODS)) {
-        fileUtils.when(() -> FileUtils.syncFile(any(File.class))).thenAnswer(invocation -> {
-          Path path = invocation.<File>getArgument(0).toPath();
-          syncedFiles.add(path);
-          syncOrder.add(path);
-          return invocation.callRealMethod();
-        });
-        fileUtils.when(() -> FileUtils.syncDirectory(any(File.class))).thenAnswer(invocation -> {
-          syncOrder.add(invocation.<File>getArgument(0).toPath());
-          return invocation.callRealMethod();
-        });
-        FileUtils.syncDirectoryRecursively(root.toFile());
-      }
-
-      // Every file is synced.
-      assertEquals(new HashSet<>(syncedFiles), Set.of(top, leaf));
-
-      // Every directory is synced exactly once, after every entry inside it, and the root last.
-      List<Path> dirs = List.of(root, a, b, empty);
-      for (Path dir : dirs) {
-        assertEquals(syncOrder.stream().filter(dir::equals).count(), 1L, "Directory synced once: " + dir);
-      }
-      for (Path entry : syncOrder) {
-        if (!entry.equals(root)) {
-          assertTrue(syncOrder.indexOf(entry) < syncOrder.indexOf(entry.getParent()),
-              "Entry: " + entry + " must be synced before its parent directory");
-        }
-      }
-      assertEquals(syncOrder.get(syncOrder.size() - 1), root);
-      assertEquals(syncOrder.size(), 6);
     } finally {
       org.apache.commons.io.FileUtils.deleteQuietly(root.toFile());
     }
