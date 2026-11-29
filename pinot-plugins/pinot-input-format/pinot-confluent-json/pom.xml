@@ -40,6 +40,16 @@
       <url>https://packages.confluent.io/maven/</url>
     </repository>
   </repositories>
+  <dependencyManagement>
+    <dependencies>
+      <!-- Override the JSON-java version pulled in by Confluent's Everit dependency (CVE-2026-59171). -->
+      <dependency>
+        <groupId>org.json</groupId>
+        <artifactId>json</artifactId>
+        <version>20260719</version>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
   <dependencies>
     <dependency>
       <groupId>org.apache.pinot</groupId>
