@@ -116,8 +116,10 @@ public class FileUtils {
 
   /// Forces a regular file's contents and metadata to durable storage.
   ///
-  /// This covers data written through any API, including memory mappings that have already been unmapped, because it
-  /// flushes the file's dirty pages in the OS page cache rather than a particular buffer.
+  /// This flushes the file's dirty pages in the OS page cache rather than a particular buffer, so on platforms with a
+  /// unified page cache (Linux, macOS, Windows) it also covers changes made through memory mappings of the file,
+  /// including mappings that have already been unmapped. Java's [FileChannel#force] contract does not guarantee this
+  /// on every platform.
   /// @param file the regular file to sync
   /// @throws IOException if the file cannot be opened or synced
   public static void syncFile(File file)

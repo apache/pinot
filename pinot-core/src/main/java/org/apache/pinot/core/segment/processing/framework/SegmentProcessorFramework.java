@@ -297,7 +297,8 @@ public class SegmentProcessorFramework {
     String fixedSegmentName = _segmentProcessorConfig.getSegmentConfig().getFixedSegmentName();
     SegmentGeneratorConfig generatorConfig = new SegmentGeneratorConfig(tableConfig, schema);
     generatorConfig.setInstanceType(InstanceType.MINION);
-    // The local output is tarred and uploaded (or discarded) and the job is re-run after a crash, so skip the fsync.
+    // The local output is regenerated from unchanged inputs after a crash (minion tasks tar and upload it; the admin
+    // tool simply re-runs), so skip the fsync.
     generatorConfig.setDurableOutput(false);
     generatorConfig.setOutDir(_segmentsOutputDir.getPath());
     Consumer<Object> observer = _segmentProcessorConfig.getProgressObserver();

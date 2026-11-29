@@ -319,7 +319,7 @@ public class VarByteChunkForwardIndexWriterV4 implements VarByteChunkWriter {
         position += transferred;
       }
     } finally {
-      // Always release resources, even if a write or sync failed: close the scratch channel before deleting its file,
+      // Always release resources, even if a write failed: close the scratch channel before deleting its file,
       // and close the compressor (gzip holds native memory).
       try {
         org.apache.pinot.common.utils.FileUtils.close(_dataChannel, _output, _chunkCompressor);

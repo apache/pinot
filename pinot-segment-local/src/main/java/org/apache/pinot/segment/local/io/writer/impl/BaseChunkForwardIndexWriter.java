@@ -109,7 +109,7 @@ public abstract class BaseChunkForwardIndexWriter implements Closeable {
       _header.flip();
       _dataFile.write(_header, 0);
     } finally {
-      // Always release the file handle and the compressor (gzip holds native memory), even if a write or sync failed.
+      // Always release the file handle and the compressor (gzip holds native memory), even if a write failed.
       FileUtils.close(_dataFile, _chunkCompressor);
     }
   }
