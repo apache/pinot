@@ -23,17 +23,15 @@ import java.io.File;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
-import java.nio.MappedByteBuffer;
 import java.nio.channels.FileChannel;
 import java.util.function.Consumer;
-import org.apache.pinot.common.utils.FileUtils;
 import org.apache.pinot.segment.spi.memory.CleanerUtil;
 
 
 public class MmapFileWriter implements Closeable {
 
   private final FileChannel _fileChannel;
-  private final MappedByteBuffer _buffer;
+  private final ByteBuffer _buffer;
 
   public MmapFileWriter(File file, int size)
       throws IOException {
@@ -49,15 +47,12 @@ public class MmapFileWriter implements Closeable {
   public void close()
       throws IOException {
     try {
-      FileUtils.forceMappedBuffers(_buffer);
+      _fileChannel.close();
     } finally {
-      try {
-        FileUtils.syncAndClose(_fileChannel);
-      } finally {
-        if (CleanerUtil.UNMAP_SUPPORTED) {
-          CleanerUtil.BufferCleaner cleaner = CleanerUtil.getCleaner();
-          cleaner.freeBuffer(_buffer);
-        }
+      // Always unmap, even if closing the channel failed
+      if (CleanerUtil.UNMAP_SUPPORTED) {
+        CleanerUtil.BufferCleaner cleaner = CleanerUtil.getCleaner();
+        cleaner.freeBuffer(_buffer);
       }
     }
   }

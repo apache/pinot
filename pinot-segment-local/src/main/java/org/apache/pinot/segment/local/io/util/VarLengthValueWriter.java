@@ -24,9 +24,7 @@ import java.io.File;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
-import java.nio.MappedByteBuffer;
 import java.nio.channels.FileChannel;
-import org.apache.pinot.common.utils.FileUtils;
 import org.apache.pinot.segment.spi.memory.CleanerUtil;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -73,7 +71,7 @@ public class VarLengthValueWriter implements Closeable {
   static final int HEADER_LENGTH = DATA_SECTION_OFFSET_POSITION + Integer.BYTES;
 
   private final FileChannel _fileChannel;
-  private final MappedByteBuffer _offsetBuffer;
+  private final ByteBuffer _offsetBuffer;
   private final ByteBuffer _valueBuffer;
 
   public VarLengthValueWriter(File outputFile, int numValues)
@@ -110,11 +108,12 @@ public class VarLengthValueWriter implements Closeable {
     int fileLength = _valueBuffer.position();
     _offsetBuffer.putInt(fileLength);
     try {
-      FileUtils.forceMappedBuffers(_offsetBuffer);
       _fileChannel.truncate(fileLength);
     } finally {
+      // Always release the channel and the mapping, even if truncate failed. Durability of the final segment output is
+      // handled once at the end of the segment build, not per writer.
       try {
-        FileUtils.syncAndClose(_fileChannel);
+        _fileChannel.close();
       } finally {
         if (CleanerUtil.UNMAP_SUPPORTED) {
           CleanerUtil.BufferCleaner cleaner = CleanerUtil.getCleaner();

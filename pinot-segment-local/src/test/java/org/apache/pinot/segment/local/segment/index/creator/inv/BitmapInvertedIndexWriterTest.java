@@ -44,9 +44,11 @@ import org.testng.annotations.BeforeTest;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import static org.mockito.Mockito.anyBoolean;
 import static org.mockito.Mockito.anyLong;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
@@ -125,7 +127,7 @@ public class BitmapInvertedIndexWriterTest implements PinotBuffersAfterMethodChe
   }
 
   @Test
-  public void testCloseForcesChannelBeforeClosing()
+  public void testCloseTruncatesAndClosesWithoutSyncing()
       throws Exception {
     BitmapInvertedIndexWriter writer = new BitmapInvertedIndexWriter(_file, 1);
     writer.add(small());
@@ -138,14 +140,15 @@ public class BitmapInvertedIndexWriterTest implements PinotBuffersAfterMethodChe
 
     writer.close();
 
+    // Durability is handled once for the finished segment directory, not per writer.
     InOrder order = inOrder(spyChannel);
     order.verify(spyChannel).truncate(anyLong());
-    order.verify(spyChannel).force(true);
     order.verify(spyChannel).close();
+    verify(spyChannel, never()).force(anyBoolean());
   }
 
   @Test
-  public void testCloseAlwaysClosesChannelEvenIfForceFails()
+  public void testCloseAlwaysClosesChannelEvenIfTruncateFails()
       throws Exception {
     BitmapInvertedIndexWriter writer = new BitmapInvertedIndexWriter(_file, 1);
     writer.add(small());
@@ -154,17 +157,17 @@ public class BitmapInvertedIndexWriterTest implements PinotBuffersAfterMethodChe
     channelField.setAccessible(true);
     FileChannel realChannel = (FileChannel) channelField.get(writer);
     FileChannel spyChannel = spy(realChannel);
-    doThrow(new IOException("force failed")).when(spyChannel).force(true);
+    doThrow(new IOException("truncate failed")).when(spyChannel).truncate(anyLong());
     channelField.set(writer, spyChannel);
 
     try {
       writer.close();
       fail("Expected IOException");
     } catch (IOException e) {
-      assertEquals(e.getMessage(), "force failed");
+      assertEquals(e.getMessage(), "truncate failed");
     }
 
-    // The channel must still be closed even though force() failed, so the fd isn't leaked.
+    // The channel must still be closed even though truncate() failed, so the fd isn't leaked.
     verify(spyChannel).close();
   }
 

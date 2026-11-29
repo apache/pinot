@@ -25,7 +25,7 @@ import java.io.File;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.math.BigDecimal;
-import java.nio.MappedByteBuffer;
+import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.StandardOpenOption;
@@ -60,7 +60,7 @@ public class CLPForwardIndexCreatorV1 implements CompressionStatsTrackingForward
   private final int _numDocs;
   private final File _intermediateFilesDir;
   private final FileChannel _dataFile;
-  private final MappedByteBuffer _fileBuffer;
+  private final ByteBuffer _fileBuffer;
   private final EncodedMessage _clpEncodedMessage;
   private final MessageEncoder _clpMessageEncoder;
   private final StringColumnPreIndexStatsCollector.CLPStats _clpStats;
@@ -283,13 +283,9 @@ public class CLPForwardIndexCreatorV1 implements CompressionStatsTrackingForward
   public void close()
       throws IOException {
     try {
-      try {
-        org.apache.pinot.common.utils.FileUtils.forceMappedBuffers(_fileBuffer);
-      } finally {
-        org.apache.pinot.common.utils.FileUtils.syncAndClose(_dataFile);
-      }
+      _dataFile.close();
     } finally {
-      // Delete all temp files, even if the final sync failed
+      // Delete all temp files, even if closing the data file failed
       FileUtils.deleteQuietly(_intermediateFilesDir);
     }
   }

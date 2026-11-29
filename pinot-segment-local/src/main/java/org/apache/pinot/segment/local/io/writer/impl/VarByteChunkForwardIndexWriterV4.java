@@ -318,8 +318,6 @@ public class VarByteChunkForwardIndexWriterV4 implements VarByteChunkWriter {
         total -= transferred;
         position += transferred;
       }
-      // _dataChannel is a scratch working file deleted below, so only _output needs forcing. Only sync on success.
-      _output.getChannel().force(true);
     } finally {
       // Always release resources, even if a write or sync failed: close the scratch channel before deleting its file,
       // and close the compressor (gzip holds native memory).

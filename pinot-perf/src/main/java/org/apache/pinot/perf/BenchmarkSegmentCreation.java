@@ -57,7 +57,9 @@ import org.openjdk.jmh.runner.options.OptionsBuilder;
 /// Measures end-to-end offline segment creation (index writers, v3 conversion, metadata) with a mix of index types
 /// typical of a real table: dictionary-encoded dimensions with inverted and range indexes, raw (no-dictionary) metrics
 /// and strings, and a JSON index. Each invocation builds one segment into a fresh directory, so the score includes
-/// every per-file close/sync the writers perform. The `b`/`kb`/`mb` counters report the final segment size on disk.
+/// every file close and, when `_durableOutput` is true, the single fsync of the finished segment directory at the end
+/// of the build. Comparing `_durableOutput` true vs false isolates the cost of that sync. The `b`/`kb`/`mb` counters
+/// report the final segment size on disk.
 ///
 /// Rows are generated on the fly from a fixed seed (identical on every pass and every invocation), so memory stays flat
 /// regardless of `_numRows`; row generation is part of the measured time for both baseline and candidate builds.
@@ -130,6 +132,9 @@ public class BenchmarkSegmentCreation {
   @Param({"64", "512"})
   int _rawPayloadLength;
 
+  @Param({"true", "false"})
+  boolean _durableOutput;
+
   private File _outDir;
 
   @Setup(Level.Iteration)
@@ -154,6 +159,7 @@ public class BenchmarkSegmentCreation {
     config.setOutDir(_outDir.getPath());
     config.setTableName(TABLE_NAME);
     config.setSegmentName(TABLE_NAME + "_" + _numRows);
+    config.setDurableOutput(_durableOutput);
     SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
     try (GeneratedRowReader recordReader = new GeneratedRowReader(_numRows, _rawPayloadLength)) {
       driver.init(config, recordReader);

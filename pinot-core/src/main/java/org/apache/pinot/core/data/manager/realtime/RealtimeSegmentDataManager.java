@@ -1411,6 +1411,17 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
       } finally {
         FileUtils.deleteQuietly(tempSegmentFolder);
       }
+      // The segment's files were synced at the end of the build, and the temp folder sits under the table data dir on
+      // the same filesystem, so the move is a rename that keeps them durable. Only the new directory entry in the data
+      // dir still needs syncing, so the segment cannot disappear on a crash after it is committed.
+      try {
+        org.apache.pinot.common.utils.FileUtils.syncDirectory(dataDir);
+      } catch (IOException e) {
+        String errorMessage = "Caught exception while syncing data directory: " + dataDir + " after moving segment: "
+            + _segmentNameStr;
+        reportSegmentBuildFailure(errorMessage, e);
+        throw new SegmentBuildFailureException(errorMessage, e);
+      }
 
       long segmentSizeBytes = FileUtils.sizeOfDirectory(indexDir);
       _serverMetrics.setValueOfTableGauge(_clientId, ServerGauge.LAST_REALTIME_SEGMENT_CREATION_DURATION_SECONDS,

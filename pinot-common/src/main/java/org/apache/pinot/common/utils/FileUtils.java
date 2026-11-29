@@ -21,14 +21,22 @@ package org.apache.pinot.common.utils;
 import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
-import java.nio.MappedByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Arrays;
+import java.util.Locale;
+import javax.annotation.Nullable;
 
 
 public class FileUtils {
+  private static final boolean IS_WINDOWS =
+      System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows");
+
   private FileUtils() {
   }
 
@@ -106,77 +114,67 @@ public class FileUtils {
     close(Arrays.asList(closeables));
   }
 
-  /// Forces each channel's dirty pages to durable storage before closing it. Without this, a write can sit
-  /// unconfirmed in the page cache, and a fault before the OS's own lazy writeback runs can leave bad bytes on
-  /// disk with no error. Every channel is attempted even if an earlier one fails to sync or close, mirroring
-  /// the leak-avoidance behavior of [FileUtils#close].
+  /// Forces a regular file's contents and metadata to durable storage.
   ///
-  /// @param channels one or more writable file channels to sync and close
-  /// @throws IOException the first exception encountered while syncing or closing, with the rest suppressed
-  public static void syncAndClose(FileChannel... channels)
+  /// This covers data written through any API, including memory mappings that have already been unmapped, because it
+  /// flushes the file's dirty pages in the OS page cache rather than a particular buffer.
+  /// @param file the regular file to sync
+  /// @throws IOException if the file cannot be opened or synced
+  public static void syncFile(File file)
       throws IOException {
-    IOException topLevelException = null;
-
-    for (FileChannel channel : channels) {
-      if (channel == null) {
-        continue;
-      }
-      try {
-        if (channel.isOpen()) {
-          channel.force(true);
-        }
-      } catch (IOException e) {
-        if (topLevelException == null) {
-          topLevelException = e;
-        } else {
-          topLevelException.addSuppressed(e);
-        }
-      }
-      try {
-        channel.close();
-      } catch (IOException e) {
-        if (topLevelException == null) {
-          topLevelException = e;
-        } else {
-          topLevelException.addSuppressed(e);
-        }
-      }
-    }
-
-    if (topLevelException != null) {
-      throw topLevelException;
+    try (FileChannel channel = FileChannel.open(file.toPath(), StandardOpenOption.WRITE)) {
+      channel.force(true);
     }
   }
 
-  /// Forces dirty pages in each writable memory-mapped buffer to durable storage.
+  /// Forces a directory's entries to durable storage, so that files and sub-directories created, renamed or deleted in
+  /// it survive a crash.
   ///
-  /// FileChannel.force() does not guarantee that changes made through a memory-mapped buffer are persisted, so callers
-  /// that write through mappings must force the mappings separately before closing the channel.
-  /// @param buffers one or more writable memory-mapped buffers to force
-  /// @throws IOException if forcing any buffer fails
-  public static void forceMappedBuffers(MappedByteBuffer... buffers)
+  /// Syncing a file makes its contents durable but not its name; the name lives in the parent directory. Java has no
+  /// dedicated API for this, so the directory is opened read-only and forced. Windows does not allow opening a
+  /// directory this way, and NTFS journals directory changes, so failures there are ignored.
+  /// @param dir the directory to sync
+  /// @throws IOException if the directory cannot be synced on a platform that supports directory sync
+  public static void syncDirectory(File dir)
       throws IOException {
-    IOException topLevelException = null;
-
-    for (MappedByteBuffer buffer : buffers) {
-      if (buffer == null) {
-        continue;
+    try (FileChannel channel = FileChannel.open(dir.toPath(), StandardOpenOption.READ)) {
+      channel.force(true);
+    } catch (IOException e) {
+      if (!IS_WINDOWS) {
+        throw new IOException("Failed to fsync directory: " + dir, e);
       }
-      try {
-        buffer.force();
-      } catch (RuntimeException e) {
-        IOException exception = new IOException("Failed to force memory-mapped buffer", e);
-        if (topLevelException == null) {
-          topLevelException = exception;
-        } else {
-          topLevelException.addSuppressed(exception);
+    }
+  }
+
+  /// Makes a whole directory tree durable: syncs every regular file, then every directory bottom-up, so each
+  /// directory is synced after the entries it contains. Symbolic links are not followed.
+  ///
+  /// Not thread-safe with respect to concurrent modification of the tree; callers must ensure the tree is not being
+  /// written while it is synced.
+  /// @param dir the root of the tree to sync
+  /// @throws IOException if any file or directory cannot be synced; the walk stops at the first failure
+  public static void syncDirectoryRecursively(File dir)
+      throws IOException {
+    Files.walkFileTree(dir.toPath(), new SimpleFileVisitor<>() {
+      @Override
+      public FileVisitResult visitFile(Path file, BasicFileAttributes attrs)
+          throws IOException {
+        if (attrs.isRegularFile()) {
+          syncFile(file.toFile());
         }
+        return FileVisitResult.CONTINUE;
       }
-    }
 
-    if (topLevelException != null) {
-      throw topLevelException;
-    }
+      @Override
+      public FileVisitResult postVisitDirectory(Path directory, @Nullable IOException exc)
+          throws IOException {
+        if (exc != null) {
+          throw exc;
+        }
+        syncDirectory(directory.toFile());
+        return FileVisitResult.CONTINUE;
+      }
+    });
   }
 
   /// Concatenates the folderDir and filename and validates that the resulting file path is still within the folderDir.

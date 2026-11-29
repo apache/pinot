@@ -105,10 +105,9 @@ public abstract class BaseChunkForwardIndexWriter implements Closeable {
         writeChunk();
       }
 
-      // Write the header and make the file durable. Only sync on success; a failed write is not worth syncing.
+      // Write the header. Durability of the final segment output is handled once at the end of the segment build.
       _header.flip();
       _dataFile.write(_header, 0);
-      _dataFile.force(true);
     } finally {
       // Always release the file handle and the compressor (gzip holds native memory), even if a write or sync failed.
       FileUtils.close(_dataFile, _chunkCompressor);
