@@ -1385,6 +1385,15 @@ public abstract class BaseTableDataManager implements TableDataManager {
             TierConfigUtils.normalizeTierName(zkMetadata.getTier()));
         ImmutableSegment segment = ImmutableSegmentLoader.load(indexDir, indexLoadingConfig,
             _segmentOperationsThrottlerSet, zkMetadata);
+        // removeBackup() below deletes the only other copy, so make the reloaded (copied or downloaded, possibly
+        // reprocessed or moved to another tier) segment durable first. Sync before addSegment() so nothing else
+        // writes into the directory during the walk.
+        try {
+          syncLoadedSegmentDirectory(segment);
+        } catch (Exception e) {
+          segment.destroy();
+          throw e;
+        }
         addSegment(segment, zkMetadata);
 
         // Remove backup directory to mark the completion of segment reloading.
@@ -1730,6 +1739,21 @@ public abstract class BaseTableDataManager implements TableDataManager {
         "Failed to rename index directory: %s to segment backup directory: %s", indexDir, segmentBackupDir);
   }
 
+  /// Syncs the directory a just-loaded segment was loaded from to durable storage, after this server copied or rewrote
+  /// it (reload, preprocessing, a move to another tier): every file, every directory bottom-up, and the segment
+  /// directory's own entry in its parent. The loaded directory is used rather than the original path because a
+  /// tier-aware loader may have moved the segment. Must be called before the segment is registered, so no other thread
+  /// writes into the directory while it is walked. Segments without a local directory are skipped.
+  private static void syncLoadedSegmentDirectory(ImmutableSegment segment)
+      throws IOException {
+    File loadedDir = segment.getSegmentMetadata().getIndexDir();
+    if (loadedDir == null) {
+      return;
+    }
+    org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(loadedDir);
+    org.apache.pinot.common.utils.FileUtils.syncDirectory(loadedDir.getParentFile());
+  }
+
   /// Remove the backup directory to mark the completion of segment reloading.
   /// First rename then delete is as renaming is an atomic operation, but deleting is not.
   /// When we rename the segment backup directory to segment temporary directory, we know the reload
@@ -1813,6 +1837,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
       // If the segment is still kept by the server, then we can
       // either load it directly if it's still consistent with latest table config and schema;
       // or reprocess it to reflect latest table config and schema before loading.
+      boolean reprocessed = false;
       if (!ImmutableSegmentLoader.needPreprocess(segmentDirectory, indexLoadingConfig)) {
         _logger.info("Segment: {} is consistent with latest table config and schema", segmentName);
       } else {
@@ -1822,8 +1847,18 @@ public abstract class BaseTableDataManager implements TableDataManager {
         closeSegmentDirectoryQuietly(segmentDirectory);
         ImmutableSegmentLoader.preprocess(indexDir, indexLoadingConfig, _segmentOperationsThrottlerSet, zkMetadata);
         segmentDirectory = initSegmentDirectory(segmentName, zkMetadata.getCrc(), indexLoadingConfig, zkMetadata);
+        reprocessed = true;
       }
       ImmutableSegment segment = ImmutableSegmentLoader.load(segmentDirectory, indexLoadingConfig);
+      if (reprocessed) {
+        // Preprocessing rewrote the segment in place, so make it durable before it is registered and served.
+        try {
+          syncLoadedSegmentDirectory(segment);
+        } catch (Exception e) {
+          segment.destroy();
+          throw e;
+        }
+      }
       _logger.info("Loaded existing segment: {} with CRC: {} on tier: {}", segmentName, zkMetadata.getCrc(),
           TierConfigUtils.normalizeTierName(segmentTier));
       return segment;
