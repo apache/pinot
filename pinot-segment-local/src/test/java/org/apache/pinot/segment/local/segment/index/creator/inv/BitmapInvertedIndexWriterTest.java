@@ -33,7 +33,6 @@ import org.apache.pinot.segment.local.PinotBuffersAfterMethodCheckRule;
 import org.apache.pinot.segment.local.segment.creator.impl.inv.BitmapInvertedIndexWriter;
 import org.apache.pinot.segment.local.segment.index.readers.BitmapInvertedIndexReader;
 import org.apache.pinot.segment.spi.memory.PinotDataBuffer;
-import org.mockito.InOrder;
 import org.roaringbitmap.RoaringBitmap;
 import org.roaringbitmap.RoaringBitmapWriter;
 import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
@@ -44,14 +43,12 @@ import org.testng.annotations.BeforeTest;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
-import static org.mockito.Mockito.anyBoolean;
 import static org.mockito.Mockito.anyLong;
 import static org.mockito.Mockito.doThrow;
-import static org.mockito.Mockito.inOrder;
-import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.fail;
 
 
@@ -127,24 +124,22 @@ public class BitmapInvertedIndexWriterTest implements PinotBuffersAfterMethodChe
   }
 
   @Test
-  public void testCloseTruncatesAndClosesWithoutSyncing()
+  public void testCloseTruncatesFileAndClosesChannel()
       throws Exception {
     BitmapInvertedIndexWriter writer = new BitmapInvertedIndexWriter(_file, 1);
     writer.add(small());
+    long writtenLength = writer.getLastWrittenPosition();
 
     Field channelField = BitmapInvertedIndexWriter.class.getDeclaredField("_fileChannel");
     channelField.setAccessible(true);
-    FileChannel realChannel = (FileChannel) channelField.get(writer);
-    FileChannel spyChannel = spy(realChannel);
-    channelField.set(writer, spyChannel);
+    FileChannel channel = (FileChannel) channelField.get(writer);
 
     writer.close();
 
-    // Durability is handled once for the finished segment directory, not per writer.
-    InOrder order = inOrder(spyChannel);
-    order.verify(spyChannel).truncate(anyLong());
-    order.verify(spyChannel).close();
-    verify(spyChannel, never()).force(anyBoolean());
+    // The file is cut down from the pre-mapped size to exactly the bytes written, and the owned channel is released.
+    assertEquals(_file.length(), writtenLength);
+    assertFalse(channel.isOpen());
+    verifyReadable(new RoaringBitmap[]{small()});
   }
 
   @Test
