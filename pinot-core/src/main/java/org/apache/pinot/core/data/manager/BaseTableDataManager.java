@@ -547,6 +547,14 @@ public abstract class BaseTableDataManager implements TableDataManager {
     File indexDir = downloadSegment(zkMetadata);
     ImmutableSegment immutableSegment =
         ImmutableSegmentLoader.load(indexDir, indexLoadingConfig, _segmentOperationsThrottlerSet, zkMetadata);
+    // The untar synced the file contents, but not the directory entries created by the untar and the move into the
+    // data dir; loading may also have reprocessed the segment. Make it durable before it is registered and served.
+    try {
+      syncLoadedSegmentDirectory(immutableSegment);
+    } catch (Exception e) {
+      immutableSegment.destroy();
+      throw e;
+    }
     addSegment(immutableSegment, zkMetadata);
     _logger.info("Downloaded and loaded segment: {} with CRC: {} on tier: {}", segmentName, zkMetadata.getCrc(),
         TierConfigUtils.normalizeTierName(zkMetadata.getTier()));
@@ -1739,11 +1747,11 @@ public abstract class BaseTableDataManager implements TableDataManager {
         "Failed to rename index directory: %s to segment backup directory: %s", indexDir, segmentBackupDir);
   }
 
-  /// Syncs the directory a just-loaded segment was loaded from to durable storage, after this server copied or rewrote
-  /// it (reload, preprocessing, a move to another tier): every file, every directory bottom-up, and the segment
-  /// directory's own entry in its parent. The loaded directory is used rather than the original path because a
-  /// tier-aware loader may have moved the segment. Must be called before the segment is registered, so no other thread
-  /// writes into the directory while it is walked. Segments without a local directory are skipped.
+  /// Syncs the directory a just-loaded segment was loaded from to durable storage, after this server downloaded, copied
+  /// or rewrote it (download, reload, preprocessing, a move to another tier): every file, every directory bottom-up,
+  /// and the segment directory's own entry in its parent. The loaded directory is used rather than the original path
+  /// because a tier-aware loader may have moved the segment. Must be called before the segment is registered, so no
+  /// other thread writes into the directory while it is walked. Segments without a local directory are skipped.
   private static void syncLoadedSegmentDirectory(ImmutableSegment segment)
       throws IOException {
     File loadedDir = segment.getSegmentMetadata().getIndexDir();
