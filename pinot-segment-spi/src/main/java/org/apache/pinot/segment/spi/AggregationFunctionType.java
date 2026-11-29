@@ -20,6 +20,7 @@ package org.apache.pinot.segment.spi;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -359,6 +360,19 @@ public enum AggregationFunctionType {
   @Nullable
   public SqlKind getSqlKind() {
     return _sqlKind;
+  }
+
+  /// Standard SQL aggregate names that Pinot implements under its own name, keyed by canonical function name (lower
+  /// case, no underscores). PostgreSQL, Trino and Calcite all define STDDEV and VARIANCE as the sample variants.
+  private static final Map<String, AggregationFunctionType> STANDARD_SQL_ALIASES =
+      Map.of("stddev", STDDEVSAMP, "variance", VARSAMP);
+
+  /// Returns the aggregation function that a standard SQL alias such as `stddev` stands for, or null when the
+  /// canonical function name is not one of them. Aliases are resolved when a query is compiled, so servers only ever
+  /// receive Pinot's own function names, including servers that predate the alias.
+  @Nullable
+  public static AggregationFunctionType fromStandardSqlAlias(String canonicalFunctionName) {
+    return STANDARD_SQL_ALIASES.get(canonicalFunctionName);
   }
 
   public static boolean isAggregationFunction(String functionName) {
