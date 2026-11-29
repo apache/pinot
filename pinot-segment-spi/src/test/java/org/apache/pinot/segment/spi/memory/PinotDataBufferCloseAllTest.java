@@ -28,10 +28,10 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.fail;
 
 
-public class PinotDataBufferFlushAndCloseTest {
+public class PinotDataBufferCloseAllTest {
 
   @Test
-  public void testFlushAndCloseAggregatesFailures()
+  public void testCloseAllAggregatesFailures()
       throws IOException {
     PinotDataBuffer buffer1 = mock(PinotDataBuffer.class);
     PinotDataBuffer buffer2 = mock(PinotDataBuffer.class);
@@ -39,7 +39,7 @@ public class PinotDataBufferFlushAndCloseTest {
     doThrow(new IOException("close failed")).when(buffer2).close();
 
     try {
-      PinotDataBuffer.flushAndClose(buffer1, buffer2);
+      PinotDataBuffer.closeAll(buffer1, buffer2);
       fail("Expected IOException");
     } catch (IOException e) {
       assertEquals(e.getCause().getMessage(), "flush failed");
@@ -53,18 +53,18 @@ public class PinotDataBufferFlushAndCloseTest {
   }
 
   @Test
-  public void testFlushAndCloseHappyPath()
+  public void testCloseAllHappyPath()
       throws IOException {
     PinotDataBuffer buffer = mock(PinotDataBuffer.class);
-    PinotDataBuffer.flushAndClose(buffer);
+    PinotDataBuffer.closeAll(buffer);
     verify(buffer).close();
   }
 
   @Test
-  public void testFlushAndCloseSkipsNulls()
+  public void testCloseAllSkipsNulls()
       throws IOException {
     PinotDataBuffer buffer = mock(PinotDataBuffer.class);
-    PinotDataBuffer.flushAndClose(null, buffer, null);
+    PinotDataBuffer.closeAll(null, buffer, null);
     verify(buffer).close();
   }
 }

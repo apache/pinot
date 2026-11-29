@@ -97,9 +97,8 @@ class FilePerIndexDirectory extends ColumnIndexDirectory {
   @Override
   public void close()
       throws IOException {
-    for (PinotDataBuffer dataBuffer : _indexBuffers.values()) {
-      dataBuffer.close();
-    }
+    // Attempt every buffer even if one fails, so a single bad buffer does not leave the rest mapped.
+    PinotDataBuffer.closeAll(_indexBuffers.values().toArray(new PinotDataBuffer[0]));
   }
 
   @Override
