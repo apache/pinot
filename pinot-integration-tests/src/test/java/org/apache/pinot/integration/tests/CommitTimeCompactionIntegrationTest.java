@@ -45,8 +45,6 @@ import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
-import static org.apache.pinot.integration.tests.UpsertDedupTestFixtures.GAME_SCORES_COLUMNS;
-import static org.apache.pinot.integration.tests.UpsertDedupTestFixtures.GAME_SCORES_WINNERS;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
 
@@ -115,13 +113,14 @@ public class CommitTimeCompactionIntegrationTest extends BaseClusterIntegrationT
 
     // All three tables serve the latest fixture row per player
     waitForAllDocsLoaded(tables, 90_000L, 10);
-    assertRowsOnTables(GAME_SCORES_COLUMNS, GAME_SCORES_WINNERS, tables);
+    assertRowsOnTables(UpsertDedupTestFixtures.GAME_SCORES_COLUMNS, UpsertDedupTestFixtures.GAME_SCORES_WINNERS,
+        tables);
 
     updateCommitAndValidate(tables, kafkaTopicName,
         List.of("100,Zook-Updated1,counter-strike,1000,1681300000000,false",
             "101,Alice-Updated1,dota,2000,1681300001000,false", "102,Bob-Updated1,cs2,3000,1681300002000,false",
             "100,Zook-Updated2,valorant,1500,1681300003000,false", "101,Alice-Updated2,lol,2500,1681300004000,false"),
-        15, GAME_SCORES_COLUMNS, List.of(
+        15, UpsertDedupTestFixtures.GAME_SCORES_COLUMNS, List.of(
             List.of(100, "Zook-Updated2", "valorant", 1500.0, 1681300003000L, false),
             List.of(101, "Alice-Updated2", "lol", 2500.0, 1681300004000L, false),
             List.of(102, "Bob-Updated1", "cs2", 3000.0, 1681300002000L, false)));
@@ -140,7 +139,8 @@ public class CommitTimeCompactionIntegrationTest extends BaseClusterIntegrationT
         indexingConfig -> indexingConfig.setSortedColumn(List.of("score")));
 
     waitForAllDocsLoaded(tables, 90_000L, 10);
-    assertRowsOnTables(GAME_SCORES_COLUMNS, GAME_SCORES_WINNERS, tables);
+    assertRowsOnTables(UpsertDedupTestFixtures.GAME_SCORES_COLUMNS, UpsertDedupTestFixtures.GAME_SCORES_WINNERS,
+        tables);
 
     // Add more diverse data with different primary keys and varying scores for better sorting validation
     updateCommitAndValidate(tables, kafkaTopicName, List.of("100,Alice Updated,chess,15.5,1681354200000,false",
@@ -148,7 +148,7 @@ public class CommitTimeCompactionIntegrationTest extends BaseClusterIntegrationT
         "103,David New,tennis,12.8,1681354500000,false", "104,Eva New,golf,78.9,1681354600000,false",
         "105,Frank New,soccer,33.1,1681354700000,false", "100,Alice Final,chess,25.7,1681454200000,false",
         "101,Bob Final,poker,91.3,1681454300000,false", "103,David Final,tennis,8.4,1681454400000,false",
-        "104,Eva Final,golf,67.8,1681454500000,false"), 20, GAME_SCORES_COLUMNS, List.of(
+        "104,Eva Final,golf,67.8,1681454500000,false"), 20, UpsertDedupTestFixtures.GAME_SCORES_COLUMNS, List.of(
         List.of(100, "Alice Final", "chess", 25.7, 1681454200000L, false),
         List.of(101, "Bob Final", "poker", 91.3, 1681454300000L, false),
         List.of(102, "Charlie Updated", "chess", 45.2, 1681354400000L, false),
@@ -175,12 +175,13 @@ public class CommitTimeCompactionIntegrationTest extends BaseClusterIntegrationT
         indexingConfig -> indexingConfig.setNoDictionaryColumns(List.of("name", "game")));
 
     waitForAllDocsLoaded(tables, 90_000L, 10);
-    assertRowsOnTables(GAME_SCORES_COLUMNS, GAME_SCORES_WINNERS, tables);
+    assertRowsOnTables(UpsertDedupTestFixtures.GAME_SCORES_COLUMNS, UpsertDedupTestFixtures.GAME_SCORES_WINNERS,
+        tables);
 
     updateCommitAndValidate(tables, kafkaTopicName, List.of("100,Alice Raw,chess,95.5,1681354200000,false",
         "101,Bob Raw,poker,88.0,1681354300000,false", "102,Charlie Raw,chess,82.5,1681354400000,false",
         "100,Alice NoDict,chess,99.5,1681454200000,false", "101,Bob NoDict,poker,91.0,1681454300000,false"), 15,
-        GAME_SCORES_COLUMNS, List.of(
+        UpsertDedupTestFixtures.GAME_SCORES_COLUMNS, List.of(
             List.of(100, "Alice NoDict", "chess", 99.5, 1681454200000L, false),
             List.of(101, "Bob NoDict", "poker", 91.0, 1681454300000L, false),
             List.of(102, "Charlie Raw", "chess", 82.5, 1681354400000L, false)));
@@ -211,7 +212,8 @@ public class CommitTimeCompactionIntegrationTest extends BaseClusterIntegrationT
         "201,Player201Updated,game2,95.0,1681154300000,false,strategy;rts"), kafkaTopicName, 0);
     waitForAllDocsLoaded(tables, 90_000L, 5);
 
-    commitAndValidate(tables, getNumKafkaPartitions(), 5, GAME_SCORES_COLUMNS + ", tags", List.of(
+    commitAndValidate(tables, getNumKafkaPartitions(), 5,
+        UpsertDedupTestFixtures.GAME_SCORES_COLUMNS + ", tags", List.of(
         List.of(200, "Player200Updated", "game1", 90.0, 1681154200000L, false, List.of("action", "fps")),
         List.of(201, "Player201Updated", "game2", 95.0, 1681154300000L, false, List.of("strategy", "rts")),
         List.of(202, "Player202", "game3", 78.0, 1681054400000L, false,
@@ -248,7 +250,7 @@ public class CommitTimeCompactionIntegrationTest extends BaseClusterIntegrationT
     // All three tables serve the merged row per player. Out-of-order fixture rows are not merged, and UNION keeps the
     // values sorted.
     waitForAllDocsLoaded(tables, 90_000L, 10);
-    assertRowsOnTables(GAME_SCORES_COLUMNS, List.of(
+    assertRowsOnTables(UpsertDedupTestFixtures.GAME_SCORES_COLUMNS, List.of(
         List.of(100, "Zook", List.of("counter-strike"), 2050.0, 1681256400000L, false),
         List.of(101, "Suess", List.of("counter-strike"), 12500.2, 1681258290000L, false),
         List.of(102, "Clifford", List.of("counter-strike"), 102.0, 1681036400000L, false)), tables);
@@ -259,7 +261,8 @@ public class CommitTimeCompactionIntegrationTest extends BaseClusterIntegrationT
       updateCommitAndValidate(tables, kafkaTopicName, List.of("100,PartialUpdate1,arcade,1000,1681400000000,false",
           "101,PartialUpdate1,mobile,2000,1681400001000,false", "102,PartialUpdate1,board,3000,1681400002000,false",
           "100,PartialUpdate2,puzzle,1500,1681400003000,false",
-          "101,PartialUpdate2,strategy,2500,1681400004000,false"), 15, GAME_SCORES_COLUMNS, List.of(
+          "101,PartialUpdate2,strategy,2500,1681400004000,false"), 15,
+          UpsertDedupTestFixtures.GAME_SCORES_COLUMNS, List.of(
           List.of(100, "PartialUpdate2", List.of("arcade", "counter-strike", "puzzle"), 1500.0, 1681400003000L,
               false),
           List.of(101, "PartialUpdate2", List.of("counter-strike", "mobile", "strategy"), 2500.0, 1681400004000L,
@@ -301,7 +304,8 @@ public class CommitTimeCompactionIntegrationTest extends BaseClusterIntegrationT
     waitForAllDocsLoaded(tables, 90_000L, 5);
 
     // The push above auto-created the topic with one partition
-    commitAndValidate(tables, 1, 5, GAME_SCORES_COLUMNS + ", regionID, regionName, tags", List.of(
+    commitAndValidate(tables, 1, 5,
+        UpsertDedupTestFixtures.GAME_SCORES_COLUMNS + ", regionID, regionName, tags", List.of(
         List.of(300, "UpdatedName300", "game1", 88.0, 1681154200000L, false, 1003, "Region3", List.of("tag5")),
         List.of(301, "UpdatedName301", "game2", 94.0, 1681154300000L, false, 1002, "Region2",
             List.of("tag3", "tag6")),
@@ -340,7 +344,7 @@ public class CommitTimeCompactionIntegrationTest extends BaseClusterIntegrationT
     assertRowsOnTables(levelColumns, levelAboveTen, levelsAboveTen, tables);
 
     // The push above auto-created the topic with one partition
-    commitAndValidate(tables, 1, 5, GAME_SCORES_COLUMNS + ", userAttributes", List.of(
+    commitAndValidate(tables, 1, 5, UpsertDedupTestFixtures.GAME_SCORES_COLUMNS + ", userAttributes", List.of(
         List.of(400, "Player400Updated", "game1", 90.0, 1681154200000L, false, "{\"level\":12}"),
         List.of(401, "Player401Updated", "game2", 95.0, 1681154300000L, false, "{\"level\":18}"),
         List.of(402, "Player402", "game3", 78.0, 1681054400000L, false, "{\"level\":8}")));
@@ -608,7 +612,8 @@ public class CommitTimeCompactionIntegrationTest extends BaseClusterIntegrationT
         });
 
     waitForAllDocsLoaded(tables, 90_000L, 10);
-    assertRowsOnTables(GAME_SCORES_COLUMNS, GAME_SCORES_WINNERS, tables);
+    assertRowsOnTables(UpsertDedupTestFixtures.GAME_SCORES_COLUMNS, UpsertDedupTestFixtures.GAME_SCORES_WINNERS,
+        tables);
 
     // Updates including deletes of an existing player (101) and of a new player (103)
     pushCsvIntoKafka(List.of("100,Zook-Updated1,counter-strike,1000,1681300000000,false",
@@ -621,16 +626,16 @@ public class CommitTimeCompactionIntegrationTest extends BaseClusterIntegrationT
     List<List<Object>> expectedRows = List.of(
         List.of(100, "Zook-Updated2", "valorant", 1500.0, 1681300003000L, false),
         List.of(102, "Bob-Updated1", "cs2", 3000.0, 1681300002000L, false));
-    assertRowsOnTables(GAME_SCORES_COLUMNS, expectedRows, tables);
+    assertRowsOnTables(UpsertDedupTestFixtures.GAME_SCORES_COLUMNS, expectedRows, tables);
     performCommitAndWait(tables, 90_000L, 4, 2);
-    assertRowsOnTables(GAME_SCORES_COLUMNS, expectedRows, tables);
+    assertRowsOnTables(UpsertDedupTestFixtures.GAME_SCORES_COLUMNS, expectedRows, tables);
 
     // Compaction keeps the latest row of each player, including the delete rows, and drops the rest
     List<List<Object>> expectedRawRows = List.of(expectedRows.get(0),
         List.of(101, "Alice-Updated1", "dota", 2000.0, 1681300001000L, true), expectedRows.get(1),
         List.of(103, "Charlie-New", "chess", 2500.0, 1681300004000L, true));
-    assertRows(rawRowsQuery(GAME_SCORES_COLUMNS, tables[ROW_MAJOR]), expectedRawRows);
-    assertRows(rawRowsQuery(GAME_SCORES_COLUMNS, tables[COLUMN_MAJOR]), expectedRawRows);
+    assertRows(rawRowsQuery(UpsertDedupTestFixtures.GAME_SCORES_COLUMNS, tables[ROW_MAJOR]), expectedRawRows);
+    assertRows(rawRowsQuery(UpsertDedupTestFixtures.GAME_SCORES_COLUMNS, tables[COLUMN_MAJOR]), expectedRawRows);
     assertEquals(getCurrentRawCountStarResult(tables[BASELINE]), 15L,
         "Baseline table without commit-time compaction should keep every ingested row");
 

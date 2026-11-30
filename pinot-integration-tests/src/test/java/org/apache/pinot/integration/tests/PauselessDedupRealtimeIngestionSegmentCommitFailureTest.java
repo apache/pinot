@@ -31,8 +31,6 @@ import org.apache.pinot.spi.stream.StreamConfigProperties;
 import org.apache.pinot.spi.utils.CommonConstants;
 
 import static org.apache.pinot.controller.ControllerConf.ControllerPeriodicTasksConf.DISASTER_RECOVERY_MODE_CONFIG_KEY;
-import static org.apache.pinot.integration.tests.UpsertDedupTestFixtures.DEDUP_PAUSELESS_SURVIVORS;
-import static org.apache.pinot.integration.tests.UpsertDedupTestFixtures.dedupRowsQuery;
 import static org.testng.Assert.assertNotNull;
 
 
@@ -76,8 +74,10 @@ public class PauselessDedupRealtimeIngestionSegmentCommitFailureTest
     waitForAllStreamRecordsConsumed(getNonPauselessTableName(), 120_000L);
     // A replica still in transition receives no queries, so settle first for every replica to answer
     waitForClusterStateSettled(pauselessTableNameWithType, 120_000L);
-    assertRowsFromEveryReplica(dedupRowsQuery(pauselessTableNameWithType), DEDUP_PAUSELESS_SURVIVORS);
-    assertRows(dedupRowsQuery(getNonPauselessTableName()), DEDUP_PAUSELESS_SURVIVORS);
+    assertRowsFromEveryReplica(UpsertDedupTestFixtures.dedupRowsQuery(pauselessTableNameWithType),
+        UpsertDedupTestFixtures.DEDUP_PAUSELESS_SURVIVORS);
+    assertRows(UpsertDedupTestFixtures.dedupRowsQuery(getNonPauselessTableName()),
+        UpsertDedupTestFixtures.DEDUP_PAUSELESS_SURVIVORS);
   }
 
   @Override

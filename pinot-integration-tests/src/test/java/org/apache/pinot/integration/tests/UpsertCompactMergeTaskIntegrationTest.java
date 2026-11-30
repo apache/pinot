@@ -46,8 +46,6 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
 import static org.apache.pinot.core.common.MinionConstants.UpsertCompactMergeTask.MERGED_SEGMENT_NAME_PREFIX;
-import static org.apache.pinot.integration.tests.UpsertDedupTestFixtures.GAME_SCORES_WINNERS;
-import static org.apache.pinot.integration.tests.UpsertDedupTestFixtures.gameScoresRowsQuery;
 import static org.testng.Assert.*;
 
 
@@ -107,7 +105,8 @@ public class UpsertCompactMergeTaskIntegrationTest extends BaseClusterIntegratio
     // Wait for all documents loaded
     TestUtils.waitForCondition(() -> getCurrentRawCountStarResult(getTableName()) == 10, 100L, 600_000L,
         "Failed to load 10 documents", Duration.ofMillis(600_000L / 10));
-    assertRows(gameScoresRowsQuery(getTableName()), GAME_SCORES_WINNERS);
+    assertRows(UpsertDedupTestFixtures.gameScoresRowsQuery(getTableName()),
+        UpsertDedupTestFixtures.GAME_SCORES_WINNERS);
 
     // Create partial upsert table schema
     Schema partialUpsertSchema = createSchema(PARTIAL_UPSERT_TABLE_SCHEMA);
@@ -336,7 +335,8 @@ public class UpsertCompactMergeTaskIntegrationTest extends BaseClusterIntegratio
     // All 10 fixture rows are ingested, and the table serves the latest row per player
     assertEquals(getCurrentRawCountStarResult(getTableName()), 10,
         "Should have all fixture rows in segments");
-    assertRows(gameScoresRowsQuery(getTableName()), GAME_SCORES_WINNERS);
+    assertRows(UpsertDedupTestFixtures.gameScoresRowsQuery(getTableName()),
+        UpsertDedupTestFixtures.GAME_SCORES_WINNERS);
   }
 
   private void verifySegmentsMerged() {
@@ -383,9 +383,9 @@ public class UpsertCompactMergeTaskIntegrationTest extends BaseClusterIntegratio
       throws Exception {
     // Queries see the table while the merged segments replace the originals: check right after the task, and again
     // once every server serves the new assignment
-    assertRows(gameScoresRowsQuery(SCHEMA_NAME), GAME_SCORES_WINNERS);
+    assertRows(UpsertDedupTestFixtures.gameScoresRowsQuery(SCHEMA_NAME), UpsertDedupTestFixtures.GAME_SCORES_WINNERS);
     waitForClusterStateSettled(REALTIME_TABLE_NAME, 600_000L);
-    assertRows(gameScoresRowsQuery(SCHEMA_NAME), GAME_SCORES_WINNERS);
+    assertRows(UpsertDedupTestFixtures.gameScoresRowsQuery(SCHEMA_NAME), UpsertDedupTestFixtures.GAME_SCORES_WINNERS);
   }
 
   private void verifyPartitionHandling() {

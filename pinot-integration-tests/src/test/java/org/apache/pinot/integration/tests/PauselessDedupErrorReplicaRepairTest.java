@@ -44,8 +44,6 @@ import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
-import static org.apache.pinot.integration.tests.UpsertDedupTestFixtures.DEDUP_PAUSELESS_SURVIVORS;
-import static org.apache.pinot.integration.tests.UpsertDedupTestFixtures.dedupRowsQuery;
 import static org.testng.Assert.assertNotNull;
 
 
@@ -186,7 +184,8 @@ public class PauselessDedupErrorReplicaRepairTest extends BaseClusterIntegration
     // Dedup keeps the first row per id, so a replica that has not read the duplicates yet already serves these rows:
     // wait until every replica consumed the whole stream first
     waitForAllStreamRecordsConsumed(getTableName(), 600_000L);
-    assertRowsFromEveryReplica(dedupRowsQuery(getTableName()), DEDUP_PAUSELESS_SURVIVORS);
+    assertRowsFromEveryReplica(UpsertDedupTestFixtures.dedupRowsQuery(getTableName()),
+        UpsertDedupTestFixtures.DEDUP_PAUSELESS_SURVIVORS);
   }
 
   private int getNumErrorReplicasInEV(String realtimeTableName) {

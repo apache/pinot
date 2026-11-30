@@ -52,8 +52,6 @@ import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
-import static org.apache.pinot.integration.tests.UpsertDedupTestFixtures.DEDUP_SURVIVORS;
-import static org.apache.pinot.integration.tests.UpsertDedupTestFixtures.dedupRowsQuery;
 
 
 public class BaseDedupIntegrationTest extends BaseClusterIntegrationTestSet {
@@ -223,7 +221,7 @@ public class BaseDedupIntegrationTest extends BaseClusterIntegrationTestSet {
   @Test
   public void testValues()
       throws Exception {
-    assertRows(dedupRowsQuery(getTableName()), DEDUP_SURVIVORS);
+    assertRows(UpsertDedupTestFixtures.dedupRowsQuery(getTableName()), UpsertDedupTestFixtures.DEDUP_SURVIVORS);
   }
 
   @Test
@@ -238,7 +236,7 @@ public class BaseDedupIntegrationTest extends BaseClusterIntegrationTestSet {
     pushAvroIntoKafka(_avroFiles);
     waitForAllStreamRecordsConsumed(getTableName(), 600_000L);
     waitForClusterStateSettled(TableNameBuilder.REALTIME.tableNameWithType(getTableName()), 600_000L);
-    assertRows(dedupRowsQuery(getTableName()), DEDUP_SURVIVORS);
+    assertRows(UpsertDedupTestFixtures.dedupRowsQuery(getTableName()), UpsertDedupTestFixtures.DEDUP_SURVIVORS);
 
     // The replicated table consumes the same topic, so it must drop the re-pushed rows on every replica too. A
     // subclass that does not create it (see createDedupTableWithReplicas()) skips this check.
@@ -246,7 +244,8 @@ public class BaseDedupIntegrationTest extends BaseClusterIntegrationTestSet {
     if (getHelixResourceManager().hasTable(replicatedTableName)) {
       waitForAllStreamRecordsConsumed(DEDUP_TABLE_WITH_REPLICAS, 600_000L);
       waitForClusterStateSettled(replicatedTableName, 600_000L);
-      assertRowsFromEveryReplica(dedupRowsQuery(DEDUP_TABLE_WITH_REPLICAS), DEDUP_SURVIVORS);
+      assertRowsFromEveryReplica(UpsertDedupTestFixtures.dedupRowsQuery(DEDUP_TABLE_WITH_REPLICAS),
+          UpsertDedupTestFixtures.DEDUP_SURVIVORS);
     }
   }
 
@@ -255,6 +254,7 @@ public class BaseDedupIntegrationTest extends BaseClusterIntegrationTestSet {
   public void testValuesWithReplicas()
       throws Exception {
     // Both replica groups answer, as the setup checks with getServingServerPort()
-    assertRowsFromEveryReplica(dedupRowsQuery(DEDUP_TABLE_WITH_REPLICAS), DEDUP_SURVIVORS);
+    assertRowsFromEveryReplica(UpsertDedupTestFixtures.dedupRowsQuery(DEDUP_TABLE_WITH_REPLICAS),
+        UpsertDedupTestFixtures.DEDUP_SURVIVORS);
   }
 }

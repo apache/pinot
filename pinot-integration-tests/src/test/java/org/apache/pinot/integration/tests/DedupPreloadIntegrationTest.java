@@ -45,8 +45,6 @@ import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
-import static org.apache.pinot.integration.tests.UpsertDedupTestFixtures.DEDUP_SURVIVORS;
-import static org.apache.pinot.integration.tests.UpsertDedupTestFixtures.dedupRowsQuery;
 
 
 public class DedupPreloadIntegrationTest extends BaseClusterIntegrationTestSet {
@@ -129,16 +127,16 @@ public class DedupPreloadIntegrationTest extends BaseClusterIntegrationTestSet {
   @Test
   public void testValues()
       throws Exception {
-    String query = dedupRowsQuery(getTableName());
-    assertRows(query, DEDUP_SURVIVORS);
+    String query = UpsertDedupTestFixtures.dedupRowsQuery(getTableName());
+    assertRows(query, UpsertDedupTestFixtures.DEDUP_SURVIVORS);
 
     // Restart the servers. The committed segments serve the expected rows as soon as they load, so also wait until
     // the duplicates past the last commit are consumed again: the preloaded dedup metadata must drop them.
     restartServers();
-    waitForRows(query, DEDUP_SURVIVORS, 600_000L);
+    waitForRows(query, UpsertDedupTestFixtures.DEDUP_SURVIVORS, 600_000L);
     waitForAllStreamRecordsConsumed(getTableName(), 600_000L);
     waitForClusterStateSettled(TableNameBuilder.REALTIME.tableNameWithType(getTableName()), 600_000L);
-    assertRows(query, DEDUP_SURVIVORS);
+    assertRows(query, UpsertDedupTestFixtures.DEDUP_SURVIVORS);
   }
 
   @Override
