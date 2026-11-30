@@ -148,8 +148,8 @@ public class FileUtils {
     }
   }
 
-  /// Makes a whole directory tree durable: syncs every regular file, then every directory bottom-up, so each
-  /// directory is synced after the entries it contains. Symbolic links are not followed.
+  /// Makes a whole directory tree durable: syncs every file, then every directory bottom-up, so each directory is
+  /// synced after the entries it contains.
   ///
   /// Not thread-safe with respect to concurrent modification of the tree; callers must ensure the tree is not being
   /// written while it is synced.
@@ -161,9 +161,7 @@ public class FileUtils {
       @Override
       public FileVisitResult visitFile(Path file, BasicFileAttributes attrs)
           throws IOException {
-        if (attrs.isRegularFile()) {
-          syncFile(file.toFile());
-        }
+        syncFile(file.toFile());
         return FileVisitResult.CONTINUE;
       }
 
