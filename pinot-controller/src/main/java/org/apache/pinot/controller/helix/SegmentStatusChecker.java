@@ -475,19 +475,17 @@ public class SegmentStatusChecker extends ControllerPeriodicTask<SegmentStatusCh
       //       consumption STARTED, which can be long before commit, so a segment still transitioning to ONLINE would
       //       be flagged. If the znode stat is unavailable we fall back to creation time (mtime == creation for a
       //       freshly created IN_PROGRESS segment).
-      //       The grace window is _waitForPushTimeSeconds. Once a segment is older than it and still
-      //       under-replicated, it is checked normally, so genuinely stuck commits and real replica losses still alert.
-      //       Past _waitForPushTimeSeconds, a segment is still skipped while brokers route it as new, unless a replica
-      //       is in ERROR, so a segment that waits long to load does not alert while a failed load still does.
+      //       The grace window is the larger of _waitForPushTimeSeconds and how long brokers route a segment as new.
+      //       Once a segment is older than it and still under-replicated, it is checked normally, so genuinely stuck
+      //       commits and real replica losses still alert. A segment with a replica in ERROR is checked within it too,
+      //       so a failed load still alerts.
       //       The comparison uses evSnapshotTimestamp instead of System.currentTimeMillis() because for large tables
       //       with many segments, the status check can still take a while. A segment updated after the EV snapshot was
       //       taken but before this individual segment check runs could be incorrectly flagged as OFFLINE when using
       //       current time.
       Stat segmentStat = batchSegmentStats.get(i - batchStartIndex);
       long refTimeMs = segmentStat != null ? segmentStat.getMtime() : segmentZKMetadata.getCreationTime();
-      long ageMs = evSnapshotTimestamp - refTimeMs;
-      if (ageMs < TimeUnit.SECONDS.toMillis(_waitForPushTimeSeconds) || (ageMs < context._newSegmentGraceMs
-          && !hasErrorReplica(externalView, segment))) {
+      if (refTimeMs > evSnapshotTimestamp - context._newSegmentGraceMs && !hasErrorReplica(externalView, segment)) {
         continue;
       }
 
