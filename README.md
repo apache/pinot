@@ -38,6 +38,7 @@
 </div>
 
 - [What is Apache Pinot?](#what-is-apache-pinot)
+  - [Docker quickstart](#docker-quickstart)
   - [Features](#features)
   - [When should I use Pinot?](#when-should-i-use-pinot)
   - [Contributing to Pinot](#contributing-to-pinot)
@@ -52,9 +53,44 @@
 
 [Apache Pinot](https://pinot.apache.org) is a real-time distributed OLAP datastore, built to deliver scalable real-time analytics with low latency. It can ingest from batch data sources (such as Hadoop HDFS, Amazon S3, Azure ADLS, Google Cloud Storage) as well as stream data sources (such as Apache Kafka).
 
+Pinot also supports [vector similarity search](https://docs.pinot.apache.org/build-with-pinot/indexing/vector-index) for vector database use cases such as semantic search, recommendations, and retrieval-augmented generation (RAG). Its low-latency SQL queries over fresh data make it well suited to [agent-facing analytics](https://pinot.apache.org/agent-facing-analytics/), including AI assistants and automated decision systems.
+
 Pinot was built by engineers at LinkedIn and Uber and is designed to scale up and out with no upper bound. Performance always remains constant based on the size of your cluster and an expected query per second (QPS) threshold.
 
 For getting started guides, deployment recipes, tutorials, and more, please visit our project documentation at [https://docs.pinot.apache.org](https://docs.pinot.apache.org).
+
+## Docker quickstart
+
+With Docker running and at least 6 GB of memory allocated to it, start Pinot with a bundled sample dataset:
+
+```bash
+docker run --rm --name pinot-quickstart \
+  -p 127.0.0.1:9000:9000 \
+  apachepinot/pinot:1.6.0 QuickStart -type batch
+```
+
+The first run downloads the image and loads sample tables, which can take a few minutes.
+Wait for `***** Quick start setup complete *****` in the logs, then open the
+[query console](http://localhost:9000/#/query) and run this query to find the players with the most recorded home runs:
+
+```sql
+SELECT playerID, SUM(homeRuns) AS totalHomeRuns
+FROM baseballStats
+GROUP BY playerID
+ORDER BY totalHomeRuns DESC
+LIMIT 3;
+```
+
+Expected result for the bundled dataset:
+
+| playerID | totalHomeRuns |
+| --- | ---: |
+| bondsba01 | 762 |
+| aaronha01 | 755 |
+| ruthba01 | 714 |
+
+To stop the demo, run `docker stop pinot-quickstart` in another terminal. The container and its demo data are removed.
+For streaming examples and other ways to run Pinot, see the [quickstart guide](https://docs.pinot.apache.org/basics/getting-started/quick-start).
 
 <img src="https://pinot.apache.org/static/images/hero_diagram.svg" align="center" alt="Apache Pinot"/>
 
@@ -189,6 +225,19 @@ indexes: dictionary/inverted-index reconstruction can lose multi-value ordering 
 values are unavailable, recovery fails before replacing the incompatible index; restore a compatible segment or
 refresh it from retained source data. Rebuilding adds CPU/I/O and segment-loading time. Existing preprocessing
 opt-outs remain in effect. Corruption and ordinary I/O errors fail loading instead of triggering format recovery.
+
+### Lucene 10 upgrade
+
+This version uses Lucene 10.6.0 and retains support for existing Lucene 8 text and Lucene 9 text/HNSW indexes.
+New text and HNSW indexes use the Lucene 10 format, which Pinot 1.5.x and earlier cannot read. Pinot 1.6.0 is the
+earliest supported rollback target: it rebuilds these indexes during segment loading, as described above, when the
+original forward indexes are retained. Upgrade to Pinot 1.6.0 before upgrading to this version. Before
+downgrading to a release without dictionary-based text indexing, disable `buildOnDictionary` and rebuild any
+dictionary-based text indexes.
+
+Lucene 10 removes complement syntax (`~`) from regular expressions in `TEXT_MATCH`; FST/IFST `REGEXP_LIKE` retains it.
+Pinot rejects regex repetitions that exceed its automaton construction budget before expanding them.
+See the [Lucene migration guide](https://lucene.apache.org/core/10_6_0/MIGRATE.html) for analyzer and query changes.
 
 ## Deploying Pinot to Kubernetes
 Please refer to [Running Pinot on Kubernetes](https://docs.pinot.apache.org/basics/getting-started/kubernetes-quickstart) in our project documentation. Pinot also provides Kubernetes integrations with the interactive query engine, [Trino](https://docs.pinot.apache.org/integrations/trino), and the data visualization tool, [Apache Superset](helm/superset.yaml).

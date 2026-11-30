@@ -25,6 +25,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.IntStream;
 import javax.annotation.Nullable;
 import org.apache.helix.model.InstanceConfig;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
@@ -55,6 +56,7 @@ import org.apache.pinot.spi.exception.QueryException;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.sql.FilterKind;
 import org.apache.pinot.sql.parsers.CalciteSqlCompiler;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.mockito.ArgumentMatchers.anyString;
@@ -90,6 +92,54 @@ public class WorkerManagerTest {
     simpleFields.put(CommonConstants.Helix.Instance.MULTI_STAGE_QUERY_ENGINE_SERVICE_PORT_KEY, String.valueOf(port));
     simpleFields.put(CommonConstants.Helix.Instance.MULTI_STAGE_QUERY_ENGINE_MAILBOX_PORT_KEY, String.valueOf(port));
     return new ServerInstance(instanceConfig);
+  }
+
+  /// The plan tells each sender which instance its receivers are, so that an instance reached through a stale
+  /// connection can reject the stream. Receivers do not connect to senders, so the lists of senders leave it out.
+  @Test(dataProvider = "physicalOptimizer")
+  public void testMailboxInfosOfReceiversCarryInstanceIdHash(boolean usePhysicalOptimizer) {
+    Schema schema = getSchemaBuilder("testTable").build();
+    ServerInstance server1 = getServerInstance("localhost", 1);
+    ServerInstance server2 = getServerInstance("localhost", 2);
+    Map<String, ServerInstance> serverInstanceMap =
+        Map.of(server1.getInstanceId(), server1, server2.getInstanceId(), server2);
+    RoutingTable routingTable = new RoutingTable(Map.of(server1, new SegmentsToQuery(List.of("segment1"), List.of()),
+        server2, new SegmentsToQuery(List.of("segment2"), List.of())), List.of(), 0);
+    QueryEnvironment queryEnvironment = newQueryEnvironment(schema,
+        new CapturingRoutingManager(serverInstanceMap, Map.of("testTable_OFFLINE", routingTable)));
+    // By mailbox port: the servers use 1 and 2, the broker 3
+    Map<Integer, Long> instanceIdHashes = Map.of(1, QueryServerInstance.hashInstanceId(server1.getInstanceId()), 2,
+        QueryServerInstance.hashInstanceId(server2.getInstanceId()), 3,
+        QueryServerInstance.hashInstanceId("Broker_localhost"));
+
+    try (QueryEnvironment.CompiledQuery compiledQuery = queryEnvironment.compile(
+        "SET usePhysicalOptimizer=" + usePhysicalOptimizer + "; SELECT col1, COUNT(*) FROM testTable GROUP BY col1")) {
+      DispatchableSubPlan dispatchableSubPlan = compiledQuery.planQuery(0).getQueryPlan();
+      Set<Integer> receiverPorts = new HashSet<>();
+      for (DispatchablePlanFragment fragment : dispatchableSubPlan.getQueryStageMap().values()) {
+        int stageId = fragment.getPlanFragment().getFragmentId();
+        for (WorkerMetadata workerMetadata : fragment.getWorkerMetadataList()) {
+          for (Map.Entry<Integer, MailboxInfos> entry : workerMetadata.getMailboxInfosMap().entrySet()) {
+            // The other stage receives from this one when its id is lower
+            boolean receivers = entry.getKey() < stageId;
+            for (MailboxInfo mailboxInfo : entry.getValue().getMailboxInfos()) {
+              long expected = receivers ? instanceIdHashes.get(mailboxInfo.getPort()) : 0L;
+              assertEquals(mailboxInfo.getInstanceIdHash(), expected,
+                  "Stage: " + stageId + ", mailbox: " + mailboxInfo);
+              if (receivers) {
+                receiverPorts.add(mailboxInfo.getPort());
+              }
+            }
+          }
+        }
+      }
+      assertEquals(receiverPorts, Set.of(1, 2, 3));
+    }
+  }
+
+  @DataProvider
+  public Object[][] physicalOptimizer() {
+    return new Object[][]{{false}, {true}};
   }
 
   /// Tests that when useLeafServerForIntermediateStage is enabled and querying an empty table
@@ -520,6 +570,55 @@ public class WorkerManagerTest {
     }
   }
 
+  @DataProvider
+  public Object[][] leafFanoutOptions() {
+    return new Object[][]{
+        {"", 1},
+        {"SET leafStageWorkersPerServer=4;", 4},
+        {"SET leafStageWorkersPerServer=16;", 7},
+        {"SET leafStageWorkersPerServer=4; SET multiStageLeafLimit=100;", 1}
+    };
+  }
+
+  @Test(dataProvider = "leafFanoutOptions")
+  public void testOptInFanoutWithFusedBroadcastJoins(String options, int factWorkers) {
+    Schema schema = getSchemaBuilder("testTable").build();
+    ServerInstance server = getServerInstance("localhost", 1);
+    List<String> segments = IntStream.range(0, 7).mapToObj(Integer::toString).toList();
+    List<String> optionalSegments = List.of("new0", "new1", "new2");
+    RoutingTable routing =
+        new RoutingTable(Map.of(server, new SegmentsToQuery(segments, optionalSegments)), List.of(), 0);
+    QueryEnvironment env = newQueryEnvironment(schema,
+        new CapturingRoutingManager(Map.of(server.getInstanceId(), server), Map.of("testTable_OFFLINE", routing)));
+    String query = options + " SET fuseBroadcastJoins=true; "
+        + "SELECT /*+ joinOptions(left_distribution_type='random',right_distribution_type='broadcast') */ "
+        + "f.col3,c.col2,p.col2 FROM testTable f JOIN testTable c ON f.col1=c.col1 "
+        + "JOIN testTable p ON f.col2=p.col2";
+    try (QueryEnvironment.CompiledQuery compiled = env.compile(query)) {
+      DispatchableSubPlan subPlan = compiled.planQuery(0).getQueryPlan();
+      List<Integer> fanouts = new ArrayList<>();
+      for (DispatchablePlanFragment stage : subPlan.getQueryStageMap().values()) {
+        Map<Integer, Map<String, SegmentsToQuery>> assigned = stage.getWorkerIdToSegmentsMap();
+        if (assigned == null || assigned.isEmpty()) {
+          continue;
+        }
+        List<String> scanned =
+            assigned.values().stream().flatMap(map -> map.get("OFFLINE").getSegments().stream()).toList();
+        assertEquals(scanned.size(), segments.size());
+        assertEquals(new HashSet<>(scanned), new HashSet<>(segments));
+        // Exactly one worker queries each optional segment
+        List<String> scannedOptional =
+            assigned.values().stream().flatMap(map -> map.get("OFFLINE").getOptionalSegments().stream()).toList();
+        assertEquals(scannedOptional.size(), optionalSegments.size());
+        assertEquals(new HashSet<>(scannedOptional), new HashSet<>(optionalSegments));
+        assertEquals(stage.getServerInstanceToWorkerIdMap().size(), 1);
+        fanouts.add(assigned.size());
+      }
+      fanouts.sort(Integer::compare);
+      assertEquals(fanouts, List.of(1, 1, factWorkers)); // Each broadcast build remains single-worker.
+    }
+  }
+
   /// Builds a QueryEnvironment over a single offline table "testTable" backed by the given routing manager.
   private static QueryEnvironment newQueryEnvironment(Schema schema, RoutingManager routingManager) {
     Map<String, String> tableNameMap = new HashMap<>();
@@ -532,6 +631,40 @@ public class WorkerManagerTest {
     when(tableCache.getTableConfig("testTable_OFFLINE")).thenReturn(mock(TableConfig.class));
     WorkerManager workerManager = new WorkerManager("Broker_localhost", "localhost", 3, routingManager);
     return new QueryEnvironment(CommonConstants.DEFAULT_DATABASE, tableCache, workerManager);
+  }
+
+  @DataProvider
+  public static Object[][] usePhysicalOptimizer() {
+    return new Object[][]{{false}, {true}};
+  }
+
+  @Test(dataProvider = "usePhysicalOptimizer")
+  public void testLeafWorkersCarryOptionalSegments(boolean usePhysicalOptimizer) {
+    ServerInstance server1 = getServerInstance("localhost", 1);
+    ServerInstance server2 = getServerInstance("localhost", 2);
+    Map<String, ServerInstance> serverInstanceMap =
+        Map.of(server1.getInstanceId(), server1, server2.getInstanceId(), server2);
+    // A new segment the broker has not seen online yet is routed to server 1 as an optional segment
+    RoutingTable routingTable = new RoutingTable(Map.of(
+        server1, new SegmentsToQuery(List.of("segment1"), List.of("newSegment1")),
+        server2, new SegmentsToQuery(List.of("segment2"), List.of())
+    ), List.of(), 0);
+    CapturingRoutingManager routingManager =
+        new CapturingRoutingManager(serverInstanceMap, Map.of("testTable_OFFLINE", routingTable));
+    QueryEnvironment queryEnvironment = newQueryEnvironment(getSchemaBuilder("testTable").build(), routingManager);
+
+    try (QueryEnvironment.CompiledQuery compiledQuery = queryEnvironment.compile(
+        "SET usePhysicalOptimizer=" + usePhysicalOptimizer + "; SELECT col1 FROM testTable")) {
+      DispatchablePlanFragment leaf = leafFragment(compiledQuery.planQuery(0).getQueryPlan());
+      assertNotNull(leaf);
+      Map<String, Map<String, SegmentsToQuery>> serverToSegmentsMap = new HashMap<>();
+      workerIdToServer(leaf).forEach((workerId, server) -> serverToSegmentsMap.put(server,
+          leaf.getWorkerMetadataList().get(workerId).getTableSegmentsMap()));
+      assertEquals(serverToSegmentsMap, Map.of(
+          server1.getInstanceId(), Map.of("OFFLINE", new SegmentsToQuery(List.of("segment1"), List.of("newSegment1"))),
+          server2.getInstanceId(), Map.of("OFFLINE", new SegmentsToQuery(List.of("segment2")))
+      ));
+    }
   }
 
   @Test
@@ -1210,16 +1343,100 @@ public class WorkerManagerTest {
             + "WHERE col1 = 'foo'")) {
       DispatchablePlanFragment leaf = leafFragment(compiledQuery.planQuery(0).getQueryPlan());
       assertNotNull(leaf);
-      List<String> segments = leaf.getWorkerIdToSegmentsMap().get(0).get(TableType.OFFLINE.name());
+      List<String> segments = leaf.getWorkerIdToSegmentsMap().get(0).get(TableType.OFFLINE.name()).getSegments();
       assertEquals(segments, List.of("seg0"));
       segments.add("mutated");
       // Planning the same query again must see the broker's original list, not the mutation above.
       DispatchablePlanFragment leafAgain = leafFragment(compiledQuery.planQuery(1).getQueryPlan());
       assertNotNull(leafAgain);
-      List<String> segmentsAgain = leafAgain.getWorkerIdToSegmentsMap().get(0).get(TableType.OFFLINE.name());
+      List<String> segmentsAgain =
+          leafAgain.getWorkerIdToSegmentsMap().get(0).get(TableType.OFFLINE.name()).getSegments();
       assertEquals(segmentsAgain, List.of("seg0"));
       assertNotSame(segmentsAgain, segments);
     }
+  }
+
+  @Test
+  public void testPartitionedLeafWorkersCarryOptionalSegments() {
+    QueryEnvironment queryEnvironment = newPartitionedQueryEnvironmentWithOptionalSegments();
+    try (QueryEnvironment.CompiledQuery compiledQuery = queryEnvironment.compile(
+        "SET useBrokerPruning=false; SELECT col2 FROM testTable "
+            + "/*+ tableOptions(partition_function='hashcode', partition_key='col1', partition_size='4') */ "
+            + "WHERE col1 = 'foo'")) {
+      DispatchablePlanFragment leaf = leafFragment(compiledQuery.planQuery(0).getQueryPlan());
+      assertNotNull(leaf);
+      assertEquals(leaf.getWorkerIdToSegmentsMap(), Map.of(
+          0, offlineSegments(List.of("seg0"), List.of("newSeg0")),
+          1, offlineSegments("seg1"),
+          2, offlineSegments("seg2"),
+          3, offlineSegments(List.of("seg3"), List.of("newSeg3"))
+      ));
+    }
+  }
+
+  @Test
+  public void testPartitionedLeafWorkersCarryOptionalSegmentsWithMultiplePartitionsPerWorker() {
+    QueryEnvironment queryEnvironment = newPartitionedQueryEnvironmentWithOptionalSegments();
+    try (QueryEnvironment.CompiledQuery compiledQuery = queryEnvironment.compile(
+        "SET useBrokerPruning=false; SELECT col2 FROM testTable "
+            + "/*+ tableOptions(partition_function='hashcode', partition_key='col1', partition_size='2') */ "
+            + "WHERE col1 = 'foo'")) {
+      DispatchablePlanFragment leaf = leafFragment(compiledQuery.planQuery(0).getQueryPlan());
+      assertNotNull(leaf);
+      // Worker 0 scans partitions 0 and 2, worker 1 partitions 1 and 3
+      assertEquals(leaf.getWorkerIdToSegmentsMap(), Map.of(
+          0, offlineSegments(List.of("seg0", "seg2"), List.of("newSeg0")),
+          1, offlineSegments(List.of("seg1", "seg3"), List.of("newSeg3"))
+      ));
+    }
+  }
+
+  @Test
+  public void testBrokerPruningPartitionedLeafKeepsPartitionWithUnprunedOptionalSegment() {
+    QueryEnvironment queryEnvironment = newPartitionedQueryEnvironmentWithOptionalSegments();
+    try (QueryEnvironment.CompiledQuery compiledQuery = queryEnvironment.compile(
+        "SET useBrokerPruning=true; SELECT col2 FROM testTable "
+            + "/*+ tableOptions(partition_function='hashcode', partition_key='col1', partition_size='4') */ "
+            + "WHERE col1 = 'foo'")) {
+      DispatchableSubPlan dispatchableSubPlan = compiledQuery.planQuery(0).getQueryPlan();
+      // seg0, seg2 and seg3 are pruned. Only partition 2 is dropped for it: the optional segments of partitions 0 and
+      // 3 are not pruned, so their workers stay to query them.
+      assertEquals(dispatchableSubPlan.getNumSegmentsPrunedByBroker(), 1);
+      DispatchablePlanFragment leaf = leafFragment(dispatchableSubPlan);
+      assertNotNull(leaf);
+      assertEquals(leaf.getWorkerIdToSegmentsMap(), Map.of(
+          0, offlineSegments(List.of("seg0"), List.of("newSeg0")),
+          1, offlineSegments("seg1"),
+          2, offlineSegments(List.of("seg3"), List.of("newSeg3"))
+      ));
+    }
+  }
+
+  /// Builds a QueryEnvironment for an offline partitioned table "testTable" (function Hashcode on col1) with 4
+  /// partitions, where partitions 0 and 2 are fully replicated on server 1, and partitions 1 and 3 on server 2.
+  /// Partition `p` holds the segment `"seg{p}"`. Partitions 0 and 3 also hold a new segment `"newSeg{p}"` that is
+  /// still waiting for replicas, which the broker lists as an optional segment. The [RoutingManager] reports `seg1` as
+  /// the only segment that survives broker pruning.
+  private static QueryEnvironment newPartitionedQueryEnvironmentWithOptionalSegments() {
+    ServerInstance server1 = getServerInstance("localhost", 1);
+    ServerInstance server2 = getServerInstance("localhost", 2);
+    Set<String> servers1 = Set.of(server1.getInstanceId());
+    Set<String> servers2 = Set.of(server2.getInstanceId());
+    TablePartitionReplicatedServersInfo.PartitionInfo[] partitionInfoMap =
+        new TablePartitionReplicatedServersInfo.PartitionInfo[]{
+            new TablePartitionReplicatedServersInfo.PartitionInfo(servers1, List.of("seg0"), List.of("newSeg0")),
+            new TablePartitionReplicatedServersInfo.PartitionInfo(servers2, List.of("seg1")),
+            new TablePartitionReplicatedServersInfo.PartitionInfo(servers1, List.of("seg2")),
+            new TablePartitionReplicatedServersInfo.PartitionInfo(servers2, List.of("seg3"), List.of("newSeg3"))
+        };
+    TablePartitionReplicatedServersInfo tablePartitionInfo = new TablePartitionReplicatedServersInfo(
+        PARTITIONED_TABLE_OFFLINE, "col1", "Hashcode", 4, partitionInfoMap, List.of(), Set.of());
+    RoutingTable prunedRoutingTable =
+        new RoutingTable(Map.of(server2, new SegmentsToQuery(List.of("seg1"), List.of())), List.of(), 0);
+    return newPartitionedTableQueryEnvironment(new PartitionedRoutingManager(
+        Map.of(server1.getInstanceId(), server1, server2.getInstanceId(), server2),
+        Map.of(PARTITIONED_TABLE_OFFLINE, tablePartitionInfo), Map.of(PARTITIONED_TABLE_OFFLINE, prunedRoutingTable),
+        false));
   }
 
   @Test
@@ -1317,10 +1534,10 @@ public class WorkerManagerTest {
       assertEquals(assignedSegments(leafB, 3), List.of("b_seg3"));
       // A single table type key mapped to an empty (mutable) list, on a server that hosts table A rather than on
       // partition 3's server (localhost_4), which only hosts table B's partition 3.
-      Map<String, List<String>> emptyWorkerSegmentsMap = leafA.getWorkerIdToSegmentsMap().get(3);
+      Map<String, SegmentsToQuery> emptyWorkerSegmentsMap = leafA.getWorkerIdToSegmentsMap().get(3);
       assertEquals(emptyWorkerSegmentsMap.keySet(), Set.of(TableType.OFFLINE.name()));
-      assertEquals(emptyWorkerSegmentsMap.get(TableType.OFFLINE.name()), List.of());
-      emptyWorkerSegmentsMap.get(TableType.OFFLINE.name()).add("mutable");
+      assertEquals(emptyWorkerSegmentsMap.get(TableType.OFFLINE.name()).getSegments(), List.of());
+      emptyWorkerSegmentsMap.get(TableType.OFFLINE.name()).getSegments().add("mutable");
       String emptyWorkerServer = workerIdToServer(leafA).get(3);
       assertTrue(Set.of("_1", "_2", "_3").stream().anyMatch(emptyWorkerServer::endsWith), emptyWorkerServer);
       // The join stage takes its workers from a leaf, so it keeps all 4 workers as well.
@@ -1403,9 +1620,9 @@ public class WorkerManagerTest {
     try (QueryEnvironment.CompiledQuery compiledQuery = queryEnvironment.compile(COLOCATED_JOIN_QUERY)) {
       DispatchableSubPlan dispatchableSubPlan = compiledQuery.planQuery(0).getQueryPlan();
       DispatchablePlanFragment leafA = leafFragmentForTable(dispatchableSubPlan, COLOCATED_TABLE_A);
-      Map<String, List<String>> emptyWorkerSegmentsMap = leafA.getWorkerIdToSegmentsMap().get(3);
+      Map<String, SegmentsToQuery> emptyWorkerSegmentsMap = leafA.getWorkerIdToSegmentsMap().get(3);
       assertEquals(emptyWorkerSegmentsMap.keySet(), Set.of(TableType.REALTIME.name()));
-      assertEquals(emptyWorkerSegmentsMap.get(TableType.REALTIME.name()), List.of());
+      assertEquals(emptyWorkerSegmentsMap.get(TableType.REALTIME.name()).getSegments(), List.of());
     }
   }
 
@@ -1446,10 +1663,10 @@ public class WorkerManagerTest {
       assertEquals(assignedSegments(leafA, 3), List.of());
       assertEquals(new HashSet<>(assignedSegments(leafB, 3)), Set.of("b_seg3", "b_seg7"));
       // Same shape as on the one-partition-per-worker path: one table type key, mapped to a mutable empty list.
-      Map<String, List<String>> emptyWorkerSegmentsMap = leafA.getWorkerIdToSegmentsMap().get(3);
+      Map<String, SegmentsToQuery> emptyWorkerSegmentsMap = leafA.getWorkerIdToSegmentsMap().get(3);
       assertEquals(emptyWorkerSegmentsMap.keySet(), Set.of(TableType.OFFLINE.name()));
-      assertEquals(emptyWorkerSegmentsMap.get(TableType.OFFLINE.name()), List.of());
-      emptyWorkerSegmentsMap.get(TableType.OFFLINE.name()).add("mutable");
+      assertEquals(emptyWorkerSegmentsMap.get(TableType.OFFLINE.name()).getSegments(), List.of());
+      emptyWorkerSegmentsMap.get(TableType.OFFLINE.name()).getSegments().add("mutable");
       // Every server hosts every partition here, so the empty worker lands with its peer.
       assertEquals(workerIdToServer(leafA), workerIdToServer(leafB));
     }
@@ -1762,6 +1979,59 @@ public class WorkerManagerTest {
   }
 
   @Test
+  public void testReplicatedLeafWorkersCarryNewSegmentsAsSegmentsByDefault() {
+    // The dimension table holds a new segment that is not online on all the servers yet
+    QueryEnvironment queryEnvironment = newColocatedJoinQueryEnvironment(new ColocatedTableSpec(4, true),
+        new ColocatedTableSpec(4, true).optionalSegments(Map.of(1, List.of("b_newSeg"))));
+    try (QueryEnvironment.CompiledQuery compiledQuery =
+        queryEnvironment.compile(replicatedDimensionJoinQuery(4))) {
+      DispatchablePlanFragment leafB =
+          leafFragmentForTable(compiledQuery.planQuery(0).getQueryPlan(), COLOCATED_TABLE_B);
+      // Every worker scans the whole dimension table, the new segment included
+      assertEquals(leafB.getWorkerIdToSegmentsMap().size(), 4);
+      for (Map<String, SegmentsToQuery> segmentsMap : leafB.getWorkerIdToSegmentsMap().values()) {
+        assertEquals(segmentsMap, offlineSegments("b_seg0", "b_seg1", "b_seg2", "b_seg3", "b_newSeg"));
+      }
+    }
+  }
+
+  @Test
+  public void testReplicatedLeafWorkersCarryOptionalSegments() {
+    // The dimension table holds a new segment that is not online on all the servers yet
+    QueryEnvironment queryEnvironment = newColocatedJoinQueryEnvironment(new ColocatedTableSpec(4, true),
+        new ColocatedTableSpec(4, true).optionalSegments(Map.of(1, List.of("b_newSeg"))), TableType.OFFLINE, false,
+        true);
+    try (QueryEnvironment.CompiledQuery compiledQuery =
+        queryEnvironment.compile(replicatedDimensionJoinQuery(4))) {
+      DispatchablePlanFragment leafB =
+          leafFragmentForTable(compiledQuery.planQuery(0).getQueryPlan(), COLOCATED_TABLE_B);
+      // Every worker scans the whole dimension table, and the new segment only if its server has loaded it
+      assertEquals(leafB.getWorkerIdToSegmentsMap().size(), 4);
+      for (Map<String, SegmentsToQuery> segmentsMap : leafB.getWorkerIdToSegmentsMap().values()) {
+        assertEquals(segmentsMap,
+            offlineSegments(List.of("b_seg0", "b_seg1", "b_seg2", "b_seg3"), List.of("b_newSeg")));
+      }
+    }
+  }
+
+  @Test
+  public void testReplicatedLeafWorkersCarryOnlyOptionalSegments() {
+    // The only segment of the dimension table is new and not online on all the servers yet
+    QueryEnvironment queryEnvironment = newColocatedJoinQueryEnvironment(new ColocatedTableSpec(4, true),
+        new ColocatedTableSpec(4, true).partitionsWithoutSegments(Set.of(0, 1, 2, 3))
+            .optionalSegments(Map.of(0, List.of("b_newSeg"))), TableType.OFFLINE, false, true);
+    try (QueryEnvironment.CompiledQuery compiledQuery =
+        queryEnvironment.compile(replicatedDimensionJoinQuery(4))) {
+      DispatchablePlanFragment leafB =
+          leafFragmentForTable(compiledQuery.planQuery(0).getQueryPlan(), COLOCATED_TABLE_B);
+      assertEquals(leafB.getWorkerIdToSegmentsMap().size(), 4);
+      for (Map<String, SegmentsToQuery> segmentsMap : leafB.getWorkerIdToSegmentsMap().values()) {
+        assertEquals(segmentsMap, offlineSegments(List.of(), List.of("b_newSeg")));
+      }
+    }
+  }
+
+  @Test
   public void testColocatedJoinReducedGroupWithReplicatedLeaf() {
     // The most common colocated shape: a partitioned fact table joined with a replicated dimension table over a local
     // exchange. The fact table is the group's only source of classes -- a replicated one says nothing about which of
@@ -1921,7 +2191,7 @@ public class WorkerManagerTest {
     // DispatchablePlanContext sizes a WorkerMetadata[] from the server map and indexes it by worker id, so a gap would
     // leave a null entry (and an out-of-range id would throw an ArrayIndexOutOfBoundsException) there instead of here.
     Map<Integer, QueryServerInstance> serverMap = Map.of(0, queryServerInstance(1), 2, queryServerInstance(2));
-    Map<Integer, Map<String, List<String>>> segmentsMap =
+    Map<Integer, Map<String, SegmentsToQuery>> segmentsMap =
         Map.of(0, offlineSegments("seg0"), 2, offlineSegments("seg2"));
     IllegalStateException e = expectThrows(IllegalStateException.class,
         () -> WorkerManager.checkLeafWorkerAssignment("testTable", null, serverMap, segmentsMap));
@@ -1931,7 +2201,7 @@ public class WorkerManagerTest {
   @Test
   public void testCheckLeafWorkerAssignmentRejectsKeySetMismatch() {
     Map<Integer, QueryServerInstance> serverMap = Map.of(0, queryServerInstance(1), 1, queryServerInstance(2));
-    Map<Integer, Map<String, List<String>>> segmentsMap =
+    Map<Integer, Map<String, SegmentsToQuery>> segmentsMap =
         Map.of(0, offlineSegments("seg0"), 5, offlineSegments("seg5"));
     IllegalStateException e = expectThrows(IllegalStateException.class,
         () -> WorkerManager.checkLeafWorkerAssignment("testTable", null, serverMap, segmentsMap));
@@ -1939,13 +2209,13 @@ public class WorkerManagerTest {
   }
 
   @Test
-  public void testCheckLeafWorkerAssignmentRejectsNullSegmentList() {
-    Map<String, List<String>> nullList = new HashMap<>();
-    nullList.put(TableType.OFFLINE.name(), null);
+  public void testCheckLeafWorkerAssignmentRejectsNullSegments() {
+    Map<String, SegmentsToQuery> nullSegments = new HashMap<>();
+    nullSegments.put(TableType.OFFLINE.name(), null);
     IllegalStateException e = expectThrows(IllegalStateException.class,
         () -> WorkerManager.checkLeafWorkerAssignment("testTable", null, Map.of(0, queryServerInstance(1)),
-            Map.of(0, nullList)));
-    assertTrue(e.getMessage().contains("Null segment list for table type: OFFLINE"), e.getMessage());
+            Map.of(0, nullSegments)));
+    assertTrue(e.getMessage().contains("Null segments for table type: OFFLINE"), e.getMessage());
   }
 
   @Test
@@ -1960,10 +2230,10 @@ public class WorkerManagerTest {
 
   @Test
   public void testCheckLeafWorkerAssignmentRejectsThreeTableTypeMap() {
-    Map<String, List<String>> threeTypes = new HashMap<>();
-    threeTypes.put(TableType.OFFLINE.name(), List.of());
-    threeTypes.put(TableType.REALTIME.name(), List.of());
-    threeTypes.put("HYBRID", List.of());
+    Map<String, SegmentsToQuery> threeTypes = new HashMap<>();
+    threeTypes.put(TableType.OFFLINE.name(), new SegmentsToQuery(List.of()));
+    threeTypes.put(TableType.REALTIME.name(), new SegmentsToQuery(List.of()));
+    threeTypes.put("HYBRID", new SegmentsToQuery(List.of()));
     IllegalStateException e = expectThrows(IllegalStateException.class,
         () -> WorkerManager.checkLeafWorkerAssignment("testTable", null, Map.of(0, queryServerInstance(1)),
             Map.of(0, threeTypes)));
@@ -1975,7 +2245,7 @@ public class WorkerManagerTest {
     // The server resolves one table data manager per key in this map, and reports a missing table for an unknown one.
     IllegalStateException e = expectThrows(IllegalStateException.class,
         () -> WorkerManager.checkLeafWorkerAssignment("testTable", null, Map.of(0, queryServerInstance(1)),
-            Map.of(0, Map.of("HYBRID", List.of()))));
+            Map.of(0, Map.of("HYBRID", new SegmentsToQuery(List.of())))));
     assertTrue(e.getMessage().contains("Unexpected table type: HYBRID for worker: 0"), e.getMessage());
   }
 
@@ -2002,20 +2272,24 @@ public class WorkerManagerTest {
   public void testCheckLeafWorkerAssignmentAcceptsHybridAndEmptySegmentWorkers() {
     // The two shapes the partitioned assignment produces: a hybrid worker with both table types, and one with a single
     // table type mapped to an empty list.
-    Map<String, List<String>> hybridSegments = new HashMap<>();
-    hybridSegments.put(TableType.OFFLINE.name(), List.of("segO0"));
-    hybridSegments.put(TableType.REALTIME.name(), List.of("segR0"));
+    Map<String, SegmentsToQuery> hybridSegments = new HashMap<>();
+    hybridSegments.put(TableType.OFFLINE.name(), new SegmentsToQuery(List.of("segO0")));
+    hybridSegments.put(TableType.REALTIME.name(), new SegmentsToQuery(List.of("segR0")));
     WorkerManager.checkLeafWorkerAssignment("testTable", null,
         Map.of(0, queryServerInstance(1), 1, queryServerInstance(2)),
-        Map.of(0, hybridSegments, 1, Map.of(TableType.OFFLINE.name(), new ArrayList<>())));
+        Map.of(0, hybridSegments, 1, Map.of(TableType.OFFLINE.name(), new SegmentsToQuery(new ArrayList<>()))));
   }
 
   private static QueryServerInstance queryServerInstance(int port) {
     return new QueryServerInstance(getServerInstance("localhost", port));
   }
 
-  private static Map<String, List<String>> offlineSegments(String... segments) {
-    return Map.of(TableType.OFFLINE.name(), List.of(segments));
+  private static Map<String, SegmentsToQuery> offlineSegments(String... segments) {
+    return Map.of(TableType.OFFLINE.name(), new SegmentsToQuery(List.of(segments)));
+  }
+
+  private static Map<String, SegmentsToQuery> offlineSegments(List<String> segments, List<String> optionalSegments) {
+    return Map.of(TableType.OFFLINE.name(), new SegmentsToQuery(segments, optionalSegments));
   }
 
   private static final String COLOCATED_TABLE_A = "tableA";
@@ -2128,6 +2402,13 @@ public class WorkerManagerTest {
   /// manager that throws on every routing call, to exercise the best-effort fallback.
   private static QueryEnvironment newColocatedJoinQueryEnvironment(ColocatedTableSpec specA, ColocatedTableSpec specB,
       TableType tableType, boolean throwOnRouting) {
+    return newColocatedJoinQueryEnvironment(specA, specB, tableType, throwOnRouting, false);
+  }
+
+  /// Same as [#newColocatedJoinQueryEnvironment(ColocatedTableSpec, ColocatedTableSpec, TableType, boolean)], with
+  /// whether a replicated leaf sends its new segments as optional segments.
+  private static QueryEnvironment newColocatedJoinQueryEnvironment(ColocatedTableSpec specA, ColocatedTableSpec specB,
+      TableType tableType, boolean throwOnRouting, boolean enableReplicatedLeafOptionalSegments) {
     int numServers = 4;
     ServerInstance[] servers = new ServerInstance[numServers];
     Map<String, ServerInstance> enabledServers = new HashMap<>();
@@ -2172,6 +2453,7 @@ public class WorkerManagerTest {
         .database(CommonConstants.DEFAULT_DATABASE)
         .tableCache(tableCache)
         .workerManager(workerManager)
+        .enableReplicatedLeafOptionalSegments(enableReplicatedLeafOptionalSegments)
         .build());
   }
 
@@ -2202,7 +2484,8 @@ public class WorkerManagerTest {
         // Mutable, like the lists the broker publishes: the assignment must hand out a copy rather than this instance.
         List<String> segments = spec._partitionsWithoutSegments.contains(p) ? new ArrayList<>()
             : new ArrayList<>(List.of(segmentPrefix + p));
-        partitionInfoMap[p] = new TablePartitionReplicatedServersInfo.PartitionInfo(partitionServers, segments);
+        partitionInfoMap[p] = new TablePartitionReplicatedServersInfo.PartitionInfo(partitionServers, segments,
+            spec._optionalSegments.getOrDefault(p, List.of()));
       }
     }
     return new TablePartitionReplicatedServersInfo(tableNameWithType, "col1", "Hashcode", numPartitions,
@@ -2248,6 +2531,9 @@ public class WorkerManagerTest {
     List<String> _survivingSegments;
     List<String> _unavailableSegments = List.of();
     Set<Integer> _partitionsWithoutSegments = Set.of();
+    /// The new segments of each partition that are not online on all of their servers yet, which the broker reports
+    /// as optional segments.
+    Map<Integer, List<String>> _optionalSegments = Map.of();
 
     ColocatedTableSpec(int numPartitions, boolean everyServerHostsEveryPartition) {
       _numPartitions = numPartitions;
@@ -2296,6 +2582,11 @@ public class WorkerManagerTest {
     /// prove them empty and their partition class has to survive.
     ColocatedTableSpec unavailableSegments(List<String> unavailableSegments) {
       _unavailableSegments = unavailableSegments;
+      return this;
+    }
+
+    ColocatedTableSpec optionalSegments(Map<Integer, List<String>> optionalSegments) {
+      _optionalSegments = optionalSegments;
       return this;
     }
   }
@@ -2452,10 +2743,11 @@ public class WorkerManagerTest {
   private static Map<Integer, Set<Integer>> workerIdToPartitions(DispatchablePlanFragment leafFragment,
       String segmentPrefix) {
     Map<Integer, Set<Integer>> workerIdToPartitions = new HashMap<>();
-    for (Map.Entry<Integer, Map<String, List<String>>> entry : leafFragment.getWorkerIdToSegmentsMap().entrySet()) {
+    for (Map.Entry<Integer, Map<String, SegmentsToQuery>> entry
+        : leafFragment.getWorkerIdToSegmentsMap().entrySet()) {
       Set<Integer> partitions = new HashSet<>();
-      for (List<String> segments : entry.getValue().values()) {
-        for (String segment : segments) {
+      for (SegmentsToQuery segmentsToQuery : entry.getValue().values()) {
+        for (String segment : segmentsToQuery.getSegments()) {
           assertTrue(segment.startsWith(segmentPrefix), "Unexpected segment: " + segment);
           partitions.add(Integer.parseInt(segment.substring(segmentPrefix.length())));
         }
@@ -2500,7 +2792,8 @@ public class WorkerManagerTest {
 
   private static List<String> assignedSegments(DispatchablePlanFragment leafFragment, int workerId) {
     List<String> segments = new ArrayList<>();
-    leafFragment.getWorkerIdToSegmentsMap().get(workerId).values().forEach(segments::addAll);
+    leafFragment.getWorkerIdToSegmentsMap().get(workerId).values()
+        .forEach(segmentsToQuery -> segments.addAll(segmentsToQuery.getSegments()));
     return segments;
   }
 
@@ -2716,10 +3009,11 @@ public class WorkerManagerTest {
       }
     }
     Map<String, String> segmentToServer = new HashMap<>();
-    for (Map.Entry<Integer, Map<String, List<String>>> entry : leafFragment.getWorkerIdToSegmentsMap().entrySet()) {
+    for (Map.Entry<Integer, Map<String, SegmentsToQuery>> entry
+        : leafFragment.getWorkerIdToSegmentsMap().entrySet()) {
       String server = workerIdToServer.get(entry.getKey());
-      for (List<String> segments : entry.getValue().values()) {
-        for (String segment : segments) {
+      for (SegmentsToQuery segmentsToQuery : entry.getValue().values()) {
+        for (String segment : segmentsToQuery.getSegments()) {
           segmentToServer.put(segment, server);
         }
       }
@@ -2729,8 +3023,8 @@ public class WorkerManagerTest {
 
   private static List<String> assignedSegments(DispatchablePlanFragment leafFragment) {
     List<String> segments = new ArrayList<>();
-    for (Map<String, List<String>> segmentsByType : leafFragment.getWorkerIdToSegmentsMap().values()) {
-      segmentsByType.values().forEach(segments::addAll);
+    for (Map<String, SegmentsToQuery> segmentsByType : leafFragment.getWorkerIdToSegmentsMap().values()) {
+      segmentsByType.values().forEach(segmentsToQuery -> segments.addAll(segmentsToQuery.getSegments()));
     }
     return segments;
   }
@@ -2861,10 +3155,10 @@ public class WorkerManagerTest {
       return _routingTable;
     }
 
-    @Nullable
     @Override
-    public List<String> getSegments(BrokerRequest brokerRequest) {
-      return new ArrayList<>(_routingTable.getServerInstanceToSegmentsMap().values().iterator().next().getSegments());
+    public SegmentsToQuery getSegmentsToQuery(BrokerRequest brokerRequest, @Nullable String samplerName) {
+      return new SegmentsToQuery(
+          new ArrayList<>(_routingTable.getServerInstanceToSegmentsMap().values().iterator().next().getSegments()));
     }
 
     @Override
@@ -2929,10 +3223,9 @@ public class WorkerManagerTest {
       return _emptyRoutingTable;
     }
 
-    @Nullable
     @Override
-    public List<String> getSegments(BrokerRequest brokerRequest) {
-      return List.of();
+    public SegmentsToQuery getSegmentsToQuery(BrokerRequest brokerRequest, @Nullable String samplerName) {
+      return new SegmentsToQuery(List.of());
     }
 
     @Override
@@ -3024,10 +3317,9 @@ public class WorkerManagerTest {
       return getRoutingTable(brokerRequest, requestId);
     }
 
-    @Nullable
     @Override
-    public List<String> getSegments(BrokerRequest brokerRequest) {
-      return List.of();
+    public SegmentsToQuery getSegmentsToQuery(BrokerRequest brokerRequest, @Nullable String samplerName) {
+      return new SegmentsToQuery(List.of());
     }
 
     @Override
@@ -3119,11 +3411,21 @@ public class WorkerManagerTest {
     }
 
     /// Only the replicated leaf path reads this (a table hinted `is_replicated` holds every segment on every worker),
-    /// so answer it from the same partition layout the partitioned path reads.
-    @Nullable
+    /// so answer it from the same partition layout the partitioned path reads, with the optional segments of the
+    /// layout as the optional segments.
     @Override
-    public List<String> getSegments(BrokerRequest brokerRequest) {
-      return allSegments(brokerRequest.getQuerySource().getTableName());
+    public SegmentsToQuery getSegmentsToQuery(BrokerRequest brokerRequest, @Nullable String samplerName) {
+      String tableNameWithType = brokerRequest.getQuerySource().getTableName();
+      List<String> optionalSegments = new ArrayList<>();
+      TablePartitionReplicatedServersInfo partitionInfo = _partitionInfoByTable.get(tableNameWithType);
+      if (partitionInfo != null) {
+        for (TablePartitionReplicatedServersInfo.PartitionInfo entry : partitionInfo.getPartitionInfoMap()) {
+          if (entry != null) {
+            optionalSegments.addAll(entry._optionalSegments);
+          }
+        }
+      }
+      return new SegmentsToQuery(allSegments(tableNameWithType), optionalSegments);
     }
 
     /// Derives the pruned set the way `BaseBrokerRoutingManager` does -- everything selection offered minus what the

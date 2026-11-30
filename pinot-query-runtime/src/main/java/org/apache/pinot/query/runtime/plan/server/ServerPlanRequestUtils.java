@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.query.runtime.plan.server;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -28,7 +29,6 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.function.BiConsumer;
 import javax.annotation.Nullable;
-import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pinot.common.metrics.ServerMetrics;
 import org.apache.pinot.common.request.BrokerRequest;
 import org.apache.pinot.common.request.Expression;
@@ -44,21 +44,23 @@ import org.apache.pinot.core.data.manager.LogicalTableContext;
 import org.apache.pinot.core.query.executor.QueryExecutor;
 import org.apache.pinot.core.query.optimizer.QueryOptimizer;
 import org.apache.pinot.core.query.request.ServerQueryRequest;
+import org.apache.pinot.core.routing.SegmentsToQuery;
 import org.apache.pinot.core.routing.timeboundary.TimeBoundaryInfo;
 import org.apache.pinot.query.planner.plannode.PlanNode;
 import org.apache.pinot.query.routing.StageMetadata;
 import org.apache.pinot.query.routing.StagePlan;
+import org.apache.pinot.query.routing.WorkerMetadata;
 import org.apache.pinot.query.runtime.operator.MultiStageOperator;
 import org.apache.pinot.query.runtime.operator.OpChain;
 import org.apache.pinot.query.runtime.plan.OpChainConverterDispatcher;
 import org.apache.pinot.query.runtime.plan.OpChainExecutionContext;
 import org.apache.pinot.segment.local.data.manager.TableDataManager;
-import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.utils.ByteArray;
 import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.sql.FilterKind;
 import org.apache.pinot.sql.parsers.rewriter.NonAggregationGroupByToDistinctQueryRewriter;
@@ -155,68 +157,64 @@ public class ServerPlanRequestUtils {
       PinotQuery pinotQuery, InstanceDataManager instanceDataManager) {
     StageMetadata stageMetadata = executionContext.getStageMetadata();
     String rawTableName = TableNameBuilder.extractRawTableName(stageMetadata.getTableName());
-    Map<String, List<String>> tableSegmentsMap = executionContext.getWorkerMetadata().getTableSegmentsMap();
+    Map<String, SegmentsToQuery> tableSegmentsMap = executionContext.getWorkerMetadata().getTableSegmentsMap();
     assert tableSegmentsMap != null;
     TimeBoundaryInfo timeBoundary = stageMetadata.getTimeBoundary();
     int numRequests = tableSegmentsMap.size();
     if (numRequests == 1) {
-      Map.Entry<String, List<String>> entry = tableSegmentsMap.entrySet().iterator().next();
-      String tableType = entry.getKey();
-      List<String> segments = entry.getValue();
-      if (tableType.equals(TableType.OFFLINE.name())) {
-        String offlineTableName = TableNameBuilder.forType(TableType.OFFLINE).tableNameWithType(rawTableName);
-        TableDataManager tableDataManager = instanceDataManager.getTableDataManager(offlineTableName);
-        Preconditions.checkState(tableDataManager != null, "Failed to find data manager for table: %s",
-            offlineTableName);
-        Pair<TableConfig, Schema> tableConfigAndSchema = tableDataManager.getCachedTableConfigAndSchema();
-        return List.of(compileInstanceRequest(executionContext, pinotQuery, timeBoundary, TableType.OFFLINE,
-            tableDataManager.getTableName(), tableConfigAndSchema.getLeft(), tableConfigAndSchema.getRight(), segments,
-            null));
-      } else {
-        assert tableType.equals(TableType.REALTIME.name());
-        String realtimeTableName = TableNameBuilder.forType(TableType.REALTIME).tableNameWithType(rawTableName);
-        TableDataManager tableDataManager = instanceDataManager.getTableDataManager(realtimeTableName);
-        Preconditions.checkState(tableDataManager != null, "Failed to find data manager for table: %s",
-            realtimeTableName);
-        Pair<TableConfig, Schema> tableConfigAndSchema = tableDataManager.getCachedTableConfigAndSchema();
-        return List.of(compileInstanceRequest(executionContext, pinotQuery, timeBoundary, TableType.REALTIME,
-            tableDataManager.getTableName(), tableConfigAndSchema.getLeft(), tableConfigAndSchema.getRight(), segments,
-            null));
-      }
+      Map.Entry<String, SegmentsToQuery> entry = tableSegmentsMap.entrySet().iterator().next();
+      return List.of(compileInstanceRequest(executionContext, pinotQuery, timeBoundary,
+          TableType.valueOf(entry.getKey()), rawTableName, entry.getValue(), instanceDataManager));
     } else {
       assert numRequests == 2;
-      List<String> offlineSegments = tableSegmentsMap.get(TableType.OFFLINE.name());
-      List<String> realtimeSegments = tableSegmentsMap.get(TableType.REALTIME.name());
+      SegmentsToQuery offlineSegments = tableSegmentsMap.get(TableType.OFFLINE.name());
+      SegmentsToQuery realtimeSegments = tableSegmentsMap.get(TableType.REALTIME.name());
       assert offlineSegments != null && realtimeSegments != null;
-      String offlineTableName = TableNameBuilder.forType(TableType.OFFLINE).tableNameWithType(rawTableName);
-      TableDataManager offlineTableDataManager = instanceDataManager.getTableDataManager(offlineTableName);
-      Preconditions.checkState(offlineTableDataManager != null, "Failed to find data manager for table: %s",
-          offlineTableName);
-      Pair<TableConfig, Schema> offlineTableConfigAndSchema = offlineTableDataManager.getCachedTableConfigAndSchema();
-      String realtimeTableName = TableNameBuilder.forType(TableType.REALTIME).tableNameWithType(rawTableName);
-      TableDataManager realtimeTableDataManager = instanceDataManager.getTableDataManager(realtimeTableName);
-      Preconditions.checkState(realtimeTableDataManager != null, "Failed to find data manager for table: %s",
-          realtimeTableName);
-      Pair<TableConfig, Schema> realtimeTableConfigAndSchema =
-          realtimeTableDataManager.getCachedTableConfigAndSchema();
       // NOTE: Make a deep copy of PinotQuery for OFFLINE request.
       return List.of(
           compileInstanceRequest(executionContext, new PinotQuery(pinotQuery), timeBoundary, TableType.OFFLINE,
-              offlineTableDataManager.getTableName(), offlineTableConfigAndSchema.getLeft(),
-              offlineTableConfigAndSchema.getRight(), offlineSegments, null),
-          compileInstanceRequest(executionContext, pinotQuery, timeBoundary, TableType.REALTIME,
-              realtimeTableDataManager.getTableName(), realtimeTableConfigAndSchema.getLeft(),
-              realtimeTableConfigAndSchema.getRight(), realtimeSegments, null));
+              rawTableName, offlineSegments, instanceDataManager),
+          compileInstanceRequest(executionContext, pinotQuery, timeBoundary, TableType.REALTIME, rawTableName,
+              realtimeSegments, instanceDataManager));
     }
   }
 
-  /// Convert [PinotQuery] into an [InstanceRequest].
+  /// Converts [PinotQuery] into an [InstanceRequest] for one table type of a physical table.
+  ///
+  /// A server sets up a table when it adds the first segment of it, so a table that is not set up yet fails the query
+  /// only when the worker has a segment the server must have. Otherwise the request is built without the schema of
+  /// the table, and the leaf query executor answers it with an empty result.
   private static InstanceRequest compileInstanceRequest(OpChainExecutionContext executionContext, PinotQuery pinotQuery,
-      @Nullable TimeBoundaryInfo timeBoundaryInfo, TableType tableType,
-      String tableNameWithType, TableConfig tableConfig, Schema schema, @Nullable List<String> segmentList,
+      @Nullable TimeBoundaryInfo timeBoundaryInfo, TableType tableType, String rawTableName,
+      SegmentsToQuery segmentsToQuery, InstanceDataManager instanceDataManager) {
+    String tableNameWithType = TableNameBuilder.forType(tableType).tableNameWithType(rawTableName);
+    TableDataManager tableDataManager = instanceDataManager.getTableDataManager(tableNameWithType);
+    Preconditions.checkState(tableDataManager != null || segmentsToQuery.getSegments().isEmpty(),
+        "Failed to find data manager for table: %s", tableNameWithType);
+    Schema schema = tableDataManager != null ? tableDataManager.getCachedTableConfigAndSchema().getRight() : null;
+    return compileInstanceRequest(executionContext, pinotQuery, timeBoundaryInfo, tableType, tableNameWithType, schema,
+        segmentsToQuery, null);
+  }
+
+  @VisibleForTesting
+  static long localLeafRequestId(long base, int workerId, List<WorkerMetadata> localWorkers) {
+    if (localWorkers.size() > 1 && localWorkers.size() <= 16) {
+      for (int ordinal = 0; ordinal < localWorkers.size(); ordinal++) {
+        if (localWorkers.get(ordinal).getWorkerId() == workerId) {
+          return base + ((long) ordinal << 1);
+        }
+      }
+    }
+    return base;
+  }
+
+  /// Converts [PinotQuery] into an [InstanceRequest]. The schema is `null` when the table is not set up on the server.
+  private static InstanceRequest compileInstanceRequest(OpChainExecutionContext executionContext, PinotQuery pinotQuery,
+      @Nullable TimeBoundaryInfo timeBoundaryInfo, TableType tableType, String tableNameWithType,
+      @Nullable Schema schema, @Nullable SegmentsToQuery segmentsToQuery,
       @Nullable List<TableSegmentsInfo> tableRouteInfoList) {
-    Preconditions.checkArgument(segmentList == null || tableRouteInfoList == null,
-        "Either segmentList OR tableRouteInfoList should be set");
+    Preconditions.checkArgument(segmentsToQuery == null || tableRouteInfoList == null,
+        "Either segmentsToQuery OR tableRouteInfoList should be set");
 
     // 1. Modify the PinotQuery
     pinotQuery.getDataSource().setTableName(tableNameWithType);
@@ -244,24 +242,47 @@ public class ServerPlanRequestUtils {
     // TODO: Revisit if this is still necessary
     long requestId = (executionContext.getRequestId() << 16) + ((long) executionContext.getStageId() << 8) + (
         tableType == TableType.REALTIME ? 1 : 0);
+    // The dispatcher sends only this server's workers. Give concurrently assigned local leaves
+    // separate SSE request IDs for tracing/accounting; bit zero still identifies the table type.
+    String workers = executionContext.getOpChainMetadata().get(QueryOptionKey.LEAF_STAGE_WORKERS_PER_SERVER);
+    if (workers != null && !workers.equals("1")) {
+      requestId = localLeafRequestId(requestId, executionContext.getWorkerId(),
+          executionContext.getStageMetadata().getWorkerMetadataList());
+    }
     instanceRequest.setRequestId(requestId);
     instanceRequest.setCid(executionContext.getCid());
     instanceRequest.setBrokerId(executionContext.getBrokerId());
     instanceRequest.setEnableTrace(executionContext.isTraceEnabled());
     /*
-     * If segmentList is not null, it means that the query is for a single table and we can directly set the segments.
-     * If segmentList is null, it means that the query is for a logical table and we need to set TableSegmentInfoList
+     * If segmentsToQuery is not null, it means that the query is for a single table and we can directly set the
+     * segments. If segmentsToQuery is null, it means that the query is for a logical table and we need to set
+     * TableSegmentInfoList
      *
-     * Either one of segmentList or tableRouteInfoList has to be set, but not both.
+     * Either one of segmentsToQuery or tableRouteInfoList has to be set, but not both.
      */
-    if (segmentList != null) {
-      instanceRequest.setSearchSegments(segmentList);
+    if (segmentsToQuery != null) {
+      instanceRequest.setSearchSegments(segmentsToQuery.getSegments());
+      List<String> optionalSegments = copyOptionalSegments(segmentsToQuery);
+      if (optionalSegments != null) {
+        instanceRequest.setOptionalSegments(optionalSegments);
+      }
     } else {
       instanceRequest.setTableSegmentsInfoList(tableRouteInfoList);
     }
     instanceRequest.setQuery(brokerRequest);
 
     return instanceRequest;
+  }
+
+  /// Returns a copy of the optional segments to set on a request, or `null` when there is none, in which case the
+  /// request leaves them unset, the same as on the single-stage engine.
+  ///
+  /// A copy because the query executor appends to the list of the request (the newly added segments of an upsert
+  /// table), while the given one belongs to the worker metadata, which more than one request can be built from.
+  @Nullable
+  private static List<String> copyOptionalSegments(SegmentsToQuery segmentsToQuery) {
+    List<String> optionalSegments = segmentsToQuery.getOptionalSegments();
+    return !optionalSegments.isEmpty() ? new ArrayList<>(optionalSegments) : null;
   }
 
   /// Helper method to update query options.
@@ -417,18 +438,23 @@ public class ServerPlanRequestUtils {
         String.format("LogicalTableContext not found for logical table name: %s, query context id: %s",
             logicalTableName, executionContext.getCid()));
 
-    Map<String, List<String>> logicalTableSegmentsMap =
+    Map<String, SegmentsToQuery> logicalTableSegmentsMap =
         executionContext.getWorkerMetadata().getLogicalTableSegmentsMap();
     List<TableSegmentsInfo> offlineTableRouteInfoList = new ArrayList<>();
     List<TableSegmentsInfo> realtimeTableRouteInfoList = new ArrayList<>();
 
     Preconditions.checkNotNull(logicalTableSegmentsMap);
-    for (Map.Entry<String, List<String>> entry : logicalTableSegmentsMap.entrySet()) {
+    for (Map.Entry<String, SegmentsToQuery> entry : logicalTableSegmentsMap.entrySet()) {
       String physicalTableName = entry.getKey();
+      SegmentsToQuery segmentsToQuery = entry.getValue();
       TableType tableType = TableNameBuilder.getTableTypeFromTableName(physicalTableName);
       TableSegmentsInfo tableSegmentsInfo = new TableSegmentsInfo();
       tableSegmentsInfo.setTableName(physicalTableName);
-      tableSegmentsInfo.setSegments(entry.getValue());
+      tableSegmentsInfo.setSegments(segmentsToQuery.getSegments());
+      List<String> optionalSegments = copyOptionalSegments(segmentsToQuery);
+      if (optionalSegments != null) {
+        tableSegmentsInfo.setOptionalSegments(optionalSegments);
+      }
       if (tableType == TableType.REALTIME) {
         realtimeTableRouteInfoList.add(tableSegmentsInfo);
       } else {
@@ -447,15 +473,13 @@ public class ServerPlanRequestUtils {
         String offlineTableName = TableNameBuilder.forType(TableType.OFFLINE).tableNameWithType(logicalTableName);
         return List.of(
             compileInstanceRequest(executionContext, pinotQuery, timeBoundaryInfo, TableType.OFFLINE, offlineTableName,
-                logicalTableContext.getRefOfflineTableConfig(), logicalTableContext.getLogicalTableSchema(), null,
-                routeInfoList));
+                logicalTableContext.getLogicalTableSchema(), null, routeInfoList));
       } else {
         Preconditions.checkNotNull(logicalTableContext.getRefRealtimeTableConfig());
         String realtimeTableName = TableNameBuilder.forType(TableType.REALTIME).tableNameWithType(logicalTableName);
         return List.of(
             compileInstanceRequest(executionContext, pinotQuery, timeBoundaryInfo, TableType.REALTIME,
-                realtimeTableName, logicalTableContext.getRefRealtimeTableConfig(),
-                logicalTableContext.getLogicalTableSchema(), null, routeInfoList));
+                realtimeTableName, logicalTableContext.getLogicalTableSchema(), null, routeInfoList));
       }
     } else {
       Preconditions.checkNotNull(logicalTableContext.getRefOfflineTableConfig());
@@ -466,11 +490,9 @@ public class ServerPlanRequestUtils {
       PinotQuery realtimePinotQuery = pinotQuery.deepCopy();
       return List.of(
           compileInstanceRequest(executionContext, offlinePinotQuery, timeBoundaryInfo, TableType.OFFLINE,
-              offlineTableName, logicalTableContext.getRefOfflineTableConfig(),
-              logicalTableContext.getLogicalTableSchema(), null, offlineTableRouteInfoList),
+              offlineTableName, logicalTableContext.getLogicalTableSchema(), null, offlineTableRouteInfoList),
           compileInstanceRequest(executionContext, realtimePinotQuery, timeBoundaryInfo, TableType.REALTIME,
-              realtimeTableName, logicalTableContext.getRefRealtimeTableConfig(),
-              logicalTableContext.getLogicalTableSchema(), null, realtimeTableRouteInfoList));
+              realtimeTableName, logicalTableContext.getLogicalTableSchema(), null, realtimeTableRouteInfoList));
     }
   }
 }

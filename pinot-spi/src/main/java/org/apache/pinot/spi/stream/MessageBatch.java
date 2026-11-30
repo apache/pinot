@@ -43,10 +43,10 @@ public interface MessageBatch<T> {
 
   /// Returns the start offset of the next batch.
   ///
-  /// Implementations must return the requested start offset unchanged when the partition had nothing to hand back,
-  /// and may only return a larger offset when the stream itself has moved past offsets this batch will never deliver
-  /// (for example Kafka transaction control records under `read_committed`). The consume loop advances the segment's
-  /// current offset to this value even for an empty batch, so returning a speculative larger offset skips data.
+  /// For a batch without messages this can be ahead of the requested start offset when the stream moved past offsets
+  /// it never delivers (e.g. Kafka transaction control records). Pinot uses that value for consumption lag and
+  /// server startup freshness. The next fetch still starts from the requested offset, so a value past undelivered
+  /// messages cannot skip them.
   StreamPartitionMsgOffset getOffsetOfNextBatch();
 
   /// Returns the offset of the first message (including tombstone) in the batch.

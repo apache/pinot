@@ -35,6 +35,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -97,8 +98,27 @@ public class RequestUtils {
     long parserStartTimeNs = System.nanoTime();
     SqlNodeAndOptions sqlNodeAndOptions = CalciteSqlParser.compileToSqlNodeAndOptions(query);
     setOptions(sqlNodeAndOptions, request);
+    validateClientQueryOptions(sqlNodeAndOptions.getOptions());
     sqlNodeAndOptions.setParseTimeNs(System.nanoTime() - parserStartTimeNs);
     return sqlNodeAndOptions;
+  }
+
+  /// Rejects row-filter metadata from clients. Only the broker can attach row filters after authorization.
+  public static void validateClientQueryOptions(Map<String, String> options) {
+    for (String key : options.keySet()) {
+      if (Strings.CI.startsWith(key, CommonConstants.RLS_FILTERS)) {
+        throw QueryErrorCode.QUERY_VALIDATION.asException("Row-filter options are reserved for the broker");
+      }
+    }
+  }
+
+  /// Extracts and merges SQL and request payload options without parsing the executable SQL statement.
+  /// Callers can pass null when they only need the payload options. The broker still validates the statement,
+  /// including policies that depend on the statement type.
+  public static Map<String, String> extractQueryOptions(@Nullable String query, JsonNode request) {
+    Map<String, String> sqlOptions = query != null ? CalciteSqlParser.extractQueryOptions(query) : new HashMap<>();
+    mergeOptions(sqlOptions, getRequestOptions(request), false);
+    return sqlOptions;
   }
 
   /// Merges the request payload options (`queryOptions` and `trace`) into the options parsed from the SQL. The SQL
@@ -107,6 +127,13 @@ public class RequestUtils {
   /// carries any).
   @VisibleForTesting
   public static void setOptions(SqlNodeAndOptions sqlNodeAndOptions, JsonNode jsonRequest) {
+    Map<String, String> requestOptions = getRequestOptions(jsonRequest);
+    if (!requestOptions.isEmpty()) {
+      setOptions(sqlNodeAndOptions, requestOptions);
+    }
+  }
+
+  private static Map<String, String> getRequestOptions(JsonNode jsonRequest) {
     Map<String, String> requestOptions = new HashMap<>();
     if (jsonRequest.has(Request.QUERY_OPTIONS)) {
       requestOptions.putAll(getOptionsFromString(jsonRequest.get(Request.QUERY_OPTIONS).asText()));
@@ -115,25 +142,29 @@ public class RequestUtils {
       requestOptions.put(Request.TRACE, "true");
     }
     if (requestOptions.isEmpty()) {
-      return;
+      return requestOptions;
     }
     LOGGER.debug("Query options are set to: {}", requestOptions);
-    setOptions(sqlNodeAndOptions, QueryOptionsUtils.resolveCaseInsensitiveOptions(requestOptions));
+    return QueryOptionsUtils.resolveCaseInsensitiveOptions(requestOptions);
   }
 
   /// Merges the given options into the options parsed from the SQL, like [#setOptions(SqlNodeAndOptions, JsonNode)]
   /// does with the options of the request payload. The keys of the given options must be resolved, see
   /// [QueryOptionsUtils#resolveCaseInsensitiveOptions(Map)].
   public static void setOptions(SqlNodeAndOptions sqlNodeAndOptions, Map<String, String> requestOptions) {
+    mergeOptions(sqlNodeAndOptions.getOptions(), requestOptions, sqlNodeAndOptions.getSqlNode() instanceof SqlDelete);
+  }
+
+  private static void mergeOptions(Map<String, String> sqlOptions, Map<String, String> requestOptions,
+      boolean isDelete) {
     SqlOptionsMode sqlOptionsMode = QueryOptionsUtils.getSqlOptionsMode(requestOptions);
-    Map<String, String> sqlOptions = sqlNodeAndOptions.getOptions();
     if (sqlOptionsMode != SqlOptionsMode.ALLOW && !sqlOptions.isEmpty()) {
       if (sqlOptionsMode == SqlOptionsMode.REJECT) {
         throw QueryErrorCode.QUERY_VALIDATION.asException(
             "Query options are not allowed in the SQL for this request, found: " + sqlOptions.keySet());
       }
       // Dropping a DELETE option (e.g. dryRun) would change its effect
-      if (sqlNodeAndOptions.getSqlNode() instanceof SqlDelete) {
+      if (isDelete) {
         throw QueryErrorCode.QUERY_VALIDATION.asException(
             "SQL options cannot be ignored for DELETE, found: " + sqlOptions.keySet());
       }
@@ -608,6 +639,60 @@ public class RequestUtils {
   public static String canonicalizeFunctionNamePreservingSpecialKey(String functionName) {
     String canonicalName = canonicalizeFunctionName(functionName);
     return CANONICAL_NAME_TO_SPECIAL_KEY_MAP.getOrDefault(canonicalName, canonicalName);
+  }
+
+  /// Built-in functions whose execution reads a table or runs a query through an expression rather than a data source.
+  /// The single-stage broker uses this classification to account for table dependencies and enforce row-level security.
+  /// DELETE rejects these functions because its authorization only covers the table being modified.
+  public enum CrossTableFunction {
+    LOOKUP,
+    IN_SUBQUERY,
+    IN_PARTITIONED_SUBQUERY
+  }
+
+  // Classify each new built-in that reads another table or runs a nested query and define how its dependencies are
+  // authorized. The transform function registry describes LOOKUP, and the two subqueries are handled by rewriters.
+  private static final Map<String, CrossTableFunction> CROSS_TABLE_FUNCTIONS = Map.of(
+      "lookup", CrossTableFunction.LOOKUP, "insubquery", CrossTableFunction.IN_SUBQUERY,
+      "inpartitionedsubquery", CrossTableFunction.IN_PARTITIONED_SUBQUERY);
+
+  /// Returns the built-in's classification, or null for other functions. The name must already be canonical, see
+  /// [#canonicalizeFunctionName(String)].
+  @Nullable
+  public static CrossTableFunction getCrossTableFunction(String canonicalName) {
+    return CROSS_TABLE_FUNCTIONS.get(canonicalName);
+  }
+
+  /// Returns whether a canonical name belongs to a built-in function with table dependencies outside its data source.
+  public static boolean isCrossTableFunction(String canonicalName) {
+    return getCrossTableFunction(canonicalName) != null;
+  }
+
+  /// Classifies a compiled operator, matching the server's case-insensitive partitioned-subquery name check.
+  @Nullable
+  public static CrossTableFunction classifyCrossTableFunction(String operator) {
+    String name = StringUtils.remove(operator, '_');
+    if (name.equalsIgnoreCase("inPartitionedSubquery")) {
+      return CrossTableFunction.IN_PARTITIONED_SUBQUERY;
+    }
+    return getCrossTableFunction(name.toLowerCase(Locale.ROOT));
+  }
+
+  /// Returns whether any call in this expression reads a table outside its data source.
+  public static boolean containsCrossTableFunction(@Nullable Expression expression) {
+    Function function = expression == null ? null : expression.getFunctionCall();
+    if (function == null) {
+      return false;
+    }
+    if (classifyCrossTableFunction(function.getOperator()) != null) {
+      return true;
+    }
+    for (Expression operand : function.getOperands()) {
+      if (containsCrossTableFunction(operand)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /// Returns true iff `expression` is an `AS`-wrapped function call

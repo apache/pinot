@@ -36,7 +36,7 @@ import org.apache.pinot.spi.stream.StreamPartitionMsgOffset;
 /// To achieve this, every time status check is called - [#getNumConsumingSegmentsNotReachedIngestionCriteria] -
 /// for each consuming segment, we check if either:
 ///   - the segment's minimum ingestion lag is within [#_minFreshnessMs]
-///   - the segment's latest ingested offset has reached the current stream offset
+///   - the segment's stream position has reached the latest upstream offset
 ///   - the segment has been idle longer than [#_idleTimeoutMs]
 public class FreshnessBasedConsumptionStatusChecker extends IngestionBasedConsumptionStatusChecker {
   private final long _minFreshnessMs;
@@ -70,10 +70,8 @@ public class FreshnessBasedConsumptionStatusChecker extends IngestionBasedConsum
       return true;
     }
 
-    // Fallback: Check offset catchup.
-    // message is too old to pass the freshness check. We check this condition separately to avoid hitting
-    // the stream consumer to check partition count if we're already caught up.
-    StreamPartitionMsgOffset currentOffset = rtSegmentDataManager.getCurrentOffset();
+    // The stream position includes progress across offsets that never deliver a record, such as Kafka commit markers.
+    StreamPartitionMsgOffset streamPosition = rtSegmentDataManager.getStreamPosition();
 
     StreamPartitionMsgOffset latestStreamOffset = null;
     try {
@@ -86,10 +84,10 @@ public class FreshnessBasedConsumptionStatusChecker extends IngestionBasedConsum
           segmentName, e);
     }
 
-    if (isOffsetCaughtUp(segmentName, currentOffset, latestStreamOffset)) {
+    if (isOffsetCaughtUp(segmentName, streamPosition, latestStreamOffset)) {
       _logger.info("Segment {} with minimum ingestion lag {}ms has not caught up within min freshness {}ms. "
-              + "But the current ingested offset is equal to the latest available offset {}.",
-          segmentName, minimumIngestionLagMs, _minFreshnessMs, currentOffset);
+              + "Its stream position {} has reached the latest upstream offset {}.",
+          segmentName, minimumIngestionLagMs, _minFreshnessMs, streamPosition, latestStreamOffset);
       return true;
     }
 
@@ -97,14 +95,14 @@ public class FreshnessBasedConsumptionStatusChecker extends IngestionBasedConsum
     long idleTimeMs = rtSegmentDataManager.getTimeSinceEventLastConsumedMs();
     if (segmentHasBeenIdleLongerThanThreshold(idleTimeMs)) {
       _logger.warn("Segment {} with minimum ingestion lag {}ms has not caught up within min freshness {}ms. "
-              + "But has been idle for {}ms. At offset {}. Latest offset {}.",
-          segmentName, minimumIngestionLagMs, _minFreshnessMs, idleTimeMs, currentOffset, latestStreamOffset);
+              + "It has been idle for {}ms. Stream position {}. Latest offset {}.",
+          segmentName, minimumIngestionLagMs, _minFreshnessMs, idleTimeMs, streamPosition, latestStreamOffset);
       return true;
     }
 
     _logger.info("Segment {} with minimum ingestion lag {}ms has not caught up within min freshness {}ms. "
-            + "At offset {}. Latest offset {}. Idle time ms {}",
-        segmentName, minimumIngestionLagMs, _minFreshnessMs, currentOffset, latestStreamOffset, idleTimeMs);
+            + "Stream position {}. Latest offset {}. Idle time ms {}",
+        segmentName, minimumIngestionLagMs, _minFreshnessMs, streamPosition, latestStreamOffset, idleTimeMs);
     return false;
   }
 }

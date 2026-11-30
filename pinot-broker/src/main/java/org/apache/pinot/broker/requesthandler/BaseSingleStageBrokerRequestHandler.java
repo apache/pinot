@@ -22,7 +22,9 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import java.net.URI;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -38,6 +40,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import javax.annotation.Nullable;
@@ -73,6 +76,7 @@ import org.apache.pinot.common.request.Function;
 import org.apache.pinot.common.request.Identifier;
 import org.apache.pinot.common.request.Literal;
 import org.apache.pinot.common.request.PinotQuery;
+import org.apache.pinot.common.request.context.LiteralContext;
 import org.apache.pinot.common.response.BrokerResponse;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
 import org.apache.pinot.common.response.broker.QueryProcessingException;
@@ -112,6 +116,7 @@ import org.apache.pinot.query.parser.utils.ParserUtils;
 import org.apache.pinot.spi.accounting.ThreadAccountant;
 import org.apache.pinot.spi.auth.AuthProvider;
 import org.apache.pinot.spi.auth.AuthorizationResult;
+import org.apache.pinot.spi.auth.BasicAuthorizationResultImpl;
 import org.apache.pinot.spi.auth.TableAuthorizationResult;
 import org.apache.pinot.spi.auth.TableRowColAccessResult;
 import org.apache.pinot.spi.auth.broker.RequesterIdentity;
@@ -180,7 +185,6 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
   protected final int _defaultQueryLimit;
   protected final boolean _enableMultistageMigrationMetric;
   protected final boolean _useMSEToFillEmptyResponseSchema;
-  protected final boolean _enableQueryFingerprinting;
   protected final AuthProvider _serverAdminAuthProvider;
   protected ExecutorService _multistageCompileExecutor;
   protected BlockingQueue<Pair<String, String>> _multistageCompileQueryQueue;
@@ -226,15 +230,6 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
 
     _enableMultistageMigrationMetric = _config.getProperty(Broker.CONFIG_OF_BROKER_ENABLE_MULTISTAGE_MIGRATION_METRIC,
         Broker.DEFAULT_ENABLE_MULTISTAGE_MIGRATION_METRIC);
-    boolean fingerprintingConfigured = _config.getProperty(Broker.CONFIG_OF_BROKER_ENABLE_QUERY_FINGERPRINTING,
-        Broker.DEFAULT_BROKER_ENABLE_QUERY_FINGERPRINTING);
-    boolean redactionNeedsFingerprinting =
-        _queryLogger.getSqlRedactionMode() == QueryLogger.SqlRedactionMode.LITERAL_VALUES;
-    if (redactionNeedsFingerprinting && !fingerprintingConfigured) {
-      LOGGER.warn("SQL redaction mode 'literal_values' requires query fingerprinting. "
-          + "Enabling query fingerprinting automatically.");
-    }
-    _enableQueryFingerprinting = fingerprintingConfigured || redactionNeedsFingerprinting;
     if (_enableMultistageMigrationMetric) {
       _multistageCompileExecutor = Executors.newSingleThreadExecutor();
       _multistageCompileQueryQueue = new LinkedBlockingQueue<>(1000);
@@ -417,16 +412,20 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     final String _rawTableName;
     /// Dimension tables read by `lookup()` calls, which are not part of the data source
     final Set<String> _lookupTableNames;
+    /// Whether the query calls a cross-table function as written, collected before `handleSubquery()` replaced its
+    /// `IN_SUBQUERY` calls with their results, for the row-filter rejection in `doHandleRequest()`
+    final boolean _hasCrossTableFunction;
     final BrokerResponse _errorOrLiteralOnlyBrokerResponse;
 
     public CompileResult(PinotQuery pinotQuery, PinotQuery serverPinotQuery, Schema schema, String tableName,
-        String rawTableName, Set<String> lookupTableNames) {
+        String rawTableName, Set<String> lookupTableNames, boolean hasCrossTableFunction) {
       _pinotQuery = pinotQuery;
       _serverPinotQuery = serverPinotQuery;
       _schema = schema;
       _tableName = tableName;
       _rawTableName = rawTableName;
       _lookupTableNames = lookupTableNames;
+      _hasCrossTableFunction = hasCrossTableFunction;
       _errorOrLiteralOnlyBrokerResponse = null;
     }
 
@@ -437,6 +436,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       _tableName = null;
       _rawTableName = null;
       _lookupTableNames = Set.of();
+      _hasCrossTableFunction = false;
       _errorOrLiteralOnlyBrokerResponse = errorOrLiteralOnlyBrokerResponse;
     }
   }
@@ -505,26 +505,8 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     // A `lookup()` dimension table is not part of the data source, so neither the logical-table check nor the
     // BrokerRequest based check below covers it. Authorize it here, for both branches.
     Set<String> lookupTableNames = compileResult._lookupTableNames;
-    if (!lookupTableNames.isEmpty()) {
-      AuthorizationResult lookupAuthorizationResult =
-          hasTableAccess(requesterIdentity, lookupTableNames, requestContext, httpHeaders);
-      if (!lookupAuthorizationResult.hasAccess()) {
-        throwAccessDeniedError(requestId, query, requestContext, tableName, lookupAuthorizationResult);
-      }
-      if (_enableRowColumnLevelAuth) {
-        // `lookup()` resolves a row by primary key against the dimension table's in-memory data and never evaluates a
-        // filter against that table, so an RLS filter on it cannot be applied. Reject the query instead of returning
-        // rows the principal is not allowed to see.
-        for (String lookupTableName : lookupTableNames) {
-          List<String> rowFilters =
-              accessControl.getRowColFilters(requesterIdentity, lookupTableName).getRLSFilters().orElse(null);
-          if (rowFilters != null && !rowFilters.isEmpty()) {
-            throwAccessDeniedError(requestId, query, requestContext, tableName,
-                new TableAuthorizationResult(Set.of(lookupTableName)));
-          }
-        }
-      }
-    }
+    authorizeLookupTables(lookupTableNames, requestId, query, requestContext, tableName, requesterIdentity, httpHeaders,
+        accessControl);
 
     TableRouteProvider routeProvider;
 
@@ -546,7 +528,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
         requestContext.setErrorCode(QueryErrorCode.TOO_MANY_REQUESTS);
         return new BrokerResponseNative(QueryErrorCode.TOO_MANY_REQUESTS, errorMessage);
       }
-      if (!_queryQuotaManager.acquireLogicalTable(tableName)) {
+      if (isLogicalTableQpsQuotaBreachEnforced(tableName)) {
         String errorMessage =
             String.format("Request %d: %s exceeds query quota for table: %s.", requestId,
                 _queryLogger.redactQuery(query, requestContext.getQueryFingerprint()), tableName);
@@ -571,6 +553,16 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
         TableRowColAccessResult rlsFilters = accessControl.getRowColFilters(requesterIdentity, tableName);
         List<String> rowFilters = rlsFilters.getRLSFilters().orElse(null);
         if (rowFilters != null && !rowFilters.isEmpty()) {
+          // The row filters cover the queried table only, while a cross-table function (lookup(), IN_SUBQUERY,
+          // IN_PARTITIONED_SUBQUERY) reads rows from somewhere else: IN_PARTITIONED_SUBQUERY runs its subquery on the
+          // server outside that WHERE clause and leaked the hidden rows. Reject them all rather than decide each one,
+          // so a new one is covered the day it is added. Physical tables only: the logical-table path above applies
+          // no row filters at all today.
+          if (compileResult._hasCrossTableFunction) {
+            throwAccessDeniedError(requestId, query, requestContext, tableName,
+                new BasicAuthorizationResultImpl(false, "Cross-table functions are not allowed on table "
+                    + rawTableName + " when row-level security filters apply"));
+          }
           /// Apply RLS to `serverPinotQuery` (the query the server actually executes), not to
           /// `pinotQuery` as the pre-MV codebase did — for gapfill queries `serverPinotQuery` is
           /// the inner stripped query and `pinotQuery` is the outer gapfill wrapper, so the pre-MV
@@ -586,12 +578,20 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
           serverPinotQuery.setQueryOptions(queryOptions);
           try {
             CalciteSqlParser.queryRewrite(serverPinotQuery, RlsFiltersRewriter.class);
+            // compileRequest() optimized the query before the RLS filter was in its WHERE clause. Optimize it again,
+            // as the server optimizes its copy of the RLS filter, so that both copies match the same rows.
+            _queryOptimizer.optimize(serverPinotQuery, schema);
             rlsFiltersApplied.set(true);
             _brokerMetrics.addMeteredTableValue(rawTableName, BrokerMeter.RLS_FILTERS_APPLIED, 1);
           } catch (Exception e) {
-            LOGGER.error(
-                "Unable to apply RLS filter: {}. Row-level security filtering will be disabled for this query.",
-                RlsFiltersRewriter.class.getName(), e);
+            // Fail closed: the query must not run without its row-level security filter. Do not put the filter or
+            // the parse error in the response, because they can show the RLS policy to the user.
+            LOGGER.error("Unable to apply the RLS filter for request {} on table {}. Failing the query.", requestId,
+                rawTableName, e);
+            _brokerMetrics.addMeteredTableValue(rawTableName, BrokerMeter.QUERY_VALIDATION_EXCEPTIONS, 1);
+            requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
+            return new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION,
+                "Cannot apply the row-level security filter for table: " + rawTableName);
           }
         }
       }
@@ -605,13 +605,12 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
         requestContext.setErrorCode(QueryErrorCode.TOO_MANY_REQUESTS);
         return new BrokerResponseNative(QueryErrorCode.TOO_MANY_REQUESTS, errorMessage);
       }
-      if (!_queryQuotaManager.acquire(tableName)) {
+      if (isTableQpsQuotaBreachEnforced(tableName)) {
         String errorMessage =
             String.format("Request %d: %s exceeds query quota for table: %s", requestId,
                 _queryLogger.redactQuery(query, requestContext.getQueryFingerprint()), tableName);
         LOGGER.info(errorMessage);
         requestContext.setErrorCode(QueryErrorCode.TOO_MANY_REQUESTS);
-        _brokerMetrics.addMeteredTableValue(rawTableName, BrokerMeter.QUERY_QUOTA_EXCEEDED, 1);
         return new BrokerResponseNative(QueryErrorCode.TOO_MANY_REQUESTS, errorMessage);
       }
 
@@ -627,6 +626,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     /// outcome for downstream consumers: SPLIT path, response annotation, and the
     /// `tablesQueried` response field which must tag the user's base table, not the MV.
     MaterializedViewContext materializedViewContext = MaterializedViewContext.empty();
+    String userTableName = tableName;
     /// Capture the user-facing raw table name BEFORE the FULL_REWRITE swap below so the
     /// response's `tablesQueried` field tags the user's base table — not the MV the broker
     /// routed through.  Equals `rawTableName` when no MV swap happens.
@@ -634,7 +634,11 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     /// Per-query opt-out (default true). A user — or the MV minion executor for its own
     /// materialization query — sets `enableMaterializedViewRewrite=false` to force the base-table
     /// path and avoid rewriting a materialization query back onto an MV.
-    if (_materializedViewHandler != null
+    /// A query with a row-level security (RLS) filter is never rewritten. The server applies the RLS filter from the
+    /// `rlsFilters-<rawTableName>` query option, so after a swap to the MV it would find no RLS filter for the MV
+    /// table, and the user expressions would run on the rows that the RLS filter hides.
+    // TODO: Support the MV rewrite under RLS (the MV can lack the columns of the RLS filter)
+    if (_materializedViewHandler != null && !rlsFiltersApplied.get()
         && QueryOptionsUtils.isMaterializedViewRewriteEnabled(serverPinotQuery.getQueryOptions())) {
       MaterializedViewCompileOutcome outcome = applyMaterializedViewRewriteAtCompile(
           requestId, serverPinotQuery, tableName, rawTableName, schema, _tableCache.isIgnoreCase());
@@ -717,6 +721,16 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     // Prepare OFFLINE and REALTIME requests
     BrokerRequest offlineBrokerRequest = null;
     BrokerRequest realtimeBrokerRequest = null;
+    Map<Expression, Expression> offlineOverrides =
+        offlineTableName != null ? _tableCache.getExpressionOverrideMap(offlineTableName) : null;
+    Map<Expression, Expression> realtimeOverrides =
+        realtimeTableName != null ? _tableCache.getExpressionOverrideMap(realtimeTableName) : null;
+    // Servers can apply table overrides to the independent row filter even if the broker's WHERE tree differs.
+    if (rlsFiltersApplied.get()
+        && (hasCrossTableOverride(offlineOverrides) || hasCrossTableOverride(realtimeOverrides))) {
+      throwAccessDeniedError(requestId, query, requestContext, userTableName,
+          new BasicAuthorizationResultImpl(false, "Cross-table expression overrides are not allowed with row filters"));
+    }
 
     if (routeInfo.isHybrid()) {
       // Hybrid
@@ -724,7 +738,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       offlinePinotQuery.getDataSource().setTableName(offlineTableName);
       assert timeBoundaryInfo != null;
       attachTimeBoundary(offlinePinotQuery, timeBoundaryInfo, true);
-      handleExpressionOverride(offlinePinotQuery, _tableCache.getExpressionOverrideMap(offlineTableName));
+      handleExpressionOverride(offlinePinotQuery, offlineOverrides);
       handleTimestampIndexOverride(offlinePinotQuery, offlineTableConfig);
       // Re-optimize after attaching the time boundary filter so that filter optimizers (e.g. NumericalFilterOptimizer,
       // FlattenAndOrFilterOptimizer, MergeRangeFilterOptimizer) are applied to the time boundary predicate.
@@ -734,7 +748,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       PinotQuery realtimePinotQuery = serverPinotQuery.deepCopy();
       realtimePinotQuery.getDataSource().setTableName(realtimeTableName);
       attachTimeBoundary(realtimePinotQuery, timeBoundaryInfo, false);
-      handleExpressionOverride(realtimePinotQuery, _tableCache.getExpressionOverrideMap(realtimeTableName));
+      handleExpressionOverride(realtimePinotQuery, realtimeOverrides);
       handleTimestampIndexOverride(realtimePinotQuery, realtimeTableConfig);
       _queryOptimizer.optimize(realtimePinotQuery, schema);
       realtimeBrokerRequest = CalciteSqlCompiler.convertToBrokerRequest(realtimePinotQuery);
@@ -745,8 +759,11 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     } else if (routeInfo.isOffline()) {
       // OFFLINE only
       setTableName(serverBrokerRequest, offlineTableName);
-      handleExpressionOverride(serverPinotQuery, _tableCache.getExpressionOverrideMap(offlineTableName));
+      handleExpressionOverride(serverPinotQuery, offlineOverrides);
       handleTimestampIndexOverride(serverPinotQuery, offlineTableConfig);
+      if (offlineOverrides != null) {
+        _queryOptimizer.optimize(serverPinotQuery, schema);
+      }
       offlineBrokerRequest = serverBrokerRequest;
 
       requestContext.setFanoutType(RequestContext.FanoutType.OFFLINE);
@@ -754,12 +771,21 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     } else {
       // REALTIME only
       setTableName(serverBrokerRequest, realtimeTableName);
-      handleExpressionOverride(serverPinotQuery, _tableCache.getExpressionOverrideMap(realtimeTableName));
+      handleExpressionOverride(serverPinotQuery, realtimeOverrides);
       handleTimestampIndexOverride(serverPinotQuery, realtimeTableConfig);
+      if (realtimeOverrides != null) {
+        _queryOptimizer.optimize(serverPinotQuery, schema);
+      }
       realtimeBrokerRequest = serverBrokerRequest;
 
       requestContext.setFanoutType(RequestContext.FanoutType.REALTIME);
       requestContext.setRealtimeServerTenant(getServerTenant(realtimeTableConfig));
+    }
+
+    // These rewrites can introduce expressions that were absent from the user's compiled query.
+    if (offlineOverrides != null || realtimeOverrides != null || materializedViewContext.isFullRewrite()) {
+      authorizeRewrittenLookups(new BrokerRequest[]{offlineBrokerRequest, realtimeBrokerRequest}, lookupTableNames,
+          requestId, query, requestContext, userTableName, requesterIdentity, httpHeaders, accessControl);
     }
 
     // Check if response can be sent without server query evaluation.
@@ -948,7 +974,9 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       BrokerResponseNative viewSplitResponse = tryExecuteMaterializedViewSplit(requestId, query, sqlNodeAndOptions,
           requesterIdentity, requestContext, brokerRequest, serverPinotQuery, schema, materializedViewContext,
           routeInfo, remainingTimeMs, errorMsgs, numPrunedSegmentsTotal, database, tableName, userRawTableName,
-          rlsFiltersApplied.get(), serverStats, selectedRoutingManager, routeProvider, queryWasLogged);
+          rlsFiltersApplied.get(), serverStats, selectedRoutingManager, routeProvider, queryWasLogged,
+          requests -> authorizeRewrittenLookups(requests, lookupTableNames, requestId, query,
+              requestContext, userTableName, requesterIdentity, httpHeaders, accessControl));
       if (viewSplitResponse != null) {
         return viewSplitResponse;
       }
@@ -1104,6 +1132,9 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
         new QueryLogger.QueryLogParams(requestContext, tableName, brokerResponse,
             QueryLogger.QueryLogParams.QueryEngine.SINGLE_STAGE, requesterIdentity, serverStats, workloadName),
         queryWasLogged);
+    if (rlsFiltersApplied.get()) {
+      RlsResponseUtils.hideTableLayoutStats(brokerResponse);
+    }
 
     return brokerResponse;
   }
@@ -1134,13 +1165,10 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     }
 
     // Add queryHash to pinotQuery so it gets passed to servers for observability
-    if (_enableQueryFingerprinting) {
-      QueryFingerprint queryFingerprint = requestContext.getQueryFingerprint();
-      if (queryFingerprint != null) {
-        pinotQuery.putToQueryOptions(
-              CommonConstants.Broker.Request.QueryOptionKey.QUERY_HASH,
-              queryFingerprint.getQueryHash());
-      }
+    QueryFingerprint queryFingerprint = requestContext.getQueryFingerprint();
+    if (queryFingerprint != null) {
+      pinotQuery.putToQueryOptions(CommonConstants.Broker.Request.QueryOptionKey.QUERY_HASH,
+          queryFingerprint.getQueryHash());
     }
 
     if (isDefaultQueryResponseLimitEnabled() && !pinotQuery.isSetLimit()) {
@@ -1185,6 +1213,13 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       return new CompileResult(new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION, "Table name not found"));
     }
 
+    // Collected before handleSubquery() replaces each IN_SUBQUERY call with IN_ID_SET on its result, for
+    // doHandleRequest to reject cross-table functions once it knows whether row filters apply, and only consumed
+    // under that gate. For a gapfill query the two differ, and only the stripped one reaches a server.
+    boolean hasCrossTableFunction = _enableRowColumnLevelAuth
+        && (hasCrossTableFunction(serverPinotQuery)
+            || (serverPinotQuery != pinotQuery && hasCrossTableFunction(pinotQuery)));
+
     try {
       handleSubquery(serverPinotQuery, requestId, request, requesterIdentity, requestContext, httpHeaders,
           accessControl);
@@ -1223,10 +1258,16 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
 
     // A `lookup()` dimension table is named by a literal argument rather than by the FROM clause, so it is absent from
     // the data source. Collect it here so that `doHandleRequest` can authorize it alongside the queried table.
-    Set<String> lookupTableNames = extractLookupTableNames(serverPinotQuery);
-    if (serverPinotQuery != pinotQuery) {
-      // For a gapfill query the two differ, and only the stripped one was walked above
-      lookupTableNames.addAll(extractLookupTableNames(pinotQuery));
+    Set<String> lookupTableNames;
+    try {
+      lookupTableNames = extractLookupTableNames(serverPinotQuery);
+      if (serverPinotQuery != pinotQuery) {
+        // For a gapfill query the two differ, and only the stripped one was walked above
+        lookupTableNames.addAll(extractLookupTableNames(pinotQuery));
+      }
+    } catch (BadQueryRequestException e) {
+      requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
+      return new CompileResult(new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION, e.getMessage()));
     }
 
     try {
@@ -1263,7 +1304,8 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     Schema schema = _tableCache.getSchema(rawTableName);
     _queryOptimizer.optimize(serverPinotQuery, schema);
 
-    return new CompileResult(pinotQuery, serverPinotQuery, schema, tableName, rawTableName, lookupTableNames);
+    return new CompileResult(pinotQuery, serverPinotQuery, schema, tableName, rawTableName, lookupTableNames,
+        hasCrossTableFunction);
   }
 
   /// Mutable holder returned from [#applyMaterializedViewRewriteAtCompile] — Java has no out
@@ -1418,30 +1460,6 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
         rewrittenServerQuery, rewrittenTableName, rewrittenRawTableName, rewrittenSchema, materializedViewContext);
   }
 
-  /// Apply row-level security filters to `serverPinotQuery`.  When the accessor returns RLS rules
-  /// for `rawTableName`, the rewriter appends them to the query's WHERE clause and stamps a
-  /// `rlsFilters-<rawTableName>` entry in `queryOptions` — the marker the caller later reads to
-  /// stamp `rlsFiltersApplied` on the broker response.
-  private void applyRlsFilters(long requestId, String query, PinotQuery serverPinotQuery, String rawTableName,
-      @Nullable RequesterIdentity requesterIdentity, AccessControl accessControl) {
-    TableRowColAccessResult rlsFilters = accessControl.getRowColFilters(requesterIdentity, rawTableName);
-    List<String> rowFilters = rlsFilters.getRLSFilters().orElse(null);
-    if (CollectionUtils.isEmpty(rowFilters)) {
-      return;
-    }
-
-    Map<String, String> queryOptions =
-        serverPinotQuery.getQueryOptions() == null ? new HashMap<>() : serverPinotQuery.getQueryOptions();
-    String combinedFilters =
-        rowFilters.stream().map(filter -> "( " + filter + " )").collect(Collectors.joining(" AND "));
-    queryOptions.put(RlsUtils.buildRlsFilterKey(rawTableName), combinedFilters);
-    serverPinotQuery.setQueryOptions(queryOptions);
-    CalciteSqlParser.queryRewrite(serverPinotQuery, RlsFiltersRewriter.class);
-    _brokerMetrics.addMeteredTableValue(rawTableName, BrokerMeter.RLS_FILTERS_APPLIED, 1);
-    LOGGER.debug("Applied RLS filters for request {} on table {}: {}", requestId, rawTableName,
-        _queryLogger.redactQuery(query));
-  }
-
   private void throwAccessDeniedError(long requestId, String query, RequestContext requestContext, String tableName,
       AuthorizationResult authorizationResult) {
     _brokerMetrics.addMeteredTableValue(tableName, BrokerMeter.REQUEST_DROPPED_DUE_TO_ACCESS_ERROR, 1);
@@ -1455,6 +1473,43 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       failureMessage = "Reason: " + failureMessage;
     }
     throw new WebApplicationException("Permission denied." + failureMessage, Response.Status.FORBIDDEN);
+  }
+
+  private void authorizeLookupTables(Set<String> lookupTableNames, long requestId, String query,
+      RequestContext requestContext, String tableName, @Nullable RequesterIdentity requesterIdentity,
+      @Nullable HttpHeaders httpHeaders, AccessControl accessControl) {
+    if (lookupTableNames.isEmpty()) {
+      return;
+    }
+    AuthorizationResult result = hasTableAccess(requesterIdentity, lookupTableNames, requestContext, httpHeaders, true);
+    if (!result.hasAccess()) {
+      throwAccessDeniedError(requestId, query, requestContext, tableName, result);
+    }
+    if (_enableRowColumnLevelAuth) {
+      // A point lookup cannot apply a row filter on the dimension table.
+      for (String lookupTableName : lookupTableNames) {
+        if (accessControl.hasLookupTableRowFilters(requesterIdentity, lookupTableName)) {
+          throwAccessDeniedError(requestId, query, requestContext, tableName,
+              new TableAuthorizationResult(Set.of(lookupTableName)));
+        }
+      }
+    }
+  }
+
+  private void authorizeRewrittenLookups(BrokerRequest[] requests, Set<String> authorizedLookupTableNames,
+      long requestId, String query, RequestContext requestContext, String tableName,
+      @Nullable RequesterIdentity requesterIdentity, @Nullable HttpHeaders httpHeaders, AccessControl accessControl) {
+    Set<String> lookupTableNames = new HashSet<>();
+    for (BrokerRequest request : requests) {
+      if (request == null) {
+        continue;
+      }
+      PinotQuery rewrittenQuery = request.getPinotQuery();
+      lookupTableNames.addAll(extractLookupTableNames(rewrittenQuery));
+    }
+    lookupTableNames.removeAll(authorizedLookupTableNames);
+    authorizeLookupTables(lookupTableNames, requestId, query, requestContext, tableName, requesterIdentity, httpHeaders,
+        accessControl);
   }
 
   private boolean isDefaultQueryResponseLimitEnabled() {
@@ -1662,6 +1717,10 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       if (_enableAutoRewriteAggregationType != null) {
         sqlNodeAndOptions.getOptions()
             .putIfAbsent(QueryOptionKey.AUTO_REWRITE_AGGREGATION_TYPE, _enableAutoRewriteAggregationType);
+      }
+
+      if (_inferAnyValueTypeProvider.isEnabled()) {
+        sqlNodeAndOptions.getOptions().putIfAbsent(QueryOptionKey.INFER_ANY_VALUE_TYPE, "true");
       }
 
       if (_regexDictSizeThreshold != null) {
@@ -1994,7 +2053,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     }
     // second argument in the groovy function is groovy script
     String script = operands.get(1).getLiteral().getStringValue();
-    GroovyFunctionEvaluator.parseGroovyScript(String.format("groovy({%s})", script));
+    GroovyFunctionEvaluator.parseGroovyScriptForQuery(String.format("groovy({%s})", script));
   }
 
   /// Rewrites potential expensive functions to their approximation counterparts.
@@ -2105,15 +2164,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
 
   private static Expression handleExpressionOverride(Expression expression,
       Map<Expression, Expression> expressionOverrideMap) {
-    Expression override = expressionOverrideMap.get(expression);
-    if (override != null) {
-      return new Expression(override);
-    }
-    Function function = expression.getFunctionCall();
-    if (function != null) {
-      function.getOperands().replaceAll(o -> handleExpressionOverride(o, expressionOverrideMap));
-    }
-    return expression;
+    return QueryOptimizer.applyExpressionOverride(expression, expressionOverrideMap);
   }
 
   /// Returns `true` if the given query only contains literals, `false` otherwise.
@@ -2247,48 +2298,111 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     pinotQuery.setSelectList(newSelections);
   }
 
-  /// Returns the dimension tables read by the `lookup()` calls in the given query.
+  /// Returns the dimension tables read by the `lookup()` calls in the query and its partitioned subqueries.
   ///
   /// `lookup()` names its dimension table with a string literal argument instead of the FROM clause, so the table is
   /// absent from the query's data source and has to be collected explicitly for the table-level access checks to see
-  /// it. The names are returned exactly as written, which is how `LookupTransformFunction` resolves them on the
-  /// server, so the authorized table is always the one actually read.
+  /// it. Resolve the name the same way as the server, including the physical OFFLINE suffix.
   @VisibleForTesting
   static Set<String> extractLookupTableNames(PinotQuery pinotQuery) {
     Set<String> lookupTableNames = new HashSet<>();
-    for (Expression expression : pinotQuery.getSelectList()) {
-      collectLookupTableNames(expression, lookupTableNames);
+    Deque<PinotQuery> pendingQueries = new ArrayDeque<>();
+    pendingQueries.addLast(pinotQuery);
+    while (!pendingQueries.isEmpty()) {
+      PinotQuery query = pendingQueries.removeLast();
+      collectLookupTableNames(query.getSelectList(), lookupTableNames, pendingQueries);
+      collectLookupTableNames(query.getFilterExpression(), lookupTableNames, pendingQueries);
+      collectLookupTableNames(query.getHavingExpression(), lookupTableNames, pendingQueries);
+      collectLookupTableNames(query.getGroupByList(), lookupTableNames, pendingQueries);
+      collectLookupTableNames(query.getOrderByList(), lookupTableNames, pendingQueries);
+      DataSource dataSource = query.getDataSource();
+      if (dataSource != null && dataSource.isSetSubquery()) {
+        pendingQueries.addLast(dataSource.getSubquery());
+      }
     }
-    collectLookupTableNames(pinotQuery.getFilterExpression(), lookupTableNames);
-    collectLookupTableNames(pinotQuery.getHavingExpression(), lookupTableNames);
-    collectLookupTableNames(pinotQuery.getGroupByList(), lookupTableNames);
-    collectLookupTableNames(pinotQuery.getOrderByList(), lookupTableNames);
     return lookupTableNames;
   }
 
-  private static void collectLookupTableNames(@Nullable List<Expression> expressions, Set<String> lookupTableNames) {
+  private static void collectLookupTableNames(@Nullable List<Expression> expressions, Set<String> lookupTableNames,
+      Deque<PinotQuery> pendingQueries) {
     if (expressions != null) {
       for (Expression expression : expressions) {
-        collectLookupTableNames(expression, lookupTableNames);
+        collectLookupTableNames(expression, lookupTableNames, pendingQueries);
       }
     }
   }
 
-  private static void collectLookupTableNames(@Nullable Expression expression, Set<String> lookupTableNames) {
+  private static void collectLookupTableNames(@Nullable Expression expression, Set<String> lookupTableNames,
+      Deque<PinotQuery> pendingQueries) {
     if (expression == null || expression.getType() != ExpressionType.FUNCTION) {
       return;
     }
     Function functionCall = expression.getFunctionCall();
     List<Expression> operands = functionCall.getOperands();
-    if (LOOKUP_FUNCTION.equals(functionCall.getOperator()) && !operands.isEmpty()) {
-      Literal tableName = operands.get(0).getLiteral();
-      // A non-literal table name is rejected by LookupTransformFunction on the server
-      if (tableName != null && tableName.isSetStringValue()) {
-        lookupTableNames.add(tableName.getStringValue());
+    switch (RequestUtils.classifyCrossTableFunction(functionCall.getOperator())) {
+      case LOOKUP -> {
+        Literal tableName = operands.isEmpty() ? null : operands.get(0).getLiteral();
+        if (tableName == null) {
+          throw new BadQueryRequestException("LOOKUP requires a literal dimension table name");
+        }
+        String name = new LiteralContext(tableName).getStringValue();
+        lookupTableNames.add(TableNameBuilder.OFFLINE.tableNameWithType(name));
+      }
+      case IN_PARTITIONED_SUBQUERY -> pendingQueries.addLast(compilePartitionedSubquery(operands));
+      case IN_SUBQUERY -> {
+        // The separately executed broker request authorizes its own tables.
+      }
+      case null -> {
+        // Ordinary functions contribute dependencies from their operands.
       }
     }
     // Recurse regardless, so that a lookup() nested inside another lookup()'s join value is collected too
-    collectLookupTableNames(operands, lookupTableNames);
+    collectLookupTableNames(operands, lookupTableNames, pendingQueries);
+  }
+
+  private static PinotQuery compilePartitionedSubquery(List<Expression> operands) {
+    Literal sql = operands.size() == 2 ? operands.get(1).getLiteral() : null;
+    if (sql == null || !sql.isSetStringValue()) {
+      throw new BadQueryRequestException("IN_PARTITIONED_SUBQUERY requires a literal SQL subquery");
+    }
+    QueryThreadContext.checkTerminationAndSampleUsage("Partitioned subquery compilation");
+    PinotQuery subquery;
+    try {
+      subquery = CalciteSqlParser.compileToPinotQuery(sql.getStringValue());
+    } catch (RuntimeException e) {
+      throw new BadQueryRequestException("Cannot compile partitioned subquery", e);
+    }
+    // Row-filter options can add predicates during conversion on the server, outside the compiled expression tree.
+    RequestUtils.validateClientQueryOptions(subquery.getQueryOptions());
+    return subquery;
+  }
+
+  /// Returns whether the query calls a cross-table function anywhere: in the select list, the filter, the having
+  /// clause and the group-by and order-by expressions, calls nested in other calls included. See
+  /// [RequestUtils#isCrossTableFunction(String)] for the functions.
+  @VisibleForTesting
+  static boolean hasCrossTableFunction(PinotQuery pinotQuery) {
+    return hasCrossTableFunction(pinotQuery.getSelectList())
+        || RequestUtils.containsCrossTableFunction(pinotQuery.getFilterExpression())
+        || RequestUtils.containsCrossTableFunction(pinotQuery.getHavingExpression())
+        || hasCrossTableFunction(pinotQuery.getGroupByList())
+        || hasCrossTableFunction(pinotQuery.getOrderByList());
+  }
+
+  private static boolean hasCrossTableFunction(@Nullable List<Expression> expressions) {
+    if (expressions != null) {
+      for (Expression expression : expressions) {
+        if (RequestUtils.containsCrossTableFunction(expression)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private static boolean hasCrossTableOverride(@Nullable Map<Expression, Expression> expressionOverrides) {
+    return expressionOverrides != null
+        && expressionOverrides.values().stream().anyMatch(RequestUtils::containsCrossTableFunction);
   }
 
   /// Fixes the column names to the actual column names in the given expression.
@@ -2579,13 +2693,14 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       MaterializedViewContext materializedViewContext, TableRouteInfo routeInfo, long remainingTimeMs,
       List<QueryProcessingException> errorMsgs, int numPrunedSegmentsTotal, String database,
       String tableName, String userRawTableName, boolean rlsFiltersApplied, ServerStats serverStats,
-      RoutingManager selectedRoutingManager, TableRouteProvider routeProvider, boolean queryWasLogged) {
+      RoutingManager selectedRoutingManager, TableRouteProvider routeProvider, boolean queryWasLogged,
+      Consumer<BrokerRequest[]> authorizeRewrittenLookups) {
     String clientRequestId = extractClientRequestId(sqlNodeAndOptions);
     MaterializedViewSplitDispatcher dispatcher =
         (originalReq, baseQ, baseRoute, baseSch, viewQ, viewTable, viewSch, timeoutMs) ->
             dispatchMaterializedViewSplit(requestId, originalReq, baseQ, baseRoute, baseSch, viewQ, viewTable,
                 viewSch, timeoutMs, serverStats, requestContext, selectedRoutingManager, routeProvider,
-                clientRequestId, query);
+                clientRequestId, query, authorizeRewrittenLookups);
     MaterializedViewSplitExecutionContext splitCtx = MaterializedViewSplitExecutionContext.builder()
         .originalBrokerRequest(brokerRequest)
         .baseServerPinotQuery(serverPinotQuery)
@@ -2627,6 +2742,9 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
         new QueryLogger.QueryLogParams(requestContext, tableName, viewSplitResponse,
             QueryLogger.QueryLogParams.QueryEngine.SINGLE_STAGE, requesterIdentity, serverStats, workloadName),
         queryWasLogged);
+    if (rlsFiltersApplied) {
+      RlsResponseUtils.hideTableLayoutStats(viewSplitResponse);
+    }
     return viewSplitResponse;
   }
 
@@ -2638,7 +2756,8 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       BrokerRequest originalBrokerRequest, PinotQuery baseQueryWithTimeFilter, TableRouteInfo baseRouteInfo,
       Schema baseSchema, PinotQuery viewQueryWithTimeFilter, String viewTableNameWithType, Schema viewSchema,
       long timeoutMs, ServerStats serverStats, RequestContext requestContext, RoutingManager routingManager,
-      TableRouteProvider routeProvider, @Nullable String clientRequestId, String query) throws Exception {
+      TableRouteProvider routeProvider, @Nullable String clientRequestId, String query,
+      Consumer<BrokerRequest[]> authorizeRewrittenLookups) throws Exception {
     /// 1. Optimize and route the base-table side (handles hybrid offline/realtime split).
     _queryOptimizer.optimize(baseQueryWithTimeFilter, baseSchema);
     BrokerRequest baseBrokerRequest = CalciteSqlCompiler.convertToBrokerRequest(baseQueryWithTimeFilter);
@@ -2666,6 +2785,8 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     handleTimestampIndexOverride(viewQueryWithTimeFilter, _tableCache.getTableConfig(viewTableNameWithType));
     _queryOptimizer.optimize(viewQueryWithTimeFilter, viewSchema);
     BrokerRequest viewBrokerRequest = CalciteSqlCompiler.convertToBrokerRequest(viewQueryWithTimeFilter);
+    authorizeRewrittenLookups.accept(
+        new BrokerRequest[]{baseOfflineBrokerRequest, baseRealtimeBrokerRequest, viewBrokerRequest});
     TableRouteInfo viewRouteInfo = routeProvider.getTableRouteInfo(viewTableNameWithType, _tableCache, routingManager);
     /// The MV table can disappear between compile (broker MV cache) and execute (route lookup)
     /// — operator dropped it, controller mid-state-transition, etc.  Treat missing-route the
