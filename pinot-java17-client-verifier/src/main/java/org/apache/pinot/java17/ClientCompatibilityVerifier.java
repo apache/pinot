@@ -16,7 +16,7 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-package org.apache.pinot.java11;
+package org.apache.pinot.java17;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.google.protobuf.ByteString;
@@ -73,7 +73,7 @@ import org.apache.pinot.sql.parsers.SqlNodeAndOptions;
 /// Exercises the Java and JDBC clients on the minimum supported JVM and scans the runtime classpath
 /// for dependency bytecode that the JVM cannot load. The build itself requires JDK 25.
 ///
-/// Usage: `java -cp <runtime closure> org.apache.pinot.java11.ClientCompatibilityVerifier [targetJavaFeatureVersion]`.
+/// Usage: `java -cp <runtime closure> org.apache.pinot.java17.ClientCompatibilityVerifier [targetJavaFeatureVersion]`.
 /// The target defaults to 17. Running on a different JVM fails, and the checks require no test framework on the
 /// runtime classpath. The checks run sequentially on the calling thread.
 public final class ClientCompatibilityVerifier {

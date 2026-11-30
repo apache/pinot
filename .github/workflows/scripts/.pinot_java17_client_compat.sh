@@ -21,7 +21,7 @@
 # JAVA11_HOME and JAVA17_HOME may be set explicitly. GitHub-hosted runner variables are fallbacks.
 set -e
 
-VERIFIER_MODULE="pinot-java11-client-verifier"
+VERIFIER_MODULE="pinot-java17-client-verifier"
 VERIFIER_CLASSES="${VERIFIER_MODULE}/target/classes"
 MVN="${MVN:-./mvnw}"
 SPI_MODULES=(pinot-spi pinot-segment-spi pinot-timeseries/pinot-timeseries-spi)
@@ -68,7 +68,7 @@ CLIENT_CLASSPATH="${VERIFIER_CLASSES}:$(classpath_from_file "${VERIFIER_MODULE}/
 echo "Verifying the Java and JDBC clients on Java 17"
 # Arrow's direct buffer access needs java.nio opened for applications using the classpath.
 if ! "${JAVA17_HOME}/bin/java" --add-opens=java.base/java.nio=ALL-UNNAMED -cp "${CLIENT_CLASSPATH}" \
-  org.apache.pinot.java11.ClientCompatibilityVerifier 17; then
+  org.apache.pinot.java17.ClientCompatibilityVerifier 17; then
   echo "Client verification failed. The runtime classpath was:"
   tr ':' '\n' <<< "${CLIENT_CLASSPATH}"
   exit 1
@@ -91,7 +91,7 @@ for module in "${SPI_MODULES[@]}"; do
   fi
   SPI_CLASSPATH="${VERIFIER_CLASSES}:${jars[0]}:$(classpath_from_file "${module}/target/spi-runtime-classpath.txt")"
   echo "Verifying ${artifact_id} on Java 11"
-  if ! "${JAVA11_HOME}/bin/java" -cp "${SPI_CLASSPATH}" org.apache.pinot.java11.SpiCompatibilityVerifier "${artifact_id}"; then
+  if ! "${JAVA11_HOME}/bin/java" -cp "${SPI_CLASSPATH}" org.apache.pinot.java17.SpiCompatibilityVerifier "${artifact_id}"; then
     echo "SPI verification failed. The runtime classpath was:"
     tr ':' '\n' <<< "${SPI_CLASSPATH}"
     exit 1

@@ -50,7 +50,7 @@ concurrency:
 jobs:
   # Build once with JDK 25, then test the Java and JDBC clients on Java 17 and the standalone
   # SPI artifacts on Java 11 using their independently resolved runtime dependencies.
-  java11-client-compatibility:
+  java17-client-compatibility:
     if: github.repository == 'apache/pinot'
     runs-on: ubuntu-latest
     strategy:
@@ -111,4 +111,4 @@ jobs:
             -Xmx2G -DfailIfNoTests=false -Dmaven.wagon.httpconnectionManager.ttlSeconds=25
             -Dmaven.wagon.http.retryHandler.count=30 -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false
         run: |
-          .github/workflows/scripts/.pinot_java11_client_compat.sh
+          .github/workflows/scripts/.pinot_java17_client_compat.sh
