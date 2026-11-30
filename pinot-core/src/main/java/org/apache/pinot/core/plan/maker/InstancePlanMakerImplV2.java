@@ -280,7 +280,7 @@ public class InstancePlanMakerImplV2 implements PlanMaker {
   /// All other RLS queries use the eager restriction.
   private static AndRestrictionPushdown resolveAndRestrictionPushdown(AndRestrictionPushdownMode mode,
       QueryContext queryContext) {
-    if (queryContext.getRowFilter() != null) {
+    if (queryContext.hasRowFilter()) {
       boolean canStream =
           mode != AndRestrictionPushdownMode.ALWAYS && QueryContextUtils.getRlsStreamingPredicate(queryContext) != null;
       return canStream
