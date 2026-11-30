@@ -494,12 +494,22 @@ public class PredownloadScheduler {
           predownloadSegmentInfo.getSegmentDataDir(_tableInfoMap.get(predownloadSegmentInfo.getTableNameWithType()));
       FileUtils.deleteDirectory(indexDir);
       FileUtils.moveDirectory(untaredSegDir, indexDir);
+      syncMovedSegment(indexDir);
       return indexDir;
     } catch (Exception e) {
       LOGGER.error("Failed to move segment: {} of table: {}", predownloadSegmentInfo.getSegmentName(),
           predownloadSegmentInfo.getTableNameWithType());
       throw e;
     }
+  }
+
+  /// The untar synced each file's contents, but not the directory entries it created nor the segment's entry in the
+  /// data dir after the move. When the server starts, it loads a predownloaded segment as an existing local copy
+  /// without syncing it, so make it durable here.
+  private static void syncMovedSegment(File indexDir)
+      throws IOException {
+    org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(indexDir);
+    org.apache.pinot.common.utils.FileUtils.syncDirectory(indexDir.getParentFile());
   }
 
   File untarAndMoveSegment(PredownloadSegmentInfo predownloadSegmentInfo, File tarFile, File tempRootDir)
@@ -517,6 +527,7 @@ public class PredownloadScheduler {
           predownloadSegmentInfo.getSegmentDataDir(_tableInfoMap.get(predownloadSegmentInfo.getTableNameWithType()));
       FileUtils.deleteDirectory(indexDir);
       FileUtils.moveDirectory(untaredSegDir, indexDir);
+      syncMovedSegment(indexDir);
       LOGGER.info("Successfully downloaded segment: {} of table: {} to index dir: {}", segmentName, tableNameWithType,
           indexDir);
       return indexDir;
