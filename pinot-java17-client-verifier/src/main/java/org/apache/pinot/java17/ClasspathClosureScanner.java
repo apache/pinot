@@ -16,7 +16,7 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-package org.apache.pinot.java11;
+package org.apache.pinot.java17;
 
 import com.google.common.annotations.VisibleForTesting;
 import java.io.DataInputStream;
