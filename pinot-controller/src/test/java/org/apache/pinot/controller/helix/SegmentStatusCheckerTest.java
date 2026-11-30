@@ -27,6 +27,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.TimeUnit;
 import org.apache.helix.AccessOption;
 import org.apache.helix.model.ExternalView;
 import org.apache.helix.model.IdealState;
@@ -754,6 +755,56 @@ public class SegmentStatusCheckerTest {
         ControllerGauge.PERCENT_OF_REPLICAS), 100);
     assertEquals(MetricValueUtils.getTableGaugeValue(_controllerMetrics, REALTIME_TABLE_NAME,
         ControllerGauge.SEGMENTS_WITH_LESS_REPLICAS), 0);
+  }
+
+  /// Past the controller grace, a segment that brokers still route as new is skipped unless a replica is in ERROR, and
+  /// past the broker window it is checked normally.
+  @Test
+  public void segmentSkippedWhileBrokersRouteItAsNewUnlessInError() {
+    long brokerNewSegmentExpirationSeconds = TimeUnit.HOURS.toSeconds(1);
+    // Past the 10m controller grace, within the 1h broker window
+    verifyNewSegmentGrace(TimeUnit.MINUTES.toMillis(20), "OFFLINE", brokerNewSegmentExpirationSeconds, 100);
+    verifyNewSegmentGrace(TimeUnit.MINUTES.toMillis(20), "ERROR", brokerNewSegmentExpirationSeconds, 0);
+    // Past the broker window
+    verifyNewSegmentGrace(TimeUnit.HOURS.toMillis(2), "OFFLINE", brokerNewSegmentExpirationSeconds, 0);
+    // A broker window shorter than the controller grace changes nothing
+    verifyNewSegmentGrace(TimeUnit.MINUTES.toMillis(5), "OFFLINE", 60, 100);
+  }
+
+  private void verifyNewSegmentGrace(long segmentAgeMs, String evState, long brokerNewSegmentExpirationSeconds,
+      long expectedPercentOfReplicas) {
+    TableConfig tableConfig =
+        new TableConfigBuilder(TableType.REALTIME).setTableName(RAW_TABLE_NAME).setTimeColumnName("timeColumn")
+            .setNumReplicas(2).setStreamConfigs(getStreamConfigMap()).build();
+    String seg = new LLCSegmentName(RAW_TABLE_NAME, 1, 5, System.currentTimeMillis()).getSegmentName();
+    IdealState idealState = new IdealState(REALTIME_TABLE_NAME);
+    idealState.setPartitionState(seg, "pinot1", "ONLINE");
+    idealState.setPartitionState(seg, "pinot2", "ONLINE");
+    idealState.setReplicas("2");
+    idealState.setRebalanceMode(IdealState.RebalanceMode.CUSTOMIZED);
+    // Neither replica has loaded the segment yet
+    ExternalView externalView = new ExternalView(REALTIME_TABLE_NAME);
+    externalView.setState(seg, "pinot1", evState);
+    externalView.setState(seg, "pinot2", "OFFLINE");
+
+    PinotHelixResourceManager resourceManager = mock(PinotHelixResourceManager.class);
+    when(resourceManager.getHelixInstanceConfig(any())).thenReturn(newQuerableInstanceConfig("any"));
+    when(resourceManager.getTableConfig(REALTIME_TABLE_NAME)).thenReturn(tableConfig);
+    when(resourceManager.getAllTables()).thenReturn(List.of(REALTIME_TABLE_NAME));
+    when(resourceManager.getTableIdealState(REALTIME_TABLE_NAME)).thenReturn(idealState);
+    when(resourceManager.getTableExternalView(REALTIME_TABLE_NAME)).thenReturn(externalView);
+    mockSegmentsZKMetadata(resourceManager, REALTIME_TABLE_NAME, Map.of(seg, mockCommittingSegmentZKMetadata()),
+        Map.of(seg, System.currentTimeMillis() - segmentAgeMs));
+    ZkHelixPropertyStore<ZNRecord> propertyStore = mock(ZkHelixPropertyStore.class);
+    when(resourceManager.getPropertyStore()).thenReturn(propertyStore);
+    ZNRecord znRecord = new ZNRecord("0");
+    znRecord.setSimpleField(CommonConstants.Segment.Realtime.END_OFFSET, "10000");
+    when(propertyStore.get(anyString(), any(), anyInt())).thenReturn(znRecord);
+
+    runSegmentStatusChecker(buildSegmentStatusChecker(resourceManager, 600, mock(TableSizeReader.class),
+        brokerNewSegmentExpirationSeconds));
+    assertEquals(MetricValueUtils.getTableGaugeValue(_controllerMetrics, REALTIME_TABLE_NAME,
+        ControllerGauge.PERCENT_OF_REPLICAS), expectedPercentOfReplicas);
   }
 
   /// When a segment's znode stat is unavailable, the grace window falls back to the metadata's creation time. A freshly
@@ -1663,11 +1714,22 @@ public class SegmentStatusCheckerTest {
 
   private SegmentStatusChecker buildSegmentStatusChecker(PinotHelixResourceManager resourceManager,
       int waitForPushTimeInSeconds, TableSizeReader tableSizeReader) {
+    return buildSegmentStatusChecker(resourceManager, waitForPushTimeInSeconds, tableSizeReader, 0);
+  }
+
+  // Fixes how long brokers route a new segment as new, which is otherwise read from the cluster config
+  private SegmentStatusChecker buildSegmentStatusChecker(PinotHelixResourceManager resourceManager,
+      int waitForPushTimeInSeconds, TableSizeReader tableSizeReader, long brokerNewSegmentExpirationSeconds) {
     LeadControllerManager leadControllerManager = mock(LeadControllerManager.class);
     when(leadControllerManager.isLeaderForTable(anyString())).thenReturn(true);
     ControllerConf controllerConf = mock(ControllerConf.class);
     when(controllerConf.getStatusCheckerWaitForPushTimeInSeconds()).thenReturn(waitForPushTimeInSeconds);
     return new SegmentStatusChecker(resourceManager, leadControllerManager, controllerConf, _controllerMetrics,
-        tableSizeReader);
+        tableSizeReader) {
+      @Override
+      long getBrokerNewSegmentExpirationSeconds() {
+        return brokerNewSegmentExpirationSeconds;
+      }
+    };
   }
 }

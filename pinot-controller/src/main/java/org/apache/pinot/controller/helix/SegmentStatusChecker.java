@@ -27,10 +27,13 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import javax.annotation.Nullable;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.helix.AccessOption;
 import org.apache.helix.model.ExternalView;
+import org.apache.helix.model.HelixConfigScope;
 import org.apache.helix.model.IdealState;
+import org.apache.helix.model.builder.HelixConfigScopeBuilder;
 import org.apache.helix.store.zk.ZkHelixPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.helix.zookeeper.datamodel.serializer.ZNRecordSerializer;
@@ -59,6 +62,7 @@ import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.config.table.TenantConfig;
 import org.apache.pinot.spi.config.table.TierConfig;
 import org.apache.pinot.spi.stream.StreamConfig;
+import org.apache.pinot.spi.utils.CommonConstants.Broker;
 import org.apache.pinot.spi.utils.CommonConstants.Helix.StateModel.SegmentStateModel;
 import org.apache.pinot.spi.utils.CommonConstants.Segment.Realtime.Status;
 import org.apache.pinot.spi.utils.IngestionConfigUtils;
@@ -117,7 +121,29 @@ public class SegmentStatusChecker extends ControllerPeriodicTask<SegmentStatusCh
       context._logDisabledTables = true;
       _lastDisabledTableLogTimestamp = now;
     }
+    context._newSegmentGraceMs =
+        TimeUnit.SECONDS.toMillis(Math.max(_waitForPushTimeSeconds, getBrokerNewSegmentExpirationSeconds()));
     return context;
+  }
+
+  /// Returns how long brokers route a new segment as new instead of unavailable, from the cluster config, or the broker
+  /// default if it is not set there. The controller doesn't see a value set only in the broker config.
+  @VisibleForTesting
+  long getBrokerNewSegmentExpirationSeconds() {
+    try {
+      HelixConfigScope scope = new HelixConfigScopeBuilder(HelixConfigScope.ConfigScopeProperty.CLUSTER).forCluster(
+          _pinotHelixResourceManager.getHelixClusterName()).build();
+      String value = _pinotHelixResourceManager.getHelixAdmin()
+          .getConfig(scope, List.of(Broker.CONFIG_OF_NEW_SEGMENT_EXPIRATION_SECONDS))
+          .get(Broker.CONFIG_OF_NEW_SEGMENT_EXPIRATION_SECONDS);
+      if (value != null) {
+        return Long.parseLong(value);
+      }
+    } catch (Exception e) {
+      LOGGER.warn("Failed to read: {} from the cluster config, using the default: {}s",
+          Broker.CONFIG_OF_NEW_SEGMENT_EXPIRATION_SECONDS, Broker.DEFAULT_VALUE_OF_NEW_SEGMENT_EXPIRATION_SECONDS, e);
+    }
+    return Broker.DEFAULT_VALUE_OF_NEW_SEGMENT_EXPIRATION_SECONDS;
   }
 
   @Override
@@ -451,13 +477,17 @@ public class SegmentStatusChecker extends ControllerPeriodicTask<SegmentStatusCh
       //       freshly created IN_PROGRESS segment).
       //       The grace window is _waitForPushTimeSeconds. Once a segment is older than it and still
       //       under-replicated, it is checked normally, so genuinely stuck commits and real replica losses still alert.
+      //       Past _waitForPushTimeSeconds, a segment is still skipped while brokers route it as new, unless a replica
+      //       is in ERROR, so a segment that waits long to load does not alert while a failed load still does.
       //       The comparison uses evSnapshotTimestamp instead of System.currentTimeMillis() because for large tables
       //       with many segments, the status check can still take a while. A segment updated after the EV snapshot was
       //       taken but before this individual segment check runs could be incorrectly flagged as OFFLINE when using
       //       current time.
       Stat segmentStat = batchSegmentStats.get(i - batchStartIndex);
       long refTimeMs = segmentStat != null ? segmentStat.getMtime() : segmentZKMetadata.getCreationTime();
-      if (refTimeMs > evSnapshotTimestamp - _waitForPushTimeSeconds * 1000L) {
+      long ageMs = evSnapshotTimestamp - refTimeMs;
+      if (ageMs < TimeUnit.SECONDS.toMillis(_waitForPushTimeSeconds) || (ageMs < context._newSegmentGraceMs
+          && !hasErrorReplica(externalView, segment))) {
         continue;
       }
 
@@ -647,8 +677,15 @@ public class SegmentStatusChecker extends ControllerPeriodicTask<SegmentStatusCh
     }
   }
 
+  private static boolean hasErrorReplica(@Nullable ExternalView externalView, String segment) {
+    Map<String, String> stateMap = externalView != null ? externalView.getStateMap(segment) : null;
+    return stateMap != null && stateMap.containsValue(SegmentStateModel.ERROR);
+  }
+
   public static final class Context {
     private boolean _logDisabledTables;
+    // Max of the controller grace and how long brokers route a new segment as new
+    private long _newSegmentGraceMs;
     private int _realTimeTableCount;
     private int _offlineTableCount;
     private int _upsertTableCount;
