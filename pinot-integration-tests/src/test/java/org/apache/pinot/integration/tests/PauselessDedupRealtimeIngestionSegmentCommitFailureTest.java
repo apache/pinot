@@ -62,6 +62,24 @@ public class PauselessDedupRealtimeIngestionSegmentCommitFailureTest
     return 2;
   }
 
+  /// The fixture has ids 0 and 1 with names "0" and "1", then the same ids again with names "5" and "6". Dedup keeps
+  /// the first row per id, on the repaired table from every replica and on the reference table.
+  @Override
+  protected void verifyRecoveredRows(String pauselessTableNameWithType)
+      throws Exception {
+    waitForAllDocsLoaded(pauselessTableNameWithType, 120_000L);
+    // Dedup keeps the first row per id, so a replica that has not read the duplicates yet already serves these rows:
+    // wait until every replica of both tables consumed the whole stream first
+    waitForAllStreamRecordsConsumed(pauselessTableNameWithType, 120_000L);
+    waitForAllStreamRecordsConsumed(getNonPauselessTableName(), 120_000L);
+    // A replica still in transition receives no queries, so settle first for every replica to answer
+    waitForClusterStateSettled(pauselessTableNameWithType, 120_000L);
+    assertRowsFromEveryReplica(UpsertDedupTestFixtures.dedupRowsQuery(pauselessTableNameWithType),
+        UpsertDedupTestFixtures.DEDUP_PAUSELESS_SURVIVORS);
+    assertRows(UpsertDedupTestFixtures.dedupRowsQuery(getNonPauselessTableName()),
+        UpsertDedupTestFixtures.DEDUP_PAUSELESS_SURVIVORS);
+  }
+
   @Override
   protected String getPartitionColumn() {
     return "id";
