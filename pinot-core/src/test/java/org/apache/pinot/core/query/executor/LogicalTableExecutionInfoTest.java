@@ -24,20 +24,34 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pinot.common.metrics.ServerMetrics;
+import org.apache.pinot.common.request.PinotQuery;
+import org.apache.pinot.core.common.BlockDocIdIterator;
+import org.apache.pinot.core.plan.FilterPlanNode;
 import org.apache.pinot.core.query.config.SegmentPrunerConfig;
 import org.apache.pinot.core.query.pruner.SegmentPrunerService;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.core.query.request.context.TimerContext;
 import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
+import org.apache.pinot.segment.local.data.manager.TableDataManager;
+import org.apache.pinot.segment.spi.Constants;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.SegmentContext;
 import org.apache.pinot.segment.spi.SegmentMetadata;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.datasource.DataSourceMetadata;
+import org.apache.pinot.segment.spi.index.reader.NullValueVectorReader;
+import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants.Server;
+import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
+import org.apache.pinot.sql.parsers.CalciteSqlParser;
+import org.apache.pinot.sql.parsers.rewriter.RlsUtils;
+import org.roaringbitmap.buffer.MutableRoaringBitmap;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
@@ -236,6 +250,51 @@ public class LogicalTableExecutionInfoTest {
     assertEquals(contexts.size(), 2);
     assertSame(contexts.get(0).getIndexSegment(), seg1, "First selected should be Seg1 (min=100)");
     assertSame(contexts.get(1).getIndexSegment(), seg2, "Second selected should be Seg2 (min=90, max>100 overlaps)");
+  }
+
+  @Test
+  public void testRowFiltersFollowBackingTable() {
+    List<String> tableNames = List.of("first", "second");
+    List<String> columns = List.of("firstKey", "secondKey");
+    PinotQuery query = CalciteSqlParser.compileToPinotQuery("SELECT COUNT(*) FROM logicalTable");
+    List<SingleTableExecutionInfo> tables = new ArrayList<>();
+    List<IndexSegment> segments = new ArrayList<>();
+    for (int i = 0; i < tableNames.size(); i++) {
+      TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(tableNames.get(i)).build();
+      String tableName = tableConfig.getTableName();
+      String column = columns.get(i);
+      Schema schema = new Schema.SchemaBuilder().setSchemaName(tableNames.get(i))
+          .addSingleValueDimension(column, DataType.STRING).build();
+      query.putToQueryOptions(RlsUtils.buildRlsFilterKey(tableName), column + " IS NULL");
+
+      // Each physical table has its own segment with the same name and a different set of matching documents.
+      IndexSegment segment = mockIndexSegment(2);
+      when(segment.getSegmentName()).thenReturn("segment0");
+      NullValueVectorReader nullValues = mock(NullValueVectorReader.class);
+      when(nullValues.getNullBitmap()).thenReturn(MutableRoaringBitmap.bitmapOf(i));
+      DataSource dataSource = mock(DataSource.class);
+      when(dataSource.getNullValueVector()).thenReturn(nullValues);
+      when(segment.getDataSource(column, schema)).thenReturn(dataSource);
+      segments.add(segment);
+
+      SingleTableExecutionInfo table = mockSingleTableExecutionInfo(List.of(segment), null);
+      TableDataManager tableDataManager = mock(TableDataManager.class);
+      when(tableDataManager.getTableName()).thenReturn(tableName);
+      when(table.getTableDataManager()).thenReturn(tableDataManager);
+      when(tableDataManager.getCachedTableConfigAndSchema()).thenReturn(Pair.of(tableConfig, schema));
+      tables.add(table);
+    }
+
+    QueryContext queryContext = QueryContextConverterUtils.getQueryContext(query);
+    queryContext.setSchema(new Schema.SchemaBuilder().setSchemaName("logicalTable").build());
+    new LogicalTableExecutionInfo(tables).applyRowFilters(queryContext);
+    assertTrue(queryContext.hasRowFilter());
+    for (int i = 0; i < segments.size(); i++) {
+      BlockDocIdIterator documents = new FilterPlanNode(new SegmentContext(segments.get(i)), queryContext)
+          .run().nextBlock().getBlockDocIdSet().iterator();
+      assertEquals(documents.next(), i);
+      assertEquals(documents.next(), Constants.EOF);
+    }
   }
 
   private static IndexSegment mockIndexSegment(int totalDocs) {
