@@ -27,6 +27,7 @@ import java.util.List;
 import java.util.Map;
 import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
+import org.apache.hc.core5.http.Header;
 import org.apache.helix.store.HelixPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.pinot.common.utils.TarCompressionUtils;
@@ -174,6 +175,27 @@ public class MaterializedViewClusterIntegrationTest extends BaseClusterIntegrati
   @Nullable
   protected List<String> getBloomFilterColumns() {
     return null;
+  }
+
+  @Override
+  protected void overrideControllerConf(Map<String, Object> properties) {
+    BasicAuthTestUtils.addControllerConfiguration(properties);
+    properties.put("controller.admin.access.control.materializedViewWriterPrincipals", "admin");
+  }
+
+  @Override
+  protected void overrideServerConf(PinotConfiguration serverConf) {
+    BasicAuthTestUtils.addServerConfiguration(serverConf);
+  }
+
+  @Override
+  protected Map<String, String> getAdminClientHeaders() {
+    return BasicAuthTestUtils.AUTH_HEADER;
+  }
+
+  @Override
+  protected List<Header> getSegmentUploadAuthHeaders() {
+    return List.of(BasicAuthTestUtils.AUTH_HEADER_BASIC);
   }
 
   @Override

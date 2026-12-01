@@ -2623,7 +2623,7 @@ public class PinotHelixResourceManager {
       List<String> violations = TableConfigUtils.validateBackwardCompatibility(tableConfig, existingTableConfig);
       if (!violations.isEmpty()) {
         String tableName = tableConfig.getTableName();
-        if (force) {
+        if (force && !existingTableConfig.isMaterializedView() && !tableConfig.isMaterializedView()) {
           LOGGER.warn("Forcing a config update for table: {} with violations: {}."
               + "This may cause data inconsistencies or data loss. Be cautious during compactions, and "
               + "pause consumption beforehand and disable SNAPSHOT mode in upsertConfig and restart for the changes"
