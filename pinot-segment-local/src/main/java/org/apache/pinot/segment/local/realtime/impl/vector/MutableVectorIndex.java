@@ -132,6 +132,8 @@ public class MutableVectorIndex
   /// each commit, so unfiltered queries see exactly the committed rows while reusing open segment readers. Opening a
   /// `DirectoryReader` per query instead maps, header-checks and unmaps every index file on every search.
   private final SearcherManager _committedSearcherManager;
+  /// A failed commit refresh must be retried even if no more rows arrive.
+  private volatile boolean _committedSearcherRefreshFailed;
   /// Performs every near-real-time reopen on one background thread. Query threads never flush the writer
   /// themselves: they publish the generation they need and block until this thread has reopened past it, so N
   /// concurrent queries share one reopen instead of forcing N.
@@ -276,7 +278,12 @@ public class MutableVectorIndex
         _indexWriter.commit();
         _lastCommitTime = System.currentTimeMillis();
         LOGGER.debug("Committed index for column: {}, segment: {}", _vectorColumn, _segmentName);
-        refreshCommittedSearcher();
+        try {
+          refreshCommittedSearcher(true);
+        } catch (IOException e) {
+          LOGGER.warn("Failed to refresh committed HNSW searcher for segment: {}, column: {}", _segmentName,
+              _vectorColumn, e);
+        }
       }
     } catch (Exception e) {
       throw new RuntimeException(
@@ -284,15 +291,25 @@ public class MutableVectorIndex
     }
   }
 
-  /// Makes the commit just written visible to the unfiltered search path. A failed refresh leaves queries on the
-  /// previous commit rather than failing ingestion; the next commit retries.
-  private void refreshCommittedSearcher() {
-    try {
-      _committedSearcherManager.maybeRefresh();
-    } catch (IOException e) {
-      LOGGER.warn("Failed to refresh committed HNSW searcher for segment: {}, column: {}", _segmentName,
-          _vectorColumn, e);
+  /// Serialize the refresh and its outcome so a query retry cannot clear a later commit's failure.
+  private synchronized void refreshCommittedSearcher(boolean newCommit)
+      throws IOException {
+    if (!newCommit && !_committedSearcherRefreshFailed) {
+      return; // Another query already recovered the searcher.
     }
+    try {
+      doCommittedReopen();
+      _committedSearcherRefreshFailed = false;
+    } catch (IOException e) {
+      _committedSearcherRefreshFailed = true;
+      throw e;
+    }
+  }
+
+  @VisibleForTesting
+  void doCommittedReopen()
+      throws IOException {
+    _committedSearcherManager.maybeRefreshBlocking();
   }
 
   @Override
@@ -431,6 +448,9 @@ public class MutableVectorIndex
       }
     }
     // The unfiltered path keeps the cheaper last-committed view (bounded by commitIntervalMs / commitDocs)
+    if (_committedSearcherRefreshFailed) {
+      refreshCommittedSearcher(false);
+    }
     IndexSearcher indexSearcher = _committedSearcherManager.acquire();
     try {
       return search(indexSearcher, vector, topK, efSearch, useRelativeDistance, useBoundedQueue, null);
