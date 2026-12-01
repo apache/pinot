@@ -76,6 +76,7 @@ import org.apache.pinot.common.utils.PauselessConsumptionUtils;
 import org.apache.pinot.common.utils.URIUtils;
 import org.apache.pinot.common.utils.UploadedRealtimeSegmentName;
 import org.apache.pinot.controller.ControllerConf;
+import org.apache.pinot.controller.api.access.AccessControlFactory;
 import org.apache.pinot.controller.api.access.AccessType;
 import org.apache.pinot.controller.api.access.Authenticate;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
@@ -154,6 +155,9 @@ public class PinotSegmentRestletResource {
 
   @Inject
   Executor _executor;
+
+  @Inject
+  AccessControlFactory _accessControlFactory;
 
   @Inject
   HttpClientConnectionManager _connectionManager;
@@ -527,7 +531,7 @@ public class PinotSegmentRestletResource {
     tableName = DatabaseUtils.translateTableName(tableName, headers);
     segmentName = URIUtils.decode(segmentName);
     String tableNameWithType = getExistingTable(tableName, segmentName);
-    deleteSegmentsInternal(tableNameWithType, List.of(segmentName), retentionPeriod);
+    deleteSegmentsInternal(tableNameWithType, List.of(segmentName), retentionPeriod, headers);
     return new SuccessResponse("Segment deleted");
   }
 
@@ -556,11 +560,11 @@ public class PinotSegmentRestletResource {
         ResourceUtils.getExistingTableNamesWithType(_pinotHelixResourceManager, tableName, tableType, LOGGER).get(0);
     if (segments.isEmpty()) {
       deleteSegmentsInternal(tableNameWithType,
-          _pinotHelixResourceManager.getSegmentsFromPropertyStore(tableNameWithType), retentionPeriod);
+          _pinotHelixResourceManager.getSegmentsFromPropertyStore(tableNameWithType), retentionPeriod, headers);
       return new SuccessResponse("All segments of table " + tableNameWithType + " deleted");
     } else {
       int numSegments = segments.size();
-      deleteSegmentsInternal(tableNameWithType, segments, retentionPeriod);
+      deleteSegmentsInternal(tableNameWithType, segments, retentionPeriod, headers);
       if (numSegments <= 5) {
         return new SuccessResponse("Deleted segments: " + segments + " from table: " + tableNameWithType);
       } else {
@@ -590,7 +594,7 @@ public class PinotSegmentRestletResource {
       throw new ControllerApplicationException(LOGGER, "Segments must be provided", Status.BAD_REQUEST);
     }
     String tableNameWithType = getExistingTable(tableName, segments.get(0));
-    deleteSegmentsInternal(tableNameWithType, segments, retentionPeriod);
+    deleteSegmentsInternal(tableNameWithType, segments, retentionPeriod, headers);
     if (numSegments <= 5) {
       return new SuccessResponse("Deleted segments: " + segments + " from table: " + tableNameWithType);
     } else {
@@ -640,13 +644,15 @@ public class PinotSegmentRestletResource {
         continue;
       }
       String tableNameWithType = TableNameBuilder.forType(tableType).tableNameWithType(tableName);
-      deleteSegmentsInternal(tableNameWithType, segments, retentionPeriod);
+      deleteSegmentsInternal(tableNameWithType, segments, retentionPeriod, headers);
     }
     return new SuccessResponse("Deleted " + numSegments + " segments from table: " + tableName);
   }
 
   private void deleteSegmentsInternal(String tableNameWithType, List<String> segments,
-      @Nullable String retentionPeriod) {
+      @Nullable String retentionPeriod, HttpHeaders headers) {
+    ResourceUtils.checkMaterializedViewWrite(tableNameWithType, headers, _pinotHelixResourceManager,
+        _accessControlFactory, LOGGER);
     PinotResourceManagerResponse response =
         _pinotHelixResourceManager.deleteSegments(tableNameWithType, segments, retentionPeriod);
     if (!response.isSuccessful()) {
@@ -966,6 +972,8 @@ public class PinotSegmentRestletResource {
           String.format("Table type not provided with table name %s", tableNameWithType),
           Status.BAD_REQUEST);
     }
+    ResourceUtils.checkMaterializedViewWrite(tableNameWithType, headers, _pinotHelixResourceManager,
+        _accessControlFactory, LOGGER);
     return updateZKTimeIntervalInternal(tableNameWithType);
   }
 
@@ -1051,7 +1059,7 @@ public class PinotSegmentRestletResource {
             "Deleting {} segments from segment: {} to segment: {} for partition: {}. Segments being deleted are: {}",
             segmentsToDeleteForPartition.size(), oldestSegment, latestSegment, partitionID,
             segmentsToDeleteForPartition);
-        deleteSegmentsInternal(tableNameWithType, new ArrayList<>(segmentsToDeleteForPartition), null);
+        deleteSegmentsInternal(tableNameWithType, new ArrayList<>(segmentsToDeleteForPartition), null, headers);
       }
     }
 

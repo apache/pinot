@@ -19,6 +19,7 @@
 package org.apache.pinot.plugin.minion.tasks.materializedview;
 
 import com.google.common.base.Preconditions;
+import org.apache.pinot.common.auth.AuthProviderUtils;
 import org.apache.pinot.common.config.GrpcConfig;
 import org.apache.pinot.materializedview.executor.GrpcMaterializedViewQueryExecutor;
 import org.apache.pinot.materializedview.executor.MaterializedViewQueryExecutor;
@@ -28,6 +29,7 @@ import org.apache.pinot.minion.executor.MinionTaskZkMetadataManager;
 import org.apache.pinot.minion.executor.PinotTaskExecutor;
 import org.apache.pinot.minion.executor.PinotTaskExecutorFactory;
 import org.apache.pinot.spi.annotations.minion.TaskExecutorFactory;
+import org.apache.pinot.spi.auth.AuthProvider;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.CommonConstants.MaterializedViewTask;
@@ -45,12 +47,15 @@ import org.apache.pinot.spi.utils.CommonConstants.MaterializedViewTask;
 public class MaterializedViewTaskExecutorFactory implements PinotTaskExecutorFactory {
   private MinionTaskZkMetadataManager _zkMetadataManager;
   private MinionConf _minionConf;
+  private AuthProvider _publicationAuthProvider;
   private volatile MaterializedViewQueryExecutor _queryExecutor;
 
   @Override
   public void init(MinionTaskZkMetadataManager zkMetadataManager, MinionConf minionConf) {
     _zkMetadataManager = zkMetadataManager;
     _minionConf = minionConf;
+    _publicationAuthProvider = AuthProviderUtils.extractAuthProvider(minionConf,
+        MaterializedViewTaskExecutor.PUBLICATION_AUTH_NAMESPACE);
   }
 
   @Override
@@ -81,6 +86,7 @@ public class MaterializedViewTaskExecutorFactory implements PinotTaskExecutorFac
         }
       }
     }
-    return new MaterializedViewTaskExecutor(_zkMetadataManager, _minionConf, _queryExecutor);
+    return new MaterializedViewTaskExecutor(_zkMetadataManager, _minionConf, _queryExecutor,
+        _publicationAuthProvider);
   }
 }
