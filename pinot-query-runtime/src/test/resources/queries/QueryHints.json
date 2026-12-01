@@ -307,6 +307,49 @@
       }
     ]
   },
+  "group_by_historical_null_sentinels": {
+    "comments": "The physical optimizer returns two NULL groups even with serverReturnFinalResult disabled.",
+    "tables": {
+      "events": {
+        "schema": [{"name": "k", "type": "INT", "notNull": true, "inputsAreNullSentinels": true}],
+        "partitionColumns": ["k"],
+        "partitionCount": 2,
+        "inputs": [[0], [1]]
+      }
+    },
+    "queries": [
+      {
+        "description": "The NULL bitmap on each worker restores the same group from a different historical sentinel",
+        "sql": "SET enableNullHandling=true; SET serverReturnFinalResult=true; SELECT k, COUNT(*) FROM {events} GROUP BY k",
+        "outputs": [[null, 2]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Disabling NULL handling exposes the two stored sentinels in separate HashCode partitions",
+        "sql": "SET enableNullHandling=false; SET serverReturnFinalResult=true; SELECT k, COUNT(*) FROM {events} GROUP BY k",
+        "outputs": [[0, 1], [1, 1]]
+      }
+    ]
+  },
+  "group_by_hashcode_surrogate_boundary": {
+    "comments": "The physical optimizer returns two replacement-character groups even with serverReturnFinalResult disabled.",
+    "tables": {
+      "events": {
+        "schema": [{"name": "name", "type": "STRING", "notNull": true, "maxLength": 1}],
+        "inputs": [["\uD800\uDC00"], ["?"]],
+        "partitionColumns": ["name"],
+        "partitionCount": 2
+      }
+    },
+    "queries": [
+      {
+        "description": "The truncated surrogate hashes to the opposite partition from its stored UTF-8 replacement",
+        "sql": "SET serverReturnFinalResult=true; SET enableNullHandling=false; SELECT name, COUNT(*) FROM {events} GROUP BY name",
+        "outputs": [["?", 2]],
+        "ignoreV2Optimizer": true
+      }
+    ]
+  },
   "hint_option_queries_unmatched_partition": {
     "comments": "this section specifically deal with unmatched partition tagging of table options",
     "tables": {

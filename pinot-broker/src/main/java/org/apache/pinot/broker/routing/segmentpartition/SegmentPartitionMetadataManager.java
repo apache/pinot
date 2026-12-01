@@ -529,6 +529,8 @@ public class SegmentPartitionMetadataManager implements SegmentZkMetadataFetchLi
     /// These built-ins persist their hash settings and implement value equality. HashCode, Modulo and ByteArray
     /// historically omitted their normalizer from segment metadata. For at most two partitions every normalizer
     /// gives the same valid id (parity for two), so that missing setting cannot change group placement.
+    /// Plugin functions need an explicit contract for grouping on stored values and for settings persisted by older
+    /// segments before they can opt in. Value equality alone only compares the reconstructed functions.
     @Nullable
     private static PartitionFunction comparableFunction(@Nullable PartitionFunction function) {
       if (function == null) {

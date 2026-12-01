@@ -19,10 +19,9 @@
 package org.apache.pinot.calcite.rel.rules;
 
 import java.util.ArrayList;
-import java.util.HashSet;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import org.apache.calcite.plan.Context;
@@ -80,6 +79,7 @@ import org.apache.pinot.query.planner.plannode.AggregateNode.AggType;
 import org.apache.pinot.query.routing.WorkerManager;
 import org.apache.pinot.segment.spi.AggregationFunctionType;
 import org.apache.pinot.spi.data.FieldSpec;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
@@ -315,6 +315,10 @@ public class PinotAggregateExchangeNodeInsertRule {
       Context context = call.getPlanner().getContext();
       PlannerContext planner = context != null ? context.unwrap(PlannerContext.class) : null;
       if (planner != null && QueryOptionsUtils.isServerReturnFinalResult(planner.getOptions())
+          && isResultAggregate(call, aggRel)
+          // SQL NULL groups can span partitions when older segments used different default null values.
+          // Even a current column-based notNull declaration cannot rule out null vectors in those segments.
+          && !QueryOptionsUtils.isNullHandlingEnabled(planner.getOptions())
           && !QueryOptionsUtils.isMultiClusterRoutingEnabled(planner.getOptions(), false)
           && !planner.getOptions().containsKey(QueryOptionKey.MULTI_STAGE_LEAF_LIMIT)
           && !planner.getOptions().containsKey(QueryOptionKey.TABLE_SAMPLER)
@@ -330,6 +334,18 @@ public class PinotAggregateExchangeNodeInsertRule {
     boolean leafReturnFinalResult =
         Boolean.parseBoolean(hintOptions.get(PinotHintOptions.AggregateOptions.IS_LEAF_RETURN_FINAL_RESULT));
     return createPlanWithLeafExchangeFinalAggregate(aggRel, leafReturnFinalResult, collations, limit);
+  }
+
+  /// A route-pinned leaf produces complete groups, but its workers follow server placement. A downstream join,
+  /// set operation, or aggregate can rely on the hash layout established by a FINAL aggregate. Only remove that
+  /// layout when the groups go straight to the result, optionally through projection, HAVING, or ORDER BY / LIMIT.
+  private static boolean isResultAggregate(RelOptRuleCall call, Aggregate aggregate) {
+    RelNode node = PinotRuleUtils.unboxRel(call.getPlanner().getRoot());
+    while (node instanceof Project || node instanceof Filter || node instanceof Sort
+        || node instanceof PinotLogicalSortExchange) {
+      node = PinotRuleUtils.unboxRel(node.getInput(0));
+    }
+    return node == aggregate;
   }
 
   /// Trace unmodified grouping columns through the leaf and give its scan the exact partition routing that
@@ -358,28 +374,21 @@ public class PinotAggregateExchangeNodeInsertRule {
       if (schema == null) {
         return null;
       }
-      // Hashing the ingested value must agree with grouping the stored value. Null sentinels and decimal
-      // representations can differ between segments even when SQL considers the group keys equal.
-      Set<String> groupColumns = new HashSet<>();
+      // Hashing the ingested value must agree with grouping the stored value. For example, decimals
+      // with different scales can be equal as group keys but hash differently.
+      Map<String, DataType> groupColumns = new HashMap<>();
       for (int key : keys) {
         String column = scan.getRowType().getFieldNames().get(key);
         FieldSpec field = schema.getFieldSpecFor(column);
-        if (field != null && field.isSingleValueField() && field.isNotNull()
-            && (field.getDataType() == FieldSpec.DataType.INT || field.getDataType() == FieldSpec.DataType.LONG
-            || field.getDataType() == FieldSpec.DataType.STRING)) {
-          groupColumns.add(column);
+        if (field != null && field.isSingleValueField()) {
+          DataType type = field.getDataType();
+          if (type == DataType.INT || type == DataType.LONG || type == DataType.STRING) {
+            groupColumns.put(column, type);
+          }
         }
-      }
-      if (groupColumns.isEmpty()) {
-        return null;
       }
       WorkerManager workerManager = planner.getEnvConfig().getWorkerManager();
-      try {
-        if (!workerManager.hasPartitionedGroupByRoute(tableName, groupColumns, planner)) {
-          return null;
-        }
-      } catch (RuntimeException e) {
-        LOGGER.debug("Could not verify GROUP BY routing for {}", tableName, e);
+      if (groupColumns.isEmpty() || !workerManager.hasPartitionedGroupByRoute(tableName, groupColumns, planner)) {
         return null;
       }
       List<RelHint> hints = new ArrayList<>(scan.getHints());

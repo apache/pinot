@@ -129,7 +129,7 @@ public class PlannerContext implements AutoCloseable, Context {
     return _relTraitPlanner;
   }
 
-  /// Ordinary OFFLINE routes whose segment assignments were verified for a direct leaf aggregate.
+  /// Verified OFFLINE routes for direct leaf aggregation. A null value records a failed table-wide check.
   public Map<String, GroupByRoute> getGroupByRoutes() {
     return _groupByRoutes;
   }

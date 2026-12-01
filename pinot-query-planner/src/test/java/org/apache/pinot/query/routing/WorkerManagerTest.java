@@ -43,12 +43,14 @@ import org.apache.pinot.core.routing.TablePartitionReplicatedServersInfo;
 import org.apache.pinot.core.routing.timeboundary.TimeBoundaryInfo;
 import org.apache.pinot.core.transport.ServerInstance;
 import org.apache.pinot.query.QueryEnvironment;
+import org.apache.pinot.query.context.PlannerContext;
 import org.apache.pinot.query.planner.physical.DispatchablePlanContext;
 import org.apache.pinot.query.planner.physical.DispatchablePlanFragment;
 import org.apache.pinot.query.planner.physical.DispatchableSubPlan;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.FieldSpec;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.LogicalTableConfig;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.exception.QueryErrorCode;
@@ -59,8 +61,12 @@ import org.apache.pinot.sql.parsers.CalciteSqlCompiler;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -714,6 +720,84 @@ public class WorkerManagerTest {
   private static final String LOGICAL_TABLE = "logicalTable";
   private static final String PARTITIONED_TABLE = "testTable";
   private static final String PARTITIONED_TABLE_OFFLINE = "testTable_OFFLINE";
+
+  @Test
+  public void testGroupByRouteExcludesRealtimeAndHybridTables() {
+    RoutingManager routingManager = mock(RoutingManager.class);
+    when(routingManager.routingExists("testTable_REALTIME")).thenReturn(true);
+    WorkerManager manager = new WorkerManager("Broker_localhost", "localhost", 3, routingManager);
+    Map<String, DataType> keys = Map.of("col3", DataType.INT);
+    PlannerContext context = PlannerContext.forTesting(Map.of(), mock(QueryEnvironment.Config.class));
+    assertFalse(manager.hasPartitionedGroupByRoute("testTable_REALTIME", keys, context));
+    assertFalse(manager.hasPartitionedGroupByRoute(PARTITIONED_TABLE, keys, context));
+    verify(routingManager, never()).getTablePartitionInfo(anyString());
+  }
+
+  @DataProvider
+  public static Object[][] incompleteGroupByRoutes() {
+    ServerInstance server = getServerInstance("localhost", 1);
+    return new Object[][]{
+        {new RoutingTable(Map.of(server, new SegmentsToQuery(List.of("s0", "s1"))), List.of("unavailable"), 0)},
+        {new RoutingTable(Map.of(server, new SegmentsToQuery(List.of("s0", "s1"), List.of("optional"))), List.of(), 0)}
+    };
+  }
+
+  @Test(dataProvider = "incompleteGroupByRoutes")
+  public void testIncompleteGroupByRouteIsCheckedOnce(RoutingTable route) {
+    RoutingManager routingManager = mock(RoutingManager.class);
+    when(routingManager.getTablePartitionInfo(PARTITIONED_TABLE_OFFLINE)).thenReturn(
+        new TablePartitionInfo(PARTITIONED_TABLE_OFFLINE, "col3", "HashCode", 2,
+            List.of(List.of("s0"), List.of("s1")), List.of(), true));
+    when(routingManager.getRoutingTable(any(BrokerRequest.class), anyLong())).thenReturn(route);
+    WorkerManager manager = new WorkerManager("Broker_localhost", "localhost", 3, routingManager);
+    Map<String, DataType> keys = Map.of("col3", DataType.INT);
+    PlannerContext context = PlannerContext.forTesting(Map.of(), mock(QueryEnvironment.Config.class));
+    // Missing the grouping key in one aggregate must not suppress checking the table route for another aggregate.
+    assertFalse(manager.hasPartitionedGroupByRoute(PARTITIONED_TABLE, Map.of("col1", DataType.STRING),
+        context));
+    assertFalse(manager.hasPartitionedGroupByRoute(PARTITIONED_TABLE, keys, context));
+    assertFalse(manager.hasPartitionedGroupByRoute(PARTITIONED_TABLE, keys, context));
+    verify(routingManager).getRoutingTable(any(BrokerRequest.class), anyLong());
+  }
+
+  @Test
+  public void testGroupByRoutePruningAndSegmentListIsolation() {
+    ServerInstance server = getServerInstance("localhost", 1);
+    List<String> allSegments = List.of("s0", "s1");
+    RoutingTable fullRoute = new RoutingTable(Map.of(server, new SegmentsToQuery(allSegments)), List.of(), 0);
+    RoutingManager routingManager = new CapturingRoutingManager(Map.of(server.getInstanceId(), server),
+        Map.of(PARTITIONED_TABLE_OFFLINE, fullRoute)) {
+      @Override
+      public TablePartitionInfo getTablePartitionInfo(String tableNameWithType) {
+        return new TablePartitionInfo(PARTITIONED_TABLE_OFFLINE, "col3", "HashCode", 2,
+            List.of(List.of("s0"), List.of("s1")), List.of(), true);
+      }
+
+      @Override
+      public Set<String> getPrunedSegments(BrokerRequest brokerRequest) {
+        return PARTITIONED_TABLE_OFFLINE.equals(brokerRequest.getQuerySource().getTableName())
+            ? Set.of("s0") : Set.of();
+      }
+    };
+    QueryEnvironment env = newQueryEnvironment(getSchemaBuilder(PARTITIONED_TABLE).build(), routingManager);
+    String options = "SET usePhysicalOptimizer=false; SET serverReturnFinalResult=true; SET useBrokerPruning=true; "
+        + "SET enableNullHandling=false; ";
+    for (boolean filtered : List.of(true, false)) {
+      String where = filtered ? "WHERE col3 > 0 " : "";
+      try (QueryEnvironment.CompiledQuery query =
+          env.compile(options + "SELECT col3, COUNT(*) FROM testTable " + where + "GROUP BY col3")) {
+        DispatchableSubPlan plan = query.planQuery(0).getQueryPlan();
+        DispatchablePlanFragment leaf = leafFragment(plan);
+        assertNotNull(leaf);
+        SegmentsToQuery selected = leaf.getWorkerIdToSegmentsMap().get(0).get("OFFLINE");
+        assertEquals(selected.getSegments(), filtered ? List.of("s1") : allSegments);
+        assertEquals(plan.getNumSegmentsPrunedByBroker(), filtered ? 1 : 0);
+        selected.getSegments().clear();
+        selected.getOptionalSegments().add("optional");
+        assertEquals(fullRoute.getServerInstanceToSegmentsMap().get(server), new SegmentsToQuery(List.of("s0", "s1")));
+      }
+    }
+  }
 
   @Test
   public void testBrokerPruningPartitionedLeafPrunesNonMatchingPartitions() {

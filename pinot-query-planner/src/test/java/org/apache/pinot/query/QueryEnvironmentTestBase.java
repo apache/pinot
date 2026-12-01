@@ -22,6 +22,7 @@ import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -333,10 +334,23 @@ public class QueryEnvironmentTestBase {
         int numPartitions = partitionIdToSegmentsMap.size();
         String hostname1 = MockRoutingManagerFactory.toHostname(port1);
         String hostname2 = MockRoutingManagerFactory.toHostname(port2);
+        List<String> server1Segments = segmentMap1.getOrDefault(tableNameWithType, List.of());
+        List<String> server2Segments = segmentMap2.getOrDefault(tableNameWithType, List.of());
         PartitionInfo[] partitionIdToInfoMap = new PartitionInfo[numPartitions];
         for (int i = 0; i < numPartitions; i++) {
-          String hostname = i < (numPartitions / 2) ? hostname1 : hostname2;
-          partitionIdToInfoMap[i] = new PartitionInfo(Set.of(hostname), partitionIdToSegmentsMap.get(i));
+          List<String> segments = partitionIdToSegmentsMap.get(i);
+          Set<String> hosts = new HashSet<>();
+          if (segments.isEmpty()) {
+            hosts.add(i < numPartitions / 2 ? hostname1 : hostname2);
+          } else {
+            if (server1Segments.containsAll(segments)) {
+              hosts.add(hostname1);
+            }
+            if (server2Segments.containsAll(segments)) {
+              hosts.add(hostname2);
+            }
+          }
+          partitionIdToInfoMap[i] = new PartitionInfo(hosts, segments);
         }
         TablePartitionReplicatedServersInfo tablePartitionReplicatedServersInfo =
             new TablePartitionReplicatedServersInfo(tableNameWithType, partitionColumn, "Hashcode", numPartitions,

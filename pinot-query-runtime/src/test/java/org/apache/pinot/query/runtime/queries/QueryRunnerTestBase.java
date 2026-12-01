@@ -458,7 +458,9 @@ public abstract class QueryRunnerTestBase extends QueryTestSet {
     builder.setSchemaName(schemaName);
     Schema schema = builder.build();
     for (QueryTestCase.ColumnAndType columnAndType : columnAndTypes) {
-      schema.getFieldSpecMap().get(columnAndType._name).setNotNull(columnAndType._notNull);
+      FieldSpec fieldSpec = schema.getFieldSpecFor(columnAndType._name);
+      fieldSpec.setNotNull(columnAndType._notNull);
+      fieldSpec.setMaxLength(columnAndType._maxLength);
     }
     return schema;
   }
@@ -473,7 +475,12 @@ public abstract class QueryRunnerTestBase extends QueryTestSet {
       } else {
         int colId = 0;
         for (QueryTestCase.ColumnAndType columnAndType : columnAndTypes) {
-          row.putValue(columnAndType._name, rawRow.get(colId++));
+          Object input = rawRow.get(colId++);
+          if (columnAndType._inputsAreNullSentinels) {
+            row.putDefaultNullValue(columnAndType._name, input);
+          } else {
+            row.putValue(columnAndType._name, input);
+          }
         }
         // TODO: ts is built-in, but we should allow user overwrite
         row.putValue("ts", System.currentTimeMillis());
@@ -604,6 +611,8 @@ public abstract class QueryRunnerTestBase extends QueryTestSet {
       public List<String> _partitionColumns;
       @JsonProperty("partitionCount")
       public Integer _partitionCount;
+      @JsonProperty("reversePartitionPlacement")
+      public boolean _reversePartitionPlacement;
       @JsonProperty("replicated")
       public boolean _replicated;
       @JsonProperty("isDimTable")
@@ -650,6 +659,10 @@ public abstract class QueryRunnerTestBase extends QueryTestSet {
       boolean _isSingleValue = true;
       @JsonProperty("notNull")
       boolean _notNull = false;
+      @JsonProperty("maxLength")
+      Integer _maxLength;
+      @JsonProperty("inputsAreNullSentinels")
+      boolean _inputsAreNullSentinels;
     }
 
     public static class ExtraProperties {

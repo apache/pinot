@@ -188,11 +188,13 @@ public class ResourceBasedQueriesTest extends QueryRunnerTestBase {
           partitionIdToRowsMap.add(new ArrayList<>());
         }
 
+        MockInstanceDataManagerFactory first = table._reversePartitionPlacement ? factory2 : factory1;
+        MockInstanceDataManagerFactory second = table._reversePartitionPlacement ? factory1 : factory2;
         int numRows = genericRows.size();
         for (int i = 0; i < numRows; i++) {
           GenericRow row = genericRows.get(i);
           if (row == SEGMENT_BREAKER_ROW) {
-            addSegments(factory1, factory2, offlineTableName, allowEmptySegment, partitionIdToRowsMap,
+            addSegments(first, second, offlineTableName, allowEmptySegment, partitionIdToRowsMap,
                 partitionIdToSegmentsMap, numPartitions);
           } else {
             int partitionId;
@@ -209,7 +211,7 @@ public class ResourceBasedQueriesTest extends QueryRunnerTestBase {
             partitionIdToRowsMap.get(partitionId).add(row);
           }
         }
-        addSegments(factory1, factory2, offlineTableName, allowEmptySegment, partitionIdToRowsMap,
+        addSegments(first, second, offlineTableName, allowEmptySegment, partitionIdToRowsMap,
             partitionIdToSegmentsMap, numPartitions);
 
         if (partitionColumn != null) {

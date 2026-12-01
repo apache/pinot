@@ -1,0 +1,37 @@
+{
+  "OppositePartitionPlacement": {
+    "tables": {
+      "t1": {
+        "schema": [{"name": "k", "type": "INT", "notNull": true}],
+        "partitionColumns": ["k"],
+        "partitionCount": 2,
+        "inputs": [[0], [0], [1]]
+      },
+      "t2": {
+        "schema": [{"name": "k", "type": "INT", "notNull": true}],
+        "partitionColumns": ["k"],
+        "partitionCount": 2,
+        "reversePartitionPlacement": true,
+        "inputs": [[0], [1], [1]]
+      }
+    },
+    "extraProps": {"enableColumnBasedNullHandling": true},
+    "queries": [
+      {
+        "description": "Joining grouped inputs with opposite placement after the usual final aggregation",
+        "sql": "SET enableNullHandling=false; SET serverReturnFinalResult=false; SELECT /*+ joinOptions(is_colocated_by_join_keys='true') */ a.k, a.c, b.c FROM (SELECT k, COUNT(*) AS c FROM {t1} GROUP BY k) a JOIN (SELECT k, COUNT(*) AS c FROM {t2} GROUP BY k) b ON a.k = b.k",
+        "h2Sql": "SELECT a.k, a.c, b.c FROM (SELECT k, COUNT(*) AS c FROM {t1} GROUP BY k) a JOIN (SELECT k, COUNT(*) AS c FROM {t2} GROUP BY k) b ON a.k = b.k"
+      },
+      {
+        "description": "Enabling serverReturnFinalResult preserves the join results with opposite partition placement",
+        "sql": "SET enableNullHandling=false; SET serverReturnFinalResult=true; SELECT /*+ joinOptions(is_colocated_by_join_keys='true') */ a.k, a.c, b.c FROM (SELECT k, COUNT(*) AS c FROM {t1} GROUP BY k) a JOIN (SELECT k, COUNT(*) AS c FROM {t2} GROUP BY k) b ON a.k = b.k",
+        "h2Sql": "SELECT a.k, a.c, b.c FROM (SELECT k, COUNT(*) AS c FROM {t1} GROUP BY k) a JOIN (SELECT k, COUNT(*) AS c FROM {t2} GROUP BY k) b ON a.k = b.k"
+      },
+      {
+        "description": "A join above UNION ALL must see the same partition layout as the original grouped inputs",
+        "sql": "SET enableNullHandling=false; SET serverReturnFinalResult=true; SELECT /*+ joinOptions(is_colocated_by_join_keys='true') */ l.k, l.c, r.c FROM (SELECT k, COUNT(*) AS c FROM {t1} GROUP BY k UNION ALL SELECT k, SUM(k) AS c FROM {t1} GROUP BY k) l JOIN (SELECT k, COUNT(*) AS c FROM {t2} GROUP BY k UNION ALL SELECT k, SUM(k) AS c FROM {t2} GROUP BY k) r ON l.k = r.k",
+        "h2Sql": "SELECT l.k, l.c, r.c FROM (SELECT k, COUNT(*) AS c FROM {t1} GROUP BY k UNION ALL SELECT k, SUM(k) AS c FROM {t1} GROUP BY k) l JOIN (SELECT k, COUNT(*) AS c FROM {t2} GROUP BY k UNION ALL SELECT k, SUM(k) AS c FROM {t2} GROUP BY k) r ON l.k = r.k"
+      }
+    ]
+  }
+}

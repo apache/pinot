@@ -65,6 +65,7 @@ import org.apache.pinot.query.planner.plannode.PlanNode;
 import org.apache.pinot.query.planner.plannode.ProjectNode;
 import org.apache.pinot.query.planner.plannode.TableScanNode;
 import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.exception.QueryException;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
@@ -1057,18 +1058,22 @@ public class WorkerManager {
   private RoutingTable pruneGroupByRoute(RoutingTable route, PlanFragment fragment, String tableName,
       DispatchablePlanContext context) {
     Set<String> pruned = getPrunedSegments(fragment, tableName, context);
-    if (pruned == null || pruned.isEmpty()) {
-      return route;
-    }
     Map<ServerInstance, SegmentsToQuery> remaining = new HashMap<>();
     int removed = 0;
     for (var entry : route.getServerInstanceToSegmentsMap().entrySet()) {
-      List<String> segments = entry.getValue().getSegments();
-      List<String> kept = segments.stream().filter(segment -> !pruned.contains(segment)).toList();
-      removed += segments.size() - kept.size();
-      if (!kept.isEmpty()) {
-        remaining.put(entry.getKey(), new SegmentsToQuery(kept, null));
+      // Each leaf receives its own mutable lists; the full route is shared by all scans of this table.
+      SegmentsToQuery copy = copySegments(entry.getValue());
+      assert copy != null;
+      if (pruned != null && !pruned.isEmpty()) {
+        List<String> kept = copy.getSegments();
+        int before = kept.size();
+        kept.removeAll(pruned);
+        removed += before - kept.size();
+        if (kept.isEmpty()) {
+          continue;
+        }
       }
+      remaining.put(entry.getKey(), copy);
     }
     return new RoutingTable(remaining, route.getUnavailableSegments(), route.getNumPrunedSegments() + removed);
   }
@@ -1912,55 +1917,81 @@ public class WorkerManager {
 
   /// Checks the ordinary selector's segment assignment. When every partition has just one server, a group that
   /// contains the partition key can finish there. Pin this route so dispatch uses the same replica choices.
-  public boolean hasPartitionedGroupByRoute(String tableName, Set<String> groupColumns, PlannerContext planner) {
-    PlannerContext.GroupByRoute checked = planner.getGroupByRoutes().get(tableName);
-    if (checked != null) {
-      return groupColumns.contains(checked.partitionColumn());
+  public boolean hasPartitionedGroupByRoute(String tableName, Map<String, DataType> groupColumns,
+      PlannerContext planner) {
+    Map<String, PlannerContext.GroupByRoute> routes = planner.getGroupByRoutes();
+    if (routes.containsKey(tableName)) {
+      PlannerContext.GroupByRoute checked = routes.get(tableName);
+      return checked != null && groupColumns.containsKey(checked.partitionColumn());
     }
-    TableType type = TableNameBuilder.getTableTypeFromTableName(tableName);
-    if (type == TableType.REALTIME || (type == null
-        && _routingManager.routingExists(TableNameBuilder.REALTIME.tableNameWithType(tableName)))) {
-      return false;
-    }
-    String offline = TableNameBuilder.OFFLINE.tableNameWithType(tableName);
-    TablePartitionInfo partitions = _routingManager.getTablePartitionInfo(offline);
-    if (partitions == null || !partitions.hasConsistentPartitionFunction()
-        || !groupColumns.contains(partitions.getPartitionColumn())) {
-      return false;
-    }
-    RoutingTable route = getRoutingTableHelper(offline, planner.getEnvConfig().getRequestId(), planner.getOptions());
-    if (route == null || !route.getUnavailableSegments().isEmpty()) {
-      return false;
-    }
-    Map<String, ServerInstance> owners = new HashMap<>();
-    for (var entry : route.getServerInstanceToSegmentsMap().entrySet()) {
-      if (CollectionUtils.isNotEmpty(entry.getValue().getOptionalSegments())) {
+    try {
+      TableType type = TableNameBuilder.getTableTypeFromTableName(tableName);
+      if (type == TableType.REALTIME || (type == null
+          && _routingManager.routingExists(TableNameBuilder.REALTIME.tableNameWithType(tableName)))) {
+        return rejectGroupByRoute(tableName, routes, "REALTIME or hybrid table");
+      }
+      String offline = TableNameBuilder.OFFLINE.tableNameWithType(tableName);
+      TablePartitionInfo partitions = _routingManager.getTablePartitionInfo(offline);
+      if (partitions == null || !partitions.hasConsistentPartitionFunction()) {
+        return rejectGroupByRoute(tableName, routes, "missing or inconsistent segment partition metadata");
+      }
+      String partitionColumn = partitions.getPartitionColumn();
+      DataType groupKeyType = groupColumns.get(partitionColumn);
+      if (groupKeyType == null) {
+        // A different aggregate over this table may group by the partition column.
+        LOGGER.debug("Skipping direct GROUP BY for {}: eligible group columns do not include {}", tableName,
+            partitionColumn);
         return false;
       }
-      for (String segment : entry.getValue().getSegments()) {
-        if (owners.put(segment, entry.getKey()) != null) {
-          return false;
+      // HashCode hashes UTF-16 code units; UTF-8 storage can map an unpaired surrogate and '?' to the same key.
+      if (groupKeyType == DataType.STRING && "HashCode".equalsIgnoreCase(partitions.getPartitionFunctionName())) {
+        return rejectGroupByRoute(tableName, routes, "HashCode partitioning does not preserve stored STRING equality");
+      }
+      RoutingTable route = getRoutingTableHelper(offline, planner.getEnvConfig().getRequestId(), planner.getOptions());
+      if (route == null || !route.getUnavailableSegments().isEmpty()) {
+        return rejectGroupByRoute(tableName, routes, "missing route or unavailable segments");
+      }
+      Map<String, ServerInstance> owners = new HashMap<>();
+      for (var entry : route.getServerInstanceToSegmentsMap().entrySet()) {
+        if (!entry.getValue().getOptionalSegments().isEmpty()) {
+          return rejectGroupByRoute(tableName, routes, "optional segments");
+        }
+        for (String segment : entry.getValue().getSegments()) {
+          if (owners.put(segment, entry.getKey()) != null) {
+            return rejectGroupByRoute(tableName, routes, "segment routed to multiple servers");
+          }
         }
       }
-    }
-    if (owners.isEmpty()) {
-      return false;
-    }
-    for (List<String> partition : partitions.getSegmentsByPartition()) {
-      ServerInstance owner = null;
-      for (String segment : partition) {
-        ServerInstance server = owners.remove(segment);
-        if (server == null || (owner != null && !owner.equals(server))) {
-          return false;
-        }
-        owner = server;
+      if (owners.isEmpty()) {
+        return rejectGroupByRoute(tableName, routes, "empty route");
       }
-    }
-    if (!owners.isEmpty()) {
+      for (List<String> partition : partitions.getSegmentsByPartition()) {
+        ServerInstance owner = null;
+        for (String segment : partition) {
+          ServerInstance server = owners.remove(segment);
+          if (server == null || (owner != null && !owner.equals(server))) {
+            return rejectGroupByRoute(tableName, routes, "partition missing a segment or split across servers");
+          }
+          owner = server;
+        }
+      }
+      if (!owners.isEmpty()) {
+        return rejectGroupByRoute(tableName, routes, "route contains segments absent from partition metadata");
+      }
+      routes.put(tableName, new PlannerContext.GroupByRoute(partitionColumn, route));
+      return true;
+    } catch (RuntimeException e) {
+      LOGGER.debug("Could not verify GROUP BY routing for {}", tableName, e);
+      routes.put(tableName, null);
       return false;
     }
-    planner.getGroupByRoutes().put(tableName, new PlannerContext.GroupByRoute(partitions.getPartitionColumn(), route));
-    return true;
+  }
+
+  private static boolean rejectGroupByRoute(String tableName, Map<String, PlannerContext.GroupByRoute> routes,
+      String reason) {
+    LOGGER.debug("Skipping direct GROUP BY for {}: {}", tableName, reason);
+    routes.put(tableName, null);
+    return false;
   }
 
   @Nullable
