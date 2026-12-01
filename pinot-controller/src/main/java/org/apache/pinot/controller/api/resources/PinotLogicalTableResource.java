@@ -59,6 +59,7 @@ import org.apache.pinot.core.auth.ManualAuthorization;
 import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.spi.data.LogicalTableConfig;
 import org.apache.pinot.spi.utils.JsonUtils;
+import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.glassfish.grizzly.http.server.Request;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -143,6 +144,7 @@ public class PinotLogicalTableResource {
         Actions.Table.CREATE_TABLE, _accessControlFactory, LOGGER);
 
     LogicalTableConfigUtils.translatePhysicalTableNamesWithDB(logicalTableConfig, httpHeaders);
+    authorizePhysicalTables(logicalTableConfig, request, httpHeaders);
     SuccessResponse successResponse = addLogicalTable(logicalTableConfig);
     return new ConfigSuccessResponse(successResponse.getStatus(), logicalTableConfigAndUnrecognizedProps.getRight());
   }
@@ -162,7 +164,7 @@ public class PinotLogicalTableResource {
   })
   public SuccessResponse updateLogicalTable(
       @ApiParam(value = "Name of the logical table", required = true) @PathParam("tableName") String tableName,
-      @Context HttpHeaders headers, String logicalTableJsonString) {
+      @Context HttpHeaders headers, @Context Request request, String logicalTableJsonString) {
     Pair<LogicalTableConfig, Map<String, Object>> logicalTableConfigAndUnrecognizedProps =
         getLogicalAndUnrecognizedPropertiesFromJson(logicalTableJsonString);
     LogicalTableConfig logicalTableConfig = logicalTableConfigAndUnrecognizedProps.getLeft();
@@ -173,6 +175,7 @@ public class PinotLogicalTableResource {
     tableName = DatabaseUtils.translateTableName(tableName, headers);
     logicalTableConfig.setTableName(tableName);
     LogicalTableConfigUtils.translatePhysicalTableNamesWithDB(logicalTableConfig, headers);
+    authorizePhysicalTables(logicalTableConfig, request, headers);
     SuccessResponse successResponse = updateLogicalTable(logicalTableConfig);
     return new ConfigSuccessResponse(successResponse.getStatus(), logicalTableConfigAndUnrecognizedProps.getRight());
   }
@@ -196,6 +199,14 @@ public class PinotLogicalTableResource {
     } else {
       throw new ControllerApplicationException(LOGGER, "Failed to delete logical table",
           Response.Status.INTERNAL_SERVER_ERROR);
+    }
+  }
+
+  private void authorizePhysicalTables(LogicalTableConfig logicalTableConfig, Request request, HttpHeaders headers) {
+    // Adding a physical table to a logical table prevents deletion of that physical table while it is referenced.
+    for (String physicalTableName : logicalTableConfig.getPhysicalTableConfigMap().keySet()) {
+      ResourceUtils.checkPermissionAndAccess(TableNameBuilder.extractRawTableName(physicalTableName), request, headers,
+          AccessType.UPDATE, Actions.Table.UPDATE_TABLE_CONFIG, _accessControlFactory, LOGGER);
     }
   }
 
