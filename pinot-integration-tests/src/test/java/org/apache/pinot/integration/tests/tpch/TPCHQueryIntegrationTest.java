@@ -109,10 +109,11 @@ public class TPCHQueryIntegrationTest extends BaseClusterIntegrationTest {
       "partsupp", List.of("ps_partkey", "ps_suppkey"),
       "region", List.of("r_regionkey"),
       "supplier", List.of("s_suppkey", "s_nationkey"));
-
-  // Both forms of a query compare with the same H2 result, so each H2 query runs once.
+  // Tolerances for numeric values in valuesMatch.
   private static final double RELATIVE_TOLERANCE = 1e-9;
   private static final double ABSOLUTE_TOLERANCE = 1e-12;
+
+  // Both forms of a query compare with the same H2 result, so each H2 query runs once.
   private final Map<Integer, List<String[]>> _h2Results = new ConcurrentHashMap<>();
 
   @BeforeClass
