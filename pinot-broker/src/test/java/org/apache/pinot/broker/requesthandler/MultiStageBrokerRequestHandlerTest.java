@@ -44,11 +44,15 @@ import org.apache.pinot.common.response.broker.BrokerResponseNativeV2;
 import org.apache.pinot.common.response.broker.ResultTable;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
+import org.apache.pinot.core.auth.Actions;
+import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.core.routing.MockRoutingManagerFactory;
 import org.apache.pinot.core.routing.MultiClusterRoutingContext;
 import org.apache.pinot.core.routing.RoutingManager;
+import org.apache.pinot.core.routing.SegmentsToQuery;
 import org.apache.pinot.core.transport.ServerInstance;
 import org.apache.pinot.core.transport.server.routing.stats.ServerRoutingStatsManager;
+import org.apache.pinot.query.QueryEnvironment;
 import org.apache.pinot.query.QueryEnvironmentTestBase;
 import org.apache.pinot.query.mailbox.MailboxService;
 import org.apache.pinot.query.planner.PlanFragment;
@@ -62,6 +66,7 @@ import org.apache.pinot.query.planner.plannode.PlanNode;
 import org.apache.pinot.query.planner.plannode.ProjectNode;
 import org.apache.pinot.query.planner.plannode.TableScanNode;
 import org.apache.pinot.query.routing.WorkerManager;
+import org.apache.pinot.query.routing.WorkerMetadata;
 import org.apache.pinot.query.runtime.operator.BaseMailboxReceiveOperator;
 import org.apache.pinot.query.runtime.operator.LeafOperator;
 import org.apache.pinot.query.runtime.operator.MailboxSendOperator;
@@ -70,13 +75,17 @@ import org.apache.pinot.query.runtime.plan.MultiStageQueryStats;
 import org.apache.pinot.query.runtime.plan.pipeline.PipelineBreakerOperator;
 import org.apache.pinot.query.service.dispatch.QueryDispatcher;
 import org.apache.pinot.spi.accounting.ThreadAccountantUtils;
+import org.apache.pinot.spi.auth.TableAuthorizationResult;
 import org.apache.pinot.spi.auth.TableRowColAccessResultImpl;
 import org.apache.pinot.spi.auth.broker.RequesterIdentity;
+import org.apache.pinot.spi.data.LogicalTableConfig;
+import org.apache.pinot.spi.data.PhysicalTableConfig;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.eventlistener.query.BrokerQueryEventListenerFactory;
 import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.exception.QueryException;
 import org.apache.pinot.spi.query.QueryThreadContext;
+import org.apache.pinot.spi.trace.DefaultRequestContext;
 import org.apache.pinot.spi.trace.QueryFingerprint;
 import org.apache.pinot.spi.trace.RequestContext;
 import org.apache.pinot.spi.trace.RequestScope;
@@ -100,6 +109,7 @@ import org.testng.annotations.Test;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anySet;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
@@ -498,6 +508,14 @@ public class MultiStageBrokerRequestHandlerTest extends QueryEnvironmentTestBase
       FailureDetector failureDetector, @Nullable MultiClusterRoutingContext multiClusterRoutingContext,
       AccessControlFactory accessControlFactory)
       throws Exception {
+    return newHandler(config, routingManager, failureDetector, multiClusterRoutingContext, accessControlFactory,
+        mock(TableCache.class));
+  }
+
+  private static MultiStageBrokerRequestHandler newHandler(PinotConfiguration config, RoutingManager routingManager,
+      FailureDetector failureDetector, @Nullable MultiClusterRoutingContext multiClusterRoutingContext,
+      AccessControlFactory accessControlFactory, TableCache tableCache)
+      throws Exception {
     config.setProperty(MultiStageQueryRunner.KEY_OF_QUERY_RUNNER_HOSTNAME, "localhost");
     config.setProperty(MultiStageQueryRunner.KEY_OF_QUERY_RUNNER_PORT, Integer.toString(NetUtils.findOpenPort()));
     BrokerQueryEventListenerFactory.init(config);
@@ -510,7 +528,7 @@ public class MultiStageBrokerRequestHandlerTest extends QueryEnvironmentTestBase
 
     return new MultiStageBrokerRequestHandler(config, "testBrokerId", new BrokerRequestIdGenerator(),
         routingManager, accessControlFactory, queryQuotaManager,
-        mock(TableCache.class), mock(MultiStageQueryThrottler.class), failureDetector,
+        tableCache, mock(MultiStageQueryThrottler.class), failureDetector,
         ThreadAccountantUtils.getNoOpAccountant(), multiClusterRoutingContext, mock(WorkerManager.class),
         mock(WorkerManager.class)) {
       @Override
@@ -595,6 +613,55 @@ public class MultiStageBrokerRequestHandlerTest extends QueryEnvironmentTestBase
     when(accessControl.getRowColFilters(any(), eq("filtered"))).thenReturn(
         new TableRowColAccessResultImpl(List.of("lookup('dimension', 'name', 'id', col1) = 'a'")));
     expectThrows(QueryException.class, () -> handler.applyRlsFilters(null, Set.of("filtered"), new HashMap<>()));
+  }
+
+  @Test
+  public void testLogicalTableSourceAuthorization()
+      throws Exception {
+    String logicalName = "analytics.Events";
+    String configuredSource = "analytics.EventsArchive_OFFLINE";
+    String routedSource = "analytics.EventsCurrent_REALTIME";
+    LogicalTableConfig config = new LogicalTableConfig();
+    config.setPhysicalTableConfigMap(Map.of(configuredSource, new PhysicalTableConfig()));
+    TableCache tableCache = mock(TableCache.class);
+    when(tableCache.getActualLogicalTableName(logicalName)).thenReturn(logicalName);
+    when(tableCache.getLogicalTableConfig(logicalName)).thenReturn(config);
+    QueryEnvironment.CompiledQuery query = mock(QueryEnvironment.CompiledQuery.class);
+    when(query.getTableNames()).thenReturn(Set.of(logicalName));
+
+    AccessControl accessControl = mock(AccessControl.class);
+    when(accessControl.hasAccess(any(), eq(TargetType.TABLE), anyString(), eq(Actions.Table.QUERY))).thenReturn(true);
+    when(accessControl.authorize(any(), anySet())).thenReturn(TableAuthorizationResult.success());
+    when(accessControl.authorize(any(), eq(Set.of(logicalName, configuredSource))))
+        .thenReturn(new TableAuthorizationResult(Set.of(configuredSource)), TableAuthorizationResult.success());
+    when(accessControl.authorize(any(), eq(Set.of(routedSource))))
+        .thenReturn(new TableAuthorizationResult(Set.of(routedSource)), TableAuthorizationResult.success());
+    AccessControlFactory accessControlFactory = mock(AccessControlFactory.class);
+    when(accessControlFactory.create()).thenReturn(accessControl);
+    RequesterIdentity requester = mock(RequesterIdentity.class);
+    HttpHeaders headers = mock(HttpHeaders.class);
+    try (MockedConstruction<QueryDispatcher> ignored = mockConstruction(QueryDispatcher.class)) {
+      MultiStageBrokerRequestHandler handler = newHandler(new PinotConfiguration(), mock(RoutingManager.class),
+          mock(FailureDetector.class), null, accessControlFactory, tableCache);
+      try {
+        WebApplicationException denied = expectThrows(WebApplicationException.class,
+            () -> handler.checkAuthorization(requester, new DefaultRequestContext(), headers, query));
+        assertEquals(denied.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
+        handler.checkAuthorization(requester, new DefaultRequestContext(), headers, query);
+
+        // A plan can route a different source after a mapping refresh.
+        WorkerMetadata worker = new WorkerMetadata(0, Map.of());
+        worker.setLogicalTableSegmentsMap(Map.of(routedSource, new SegmentsToQuery(List.of("segment"))));
+        DispatchablePlanFragment fragment = mock(DispatchablePlanFragment.class);
+        when(fragment.getWorkerMetadataList()).thenReturn(List.of(worker));
+        assertEquals(handler.authorizePlannedSources(requester, new DefaultRequestContext(), headers,
+            List.of(fragment)).getFailedTables(), Set.of(routedSource));
+        Assert.assertTrue(handler.authorizePlannedSources(requester, new DefaultRequestContext(), headers,
+            List.of(fragment)).hasAccess());
+      } finally {
+        handler.shutDown();
+      }
+    }
   }
 
   @Test
