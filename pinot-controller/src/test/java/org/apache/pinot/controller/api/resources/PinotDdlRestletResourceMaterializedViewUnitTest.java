@@ -29,6 +29,7 @@ import org.apache.pinot.common.metadata.ZKMetadataProvider;
 import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.api.access.AccessControl;
 import org.apache.pinot.controller.api.access.AccessControlFactory;
+import org.apache.pinot.controller.api.access.AccessType;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
 import org.apache.pinot.controller.api.exception.TableAlreadyExistsException;
 import org.apache.pinot.controller.api.resources.ddl.DdlExecutionRequest;
@@ -51,6 +52,7 @@ import org.mockito.Mockito;
 import org.testng.annotations.Test;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -127,6 +129,28 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
               .containsKey(PinotTaskManager.SCHEDULE_KEY),
           "REFRESH EVERY must surface as a schedule key on the persisted TableConfig; got "
               + taskConfig.getConfigsForTaskType(MaterializedViewTask.TASK_TYPE));
+    }
+  }
+
+  @Test
+  public void createMaterializedViewRequiresSourceReadPermission()
+      throws Exception {
+    PinotDdlRestletResource resource = newResource();
+    when(resource._accessControlFactory.create()).thenReturn(new AccessControl() {
+      @Override
+      public boolean hasAccess(String tableName, AccessType accessType, HttpHeaders headers, String endpointUrl) {
+        return accessType != AccessType.READ || !SOURCE.equals(tableName);
+      }
+    });
+
+    try (QuietValidationMocks ignored = new QuietValidationMocks()) {
+      ControllerApplicationException exception = expectThrows(ControllerApplicationException.class,
+          () -> resource.executeDdl(new DdlExecutionRequest(buildCreateMaterializedViewSql(true)), false, mockHeaders(),
+              mockRequest()));
+
+      assertEquals(exception.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
+      verify(resource._pinotHelixResourceManager, never()).addSchema(any(), anyBoolean(), anyBoolean());
+      verify(resource._pinotHelixResourceManager, never()).addTable(any(TableConfig.class));
     }
   }
 
@@ -1015,6 +1039,7 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
   private static PinotDdlRestletResource newResource() {
     PinotDdlRestletResource resource = new PinotDdlRestletResource();
     resource._pinotHelixResourceManager = mock(PinotHelixResourceManager.class);
+    when(resource._pinotHelixResourceManager.getActualTableName(SOURCE, null)).thenReturn(SOURCE);
     resource._pinotHelixTaskResourceManager = mock(PinotHelixTaskResourceManager.class);
     resource._pinotTaskManager = mock(PinotTaskManager.class);
     resource._controllerConf = mock(ControllerConf.class);
