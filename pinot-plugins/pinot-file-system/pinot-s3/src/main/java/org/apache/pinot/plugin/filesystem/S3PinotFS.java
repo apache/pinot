@@ -49,6 +49,7 @@ import software.amazon.awssdk.auth.credentials.AwsCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
 import software.amazon.awssdk.core.checksums.RequestChecksumCalculation;
 import software.amazon.awssdk.core.checksums.ResponseChecksumValidation;
 import software.amazon.awssdk.core.sync.RequestBody;
@@ -102,6 +103,7 @@ public class S3PinotFS extends BasePinotFS {
   public static final String S3A_SCHEME = "s3a";
   public static final String SCHEME_SEPARATOR = "://";
   public static final int DELETE_BATCH_SIZE = 1000;
+  private static final String ACCESS_DENIED_ERROR_CODE = "AccessDenied";
 
   private S3Client _s3Client;
   private S3Config _s3Config;
@@ -262,17 +264,27 @@ public class S3PinotFS extends BasePinotFS {
     }
   }
 
-  /// Executes the given S3 operation, retrying once after refreshing AWS credentials if an [S3Exception] occurs.
+  /// Executes the given S3 operation, retrying once after refreshing AWS credentials if an [S3Exception] with a
+  /// 401/403 status code occurs.
+  ///
+  /// A 403 `AccessDenied` is not retried. It usually means the credentials are not permitted, which a refresh from
+  /// the same source cannot cure, and the refresh closes the S3 client under the calls that are still using it. A
+  /// revoked assumed-role session can also answer `AccessDenied`; it is left to the credentials provider's own
+  /// refresh.
   ///
   /// @param action the S3 operation to execute
   /// @param <T> the type of the result returned by the operation
   /// @return the result of the S3 operation
-  /// @throws IOException if the operation fails after credential refresh
+  /// @throws IOException if S3 denies access, or if the operation fails after credential refresh
   private <T> T retryWithS3CredentialRefresh(Supplier<T> action) throws IOException {
     try {
       return action.get();
     } catch (S3Exception e) {
       int statusCode = e.statusCode();
+      AwsErrorDetails errorDetails = e.awsErrorDetails();
+      if (statusCode == 403 && errorDetails != null && ACCESS_DENIED_ERROR_CODE.equals(errorDetails.errorCode())) {
+        throw new IOException("S3 denied access to the request", e);
+      }
       // Only attempt credential refresh and retry for S3Exception with 401/403 status code
       if (statusCode == 401 || statusCode == 403) {
         LOGGER.warn("Caught S3 authentication/authorization exception ({}), "
