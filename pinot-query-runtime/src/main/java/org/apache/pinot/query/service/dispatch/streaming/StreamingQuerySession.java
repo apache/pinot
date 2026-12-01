@@ -85,6 +85,11 @@ public class StreamingQuerySession {
   /// cancel idempotently.
   private boolean _peerErrorObserved = false;
 
+  /// The opchain failure that triggered the fan-out cancel, or `null` when none did: no peer error yet, or a stream
+  /// error came first. Guarded by [#_lock].
+  @Nullable
+  private OpChainFailure _fanOutCause;
+
   /// Set once [#snapshotCoverage()] has been taken (the broker has stopped waiting for stats). After this, late
   /// [#recordOpChainComplete] reports are ignored: the broker is about to flatten/serialize the snapshot on its
   /// own thread, and merging into the live accumulator would mutate [StatMap]s the broker may be reading. The
@@ -135,7 +140,9 @@ public class StreamingQuerySession {
   /// the input proto is immutable and [MultiStageStatsTreeDecoder.Decoded] is a fresh allocation. Only the map
   /// mutations are done under the lock, which keeps lock hold time proportional to the (small) merge work rather than
   /// the full recursive decode.
-  public void recordOpChainComplete(Worker.OpChainComplete message) {
+  ///
+  /// @param serverId instance id of the server that sent the report
+  public void recordOpChainComplete(String serverId, Worker.OpChainComplete message) {
     int stageId = message.getStageId();
     boolean isSuccess = message.getSuccess();
     Worker.MultiStageStatsTree statsTree = message.getStats();
@@ -164,6 +171,8 @@ public class StreamingQuerySession {
         if (!_peerErrorObserved) {
           _peerErrorObserved = true;
           shouldFanOutCancel = true;
+          _fanOutCause = new OpChainFailure(stageId, message.getWorkerId(), serverId, message.getErrorCode(),
+              message.getErrorMsg());
         }
       }
       if (decodeError != null) {
@@ -300,6 +309,18 @@ public class StreamingQuerySession {
     }
   }
 
+  /// Returns the opchain failure that triggered the fan-out cancel, or `null` when none did: no peer error yet, or a
+  /// stream error came first.
+  @Nullable
+  public OpChainFailure getFanOutCause() {
+    _lock.lock();
+    try {
+      return _fanOutCause;
+    } finally {
+      _lock.unlock();
+    }
+  }
+
   /// Blocks the calling thread until either every expected opchain has reported, or the timeout fires.
   ///
   /// Returns `true` when all opchains reported before the timeout (early completion is the common case in
@@ -331,6 +352,14 @@ public class StreamingQuerySession {
     } finally {
       _lock.unlock();
     }
+  }
+
+  /// A failure that an opchain reported in [Worker.OpChainComplete].
+  ///
+  /// @param serverId instance id of the server that sent the report
+  /// @param errorCode `QueryErrorCode` id of the failure, or 0 when the server did not send one (servers older than
+  ///                  `OpChainComplete.error_code`)
+  public record OpChainFailure(int stageId, int workerId, String serverId, int errorCode, String errorMessage) {
   }
 
   /// Snapshot of the accumulator and per-stage counters at a point in time.

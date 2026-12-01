@@ -498,8 +498,33 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
       // Stage 0 is broker-local and not tracked by the session; leave its entry null.
       stageCoverage.add(expected == 0 ? null : new QueryResult.StageCoverage(responded, mergeFailed, missing));
     }
-    return new QueryResult(brokerResult.getResultTable(), brokerResult.getProcessingException(), merged,
+    QueryProcessingException processingException =
+        resolveStreamModeError(brokerResult.getProcessingException(), session.getFanOutCause());
+    return new QueryResult(brokerResult.getResultTable(), processingException, merged,
         brokerResult.getBrokerReduceTimeMs(), stageCoverage, accumulator);
+  }
+
+  /// Returns the error to report for a stream-mode query that failed with `error`.
+  ///
+  /// In stream mode the broker cancels every opchain as soon as one of them fails (see
+  /// [StreamingQuerySession#recordOpChainComplete]). The servers then end their opchains with `QUERY_CANCELLATION`
+  /// ("Cancelled on: <server>"), and these errors race the real error through the mailboxes. When the real error waits
+  /// behind a blocking operator, for example a hash join that still builds from its other input, a cancellation error
+  /// can reach stage 0 first. That cancellation only hides the failure that caused it, so this method returns that
+  /// failure instead. It keeps `error` when the cause is itself a cancellation, or when the server did not send an
+  /// error code (servers older than `OpChainComplete.error_code`).
+  @VisibleForTesting
+  @Nullable
+  static QueryProcessingException resolveStreamModeError(@Nullable QueryProcessingException error,
+      @Nullable StreamingQuerySession.OpChainFailure fanOutCause) {
+    int cancellation = QueryErrorCode.QUERY_CANCELLATION.getId();
+    if (error == null || error.getErrorCode() != cancellation || fanOutCause == null || fanOutCause.errorCode() <= 0
+        || fanOutCause.errorCode() == cancellation) {
+      return error;
+    }
+    return new QueryProcessingException(fanOutCause.errorCode(),
+        "Stage " + fanOutCause.stageId() + " worker " + fanOutCause.workerId() + " failed on " + fanOutCause.serverId()
+            + ": " + fanOutCause.errorMessage());
   }
 
   /// Tries to recover from an exception thrown during legacy (non-streaming) query dispatching.

@@ -69,6 +69,7 @@ import org.apache.pinot.query.runtime.plan.OpChainExecutionContext;
 import org.apache.pinot.spi.accounting.ThreadAccountant;
 import org.apache.pinot.spi.accounting.ThreadAccountantUtils;
 import org.apache.pinot.spi.env.PinotConfiguration;
+import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.executor.ExecutorServiceUtils;
 import org.apache.pinot.spi.executor.MetricsExecutor;
 import org.apache.pinot.spi.query.QueryExecutionContext;
@@ -702,7 +703,10 @@ public class QueryServer extends PinotQueryWorkerGrpc.PinotQueryWorkerImplBase {
           .setWorkerId(opChainId.getVirtualServerId())
           .setSuccess(error == null);
       if (error != null) {
-        builder.setErrorMsg(error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage());
+        // The broker can report this error to the client in place of the cancellation errors that its fan-out cancel
+        // causes (see QueryDispatcher#resolveStreamModeError).
+        builder.setErrorMsg(error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage())
+            .setErrorCode(QueryErrorCode.fromThrowable(error, QueryErrorCode.UNKNOWN).getId());
       }
       // Claim any stashed pipeline-breaker root for this stage (remove() so the stash self-cleans, even on the
       // leaf-error path below where it is unused). The PB always completed before this leaf opchain (see
