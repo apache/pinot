@@ -508,8 +508,15 @@ public class PredownloadScheduler {
   /// without syncing it, so make it durable here.
   private static void syncMovedSegment(File indexDir)
       throws IOException {
-    org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(indexDir);
-    org.apache.pinot.common.utils.FileUtils.syncDirectory(indexDir.getParentFile());
+    try {
+      org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(indexDir);
+      org.apache.pinot.common.utils.FileUtils.syncDirectory(indexDir.getParentFile());
+    } catch (IOException e) {
+      // The copy failed to sync, so it can't be trusted, but the server would load it at startup as an existing copy
+      // whose CRC matches ZK. Delete it so the server downloads the segment again.
+      FileUtils.deleteQuietly(indexDir);
+      throw e;
+    }
   }
 
   File untarAndMoveSegment(PredownloadSegmentInfo predownloadSegmentInfo, File tarFile, File tempRootDir)

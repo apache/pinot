@@ -1432,6 +1432,61 @@ public class BaseTableDataManagerTest {
   }
 
   @Test
+  public void testAddSegmentAddIndexSyncFailureDeletesReprocessedSegment()
+      throws Exception {
+    File indexDir = createSegment(SegmentVersion.v3, 5);
+    long crc = getCRC(indexDir);
+
+    SegmentZKMetadata zkMetadata = mock(SegmentZKMetadata.class);
+    when(zkMetadata.getSegmentName()).thenReturn(SEGMENT_NAME);
+    when(zkMetadata.getCrc()).thenReturn(crc);
+
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME)
+        .setInvertedIndexColumns(List.of(STRING_COLUMN, LONG_COLUMN)).build();
+    IndexLoadingConfig indexLoadingConfig = new IndexLoadingConfig(tableConfig, SCHEMA);
+    indexLoadingConfig.setSegmentVersion(SegmentVersion.v3);
+
+    BaseTableDataManager tableDataManager = createTableManager();
+    try (MockedStatic<org.apache.pinot.common.utils.FileUtils> fileUtils =
+        mockStatic(org.apache.pinot.common.utils.FileUtils.class, CALLS_REAL_METHODS)) {
+      fileUtils.when(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(indexDir))
+          .thenThrow(new IOException("sync failed"));
+      // The local copy is not used, so the caller falls back to downloading the segment.
+      assertFalse(tableDataManager.tryLoadExistingSegment(zkMetadata, indexLoadingConfig));
+    }
+    assertEquals(tableDataManager.getNumSegments(), 0);
+    assertFalse(indexDir.exists());
+  }
+
+  @Test
+  public void testAddSegmentMovedToNewTierSyncFailureDeletesDestination()
+      throws Exception {
+    File indexDir = createSegment(SegmentVersion.v3, 5);
+    long crc = getCRC(indexDir);
+
+    SegmentZKMetadata zkMetadata = mock(SegmentZKMetadata.class);
+    when(zkMetadata.getSegmentName()).thenReturn(SEGMENT_NAME);
+    when(zkMetadata.getCrc()).thenReturn(crc);
+    when(zkMetadata.getDownloadUrl()).thenReturn("file://somewhere");
+    when(zkMetadata.getTier()).thenReturn(TIER_NAME);
+
+    BaseTableDataManager tableDataManager = createTableManager();
+    File tierDataDir = tableDataManager.getSegmentDataDir(SEGMENT_NAME, TIER_NAME, TIER_TABLE_CONFIG);
+    try (MockedStatic<org.apache.pinot.common.utils.FileUtils> fileUtils =
+        mockStatic(org.apache.pinot.common.utils.FileUtils.class, CALLS_REAL_METHODS)) {
+      fileUtils.when(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(tierDataDir))
+          .thenThrow(new IOException("sync failed"));
+      // The local copy is not used, so the caller falls back to downloading the segment.
+      assertFalse(tableDataManager.tryLoadExistingSegment(zkMetadata,
+          createTierIndexLoadingConfig(TIER_TABLE_CONFIG)));
+    }
+    assertEquals(tableDataManager.getNumSegments(), 0);
+    // The move removed the original, and the moved copy that failed to sync is removed too.
+    assertFalse(indexDir.exists());
+    assertFalse(tierDataDir.exists());
+  }
+
+  @Test
   public void testDownloadAndLoadSegmentSyncsBeforeRegistering()
       throws Exception {
     SegmentZKMetadata zkMetadata = createRawSegment(SegmentVersion.v3, 5);
@@ -1454,6 +1509,26 @@ public class BaseTableDataManagerTest {
     }
     assertEquals(tableDataManager.getNumSegments(), 1);
     assertEquals(new SegmentMetadataImpl(dataDir).getTotalDocs(), 5);
+  }
+
+  @Test
+  public void testDownloadAndLoadSegmentSyncFailureDeletesSegment()
+      throws Exception {
+    SegmentZKMetadata zkMetadata = createRawSegment(SegmentVersion.v3, 5);
+    BaseTableDataManager tableDataManager = createTableManager();
+    File dataDir = tableDataManager.getSegmentDataDir(SEGMENT_NAME);
+
+    try (MockedStatic<org.apache.pinot.common.utils.FileUtils> fileUtils =
+        mockStatic(org.apache.pinot.common.utils.FileUtils.class, CALLS_REAL_METHODS)) {
+      fileUtils.when(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(dataDir))
+          .thenThrow(new IOException("sync failed"));
+      IOException e = expectThrows(IOException.class,
+          () -> tableDataManager.downloadAndLoadSegment(zkMetadata, new IndexLoadingConfig()));
+      assertEquals(e.getMessage(), "sync failed");
+    }
+    // The copy that failed to sync is neither served nor left behind for a later load to use as an existing copy.
+    assertEquals(tableDataManager.getNumSegments(), 0);
+    assertFalse(dataDir.exists());
   }
 
   @Test

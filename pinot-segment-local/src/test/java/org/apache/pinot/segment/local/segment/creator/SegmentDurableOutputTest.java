@@ -19,6 +19,7 @@
 package org.apache.pinot.segment.local.segment.creator;
 
 import java.io.File;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import org.apache.pinot.common.utils.FileUtils;
@@ -39,7 +40,9 @@ import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 
 /// Verifies that the segment build syncs the finished segment directory once when [SegmentGeneratorConfig]'s durable
@@ -81,6 +84,19 @@ public class SegmentDurableOutputTest {
       fileUtils.verify(() -> FileUtils.syncDirectory(TEMP_DIR));
     }
     assertTrue(new File(segmentDir, "v3/" + V1Constants.SEGMENT_CREATION_META).exists());
+  }
+
+  @Test
+  public void testBuildFailsWhenSyncFails() {
+    SegmentGeneratorConfig config = newConfig();
+    File segmentDir = new File(TEMP_DIR, SEGMENT_NAME);
+
+    try (MockedStatic<FileUtils> fileUtils = Mockito.mockStatic(FileUtils.class, Mockito.CALLS_REAL_METHODS)) {
+      fileUtils.when(() -> FileUtils.syncDirectoryRecursively(segmentDir)).thenThrow(new IOException("sync failed"));
+      // A segment that could not be made durable must not be reported as built.
+      IOException e = expectThrows(IOException.class, () -> build(config));
+      assertEquals(e.getMessage(), "sync failed");
+    }
   }
 
   @Test
