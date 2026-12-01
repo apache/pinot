@@ -238,6 +238,28 @@ public class MutableVectorIndexTest {
   }
 
   @Test
+  public void testUnfilteredSearchSeesEachCommitButNotUncommittedDocs() {
+    // commitDocs=4 commits on the 4th and 8th adds
+    MutableVectorIndex index = create2DIndex(4, 0);
+    try {
+      float[] query = {1.0F, 0.0F};
+      Assert.assertEquals(index.getDocIds(query, 10).toArray(), new int[]{0, 1, 2, 3});
+
+      // The 5th and 6th adds are not committed, so the unfiltered committed view must not see them yet
+      addVector(index, new float[]{0.5F, 0.5F}, 4);
+      addVector(index, new float[]{-1.0F, 0.0F}, 5);
+      Assert.assertEquals(index.getDocIds(query, 10).toArray(), new int[]{0, 1, 2, 3});
+
+      // The 8th add commits, and the reused searcher must be refreshed to that commit
+      addVector(index, new float[]{0.5F, -0.5F}, 6);
+      addVector(index, new float[]{-0.5F, 0.5F}, 7);
+      Assert.assertEquals(index.getDocIds(query, 10).toArray(), new int[]{0, 1, 2, 3, 4, 5, 6, 7});
+    } finally {
+      index.close();
+    }
+  }
+
+  @Test
   public void testFilteredSearchSeesUncommittedDocs() {
     // commitDocs is far larger than the number of added docs and commitIntervalMs defaults to 10s, so no
     // commit has happened: NRT visibility is what makes the filtered search see the rows at all

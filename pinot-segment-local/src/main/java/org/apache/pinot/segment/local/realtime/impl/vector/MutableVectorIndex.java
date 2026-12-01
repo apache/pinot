@@ -128,6 +128,10 @@ public class MutableVectorIndex
   // Near-real-time searcher over the writer, used by the filtered search path (upsert doc-ids snapshot
   // enforcement) so uncommitted rows are visible; reopened by _reopenThread, reused across queries
   private final SearcherManager _searcherManager;
+  /// Searcher over the last commit, used by the unfiltered search path. Refreshed by the indexing thread right after
+  /// each commit, so unfiltered queries see exactly the committed rows while reusing open segment readers. Opening a
+  /// `DirectoryReader` per query instead maps, header-checks and unmaps every index file on every search.
+  private final SearcherManager _committedSearcherManager;
   /// Performs every near-real-time reopen on one background thread. Query threads never flush the writer
   /// themselves: they publish the generation they need and block until this thread has reopened past it, so N
   /// concurrent queries share one reopen instead of forcing N.
@@ -199,6 +203,7 @@ public class MutableVectorIndex
     FSDirectory indexDirectory = null;
     IndexWriter indexWriter = null;
     SearcherManager searcherManager = null;
+    SearcherManager committedSearcherManager = null;
     Thread reopenThread = null;
     try {
       // segment generation is always in V1 and later we convert (as part of post creation processing)
@@ -213,13 +218,14 @@ public class MutableVectorIndex
           VectorIndexUtils.getIndexWriterConfig(vectorIndexConfig).setOpenMode(IndexWriterConfig.OpenMode.CREATE));
       indexWriter.commit();
       searcherManager = new SearcherManager(indexWriter, false, false, null);
+      committedSearcherManager = new SearcherManager(indexDirectory, null);
       reopenThread = new Thread(this::reopenLoop, "vector-nrt-reopen-" + segmentName + "-" + vectorColumn);
       reopenThread.setDaemon(true);
       _lastCommitTime = System.currentTimeMillis();
     } catch (Exception e) {
       // IndexWriter does not close the Directory passed to it, so both need to be closed.
       try {
-        IOUtils.close(searcherManager, indexWriter, indexDirectory);
+        IOUtils.close(committedSearcherManager, searcherManager, indexWriter, indexDirectory);
       } catch (Exception closeEx) {
         e.addSuppressed(closeEx);
       }
@@ -230,6 +236,7 @@ public class MutableVectorIndex
     _indexDirectory = indexDirectory;
     _indexWriter = indexWriter;
     _searcherManager = searcherManager;
+    _committedSearcherManager = committedSearcherManager;
     _reopenThread = reopenThread;
     // Started last: the loop reads final fields assigned above, so publishing `this` to another thread any
     // earlier would race construction. Guarded because this is where OutOfMemoryError: unable to create native
@@ -238,7 +245,7 @@ public class MutableVectorIndex
     try {
       _reopenThread.start();
     } catch (Throwable t) {
-      IOUtils.closeWhileHandlingException(_searcherManager, _indexWriter, _indexDirectory);
+      IOUtils.closeWhileHandlingException(_committedSearcherManager, _searcherManager, _indexWriter, _indexDirectory);
       deleteIndexDir();
       throw t;
     }
@@ -269,10 +276,22 @@ public class MutableVectorIndex
         _indexWriter.commit();
         _lastCommitTime = System.currentTimeMillis();
         LOGGER.debug("Committed index for column: {}, segment: {}", _vectorColumn, _segmentName);
+        refreshCommittedSearcher();
       }
     } catch (Exception e) {
       throw new RuntimeException(
           "Caught exception while adding a new document to the Lucene index for column: " + _vectorColumn, e);
+    }
+  }
+
+  /// Makes the commit just written visible to the unfiltered search path. A failed refresh leaves queries on the
+  /// previous commit rather than failing ingestion; the next commit retries.
+  private void refreshCommittedSearcher() {
+    try {
+      _committedSearcherManager.maybeRefresh();
+    } catch (IOException e) {
+      LOGGER.warn("Failed to refresh committed HNSW searcher for segment: {}, column: {}", _segmentName,
+          _vectorColumn, e);
     }
   }
 
@@ -412,9 +431,11 @@ public class MutableVectorIndex
       }
     }
     // The unfiltered path keeps the cheaper last-committed view (bounded by commitIntervalMs / commitDocs)
-    try (DirectoryReader directoryReader = DirectoryReader.open(_indexDirectory)) {
-      return search(new IndexSearcher(directoryReader), vector, topK, efSearch, useRelativeDistance,
-          useBoundedQueue, null);
+    IndexSearcher indexSearcher = _committedSearcherManager.acquire();
+    try {
+      return search(indexSearcher, vector, topK, efSearch, useRelativeDistance, useBoundedQueue, null);
+    } finally {
+      _committedSearcherManager.release(indexSearcher);
     }
   }
 
@@ -705,12 +726,12 @@ public class MutableVectorIndex
     try {
       _indexWriter.commit();
       // IndexWriter does not close the Directory passed to it, so both need to be closed.
-      IOUtils.close(_searcherManager, _indexWriter, _indexDirectory);
+      IOUtils.close(_committedSearcherManager, _searcherManager, _indexWriter, _indexDirectory);
     } catch (Exception e) {
       // commit() can also fail unchecked (for example, after a tragic writer event). Close every remaining resource
       // so the SearcherManager cannot pin an NRT reader and its file handles for the life of the process. All close()
       // implementations are idempotent, so this is a no-op for resources that were already closed above.
-      IOUtils.closeWhileHandlingException(_searcherManager, _indexWriter, _indexDirectory);
+      IOUtils.closeWhileHandlingException(_committedSearcherManager, _searcherManager, _indexWriter, _indexDirectory);
       throw e instanceof RuntimeException ? (RuntimeException) e : new RuntimeException(e);
     } finally {
       deleteIndexDir();
