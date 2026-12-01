@@ -136,7 +136,7 @@ public class StreamingDispatchObserver
               _server, _expectedOpChainsForThisServer);
           break;
         }
-        _session.recordOpChainComplete(_server.getInstanceId(), message.getOpchain());
+        _session.recordOpChainComplete(message.getOpchain());
         _opChainsReportedForThisServer++;
         break;
       case DONE:

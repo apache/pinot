@@ -141,6 +141,9 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
   private final int _dispatchMaxInboundMessageSizeBytes;
   // maps broker-generated query id to the set of servers that the query was dispatched to
   private final Map<Long, Set<QueryServerInstance>> _serversByQuery;
+  /// Maps broker-generated query id to the session of a stream-mode query, so that [#cancel(long)] can mark it. Set
+  /// together with [#_serversByQuery].
+  private final Map<Long, StreamingQuerySession> _streamSessionsByQuery;
   private final FailureDetector _failureDetector;
   private final Duration _cancelTimeout;
   /// Cluster-level default for stream-stats mode. Used as the fallback in [#submitAndReduce] when the query
@@ -214,8 +217,10 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
 
     if (enableCancellation) {
       _serversByQuery = new ConcurrentHashMap<>();
+      _streamSessionsByQuery = new ConcurrentHashMap<>();
     } else {
       _serversByQuery = null;
+      _streamSessionsByQuery = null;
     }
   }
 
@@ -380,6 +385,7 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
       }
       if (isQueryCancellationEnabled()) {
         _serversByQuery.remove(requestId);
+        _streamSessionsByQuery.remove(requestId);
       }
     }
   }
@@ -442,6 +448,8 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
     }, deadline, ackQueue);
 
     if (isQueryCancellationEnabled()) {
+      // Session first: a cancel that finds the servers must also find the session
+      _streamSessionsByQuery.put(requestId, session);
       _serversByQuery.put(requestId, serversOut);
     }
   }
@@ -511,8 +519,9 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
   /// ("Cancelled on: <server>"), and these errors race the real error through the mailboxes. When the real error waits
   /// behind a blocking operator, for example a hash join that still builds from its other input, a cancellation error
   /// can reach stage 0 first. That cancellation only hides the failure that caused it, so this method returns that
-  /// failure instead. It keeps `error` when the cause is itself a cancellation, or when the server did not send an
-  /// error code (servers older than `OpChainComplete.error_code`).
+  /// failure instead, with the message of the server, which names where it occurred. It keeps `error` when the cause
+  /// is itself a cancellation, or when the server did not send an error code (servers older than
+  /// `OpChainComplete.error_code`).
   @VisibleForTesting
   @Nullable
   static QueryProcessingException resolveStreamModeError(@Nullable QueryProcessingException error,
@@ -522,9 +531,7 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
         || fanOutCause.errorCode() == cancellation) {
       return error;
     }
-    return new QueryProcessingException(fanOutCause.errorCode(),
-        "Stage " + fanOutCause.stageId() + " worker " + fanOutCause.workerId() + " failed on " + fanOutCause.serverId()
-            + ": " + fanOutCause.errorMessage());
+    return new QueryProcessingException(fanOutCause.errorCode(), fanOutCause.errorMessage());
   }
 
   /// Tries to recover from an exception thrown during legacy (non-streaming) query dispatching.
@@ -928,6 +935,12 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
 
   public boolean cancel(long requestId) {
     if (isQueryCancellationEnabled()) {
+      // Mark a stream-mode query before its opchains see this cancel, so that a failure the cancel causes does not
+      // replace the cancellation in the response (see #resolveStreamModeError)
+      StreamingQuerySession session = _streamSessionsByQuery.remove(requestId);
+      if (session != null) {
+        session.markCancelStarted();
+      }
       return cancel(requestId, _serversByQuery.remove(requestId));
     } else {
       return false;

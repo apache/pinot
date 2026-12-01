@@ -31,7 +31,6 @@ import org.apache.pinot.common.proto.Worker;
 import org.apache.pinot.query.routing.QueryServerInstance;
 import org.apache.pinot.query.runtime.operator.AggregateOperator;
 import org.apache.pinot.query.runtime.operator.MultiStageOperator;
-import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import org.testng.Assert;
@@ -76,28 +75,6 @@ public class StreamingDispatchObserverTest {
     observer.onNext(Worker.ServerToBroker.newBuilder().setDone(Worker.ServerDone.getDefaultInstance()).build());
     StreamingQuerySession.Coverage coverage = session.snapshotCoverage();
     Assert.assertEquals((int) coverage.getRespondedByStage().get(1), 2);
-  }
-
-  /// A failed opchain report names the server that sent it, so the broker can report where the query failed.
-  @Test
-  public void testFailedOpChainNamesItsServer() {
-    StreamingQuerySession session = new StreamingQuerySession(1L, 1);
-    QueryServerInstance server = mockServer();
-    Mockito.when(server.getInstanceId()).thenReturn("Server_localhost_8098");
-    StreamingDispatchObserver observer = new StreamingDispatchObserver(server, session, 1, (resp, err) -> {
-    });
-
-    observer.onNext(Worker.ServerToBroker.newBuilder()
-        .setOpchain(Worker.OpChainComplete.newBuilder()
-            .setStageId(2)
-            .setWorkerId(0)
-            .setSuccess(false)
-            .setErrorMsg("boom")
-            .setErrorCode(QueryErrorCode.QUERY_EXECUTION.getId()))
-        .build());
-
-    Assert.assertEquals(session.getFanOutCause(), new StreamingQuerySession.OpChainFailure(2, 0,
-        "Server_localhost_8098", QueryErrorCode.QUERY_EXECUTION.getId(), "boom"));
   }
 
   /// onError before submit_ack: ack callback receives the error (so the dispatcher's ack-await doesn't hang) and the

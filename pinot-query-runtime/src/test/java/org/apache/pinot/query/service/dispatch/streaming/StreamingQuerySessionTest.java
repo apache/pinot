@@ -40,7 +40,6 @@ import org.testng.annotations.Test;
 /// as soon as all expected opchains have reported, without waiting for the timeout), timeout fall-through, and
 /// fan-out cancel behaviour.
 public class StreamingQuerySessionTest {
-  private static final String SERVER_ID = "Server_localhost_8098";
 
   /// Early completion: when all expected opchains report before the wait window, awaitCompletion returns true
   /// immediately rather than burning the full timeout.
@@ -48,9 +47,9 @@ public class StreamingQuerySessionTest {
   public void testEarlyCompletion()
       throws Exception {
     StreamingQuerySession session = new StreamingQuerySession(1L, 3);
-    session.recordOpChainComplete(SERVER_ID, buildOpChainComplete(0, 0, 1, 5));
-    session.recordOpChainComplete(SERVER_ID, buildOpChainComplete(0, 1, 1, 10));
-    session.recordOpChainComplete(SERVER_ID, buildOpChainComplete(0, 2, 1, 15));
+    session.recordOpChainComplete(buildOpChainComplete(0, 0, 1, 5));
+    session.recordOpChainComplete(buildOpChainComplete(0, 1, 1, 10));
+    session.recordOpChainComplete(buildOpChainComplete(0, 2, 1, 15));
 
     long start = System.nanoTime();
     boolean done = session.awaitCompletion(10, TimeUnit.SECONDS);
@@ -67,7 +66,7 @@ public class StreamingQuerySessionTest {
   public void testTimeoutFallThrough()
       throws Exception {
     StreamingQuerySession session = new StreamingQuerySession(1L, 3);
-    session.recordOpChainComplete(SERVER_ID, buildOpChainComplete(0, 0, 1, 5));
+    session.recordOpChainComplete(buildOpChainComplete(0, 0, 1, 5));
     // Only 1 of 3 reports.
     boolean done = session.awaitCompletion(50, TimeUnit.MILLISECONDS);
     Assert.assertFalse(done, "expected timeout, not early completion");
@@ -83,8 +82,8 @@ public class StreamingQuerySessionTest {
   public void testStatsAccumulationAcrossWorkers()
       throws Exception {
     StreamingQuerySession session = new StreamingQuerySession(1L, 2);
-    session.recordOpChainComplete(SERVER_ID, buildOpChainComplete(0, 0, 1, 5));
-    session.recordOpChainComplete(SERVER_ID, buildOpChainComplete(0, 1, 1, 7));
+    session.recordOpChainComplete(buildOpChainComplete(0, 0, 1, 5));
+    session.recordOpChainComplete(buildOpChainComplete(0, 1, 1, 7));
 
     Assert.assertTrue(session.awaitCompletion(1, TimeUnit.SECONDS));
     StreamingQuerySession.Coverage coverage = session.snapshotCoverage();
@@ -108,7 +107,7 @@ public class StreamingQuerySessionTest {
       throws Exception {
     StreamingQuerySession session = new StreamingQuerySession(1L, 2);
     // Worker 0 reports stage 0 with 5 rows. The broker then stops waiting (e.g. drain window expired) and snapshots.
-    session.recordOpChainComplete(SERVER_ID, buildOpChainComplete(0, 0, 1, 5));
+    session.recordOpChainComplete(buildOpChainComplete(0, 0, 1, 5));
     StreamingQuerySession.Coverage snapshot = session.snapshotCoverage();
     StatMap<AggregateOperator.StatKey> snapshotStat =
         (StatMap<AggregateOperator.StatKey>) snapshot.getStageAccumulator().get(0).getStatMap();
@@ -116,7 +115,7 @@ public class StreamingQuerySessionTest {
 
     // A late worker reports another 7 rows for the same stage AFTER the snapshot was taken. With the old shallow copy
     // + no finalize guard this merged into the snapshot's StatMap (5 -> 12).
-    session.recordOpChainComplete(SERVER_ID, buildOpChainComplete(0, 1, 1, 7));
+    session.recordOpChainComplete(buildOpChainComplete(0, 1, 1, 7));
 
     // The already-handed-out snapshot must be untouched...
     Assert.assertEquals(snapshotStat.getLong(AggregateOperator.StatKey.EMITTED_ROWS), 5,
@@ -148,45 +147,44 @@ public class StreamingQuerySessionTest {
 
     // Server B reports an error; should fan-out cancel to A and C (and B itself, since fan-out walks all open
     // streams — they're best-effort anyway).
-    session.recordOpChainComplete(SERVER_ID, buildErrorOpChainComplete(0, 1, QueryErrorCode.QUERY_EXECUTION, "boom"));
+    session.recordOpChainComplete(buildErrorOpChainComplete(0, 1, QueryErrorCode.QUERY_EXECUTION, "boom"));
     Assert.assertEquals(cancelCalls.get(), 3);
 
     // A second error does not re-fire fan-out (idempotent).
-    session.recordOpChainComplete(SERVER_ID, buildErrorOpChainComplete(0, 2, QueryErrorCode.QUERY_EXECUTION, "boom2"));
+    session.recordOpChainComplete(buildErrorOpChainComplete(0, 2, QueryErrorCode.QUERY_EXECUTION, "boom2"));
     Assert.assertEquals(cancelCalls.get(), 3);
   }
 
   /// The session keeps the opchain failure that triggered the fan-out cancel. Later failures, usually the
   /// cancellations that the fan-out caused, do not replace it.
   @Test
-  public void testFanOutCauseIsTheFirstOpChainFailure()
+  public void testFanOutCauseIsTheFailureThatTriggeredTheCancel()
       throws IOException {
     StreamingQuerySession session = new StreamingQuerySession(1L, 3);
-    session.recordOpChainComplete(SERVER_ID, buildOpChainComplete(1, 0, 1, 5));
+    session.recordOpChainComplete(buildOpChainComplete(1, 0, 1, 5));
     Assert.assertNull(session.getFanOutCause(), "a successful report must not set a cause");
 
-    session.recordOpChainComplete("Server_localhost_8099",
+    session.recordOpChainComplete(
         buildErrorOpChainComplete(2, 1, QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED, "too many groups"));
-    session.recordOpChainComplete(SERVER_ID,
-        buildErrorOpChainComplete(1, 2, QueryErrorCode.QUERY_CANCELLATION, "Cancelled on: " + SERVER_ID));
+    session.recordOpChainComplete(
+        buildErrorOpChainComplete(1, 2, QueryErrorCode.QUERY_CANCELLATION, "Cancelled on: Server_1"));
 
-    Assert.assertEquals(session.getFanOutCause(), new StreamingQuerySession.OpChainFailure(2, 1,
-        "Server_localhost_8099", QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED.getId(), "too many groups"));
+    Assert.assertEquals(session.getFanOutCause(), new StreamingQuerySession.OpChainFailure(
+        QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED.getId(), "too many groups"));
   }
 
   /// A server older than `OpChainComplete.error_code` sends no error code, and the cause keeps 0 for it.
   @Test
   public void testFanOutCauseWithoutErrorCode() {
     StreamingQuerySession session = new StreamingQuerySession(1L, 1);
-    session.recordOpChainComplete(SERVER_ID, Worker.OpChainComplete.newBuilder()
+    session.recordOpChainComplete(Worker.OpChainComplete.newBuilder()
         .setStageId(2)
         .setWorkerId(0)
         .setSuccess(false)
         .setErrorMsg("boom")
         .build());
 
-    Assert.assertEquals(session.getFanOutCause(),
-        new StreamingQuerySession.OpChainFailure(2, 0, SERVER_ID, 0, "boom"));
+    Assert.assertEquals(session.getFanOutCause(), new StreamingQuerySession.OpChainFailure(0, "boom"));
   }
 
   /// When a stream error triggers the fan-out cancel, no opchain failure caused it.
@@ -197,9 +195,27 @@ public class StreamingQuerySessionTest {
     };
     session.registerStream(dead);
     session.recordStreamError(dead, new RuntimeException("transport"), 1);
-    session.recordOpChainComplete(SERVER_ID, buildErrorOpChainComplete(0, 1, QueryErrorCode.QUERY_EXECUTION, "boom"));
+    session.recordOpChainComplete(buildErrorOpChainComplete(0, 1, QueryErrorCode.QUERY_EXECUTION, "boom"));
 
     Assert.assertNull(session.getFanOutCause());
+  }
+
+  /// After the broker has started a cancel itself, a failure can be a side effect of that cancel, so it does not
+  /// become the cause. The broker cancels through the session after a reducer error, and through the unary cancel RPC
+  /// for a user cancel.
+  @Test
+  public void testNoFanOutCauseAfterBrokerCancel() {
+    StreamingQuerySession fannedOut = new StreamingQuerySession(1L, 1);
+    fannedOut.fanOutCancel();
+    fannedOut.recordOpChainComplete(
+        buildErrorOpChainComplete(0, 1, QueryErrorCode.QUERY_EXECUTION, "Mailbox closed"));
+    Assert.assertNull(fannedOut.getFanOutCause());
+
+    StreamingQuerySession userCancelled = new StreamingQuerySession(2L, 1);
+    userCancelled.markCancelStarted();
+    userCancelled.recordOpChainComplete(
+        buildErrorOpChainComplete(0, 1, QueryErrorCode.QUERY_EXECUTION, "Mailbox closed"));
+    Assert.assertNull(userCancelled.getFanOutCause());
   }
 
   /// Stream onError (transport failure) drains the latch and triggers fan-out cancel; the dispatcher's
@@ -217,7 +233,7 @@ public class StreamingQuerySessionTest {
     // 'dead' owed 3 opchains.
     session.recordStreamError(dead, new RuntimeException("transport"), 3);
     // 'other' delivered its 1 opchain.
-    session.recordOpChainComplete(SERVER_ID, buildOpChainComplete(0, 0, 1, 1));
+    session.recordOpChainComplete(buildOpChainComplete(0, 0, 1, 1));
 
     Assert.assertTrue(session.awaitCompletion(1, TimeUnit.SECONDS), "expected completion after dead drained");
     Assert.assertEquals(cancelCalls.get(), 1, "fan-out cancel should hit only 'other' (dead removed first)");
@@ -239,7 +255,7 @@ public class StreamingQuerySessionTest {
         } catch (InterruptedException ignored) {
         }
         try {
-          session.recordOpChainComplete(SERVER_ID, buildOpChainComplete(0, workerId, 1, 1));
+          session.recordOpChainComplete(buildOpChainComplete(0, workerId, 1, 1));
         } catch (Exception e) {
           throw new RuntimeException(e);
         }
@@ -269,9 +285,9 @@ public class StreamingQuerySessionTest {
       throws Exception {
     StreamingQuerySession session = new StreamingQuerySession(1L, 2);
 
-    session.recordOpChainComplete(SERVER_ID, buildOpChainComplete(0, 0, 1, 5));
+    session.recordOpChainComplete(buildOpChainComplete(0, 0, 1, 5));
     // Type id 9999 is not in the registry — decode throws DecodeFailedException.
-    session.recordOpChainComplete(SERVER_ID, buildOpChainCompleteWithTypeId(0, 1, 9999, ByteString.EMPTY));
+    session.recordOpChainComplete(buildOpChainCompleteWithTypeId(0, 1, 9999, ByteString.EMPTY));
 
     Assert.assertTrue(session.awaitCompletion(1, TimeUnit.SECONDS),
         "query should complete despite unknown operator type id");
@@ -300,11 +316,11 @@ public class StreamingQuerySessionTest {
     StreamingQuerySession session = new StreamingQuerySession(1L, 2);
 
     // Worker 0 reports AGGREGATE at stage 0; populates the accumulator.
-    session.recordOpChainComplete(SERVER_ID, buildOpChainComplete(0, 0, 1, 5));
+    session.recordOpChainComplete(buildOpChainComplete(0, 0, 1, 5));
 
     // Worker 1 reports HASH_JOIN at stage 0 with an empty-but-valid stat map.
     // The type id mismatch triggers ShapeMismatchException inside merge().
-    session.recordOpChainComplete(SERVER_ID,
+    session.recordOpChainComplete(
         buildOpChainCompleteWithTypeId(0, 1, MultiStageOperator.Type.HASH_JOIN.getId(), emptyStatBytes()));
 
     Assert.assertTrue(session.awaitCompletion(1, TimeUnit.SECONDS),
@@ -329,11 +345,11 @@ public class StreamingQuerySessionTest {
     StreamingQuerySession session = new StreamingQuerySession(1L, 3);
 
     // Worker 0 merges cleanly; worker 1 mismatches (HASH_JOIN vs AGGREGATE) and poisons the stage.
-    session.recordOpChainComplete(SERVER_ID, buildOpChainComplete(0, 0, 1, 5));
-    session.recordOpChainComplete(SERVER_ID,
+    session.recordOpChainComplete(buildOpChainComplete(0, 0, 1, 5));
+    session.recordOpChainComplete(
         buildOpChainCompleteWithTypeId(0, 1, MultiStageOperator.Type.HASH_JOIN.getId(), emptyStatBytes()));
     // Worker 2 decodes cleanly, but the stage is poisoned.
-    session.recordOpChainComplete(SERVER_ID, buildOpChainComplete(0, 2, 1, 15));
+    session.recordOpChainComplete(buildOpChainComplete(0, 2, 1, 15));
 
     Assert.assertTrue(session.awaitCompletion(1, TimeUnit.SECONDS));
     StreamingQuerySession.Coverage coverage = session.snapshotCoverage();
@@ -354,10 +370,10 @@ public class StreamingQuerySessionTest {
       throws Exception {
     StreamingQuerySession session = new StreamingQuerySession(1L, 2);
 
-    session.recordOpChainComplete(SERVER_ID, buildOpChainComplete(0, 0, 1, 5));
+    session.recordOpChainComplete(buildOpChainComplete(0, 0, 1, 5));
     // ByteString.EMPTY has 0 bytes; StatMap.deserialize() tries to readByte() for the count and throws
     // EOFException, which the decoder re-throws as DecodeFailedException.
-    session.recordOpChainComplete(SERVER_ID,
+    session.recordOpChainComplete(
         buildOpChainCompleteWithTypeId(0, 1, MultiStageOperator.Type.AGGREGATE.getId(), ByteString.EMPTY));
 
     Assert.assertTrue(session.awaitCompletion(1, TimeUnit.SECONDS),
