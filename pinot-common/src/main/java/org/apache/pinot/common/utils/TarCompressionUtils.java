@@ -33,6 +33,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Predicate;
+import javax.annotation.Nullable;
 import org.apache.commons.compress.archivers.ArchiveEntry;
 import org.apache.commons.compress.archivers.ArchiveInputStream;
 import org.apache.commons.compress.archivers.ArchiveOutputStream;
@@ -190,8 +191,14 @@ public class TarCompressionUtils {
   /// For security reason, the untarred files must reside in the output directory.
   public static List<File> untar(File inputFile, File outputDir)
       throws IOException {
+    return untar(inputFile, outputDir, null);
+  }
+
+  /// Un-tars a compressed tar file with an optional budget for entry paths.
+  public static List<File> untar(File inputFile, File outputDir, @Nullable ArchivePathBudget pathBudget)
+      throws IOException {
     try (InputStream fileIn = Files.newInputStream(inputFile.toPath())) {
-      return untar(fileIn, outputDir);
+      return untarWithRateLimiter(fileIn, outputDir, NO_DISK_WRITE_RATE_LIMIT, pathBudget);
     }
   }
 
@@ -209,6 +216,12 @@ public class TarCompressionUtils {
   /// For security reason, the untarred files must reside in the output directory.
   public static List<File> untarWithRateLimiter(InputStream inputStream, File outputDir, long maxStreamRateInByte)
       throws IOException {
+    return untarWithRateLimiter(inputStream, outputDir, maxStreamRateInByte, null);
+  }
+
+  private static List<File> untarWithRateLimiter(InputStream inputStream, File outputDir, long maxStreamRateInByte,
+      @Nullable ArchivePathBudget pathBudget)
+      throws IOException {
     String outputDirCanonicalPath = outputDir.getCanonicalPath();
     // Prevent partial path traversal
     if (!outputDirCanonicalPath.endsWith(File.separator)) {
@@ -221,6 +234,9 @@ public class TarCompressionUtils {
       ArchiveEntry entry;
       while ((entry = tarIn.getNextEntry()) != null) {
         String entryName = entry.getName();
+        if (pathBudget != null) {
+          pathBudget.charge(entryName);
+        }
         String[] parts = StringUtils.split(entryName, ENTRY_NAME_SEPARATOR);
         File outputFile = outputDir;
         for (String part : parts) {
@@ -267,6 +283,57 @@ public class TarCompressionUtils {
       throw new IOException(e);
     }
     return untarredFiles;
+  }
+
+  /// Limits entry paths across sequential archive extractions. Not thread-safe.
+  public static final class ArchivePathBudget {
+    private final int _maxDepth;
+    private final int _maxNameLength;
+    private long _remainingPathWork;
+
+    public ArchivePathBudget(int maxDepth, int maxNameLength, long maxPathWork) {
+      Preconditions.checkArgument(maxDepth > 0 && maxNameLength > 0 && maxPathWork > 0,
+          "Archive path limits must be positive");
+      _maxDepth = maxDepth;
+      _maxNameLength = maxNameLength;
+      _remainingPathWork = maxPathWork;
+    }
+
+    private void charge(String entryName)
+        throws ArchivePathLimitException {
+      int nameLength = entryName.length();
+      if (nameLength > _maxNameLength) {
+        throw new ArchivePathLimitException("Archive entry name length exceeds the limit");
+      }
+      int depth = 0;
+      boolean atComponentStart = true;
+      for (int i = 0; i < nameLength; i++) {
+        char character = entryName.charAt(i);
+        if (character == ENTRY_NAME_SEPARATOR || character == File.separatorChar) {
+          atComponentStart = true;
+        } else if (atComponentStart) {
+          if (++depth > _maxDepth) {
+            throw new ArchivePathLimitException("Archive entry path depth exceeds the limit");
+          }
+          atComponentStart = false;
+        }
+      }
+      // Each component can require processing a path prefix as long as the whole name.
+      long pathWork = (long) Math.max(1, depth) * Math.max(1, nameLength);
+      if (pathWork > _remainingPathWork) {
+        throw new ArchivePathLimitException("Archive path processing exceeds the request limit");
+      }
+      _remainingPathWork -= pathWork;
+    }
+  }
+
+  /// Signals that an archive entry exceeded a path limit.
+  public static final class ArchivePathLimitException extends IOException {
+    private static final long serialVersionUID = 1L;
+
+    private ArchivePathLimitException(String message) {
+      super(message);
+    }
   }
 
   /// Un-tars one single file with the given file name from a compressed tar file.

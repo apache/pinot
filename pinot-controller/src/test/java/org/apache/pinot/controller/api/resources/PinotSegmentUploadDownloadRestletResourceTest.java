@@ -38,6 +38,7 @@ import javax.ws.rs.core.Response;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pinot.common.utils.TarCompressionUtils;
+import org.apache.pinot.common.utils.TarCompressionUtils.ArchivePathBudget;
 import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
 import org.apache.pinot.controller.api.upload.SegmentMetadataInfo;
@@ -266,7 +267,8 @@ public class PinotSegmentUploadDownloadRestletResourceTest {
 
     // test
     Map<String, SegmentMetadataInfo> segmentsMetadataInfoMap =
-        PinotSegmentUploadDownloadRestletResource.createSegmentsMetadataInfoMap(mockMultiPart, tempFiles);
+        PinotSegmentUploadDownloadRestletResource.createSegmentsMetadataInfoMap(mockMultiPart, tempFiles,
+            new ArchivePathBudget(2, 256, 1024));
 
     // verify the map is built and its file handles are still readable, i.e. cleanup was deferred to the caller
     assertEquals(segmentsMetadataInfoMap.size(), 1);
