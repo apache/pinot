@@ -23,6 +23,7 @@ import com.google.common.collect.Lists;
 import java.io.File;
 import java.io.IOException;
 import java.net.URI;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.apache.commons.io.FileUtils;
@@ -50,6 +51,7 @@ import org.apache.pinot.spi.utils.JsonUtils;
 import org.apache.pinot.util.TestUtils;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
+import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
@@ -68,6 +70,7 @@ import static org.testng.Assert.expectThrows;
 public class SegmentUploadIntegrationTest extends SharedOfflineUploadIntegrationTestSuite {
   private static String _tableNameSuffix;
   private Boolean _originalRejectOutOfRetention;
+  private List<String> _originalMetadataCopySourceDirs;
 
   @Override
   @BeforeClass
@@ -121,6 +124,19 @@ public class SegmentUploadIntegrationTest extends SharedOfflineUploadIntegration
       throws IOException {
     _tableNameSuffix = RandomStringUtils.secure().nextAlphabetic(12);
     TestUtils.ensureDirectoriesExistAndEmpty(_tempDir, _segmentDir, _tarDir);
+    ControllerConf controllerConf = getSharedControllerStarter().getConfig();
+    _originalMetadataCopySourceDirs = controllerConf.getProperty(ControllerConf.METADATA_COPY_SOURCE_DIRS, List.of());
+    List<String> sourceDirs = new ArrayList<>(_originalMetadataCopySourceDirs);
+    sourceDirs.add(getTableName() + "=" + _tarDir.toURI());
+    controllerConf.setProperty(ControllerConf.METADATA_COPY_SOURCE_DIRS, sourceDirs);
+  }
+
+  @AfterMethod(alwaysRun = true)
+  public void restoreMetadataCopySourceDirs() {
+    if (_originalMetadataCopySourceDirs != null) {
+      getSharedControllerStarter().getConfig()
+          .setProperty(ControllerConf.METADATA_COPY_SOURCE_DIRS, _originalMetadataCopySourceDirs);
+    }
   }
 
   @Test

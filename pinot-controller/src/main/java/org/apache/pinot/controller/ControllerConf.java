@@ -378,6 +378,10 @@ public class ControllerConf extends PinotConfiguration {
   // Amount of the time the segment can take from the beginning of upload to the end of upload. Used when parallel push
   // protection is enabled. If the upload does not finish within the timeout, next upload can override the previous one.
   public static final String SEGMENT_UPLOAD_TIMEOUT_IN_MILLIS = "controller.segment.upload.timeoutInMillis";
+  /// Comma-separated entries of the form rawTableName=stagingDirectoryURI. The URI must use the same filesystem
+  /// scheme as the controller deep store. Use dedicated staging directories whose contents the table's uploaders
+  /// may read.
+  public static final String METADATA_COPY_SOURCE_DIRS = "controller.segment.metadataPush.sourceDirs";
   /// If true, the controller may reject single-segment uploads with HTTP 403 when segment data end is past the table
   /// data retention window (see {@link org.apache.pinot.controller.api.upload.SegmentValidationUtils}).
   ///
@@ -1300,6 +1304,15 @@ public class ControllerConf extends PinotConfiguration {
 
   public void setSegmentUploadTimeoutInMillis(long segmentUploadTimeoutInMillis) {
     setProperty(SEGMENT_UPLOAD_TIMEOUT_IN_MILLIS, segmentUploadTimeoutInMillis);
+  }
+
+  public List<String> getMetadataCopySourceDirs(String rawTableName) {
+    // Property names use relaxed binding. Compare the table names as values to preserve case and punctuation.
+    String prefix = rawTableName + "=";
+    return getCommaSeparatedList(METADATA_COPY_SOURCE_DIRS, List.of()).stream()
+        .filter(entry -> entry.indexOf('=') == rawTableName.length() && entry.startsWith(prefix))
+        .map(entry -> entry.substring(prefix.length()))
+        .toList();
   }
 
   /// @return whether out-of-retention single-segment upload rejection is enabled
