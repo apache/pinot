@@ -31,6 +31,7 @@ import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorCustomConfigs;
 import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
 import org.apache.pinot.spi.config.instance.InstanceType;
+import org.apache.pinot.spi.config.table.SegmentZKPropsConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.GenericRow;
@@ -53,6 +54,7 @@ public class SegmentPurger {
   private final RecordPurger _recordPurger;
   private final RecordModifier _recordModifier;
   private final SegmentGeneratorCustomConfigs _segmentGeneratorCustomConfigs;
+  private final SegmentZKPropsConfig _fallbackStreamOffsets;
   private SegmentGeneratorConfig _segmentGeneratorConfig;
   private int _numRecordsPurged;
   private int _numRecordsModified;
@@ -60,6 +62,18 @@ public class SegmentPurger {
   public SegmentPurger(File indexDir, File workingDir, TableConfig tableConfig, Schema schema,
       @Nullable RecordPurger recordPurger, @Nullable RecordModifier recordModifier,
       @Nullable SegmentGeneratorCustomConfigs segmentGeneratorCustomConfigs) {
+    this(indexDir, workingDir, tableConfig, schema, recordPurger, recordModifier, segmentGeneratorCustomConfigs, null);
+  }
+
+  /// Creates a purger that can fall back to the given stream offsets for a segment that does not record its own.
+  ///
+  /// @param fallbackStreamOffsets Stream start/end offsets to keep in the purged segment when the original segment
+  ///                              does not record them itself, `null` if there are none. They are ignored when the
+  ///                              purged segment gets a different name.
+  public SegmentPurger(File indexDir, File workingDir, TableConfig tableConfig, Schema schema,
+      @Nullable RecordPurger recordPurger, @Nullable RecordModifier recordModifier,
+      @Nullable SegmentGeneratorCustomConfigs segmentGeneratorCustomConfigs,
+      @Nullable SegmentZKPropsConfig fallbackStreamOffsets) {
     Preconditions.checkArgument(recordPurger != null || recordModifier != null,
         "At least one of record purger and modifier should be non-null");
     _indexDir = indexDir;
@@ -69,6 +83,7 @@ public class SegmentPurger {
     _recordPurger = recordPurger;
     _recordModifier = recordModifier;
     _segmentGeneratorCustomConfigs = segmentGeneratorCustomConfigs;
+    _fallbackStreamOffsets = fallbackStreamOffsets;
   }
 
   public File purgeSegment()
@@ -103,6 +118,27 @@ public class SegmentPurger {
         _segmentGeneratorConfig.setStartTime(Long.toString(segmentMetadata.getStartTime()));
         _segmentGeneratorConfig.setEndTime(Long.toString(segmentMetadata.getEndTime()));
         _segmentGeneratorConfig.setSegmentTimeUnit(segmentMetadata.getTimeUnit());
+      }
+
+      // The stream start/end offsets are not derived from the data, so they are lost unless carried over from the
+      // original segment. Keep them when the segment name is kept, so that the rebuilt segment still describes the
+      // stream range it was consumed from, which a segment with LLC segment name needs in order to be uploaded as a
+      // new segment (e.g. to another table). A renamed segment is a different segment, so it does not inherit them.
+      // A segment rebuilt before the offsets were carried over no longer records them, in which case the fallback
+      // offsets given by the caller are used.
+      if (segmentName.equals(_segmentGeneratorConfig.getSegmentName())) {
+        String startOffset = segmentMetadata.getStartOffset();
+        String endOffset = segmentMetadata.getEndOffset();
+        if ((startOffset == null || endOffset == null) && _fallbackStreamOffsets != null) {
+          startOffset = _fallbackStreamOffsets.getStartOffset();
+          endOffset = _fallbackStreamOffsets.getEndOffset();
+        }
+        if (startOffset != null && endOffset != null) {
+          SegmentZKPropsConfig segmentZKPropsConfig = new SegmentZKPropsConfig();
+          segmentZKPropsConfig.setStartOffset(startOffset);
+          segmentZKPropsConfig.setEndOffset(endOffset);
+          _segmentGeneratorConfig.setSegmentZKPropsConfig(segmentZKPropsConfig);
+        }
       }
 
       SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();

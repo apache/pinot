@@ -22,11 +22,15 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import org.apache.commons.io.FileUtils;
 import org.apache.helix.AccessOption;
 import org.apache.helix.store.zk.ZkHelixPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
+import org.apache.pinot.common.metadata.ZKMetadataProvider;
+import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.metrics.MinionMetrics;
+import org.apache.pinot.common.utils.LLCSegmentName;
 import org.apache.pinot.common.utils.config.SchemaSerDeUtils;
 import org.apache.pinot.common.utils.config.TableConfigSerDeUtils;
 import org.apache.pinot.core.common.MinionConstants;
@@ -37,6 +41,7 @@ import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationD
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.segment.readers.PinotSegmentRecordReader;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
+import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
 import org.apache.pinot.spi.config.instance.InstanceType;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
@@ -64,6 +69,8 @@ public class PurgeTaskExecutorTest {
   private static final String SEGMENT_NAME = "testSegment";
   private static final String D1 = "d1";
 
+  private Schema _schema;
+  private ZkHelixPropertyStore<ZNRecord> _helixPropertyStore;
   private File _originalIndexDir;
 
   @BeforeClass
@@ -72,32 +79,17 @@ public class PurgeTaskExecutorTest {
     FileUtils.deleteDirectory(TEMP_DIR);
     MinionMetrics.register(Mockito.mock(MinionMetrics.class));
     TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME).build();
-    Schema schema = new Schema.SchemaBuilder().addSingleValueDimension(D1, FieldSpec.DataType.INT).build();
-
-    List<GenericRow> rows = new ArrayList<>(NUM_ROWS);
-    for (int i = 0; i < NUM_ROWS; i++) {
-      GenericRow row = new GenericRow();
-      row.putValue(D1, i);
-      rows.add(row);
-    }
-    GenericRowRecordReader genericRowRecordReader = new GenericRowRecordReader(rows);
-
-    SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
-    config.setInstanceType(InstanceType.MINION);
-    config.setOutDir(ORIGINAL_SEGMENT_DIR.getPath());
-    config.setSegmentName(SEGMENT_NAME);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, genericRowRecordReader);
-    driver.build();
-    _originalIndexDir = new File(ORIGINAL_SEGMENT_DIR, SEGMENT_NAME);
+    _schema = new Schema.SchemaBuilder().addSingleValueDimension(D1, FieldSpec.DataType.INT).build();
+    _originalIndexDir = buildSegment(tableConfig, ORIGINAL_SEGMENT_DIR, SEGMENT_NAME);
 
     MinionContext minionContext = MinionContext.getInstance();
     @SuppressWarnings("unchecked")
     ZkHelixPropertyStore<ZNRecord> helixPropertyStore = Mockito.mock(ZkHelixPropertyStore.class);
+    _helixPropertyStore = helixPropertyStore;
     Mockito.when(helixPropertyStore.get("/CONFIGS/TABLE/testTable_OFFLINE", null, AccessOption.PERSISTENT))
         .thenReturn(TableConfigSerDeUtils.toZNRecord(tableConfig));
     Mockito.when(helixPropertyStore.get("/SCHEMAS/testTable", null, AccessOption.PERSISTENT))
-        .thenReturn(SchemaSerDeUtils.toZNRecord(schema));
+        .thenReturn(SchemaSerDeUtils.toZNRecord(_schema));
     minionContext.setHelixPropertyStore(helixPropertyStore);
     minionContext.setRecordPurgerFactory(rawTableName -> {
       if (rawTableName.equals(TABLE_NAME)) {
@@ -143,6 +135,70 @@ public class PurgeTaskExecutorTest {
       Assert.assertEquals(numRecordsRemaining, NUM_ROWS - 1);
       Assert.assertEquals(numRecordsModified, NUM_ROWS - 1);
     }
+
+    // Only real-time segments have stream offsets, so an offline table costs no segment ZK metadata read
+    Mockito.verify(_helixPropertyStore, Mockito.never())
+        .get(Mockito.startsWith("/SEGMENTS/testTable_OFFLINE/"), Mockito.any(), Mockito.anyInt());
+  }
+
+  /// A segment that lost its stream start/end offsets in an earlier rewrite gets back the ones kept in the segment ZK
+  /// metadata. Without them the deep store copy of an LLC segment can no longer be uploaded as a new segment.
+  @Test
+  public void testConvertRestoresStreamOffsetsFromSegmentZKMetadata()
+      throws Exception {
+    String realtimeTableName = TableNameBuilder.REALTIME.tableNameWithType(TABLE_NAME);
+    String segmentName = new LLCSegmentName(TABLE_NAME, 0, 5, 0L).getSegmentName();
+    String startOffset = "100";
+    String endOffset = "200";
+    TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME).setTableName(TABLE_NAME).build();
+    File originalIndexDir = buildSegment(tableConfig, new File(TEMP_DIR, "originalRealtimeSegment"), segmentName);
+    SegmentMetadataImpl originalSegmentMetadata = new SegmentMetadataImpl(originalIndexDir);
+    Assert.assertNull(originalSegmentMetadata.getStartOffset());
+    Assert.assertNull(originalSegmentMetadata.getEndOffset());
+
+    SegmentZKMetadata segmentZKMetadata = new SegmentZKMetadata(segmentName);
+    segmentZKMetadata.setStartOffset(startOffset);
+    segmentZKMetadata.setEndOffset(endOffset);
+    Mockito.when(_helixPropertyStore.get("/CONFIGS/TABLE/" + realtimeTableName, null, AccessOption.PERSISTENT))
+        .thenReturn(TableConfigSerDeUtils.toZNRecord(tableConfig));
+    Mockito.when(
+        _helixPropertyStore.get(ZKMetadataProvider.constructPropertyStorePathForSegment(realtimeTableName, segmentName),
+            null, AccessOption.PERSISTENT)).thenReturn(segmentZKMetadata.toZNRecord());
+
+    PurgeTaskExecutor purgeTaskExecutor = new PurgeTaskExecutor();
+    purgeTaskExecutor.setMinionEventObserver(MinionTaskTestUtils.getMinionProgressObserver());
+    PinotTaskConfig pinotTaskConfig = new PinotTaskConfig(MinionConstants.PurgeTask.TASK_TYPE,
+        Map.of(MinionConstants.TABLE_NAME_KEY, realtimeTableName, MinionConstants.SEGMENT_NAME_KEY, segmentName));
+    File purgedIndexDir =
+        purgeTaskExecutor.convert(pinotTaskConfig, originalIndexDir, new File(TEMP_DIR, "purgedRealtimeSegment"))
+            .getFile();
+
+    SegmentMetadataImpl purgedSegmentMetadata = new SegmentMetadataImpl(purgedIndexDir);
+    Assert.assertEquals(purgedSegmentMetadata.getName(), segmentName);
+    Assert.assertEquals(purgedSegmentMetadata.getTotalDocs(), NUM_ROWS - 1);
+    Assert.assertEquals(purgedSegmentMetadata.getStartOffset(), startOffset);
+    Assert.assertEquals(purgedSegmentMetadata.getEndOffset(), endOffset);
+  }
+
+  /// Builds a segment with [#NUM_ROWS] rows and returns its index directory.
+  private File buildSegment(TableConfig tableConfig, File outputDir, String segmentName)
+      throws Exception {
+    List<GenericRow> rows = new ArrayList<>(NUM_ROWS);
+    for (int i = 0; i < NUM_ROWS; i++) {
+      GenericRow row = new GenericRow();
+      row.putValue(D1, i);
+      rows.add(row);
+    }
+    GenericRowRecordReader genericRowRecordReader = new GenericRowRecordReader(rows);
+
+    SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, _schema);
+    config.setInstanceType(InstanceType.MINION);
+    config.setOutDir(outputDir.getPath());
+    config.setSegmentName(segmentName);
+    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
+    driver.init(config, genericRowRecordReader);
+    driver.build();
+    return new File(outputDir, segmentName);
   }
 
   @AfterClass
