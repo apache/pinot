@@ -1,0 +1,200 @@
+/**
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package org.apache.pinot.plugin.minion.tasks.refreshsegment;
+
+import java.io.File;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import javax.annotation.Nullable;
+import org.apache.commons.io.FileUtils;
+import org.apache.helix.AccessOption;
+import org.apache.helix.store.zk.ZkHelixPropertyStore;
+import org.apache.helix.zookeeper.datamodel.ZNRecord;
+import org.apache.pinot.common.metadata.ZKMetadataProvider;
+import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
+import org.apache.pinot.common.utils.LLCSegmentName;
+import org.apache.pinot.common.utils.config.SchemaSerDeUtils;
+import org.apache.pinot.common.utils.config.TableConfigSerDeUtils;
+import org.apache.pinot.core.common.MinionConstants;
+import org.apache.pinot.core.minion.PinotTaskConfig;
+import org.apache.pinot.minion.MinionContext;
+import org.apache.pinot.plugin.minion.tasks.MinionTaskTestUtils;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
+import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
+import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
+import org.apache.pinot.spi.config.table.SegmentZKPropsConfig;
+import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.data.FieldSpec;
+import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.data.readers.GenericRow;
+import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
+import org.apache.pinot.spi.utils.builder.TableNameBuilder;
+import org.mockito.Mockito;
+import org.testng.annotations.AfterClass;
+import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
+import org.testng.annotations.Test;
+
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertNotNull;
+
+
+/// Tests the segment metadata that [RefreshSegmentTaskExecutor#convert(PinotTaskConfig, File, File)] must carry over
+/// from the original segment when it rebuilds a segment.
+public class RefreshSegmentTaskExecutorTest {
+  private static final File TEMP_DIR = new File(FileUtils.getTempDirectory(), "RefreshSegmentTaskExecutorTest");
+
+  private static final int NUM_ROWS = 5;
+  private static final String RAW_TABLE_NAME = "testTable";
+  private static final String REALTIME_TABLE_NAME = TableNameBuilder.REALTIME.tableNameWithType(RAW_TABLE_NAME);
+  private static final String SEGMENT_NAME = new LLCSegmentName(RAW_TABLE_NAME, 0, 5, 0L).getSegmentName();
+  private static final String SEGMENT_ZK_METADATA_PATH =
+      ZKMetadataProvider.constructPropertyStorePathForSegment(REALTIME_TABLE_NAME, SEGMENT_NAME);
+  private static final String D1 = "d1";
+  private static final String D2 = "d2";
+
+  private TableConfig _tableConfig;
+  private Schema _segmentSchema;
+  private Schema _tableSchema;
+
+  @BeforeClass
+  public void setUp()
+      throws Exception {
+    FileUtils.deleteDirectory(TEMP_DIR);
+
+    _tableConfig = new TableConfigBuilder(TableType.REALTIME).setTableName(RAW_TABLE_NAME).build();
+    _segmentSchema = new Schema.SchemaBuilder().setSchemaName(RAW_TABLE_NAME)
+        .addSingleValueDimension(D1, FieldSpec.DataType.INT)
+        .build();
+    // The table schema has a column that the segments do not have, so that the segments need to be refreshed
+    _tableSchema = new Schema.SchemaBuilder().setSchemaName(RAW_TABLE_NAME)
+        .addSingleValueDimension(D1, FieldSpec.DataType.INT)
+        .addSingleValueDimension(D2, FieldSpec.DataType.INT)
+        .build();
+  }
+
+  @DataProvider(name = "streamOffsets")
+  public Object[][] streamOffsets() {
+    return new Object[][]{
+        // testCase, segment start/end offset, segment ZK metadata start/end offset, expected start/end offset
+        // The stream offsets recorded in the original segment are kept
+        {"segmentOffsets", "100", "200", null, null, "100", "200"},
+        // They are preferred over the ones in the segment ZK metadata
+        {"segmentOffsetsPreferred", "100", "200", "300", "400", "100", "200"},
+        // A segment that lost its stream offsets in an earlier rewrite gets back the ones in the segment ZK metadata
+        {"zkOffsets", null, null, "300", "400", "300", "400"},
+        // Half of the offsets are not usable
+        {"zkOffsetsIncomplete", null, null, "300", null, null, null},
+        // A segment without stream offsets stays without them
+        {"noOffsets", null, null, null, null, null, null}
+    };
+  }
+
+  /// The refreshed segment keeps the segment name, so it must keep the stream start/end offsets of the original
+  /// segment. Without them the deep store copy of an LLC segment can no longer be uploaded as a new segment.
+  @Test(dataProvider = "streamOffsets")
+  public void testConvertKeepsStreamOffsets(String testCase, @Nullable String segmentStartOffset,
+      @Nullable String segmentEndOffset, @Nullable String zkStartOffset, @Nullable String zkEndOffset,
+      @Nullable String expectedStartOffset, @Nullable String expectedEndOffset)
+      throws Exception {
+    File originalIndexDir =
+        buildSegment(new File(TEMP_DIR, "originalSegment-" + testCase), segmentStartOffset, segmentEndOffset);
+    SegmentMetadataImpl originalSegmentMetadata = new SegmentMetadataImpl(originalIndexDir);
+    assertEquals(originalSegmentMetadata.getStartOffset(), segmentStartOffset);
+    assertEquals(originalSegmentMetadata.getEndOffset(), segmentEndOffset);
+    ZkHelixPropertyStore<ZNRecord> helixPropertyStore = mockHelixPropertyStore(zkStartOffset, zkEndOffset);
+
+    RefreshSegmentTaskExecutor executor = new RefreshSegmentTaskExecutor();
+    executor.setMinionEventObserver(MinionTaskTestUtils.getMinionProgressObserver());
+    PinotTaskConfig pinotTaskConfig = new PinotTaskConfig(MinionConstants.RefreshSegmentTask.TASK_TYPE,
+        Map.of(MinionConstants.TABLE_NAME_KEY, REALTIME_TABLE_NAME, MinionConstants.SEGMENT_NAME_KEY, SEGMENT_NAME));
+    File refreshedIndexDir =
+        executor.convert(pinotTaskConfig, originalIndexDir, new File(TEMP_DIR, "refreshedSegment-" + testCase))
+            .getFile();
+
+    // The segment got the new column, so it was rebuilt
+    SegmentMetadataImpl refreshedSegmentMetadata = new SegmentMetadataImpl(refreshedIndexDir);
+    assertEquals(refreshedSegmentMetadata.getName(), SEGMENT_NAME);
+    assertEquals(refreshedSegmentMetadata.getTotalDocs(), NUM_ROWS);
+    assertNotNull(refreshedSegmentMetadata.getColumnMetadataFor(D2));
+
+    assertEquals(refreshedSegmentMetadata.getStartOffset(), expectedStartOffset);
+    assertEquals(refreshedSegmentMetadata.getEndOffset(), expectedEndOffset);
+
+    // The segment ZK metadata is read only when the segment does not record the stream offsets itself
+    Mockito.verify(helixPropertyStore, Mockito.times(segmentStartOffset != null ? 0 : 1))
+        .get(SEGMENT_ZK_METADATA_PATH, null, AccessOption.PERSISTENT);
+  }
+
+  /// Builds a segment with LLC segment name and only column [#D1]. The stream start/end offsets are recorded in the
+  /// segment metadata when they are given, the way a committed realtime segment looks like.
+  private File buildSegment(File outputDir, @Nullable String startOffset, @Nullable String endOffset)
+      throws Exception {
+    List<GenericRow> rows = new ArrayList<>(NUM_ROWS);
+    for (int i = 0; i < NUM_ROWS; i++) {
+      GenericRow row = new GenericRow();
+      row.putValue(D1, i);
+      rows.add(row);
+    }
+
+    SegmentGeneratorConfig config = new SegmentGeneratorConfig(_tableConfig, _segmentSchema);
+    config.setOutDir(outputDir.getPath());
+    config.setSegmentName(SEGMENT_NAME);
+    if (startOffset != null && endOffset != null) {
+      SegmentZKPropsConfig segmentZKPropsConfig = new SegmentZKPropsConfig();
+      segmentZKPropsConfig.setStartOffset(startOffset);
+      segmentZKPropsConfig.setEndOffset(endOffset);
+      config.setSegmentZKPropsConfig(segmentZKPropsConfig);
+    }
+    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
+    driver.init(config, new GenericRowRecordReader(rows));
+    driver.build();
+    return new File(outputDir, SEGMENT_NAME);
+  }
+
+  /// Sets up the property store of the minion with the table config, the table schema and the segment ZK metadata,
+  /// which has the stream start/end offsets that are given.
+  private ZkHelixPropertyStore<ZNRecord> mockHelixPropertyStore(@Nullable String zkStartOffset,
+      @Nullable String zkEndOffset)
+      throws Exception {
+    SegmentZKMetadata segmentZKMetadata = new SegmentZKMetadata(SEGMENT_NAME);
+    segmentZKMetadata.setStartOffset(zkStartOffset);
+    segmentZKMetadata.setEndOffset(zkEndOffset);
+
+    @SuppressWarnings("unchecked")
+    ZkHelixPropertyStore<ZNRecord> helixPropertyStore = Mockito.mock(ZkHelixPropertyStore.class);
+    Mockito.when(helixPropertyStore.get("/CONFIGS/TABLE/" + REALTIME_TABLE_NAME, null, AccessOption.PERSISTENT))
+        .thenReturn(TableConfigSerDeUtils.toZNRecord(_tableConfig));
+    Mockito.when(helixPropertyStore.get("/SCHEMAS/" + RAW_TABLE_NAME, null, AccessOption.PERSISTENT))
+        .thenReturn(SchemaSerDeUtils.toZNRecord(_tableSchema));
+    Mockito.when(helixPropertyStore.get(SEGMENT_ZK_METADATA_PATH, null, AccessOption.PERSISTENT))
+        .thenReturn(segmentZKMetadata.toZNRecord());
+    MinionContext.getInstance().setHelixPropertyStore(helixPropertyStore);
+    return helixPropertyStore;
+  }
+
+  @AfterClass
+  public void tearDown()
+      throws Exception {
+    FileUtils.deleteDirectory(TEMP_DIR);
+  }
+}

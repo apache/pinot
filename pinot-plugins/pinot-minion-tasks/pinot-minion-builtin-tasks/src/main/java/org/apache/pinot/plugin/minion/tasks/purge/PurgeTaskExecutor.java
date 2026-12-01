@@ -47,6 +47,7 @@ public class PurgeTaskExecutor extends BaseSingleSegmentConversionExecutor {
       throws Exception {
     Map<String, String> configs = pinotTaskConfig.getConfigs();
     String tableNameWithType = configs.get(MinionConstants.TABLE_NAME_KEY);
+    String segmentName = configs.get(MinionConstants.SEGMENT_NAME_KEY);
     String rawTableName = TableNameBuilder.extractRawTableName(tableNameWithType);
     String taskType = pinotTaskConfig.getTaskType();
 
@@ -60,8 +61,11 @@ public class PurgeTaskExecutor extends BaseSingleSegmentConversionExecutor {
         recordModifierFactory != null ? recordModifierFactory.getRecordModifier(rawTableName) : null;
 
     _eventObserver.notifyProgress(pinotTaskConfig, "Purging segment: " + indexDir);
+    // The purger keeps the stream start/end offsets recorded in the segment. A segment rebuilt before the offsets were
+    // carried over no longer has them, so also give it the ones kept in the segment ZK metadata to fall back to.
     SegmentPurger segmentPurger =
-        new SegmentPurger(indexDir, workingDir, tableConfig, schema, recordPurger, recordModifier, null);
+        new SegmentPurger(indexDir, workingDir, tableConfig, schema, recordPurger, recordModifier, null,
+            getStreamOffsetsFromZK(tableNameWithType, segmentName));
     long purgeTaskStartTimeNs = ThreadResourceUsageProvider.getCurrentThreadCpuTime();
     File purgedSegmentFile = segmentPurger.purgeSegment();
     long purgeTaskEndTimeNs = ThreadResourceUsageProvider.getCurrentThreadCpuTime();
@@ -72,7 +76,7 @@ public class PurgeTaskExecutor extends BaseSingleSegmentConversionExecutor {
     }
 
     return new SegmentConversionResult.Builder().setFile(purgedSegmentFile).setTableNameWithType(tableNameWithType)
-        .setSegmentName(configs.get(MinionConstants.SEGMENT_NAME_KEY))
+        .setSegmentName(segmentName)
         .setCustomProperty(RECORD_PURGER_KEY, segmentPurger.getRecordPurger())
         .setCustomProperty(RECORD_MODIFIER_KEY, segmentPurger.getRecordModifier())
         .setCustomProperty(NUM_RECORDS_PURGED_KEY, segmentPurger.getNumRecordsPurged())
