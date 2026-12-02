@@ -276,7 +276,7 @@ public class S3PinotFS extends BasePinotFS {
     try {
       return action.get();
     } catch (AccessDeniedException e) {
-      throw new IOException("S3 denied access to the request", e);
+      throw new IOException("S3 denied access, not retrying with refreshed credentials: " + e.getMessage(), e);
     } catch (S3Exception e) {
       int statusCode = e.statusCode();
       // Only attempt credential refresh and retry for S3Exception with 401/403 status code
