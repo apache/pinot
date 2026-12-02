@@ -32,6 +32,7 @@ import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.filesystem.LocalPinotFS;
 import org.apache.pinot.spi.filesystem.PinotFSFactory;
+import org.mockito.MockedStatic;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
@@ -41,6 +42,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 
 
 public class FsResponseStoreTest {
@@ -142,6 +144,25 @@ public class FsResponseStoreTest {
     }
     pinotFS.copyFromLocalFile(tempFile.toFile(), metadataFile);
     java.nio.file.Files.deleteIfExists(tempFile);
+  }
+
+  @Test
+  public void testDeleteResponseRequiresSinglePathComponent()
+      throws Exception {
+    try (MockedStatic<PinotFSFactory> fsFactory = mockStatic(PinotFSFactory.class)) {
+      for (String requestId : List.of("", "nested/request", "request.")) {
+        Assert.assertFalse(_store.deleteResponse(requestId));
+        Assert.assertFalse(_store.deleteResponseImpl(requestId));
+      }
+      fsFactory.verifyNoInteractions();
+    }
+
+    long expirationTimeMs = System.currentTimeMillis() + 60_000;
+    storeResponse("-123", expirationTimeMs);
+    storeResponse("req-keep", expirationTimeMs);
+    Assert.assertTrue(_store.deleteResponse("-123"));
+    Assert.assertFalse(_store.exists("-123"));
+    Assert.assertTrue(_store.exists("req-keep"));
   }
 
   @Test
