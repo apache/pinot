@@ -37,6 +37,7 @@ import org.apache.pinot.core.common.MinionConstants;
 import org.apache.pinot.core.minion.PinotTaskConfig;
 import org.apache.pinot.minion.MinionContext;
 import org.apache.pinot.plugin.minion.tasks.MinionTaskTestUtils;
+import org.apache.pinot.plugin.minion.tasks.SegmentConversionResult;
 import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.segment.readers.PinotSegmentRecordReader;
@@ -66,6 +67,8 @@ public class PurgeTaskExecutorTest {
 
   private static final int NUM_ROWS = 5;
   private static final String TABLE_NAME = "testTable";
+  // Table whose record purger does not purge any record
+  private static final String NOTHING_TO_PURGE_TABLE_NAME = "nothingToPurgeTable";
   private static final String SEGMENT_NAME = "testSegment";
   private static final String D1 = "d1";
 
@@ -94,6 +97,8 @@ public class PurgeTaskExecutorTest {
     minionContext.setRecordPurgerFactory(rawTableName -> {
       if (rawTableName.equals(TABLE_NAME)) {
         return row -> row.getValue(D1).equals(0);
+      } else if (rawTableName.equals(NOTHING_TO_PURGE_TABLE_NAME)) {
+        return row -> false;
       } else {
         return null;
       }
@@ -155,15 +160,8 @@ public class PurgeTaskExecutorTest {
     SegmentMetadataImpl originalSegmentMetadata = new SegmentMetadataImpl(originalIndexDir);
     Assert.assertNull(originalSegmentMetadata.getStartOffset());
     Assert.assertNull(originalSegmentMetadata.getEndOffset());
-
-    SegmentZKMetadata segmentZKMetadata = new SegmentZKMetadata(segmentName);
-    segmentZKMetadata.setStartOffset(startOffset);
-    segmentZKMetadata.setEndOffset(endOffset);
-    Mockito.when(_helixPropertyStore.get("/CONFIGS/TABLE/" + realtimeTableName, null, AccessOption.PERSISTENT))
-        .thenReturn(TableConfigSerDeUtils.toZNRecord(tableConfig));
-    Mockito.when(
-        _helixPropertyStore.get(ZKMetadataProvider.constructPropertyStorePathForSegment(realtimeTableName, segmentName),
-            null, AccessOption.PERSISTENT)).thenReturn(segmentZKMetadata.toZNRecord());
+    String segmentZKMetadataPath =
+        mockRealtimeTable(tableConfig, _schema, realtimeTableName, segmentName, startOffset, endOffset);
 
     PurgeTaskExecutor purgeTaskExecutor = new PurgeTaskExecutor();
     purgeTaskExecutor.setMinionEventObserver(MinionTaskTestUtils.getMinionProgressObserver());
@@ -178,6 +176,56 @@ public class PurgeTaskExecutorTest {
     Assert.assertEquals(purgedSegmentMetadata.getTotalDocs(), NUM_ROWS - 1);
     Assert.assertEquals(purgedSegmentMetadata.getStartOffset(), startOffset);
     Assert.assertEquals(purgedSegmentMetadata.getEndOffset(), endOffset);
+    Mockito.verify(_helixPropertyStore).get(segmentZKMetadataPath, null, AccessOption.PERSISTENT);
+  }
+
+  /// The segment ZK metadata is only read for the stream start/end offsets of a segment that gets rebuilt. A periodic
+  /// purge that finds nothing to purge leaves the segment as is, so it must not cost a segment ZK metadata read.
+  @Test
+  public void testConvertDoesNotReadSegmentZKMetadataWhenNothingToPurge()
+      throws Exception {
+    String realtimeTableName = TableNameBuilder.REALTIME.tableNameWithType(NOTHING_TO_PURGE_TABLE_NAME);
+    String segmentName = new LLCSegmentName(NOTHING_TO_PURGE_TABLE_NAME, 0, 5, 0L).getSegmentName();
+    TableConfig tableConfig =
+        new TableConfigBuilder(TableType.REALTIME).setTableName(NOTHING_TO_PURGE_TABLE_NAME).build();
+    File originalIndexDir = buildSegment(tableConfig, new File(TEMP_DIR, "originalNothingToPurgeSegment"), segmentName);
+    SegmentMetadataImpl originalSegmentMetadata = new SegmentMetadataImpl(originalIndexDir);
+    Assert.assertNull(originalSegmentMetadata.getStartOffset());
+    Assert.assertNull(originalSegmentMetadata.getEndOffset());
+    String segmentZKMetadataPath =
+        mockRealtimeTable(tableConfig, _schema, realtimeTableName, segmentName, "100", "200");
+
+    PurgeTaskExecutor purgeTaskExecutor = new PurgeTaskExecutor();
+    purgeTaskExecutor.setMinionEventObserver(MinionTaskTestUtils.getMinionProgressObserver());
+    PinotTaskConfig pinotTaskConfig = new PinotTaskConfig(MinionConstants.PurgeTask.TASK_TYPE,
+        Map.of(MinionConstants.TABLE_NAME_KEY, realtimeTableName, MinionConstants.SEGMENT_NAME_KEY, segmentName));
+    SegmentConversionResult result =
+        purgeTaskExecutor.convert(pinotTaskConfig, originalIndexDir, new File(TEMP_DIR, "purgedNothingToPurgeSegment"));
+
+    // The original segment is returned as is
+    Assert.assertEquals(result.getFile(), originalIndexDir);
+    Assert.assertEquals((int) result.getCustomProperty(PurgeTaskExecutor.NUM_RECORDS_PURGED_KEY), 0);
+    Mockito.verify(_helixPropertyStore, Mockito.never()).get(segmentZKMetadataPath, null, AccessOption.PERSISTENT);
+  }
+
+  /// Puts the table config, the schema and the segment ZK metadata of a real-time table into the property store of the
+  /// minion, with the given stream start/end offsets in the segment ZK metadata. Returns the path of the segment ZK
+  /// metadata in the property store.
+  private String mockRealtimeTable(TableConfig tableConfig, Schema schema, String realtimeTableName,
+      String segmentName, String startOffset, String endOffset)
+      throws Exception {
+    SegmentZKMetadata segmentZKMetadata = new SegmentZKMetadata(segmentName);
+    segmentZKMetadata.setStartOffset(startOffset);
+    segmentZKMetadata.setEndOffset(endOffset);
+    String segmentZKMetadataPath =
+        ZKMetadataProvider.constructPropertyStorePathForSegment(realtimeTableName, segmentName);
+    Mockito.when(_helixPropertyStore.get("/CONFIGS/TABLE/" + realtimeTableName, null, AccessOption.PERSISTENT))
+        .thenReturn(TableConfigSerDeUtils.toZNRecord(tableConfig));
+    Mockito.when(_helixPropertyStore.get("/SCHEMAS/" + TableNameBuilder.extractRawTableName(realtimeTableName), null,
+        AccessOption.PERSISTENT)).thenReturn(SchemaSerDeUtils.toZNRecord(schema));
+    Mockito.when(_helixPropertyStore.get(segmentZKMetadataPath, null, AccessOption.PERSISTENT))
+        .thenReturn(segmentZKMetadata.toZNRecord());
+    return segmentZKMetadataPath;
   }
 
   /// Builds a segment with [#NUM_ROWS] rows and returns its index directory.
