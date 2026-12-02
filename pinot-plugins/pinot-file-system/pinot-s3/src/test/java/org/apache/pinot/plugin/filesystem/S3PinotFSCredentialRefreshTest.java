@@ -85,6 +85,7 @@ public class S3PinotFSCredentialRefreshTest {
     verify(_s3Client, never()).close();
     verify(_s3Client, times(1)).getObject(any(GetObjectRequest.class));
     assertThat(thrown).isInstanceOf(IOException.class)
+        .hasMessageContaining("GetObjectRequest(Bucket=bucket, Key=key)")
         .hasMessageContaining(accessDenied.getMessage())
         .cause().isSameAs(accessDenied);
   }
