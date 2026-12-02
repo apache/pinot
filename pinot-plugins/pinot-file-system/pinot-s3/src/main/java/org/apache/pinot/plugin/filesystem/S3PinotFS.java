@@ -49,7 +49,6 @@ import software.amazon.awssdk.auth.credentials.AwsCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
-import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
 import software.amazon.awssdk.core.checksums.RequestChecksumCalculation;
 import software.amazon.awssdk.core.checksums.ResponseChecksumValidation;
 import software.amazon.awssdk.core.sync.RequestBody;
@@ -59,6 +58,7 @@ import software.amazon.awssdk.services.s3.LegacyMd5Plugin;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.S3ClientBuilder;
 import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.AccessDeniedException;
 import software.amazon.awssdk.services.s3.model.CommonPrefix;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CompletedMultipartUpload;
@@ -103,7 +103,6 @@ public class S3PinotFS extends BasePinotFS {
   public static final String S3A_SCHEME = "s3a";
   public static final String SCHEME_SEPARATOR = "://";
   public static final int DELETE_BATCH_SIZE = 1000;
-  private static final String ACCESS_DENIED_ERROR_CODE = "AccessDenied";
 
   private S3Client _s3Client;
   private S3Config _s3Config;
@@ -272,16 +271,14 @@ public class S3PinotFS extends BasePinotFS {
   /// @param action the S3 operation to execute
   /// @param <T> the type of the result returned by the operation
   /// @return the result of the S3 operation
-  /// @throws IOException if the operation fails after credential refresh
+  /// @throws IOException if S3 denies access or the retry fails
   private <T> T retryWithS3CredentialRefresh(Supplier<T> action) throws IOException {
     try {
       return action.get();
+    } catch (AccessDeniedException e) {
+      throw new IOException("S3 denied access to the request", e);
     } catch (S3Exception e) {
       int statusCode = e.statusCode();
-      AwsErrorDetails errorDetails = e.awsErrorDetails();
-      if (statusCode == 403 && errorDetails != null && ACCESS_DENIED_ERROR_CODE.equals(errorDetails.errorCode())) {
-        throw new IOException("S3 denied access to the request", e);
-      }
       // Only attempt credential refresh and retry for S3Exception with 401/403 status code
       if (statusCode == 401 || statusCode == 403) {
         LOGGER.warn("Caught S3 authentication/authorization exception ({}), "

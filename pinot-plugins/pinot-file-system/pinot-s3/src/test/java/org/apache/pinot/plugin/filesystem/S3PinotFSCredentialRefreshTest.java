@@ -33,6 +33,7 @@ import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
 import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.S3ServiceClientConfiguration;
+import software.amazon.awssdk.services.s3.model.AccessDeniedException;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.S3Exception;
@@ -68,7 +69,10 @@ public class S3PinotFSCredentialRefreshTest {
 
   @Test
   public void accessDeniedFailsWithoutRefreshingOrClosingTheClient() {
-    S3Exception accessDenied = s3Exception(403, "AccessDenied");
+    AccessDeniedException accessDenied = AccessDeniedException.builder()
+        .statusCode(403)
+        .awsErrorDetails(AwsErrorDetails.builder().errorCode("AccessDenied").build())
+        .build();
     when(_s3Client.getObject(any(GetObjectRequest.class))).thenThrow(accessDenied);
     S3PinotFS s3PinotFS = new S3PinotFS();
     s3PinotFS.init(_s3Client, null, CLIENT_CONFIG);
@@ -85,9 +89,8 @@ public class S3PinotFSCredentialRefreshTest {
     return new Object[][]{
         {s3Exception(403, "InvalidAccessKeyId")},
         {s3Exception(403, null)},
-        {s3Exception(403, "accessdenied")},
         {(S3Exception) S3Exception.builder().statusCode(403).build()},
-        {s3Exception(401, "AccessDenied")}
+        {s3Exception(401, null)}
     };
   }
 
