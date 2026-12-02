@@ -47,10 +47,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 
-/// Tests which S3 errors make [S3PinotFS] refresh its credentials, which rebuilds the S3 client and closes the old one.
-///
-/// The client is injected the way a caller that shares one client across file systems injects it. Its config names
-/// static keys and an unreachable endpoint, so a refresh that does happen builds a client that cannot reach AWS.
+/// Tests which S3 errors make [S3PinotFS] refresh its credentials.
 public class S3PinotFSCredentialRefreshTest {
   private static final URI OBJECT_URI = URI.create("s3://bucket/key");
   private static final PinotConfiguration CLIENT_CONFIG = new PinotConfiguration(Map.of(

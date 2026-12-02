@@ -264,18 +264,15 @@ public class S3PinotFS extends BasePinotFS {
     }
   }
 
-  /// Executes the given S3 operation, retrying once after refreshing AWS credentials if an [S3Exception] with a
-  /// 401/403 status code occurs.
+  /// Executes the given S3 operation, retrying once after refreshing AWS credentials if an [S3Exception] occurs.
   ///
-  /// A 403 `AccessDenied` is not retried. It usually means the credentials are not permitted, which a refresh from
-  /// the same source cannot cure, and the refresh closes the S3 client under the calls that are still using it. A
-  /// revoked assumed-role session can also answer `AccessDenied`; it is left to the credentials provider's own
-  /// refresh.
+  /// `AccessDenied` is not retried: a refresh cannot grant a missing permission, and it closes the S3 client under
+  /// calls that are still using it.
   ///
   /// @param action the S3 operation to execute
   /// @param <T> the type of the result returned by the operation
   /// @return the result of the S3 operation
-  /// @throws IOException if S3 denies access, or if the operation fails after credential refresh
+  /// @throws IOException if the operation fails after credential refresh
   private <T> T retryWithS3CredentialRefresh(Supplier<T> action) throws IOException {
     try {
       return action.get();
