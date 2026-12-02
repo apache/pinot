@@ -19,6 +19,10 @@
 package org.apache.pinot.core.data.manager;
 
 import com.google.common.cache.CacheBuilder;
+import org.apache.helix.HelixDataAccessor;
+import org.apache.helix.HelixManager;
+import org.apache.helix.PropertyKey;
+import org.apache.helix.model.IdealState;
 import org.apache.pinot.core.data.manager.offline.ImmutableSegmentDataManager;
 import org.apache.pinot.core.data.manager.offline.OfflineTableDataManager;
 import org.apache.pinot.segment.local.upsert.PartitionUpsertMetadataManager;
@@ -98,6 +102,7 @@ public class BaseTableDataManagerPartitionMetadataTest {
     }
     verify(segment).onSegmentAdded();
     verify(partition).addSegment(segment);
+    verifyUpsertSnapshotTaken(partition, failInitialization ? 0 : 1);
   }
 
   @Test(dataProvider = "initializationFailure")
@@ -129,6 +134,8 @@ public class BaseTableDataManagerPartitionMetadataTest {
       verify(segment).onSegmentAdded();
     }
     verify(partition).preloadSegment(segment);
+    // Preloaded segments come with their snapshot, so they don't take one
+    verifyUpsertSnapshotTaken(partition, 0);
   }
 
   @DataProvider
@@ -183,14 +190,48 @@ public class BaseTableDataManagerPartitionMetadataTest {
     verify(partition).replaceSegment(replacement, oldSegment);
   }
 
+  @Test
+  public void testUpsertReplacementTakesSnapshot() {
+    PartitionUpsertMetadataManager partition = mock(PartitionUpsertMetadataManager.class);
+    BaseTableDataManager table = createTableManager(partition);
+    UpsertContext context = mock(UpsertContext.class);
+    when(context.getConsistencyMode()).thenReturn(ConsistencyMode.NONE);
+    when(table._tableUpsertMetadataManager.getContext()).thenReturn(context);
+    ImmutableSegment oldSegment = createSegment();
+    table.registerSegment(SEGMENT_NAME, new ImmutableSegmentDataManager(oldSegment));
+
+    ImmutableSegment replacement = createSegment();
+    table.addSegment(replacement, null);
+    verify(partition).replaceSegment(replacement, oldSegment);
+    verifyUpsertSnapshotTaken(partition, 1);
+  }
+
+  /// Verifies how many times the OFFLINE upsert snapshot was taken. It's taken after a segment is added to or replaced
+  /// in its partition, and not when that fails or the segment is preloaded.
+  private static void verifyUpsertSnapshotTaken(PartitionUpsertMetadataManager partition, int numTaken) {
+    verify(partition, times(numTaken)).takeSnapshot();
+  }
+
   private static BaseTableDataManager createTableManager(PartitionUpsertMetadataManager partition) {
-    BaseTableDataManager table = new OfflineTableDataManager();
+    BaseTableDataManager table = new OfflineTableDataManager(() -> true);
     table._tableNameWithType = "testTable_REALTIME";
+    // The segment is the only ONLINE segment of the server
+    IdealState idealState = new IdealState(table._tableNameWithType);
+    idealState.setPartitionState(SEGMENT_NAME, "server_0", "ONLINE");
+    HelixDataAccessor dataAccessor = mock(HelixDataAccessor.class);
+    when(dataAccessor.keyBuilder()).thenReturn(new PropertyKey.Builder("testCluster"));
+    when(dataAccessor.getProperty(any(PropertyKey.class))).thenReturn(idealState);
+    table._helixManager = mock(HelixManager.class);
+    when(table._helixManager.getHelixDataAccessor()).thenReturn(dataAccessor);
+    when(table._helixManager.getInstanceName()).thenReturn("server_0");
     table._logger = LoggerFactory.getLogger(BaseTableDataManagerPartitionMetadataTest.class);
     table._recentlyDeletedSegments = CacheBuilder.newBuilder().build();
     if (partition != null) {
       table._tableUpsertMetadataManager = mock(TableUpsertMetadataManager.class);
       when(table._tableUpsertMetadataManager.getOrCreatePartitionManager(0)).thenReturn(partition);
+      UpsertContext partitionContext = mock(UpsertContext.class);
+      when(partitionContext.isSnapshotEnabled()).thenReturn(true);
+      when(partition.getContext()).thenReturn(partitionContext);
     }
     return table;
   }
