@@ -24,6 +24,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import javax.annotation.Nullable;
+import org.apache.commons.configuration2.PropertiesConfiguration;
 import org.apache.commons.io.FileUtils;
 import org.apache.helix.AccessOption;
 import org.apache.helix.HelixAdmin;
@@ -43,8 +44,10 @@ import org.apache.pinot.plugin.minion.tasks.MinionTaskTestUtils;
 import org.apache.pinot.plugin.minion.tasks.MinionTaskUtils;
 import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
+import org.apache.pinot.segment.spi.V1Constants.MetadataKeys.Segment.Realtime;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
+import org.apache.pinot.segment.spi.utils.SegmentMetadataUtils;
 import org.apache.pinot.spi.config.table.SegmentZKPropsConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
@@ -104,10 +107,17 @@ public class UpsertCompactionTaskExecutorTest {
         {"100", "200", null, null, "100", "200"},
         // They are preferred over the ones in the segment ZK metadata
         {"100", "200", "300", "400", "100", "200"},
+        // Offsets are opaque strings which can contain commas
+        {"p0,100", "p0,200", null, null, "p0,100", "p0,200"},
         // A segment that lost its stream offsets in an earlier rewrite gets back the ones in the segment ZK metadata
         {null, null, "300", "400", "300", "400"},
+        {null, null, "p0,100", "p0,200", "p0,100", "p0,200"},
+        // A segment with only one of the offsets gets both from the segment ZK metadata, never one from each
+        {"100", null, "300", "400", "300", "400"},
+        {null, "200", "300", "400", "300", "400"},
         // Half of the offsets are not usable
         {null, null, "300", null, null, null},
+        {"100", null, null, "400", null, null},
         // A segment without stream offsets stays without them
         {null, null, null, null, null, null}
     };
@@ -146,7 +156,7 @@ public class UpsertCompactionTaskExecutorTest {
       SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
       config.setOutDir(originalSegmentDir.getPath());
       config.setSegmentName(segmentName);
-      if (segmentStartOffset != null && segmentEndOffset != null) {
+      if (segmentStartOffset != null || segmentEndOffset != null) {
         SegmentZKPropsConfig segmentZKPropsConfig = new SegmentZKPropsConfig();
         segmentZKPropsConfig.setStartOffset(segmentStartOffset);
         segmentZKPropsConfig.setEndOffset(segmentEndOffset);
@@ -205,8 +215,13 @@ public class UpsertCompactionTaskExecutorTest {
       Assert.assertEquals(compactedSegmentMetadata.getStartOffset(), expectedStartOffset);
       Assert.assertEquals(compactedSegmentMetadata.getEndOffset(), expectedEndOffset);
 
-      // The segment ZK metadata is read only when the segment does not record the stream offsets itself
-      Mockito.verify(helixPropertyStore, Mockito.times(segmentStartOffset != null ? 0 : 1))
+      // Older versions read the offsets as plain strings, and must get them in full as well
+      PropertiesConfiguration compactedProperties = SegmentMetadataUtils.getPropertiesConfiguration(compactedIndexDir);
+      Assert.assertEquals(compactedProperties.getString(Realtime.START_OFFSET, null), expectedStartOffset);
+      Assert.assertEquals(compactedProperties.getString(Realtime.END_OFFSET, null), expectedEndOffset);
+
+      // The segment ZK metadata is read only when the segment does not record both of the stream offsets itself
+      Mockito.verify(helixPropertyStore, Mockito.times(segmentStartOffset != null && segmentEndOffset != null ? 0 : 1))
           .get(segmentZKMetadataPath, null, AccessOption.PERSISTENT);
     } finally {
       FileUtils.deleteDirectory(tempDir);

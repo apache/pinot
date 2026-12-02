@@ -32,6 +32,7 @@ import java.text.DateFormat;
 import java.text.SimpleDateFormat;
 import java.util.AbstractSet;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
@@ -47,6 +48,7 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import org.apache.commons.configuration2.Configuration;
 import org.apache.commons.configuration2.PropertiesConfiguration;
@@ -489,11 +491,26 @@ public class SegmentMetadataImpl implements SegmentMetadata, Closeable {
     }
 
     // Set start/end offset if available
-    _startOffset = segmentMetadata.getString(Segment.Realtime.START_OFFSET, null);
-    _endOffset = segmentMetadata.getString(Segment.Realtime.END_OFFSET, null);
+    _startOffset = getStreamOffset(segmentMetadata, Segment.Realtime.START_OFFSET);
+    _endOffset = getStreamOffset(segmentMetadata, Segment.Realtime.END_OFFSET);
 
     // Set custom configs from metadata properties
     setCustomConfigs(segmentMetadata, _customMap);
+  }
+
+  /// Returns the stream offset stored under the given key, or `null` if there is none.
+  ///
+  /// A stream offset is an opaque string which can contain commas. Segments used to be written with such an offset
+  /// split into a list on the commas, where reading it as a string returns only the part before the first comma. The
+  /// offset of such a segment is put back together here. Whitespace next to a comma is not restored because it was
+  /// already dropped when the segment was written.
+  @Nullable
+  private static String getStreamOffset(PropertiesConfiguration segmentMetadata, String key) {
+    Object value = segmentMetadata.getProperty(key);
+    if (value instanceof Collection) {
+      return ((Collection<?>) value).stream().map(String::valueOf).collect(Collectors.joining(","));
+    }
+    return segmentMetadata.getString(key, null);
   }
 
   private static void setCustomConfigs(Configuration segmentMetadataPropertiesConfiguration,

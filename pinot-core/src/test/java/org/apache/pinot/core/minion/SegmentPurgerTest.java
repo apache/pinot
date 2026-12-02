@@ -22,12 +22,16 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 import javax.annotation.Nullable;
+import org.apache.commons.configuration2.PropertiesConfiguration;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.common.utils.LLCSegmentName;
 import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.segment.readers.PinotSegmentRecordReader;
+import org.apache.pinot.segment.spi.V1Constants.MetadataKeys.Segment.Realtime;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorCustomConfigs;
 import org.apache.pinot.segment.spi.index.StandardIndexes;
@@ -35,6 +39,7 @@ import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
 import org.apache.pinot.segment.spi.loader.SegmentDirectoryLoaderContext;
 import org.apache.pinot.segment.spi.loader.SegmentDirectoryLoaderRegistry;
 import org.apache.pinot.segment.spi.store.SegmentDirectory;
+import org.apache.pinot.segment.spi.utils.SegmentMetadataUtils;
 import org.apache.pinot.spi.config.instance.InstanceType;
 import org.apache.pinot.spi.config.table.SegmentZKPropsConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
@@ -208,7 +213,9 @@ public class SegmentPurgerTest {
         {"kafka", "100", "200"},
         // Kinesis offsets are JSON strings
         {"kinesis", "{\"shardId-000000000000\":\"49590338271490256608559692538361571095921575989136588898\"}",
-            "{\"shardId-000000000000\":\"49590338271490256608559692540925702759324208523137515618\"}"}
+            "{\"shardId-000000000000\":\"49590338271490256608559692540925702759324208523137515618\"}"},
+        // The offsets of a custom stream are opaque strings which can contain commas
+        {"commas", "p0,100", "p0,200"}
     };
   }
 
@@ -222,19 +229,59 @@ public class SegmentPurgerTest {
     assertEquals(originalSegmentMetadata.getStartOffset(), startOffset);
     assertEquals(originalSegmentMetadata.getEndOffset(), endOffset);
 
+    purgeAndVerifyStreamOffsets(streamType, originalIndexDir, startOffset, endOffset);
+  }
+
+  /// Segments used to be written with a stream offset split into a list on its commas, where reading it as a plain
+  /// string returns only the part before the first comma. The purged segment must get the offsets in full, or the cut
+  /// offsets would replace the ones in the segment ZK metadata when it is uploaded.
+  @Test
+  public void testPurgeSegmentKeepsStreamOffsetsSplitIntoList()
+      throws Exception {
+    String testCase = "commasSplitIntoList";
+    String startOffset = "p0,100";
+    String endOffset = "p0,200";
+    File originalIndexDir =
+        buildLLCSegmentWithStreamOffsets(new File(TEMP_DIR, "originalLLCSegment-" + testCase), startOffset, endOffset);
+    // Set the offsets as is, the way they used to be written
+    PropertiesConfiguration properties = SegmentMetadataUtils.getPropertiesConfiguration(originalIndexDir);
+    properties.setProperty(Realtime.START_OFFSET, startOffset);
+    properties.setProperty(Realtime.END_OFFSET, endOffset);
+    SegmentMetadataUtils.savePropertiesConfiguration(properties, originalIndexDir);
+    properties = SegmentMetadataUtils.getPropertiesConfiguration(originalIndexDir);
+    assertEquals(properties.getString(Realtime.START_OFFSET), "p0");
+    assertEquals(properties.getString(Realtime.END_OFFSET), "p0");
+
+    purgeAndVerifyStreamOffsets(testCase, originalIndexDir, startOffset, endOffset);
+  }
+
+  /// Purges one record from the given segment, then verifies that the purged segment keeps the segment name and has
+  /// the given stream start/end offsets.
+  private void purgeAndVerifyStreamOffsets(String testCase, File originalIndexDir, String expectedStartOffset,
+      String expectedEndOffset)
+      throws Exception {
+    // The segment records its own stream offsets, so there is no need to ask for the fallback ones
+    Supplier<SegmentZKPropsConfig> fallbackStreamOffsetsSupplier = () -> {
+      throw new AssertionError("Should not ask for the fallback stream offsets");
+    };
     SegmentPurger.RecordPurger recordPurger = row -> row.getValue(D1).equals(0);
     SegmentPurger segmentPurger =
-        new SegmentPurger(originalIndexDir, new File(TEMP_DIR, "purgedLLCSegment-" + streamType), _tableConfig, _schema,
-            recordPurger, null, null);
+        new SegmentPurger(originalIndexDir, new File(TEMP_DIR, "purgedLLCSegment-" + testCase), _tableConfig, _schema,
+            recordPurger, null, null, fallbackStreamOffsetsSupplier);
     File purgedIndexDir = segmentPurger.purgeSegment();
     assertEquals(segmentPurger.getNumRecordsPurged(), 1);
 
     // The purged segment keeps the segment name, so it must keep the stream offsets of the original segment
     SegmentMetadataImpl purgedSegmentMetadata = new SegmentMetadataImpl(purgedIndexDir);
     assertEquals(purgedSegmentMetadata.getName(), LLC_SEGMENT_NAME);
-    assertEquals(purgedSegmentMetadata.getTotalDocs(), originalSegmentMetadata.getTotalDocs() - 1);
-    assertEquals(purgedSegmentMetadata.getStartOffset(), startOffset);
-    assertEquals(purgedSegmentMetadata.getEndOffset(), endOffset);
+    assertEquals(purgedSegmentMetadata.getTotalDocs(), new SegmentMetadataImpl(originalIndexDir).getTotalDocs() - 1);
+    assertEquals(purgedSegmentMetadata.getStartOffset(), expectedStartOffset);
+    assertEquals(purgedSegmentMetadata.getEndOffset(), expectedEndOffset);
+
+    // Older versions read the offsets as plain strings, and must get them in full as well
+    PropertiesConfiguration purgedProperties = SegmentMetadataUtils.getPropertiesConfiguration(purgedIndexDir);
+    assertEquals(purgedProperties.getString(Realtime.START_OFFSET), expectedStartOffset);
+    assertEquals(purgedProperties.getString(Realtime.END_OFFSET), expectedEndOffset);
   }
 
   @DataProvider(name = "fallbackStreamOffsets")
@@ -243,17 +290,20 @@ public class SegmentPurgerTest {
         // testCase, segment start/end offset, fallback start/end offset, expected start/end offset
         // A segment that lost its stream offsets in an earlier rewrite gets the fallback ones
         {"fallbackUsed", null, null, "300", "400", "300", "400"},
-        // The stream offsets recorded in the segment are preferred over the fallback ones
-        {"segmentPreferred", "100", "200", "300", "400", "100", "200"},
+        {"fallbackWithCommasUsed", null, null, "p0,100", "p0,200", "p0,100", "p0,200"},
+        // A segment with only one of the offsets gets both of the fallback ones, never one from each
+        {"segmentStartOffsetOnly", "100", null, "300", "400", "300", "400"},
+        {"segmentEndOffsetOnly", null, "200", "300", "400", "300", "400"},
         // Half of the offsets are not usable
-        {"fallbackIncomplete", null, null, "300", null, null, null}
+        {"fallbackIncomplete", null, null, "300", null, null, null},
+        {"segmentAndFallbackIncomplete", "100", null, null, "400", null, null}
     };
   }
 
   @Test(dataProvider = "fallbackStreamOffsets")
-  public void testPurgeSegmentWithFallbackStreamOffsets(String testCase, String segmentStartOffset,
-      String segmentEndOffset, String fallbackStartOffset, String fallbackEndOffset, String expectedStartOffset,
-      String expectedEndOffset)
+  public void testPurgeSegmentWithFallbackStreamOffsets(String testCase, @Nullable String segmentStartOffset,
+      @Nullable String segmentEndOffset, @Nullable String fallbackStartOffset, @Nullable String fallbackEndOffset,
+      @Nullable String expectedStartOffset, @Nullable String expectedEndOffset)
       throws Exception {
     File originalIndexDir =
         buildLLCSegmentWithStreamOffsets(new File(TEMP_DIR, "originalLLCSegment-" + testCase), segmentStartOffset,
@@ -261,18 +311,63 @@ public class SegmentPurgerTest {
     SegmentZKPropsConfig fallbackStreamOffsets = new SegmentZKPropsConfig();
     fallbackStreamOffsets.setStartOffset(fallbackStartOffset);
     fallbackStreamOffsets.setEndOffset(fallbackEndOffset);
+    AtomicInteger numFallbackStreamOffsetsLookups = new AtomicInteger();
+    Supplier<SegmentZKPropsConfig> fallbackStreamOffsetsSupplier = () -> {
+      numFallbackStreamOffsetsLookups.getAndIncrement();
+      return fallbackStreamOffsets;
+    };
 
     SegmentPurger.RecordPurger recordPurger = row -> row.getValue(D1).equals(0);
     SegmentPurger segmentPurger =
         new SegmentPurger(originalIndexDir, new File(TEMP_DIR, "purgedLLCSegment-" + testCase), _tableConfig, _schema,
-            recordPurger, null, null, fallbackStreamOffsets);
+            recordPurger, null, null, fallbackStreamOffsetsSupplier);
     File purgedIndexDir = segmentPurger.purgeSegment();
     assertEquals(segmentPurger.getNumRecordsPurged(), 1);
+    assertEquals(numFallbackStreamOffsetsLookups.get(), 1);
 
     SegmentMetadataImpl purgedSegmentMetadata = new SegmentMetadataImpl(purgedIndexDir);
     assertEquals(purgedSegmentMetadata.getName(), LLC_SEGMENT_NAME);
     assertEquals(purgedSegmentMetadata.getStartOffset(), expectedStartOffset);
     assertEquals(purgedSegmentMetadata.getEndOffset(), expectedEndOffset);
+  }
+
+  /// A segment without stream offsets stays without them when there are no fallback ones either.
+  @Test
+  public void testPurgeSegmentWithoutFallbackStreamOffsets()
+      throws Exception {
+    File originalIndexDir =
+        buildLLCSegmentWithStreamOffsets(new File(TEMP_DIR, "originalLLCSegment-noFallback"), null, null);
+
+    SegmentPurger.RecordPurger recordPurger = row -> row.getValue(D1).equals(0);
+    SegmentPurger segmentPurger =
+        new SegmentPurger(originalIndexDir, new File(TEMP_DIR, "purgedLLCSegment-noFallback"), _tableConfig, _schema,
+            recordPurger, null, null, () -> null);
+    File purgedIndexDir = segmentPurger.purgeSegment();
+    assertEquals(segmentPurger.getNumRecordsPurged(), 1);
+
+    SegmentMetadataImpl purgedSegmentMetadata = new SegmentMetadataImpl(purgedIndexDir);
+    assertEquals(purgedSegmentMetadata.getName(), LLC_SEGMENT_NAME);
+    assertNull(purgedSegmentMetadata.getStartOffset());
+    assertNull(purgedSegmentMetadata.getEndOffset());
+  }
+
+  /// The fallback stream offsets can be expensive to look up, so they are not asked for when the segment has nothing
+  /// to purge and is left as is.
+  @Test
+  public void testPurgeSegmentDoesNotLookUpFallbackStreamOffsetsWhenNothingToPurge()
+      throws Exception {
+    File originalIndexDir =
+        buildLLCSegmentWithStreamOffsets(new File(TEMP_DIR, "originalLLCSegment-nothingToPurge"), null, null);
+
+    Supplier<SegmentZKPropsConfig> fallbackStreamOffsetsSupplier = () -> {
+      throw new AssertionError("Should not ask for the fallback stream offsets");
+    };
+    SegmentPurger.RecordPurger recordPurger = row -> false;
+    SegmentPurger segmentPurger =
+        new SegmentPurger(originalIndexDir, new File(TEMP_DIR, "purgedLLCSegment-nothingToPurge"), _tableConfig,
+            _schema, recordPurger, null, null, fallbackStreamOffsetsSupplier);
+    assertNull(segmentPurger.purgeSegment());
+    assertEquals(segmentPurger.getNumRecordsPurged(), 0);
   }
 
   @DataProvider(name = "segmentHasStreamOffsets")
@@ -286,22 +381,22 @@ public class SegmentPurgerTest {
     File originalIndexDir =
         buildLLCSegmentWithStreamOffsets(new File(TEMP_DIR, "originalLLCSegmentToRename-" + segmentHasStreamOffsets),
             segmentHasStreamOffsets ? "100" : null, segmentHasStreamOffsets ? "200" : null);
-    SegmentZKPropsConfig fallbackStreamOffsets = new SegmentZKPropsConfig();
-    fallbackStreamOffsets.setStartOffset("300");
-    fallbackStreamOffsets.setEndOffset("400");
 
     String newSegmentName = "renamedSegment";
     SegmentGeneratorCustomConfigs segmentGeneratorCustomConfigs = new SegmentGeneratorCustomConfigs();
     segmentGeneratorCustomConfigs.setSegmentName(newSegmentName);
 
+    Supplier<SegmentZKPropsConfig> fallbackStreamOffsetsSupplier = () -> {
+      throw new AssertionError("Should not ask for the fallback stream offsets");
+    };
     SegmentPurger.RecordPurger recordPurger = row -> row.getValue(D1).equals(0);
     SegmentPurger segmentPurger =
         new SegmentPurger(originalIndexDir, new File(TEMP_DIR, "purgedRenamedSegment-" + segmentHasStreamOffsets),
-            _tableConfig, _schema, recordPurger, null, segmentGeneratorCustomConfigs, fallbackStreamOffsets);
+            _tableConfig, _schema, recordPurger, null, segmentGeneratorCustomConfigs, fallbackStreamOffsetsSupplier);
     File purgedIndexDir = segmentPurger.purgeSegment();
 
     // The renamed segment is a different segment, so it inherits neither the stream offsets recorded in the original
-    // segment nor the fallback ones
+    // segment nor the fallback ones, which are not even asked for
     SegmentMetadataImpl purgedSegmentMetadata = new SegmentMetadataImpl(purgedIndexDir);
     assertEquals(purgedSegmentMetadata.getName(), newSegmentName);
     assertNull(purgedSegmentMetadata.getStartOffset());
@@ -325,7 +420,7 @@ public class SegmentPurgerTest {
     SegmentGeneratorConfig config = new SegmentGeneratorConfig(_tableConfig, _schema);
     config.setOutDir(outputDir.getPath());
     config.setSegmentName(LLC_SEGMENT_NAME);
-    if (startOffset != null && endOffset != null) {
+    if (startOffset != null || endOffset != null) {
       SegmentZKPropsConfig segmentZKPropsConfig = new SegmentZKPropsConfig();
       segmentZKPropsConfig.setStartOffset(startOffset);
       segmentZKPropsConfig.setEndOffset(endOffset);

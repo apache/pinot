@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import javax.annotation.Nullable;
+import org.apache.commons.configuration2.PropertiesConfiguration;
 import org.apache.commons.io.FileUtils;
 import org.apache.helix.AccessOption;
 import org.apache.helix.store.zk.ZkHelixPropertyStore;
@@ -38,8 +39,10 @@ import org.apache.pinot.minion.MinionContext;
 import org.apache.pinot.plugin.minion.tasks.MinionTaskTestUtils;
 import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
+import org.apache.pinot.segment.spi.V1Constants.MetadataKeys.Segment.Realtime;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
+import org.apache.pinot.segment.spi.utils.SegmentMetadataUtils;
 import org.apache.pinot.spi.config.table.SegmentZKPropsConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
@@ -100,10 +103,17 @@ public class RefreshSegmentTaskExecutorTest {
         {"segmentOffsets", "100", "200", null, null, "100", "200"},
         // They are preferred over the ones in the segment ZK metadata
         {"segmentOffsetsPreferred", "100", "200", "300", "400", "100", "200"},
+        // Offsets are opaque strings which can contain commas
+        {"segmentOffsetsWithCommas", "p0,100", "p0,200", null, null, "p0,100", "p0,200"},
         // A segment that lost its stream offsets in an earlier rewrite gets back the ones in the segment ZK metadata
         {"zkOffsets", null, null, "300", "400", "300", "400"},
+        {"zkOffsetsWithCommas", null, null, "p0,100", "p0,200", "p0,100", "p0,200"},
+        // A segment with only one of the offsets gets both from the segment ZK metadata, never one from each
+        {"segmentStartOffsetOnly", "100", null, "300", "400", "300", "400"},
+        {"segmentEndOffsetOnly", null, "200", "300", "400", "300", "400"},
         // Half of the offsets are not usable
         {"zkOffsetsIncomplete", null, null, "300", null, null, null},
+        {"segmentAndZKOffsetsIncomplete", "100", null, null, "400", null, null},
         // A segment without stream offsets stays without them
         {"noOffsets", null, null, null, null, null, null}
     };
@@ -121,6 +131,41 @@ public class RefreshSegmentTaskExecutorTest {
     SegmentMetadataImpl originalSegmentMetadata = new SegmentMetadataImpl(originalIndexDir);
     assertEquals(originalSegmentMetadata.getStartOffset(), segmentStartOffset);
     assertEquals(originalSegmentMetadata.getEndOffset(), segmentEndOffset);
+
+    // The segment ZK metadata is read only when the segment does not record both of the stream offsets itself
+    int expectedNumSegmentZKMetadataReads = segmentStartOffset != null && segmentEndOffset != null ? 0 : 1;
+    convertAndVerifyStreamOffsets(testCase, originalIndexDir, zkStartOffset, zkEndOffset, expectedStartOffset,
+        expectedEndOffset, expectedNumSegmentZKMetadataReads);
+  }
+
+  /// Segments used to be written with a stream offset split into a list on its commas, where reading it as a plain
+  /// string returns only the part before the first comma. The refreshed segment must get the offsets in full, or the
+  /// cut offsets would replace the ones in the segment ZK metadata when it is uploaded.
+  @Test
+  public void testConvertKeepsStreamOffsetsSplitIntoList()
+      throws Exception {
+    String testCase = "segmentOffsetsSplitIntoList";
+    String startOffset = "p0,100";
+    String endOffset = "p0,200";
+    File originalIndexDir = buildSegment(new File(TEMP_DIR, "originalSegment-" + testCase), startOffset, endOffset);
+    // Set the offsets as is, the way they used to be written
+    PropertiesConfiguration properties = SegmentMetadataUtils.getPropertiesConfiguration(originalIndexDir);
+    properties.setProperty(Realtime.START_OFFSET, startOffset);
+    properties.setProperty(Realtime.END_OFFSET, endOffset);
+    SegmentMetadataUtils.savePropertiesConfiguration(properties, originalIndexDir);
+    properties = SegmentMetadataUtils.getPropertiesConfiguration(originalIndexDir);
+    assertEquals(properties.getString(Realtime.START_OFFSET), "p0");
+    assertEquals(properties.getString(Realtime.END_OFFSET), "p0");
+
+    convertAndVerifyStreamOffsets(testCase, originalIndexDir, startOffset, endOffset, startOffset, endOffset, 0);
+  }
+
+  /// Refreshes the given segment with the given stream start/end offsets in the segment ZK metadata, then verifies
+  /// the stream start/end offsets of the refreshed segment and the number of times the segment ZK metadata was read.
+  private void convertAndVerifyStreamOffsets(String testCase, File originalIndexDir, @Nullable String zkStartOffset,
+      @Nullable String zkEndOffset, @Nullable String expectedStartOffset, @Nullable String expectedEndOffset,
+      int expectedNumSegmentZKMetadataReads)
+      throws Exception {
     ZkHelixPropertyStore<ZNRecord> helixPropertyStore = mockHelixPropertyStore(zkStartOffset, zkEndOffset);
 
     RefreshSegmentTaskExecutor executor = new RefreshSegmentTaskExecutor();
@@ -140,8 +185,12 @@ public class RefreshSegmentTaskExecutorTest {
     assertEquals(refreshedSegmentMetadata.getStartOffset(), expectedStartOffset);
     assertEquals(refreshedSegmentMetadata.getEndOffset(), expectedEndOffset);
 
-    // The segment ZK metadata is read only when the segment does not record the stream offsets itself
-    Mockito.verify(helixPropertyStore, Mockito.times(segmentStartOffset != null ? 0 : 1))
+    // Older versions read the offsets as plain strings, and must get them in full as well
+    PropertiesConfiguration refreshedProperties = SegmentMetadataUtils.getPropertiesConfiguration(refreshedIndexDir);
+    assertEquals(refreshedProperties.getString(Realtime.START_OFFSET, null), expectedStartOffset);
+    assertEquals(refreshedProperties.getString(Realtime.END_OFFSET, null), expectedEndOffset);
+
+    Mockito.verify(helixPropertyStore, Mockito.times(expectedNumSegmentZKMetadataReads))
         .get(SEGMENT_ZK_METADATA_PATH, null, AccessOption.PERSISTENT);
   }
 
@@ -159,7 +208,7 @@ public class RefreshSegmentTaskExecutorTest {
     SegmentGeneratorConfig config = new SegmentGeneratorConfig(_tableConfig, _segmentSchema);
     config.setOutDir(outputDir.getPath());
     config.setSegmentName(SEGMENT_NAME);
-    if (startOffset != null && endOffset != null) {
+    if (startOffset != null || endOffset != null) {
       SegmentZKPropsConfig segmentZKPropsConfig = new SegmentZKPropsConfig();
       segmentZKPropsConfig.setStartOffset(startOffset);
       segmentZKPropsConfig.setEndOffset(endOffset);
