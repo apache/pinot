@@ -27,22 +27,27 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 import jdk.jfr.Configuration;
 import jdk.jfr.Recording;
 import jdk.jfr.RecordingState;
 import jdk.jfr.consumer.RecordingFile;
+import org.apache.commons.io.FileUtils;
 import org.apache.pinot.spi.utils.DataSizeUtils;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.testng.Assert.assertTrue;
 
 
 /// Tests [ContinuousJfrStarter] against the real JFR of the test JVM.
 public class ContinuousJfrStarterTest {
   private static final String SERVER_ID = "Server_pinot-server-0.pinot-server-headless_8098";
   private static final String BROKER_ID = "Broker_pinot-broker-0.pinot-broker-headless_8099";
+  private static final String CHILD_ID = "Server_child_8098";
   private static final Set<String> ENABLED_CHANGED = Set.of("pinot.jfr.enabled");
   private static final Map<String, String> ENABLED = Map.of("pinot.jfr.enabled", "true");
   private static final Map<String, String> DISABLED = Map.of("pinot.jfr.enabled", "false");
@@ -86,6 +91,28 @@ public class ContinuousJfrStarterTest {
     assertThat(dump.getParent()).isEqualTo(Path.of(System.getProperty("jdk.jfr.repository")));
     assertThat(dump.getFileName().toString()).startsWith(ContinuousJfrStarter.DEFAULT_NAME + "-").endsWith(".jfr");
     RecordingFile.readAllEvents(dump);
+  }
+
+  /// Returns the `.jfr` files in the directory.
+  private static List<Path> jfrFiles(Path directory)
+      throws IOException {
+    try (Stream<Path> files = Files.list(directory)) {
+      return files.filter(file -> file.getFileName().toString().endsWith(".jfr")).toList();
+    }
+  }
+
+  /// Runs [ContinuousJfrChildMain] in a new JVM, with the working directory and the JFR options given.
+  private static void runChildJvm(Path workingDirectory, String flightRecorderOptions, String mode)
+      throws Exception {
+    Path java = Path.of(System.getProperty("java.home"), "bin", "java");
+    Process process = new ProcessBuilder(java.toString(), flightRecorderOptions, "-cp",
+        System.getProperty("java.class.path"), ContinuousJfrChildMain.class.getName(), CHILD_ID, mode)
+        .directory(workingDirectory.toFile())
+        .redirectErrorStream(true)
+        .redirectOutput(workingDirectory.resolve("child.log").toFile())
+        .start();
+    assertTrue(process.waitFor(2, TimeUnit.MINUTES), "The child JVM did not exit");
+    assertThat(process.exitValue()).as(Files.readString(workingDirectory.resolve("child.log"))).isZero();
   }
 
   @Test
@@ -301,6 +328,142 @@ public class ContinuousJfrStarterTest {
 
     assertThat(serverRecording.getState()).isEqualTo(RecordingState.CLOSED);
     assertThat(brokerRecording.getState()).isEqualTo(RecordingState.RUNNING);
+  }
+
+  @Test
+  public void dumpsOfComponentsInTheSameJvmUseDifferentFiles()
+      throws IOException {
+    ContinuousJfrStarter broker = starter(BROKER_ID, List.of(), false);
+    _server.onChange(Set.of(), ENABLED);
+    broker.onChange(Set.of(), ENABLED);
+
+    _server.onChange(ENABLED_CHANGED, DISABLED);
+    broker.onChange(ENABLED_CHANGED, DISABLED);
+
+    Path serverDump = _server.getLastDump();
+    Path brokerDump = broker.getLastDump();
+    assertIsADumpInTheRepository(serverDump);
+    assertIsADumpInTheRepository(brokerDump);
+    assertThat(serverDump.getFileName().toString()).startsWith(ContinuousJfrStarter.DEFAULT_NAME + "-" + SERVER_ID);
+    assertThat(brokerDump.getFileName().toString()).startsWith(ContinuousJfrStarter.DEFAULT_NAME + "-" + BROKER_ID);
+  }
+
+  @Test
+  public void readsTheDumpPathOfTheLastFlightRecorderOptionsFlag() {
+    assertThat(ContinuousJfrStarter.dumpPathOf(List.of())).isNull();
+    assertThat(ContinuousJfrStarter.dumpPathOf(
+        List.of("-Xmx1g", "-XX:FlightRecorderOptions:repository=/r,preserve-repository=true,dumppath=/d")))
+        .isEqualTo(Path.of("/d"));
+    assertThat(ContinuousJfrStarter.dumpPathOf(List.of("-XX:FlightRecorderOptions=dumppath=/d,repository=/r")))
+        .isEqualTo(Path.of("/d"));
+    // The JVM uses only the last flag.
+    assertThat(ContinuousJfrStarter.dumpPathOf(
+        List.of("-XX:FlightRecorderOptions:dumppath=/d", "-XX:FlightRecorderOptions:repository=/r"))).isNull();
+    assertThat(ContinuousJfrStarter.dumpPathOf(
+        List.of("-XX:FlightRecorderOptions:dumppath=/d", "-XX:FlightRecorderOptions:dumppath=/e")))
+        .isEqualTo(Path.of("/e"));
+  }
+
+  @Test
+  public void exitDumpGoesToTheDumpPath()
+      throws IOException {
+    Path dumpPath = Files.createTempDirectory("jfr-dump-path");
+    try {
+      ContinuousJfrStarter starter =
+          starter(SERVER_ID, List.of("-XX:FlightRecorderOptions:dumppath=" + dumpPath), false);
+      Map<String, String> config = new HashMap<>(Map.of("pinot.jfr.enabled", "true", "pinot.jfr.dumpOnExit", "true"));
+      starter.onChange(Set.of(), config);
+      Path destination = starter.getRecording().getDestination();
+      assertThat(destination.getParent()).isEqualTo(dumpPath);
+      assertThat(destination.getFileName().toString())
+          .startsWith(ContinuousJfrStarter.DEFAULT_NAME + "-" + SERVER_ID + "-exit-").endsWith(".jfr");
+
+      // A retune keeps the file.
+      config.put("pinot.jfr.maxSize", "1GB");
+      starter.onChange(Set.of("pinot.jfr.maxSize"), config);
+      assertThat(starter.getRecording().getDestination()).isEqualTo(destination);
+
+      config.put("pinot.jfr.dumpOnExit", "false");
+      starter.onChange(Set.of("pinot.jfr.dumpOnExit"), config);
+      assertThat(starter.getRecording().getDestination()).isNull();
+    } finally {
+      _starters.forEach(ContinuousJfrStarter::close);
+      for (Path file : jfrFiles(dumpPath)) {
+        Files.delete(file);
+      }
+      Files.delete(dumpPath);
+    }
+  }
+
+  @Test
+  public void exitDumpHasNoDestinationWithoutADumpPath() {
+    _server.onChange(Set.of(), Map.of("pinot.jfr.enabled", "true", "pinot.jfr.dumpOnExit", "true"));
+
+    // JFR then writes the exit dump to the working directory, as it does without Pinot.
+    assertThat(_server.getRecording().getDumpOnExit()).isTrue();
+    assertThat(_server.getRecording().getDestination()).isNull();
+  }
+
+  @Test
+  public void invalidMaxAgeDoesNotChangeTheRunningRecording() {
+    Map<String, String> config = new HashMap<>(Map.of("pinot.jfr.enabled", "true", "pinot.jfr.maxSize", "1GB"));
+    _server.onChange(Set.of(), config);
+    Recording recording = _server.getRecording();
+
+    config.put("pinot.jfr.maxSize", "1MB");
+    config.put("pinot.jfr.maxAge", "-PT1H");
+    _server.onChange(Set.of("pinot.jfr.maxSize", "pinot.jfr.maxAge"), config);
+    assertThat(recording.getMaxSize()).isEqualTo(DataSizeUtils.toBytes("1GB"));
+
+    // A revert to the applied config is a no-op, and the recording still has the applied size.
+    config.put("pinot.jfr.maxSize", "1GB");
+    config.remove("pinot.jfr.maxAge");
+    _server.onChange(Set.of("pinot.jfr.maxSize", "pinot.jfr.maxAge"), config);
+    assertThat(_server.getRecording()).isSameAs(recording);
+    assertThat(recording.getMaxSize()).isEqualTo(DataSizeUtils.toBytes("1GB"));
+  }
+
+  @Test
+  public void exitDumpOfAChildJvmGoesToTheDumpPath()
+      throws Exception {
+    Path root = Files.createTempDirectory("jfr-exit-dump");
+    try {
+      Path workingDirectory = Files.createDirectory(root.resolve("cwd"));
+      Path dumpPath = Files.createDirectory(root.resolve("dump"));
+      Path repository = Files.createDirectory(root.resolve("repository"));
+      runChildJvm(workingDirectory, "-XX:FlightRecorderOptions:repository=" + repository
+          + ",preserve-repository=true,dumppath=" + dumpPath, "exit");
+
+      assertThat(jfrFiles(workingDirectory)).isEmpty();
+      List<Path> dumps = jfrFiles(dumpPath);
+      assertThat(dumps).hasSize(1);
+      assertThat(dumps.get(0).getFileName().toString())
+          .startsWith(ContinuousJfrStarter.DEFAULT_NAME + "-" + CHILD_ID + "-exit-");
+      assertThat(RecordingFile.readAllEvents(dumps.get(0))).isNotEmpty();
+    } finally {
+      FileUtils.deleteQuietly(root.toFile());
+    }
+  }
+
+  @Test
+  public void stoppedMemoryRecordingOfAChildJvmGoesToTheDumpPath()
+      throws Exception {
+    Path root = Files.createTempDirectory("jfr-memory-dump");
+    try {
+      Path workingDirectory = Files.createDirectory(root.resolve("cwd"));
+      Path dumpPath = Files.createDirectory(root.resolve("dump"));
+      // A recording in memory in a fresh JVM: JFR has not created a repository directory.
+      runChildJvm(workingDirectory, "-XX:FlightRecorderOptions:dumppath=" + dumpPath, "disable");
+
+      assertThat(jfrFiles(workingDirectory)).isEmpty();
+      List<Path> dumps = jfrFiles(dumpPath);
+      assertThat(dumps).hasSize(1);
+      assertThat(dumps.get(0).getFileName().toString())
+          .startsWith(ContinuousJfrStarter.DEFAULT_NAME + "-" + CHILD_ID + "-");
+      assertThat(RecordingFile.readAllEvents(dumps.get(0))).isNotEmpty();
+    } finally {
+      FileUtils.deleteQuietly(root.toFile());
+    }
   }
 
   @Test

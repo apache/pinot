@@ -19,6 +19,7 @@
 package org.apache.pinot.core.util.trace;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Preconditions;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.nio.file.Files;
@@ -63,17 +64,26 @@ import org.slf4j.LoggerFactory;
 /// with the same name. Recordings with the same settings share the chunks in the repository, so the extra disk use
 /// is small. `jcmd <pid> JFR.stop name=<name>` stops only the first of them.
 ///
-/// When this class stops a recording, it first dumps the recording to `<name>-<timestamp>.jfr` in the repository
-/// directory of the JVM, and then closes it. `Recording.close()` deletes the chunks of the recording, so without the
-/// dump a disable through the cluster config deletes the recorded data. Each instance keeps only its last dump, so
-/// the repository directory holds at most the running recording and one dump of the same maximum size. With
-/// `preserve-repository=true`, the dump survives the JVM exit.
+/// When this class stops a recording, it first dumps the recording to `<name>-<instanceId>-<timestamp>.jfr`, and
+/// then closes it. `Recording.close()` deletes the chunks of the recording, so without the dump a disable through the
+/// cluster config deletes the recorded data. The dump goes to the repository directory of the JVM. Each instance
+/// keeps only its last dump, so the repository directory holds at most the running recording and one dump of the
+/// same maximum size. With `preserve-repository=true`, the dump survives the JVM exit. Without a repository directory
+/// (a recording in memory, before any recording to disk starts), the dump goes to the dump path of the JVM, or else
+/// to the working directory.
+///
+/// With `dumpOnExit=true`, JFR writes the recording when the JVM exits. Without a destination, JFR writes it to the
+/// working directory of the JVM, not to the dump path. This class therefore sets the destination to
+/// `<name>-<instanceId>-exit-<timestamp>.jfr` in the dump path, when the JVM sets one. It does not use the repository
+/// directory, because the JVM deletes that directory at exit unless `preserve-repository=true`.
 ///
 /// If the JVM starts with `-XX:StartFlightRecording`, this class does nothing, because the JVM flags own the
 /// recording.
 public class ContinuousJfrStarter implements PinotClusterConfigChangeListener {
   private static final Logger LOGGER = LoggerFactory.getLogger(ContinuousJfrStarter.class);
   private static final String START_FLIGHT_RECORDING_ARGUMENT = "-XX:StartFlightRecording";
+  private static final String FLIGHT_RECORDER_OPTIONS_ARGUMENT = "-XX:FlightRecorderOptions";
+  private static final String DUMP_PATH_OPTION = "dumppath=";
   /// The system property that JFR sets to the repository directory of the JVM when a recording to disk starts.
   private static final String REPOSITORY_PROPERTY = "jdk.jfr.repository";
   private static final DateTimeFormatter DUMP_TIMESTAMP_FORMAT =
@@ -111,7 +121,8 @@ public class ContinuousJfrStarter implements PinotClusterConfigChangeListener {
   public static final String DUMP_ON_EXIT = "dumpOnExit";
   /// Default value for the dumpOnExit key.
   ///
-  /// If true, the recording will be dumped to a file when the JVM exits.
+  /// If true, the recording will be dumped to a file when the JVM exits. The file goes to the dump path of the JVM
+  /// (`-XX:FlightRecorderOptions:dumppath=<path>`) if it sets one, else to the working directory of the JVM.
   /// We default to false so JFR does not force an on-exit dump file.
   public static final boolean DEFAULT_DUMP_ON_EXIT = false;
 
@@ -156,6 +167,9 @@ public class ContinuousJfrStarter implements PinotClusterConfigChangeListener {
 
   private final String _instanceId;
   private final boolean _recordingStartedByJvmArgument;
+  /// The dump path of the JVM, from `-XX:FlightRecorderOptions:dumppath=<path>`, or null if the JVM does not set one.
+  @Nullable
+  private final Path _dumpPath;
   private final BooleanSupplier _jvmShuttingDown;
   @GuardedBy("this")
   @Nullable
@@ -187,7 +201,36 @@ public class ContinuousJfrStarter implements PinotClusterConfigChangeListener {
     _instanceId = instanceId;
     _recordingStartedByJvmArgument = jvmArguments.stream()
         .anyMatch(argument -> argument.startsWith(START_FLIGHT_RECORDING_ARGUMENT));
+    _dumpPath = dumpPathOf(jvmArguments);
     _jvmShuttingDown = jvmShuttingDown;
+  }
+
+  /// Returns the dump path that the JVM arguments set, or null if they set none. The JVM uses only the last
+  /// `-XX:FlightRecorderOptions` flag, so this method reads only that one. The list includes the flags of
+  /// `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS` and `_JAVA_OPTIONS`, in the order that the JVM applies them.
+  @VisibleForTesting
+  @Nullable
+  static Path dumpPathOf(List<String> jvmArguments) {
+    String options = null;
+    for (String argument : jvmArguments) {
+      if (argument.startsWith(FLIGHT_RECORDER_OPTIONS_ARGUMENT)) {
+        // The flag is -XX:FlightRecorderOptions:<options> or -XX:FlightRecorderOptions=<options>.
+        options = argument.substring(Math.min(argument.length(), FLIGHT_RECORDER_OPTIONS_ARGUMENT.length() + 1));
+      }
+    }
+    if (options == null) {
+      return null;
+    }
+    for (String option : options.split(",")) {
+      if (option.startsWith(DUMP_PATH_OPTION) && option.length() > DUMP_PATH_OPTION.length()) {
+        try {
+          return Path.of(option.substring(DUMP_PATH_OPTION.length()));
+        } catch (InvalidPathException e) {
+          return null;
+        }
+      }
+    }
+    return null;
   }
 
   @Override
@@ -368,14 +411,50 @@ public class ContinuousJfrStarter implements PinotClusterConfigChangeListener {
     return true;
   }
 
-  private static void applyOptions(Recording recording, RecordingSpec spec) {
+  @GuardedBy("this")
+  private void applyOptions(Recording recording, RecordingSpec spec) {
     recording.setName(spec._name);
     recording.setSettings(spec._settings);
     recording.setDumpOnExit(spec._dumpOnExit);
+    setExitDumpDestination(recording, spec);
     if (spec._toDisk) {
       recording.setMaxSize(spec._maxSizeBytes);
       recording.setMaxAge(spec._maxAge);
     }
+  }
+
+  /// Sets the file that JFR writes when the JVM exits: a new file in the dump path of the JVM if the recording dumps
+  /// on exit, or none. Keeps the current file if there is one. Without a dump path, JFR uses the working directory.
+  @GuardedBy("this")
+  private void setExitDumpDestination(Recording recording, RecordingSpec spec) {
+    if (!spec._dumpOnExit || _dumpPath == null) {
+      setDestination(recording, null);
+    } else if (recording.getDestination() == null) {
+      setDestination(recording, _dumpPath.resolve(dumpFileName(spec, "exit-" + timestamp())));
+    }
+  }
+
+  private static void setDestination(Recording recording, @Nullable Path destination) {
+    try {
+      recording.setDestination(destination);
+    } catch (IOException e) {
+      LOGGER.warn("Cannot write the exit dump of continuous JFR recording '{}' to {}. JFR writes it to the working "
+          + "directory", recording.getName(), destination, e);
+    }
+  }
+
+  /// Returns `<name>-<instanceId>-<suffix>.jfr`, with the characters that are not safe in a file name replaced. The
+  /// instance ID keeps apart the files of components in the same JVM that use the same recording name.
+  private String dumpFileName(RecordingSpec spec, String suffix) {
+    return toFileNamePart(spec._name) + "-" + toFileNamePart(_instanceId) + "-" + suffix + ".jfr";
+  }
+
+  private static String toFileNamePart(String value) {
+    return value.replaceAll("[^A-Za-z0-9._-]", "_");
+  }
+
+  private static String timestamp() {
+    return DUMP_TIMESTAMP_FORMAT.format(LocalDateTime.now());
   }
 
   /// Stops the recording of this instance, if there is one.
@@ -399,24 +478,17 @@ public class ContinuousJfrStarter implements PinotClusterConfigChangeListener {
     LOGGER.info("Stopped continuous JFR recording '{}'", spec._name);
   }
 
-  /// Dumps the recording to `<name>-<timestamp>.jfr` in the repository directory, and deletes the previous dump of
-  /// this instance. Logs a warning if it fails.
+  /// Dumps the recording to `<name>-<instanceId>-<timestamp>.jfr`, and deletes the previous dump of this instance.
+  /// Logs a warning if it fails.
   @GuardedBy("this")
   private void dump(Recording recording, RecordingSpec spec) {
-    String repository = System.getProperty(REPOSITORY_PROPERTY);
-    if (repository == null) {
-      // JFR sets the property when the first recording to disk starts. Before that, there is no repository.
-      LOGGER.warn("Not saving continuous JFR recording '{}', because the JVM has no JFR repository", spec._name);
-      return;
-    }
-    String fileName = spec._name.replaceAll("[^A-Za-z0-9._-]", "_") + "-"
-        + DUMP_TIMESTAMP_FORMAT.format(LocalDateTime.now()) + ".jfr";
+    Path directory = dumpDirectory(spec);
     Path dump;
     try {
-      dump = Path.of(repository, fileName);
+      dump = directory.resolve(dumpFileName(spec, timestamp()));
       recording.dump(dump);
     } catch (IOException | RuntimeException e) {
-      LOGGER.warn("Failed to save continuous JFR recording '{}' to {}", spec._name, repository, e);
+      LOGGER.warn("Failed to save continuous JFR recording '{}' to {}", spec._name, directory, e);
       return;
     }
     LOGGER.info("Saved continuous JFR recording '{}' to {}", spec._name, dump);
@@ -428,6 +500,24 @@ public class ContinuousJfrStarter implements PinotClusterConfigChangeListener {
       }
     }
     _lastDump = dump;
+  }
+
+  /// Returns the directory for the dump of a stopped recording: the repository directory of the JVM, else the dump
+  /// path of the JVM, else the working directory.
+  @GuardedBy("this")
+  private Path dumpDirectory(RecordingSpec spec) {
+    // JFR sets the property when the first recording to disk starts. Before that, there is no repository directory.
+    String repository = System.getProperty(REPOSITORY_PROPERTY);
+    if (repository != null) {
+      return Path.of(repository);
+    }
+    if (_dumpPath != null) {
+      return _dumpPath;
+    }
+    Path workingDirectory = Path.of("").toAbsolutePath();
+    LOGGER.warn("The JVM has no JFR repository and no dump path. Saving continuous JFR recording '{}' to the working "
+        + "directory {}, which does not survive a container restart", spec._name, workingDirectory);
+    return workingDirectory;
   }
 
   /// Returns whether the recording stopped without this class, for example with `jcmd <pid> JFR.stop`.
@@ -479,6 +569,9 @@ public class ContinuousJfrStarter implements PinotClusterConfigChangeListener {
       } catch (IllegalArgumentException e) {
         throw new IllegalArgumentException("Invalid value for '" + MAX_SIZE + "': '" + maxSize + "'", e);
       }
+      // Validate every value before any setter runs, so that a value that is not valid never leaves a running
+      // recording partly updated.
+      Preconditions.checkArgument(maxSizeBytes >= 0, "Invalid value for '%s': '%s'", MAX_SIZE, maxSize);
       String maxAge = subset.getProperty(MAX_AGE, DEFAULT_MAX_AGE);
       Duration maxAgeDuration;
       try {
@@ -486,6 +579,7 @@ public class ContinuousJfrStarter implements PinotClusterConfigChangeListener {
       } catch (DateTimeParseException e) {
         throw new IllegalArgumentException("Invalid value for '" + MAX_AGE + "': '" + maxAge + "'", e);
       }
+      Preconditions.checkArgument(!maxAgeDuration.isNegative(), "Invalid value for '%s': '%s'", MAX_AGE, maxAge);
       return new RecordingSpec(name, configuration, loadSettings(configuration),
           subset.getProperty(DUMP_ON_EXIT, DEFAULT_DUMP_ON_EXIT), subset.getProperty(TO_DISK, DEFAULT_TO_DISK),
           maxSizeBytes, maxAgeDuration);
