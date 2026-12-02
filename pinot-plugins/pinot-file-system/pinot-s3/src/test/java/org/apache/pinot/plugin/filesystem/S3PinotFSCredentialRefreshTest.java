@@ -38,16 +38,14 @@ import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertSame;
-import static org.testng.Assert.assertTrue;
-import static org.testng.Assert.expectThrows;
 
 
 /// Tests which S3 errors make [S3PinotFS] refresh its credentials.
@@ -82,12 +80,13 @@ public class S3PinotFSCredentialRefreshTest {
     S3PinotFS s3PinotFS = new S3PinotFS();
     s3PinotFS.init(_s3Client, null, CLIENT_CONFIG);
 
-    IOException thrown = expectThrows(IOException.class, () -> s3PinotFS.open(OBJECT_URI));
+    Throwable thrown = catchThrowable(() -> s3PinotFS.open(OBJECT_URI));
 
     verify(_s3Client, never()).close();
     verify(_s3Client, times(1)).getObject(any(GetObjectRequest.class));
-    assertSame(thrown.getCause(), accessDenied);
-    assertTrue(thrown.getMessage().contains(accessDenied.getMessage()), thrown.getMessage());
+    assertThat(thrown).isInstanceOf(IOException.class)
+        .hasMessageContaining(accessDenied.getMessage())
+        .cause().isSameAs(accessDenied);
   }
 
   @DataProvider
@@ -106,7 +105,7 @@ public class S3PinotFSCredentialRefreshTest {
     ResponseInputStream<GetObjectResponse> object = mock();
     AtomicInteger refreshes = new AtomicInteger();
     when(_s3Client.getObject(any(GetObjectRequest.class))).thenThrow(error).thenAnswer(invocation -> {
-      assertEquals(refreshes.get(), 1, "refreshed before the retry");
+      assertThat(refreshes).as("refreshed before the retry").hasValue(1);
       return object;
     });
     S3PinotFS s3PinotFS = new S3PinotFS() {
@@ -117,8 +116,8 @@ public class S3PinotFSCredentialRefreshTest {
     };
     s3PinotFS.init(_s3Client, null, CLIENT_CONFIG);
 
-    assertSame(s3PinotFS.open(OBJECT_URI), object);
-    assertEquals(refreshes.get(), 1);
+    assertThat(s3PinotFS.open(OBJECT_URI)).isSameAs(object);
+    assertThat(refreshes).hasValue(1);
     verify(_s3Client, times(2)).getObject(any(GetObjectRequest.class));
   }
 
