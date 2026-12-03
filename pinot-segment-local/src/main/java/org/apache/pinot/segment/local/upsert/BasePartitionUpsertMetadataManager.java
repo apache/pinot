@@ -980,10 +980,11 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
     if (!_enableSnapshot) {
       return;
     }
-    if (_tableType != TableType.OFFLINE && _partialUpsertHandler == null && !_gotFirstConsumingSegment) {
+    // REALTIME full upsert: wait for the first consuming segment. It starts after all segments are loaded.
+    // OFFLINE: OfflineTableDataManager calls this only after all segments are loaded.
+    if (_tableType == TableType.REALTIME && _partialUpsertHandler == null && !_gotFirstConsumingSegment) {
       // We only skip for full-Upsert tables, for partial-upsert tables, we have a check allSegmentsLoaded in
-      // RealtimeTableDataManager. OFFLINE tables have no consuming segment, and OfflineTableDataManager only takes
-      // snapshots after the server has loaded its segments at startup.
+      // RealtimeTableDataManager.
       _logger.info("Skip taking snapshot before getting the first consuming segment for full-upsert table");
       return;
     }
