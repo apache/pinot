@@ -28,6 +28,7 @@ import java.util.Set;
 import javax.annotation.Nullable;
 import org.apache.commons.configuration2.ex.ConfigurationException;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
+import org.apache.pinot.common.utils.FileUtils;
 import org.apache.pinot.segment.local.segment.index.column.PhysicalColumnIndexContainer;
 import org.apache.pinot.segment.local.segment.index.converter.SegmentFormatConverterFactory;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
@@ -193,6 +194,9 @@ public class ImmutableSegmentLoader {
           preprocessSegment(indexDir, segmentMetadata.getName(), segmentMetadata.getCrc(), indexLoadingConfig,
               segmentOperationsThrottlerSet, zkMetadata);
         }
+        // The segment was rewritten in place, and it is the only local copy. Make it durable before it is loaded and
+        // served. Its entry in the parent directory is unchanged, so only the segment's own tree needs syncing.
+        FileUtils.syncDirectoryRecursively(indexDir);
       } finally {
         if (segmentOperationsThrottlerSet != null) {
           segmentOperationsThrottlerSet.getSegmentAllIndexPreprocessThrottler().release();

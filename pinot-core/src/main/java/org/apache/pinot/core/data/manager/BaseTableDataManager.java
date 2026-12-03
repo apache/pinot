@@ -547,19 +547,6 @@ public abstract class BaseTableDataManager implements TableDataManager {
     File indexDir = downloadSegment(zkMetadata);
     ImmutableSegment immutableSegment =
         ImmutableSegmentLoader.load(indexDir, indexLoadingConfig, _segmentOperationsThrottlerSet, zkMetadata);
-    // The untar synced the file contents, but not the directory entries created by the untar and the move into the
-    // data dir; loading may also have reprocessed the segment. Make it durable before it is registered and served.
-    try {
-      syncLoadedSegmentDirectory(immutableSegment);
-    } catch (Exception e) {
-      // Loading may have moved the segment (e.g. to another tier), so delete the directory that was synced.
-      File loadedDir = immutableSegment.getSegmentMetadata().getIndexDir();
-      immutableSegment.destroy();
-      // The just-downloaded copy failed to sync, so it can't be trusted, but its CRC still matches ZK and a later load
-      // would use it as an existing copy without syncing it. Delete it; it can be downloaded again.
-      FileUtils.deleteQuietly(loadedDir != null ? loadedDir : indexDir);
-      throw e;
-    }
     addSegment(immutableSegment, zkMetadata);
     _logger.info("Downloaded and loaded segment: {} with CRC: {} on tier: {}", segmentName, zkMetadata.getCrc(),
         TierConfigUtils.normalizeTierName(zkMetadata.getTier()));
@@ -1684,11 +1671,22 @@ public abstract class BaseTableDataManager implements TableDataManager {
     try {
       FileUtils.deleteDirectory(indexDir);
       FileUtils.moveDirectory(untarredSegmentDir, indexDir);
-      return indexDir;
     } catch (Exception e) {
       _serverMetrics.addMeteredTableValue(_tableNameWithType, ServerMeter.SEGMENT_DIR_MOVEMENT_FAILURES, 1);
       throw e;
     }
+    // Every download ends here. The untar synced the file contents, but not the directory entries it created nor the
+    // segment's entry in the data dir after the move, so make the downloaded segment durable before it is loaded.
+    try {
+      org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(indexDir);
+      org.apache.pinot.common.utils.FileUtils.syncDirectory(indexDir.getParentFile());
+    } catch (IOException e) {
+      // The just-downloaded copy failed to sync, so it can't be trusted, but its CRC still matches ZK and a later load
+      // would use it as an existing copy without syncing it. Delete it; it can be downloaded again.
+      FileUtils.deleteQuietly(indexDir);
+      throw e;
+    }
+    return indexDir;
   }
 
   @VisibleForTesting
@@ -1850,7 +1848,6 @@ public abstract class BaseTableDataManager implements TableDataManager {
       // If the segment is still kept by the server, then we can
       // either load it directly if it's still consistent with latest table config and schema;
       // or reprocess it to reflect latest table config and schema before loading.
-      boolean reprocessed = false;
       if (!ImmutableSegmentLoader.needPreprocess(segmentDirectory, indexLoadingConfig)) {
         _logger.info("Segment: {} is consistent with latest table config and schema", segmentName);
       } else {
@@ -1860,18 +1857,8 @@ public abstract class BaseTableDataManager implements TableDataManager {
         closeSegmentDirectoryQuietly(segmentDirectory);
         ImmutableSegmentLoader.preprocess(indexDir, indexLoadingConfig, _segmentOperationsThrottlerSet, zkMetadata);
         segmentDirectory = initSegmentDirectory(segmentName, zkMetadata.getCrc(), indexLoadingConfig, zkMetadata);
-        reprocessed = true;
       }
       ImmutableSegment segment = ImmutableSegmentLoader.load(segmentDirectory, indexLoadingConfig);
-      if (reprocessed) {
-        // Preprocessing rewrote the segment in place, so make it durable before it is registered and served.
-        try {
-          syncLoadedSegmentDirectory(segment);
-        } catch (Exception e) {
-          segment.destroy();
-          throw e;
-        }
-      }
       _logger.info("Loaded existing segment: {} with CRC: {} on tier: {}", segmentName, zkMetadata.getCrc(),
           TierConfigUtils.normalizeTierName(segmentTier));
       return segment;
