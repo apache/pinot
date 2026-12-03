@@ -57,9 +57,10 @@ import org.apache.pinot.spi.utils.JsonUtils;
 /// list.
 ///
 /// The redaction marker is reserved in credential-bearing positions. During an update, an unchanged marker restores
-/// the corresponding value from the unresolved stored config. Marker-bearing array elements are matched to their
-/// exact redacted stored form instead of by array position, which supports reordering without moving one source's
-/// credentials to another. Ambiguous or edited marker-bearing elements are rejected.
+/// the corresponding value from the unresolved stored config. Standalone property maps with markers must retain
+/// their non-credential values, because plugin properties may redirect the credentials. Array elements can be
+/// matched to their exact redacted stored form, which supports reordering without moving one source's credentials
+/// to another. Ambiguous or edited marker-bearing elements that cannot be matched safely are rejected.
 ///
 /// This class is stateless and thread-safe.
 public final class TableConfigRedactionUtils {
@@ -140,6 +141,7 @@ public final class TableConfigRedactionUtils {
     Objects.requireNonNull(submitted, "submitted table config must not be null");
     JsonNode submittedNode = submitted.toJsonNode();
     JsonNode storedNode = stored != null ? stored.toJsonNode() : null;
+    validateStandalonePropertyMaps(submittedNode, storedNode, null, false);
     JsonNode restored = restoreNode(submittedNode, storedNode, null, false);
     return toTableConfig(restored, "Unable to restore redacted table config");
   }
@@ -424,6 +426,31 @@ public final class TableConfigRedactionUtils {
       return JsonUtils.objectToJsonNode(restoreStructuredCredentials(submittedValue, storedValue));
     }
     return submitted.deepCopy();
+  }
+
+  private static void validateStandalonePropertyMaps(JsonNode submitted, @Nullable JsonNode stored,
+      @Nullable String fieldName, boolean parentSensitive) {
+    if (stored == null || !submitted.isObject() || !stored.isObject()) {
+      // Arrays have their own credential binding in restoreArray.
+      return;
+    }
+    if (isFlatPropertyMap(submitted) || isFlatPropertyMap(stored)) {
+      if (containsRestorableMarker(submitted, fieldName, parentSensitive)
+          && !redactNode(submitted, fieldName, parentSensitive).equals(redactNode(stored, fieldName, parentSensitive))) {
+        throw new IllegalArgumentException("Supply credentials again when changing properties in a map containing "
+            + "redacted credentials");
+      }
+      return;
+    }
+    boolean sensitive = parentSensitive || isSensitiveKey(fieldName);
+    for (Map.Entry<String, JsonNode> field : submitted.properties()) {
+      validateStandalonePropertyMaps(field.getValue(), stored.get(field.getKey()), field.getKey(), sensitive);
+    }
+  }
+
+  private static boolean isFlatPropertyMap(JsonNode object) {
+    return object.properties().stream()
+        .allMatch(field -> field.getValue().isTextual() || field.getValue().isNull());
   }
 
   private static JsonNode restoreArray(ArrayNode submitted, @Nullable JsonNode stored, @Nullable String fieldName,

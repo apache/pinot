@@ -79,6 +79,7 @@ public class TableConfigRedactionResourceTest {
   private static final String PASSWORD_PLACEHOLDER = "${PINOT_TEST_PASSWORD}";
   private static final String ORIGINAL_CLIENT_ID = "original-client";
   private static final String EDITED_CLIENT_ID = "edited-client";
+  private static final String EDITED_RETENTION_DAYS = "30";
   private static final String LITERAL_PASSWORD_KEY = "literal.password";
   private static final String PLACEHOLDER_PASSWORD_KEY = "placeholder.password";
   private static final String CLIENT_ID_KEY = "client.id";
@@ -812,22 +813,24 @@ public class TableConfigRedactionResourceTest {
     customConfigs.put(CLIENT_ID_KEY, ORIGINAL_CLIENT_ID);
     return new TableConfigBuilder(tableType)
         .setTableName(tableType == TableType.OFFLINE ? OFFLINE_TABLE_NAME : REALTIME_TABLE_NAME)
+        .setRetentionTimeUnit("DAYS")
+        .setRetentionTimeValue("7")
         .setCustomConfig(new TableCustomConfig(customConfigs))
         .build();
   }
 
   private static TableConfig maskedEditedConfig(TableConfig stored) {
     TableConfig submitted = TableConfigRedactionUtils.redact(stored);
-    submitted.getCustomConfig().getCustomConfigs().put(CLIENT_ID_KEY, EDITED_CLIENT_ID);
+    submitted.getValidationConfig().setRetentionTimeValue(EDITED_RETENTION_DAYS);
     return submitted;
   }
 
   private static String editTableConfigResponse(String response, TableType tableType)
       throws Exception {
     ObjectNode responseNode = (ObjectNode) JsonUtils.stringToJsonNode(response);
-    ObjectNode customConfigs = (ObjectNode) responseNode.path(RedactedTableConfigResponse.CONFIGS_KEY)
-        .path(tableType.name()).path(TableConfig.CUSTOM_CONFIG_KEY).path("customConfigs");
-    customConfigs.put(CLIENT_ID_KEY, EDITED_CLIENT_ID);
+    ObjectNode validationConfig = (ObjectNode) responseNode.path(RedactedTableConfigResponse.CONFIGS_KEY)
+        .path(tableType.name()).path(TableConfig.VALIDATION_CONFIG_KEY);
+    validationConfig.put("retentionTimeValue", EDITED_RETENTION_DAYS);
     return responseNode.toString();
   }
 
@@ -835,9 +838,9 @@ public class TableConfigRedactionResourceTest {
       throws Exception {
     ObjectNode responseNode = (ObjectNode) JsonUtils.stringToJsonNode(response);
     String configKey = tableType == TableType.OFFLINE ? "offline" : "realtime";
-    ObjectNode customConfigs = (ObjectNode) responseNode.path(RedactedTableConfigsResponse.CONFIGS_KEY)
-        .path(configKey).path(TableConfig.CUSTOM_CONFIG_KEY).path("customConfigs");
-    customConfigs.put(CLIENT_ID_KEY, EDITED_CLIENT_ID);
+    ObjectNode validationConfig = (ObjectNode) responseNode.path(RedactedTableConfigsResponse.CONFIGS_KEY)
+        .path(configKey).path(TableConfig.VALIDATION_CONFIG_KEY);
+    validationConfig.put("retentionTimeValue", EDITED_RETENTION_DAYS);
     return responseNode.toString();
   }
 
@@ -891,6 +894,6 @@ public class TableConfigRedactionResourceTest {
     Map<String, String> customConfigs = updatedConfig.getCustomConfig().getCustomConfigs();
     assertEquals(customConfigs.get(LITERAL_PASSWORD_KEY), LITERAL_PASSWORD);
     assertEquals(customConfigs.get(PLACEHOLDER_PASSWORD_KEY), PASSWORD_PLACEHOLDER);
-    assertEquals(customConfigs.get(CLIENT_ID_KEY), EDITED_CLIENT_ID);
+    assertEquals(updatedConfig.getValidationConfig().getRetentionTimeValue(), EDITED_RETENTION_DAYS);
   }
 }

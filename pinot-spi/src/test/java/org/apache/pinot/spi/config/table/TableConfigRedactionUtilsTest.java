@@ -135,7 +135,7 @@ public class TableConfigRedactionUtilsTest {
   public void testRestoreRetainsCredentialsAndAppliesNonSensitiveEdit() {
     TableConfig stored = tableConfigWithCredentials();
     TableConfig submitted = TableConfigRedactionUtils.redact(stored);
-    submitted.getCustomConfig().getCustomConfigs().put(CLIENT_ID_KEY, "edited-client");
+    submitted.getValidationConfig().setRetentionTimeValue("30");
 
     TableConfig restored = TableConfigRedactionUtils.restoreRedactedValues(submitted, stored);
 
@@ -145,7 +145,7 @@ public class TableConfigRedactionUtilsTest {
     assertEquals(restored.getIndexingConfig().getStreamConfigs().get(URI_KEY), URI);
     assertEquals(restored.getIngestionConfig().getBatchIngestionConfig().getBatchConfigMaps().get(0)
         .get("input.fs.prop.secretKey"), "batch-secret-key");
-    assertEquals(restored.getCustomConfig().getCustomConfigs().get(CLIENT_ID_KEY), "edited-client");
+    assertEquals(restored.getValidationConfig().getRetentionTimeValue(), "30");
     assertEquals(stored.getCustomConfig().getCustomConfigs().get(CLIENT_ID_KEY), "original-client");
     assertNotSame(restored, submitted);
     assertNotSame(restored.getCustomConfig().getCustomConfigs(), submitted.getCustomConfig().getCustomConfigs());
@@ -206,12 +206,9 @@ public class TableConfigRedactionUtilsTest {
   }
 
   @Test
-  public void testRestoreStructuredCredentialsWhileApplyingBenignEdits() {
+  public void testRestoreStructuredCredentialsWhileApplyingBenignArrayEdit() {
     TableConfig stored = tableConfigWithCredentials();
     TableConfig submitted = TableConfigRedactionUtils.redact(stored);
-    Map<String, String> stream = submitted.getIndexingConfig().getStreamConfigs();
-    stream.compute(URI_KEY, (key, value) -> value.replace("region=us-west-2", "region=us-east-1"));
-    stream.compute(JAAS_KEY, (key, value) -> value.replace("useKeyTab=true", "useKeyTab=false"));
     submitted.getTierConfigsList().get(0).getTierBackendProperties().compute("connection.string",
         (key, value) -> value.replace("EndpointSuffix=core.test", "EndpointSuffix=edited.test"));
 
@@ -220,10 +217,10 @@ public class TableConfigRedactionUtilsTest {
     String uri = restored.getIndexingConfig().getStreamConfigs().get(URI_KEY);
     assertTrue(uri.contains("uri-user:uri-password"), uri);
     assertTrue(uri.contains("access_token=uri-token"), uri);
-    assertTrue(uri.contains("region=us-east-1"), uri);
+    assertTrue(uri.contains("region=us-west-2"), uri);
     String jaas = restored.getIndexingConfig().getStreamConfigs().get(JAAS_KEY);
     assertTrue(jaas.contains("password=\"jaas-password\""), jaas);
-    assertTrue(jaas.contains("useKeyTab=false"), jaas);
+    assertTrue(jaas.contains("useKeyTab=true"), jaas);
     String connection = restored.getTierConfigsList().get(0).getTierBackendProperties().get("connection.string");
     assertTrue(connection.contains("AccountKey=connection-account-key"), connection);
     assertTrue(connection.contains("EndpointSuffix=edited.test"), connection);
@@ -567,14 +564,11 @@ public class TableConfigRedactionUtilsTest {
     }
     assertTrue(redactedOptions.contains("\"username\":\"alice\""), redactedOptions);
     assertTrue(redactedOptions.contains("\"region\":\"west\""), redactedOptions);
-    redacted.getCustomConfig().getCustomConfigs().put("provider.options",
-        redactedOptions.replace("\"region\":\"west\"", "\"region\":\"east\""));
-
     String restored = TableConfigRedactionUtils.restoreRedactedValues(redacted, stored)
         .getCustomConfig().getCustomConfigs().get("provider.options");
     assertTrue(restored.contains("\"password\":\"json-secret\""), restored);
     assertTrue(restored.contains("https://json-user:json-pass@store.example/path?token=json-token"), restored);
-    assertTrue(restored.contains("\"region\":\"east\""), restored);
+    assertTrue(restored.contains("\"region\":\"west\""), restored);
   }
 
   @Test
@@ -711,7 +705,7 @@ public class TableConfigRedactionUtilsTest {
   }
 
   @Test
-  public void testRestoreRejectsLegacyDecoderReassociationButAllowsUnrelatedUriEdit() {
+  public void testRestoreRejectsChangingPropertiesInStandaloneMapsWithMaskedCredentials() {
     Map<String, String> legacyStream = new LinkedHashMap<>();
     legacyStream.put("streamType", "kafka");
     legacyStream.put("stream.kafka.topic.name", "trusted-topic");
@@ -732,9 +726,14 @@ public class TableConfigRedactionUtilsTest {
 
     assertThrows(IllegalArgumentException.class,
         () -> TableConfigRedactionUtils.restoreRedactedValues(changedDecoder, stored));
+    assertThrows(IllegalArgumentException.class,
+        () -> TableConfigRedactionUtils.restoreRedactedValues(changedCallback, stored));
+    changedCallback.getCustomConfig().getCustomConfigs().put("provider.password", "replacement-secret");
     TableConfig restored = TableConfigRedactionUtils.restoreRedactedValues(changedCallback, stored);
     assertEquals(restored.getCustomConfig().getCustomConfigs().get("callbackUrl"), "https://new.example/callback");
-    assertEquals(restored.getCustomConfig().getCustomConfigs().get("provider.password"), "provider-secret");
+    assertEquals(restored.getCustomConfig().getCustomConfigs().get("provider.password"), "replacement-secret");
+    assertEquals(restored.getIndexingConfig().getStreamConfigs().get("stream.kafka.decoder.prop.password"),
+        "decoder-secret");
   }
 
   @Test
