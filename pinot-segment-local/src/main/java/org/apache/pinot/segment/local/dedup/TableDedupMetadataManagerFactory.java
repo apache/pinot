@@ -55,8 +55,9 @@ public class TableDedupMetadataManagerFactory {
       LOGGER.info("Creating TableDedupMetadataManager with class: {} for table: {}", metadataManagerClass,
           tableNameWithType);
       try {
-        metadataManager =
-            (TableDedupMetadataManager) Class.forName(metadataManagerClass).getConstructor().newInstance();
+        metadataManager = Class.forName(metadataManagerClass, false,
+                TableDedupMetadataManagerFactory.class.getClassLoader())
+            .asSubclass(TableDedupMetadataManager.class).getConstructor().newInstance();
       } catch (Exception e) {
         throw new RuntimeException(
             String.format("Caught exception while constructing TableDedupMetadataManager with class: %s for table: %s",

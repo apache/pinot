@@ -54,8 +54,9 @@ public class TableUpsertMetadataManagerFactory {
       LOGGER.info("Creating TableUpsertMetadataManager with class: {} for table: {}", metadataManagerClass,
           tableNameWithType);
       try {
-        metadataManager =
-            (TableUpsertMetadataManager) Class.forName(metadataManagerClass).getConstructor().newInstance();
+        metadataManager = Class.forName(metadataManagerClass, false,
+                TableUpsertMetadataManagerFactory.class.getClassLoader())
+            .asSubclass(TableUpsertMetadataManager.class).getConstructor().newInstance();
       } catch (Exception e) {
         throw new RuntimeException(
             String.format("Caught exception while constructing TableUpsertMetadataManager with class: %s for table: %s",

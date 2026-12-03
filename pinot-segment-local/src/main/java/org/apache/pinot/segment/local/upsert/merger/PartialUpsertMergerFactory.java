@@ -34,8 +34,8 @@ public class PartialUpsertMergerFactory {
     // If a custom implementation is provided in config, initialize an implementation and return.
     if (StringUtils.isNotBlank(customMergerClassName)) {
       try {
-        Class<?> partialUpsertMergerClass = Class.forName(customMergerClassName);
-        return (PartialUpsertMerger) partialUpsertMergerClass.getConstructor(List.class, List.class, UpsertConfig.class)
+        return Class.forName(customMergerClassName, false, PartialUpsertMergerFactory.class.getClassLoader())
+            .asSubclass(PartialUpsertMerger.class).getConstructor(List.class, List.class, UpsertConfig.class)
             .newInstance(primaryKeyColumns, comparisonColumns, upsertConfig);
       } catch (Exception e) {
         throw new RuntimeException(

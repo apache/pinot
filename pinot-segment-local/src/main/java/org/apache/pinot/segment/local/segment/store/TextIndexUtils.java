@@ -382,7 +382,7 @@ public class TextIndexUtils {
     }
 
     // Initialize the custom analyzer class with custom analyzer args
-    Class<?> luceneAnalyzerClass = Class.forName(luceneAnalyzerClassName);
+    Class<?> luceneAnalyzerClass = Class.forName(luceneAnalyzerClassName, false, TextIndexUtils.class.getClassLoader());
     if (!Analyzer.class.isAssignableFrom(luceneAnalyzerClass)) {
       String exceptionMessage = "Custom analyzer must be a child of " + Analyzer.class.getCanonicalName();
       LOGGER.error(exceptionMessage);
@@ -428,7 +428,7 @@ public class TextIndexUtils {
         case "java.lang.Character.TYPE":
           return Character.TYPE;
         default:
-          return Class.forName(valueTypeString);
+          return Class.forName(valueTypeString, false, TextIndexUtils.class.getClassLoader());
       }
     } catch (ClassNotFoundException ex) {
       LOGGER.error("Analyzer argument class type not found: " + valueTypeString);
@@ -506,7 +506,7 @@ public class TextIndexUtils {
       String queryParserClassName)
       throws ReflectiveOperationException {
     // Fail-fast if the query parser is specified class is not QueryParseBase class
-    Class<?> queryParserClass = Class.forName(queryParserClassName);
+    Class<?> queryParserClass = Class.forName(queryParserClassName, false, TextIndexUtils.class.getClassLoader());
     if (queryParserClass == QueryParser.class) {
       queryParserClass = BoundedRegexpQueryParser.class;
     } else if (queryParserClass == ComplexPhraseQueryParser.class) {

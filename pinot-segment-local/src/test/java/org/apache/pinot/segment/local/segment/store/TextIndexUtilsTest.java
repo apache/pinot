@@ -30,10 +30,33 @@ import org.apache.pinot.spi.utils.JsonUtils;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.expectThrows;
 
 
 public class TextIndexUtilsTest {
   private static final File TEMP_DIR = new File(FileUtils.getTempDirectory(), "TextIndexUtilsTest");
+  private static boolean _unrelatedTypeInitialized;
+
+  @Test
+  public void testTextIndexClassValidationDoesNotInitializeUnrelatedTypes()
+      throws Exception {
+    String className = UnrelatedType.class.getName();
+    assertEquals(TextIndexUtils.parseSupportedTypes(className), UnrelatedType.class);
+    assertFalse(_unrelatedTypeInitialized);
+    TextIndexConfig config = new TextIndexConfigBuilder().withLuceneAnalyzerClass(className).build();
+    expectThrows(ReflectiveOperationException.class, () -> TextIndexUtils.getAnalyzer(config));
+    assertFalse(_unrelatedTypeInitialized);
+    expectThrows(ReflectiveOperationException.class,
+        () -> TextIndexUtils.getQueryParserWithStringAndAnalyzerTypeConstructor(className));
+    assertFalse(_unrelatedTypeInitialized);
+  }
+
+  private static class UnrelatedType {
+    static {
+      _unrelatedTypeInitialized = true;
+    }
+  }
 
   @Test
   public void testRoundTripProperties()
