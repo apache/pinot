@@ -61,9 +61,9 @@ public class PurgeTaskExecutor extends BaseSingleSegmentConversionExecutor {
         recordModifierFactory != null ? recordModifierFactory.getRecordModifier(rawTableName) : null;
 
     _eventObserver.notifyProgress(pinotTaskConfig, "Purging segment: " + indexDir);
-    // The purger keeps the stream start/end offsets recorded in the segment. A segment rebuilt before the offsets were
-    // carried over no longer has them, so also let it fall back to the ones kept in the segment ZK metadata. They are
-    // only looked up when the purger needs them, which leaves a segment with nothing to purge without a ZK read.
+    // The purged segment keeps the stream start/end offsets kept in the segment ZK metadata, or the ones recorded in
+    // the segment when there are none, see getStreamOffsets(). The purger only asks for them when it rebuilds the
+    // segment, which leaves a segment with nothing to purge without a ZK read.
     SegmentPurger segmentPurger =
         new SegmentPurger(indexDir, workingDir, tableConfig, schema, recordPurger, recordModifier, null,
             () -> getStreamOffsetsFromZK(tableNameWithType, segmentName));
