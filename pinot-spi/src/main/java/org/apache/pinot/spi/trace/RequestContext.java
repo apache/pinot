@@ -20,6 +20,8 @@ package org.apache.pinot.spi.trace;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import javax.annotation.Nullable;
 import org.apache.pinot.spi.exception.QueryErrorCode;
 
 
@@ -105,6 +107,16 @@ public interface RequestContext {
   String getTableName();
 
   List<String> getTableNames();
+
+  /// Records dimension tables verified by the broker for this request.
+  default void addAuthorizedLookupTables(Set<String> tableNames) {
+  }
+
+  /// Returns the dimension tables to reauthorize when serving a stored result, or null if they were not tracked.
+  @Nullable
+  default Set<String> getAuthorizedLookupTables() {
+    return null;
+  }
 
   long getProcessingTimeMillis();
 

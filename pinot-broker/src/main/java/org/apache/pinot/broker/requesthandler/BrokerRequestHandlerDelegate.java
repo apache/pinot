@@ -22,6 +22,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.concurrent.Executor;
 import javax.annotation.Nullable;
 import javax.ws.rs.core.HttpHeaders;
@@ -146,7 +147,8 @@ public class BrokerRequestHandlerDelegate implements BrokerRequestHandler {
         requestContext, httpHeaders);
 
     if (response.getExceptionsSize() == 0 && QueryOptionsUtils.isGetCursor(sqlNodeAndOptions.getOptions())) {
-      response = getCursorResponse(QueryOptionsUtils.getCursorNumRows(sqlNodeAndOptions.getOptions()), response);
+      response = getCursorResponse(QueryOptionsUtils.getCursorNumRows(sqlNodeAndOptions.getOptions()), response,
+          requestContext);
     }
     return response;
   }
@@ -216,14 +218,18 @@ public class BrokerRequestHandlerDelegate implements BrokerRequestHandler {
     return _singleStageBrokerRequestHandler.getRequestIdByClientId(clientQueryId);
   }
 
-  private CursorResponse getCursorResponse(Integer numRows, BrokerResponse response)
+  private CursorResponse getCursorResponse(Integer numRows, BrokerResponse response, RequestContext requestContext)
       throws Exception {
     if (numRows == null) {
       throw new RuntimeException(
           "numRows not specified when requesting a cursor for request id: " + response.getRequestId());
     }
+    Set<String> authorizedLookupTables = requestContext.getAuthorizedLookupTables();
+    if (authorizedLookupTables == null) {
+      throw QueryErrorCode.QUERY_VALIDATION.asException("Cursor authorization scope is unavailable");
+    }
     long cursorStoreStartTimeMs = System.currentTimeMillis();
-    _responseStore.storeResponse(response);
+    _responseStore.storeResponse(response, authorizedLookupTables);
     long cursorStoreTimeMs = System.currentTimeMillis() - cursorStoreStartTimeMs;
     CursorResponse cursorResponse = _responseStore.handleCursorRequest(response.getRequestId(), 0, numRows);
     cursorResponse.setCursorResultWriteTimeMs(cursorStoreTimeMs);

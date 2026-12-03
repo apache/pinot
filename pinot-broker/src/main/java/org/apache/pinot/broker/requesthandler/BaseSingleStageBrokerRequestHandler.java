@@ -1494,6 +1494,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
         }
       }
     }
+    requestContext.addAuthorizedLookupTables(lookupTableNames);
   }
 
   private void authorizeRewrittenLookups(BrokerRequest[] requests, Set<String> authorizedLookupTableNames,

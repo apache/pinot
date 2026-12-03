@@ -20,6 +20,8 @@ package org.apache.pinot.common.cursors;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
+import javax.annotation.Nullable;
 import org.apache.pinot.common.metrics.BrokerMeter;
 import org.apache.pinot.common.metrics.BrokerMetrics;
 import org.apache.pinot.common.response.BrokerResponse;
@@ -119,9 +121,16 @@ public abstract class AbstractResponseStore implements ResponseStore {
   /// @throws Exception Thrown if there is any error while storing the response.
   public void storeResponse(BrokerResponse response)
       throws Exception {
+    storeResponse(response, null);
+  }
+
+  /// Stores the verified lookup scope together with the response metadata.
+  public void storeResponse(BrokerResponse response, @Nullable Set<String> authorizedLookupTables)
+      throws Exception {
     String requestId = response.getRequestId();
 
-    CursorResponse cursorResponse = new CursorResponseNative(response);
+    CursorResponseNative cursorResponse = new CursorResponseNative(response);
+    cursorResponse.setAuthorizedLookupTables(authorizedLookupTables);
 
     long submissionTimeMs = System.currentTimeMillis();
     // Initialize all CursorResponse specific metadata

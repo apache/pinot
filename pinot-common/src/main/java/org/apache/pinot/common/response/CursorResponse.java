@@ -18,7 +18,17 @@
  */
 package org.apache.pinot.common.response;
 
+import java.util.Set;
+import javax.annotation.Nullable;
+
+
 public interface CursorResponse extends BrokerResponse {
+
+  /// Returns the lookup dependencies persisted on creation, or null for cursors without verified lookup scope.
+  @Nullable
+  default Set<String> getAuthorizedLookupTables() {
+    return null;
+  }
 
   void setBrokerHost(String brokerHost);
 
