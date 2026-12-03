@@ -24,6 +24,7 @@ import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardOpenOption;
@@ -156,24 +157,43 @@ public class FileUtils {
   /// Makes a whole directory tree durable: syncs every file, then every directory bottom-up, so each directory is
   /// synced after the entries it contains.
   ///
-  /// Not thread-safe with respect to concurrent modification of the tree; callers must ensure the tree is not being
-  /// written while it is synced.
+  /// An entry that disappears after its directory was listed (e.g. a file renamed or deleted by a concurrent writer,
+  /// such as an upsert validDocIds snapshot) has nothing left to sync and is skipped. A missing root still fails.
   /// @param dir the root of the tree to sync
   /// @throws IOException if any file cannot be synced or the tree cannot be walked; the walk stops at the first failure
   public static void syncDirectoryRecursively(File dir)
       throws IOException {
-    Files.walkFileTree(dir.toPath(), new SimpleFileVisitor<>() {
+    Path root = dir.toPath();
+    Files.walkFileTree(root, new SimpleFileVisitor<>() {
       @Override
       public FileVisitResult visitFile(Path file, BasicFileAttributes attrs)
           throws IOException {
-        syncFile(file.toFile());
+        try {
+          syncFile(file.toFile());
+        } catch (NoSuchFileException e) {
+          // Removed after its directory was listed: nothing to sync
+        }
         return FileVisitResult.CONTINUE;
+      }
+
+      @Override
+      public FileVisitResult visitFileFailed(Path file, IOException exc)
+          throws IOException {
+        if (exc instanceof NoSuchFileException && !file.equals(root)) {
+          // Removed after its directory was listed: nothing to sync
+          return FileVisitResult.CONTINUE;
+        }
+        throw exc;
       }
 
       @Override
       public FileVisitResult postVisitDirectory(Path directory, @Nullable IOException exc)
           throws IOException {
         if (exc != null) {
+          if (exc instanceof NoSuchFileException && !directory.equals(root)) {
+            // Removed while it was being walked: nothing to sync
+            return FileVisitResult.CONTINUE;
+          }
           throw exc;
         }
         syncDirectory(directory.toFile());
