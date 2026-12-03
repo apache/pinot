@@ -38,6 +38,7 @@ import org.apache.kafka.common.config.SslConfigs;
 import org.apache.kafka.common.config.types.Password;
 import org.apache.kafka.common.errors.SerializationException;
 import org.apache.kafka.common.security.ssl.DefaultSslEngineFactory;
+import org.apache.pinot.plugin.inputformat.confluent.SchemaRegistryFailureHandler;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.data.readers.RecordExtractor;
 import org.apache.pinot.spi.plugin.PluginManager;
@@ -59,6 +60,7 @@ public class KafkaConfluentSchemaRegistryProtoBufMessageDecoder implements Strea
   private KafkaProtobufDeserializer<Message> _deserializer;
   private RecordExtractor<Message> _protoBufRecordExtractor;
   private String _topicName;
+  private SchemaRegistryFailureHandler _failureHandler;
   @Nullable
   private final Consumer<Message> _onMessage;
 
@@ -118,6 +120,7 @@ public class KafkaConfluentSchemaRegistryProtoBufMessageDecoder implements Strea
     _deserializer = new KafkaProtobufDeserializer<>(schemaRegistryClient);
     Preconditions.checkNotNull(topicName, "Topic must be provided");
     _topicName = topicName;
+    _failureHandler = new SchemaRegistryFailureHandler(schemaRegistryUrl, topicName, props);
     _protoBufRecordExtractor = PluginManager.get().createInstance(ProtoBufRecordExtractor.class.getName());
     _protoBufRecordExtractor.init(fieldsToRead, null);
   }
@@ -127,12 +130,13 @@ public class KafkaConfluentSchemaRegistryProtoBufMessageDecoder implements Strea
   public GenericRow decode(byte[] payload, GenericRow destination) {
     try {
       Message protoMessage = _deserializer.deserialize(_topicName, payload);
+      _failureHandler.onDecoded(payload);
       if (_onMessage != null) {
         _onMessage.accept(protoMessage);
       }
       return _protoBufRecordExtractor.extract(protoMessage, destination);
     } catch (RuntimeException e) {
-      ignoreOrRethrowException(e);
+      ignoreOrRethrowException(e, payload);
       return null;
     }
   }
@@ -147,16 +151,18 @@ public class KafkaConfluentSchemaRegistryProtoBufMessageDecoder implements Strea
   }
 
   /// This method handles specific serialisation exceptions. If the exception cannot be ignored the method
-  /// re-throws the exception.
+  /// re-throws it, as a retriable decode failure when the message can decode later (see
+  /// [SchemaRegistryFailureHandler]).
   ///
   /// @param e exception to handle
-  private void ignoreOrRethrowException(RuntimeException e) {
+  /// @param payload the message that failed to decode
+  private void ignoreOrRethrowException(RuntimeException e, byte[] payload) {
     if (isUnknownMagicByte(e) || isUnknownMagicByte(e.getCause())) {
       // Do nothing, the message is not an ProtoBuf message and can't be decoded
       LOGGER.error("Caught exception while decoding row in topic {}, discarding row", _topicName, e);
       return;
     }
-    throw e;
+    throw _failureHandler.onFailure(e, payload);
   }
 
   private boolean isUnknownMagicByte(Throwable e) {
