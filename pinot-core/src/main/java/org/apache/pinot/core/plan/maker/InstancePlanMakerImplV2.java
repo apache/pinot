@@ -78,6 +78,7 @@ import org.apache.pinot.spi.query.QueryThreadContext;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 import org.apache.pinot.spi.utils.CommonConstants.Server;
 import org.apache.pinot.spi.utils.CommonConstants.Server.AndRestrictionPushdownMode;
+import org.apache.pinot.spi.utils.CommonConstants.Server.ExpressionDictFilterMode;
 import org.apache.pinot.spi.utils.CommonConstants.Server.SortedSelectionMergeMode;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.slf4j.Logger;
@@ -112,6 +113,8 @@ public class InstancePlanMakerImplV2 implements PlanMaker {
   // Server-wide defaults for the streaming selection ORDER BY merge; the query options override them
   private double _sortedSelectionMergeAutoMinSortedRatio = Server.DEFAULT_SORTED_SELECTION_MERGE_AUTO_MIN_SORTED_RATIO;
   private int _sortedSelectionMergeBlockSize = Server.DEFAULT_SORTED_SELECTION_MERGE_BLOCK_SIZE;
+  // Server-wide default for the dictionary evaluation of filter expressions; the query option overrides it
+  private int _expressionDictSizeThreshold = Server.DEFAULT_EXPRESSION_DICT_SIZE_THRESHOLD;
 
   @Override
   public void init(PinotConfiguration queryExecutorConfig) {
@@ -156,13 +159,17 @@ public class InstancePlanMakerImplV2 implements PlanMaker {
         Server.DEFAULT_SORTED_SELECTION_MERGE_BLOCK_SIZE);
     Preconditions.checkState(_sortedSelectionMergeBlockSize > 0,
         "Invalid configuration: sortedSelectionMergeBlockSize: %s must be positive", _sortedSelectionMergeBlockSize);
+    _expressionDictSizeThreshold = queryExecutorConfig.getProperty(Server.EXPRESSION_DICT_SIZE_THRESHOLD,
+        Server.DEFAULT_EXPRESSION_DICT_SIZE_THRESHOLD);
+    Preconditions.checkState(_expressionDictSizeThreshold >= 0,
+        "Invalid configuration: expressionDictSizeThreshold: %s must not be negative", _expressionDictSizeThreshold);
     LOGGER.info("Initialized plan maker with maxExecutionThreads: {}, defaultExecutionThreads: {}, "
             + "maxInitialResultHolderCapacity: {}, numGroupsLimit: {}, minSegmentGroupTrimSize: {}, "
             + "minServerGroupTrimSize: {}, groupByTrimThreshold: {}, sortedSelectionMergeAutoMinSortedRatio: {}, "
-            + "sortedSelectionMergeBlockSize: {}",
+            + "sortedSelectionMergeBlockSize: {}, expressionDictSizeThreshold: {}",
         _maxExecutionThreads, _defaultExecutionThreads, _maxInitialResultHolderCapacity, _numGroupsLimit,
         _minSegmentGroupTrimSize, _minServerGroupTrimSize, _groupByTrimThreshold,
-        _sortedSelectionMergeAutoMinSortedRatio, _sortedSelectionMergeBlockSize);
+        _sortedSelectionMergeAutoMinSortedRatio, _sortedSelectionMergeBlockSize, _expressionDictSizeThreshold);
   }
 
   @VisibleForTesting
@@ -382,6 +389,15 @@ public class InstancePlanMakerImplV2 implements PlanMaker {
     optimizeRowFilter(queryContext);
 
     queryContext.setSkipIndexes(QueryOptionsUtils.getSkipIndexes(queryOptions));
+
+    // Set the dictionary evaluation of filter expressions
+    Integer expressionDictSizeThreshold = QueryOptionsUtils.getExpressionDictSizeThreshold(queryOptions);
+    queryContext.setExpressionDictSizeThreshold(
+        expressionDictSizeThreshold != null ? expressionDictSizeThreshold : _expressionDictSizeThreshold);
+    ExpressionDictFilterMode expressionDictFilterMode = QueryOptionsUtils.getExpressionDictFilterMode(queryOptions);
+    if (expressionDictFilterMode != null) {
+      queryContext.setExpressionDictFilterMode(expressionDictFilterMode);
+    }
 
     // Set maxExecutionThreads
     // Resolution order:

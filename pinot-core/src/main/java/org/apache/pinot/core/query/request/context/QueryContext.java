@@ -50,6 +50,7 @@ import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.CommonConstants.Server;
+import org.apache.pinot.spi.utils.CommonConstants.Server.ExpressionDictFilterMode;
 import org.apache.pinot.spi.utils.CommonConstants.Server.SortedSelectionMergeMode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -176,6 +177,10 @@ public class QueryContext implements QueryScopedCache {
       Server.DEFAULT_SORTED_SELECTION_MERGE_AUTO_MIN_SORTED_RATIO;
   /// Output block size (rows) for the streaming selection ORDER BY combine
   private int _sortedSelectionMergeBlockSize = Server.DEFAULT_SORTED_SELECTION_MERGE_BLOCK_SIZE;
+  /// Largest dictionary on which a filter expression is evaluated once per dictionary value; 0 turns it off
+  private int _expressionDictSizeThreshold = Server.DEFAULT_EXPRESSION_DICT_SIZE_THRESHOLD;
+  /// How a filter expression on one dictionary-encoded column is evaluated
+  private ExpressionDictFilterMode _expressionDictFilterMode = ExpressionDictFilterMode.AUTO;
   // Guards the one-time warning in isSortedSelectionMergeEnabled() so that an unresolved AUTO does not log once per
   // segment/combine call for the same query.
   private volatile boolean _unresolvedSortedSelectionMergeModeWarned;
@@ -815,6 +820,22 @@ public class QueryContext implements QueryScopedCache {
 
   public void setSortedSelectionMergeBlockSize(int sortedSelectionMergeBlockSize) {
     _sortedSelectionMergeBlockSize = sortedSelectionMergeBlockSize;
+  }
+
+  public int getExpressionDictSizeThreshold() {
+    return _expressionDictSizeThreshold;
+  }
+
+  public void setExpressionDictSizeThreshold(int expressionDictSizeThreshold) {
+    _expressionDictSizeThreshold = expressionDictSizeThreshold;
+  }
+
+  public ExpressionDictFilterMode getExpressionDictFilterMode() {
+    return _expressionDictFilterMode;
+  }
+
+  public void setExpressionDictFilterMode(ExpressionDictFilterMode expressionDictFilterMode) {
+    _expressionDictFilterMode = expressionDictFilterMode;
   }
 
   public boolean isNullHandlingEnabled() {
