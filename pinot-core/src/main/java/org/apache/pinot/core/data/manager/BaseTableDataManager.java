@@ -1649,7 +1649,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
     try {
       // If an exception is thrown when untarring, it means the tar file is broken or not found after the retry. Thus,
       // there's no need to retry again.
-      File untarredSegmentDir = TarCompressionUtils.untarDurably(segmentTarFile, untarDir).get(0);
+      File untarredSegmentDir = TarCompressionUtils.untar(segmentTarFile, untarDir).get(0);
       _logger.info("Untarred segment: {} into: {}", segmentName, untarredSegmentDir);
       return untarredSegmentDir;
     } catch (Exception e) {
@@ -1675,8 +1675,9 @@ public abstract class BaseTableDataManager implements TableDataManager {
       _serverMetrics.addMeteredTableValue(_tableNameWithType, ServerMeter.SEGMENT_DIR_MOVEMENT_FAILURES, 1);
       throw e;
     }
-    // Every download ends here. The untar synced the file contents, but not the directory entries it created nor the
-    // segment's entry in the data dir after the move, so make the downloaded segment durable before it is loaded.
+    // Every download ends here. The untar wrote the files without syncing them, and the move only renamed them (the
+    // temp dir is under the table data dir), so make the downloaded segment durable before it is loaded: every file,
+    // every directory the untar created, and the segment's entry in the data dir.
     try {
       org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(indexDir);
       org.apache.pinot.common.utils.FileUtils.syncDirectory(indexDir.getParentFile());
@@ -1750,11 +1751,10 @@ public abstract class BaseTableDataManager implements TableDataManager {
         "Failed to rename index directory: %s to segment backup directory: %s", indexDir, segmentBackupDir);
   }
 
-  /// Syncs the directory a just-loaded segment was loaded from to durable storage, after this server downloaded, copied
-  /// or rewrote it (download, reload, preprocessing, a move to another tier): every file, every directory bottom-up,
-  /// and the segment directory's own entry in its parent. The loaded directory is used rather than the original path
-  /// because a tier-aware loader may have moved the segment. Must be called before the segment is registered, so no
-  /// other thread writes into the directory while it is walked. Segments without a local directory are skipped.
+  /// Syncs the directory a reloaded segment was loaded from to durable storage before its backup is removed: every
+  /// file, every directory bottom-up, and the segment directory's own entry in its parent. The reload may have copied,
+  /// downloaded or rewritten it. The loaded directory is used rather than the original path because a tier-aware
+  /// loader may have moved the segment. Segments without a local directory are skipped.
   private static void syncLoadedSegmentDirectory(ImmutableSegment segment)
       throws IOException {
     File loadedDir = segment.getSegmentMetadata().getIndexDir();

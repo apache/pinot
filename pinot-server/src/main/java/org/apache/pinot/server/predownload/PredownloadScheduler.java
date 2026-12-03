@@ -503,9 +503,9 @@ public class PredownloadScheduler {
     }
   }
 
-  /// The untar synced each file's contents, but not the directory entries it created nor the segment's entry in the
-  /// data dir after the move. When the server starts, it loads a predownloaded segment as an existing local copy
-  /// without syncing it, so make it durable here.
+  /// The untar wrote the segment's files without syncing them, and the move only renamed them. When the server starts,
+  /// it loads a predownloaded segment as an existing local copy without syncing it, so make it durable here: every
+  /// file, every directory, and the segment's entry in the data dir.
   private static void syncMovedSegment(File indexDir)
       throws IOException {
     try {
@@ -527,7 +527,7 @@ public class PredownloadScheduler {
     try {
       // If an exception is thrown when untarring, it means the tar file is broken
       // or not found after the retry. Thus, there's no need to retry again.
-      File untaredSegDir = TarCompressionUtils.untarDurably(tarFile, untarDir).get(0);
+      File untaredSegDir = TarCompressionUtils.untar(tarFile, untarDir).get(0);
       LOGGER.info("Uncompressed tar file: {} into target dir: {}", tarFile, untarDir);
       // Replace the existing index directory.
       File indexDir =
