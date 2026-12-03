@@ -345,7 +345,8 @@ public class StatelessRealtimeSegmentWriter implements Closeable {
                 _realtimeSegment.index(transformedRow, metadata);
               }
             } else {
-              _logger.warn("Failed to decode message at offset {}: {}", _currentOffset, decodedResult.getException());
+              _logger.warn("Dropped the message at offset: {} of partition: {} that failed to decode: {}",
+                  metadata.getOffset(), _partitionGroupId, decodedResult.getException().toString());
             }
             currentMessageFetchOffset = metadata.getNextOffset();
           }
