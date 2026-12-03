@@ -31,9 +31,12 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Arrays;
 import java.util.Locale;
 import javax.annotation.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 
 public class FileUtils {
+  private static final Logger LOGGER = LoggerFactory.getLogger(FileUtils.class);
   private static final boolean IS_WINDOWS =
       System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows");
 
@@ -133,17 +136,19 @@ public class FileUtils {
   /// it survive a crash.
   ///
   /// Syncing a file makes its contents durable but not its name; the name lives in the parent directory. Java has no
-  /// dedicated API for this, so the directory is opened read-only and forced. Windows does not allow opening a
-  /// directory this way, and NTFS journals directory changes, so failures there are ignored.
+  /// dedicated API for this, so the directory is opened read-only and forced.
+  ///
+  /// A failure is logged and otherwise ignored, as Lucene and PostgreSQL do: some filesystems (e.g. network and FUSE
+  /// mounts) don't support fsync on a directory, and a failed directory sync only risks an entry not surviving a crash,
+  /// not the contents of the files, which [#syncFile] makes durable and still fails on. Windows does not allow opening
+  /// a directory this way at all, and NTFS journals directory changes, so failures there are not logged.
   /// @param dir the directory to sync
-  /// @throws IOException if the directory cannot be synced on a platform that supports directory sync
-  public static void syncDirectory(File dir)
-      throws IOException {
+  public static void syncDirectory(File dir) {
     try (FileChannel channel = FileChannel.open(dir.toPath(), StandardOpenOption.READ)) {
       channel.force(true);
     } catch (IOException e) {
       if (!IS_WINDOWS) {
-        throw new IOException("Failed to fsync directory: " + dir, e);
+        LOGGER.warn("Failed to fsync directory: {}, continuing", dir, e);
       }
     }
   }
@@ -154,7 +159,7 @@ public class FileUtils {
   /// Not thread-safe with respect to concurrent modification of the tree; callers must ensure the tree is not being
   /// written while it is synced.
   /// @param dir the root of the tree to sync
-  /// @throws IOException if any file or directory cannot be synced; the walk stops at the first failure
+  /// @throws IOException if any file cannot be synced or the tree cannot be walked; the walk stops at the first failure
   public static void syncDirectoryRecursively(File dir)
       throws IOException {
     Files.walkFileTree(dir.toPath(), new SimpleFileVisitor<>() {

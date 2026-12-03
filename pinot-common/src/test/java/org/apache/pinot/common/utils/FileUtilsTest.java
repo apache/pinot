@@ -22,7 +22,6 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Locale;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
@@ -31,9 +30,6 @@ import static org.testng.Assert.fail;
 
 
 public class FileUtilsTest {
-  private static final boolean IS_WINDOWS =
-      System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows");
-
   @Test
   public void testSyncFile()
       throws IOException {
@@ -60,18 +56,10 @@ public class FileUtilsTest {
   }
 
   @Test
-  public void testSyncDirectoryMissing() {
-    if (IS_WINDOWS) {
-      // Directory sync failures are ignored on Windows.
-      return;
-    }
+  public void testSyncDirectoryFailureIsNotFatal() {
+    // A directory that can't be synced (here, because it doesn't exist) is logged and skipped, not thrown.
     File missing = new File(System.getProperty("java.io.tmpdir"), "FileUtilsTest-missing-" + System.nanoTime());
-    try {
-      FileUtils.syncDirectory(missing);
-      fail("Expected IOException for a missing directory");
-    } catch (IOException e) {
-      // Expected
-    }
+    FileUtils.syncDirectory(missing);
   }
 
   @Test
