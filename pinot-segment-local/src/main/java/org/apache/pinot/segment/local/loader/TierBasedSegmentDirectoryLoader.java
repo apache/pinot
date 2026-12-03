@@ -96,15 +96,8 @@ public class TierBasedSegmentDirectoryLoader implements SegmentDirectoryLoader {
       FileUtils.moveDirectory(srcDir, destDir);
       // Across filesystems the move copies the segment and deletes the source, leaving the copy as the only local one.
       // Make it durable (files, directories and its entry on the target tier) before it is loaded and served.
-      try {
-        org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(destDir);
-        org.apache.pinot.common.utils.FileUtils.syncDirectory(destDir.getParentFile());
-      } catch (IOException e) {
-        // The copy failed to sync, so it can't be trusted, but its CRC still matches ZK and a later load would use it
-        // as is. Delete it so the segment is downloaded again.
-        FileUtils.deleteQuietly(destDir);
-        throw e;
-      }
+      org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(destDir);
+      org.apache.pinot.common.utils.FileUtils.syncDirectory(destDir.getParentFile());
     }
     SegmentDirectory segmentDirectory;
     if (!destDir.exists()) {

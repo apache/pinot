@@ -552,10 +552,12 @@ public abstract class BaseTableDataManager implements TableDataManager {
     try {
       syncLoadedSegmentDirectory(immutableSegment);
     } catch (Exception e) {
+      // Loading may have moved the segment (e.g. to another tier), so delete the directory that was synced.
+      File loadedDir = immutableSegment.getSegmentMetadata().getIndexDir();
       immutableSegment.destroy();
-      // The copy failed to sync, so it can't be trusted, but its CRC still matches ZK and a later load would use it as
-      // an existing copy without syncing it. Delete it so the next attempt downloads the segment again.
-      FileUtils.deleteQuietly(indexDir);
+      // The just-downloaded copy failed to sync, so it can't be trusted, but its CRC still matches ZK and a later load
+      // would use it as an existing copy without syncing it. Delete it; it can be downloaded again.
+      FileUtils.deleteQuietly(loadedDir != null ? loadedDir : indexDir);
       throw e;
     }
     addSegment(immutableSegment, zkMetadata);
@@ -1867,9 +1869,6 @@ public abstract class BaseTableDataManager implements TableDataManager {
           syncLoadedSegmentDirectory(segment);
         } catch (Exception e) {
           segment.destroy();
-          // The copy failed to sync, so it can't be trusted, but it has already been reprocessed and its CRC still
-          // matches ZK, so a later load would use it as is. Delete it so the segment is downloaded again.
-          FileUtils.deleteQuietly(indexDir);
           throw e;
         }
       }

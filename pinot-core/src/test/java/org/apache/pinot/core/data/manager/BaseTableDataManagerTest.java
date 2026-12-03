@@ -1432,7 +1432,7 @@ public class BaseTableDataManagerTest {
   }
 
   @Test
-  public void testAddSegmentAddIndexSyncFailureDeletesReprocessedSegment()
+  public void testAddSegmentAddIndexSyncFailureKeepsLocalCopy()
       throws Exception {
     File indexDir = createSegment(SegmentVersion.v3, 5);
     long crc = getCRC(indexDir);
@@ -1455,11 +1455,12 @@ public class BaseTableDataManagerTest {
       assertFalse(tableDataManager.tryLoadExistingSegment(zkMetadata, indexLoadingConfig));
     }
     assertEquals(tableDataManager.getNumSegments(), 0);
-    assertFalse(indexDir.exists());
+    // The server already had this copy and it may be the only one, so it is kept for the download to replace.
+    assertEquals(new SegmentMetadataImpl(indexDir).getTotalDocs(), 5);
   }
 
   @Test
-  public void testAddSegmentMovedToNewTierSyncFailureDeletesDestination()
+  public void testAddSegmentMovedToNewTierSyncFailureKeepsMovedCopy()
       throws Exception {
     File indexDir = createSegment(SegmentVersion.v3, 5);
     long crc = getCRC(indexDir);
@@ -1481,9 +1482,10 @@ public class BaseTableDataManagerTest {
           createTierIndexLoadingConfig(TIER_TABLE_CONFIG)));
     }
     assertEquals(tableDataManager.getNumSegments(), 0);
-    // The move removed the original, and the moved copy that failed to sync is removed too.
+    // The server already had this copy and it may be the only one, so the moved copy is kept for the download to
+    // replace.
     assertFalse(indexDir.exists());
-    assertFalse(tierDataDir.exists());
+    assertEquals(new SegmentMetadataImpl(tierDataDir).getTotalDocs(), 5);
   }
 
   @Test
@@ -1529,6 +1531,31 @@ public class BaseTableDataManagerTest {
     // The copy that failed to sync is neither served nor left behind for a later load to use as an existing copy.
     assertEquals(tableDataManager.getNumSegments(), 0);
     assertFalse(dataDir.exists());
+  }
+
+  @Test
+  public void testDownloadAndLoadSegmentMovedToTierSyncFailureDeletesMovedCopy()
+      throws Exception {
+    SegmentZKMetadata zkMetadata = createRawSegment(SegmentVersion.v3, 5);
+    zkMetadata.setTier(TIER_NAME);
+    BaseTableDataManager tableDataManager = createTableManager();
+    File defaultDataDir = tableDataManager.getSegmentDataDir(SEGMENT_NAME);
+    File tierDataDir = tableDataManager.getSegmentDataDir(SEGMENT_NAME, TIER_NAME, TIER_TABLE_CONFIG);
+
+    try (MockedStatic<org.apache.pinot.common.utils.FileUtils> fileUtils =
+        mockStatic(org.apache.pinot.common.utils.FileUtils.class, CALLS_REAL_METHODS)) {
+      // Loading moves the downloaded segment to the tier and syncs it there; the sync after loading then fails.
+      fileUtils.when(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(tierDataDir))
+          .thenCallRealMethod()
+          .thenThrow(new IOException("sync failed"));
+      IOException e = expectThrows(IOException.class,
+          () -> tableDataManager.downloadAndLoadSegment(zkMetadata, createTierIndexLoadingConfig(TIER_TABLE_CONFIG)));
+      assertEquals(e.getMessage(), "sync failed");
+    }
+    // The directory that failed to sync is the one on the tier, and that's the one deleted.
+    assertEquals(tableDataManager.getNumSegments(), 0);
+    assertFalse(tierDataDir.exists());
+    assertFalse(defaultDataDir.exists());
   }
 
   @Test
