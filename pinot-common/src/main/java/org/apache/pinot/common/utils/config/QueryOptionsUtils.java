@@ -40,6 +40,7 @@ import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 import org.apache.pinot.spi.utils.CommonConstants.MultiStageQueryRunner.JoinOverFlowMode;
 import org.apache.pinot.spi.utils.CommonConstants.MultiStageQueryRunner.WindowOverFlowMode;
 import org.apache.pinot.spi.utils.CommonConstants.Server.AndRestrictionPushdownMode;
+import org.apache.pinot.spi.utils.CommonConstants.Server.ExpressionDictFilterMode;
 import org.apache.pinot.spi.utils.CommonConstants.Server.SortedSelectionMergeMode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -1040,6 +1041,31 @@ public class QueryOptionsUtils {
   public static Integer getRegexDictSizeThreshold(Map<String, String> queryOptions) {
     String regexDictSizeThreshold = queryOptions.get(QueryOptionKey.REGEX_DICT_SIZE_THRESHOLD);
     return uncheckedParseInt(QueryOptionKey.REGEX_DICT_SIZE_THRESHOLD, regexDictSizeThreshold);
+  }
+
+  /// Returns the largest dictionary on which a filter expression is evaluated once per dictionary value, or null if
+  /// not set. See [QueryOptionKey#EXPRESSION_DICT_SIZE_THRESHOLD].
+  @Nullable
+  public static Integer getExpressionDictSizeThreshold(Map<String, String> queryOptions) {
+    return checkedParseIntNonNegative(QueryOptionKey.EXPRESSION_DICT_SIZE_THRESHOLD,
+        queryOptions.get(QueryOptionKey.EXPRESSION_DICT_SIZE_THRESHOLD));
+  }
+
+  /// Returns the forced evaluation mode of filter expressions on one dictionary-encoded column, or null if not set.
+  /// See [QueryOptionKey#EXPRESSION_DICT_FILTER_MODE].
+  @Nullable
+  public static ExpressionDictFilterMode getExpressionDictFilterMode(Map<String, String> queryOptions) {
+    String value = queryOptions.get(QueryOptionKey.EXPRESSION_DICT_FILTER_MODE);
+    if (value == null) {
+      return null;
+    }
+    try {
+      return ExpressionDictFilterMode.valueOf(value.trim().toUpperCase());
+    } catch (IllegalArgumentException e) {
+      throw new IllegalArgumentException(
+          String.format("%s must be one of %s, got: %s", QueryOptionKey.EXPRESSION_DICT_FILTER_MODE,
+              Arrays.toString(ExpressionDictFilterMode.values()), value));
+    }
   }
 
   // --- Vector search query option accessors ---

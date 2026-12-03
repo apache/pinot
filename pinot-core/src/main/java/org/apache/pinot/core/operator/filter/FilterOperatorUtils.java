@@ -30,6 +30,7 @@ import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.index.reader.NullValueVectorReader;
 import org.apache.pinot.spi.config.table.FieldConfig;
+import org.apache.pinot.spi.utils.CommonConstants.Server.ExpressionDictFilterMode;
 import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 import org.roaringbitmap.buffer.MutableRoaringBitmap;
 
@@ -288,6 +289,45 @@ public class FilterOperatorUtils {
   public static BaseFilterOperator getLeafFilterOperator(QueryContext queryContext,
       PredicateEvaluator predicateEvaluator, DataSource dataSource, int numDocs) {
     return _instance.getLeafFilterOperator(queryContext, predicateEvaluator, dataSource, numDocs);
+  }
+
+  /// Returns the leaf filter operator for a dictionary-based evaluator of a predicate on a function of the column (see
+  /// `DictIdSetPredicateEvaluator`).
+  ///
+  /// [ExpressionDictFilterMode#AUTO] picks the operator like for a predicate on the column, through
+  /// [#getLeafFilterOperator]. [ExpressionDictFilterMode#INVERTED] uses the inverted index whenever the column has one
+  /// that the query can use, and [ExpressionDictFilterMode#SCAN] always scans the dictionary ids of the forward index.
+  /// Both forced modes keep the handling of an always-true or always-false evaluator of [#getLeafFilterOperator].
+  ///
+  /// [ExpressionDictFilterMode#AUTO] returns null, so that the caller evaluates the expression per row, when it would
+  /// pick a [ScanBasedFilterOperator] on a column with null rows under null handling. That operator removes the null
+  /// rows with an AND of its scan and the non-null rows. A parent AND cannot restrict that inner AND to its own
+  /// candidates, so the scan reads the whole segment, while [ExpressionFilterOperator] evaluates only the candidates.
+  /// TODO: Remove this fallback when the scan skips the null rows itself.
+  @Nullable
+  public static BaseFilterOperator getDictionaryExpressionLeafFilterOperator(QueryContext queryContext,
+      PredicateEvaluator predicateEvaluator, DataSource dataSource, int numDocs, ExpressionDictFilterMode mode) {
+    if (predicateEvaluator.isAlwaysTrue() || predicateEvaluator.isAlwaysFalse()) {
+      return getLeafFilterOperator(queryContext, predicateEvaluator, dataSource, numDocs);
+    }
+    switch (mode) {
+      case INVERTED:
+        // A sorted column returns its sorted index as inverted index, which InvertedIndexFilterOperator cannot read
+        if (!dataSource.getDataSourceMetadata().isSorted() && dataSource.getInvertedIndex() != null
+            && queryContext.isIndexUseAllowed(dataSource, FieldConfig.IndexType.INVERTED)) {
+          return new InvertedIndexFilterOperator(queryContext, predicateEvaluator, dataSource, numDocs);
+        }
+        return getLeafFilterOperator(queryContext, predicateEvaluator, dataSource, numDocs);
+      case SCAN:
+        return new ScanBasedFilterOperator(queryContext, predicateEvaluator, dataSource, numDocs);
+      default:
+        BaseFilterOperator filterOperator = getLeafFilterOperator(queryContext, predicateEvaluator, dataSource,
+            numDocs);
+        if (filterOperator instanceof ScanBasedFilterOperator && filterOperator.mayHaveNulls()) {
+          return null;
+        }
+        return filterOperator;
+    }
   }
 
   /// Returns the AND filter operator or equivalent filter operator.
