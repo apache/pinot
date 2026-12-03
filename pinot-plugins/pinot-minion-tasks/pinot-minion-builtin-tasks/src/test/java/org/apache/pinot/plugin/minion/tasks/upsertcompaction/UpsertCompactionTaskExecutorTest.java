@@ -103,19 +103,20 @@ public class UpsertCompactionTaskExecutorTest {
   public Object[][] streamOffsets() {
     return new Object[][]{
         // segment start/end offset, segment ZK metadata start/end offset, expected start/end offset
-        // The stream offsets recorded in the original segment are kept
-        {"100", "200", null, null, "100", "200"},
-        // They are preferred over the ones in the segment ZK metadata
-        {"100", "200", "300", "400", "100", "200"},
-        // Offsets are opaque strings which can contain commas
-        {"p0,100", "p0,200", null, null, "p0,100", "p0,200"},
-        // A segment that lost its stream offsets in an earlier rewrite gets back the ones in the segment ZK metadata
+        // The stream offsets in the segment ZK metadata are preferred over the ones recorded in the original segment
+        {"100", "200", "300", "400", "300", "400"},
+        // They also bring the offsets back to a segment that lost them in an earlier rewrite
         {null, null, "300", "400", "300", "400"},
+        // Offsets are opaque strings which can contain commas
         {null, null, "p0,100", "p0,200", "p0,100", "p0,200"},
         // A segment with only one of the offsets gets both from the segment ZK metadata, never one from each
         {"100", null, "300", "400", "300", "400"},
         {null, "200", "300", "400", "300", "400"},
-        // Half of the offsets are not usable
+        // The stream offsets recorded in the original segment are kept when the segment ZK metadata has none
+        {"100", "200", null, null, "100", "200"},
+        {"p0,100", "p0,200", null, null, "p0,100", "p0,200"},
+        // Half of the offsets are not usable, and the two halves are never put together
+        {"100", "200", "300", null, "100", "200"},
         {null, null, "300", null, null, null},
         {"100", null, null, "400", null, null},
         // A segment without stream offsets stays without them
@@ -220,9 +221,8 @@ public class UpsertCompactionTaskExecutorTest {
       Assert.assertEquals(compactedProperties.getString(Realtime.START_OFFSET, null), expectedStartOffset);
       Assert.assertEquals(compactedProperties.getString(Realtime.END_OFFSET, null), expectedEndOffset);
 
-      // The segment ZK metadata is read only when the segment does not record both of the stream offsets itself
-      Mockito.verify(helixPropertyStore, Mockito.times(segmentStartOffset != null && segmentEndOffset != null ? 0 : 1))
-          .get(segmentZKMetadataPath, null, AccessOption.PERSISTENT);
+      // The segment ZK metadata is read once for the stream offsets
+      Mockito.verify(helixPropertyStore).get(segmentZKMetadataPath, null, AccessOption.PERSISTENT);
     } finally {
       FileUtils.deleteDirectory(tempDir);
     }

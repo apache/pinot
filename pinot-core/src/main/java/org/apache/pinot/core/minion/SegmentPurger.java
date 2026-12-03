@@ -55,7 +55,7 @@ public class SegmentPurger {
   private final RecordPurger _recordPurger;
   private final RecordModifier _recordModifier;
   private final SegmentGeneratorCustomConfigs _segmentGeneratorCustomConfigs;
-  private final Supplier<SegmentZKPropsConfig> _fallbackStreamOffsetsSupplier;
+  private final Supplier<SegmentZKPropsConfig> _streamOffsetsSupplier;
   private SegmentGeneratorConfig _segmentGeneratorConfig;
   private int _numRecordsPurged;
   private int _numRecordsModified;
@@ -66,17 +66,18 @@ public class SegmentPurger {
     this(indexDir, workingDir, tableConfig, schema, recordPurger, recordModifier, segmentGeneratorCustomConfigs, null);
   }
 
-  /// Creates a purger that can fall back to other stream offsets for a segment that does not record its own.
+  /// Creates a purger that can be given the stream offsets to keep in the purged segment.
   ///
-  /// @param fallbackStreamOffsetsSupplier Supplies the stream start/end offsets to keep in the purged segment when the
-  ///                                      original segment does not record them itself, `null` if there are none. It
-  ///                                      can supply `null`, and is only asked when a segment is rebuilt under the
-  ///                                      same name without stream offsets of its own, so that an expensive lookup
-  ///                                      is not paid for a segment that is left as is.
+  /// @param streamOffsetsSupplier Supplies the stream start/end offsets to keep in the purged segment, which are
+  ///                              preferred over the ones recorded in the original segment. `null` if there are
+  ///                              none, in which case the ones recorded in the original segment are kept, same as
+  ///                              when it supplies `null` or only one of the offsets. It is only asked when a
+  ///                              segment is rebuilt under the same name, so that an expensive lookup is not paid
+  ///                              for a segment that is left as is.
   public SegmentPurger(File indexDir, File workingDir, TableConfig tableConfig, Schema schema,
       @Nullable RecordPurger recordPurger, @Nullable RecordModifier recordModifier,
       @Nullable SegmentGeneratorCustomConfigs segmentGeneratorCustomConfigs,
-      @Nullable Supplier<SegmentZKPropsConfig> fallbackStreamOffsetsSupplier) {
+      @Nullable Supplier<SegmentZKPropsConfig> streamOffsetsSupplier) {
     Preconditions.checkArgument(recordPurger != null || recordModifier != null,
         "At least one of record purger and modifier should be non-null");
     _indexDir = indexDir;
@@ -86,7 +87,7 @@ public class SegmentPurger {
     _recordPurger = recordPurger;
     _recordModifier = recordModifier;
     _segmentGeneratorCustomConfigs = segmentGeneratorCustomConfigs;
-    _fallbackStreamOffsetsSupplier = fallbackStreamOffsetsSupplier;
+    _streamOffsetsSupplier = streamOffsetsSupplier;
   }
 
   public File purgeSegment()
@@ -123,19 +124,19 @@ public class SegmentPurger {
         _segmentGeneratorConfig.setSegmentTimeUnit(segmentMetadata.getTimeUnit());
       }
 
-      // The stream start/end offsets are not derived from the data, so they are lost unless carried over from the
-      // original segment. Keep them when the segment name is kept, so that the rebuilt segment still describes the
+      // The stream start/end offsets are not derived from the data, so they are lost unless carried over to the
+      // rebuilt segment. Keep them when the segment name is kept, so that the rebuilt segment still describes the
       // stream range it was consumed from, which a segment with LLC segment name needs in order to be uploaded as a
       // new segment (e.g. to another table). A renamed segment is a different segment, so it does not inherit them.
-      // A segment rebuilt before the offsets were carried over no longer records them, in which case the caller is
-      // asked for the fallback offsets. Both offsets come from the same place, never one from each.
+      // The offsets supplied by the caller are preferred over the ones recorded in the original segment, which are
+      // kept when the caller has none. Both offsets come from the same place, never one from each.
       if (segmentName.equals(_segmentGeneratorConfig.getSegmentName())) {
-        String startOffset = segmentMetadata.getStartOffset();
-        String endOffset = segmentMetadata.getEndOffset();
-        if ((startOffset == null || endOffset == null) && _fallbackStreamOffsetsSupplier != null) {
-          SegmentZKPropsConfig fallbackStreamOffsets = _fallbackStreamOffsetsSupplier.get();
-          startOffset = fallbackStreamOffsets != null ? fallbackStreamOffsets.getStartOffset() : null;
-          endOffset = fallbackStreamOffsets != null ? fallbackStreamOffsets.getEndOffset() : null;
+        SegmentZKPropsConfig streamOffsets = _streamOffsetsSupplier != null ? _streamOffsetsSupplier.get() : null;
+        String startOffset = streamOffsets != null ? streamOffsets.getStartOffset() : null;
+        String endOffset = streamOffsets != null ? streamOffsets.getEndOffset() : null;
+        if (startOffset == null || endOffset == null) {
+          startOffset = segmentMetadata.getStartOffset();
+          endOffset = segmentMetadata.getEndOffset();
         }
         if (startOffset != null && endOffset != null) {
           SegmentZKPropsConfig segmentZKPropsConfig = new SegmentZKPropsConfig();

@@ -110,14 +110,16 @@ public abstract class BaseTaskExecutor implements PinotTaskExecutor {
   ///
   /// The offsets are not derived from the data, so they are lost unless carried over to the rebuilt segment, and a
   /// segment with LLC segment name needs them in order to be uploaded as a new segment (e.g. to another table). The
-  /// ones recorded in the segment are preferred. A segment rebuilt before the offsets were carried over no longer has
-  /// them, in which case the ones kept in the segment ZK metadata are used.
+  /// ones kept in the segment ZK metadata are preferred. They are the ones the table works with, and the controller
+  /// takes the offsets of an uploaded segment over to the segment ZK metadata, so a rebuilt segment that carries them
+  /// leaves them as they are. They also bring the offsets back to a segment that lost them in an earlier rebuild. When
+  /// the segment ZK metadata has none, the ones recorded in the segment are kept.
   @Nullable
   protected SegmentZKPropsConfig getStreamOffsets(String tableNameWithType, String segmentName,
       SegmentMetadata segmentMetadata) {
-    SegmentZKPropsConfig streamOffsets =
-        toStreamOffsets(segmentMetadata.getStartOffset(), segmentMetadata.getEndOffset());
-    return streamOffsets != null ? streamOffsets : getStreamOffsetsFromZK(tableNameWithType, segmentName);
+    SegmentZKPropsConfig streamOffsets = getStreamOffsetsFromZK(tableNameWithType, segmentName);
+    return streamOffsets != null ? streamOffsets
+        : toStreamOffsets(segmentMetadata.getStartOffset(), segmentMetadata.getEndOffset());
   }
 
   /// Returns the stream start/end offsets kept in the segment ZK metadata, or `null` if there are none. Only the

@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
 import org.apache.helix.AccessOption;
 import org.apache.helix.store.zk.ZkHelixPropertyStore;
@@ -44,6 +45,7 @@ import org.apache.pinot.segment.local.segment.readers.PinotSegmentRecordReader;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
 import org.apache.pinot.spi.config.instance.InstanceType;
+import org.apache.pinot.spi.config.table.SegmentZKPropsConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.FieldSpec;
@@ -55,6 +57,7 @@ import org.mockito.Mockito;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 
@@ -83,7 +86,7 @@ public class PurgeTaskExecutorTest {
     MinionMetrics.register(Mockito.mock(MinionMetrics.class));
     TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME).build();
     _schema = new Schema.SchemaBuilder().addSingleValueDimension(D1, FieldSpec.DataType.INT).build();
-    _originalIndexDir = buildSegment(tableConfig, ORIGINAL_SEGMENT_DIR, SEGMENT_NAME);
+    _originalIndexDir = buildSegment(tableConfig, ORIGINAL_SEGMENT_DIR, SEGMENT_NAME, null, null);
 
     MinionContext minionContext = MinionContext.getInstance();
     @SuppressWarnings("unchecked")
@@ -146,36 +149,49 @@ public class PurgeTaskExecutorTest {
         .get(Mockito.startsWith("/SEGMENTS/testTable_OFFLINE/"), Mockito.any(), Mockito.anyInt());
   }
 
-  /// A segment that lost its stream start/end offsets in an earlier rewrite gets back the ones kept in the segment ZK
+  @DataProvider(name = "streamOffsets")
+  public Object[][] streamOffsets() {
+    return new Object[][]{
+        // testCase, sequence number of the segment, segment start/end offset, expected start/end offset
+        // A segment that lost its stream offsets in an earlier rewrite gets back the ones in the segment ZK metadata
+        {"zkOffsets", 5, null, null},
+        // The stream offsets in the segment ZK metadata are preferred over the ones recorded in the segment
+        {"zkOffsetsPreferred", 6, "300", "400"}
+    };
+  }
+
+  /// The purged segment keeps the segment name, so it must have the stream start/end offsets kept in the segment ZK
   /// metadata. Without them the deep store copy of an LLC segment can no longer be uploaded as a new segment.
-  @Test
-  public void testConvertRestoresStreamOffsetsFromSegmentZKMetadata()
+  @Test(dataProvider = "streamOffsets")
+  public void testConvertKeepsStreamOffsetsInSegmentZKMetadata(String testCase, int sequenceNumber,
+      @Nullable String segmentStartOffset, @Nullable String segmentEndOffset)
       throws Exception {
     String realtimeTableName = TableNameBuilder.REALTIME.tableNameWithType(TABLE_NAME);
-    String segmentName = new LLCSegmentName(TABLE_NAME, 0, 5, 0L).getSegmentName();
-    String startOffset = "100";
-    String endOffset = "200";
+    String segmentName = new LLCSegmentName(TABLE_NAME, 0, sequenceNumber, 0L).getSegmentName();
+    String zkStartOffset = "100";
+    String zkEndOffset = "200";
     TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME).setTableName(TABLE_NAME).build();
-    File originalIndexDir = buildSegment(tableConfig, new File(TEMP_DIR, "originalRealtimeSegment"), segmentName);
+    File originalIndexDir =
+        buildSegment(tableConfig, new File(TEMP_DIR, "originalRealtimeSegment-" + testCase), segmentName,
+            segmentStartOffset, segmentEndOffset);
     SegmentMetadataImpl originalSegmentMetadata = new SegmentMetadataImpl(originalIndexDir);
-    Assert.assertNull(originalSegmentMetadata.getStartOffset());
-    Assert.assertNull(originalSegmentMetadata.getEndOffset());
+    Assert.assertEquals(originalSegmentMetadata.getStartOffset(), segmentStartOffset);
+    Assert.assertEquals(originalSegmentMetadata.getEndOffset(), segmentEndOffset);
     String segmentZKMetadataPath =
-        mockRealtimeTable(tableConfig, _schema, realtimeTableName, segmentName, startOffset, endOffset);
+        mockRealtimeTable(tableConfig, _schema, realtimeTableName, segmentName, zkStartOffset, zkEndOffset);
 
     PurgeTaskExecutor purgeTaskExecutor = new PurgeTaskExecutor();
     purgeTaskExecutor.setMinionEventObserver(MinionTaskTestUtils.getMinionProgressObserver());
     PinotTaskConfig pinotTaskConfig = new PinotTaskConfig(MinionConstants.PurgeTask.TASK_TYPE,
         Map.of(MinionConstants.TABLE_NAME_KEY, realtimeTableName, MinionConstants.SEGMENT_NAME_KEY, segmentName));
-    File purgedIndexDir =
-        purgeTaskExecutor.convert(pinotTaskConfig, originalIndexDir, new File(TEMP_DIR, "purgedRealtimeSegment"))
-            .getFile();
+    File purgedIndexDir = purgeTaskExecutor.convert(pinotTaskConfig, originalIndexDir,
+        new File(TEMP_DIR, "purgedRealtimeSegment-" + testCase)).getFile();
 
     SegmentMetadataImpl purgedSegmentMetadata = new SegmentMetadataImpl(purgedIndexDir);
     Assert.assertEquals(purgedSegmentMetadata.getName(), segmentName);
     Assert.assertEquals(purgedSegmentMetadata.getTotalDocs(), NUM_ROWS - 1);
-    Assert.assertEquals(purgedSegmentMetadata.getStartOffset(), startOffset);
-    Assert.assertEquals(purgedSegmentMetadata.getEndOffset(), endOffset);
+    Assert.assertEquals(purgedSegmentMetadata.getStartOffset(), zkStartOffset);
+    Assert.assertEquals(purgedSegmentMetadata.getEndOffset(), zkEndOffset);
     Mockito.verify(_helixPropertyStore).get(segmentZKMetadataPath, null, AccessOption.PERSISTENT);
   }
 
@@ -188,7 +204,8 @@ public class PurgeTaskExecutorTest {
     String segmentName = new LLCSegmentName(NOTHING_TO_PURGE_TABLE_NAME, 0, 5, 0L).getSegmentName();
     TableConfig tableConfig =
         new TableConfigBuilder(TableType.REALTIME).setTableName(NOTHING_TO_PURGE_TABLE_NAME).build();
-    File originalIndexDir = buildSegment(tableConfig, new File(TEMP_DIR, "originalNothingToPurgeSegment"), segmentName);
+    File originalIndexDir =
+        buildSegment(tableConfig, new File(TEMP_DIR, "originalNothingToPurgeSegment"), segmentName, null, null);
     SegmentMetadataImpl originalSegmentMetadata = new SegmentMetadataImpl(originalIndexDir);
     Assert.assertNull(originalSegmentMetadata.getStartOffset());
     Assert.assertNull(originalSegmentMetadata.getEndOffset());
@@ -228,8 +245,10 @@ public class PurgeTaskExecutorTest {
     return segmentZKMetadataPath;
   }
 
-  /// Builds a segment with [#NUM_ROWS] rows and returns its index directory.
-  private File buildSegment(TableConfig tableConfig, File outputDir, String segmentName)
+  /// Builds a segment with [#NUM_ROWS] rows and returns its index directory. The stream start/end offsets are
+  /// recorded in the segment metadata when they are given, the way a committed realtime segment looks like.
+  private File buildSegment(TableConfig tableConfig, File outputDir, String segmentName,
+      @Nullable String startOffset, @Nullable String endOffset)
       throws Exception {
     List<GenericRow> rows = new ArrayList<>(NUM_ROWS);
     for (int i = 0; i < NUM_ROWS; i++) {
@@ -243,6 +262,12 @@ public class PurgeTaskExecutorTest {
     config.setInstanceType(InstanceType.MINION);
     config.setOutDir(outputDir.getPath());
     config.setSegmentName(segmentName);
+    if (startOffset != null || endOffset != null) {
+      SegmentZKPropsConfig segmentZKPropsConfig = new SegmentZKPropsConfig();
+      segmentZKPropsConfig.setStartOffset(startOffset);
+      segmentZKPropsConfig.setEndOffset(endOffset);
+      config.setSegmentZKPropsConfig(segmentZKPropsConfig);
+    }
     SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
     driver.init(config, genericRowRecordReader);
     driver.build();
