@@ -21,8 +21,10 @@ package org.apache.pinot.core.plan;
 import com.google.common.base.Preconditions;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import javax.annotation.Nullable;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pinot.common.request.context.ExpressionContext;
@@ -56,6 +58,8 @@ import org.apache.pinot.core.operator.filter.VectorSearchMode;
 import org.apache.pinot.core.operator.filter.VectorSearchParams;
 import org.apache.pinot.core.operator.filter.VectorSearchStrategy;
 import org.apache.pinot.core.operator.filter.VectorSimilarityFilterOperator;
+import org.apache.pinot.core.operator.filter.predicate.DictIdSetPredicateEvaluator;
+import org.apache.pinot.core.operator.filter.predicate.DictionaryExpressionPredicateEvaluatorFactory;
 import org.apache.pinot.core.operator.filter.predicate.PredicateEvaluator;
 import org.apache.pinot.core.operator.filter.predicate.PredicateEvaluatorProvider;
 import org.apache.pinot.core.operator.filter.predicate.TextMatchDictIdPredicateEvaluatorFactory;
@@ -80,6 +84,7 @@ import org.apache.pinot.segment.spi.index.reader.VectorIndexReader;
 import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.exception.BadQueryRequestException;
+import org.apache.pinot.spi.utils.CommonConstants.Server.ExpressionDictFilterMode;
 import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 import org.roaringbitmap.buffer.MutableRoaringBitmap;
 
@@ -281,6 +286,40 @@ public class FilterPlanNode implements PlanNode {
     return function.getFunctionName().equals(ItemTransformFunction.FUNCTION_NAME);
   }
 
+  /// Builds the filter operator of a predicate on a function of one dictionary-encoded column by evaluating the
+  /// function once per dictionary value, or returns null when that does not apply (see
+  /// [DictionaryExpressionPredicateEvaluatorFactory]). The evaluator then takes the path of a predicate on the column.
+  ///
+  /// Only immutable segments use it: the dictionary of a consuming segment grows while the query runs.
+  @Nullable
+  private BaseFilterOperator constructDictionaryExpressionFilterOperator(Predicate predicate, int numDocs) {
+    ExpressionDictFilterMode mode = _queryContext.getExpressionDictFilterMode();
+    if (mode == ExpressionDictFilterMode.OFF || _queryContext.getExpressionDictSizeThreshold() <= 0
+        || _indexSegment.getSegmentMetadata().isMutableSegment()) {
+      return null;
+    }
+    Set<String> columns = new HashSet<>();
+    predicate.getLhs().getColumns(columns);
+    if (columns.size() != 1) {
+      return null;
+    }
+    String column = columns.iterator().next();
+    DataSource dataSource = _indexSegment.getDataSource(column, _queryContext.getSchema());
+    DictIdSetPredicateEvaluator predicateEvaluator =
+        DictionaryExpressionPredicateEvaluatorFactory.newPredicateEvaluator(predicate, column, dataSource,
+            _queryContext);
+    if (predicateEvaluator == null) {
+      return null;
+    }
+    BaseFilterOperator filterOperator =
+        FilterOperatorUtils.getDictionaryExpressionLeafFilterOperator(_queryContext, predicateEvaluator, dataSource,
+            numDocs, mode);
+    if (filterOperator != null) {
+      _predicateEvaluators.add(Pair.of(predicate, predicateEvaluator));
+    }
+    return filterOperator;
+  }
+
   /// Helper method to build the operator tree from the filter.
   private BaseFilterOperator constructPhysicalOperator(FilterContext filter, int numDocs) {
     return constructPhysicalOperator(filter, numDocs, _queryContext.getSchema());
@@ -347,6 +386,11 @@ public class FilterPlanNode implements PlanNode {
           } else if (canApplyMapFilter(predicate)) {
             return new MapFilterOperator(_indexSegment, predicate, _queryContext, numDocs, schema);
           } else {
+            BaseFilterOperator dictionaryExpressionFilterOperator =
+                constructDictionaryExpressionFilterOperator(predicate, numDocs);
+            if (dictionaryExpressionFilterOperator != null) {
+              return dictionaryExpressionFilterOperator;
+            }
             // TODO: ExpressionFilterOperator does not support predicate types without PredicateEvaluator (TEXT_MATCH)
             return new ExpressionFilterOperator(_indexSegment, _queryContext, predicate, numDocs, schema);
           }
