@@ -592,6 +592,42 @@ public class PredownloadSchedulerTest {
   }
 
   @Test
+  public void testUntarAndMoveSegmentSkipsSyncWhenDisabled()
+      throws Exception {
+    String propertiesFilePath =
+        this.getClass().getClassLoader().getResource(SAMPLE_PROPERTIES_FILE_NAME).getPath();
+    PropertiesConfiguration properties = CommonsConfigurationUtils.fromPath(propertiesFilePath);
+    properties.setProperty("pinot.server.instance.sync.segment.on.load", false);
+    setUp(properties);
+
+    PredownloadSegmentInfo segment = new PredownloadSegmentInfo(TABLE_NAME, SEGMENT_NAME);
+    File testFolder = new File(_temporaryFolder, "syncDisabledTest");
+    File dataDir = new File(testFolder, "data");
+    dataDir.mkdirs();
+    when(_predownloadTableInfo.getInstanceDataManagerConfig()).thenReturn(_instanceDataManagerConfig);
+    when(_predownloadTableInfo.getTableConfig()).thenReturn(_tableConfig);
+    when(_instanceDataManagerConfig.getInstanceDataDir()).thenReturn(testFolder.getAbsolutePath());
+    when(_tableConfig.getTableName()).thenReturn(dataDir.getName());
+    injectSegmentState(_predownloadScheduler, List.of(segment), Map.of(TABLE_NAME, _predownloadTableInfo));
+
+    File segmentDir = new File(testFolder, SEGMENT_NAME);
+    FileUtils.writeStringToFile(new File(segmentDir, "v3/columns.psf"), "segment data", StandardCharsets.UTF_8);
+    File tarFile = new File(testFolder, SEGMENT_NAME + TarCompressionUtils.TAR_GZ_FILE_EXTENSION);
+    TarCompressionUtils.createCompressedTarFile(segmentDir, tarFile);
+    File tempRootDir = new File(testFolder, "tmp");
+    tempRootDir.mkdirs();
+
+    try (MockedStatic<org.apache.pinot.common.utils.FileUtils> fileUtils =
+        mockStatic(org.apache.pinot.common.utils.FileUtils.class, CALLS_REAL_METHODS)) {
+      File indexDir = _predownloadScheduler.untarAndMoveSegment(segment, tarFile, tempRootDir);
+      // Turned off in the server config: the moved segment is not synced.
+      fileUtils.verify(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(any(File.class)),
+          never());
+      assertTrue(new File(indexDir, "v3/columns.psf").isFile());
+    }
+  }
+
+  @Test
   public void testUntarAndMoveSegmentSyncFailureDeletesMovedSegment()
       throws Exception {
     String propertiesFilePath =

@@ -591,6 +591,43 @@ public class BaseTableDataManagerTest {
   }
 
   @Test
+  public void testReloadSegmentSkipsSyncWhenDisabled()
+      throws Exception {
+    File indexDir = createSegment(SegmentVersion.v3, 5);
+    long crc = getCRC(indexDir);
+
+    SegmentZKMetadata zkMetadata = mock(SegmentZKMetadata.class);
+    when(zkMetadata.getCrc()).thenReturn(crc);
+    SegmentMetadata localMetadata = mock(SegmentMetadata.class);
+    when(localMetadata.getCrc()).thenReturn(crc);
+
+    // Require to add indices, so the reload copies the segment and reprocesses it.
+    InstanceDataManagerConfig instanceConfig = createDefaultInstanceDataManagerConfig();
+    when(instanceConfig.shouldSyncSegmentOnLoad()).thenReturn(false);
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME)
+        .setInvertedIndexColumns(List.of(STRING_COLUMN, LONG_COLUMN)).build();
+    IndexLoadingConfig indexLoadingConfig = new IndexLoadingConfig(instanceConfig, tableConfig, SCHEMA);
+
+    BaseTableDataManager tableDataManager = spy(createTableManager(instanceConfig));
+    tableDataManager.registerSegment(SEGMENT_NAME, createImmutableSegmentDataManager(SEGMENT_NAME, localMetadata));
+    seedZKMetadata(tableDataManager, SEGMENT_NAME, zkMetadata);
+    doAnswer(invocation -> indexLoadingConfig).when(tableDataManager).fetchIndexLoadingConfig();
+
+    try (MockedStatic<org.apache.pinot.common.utils.FileUtils> fileUtils =
+        mockStatic(org.apache.pinot.common.utils.FileUtils.class, CALLS_REAL_METHODS)) {
+      tableDataManager.reloadSegment(SEGMENT_NAME, false, null);
+      // Turned off in the server config: neither the reprocess nor the reloaded segment is synced.
+      fileUtils.verify(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(any(File.class)),
+          never());
+      fileUtils.verify(() -> org.apache.pinot.common.utils.FileUtils.syncDirectory(any(File.class)), never());
+    }
+    File backupDir = new File(indexDir.getParentFile(),
+        indexDir.getName() + CommonConstants.Segment.SEGMENT_BACKUP_DIR_SUFFIX);
+    assertFalse(backupDir.exists());
+    assertTrue(hasInvertedIndex(indexDir, STRING_COLUMN));
+  }
+
+  @Test
   public void testReloadSegmentSyncFailureRestoresBackup()
       throws Exception {
     File indexDir = createSegment(SegmentVersion.v3, 5);
@@ -1548,6 +1585,57 @@ public class BaseTableDataManagerTest {
   }
 
   @Test
+  public void testDownloadAndLoadSegmentSkipsSyncWhenDisabled()
+      throws Exception {
+    SegmentZKMetadata zkMetadata = createRawSegment(SegmentVersion.v3, 5);
+    InstanceDataManagerConfig instanceConfig = createDefaultInstanceDataManagerConfig();
+    when(instanceConfig.shouldSyncSegmentOnLoad()).thenReturn(false);
+    BaseTableDataManager tableDataManager = createTableManager(instanceConfig);
+    // Require to add indices, so the downloaded segment is also reprocessed while it is loaded.
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME)
+        .setInvertedIndexColumns(List.of(STRING_COLUMN, LONG_COLUMN)).build();
+    IndexLoadingConfig indexLoadingConfig = new IndexLoadingConfig(instanceConfig, tableConfig, SCHEMA);
+
+    try (MockedStatic<org.apache.pinot.common.utils.FileUtils> fileUtils =
+        mockStatic(org.apache.pinot.common.utils.FileUtils.class, CALLS_REAL_METHODS)) {
+      tableDataManager.downloadAndLoadSegment(zkMetadata, indexLoadingConfig);
+      // Turned off in the server config: neither the download nor the reprocess is synced.
+      fileUtils.verify(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(any(File.class)),
+          never());
+      fileUtils.verify(() -> org.apache.pinot.common.utils.FileUtils.syncDirectory(any(File.class)), never());
+    }
+    assertEquals(tableDataManager.getNumSegments(), 1);
+    assertTrue(hasInvertedIndex(tableDataManager.getSegmentDataDir(SEGMENT_NAME), STRING_COLUMN));
+  }
+
+  @Test
+  public void testAddSegmentMovedToNewTierSkipsSyncWhenDisabled()
+      throws Exception {
+    File indexDir = createSegment(SegmentVersion.v3, 5);
+    long crc = getCRC(indexDir);
+
+    SegmentZKMetadata zkMetadata = mock(SegmentZKMetadata.class);
+    when(zkMetadata.getSegmentName()).thenReturn(SEGMENT_NAME);
+    when(zkMetadata.getCrc()).thenReturn(crc);
+    when(zkMetadata.getDownloadUrl()).thenReturn("file://somewhere");
+    when(zkMetadata.getTier()).thenReturn(TIER_NAME);
+
+    BaseTableDataManager tableDataManager = createTableManager();
+    File tierDataDir = tableDataManager.getSegmentDataDir(SEGMENT_NAME, TIER_NAME, TIER_TABLE_CONFIG);
+    IndexLoadingConfig indexLoadingConfig = createTierIndexLoadingConfig(TIER_TABLE_CONFIG);
+    when(indexLoadingConfig.getInstanceDataManagerConfig().shouldSyncSegmentOnLoad()).thenReturn(false);
+    try (MockedStatic<org.apache.pinot.common.utils.FileUtils> fileUtils =
+        mockStatic(org.apache.pinot.common.utils.FileUtils.class, CALLS_REAL_METHODS)) {
+      tableDataManager.addNewOnlineSegment(zkMetadata, indexLoadingConfig);
+      // Turned off in the server config: the moved copy is not synced.
+      fileUtils.verify(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(any(File.class)),
+          never());
+    }
+    assertFalse(indexDir.exists());
+    assertEquals(new SegmentMetadataImpl(tierDataDir).getTotalDocs(), 5);
+  }
+
+  @Test
   public void testDownloadAndDecrypt()
       throws Exception {
     File tempDir = new File(TEMP_DIR, "testDownloadAndDecrypt");
@@ -2049,6 +2137,8 @@ public class BaseTableDataManagerTest {
     when(config.getInstanceDataDir()).thenReturn(TEMP_DIR.getAbsolutePath());
     // Check CRC matching on segment load time.
     when(config.shouldCheckCRCOnSegmentLoad()).thenReturn(true);
+    // Sync segments written on the load path, as the server does by default.
+    when(config.shouldSyncSegmentOnLoad()).thenReturn(true);
     return config;
   }
 
@@ -2104,6 +2194,7 @@ public class BaseTableDataManagerTest {
     InstanceDataManagerConfig instanceDataManagerConfig = mock(InstanceDataManagerConfig.class);
     when(instanceDataManagerConfig.getSegmentDirectoryLoader()).thenReturn(TIER_SEGMENT_DIRECTORY_LOADER);
     when(instanceDataManagerConfig.getConfig()).thenReturn(new PinotConfiguration());
+    when(instanceDataManagerConfig.shouldSyncSegmentOnLoad()).thenReturn(true);
     IndexLoadingConfig indexLoadingConfig = new IndexLoadingConfig(instanceDataManagerConfig, tableConfig, null);
     indexLoadingConfig.setTableDataDir(TEMP_DIR.getAbsolutePath() + File.separator + tableConfig.getTableName());
     indexLoadingConfig.setSegmentTier(TIER_NAME);

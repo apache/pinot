@@ -149,6 +149,7 @@ public class ImmutableSegmentLoader {
         .setSegmentTier(indexLoadingConfig.getSegmentTier())
         .setInstanceTierConfigs(indexLoadingConfig.getInstanceTierConfigs())
         .setSegmentCustomConfigs(zkMetadata != null ? zkMetadata.getCustomMap() : Map.of())
+        .setSyncSegmentOnLoad(indexLoadingConfig.isSyncSegmentOnLoad())
         .build();
     if (needPreprocess) {
       // Probe with the default (non-tier-aware) loader so this check never physically moves the segment across
@@ -196,7 +197,9 @@ public class ImmutableSegmentLoader {
         }
         // The segment was rewritten in place, and it is the only local copy. Make it durable before it is loaded and
         // served. Its entry in the parent directory is unchanged, so only the segment's own tree needs syncing.
-        FileUtils.syncDirectoryRecursively(indexDir);
+        if (indexLoadingConfig.isSyncSegmentOnLoad()) {
+          FileUtils.syncDirectoryRecursively(indexDir);
+        }
       } finally {
         if (segmentOperationsThrottlerSet != null) {
           segmentOperationsThrottlerSet.getSegmentAllIndexPreprocessThrottler().release();

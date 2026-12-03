@@ -167,6 +167,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
   protected String _peerDownloadScheme;
   protected long _streamSegmentDownloadUntarRateLimitBytesPerSec;
   protected boolean _isStreamSegmentDownloadUntar;
+  protected boolean _syncSegmentOnLoad;
   @Nullable
   protected SegmentOperationsThrottlerSet _segmentOperationsThrottlerSet;
 
@@ -257,6 +258,10 @@ public abstract class BaseTableDataManager implements TableDataManager {
     _streamSegmentDownloadUntarRateLimitBytesPerSec =
         instanceDataManagerConfig.getStreamSegmentDownloadUntarRateLimit();
     _isStreamSegmentDownloadUntar = instanceDataManagerConfig.isStreamSegmentDownloadUntar();
+    _syncSegmentOnLoad = instanceDataManagerConfig.shouldSyncSegmentOnLoad();
+    if (!_syncSegmentOnLoad) {
+      LOGGER.warn("Syncing segments to disk on download and reload is disabled for table: {}", _tableNameWithType);
+    }
     if (_isStreamSegmentDownloadUntar) {
       LOGGER.info("Using streamed download-untar for segment download! "
               + "The rate limit interval for streamed download-untar is {} bytes/s",
@@ -1386,13 +1391,14 @@ public abstract class BaseTableDataManager implements TableDataManager {
         ImmutableSegment segment = ImmutableSegmentLoader.load(indexDir, indexLoadingConfig,
             _segmentOperationsThrottlerSet, zkMetadata);
         // removeBackup() below deletes the only other copy, so make the reloaded (copied or downloaded, possibly
-        // reprocessed or moved to another tier) segment durable first. Sync before addSegment() so nothing else
-        // writes into the directory during the walk.
-        try {
-          syncLoadedSegmentDirectory(segment);
-        } catch (Exception e) {
-          segment.destroy();
-          throw e;
+        // reprocessed or moved to another tier) segment durable first.
+        if (_syncSegmentOnLoad) {
+          try {
+            syncLoadedSegmentDirectory(segment);
+          } catch (Exception e) {
+            segment.destroy();
+            throw e;
+          }
         }
         addSegment(segment, zkMetadata);
 
@@ -1678,14 +1684,16 @@ public abstract class BaseTableDataManager implements TableDataManager {
     // Every download ends here. The untar wrote the files without syncing them, and the move only renamed them (the
     // temp dir is under the table data dir), so make the downloaded segment durable before it is loaded: every file,
     // every directory the untar created, and the segment's entry in the data dir.
-    try {
-      org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(indexDir);
-      org.apache.pinot.common.utils.FileUtils.syncDirectory(indexDir.getParentFile());
-    } catch (IOException e) {
-      // The just-downloaded copy failed to sync, so it can't be trusted, but its CRC still matches ZK and a later load
-      // would use it as an existing copy without syncing it. Delete it; it can be downloaded again.
-      FileUtils.deleteQuietly(indexDir);
-      throw e;
+    if (_syncSegmentOnLoad) {
+      try {
+        org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(indexDir);
+        org.apache.pinot.common.utils.FileUtils.syncDirectory(indexDir.getParentFile());
+      } catch (IOException e) {
+        // The just-downloaded copy failed to sync, so it can't be trusted, but its CRC still matches ZK and a later
+        // load would use it as an existing copy without syncing it. Delete it; it can be downloaded again.
+        FileUtils.deleteQuietly(indexDir);
+        throw e;
+      }
     }
     return indexDir;
   }
@@ -2227,6 +2235,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
         .setSegmentTier(indexLoadingConfig.getSegmentTier())
         .setInstanceTierConfigs(indexLoadingConfig.getInstanceTierConfigs())
         .setSegmentCustomConfigs(zkMetadata != null ? zkMetadata.getCustomMap() : Map.of())
+        .setSyncSegmentOnLoad(indexLoadingConfig.isSyncSegmentOnLoad())
         .build();
     SegmentDirectoryLoader segmentDirectoryLoader =
         SegmentDirectoryLoaderRegistry.getSegmentDirectoryLoader(indexLoadingConfig.getSegmentDirectoryLoader());

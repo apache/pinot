@@ -271,6 +271,13 @@ public class IndexLoadingConfig {
     return _immutableState._instanceDataManagerConfig;
   }
 
+  /// Whether segments written to local disk while loading (reprocessed in place, moved to another tier) are synced to
+  /// durable storage. On unless the server config turns it off.
+  public boolean isSyncSegmentOnLoad() {
+    InstanceDataManagerConfig instanceDataManagerConfig = _immutableState._instanceDataManagerConfig;
+    return instanceDataManagerConfig == null || instanceDataManagerConfig.shouldSyncSegmentOnLoad();
+  }
+
   public boolean isMappedSegmentMetadataEnabled() {
     return _immutableState._mappedSegmentMetadataEnabled;
   }
