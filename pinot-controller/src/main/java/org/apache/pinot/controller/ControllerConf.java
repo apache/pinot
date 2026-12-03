@@ -378,6 +378,13 @@ public class ControllerConf extends PinotConfiguration {
   // Amount of the time the segment can take from the beginning of upload to the end of upload. Used when parallel push
   // protection is enabled. If the upload does not finish within the timeout, next upload can override the previous one.
   public static final String SEGMENT_UPLOAD_TIMEOUT_IN_MILLIS = "controller.segment.upload.timeoutInMillis";
+  /// Positive byte limit for the expanded metadata TAR of each batch upload. Larger batches must use a higher
+  /// controller limit or be split into smaller requests.
+  public static final String BATCH_SEGMENT_METADATA_MAX_EXPANDED_BYTES =
+      "controller.segment.upload.batch.metadata.max.expanded.bytes";
+  /// Positive limit on the number of files and directories in each batch upload metadata TAR.
+  public static final String BATCH_SEGMENT_METADATA_MAX_ENTRIES =
+      "controller.segment.upload.batch.metadata.max.entries";
   /// If true, the controller may reject single-segment uploads with HTTP 403 when segment data end is past the table
   /// data retention window (see {@link org.apache.pinot.controller.api.upload.SegmentValidationUtils}).
   ///
@@ -440,6 +447,8 @@ public class ControllerConf extends PinotConfiguration {
   public static final String DEFAULT_REBALANCE_PRE_CHECKER =
       "org.apache.pinot.controller.helix.core.rebalance.DefaultRebalancePreChecker";
   public static final long DEFAULT_SEGMENT_UPLOAD_TIMEOUT_IN_MILLIS = 600_000L; // 10 minutes
+  public static final long DEFAULT_BATCH_SEGMENT_METADATA_MAX_EXPANDED_BYTES = 256L * 1024 * 1024;
+  public static final int DEFAULT_BATCH_SEGMENT_METADATA_MAX_ENTRIES = 100_000;
   /// Default for {@link #SEGMENT_UPLOAD_REJECT_OUT_OF_RETENTION}: disabled until explicitly enabled.
   public static final boolean DEFAULT_SEGMENT_UPLOAD_REJECT_OUT_OF_RETENTION = false;
   public static final int DEFAULT_MIN_NUM_CHARS_IN_IS_TO_TURN_ON_COMPRESSION = -1;
@@ -1292,6 +1301,14 @@ public class ControllerConf extends PinotConfiguration {
 
   public long getSegmentUploadTimeoutInMillis() {
     return getProperty(SEGMENT_UPLOAD_TIMEOUT_IN_MILLIS, DEFAULT_SEGMENT_UPLOAD_TIMEOUT_IN_MILLIS);
+  }
+
+  public long getBatchSegmentMetadataMaxExpandedBytes() {
+    return getProperty(BATCH_SEGMENT_METADATA_MAX_EXPANDED_BYTES, DEFAULT_BATCH_SEGMENT_METADATA_MAX_EXPANDED_BYTES);
+  }
+
+  public int getBatchSegmentMetadataMaxEntries() {
+    return getProperty(BATCH_SEGMENT_METADATA_MAX_ENTRIES, DEFAULT_BATCH_SEGMENT_METADATA_MAX_ENTRIES);
   }
 
   public int getMinNumCharsInISToTurnOnCompression() {

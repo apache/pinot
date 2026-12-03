@@ -55,6 +55,7 @@ import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.mockito.Mockito.doAnswer;
@@ -240,8 +241,14 @@ public class PinotSegmentUploadDownloadRestletResourceTest {
         SegmentUploadConstants.SEGMENT_METADATA_TAR_FILE_PREFIX), tempEntriesBefore);
   }
 
-  @Test
-  public void testCreateSegmentsMetadataInfoMapRegistersTempFilesForCleanup()
+  @DataProvider
+  public Object[][] batchMetadataLimits() {
+    return new Object[][]{{32_768L, 4, true}, {32_768L, 3, false}, {2_048L, 4, false}};
+  }
+
+  @Test(dataProvider = "batchMetadataLimits")
+  public void testCreateSegmentsMetadataInfoMapRegistersTempFilesForCleanup(long maxBytes, int maxEntries,
+      boolean withinLimits)
       throws IOException {
     // setup: an uber tar holding the metadata files of a single segment plus the download URI mapping file
     String segmentName = "mySegmentName";
@@ -262,22 +269,32 @@ public class PinotSegmentUploadDownloadRestletResourceTest {
 
     Set<String> tempEntriesBefore = listTempEntries(SegmentUploadConstants.ALL_SEGMENTS_METADATA_TAR_FILE_PREFIX,
         SegmentUploadConstants.ALL_SEGMENTS_METADATA_DIR_PREFIX);
+    ControllerConf controllerConf = new ControllerConf();
+    controllerConf.setProperty(ControllerConf.BATCH_SEGMENT_METADATA_MAX_EXPANDED_BYTES, maxBytes);
+    controllerConf.setProperty(ControllerConf.BATCH_SEGMENT_METADATA_MAX_ENTRIES, maxEntries);
     List<File> tempFiles = new ArrayList<>();
 
-    // test
-    Map<String, SegmentMetadataInfo> segmentsMetadataInfoMap =
-        PinotSegmentUploadDownloadRestletResource.createSegmentsMetadataInfoMap(mockMultiPart, tempFiles);
-
-    // verify the map is built and its file handles are still readable, i.e. cleanup was deferred to the caller
-    assertEquals(segmentsMetadataInfoMap.size(), 1);
-    SegmentMetadataInfo metadataInfo = segmentsMetadataInfoMap.get(segmentName);
-    assertEquals(metadataInfo.getSegmentDownloadURI(), downloadURI);
-    Assert.assertTrue(metadataInfo.getSegmentCreationMetaFile().exists());
-    Assert.assertTrue(metadataInfo.getSegmentMetadataPropertiesFile().exists());
-
-    // verify both request-scoped temp files were handed to the caller, and that cleaning them leaves nothing behind
-    assertEquals(tempFiles.size(), 2);
-    tempFiles.forEach(FileUtils::deleteQuietly);
+    try {
+      if (withinLimits) {
+        Map<String, SegmentMetadataInfo> segmentsMetadataInfoMap =
+            PinotSegmentUploadDownloadRestletResource.createSegmentsMetadataInfoMap(mockMultiPart, tempFiles,
+                controllerConf);
+        assertEquals(segmentsMetadataInfoMap.size(), 1);
+        SegmentMetadataInfo metadataInfo = segmentsMetadataInfoMap.get(segmentName);
+        assertEquals(metadataInfo.getSegmentDownloadURI(), downloadURI);
+        Assert.assertTrue(metadataInfo.getSegmentCreationMetaFile().exists());
+        Assert.assertTrue(metadataInfo.getSegmentMetadataPropertiesFile().exists());
+      } else {
+        ControllerApplicationException exception = Assert.expectThrows(ControllerApplicationException.class,
+            () -> PinotSegmentUploadDownloadRestletResource.createSegmentsMetadataInfoMap(mockMultiPart, tempFiles,
+                controllerConf));
+        assertEquals(exception.getResponse().getStatus(), Response.Status.REQUEST_ENTITY_TOO_LARGE.getStatusCode());
+      }
+      // Verify both request-scoped temp files were handed to the caller on success and on rejection.
+      assertEquals(tempFiles.size(), 2);
+    } finally {
+      tempFiles.forEach(FileUtils::deleteQuietly);
+    }
     assertEquals(listTempEntries(SegmentUploadConstants.ALL_SEGMENTS_METADATA_TAR_FILE_PREFIX,
         SegmentUploadConstants.ALL_SEGMENTS_METADATA_DIR_PREFIX), tempEntriesBefore);
   }
