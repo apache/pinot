@@ -75,7 +75,7 @@ public class LargeInListPlanningBudgetTest extends QueryEnvironmentTestBase {
     };
   }
 
-  @Test(dataProvider = "joinShapes", timeOut = 120_000)
+  @Test(dataProvider = "joinShapes", timeOut = 120_000) @io.tesseracta.annotation.TesseractaDoNotTrace
   public void testJoinShapeAllocation(String name, String query, String baseline) {
     double ratio = allocationRatio(withLists(query, JOIN_VALUES), withLists(baseline, JOIN_VALUES));
     assertTrue(ratio <= JOIN_BUDGET, message(name, "planning allocates", ratio, JOIN_BUDGET));
@@ -124,7 +124,7 @@ public class LargeInListPlanningBudgetTest extends QueryEnvironmentTestBase {
   }
 
   /// The baseline itself allocates in proportion to the number of values.
-  @Test(timeOut = 120_000)
+  @Test(timeOut = 120_000) @io.tesseracta.annotation.TesseractaDoNotTrace
   public void testBaselineGrowsLinearly() {
     double ratio = allocationRatio(withLists(THREE_LISTS, 20_000), withLists(THREE_LISTS, 5_000));
     assertTrue(ratio <= 6, message("4x the values", "planning allocates", ratio, 6));
