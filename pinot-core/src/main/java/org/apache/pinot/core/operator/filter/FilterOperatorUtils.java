@@ -300,9 +300,11 @@ public class FilterOperatorUtils {
   /// Both forced modes keep the handling of an always-true or always-false evaluator of [#getLeafFilterOperator].
   ///
   /// [ExpressionDictFilterMode#AUTO] returns null, so that the caller evaluates the expression per row, when it would
-  /// pick a [ScanBasedFilterOperator] on a column with null rows under null handling. That operator removes the null
-  /// rows with an AND of its scan and the non-null rows. A parent AND cannot restrict that inner AND to its own
-  /// candidates, so the scan reads the whole segment, while [ExpressionFilterOperator] evaluates only the candidates.
+  /// pick a [ScanBasedFilterOperator] on a column with null rows under null handling and the AND restriction push-down
+  /// is off. That operator removes the null rows with an AND of its scan and the non-null rows. Without the push-down,
+  /// a parent AND cannot restrict that inner AND to its own candidates, so the scan reads the whole segment, while
+  /// [ExpressionFilterOperator] evaluates only the candidates. With the push-down, the parent AND hands its candidates
+  /// to the inner AND, so the scan reads only them.
   /// TODO: Remove this fallback when the scan skips the null rows itself.
   @Nullable
   public static BaseFilterOperator getDictionaryExpressionLeafFilterOperator(QueryContext queryContext,
@@ -323,7 +325,8 @@ public class FilterOperatorUtils {
       default:
         BaseFilterOperator filterOperator = getLeafFilterOperator(queryContext, predicateEvaluator, dataSource,
             numDocs);
-        if (filterOperator instanceof ScanBasedFilterOperator && filterOperator.mayHaveNulls()) {
+        if (filterOperator instanceof ScanBasedFilterOperator && filterOperator.mayHaveNulls()
+            && !queryContext.isAndRestrictionPushdownEnabled()) {
           return null;
         }
         return filterOperator;

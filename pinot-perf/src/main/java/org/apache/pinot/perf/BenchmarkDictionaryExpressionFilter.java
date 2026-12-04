@@ -93,8 +93,12 @@ import org.openjdk.jmh.runner.options.OptionsBuilder;
 ///   -bm avgt -tu ms -wi 5 -i 5 -f 2 -prof gc -rf json -rff results.json
 /// ```
 ///
-/// The default parameters give 720 combinations, which take about 5 hours on a 24-core machine. For a short run,
-/// limit them, for example `-p _numRows=1000000 -p _cardinality=1200 -p _failShare=0.2`.
+/// `andRestrictionPushdown` sets the query option `andRestrictionPushdownMode`, to measure each mode with and without
+/// the AND restriction push-down.
+///
+/// The default parameters give 1,440 combinations, which take about 10 hours on a 24-core machine. For a short run,
+/// limit them, for example `-p _numRows=1000000 -p _cardinality=1200 -p _failShare=0.2` and
+/// `-p _andRestrictionPushdown=NEVER`.
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.MILLISECONDS)
 @Fork(value = 1, jvmArgsPrepend = {
@@ -166,8 +170,9 @@ public class BenchmarkDictionaryExpressionFilter extends BaseQueriesTest {
     /// A group by on two columns after the filter.
     GROUP_BY("SELECT ENTITY_ID, MONTH, COUNT(*) FROM T WHERE %s" + BITSET_PREDICATE
         + " GROUP BY ENTITY_ID, MONTH LIMIT 100000", true),
-    /// Filter and count on a copy of the bit set without inverted index. Under null handling, `auto` keeps the per-row
-    /// path for it, because the scan of the dictionary ids would read the whole segment inside the AND.
+    /// Filter and count on a copy of the bit set without inverted index. Under null handling and without the AND
+    /// restriction push-down, `auto` keeps the per-row path for it, because the scan of the dictionary ids would read
+    /// the whole segment inside the AND.
     COUNT_NO_INDEX("SELECT COUNT(*) FROM T WHERE %s" + BITSET_NO_INDEX_PREDICATE, true),
     /// A string function on a STRING column with 8,000 values.
     SUBSTR("SELECT COUNT(*) FROM T WHERE %s" + CATEGORY_PREDICATE, false),
@@ -212,6 +217,11 @@ public class BenchmarkDictionaryExpressionFilter extends BaseQueriesTest {
   private Query _query;
   @Param({"off", "auto", "inverted", "scan"})
   private String _mode;
+  /// The query option `andRestrictionPushdownMode`. `NEVER` is the server default. With `ALWAYS`, an AND hands the
+  /// rows that its index children match to its scan-based composite children, such as the AND of a scan and the
+  /// non-null rows that a column filter builds under null handling.
+  @Param({"NEVER", "ALWAYS"})
+  private String _andRestrictionPushdown;
 
   private List<IndexSegment> _indexSegments;
   private String _sql;
@@ -242,7 +252,7 @@ public class BenchmarkDictionaryExpressionFilter extends BaseQueriesTest {
 
     String codePrefix = codePrefix(_selectivity);
     _sql = _query.sql(codePrefix);
-    _queryOptions = queryOptions(_mode);
+    _queryOptions = queryOptions(_mode, _andRestrictionPushdown);
     checkCorrectness(_query.countSql(codePrefix));
   }
 
@@ -262,10 +272,10 @@ public class BenchmarkDictionaryExpressionFilter extends BaseQueriesTest {
   }
 
   private void checkCorrectness(String countSql) {
-    BrokerResponseNative expected = getBrokerResponse(countSql, queryOptions("off"));
+    BrokerResponseNative expected = getBrokerResponse(countSql, queryOptions("off", _andRestrictionPushdown));
     long expectedCount = getCount(expected, countSql, "off");
     for (String mode : List.of("auto", "inverted", "scan")) {
-      BrokerResponseNative actual = getBrokerResponse(countSql, queryOptions(mode));
+      BrokerResponseNative actual = getBrokerResponse(countSql, queryOptions(mode, _andRestrictionPushdown));
       long actualCount = getCount(actual, countSql, mode);
       if (actualCount != expectedCount) {
         throw new IllegalStateException(String.format("Mode %s gives %d rows, mode off gives %d, for: %s", mode,
@@ -295,10 +305,11 @@ public class BenchmarkDictionaryExpressionFilter extends BaseQueriesTest {
     return ((Number) response.getResultTable().getRows().get(0)[0]).longValue();
   }
 
-  private static Map<String, String> queryOptions(String mode) {
+  private static Map<String, String> queryOptions(String mode, String andRestrictionPushdown) {
     Map<String, String> options = new HashMap<>();
     options.put(QueryOptionKey.ENABLE_NULL_HANDLING, "true");
     options.put(QueryOptionKey.EXPRESSION_DICT_FILTER_MODE, mode);
+    options.put(QueryOptionKey.AND_RESTRICTION_PUSHDOWN_MODE, andRestrictionPushdown);
     return options;
   }
 
