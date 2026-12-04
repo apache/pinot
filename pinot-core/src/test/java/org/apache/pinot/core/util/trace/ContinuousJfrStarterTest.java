@@ -386,6 +386,34 @@ public class ContinuousJfrStarterTest {
       config.put("pinot.jfr.dumpOnExit", "false");
       starter.onChange(Set.of("pinot.jfr.dumpOnExit"), config);
       assertThat(starter.getRecording().getDestination()).isNull();
+      // The empty file that JFR created for the exit dump is gone.
+      assertThat(jfrFiles(dumpPath)).isEmpty();
+    } finally {
+      _starters.forEach(ContinuousJfrStarter::close);
+      for (Path file : jfrFiles(dumpPath)) {
+        Files.delete(file);
+      }
+      Files.delete(dumpPath);
+    }
+  }
+
+  @Test
+  public void stopsDoNotWriteExitDumps()
+      throws IOException {
+    Path dumpPath = Files.createTempDirectory("jfr-dump-path");
+    try {
+      ContinuousJfrStarter starter =
+          starter(SERVER_ID, List.of("-XX:FlightRecorderOptions:dumppath=" + dumpPath), false);
+      Map<String, String> enabled = Map.of("pinot.jfr.enabled", "true", "pinot.jfr.dumpOnExit", "true");
+      Map<String, String> disabled = Map.of("pinot.jfr.enabled", "false", "pinot.jfr.dumpOnExit", "true");
+      for (int i = 0; i < 3; i++) {
+        starter.onChange(Set.of(), enabled);
+        starter.onChange(ENABLED_CHANGED, disabled);
+      }
+
+      // Only the dump of the last stop is left, in the repository directory. The dump path has no exit dumps.
+      assertThat(jfrFiles(dumpPath)).isEmpty();
+      assertIsADumpInTheRepository(starter.getLastDump());
     } finally {
       _starters.forEach(ContinuousJfrStarter::close);
       for (Path file : jfrFiles(dumpPath)) {

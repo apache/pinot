@@ -428,9 +428,28 @@ public class ContinuousJfrStarter implements PinotClusterConfigChangeListener {
   @GuardedBy("this")
   private void setExitDumpDestination(Recording recording, RecordingSpec spec) {
     if (!spec._dumpOnExit || _dumpPath == null) {
-      setDestination(recording, null);
+      clearExitDumpDestination(recording);
     } else if (recording.getDestination() == null) {
       setDestination(recording, _dumpPath.resolve(dumpFileName(spec, "exit-" + timestamp())));
+    }
+  }
+
+  /// Removes the exit dump file of a recording that did not stop, and deletes the file if it is empty. JFR creates
+  /// the file when it gets the destination, and writes the recording to it on any stop or close, not only when the
+  /// JVM exits. Without this, each stop of Pinot leaves a full copy of the recording in the dump path.
+  private static void clearExitDumpDestination(Recording recording) {
+    Path destination = recording.getDestination();
+    if (destination == null || isStopped(recording)) {
+      return;
+    }
+    setDestination(recording, null);
+    try {
+      if (Files.isRegularFile(destination) && Files.size(destination) == 0) {
+        Files.delete(destination);
+      }
+    } catch (IOException e) {
+      LOGGER.warn("Failed to delete the empty exit dump file {} of continuous JFR recording '{}'", destination,
+          recording.getName(), e);
     }
   }
 
@@ -467,9 +486,11 @@ public class ContinuousJfrStarter implements PinotClusterConfigChangeListener {
     }
   }
 
-  /// Dumps the recording to a file in the repository directory, then closes it.
+  /// Dumps the recording to a file in the repository directory, then closes it. The exit dump file goes away first,
+  /// so that the close does not write a second copy there.
   @GuardedBy("this")
   private void stopRecording(Recording recording, RecordingSpec spec) {
+    clearExitDumpDestination(recording);
     if (recording.getState() == RecordingState.RUNNING) {
       // A recording in memory has no data after it stops, so the dump comes before the stop.
       dump(recording, spec);
