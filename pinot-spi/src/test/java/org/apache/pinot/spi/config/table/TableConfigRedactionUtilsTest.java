@@ -83,10 +83,35 @@ public class TableConfigRedactionUtilsTest {
   }
 
   @Test
-  public void testQuotedAssignmentOwnsUriPunctuation() {
+  public void testAssignmentOwnsUriPunctuation() {
     String value = "module required password=\"one//two\"; other='https://host.test/path'";
     assertEquals(TableConfigRedactionUtils.redactStructuredText(value),
         "module required password=\"" + MARKER + "\"; other='https://host.test/path'");
+
+    String connection = "AccountName=test;AccountKey=one://two//three;Endpoint=https://user:pass@host.test";
+    String masked = "AccountName=test;AccountKey=" + MARKER
+        + ";Endpoint=https://" + MARKER + ":" + MARKER + "@host.test";
+    TableConfig stored = tableWithCustomConfigs(Map.of("connection", connection));
+    TableConfig redacted = TableConfigRedactionUtils.redact(stored);
+    assertEquals(redacted.getCustomConfig().getCustomConfigs().get("connection"), masked);
+    assertEquals(TableConfigRedactionUtils.restoreRedactedValues(redacted, stored).toJsonNode(), stored.toJsonNode());
+  }
+
+  @Test
+  public void testLongAssignmentKeyAndJaasModule() {
+    String namespace = "example-namespace.".repeat(24);
+    String key = namespace + "password";
+    String module = namespace + "TestLoginModule";
+    TableConfig stored = tableWithCustomConfigs(Map.of(
+        "options", key + "=synthetic-value;123.prefix.password=second-value;region=test",
+        "jaas", module + " required password=synthetic-value;"));
+    TableConfig redacted = TableConfigRedactionUtils.redact(stored);
+    Map<String, String> configs = redacted.getCustomConfig().getCustomConfigs();
+    assertEquals(configs.get("options"), key + "=" + MARKER + ";123.prefix.password=" + MARKER + ";region=test");
+    assertEquals(TableConfigRedactionUtils.restoreRedactedValues(redacted, stored).toJsonNode(), stored.toJsonNode());
+    configs.put("jaas", namespace + "OtherLoginModule required password=" + MARKER + ";");
+    assertThrows(IllegalArgumentException.class,
+        () -> TableConfigRedactionUtils.restoreRedactedValues(redacted, stored));
   }
 
   @Test

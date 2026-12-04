@@ -76,16 +76,21 @@ public final class TableConfigRedactionUtils {
       JsonPointer.compile("/upsertConfig/partialUpsertStrategies"));
 
   private static final Pattern URI_REFERENCE_PATTERN = Pattern.compile("(?i)(?:[a-z][a-z0-9+.-]*:)?//");
+  private static final String ASSIGNMENT_KEY_CHAR = "[a-z0-9._-]";
+  // Try each key-character run once. Within it, keep the first letter at a word boundary as the key start.
   private static final Pattern CREDENTIAL_ASSIGNMENT_PATTERN = Pattern.compile(
-      "(?i)(\\b([a-z][a-z0-9._-]*)\\s*=\\s*)"
+      "(?i)((?<!" + ASSIGNMENT_KEY_CHAR + ")(?:(?!\\b[a-z])" + ASSIGNMENT_KEY_CHAR + ")*+"
+          + "([a-z]" + ASSIGNMENT_KEY_CHAR + "*+)\\s*+=\\s*)"
           + "(\\\"(?:\\\\.|[^\\\"\\\\]++)*+\\\"|'(?:\\\\.|[^'\\\\]++)*+'|"
           + "\\\"(?:\\\\.|[^\\\"\\\\]++)*+(?=;|\\r|\\n|$)|"
           + "'(?:\\\\.|[^'\\\\]++)*+(?=;|\\r|\\n|$)|"
-          + "(?:(?![&,][a-z][a-z0-9._-]*\\s*=)(?!\\s+[a-z][a-z0-9._-]*\\s*=(?!=))"
-          + "[^;\\r\\n'\"])+)");
+          + "(?:(?![&,][a-z]" + ASSIGNMENT_KEY_CHAR + "*+\\s*+=)"
+          + "(?!(?<!\\s)\\s++[a-z]" + ASSIGNMENT_KEY_CHAR + "*+\\s*+=(?!=))"
+          + "[^;\\r\\n'\"])++)");
   private static final Pattern NON_ALPHANUMERIC_PATTERN = Pattern.compile("[^a-z0-9]");
   private static final Pattern JAAS_MODULE_PATTERN = Pattern.compile(
-      "(?i)([a-z_$][a-z0-9_.$-]*)\\s+(?:required|requisite|sufficient|optional)\\b");
+      "(?i)(?<![a-z0-9_.$-])[0-9.-]*+([a-z_$][a-z0-9_.$-]*+)\\s++"
+          + "(?:required|requisite|sufficient|optional)\\b");
 
   private TableConfigRedactionUtils() {
   }
@@ -1342,9 +1347,9 @@ public final class TableConfigRedactionUtils {
       while (hasAssignment && assignments.end(3) <= start) {
         hasAssignment = assignments.find();
       }
-      if (hasAssignment && assignments.start(3) <= start && isSensitiveKey(assignments.group(2))
-          && (value.charAt(assignments.start(3)) == '"' || value.charAt(assignments.start(3)) == '\'')) {
-        // The entire quoted credential belongs to the assignment, even when it contains URI punctuation.
+      if (hasAssignment && assignments.start(2) >= from && assignments.start(3) <= start
+          && isSensitiveKey(assignments.group(2))) {
+        // A credential assignment outside a URI owns its entire value, including URI punctuation.
         from = assignments.end(3);
       } else {
         int end = findUriEnd(value, slash + 2);
@@ -1465,7 +1470,7 @@ public final class TableConfigRedactionUtils {
     }
     Matcher matcher = CREDENTIAL_ASSIGNMENT_PATTERN.matcher(value);
     matcher.region(index, value.length());
-    return matcher.lookingAt();
+    return matcher.lookingAt() && matcher.start(2) == index;
   }
 
   private static boolean startsPlaceholder(String value, int index) {
