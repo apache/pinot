@@ -32,6 +32,7 @@ import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.index.loader.LoaderUtils;
 import org.apache.pinot.segment.spi.ColumnMetadata;
 import org.apache.pinot.segment.spi.V1Constants;
+import org.apache.pinot.segment.spi.V1Constants.MetadataKeys.Column;
 import org.apache.pinot.segment.spi.creator.IndexCreationContext;
 import org.apache.pinot.segment.spi.creator.SegmentVersion;
 import org.apache.pinot.segment.spi.index.FieldIndexConfigs;
@@ -45,6 +46,7 @@ import org.apache.pinot.segment.spi.index.reader.ForwardIndexReader;
 import org.apache.pinot.segment.spi.index.reader.ForwardIndexReaderContext;
 import org.apache.pinot.segment.spi.memory.PinotDataBuffer;
 import org.apache.pinot.segment.spi.store.SegmentDirectory;
+import org.apache.pinot.segment.spi.utils.SegmentMetadataUtils;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
@@ -346,7 +348,58 @@ public class RangeIndexHandler extends BaseIndexHandler {
         builder.withMinValue(minMax[0]).withMaxValue(minMax[1]);
       }
     }
+    if (!columnMetadata.isSingleValue() && columnMetadata.getTotalNumberOfEntries() == numDocs) {
+      // The creator sizes its buffers from the number of values. Realtime segments sealed before #20448 recorded the
+      // number of docs for a raw multi-value column, so a stored count equal to the number of docs cannot be
+      // trusted. Count the values with one extra scan and store the result, so that later reloads and the readers
+      // of the column metadata get the right count as well.
+      int numValues = countRawValues(forwardIndexReader, readerContext, columnMetadata, numDocs);
+      if (numValues != numDocs) {
+        LOGGER.info("Correcting total number of entries from {} to {} for segment: {}, column: {}", numDocs,
+            numValues, _segmentDirectory.getSegmentMetadata().getName(), columnMetadata.getColumnName());
+        builder.withTotalNumberOfEntries(numValues);
+        SegmentMetadataUtils.updateMetadataProperties(_segmentDirectory,
+            Map.of(Column.getKeyFor(columnMetadata.getColumnName(), Column.TOTAL_NUMBER_OF_ENTRIES),
+                String.valueOf(numValues)));
+      }
+    }
     return StandardIndexes.range().createIndexCreator(builder.build(), config);
+  }
+
+  /// Counts the values of a raw multi-value column by scanning its forward index.
+  private static int countRawValues(ForwardIndexReader forwardIndexReader, ForwardIndexReaderContext readerContext,
+      ColumnMetadata columnMetadata, int numDocs) {
+    int maxNumValuesPerMVEntry = columnMetadata.getMaxNumberOfMultiValues();
+    int numValues = 0;
+    switch (columnMetadata.getDataType().getStoredType()) {
+      case INT:
+        int[] intValues = new int[maxNumValuesPerMVEntry];
+        for (int i = 0; i < numDocs; i++) {
+          numValues += forwardIndexReader.getIntMV(i, intValues, readerContext);
+        }
+        break;
+      case LONG:
+        long[] longValues = new long[maxNumValuesPerMVEntry];
+        for (int i = 0; i < numDocs; i++) {
+          numValues += forwardIndexReader.getLongMV(i, longValues, readerContext);
+        }
+        break;
+      case FLOAT:
+        float[] floatValues = new float[maxNumValuesPerMVEntry];
+        for (int i = 0; i < numDocs; i++) {
+          numValues += forwardIndexReader.getFloatMV(i, floatValues, readerContext);
+        }
+        break;
+      case DOUBLE:
+        double[] doubleValues = new double[maxNumValuesPerMVEntry];
+        for (int i = 0; i < numDocs; i++) {
+          numValues += forwardIndexReader.getDoubleMV(i, doubleValues, readerContext);
+        }
+        break;
+      default:
+        throw new IllegalStateException("Unsupported data type: " + columnMetadata.getDataType());
+    }
+    return numValues;
   }
 
   /// Computes {@code [min, max]} for a single-value INT/LONG no-dictionary column by scanning the forward index.
