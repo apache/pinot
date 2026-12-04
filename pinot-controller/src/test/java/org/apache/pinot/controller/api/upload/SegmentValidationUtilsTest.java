@@ -73,22 +73,23 @@ public class SegmentValidationUtilsTest {
       Path dataDir = Files.createDirectory(tempDir.resolve("deep-store"));
       Path tableDir = Files.createDirectory(dataDir.resolve(RAW_TABLE_NAME));
       Path localStage = Files.createFile(tableDir.resolve(SEGMENT_NAME + ".tmp"));
-      Path extraDir = Files.createDirectory(tempDir.resolve("staging"));
+      Path extraDir = Files.createDirectory(tempDir.resolve("staging,daily"));
       Path externalStage = Files.createFile(extraDir.resolve("segment+part.tar.gz"));
-      Path otherDir = Files.createDirectory(tempDir.resolve("staging-other"));
+      Path otherDir = Files.createDirectory(tempDir.resolve("staging,daily-other"));
       Path otherStage = Files.createFile(otherDir.resolve("segment.tar.gz"));
       Path link = Files.createSymbolicLink(tableDir.resolve("link.tar.gz"), otherStage);
 
       ControllerConf conf = new ControllerConf();
-      conf.setProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, RAW_TABLE_NAME + "=" + extraDir.toUri());
+      String stagingUri = extraDir.toUri().toString().replace(",", "%2C");
+      String tableStagingEntry = RAW_TABLE_NAME + "=" + stagingUri;
+      conf.setProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, tableStagingEntry);
       List<String> stagingDirs = conf.getSegmentUploadAllowedSources(RAW_TABLE_NAME);
       assertEquals(conf.getSegmentUploadAllowedSources(RAW_TABLE_NAME.toLowerCase(Locale.ROOT)), List.of());
 
       String shared = "s3://shared/staging=approved/";
-      conf.setProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES,
-          List.of(shared, RAW_TABLE_NAME + "=" + extraDir.toUri()));
+      conf.setProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, shared + "," + tableStagingEntry);
       assertEquals(conf.getSegmentUploadAllowedSources(null), List.of(shared));
-      assertEquals(conf.getSegmentUploadAllowedSources(RAW_TABLE_NAME), List.of(shared, extraDir.toUri().toString()));
+      assertEquals(conf.getSegmentUploadAllowedSources(RAW_TABLE_NAME), List.of(shared, stagingUri));
 
       URI dataUri = URI.create(dataDir.toUri().toString().replaceFirst("/$", ""));
       assertEquals(SegmentValidationUtils.validateMetadataCopySource(localStage.toUri().toString(), dataUri,
