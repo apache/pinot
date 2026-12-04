@@ -73,7 +73,9 @@ import org.slf4j.LoggerFactory;
 ///
 /// - The left-hand side reads exactly one column. The column is single-value, has a dictionary and a
 ///   dictionary-encoded forward index, and the dictionary has at most [QueryContext#getExpressionDictSizeThreshold()]
-///   values.
+///   values. A dictionary of more than `MAX_ALWAYS_EVALUATED_DICT_LENGTH` values also has at most one value per
+///   `MIN_DOCS_PER_DICT_ID` documents of the segment: the per-row path evaluates at most one value per document, so a
+///   dictionary of about the size of the segment gives no gain.
 /// - Every function in the expression is deterministic, so one evaluation per value gives the result of every row
 ///   with that value.
 /// - Every function returns null when an argument is null, and the expression is never null for a non-null value. A
@@ -91,6 +93,13 @@ public class DictionaryExpressionPredicateEvaluatorFactory {
 
   /// Number of dictionary values per transform call, the same as the number of rows of a projection block.
   static final int BLOCK_SIZE = 10_000;
+
+  /// The segment must have at least this many documents per dictionary value, unless the dictionary is small.
+  static final int MIN_DOCS_PER_DICT_ID = 2;
+
+  /// A dictionary of at most this many values is evaluated whatever the number of documents: its cost is too small to
+  /// matter.
+  static final int MAX_ALWAYS_EVALUATED_DICT_LENGTH = 1_000;
 
   /// Transform functions (not scalar functions) that are deterministic and return null exactly when an argument is
   /// null. Scalar functions are checked with their [FunctionInfo] instead. The set holds classes, not names, so a
@@ -126,10 +135,11 @@ public class DictionaryExpressionPredicateEvaluatorFactory {
   /// @param predicate a predicate whose left-hand side is a function that reads only `column`
   /// @param column the only column the left-hand side reads
   /// @param dataSource the data source of `column` in the segment
+  /// @param numDocs the number of documents of the segment
   /// @param queryContext the query context
   @Nullable
   public static DictIdSetPredicateEvaluator newPredicateEvaluator(Predicate predicate, String column,
-      DataSource dataSource, QueryContext queryContext) {
+      DataSource dataSource, int numDocs, QueryContext queryContext) {
     if (!isSupportedPredicateType(predicate.getType())) {
       return null;
     }
@@ -143,7 +153,8 @@ public class DictionaryExpressionPredicateEvaluatorFactory {
       return null;
     }
     int numDictIds = dictionary.length();
-    if (numDictIds > queryContext.getExpressionDictSizeThreshold()) {
+    if (numDictIds > queryContext.getExpressionDictSizeThreshold()
+        || (numDictIds > MAX_ALWAYS_EVALUATED_DICT_LENGTH && (long) numDictIds * MIN_DOCS_PER_DICT_ID > numDocs)) {
       return null;
     }
     try {
@@ -164,7 +175,7 @@ public class DictionaryExpressionPredicateEvaluatorFactory {
       if (matchingDictIds == null) {
         return null;
       }
-      return new DictIdSetPredicateEvaluator(predicate, dictionary, matchingDictIds, numDictIds, true);
+      return new DictIdSetPredicateEvaluator(predicate, dictionary, matchingDictIds, numDictIds);
     } catch (TerminationException | EarlyTerminationException | QueryCancelledException e) {
       // The query must stop, not fall back to the per-row path
       throw e;

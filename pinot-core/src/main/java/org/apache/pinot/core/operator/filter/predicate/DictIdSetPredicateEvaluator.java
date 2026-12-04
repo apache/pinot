@@ -36,9 +36,8 @@ import org.apache.pinot.segment.spi.index.reader.Dictionary;
 /// pick their algorithm from this type: with the original type, a range predicate would reach the range index, which
 /// reads the bounds of the predicate as bounds on the column.
 ///
-/// The exclusive form ([Predicate.Type#NOT_IN]) is used only for a single-value column. On a multi-value column a row
-/// matches when one of its values matches, and only the inclusive form gives that semantics. Today the factory accepts
-/// only single-value columns. The multi-value form is here for the planned extension to multi-value columns.
+/// The factory builds it only for single-value columns. A multi-value column needs the inclusive form only, because a
+/// row matches when one of its values matches.
 ///
 /// The evaluator holds no null semantics. A null row stores the default null value of the column, whose dictionary
 /// id can match. The column filter operators remove the null rows from the result under null handling.
@@ -56,9 +55,8 @@ public class DictIdSetPredicateEvaluator extends BaseDictionaryBasedPredicateEva
   /// @param matchingDictIdSet the dictionary ids in `[0, numDictIds)` for which the predicate is true. The evaluator
   ///                          takes ownership of it.
   /// @param numDictIds the number of dictionary ids evaluated, the length of the dictionary
-  /// @param singleValue whether the column is single-value. Only a single-value column can use the exclusive form.
   public DictIdSetPredicateEvaluator(Predicate predicate, Dictionary dictionary, BitSet matchingDictIdSet,
-      int numDictIds, boolean singleValue) {
+      int numDictIds) {
     super(predicate, dictionary);
     _matchingDictIdSet = matchingDictIdSet;
     _numDictIds = numDictIds;
@@ -66,8 +64,7 @@ public class DictIdSetPredicateEvaluator extends BaseDictionaryBasedPredicateEva
     int numNonMatchingDictIds = numDictIds - _numMatchingDictIds;
     _alwaysTrue = numNonMatchingDictIds == 0;
     _alwaysFalse = _numMatchingDictIds == 0;
-    _predicateType =
-        singleValue && numNonMatchingDictIds < _numMatchingDictIds ? Predicate.Type.NOT_IN : Predicate.Type.IN;
+    _predicateType = numNonMatchingDictIds < _numMatchingDictIds ? Predicate.Type.NOT_IN : Predicate.Type.IN;
   }
 
   @Override
@@ -78,17 +75,6 @@ public class DictIdSetPredicateEvaluator extends BaseDictionaryBasedPredicateEva
   @Override
   public boolean applySV(int dictId) {
     return _matchingDictIdSet.get(dictId);
-  }
-
-  /// A multi-value row matches when one of its values matches, also in the exclusive form.
-  @Override
-  public boolean applyMV(int[] dictIds, int length) {
-    for (int i = 0; i < length; i++) {
-      if (_matchingDictIdSet.get(dictIds[i])) {
-        return true;
-      }
-    }
-    return false;
   }
 
   @Override

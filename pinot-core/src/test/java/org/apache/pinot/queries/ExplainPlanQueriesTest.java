@@ -780,7 +780,7 @@ public class ExplainPlanQueriesTest extends BaseQueriesTest {
     result4.add(new Object[]{"FILTER_OR", 6, 5});
     result4.add(new Object[]{"FILTER_FULL_SCAN(operator:RANGE,predicate:noIndexCol1 > '1')", 7, 6});
     result4.add(new Object[]{
-        "FILTER_SORTED_INDEX(indexLookUp:sorted_index,operator:IN,predicate:contains(textIndexCol1,'daff') = "
+        "FILTER_SORTED_INDEX(indexLookUp:sorted_index,operator:EQ,predicate:contains(textIndexCol1,'daff') = "
             + "'true')", 8, 6
     });
     result4.add(new Object[]{"FILTER_FULL_SCAN(operator:RANGE,predicate:noIndexCol2 BETWEEN '2' AND '101')", 9, 6});
@@ -815,7 +815,7 @@ public class ExplainPlanQueriesTest extends BaseQueriesTest {
     result6.add(new Object[]{"DOC_ID_SET", 5, 4});
     result6.add(new Object[]{"FILTER_AND", 6, 5});
     result6.add(new Object[]{
-        "FILTER_SORTED_INDEX(indexLookUp:sorted_index,operator:IN,predicate:startswith(textIndexCol1,'daff') = "
+        "FILTER_SORTED_INDEX(indexLookUp:sorted_index,operator:EQ,predicate:startswith(textIndexCol1,'daff') = "
             + "'true')", 7, 6
     });
     result6.add(new Object[]{"FILTER_FULL_SCAN(operator:EQ,predicate:noIndexCol4 = 'true')", 8, 6});
@@ -928,7 +928,7 @@ public class ExplainPlanQueriesTest extends BaseQueriesTest {
     result4.add(new Object[]{"FILTER_OR", 6, 5});
     result4.add(new Object[]{"FILTER_FULL_SCAN(operator:RANGE,predicate:noIndexCol1 > '1')", 7, 6});
     result4.add(new Object[]{
-        "FILTER_SORTED_INDEX(indexLookUp:sorted_index,operator:IN,predicate:contains(textIndexCol1,'daff') = "
+        "FILTER_SORTED_INDEX(indexLookUp:sorted_index,operator:EQ,predicate:contains(textIndexCol1,'daff') = "
             + "'true')", 8, 6
     });
     result4.add(new Object[]{"FILTER_FULL_SCAN(operator:RANGE,predicate:noIndexCol2 BETWEEN '2' AND '101')", 9, 6});
@@ -971,7 +971,7 @@ public class ExplainPlanQueriesTest extends BaseQueriesTest {
     result6.add(new Object[]{"DOC_ID_SET", 5, 4});
     result6.add(new Object[]{"FILTER_AND", 6, 5});
     result6.add(new Object[]{
-        "FILTER_SORTED_INDEX(indexLookUp:sorted_index,operator:IN,predicate:startswith(textIndexCol1,'daff') = "
+        "FILTER_SORTED_INDEX(indexLookUp:sorted_index,operator:EQ,predicate:startswith(textIndexCol1,'daff') = "
             + "'true')", 7, 6
     });
     result6.add(new Object[]{"FILTER_FULL_SCAN(operator:EQ,predicate:noIndexCol4 = 'true')", 8, 6});
@@ -2111,7 +2111,7 @@ public class ExplainPlanQueriesTest extends BaseQueriesTest {
     result4.add(new Object[]{"DOC_ID_SET", 5, 4});
     result4.add(new Object[]{"FILTER_OR", 6, 5});
     result4.add(new Object[]{
-        "FILTER_SORTED_INDEX(indexLookUp:sorted_index,operator:IN,predicate:concat(invertedIndexCol3,'test','-') = "
+        "FILTER_SORTED_INDEX(indexLookUp:sorted_index,operator:EQ,predicate:concat(invertedIndexCol3,'test','-') = "
             + "'mickey-test')", 7, 6
     });
     result4.add(new Object[]{
@@ -2299,15 +2299,6 @@ public class ExplainPlanQueriesTest extends BaseQueriesTest {
     result4.add(new Object[]{"BROKER_REDUCE(limit:10)", 1, 0});
     result4.add(new Object[]{"COMBINE_SELECT", 2, 1});
     result4.add(new Object[]{
-        "PLAN_START(numSegmentsForThisPlan:2)", ExplainPlanRows.PLAN_START_IDS, ExplainPlanRows.PLAN_START_IDS
-    });
-    result4.add(new Object[]{"SELECT(selectList:invertedIndexCol3)", 3, 2});
-    result4.add(new Object[]{"PROJECT(invertedIndexCol3)", 4, 3});
-    result4.add(new Object[]{"DOC_ID_SET", 5, 4});
-    result4.add(new Object[]{
-        "FILTER_INVERTED_INDEX(indexLookUp:inverted_index,operator:EQ,predicate:invertedIndexCol1 = '1.1')", 6, 5
-    });
-    result4.add(new Object[]{
         "PLAN_START(numSegmentsForThisPlan:1)", ExplainPlanRows.PLAN_START_IDS, ExplainPlanRows.PLAN_START_IDS
     });
     result4.add(new Object[]{"SELECT(selectList:invertedIndexCol3)", 3, 2});
@@ -2315,11 +2306,20 @@ public class ExplainPlanQueriesTest extends BaseQueriesTest {
     result4.add(new Object[]{"DOC_ID_SET", 5, 4});
     result4.add(new Object[]{"FILTER_OR", 6, 5});
     result4.add(new Object[]{
-        "FILTER_SORTED_INDEX(indexLookUp:sorted_index,operator:IN,predicate:concat(invertedIndexCol3,'test','-') = "
+        "FILTER_SORTED_INDEX(indexLookUp:sorted_index,operator:EQ,predicate:concat(invertedIndexCol3,'test','-') = "
             + "'mickey-test')", 7, 6
     });
     result4.add(new Object[]{
         "FILTER_INVERTED_INDEX(indexLookUp:inverted_index,operator:EQ,predicate:invertedIndexCol1 = '1.1')", 8, 6
+    });
+    result4.add(new Object[]{
+        "PLAN_START(numSegmentsForThisPlan:2)", ExplainPlanRows.PLAN_START_IDS, ExplainPlanRows.PLAN_START_IDS
+    });
+    result4.add(new Object[]{"SELECT(selectList:invertedIndexCol3)", 3, 2});
+    result4.add(new Object[]{"PROJECT(invertedIndexCol3)", 4, 3});
+    result4.add(new Object[]{"DOC_ID_SET", 5, 4});
+    result4.add(new Object[]{
+        "FILTER_INVERTED_INDEX(indexLookUp:inverted_index,operator:EQ,predicate:invertedIndexCol1 = '1.1')", 6, 5
     });
     result4.add(new Object[]{
         "PLAN_START(numSegmentsForThisPlan:1)", ExplainPlanRows.PLAN_START_IDS, ExplainPlanRows.PLAN_START_IDS

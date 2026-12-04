@@ -305,7 +305,8 @@ public class FilterOperatorUtils {
   /// a parent AND cannot restrict that inner AND to its own candidates, so the scan reads the whole segment, while
   /// [ExpressionFilterOperator] evaluates only the candidates. With the push-down, the parent AND hands its candidates
   /// to the inner AND, so the scan reads only them.
-  /// TODO: Remove this fallback when the scan skips the null rows itself.
+  /// TODO: Remove this fallback when the scan skips the null rows itself, see
+  ///  https://github.com/apache/pinot/issues/20465
   @Nullable
   public static BaseFilterOperator getDictionaryExpressionLeafFilterOperator(QueryContext queryContext,
       PredicateEvaluator predicateEvaluator, DataSource dataSource, int numDocs, ExpressionDictFilterMode mode) {

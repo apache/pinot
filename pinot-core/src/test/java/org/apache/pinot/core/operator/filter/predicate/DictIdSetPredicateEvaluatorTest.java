@@ -44,7 +44,7 @@ public class DictIdSetPredicateEvaluatorTest {
 
   @Test
   public void testFewMatchingIdsUseInclusiveForm() {
-    DictIdSetPredicateEvaluator evaluator = newEvaluator(true, 1, 3);
+    DictIdSetPredicateEvaluator evaluator = newEvaluator(1, 3);
     assertSame(evaluator.getPredicate(), PREDICATE);
     assertEquals(evaluator.getPredicateType(), Predicate.Type.IN);
     assertFalse(evaluator.isExclusive());
@@ -58,8 +58,8 @@ public class DictIdSetPredicateEvaluatorTest {
   }
 
   @Test
-  public void testFewNonMatchingIdsUseExclusiveFormOnSingleValueColumn() {
-    DictIdSetPredicateEvaluator evaluator = newEvaluator(true, 0, 1, 2, 4);
+  public void testFewNonMatchingIdsUseExclusiveForm() {
+    DictIdSetPredicateEvaluator evaluator = newEvaluator(0, 1, 2, 4);
     assertEquals(evaluator.getPredicateType(), Predicate.Type.NOT_IN);
     assertTrue(evaluator.isExclusive());
     assertEquals(evaluator.getMatchingDictIds(), new int[]{0, 1, 2, 4});
@@ -70,30 +70,8 @@ public class DictIdSetPredicateEvaluatorTest {
   }
 
   @Test
-  public void testMultiValueColumnNeverUsesExclusiveForm() {
-    DictIdSetPredicateEvaluator evaluator = newEvaluator(false, 0, 1, 2, 4);
-    assertEquals(evaluator.getPredicateType(), Predicate.Type.IN);
-    assertFalse(evaluator.isExclusive());
-    assertEquals(evaluator.getNumMatchingItems(), 4);
-    // One matching value is enough for the row to match
-    assertTrue(evaluator.applyMV(new int[]{3, 4}, 2));
-    assertTrue(evaluator.applyMV(new int[]{3, 0, 3}, 3));
-    assertFalse(evaluator.applyMV(new int[]{3, 3}, 2));
-    assertFalse(evaluator.applyMV(new int[]{3, 1}, 1));
-    assertFalse(evaluator.applyMV(new int[0], 0));
-  }
-
-  @Test
-  public void testExclusiveFormStillMatchesMultiValueRowsWithOneMatchingValue() {
-    // applyMV gives the "one element matches" semantics whatever the form, so the scan of a multi-value column is right
-    DictIdSetPredicateEvaluator evaluator = newEvaluator(true, 0, 1, 2, 4);
-    assertTrue(evaluator.applyMV(new int[]{3, 4}, 2));
-    assertFalse(evaluator.applyMV(new int[]{3, 3}, 2));
-  }
-
-  @Test
   public void testAlwaysTrue() {
-    DictIdSetPredicateEvaluator evaluator = newEvaluator(true, 0, 1, 2, 3, 4);
+    DictIdSetPredicateEvaluator evaluator = newEvaluator(0, 1, 2, 3, 4);
     assertTrue(evaluator.isAlwaysTrue());
     assertFalse(evaluator.isAlwaysFalse());
     assertEquals(evaluator.getNonMatchingDictIds(), new int[0]);
@@ -102,7 +80,7 @@ public class DictIdSetPredicateEvaluatorTest {
 
   @Test
   public void testAlwaysFalse() {
-    DictIdSetPredicateEvaluator evaluator = newEvaluator(true);
+    DictIdSetPredicateEvaluator evaluator = newEvaluator();
     assertFalse(evaluator.isAlwaysTrue());
     assertTrue(evaluator.isAlwaysFalse());
     assertEquals(evaluator.getMatchingDictIds(), new int[0]);
@@ -112,7 +90,7 @@ public class DictIdSetPredicateEvaluatorTest {
 
   @Test
   public void testBatchApply() {
-    DictIdSetPredicateEvaluator evaluator = newEvaluator(true, 1, 3);
+    DictIdSetPredicateEvaluator evaluator = newEvaluator(1, 3);
     int[] docIds = {10, 11, 12, 13, 14};
     int[] dictIds = {0, 1, 2, 3, 4};
     assertEquals(evaluator.applySV(5, docIds, dictIds), 2);
@@ -120,14 +98,14 @@ public class DictIdSetPredicateEvaluatorTest {
     assertEquals(docIds[1], 13);
   }
 
-  private static DictIdSetPredicateEvaluator newEvaluator(boolean singleValue, int... matchingDictIds) {
+  private static DictIdSetPredicateEvaluator newEvaluator(int... matchingDictIds) {
     Dictionary dictionary = mock(Dictionary.class);
     when(dictionary.length()).thenReturn(NUM_DICT_IDS);
     BitSet matchingDictIdSet = new BitSet(NUM_DICT_IDS);
     for (int dictId : matchingDictIds) {
       matchingDictIdSet.set(dictId);
     }
-    return new DictIdSetPredicateEvaluator(PREDICATE, dictionary, matchingDictIdSet, NUM_DICT_IDS, singleValue);
+    return new DictIdSetPredicateEvaluator(PREDICATE, dictionary, matchingDictIdSet, NUM_DICT_IDS);
   }
 
   private static void assertMatches(DictIdSetPredicateEvaluator evaluator, int... matchingDictIds) {
