@@ -543,8 +543,8 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
         QueryConfig queryConfig = logicalTableConfig.getQueryConfig();
         Boolean disableGroovy = queryConfig != null ? queryConfig.getDisableGroovy() : null;
         try {
-          rlsFiltersApplied.set(applyLogicalTableRlsFilters(accessControl, requesterIdentity, physicalTableNames,
-              serverPinotQuery, disableGroovy != null ? disableGroovy : _disableGroovy));
+          rlsFiltersApplied.set(applyLogicalTableRlsFilters(accessControl, requesterIdentity, rawTableName,
+              physicalTableNames, serverPinotQuery, disableGroovy != null ? disableGroovy : _disableGroovy));
         } catch (RuntimeException e) {
           LOGGER.error("Unable to apply row-level security for request {} on logical table {}.", requestId,
               rawTableName, e);
@@ -704,7 +704,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     }
 
     // Routing reads the logical-table config again. Query only backing tables authorized above.
-    if (logicalTableConfig != null && _enableRowColumnLevelAuth
+    if (logicalTableConfig != null
         && !hasAuthorizedLogicalTableRoutes((LogicalTableRouteInfo) routeInfo, physicalTableNames)) {
       requestContext.setErrorCode(QueryErrorCode.BROKER_RESOURCE_MISSING);
       return new BrokerResponseNative(QueryErrorCode.BROKER_RESOURCE_MISSING,
@@ -1518,11 +1518,19 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     throw new WebApplicationException("Permission denied." + failureMessage, Response.Status.FORBIDDEN);
   }
 
-  /// Stamps each policy under the exact physical table name that the server receives with its segments.
+  /// Sends the logical policy separately so backing-table expression overrides only affect backing policies.
   private static boolean applyLogicalTableRlsFilters(AccessControl accessControl,
-      @Nullable RequesterIdentity requesterIdentity, Set<String> physicalTableNames, PinotQuery serverPinotQuery,
-      boolean disableGroovy) {
+      @Nullable RequesterIdentity requesterIdentity, String logicalTableName, Set<String> physicalTableNames,
+      PinotQuery serverPinotQuery, boolean disableGroovy) {
+    // Access to a logical table is derived from its backing tables. Providers may require a grant on the logical
+    // name to supply a policy for that name, but that grant is not required to query the table.
+    List<String> logicalFilters = accessControl.authorize(requesterIdentity, Set.of(logicalTableName)).hasAccess()
+        ? accessControl.getRowColFilters(requesterIdentity, logicalTableName).getRLSFilters().orElse(List.of())
+        : List.of();
     Map<String, String> policies = new HashMap<>();
+    if (!logicalFilters.isEmpty()) {
+      policies.put(RlsUtils.LOGICAL_TABLE_RLS_FILTER_KEY, combineRowFilters(logicalFilters.stream(), disableGroovy));
+    }
     for (String physicalTableName : physicalTableNames) {
       List<String> typedFilters =
           accessControl.getRowColFilters(requesterIdentity, physicalTableName).getRLSFilters().orElse(List.of());
@@ -1534,9 +1542,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
         rawFilters = accessControl.getRowColFilters(requesterIdentity, rawTableName).getRLSFilters().orElse(List.of());
       }
       if (!typedFilters.isEmpty() || !rawFilters.isEmpty()) {
-        String policy = Stream.concat(typedFilters.stream(), rawFilters.stream()).distinct()
-            .map(filter -> "( " + filter + " )").collect(Collectors.joining(" AND "));
-        validateGroovyScript(RlsFiltersRewriter.compileRowFilter(policy), disableGroovy);
+        String policy = combineRowFilters(Stream.concat(typedFilters.stream(), rawFilters.stream()), disableGroovy);
         policies.put(RlsUtils.buildRlsFilterKey(physicalTableName), policy);
       }
     }
@@ -1550,6 +1556,12 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       queryOptions.putAll(policies);
     }
     return true;
+  }
+
+  private static String combineRowFilters(Stream<String> filters, boolean disableGroovy) {
+    String policy = filters.distinct().collect(Collectors.joining(" ) AND ( ", "( ", " )"));
+    validateGroovyScript(RlsFiltersRewriter.compileRowFilter(policy), disableGroovy);
+    return policy;
   }
 
   private static boolean hasAuthorizedLogicalTableRoutes(LogicalTableRouteInfo routeInfo,

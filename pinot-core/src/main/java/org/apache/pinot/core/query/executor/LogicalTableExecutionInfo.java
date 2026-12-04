@@ -51,6 +51,7 @@ import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.exception.BadQueryRequestException;
 import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.sql.FilterKind;
 import org.apache.pinot.sql.parsers.rewriter.RlsFiltersRewriter;
 import org.apache.pinot.sql.parsers.rewriter.RlsUtils;
 import org.slf4j.Logger;
@@ -99,26 +100,32 @@ public class LogicalTableExecutionInfo implements TableExecutionInfo {
         || queryOptions.keySet().stream().noneMatch(key -> key.startsWith(CommonConstants.RLS_FILTERS))) {
       return;
     }
+    String logicalPolicy = queryOptions.get(RlsUtils.LOGICAL_TABLE_RLS_FILTER_KEY);
+    Expression logicalFilter = null;
     Map<IndexSegment, SegmentRowFilter> rowFilters = new IdentityHashMap<>();
     for (SingleTableExecutionInfo tableExecutionInfo : _tableExecutionInfos) {
       TableDataManager tableDataManager = tableExecutionInfo.getTableDataManager();
       String tableName = tableDataManager.getTableName();
       String policy = RlsUtils.getRlsFilterForTable(queryOptions, tableName);
-      if (policy == null) {
+      if (policy == null && logicalPolicy == null) {
         continue;
       }
       SegmentRowFilter rowFilter;
       try {
         Pair<TableConfig, Schema> tableConfigAndSchema = tableDataManager.getCachedTableConfigAndSchema();
         Schema schema = tableConfigAndSchema.getRight();
-        Expression expression = QUERY_OPTIMIZER.optimizeFilter(RlsFiltersRewriter.compileRowFilter(policy), schema);
-        Map<Expression, Expression> overrides =
-            ServerQueryExecutorV1Impl.getRowFilterExpressionOverrideMap(tableConfigAndSchema.getLeft());
-        if (overrides != null) {
-          expression = QueryOptimizer.applyExpressionOverrideToFilterOperands(expression, overrides);
-          if (RequestUtils.containsCrossTableFunction(expression)) {
-            throw new IllegalArgumentException("Cross-table functions are not supported in row filters");
+        Expression expression = policy != null
+            ? compileBackingTableRowFilter(policy, tableConfigAndSchema.getLeft(), schema)
+            : null;
+        if (logicalPolicy != null) {
+          if (logicalFilter == null) {
+            logicalFilter = RlsFiltersRewriter.compileRowFilter(logicalPolicy);
           }
+          // Apply the logical policy as written, after the backing table's overrides.
+          Expression perTableLogicalFilter = logicalFilter.deepCopy();
+          expression = expression != null
+              ? RequestUtils.getFunctionExpression(FilterKind.AND.name(), perTableLogicalFilter, expression)
+              : perTableLogicalFilter;
           expression = QUERY_OPTIMIZER.optimizeFilter(expression, schema);
         }
         rowFilter = new SegmentRowFilter(RequestContextUtils.getFilter(expression), schema);
@@ -133,6 +140,19 @@ public class LogicalTableExecutionInfo implements TableExecutionInfo {
     if (!rowFilters.isEmpty()) {
       queryContext.setSegmentRowFilters(rowFilters);
     }
+  }
+
+  private static Expression compileBackingTableRowFilter(String policy, TableConfig tableConfig, Schema schema) {
+    Expression expression = QUERY_OPTIMIZER.optimizeFilter(RlsFiltersRewriter.compileRowFilter(policy), schema);
+    Map<Expression, Expression> overrides = ServerQueryExecutorV1Impl.getRowFilterExpressionOverrideMap(tableConfig);
+    if (overrides == null) {
+      return expression;
+    }
+    expression = QueryOptimizer.applyExpressionOverrideToFilterOperands(expression, overrides);
+    if (RequestUtils.containsCrossTableFunction(expression)) {
+      throw new IllegalArgumentException("Cross-table functions are not supported in row filters");
+    }
+    return QUERY_OPTIMIZER.optimizeFilter(expression, schema);
   }
 
   @Override
