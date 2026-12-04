@@ -283,7 +283,6 @@ if [ "$JDK_VERSION" -gt 11 ]; then
   --add-opens=java.base/java.lang.reflect=ALL-UNNAMED \
   --add-opens=java.base/jdk.internal.misc=ALL-UNNAMED \
   -Dio.netty.tryReflectionSetAccessible=true \
-  -Dio.grpc.netty.shaded.io.netty.tryReflectionSetAccessible=true \
   $JAVA_OPTS"
 fi
 

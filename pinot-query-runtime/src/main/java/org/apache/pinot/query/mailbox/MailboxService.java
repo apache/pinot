@@ -22,7 +22,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.RemovalListener;
-import io.grpc.netty.shaded.io.netty.handler.ssl.SslContext;
+import io.netty.handler.ssl.SslContext;
 import java.time.Duration;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -166,10 +166,6 @@ public class MailboxService {
   /// Registers gauges exposing the memory used by the gRPC client allocator
   /// shared by every [GrpcSendingMailbox] this service creates. The companion
   /// gauges for the server allocator are registered in [GrpcMailboxServer].
-  ///
-  /// Notice we are wiring the shaded gRPC Netty allocator
-  /// ([io.grpc.netty.shaded.io.netty.buffer.PooledByteBufAllocator]) rather than
-  /// the non-shaded one.
   ///
   /// Only the two `MAILBOX_CLIENT_USED_*` gauges are mirrored on the client side;
   /// the six debug-only counterparts exposed by the server (`MAILBOX_SERVER_ARENAS_*`,
