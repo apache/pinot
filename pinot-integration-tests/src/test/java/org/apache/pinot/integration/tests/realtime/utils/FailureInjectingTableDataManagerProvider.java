@@ -92,7 +92,7 @@ public class FailureInjectingTableDataManagerProvider implements TableDataManage
         if (tableConfig.isDimTable()) {
           tableDataManager = DimensionTableDataManager.createInstanceByTableName(tableConfig.getTableName());
         } else {
-          tableDataManager = new OfflineTableDataManager();
+          tableDataManager = new OfflineTableDataManager(isServerReadyToServeQueries);
         }
         break;
       case REALTIME:

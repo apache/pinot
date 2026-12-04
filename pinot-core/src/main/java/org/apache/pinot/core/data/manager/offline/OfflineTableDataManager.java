@@ -19,22 +19,48 @@
 package org.apache.pinot.core.data.manager.offline;
 
 import java.io.IOException;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
+import org.apache.pinot.common.utils.SegmentUtils;
 import org.apache.pinot.core.data.manager.BaseTableDataManager;
 import org.apache.pinot.segment.local.data.manager.SegmentDataManager;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
+import org.apache.pinot.segment.local.upsert.PartitionUpsertMetadataManager;
 import org.apache.pinot.segment.local.upsert.TableUpsertMetadataManagerFactory;
+import org.apache.pinot.segment.local.upsert.UpsertContext;
+import org.apache.pinot.segment.local.utils.tablestate.TableStateUtils;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.utils.CommonConstants.Helix.StateModel.SegmentStateModel;
 
 
 /// Table data manager for OFFLINE table.
+///
+/// For upsert, a segment add or replace also takes the snapshot and removes expired keys of its partition, once all
+/// segments of that partition are loaded. Removing a key before an older row of it loads would make that row valid.
 @ThreadSafe
 public class OfflineTableDataManager extends BaseTableDataManager {
+  private final BooleanSupplier _isServerReadyToServeQueries;
+  private final Map<Integer, Object> _upsertPartitionLocks = new ConcurrentHashMap<>();
+  // Partitions of segments not loaded yet, to read each from ZK once. Removed once the segment is loaded.
+  private final Map<String, Integer> _loadingSegmentPartitions = new ConcurrentHashMap<>();
+
+  /// Without the readiness check, segments added at startup also run the loaded check.
+  public OfflineTableDataManager() {
+    this(() -> true);
+  }
+
+  /// @param isServerReadyToServeQueries whether the server finished loading segments at startup
+  public OfflineTableDataManager(BooleanSupplier isServerReadyToServeQueries) {
+    _isServerReadyToServeQueries = isServerReadyToServeQueries;
+  }
 
   @Override
   protected void doInit() {
@@ -87,6 +113,73 @@ public class OfflineTableDataManager extends BaseTableDataManager {
       return;
     }
     super.doAddSegment(immutableSegment, zkMetadata);
+  }
+
+  @Override
+  protected void onUpsertSegmentAdded(int partitionId, PartitionUpsertMetadataManager partitionUpsertMetadataManager) {
+    UpsertContext context = partitionUpsertMetadataManager.getContext();
+    if ((!context.isSnapshotEnabled() && context.getMetadataTTL() <= 0 && context.getDeletedKeysTTL() <= 0)
+        || !_isServerReadyToServeQueries.getAsBoolean()) {
+      return;
+    }
+    try {
+      // Wait until all ONLINE segments of the partition on this server are loaded. A segment with an unknown partition
+      // blocks all partitions.
+      List<String> segments = TableStateUtils.getSegmentsInGivenStateForThisInstance(_helixManager,
+          _tableNameWithType, SegmentStateModel.ONLINE);
+      if (segments.isEmpty()) {
+        return;
+      }
+      // Drop the segments no longer assigned to this server
+      _loadingSegmentPartitions.keySet().retainAll(segments);
+      for (String segmentName : segments) {
+        if (_segmentDataManagerMap.get(segmentName) instanceof ImmutableSegmentDataManager segmentDataManager
+            && segmentDataManager.isPartitionMetadataInitialized()) {
+          _loadingSegmentPartitions.remove(segmentName);
+          continue;
+        }
+        Integer segmentPartitionId = _loadingSegmentPartitions.get(segmentName);
+        if (segmentPartitionId == null) {
+          // Read ZK outside the map's lock
+          try {
+            segmentPartitionId =
+                SegmentUtils.getSegmentPartitionId(segmentName, _tableNameWithType, _helixManager, null);
+          } catch (Exception e) {
+            _logger.warn("Failed to read the partition of segment: {}", segmentName, e);
+          }
+          if (segmentPartitionId == null) {
+            _logger.warn("Skipping upsert snapshot and removal of expired primary keys for all partitions until "
+                + "segment: {} with unknown partition is loaded", segmentName);
+            return;
+          }
+          _loadingSegmentPartitions.putIfAbsent(segmentName, segmentPartitionId);
+        }
+        if (segmentPartitionId == partitionId) {
+          _logger.info("Skipping upsert snapshot and removal of expired primary keys for partition: {} until segment: "
+              + "{} is loaded", partitionId, segmentName);
+          return;
+        }
+      }
+      if (_shutDown) {
+        return;
+      }
+      // Same order as RealtimeSegmentDataManager
+      synchronized (_upsertPartitionLocks.computeIfAbsent(partitionId, k -> new Object())) {
+        if (context.getMetadataTTL() > 0) {
+          // Snapshot first, to keep the keys' state before they are removed
+          partitionUpsertMetadataManager.takeSnapshot();
+          partitionUpsertMetadataManager.removeExpiredPrimaryKeys();
+        } else {
+          // Remove first, so the snapshot has the removed deletes
+          partitionUpsertMetadataManager.removeExpiredPrimaryKeys();
+          partitionUpsertMetadataManager.takeSnapshot();
+        }
+      }
+    } catch (Exception e) {
+      // Don't fail the add. The next add retries.
+      _logger.warn("Caught exception while taking upsert snapshot or removing expired primary keys for partition: {}",
+          partitionId, e);
+    }
   }
 
   @Override
