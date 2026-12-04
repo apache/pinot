@@ -470,6 +470,10 @@
         <build>
             <resources>
                 <resource>
+                    <targetPath>${project.build.directory}/classes-tesseracta</targetPath>
+                    <directory>src/main/resources</directory>
+                </resource>
+                <resource>
                     <targetPath>${project.build.directory}/test-classes-tesseracta</targetPath>
                     <directory>src/test/resources</directory>
                 </resource>

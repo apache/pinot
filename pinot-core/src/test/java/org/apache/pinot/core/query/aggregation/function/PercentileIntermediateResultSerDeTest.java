@@ -229,7 +229,7 @@ public class PercentileIntermediateResultSerDeTest {
 
   /// Building a data block writes the large list into the paged output stream (8 MB of small pages) without the 8 MB
   /// byte array the byte array path allocates first.
-  @Test
+  @Test @io.tesseracta.annotation.TesseractaDoNotTrace
   public void testDataBlockBuildDoesNotAllocateFullSizeByteArray() {
     List<Object[]> rows = new ArrayList<>();
     rows.add(new Object[]{1, sequence(LARGE_SIZE)});
@@ -246,7 +246,7 @@ public class PercentileIntermediateResultSerDeTest {
 
   /// Merging reads the doubles straight into the merged list, which already has room for them, instead of
   /// deserializing an 8 MB list first.
-  @Test
+  @Test @io.tesseracta.annotation.TesseractaDoNotTrace
   public void testMergeSerializedDoesNotAllocateIncomingList() {
     CustomObject serialized = serialize(sequence(LARGE_SIZE));
     long payloadBytes = serialized.getBuffer().remaining();

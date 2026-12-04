@@ -473,8 +473,9 @@ public class BrokerRoutingManagerTest {
     _routingManager.setServerEnabledCallback(setCallback1);
     _routingManager.setServerEnabledCallback(setCallback2);
 
-    when(_zkDataAccessor.getChildren(eq(INSTANCE_CONFIGS_PATH), any(), eq(AccessOption.PERSISTENT),
-        anyInt(), anyInt())).thenReturn(List.of(createEnabledServerZNRecord(SERVER_INSTANCE_ID)));
+    doReturn(List.of(createEnabledServerZNRecord(SERVER_INSTANCE_ID)))
+        .when(_zkDataAccessor)
+        .getChildren(eq(INSTANCE_CONFIGS_PATH), any(), eq(AccessOption.PERSISTENT), anyInt(), anyInt());
     _routingManager.processClusterChange(ChangeType.INSTANCE_CONFIG);
 
     verify(_serverEnabledCallback).accept(any());
@@ -492,8 +493,9 @@ public class BrokerRoutingManagerTest {
     _routingManager.addServerEnabledCallback(failingCallback);
     _routingManager.addServerEnabledCallback(_serverEnabledCallback);
 
-    when(_zkDataAccessor.getChildren(eq(INSTANCE_CONFIGS_PATH), any(), eq(AccessOption.PERSISTENT),
-        anyInt(), anyInt())).thenReturn(List.of(createEnabledServerZNRecord(SERVER_INSTANCE_ID)));
+    doReturn(List.of(createEnabledServerZNRecord(SERVER_INSTANCE_ID)))
+        .when(_zkDataAccessor)
+        .getChildren(eq(INSTANCE_CONFIGS_PATH), any(), eq(AccessOption.PERSISTENT), anyInt(), anyInt());
     _routingManager.processClusterChange(ChangeType.INSTANCE_CONFIG);
 
     verify(failingCallback).accept(any());
@@ -719,8 +721,9 @@ public class BrokerRoutingManagerTest {
   /// Registers the test server as routable, so that the exclude/include paths actually walk the routing
   /// entries instead of short-circuiting.
   private void enableTestServer() {
-    when(_zkDataAccessor.getChildren(eq(INSTANCE_CONFIGS_PATH), any(), eq(AccessOption.PERSISTENT), anyInt(), anyInt()))
-        .thenReturn(List.of(createEnabledServerZNRecord(SERVER_INSTANCE_ID)));
+    doReturn(List.of(createEnabledServerZNRecord(SERVER_INSTANCE_ID)))
+        .when(_zkDataAccessor)
+        .getChildren(eq(INSTANCE_CONFIGS_PATH), any(), eq(AccessOption.PERSISTENT), anyInt(), anyInt());
     _routingManager.processClusterChange(ChangeType.INSTANCE_CONFIG);
   }
 

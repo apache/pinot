@@ -537,7 +537,7 @@ public class CalciteSqlParserTest {
   /// A string literal of millions of chars, e.g. a serialized IdSet, must parse in linear time and memory. The
   /// generated JavaCC char stream grows its buffer by 2,048 chars at a time while it reads a token, so with it, parsing
   /// a literal of 2M chars allocates over 10 GB.
-  @Test
+  @Test @io.tesseracta.annotation.TesseractaDisabledTest
   public void testParsesLongStringLiteralInLinearMemory() {
     boolean threadMemoryMeasurementEnabled = ThreadResourceUsageProvider.isThreadMemoryMeasurementEnabled();
     ThreadResourceUsageProvider.setThreadMemoryMeasurementEnabled(true);

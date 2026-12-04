@@ -435,9 +435,116 @@
         </plugins>
       </build>
     </profile>
+    <profile>
+        <id>tesseracta-build</id>
+        <build>
+            <resources>
+                <resource>
+                    <targetPath>${project.build.directory}/test-classes-tesseracta</targetPath>
+                    <directory>src/test/resources</directory>
+                </resource>
+            </resources>
+            <plugins>
+                <plugin>
+                    <groupId>io.tesseracta</groupId>
+                    <artifactId>tesseracta-maven-plugin</artifactId>
+                    <executions>
+                        <execution>
+                            <id>tesseracta-testCompile</id>
+                            <configuration>
+                                <srcDirsModifiedDependencies>
+                                    <srcDir>../pinot-spi/src/main/java/org/apache/pinot</srcDir>
+                                    <srcDir>../pinot-segment-spi/src/main/java/org/apache/pinot</srcDir>
+                                    <srcDir>../pinot-segment-local/src/main/java/org/apache/pinot</srcDir>
+                                    <srcDir>../pinot-timeseries/pinot-timeseries-spi/src/main/java/org/apache/pinot</srcDir>
+                                    <srcDir>../pinot-common/src/main/java/org/apache/pinot</srcDir>
+                                    <srcDir>../pinot-core/src/main/java/org/apache/pinot</srcDir>
+                                    <srcDir>../pinot-query-planner/src/main/java/org/apache/pinot</srcDir>
+                                    <srcDir>../pinot-timeseries/pinot-timeseries-planner/src/main/java/org/apache/pinot</srcDir>
+                                    <srcDir>../pinot-query-runtime/src/main/java/org/apache/pinot</srcDir>
+                                    <srcDir>../pinot-server/src/main/java/org/apache/pinot</srcDir>
+                                    <srcDir>../pinot-broker/src/main/java/org/apache/pinot</srcDir>
+                                    <srcDir>../pinot-integration-test-base/src/test/java/org/apache/pinot</srcDir>
+                                </srcDirsModifiedDependencies>
+                                <srcDirsActiveTracing>
+                                    <srcDir>src/test/java/org/apache/pinot</srcDir>
+                                </srcDirsActiveTracing>
+                            </configuration>
+                        </execution>
+                    </executions>
+                </plugin>
+            </plugins>
+        </build>
+    </profile>
   </profiles>
 
   <dependencies>
+    <dependency>
+      <groupId>org.apache.pinot</groupId>
+      <artifactId>pinot-spi</artifactId>
+      <version>1.7.0-SNAPSHOT</version>
+      <classifier>${dependency.classifier}</classifier>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.pinot</groupId>
+      <artifactId>pinot-segment-spi</artifactId>
+      <version>1.7.0-SNAPSHOT</version>
+      <classifier>${dependency.classifier}</classifier>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.pinot</groupId>
+      <artifactId>pinot-timeseries-spi</artifactId>
+      <version>1.7.0-SNAPSHOT</version>
+      <classifier>${dependency.classifier}</classifier>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.pinot</groupId>
+      <artifactId>pinot-common</artifactId>
+      <version>1.7.0-SNAPSHOT</version>
+      <classifier>${dependency.classifier}</classifier>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.pinot</groupId>
+      <artifactId>pinot-segment-local</artifactId>
+      <version>1.7.0-SNAPSHOT</version>
+      <classifier>${dependency.classifier}</classifier>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.pinot</groupId>
+      <artifactId>pinot-core</artifactId>
+      <version>1.7.0-SNAPSHOT</version>
+      <classifier>${dependency.classifier}</classifier>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.pinot</groupId>
+      <artifactId>pinot-query-planner</artifactId>
+      <version>1.7.0-SNAPSHOT</version>
+      <classifier>${dependency.classifier}</classifier>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.pinot</groupId>
+      <artifactId>pinot-timeseries-planner</artifactId>
+      <version>1.7.0-SNAPSHOT</version>
+      <classifier>${dependency.classifier}</classifier>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.pinot</groupId>
+      <artifactId>pinot-query-runtime</artifactId>
+      <version>1.7.0-SNAPSHOT</version>
+      <classifier>${dependency.classifier}</classifier>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.pinot</groupId>
+      <artifactId>pinot-server</artifactId>
+      <version>1.7.0-SNAPSHOT</version>
+      <classifier>${dependency.classifier}</classifier>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.pinot</groupId>
+      <artifactId>pinot-broker</artifactId>
+      <version>1.7.0-SNAPSHOT</version>
+      <classifier>${dependency.classifier}</classifier>
+    </dependency>
     <dependency>
       <groupId>org.apache.pinot</groupId>
       <artifactId>pinot-tools</artifactId>
@@ -455,10 +562,6 @@
       <artifactId>pinot-timeseries-m3ql</artifactId>
     </dependency>
     <dependency>
-      <groupId>org.apache.pinot</groupId>
-      <artifactId>pinot-timeseries-planner</artifactId>
-    </dependency>
-    <dependency>
       <groupId>org.apache.fory</groupId>
       <artifactId>fory-json</artifactId>
       <scope>test</scope>
@@ -467,11 +570,15 @@
     <dependency>
       <groupId>org.apache.pinot</groupId>
       <artifactId>pinot-common</artifactId>
+      <version>1.7.0-SNAPSHOT</version>
+      <classifier>${test.dependency.classifier}</classifier>
       <type>test-jar</type>
     </dependency>
     <dependency>
       <groupId>org.apache.pinot</groupId>
       <artifactId>pinot-core</artifactId>
+      <version>1.7.0-SNAPSHOT</version>
+      <classifier>${test.dependency.classifier}</classifier>
       <type>test-jar</type>
     </dependency>
     <dependency>
@@ -482,11 +589,15 @@
     <dependency>
       <groupId>org.apache.pinot</groupId>
       <artifactId>pinot-broker</artifactId>
+      <version>1.7.0-SNAPSHOT</version>
+      <classifier>${test.dependency.classifier}</classifier>
       <type>test-jar</type>
     </dependency>
     <dependency>
       <groupId>org.apache.pinot</groupId>
       <artifactId>pinot-server</artifactId>
+      <version>1.7.0-SNAPSHOT</version>
+      <classifier>${test.dependency.classifier}</classifier>
       <type>test-jar</type>
     </dependency>
     <dependency>
@@ -497,6 +608,8 @@
     <dependency>
       <groupId>org.apache.pinot</groupId>
       <artifactId>pinot-integration-test-base</artifactId>
+      <version>1.7.0-SNAPSHOT</version>
+      <classifier>${test.dependency.classifier}</classifier>
       <type>test-jar</type>
       <scope>test</scope>
     </dependency>

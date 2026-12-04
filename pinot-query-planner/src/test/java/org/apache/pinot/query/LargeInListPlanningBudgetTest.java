@@ -110,7 +110,7 @@ public class LargeInListPlanningBudgetTest extends QueryEnvironmentTestBase {
 
   /// The budgets fail without sealed IN lists. If this test fails, the budgets above no longer catch the regressions
   /// that they are meant for.
-  @Test(timeOut = 120_000)
+  @Test(timeOut = 120_000) @io.tesseracta.annotation.TesseractaDoNotTrace
   public void testBudgetsFailWithoutSealing() {
     String unsealed = "SET sealedInListThreshold=0; ";
     double joinRatio = allocationRatio(unsealed + withLists(JOINS, JOIN_VALUES),

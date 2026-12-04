@@ -160,7 +160,7 @@ public class FunnelFinalResultTest {
     verify(laterStep, never()).isEmpty();
   }
 
-  @Test
+  @Test @io.tesseracta.annotation.TesseractaDoNotTrace
   public void testSetFinalExtractionAvoidsTraversingLargeFirstStep() {
     Set<?> firstStep = mock(Set.class);
     when(firstStep.size()).thenReturn(1_000_000);

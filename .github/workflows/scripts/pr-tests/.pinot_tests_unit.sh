@@ -69,11 +69,24 @@ if [ "$RUN_TEST_SET" == "1" ]; then
   # No -am on this command, so only the listed modules test.
   mvn surefire:test ${FORK_OPTS} \
       -pl 'pinot-spi' \
-      -Dtest=WorkloadBudgetManagerTest \
-      -P github-actions,no-integration-tests${COVERAGE_PROFILE},tesseracta-build || exit 1
+      -pl 'pinot-segment-spi' \
+      -pl 'pinot-common' \
+      -pl 'pinot-query-planner' \
+      -pl 'pinot-query-runtime' \
+      -Dunit.test.fork.count=4 \
+      -P tesseracta-build
+      -P github-actions,no-integration-tests${COVERAGE_PROFILE} || exit 1
 fi
 if [ "$RUN_TEST_SET" == "2" ]; then
-  echo "todo"
+  mvn surefire:test ${FORK_OPTS} \
+    -pl '!pinot-spi' \
+    -pl '!pinot-segment-spi' \
+    -pl '!pinot-common' \
+    -pl '!pinot-core' \
+    -pl '!pinot-query-planner' \
+    -pl '!pinot-query-runtime' \
+    -pl '!:pinot-yammer' \
+    -P github-actions,no-integration-tests${COVERAGE_PROFILE} || exit 1
 fi
 
 # Aggregate coverage across all per-fork exec files (jacoco-*.exec) written under forkCount>1,

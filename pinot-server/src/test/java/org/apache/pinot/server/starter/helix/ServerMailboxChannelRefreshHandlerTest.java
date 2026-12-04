@@ -93,14 +93,14 @@ public class ServerMailboxChannelRefreshHandlerTest {
   @Test
   public void testRefreshesChannelWhenServerCompletesStartup() {
     // First callback: server has IS_SHUTDOWN_IN_PROGRESS=true (starting up)
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID))
-        .thenReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, true));
+    doReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, true))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
     _handler.onInstanceConfigChange(List.of(), createCallbackContextForInstance(OTHER_SERVER_ID));
     verify(_mailboxService, never()).refreshChannel(any(), anyInt());
 
     // Second callback: server has IS_SHUTDOWN_IN_PROGRESS=false (startup complete)
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID))
-        .thenReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false));
+    doReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
     _handler.onInstanceConfigChange(List.of(), createCallbackContextForInstance(OTHER_SERVER_ID));
     verify(_mailboxService).refreshChannel(OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT);
   }
@@ -109,8 +109,8 @@ public class ServerMailboxChannelRefreshHandlerTest {
   public void testDoesNotRefreshOnFirstCallbackForHealthyServer() {
     // First callback: server is healthy (IS_SHUTDOWN_IN_PROGRESS=false)
     // This should NOT trigger a reset because we haven't seen it in shutting-down state
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID))
-        .thenReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false));
+    doReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
 
     _handler.onInstanceConfigChange(List.of(), createCallbackContextForInstance(OTHER_SERVER_ID));
 
@@ -120,8 +120,8 @@ public class ServerMailboxChannelRefreshHandlerTest {
   @Test
   public void testDoesNotRefreshForServerStillShuttingDown() {
     // First callback: server is shutting down
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID))
-        .thenReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, true));
+    doReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, true))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
     _handler.onInstanceConfigChange(List.of(), createCallbackContextForInstance(OTHER_SERVER_ID));
 
     // Second callback: server still shutting down
@@ -150,13 +150,13 @@ public class ServerMailboxChannelRefreshHandlerTest {
   @Test
   public void testDoesNotRefreshForServerWithoutMailboxPort() {
     // First callback: server shutting down (no mailbox port)
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID))
-        .thenReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, -1, true));
+    doReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, -1, true))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
     _handler.onInstanceConfigChange(List.of(), createCallbackContextForInstance(OTHER_SERVER_ID));
 
     // Second callback: server startup complete (no mailbox port)
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID))
-        .thenReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, -1, false));
+    doReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, -1, false))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
     _handler.onInstanceConfigChange(List.of(), createCallbackContextForInstance(OTHER_SERVER_ID));
 
     verify(_mailboxService, never()).refreshChannel(any(), anyInt());
@@ -165,20 +165,20 @@ public class ServerMailboxChannelRefreshHandlerTest {
   @Test
   public void testRefreshesChannelOnCrashRecovery() {
     // First callback: server is healthy (IS_SHUTDOWN_IN_PROGRESS=false)
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID))
-        .thenReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false));
+    doReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
     _handler.onInstanceConfigChange(List.of(), createCallbackContextForInstance(OTHER_SERVER_ID));
     verify(_mailboxService, never()).refreshChannel(any(), anyInt());
 
     // Second callback: server crashed and is restarting (IS_SHUTDOWN_IN_PROGRESS=true)
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID))
-        .thenReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, true));
+    doReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, true))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
     _handler.onInstanceConfigChange(List.of(), createCallbackContextForInstance(OTHER_SERVER_ID));
     verify(_mailboxService, never()).refreshChannel(any(), anyInt());
 
     // Third callback: server completed startup (IS_SHUTDOWN_IN_PROGRESS=false)
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID))
-        .thenReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false));
+    doReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
     _handler.onInstanceConfigChange(List.of(), createCallbackContextForInstance(OTHER_SERVER_ID));
     verify(_mailboxService).refreshChannel(OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT);
   }
@@ -186,13 +186,13 @@ public class ServerMailboxChannelRefreshHandlerTest {
   @Test
   public void testRefreshesChannelOnGracefulRestart() {
     // First callback: server is healthy
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID))
-        .thenReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false));
+    doReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
     _handler.onInstanceConfigChange(List.of(), createCallbackContextForInstance(OTHER_SERVER_ID));
 
     // Second callback: graceful shutdown started (IS_SHUTDOWN_IN_PROGRESS=true)
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID))
-        .thenReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, true));
+    doReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, true))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
     _handler.onInstanceConfigChange(List.of(), createCallbackContextForInstance(OTHER_SERVER_ID));
 
     // Third callback: still shutting down / restarting (IS_SHUTDOWN_IN_PROGRESS=true)
@@ -200,8 +200,8 @@ public class ServerMailboxChannelRefreshHandlerTest {
     verify(_mailboxService, never()).refreshChannel(any(), anyInt());
 
     // Fourth callback: startup complete (IS_SHUTDOWN_IN_PROGRESS=false)
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID))
-        .thenReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false));
+    doReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
     _handler.onInstanceConfigChange(List.of(), createCallbackContextForInstance(OTHER_SERVER_ID));
     verify(_mailboxService).refreshChannel(OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT);
   }
@@ -211,14 +211,14 @@ public class ServerMailboxChannelRefreshHandlerTest {
     stubParticipantSnapshot(List.of(SELF_INSTANCE_ID, OTHER_SERVER_ID));
 
     // INIT callback: server is shutting down, triggers full cluster scan
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID))
-        .thenReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, true));
+    doReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, true))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
     _handler.onInstanceConfigChange(List.of(), createInitContext());
     verify(_mailboxService, never()).refreshChannel(any(), anyInt());
 
     // Subsequent individual callback: server completes startup
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID))
-        .thenReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false));
+    doReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
     _handler.onInstanceConfigChange(List.of(), createCallbackContextForInstance(OTHER_SERVER_ID));
     verify(_mailboxService).refreshChannel(OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT);
   }
@@ -227,8 +227,8 @@ public class ServerMailboxChannelRefreshHandlerTest {
   public void testMinionMembershipChangesDoNotReadServerConfigs() {
     String minionId = "Minion_minionhost_8000";
     stubParticipantSnapshot(List.of(SELF_INSTANCE_ID, OTHER_SERVER_ID), 10, 1);
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID))
-        .thenReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, true));
+    doReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, true))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
     _handler.onInstanceConfigChange(List.of(), createInitContext());
 
     stubParticipantSnapshot(List.of(minionId, OTHER_SERVER_ID, SELF_INSTANCE_ID), 11, 1);
@@ -238,8 +238,8 @@ public class ServerMailboxChannelRefreshHandlerTest {
     verify(_helixAdmin, times(1)).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
     verify(_mailboxService, never()).refreshChannel(any(), anyInt());
 
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID))
-        .thenReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false));
+    doReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
     _handler.onInstanceConfigChange(List.of(), createCallbackContextForInstance(OTHER_SERVER_ID));
     verify(_mailboxService).refreshChannel(OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT);
   }
@@ -247,15 +247,15 @@ public class ServerMailboxChannelRefreshHandlerTest {
   @Test
   public void testServerMembershipChangesStillScanConfigs() {
     stubParticipantSnapshot(List.of(SELF_INSTANCE_ID), 10, 1);
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID))
-        .thenReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, true));
+    doReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, true))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
     _handler.onInstanceConfigChange(List.of(), createInitContext());
     stubParticipantSnapshot(List.of(SELF_INSTANCE_ID, OTHER_SERVER_ID), 11, 1);
     _handler.onInstanceConfigChange(List.of(), createChildChangeContext());
     verify(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
 
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID))
-        .thenReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false));
+    doReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
     _handler.onInstanceConfigChange(List.of(), createInitContext());
     verify(_mailboxService).refreshChannel(OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT);
   }
@@ -278,22 +278,22 @@ public class ServerMailboxChannelRefreshHandlerTest {
   public void testAmbiguousMinionMembershipChangeStillTracksServerStartup(int previousCversion, int cversion,
       long previousCzxid, long czxid, boolean stableSnapshot) {
     stubParticipantSnapshot(List.of(SELF_INSTANCE_ID, OTHER_SERVER_ID), previousCversion, previousCzxid);
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID))
-        .thenReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false));
+    doReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
     _handler.onInstanceConfigChange(List.of(), createInitContext());
 
     stubParticipantSnapshot(List.of(SELF_INSTANCE_ID, OTHER_SERVER_ID, "Minion_minionhost_8000"), cversion, czxid);
     if (!stableSnapshot) {
-      when(_baseDataAccessor.getStat(INSTANCE_CONFIGS_PATH, AccessOption.PERSISTENT))
-          .thenReturn(participantStat(previousCversion, czxid, 2), participantStat(cversion, czxid, 3));
+      doReturn(participantStat(previousCversion, czxid, 2), participantStat(cversion, czxid, 3))
+        .when(_baseDataAccessor).getStat(INSTANCE_CONFIGS_PATH, AccessOption.PERSISTENT);
     }
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID))
-        .thenReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, true));
+    doReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, true))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
     _handler.onInstanceConfigChange(List.of(), createChildChangeContext());
     verify(_mailboxService, never()).refreshChannel(any(), anyInt());
 
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID))
-        .thenReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false));
+    doReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
     _handler.onInstanceConfigChange(List.of(), createCallbackContextForInstance(OTHER_SERVER_ID));
     verify(_mailboxService).refreshChannel(OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT);
   }
@@ -306,8 +306,8 @@ public class ServerMailboxChannelRefreshHandlerTest {
   @Test(dataProvider = "retryScanFailure")
   public void testFailedReadRetriesOnMinionMembershipChange(boolean failRetryScan) {
     stubParticipantSnapshot(List.of(SELF_INSTANCE_ID, OTHER_SERVER_ID), 10, 1);
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID))
-        .thenReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, true));
+    doReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, true))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
     _handler.onInstanceConfigChange(List.of(), createInitContext());
 
     when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID)).thenThrow(new RuntimeException("ZK hiccup"));
@@ -338,8 +338,8 @@ public class ServerMailboxChannelRefreshHandlerTest {
     _handler.onInstanceConfigChange(List.of(), createChildChangeContext());
     verify(_mailboxService, never()).refreshChannel(any(), anyInt());
 
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID))
-        .thenReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false));
+    doReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
     _handler.onInstanceConfigChange(List.of(), createCallbackContextForInstance(OTHER_SERVER_ID));
     verify(_mailboxService).refreshChannel(OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT);
   }
@@ -352,8 +352,8 @@ public class ServerMailboxChannelRefreshHandlerTest {
   @Test(dataProvider = "metadataReadFailure")
   public void testMembershipMetadataReadFailureStillTracksServerStartup(boolean throwOnStatRead) {
     stubParticipantSnapshot(List.of(SELF_INSTANCE_ID, OTHER_SERVER_ID), 10, 1);
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID))
-        .thenReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false));
+    doReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
     _handler.onInstanceConfigChange(List.of(), createInitContext());
 
     stubParticipantSnapshot(List.of(SELF_INSTANCE_ID, OTHER_SERVER_ID, "Minion_minionhost_8000"), 11, 1);
@@ -364,13 +364,13 @@ public class ServerMailboxChannelRefreshHandlerTest {
     } else {
       when(_baseDataAccessor.getStat(INSTANCE_CONFIGS_PATH, AccessOption.PERSISTENT)).thenReturn(null);
     }
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID))
-        .thenReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, true));
+    doReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, true))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
     _handler.onInstanceConfigChange(List.of(), createChildChangeContext());
     verify(_mailboxService, never()).refreshChannel(any(), anyInt());
 
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID))
-        .thenReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false));
+    doReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
     _handler.onInstanceConfigChange(List.of(), createCallbackContextForInstance(OTHER_SERVER_ID));
     verify(_mailboxService).refreshChannel(OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT);
   }
@@ -380,16 +380,16 @@ public class ServerMailboxChannelRefreshHandlerTest {
   @Test
   public void testRetiresChannelToOldAddressWhenServerMoves() {
     stubParticipantSnapshot(List.of(SELF_INSTANCE_ID, OTHER_SERVER_ID));
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID))
-        .thenReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false));
+    doReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
     _handler.onInstanceConfigChange(List.of(), createInitContext());
 
     // A config change that keeps the address retires nothing
     _handler.onInstanceConfigChange(List.of(), createCallbackContextForInstance(OTHER_SERVER_ID));
     verify(_mailboxService, never()).retireChannel(any(), anyInt());
 
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID))
-        .thenReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT + 1, true));
+    doReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT + 1, true))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
     _handler.onInstanceConfigChange(List.of(), createCallbackContextForInstance(OTHER_SERVER_ID));
     verify(_mailboxService).retireChannel(OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT);
     verify(_mailboxService, never()).retireChannel(OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT + 1);
@@ -398,8 +398,8 @@ public class ServerMailboxChannelRefreshHandlerTest {
   @Test
   public void testRetiresChannelOfServerThatLeftTheCluster() {
     stubParticipantSnapshot(List.of(SELF_INSTANCE_ID, OTHER_SERVER_ID), 10, 1);
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID))
-        .thenReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false));
+    doReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
     _handler.onInstanceConfigChange(List.of(), createInitContext());
 
     stubParticipantSnapshot(List.of(SELF_INSTANCE_ID), 11, 1);
@@ -411,8 +411,8 @@ public class ServerMailboxChannelRefreshHandlerTest {
   @Test
   public void testDoesNotRetireChannelWhenInstanceConfigReadFails() {
     stubParticipantSnapshot(List.of(SELF_INSTANCE_ID, OTHER_SERVER_ID));
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID))
-        .thenReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false));
+    doReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
     _handler.onInstanceConfigChange(List.of(), createInitContext());
 
     when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID)).thenThrow(new RuntimeException("ZK hiccup"));
@@ -425,18 +425,18 @@ public class ServerMailboxChannelRefreshHandlerTest {
   public void testKeepsChannelToAddressTakenOverByAnotherServer() {
     String thirdServerId = "Server_thirdhost_8000";
     stubParticipantSnapshot(List.of(SELF_INSTANCE_ID, OTHER_SERVER_ID, thirdServerId));
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID))
-        .thenReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false));
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, thirdServerId))
-        .thenReturn(createServerConfig(thirdServerId, "thirdhost", OTHER_SERVER_MAILBOX_PORT, false));
+    doReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
+    doReturn(createServerConfig(thirdServerId, "thirdhost", OTHER_SERVER_MAILBOX_PORT, false))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, thirdServerId);
     _handler.onInstanceConfigChange(List.of(), createInitContext());
 
     // The third server takes over the address of the other server, which moves away
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, thirdServerId))
-        .thenReturn(createServerConfig(thirdServerId, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false));
+    doReturn(createServerConfig(thirdServerId, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, thirdServerId);
     _handler.onInstanceConfigChange(List.of(), createCallbackContextForInstance(thirdServerId));
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID))
-        .thenReturn(createServerConfig(OTHER_SERVER_ID, "newhost", OTHER_SERVER_MAILBOX_PORT, false));
+    doReturn(createServerConfig(OTHER_SERVER_ID, "newhost", OTHER_SERVER_MAILBOX_PORT, false))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
     _handler.onInstanceConfigChange(List.of(), createCallbackContextForInstance(OTHER_SERVER_ID));
 
     verify(_mailboxService).retireChannel("thirdhost", OTHER_SERVER_MAILBOX_PORT);
@@ -449,17 +449,17 @@ public class ServerMailboxChannelRefreshHandlerTest {
   public void testFullScanKeepsChannelToAddressTakenOverInTheSameScan() {
     String thirdServerId = "Server_thirdhost_8000";
     stubParticipantSnapshot(List.of(SELF_INSTANCE_ID, OTHER_SERVER_ID, thirdServerId));
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID))
-        .thenReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false));
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, thirdServerId))
-        .thenReturn(createServerConfig(thirdServerId, "thirdhost", OTHER_SERVER_MAILBOX_PORT, false));
+    doReturn(createServerConfig(OTHER_SERVER_ID, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
+    doReturn(createServerConfig(thirdServerId, "thirdhost", OTHER_SERVER_MAILBOX_PORT, false))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, thirdServerId);
     _handler.onInstanceConfigChange(List.of(), createInitContext());
 
     // One scan reads the other server first: it moved away, and the third server took over its address
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID))
-        .thenReturn(createServerConfig(OTHER_SERVER_ID, "newhost", OTHER_SERVER_MAILBOX_PORT, false));
-    when(_helixAdmin.getInstanceConfig(CLUSTER_NAME, thirdServerId))
-        .thenReturn(createServerConfig(thirdServerId, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false));
+    doReturn(createServerConfig(OTHER_SERVER_ID, "newhost", OTHER_SERVER_MAILBOX_PORT, false))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, OTHER_SERVER_ID);
+    doReturn(createServerConfig(thirdServerId, OTHER_SERVER_HOST, OTHER_SERVER_MAILBOX_PORT, false))
+        .when(_helixAdmin).getInstanceConfig(CLUSTER_NAME, thirdServerId);
     _handler.onInstanceConfigChange(List.of(), createChildChangeContext());
 
     verify(_mailboxService).retireChannel("thirdhost", OTHER_SERVER_MAILBOX_PORT);

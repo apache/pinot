@@ -183,6 +183,7 @@
     <pinot.skip.remote.resources>false</pinot.skip.remote.resources>
 
     <dependency.classifier></dependency.classifier>
+    <test.dependency.classifier>tests</test.dependency.classifier>
     <arrow.version>19.0.0</arrow.version>
     <avro.version>1.12.2</avro.version>
     <bson.version>5.14.0</bson.version>
@@ -662,12 +663,13 @@
       <id>tesseracta-build</id>
       <properties>
         <dependency.classifier>tesseracta</dependency.classifier>
+        <test.dependency.classifier>tesseracta-tests</test.dependency.classifier>
       </properties>
       <dependencies>
         <dependency>
           <groupId>io.tesseracta</groupId>
           <artifactId>tesseracta-runtime</artifactId>
-          <version>0.2.38</version>
+          <version>0.2.39</version>
         </dependency>
         <dependency>
             <groupId>com.fasterxml.jackson.core</groupId>
@@ -681,7 +683,7 @@
           <plugin>
             <groupId>io.tesseracta</groupId>
             <artifactId>tesseracta-maven-plugin</artifactId>
-            <version>0.1.26</version>
+            <version>0.1.28</version>
             <configuration>
               <orgName>demo</orgName>
               <teamName>pinot</teamName>
@@ -739,6 +741,17 @@
                 <configuration>
                   <classesDirectory>${project.build.outputDirectory}-tesseracta</classesDirectory>
                   <classifier>tesseracta</classifier>
+                </configuration>
+              </execution>
+              <execution>
+                <id>tesseracta-test-jar</id>
+                <phase>package</phase>
+                <goals>
+                  <goal>test-jar</goal>
+                </goals>
+                <configuration>
+                  <testClassesDirectory>${project.build.testOutputDirectory}-tesseracta</testClassesDirectory>
+                  <classifier>tesseracta-tests</classifier>
                 </configuration>
               </execution>
             </executions>
