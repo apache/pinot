@@ -824,6 +824,9 @@ public class CommonConstants {
     /// Precedence is cluster config, then broker config, then the default (false). The cluster value overrides the
     /// broker value at listener registration during startup and on subsequent updates, ensuring a consistent cluster
     /// policy. Removing the cluster setting restores the broker value (or the default if unset).
+    ///
+    /// NOTE: Not yet consulted on the routing path; setting this key currently has no effect on query routing. It will
+    /// take effect once instance selection reads the policy in a follow-up change.
     public static final String CONFIG_OF_ENABLE_FAIL_OPEN = "pinot.broker.enable.fail.open";
     public static final boolean DEFAULT_ENABLE_FAIL_OPEN = false;
 

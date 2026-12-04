@@ -29,9 +29,11 @@ import org.slf4j.LoggerFactory;
 
 /// Thread-safe policy for broker fail-open routing.
 ///
-/// Precedence is cluster config, then broker config, then the default (false). Listener registration immediately
-/// applies the current cluster override before routing initializes. Removing the cluster override restores the
-/// broker-configured value (or the default when the broker did not configure one).
+/// Precedence is cluster config, then broker config, then the default (false). Until the first cluster config
+/// snapshot is delivered, the policy reflects the broker-configured value. During broker startup that snapshot
+/// arrives through the initial Helix cluster config callback, which runs before query endpoints start and before the
+/// participant connects. Removing the cluster override restores the broker-configured value (or the default when the
+/// broker did not configure one).
 ///
 /// This class currently only lands the config plumbing: the policy is constructed and registered for cluster config
 /// changes, but is not yet consulted on the routing path. Instance selection will read [#isEnabled()] in a
