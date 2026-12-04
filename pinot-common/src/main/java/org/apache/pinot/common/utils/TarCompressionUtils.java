@@ -33,12 +33,14 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Predicate;
+import javax.annotation.Nullable;
 import org.apache.commons.compress.archivers.ArchiveEntry;
 import org.apache.commons.compress.archivers.ArchiveInputStream;
 import org.apache.commons.compress.archivers.ArchiveOutputStream;
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream;
+import org.apache.commons.compress.archivers.tar.TarConstants;
 import org.apache.commons.compress.compressors.CompressorException;
 import org.apache.commons.compress.compressors.CompressorStreamFactory;
 import org.apache.commons.io.IOUtils;
@@ -190,8 +192,14 @@ public class TarCompressionUtils {
   /// For security reason, the untarred files must reside in the output directory.
   public static List<File> untar(File inputFile, File outputDir)
       throws IOException {
+    return untar(inputFile, outputDir, null);
+  }
+
+  /// Un-tars a compressed tar file with an optional budget for entry paths.
+  public static List<File> untar(File inputFile, File outputDir, @Nullable ArchivePathBudget pathBudget)
+      throws IOException {
     try (InputStream fileIn = Files.newInputStream(inputFile.toPath())) {
-      return untar(fileIn, outputDir);
+      return untarWithRateLimiter(fileIn, outputDir, NO_DISK_WRITE_RATE_LIMIT, pathBudget);
     }
   }
 
@@ -209,6 +217,12 @@ public class TarCompressionUtils {
   /// For security reason, the untarred files must reside in the output directory.
   public static List<File> untarWithRateLimiter(InputStream inputStream, File outputDir, long maxStreamRateInByte)
       throws IOException {
+    return untarWithRateLimiter(inputStream, outputDir, maxStreamRateInByte, null);
+  }
+
+  private static List<File> untarWithRateLimiter(InputStream inputStream, File outputDir, long maxStreamRateInByte,
+      @Nullable ArchivePathBudget pathBudget)
+      throws IOException {
     String outputDirCanonicalPath = outputDir.getCanonicalPath();
     // Prevent partial path traversal
     if (!outputDirCanonicalPath.endsWith(File.separator)) {
@@ -217,10 +231,14 @@ public class TarCompressionUtils {
     List<File> untarredFiles = new ArrayList<>();
     try (InputStream bufferedIn = new BufferedInputStream(inputStream);
         InputStream compressorIn = COMPRESSOR_STREAM_FACTORY.createCompressorInputStream(bufferedIn);
-        ArchiveInputStream tarIn = new TarArchiveInputStream(compressorIn)) {
+        TarArchiveInputStream tarIn = pathBudget == null ? new TarArchiveInputStream(compressorIn)
+            : new PathBudgetTarInputStream(compressorIn, pathBudget)) {
       ArchiveEntry entry;
       while ((entry = tarIn.getNextEntry()) != null) {
         String entryName = entry.getName();
+        if (pathBudget != null) {
+          pathBudget.charge(entryName);
+        }
         String[] parts = StringUtils.split(entryName, ENTRY_NAME_SEPARATOR);
         File outputFile = outputDir;
         for (String part : parts) {
@@ -267,6 +285,96 @@ public class TarCompressionUtils {
       throw new IOException(e);
     }
     return untarredFiles;
+  }
+
+  /// Enforces the path budget on extension headers that Commons Compress handles inside getNextEntry().
+  /// Like the underlying TAR reader, this stream is not thread-safe.
+  private static final class PathBudgetTarInputStream extends TarArchiveInputStream {
+    private final ArchivePathBudget _budget;
+    private TarArchiveEntry _checkedEntry;
+
+    private PathBudgetTarInputStream(InputStream inputStream, ArchivePathBudget budget) {
+      super(inputStream);
+      _budget = budget;
+    }
+
+    @Override
+    public int read(byte[] buffer, int offset, int length)
+        throws IOException {
+      TarArchiveEntry entry = getCurrentEntry();
+      if (entry != null && entry != _checkedEntry) {
+        _budget.chargeExtendedHeader(entry);
+        _checkedEntry = entry;
+      }
+      return super.read(buffer, offset, length);
+    }
+  }
+
+  /// A request-scoped path budget shared by sequential archive extractions within that request.
+  public static final class ArchivePathBudget {
+    private final int _maxDepth;
+    private final int _maxNameLength;
+    private long _remainingPathWork;
+
+    public ArchivePathBudget(int maxDepth, int maxNameLength, long maxPathWork) {
+      Preconditions.checkArgument(maxDepth > 0 && maxNameLength > 0 && maxPathWork > 0,
+          "Archive path limits must be positive");
+      _maxDepth = maxDepth;
+      _maxNameLength = maxNameLength;
+      _remainingPathWork = maxPathWork;
+    }
+
+    private void chargeExtendedHeader(TarArchiveEntry entry)
+        throws ArchivePathLimitException {
+      // Allow a multibyte name plus its terminator, and one TAR record of framing for PAX metadata.
+      long maxHeaderBytes = 4L * _maxNameLength + 1;
+      if (entry.isPaxHeader() || entry.isGlobalPaxHeader()) {
+        maxHeaderBytes += TarConstants.DEFAULT_RCDSIZE;
+      } else if (!entry.isGNULongNameEntry() && !entry.isGNULongLinkEntry()) {
+        return;
+      }
+      long size = entry.getSize();
+      if (size > maxHeaderBytes || size > _remainingPathWork) {
+        throw new ArchivePathLimitException("Archive extended header exceeds the path limit");
+      }
+      _remainingPathWork -= size;
+    }
+
+    private void charge(String entryName)
+        throws ArchivePathLimitException {
+      int nameLength = entryName.length();
+      if (nameLength > _maxNameLength) {
+        throw new ArchivePathLimitException("Archive entry name length exceeds the limit");
+      }
+      int depth = 0;
+      boolean atComponentStart = true;
+      for (int i = 0; i < nameLength; i++) {
+        char character = entryName.charAt(i);
+        if (character == ENTRY_NAME_SEPARATOR || character == File.separatorChar) {
+          atComponentStart = true;
+        } else if (atComponentStart) {
+          if (++depth > _maxDepth) {
+            throw new ArchivePathLimitException("Archive entry path depth exceeds the limit");
+          }
+          atComponentStart = false;
+        }
+      }
+      // Each component can require processing a path prefix as long as the whole name.
+      long pathWork = (long) Math.max(1, depth) * Math.max(1, nameLength);
+      if (pathWork > _remainingPathWork) {
+        throw new ArchivePathLimitException("Archive path processing exceeds the request limit");
+      }
+      _remainingPathWork -= pathWork;
+    }
+  }
+
+  /// Signals that an archive entry exceeded a path limit.
+  public static final class ArchivePathLimitException extends IOException {
+    private static final long serialVersionUID = 1L;
+
+    private ArchivePathLimitException(String message) {
+      super(message);
+    }
   }
 
   /// Un-tars one single file with the given file name from a compressed tar file.

@@ -383,6 +383,15 @@ public class ControllerConf extends PinotConfiguration {
   /// Match the stored raw table name exactly, including case, even when table lookup is case-insensitive.
   /// Percent-encode commas in directory URI paths as %2C.
   public static final String SEGMENT_UPLOAD_ALLOWED_SOURCES = "controller.segment.upload.allowedSources";
+  /// Positive maximum number of path components in a segment upload archive entry.
+  public static final String SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_DEPTH =
+      "controller.segment.upload.archive.max.path.depth";
+  /// Positive maximum number of characters in a segment upload archive entry name.
+  public static final String SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRY_NAME_LENGTH =
+      "controller.segment.upload.archive.max.entry.name.length";
+  /// Positive path-work budget shared by all archive extractions in a single segment upload request.
+  public static final String SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_WORK =
+      "controller.segment.upload.archive.max.path.work";
   /// If true, the controller may reject single-segment uploads with HTTP 403 when segment data end is past the table
   /// data retention window (see {@link org.apache.pinot.controller.api.upload.SegmentValidationUtils}).
   ///
@@ -445,6 +454,9 @@ public class ControllerConf extends PinotConfiguration {
   public static final String DEFAULT_REBALANCE_PRE_CHECKER =
       "org.apache.pinot.controller.helix.core.rebalance.DefaultRebalancePreChecker";
   public static final long DEFAULT_SEGMENT_UPLOAD_TIMEOUT_IN_MILLIS = 600_000L; // 10 minutes
+  public static final int DEFAULT_SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_DEPTH = 32;
+  public static final int DEFAULT_SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRY_NAME_LENGTH = 4_096;
+  public static final long DEFAULT_SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_WORK = 64L * 1024 * 1024;
   /// Default for {@link #SEGMENT_UPLOAD_REJECT_OUT_OF_RETENTION}: disabled until explicitly enabled.
   public static final boolean DEFAULT_SEGMENT_UPLOAD_REJECT_OUT_OF_RETENTION = false;
   public static final int DEFAULT_MIN_NUM_CHARS_IN_IS_TO_TURN_ON_COMPRESSION = -1;
@@ -1297,6 +1309,29 @@ public class ControllerConf extends PinotConfiguration {
 
   public long getSegmentUploadTimeoutInMillis() {
     return getProperty(SEGMENT_UPLOAD_TIMEOUT_IN_MILLIS, DEFAULT_SEGMENT_UPLOAD_TIMEOUT_IN_MILLIS);
+  }
+
+  public int getSegmentUploadArchiveMaxPathDepth() {
+    return getProperty(SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_DEPTH, DEFAULT_SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_DEPTH);
+  }
+
+  public int getSegmentUploadArchiveMaxEntryNameLength() {
+    return getProperty(SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRY_NAME_LENGTH,
+        DEFAULT_SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRY_NAME_LENGTH);
+  }
+
+  public long getSegmentUploadArchiveMaxPathWork() {
+    return getProperty(SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_WORK, DEFAULT_SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_WORK);
+  }
+
+  /// Validates the archive path limits after applying controller configuration overrides.
+  public void validateSegmentUploadArchivePathLimits() {
+    Preconditions.checkState(getSegmentUploadArchiveMaxPathDepth() > 0, "%s must be positive",
+        SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_DEPTH);
+    Preconditions.checkState(getSegmentUploadArchiveMaxEntryNameLength() > 0, "%s must be positive",
+        SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRY_NAME_LENGTH);
+    Preconditions.checkState(getSegmentUploadArchiveMaxPathWork() > 0, "%s must be positive",
+        SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_WORK);
   }
 
   public int getMinNumCharsInISToTurnOnCompression() {
