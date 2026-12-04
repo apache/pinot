@@ -25,6 +25,7 @@ import javax.ws.rs.core.Response;
 import org.apache.pinot.controller.api.access.AccessControl;
 import org.apache.pinot.controller.api.access.AccessControlFactory;
 import org.apache.pinot.controller.api.access.AccessType;
+import org.apache.pinot.controller.api.access.AllowAllAccessFactory;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
 import org.apache.pinot.core.auth.Actions;
@@ -110,6 +111,32 @@ public class PinotLogicalTableResourceUnitTest {
     } else {
       verify(resource._pinotHelixResourceManager).updateLogicalTableConfig(any(LogicalTableConfig.class));
     }
+  }
+
+  @Test(dataProvider = "operations")
+  public void testRejectsMalformedTimeBoundarySourceList(boolean create) {
+    PinotLogicalTableResource resource = new PinotLogicalTableResource();
+    resource._pinotHelixResourceManager = mock(PinotHelixResourceManager.class);
+    resource._accessControlFactory = new AllowAllAccessFactory();
+    HttpHeaders headers = mock(HttpHeaders.class);
+    Request request = mock(Request.class);
+    when(request.getRequestURL()).thenReturn(new StringBuilder("http://localhost/logicalTables"));
+    String configTemplate = """
+        {
+          "tableName": "logical",
+          "physicalTableConfigMap": {"first_OFFLINE": {}},
+          "refOfflineTableName": "first_OFFLINE",
+          "timeBoundaryConfig": {"boundaryStrategy": "min", "parameters": {"includedTables": %s}}
+        }
+        """;
+    for (String includedTables : List.of("null", "[null]", "[1]", "\"first_OFFLINE\"")) {
+      String configJson = configTemplate.formatted(includedTables);
+      ControllerApplicationException exception = expectThrows(ControllerApplicationException.class,
+          () -> writeLogicalTable(resource, create, headers, request, configJson));
+      assertEquals(exception.getResponse().getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
+      assertEquals(exception.getMessage(), "Invalid time boundary configuration");
+    }
+    verifyNoInteractions(resource._pinotHelixResourceManager);
   }
 
   private static void writeLogicalTable(PinotLogicalTableResource resource, boolean create, HttpHeaders headers,

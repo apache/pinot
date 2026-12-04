@@ -214,8 +214,15 @@ public class PinotLogicalTableResource {
     // The config validator rejects missing strategy names before persisting the mapping.
     if (boundary != null && StringUtils.isNotEmpty(boundary.getBoundaryStrategy())) {
       try {
-        physicalTableNames.addAll(TimeBoundaryStrategyService.getInstance()
-            .getTimeBoundaryStrategy(boundary.getBoundaryStrategy()).getTimeBoundaryTableNames(logicalTableConfig));
+        List<?> boundaryTables = TimeBoundaryStrategyService.getInstance()
+            .getTimeBoundaryStrategy(boundary.getBoundaryStrategy()).getTimeBoundaryTableNames(logicalTableConfig);
+        Preconditions.checkArgument(boundaryTables != null, "Time boundary source tables must be a list");
+        for (Object boundaryTable : boundaryTables) {
+          if (!(boundaryTable instanceof String tableName)) {
+            throw new IllegalArgumentException("Time boundary source tables must be non-null strings");
+          }
+          physicalTableNames.add(tableName);
+        }
       } catch (IllegalArgumentException | ClassCastException e) {
         throw new ControllerApplicationException(LOGGER, "Invalid time boundary configuration",
             Response.Status.BAD_REQUEST, e);
