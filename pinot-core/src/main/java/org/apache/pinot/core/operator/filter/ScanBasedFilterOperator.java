@@ -74,7 +74,7 @@ public class ScanBasedFilterOperator extends BaseColumnFilterOperator {
   @Override
   public String toExplainString() {
     StringBuilder stringBuilder =
-        new StringBuilder(EXPLAIN_NAME).append("(operator:").append(_predicateEvaluator.getPredicateType());
+        new StringBuilder(EXPLAIN_NAME).append("(operator:").append(_predicateEvaluator.getPredicate().getType());
     stringBuilder.append(",predicate:").append(_predicateEvaluator.getPredicate().toString());
     return stringBuilder.append(')').toString();
   }
@@ -87,7 +87,7 @@ public class ScanBasedFilterOperator extends BaseColumnFilterOperator {
   @Override
   protected void explainAttributes(ExplainAttributeBuilder attributeBuilder) {
     super.explainAttributes(attributeBuilder);
-    attributeBuilder.putString("operator", _predicateEvaluator.getPredicateType().name());
+    attributeBuilder.putString("operator", _predicateEvaluator.getPredicate().getType().name());
     attributeBuilder.putString("predicate", _predicateEvaluator.getPredicate().toString());
   }
 

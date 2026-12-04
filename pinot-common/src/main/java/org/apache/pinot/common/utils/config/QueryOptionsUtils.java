@@ -1060,7 +1060,7 @@ public class QueryOptionsUtils {
       return null;
     }
     try {
-      return ExpressionDictFilterMode.valueOf(value.trim().toUpperCase());
+      return ExpressionDictFilterMode.valueOf(value.trim().toUpperCase(Locale.ROOT));
     } catch (IllegalArgumentException e) {
       throw new IllegalArgumentException(
           String.format("%s must be one of %s, got: %s", QueryOptionKey.EXPRESSION_DICT_FILTER_MODE,

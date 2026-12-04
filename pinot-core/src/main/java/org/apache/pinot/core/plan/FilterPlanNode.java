@@ -290,12 +290,13 @@ public class FilterPlanNode implements PlanNode {
   /// function once per dictionary value, or returns null when that does not apply (see
   /// [DictionaryExpressionPredicateEvaluatorFactory]). The evaluator then takes the path of a predicate on the column.
   ///
-  /// Only immutable segments use it: the dictionary of a consuming segment grows while the query runs.
+  /// Only immutable segments use it: the dictionary of a consuming segment grows while the query runs. A query with
+  /// row-level security keeps the per-row path, so that no user expression runs on the values of hidden rows.
   @Nullable
   private BaseFilterOperator constructDictionaryExpressionFilterOperator(Predicate predicate, int numDocs) {
     ExpressionDictFilterMode mode = _queryContext.getExpressionDictFilterMode();
     if (mode == ExpressionDictFilterMode.OFF || _queryContext.getExpressionDictSizeThreshold() <= 0
-        || _indexSegment.getSegmentMetadata().isMutableSegment()) {
+        || _indexSegment.getSegmentMetadata().isMutableSegment() || _queryContext.getRowFilter() != null) {
       return null;
     }
     Set<String> columns = new HashSet<>();
@@ -306,7 +307,7 @@ public class FilterPlanNode implements PlanNode {
     String column = columns.iterator().next();
     DataSource dataSource = _indexSegment.getDataSource(column, _queryContext.getSchema());
     DictIdSetPredicateEvaluator predicateEvaluator =
-        DictionaryExpressionPredicateEvaluatorFactory.newPredicateEvaluator(predicate, column, dataSource,
+        DictionaryExpressionPredicateEvaluatorFactory.newPredicateEvaluator(predicate, column, dataSource, numDocs,
             _queryContext);
     if (predicateEvaluator == null) {
       return null;
