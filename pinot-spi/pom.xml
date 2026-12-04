@@ -359,6 +359,9 @@
                         <execution>
                             <id>tesseracta-compile</id>
                             <configuration>
+                                <srcDirsPassivePrinting>
+                                    <srcDir>src/main/java/org/apache/pinot/spi/utils</srcDir>
+                                </srcDirsPassivePrinting>
                                 <srcDirsActiveTracing>
                                     <srcDir>src/main/java/org/apache/pinot</srcDir>
                                 </srcDirsActiveTracing>
