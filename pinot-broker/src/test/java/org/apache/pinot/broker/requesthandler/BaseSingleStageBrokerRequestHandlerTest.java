@@ -33,6 +33,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import javax.annotation.Nullable;
 import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.core.Response;
@@ -53,6 +54,7 @@ import org.apache.pinot.common.request.PinotQuery;
 import org.apache.pinot.common.response.BrokerResponse;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
 import org.apache.pinot.common.response.broker.QueryProcessingException;
+import org.apache.pinot.common.utils.helix.InstanceCapability;
 import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.core.routing.RoutingTable;
 import org.apache.pinot.core.routing.SegmentsToQuery;
@@ -77,6 +79,7 @@ import org.apache.pinot.spi.auth.broker.RequesterIdentity;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TenantConfig;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
+import org.apache.pinot.spi.data.PhysicalTableConfig;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.eventlistener.query.BrokerQueryEventListenerFactory;
@@ -91,6 +94,7 @@ import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.CommonConstants.Broker;
 import org.apache.pinot.spi.utils.CommonConstants.Query.Range;
 import org.apache.pinot.spi.utils.JsonUtils;
+import org.apache.pinot.spi.utils.builder.LogicalTableConfigBuilder;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.sql.FilterKind;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
@@ -105,6 +109,7 @@ import org.testng.annotations.Test;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -1420,11 +1425,48 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     Assert.assertEquals(response.getNumDocsScanned(), 42L);
   }
 
+  @Test
+  public void testLogicalTableRlsRequiresServerSupport()
+      throws Exception {
+    String logical = "events";
+    String physical = "faroEvents_OFFLINE";
+    String policy = "level = 2";
+    AtomicReference<BrokerRequest> dispatched = new AtomicReference<>();
+    BaseSingleStageBrokerRequestHandler handler = newRlsHandler(policy, dispatched, BrokerResponseNative.empty(),
+        (tableCache, routingManager) -> {
+          when(tableCache.getActualLogicalTableName(logical)).thenReturn(logical);
+          Schema schema = tableCache.getSchema("faroEvents");
+          when(tableCache.getSchema(logical)).thenReturn(schema);
+          when(tableCache.getLogicalTableConfig(logical)).thenReturn(new LogicalTableConfigBuilder()
+              .setTableName(logical).setPhysicalTableConfigMap(Map.of(physical, new PhysicalTableConfig()))
+              .setRefOfflineTableName(physical).build());
+          InstanceCapability capability = InstanceCapability.SSE_LOGICAL_TABLE_RLS;
+          when(routingManager.getMinServerCapabilityRevision(capability)).thenReturn(0, capability.revision());
+        });
+
+    String sql = "SELECT COUNT(*) FROM events";
+    BrokerResponse rejected = handler.handleRequest(sql);
+    assertEquals(rejected.getExceptions().get(0).getErrorCode(), QueryErrorCode.BROKER_RESOURCE_MISSING.getId());
+    assertNull(dispatched.get());
+
+    BrokerResponse accepted = handler.handleRequest(sql);
+    assertTrue(accepted.getExceptions().isEmpty(), accepted.getExceptions().toString());
+    Map<String, String> options = dispatched.get().getPinotQuery().getQueryOptions();
+    assertEquals(options.get(RlsUtils.buildRlsFilterKey(physical)), "( " + policy + " )");
+    assertFalse(options.containsKey(RlsUtils.buildRlsFilterKey(logical)));
+  }
+
   /// Builds a single-stage handler for the offline table `faroEvents` with row-level auth on. The access control
   /// returns `rlsFilter` for the table. The servers are not called: the handler captures the server request and
   /// returns `serverResponse`.
   private static BaseSingleStageBrokerRequestHandler newRlsHandler(String rlsFilter,
       AtomicReference<BrokerRequest> capturedServerRequest, BrokerResponseNative serverResponse) {
+    return newRlsHandler(rlsFilter, capturedServerRequest, serverResponse, (tableCache, routingManager) -> { });
+  }
+
+  private static BaseSingleStageBrokerRequestHandler newRlsHandler(String rlsFilter,
+      AtomicReference<BrokerRequest> capturedServerRequest, BrokerResponseNative serverResponse,
+      BiConsumer<TableCache, BrokerRoutingManager> configureRouting) {
     String rawTable = "faroEvents";
     String offlineTable = "faroEvents_OFFLINE";
     Schema schema = new Schema.SchemaBuilder()
@@ -1453,7 +1495,11 @@ public class BaseSingleStageBrokerRequestHandlerTest {
             new SegmentsToQuery(List.of("seg01"), List.of())));
     when(routingManager.getRoutingTable(any(), Mockito.anyLong())).thenReturn(rt);
 
+    when(routingManager.getRoutingTable(any(), eq(offlineTable), anyLong())).thenReturn(rt);
+    configureRouting.accept(tableCache, routingManager);
+
     QueryQuotaManager quotaManager = mock(QueryQuotaManager.class);
+    when(quotaManager.acquireLogicalTable(anyString())).thenReturn(true);
     when(quotaManager.acquire(anyString())).thenReturn(true);
     when(quotaManager.acquireDatabase(anyString())).thenReturn(true);
     when(quotaManager.acquireApplication(anyString())).thenReturn(true);
