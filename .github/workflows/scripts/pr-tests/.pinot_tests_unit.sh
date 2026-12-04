@@ -73,7 +73,6 @@ if [ "$RUN_TEST_SET" == "1" ]; then
       -pl 'pinot-common' \
       -pl 'pinot-query-planner' \
       -pl 'pinot-query-runtime' \
-      -Dunit.test.fork.count=4 \
       -P tesseracta-build
       -P github-actions,no-integration-tests${COVERAGE_PROFILE} || exit 1
 fi

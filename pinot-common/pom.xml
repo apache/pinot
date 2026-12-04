@@ -491,6 +491,9 @@
                                     <srcDir>../pinot-segment-spi/src/main/java/org/apache/pinot</srcDir>
                                     <srcDir>../pinot-timeseries/pinot-timeseries-spi/src/main/java/org/apache/pinot</srcDir>
                                 </srcDirsModifiedDependencies>
+                                <srcDirsPassivePrinting>
+                                    <srcDir>src/main/java/org/apache/pinot/common/function</srcDir>
+                                </srcDirsPassivePrinting>
                                 <srcDirsActiveTracing>
                                     <srcDir>src/main/java/org/apache/pinot</srcDir>
                                 </srcDirsActiveTracing>
