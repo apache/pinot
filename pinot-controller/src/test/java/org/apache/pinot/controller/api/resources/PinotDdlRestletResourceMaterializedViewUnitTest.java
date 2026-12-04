@@ -36,6 +36,8 @@ import org.apache.pinot.controller.api.resources.ddl.DdlExecutionRequest;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
 import org.apache.pinot.controller.helix.core.minion.PinotHelixTaskResourceManager;
 import org.apache.pinot.controller.helix.core.minion.PinotTaskManager;
+import org.apache.pinot.core.auth.Actions;
+import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableTaskConfig;
 import org.apache.pinot.spi.config.table.TableType;
@@ -49,8 +51,10 @@ import org.glassfish.grizzly.http.server.Request;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import static org.apache.pinot.spi.utils.CommonConstants.DATABASE;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -59,6 +63,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -152,6 +157,55 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
       verify(resource._pinotHelixResourceManager, never()).addSchema(any(), anyBoolean(), anyBoolean());
       verify(resource._pinotHelixResourceManager, never()).addTable(any(TableConfig.class));
     }
+  }
+
+  @DataProvider
+  public Object[][] qualifiedSourceNames() {
+    return new Object[][]{{"warehouse.orders_OFFLINE"}, {"\"warehouse\".\"orders_OFFLINE\""}};
+  }
+
+  @Test(dataProvider = "qualifiedSourceNames")
+  public void createMaterializedViewAuthorizesCanonicalQualifiedSource(String writtenSource)
+      throws Exception {
+    PinotDdlRestletResource resource = newResource();
+    HttpHeaders headers = mockHeaders();
+    when(headers.getHeaderString(DATABASE)).thenReturn("sandbox");
+    String source = "warehouse.Orders";
+    String typedSource = source + "_OFFLINE";
+    when(resource._pinotHelixResourceManager.getActualTableName("warehouse.orders_OFFLINE", null))
+        .thenReturn(typedSource);
+    AccessControl accessControl = mock(AccessControl.class, Mockito.CALLS_REAL_METHODS);
+    when(resource._accessControlFactory.create()).thenReturn(accessControl);
+    String sql = buildCreateMaterializedViewSql(false).replace("FROM " + SOURCE, "FROM " + writtenSource);
+    DdlExecutionRequest request = new DdlExecutionRequest(sql);
+
+    try (QuietValidationMocks ignored = new QuietValidationMocks()) {
+      assertEquals(resource.executeDdl(request, true, headers, mockRequest()).getStatus(),
+          Response.Status.OK.getStatusCode());
+      verify(accessControl).hasAccess(source, AccessType.READ, headers, "/sql");
+      verify(accessControl).hasAccess(headers, TargetType.TABLE, source, Actions.Table.QUERY);
+
+      when(accessControl.hasAccess(headers, TargetType.TABLE, typedSource, Actions.Table.QUERY)).thenReturn(false);
+      ControllerApplicationException exception = expectThrows(ControllerApplicationException.class,
+          () -> resource.executeDdl(request, false, headers, mockRequest()));
+      assertEquals(exception.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
+      verify(resource._pinotHelixResourceManager, never()).addTable(any(TableConfig.class));
+    }
+  }
+
+  @Test
+  public void materializedViewSourceAuthorizationRejectsMultistageOptions() {
+    PinotHelixResourceManager resourceManager = mock(PinotHelixResourceManager.class);
+    AccessControlFactory accessControlFactory = mock(AccessControlFactory.class);
+    HttpHeaders headers = mockHeaders();
+    for (String definedSql : List.of("SET useMultiStageEngine = true; SELECT ts FROM orders",
+        "SELECT ts FROM orders OPTION(useMultistageEngine=true)")) {
+      ControllerApplicationException exception = expectThrows(ControllerApplicationException.class,
+          () -> MaterializedViewSourceAuthorization.check(definedSql, null, headers, resourceManager,
+              accessControlFactory));
+      assertEquals(exception.getResponse().getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
+    }
+    verifyNoInteractions(resourceManager, accessControlFactory);
   }
 
   /// REFRESH-less DDL: persisted TableConfig must NOT contain a `schedule` key, so the
