@@ -71,6 +71,7 @@ public interface AccessControl extends FineGrainedAccessControl {
   /// Returns whether the authenticated requester is explicitly trusted to write the materialized view.
   /// The caller must also enforce the ordinary permissions for the operation on the destination table.
   default boolean canWriteMaterializedView(HttpHeaders httpHeaders, String tableNameWithType) {
+    AccessControlUtils.logMissingMaterializedViewWritePolicy(getClass());
     return false;
   }
 

@@ -62,8 +62,11 @@ public class MaterializedViewTaskExecutorFactory implements PinotTaskExecutorFac
     _publicationAuthProvider = AuthProviderUtils.extractAuthProvider(minionConf,
         MaterializedViewTaskExecutor.PUBLICATION_AUTH_NAMESPACE);
     if (_publicationAuthProvider instanceof NullAuthProvider) {
-      LOGGER.info("No materialized-view publisher credentials configured under {}. Configure a publisher on Minions"
-          + " when controller authentication is enabled.", MaterializedViewTaskExecutor.PUBLICATION_AUTH_NAMESPACE);
+      LOGGER.warn("No materialized-view publisher credentials configured. For authenticated controllers, configure"
+              + " {}.token or {}.provider.class on Minions and authorize the publisher on controllers."
+              + " AllowAllAccessFactory permits publication without credentials.",
+          MaterializedViewTaskExecutor.PUBLICATION_AUTH_NAMESPACE,
+          MaterializedViewTaskExecutor.PUBLICATION_AUTH_NAMESPACE);
     }
   }
 
