@@ -42,6 +42,7 @@ import org.apache.pinot.segment.spi.SegmentMetadata;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.datasource.DataSourceMetadata;
 import org.apache.pinot.segment.spi.index.reader.NullValueVectorReader;
+import org.apache.pinot.spi.config.table.QueryConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
@@ -254,27 +255,41 @@ public class LogicalTableExecutionInfoTest {
 
   @Test
   public void testRowFiltersFollowBackingTable() {
-    List<String> tableNames = List.of("first", "second");
-    List<String> columns = List.of("firstKey", "secondKey");
+    List<String> tableNames = List.of("first", "second", "third");
+    List<String> columns = List.of("firstKey", "secondKey", "thirdKey");
     PinotQuery query = CalciteSqlParser.compileToPinotQuery("SELECT COUNT(*) FROM logicalTable");
+    query.putToQueryOptions(RlsUtils.LOGICAL_TABLE_RLS_FILTER_KEY, "scopeKey IS NULL");
     List<SingleTableExecutionInfo> tables = new ArrayList<>();
     List<IndexSegment> segments = new ArrayList<>();
     for (int i = 0; i < tableNames.size(); i++) {
-      TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(tableNames.get(i)).build();
-      String tableName = tableConfig.getTableName();
       String column = columns.get(i);
+      TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(tableNames.get(i))
+          .setQueryConfig(new QueryConfig(null, null, null, Map.of("scopeKey", column), null, null)).build();
+      String tableName = tableConfig.getTableName();
       Schema schema = new Schema.SchemaBuilder().setSchemaName(tableNames.get(i))
-          .addSingleValueDimension(column, DataType.STRING).build();
-      query.putToQueryOptions(RlsUtils.buildRlsFilterKey(tableName), column + " IS NULL");
+          .addSingleValueDimension(column, DataType.STRING)
+          .addSingleValueDimension("scopeKey", DataType.STRING).build();
+      boolean hasBackingPolicy = i < 2;
+      if (hasBackingPolicy) {
+        query.putToQueryOptions(RlsUtils.buildRlsFilterKey(tableName), column + " IS NULL");
+      }
 
       // Each physical table has its own segment with the same name and a different set of matching documents.
-      IndexSegment segment = mockIndexSegment(2);
+      IndexSegment segment = mockIndexSegment(4);
       when(segment.getSegmentName()).thenReturn("segment0");
       NullValueVectorReader nullValues = mock(NullValueVectorReader.class);
-      when(nullValues.getNullBitmap()).thenReturn(MutableRoaringBitmap.bitmapOf(i));
+      when(nullValues.getNullBitmap()).thenReturn(MutableRoaringBitmap.bitmapOf(i, 3));
       DataSource dataSource = mock(DataSource.class);
       when(dataSource.getNullValueVector()).thenReturn(nullValues);
       when(segment.getDataSource(column, schema)).thenReturn(dataSource);
+
+      // The shared policy excludes document 3 and is independent of the backing table's expression override.
+      NullValueVectorReader scopeValues = mock(NullValueVectorReader.class);
+      when(scopeValues.getNullBitmap()).thenReturn(
+          hasBackingPolicy ? MutableRoaringBitmap.bitmapOf(0, 1, 2) : MutableRoaringBitmap.bitmapOf(i));
+      DataSource scopeDataSource = mock(DataSource.class);
+      when(scopeDataSource.getNullValueVector()).thenReturn(scopeValues);
+      when(segment.getDataSource("scopeKey", schema)).thenReturn(scopeDataSource);
       segments.add(segment);
 
       SingleTableExecutionInfo table = mockSingleTableExecutionInfo(List.of(segment), null);

@@ -25,6 +25,8 @@ import org.apache.pinot.spi.utils.CommonConstants;
 
 
 public class RlsUtils {
+  /// Broker-owned policy on the logical name, kept separate from policies keyed by a backing table.
+  public static final String LOGICAL_TABLE_RLS_FILTER_KEY = CommonConstants.RLS_FILTERS;
 
   private RlsUtils() {
   }

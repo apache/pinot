@@ -79,6 +79,7 @@ import org.apache.pinot.spi.auth.broker.RequesterIdentity;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TenantConfig;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
+import org.apache.pinot.spi.data.LogicalTableConfig;
 import org.apache.pinot.spi.data.PhysicalTableConfig;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.env.PinotConfiguration;
@@ -1429,17 +1430,17 @@ public class BaseSingleStageBrokerRequestHandlerTest {
   public void testLogicalTableRlsRequiresServerSupport()
       throws Exception {
     String logical = "events";
+    String raw = "faroEvents";
     String physical = "faroEvents_OFFLINE";
-    String policy = "level = 2";
+    Map<String, List<String>> policies = Map.of(
+        logical, List.of("level > 0"), physical, List.of("level < 4"), raw, List.of("ts = 'morning'"));
     AtomicReference<BrokerRequest> dispatched = new AtomicReference<>();
-    BaseSingleStageBrokerRequestHandler handler = newRlsHandler(policy, dispatched, BrokerResponseNative.empty(),
-        (tableCache, routingManager) -> {
+    BaseSingleStageBrokerRequestHandler handler = newRlsHandler(true, policies, dispatched,
+        BrokerResponseNative.empty(), (tableCache, routingManager) -> {
           when(tableCache.getActualLogicalTableName(logical)).thenReturn(logical);
-          Schema schema = tableCache.getSchema("faroEvents");
+          Schema schema = tableCache.getSchema(raw);
           when(tableCache.getSchema(logical)).thenReturn(schema);
-          when(tableCache.getLogicalTableConfig(logical)).thenReturn(new LogicalTableConfigBuilder()
-              .setTableName(logical).setPhysicalTableConfigMap(Map.of(physical, new PhysicalTableConfig()))
-              .setRefOfflineTableName(physical).build());
+          when(tableCache.getLogicalTableConfig(logical)).thenReturn(offlineLogicalTable(logical, physical));
           InstanceCapability capability = InstanceCapability.SSE_LOGICAL_TABLE_RLS;
           when(routingManager.getMinServerCapabilityRevision(capability)).thenReturn(0, capability.revision());
         });
@@ -1452,20 +1453,56 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     BrokerResponse accepted = handler.handleRequest(sql);
     assertTrue(accepted.getExceptions().isEmpty(), accepted.getExceptions().toString());
     Map<String, String> options = dispatched.get().getPinotQuery().getQueryOptions();
-    assertEquals(options.get(RlsUtils.buildRlsFilterKey(physical)), "( " + policy + " )");
+    assertEquals(options.get(RlsUtils.LOGICAL_TABLE_RLS_FILTER_KEY), "( level > 0 )");
+    assertEquals(options.get(RlsUtils.buildRlsFilterKey(physical)), "( level < 4 ) AND ( ts = 'morning' )");
     assertFalse(options.containsKey(RlsUtils.buildRlsFilterKey(logical)));
   }
 
-  /// Builds a single-stage handler for the offline table `faroEvents` with row-level auth on. The access control
-  /// returns `rlsFilter` for the table. The servers are not called: the handler captures the server request and
-  /// returns `serverResponse`.
-  private static BaseSingleStageBrokerRequestHandler newRlsHandler(String rlsFilter,
-      AtomicReference<BrokerRequest> capturedServerRequest, BrokerResponseNative serverResponse) {
-    return newRlsHandler(rlsFilter, capturedServerRequest, serverResponse, (tableCache, routingManager) -> { });
+  @Test
+  public void testLogicalTableRejectsChangedBackingTablesWithoutRls()
+      throws Exception {
+    String logical = "events";
+    String physical = "faroEvents_OFFLINE";
+    String replacement = "replacementEvents_OFFLINE";
+    AtomicReference<BrokerRequest> dispatched = new AtomicReference<>();
+    BaseSingleStageBrokerRequestHandler handler = newRlsHandler(false, Map.of(), dispatched,
+        BrokerResponseNative.empty(), (tableCache, routingManager) -> {
+          when(tableCache.getActualLogicalTableName(logical)).thenReturn(logical);
+          Schema schema = tableCache.getSchema("faroEvents");
+          when(tableCache.getSchema(logical)).thenReturn(schema);
+          // Authorization sees the original backing table. Routing sees the refreshed configuration.
+          when(tableCache.getLogicalTableConfig(logical)).thenReturn(offlineLogicalTable(logical, physical),
+              offlineLogicalTable(logical, replacement));
+          TableConfig tableConfig = tableCache.getTableConfig(physical);
+          when(tableCache.getTableConfig(replacement)).thenReturn(tableConfig);
+          when(routingManager.routingExists(replacement)).thenReturn(true);
+          RoutingTable routingTable = routingManager.getRoutingTable(new BrokerRequest(), 0L);
+          when(routingManager.getRoutingTable(any(), eq(replacement), anyLong())).thenReturn(routingTable);
+        });
+
+    BrokerResponse response = handler.handleRequest("SELECT COUNT(*) FROM events");
+    assertEquals(response.getExceptions().get(0).getErrorCode(), QueryErrorCode.BROKER_RESOURCE_MISSING.getId());
+    assertTrue(response.getExceptions().get(0).getMessage().contains("backing tables changed"));
+    assertNull(dispatched.get());
   }
 
+  private static LogicalTableConfig offlineLogicalTable(String logical, String physical) {
+    return new LogicalTableConfigBuilder().setTableName(logical)
+        .setPhysicalTableConfigMap(Map.of(physical, new PhysicalTableConfig())).setRefOfflineTableName(physical)
+        .build();
+  }
+
+  /// Builds a single-stage handler for the offline table `faroEvents`. The handler captures the server request
+  /// and returns `serverResponse` instead of calling the servers.
   private static BaseSingleStageBrokerRequestHandler newRlsHandler(String rlsFilter,
-      AtomicReference<BrokerRequest> capturedServerRequest, BrokerResponseNative serverResponse,
+      AtomicReference<BrokerRequest> capturedServerRequest, BrokerResponseNative serverResponse) {
+    return newRlsHandler(true, Map.of("faroEvents", List.of(rlsFilter)), capturedServerRequest, serverResponse,
+        (tableCache, routingManager) -> { });
+  }
+
+  private static BaseSingleStageBrokerRequestHandler newRlsHandler(boolean enableRls,
+      Map<String, List<String>> policies, AtomicReference<BrokerRequest> capturedServerRequest,
+      BrokerResponseNative serverResponse,
       BiConsumer<TableCache, BrokerRoutingManager> configureRouting) {
     String rawTable = "faroEvents";
     String offlineTable = "faroEvents_OFFLINE";
@@ -1517,7 +1554,7 @@ public class BaseSingleStageBrokerRequestHandlerTest {
 
       @Override
       public TableRowColAccessResult getRowColFilters(RequesterIdentity identity, String tableWithType) {
-        return new TableRowColAccessResultImpl(List.of(rlsFilter));
+        return new TableRowColAccessResultImpl(policies.getOrDefault(tableWithType, List.of()));
       }
     };
     AccessControlFactory accessControlFactory = mock(AccessControlFactory.class);
@@ -1525,7 +1562,7 @@ public class BaseSingleStageBrokerRequestHandlerTest {
 
     BrokerMetrics.register(mock(BrokerMetrics.class));
     PinotConfiguration config = new PinotConfiguration(
-        Map.of(Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH, "true"));
+        Map.of(Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH, Boolean.toString(enableRls)));
     BrokerQueryEventListenerFactory.init(config);
 
     return new BaseSingleStageBrokerRequestHandler(config, "broker1", new BrokerRequestIdGenerator(),
