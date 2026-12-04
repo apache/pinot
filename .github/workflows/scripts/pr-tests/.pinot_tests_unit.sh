@@ -74,6 +74,7 @@ if [ "$RUN_TEST_SET" == "1" ]; then
       -pl 'pinot-query-planner' \
       -pl 'pinot-query-runtime' \
       -Dtest=SealedInListPlanningTest \
+      -Dsurefire.failIfNoSpecifiedTests=false \
       -P tesseracta-build \
       -P github-actions,no-integration-tests${COVERAGE_PROFILE} || exit 1
 fi
