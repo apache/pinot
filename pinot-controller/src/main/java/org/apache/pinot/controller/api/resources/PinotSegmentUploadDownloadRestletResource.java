@@ -288,7 +288,7 @@ public class PinotSegmentUploadDownloadRestletResource {
       boolean uploadedSegmentIsEncrypted = StringUtils.isNotEmpty(crypterClassNameInHeader);
       FileUploadType uploadType = getUploadType(uploadTypeStr);
       File destFile = uploadedSegmentIsEncrypted ? tempEncryptedFile : tempDecryptedFile;
-      long segmentSizeInBytes;
+      long segmentSizeInBytes = -1;
       switch (uploadType) {
         case SEGMENT:
           if (multiPart == null) {
@@ -331,19 +331,6 @@ public class PinotSegmentUploadDownloadRestletResource {
               extractHttpHeader(headers, FileUploadDownloadClient.CustomHeaders.COPY_SEGMENT_TO_DEEP_STORE);
           copySegmentToFinalLocation = Boolean.parseBoolean(copySegmentToDeepStore);
           createSegmentFileFromMultipart(multiPart, destFile);
-          PinotFS pinotFS = null;
-          try {
-            URI segmentURI = new URI(sourceDownloadURIStr);
-            pinotFS = PinotFSFactory.create(segmentURI.getScheme());
-            segmentSizeInBytes = pinotFS.length(segmentURI);
-          } catch (Exception e) {
-            segmentSizeInBytes = -1;
-            LOGGER.warn("Could not fetch segment size for metadata push", e);
-          } finally {
-            if (pinotFS != null) {
-              pinotFS.close();
-            }
-          }
           break;
         default:
           throw new ControllerApplicationException(LOGGER, "Unsupported upload type: " + uploadType,
@@ -392,6 +379,12 @@ public class PinotSegmentUploadDownloadRestletResource {
       SegmentValidationUtils.validateUpsertSegmentPartitionMetadata(segmentMetadata, tableConfig);
       SegmentValidationUtils.rejectUploadIfOutOfRetention(segmentMetadata, tableConfig, System.currentTimeMillis(),
           _controllerConf.isSegmentUploadRejectOutOfRetention(), _controllerMetrics);
+      if (uploadType == FileUploadType.METADATA) {
+        if (copySegmentToFinalLocation) {
+          sourceDownloadURIStr = validateMetadataCopySource(sourceDownloadURIStr, rawTableName);
+        }
+        segmentSizeInBytes = getSegmentSizeFromFile(sourceDownloadURIStr);
+      }
       long untarredSegmentSizeInBytes;
       if (uploadType == FileUploadType.METADATA && segmentSizeInBytes > 0) {
         // TODO: Include the untarred segment size when using the METADATA push rest API. Currently we can only use the
@@ -504,25 +497,12 @@ public class PinotSegmentUploadDownloadRestletResource {
       tempTarFile = new File(provider.getFileUploadTempDir(), tempFileName);
       tempSegmentDir = new File(provider.getUntarredFileTempDir(), tempFileName);
 
-      long segmentSizeInBytes;
       createSegmentFileFromMultipart(multiPart, tempTarFile);
-      PinotFS pinotFS = null;
-      try {
-        URI segmentURI = new URI(sourceDownloadURIStr);
-        pinotFS = PinotFSFactory.create(segmentURI.getScheme());
-        segmentSizeInBytes = pinotFS.length(segmentURI);
-      } catch (Exception e) {
-        segmentSizeInBytes = -1;
-        LOGGER.warn("Could not fetch segment size for metadata push", e);
-      } finally {
-        if (pinotFS != null) {
-          pinotFS.close();
-        }
-      }
-
       String metadataProviderClass = DefaultMetadataExtractor.class.getName();
       SegmentMetadata segmentMetadata = getSegmentMetadata(tempTarFile, tempSegmentDir, metadataProviderClass);
       String segmentName = segmentMetadata.getName();
+      sourceDownloadURIStr = validateMetadataCopySource(sourceDownloadURIStr, rawTableName);
+      long segmentSizeInBytes = getSegmentSizeFromFile(sourceDownloadURIStr);
 
       String clientAddress = InetAddress.getByName(request.getRemoteAddr()).getHostName();
       LOGGER.info("Processing upload request for reingested segment: {} of table: {} from client: {}", segmentName,
@@ -665,6 +645,9 @@ public class PinotSegmentUploadDownloadRestletResource {
           SegmentValidationUtils.validateTimeInterval(segmentMetadata, tableConfig);
         }
         SegmentValidationUtils.validateUpsertSegmentPartitionMetadata(segmentMetadata, tableConfig);
+        if (copySegmentToFinalLocation) {
+          sourceDownloadURIStr = validateMetadataCopySource(sourceDownloadURIStr, rawTableName);
+        }
         // TODO: Include the un-tarred segment size when using the METADATA push rest API. Currently we can only use the
         //  tarred segment size as an approximation.
         long segmentSizeInBytes = getSegmentSizeFromFile(sourceDownloadURIStr);
@@ -1433,6 +1416,12 @@ public class PinotSegmentUploadDownloadRestletResource {
     }
   }
 
+  private String validateMetadataCopySource(String source, String rawTableName) {
+    URI dataDir = ControllerFilePathProvider.getInstance().getDataDirURI();
+    return SegmentValidationUtils.validateMetadataCopySource(source, dataDir, rawTableName,
+        _controllerConf.getSegmentUploadAllowedSources(rawTableName));
+  }
+
   @VisibleForTesting
   static long getSegmentSizeFromFile(String sourceDownloadURIStr)
       throws IOException {
@@ -1443,8 +1432,7 @@ public class PinotSegmentUploadDownloadRestletResource {
       pinotFS = PinotFSFactory.create(segmentURI.getScheme());
       segmentSizeInBytes = pinotFS.length(segmentURI);
     } catch (Exception e) {
-      LOGGER.warn(String.format("Exception while determining segment size for segment download uri: %s",
-          sourceDownloadURIStr), e);
+      LOGGER.warn("Could not fetch segment size for metadata push", e);
     } finally {
       if (pinotFS != null) {
         pinotFS.close();
