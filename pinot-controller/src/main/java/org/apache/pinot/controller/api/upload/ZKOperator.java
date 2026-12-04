@@ -183,7 +183,7 @@ public class ZKOperator {
   }
 
   public void completeReingestedSegmentOperations(String realtimeTableName, SegmentMetadata segmentMetadata,
-      URI finalSegmentLocationURI, String sourceDownloadURIStr, String segmentDownloadURIStr, long segmentSizeInBytes)
+      URI finalSegmentLocationURI, URI source, String segmentDownloadURIStr)
       throws Exception {
     String segmentName = segmentMetadata.getName();
     ZNRecord segmentMetadataZNRecord =
@@ -200,8 +200,9 @@ public class ZKOperator {
               + segmentZKMetadata.getStatus(), Response.Status.CONFLICT);
     }
 
+    long segmentSizeInBytes = SegmentValidationUtils.getSegmentSizeFromFile(source);
     // Copy the segment to the final location
-    copyFromSegmentURIToDeepStore(new URI(sourceDownloadURIStr), finalSegmentLocationURI);
+    copyFromSegmentURIToDeepStore(source, finalSegmentLocationURI);
     LOGGER.info("Copied reingested segment: {} of table: {} to final location: {}", segmentName, realtimeTableName,
         finalSegmentLocationURI);
 

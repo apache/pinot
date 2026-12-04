@@ -89,6 +89,12 @@ public class SparkSegmentMetadataPushIntegrationTest extends BaseClusterIntegrat
     TestUtils.ensureDirectoriesExistAndEmpty(_tempDir, _segmentDir, _tarDir);
   }
 
+  @Override
+  protected void overrideControllerConf(Map<String, Object> properties) {
+    super.overrideControllerConf(properties);
+    properties.put(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, _tarDir.toURI().toString());
+  }
+
   @BeforeClass
   public void setUp()
       throws Exception {
@@ -97,7 +103,6 @@ public class SparkSegmentMetadataPushIntegrationTest extends BaseClusterIntegrat
 
     // Start the Pinot cluster
     startController();
-    _controllerConfig.setProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, _testTable + "=" + _tarDir.toURI());
     startBroker();
     startServer();
 

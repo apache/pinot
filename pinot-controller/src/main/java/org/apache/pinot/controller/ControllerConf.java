@@ -1343,6 +1343,15 @@ public class ControllerConf extends PinotConfiguration {
   }
 
   public List<String> getSegmentUploadAllowedSources(@Nullable String rawTableName) {
+    return getSegmentUploadAllowedSources(rawTableName, false);
+  }
+
+  /// Returns every configured source prefix for startup validation, regardless of table scope.
+  public List<String> getAllSegmentUploadAllowedSources() {
+    return getSegmentUploadAllowedSources(null, true);
+  }
+
+  private List<String> getSegmentUploadAllowedSources(@Nullable String rawTableName, boolean includeAllTables) {
     List<String> allowed = new ArrayList<>();
     for (String entry : getCommaSeparatedList(SEGMENT_UPLOAD_ALLOWED_SOURCES, List.of())) {
       // An equals sign after the URI scheme is part of the URI, not a table selector.
@@ -1350,7 +1359,9 @@ public class ControllerConf extends PinotConfiguration {
       int scheme = entry.indexOf(':');
       if (selector < 0 || (scheme >= 0 && scheme < selector)) {
         allowed.add(entry);
-      } else if (rawTableName != null && entry.substring(0, selector).equals(rawTableName)) {
+      } else if (selector == 0) {
+        throw new IllegalArgumentException("Empty table name in " + SEGMENT_UPLOAD_ALLOWED_SOURCES);
+      } else if (includeAllTables || entry.substring(0, selector).equals(rawTableName)) {
         allowed.add(entry.substring(selector + 1));
       }
     }

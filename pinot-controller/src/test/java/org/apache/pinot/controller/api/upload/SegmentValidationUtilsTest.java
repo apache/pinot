@@ -34,6 +34,7 @@ import org.apache.pinot.common.metrics.ControllerMetrics;
 import org.apache.pinot.common.utils.URIUtils;
 import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
+import org.apache.pinot.controller.api.upload.SegmentUploadSourcePolicy.Mode;
 import org.apache.pinot.controller.validation.StorageQuotaChecker;
 import org.apache.pinot.segment.spi.ColumnMetadata;
 import org.apache.pinot.segment.spi.SegmentMetadata;
@@ -92,21 +93,22 @@ public class SegmentValidationUtilsTest {
       assertEquals(conf.getSegmentUploadAllowedSources(RAW_TABLE_NAME), List.of(shared, stagingUri));
 
       URI dataUri = URI.create(dataDir.toUri().toString().replaceFirst("/$", ""));
-      assertEquals(SegmentValidationUtils.validateMetadataCopySource(localStage.toUri().toString(), dataUri,
-          RAW_TABLE_NAME, List.of()), URIUtils.getPath(dataUri.toString(), RAW_TABLE_NAME, SEGMENT_NAME + ".tmp"));
+      SegmentUploadSourcePolicy managed = new SegmentUploadSourcePolicy(dataUri, List.of());
+      SegmentUploadSourcePolicy staging = new SegmentUploadSourcePolicy(dataDir.toUri(), stagingDirs);
+      String managedUri = URIUtils.getPath(dataUri.toString(), RAW_TABLE_NAME, SEGMENT_NAME + ".tmp");
+      assertEquals(managed.validate(localStage.toUri(), RAW_TABLE_NAME, Mode.METADATA_COPY).toString(), managedUri);
       String externalUri = externalStage.toUri().toString().replace("+", "%2B");
-      assertEquals(SegmentValidationUtils.validateMetadataCopySource(externalUri, dataDir.toUri(),
-          RAW_TABLE_NAME, stagingDirs),
-          externalStage.toRealPath().toUri().toString().replace("+", "%2B"));
-      Files.delete(localStage);
-      assertEquals(SegmentValidationUtils.validateMetadataCopySource(localStage.toUri().toString(), dataUri,
-          RAW_TABLE_NAME, List.of()), URIUtils.getPath(dataUri.toString(), RAW_TABLE_NAME, SEGMENT_NAME + ".tmp"));
-      for (Path rejected : List.of(otherStage, link, tableDir)) {
-        ControllerApplicationException exception = expectThrows(ControllerApplicationException.class,
-            () -> SegmentValidationUtils.validateMetadataCopySource(rejected.toUri().toString(), dataDir.toUri(),
-                RAW_TABLE_NAME, stagingDirs));
-        assertEquals(exception.getResponse().getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
+      for (Mode mode : List.of(Mode.METADATA_COPY, Mode.METADATA_REFERENCE, Mode.SEGMENT_REFERENCE)) {
+        assertEquals(staging.validate(URI.create(externalUri), RAW_TABLE_NAME, mode).toString(),
+            externalStage.toRealPath().toUri().toString().replace("+", "%2B"));
+        for (Path rejected : List.of(otherStage, link, tableDir, extraDir)) {
+          assertThrows(IllegalArgumentException.class, () -> staging.validate(rejected.toUri(), RAW_TABLE_NAME, mode));
+        }
       }
+      Files.delete(localStage);
+      assertEquals(managed.validate(localStage.toUri(), RAW_TABLE_NAME, Mode.METADATA_COPY).toString(), managedUri);
+      assertThrows(IllegalArgumentException.class,
+          () -> managed.validate(localStage.toUri(), RAW_TABLE_NAME, Mode.SEGMENT_REFERENCE));
     } finally {
       FileUtils.deleteDirectory(tempDir.toFile());
     }
@@ -114,22 +116,51 @@ public class SegmentValidationUtilsTest {
 
   @Test
   public void testRemoteMetadataCopySource() {
-    URI dataDir = URI.create("gs://deep-store/segments");
-    List<String> stagingDirs = List.of("gs://deep-store/jobs");
-    String source = "gs://deep-store/jobs/run/part.tar.gz";
-    assertEquals(SegmentValidationUtils.validateMetadataCopySource(source, dataDir, RAW_TABLE_NAME,
-        stagingDirs), source);
-    for (String rejected : List.of("gs://other-bucket/jobs/run/part.tar.gz",
-        "gs://deep-store/jobs-other/run/part.tar.gz", "gs://deep-store/jobs/%2e%2e/part.tar.gz")) {
-      assertThrows(ControllerApplicationException.class,
-          () -> SegmentValidationUtils.validateMetadataCopySource(rejected, dataDir, RAW_TABLE_NAME,
-              stagingDirs));
+    URI dataDir = URI.create("gs://deep-store/segments/");
+    SegmentUploadSourcePolicy policy = new SegmentUploadSourcePolicy(dataDir, List.of("gs://deep-store/jobs/"));
+    URI source = URI.create("gs://deep-store/jobs/run/part.tar.gz");
+    URI managed = URI.create("gs://deep-store/segments/" + RAW_TABLE_NAME + "/part.tar.gz");
+    for (Mode mode : List.of(Mode.METADATA_COPY, Mode.METADATA_REFERENCE)) {
+      assertEquals(policy.validate(source, RAW_TABLE_NAME, mode), source);
+      assertEquals(policy.validate(managed, RAW_TABLE_NAME, mode), managed);
+      for (String rejected : List.of("gs://other-bucket/jobs/run/part.tar.gz",
+          "gs://deep-store/jobs-other/run/part.tar.gz", "gs://deep-store/jobs/%2e%2e/part.tar.gz",
+          "gs://deep-store/jobs", "gs://deep-store/segments/" + RAW_TABLE_NAME + "/nested/part.tar.gz")) {
+        assertThrows(IllegalArgumentException.class, () -> policy.validate(URI.create(rejected), RAW_TABLE_NAME, mode));
+      }
     }
     URI azureData = URI.create("abfss://deep@account.example/segments");
     String azureStage = "abfss://stage@account.example/jobs";
-    assertThrows(ControllerApplicationException.class,
-        () -> SegmentValidationUtils.validateMetadataCopySource(azureStage + "/part.tar.gz", azureData,
-            RAW_TABLE_NAME, List.of(azureStage)));
+    SegmentUploadSourcePolicy azure = new SegmentUploadSourcePolicy(azureData, List.of(azureStage));
+    assertThrows(IllegalArgumentException.class,
+        () -> azure.validate(URI.create(azureStage + "/part.tar.gz"), RAW_TABLE_NAME, Mode.METADATA_COPY));
+  }
+
+  @Test
+  public void testValidateConfiguredUploadSources() {
+    ControllerConf conf = new ControllerConf();
+    String shared = "/var/pinot/staging";
+    conf.setProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES,
+        List.of(shared, RAW_TABLE_NAME + "=gs://deep-store"));
+    SegmentUploadSourcePolicy.validateConfiguredSources(conf);
+    conf.setProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES,
+        List.of(shared, RAW_TABLE_NAME + "=https://staging.example/invalid prefix"));
+    IllegalArgumentException exception =
+        expectThrows(IllegalArgumentException.class, () -> SegmentUploadSourcePolicy.validateConfiguredSources(conf));
+    assertEquals(exception.getMessage(), "Invalid URI in " + ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES);
+  }
+
+  @Test
+  public void testHttpUploadRequiresCopyMode() {
+    String staging = "https://staging.example/orders/";
+    URI source = URI.create(staging + "segment.tar.gz");
+    SegmentUploadSourcePolicy policy =
+        new SegmentUploadSourcePolicy(URI.create("file:///var/pinot/deep-store"), List.of(staging));
+    assertEquals(policy.validate(source, RAW_TABLE_NAME, Mode.URI_COPY), source);
+    for (Mode mode : List.of(Mode.URI_REFERENCE, Mode.SEGMENT_REFERENCE, Mode.METADATA_REFERENCE,
+        Mode.METADATA_COPY)) {
+      assertThrows(IllegalArgumentException.class, () -> policy.validate(source, RAW_TABLE_NAME, mode));
+    }
   }
 
   @Test
