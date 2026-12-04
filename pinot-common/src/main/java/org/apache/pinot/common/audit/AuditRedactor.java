@@ -38,6 +38,7 @@ import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.pinot.spi.config.table.TableConfigRedactionUtils;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -86,15 +87,10 @@ final class AuditRedactor {
   /// and the Hadoop-style `access.key` are treated alike.
   private static final String SEP = "[\\s._-]*";
 
-  /// Key patterns whose values are credential material, matched against the whole lowercased key, so
-  /// dotted keys such as `input.fs.prop.accessKey` are matched by their suffix. A match is final: no
-  /// exemption overrides it, so a benign suffix cannot hide a credential-bearing prefix.
-  ///
-  /// This is a superset of [org.apache.pinot.spi.utils.Obfuscator]'s defaults, which anchor on a suffix
-  /// and so miss the AWS `accessKey` / `accessKeyId` pair that motivated this class. A key naming a key's
-  /// id, path, file or content (`sseKmsKeyId`, `gcpKeyPath`, `keyFile`, `keyContentBase64`) is sensitive,
-  /// as is any key ending in `pass` (`dbPass`, `ssl.keypass`), an Azure `connectionString` (which carries
-  /// `AccountKey=`), a session id, and a SAS `sig` parameter.
+  /// Key patterns that supplement the shared SPI credential policy. Audit logs also mask key IDs,
+  /// paths, files and contents, keys ending in `pass`, connection strings, session IDs and SAS signatures.
+  /// Patterns match the whole lowercased key. A match is final, so a benign suffix cannot hide a
+  /// credential-bearing prefix.
   private static final Pattern SENSITIVE_KEY = Pattern.compile(String.join("|", ".*secret.*", ".*password.*",
       ".*passwd.*", ".*pwd", ".*pass", ".*passphrase.*", ".*key" + SEP + "(id|path|file|content).*",
       ".*access" + SEP + "key.*", ".*api" + SEP + "key.*", ".*private" + SEP + "key.*",
@@ -324,7 +320,7 @@ final class AuditRedactor {
       return false;
     }
     String lowerKey = key.toLowerCase(Locale.ROOT);
-    if (SENSITIVE_KEY.matcher(lowerKey).matches()) {
+    if (TableConfigRedactionUtils.isSensitivePropertyName(key) || SENSITIVE_KEY.matcher(lowerKey).matches()) {
       return true;
     }
     if (CREDENTIAL_OR_AUTH.matcher(lowerKey).matches()) {

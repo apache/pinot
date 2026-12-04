@@ -879,7 +879,9 @@ public class PinotTableRestletResource {
   @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.UPDATE_TABLE_CONFIG)
   @Authenticate(AccessType.UPDATE)
   @Produces(MediaType.APPLICATION_JSON)
-  @ApiOperation(value = "Updates table config for a table", notes = "Updates table config for a table")
+  @ApiOperation(value = "Updates table config for a table",
+      notes = "Submit a table config without redaction markers, or the entire versioned GET response with "
+          + "its original baseVersions. Only the versioned request checks for changes since the GET.")
   public ConfigSuccessResponse updateTableConfig(
       @ApiParam(value = "Name of the table to update", required = true) @PathParam("tableName") String tableName,
       @ApiParam(value = TableConfigValidationUtils.VALIDATION_TYPES_TO_SKIP_DESCRIPTION)

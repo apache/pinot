@@ -39,7 +39,8 @@ import org.apache.pinot.spi.config.TableConfigs;
 ///
 /// The [TableConfigs] value is deliberately nested below an envelope that cannot be deserialized as a valid legacy
 /// [TableConfigs] request. Clients retaining redaction markers must submit the complete response to the matching PUT
-/// endpoint.
+/// endpoint. `baseVersions` is required for the schema and both table types and must be sent back unchanged. A
+/// table type that was absent at read time has version `-1`.
 @JsonPropertyOrder({RedactedTableConfigsResponse.RESPONSE_TYPE_KEY,
     RedactedTableConfigsResponse.RESPONSE_VERSION_KEY, RedactedTableConfigsResponse.TABLE_NAME_KEY,
     RedactedTableConfigsResponse.BASE_VERSIONS_KEY, RedactedTableConfigsResponse.CONFIGS_KEY})

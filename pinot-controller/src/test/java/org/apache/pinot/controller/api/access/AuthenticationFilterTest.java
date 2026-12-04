@@ -432,7 +432,7 @@ public class AuthenticationFilterTest {
   }
 
   @Test
-  public void testAuthorizeAnnotationIsProtectedWhenProtectAnnotatedOnly()
+  public void testRawZooKeeperReadIsProtectedWhenProtectAnnotatedOnly()
       throws Exception {
     AuthenticationFilter authFilter = new AuthenticationFilter();
     AccessControl accessControl = mock(AccessControl.class);
@@ -468,6 +468,10 @@ public class AuthenticationFilterTest {
         () -> authFilter.filter(requestContext));
     assertEquals(exception.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
     verify(accessControl).hasAccess(httpHeaders, TargetType.CLUSTER, null, Actions.Cluster.GET_ZNODE);
+
+    when(resourceInfo.getResourceMethod())
+        .thenReturn(AuthenticationFilterTest.class.getMethod("methodWithClusterAuthorization"));
+    authFilter.filter(requestContext);
   }
 
   @DataProvider(name = "znodePermissions")

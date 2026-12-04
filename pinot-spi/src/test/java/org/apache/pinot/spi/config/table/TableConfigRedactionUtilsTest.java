@@ -98,6 +98,21 @@ public class TableConfigRedactionUtilsTest {
   }
 
   @Test
+  public void testCredentialAssignmentVariants() {
+    for (int segments : List.of(0, 1, 32, 256)) {
+      String namespace = "test.segment-".repeat(segments);
+      for (String key : List.of("password", "Client_Secret", "AccessToken")) {
+        for (String quote : List.of("", "'", "\"")) {
+          String assignment = namespace + key + "=" + quote;
+          assertEquals(TableConfigRedactionUtils.redactStructuredText(
+                  assignment + "synthetic://value//tail" + quote + ";region=test"),
+              assignment + MARKER + quote + ";region=test");
+        }
+      }
+    }
+  }
+
+  @Test
   public void testLongAssignmentKeyAndJaasModule() {
     String namespace = "example-namespace.".repeat(24);
     String key = namespace + "password";

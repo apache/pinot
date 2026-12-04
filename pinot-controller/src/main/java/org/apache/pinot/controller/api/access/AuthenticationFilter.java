@@ -51,8 +51,8 @@ import org.apache.pinot.core.auth.TargetType;
 import org.glassfish.grizzly.http.server.Request;
 
 
-/// A container filter class responsible for automatic authentication and authorization of REST endpoints. Any REST
-/// endpoint annotated with [Authenticate] or [Authorize] will go through the filter.
+/// Controller REST authentication and authorization filter. When [AccessControl#protectAnnotatedOnly()] is enabled,
+/// the filter checks endpoints annotated with [Authenticate].
 @javax.ws.rs.ext.Provider
 public class AuthenticationFilter implements ContainerRequestFilter {
   private static final Set<String> UNPROTECTED_PATHS =
@@ -92,9 +92,7 @@ public class AuthenticationFilter implements ContainerRequestFilter {
       return;
     }
 
-    // check if authentication or authorization is required implicitly
-    if (accessControl.protectAnnotatedOnly() && !endpointMethod.isAnnotationPresent(Authenticate.class)
-        && !endpointMethod.isAnnotationPresent(Authorize.class)) {
+    if (accessControl.protectAnnotatedOnly() && !endpointMethod.isAnnotationPresent(Authenticate.class)) {
       return;
     }
 

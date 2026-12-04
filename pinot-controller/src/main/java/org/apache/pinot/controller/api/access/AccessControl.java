@@ -68,19 +68,11 @@ public interface AccessControl extends FineGrainedAccessControl {
     return hasAccess(null, accessType, httpHeaders, endpointUrl);
   }
 
-  /// Determine whether only annotated (controller) endpoints are protected.
+  /// Determines whether the controller filter protects only endpoints annotated with [Authenticate].
   ///
-  /// An endpoint counts as annotated when it carries [Authenticate] or
-  /// [org.apache.pinot.core.auth.Authorize]. For such an endpoint the filter runs both the access-type check
-  /// ([#hasAccess(String, AccessType, HttpHeaders, String)]) and the fine-grained check
-  /// ([#hasAccess(HttpHeaders, org.apache.pinot.core.auth.TargetType, String, String)]). Endpoints that carry
-  /// neither annotation are skipped when this returns `true`.
+  /// When the filter runs, it also checks [org.apache.pinot.core.auth.Authorize] actions where present.
   ///
-  /// Earlier versions consulted an implementation returning `true` only for [Authenticate] endpoints, so an
-  /// implementation that denies by default in `hasAccess` now also denies the endpoints that are annotated with
-  /// `Authorize` alone, which includes most read endpoints.
-  ///
-  /// @return `true` if annotated methods are protected only, `false` otherwise
+  /// @return `true` to protect only endpoints annotated with [Authenticate], `false` otherwise
   default boolean protectAnnotatedOnly() {
     return true;
   }

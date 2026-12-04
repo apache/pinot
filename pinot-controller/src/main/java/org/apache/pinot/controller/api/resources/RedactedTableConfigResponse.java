@@ -41,7 +41,8 @@ import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 ///
 /// The table configs are deliberately nested below an envelope that is not a valid [TableConfig]. Clients retaining
 /// redaction markers must submit this complete response to the matching PUT endpoint; a bare table config containing a
-/// marker is rejected.
+/// marker is rejected. `baseVersions` is required for the schema and each included table type and must be sent back
+/// unchanged. The controller checks these versions against the stored state before applying the edit.
 @JsonPropertyOrder({RedactedTableConfigResponse.RESPONSE_TYPE_KEY,
     RedactedTableConfigResponse.RESPONSE_VERSION_KEY, RedactedTableConfigResponse.TABLE_NAME_KEY,
     RedactedTableConfigResponse.BASE_VERSIONS_KEY, RedactedTableConfigResponse.CONFIGS_KEY})

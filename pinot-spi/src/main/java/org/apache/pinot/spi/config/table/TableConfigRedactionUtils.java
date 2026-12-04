@@ -142,6 +142,17 @@ public final class TableConfigRedactionUtils {
     return propertyName != null && isSensitiveKey(propertyName);
   }
 
+  /// Returns whether a property value contains a credential marker produced by the display policy.
+  public static boolean isRedactedProperty(@Nullable String propertyName, @Nullable String value) {
+    if (value == null) {
+      return false;
+    }
+    if (isPlaceholder(value)) {
+      return isMaskedPlaceholder(value);
+    }
+    return isSensitiveKey(propertyName) && REDACTION_MARKER.equals(value) || containsCredentialMarker(value);
+  }
+
   /// Returns whether the whole value is an unresolved environment or system-property placeholder.
   public static boolean isUnresolvedPlaceholder(String value) {
     return value != null && isPlaceholder(value);
