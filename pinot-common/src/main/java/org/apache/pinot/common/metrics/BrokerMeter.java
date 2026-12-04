@@ -217,6 +217,35 @@ public class BrokerMeter implements AbstractMetrics.Meter {
   public static final BrokerMeter ROUTING_TABLE_UPDATE_FAILURE =
       create("ROUTING_TABLE_UPDATE_FAILURE", "failures", false);
 
+  /// Number of queries that touched a segment eligible for fail-open routing (unavailable, but with candidate servers
+  /// that are all disabled). Counted once per query per physical table, even if the query routes that table more than
+  /// once (e.g. a multi-stage self-join); concurrent queries routing the same table in between can rarely recount it.
+  ///
+  /// This metric is global.
+  public static final BrokerMeter FAIL_OPEN_ELIGIBLE_REQUESTS =
+      create("FAIL_OPEN_ELIGIBLE_REQUESTS", "failOpenEligibleRequests", true);
+
+  /// Number of table routings of a request that fail-open routing completed: every unavailable segment of the request
+  /// was routed to a fail-open candidate.
+  ///
+  /// This metric is global.
+  public static final BrokerMeter FAIL_OPEN_ROUTING_SUCCESSES =
+      create("FAIL_OPEN_ROUTING_SUCCESSES", "failOpenRoutingSuccesses", true);
+
+  /// Number of table routings of a request that fail-open routing attempted but could not complete, so the
+  /// unavailable segments of the request stayed unavailable.
+  ///
+  /// This metric is global.
+  public static final BrokerMeter FAIL_OPEN_ROUTING_FAILURES =
+      create("FAIL_OPEN_ROUTING_FAILURES", "failOpenRoutingFailures", true);
+
+  /// Number of times a segment became eligible for fail-open routing. Counted once when the segment enters the state,
+  /// not on every routing refresh, and only from the table's own routing, not from its table samplers.
+  ///
+  /// This metric is attached to a particular table.
+  public static final BrokerMeter FAIL_OPEN_ELIGIBLE_SEGMENTS =
+      create("FAIL_OPEN_ELIGIBLE_SEGMENTS", "failOpenEligibleSegments", false);
+
   // Netty connection metrics
   public static final BrokerMeter NETTY_CONNECTION_REQUESTS_SENT = create(
       "NETTY_CONNECTION_REQUESTS_SENT", "nettyConnection", true);
