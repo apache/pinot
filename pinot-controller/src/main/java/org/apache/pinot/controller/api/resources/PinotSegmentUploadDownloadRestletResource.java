@@ -82,6 +82,8 @@ import org.apache.pinot.common.utils.FileUploadDownloadClient;
 import org.apache.pinot.common.utils.FileUploadDownloadClient.FileUploadType;
 import org.apache.pinot.common.utils.TarCompressionUtils;
 import org.apache.pinot.common.utils.TarCompressionUtils.ArchiveExtractionLimitException;
+import org.apache.pinot.common.utils.TarCompressionUtils.ArchivePathBudget;
+import org.apache.pinot.common.utils.TarCompressionUtils.ArchivePathLimitException;
 import org.apache.pinot.common.utils.URIUtils;
 import org.apache.pinot.common.utils.UploadedRealtimeSegmentName;
 import org.apache.pinot.common.utils.fetcher.SegmentFetcherFactory;
@@ -104,7 +106,6 @@ import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.Authorize;
 import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.core.metadata.DefaultMetadataExtractor;
-import org.apache.pinot.core.metadata.MetadataExtractorFactory;
 import org.apache.pinot.segment.local.constants.SegmentUploadConstants;
 import org.apache.pinot.segment.spi.SegmentMetadata;
 import org.apache.pinot.segment.spi.V1Constants;
@@ -341,8 +342,7 @@ public class PinotSegmentUploadDownloadRestletResource {
         decryptFile(crypterClassNameInHeader, tempEncryptedFile, tempDecryptedFile);
       }
 
-      String metadataProviderClass = DefaultMetadataExtractor.class.getName();
-      SegmentMetadata segmentMetadata = getSegmentMetadata(tempDecryptedFile, tempSegmentDir, metadataProviderClass);
+      SegmentMetadata segmentMetadata = getSegmentMetadata(tempDecryptedFile, tempSegmentDir);
 
       // Fetch segment name
       String segmentName = segmentMetadata.getName();
@@ -498,8 +498,7 @@ public class PinotSegmentUploadDownloadRestletResource {
       tempSegmentDir = new File(provider.getUntarredFileTempDir(), tempFileName);
 
       createSegmentFileFromMultipart(multiPart, tempTarFile);
-      String metadataProviderClass = DefaultMetadataExtractor.class.getName();
-      SegmentMetadata segmentMetadata = getSegmentMetadata(tempTarFile, tempSegmentDir, metadataProviderClass);
+      SegmentMetadata segmentMetadata = getSegmentMetadata(tempTarFile, tempSegmentDir);
       String segmentName = segmentMetadata.getName();
       sourceDownloadURIStr = validateMetadataCopySource(sourceDownloadURIStr, rawTableName);
       long segmentSizeInBytes = getSegmentSizeFromFile(sourceDownloadURIStr);
@@ -591,8 +590,9 @@ public class PinotSegmentUploadDownloadRestletResource {
     List<String> segmentNames = new ArrayList<>();
 
     try {
+      ArchivePathBudget pathBudget = newArchivePathBudget();
       Map<String, SegmentMetadataInfo> segmentsMetadataInfoMap =
-          createSegmentsMetadataInfoMap(multiPart, tempFiles, _controllerConf);
+          createSegmentsMetadataInfoMap(multiPart, tempFiles, _controllerConf, pathBudget);
       LOGGER.info("Uploading segments in batch mode of size: {}", segmentsMetadataInfoMap.size());
       int entryCount = 0;
       for (Map.Entry<String, SegmentMetadataInfo> entry : segmentsMetadataInfoMap.entrySet()) {
@@ -631,8 +631,7 @@ public class PinotSegmentUploadDownloadRestletResource {
           decryptFile(crypterClassNameInHeader, tempEncryptedFile, tempDecryptedFile);
         }
 
-        String metadataProviderClass = DefaultMetadataExtractor.class.getName();
-        SegmentMetadata segmentMetadata = getSegmentMetadata(tempDecryptedFile, tempSegmentDir, metadataProviderClass);
+        SegmentMetadata segmentMetadata = getSegmentMetadata(tempDecryptedFile, tempSegmentDir, pathBudget);
         String segmentMetadataTableName =
             normalizeTableName(segmentMetadata.getTableName(), tableType, headers, "segment metadata table name");
         validateMatchingTableName(rawTableName, segmentMetadataTableName, "segment metadata table name");
@@ -879,10 +878,25 @@ public class PinotSegmentUploadDownloadRestletResource {
     SegmentFetcherFactory.fetchSegmentToLocal(currentSegmentLocationURI, destFile);
   }
 
-  private SegmentMetadata getSegmentMetadata(File tempDecryptedFile, File tempSegmentDir, String metadataProviderClass)
+  private ArchivePathBudget newArchivePathBudget() {
+    return new ArchivePathBudget(_controllerConf.getSegmentUploadArchiveMaxPathDepth(),
+        _controllerConf.getSegmentUploadArchiveMaxEntryNameLength(),
+        _controllerConf.getSegmentUploadArchiveMaxPathWork());
+  }
+
+  @VisibleForTesting
+  SegmentMetadata getSegmentMetadata(File archive, File tempSegmentDir)
       throws Exception {
-    // Call metadata provider to extract metadata with file object uri
-    return MetadataExtractorFactory.create(metadataProviderClass).extractMetadata(tempDecryptedFile, tempSegmentDir);
+    return getSegmentMetadata(archive, tempSegmentDir, newArchivePathBudget());
+  }
+
+  private static SegmentMetadata getSegmentMetadata(File archive, File tempSegmentDir, ArchivePathBudget pathBudget)
+      throws Exception {
+    try {
+      return new DefaultMetadataExtractor().extractMetadata(archive, tempSegmentDir, pathBudget);
+    } catch (ArchivePathLimitException e) {
+      throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.REQUEST_ENTITY_TOO_LARGE);
+    }
   }
 
   private void decryptFile(String crypterClassName, File tempEncryptedFile, File tempDecryptedFile) {
@@ -1323,7 +1337,7 @@ public class PinotSegmentUploadDownloadRestletResource {
 // would contain the mappings from segment names to segment download URI's.
   @VisibleForTesting
   static Map<String, SegmentMetadataInfo> createSegmentsMetadataInfoMap(FormDataMultiPart multiPart,
-      List<File> tempFiles, ControllerConf controllerConf) {
+      List<File> tempFiles, ControllerConf controllerConf, ArchivePathBudget pathBudget) {
     List<BodyPart> bodyParts = multiPart.getBodyParts();
     validateMultiPartForBatchSegmentUpload(bodyParts);
     FormDataBodyPart bodyPartFromReq = (FormDataBodyPart) bodyParts.get(0);
@@ -1349,11 +1363,12 @@ public class PinotSegmentUploadDownloadRestletResource {
     try {
       FileUtils.forceMkdir(allSegmentsMetadataDir);
       List<File> metadataFiles = TarCompressionUtils.untarWithLimits(allSegmentsMetadataTarFile, allSegmentsMetadataDir,
-          controllerConf.getBatchSegmentMetadataMaxExpandedBytes(), controllerConf.getBatchSegmentMetadataMaxEntries());
+          controllerConf.getBatchSegmentMetadataMaxExpandedBytes(), controllerConf.getBatchSegmentMetadataMaxEntries(),
+          pathBudget);
       if (!metadataFiles.isEmpty()) {
         segmentsMetadataFiles.addAll(metadataFiles);
       }
-    } catch (ArchiveExtractionLimitException e) {
+    } catch (ArchiveExtractionLimitException | ArchivePathLimitException e) {
       throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.REQUEST_ENTITY_TOO_LARGE);
     } catch (IOException e) {
       throw new ControllerApplicationException(LOGGER, "Failed to unzip the segment metadata files. ",

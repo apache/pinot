@@ -38,6 +38,7 @@ import javax.ws.rs.core.Response;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pinot.common.utils.TarCompressionUtils;
+import org.apache.pinot.common.utils.TarCompressionUtils.ArchivePathBudget;
 import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
 import org.apache.pinot.controller.api.upload.SegmentMetadataInfo;
@@ -66,6 +67,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.expectThrows;
 
 
 public class PinotSegmentUploadDownloadRestletResourceTest {
@@ -241,14 +243,43 @@ public class PinotSegmentUploadDownloadRestletResourceTest {
         SegmentUploadConstants.SEGMENT_METADATA_TAR_FILE_PREFIX), tempEntriesBefore);
   }
 
+  @Test
+  public void testGetSegmentMetadataRejectsArchiveAboveConfiguredPathDepth()
+      throws IOException {
+    File segmentDir = new File(_tempDir, "segment");
+    File columnDir = new File(segmentDir, "index/column");
+    FileUtils.forceMkdir(columnDir);
+    FileUtils.touch(new File(columnDir, "data"));
+    File archive = new File(_tempDir, "segment.tar.gz");
+    TarCompressionUtils.createCompressedTarFile(segmentDir, archive);
+    File outputDir = new File(_tempDir, "extracted");
+    FileUtils.forceMkdir(outputDir);
+
+    PinotSegmentUploadDownloadRestletResource resource = new PinotSegmentUploadDownloadRestletResource();
+    resource._controllerConf =
+        new ControllerConf(Map.of(ControllerConf.SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_DEPTH, "2"));
+
+    ControllerApplicationException failure = expectThrows(ControllerApplicationException.class,
+        () -> resource.getSegmentMetadata(archive, outputDir));
+    assertEquals(failure.getResponse().getStatus(), Response.Status.REQUEST_ENTITY_TOO_LARGE.getStatusCode());
+    File allowedDir = new File(outputDir, "segment/index");
+    Assert.assertTrue(allowedDir.isDirectory());
+    Assert.assertFalse(new File(allowedDir, "column").exists());
+  }
+
   @DataProvider
   public Object[][] batchMetadataLimits() {
-    return new Object[][]{{32_768L, 4, true}, {32_768L, 3, false}, {2_048L, 4, false}};
+    return new Object[][]{
+        {32_768L, 4, 2, null},
+        {32_768L, 3, 2, "entry limit"},
+        {2_048L, 4, 2, "byte limit"},
+        {32_768L, 4, 1, "path depth"}
+    };
   }
 
   @Test(dataProvider = "batchMetadataLimits")
   public void testCreateSegmentsMetadataInfoMapRegistersTempFilesForCleanup(long maxBytes, int maxEntries,
-      boolean withinLimits)
+      int maxPathDepth, String rejectedLimit)
       throws IOException {
     // setup: an uber tar holding the metadata files of a single segment plus the download URI mapping file
     String segmentName = "mySegmentName";
@@ -272,23 +303,25 @@ public class PinotSegmentUploadDownloadRestletResourceTest {
     ControllerConf controllerConf = new ControllerConf();
     controllerConf.setProperty(ControllerConf.BATCH_SEGMENT_METADATA_MAX_EXPANDED_BYTES, maxBytes);
     controllerConf.setProperty(ControllerConf.BATCH_SEGMENT_METADATA_MAX_ENTRIES, maxEntries);
+    ArchivePathBudget pathBudget = new ArchivePathBudget(maxPathDepth, 256, 1024);
     List<File> tempFiles = new ArrayList<>();
 
     try {
-      if (withinLimits) {
+      if (rejectedLimit == null) {
         Map<String, SegmentMetadataInfo> segmentsMetadataInfoMap =
             PinotSegmentUploadDownloadRestletResource.createSegmentsMetadataInfoMap(mockMultiPart, tempFiles,
-                controllerConf);
+                controllerConf, pathBudget);
         assertEquals(segmentsMetadataInfoMap.size(), 1);
         SegmentMetadataInfo metadataInfo = segmentsMetadataInfoMap.get(segmentName);
         assertEquals(metadataInfo.getSegmentDownloadURI(), downloadURI);
         Assert.assertTrue(metadataInfo.getSegmentCreationMetaFile().exists());
         Assert.assertTrue(metadataInfo.getSegmentMetadataPropertiesFile().exists());
       } else {
-        ControllerApplicationException exception = Assert.expectThrows(ControllerApplicationException.class,
+        ControllerApplicationException exception = expectThrows(ControllerApplicationException.class,
             () -> PinotSegmentUploadDownloadRestletResource.createSegmentsMetadataInfoMap(mockMultiPart, tempFiles,
-                controllerConf));
+                controllerConf, pathBudget));
         assertEquals(exception.getResponse().getStatus(), Response.Status.REQUEST_ENTITY_TOO_LARGE.getStatusCode());
+        Assert.assertTrue(exception.getMessage().contains(rejectedLimit), exception.getMessage());
       }
       // Verify both request-scoped temp files were handed to the caller on success and on rejection.
       assertEquals(tempFiles.size(), 2);
