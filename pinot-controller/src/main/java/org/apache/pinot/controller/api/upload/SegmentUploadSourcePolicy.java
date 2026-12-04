@@ -94,11 +94,16 @@ public final class SegmentUploadSourcePolicy {
     Preconditions.checkArgument(!local, NOT_ALLOWED);
     URI tableDir = managedTable != null ? URI.create(asDirectory(_dataDir.toString()) + managedTable) : null;
     boolean bucketFileSystem = usesUriBucket(scheme);
+    boolean hadoopFileSystem = ("hdfs".equals(scheme) || "viewfs".equals(scheme))
+        && isRegisteredFileSystem(scheme, "pinot-hdfs", "HadoopPinotFS");
     boolean sameAuthority = Objects.equals(source.getRawAuthority(), _dataDir.getRawAuthority());
-    // Preserve metadata staging's namespace restrictions for providers that do not select a bucket from the URI.
-    Preconditions.checkArgument((tableDir != null && isRemoteStagingSource(source, tableDir, true, bucketFileSystem))
-        || ((!metadata || sameAuthority || bucketFileSystem) && _allowedSources.stream()
-            .anyMatch(prefix -> isRemoteStagingSource(source, prefix, false, bucketFileSystem))), NOT_ALLOWED);
+    // Copy operations use the deep-store namespace. Hadoop references on another scheme use their own filesystem.
+    boolean configuredNamespace = !metadata || sameAuthority || bucketFileSystem || (!sameScheme && hadoopFileSystem);
+    Preconditions.checkArgument((tableDir != null
+        && isRemoteStagingSource(source, tableDir, true, bucketFileSystem, hadoopFileSystem))
+        || (configuredNamespace && _allowedSources.stream()
+            .anyMatch(prefix -> isRemoteStagingSource(source, prefix, false, bucketFileSystem, hadoopFileSystem))),
+        NOT_ALLOWED);
     return source;
   }
 
@@ -172,13 +177,13 @@ public final class SegmentUploadSourcePolicy {
     // S3 and GCS select the bucket from the URI. Other plugins can use a single configured namespace regardless
     // of the authority, so only accept alternate authorities when the corresponding plugin is registered.
     return switch (scheme) {
-      case "s3", "s3a" -> isRegisteredBucketFileSystem(scheme, "pinot-s3", "S3PinotFS");
-      case "gs" -> isRegisteredBucketFileSystem(scheme, "pinot-gcs", "GcsPinotFS");
+      case "s3", "s3a" -> isRegisteredFileSystem(scheme, "pinot-s3", "S3PinotFS");
+      case "gs" -> isRegisteredFileSystem(scheme, "pinot-gcs", "GcsPinotFS");
       default -> false;
     };
   }
 
-  private static boolean isRegisteredBucketFileSystem(String scheme, String pluginName, String simpleClassName) {
+  private static boolean isRegisteredFileSystem(String scheme, String pluginName, String simpleClassName) {
     String className = "org.apache.pinot.plugin.filesystem." + simpleClassName;
     return isRegisteredFileSystem(scheme, className) || isRegisteredFileSystem(scheme, pluginName + ":" + className);
   }
@@ -193,7 +198,13 @@ public final class SegmentUploadSourcePolicy {
     }
   }
 
-  private static boolean isRemoteStagingSource(URI source, URI root, boolean directChild, boolean collapseSeparators) {
+  private static boolean isRemoteStagingSource(URI source, URI root, boolean directChild, boolean collapseSeparators,
+      boolean hadoopFileSystem) {
+    if (hadoopFileSystem) {
+      // Hadoop's Path normalizes repeated separators before accessing the filesystem.
+      source = source.normalize();
+      root = root.normalize();
+    }
     // Some plugins form-decode the raw URI path. Require containment under both path interpretations.
     return source.getScheme().equals(root.getScheme())
         && Objects.equals(source.getRawAuthority(), root.getRawAuthority()) && isAbsoluteStoragePath(root)
@@ -209,7 +220,6 @@ public final class SegmentUploadSourcePolicy {
       return false;
     }
     if (collapseSeparators) {
-      // S3 and GCS collapse consecutive separators when looking up object keys.
       return directChild ? rootPath.equals(sourcePath.getParent())
           : !rootPath.equals(sourcePath) && sourcePath.startsWith(rootPath);
     }

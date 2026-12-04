@@ -49,10 +49,16 @@ import org.apache.pinot.spi.config.table.assignment.InstancePartitionsType;
 import org.apache.pinot.spi.config.table.assignment.InstanceReplicaGroupPartitionConfig;
 import org.apache.pinot.spi.config.table.assignment.InstanceTagPoolConfig;
 import org.apache.pinot.spi.config.table.assignment.SegmentAssignmentConfig;
+import org.apache.pinot.spi.filesystem.PinotFS;
+import org.apache.pinot.spi.filesystem.PinotFSFactory;
+import org.apache.pinot.spi.plugin.PluginManager;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
+import org.mockito.MockedStatic;
 import org.testng.annotations.Test;
 
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
@@ -134,6 +140,38 @@ public class SegmentValidationUtilsTest {
     SegmentUploadSourcePolicy azure = new SegmentUploadSourcePolicy(azureData, List.of(azureStage));
     assertThrows(IllegalArgumentException.class,
         () -> azure.validate(URI.create(azureStage + "/part.tar.gz"), RAW_TABLE_NAME, Mode.METADATA_COPY));
+  }
+
+  @Test
+  public void testHadoopMetadataSources()
+      throws ClassNotFoundException {
+    PluginManager pluginManager = mock(PluginManager.class);
+    doReturn(PinotFS.class).when(pluginManager).loadClass("org.apache.pinot.plugin.filesystem.HadoopPinotFS");
+    try (MockedStatic<PluginManager> plugins = mockStatic(PluginManager.class);
+        MockedStatic<PinotFSFactory> fileSystems = mockStatic(PinotFSFactory.class)) {
+      plugins.when(PluginManager::get).thenReturn(pluginManager);
+      fileSystems.when(() -> PinotFSFactory.isSchemeSupported("hdfs")).thenReturn(true);
+      fileSystems.when(() -> PinotFSFactory.isSchemeRegisteredWith("hdfs", PinotFS.class)).thenReturn(true);
+
+      URI reingestionSource = URI.create("hdfs://nn:8020/segments//" + RAW_TABLE_NAME + "/part.tar.gz");
+      for (String dataDir : List.of("hdfs://nn:8020/segments", "hdfs://nn:8020/segments/")) {
+        SegmentUploadSourcePolicy policy = new SegmentUploadSourcePolicy(URI.create(dataDir), List.of());
+        assertEquals(policy.validate(reingestionSource, RAW_TABLE_NAME, Mode.METADATA_COPY), reingestionSource);
+      }
+
+      String staging = "hdfs://nn:8020/jobs/out";
+      SegmentUploadSourcePolicy policy =
+          new SegmentUploadSourcePolicy(URI.create("file:///var/pinot/segments"), List.of(staging));
+      URI source = URI.create(staging + "/part.tar.gz");
+      assertEquals(policy.validate(source, RAW_TABLE_NAME, Mode.METADATA_REFERENCE), source);
+      assertThrows(IllegalArgumentException.class, () -> policy.validate(source, RAW_TABLE_NAME, Mode.METADATA_COPY));
+
+      fileSystems.when(() -> PinotFSFactory.isSchemeRegisteredWith("hdfs", PinotFS.class)).thenReturn(false);
+      SegmentUploadSourcePolicy customProvider =
+          new SegmentUploadSourcePolicy(URI.create("hdfs://nn:8020/segments"), List.of());
+      assertThrows(IllegalArgumentException.class,
+          () -> customProvider.validate(reingestionSource, RAW_TABLE_NAME, Mode.METADATA_COPY));
+    }
   }
 
   @Test
