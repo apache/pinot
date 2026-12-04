@@ -50,6 +50,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertSame;
 import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
@@ -147,12 +148,8 @@ public class ResponseStoreResourceTest {
     response.setTablesQueried(Set.of("analytics.events"));
     Set<String> lookupTables = Set.of("analytics.categories_OFFLINE");
     response.setAuthorizedLookupTables(lookupTables);
-    CursorResponseNative stored = JsonUtils.stringToObject(JsonUtils.objectToString(response),
-        CursorResponseNative.class);
-    assertEquals(stored.getAuthorizedLookupTables(), lookupTables);
-
     when(_responseStore.exists("cursor")).thenReturn(true);
-    when(_responseStore.readResponse("cursor")).thenReturn(stored);
+    when(_responseStore.readResponse("cursor")).thenReturn(response);
     when(_request.getHeaderNames()).thenReturn(List.of());
     when(_request.getRequestURL()).thenReturn(new StringBuilder("http://localhost/responseStore/cursor"));
     when(_accessControlFactory.create()).thenReturn(_accessControl);
@@ -171,7 +168,8 @@ public class ResponseStoreResourceTest {
     when(_accessControl.authorizeLookupTables(any(), eq(lookupTables))).thenReturn(TableAuthorizationResult.success());
     when(_accessControl.hasAccess(_httpHeaders, TargetType.TABLE, "analytics.categories_OFFLINE", Actions.Table.QUERY))
         .thenReturn(true);
-    assertSame(_resource.getSqlQueryMetadata("cursor", _request, _httpHeaders), stored);
+    assertSame(_resource.getSqlQueryMetadata("cursor", _request, _httpHeaders), response);
+    assertFalse(JsonUtils.objectToJsonNode(response).has("authorizedLookupTables"));
   }
 
   @Test

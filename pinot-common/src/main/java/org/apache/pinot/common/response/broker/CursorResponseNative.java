@@ -18,7 +18,6 @@
  */
 package org.apache.pinot.common.response.broker;
 
-import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonPropertyOrder;
 import java.util.Set;
 import javax.annotation.Nullable;
@@ -109,7 +108,6 @@ public class CursorResponseNative extends BrokerResponseNative implements Cursor
   }
 
   @Nullable
-  @JsonInclude(JsonInclude.Include.NON_NULL)
   @Override
   public Set<String> getAuthorizedLookupTables() {
     return _authorizedLookupTables;
