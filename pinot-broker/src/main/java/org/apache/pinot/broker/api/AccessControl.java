@@ -119,13 +119,23 @@ public interface AccessControl extends FineGrainedAccessControl {
   /// Authorizes the physical OFFLINE tables read by the single-stage `LOOKUP` function.
   default TableAuthorizationResult authorizeLookupTables(RequesterIdentity requesterIdentity,
       Set<String> offlineTableNames) {
-    return authorize(requesterIdentity, offlineTableNames);
+    return authorizePhysicalTables(requesterIdentity, offlineTableNames);
+  }
+
+  /// Authorizes the exact physical sources selected by a broker on behalf of the caller.
+  default TableAuthorizationResult authorizePhysicalTables(RequesterIdentity requesterIdentity, Set<String> tables) {
+    return authorize(requesterIdentity, tables);
   }
 
   /// Returns whether a row-level filter applies to the physical OFFLINE target of an authorized `LOOKUP`.
   default boolean hasLookupTableRowFilters(RequesterIdentity requesterIdentity, String offlineTableName) {
-    String rawTableName = TableNameBuilder.extractRawTableName(offlineTableName);
-    return getRowColFilters(requesterIdentity, offlineTableName).getRLSFilters()
+    return hasPhysicalTableRowFilters(requesterIdentity, offlineTableName);
+  }
+
+  /// Checks both policy names for a routed physical source.
+  default boolean hasPhysicalTableRowFilters(RequesterIdentity requesterIdentity, String tableName) {
+    String rawTableName = TableNameBuilder.extractRawTableName(tableName);
+    return getRowColFilters(requesterIdentity, tableName).getRLSFilters()
         .filter(filters -> !filters.isEmpty()).isPresent()
         || getRowColFilters(requesterIdentity, rawTableName).getRLSFilters()
             .filter(filters -> !filters.isEmpty()).isPresent();

@@ -538,18 +538,22 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
       HttpHeaders httpHeaders, QueryEnvironment.CompiledQuery compiledQuery) {
     Set<String> tables = compiledQuery.getTableNames();
     if (tables != null && !tables.isEmpty()) {
-      Set<String> tablesToAuthorize = new HashSet<>(tables);
+      TableAuthorizationResult authorization = hasTableAccess(requesterIdentity, tables, requestContext, httpHeaders);
+      if (!authorization.hasAccess()) {
+        throwTableAccessError(authorization);
+      }
+      Set<String> sources = new HashSet<>();
       for (String table : tables) {
         String logicalTableName = _tableCache.getActualLogicalTableName(table);
         if (logicalTableName != null) {
           LogicalTableConfig config = _tableCache.getLogicalTableConfig(logicalTableName);
           if (config != null) {
-            tablesToAuthorize.addAll(config.getPhysicalTableConfigMap().keySet());
+            sources.addAll(config.getPhysicalTableConfigMap().keySet());
           }
         }
       }
       TableAuthorizationResult tableAuthorizationResult =
-          hasTableAccess(requesterIdentity, tablesToAuthorize, requestContext, httpHeaders);
+          authorizeLogicalSources(requesterIdentity, requestContext, httpHeaders, sources);
       if (!tableAuthorizationResult.hasAccess()) {
         throwTableAccessError(tableAuthorizationResult);
       }
@@ -575,9 +579,27 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
   @VisibleForTesting
   TableAuthorizationResult authorizePlannedSources(RequesterIdentity requesterIdentity, RequestContext requestContext,
       HttpHeaders httpHeaders, Collection<DispatchablePlanFragment> fragments) {
-    Set<String> sources = getPlannedLogicalTableSources(fragments);
-    return sources.isEmpty() ? TableAuthorizationResult.success()
-        : hasTableAccess(requesterIdentity, sources, requestContext, httpHeaders);
+    return authorizeLogicalSources(requesterIdentity, requestContext, httpHeaders,
+        getPlannedLogicalTableSources(fragments));
+  }
+
+  private TableAuthorizationResult authorizeLogicalSources(RequesterIdentity requesterIdentity,
+      RequestContext requestContext, HttpHeaders httpHeaders, Set<String> sources) {
+    if (sources.isEmpty()) {
+      return TableAuthorizationResult.success();
+    }
+    TableAuthorizationResult result =
+        hasTableAccess(requesterIdentity, sources, requestContext, httpHeaders, TableAccessType.PHYSICAL);
+    if (result.hasAccess() && _enableRowColumnLevelAuth) {
+      // The plan scans the logical table. A predicate keyed by a backing table would never reach that scan.
+      AccessControl accessControl = _accessControlFactory.create();
+      for (String source : sources) {
+        if (accessControl.hasPhysicalTableRowFilters(requesterIdentity, source)) {
+          return new TableAuthorizationResult(Set.of(source));
+        }
+      }
+    }
+    return result;
   }
 
   /// Returns `true` if an RLS filter was added for at least one table.
@@ -1040,10 +1062,12 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
     updatePhaseTimingForTables(tableNames, BrokerQueryPhase.REQUEST_COMPILATION, compilationTimeNs);
 
     // Validate table access.
-    Set<String> tablesToAuthorize = getPlannedLogicalTableSources(dispatchableSubPlan.getQueryStageMap().values());
-    tablesToAuthorize.addAll(tableNames);
     TableAuthorizationResult tableAuthorizationResult =
-        hasTableAccess(requesterIdentity, tablesToAuthorize, requestContext, httpHeaders);
+        hasTableAccess(requesterIdentity, tableNames, requestContext, httpHeaders);
+    if (tableAuthorizationResult.hasAccess()) {
+      tableAuthorizationResult = authorizePlannedSources(requesterIdentity, requestContext, httpHeaders,
+          dispatchableSubPlan.getQueryStageMap().values());
+    }
     if (!tableAuthorizationResult.hasAccess()) {
       throwTableAccessError(tableAuthorizationResult);
     }

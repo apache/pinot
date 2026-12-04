@@ -632,16 +632,19 @@ public class MultiStageBrokerRequestHandlerTest extends QueryEnvironmentTestBase
     AccessControl accessControl = mock(AccessControl.class);
     when(accessControl.hasAccess(any(), eq(TargetType.TABLE), anyString(), eq(Actions.Table.QUERY))).thenReturn(true);
     when(accessControl.authorize(any(), anySet())).thenReturn(TableAuthorizationResult.success());
-    when(accessControl.authorize(any(), eq(Set.of(logicalName, configuredSource))))
+    when(accessControl.authorizePhysicalTables(any(), eq(Set.of(configuredSource))))
         .thenReturn(new TableAuthorizationResult(Set.of(configuredSource)), TableAuthorizationResult.success());
-    when(accessControl.authorize(any(), eq(Set.of(routedSource))))
+    when(accessControl.authorizePhysicalTables(any(), eq(Set.of(routedSource))))
         .thenReturn(new TableAuthorizationResult(Set.of(routedSource)), TableAuthorizationResult.success());
     AccessControlFactory accessControlFactory = mock(AccessControlFactory.class);
     when(accessControlFactory.create()).thenReturn(accessControl);
     RequesterIdentity requester = mock(RequesterIdentity.class);
     HttpHeaders headers = mock(HttpHeaders.class);
     try (MockedConstruction<QueryDispatcher> ignored = mockConstruction(QueryDispatcher.class)) {
-      MultiStageBrokerRequestHandler handler = newHandler(new PinotConfiguration(), mock(RoutingManager.class),
+      PinotConfiguration settings = new PinotConfiguration(Map.of(
+          CommonConstants.Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH, true));
+      when(accessControl.getRowColFilters(requester, logicalName)).thenReturn(new TableRowColAccessResultImpl());
+      MultiStageBrokerRequestHandler handler = newHandler(settings, mock(RoutingManager.class),
           mock(FailureDetector.class), null, accessControlFactory, tableCache);
       try {
         WebApplicationException denied = expectThrows(WebApplicationException.class,
@@ -658,6 +661,14 @@ public class MultiStageBrokerRequestHandlerTest extends QueryEnvironmentTestBase
             List.of(fragment)).getFailedTables(), Set.of(routedSource));
         Assert.assertTrue(handler.authorizePlannedSources(requester, new DefaultRequestContext(), headers,
             List.of(fragment)).hasAccess());
+
+        when(accessControl.hasPhysicalTableRowFilters(requester, routedSource)).thenReturn(true);
+        assertEquals(handler.authorizePlannedSources(requester, new DefaultRequestContext(), headers, List.of(fragment))
+            .getFailedTables(), Set.of(routedSource));
+        when(accessControl.hasPhysicalTableRowFilters(requester, configuredSource)).thenReturn(true);
+        assertEquals(expectThrows(WebApplicationException.class,
+            () -> handler.checkAuthorization(requester, new DefaultRequestContext(), headers, query))
+            .getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
       } finally {
         handler.shutDown();
       }

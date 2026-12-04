@@ -74,9 +74,9 @@ public class BasicAuthAccessControlFactory extends AccessControlFactory {
 
   @Override
   public void init(PinotConfiguration configuration) {
-    // LOOKUP may match a raw or physical grant. Keep the filter keys for both names even if only one name was
-    // listed in the principal's table grants. Ordinary queries continue using the principal's parsed filters.
-    Map<String, Boolean> lookupRowFilterKeys = configuration.getKeys().stream()
+    // Keep policy keys for both names of a physical table even when the principal has only one grant.
+    // Ordinary queries use the filters parsed for the principal.
+    Map<String, Boolean> physicalRowFilterKeys = configuration.getKeys().stream()
         .filter(key -> key.startsWith(PREFIX + ".") && key.endsWith(RLS_SUFFIX))
         .filter(key -> {
           String filters = configuration.getProperty(key);
@@ -84,7 +84,7 @@ public class BasicAuthAccessControlFactory extends AccessControlFactory {
         })
         .collect(Collectors.toMap(key -> key, key -> Boolean.TRUE));
     _accessControl = new BasicAuthAccessControl(BasicAuthPrincipalUtils.extractBasicAuthPrincipals(configuration,
-        PREFIX), new PinotConfiguration(lookupRowFilterKeys, Map.of()));
+        PREFIX), new PinotConfiguration(physicalRowFilterKeys, Map.of()));
   }
 
   @Override
@@ -95,11 +95,11 @@ public class BasicAuthAccessControlFactory extends AccessControlFactory {
   /// Access Control using header-based basic http authentication
   private static class BasicAuthAccessControl implements AccessControl {
     private final Map<String, BasicAuthPrincipal> _token2principal;
-    private final PinotConfiguration _lookupRowFilterKeys;
+    private final PinotConfiguration _physicalRowFilterKeys;
 
-    public BasicAuthAccessControl(Collection<BasicAuthPrincipal> principals, PinotConfiguration lookupRowFilterKeys) {
+    public BasicAuthAccessControl(Collection<BasicAuthPrincipal> principals, PinotConfiguration physicalRowFilterKeys) {
       _token2principal = principals.stream().collect(Collectors.toMap(BasicAuthPrincipal::getToken, p -> p));
-      _lookupRowFilterKeys = lookupRowFilterKeys;
+      _physicalRowFilterKeys = physicalRowFilterKeys;
     }
 
     @Override
@@ -139,9 +139,8 @@ public class BasicAuthAccessControlFactory extends AccessControlFactory {
     }
 
     @Override
-    public TableAuthorizationResult authorizeLookupTables(RequesterIdentity requesterIdentity,
-        Set<String> offlineTableNames) {
-      return authorizeTables(requesterIdentity, offlineTableNames, BasicAuthPrincipal::hasLookupTable);
+    public TableAuthorizationResult authorizePhysicalTables(RequesterIdentity requesterIdentity, Set<String> tables) {
+      return authorizeTables(requesterIdentity, tables, BasicAuthPrincipal::hasPhysicalTable);
     }
 
     private TableAuthorizationResult authorizeTables(RequesterIdentity requesterIdentity, Set<String> tables,
@@ -180,13 +179,13 @@ public class BasicAuthAccessControlFactory extends AccessControlFactory {
     }
 
     @Override
-    public boolean hasLookupTableRowFilters(RequesterIdentity requesterIdentity, String offlineTableName) {
+    public boolean hasPhysicalTableRowFilters(RequesterIdentity requesterIdentity, String tableName) {
       BasicAuthPrincipal principal = getPrincipalOpt(requesterIdentity)
           .orElseThrow(() -> new IllegalStateException("Principal is not authorized"));
       String principalPrefix = PREFIX + "." + principal.getName() + ".";
-      String rawTableName = TableNameBuilder.extractRawTableName(offlineTableName);
-      return _lookupRowFilterKeys.containsKey(principalPrefix + offlineTableName + RLS_SUFFIX)
-          || _lookupRowFilterKeys.containsKey(principalPrefix + rawTableName + RLS_SUFFIX);
+      String rawTableName = TableNameBuilder.extractRawTableName(tableName);
+      return _physicalRowFilterKeys.containsKey(principalPrefix + tableName + RLS_SUFFIX)
+          || _physicalRowFilterKeys.containsKey(principalPrefix + rawTableName + RLS_SUFFIX);
     }
 
     @Override

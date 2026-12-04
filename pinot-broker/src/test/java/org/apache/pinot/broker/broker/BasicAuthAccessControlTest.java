@@ -287,6 +287,8 @@ public class BasicAuthAccessControlTest {
 
     headers.put(HEADER_AUTHORIZATION, TOKEN_USER);
     Assert.assertTrue(_accessControl.authorizeLookupTables(identity, Set.of(table)).hasAccess());
+    Assert.assertTrue(
+        _accessControl.authorizePhysicalTables(identity, Set.of("lessImportantStuff_REALTIME")).hasAccess());
     Assert.assertFalse(_accessControl.authorize(identity, Set.of(table)).hasAccess());
     Assert.assertTrue(_accessControl.hasLookupTableRowFilters(identity, table));
 
@@ -295,6 +297,8 @@ public class BasicAuthAccessControlTest {
     Assert.assertTrue(_accessControl.hasLookupTableRowFilters(identity, table));
 
     headers.replaceValues(HEADER_AUTHORIZATION, List.of(TOKEN_EXCLUDER));
+    assertEquals(_accessControl.authorizePhysicalTables(identity, Set.of("billing_REALTIME", table)).getFailedTables(),
+        Set.of("billing_REALTIME"));
     assertEquals(_accessControl.authorizeLookupTables(identity, Set.of("billing_OFFLINE", "internal_OFFLINE", table))
         .getFailedTables(), Set.of("billing_OFFLINE", "internal_OFFLINE"));
     Assert.assertFalse(_accessControl.hasLookupTableRowFilters(identity, table));
