@@ -378,6 +378,11 @@ public class ControllerConf extends PinotConfiguration {
   // Amount of the time the segment can take from the beginning of upload to the end of upload. Used when parallel push
   // protection is enabled. If the upload does not finish within the timeout, next upload can override the previous one.
   public static final String SEGMENT_UPLOAD_TIMEOUT_IN_MILLIS = "controller.segment.upload.timeoutInMillis";
+  /// Comma-separated trusted source directories for segment uploads. Use rawTableName=directoryURI to scope a
+  /// directory to one table, or directoryURI for a staging area shared by all authorized uploaders.
+  /// Match the stored raw table name exactly, including case, even when table lookup is case-insensitive.
+  /// Percent-encode commas in directory URI paths as %2C.
+  public static final String SEGMENT_UPLOAD_ALLOWED_SOURCES = "controller.segment.upload.allowedSources";
   /// If true, the controller may reject single-segment uploads with HTTP 403 when segment data end is past the table
   /// data retention window (see {@link org.apache.pinot.controller.api.upload.SegmentValidationUtils}).
   ///
@@ -1300,6 +1305,21 @@ public class ControllerConf extends PinotConfiguration {
 
   public void setSegmentUploadTimeoutInMillis(long segmentUploadTimeoutInMillis) {
     setProperty(SEGMENT_UPLOAD_TIMEOUT_IN_MILLIS, segmentUploadTimeoutInMillis);
+  }
+
+  public List<String> getSegmentUploadAllowedSources(@Nullable String rawTableName) {
+    List<String> allowed = new ArrayList<>();
+    for (String entry : getCommaSeparatedList(SEGMENT_UPLOAD_ALLOWED_SOURCES, List.of())) {
+      // An equals sign after the URI scheme is part of the URI, not a table selector.
+      int selector = entry.indexOf('=');
+      int scheme = entry.indexOf(':');
+      if (selector < 0 || (scheme >= 0 && scheme < selector)) {
+        allowed.add(entry);
+      } else if (rawTableName != null && entry.substring(0, selector).equals(rawTableName)) {
+        allowed.add(entry.substring(selector + 1));
+      }
+    }
+    return allowed;
   }
 
   /// @return whether out-of-retention single-segment upload rejection is enabled
