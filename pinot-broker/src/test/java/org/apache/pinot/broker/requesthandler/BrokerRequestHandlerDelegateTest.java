@@ -67,6 +67,7 @@ public class BrokerRequestHandlerDelegateTest {
       RequestContext requestContext = invocation.getArgument(3);
       requestContext.addAuthorizedLookupTables(Set.of("first_OFFLINE"));
       requestContext.addAuthorizedLookupTables(Set.of("second_OFFLINE"));
+      requestContext.addCursorSubqueryTables(Set.of("source"));
       return response;
     });
     CursorResponseNative cursor = new CursorResponseNative();
@@ -76,7 +77,7 @@ public class BrokerRequestHandlerDelegateTest {
     query.setExtraOptions(Map.of(QueryOptionKey.GET_CURSOR, "true", QueryOptionKey.CURSOR_NUM_ROWS, "10"));
     assertSame(delegate.handleRequest(JsonUtils.newObjectNode().put(Request.SQL, "SELECT 1"), query, null,
         new DefaultRequestContext(), null), cursor);
-    verify(responseStore).storeResponse(response, Set.of("first_OFFLINE", "second_OFFLINE"));
+    verify(responseStore).storeResponse(response, Set.of("first_OFFLINE", "second_OFFLINE"), Set.of("source"));
   }
 
   @Test
