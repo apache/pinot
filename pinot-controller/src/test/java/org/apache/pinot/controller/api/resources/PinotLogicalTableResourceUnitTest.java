@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.controller.api.resources;
 
+import java.util.List;
 import java.util.Map;
 import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.Response;
@@ -30,6 +31,7 @@ import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.spi.data.LogicalTableConfig;
 import org.apache.pinot.spi.data.PhysicalTableConfig;
+import org.apache.pinot.spi.data.TimeBoundaryConfig;
 import org.glassfish.grizzly.http.server.Request;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -70,6 +72,8 @@ public class PinotLogicalTableResourceUnitTest {
     config.setPhysicalTableConfigMap(Map.of("first_OFFLINE", new PhysicalTableConfig(),
         "second_OFFLINE", new PhysicalTableConfig()));
     config.setRefOfflineTableName("first_OFFLINE");
+    config.setTimeBoundaryConfig(new TimeBoundaryConfig("min",
+        Map.of("includedTables", List.of("analytics.clock_OFFLINE"))));
     String configJson = config.toSingleLineJsonString();
 
     when(accessControl.hasAccess("analytics.logical", AccessType.CREATE, headers, requestUrl)).thenReturn(true);
@@ -91,6 +95,14 @@ public class PinotLogicalTableResourceUnitTest {
     verifyNoInteractions(resource._pinotHelixResourceManager);
 
     when(accessControl.hasAccess(headers, TargetType.TABLE, "analytics.second", Actions.Table.UPDATE_TABLE_CONFIG))
+        .thenReturn(true);
+    exception = expectThrows(ControllerApplicationException.class,
+        () -> writeLogicalTable(resource, create, headers, request, configJson));
+    assertEquals(exception.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
+    verifyNoInteractions(resource._pinotHelixResourceManager);
+
+    when(accessControl.hasAccess("analytics.clock", AccessType.UPDATE, headers, requestUrl)).thenReturn(true);
+    when(accessControl.hasAccess(headers, TargetType.TABLE, "analytics.clock", Actions.Table.UPDATE_TABLE_CONFIG))
         .thenReturn(true);
     writeLogicalTable(resource, create, headers, request, configJson);
     if (create) {

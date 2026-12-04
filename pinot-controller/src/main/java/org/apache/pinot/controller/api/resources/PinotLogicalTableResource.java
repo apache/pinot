@@ -28,8 +28,10 @@ import io.swagger.annotations.ApiResponses;
 import io.swagger.annotations.Authorization;
 import io.swagger.annotations.SecurityDefinition;
 import io.swagger.annotations.SwaggerDefinition;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import javax.inject.Inject;
 import javax.ws.rs.Consumes;
 import javax.ws.rs.DELETE;
@@ -57,7 +59,9 @@ import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.Authorize;
 import org.apache.pinot.core.auth.ManualAuthorization;
 import org.apache.pinot.core.auth.TargetType;
+import org.apache.pinot.core.routing.timeboundary.TimeBoundaryStrategyService;
 import org.apache.pinot.spi.data.LogicalTableConfig;
+import org.apache.pinot.spi.data.TimeBoundaryConfig;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.glassfish.grizzly.http.server.Request;
@@ -204,7 +208,18 @@ public class PinotLogicalTableResource {
 
   private void authorizePhysicalTables(LogicalTableConfig logicalTableConfig, Request request, HttpHeaders headers) {
     // Adding a physical table to a logical table prevents deletion of that physical table while it is referenced.
-    for (String physicalTableName : logicalTableConfig.getPhysicalTableConfigMap().keySet()) {
+    Set<String> physicalTableNames = new LinkedHashSet<>(logicalTableConfig.getPhysicalTableConfigMap().keySet());
+    TimeBoundaryConfig boundary = logicalTableConfig.getTimeBoundaryConfig();
+    if (boundary != null) {
+      try {
+        physicalTableNames.addAll(TimeBoundaryStrategyService.getInstance()
+            .getTimeBoundaryStrategy(boundary.getBoundaryStrategy()).getTimeBoundaryTableNames(logicalTableConfig));
+      } catch (IllegalArgumentException | ClassCastException e) {
+        throw new ControllerApplicationException(LOGGER, "Invalid time boundary configuration",
+            Response.Status.BAD_REQUEST, e);
+      }
+    }
+    for (String physicalTableName : physicalTableNames) {
       ResourceUtils.checkPermissionAndAccess(TableNameBuilder.extractRawTableName(physicalTableName), request, headers,
           AccessType.UPDATE, Actions.Table.UPDATE_TABLE_CONFIG, _accessControlFactory, LOGGER);
     }
