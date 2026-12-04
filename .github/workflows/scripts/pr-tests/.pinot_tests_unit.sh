@@ -46,7 +46,7 @@ netstat -i
 #     (SegmentPreProcessorTest mtime granularity, LuceneMutableTextIndexTest NRT-refresh wait). It
 #     remains overridable as an escape hatch if a new flake appears, but is intentionally not a
 #     standing default so real failures are never masked.
-UNIT_TEST_FORK_COUNT="${UNIT_TEST_FORK_COUNT:-0}"
+UNIT_TEST_FORK_COUNT="${UNIT_TEST_FORK_COUNT:-3}"
 # 2500m/fork: 3 forks * 2500m + the 2g Maven JVM (~9.5g) stays well under the runner's 16g.
 UNIT_TEST_FORK_HEAP="${UNIT_TEST_FORK_HEAP:-2500m}"
 UNIT_TEST_RERUN_COUNT="${UNIT_TEST_RERUN_COUNT:-0}"
@@ -68,9 +68,6 @@ if [ "$RUN_TEST_SET" == "1" ]; then
   # shard against set #2's longer build. It remains built in set #1 as a pinot-core dependency.
   # No -am on this command, so only the listed modules test.
   mvn surefire:test ${FORK_OPTS} \
-      -pl '!pinot-spi' \
-      -pl '!pinot-segment-spi' \
-      -pl '!pinot-common' \
       -pl 'pinot-query-planner' \
       -pl 'pinot-query-runtime' \
       -P tesseracta-build \
