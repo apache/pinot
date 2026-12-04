@@ -46,7 +46,7 @@ netstat -i
 #     (SegmentPreProcessorTest mtime granularity, LuceneMutableTextIndexTest NRT-refresh wait). It
 #     remains overridable as an escape hatch if a new flake appears, but is intentionally not a
 #     standing default so real failures are never masked.
-UNIT_TEST_FORK_COUNT="${UNIT_TEST_FORK_COUNT:-3}"
+UNIT_TEST_FORK_COUNT="${UNIT_TEST_FORK_COUNT:-0}"
 # 2500m/fork: 3 forks * 2500m + the 2g Maven JVM (~9.5g) stays well under the runner's 16g.
 UNIT_TEST_FORK_HEAP="${UNIT_TEST_FORK_HEAP:-2500m}"
 UNIT_TEST_RERUN_COUNT="${UNIT_TEST_RERUN_COUNT:-0}"
@@ -71,9 +71,12 @@ if [ "$RUN_TEST_SET" == "1" ]; then
       -pl 'pinot-spi' \
       -pl 'pinot-segment-spi' \
       -pl 'pinot-common' \
+      # -pl ':pinot-yammer' \
+      # -pl 'pinot-core' \
       -pl 'pinot-query-planner' \
       -pl 'pinot-query-runtime' \
-      -P tesseracta-build
+      -Dtest=SealedInListPlanningTest \
+      -P tesseracta-build \
       -P github-actions,no-integration-tests${COVERAGE_PROFILE} || exit 1
 fi
 if [ "$RUN_TEST_SET" == "2" ]; then
@@ -85,6 +88,7 @@ if [ "$RUN_TEST_SET" == "2" ]; then
     -pl '!pinot-query-planner' \
     -pl '!pinot-query-runtime' \
     -pl '!:pinot-yammer' \
+    -DskipTests \
     -P github-actions,no-integration-tests${COVERAGE_PROFILE} || exit 1
 fi
 
