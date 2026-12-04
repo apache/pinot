@@ -62,6 +62,51 @@ public class TableConfigRedactionUtilsTest {
       "service_account");
 
   @Test
+  public void testColumnIdentifiersAreNotPropertyNames() {
+    TableConfig stored = new TableConfigBuilder(TableType.OFFLINE).setTableName("columnMaps")
+        .setCustomConfig(new TableCustomConfig(new HashMap<>(Map.of("input.fs.prop.jsonKey", "example-value"))))
+        .build();
+    IndexingConfig indexing = stored.getIndexingConfig();
+    indexing.setBloomFilterConfigs(Map.of("api_key", BloomFilterConfig.DEFAULT));
+    indexing.setJsonIndexConfigs(Map.of("auth", JsonIndexConfig.DEFAULT));
+    indexing.setSegmentPartitionConfig(
+        new SegmentPartitionConfig(Map.of("session_token", new ColumnPartitionConfig("Modulo", 4))));
+    UpsertConfig upsert = new UpsertConfig(UpsertConfig.Mode.PARTIAL);
+    upsert.setPartialUpsertStrategies(Map.of("api_key", UpsertConfig.Strategy.INCREMENT));
+    stored.setUpsertConfig(upsert);
+
+    TableConfig redacted = TableConfigRedactionUtils.redact(stored);
+    assertEquals(redacted.getIndexingConfig().toJsonNode(), indexing.toJsonNode());
+    assertEquals(redacted.getUpsertConfig().toJsonNode(), upsert.toJsonNode());
+    assertEquals(redacted.getCustomConfig().getCustomConfigs().get("input.fs.prop.jsonKey"), MARKER);
+    assertEquals(TableConfigRedactionUtils.restoreRedactedValues(redacted, stored).toJsonNode(), stored.toJsonNode());
+  }
+
+  @Test
+  public void testQuotedAssignmentOwnsUriPunctuation() {
+    String value = "module required password=\"one//two\"; other='https://host.test/path'";
+    assertEquals(TableConfigRedactionUtils.redactStructuredText(value),
+        "module required password=\"" + MARKER + "\"; other='https://host.test/path'");
+  }
+
+  @Test
+  public void testUriRoutingPreservesCompleteRedactedIdentity() {
+    Map<String, String> props = new HashMap<>(Map.of("streamType", "kafka", "stream.kafka.topic.name", "t",
+        "target.url", "https://test.invalid/path?token=abc&selector=original#id=first"));
+    IngestionConfig ingestion = new IngestionConfig();
+    ingestion.setStreamIngestionConfig(new StreamIngestionConfig(List.of(props)));
+    TableConfig stored = new TableConfigBuilder(TableType.REALTIME)
+        .setTableName("uriIdentity_REALTIME").setIngestionConfig(ingestion).build();
+    for (String component : List.of("selector=original", "id=first")) {
+      TableConfig edited = TableConfigRedactionUtils.redact(stored);
+      edited.getIngestionConfig().getStreamIngestionConfig().getStreamConfigMaps().get(0)
+          .compute("target.url", (key, previous) -> previous.replace(component, component + "2"));
+      assertThrows(IllegalArgumentException.class,
+          () -> TableConfigRedactionUtils.restoreRedactedValues(edited, stored));
+    }
+  }
+
+  @Test
   public void testRedactsCredentialsAcrossTableConfigSurfaces() {
     TableConfig stored = tableConfigWithCredentials();
 

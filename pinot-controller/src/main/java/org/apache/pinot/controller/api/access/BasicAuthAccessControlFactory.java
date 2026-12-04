@@ -46,6 +46,12 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 /// Setting `tables` or `excludeTables` scopes a principal to those tables and withholds every endpoint that names no
 /// table, because such a request is cluster-wide. `*` means unrestricted, as does omitting the key. A principal used
 /// as a service identity — realtime segment completion, minion task callbacks — must therefore be left unrestricted.
+///
+/// When upgrading, instance and cluster UI views that read ZooKeeper require an unrestricted principal with an
+/// explicit `GetZnode` grant. For a read-only operator, set
+/// `controller.admin.access.control.principals.<name>.permissions=read,GetZnode`. A nonempty list also replaces the
+/// default CRUD wildcard: include each other operation the principal still needs. Grant raw reads only to operators
+/// trusted with unredacted cluster metadata.
 public class BasicAuthAccessControlFactory implements AccessControlFactory {
   private static final String PREFIX = "controller.admin.access.control.principals";
 

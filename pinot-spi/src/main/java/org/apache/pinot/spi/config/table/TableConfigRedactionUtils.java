@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.spi.config.table;
 
+import com.fasterxml.jackson.core.JsonPointer;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -35,6 +36,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.BiFunction;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.annotation.Nullable;
@@ -66,6 +68,13 @@ import org.apache.pinot.spi.utils.JsonUtils;
 public final class TableConfigRedactionUtils {
   public static final String REDACTION_MARKER = "*****";
 
+  // At these schema paths, map keys are column identifiers and each map value is a separate configuration.
+  private static final List<JsonPointer> COLUMN_MAPS = List.of(
+      JsonPointer.compile("/tableIndexConfig/bloomFilterConfigs"),
+      JsonPointer.compile("/tableIndexConfig/jsonIndexConfigs"),
+      JsonPointer.compile("/tableIndexConfig/segmentPartitionConfig/columnPartitionMap"),
+      JsonPointer.compile("/upsertConfig/partialUpsertStrategies"));
+
   private static final Pattern URI_REFERENCE_PATTERN = Pattern.compile("(?i)(?:[a-z][a-z0-9+.-]*:)?//");
   private static final Pattern CREDENTIAL_ASSIGNMENT_PATTERN = Pattern.compile(
       "(?i)(\\b([a-z][a-z0-9._-]*)\\s*=\\s*)"
@@ -84,7 +93,7 @@ public final class TableConfigRedactionUtils {
   /// Returns a deep-copied table config with displayable credentials replaced by [#REDACTION_MARKER].
   public static TableConfig redact(TableConfig tableConfig) {
     Objects.requireNonNull(tableConfig, "tableConfig must not be null");
-    JsonNode redacted = redactNode(tableConfig.toJsonNode(), null, false);
+    JsonNode redacted = transformTableConfig(tableConfig, null, (input, stored) -> redactNode(input, null, false));
     return toTableConfig(redacted, "Unable to create redacted table config");
   }
 
@@ -139,11 +148,39 @@ public final class TableConfigRedactionUtils {
   /// @throws IllegalArgumentException if a marker has no unambiguous stored credential to restore
   public static TableConfig restoreRedactedValues(TableConfig submitted, @Nullable TableConfig stored) {
     Objects.requireNonNull(submitted, "submitted table config must not be null");
-    JsonNode submittedNode = submitted.toJsonNode();
-    JsonNode storedNode = stored != null ? stored.toJsonNode() : null;
-    validateStandalonePropertyMaps(submittedNode, storedNode, null, false);
-    JsonNode restored = restoreNode(submittedNode, storedNode, null, false);
+    JsonNode restored = transformTableConfig(submitted, stored, (input, previous) -> {
+      validateStandalonePropertyMaps(input, previous, null, false);
+      return restoreNode(input, previous, null, false);
+    });
     return toTableConfig(restored, "Unable to restore redacted table config");
+  }
+
+  private static JsonNode transformTableConfig(TableConfig input, @Nullable TableConfig stored,
+      BiFunction<JsonNode, JsonNode, JsonNode> transform) {
+    JsonNode config = input.toJsonNode();
+    JsonNode previous = stored == null ? null : stored.toJsonNode();
+    Map<JsonPointer, ObjectNode> columnMaps = new HashMap<>();
+    for (JsonPointer path : COLUMN_MAPS) {
+      JsonNode columns = config.at(path);
+      if (!columns.isObject()) {
+        continue;
+      }
+      JsonNode storedColumns = previous == null ? null : previous.at(path);
+      ObjectNode transformed = JsonUtils.newObjectNode();
+      for (Map.Entry<String, JsonNode> column : columns.properties()) {
+        transformed.set(column.getKey(), transform.apply(column.getValue(),
+            storedColumns == null ? null : storedColumns.get(column.getKey())));
+      }
+      columnMaps.put(path, transformed);
+      ((ObjectNode) config.at(path.head())).remove(path.last().getMatchingProperty());
+      if (previous != null && previous.at(path.head()).isObject()) {
+        ((ObjectNode) previous.at(path.head())).remove(path.last().getMatchingProperty());
+      }
+    }
+    JsonNode result = transform.apply(config, previous);
+    columnMaps.forEach((path, columns) ->
+        ((ObjectNode) result.at(path.head())).set(path.last().getMatchingProperty(), columns));
+    return result;
   }
 
   /// Redacts credentials from a diagnostic that was produced while handling the supplied table config. This preserves
@@ -197,9 +234,10 @@ public final class TableConfigRedactionUtils {
     for (int i = 1; i < segments.length; i++) {
       String segment = decodeJsonPointerSegment(segments[i]);
       if (node.isObject()) {
-        fieldName = segment;
+        JsonNode parent = node;
+        fieldName = COLUMN_MAPS.stream().anyMatch(path -> tableConfigNode.at(path) == parent) ? null : segment;
         parentSensitive |= isSensitiveKey(fieldName);
-        node = node.get(fieldName);
+        node = parent.get(segment);
       } else if (node.isArray()) {
         int index;
         try {
@@ -436,7 +474,8 @@ public final class TableConfigRedactionUtils {
     }
     if (isFlatPropertyMap(submitted) || isFlatPropertyMap(stored)) {
       if (containsRestorableMarker(submitted, fieldName, parentSensitive)
-          && !redactNode(submitted, fieldName, parentSensitive).equals(redactNode(stored, fieldName, parentSensitive))) {
+          && !redactNode(submitted, fieldName, parentSensitive)
+              .equals(redactNode(stored, fieldName, parentSensitive))) {
         throw new IllegalArgumentException("Supply credentials again when changing properties in a map containing "
             + "redacted credentials");
       }
@@ -578,7 +617,7 @@ public final class TableConfigRedactionUtils {
       return;
     }
     if (!sensitive && isStableArrayIdentityKey(fieldName) && !containsRestorableMarker(node, fieldName, false)) {
-      identity.put(path, stableIdentityValue(node));
+      identity.put(path, node.toString());
     }
   }
 
@@ -641,7 +680,7 @@ public final class TableConfigRedactionUtils {
         JsonNode value = field.getValue();
         if (isObjectOwnerIdentityField(field.getKey()) && value.isValueNode()
             && !containsRestorableMarker(value, field.getKey(), parentSensitive)) {
-          identity.put(childPath, stableIdentityValue(value));
+          identity.put(childPath, value.toString());
         }
         collectObjectSecurityIdentity(value, childPath, field.getKey(), parentSensitive, identity);
       }
@@ -723,7 +762,7 @@ public final class TableConfigRedactionUtils {
       if (endpointSuffix != null && value.isValueNode()
           && !containsRestorableMarker(value, field.getKey(), false)) {
         String prefix = normalizedKey.substring(0, normalizedKey.length() - endpointSuffix.length());
-        endpoints.put(prefix + ':' + normalizedKey, stableIdentityValue(value));
+        endpoints.put(prefix + ':' + normalizedKey, value.toString());
       }
     }
     return endpoints;
@@ -798,13 +837,6 @@ public final class TableConfigRedactionUtils {
       }
     }
     return null;
-  }
-
-  private static String stableIdentityValue(JsonNode node) {
-    if (node.isTextual() && URI_REFERENCE_PATTERN.matcher(node.textValue()).lookingAt()) {
-      return uriIdentity(node.textValue());
-    }
-    return node.toString();
   }
 
   private static boolean containsRestorableMarker(JsonNode node, @Nullable String fieldName,
@@ -934,7 +966,7 @@ public final class TableConfigRedactionUtils {
         || normalized.equals("auth")
         || normalized.endsWith("authorization") || normalized.endsWith("authheader")
         || normalized.endsWith("serviceaccountjson") || normalized.endsWith("credentialjson")
-        || normalized.equals("gcpkey") || normalized.equals("jsonkey")
+        || normalized.equals("gcpkey") || normalized.endsWith("jsonkey")
         || normalized.endsWith("sslkeypem") || normalized.endsWith("sslkeystorekey")
         || normalized.contains("basicauthuserinfo")
         || normalized.contains("fsazureaccountkey")
@@ -1075,7 +1107,7 @@ public final class TableConfigRedactionUtils {
         continue;
       }
       String assignmentValue = unquote(assignmentMatcher.group(3));
-      identity.append(normalizeKey(key)).append(':').append(securityIdentityValue(assignmentValue)).append(';');
+      identity.append(normalizeKey(key)).append(':').append(assignmentValue).append(';');
     }
     return identity.toString();
   }
@@ -1158,11 +1190,6 @@ public final class TableConfigRedactionUtils {
     return identity;
   }
 
-  private static String securityIdentityValue(String value) {
-    Matcher uriMatcher = URI_REFERENCE_PATTERN.matcher(value);
-    return uriMatcher.lookingAt() ? uriIdentity(value) : value;
-  }
-
   private static String restoreUriCredentials(String submitted, String stored) {
     List<UriSpan> submittedSpans = findUriSpans(submitted);
     List<UriSpan> storedSpans = findUriSpans(stored);
@@ -1192,7 +1219,6 @@ public final class TableConfigRedactionUtils {
 
   private static int findStoredUri(String submittedUri, String stored, List<UriSpan> storedSpans,
       boolean[] usedStoredUris) {
-    String submittedIdentity = uriIdentity(submittedUri);
     int match = -1;
     for (int i = 0; i < storedSpans.size(); i++) {
       if (usedStoredUris[i]) {
@@ -1200,7 +1226,7 @@ public final class TableConfigRedactionUtils {
       }
       UriSpan span = storedSpans.get(i);
       String candidate = stored.substring(span._start, span._end);
-      if (submittedIdentity.equals(uriIdentity(redactUri(candidate)))) {
+      if (submittedUri.equals(redactUri(candidate))) {
         if (match >= 0) {
           return -1;
         }
@@ -1304,20 +1330,56 @@ public final class TableConfigRedactionUtils {
 
   private static List<UriSpan> findUriSpans(String value) {
     List<UriSpan> spans = new ArrayList<>();
-    Matcher matcher = URI_REFERENCE_PATTERN.matcher(value);
-    int searchFrom = 0;
-    while (searchFrom < value.length() && matcher.find(searchFrom)) {
-      int start = matcher.start();
-      int end = findUriEnd(value, matcher.end());
-      spans.add(new UriSpan(start, end));
-      searchFrom = Math.max(end, matcher.end());
+    int slash = value.indexOf("//");
+    if (slash < 0) {
+      return spans;
+    }
+    Matcher assignments = CREDENTIAL_ASSIGNMENT_PATTERN.matcher(value);
+    boolean hasAssignment = assignments.find();
+    int from = 0;
+    while (slash >= 0) {
+      int start = uriReferenceStart(value, slash, from);
+      while (hasAssignment && assignments.end(3) <= start) {
+        hasAssignment = assignments.find();
+      }
+      if (hasAssignment && assignments.start(3) <= start && isSensitiveKey(assignments.group(2))
+          && (value.charAt(assignments.start(3)) == '"' || value.charAt(assignments.start(3)) == '\'')) {
+        // The entire quoted credential belongs to the assignment, even when it contains URI punctuation.
+        from = assignments.end(3);
+      } else {
+        int end = findUriEnd(value, slash + 2);
+        spans.add(new UriSpan(start, end));
+        from = end;
+      }
+      slash = value.indexOf("//", from);
     }
     return spans;
   }
 
+  private static int uriReferenceStart(String value, int slash, int lowerBound) {
+    if (slash <= lowerBound || value.charAt(slash - 1) != ':') {
+      return slash;
+    }
+    int start = slash - 1;
+    int firstLetter = slash;
+    while (start > lowerBound) {
+      char c = value.charAt(start - 1);
+      if (c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') {
+        firstLetter = start - 1;
+      } else if (!(c >= '0' && c <= '9' || c == '+' || c == '-' || c == '.')) {
+        break;
+      }
+      start--;
+    }
+    return firstLetter;
+  }
+
   private static int findUriEnd(String value, int from) {
+    int nextSlash = value.indexOf("//", from);
+    int nextStart = nextSlash < 0 ? -1 : uriReferenceStart(value, nextSlash, from);
     int placeholderDepth = 0;
     boolean inAuthority = true;
+    int lastUserInfoTerminator = -2;
     for (int i = from; i < value.length(); i++) {
       char c = value.charAt(i);
       if (startsPlaceholder(value, i)) {
@@ -1332,8 +1394,12 @@ public final class TableConfigRedactionUtils {
         }
         continue;
       }
-      if (startsWithUriReference(value, i)) {
+      if (i == nextStart) {
         return i;
+      }
+      if (i >= nextSlash && nextSlash >= 0) {
+        nextSlash = value.indexOf("//", i + 1);
+        nextStart = nextSlash < 0 ? -1 : uriReferenceStart(value, nextSlash, i + 1);
       }
       if (Character.isWhitespace(c) || ((c == '\'' || c == '"') && !isEscaped(value, i))) {
         return i;
@@ -1341,17 +1407,22 @@ public final class TableConfigRedactionUtils {
       if (c == '/' || c == '?' || c == '#') {
         inAuthority = false;
       }
-      if ((c == ',' || c == ';')
-          && !(inAuthority && hasUserInfoTerminatorAhead(value, i + 1))
-          && (startsWithUriScheme(value, i + 1) || startsWithAssignment(value, i + 1))) {
-        return i;
+      if (c == ',' || c == ';') {
+        if (inAuthority && lastUserInfoTerminator == -2) {
+          lastUserInfoTerminator = findLastUserInfoTerminator(value, i + 1);
+        }
+        if (!(inAuthority && i < lastUserInfoTerminator)
+            && (startsWithUriScheme(value, i + 1) || startsWithAssignment(value, i + 1))) {
+          return i;
+        }
       }
     }
     return value.length();
   }
 
-  private static boolean hasUserInfoTerminatorAhead(String value, int from) {
+  private static int findLastUserInfoTerminator(String value, int from) {
     int placeholderDepth = 0;
+    int last = -1;
     for (int i = from; i < value.length(); i++) {
       char c = value.charAt(i);
       if (startsPlaceholder(value, i)) {
@@ -1367,14 +1438,14 @@ public final class TableConfigRedactionUtils {
         continue;
       }
       if (c == '@') {
-        return true;
+        last = i;
       }
       if (c == '/' || c == '?' || c == '#' || Character.isWhitespace(c)
           || (c == '\'' || c == '"') && !isEscaped(value, i)) {
-        return false;
+        break;
       }
     }
-    return false;
+    return last;
   }
 
   private static boolean startsWithUriScheme(String value, int from) {
@@ -1384,12 +1455,6 @@ public final class TableConfigRedactionUtils {
     }
     Matcher matcher = URI_REFERENCE_PATTERN.matcher(value);
     matcher.region(index, value.length());
-    return matcher.lookingAt();
-  }
-
-  private static boolean startsWithUriReference(String value, int from) {
-    Matcher matcher = URI_REFERENCE_PATTERN.matcher(value);
-    matcher.region(from, value.length());
     return matcher.lookingAt();
   }
 
@@ -1429,47 +1494,6 @@ public final class TableConfigRedactionUtils {
     return submittedParts.rebuild(userInfo, query, fragment);
   }
 
-  private static String uriIdentity(String uri) {
-    UriParts parts = new UriParts(uri);
-    return parts._prefix + nonCredentialUserInfo(parts._userInfo) + parts._resource
-        + nonCredentialQuery(parts._query) + nonCredentialFragment(parts._fragment);
-  }
-
-  private static String nonCredentialUserInfo(@Nullable String userInfo) {
-    if (userInfo == null) {
-      return "";
-    }
-    List<String> parts = splitOutsidePlaceholders(userInfo, ':');
-    for (int i = 0; i < parts.size(); i++) {
-      String part = parts.get(i);
-      if (!REDACTION_MARKER.equals(part)) {
-        return "userinfo=" + part + "@";
-      }
-    }
-    return "";
-  }
-
-  private static String nonCredentialQuery(@Nullable String query) {
-    if (query == null) {
-      return "";
-    }
-    StringBuilder identity = new StringBuilder();
-    for (String parameter : splitQuery(query)) {
-      int equalsIndex = parameter.indexOf('=');
-      String key = equalsIndex >= 0 ? stripQueryPrefix(parameter.substring(0, equalsIndex)) : parameter;
-      String value = equalsIndex >= 0 ? parameter.substring(equalsIndex + 1) : "";
-      String decodedKey = decodeQueryKey(key);
-      String identityKey = decodedKey != null ? decodedKey : key;
-      String normalizedIdentityKey = normalizeKey(identityKey);
-      if (isSecurityIdentityAssignmentKey(identityKey)
-          && (!isSensitiveQueryKey(key) || normalizedIdentityKey.endsWith("accesskeyid"))
-          && !queryValueContainsCredentialMarker(value)) {
-        identity.append('&').append(normalizedIdentityKey).append('=').append(value);
-      }
-    }
-    return identity.toString();
-  }
-
   private static boolean uriContainsCredentialMarker(String uri) {
     UriParts parts = new UriParts(uri);
     if (parts._userInfo != null) {
@@ -1495,11 +1519,6 @@ public final class TableConfigRedactionUtils {
     }
     String storedParameters = parameterLikeFragment(stored);
     return transformQuery(submittedParameters, collectQueryValues(storedParameters));
-  }
-
-  private static String nonCredentialFragment(String fragment) {
-    String parameters = parameterLikeFragment(fragment);
-    return parameters != null ? nonCredentialQuery(parameters) : fragment;
   }
 
   @Nullable
