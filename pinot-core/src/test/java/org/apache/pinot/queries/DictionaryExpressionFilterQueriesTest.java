@@ -102,6 +102,7 @@ public class DictionaryExpressionFilterQueriesTest extends BaseQueriesTest {
   private static final String HIGH_CARD = "HIGH_CARD";
   private static final String OTHER = "OTHER";
   private static final String MV_INT = "MV_INT";
+  private static final String MV_ID = "MV_ID";
   private static final String RAW_LONG = "RAW_LONG";
   private static final int HIGH_CARDINALITY = 12_000;
   private static final String[] CODES = {"AB1", "AB1.1", "ab1.9", "CD2", "CD2.2", "EF3", "EF3.x", "GH4", "XY0"};
@@ -120,11 +121,12 @@ public class DictionaryExpressionFilterQueriesTest extends BaseQueriesTest {
       .addSingleValueDimension(HIGH_CARD, DataType.INT)
       .addSingleValueDimension(OTHER, DataType.INT)
       .addMultiValueDimension(MV_INT, DataType.INT)
+      .addMultiValueDimension(MV_ID, DataType.INT)
       .addSingleValueDimension(RAW_LONG, DataType.LONG)
       .build();
   private static final TableConfig TABLE_CONFIG = new TableConfigBuilder(TableType.OFFLINE)
       .setTableName(RAW_TABLE_NAME)
-      .setInvertedIndexColumns(List.of(BITSET, CODE, TS))
+      .setInvertedIndexColumns(List.of(BITSET, CODE, TS, MV_ID))
       .setRangeIndexColumns(List.of(BITSET_RANGE))
       .setSortedColumn(SORTED_INT)
       .setNoDictionaryColumns(List.of(RAW_LONG))
@@ -182,6 +184,7 @@ public class DictionaryExpressionFilterQueriesTest extends BaseQueriesTest {
       row.putValue(HIGH_CARD, i % HIGH_CARDINALITY);
       row.putValue(OTHER, i % 13);
       row.putValue(MV_INT, new Object[]{i % 5, i % 7});
+      row.putValue(MV_ID, new Object[]{i, i + 1});
       row.putValue(RAW_LONG, (long) i);
       _rows.add(row);
     }
@@ -244,6 +247,8 @@ public class DictionaryExpressionFilterQueriesTest extends BaseQueriesTest {
     List<String> queries = new ArrayList<>();
     queries.add("SELECT COUNT(*), SUM(HIGH_CARD) FROM testTable WHERE " + predicate);
     queries.add("SELECT COUNT(*), SUM(HIGH_CARD) FROM testTable WHERE CODE IN ('AB1', 'CD2', 'EF3') AND " + predicate);
+    // A selective sibling keeps the per-row path in auto mode
+    queries.add("SELECT COUNT(*), SUM(HIGH_CARD) FROM testTable WHERE SORTED_INT = 5 AND " + predicate);
     // The bad values of STR_NUM make the per-row CAST throw outside the AND with CODE <> 'BAD'
     if (!predicate.contains("STR_NUM")) {
       queries.add("SELECT COUNT(*), SUM(HIGH_CARD) FROM testTable WHERE NOT (" + predicate + ")");
@@ -411,6 +416,42 @@ public class DictionaryExpressionFilterQueriesTest extends BaseQueriesTest {
         _segment.getDataSource(HIGH_CARD, SCHEMA), minNumDocs, queryContext));
     assertNull(DictionaryExpressionPredicateEvaluatorFactory.newPredicateEvaluator(predicate, HIGH_CARD,
         _segment.getDataSource(HIGH_CARD, SCHEMA), minNumDocs - 1, queryContext));
+  }
+
+  /// An index-based sibling in the AND that matches fewer documents than the dictionary has values keeps the per-row
+  /// path in auto mode. The forced modes ignore it.
+  @Test(dataProvider = "siblings")
+  public void testSelectiveSiblingKeepsPerRowPath(String sibling, ExpressionDictFilterMode mode,
+      boolean expectDictionaryPath) {
+    int numBitsetValues = _segment.getDataSource(BITSET, SCHEMA).getDictionary().length();
+    QueryContext queryContext = newQueryContext(sibling + " AND BITAND(BITSET, 33) = 0");
+    queryContext.setExpressionDictFilterMode(mode);
+    FilterPlanNode filterPlanNode = new FilterPlanNode(new SegmentContext(_segment), queryContext);
+    filterPlanNode.run();
+    boolean dictionaryPath = false;
+    for (Pair<Predicate, PredicateEvaluator> pair : filterPlanNode.getPredicateEvaluators()) {
+      dictionaryPath |= pair.getRight() instanceof DictIdSetPredicateEvaluator;
+    }
+    assertEquals(dictionaryPath, expectDictionaryPath,
+        "Sibling: " + sibling + ", mode: " + mode + ", dictionary length: " + numBitsetValues);
+  }
+
+  @DataProvider
+  public Object[][] siblings() {
+    return new Object[][]{
+        // 10 rows on the sorted index, fewer than 4 per value of BITSET
+        {"SORTED_INT = 5", ExpressionDictFilterMode.AUTO, false},
+        {"SORTED_INT = 5", ExpressionDictFilterMode.INVERTED, true},
+        {"SORTED_INT = 5", ExpressionDictFilterMode.SCAN, true},
+        // 10,000 rows on the sorted index
+        {"SORTED_INT BETWEEN 0 AND 999", ExpressionDictFilterMode.AUTO, true},
+        // About 2,600 rows on the inverted index
+        {"CODE = 'AB1'", ExpressionDictFilterMode.AUTO, true},
+        // A scan gives no cheap count, so it does not bound the candidates
+        {"OTHER = 3", ExpressionDictFilterMode.AUTO, true},
+        // 4 rows on the inverted index of a multi-value column: the count needs the union, so it does not bound
+        {"MV_ID IN (5, 6, 7)", ExpressionDictFilterMode.AUTO, true}
+    };
   }
 
   /// The dictionary of a consuming segment grows while the query runs, so it keeps the per-row path.
