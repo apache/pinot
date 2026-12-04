@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.OptionalInt;
 import javax.annotation.Nullable;
 import org.apache.pinot.common.request.context.predicate.Predicate;
+import org.apache.pinot.core.common.BlockDocIdIterator;
 import org.apache.pinot.core.operator.filter.predicate.BaseDictIdBasedRegexpLikePredicateEvaluator;
 import org.apache.pinot.core.operator.filter.predicate.PredicateEvaluator;
 import org.apache.pinot.core.query.request.context.QueryContext;
@@ -299,15 +300,8 @@ public class FilterOperatorUtils {
   /// that the query can use, and [ExpressionDictFilterMode#SCAN] always scans the dictionary ids of the forward index.
   /// Both forced modes keep the handling of an always-true or always-false evaluator of [#getLeafFilterOperator].
   ///
-  /// [ExpressionDictFilterMode#AUTO] returns null, so that the caller evaluates the expression per row, when it would
-  /// pick a [ScanBasedFilterOperator] on a column with null rows under null handling and the AND restriction push-down
-  /// is off. That operator removes the null rows with an AND of its scan and the non-null rows. Without the push-down,
-  /// a parent AND cannot restrict that inner AND to its own candidates, so the scan reads the whole segment, while
-  /// [ExpressionFilterOperator] evaluates only the candidates. With the push-down, the parent AND hands its candidates
-  /// to the inner AND, so the scan reads only them.
-  /// TODO: Remove this fallback when the scan skips the null rows itself, see
-  ///  https://github.com/apache/pinot/issues/20465
-  @Nullable
+  /// A [ScanBasedFilterOperator] on a column with null rows skips the null rows in the scan itself, so that a parent
+  /// AND restricts the scan to its own candidates even without the AND restriction push-down.
   public static BaseFilterOperator getDictionaryExpressionLeafFilterOperator(QueryContext queryContext,
       PredicateEvaluator predicateEvaluator, DataSource dataSource, int numDocs, ExpressionDictFilterMode mode) {
     if (predicateEvaluator.isAlwaysTrue() || predicateEvaluator.isAlwaysFalse()) {
@@ -322,16 +316,22 @@ public class FilterOperatorUtils {
         }
         return getLeafFilterOperator(queryContext, predicateEvaluator, dataSource, numDocs);
       case SCAN:
-        return new ScanBasedFilterOperator(queryContext, predicateEvaluator, dataSource, numDocs);
+        return newNullSkippingScan(queryContext, predicateEvaluator, dataSource, numDocs);
       default:
         BaseFilterOperator filterOperator = getLeafFilterOperator(queryContext, predicateEvaluator, dataSource,
             numDocs);
-        if (filterOperator instanceof ScanBasedFilterOperator && filterOperator.mayHaveNulls()
-            && !queryContext.isAndRestrictionPushdownEnabled()) {
-          return null;
+        if (filterOperator instanceof ScanBasedFilterOperator && filterOperator.mayHaveNulls()) {
+          return newNullSkippingScan(queryContext, predicateEvaluator, dataSource, numDocs);
         }
         return filterOperator;
     }
+  }
+
+  // TODO: Skip the null rows in every scan, see https://github.com/apache/pinot/issues/20465
+  private static ScanBasedFilterOperator newNullSkippingScan(QueryContext queryContext,
+      PredicateEvaluator predicateEvaluator, DataSource dataSource, int numDocs) {
+    return new ScanBasedFilterOperator(queryContext, predicateEvaluator, dataSource, numDocs,
+        BlockDocIdIterator.OPTIMAL_ITERATOR_BATCH_SIZE, true);
   }
 
   /// Returns the AND filter operator or equivalent filter operator.
