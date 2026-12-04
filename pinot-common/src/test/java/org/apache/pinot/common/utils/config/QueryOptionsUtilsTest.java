@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.apache.pinot.spi.config.table.FieldConfig;
+import org.apache.pinot.spi.utils.CommonConstants.Server.ExpressionDictFilterMode;
 import org.apache.pinot.spi.utils.CommonConstants.Server.SortedSelectionMergeMode;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -507,5 +508,35 @@ public class QueryOptionsUtilsTest {
     IllegalArgumentException e = expectThrows(IllegalArgumentException.class,
         () -> QueryOptionsUtils.getSealedInListThreshold(queryOptions, 20));
     assertTrue(e.getMessage().contains(SEALED_IN_LIST_THRESHOLD), e.getMessage());
+  }
+
+  @Test
+  public void testGetExpressionDictFilterMode() {
+    Map<String, String> queryOptions = new HashMap<>();
+    assertNull(QueryOptionsUtils.getExpressionDictFilterMode(queryOptions));
+    for (ExpressionDictFilterMode mode : ExpressionDictFilterMode.values()) {
+      queryOptions.put(EXPRESSION_DICT_FILTER_MODE, " " + mode.name().toLowerCase() + " ");
+      assertEquals(QueryOptionsUtils.getExpressionDictFilterMode(queryOptions), mode);
+    }
+    queryOptions.put(EXPRESSION_DICT_FILTER_MODE, "true");
+    IllegalArgumentException e = expectThrows(IllegalArgumentException.class,
+        () -> QueryOptionsUtils.getExpressionDictFilterMode(queryOptions));
+    assertTrue(e.getMessage().contains(EXPRESSION_DICT_FILTER_MODE), e.getMessage());
+  }
+
+  @Test
+  public void testGetExpressionDictSizeThreshold() {
+    Map<String, String> queryOptions = new HashMap<>();
+    assertNull(QueryOptionsUtils.getExpressionDictSizeThreshold(queryOptions));
+    queryOptions.put(EXPRESSION_DICT_SIZE_THRESHOLD, "0");
+    assertEquals(QueryOptionsUtils.getExpressionDictSizeThreshold(queryOptions), Integer.valueOf(0));
+    queryOptions.put(EXPRESSION_DICT_SIZE_THRESHOLD, "5000");
+    assertEquals(QueryOptionsUtils.getExpressionDictSizeThreshold(queryOptions), Integer.valueOf(5000));
+    for (String invalid : List.of("-1", "many")) {
+      queryOptions.put(EXPRESSION_DICT_SIZE_THRESHOLD, invalid);
+      IllegalArgumentException e = expectThrows(IllegalArgumentException.class,
+          () -> QueryOptionsUtils.getExpressionDictSizeThreshold(queryOptions));
+      assertTrue(e.getMessage().contains(EXPRESSION_DICT_SIZE_THRESHOLD), e.getMessage());
+    }
   }
 }

@@ -87,7 +87,7 @@ import org.openjdk.jmh.runner.options.OptionsBuilder;
 /// building them takes much longer than one benchmark trial. Remove `DictionaryExpressionFilterBenchmark*` from the
 /// temp directory after the run.
 ///
-/// Run, after `pmvn package -pl pinot-perf -am -DskipTests`:
+/// Run, after `./mvnw package -pl pinot-perf -am -DskipTests`:
 /// ```
 /// java -cp "pinot-perf/target/pinot-perf-pkg/lib/*" org.openjdk.jmh.Main BenchmarkDictionaryExpressionFilter \
 ///   -bm avgt -tu ms -wi 5 -i 5 -f 2 -prof gc -rf json -rff results.json
@@ -96,7 +96,7 @@ import org.openjdk.jmh.runner.options.OptionsBuilder;
 /// `andRestrictionPushdown` sets the query option `andRestrictionPushdownMode`, to measure each mode with and without
 /// the AND restriction push-down.
 ///
-/// The default parameters give 1,440 combinations, which take about 10 hours on a 24-core machine. For a short run,
+/// The default parameters give 1,920 combinations, which take about 13 hours on a 24-core machine. For a short run,
 /// limit them, for example `-p _numRows=1000000 -p _cardinality=1200 -p _failShare=0.2` and
 /// `-p _andRestrictionPushdown=NEVER`.
 @BenchmarkMode(Mode.AverageTime)
@@ -211,7 +211,7 @@ public class BenchmarkDictionaryExpressionFilter extends BaseQueriesTest {
   private double _failShare;
   @Param("300")
   private int _nullRows;
-  @Param({"0.008", "0.08", "1.0"})
+  @Param({"0.0001", "0.008", "0.08", "1.0"})
   private double _selectivity;
   @Param({"COUNT", "GROUP_BY", "COUNT_NO_INDEX", "SUBSTR", "CAST"})
   private Query _query;

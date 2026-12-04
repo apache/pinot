@@ -40,6 +40,7 @@ import org.apache.pinot.core.operator.filter.MatchAllFilterOperator;
 import org.apache.pinot.core.operator.filter.ScanBasedFilterOperator;
 import org.apache.pinot.core.operator.filter.SortedIndexBasedFilterOperator;
 import org.apache.pinot.core.operator.filter.predicate.DictIdSetPredicateEvaluator;
+import org.apache.pinot.core.operator.filter.predicate.DictionaryExpressionPredicateEvaluatorFactory;
 import org.apache.pinot.core.operator.filter.predicate.PredicateEvaluator;
 import org.apache.pinot.core.plan.FilterPlanNode;
 import org.apache.pinot.core.query.request.context.QueryContext;
@@ -50,6 +51,7 @@ import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.SegmentContext;
+import org.apache.pinot.segment.spi.SegmentMetadata;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
@@ -65,7 +67,12 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 
@@ -77,7 +84,7 @@ public class DictionaryExpressionFilterQueriesTest extends BaseQueriesTest {
   private static final File INDEX_DIR = new File(FileUtils.getTempDirectory(), "DictionaryExpressionFilterQueriesTest");
   private static final String RAW_TABLE_NAME = "testTable";
   private static final String SEGMENT_NAME = "testSegment";
-  private static final int NUM_ROWS = 15_000;
+  private static final int NUM_ROWS = 24_000;
   private static final int NUM_BITSET_VALUES = 300;
   // Segments queried by getBrokerResponse: 2 instances of the same 2 segments
   private static final int NUM_SEGMENT_COPIES = 4;
@@ -218,6 +225,8 @@ public class DictionaryExpressionFilterQueriesTest extends BaseQueriesTest {
         // Casts and dates
         "CAST(STR_NUM AS INT) BETWEEN 0 AND 15 AND CODE <> 'BAD'", "CAST(BITSET AS STRING) LIKE '%2'",
         "CAST(HIGH_CARD AS DOUBLE) > 5000.5", "YEAR(TS) = 2020", "DATETRUNC('MONTH', TS) = 1580515200000",
+        // Results of type FLOAT, BIG_DECIMAL and BYTES
+        "CAST(BITSET AS FLOAT) > 100.5", "CAST(HIGH_CARD AS BIG_DECIMAL) > 5000.5", "TOUTF8(CODE) = '414231'",
         // Not evaluated over the dictionary: more than one column, multi-value or raw column, null-handling functions
         "BITAND(BITSET, BITSET_NO_INDEX) = 0", "ARRAYLENGTH(MV_INT) = 2", "BITAND(RAW_LONG, 33) = 0",
         "COALESCE(BITSET_NO_INDEX, 0) = 0", "CASE WHEN BITSET_NO_INDEX > 100 THEN 1 ELSE 0 END = 1"
@@ -389,6 +398,54 @@ public class DictionaryExpressionFilterQueriesTest extends BaseQueriesTest {
       assertSame(predicateEvaluators.get(0).getLeft(), queryContext.getFilter().getPredicate());
       assertSame(predicateEvaluators.get(0).getRight().getPredicate(), queryContext.getFilter().getPredicate());
     }
+  }
+
+  /// The dictionary must have at most one value per `MIN_DOCS_PER_DICT_ID` documents of the segment.
+  @Test
+  public void testDictionaryAboutAsLargeAsTheSegmentKeepsPerRowPath() {
+    QueryContext queryContext = newQueryContext("CAST(HIGH_CARD AS DOUBLE) > 5000.5");
+    queryContext.setExpressionDictSizeThreshold(HIGH_CARDINALITY);
+    Predicate predicate = queryContext.getFilter().getPredicate();
+    int minNumDocs = HIGH_CARDINALITY * 2;
+    assertNotNull(DictionaryExpressionPredicateEvaluatorFactory.newPredicateEvaluator(predicate, HIGH_CARD,
+        _segment.getDataSource(HIGH_CARD, SCHEMA), minNumDocs, queryContext));
+    assertNull(DictionaryExpressionPredicateEvaluatorFactory.newPredicateEvaluator(predicate, HIGH_CARD,
+        _segment.getDataSource(HIGH_CARD, SCHEMA), minNumDocs - 1, queryContext));
+  }
+
+  /// The dictionary of a consuming segment grows while the query runs, so it keeps the per-row path.
+  @Test
+  public void testMutableSegmentKeepsPerRowPath() {
+    IndexSegment mutableSegment = spy(_segment);
+    SegmentMetadata mutableSegmentMetadata = spy(_segment.getSegmentMetadata());
+    when(mutableSegmentMetadata.isMutableSegment()).thenReturn(true);
+    when(mutableSegment.getSegmentMetadata()).thenReturn(mutableSegmentMetadata);
+    QueryContext queryContext = newQueryContext("BITAND(BITSET, 33) = 0");
+    FilterPlanNode filterPlanNode = new FilterPlanNode(new SegmentContext(mutableSegment), queryContext);
+    assertSame(filterPlanNode.run().getClass(), ExpressionFilterOperator.class);
+    assertTrue(filterPlanNode.getPredicateEvaluators().isEmpty());
+  }
+
+  /// With row-level security, no user expression runs on the values of hidden rows, so the per-row path stays.
+  @Test
+  public void testRowLevelSecurityKeepsPerRowPath() {
+    QueryContext queryContext = newQueryContext("BITAND(BITSET, 33) = 0");
+    queryContext.setRowFilter(
+        QueryContextConverterUtils.getQueryContext("SELECT * FROM testTable WHERE SORTED_INT >= 100").getFilter());
+    FilterPlanNode filterPlanNode = new FilterPlanNode(new SegmentContext(_segment), queryContext);
+    filterPlanNode.run();
+    for (Pair<Predicate, PredicateEvaluator> pair : filterPlanNode.getPredicateEvaluators()) {
+      assertFalse(pair.getRight() instanceof DictIdSetPredicateEvaluator, "Predicate: " + pair.getLeft());
+    }
+  }
+
+  private static QueryContext newQueryContext(String predicate) {
+    QueryContext queryContext =
+        QueryContextConverterUtils.getQueryContext("SELECT COUNT(*) FROM testTable WHERE " + predicate);
+    queryContext.setSchema(SCHEMA);
+    queryContext.setNullHandlingEnabled(true);
+    queryContext.setExpressionDictFilterMode(ExpressionDictFilterMode.AUTO);
+    return queryContext;
   }
 
   /// With the AND restriction push-down, a parent AND restricts the scan of a nullable column to its candidates, so
