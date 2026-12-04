@@ -63,7 +63,10 @@ public class SelectionQuerySegmentPruner implements SegmentPruner {
     if (!QueryContextUtils.isSelectionQuery(query)) {
       return false;
     }
-    // Without a filter (or for LIMIT 0, where we just keep one segment for the schema), pruning is always applicable.
+    // A zero limit needs only the schema. With a row policy, segment metadata cannot prove a matching count.
+    if (query.hasRowFilter()) {
+      return query.getLimit() == 0;
+    }
     if (query.getFilter() == null || query.getLimit() == 0) {
       return true;
     }
@@ -92,12 +95,10 @@ public class SelectionQuerySegmentPruner implements SegmentPruner {
       return List.of(segments.get(0));
     }
 
-    // Skip pruning when a post-selection doc mask makes the raw total-doc count overstate the surviving rows, which
-    // would otherwise under-return under LIMIT. Both signals are set uniformly across a table's segments, so the
-    // first segment suffices: upsert's valid-doc index, or an externally-supplied deleted-doc set. Skipping keeps
-    // results correct -- every segment is still scanned and the mask applied during the scan.
+    // Segment metadata can overstate the surviving rows when a row policy or document mask applies. Row policies
+    // may vary per segment. The upsert and deleted-doc signals are uniform, so the first segment suffices for them.
     IndexSegment firstSegment = segments.get(0);
-    if (firstSegment.getValidDocIds() != null || firstSegment.hasDeletedDocIds()) {
+    if (query.hasRowFilter() || firstSegment.getValidDocIds() != null || firstSegment.hasDeletedDocIds()) {
       return segments;
     }
 
