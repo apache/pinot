@@ -2212,7 +2212,7 @@
         <artifactId>mchange-commons-java</artifactId>
         <version>${mchange-commons-java.version}</version>
       </dependency>
-      <!-- Used by grpc-netty-shade and google-cloud-storage -->
+      <!-- Used by gRPC and Google Cloud Storage -->
       <dependency>
         <groupId>org.codehaus.mojo</groupId>
         <artifactId>animal-sniffer-annotations</artifactId>
@@ -2434,7 +2434,6 @@
               --add-opens=java.base/java.lang.reflect=ALL-UNNAMED
               --add-opens=java.base/jdk.internal.misc=ALL-UNNAMED
               -Dio.netty.tryReflectionSetAccessible=true
-              -Dio.grpc.netty.shaded.io.netty.tryReflectionSetAccessible=true
               -Dnet.bytebuddy.experimental=true
               -javaagent:${settings.localRepository}/org/mockito/mockito-core/${mockito-core.version}/mockito-core-${mockito-core.version}.jar
               -Xshare:off
@@ -3175,9 +3174,6 @@
                      and its vulnerable pipelining handler (CVE-2026-47874), including already shaded inputs. -->
                 <exclude>reactor/netty/http/server/**</exclude>
                 <exclude>META-INF/versions/**/reactor/netty/http/server/**</exclude>
-
-                <!-- Exclude NettyInstance because it includes Netty package literals -->
-                <exclude>src/main/java/org/apache/pinot/core/transport/NettyInstance.java</exclude>
               </excludes>
             </filter>
             <filter>
