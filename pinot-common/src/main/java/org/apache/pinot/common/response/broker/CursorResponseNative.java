@@ -103,6 +103,9 @@ public class CursorResponseNative extends BrokerResponseNative implements Cursor
     setExplainPlanNumMatchAllFilterSegments(response.getExplainPlanNumMatchAllFilterSegments());
     setTraceInfo(response.getTraceInfo());
     setTablesQueried(response.getTablesQueried());
+    if (response instanceof CursorResponse) {
+      setAuthorizedLookupTables(((CursorResponse) response).getAuthorizedLookupTables());
+    }
   }
 
   @Nullable

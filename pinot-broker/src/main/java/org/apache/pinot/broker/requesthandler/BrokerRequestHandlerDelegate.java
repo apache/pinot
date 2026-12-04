@@ -225,11 +225,12 @@ public class BrokerRequestHandlerDelegate implements BrokerRequestHandler {
           "numRows not specified when requesting a cursor for request id: " + response.getRequestId());
     }
     Set<String> authorizedLookupTables = requestContext.getAuthorizedLookupTables();
-    if (authorizedLookupTables == null) {
+    Set<String> subqueryTables = requestContext.getCursorSubqueryTables();
+    if (authorizedLookupTables == null || subqueryTables == null) {
       throw QueryErrorCode.QUERY_VALIDATION.asException("Cursor authorization scope is unavailable");
     }
     long cursorStoreStartTimeMs = System.currentTimeMillis();
-    _responseStore.storeResponse(response, authorizedLookupTables);
+    _responseStore.storeResponse(response, authorizedLookupTables, subqueryTables);
     long cursorStoreTimeMs = System.currentTimeMillis() - cursorStoreStartTimeMs;
     CursorResponse cursorResponse = _responseStore.handleCursorRequest(response.getRequestId(), 0, numRows);
     cursorResponse.setCursorResultWriteTimeMs(cursorStoreTimeMs);

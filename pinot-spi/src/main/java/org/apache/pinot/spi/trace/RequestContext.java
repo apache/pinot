@@ -108,6 +108,16 @@ public interface RequestContext {
 
   List<String> getTableNames();
 
+  /// Records ordinary tables read by a completed broker subquery.
+  default void addCursorSubqueryTables(Set<String> tables) {
+  }
+
+  /// Returns ordinary subquery dependencies, or null when this context does not track them.
+  @Nullable
+  default Set<String> getCursorSubqueryTables() {
+    return null;
+  }
+
   /// Records dimension tables verified by the broker for this request.
   default void addAuthorizedLookupTables(Set<String> tableNames) {
   }
