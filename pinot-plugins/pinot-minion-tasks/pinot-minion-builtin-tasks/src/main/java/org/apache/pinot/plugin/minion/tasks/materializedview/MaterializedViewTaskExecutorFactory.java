@@ -20,6 +20,7 @@ package org.apache.pinot.plugin.minion.tasks.materializedview;
 
 import com.google.common.base.Preconditions;
 import org.apache.pinot.common.auth.AuthProviderUtils;
+import org.apache.pinot.common.auth.NullAuthProvider;
 import org.apache.pinot.common.config.GrpcConfig;
 import org.apache.pinot.materializedview.executor.GrpcMaterializedViewQueryExecutor;
 import org.apache.pinot.materializedview.executor.MaterializedViewQueryExecutor;
@@ -33,6 +34,8 @@ import org.apache.pinot.spi.auth.AuthProvider;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.CommonConstants.MaterializedViewTask;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 
 /// Factory for creating [MaterializedViewTaskExecutor] instances.
@@ -45,6 +48,8 @@ import org.apache.pinot.spi.utils.CommonConstants.MaterializedViewTask;
 /// reuse and load balancing.
 @TaskExecutorFactory
 public class MaterializedViewTaskExecutorFactory implements PinotTaskExecutorFactory {
+  private static final Logger LOGGER = LoggerFactory.getLogger(MaterializedViewTaskExecutorFactory.class);
+
   private MinionTaskZkMetadataManager _zkMetadataManager;
   private MinionConf _minionConf;
   private AuthProvider _publicationAuthProvider;
@@ -56,6 +61,10 @@ public class MaterializedViewTaskExecutorFactory implements PinotTaskExecutorFac
     _minionConf = minionConf;
     _publicationAuthProvider = AuthProviderUtils.extractAuthProvider(minionConf,
         MaterializedViewTaskExecutor.PUBLICATION_AUTH_NAMESPACE);
+    if (_publicationAuthProvider instanceof NullAuthProvider) {
+      LOGGER.info("No materialized-view publisher credentials configured under {}. Configure a publisher on Minions"
+          + " when controller authentication is enabled.", MaterializedViewTaskExecutor.PUBLICATION_AUTH_NAMESPACE);
+    }
   }
 
   @Override
