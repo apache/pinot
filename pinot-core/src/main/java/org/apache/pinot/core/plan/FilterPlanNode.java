@@ -46,10 +46,12 @@ import org.apache.pinot.core.operator.filter.ExpressionFilterOperator;
 import org.apache.pinot.core.operator.filter.FilterOperatorUtils;
 import org.apache.pinot.core.operator.filter.H3InclusionIndexFilterOperator;
 import org.apache.pinot.core.operator.filter.H3IndexFilterOperator;
+import org.apache.pinot.core.operator.filter.InvertedIndexFilterOperator;
 import org.apache.pinot.core.operator.filter.JsonMatchFilterOperator;
 import org.apache.pinot.core.operator.filter.MapFilterOperator;
 import org.apache.pinot.core.operator.filter.MatchAllFilterOperator;
 import org.apache.pinot.core.operator.filter.RowLevelSecurityFilterOperator;
+import org.apache.pinot.core.operator.filter.SortedIndexBasedFilterOperator;
 import org.apache.pinot.core.operator.filter.TextMatchFilterOperator;
 import org.apache.pinot.core.operator.filter.VectorDistanceUtils;
 import org.apache.pinot.core.operator.filter.VectorRadiusFilterOperator;
@@ -75,6 +77,7 @@ import org.apache.pinot.segment.spi.index.IndexType;
 import org.apache.pinot.segment.spi.index.creator.VectorBackendType;
 import org.apache.pinot.segment.spi.index.creator.VectorIndexConfig;
 import org.apache.pinot.segment.spi.index.multicolumntext.MultiColumnTextMetadata;
+import org.apache.pinot.segment.spi.index.reader.Dictionary;
 import org.apache.pinot.segment.spi.index.reader.FilterAwareVectorIndexReader;
 import org.apache.pinot.segment.spi.index.reader.ForwardIndexReader;
 import org.apache.pinot.segment.spi.index.reader.JsonIndexReader;
@@ -90,6 +93,10 @@ import org.roaringbitmap.buffer.MutableRoaringBitmap;
 
 
 public class FilterPlanNode implements PlanNode {
+  /// In [ExpressionDictFilterMode#AUTO], a predicate on a function of one column keeps the per-row path when the
+  /// index-based siblings in its AND match fewer than this many documents per value of the dictionary of the column.
+  private static final int MIN_CANDIDATE_DOCS_PER_DICT_ID = 4;
+
   private final IndexSegment _indexSegment;
   private final SegmentContext _segmentContext;
   private final QueryContext _queryContext;
@@ -191,7 +198,8 @@ public class FilterPlanNode implements PlanNode {
     int numPredicateEvaluators = _predicateEvaluators.size();
     SegmentRowFilter segmentRowFilter = _queryContext.getSegmentRowFilter(_indexSegment);
     Schema schema = segmentRowFilter != null ? segmentRowFilter.schema() : _queryContext.getSchema();
-    BaseFilterOperator rowFilterOperator = constructPhysicalOperator(_rowFilter, numDocs, schema);
+    BaseFilterOperator rowFilterOperator =
+        constructPhysicalOperator(_rowFilter, numDocs, schema, Integer.MAX_VALUE);
     _predicateEvaluators.subList(numPredicateEvaluators, _predicateEvaluators.size()).clear();
     return rowFilterOperator;
   }
@@ -292,8 +300,14 @@ public class FilterPlanNode implements PlanNode {
   ///
   /// Only immutable segments use it: the dictionary of a consuming segment grows while the query runs. A query with
   /// row-level security keeps the per-row path, so that no user expression runs on the values of hidden rows.
+  ///
+  /// In [ExpressionDictFilterMode#AUTO], an index-based sibling in the parent AND that matches fewer than
+  /// `MIN_CANDIDATE_DOCS_PER_DICT_ID` documents per dictionary value (`maxCandidateDocs`) also keeps the per-row path.
+  /// The dictionary path evaluates every value and then reads the rows of the matching values, often through an OR of
+  /// inverted-index bitmaps, whatever the number of candidates.
   @Nullable
-  private BaseFilterOperator constructDictionaryExpressionFilterOperator(Predicate predicate, int numDocs) {
+  private BaseFilterOperator constructDictionaryExpressionFilterOperator(Predicate predicate, int numDocs,
+      Schema schema, int maxCandidateDocs) {
     ExpressionDictFilterMode mode = _queryContext.getExpressionDictFilterMode();
     if (mode == ExpressionDictFilterMode.OFF || _queryContext.getExpressionDictSizeThreshold() <= 0
         || _indexSegment.getSegmentMetadata().isMutableSegment() || _queryContext.getRowFilter() != null) {
@@ -305,7 +319,12 @@ public class FilterPlanNode implements PlanNode {
       return null;
     }
     String column = columns.iterator().next();
-    DataSource dataSource = _indexSegment.getDataSource(column, _queryContext.getSchema());
+    DataSource dataSource = _indexSegment.getDataSource(column, schema);
+    Dictionary dictionary = dataSource.getDictionary();
+    if (mode == ExpressionDictFilterMode.AUTO && dictionary != null
+        && maxCandidateDocs < (long) dictionary.length() * MIN_CANDIDATE_DOCS_PER_DICT_ID) {
+      return null;
+    }
     DictIdSetPredicateEvaluator predicateEvaluator =
         DictionaryExpressionPredicateEvaluatorFactory.newPredicateEvaluator(predicate, column, dataSource, numDocs,
             _queryContext);
@@ -321,34 +340,84 @@ public class FilterPlanNode implements PlanNode {
     return filterOperator;
   }
 
-  /// Helper method to build the operator tree from the filter.
-  private BaseFilterOperator constructPhysicalOperator(FilterContext filter, int numDocs) {
-    return constructPhysicalOperator(filter, numDocs, _queryContext.getSchema());
+  private static boolean isPredicateOnFunction(FilterContext filter) {
+    return filter.getType() == FilterContext.Type.PREDICATE
+        && filter.getPredicate().getLhs().getType() == ExpressionContext.Type.FUNCTION;
   }
 
-  private BaseFilterOperator constructPhysicalOperator(FilterContext filter, int numDocs, Schema schema) {
+  /// Returns whether the operator counts its matching documents from index metadata or the cardinalities of index
+  /// bitmaps, without evaluating the filter. An inverted index on a multi-value column is excluded: its per-value
+  /// bitmaps overlap, so the count materializes their union, and the execution builds the union again.
+  private boolean hasCheapCount(FilterContext filter, BaseFilterOperator filterOperator, Schema schema) {
+    if (filterOperator instanceof InvertedIndexFilterOperator) {
+      if (filter.getType() != FilterContext.Type.PREDICATE) {
+        return false;
+      }
+      ExpressionContext lhs = filter.getPredicate().getLhs();
+      return lhs.getType() == ExpressionContext.Type.IDENTIFIER && _indexSegment.getDataSource(lhs.getIdentifier(), schema)
+          .getDataSourceMetadata().isSingleValue();
+    }
+    return filterOperator instanceof SortedIndexBasedFilterOperator
+        || filterOperator instanceof BitmapBasedFilterOperator;
+  }
+
+  /// Helper method to build the operator tree from the filter.
+  private BaseFilterOperator constructPhysicalOperator(FilterContext filter, int numDocs) {
+    return constructPhysicalOperator(filter, numDocs, _queryContext.getSchema(), Integer.MAX_VALUE);
+  }
+
+  /// @param maxCandidateDocs an upper bound of the documents that the parent AND hands to a predicate on a function.
+  ///                         The dictionary evaluation of such a predicate is skipped when the bound is below the
+  ///                         length of the dictionary, see [#constructDictionaryExpressionFilterOperator].
+  private BaseFilterOperator constructPhysicalOperator(FilterContext filter, int numDocs, Schema schema,
+      int maxCandidateDocs) {
     List<FilterContext> childFilters;
     List<BaseFilterOperator> childFilterOperators;
     switch (filter.getType()) {
       case AND:
         childFilters = filter.getChildren();
-        childFilterOperators = new ArrayList<>(childFilters.size());
-        List<FilterContext> retainedChildFilters = new ArrayList<>(childFilters.size());
-        for (FilterContext childFilter : childFilters) {
-          BaseFilterOperator childFilterOperator;
-          if (isVectorSimilarityFilter(childFilter) && hasSafeMetadataSibling(childFilters)) {
-            // Pass filtered context so vector operator reports correct execution mode
-            childFilterOperator = constructFilteredVectorOperator(childFilter, numDocs, schema);
-          } else {
-            childFilterOperator = constructPhysicalOperator(childFilter, numDocs, schema);
+        int numChildFilters = childFilters.size();
+        // Build the predicates on a function last, so that the cheap counts of their index-based siblings bound the
+        // documents they can match, and so that an empty sibling skips their dictionary evaluation
+        BaseFilterOperator[] childFilterOperatorArray = new BaseFilterOperator[numChildFilters];
+        boolean boundCandidateDocs = false;
+        if (_queryContext.getExpressionDictFilterMode() == ExpressionDictFilterMode.AUTO) {
+          for (FilterContext childFilter : childFilters) {
+            boundCandidateDocs |= isPredicateOnFunction(childFilter);
           }
-          if (childFilterOperator.isResultEmpty()) {
-            // Return empty filter operator if any of the child filter operator's result is empty
-            return EmptyFilterOperator.getInstance();
-          } else if (!childFilterOperator.isResultMatchingAll()) {
-            // Remove child filter operators that match all records
-            childFilterOperators.add(childFilterOperator);
-            retainedChildFilters.add(childFilter);
+        }
+        int siblingMaxCandidateDocs = Integer.MAX_VALUE;
+        for (int pass = 0; pass < 2; pass++) {
+          for (int i = 0; i < numChildFilters; i++) {
+            FilterContext childFilter = childFilters.get(i);
+            if (isPredicateOnFunction(childFilter) != (pass == 1)) {
+              continue;
+            }
+            BaseFilterOperator childFilterOperator;
+            if (isVectorSimilarityFilter(childFilter) && hasSafeMetadataSibling(childFilters)) {
+              // Pass filtered context so vector operator reports correct execution mode
+              childFilterOperator = constructFilteredVectorOperator(childFilter, numDocs, schema);
+            } else {
+              childFilterOperator =
+                  constructPhysicalOperator(childFilter, numDocs, schema, siblingMaxCandidateDocs);
+            }
+            if (childFilterOperator.isResultEmpty()) {
+              // Return empty filter operator if any of the child filter operator's result is empty
+              return EmptyFilterOperator.getInstance();
+            }
+            if (pass == 0 && boundCandidateDocs && hasCheapCount(childFilter, childFilterOperator, schema)) {
+              siblingMaxCandidateDocs = Math.min(siblingMaxCandidateDocs, childFilterOperator.getNumMatchingDocs());
+            }
+            childFilterOperatorArray[i] = childFilterOperator;
+          }
+        }
+        childFilterOperators = new ArrayList<>(numChildFilters);
+        List<FilterContext> retainedChildFilters = new ArrayList<>(numChildFilters);
+        for (int i = 0; i < numChildFilters; i++) {
+          // Remove child filter operators that match all records
+          if (!childFilterOperatorArray[i].isResultMatchingAll()) {
+            childFilterOperators.add(childFilterOperatorArray[i]);
+            retainedChildFilters.add(childFilters.get(i));
           }
         }
         // Wire pre-filter bitmaps for filter-aware ANN: if an AND contains a
@@ -361,7 +430,8 @@ public class FilterPlanNode implements PlanNode {
         childFilters = filter.getChildren();
         childFilterOperators = new ArrayList<>(childFilters.size());
         for (FilterContext childFilter : childFilters) {
-          BaseFilterOperator childFilterOperator = constructPhysicalOperator(childFilter, numDocs, schema);
+          BaseFilterOperator childFilterOperator =
+              constructPhysicalOperator(childFilter, numDocs, schema, Integer.MAX_VALUE);
           if (childFilterOperator.isResultMatchingAll()) {
             // Return match all filter operator if any of the child filter operator matches all records
             return new MatchAllFilterOperator(numDocs);
@@ -374,7 +444,8 @@ public class FilterPlanNode implements PlanNode {
       case NOT:
         childFilters = filter.getChildren();
         assert childFilters.size() == 1;
-        BaseFilterOperator childFilterOperator = constructPhysicalOperator(childFilters.get(0), numDocs, schema);
+        BaseFilterOperator childFilterOperator =
+            constructPhysicalOperator(childFilters.get(0), numDocs, schema, Integer.MAX_VALUE);
         return FilterOperatorUtils.getNotFilterOperator(_queryContext, childFilterOperator, numDocs);
       case PREDICATE:
         Predicate predicate = filter.getPredicate();
@@ -388,7 +459,7 @@ public class FilterPlanNode implements PlanNode {
             return new MapFilterOperator(_indexSegment, predicate, _queryContext, numDocs, schema);
           } else {
             BaseFilterOperator dictionaryExpressionFilterOperator =
-                constructDictionaryExpressionFilterOperator(predicate, numDocs);
+                constructDictionaryExpressionFilterOperator(predicate, numDocs, schema, maxCandidateDocs);
             if (dictionaryExpressionFilterOperator != null) {
               return dictionaryExpressionFilterOperator;
             }
