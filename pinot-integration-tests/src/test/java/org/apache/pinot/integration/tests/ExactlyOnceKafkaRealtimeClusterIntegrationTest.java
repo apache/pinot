@@ -42,6 +42,7 @@ import org.apache.kafka.common.PartitionInfo;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
+import org.apache.pinot.controller.util.ConsumingSegmentInfoReader;
 import org.apache.pinot.integration.tests.SharedKafkaRealtimeIntegrationTestSuite.ScenarioLease;
 import org.apache.pinot.plugin.inputformat.avro.AvroUtils;
 import org.apache.pinot.spi.config.table.TableConfig;
@@ -86,6 +87,8 @@ public class ExactlyOnceKafkaRealtimeClusterIntegrationTest {
       long expectedRecords = RECORDS_PER_TRANSACTIONAL_PHASE;
       pushTransactionalData(owner, lease, avroFiles, expectedRecords);
       waitForPinotCount(owner, lease, expectedRecords, 1_200_000L);
+      // Empty read_committed polls move the reported stream position past the final commit marker.
+      waitForZeroConsumingRecordLag(owner, lease, 120_000L);
     } catch (Throwable t) {
       primaryFailure = t;
       throw t;
@@ -378,6 +381,39 @@ public class ExactlyOnceKafkaRealtimeClusterIntegrationTest {
       List<PartitionInfo> partitions = consumer.partitionsFor(topic, Duration.ofSeconds(5));
       return partitions != null && partitions.size() >= expectedPartitions;
     } catch (Exception e) {
+      return false;
+    }
+  }
+
+  private void waitForZeroConsumingRecordLag(SharedKafkaRealtimeIntegrationTestSuite owner,
+      ScenarioLease lease, long timeoutMs) {
+    TestUtils.waitForCondition(aVoid -> hasZeroConsumingRecordLag(owner, lease._tableName), 200L, timeoutMs,
+        "Consuming record lag did not reach zero after the final commit marker for " + lease._tableName);
+  }
+
+  private boolean hasZeroConsumingRecordLag(SharedKafkaRealtimeIntegrationTestSuite owner, String tableName) {
+    try {
+      ConsumingSegmentInfoReader.ConsumingSegmentsInfoMap info = owner.getOrCreateAdminClient().getTableClient()
+          .getConsumingSegmentsInfo(tableName, ConsumingSegmentInfoReader.ConsumingSegmentsInfoMap.class);
+      if (info._segmentToConsumingInfoMap == null || info._segmentToConsumingInfoMap.isEmpty()) {
+        return false;
+      }
+      for (List<ConsumingSegmentInfoReader.ConsumingSegmentInfo> infos : info._segmentToConsumingInfoMap.values()) {
+        // An empty list means the controller is still waiting for a report for a consuming segment.
+        if (infos == null || infos.isEmpty()) {
+          return false;
+        }
+        for (ConsumingSegmentInfoReader.ConsumingSegmentInfo segmentInfo : infos) {
+          ConsumingSegmentInfoReader.PartitionOffsetInfo offsetInfo = segmentInfo._partitionOffsetInfo;
+          if (offsetInfo == null || offsetInfo._recordsLagMap == null || offsetInfo._recordsLagMap.isEmpty()
+              || !offsetInfo._recordsLagMap.values().stream().allMatch("0"::equals)) {
+            return false;
+          }
+        }
+      }
+      return true;
+    } catch (Exception e) {
+      LOGGER.debug("Failed to read consuming segments info while waiting for offset catchup", e);
       return false;
     }
   }
