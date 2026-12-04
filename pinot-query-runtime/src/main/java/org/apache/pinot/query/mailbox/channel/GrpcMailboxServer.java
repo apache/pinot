@@ -21,14 +21,14 @@ package org.apache.pinot.query.mailbox.channel;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import io.grpc.Server;
-import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
-import io.grpc.netty.shaded.io.netty.buffer.PooledByteBufAllocator;
-import io.grpc.netty.shaded.io.netty.buffer.PooledByteBufAllocatorMetric;
-import io.grpc.netty.shaded.io.netty.channel.ChannelOption;
-import io.grpc.netty.shaded.io.netty.handler.ssl.SslContext;
-import io.grpc.netty.shaded.io.netty.util.internal.PlatformDependent;
+import io.grpc.netty.NettyServerBuilder;
 import io.grpc.stub.ServerCallStreamObserver;
 import io.grpc.stub.StreamObserver;
+import io.netty.buffer.PooledByteBufAllocator;
+import io.netty.buffer.PooledByteBufAllocatorMetric;
+import io.netty.channel.ChannelOption;
+import io.netty.handler.ssl.SslContext;
+import io.netty.util.internal.PlatformDependent;
 import java.io.IOException;
 import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
@@ -101,10 +101,7 @@ public class GrpcMailboxServer extends PinotMailboxGrpc.PinotMailboxImplBase {
       brokerMetrics.setOrUpdateGlobalGauge(BrokerGauge.MAILBOX_SERVER_THREADLOCALCACHE, metric::numThreadLocalCaches);
       brokerMetrics.setOrUpdateGlobalGauge(BrokerGauge.MAILBOX_SERVER_CHUNK_SIZE, metric::chunkSize);
 
-      // Notice here we are using io.grpc.netty.shaded.io.netty.util.internal.PlatformDependent instead of
-      // io.netty.util.internal.PlatformDependent because gRPC shades Netty to avoid version conflicts.
-      // This also means it uses a different pool of direct memory and a different setting of max direct memory.
-      //
+      // gRPC shares the process-wide Netty direct memory limit and usage.
       // Also notice these two metrics are also set by GrpcQueryService. Both are set to the same value, so it
       // doesn't matter which one _wins_ in the metrics system.
       brokerMetrics.setOrUpdateGlobalGauge(BrokerGauge.GRPC_TOTAL_MAX_DIRECT_MEMORY,
@@ -123,10 +120,7 @@ public class GrpcMailboxServer extends PinotMailboxGrpc.PinotMailboxImplBase {
       serverMetrics.setOrUpdateGlobalGauge(ServerGauge.MAILBOX_SERVER_THREADLOCALCACHE, metric::numThreadLocalCaches);
       serverMetrics.setOrUpdateGlobalGauge(ServerGauge.MAILBOX_SERVER_CHUNK_SIZE, metric::chunkSize);
 
-      // Notice here we are using io.grpc.netty.shaded.io.netty.util.internal.PlatformDependent instead of
-      // io.netty.util.internal.PlatformDependent because gRPC shades Netty to avoid version conflicts.
-      // This also means it uses a different pool of direct memory and a different setting of max direct memory.
-      //
+      // gRPC shares the process-wide Netty direct memory limit and usage.
       // Also notice these two metrics are also set by GrpcQueryService. Both are set to the same value, so it
       // doesn't matter which one _wins_ in the metrics system.
       serverMetrics.setOrUpdateGlobalGauge(ServerGauge.GRPC_TOTAL_MAX_DIRECT_MEMORY,

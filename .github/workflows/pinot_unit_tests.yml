@@ -133,7 +133,6 @@ jobs:
             --add-opens=java.base/java.lang.reflect=ALL-UNNAMED
             --add-opens=java.base/jdk.internal.misc=ALL-UNNAMED
             -Dio.netty.tryReflectionSetAccessible=true
-            -Dio.grpc.netty.shaded.io.netty.tryReflectionSetAccessible=true
         timeout-minutes: 120
         run: |
           .github/workflows/scripts/pr-tests/.pinot_tests_build.sh
@@ -159,7 +158,6 @@ jobs:
             --add-opens=java.base/java.lang.reflect=ALL-UNNAMED
             --add-opens=java.base/jdk.internal.misc=ALL-UNNAMED
             -Dio.netty.tryReflectionSetAccessible=true
-            -Dio.grpc.netty.shaded.io.netty.tryReflectionSetAccessible=true
         timeout-minutes: 120
         run: |
           .github/workflows/scripts/pr-tests/.pinot_tests_unit.sh
