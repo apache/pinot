@@ -79,7 +79,7 @@ public class BasicAuthAccessControlFactoryTest {
     assertFalse(accessControl.canWriteMaterializedView(headers(SCOPED_ADMIN_USER, "wrongPassword"), view));
     assertFalse(accessControl.canWriteMaterializedView(headers(FULL_USER, FULL_PASSWORD), view));
     assertFalse(accessControl.canWriteMaterializedView(headers(), view));
-    assertFalse(new AllowAllAccessFactory().create().canWriteMaterializedView(headers(), view));
+    assertTrue(new AllowAllAccessFactory().create().canWriteMaterializedView(headers(), view));
   }
 
   @Test(dataProvider = "accessControls")
