@@ -239,10 +239,10 @@ public class TarCompressionUtils {
         TarArchiveInputStream tarIn = new TarArchiveInputStream(limitTarStream(compressorIn, maxExpandedBytes))) {
       TarArchiveEntry entry;
       while ((entry = tarIn.getNextEntry()) != null) {
-        if (maxEntries > 0) {
-          if (untarredFiles.size() == maxEntries) {
-            throw new ArchiveExtractionLimitException("Archive exceeds the entry limit");
-          }
+        if (maxEntries > 0 && untarredFiles.size() == maxEntries) {
+          throw new ArchiveExtractionLimitException("Archive exceeds the entry limit");
+        }
+        if (maxExpandedBytes > 0) {
           // The logical size can exceed the TAR stream size for sparse files.
           long fileBytes = entry.getRealSize();
           if (fileBytes < 0) {
@@ -309,7 +309,10 @@ public class TarCompressionUtils {
     }
     return BoundedInputStream.builder().setInputStream(inputStream).setMaxCount(maxExpandedBytes)
         .setPropagateClose(false).setOnMaxCount((max, count) -> {
-          throw new ArchiveExtractionLimitException("Archive exceeds the expanded byte limit");
+          // A read at the limit can be the TAR reader checking for the end of the stream.
+          if (inputStream.read() != -1) {
+            throw new ArchiveExtractionLimitException("Archive exceeds the expanded byte limit");
+          }
         }).get();
   }
 

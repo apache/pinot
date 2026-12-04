@@ -31,6 +31,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.zip.GZIPInputStream;
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream;
 import org.apache.commons.compress.compressors.CompressorException;
@@ -49,6 +50,7 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
 
 
@@ -107,6 +109,24 @@ public class TarCompressionUtilsTest {
     untarredFile = new File(UNTAR_DIR, "untarred");
     TarCompressionUtils.untarOneFile(compressedTarFile, fileName, untarredFile);
     assertEquals(FileUtils.readFileToString(untarredFile, StandardCharsets.UTF_8), fileContent);
+  }
+
+  @Test
+  public void testExpandedByteLimitIsInclusive()
+      throws IOException {
+    File metadata = new File(DATA_DIR, "metadata.properties");
+    FileUtils.writeStringToFile(metadata, "segment.name=testSegment", StandardCharsets.UTF_8);
+    File archive = new File(TAR_DIR, "metadata.tar.gz");
+    TarCompressionUtils.createCompressedTarFile(metadata, archive);
+    long expandedBytes;
+    try (InputStream in = new GZIPInputStream(Files.newInputStream(archive.toPath()))) {
+      expandedBytes = in.transferTo(OutputStream.nullOutputStream());
+    }
+
+    assertEquals(TarCompressionUtils.untarWithLimits(archive, UNTAR_DIR, expandedBytes, 1),
+        List.of(new File(UNTAR_DIR, metadata.getName())));
+    expectThrows(TarCompressionUtils.ArchiveExtractionLimitException.class,
+        () -> TarCompressionUtils.untarWithLimits(archive, UNTAR_DIR, expandedBytes - 1, 1));
   }
 
   @DataProvider(name = "lz4Implementations")
