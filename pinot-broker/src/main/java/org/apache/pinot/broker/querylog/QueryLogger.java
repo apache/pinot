@@ -138,7 +138,7 @@ public class QueryLogger {
 
     if (_logBeforeProcessing) {
       _logger.info(QUERY_RECEIVED_MARKER, "SQL query for request {}: {}", requestId,
-          redactQuery(query, queryFingerprint));
+          StringUtils.substring(redactQuery(query, queryFingerprint), 0, _maxQueryLengthToLog));
     }
 
     tryLogDropped();

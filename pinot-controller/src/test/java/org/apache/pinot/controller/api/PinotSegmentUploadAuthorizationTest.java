@@ -133,6 +133,16 @@ public class PinotSegmentUploadAuthorizationTest extends ControllerTest {
       batchMetadataTar = createBatchMetadataTar(_segmentDatabase, SEGMENT_DATABASE,
           segmentUrl(segmentServer, SEGMENT_DATABASE));
       File batchMetadataTarForRequest = batchMetadataTar;
+      List<Header> copyHeaders = List.of(
+          new BasicHeader(FileUploadDownloadClient.CustomHeaders.UPLOAD_TYPE, "METADATA"),
+          new BasicHeader(FileUploadDownloadClient.CustomHeaders.COPY_SEGMENT_TO_DEEP_STORE, "true"),
+          new BasicHeader(FileUploadDownloadClient.CustomHeaders.DOWNLOAD_URI, _segmentA.toURI().toString()));
+      HttpErrorStatusException stagingError = assertHttpStatus(Response.Status.BAD_REQUEST,
+          () -> client.uploadSegmentMetadata(uploadUri, _segmentA.getName(), _segmentA, copyHeaders,
+              uploadParameters(TABLE_A), HttpClient.DEFAULT_SOCKET_TIMEOUT_MS));
+      Assert.assertTrue(stagingError.getMessage().contains(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES));
+      assertNoSegmentState(TABLE_A, TABLE_A_WITH_TYPE, SEGMENT_A);
+
       SimpleHttpResponse uploadResponse = uploadMultipart(client, uploadUri, _segmentA, TABLE_A, List.of());
       Assert.assertEquals(uploadResponse.getStatusCode(), Response.Status.OK.getStatusCode());
 

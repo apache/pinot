@@ -139,13 +139,9 @@ public enum ServerGauge implements AbstractMetrics.Gauge {
   /// Exports the total amount of direct memory allocated by Netty
   /// It is basically an adaptor for io.netty.util.internal.PlatformDependent.usedDirectMemory()
   NETTY_TOTAL_USED_DIRECT_MEMORY("bytes", true),
-  /// Exports the max amount of direct memory that can be allocated by the shaded Netty code used by gRPC
-  /// It is basically an adaptor for io.grpc.netty.shaded.io.netty.util.internal.PlatformDependent.maxDirectMemory()
-  ///
-  /// This value can be changed by setting the JVM option -Dio.grpc.netty.shaded.io.netty.maxDirectMemory
+  /// Exports the process-wide Netty direct memory limit shared by gRPC.
   GRPC_TOTAL_MAX_DIRECT_MEMORY("bytes", true),
-  /// Exports the total amount of direct memory allocated by the shaded Netty code used by gRPC
-  /// It is basically an adaptor for io.grpc.netty.shaded.io.netty.util.internal.PlatformDependent.usedDirectMemory()
+  /// Exports the process-wide Netty direct memory usage shared by gRPC.
   GRPC_TOTAL_USED_DIRECT_MEMORY("bytes", true),
 
   // how many message are there in the server's message queue in helix
@@ -160,6 +156,9 @@ public enum ServerGauge implements AbstractMetrics.Gauge {
       "Time in ms from status checker registration until realtime consumption catchup first reports GOOD"),
   CONSUMER_LOCK_WAIT_TIME_MS("milliseconds", false,
       "Indicates the time consumer spends while waiting on the consumer lock."),
+  CONSUMERS_WAITING_FOR_READINESS("consumers", false,
+      "Number of consumers waiting for server readiness or required historical segments before acquiring a permit, "
+          + "excluding consumers that only wait for another consumer to release the permit."),
 
   // commit-time compaction gauge metrics
   COMMIT_TIME_COMPACTION_RATIO_PERCENT("percentage", false, "Percentage of rows removed during commit-time compaction"),

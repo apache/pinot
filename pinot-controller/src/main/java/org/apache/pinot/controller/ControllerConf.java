@@ -338,6 +338,10 @@ public class ControllerConf extends PinotConfiguration {
 
   public static final String SERVER_ADMIN_REQUEST_TIMEOUT_SECONDS = "server.request.timeoutSeconds";
   public static final String MINION_ADMIN_REQUEST_TIMEOUT_SECONDS = "minion.request.timeoutSeconds";
+  // Entries the segments metadata API fetches when the maxEntries query param is omitted
+  public static final String SEGMENT_METADATA_DEFAULT_ENTRY_LIMIT = "controller.segment.metadata.default.entry.limit";
+  // Upper bound on the maxEntries query param of the segments metadata API
+  public static final String SEGMENT_METADATA_MAX_ENTRY_LIMIT = "controller.segment.metadata.max.entry.limit";
   public static final String SEGMENT_COMMIT_TIMEOUT_SECONDS = "controller.realtime.segment.commit.timeoutSeconds";
   public static final String CONTROLLER_EXECUTOR_NUM_THREADS = "controller.executor.numThreads";
   public static final String CONTROLLER_EXECUTOR_REBALANCE_NUM_THREADS = "controller.executor.rebalance.numThreads";
@@ -374,6 +378,11 @@ public class ControllerConf extends PinotConfiguration {
   // Amount of the time the segment can take from the beginning of upload to the end of upload. Used when parallel push
   // protection is enabled. If the upload does not finish within the timeout, next upload can override the previous one.
   public static final String SEGMENT_UPLOAD_TIMEOUT_IN_MILLIS = "controller.segment.upload.timeoutInMillis";
+  /// Comma-separated trusted source directories for segment uploads. Use rawTableName=directoryURI to scope a
+  /// directory to one table, or directoryURI for a staging area shared by all authorized uploaders.
+  /// Match the stored raw table name exactly, including case, even when table lookup is case-insensitive.
+  /// Percent-encode commas in directory URI paths as %2C.
+  public static final String SEGMENT_UPLOAD_ALLOWED_SOURCES = "controller.segment.upload.allowedSources";
   /// If true, the controller may reject single-segment uploads with HTTP 403 when segment data end is past the table
   /// data retention window (see {@link org.apache.pinot.controller.api.upload.SegmentValidationUtils}).
   ///
@@ -421,6 +430,8 @@ public class ControllerConf extends PinotConfiguration {
 
   public static final int DEFAULT_SERVER_ADMIN_REQUEST_TIMEOUT_SECONDS = 30;
   public static final int DEFAULT_MINION_ADMIN_REQUEST_TIMEOUT_SECONDS = 30;
+  public static final int DEFAULT_SEGMENT_METADATA_DEFAULT_ENTRY_LIMIT = 50_000;
+  public static final int DEFAULT_SEGMENT_METADATA_MAX_ENTRY_LIMIT = 100_000;
   public static final int DEFAULT_DELETED_SEGMENTS_RETENTION_IN_DAYS = 7;
   public static final boolean DEFAULT_DELETED_SEGMENTS_PRESERVE_METADATA = false;
   public static final int DEFAULT_TABLE_MIN_REPLICAS = 1;
@@ -429,7 +440,6 @@ public class ControllerConf extends PinotConfiguration {
   public static final String DEFAULT_ACCESS_CONTROL_FACTORY_CLASS =
       "org.apache.pinot.controller.api.access.AllowAllAccessFactory";
   public static final String DEFAULT_ACCESS_CONTROL_USERNAME = "admin";
-  public static final String DEFAULT_ACCESS_CONTROL_PASSWORD = "admin";
   public static final String DEFAULT_LINEAGE_MANAGER =
       "org.apache.pinot.controller.helix.core.lineage.DefaultLineageManager";
   public static final String DEFAULT_REBALANCE_PRE_CHECKER =
@@ -462,8 +472,8 @@ public class ControllerConf extends PinotConfiguration {
 
   public static final String DEFAULT_PINOT_FS_FACTORY_CLASS_LOCAL = LocalPinotFS.class.getName();
 
-  public static final String DISABLE_GROOVY = "controller.disable.ingestion.groovy";
-  public static final boolean DEFAULT_DISABLE_GROOVY = true;
+  public static final String DISABLE_GROOVY = CommonConstants.Groovy.DISABLE_INGESTION_GROOVY;
+  public static final boolean DEFAULT_DISABLE_GROOVY = CommonConstants.Groovy.DEFAULT_DISABLE_INGESTION_GROOVY;
 
   public static final String ENFORCE_POOL_BASED_ASSIGNMENT_KEY = "enforce.pool.based.assignment";
   public static final boolean DEFAULT_ENFORCE_POOL_BASED_ASSIGNMENT = false;
@@ -496,6 +506,7 @@ public class ControllerConf extends PinotConfiguration {
   public static final int DEFAULT_SEGMENT_REPLACE_MAX_RETRY_ATTEMPTS = 5;
 
   private final Map<String, String> _invalidConfigs = new ConcurrentHashMap<>();
+  private volatile Boolean _clusterIngestionGroovyDisabled;
 
   public ControllerConf() {
     super(new HashMap<>());
@@ -1122,6 +1133,23 @@ public class ControllerConf extends PinotConfiguration {
     return getProperty(SERVER_ADMIN_REQUEST_TIMEOUT_SECONDS, DEFAULT_SERVER_ADMIN_REQUEST_TIMEOUT_SECONDS);
   }
 
+  public int getSegmentMetadataDefaultEntryLimit() {
+    return getProperty(SEGMENT_METADATA_DEFAULT_ENTRY_LIMIT, DEFAULT_SEGMENT_METADATA_DEFAULT_ENTRY_LIMIT);
+  }
+
+  public int getSegmentMetadataMaxEntryLimit() {
+    return getProperty(SEGMENT_METADATA_MAX_ENTRY_LIMIT, DEFAULT_SEGMENT_METADATA_MAX_ENTRY_LIMIT);
+  }
+
+  /// Checks `0 < default entry limit <= max entry limit` for the segments metadata API.
+  public void validateSegmentMetadataEntryLimits() {
+    int defaultLimit = getSegmentMetadataDefaultEntryLimit();
+    int maxLimit = getSegmentMetadataMaxEntryLimit();
+    Preconditions.checkState(defaultLimit > 0 && defaultLimit <= maxLimit,
+        "Invalid segments metadata entry limits: %s (%s) must be positive and at most %s (%s)",
+        SEGMENT_METADATA_DEFAULT_ENTRY_LIMIT, defaultLimit, SEGMENT_METADATA_MAX_ENTRY_LIMIT, maxLimit);
+  }
+
   public void setMinionAdminRequestTimeoutSeconds(int timeoutSeconds) {
     setProperty(MINION_ADMIN_REQUEST_TIMEOUT_SECONDS, timeoutSeconds);
   }
@@ -1237,7 +1265,10 @@ public class ControllerConf extends PinotConfiguration {
   }
 
   public String getInitAccessControlPassword() {
-    return getProperty(ACCESS_CONTROL_PASSWORD, DEFAULT_ACCESS_CONTROL_PASSWORD);
+    String password = getProperty(ACCESS_CONTROL_PASSWORD);
+    Preconditions.checkState(StringUtils.isNotBlank(password),
+        "Set %s to a nonblank password to initialize ZooKeeper access control", ACCESS_CONTROL_PASSWORD);
+    return password;
   }
 
   public String getAccessControlFactoryClass() {
@@ -1274,6 +1305,21 @@ public class ControllerConf extends PinotConfiguration {
 
   public void setSegmentUploadTimeoutInMillis(long segmentUploadTimeoutInMillis) {
     setProperty(SEGMENT_UPLOAD_TIMEOUT_IN_MILLIS, segmentUploadTimeoutInMillis);
+  }
+
+  public List<String> getSegmentUploadAllowedSources(@Nullable String rawTableName) {
+    List<String> allowed = new ArrayList<>();
+    for (String entry : getCommaSeparatedList(SEGMENT_UPLOAD_ALLOWED_SOURCES, List.of())) {
+      // An equals sign after the URI scheme is part of the URI, not a table selector.
+      int selector = entry.indexOf('=');
+      int scheme = entry.indexOf(':');
+      if (selector < 0 || (scheme >= 0 && scheme < selector)) {
+        allowed.add(entry);
+      } else if (rawTableName != null && entry.substring(0, selector).equals(rawTableName)) {
+        allowed.add(entry.substring(selector + 1));
+      }
+    }
+    return allowed;
   }
 
   /// @return whether out-of-retention single-segment upload rejection is enabled
@@ -1576,9 +1622,15 @@ public class ControllerConf extends PinotConfiguration {
     return getProperty(CONTROLLER_RESOURCE_PACKAGES, DEFAULT_CONTROLLER_RESOURCE_PACKAGES);
   }
 
-  /// @return true if Groovy functions are disabled in controller config, otherwise returns false.
+  /// Updates the live cluster policy without mutating the instance configuration shared by request threads.
+  public void setClusterIngestionGroovyDisabled(boolean disabled) {
+    _clusterIngestionGroovyDisabled = disabled;
+  }
+
+  /// @return true if ingestion Groovy functions are disabled by the cluster policy or controller config.
   public boolean isDisableIngestionGroovy() {
-    return getProperty(DISABLE_GROOVY, DEFAULT_DISABLE_GROOVY);
+    Boolean clusterDisabled = _clusterIngestionGroovyDisabled;
+    return clusterDisabled != null ? clusterDisabled : getProperty(DISABLE_GROOVY, DEFAULT_DISABLE_GROOVY);
   }
 
   private long convertPeriodToUnit(String period, TimeUnit timeUnitToConvertTo) {
