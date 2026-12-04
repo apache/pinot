@@ -208,7 +208,7 @@ public class SealedInListPlanningTest extends QueryEnvironmentTestBase {
     return cases.toArray(new Object[0][]);
   }
 
-  @Test(dataProvider = "samePlanQueries")
+  @Test(dataProvider = "samePlanQueries") @io.tesseracta.annotation.TesseractaDoNotTrace  // it actually works, just a bit too slow, and sometimes causes stack overflow? on github actions
   public void testSamePlanAsWithoutSealing(String query) {
     String unsealed = "SET sealedInListThreshold=0; " + query;
     String explained = explain(query);
@@ -282,7 +282,7 @@ public class SealedInListPlanningTest extends QueryEnvironmentTestBase {
     return cases.toArray(new Object[0][]);
   }
 
-  @Test(dataProvider = "nullChecksWithoutNullHandling")
+  @Test(dataProvider = "nullChecksWithoutNullHandling") @io.tesseracta.annotation.TesseractaDoNotTrace  // it actually works, just a bit too slow, and sometimes causes stack overflow? on github actions
   public void testNullChecksWithoutNullHandling(String query) {
     String unsealed = "SET sealedInListThreshold=0; " + query;
     String explained = explain(_withoutNullHandling, query);
@@ -297,7 +297,7 @@ public class SealedInListPlanningTest extends QueryEnvironmentTestBase {
     }
   }
 
-  @Test(dataProvider = "nullableColumnQueries")
+  @Test(dataProvider = "nullableColumnQueries") @io.tesseracta.annotation.TesseractaDoNotTrace  // it actually works, just a bit too slow, and sometimes causes stack overflow? on github actions
   public void testSamePlanAsWithoutSealingForNullableColumns(String query) {
     String unsealed = "SET sealedInListThreshold=0; " + query;
     assertEquals(explain(_nullableQueryEnvironment, query), explain(_nullableQueryEnvironment, unsealed));
@@ -380,7 +380,7 @@ public class SealedInListPlanningTest extends QueryEnvironmentTestBase {
 
   /// A rule placed in every phase checks that no planner rule is offered a plan with a large `SEARCH`, or with a
   /// large `AND`/`OR` of comparisons that Calcite could fold into one.
-  @Test(dataProvider = "samePlanQueries")
+  @Test(dataProvider = "samePlanQueries") @io.tesseracta.annotation.TesseractaDoNotTrace  // it actually works, just a bit too slow, and sometimes causes stack overflow? on github actions
   public void testNoRuleSeesLargeSarg(String query) {
     if (query.contains("partition_key")) {
       // The guarded planner has no partition metadata for partition hints.
