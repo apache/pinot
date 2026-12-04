@@ -37,9 +37,28 @@ import org.testng.annotations.Test;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.expectThrows;
+import static org.testng.Assert.fail;
 
 
 public class TableDedupMetadataManagerFactoryTest {
+
+  private static class UnrelatedType {
+    static {
+      fail("An unrelated type must not be initialized");
+    }
+  }
+
+  @Test
+  public void testRejectsUnrelatedTypeBeforeInitialization() {
+    DedupConfig config = new DedupConfig();
+    config.setMetadataManagerClass(UnrelatedType.class.getName());
+    TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME).setTableName("dedup")
+        .setDedupConfig(config).build();
+    RuntimeException error = expectThrows(RuntimeException.class, () -> TableDedupMetadataManagerFactory.create(
+        new PinotConfiguration(), tableConfig, mock(Schema.class), mock(TableDataManager.class), null));
+    assertEquals(error.getCause().getClass(), ClassCastException.class);
+  }
 
   @Test
   public void testEnablePreload()

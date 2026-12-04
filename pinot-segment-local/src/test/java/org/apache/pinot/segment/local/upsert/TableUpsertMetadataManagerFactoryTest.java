@@ -40,6 +40,7 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
+import static org.testng.Assert.fail;
 
 
 public class TableUpsertMetadataManagerFactoryTest {
@@ -57,6 +58,21 @@ public class TableUpsertMetadataManagerFactoryTest {
         .setTimeColumnName("timeCol")
         .setUpsertConfig(upsertConfig)
         .build();
+  }
+
+  private static class UnrelatedType {
+    static {
+      fail("An unrelated type must not be initialized");
+    }
+  }
+
+  @Test
+  public void testRejectsUnrelatedTypeBeforeInitialization() {
+    UpsertConfig config = new UpsertConfig(UpsertConfig.Mode.FULL);
+    config.setMetadataManagerClass(UnrelatedType.class.getName());
+    RuntimeException error = expectThrows(RuntimeException.class, () -> TableUpsertMetadataManagerFactory.create(
+        new PinotConfiguration(), createTableConfig(config), SCHEMA, mock(TableDataManager.class), null));
+    assertEquals(error.getCause().getClass(), ClassCastException.class);
   }
 
   @Test

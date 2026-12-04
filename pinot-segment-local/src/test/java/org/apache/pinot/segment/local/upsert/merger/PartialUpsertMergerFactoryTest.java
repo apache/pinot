@@ -27,11 +27,29 @@ import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
 import org.testng.annotations.Test;
 
+import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
+import static org.testng.Assert.fail;
 
 
 public class PartialUpsertMergerFactoryTest {
+
+  private static class UnrelatedType {
+    static {
+      fail("An unrelated type must not be initialized");
+    }
+  }
+
+  @Test
+  public void testRejectsUnrelatedTypeBeforeInitialization() {
+    UpsertConfig config = new UpsertConfig(UpsertConfig.Mode.PARTIAL);
+    config.setPartialUpsertMergerClass(UnrelatedType.class.getName());
+    RuntimeException error = expectThrows(RuntimeException.class,
+        () -> PartialUpsertMergerFactory.getPartialUpsertMerger(List.of("pk"), List.of("ts"), config));
+    assertEquals(error.getCause().getClass(), ClassCastException.class);
+  }
 
   @Test
   public void testGetPartialUpsertMerger() {
