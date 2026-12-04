@@ -370,6 +370,15 @@ public class ControllerConf extends PinotConfiguration {
   // Amount of the time the segment can take from the beginning of upload to the end of upload. Used when parallel push
   // protection is enabled. If the upload does not finish within the timeout, next upload can override the previous one.
   public static final String SEGMENT_UPLOAD_TIMEOUT_IN_MILLIS = "controller.segment.upload.timeoutInMillis";
+  /// Positive maximum number of path components in a segment upload archive entry.
+  public static final String SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_DEPTH =
+      "controller.segment.upload.archive.max.path.depth";
+  /// Positive maximum number of characters in a segment upload archive entry name.
+  public static final String SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRY_NAME_LENGTH =
+      "controller.segment.upload.archive.max.entry.name.length";
+  /// Positive path-work budget shared by all archive extractions in a single segment upload request.
+  public static final String SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_WORK =
+      "controller.segment.upload.archive.max.path.work";
   public static final String REALTIME_SEGMENT_METADATA_COMMIT_NUMLOCKS =
       "controller.realtime.segment.metadata.commit.numLocks";
   public static final String ENABLE_STORAGE_QUOTA_CHECK = "controller.enable.storage.quota.check";
@@ -418,6 +427,9 @@ public class ControllerConf extends PinotConfiguration {
   public static final String DEFAULT_REBALANCE_PRE_CHECKER =
       "org.apache.pinot.controller.helix.core.rebalance.DefaultRebalancePreChecker";
   public static final long DEFAULT_SEGMENT_UPLOAD_TIMEOUT_IN_MILLIS = 600_000L; // 10 minutes
+  public static final int DEFAULT_SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_DEPTH = 32;
+  public static final int DEFAULT_SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRY_NAME_LENGTH = 4_096;
+  public static final long DEFAULT_SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_WORK = 64L * 1024 * 1024;
   public static final int DEFAULT_MIN_NUM_CHARS_IN_IS_TO_TURN_ON_COMPRESSION = -1;
   public static final int DEFAULT_REALTIME_SEGMENT_METADATA_COMMIT_NUMLOCKS = 64;
   public static final boolean DEFAULT_ENABLE_STORAGE_QUOTA_CHECK = true;
@@ -1246,6 +1258,29 @@ public class ControllerConf extends PinotConfiguration {
 
   public long getSegmentUploadTimeoutInMillis() {
     return getProperty(SEGMENT_UPLOAD_TIMEOUT_IN_MILLIS, DEFAULT_SEGMENT_UPLOAD_TIMEOUT_IN_MILLIS);
+  }
+
+  public int getSegmentUploadArchiveMaxPathDepth() {
+    return getProperty(SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_DEPTH, DEFAULT_SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_DEPTH);
+  }
+
+  public int getSegmentUploadArchiveMaxEntryNameLength() {
+    return getProperty(SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRY_NAME_LENGTH,
+        DEFAULT_SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRY_NAME_LENGTH);
+  }
+
+  public long getSegmentUploadArchiveMaxPathWork() {
+    return getProperty(SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_WORK, DEFAULT_SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_WORK);
+  }
+
+  /// Validates the archive path limits after applying controller configuration overrides.
+  public void validateSegmentUploadArchivePathLimits() {
+    Preconditions.checkState(getSegmentUploadArchiveMaxPathDepth() > 0, "%s must be positive",
+        SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_DEPTH);
+    Preconditions.checkState(getSegmentUploadArchiveMaxEntryNameLength() > 0, "%s must be positive",
+        SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRY_NAME_LENGTH);
+    Preconditions.checkState(getSegmentUploadArchiveMaxPathWork() > 0, "%s must be positive",
+        SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_WORK);
   }
 
   public int getMinNumCharsInISToTurnOnCompression() {
