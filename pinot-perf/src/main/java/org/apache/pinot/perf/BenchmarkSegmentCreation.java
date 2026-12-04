@@ -72,7 +72,7 @@ import org.openjdk.jmh.runner.options.OptionsBuilder;
 @Warmup(iterations = 3)
 @Measurement(iterations = 10)
 public class BenchmarkSegmentCreation {
-  private static final String TABLE_NAME = "segmentCreationBenchmark";
+  static final String TABLE_NAME = "segmentCreationBenchmark";
   private static final File ROOT_DIR = new File(FileUtils.getTempDirectory(), "BenchmarkSegmentCreation");
 
   private static final int NUM_DICT_INT_COLUMNS = 10;
@@ -84,8 +84,8 @@ public class BenchmarkSegmentCreation {
   private static final int NUM_RAW_STRING_COLUMNS = 2;
   private static final String JSON_COLUMN = "j0";
 
-  private static final Schema SCHEMA;
-  private static final TableConfig TABLE_CONFIG;
+  static final Schema SCHEMA;
+  static final TableConfig TABLE_CONFIG;
 
   static {
     Schema.SchemaBuilder schemaBuilder = new Schema.SchemaBuilder().setSchemaName(TABLE_NAME);
@@ -170,8 +170,9 @@ public class BenchmarkSegmentCreation {
   }
 
   /// Deterministic in-memory row generator: every pass (the driver reads the data twice) and every invocation sees
-  /// identical rows, because [#rewind()] re-seeds the random source. Not thread-safe.
-  private static final class GeneratedRowReader implements RecordReader {
+  /// identical rows, because [#rewind()] re-seeds the random source. Also used by [BenchmarkSegmentLoadSync]. Not
+  /// thread-safe.
+  static final class GeneratedRowReader implements RecordReader {
     private static final long SEED = 42;
     private final int _numRows;
     private final int _rawPayloadLength;
