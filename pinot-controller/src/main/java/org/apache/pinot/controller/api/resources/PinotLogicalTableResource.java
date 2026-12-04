@@ -45,6 +45,7 @@ import javax.ws.rs.core.Context;
 import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.MediaType;
 import javax.ws.rs.core.Response;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pinot.common.exception.TableNotFoundException;
 import org.apache.pinot.common.utils.DatabaseUtils;
@@ -210,7 +211,8 @@ public class PinotLogicalTableResource {
     // Adding a physical table to a logical table prevents deletion of that physical table while it is referenced.
     Set<String> physicalTableNames = new LinkedHashSet<>(logicalTableConfig.getPhysicalTableConfigMap().keySet());
     TimeBoundaryConfig boundary = logicalTableConfig.getTimeBoundaryConfig();
-    if (boundary != null) {
+    // The config validator rejects missing strategy names before persisting the mapping.
+    if (boundary != null && StringUtils.isNotEmpty(boundary.getBoundaryStrategy())) {
       try {
         physicalTableNames.addAll(TimeBoundaryStrategyService.getInstance()
             .getTimeBoundaryStrategy(boundary.getBoundaryStrategy()).getTimeBoundaryTableNames(logicalTableConfig));
