@@ -130,21 +130,31 @@ public class OfflineTableDataManager extends BaseTableDataManager {
       if (segments.isEmpty()) {
         return;
       }
+      // Drop the segments no longer assigned to this server
+      _loadingSegmentPartitions.keySet().retainAll(segments);
       for (String segmentName : segments) {
         if (_segmentDataManagerMap.get(segmentName) instanceof ImmutableSegmentDataManager segmentDataManager
             && segmentDataManager.isPartitionMetadataInitialized()) {
           _loadingSegmentPartitions.remove(segmentName);
           continue;
         }
-        Integer segmentPartitionId = _loadingSegmentPartitions.computeIfAbsent(segmentName, k -> {
+        Integer segmentPartitionId = _loadingSegmentPartitions.get(segmentName);
+        if (segmentPartitionId == null) {
+          // Read ZK outside the map's lock
           try {
-            return SegmentUtils.getSegmentPartitionId(k, _tableNameWithType, _helixManager, null);
+            segmentPartitionId =
+                SegmentUtils.getSegmentPartitionId(segmentName, _tableNameWithType, _helixManager, null);
           } catch (Exception e) {
-            _logger.warn("Failed to read the partition of segment: {}", k, e);
-            return null;
+            _logger.warn("Failed to read the partition of segment: {}", segmentName, e);
           }
-        });
-        if (segmentPartitionId == null || segmentPartitionId == partitionId) {
+          if (segmentPartitionId == null) {
+            _logger.warn("Skipping upsert snapshot and removal of expired primary keys for all partitions until "
+                + "segment: {} with unknown partition is loaded", segmentName);
+            return;
+          }
+          _loadingSegmentPartitions.putIfAbsent(segmentName, segmentPartitionId);
+        }
+        if (segmentPartitionId == partitionId) {
           _logger.info("Skipping upsert snapshot and removal of expired primary keys for partition: {} until segment: "
               + "{} is loaded", partitionId, segmentName);
           return;
