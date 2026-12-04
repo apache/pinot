@@ -862,6 +862,8 @@ public class PinotTableRestletResource {
     // validate permission
     ResourceUtils.checkPermissionAndAccess(tableNameWithType, request, httpHeaders, AccessType.READ,
         Actions.Table.VALIDATE_TABLE_CONFIGS, _accessControlFactory, LOGGER);
+    MaterializedViewSourceAuthorization.check(tableConfig, httpHeaders, _pinotHelixResourceManager,
+        _accessControlFactory);
 
     ObjectNode validationResponse =
         validateConfig(tableConfig, TableConfigValidationUtils.parseValidationTypesToSkip(typesToSkip));
