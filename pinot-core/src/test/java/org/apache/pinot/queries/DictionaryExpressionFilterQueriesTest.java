@@ -31,6 +31,7 @@ import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pinot.common.request.context.predicate.Predicate;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
+import org.apache.pinot.core.operator.dociditerators.ScanBasedDocIdIterator;
 import org.apache.pinot.core.operator.filter.BaseFilterOperator;
 import org.apache.pinot.core.operator.filter.BitmapBasedFilterOperator;
 import org.apache.pinot.core.operator.filter.EmptyFilterOperator;
@@ -48,6 +49,7 @@ import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUt
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
+import org.apache.pinot.segment.spi.Constants;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.SegmentContext;
@@ -62,6 +64,7 @@ import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 import org.apache.pinot.spi.utils.CommonConstants.Server.ExpressionDictFilterMode;
 import org.apache.pinot.spi.utils.ReadMode;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
+import org.roaringbitmap.buffer.MutableRoaringBitmap;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
@@ -327,10 +330,9 @@ public class DictionaryExpressionFilterQueriesTest extends BaseQueriesTest {
         // Leaf operator chosen like for a predicate on the column
         {"BITAND(BITSET, 33) = 0", true, auto, null, InvertedIndexFilterOperator.class},
         {"BITAND(BITSET_NO_INDEX, 33) = 0", false, auto, null, ScanBasedFilterOperator.class},
-        // A scan on a column with null rows under null handling would read the whole segment inside an AND: keep the
-        // per-row path. The forced modes still scan, and a column without null rows scans (HIGH_CARD below).
-        {"BITAND(BITSET_NO_INDEX, 33) = 0", true, auto, null, ExpressionFilterOperator.class},
-        {"MOD(BITSET_NO_INDEX, 64) < 32", true, auto, null, ExpressionFilterOperator.class},
+        // A scan on a column with null rows under null handling skips the null rows itself
+        {"BITAND(BITSET_NO_INDEX, 33) = 0", true, auto, null, ScanBasedFilterOperator.class},
+        {"MOD(BITSET_NO_INDEX, 64) < 32", true, auto, null, ScanBasedFilterOperator.class},
         // A range index on the column must not evaluate a range predicate on the expression
         {"BITAND(BITSET_RANGE, 1023) BETWEEN 100 AND 500", false, auto, null, ScanBasedFilterOperator.class},
         {"MOD(SORTED_INT, 7) = 0", true, auto, null, SortedIndexBasedFilterOperator.class},
@@ -489,19 +491,95 @@ public class DictionaryExpressionFilterQueriesTest extends BaseQueriesTest {
     return queryContext;
   }
 
-  /// With the AND restriction push-down, a parent AND restricts the scan of a nullable column to its candidates, so
-  /// `auto` keeps the scan of the dictionary ids.
+  /// The scan of a nullable column skips the null rows itself, so a parent AND restricts it to its candidates without
+  /// the AND restriction push-down: the scan reads the 10,000 rows of the sorted range, not the whole segment.
   @Test
-  public void testOperatorChoiceWithAndRestrictionPushdown() {
-    QueryContext queryContext = QueryContextConverterUtils.getQueryContext(
-        "SELECT COUNT(*) FROM testTable WHERE BITAND(BITSET_NO_INDEX, 33) = 0");
-    queryContext.setSchema(SCHEMA);
-    queryContext.setNullHandlingEnabled(true);
-    queryContext.setExpressionDictFilterMode(ExpressionDictFilterMode.AUTO);
-    queryContext.setAndRestrictionPushdownEnabled(true);
-    FilterPlanNode filterPlanNode = new FilterPlanNode(new SegmentContext(_segment), queryContext);
-    assertSame(filterPlanNode.run().getClass(), ScanBasedFilterOperator.class);
-    assertEquals(filterPlanNode.getPredicateEvaluators().size(), 1);
+  public void testParentAndRestrictsNullSkippingScan() {
+    String query =
+        "SELECT COUNT(*) FROM testTable WHERE SORTED_INT BETWEEN 0 AND 999 AND BITAND(BITSET_NO_INDEX, 33) = 0";
+    Map<String, String> options = options(true, ExpressionDictFilterMode.AUTO, null);
+    options.put(QueryOptionKey.AND_RESTRICTION_PUSHDOWN_MODE, "NEVER");
+    BrokerResponseNative response = getBrokerResponse(query, options);
+    assertEquals(response.getNumEntriesScannedInFilter(), 10_000L * NUM_SEGMENT_COPIES);
+    assertEquals(getRows(query, options), getRows(query, true, ExpressionDictFilterMode.OFF, null));
+  }
+
+  /// Every entry point of the scan iterator leaves out the null rows, whose stored default value matches the
+  /// expression, and returns the non-null rows that match.
+  @Test
+  public void testNullSkippingScanIterator() {
+    List<Integer> expected = new ArrayList<>();
+    int numNullRows = 0;
+    for (int docId = 0; docId < NUM_ROWS; docId++) {
+      Long value = (Long) _rows.get(docId).getValue(BITSET_NO_INDEX);
+      if (value == null) {
+        numNullRows++;
+      } else if ((value & 33) == 0) {
+        expected.add(docId);
+      }
+    }
+    assertTrue(numNullRows > 0);
+    // The default null value of a LONG column, Long.MIN_VALUE, matches the expression
+    assertEquals(Long.MIN_VALUE & 33, 0);
+
+    // next()
+    ScanBasedDocIdIterator iterator = newNullSkippingScanIterator();
+    List<Integer> actual = new ArrayList<>();
+    for (int docId = iterator.next(); docId != Constants.EOF; docId = iterator.next()) {
+      actual.add(docId);
+    }
+    assertEquals(actual, expected);
+
+    // advance() then next()
+    iterator = newNullSkippingScanIterator();
+    actual.clear();
+    for (int docId = iterator.advance(NUM_ROWS / 2); docId != Constants.EOF; docId = iterator.next()) {
+      actual.add(docId);
+    }
+    assertEquals(actual, expected.subList(firstIndexAtLeast(expected, NUM_ROWS / 2), expected.size()));
+
+    // applyAnd() on the even rows
+    MutableRoaringBitmap evenDocIds = new MutableRoaringBitmap();
+    List<Integer> expectedEven = new ArrayList<>();
+    for (int docId = 0; docId < NUM_ROWS; docId += 2) {
+      evenDocIds.add(docId);
+    }
+    for (int docId : expected) {
+      if (docId % 2 == 0) {
+        expectedEven.add(docId);
+      }
+    }
+    actual.clear();
+    newNullSkippingScanIterator().applyAnd(evenDocIds).forEach((int docId) -> actual.add(docId));
+    assertEquals(actual, expectedEven);
+
+    // matchDocIds() on every row, more than one batch
+    int[] docIds = new int[NUM_ROWS];
+    for (int docId = 0; docId < NUM_ROWS; docId++) {
+      docIds[docId] = docId;
+    }
+    int numMatchingDocIds = newNullSkippingScanIterator().matchDocIds(docIds, NUM_ROWS);
+    actual.clear();
+    for (int i = 0; i < numMatchingDocIds; i++) {
+      actual.add(docIds[i]);
+    }
+    assertEquals(actual, expected);
+  }
+
+  private ScanBasedDocIdIterator newNullSkippingScanIterator() {
+    FilterPlanNode filterPlanNode =
+        new FilterPlanNode(new SegmentContext(_segment), newQueryContext("BITAND(BITSET_NO_INDEX, 33) = 0"));
+    BaseFilterOperator filterOperator = filterPlanNode.run();
+    assertSame(filterOperator.getClass(), ScanBasedFilterOperator.class);
+    return (ScanBasedDocIdIterator) filterOperator.nextBlock().getBlockDocIdSet().iterator();
+  }
+
+  private static int firstIndexAtLeast(List<Integer> sortedValues, int value) {
+    int index = 0;
+    while (index < sortedValues.size() && sortedValues.get(index) < value) {
+      index++;
+    }
+    return index;
   }
 
   /// An AND of an indexed predicate and a scan on a nullable column, with the AND restriction push-down on and off,

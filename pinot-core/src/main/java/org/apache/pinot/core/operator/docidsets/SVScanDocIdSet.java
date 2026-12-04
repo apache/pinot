@@ -19,10 +19,12 @@
 package org.apache.pinot.core.operator.docidsets;
 
 import java.util.Map;
+import javax.annotation.Nullable;
 import org.apache.pinot.core.common.BlockDocIdSet;
 import org.apache.pinot.core.operator.dociditerators.SVScanDocIdIterator;
 import org.apache.pinot.core.operator.filter.predicate.PredicateEvaluator;
 import org.apache.pinot.segment.spi.datasource.DataSource;
+import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 
 
 public final class SVScanDocIdSet implements BlockDocIdSet {
@@ -30,7 +32,14 @@ public final class SVScanDocIdSet implements BlockDocIdSet {
 
   public SVScanDocIdSet(PredicateEvaluator predicateEvaluator, DataSource dataSource, int numDocs, int batchSize,
       Map<String, String> queryOptions) {
-    _docIdIterator = new SVScanDocIdIterator(predicateEvaluator, dataSource, numDocs, batchSize, queryOptions);
+    this(predicateEvaluator, dataSource, numDocs, batchSize, queryOptions, null);
+  }
+
+  /// @param nullBitmap the null documents that the scan skips, or `null` to match every document on its stored value
+  public SVScanDocIdSet(PredicateEvaluator predicateEvaluator, DataSource dataSource, int numDocs, int batchSize,
+      Map<String, String> queryOptions, @Nullable ImmutableRoaringBitmap nullBitmap) {
+    _docIdIterator =
+        new SVScanDocIdIterator(predicateEvaluator, dataSource, numDocs, batchSize, queryOptions, nullBitmap);
   }
 
   @Override
