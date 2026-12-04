@@ -28,13 +28,26 @@ import org.apache.pinot.spi.data.Schema;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
 
 
 public class PartialUpsertMergerFactoryTest {
+  private static boolean _customMergerInitialized;
+
+  /// Test implementation that records class initialization.
+  public static class CustomPartialUpsertMerger extends PartialUpsertColumnarMerger {
+    static {
+      _customMergerInitialized = true;
+    }
+
+    public CustomPartialUpsertMerger(List<String> primaryKeyColumns, List<String> comparisonColumns,
+        UpsertConfig upsertConfig) {
+      super(primaryKeyColumns, comparisonColumns, upsertConfig);
+    }
+  }
 
   private static class UnrelatedType {
     static {
@@ -52,7 +65,7 @@ public class PartialUpsertMergerFactoryTest {
   }
 
   @Test
-  public void testGetPartialUpsertMerger() {
+  public void testGetCustomPartialUpsertMerger() {
     Schema schema = new Schema.SchemaBuilder().addSingleValueDimension("pk", FieldSpec.DataType.STRING)
         .addSingleValueDimension("field1", FieldSpec.DataType.LONG).addMetric("field2", FieldSpec.DataType.LONG)
         .addDateTime("hoursSinceEpoch", FieldSpec.DataType.LONG, "1:HOURS:EPOCH", "1:HOURS")
@@ -63,14 +76,14 @@ public class PartialUpsertMergerFactoryTest {
     partialUpsertStrategies.put("field1", UpsertConfig.Strategy.OVERWRITE);
     upsertConfig.setPartialUpsertStrategies(partialUpsertStrategies);
     upsertConfig.setDefaultPartialUpsertStrategy(UpsertConfig.Strategy.IGNORE);
-    upsertConfig.setPartialUpsertMergerClass(
-        "org.apache.pinot.segment.local.upsert.merger.PartialUpsertColumnarMerger");
+    upsertConfig.setPartialUpsertMergerClass(CustomPartialUpsertMerger.class.getName());
 
+    assertFalse(_customMergerInitialized);
     PartialUpsertMerger partialUpsertMerger =
         PartialUpsertMergerFactory.getPartialUpsertMerger(schema.getPrimaryKeyColumns(),
             List.of("hoursSinceEpoch"), upsertConfig);
 
-    assertNotNull(partialUpsertMerger);
-    assertTrue(partialUpsertMerger instanceof PartialUpsertColumnarMerger);
+    assertEquals(partialUpsertMerger.getClass(), CustomPartialUpsertMerger.class);
+    assertTrue(_customMergerInitialized);
   }
 }
