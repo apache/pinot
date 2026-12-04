@@ -146,9 +146,6 @@ public class PinotSegmentUploadDownloadRestletResource {
   private static final Logger LOGGER = LoggerFactory.getLogger(PinotSegmentUploadDownloadRestletResource.class);
   private static final String TMP_DIR_PREFIX = "tmp-";
   private static final String ENCRYPTED_SUFFIX = "_encrypted";
-  private static final int MAX_ARCHIVE_PATH_DEPTH = 32;
-  private static final int MAX_ARCHIVE_ENTRY_NAME_LENGTH = 4_096;
-  private static final long MAX_ARCHIVE_PATH_WORK_PER_REQUEST = 64L * 1024 * 1024;
 
   @Inject
   PinotHelixResourceManager _pinotHelixResourceManager;
@@ -344,8 +341,7 @@ public class PinotSegmentUploadDownloadRestletResource {
         decryptFile(crypterClassNameInHeader, tempEncryptedFile, tempDecryptedFile);
       }
 
-      SegmentMetadata segmentMetadata =
-          getSegmentMetadata(tempDecryptedFile, tempSegmentDir, newArchivePathBudget());
+      SegmentMetadata segmentMetadata = getSegmentMetadata(tempDecryptedFile, tempSegmentDir);
 
       // Fetch segment name
       String segmentName = segmentMetadata.getName();
@@ -501,7 +497,7 @@ public class PinotSegmentUploadDownloadRestletResource {
       tempSegmentDir = new File(provider.getUntarredFileTempDir(), tempFileName);
 
       createSegmentFileFromMultipart(multiPart, tempTarFile);
-      SegmentMetadata segmentMetadata = getSegmentMetadata(tempTarFile, tempSegmentDir, newArchivePathBudget());
+      SegmentMetadata segmentMetadata = getSegmentMetadata(tempTarFile, tempSegmentDir);
       String segmentName = segmentMetadata.getName();
       sourceDownloadURIStr = validateMetadataCopySource(sourceDownloadURIStr, rawTableName);
       long segmentSizeInBytes = getSegmentSizeFromFile(sourceDownloadURIStr);
@@ -881,9 +877,16 @@ public class PinotSegmentUploadDownloadRestletResource {
     SegmentFetcherFactory.fetchSegmentToLocal(currentSegmentLocationURI, destFile);
   }
 
-  private static ArchivePathBudget newArchivePathBudget() {
-    return new ArchivePathBudget(MAX_ARCHIVE_PATH_DEPTH, MAX_ARCHIVE_ENTRY_NAME_LENGTH,
-        MAX_ARCHIVE_PATH_WORK_PER_REQUEST);
+  private ArchivePathBudget newArchivePathBudget() {
+    return new ArchivePathBudget(_controllerConf.getSegmentUploadArchiveMaxPathDepth(),
+        _controllerConf.getSegmentUploadArchiveMaxEntryNameLength(),
+        _controllerConf.getSegmentUploadArchiveMaxPathWork());
+  }
+
+  @VisibleForTesting
+  SegmentMetadata getSegmentMetadata(File archive, File tempSegmentDir)
+      throws Exception {
+    return getSegmentMetadata(archive, tempSegmentDir, newArchivePathBudget());
   }
 
   private static SegmentMetadata getSegmentMetadata(File archive, File tempSegmentDir, ArchivePathBudget pathBudget)

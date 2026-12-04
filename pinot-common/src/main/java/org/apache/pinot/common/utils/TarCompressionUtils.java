@@ -310,7 +310,7 @@ public class TarCompressionUtils {
     }
   }
 
-  /// Limits entry paths across sequential archive extractions. Not thread-safe.
+  /// A request-scoped path budget shared by sequential archive extractions within that request.
   public static final class ArchivePathBudget {
     private final int _maxDepth;
     private final int _maxNameLength;

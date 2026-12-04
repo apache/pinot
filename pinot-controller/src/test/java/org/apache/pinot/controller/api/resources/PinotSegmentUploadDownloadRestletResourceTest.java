@@ -243,6 +243,30 @@ public class PinotSegmentUploadDownloadRestletResourceTest {
   }
 
   @Test
+  public void testGetSegmentMetadataRejectsArchiveAboveConfiguredPathDepth()
+      throws IOException {
+    File segmentDir = new File(_tempDir, "segment");
+    File columnDir = new File(segmentDir, "index/column");
+    FileUtils.forceMkdir(columnDir);
+    FileUtils.touch(new File(columnDir, "data"));
+    File archive = new File(_tempDir, "segment.tar.gz");
+    TarCompressionUtils.createCompressedTarFile(segmentDir, archive);
+    File outputDir = new File(_tempDir, "extracted");
+    FileUtils.forceMkdir(outputDir);
+
+    PinotSegmentUploadDownloadRestletResource resource = new PinotSegmentUploadDownloadRestletResource();
+    resource._controllerConf =
+        new ControllerConf(Map.of(ControllerConf.SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_DEPTH, "2"));
+
+    ControllerApplicationException failure = expectThrows(ControllerApplicationException.class,
+        () -> resource.getSegmentMetadata(archive, outputDir));
+    assertEquals(failure.getResponse().getStatus(), Response.Status.REQUEST_ENTITY_TOO_LARGE.getStatusCode());
+    File allowedDir = new File(outputDir, "segment/index");
+    Assert.assertTrue(allowedDir.isDirectory());
+    Assert.assertFalse(new File(allowedDir, "column").exists());
+  }
+
+  @Test
   public void testCreateSegmentsMetadataInfoMapRegistersTempFilesForCleanup()
       throws IOException {
     // setup: an uber tar holding the metadata files of a single segment plus the download URI mapping file
