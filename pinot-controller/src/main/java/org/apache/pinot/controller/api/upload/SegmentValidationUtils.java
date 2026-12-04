@@ -36,6 +36,7 @@ import org.apache.pinot.common.metrics.ControllerMeter;
 import org.apache.pinot.common.metrics.ControllerMetrics;
 import org.apache.pinot.common.utils.RetentionUtils;
 import org.apache.pinot.common.utils.URIUtils;
+import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
 import org.apache.pinot.controller.validation.StorageQuotaChecker;
 import org.apache.pinot.segment.local.utils.TableConfigUtils;
@@ -105,9 +106,10 @@ public class SegmentValidationUtils {
         }
       }
     } catch (URISyntaxException | IOException | IllegalArgumentException e) {
-      // Report invalid and inaccessible sources the same way.
+      LOGGER.debug("Could not validate the metadata upload source", e);
     }
-    throw new ControllerApplicationException(LOGGER, "Metadata copy source must be in an approved staging directory",
+    throw new ControllerApplicationException(LOGGER, "Metadata upload source must be in the table directory or in "
+        + "a staging directory configured by " + ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES,
         Response.Status.BAD_REQUEST);
   }
 

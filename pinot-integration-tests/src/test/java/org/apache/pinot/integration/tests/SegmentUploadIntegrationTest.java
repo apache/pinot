@@ -70,7 +70,7 @@ import static org.testng.Assert.expectThrows;
 public class SegmentUploadIntegrationTest extends SharedOfflineUploadIntegrationTestSuite {
   private static String _tableNameSuffix;
   private Boolean _originalRejectOutOfRetention;
-  private List<String> _originalMetadataCopySourceDirs;
+  private List<String> _originalAllowedSources;
 
   @Override
   @BeforeClass
@@ -125,17 +125,17 @@ public class SegmentUploadIntegrationTest extends SharedOfflineUploadIntegration
     _tableNameSuffix = RandomStringUtils.secure().nextAlphabetic(12);
     TestUtils.ensureDirectoriesExistAndEmpty(_tempDir, _segmentDir, _tarDir);
     ControllerConf controllerConf = getSharedControllerStarter().getConfig();
-    _originalMetadataCopySourceDirs = controllerConf.getProperty(ControllerConf.METADATA_COPY_SOURCE_DIRS, List.of());
-    List<String> sourceDirs = new ArrayList<>(_originalMetadataCopySourceDirs);
+    _originalAllowedSources = controllerConf.getProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, List.of());
+    List<String> sourceDirs = new ArrayList<>(_originalAllowedSources);
     sourceDirs.add(getTableName() + "=" + _tarDir.toURI());
-    controllerConf.setProperty(ControllerConf.METADATA_COPY_SOURCE_DIRS, sourceDirs);
+    controllerConf.setProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, sourceDirs);
   }
 
   @AfterMethod(alwaysRun = true)
-  public void restoreMetadataCopySourceDirs() {
-    if (_originalMetadataCopySourceDirs != null) {
+  public void restoreAllowedSources() {
+    if (_originalAllowedSources != null) {
       getSharedControllerStarter().getConfig()
-          .setProperty(ControllerConf.METADATA_COPY_SOURCE_DIRS, _originalMetadataCopySourceDirs);
+          .setProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, _originalAllowedSources);
     }
   }
 

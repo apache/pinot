@@ -1413,7 +1413,7 @@ public class PinotSegmentUploadDownloadRestletResource {
   private String validateMetadataCopySource(String source, String rawTableName) {
     URI dataDir = ControllerFilePathProvider.getInstance().getDataDirURI();
     return SegmentValidationUtils.validateMetadataCopySource(source, dataDir, rawTableName,
-        _controllerConf.getMetadataCopySourceDirs(rawTableName));
+        _controllerConf.getSegmentUploadAllowedSources(rawTableName));
   }
 
   @VisibleForTesting

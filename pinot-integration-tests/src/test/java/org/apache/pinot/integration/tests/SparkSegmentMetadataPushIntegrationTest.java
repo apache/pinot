@@ -97,7 +97,7 @@ public class SparkSegmentMetadataPushIntegrationTest extends BaseClusterIntegrat
 
     // Start the Pinot cluster
     startController();
-    _controllerConfig.setProperty(ControllerConf.METADATA_COPY_SOURCE_DIRS, _testTable + "=" + _tarDir.toURI());
+    _controllerConfig.setProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, _testTable + "=" + _tarDir.toURI());
     startBroker();
     startServer();
 

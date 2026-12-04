@@ -80,9 +80,15 @@ public class SegmentValidationUtilsTest {
       Path link = Files.createSymbolicLink(tableDir.resolve("link.tar.gz"), otherStage);
 
       ControllerConf conf = new ControllerConf();
-      conf.setProperty(ControllerConf.METADATA_COPY_SOURCE_DIRS, RAW_TABLE_NAME + "=" + extraDir.toUri());
-      List<String> stagingDirs = conf.getMetadataCopySourceDirs(RAW_TABLE_NAME);
-      assertEquals(conf.getMetadataCopySourceDirs(RAW_TABLE_NAME.toLowerCase(Locale.ROOT)), List.of());
+      conf.setProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, RAW_TABLE_NAME + "=" + extraDir.toUri());
+      List<String> stagingDirs = conf.getSegmentUploadAllowedSources(RAW_TABLE_NAME);
+      assertEquals(conf.getSegmentUploadAllowedSources(RAW_TABLE_NAME.toLowerCase(Locale.ROOT)), List.of());
+
+      String shared = "s3://shared/staging=approved/";
+      conf.setProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES,
+          List.of(shared, RAW_TABLE_NAME + "=" + extraDir.toUri()));
+      assertEquals(conf.getSegmentUploadAllowedSources(null), List.of(shared));
+      assertEquals(conf.getSegmentUploadAllowedSources(RAW_TABLE_NAME), List.of(shared, extraDir.toUri().toString()));
 
       URI dataUri = URI.create(dataDir.toUri().toString().replaceFirst("/$", ""));
       assertEquals(SegmentValidationUtils.validateMetadataCopySource(localStage.toUri().toString(), dataUri,
