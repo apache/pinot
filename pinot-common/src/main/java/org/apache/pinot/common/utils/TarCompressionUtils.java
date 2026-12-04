@@ -40,6 +40,7 @@ import org.apache.commons.compress.archivers.ArchiveOutputStream;
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream;
+import org.apache.commons.compress.archivers.tar.TarConstants;
 import org.apache.commons.compress.compressors.CompressorException;
 import org.apache.commons.compress.compressors.CompressorStreamFactory;
 import org.apache.commons.io.IOUtils;
@@ -230,7 +231,8 @@ public class TarCompressionUtils {
     List<File> untarredFiles = new ArrayList<>();
     try (InputStream bufferedIn = new BufferedInputStream(inputStream);
         InputStream compressorIn = COMPRESSOR_STREAM_FACTORY.createCompressorInputStream(bufferedIn);
-        ArchiveInputStream tarIn = new TarArchiveInputStream(compressorIn)) {
+        TarArchiveInputStream tarIn = pathBudget == null ? new TarArchiveInputStream(compressorIn)
+            : new PathBudgetTarInputStream(compressorIn, pathBudget)) {
       ArchiveEntry entry;
       while ((entry = tarIn.getNextEntry()) != null) {
         String entryName = entry.getName();
@@ -285,6 +287,29 @@ public class TarCompressionUtils {
     return untarredFiles;
   }
 
+  /// Enforces the path budget on extension headers that Commons Compress handles inside getNextEntry().
+  /// Like the underlying TAR reader, this stream is not thread-safe.
+  private static final class PathBudgetTarInputStream extends TarArchiveInputStream {
+    private final ArchivePathBudget _budget;
+    private TarArchiveEntry _checkedEntry;
+
+    private PathBudgetTarInputStream(InputStream inputStream, ArchivePathBudget budget) {
+      super(inputStream);
+      _budget = budget;
+    }
+
+    @Override
+    public int read(byte[] buffer, int offset, int length)
+        throws IOException {
+      TarArchiveEntry entry = getCurrentEntry();
+      if (entry != null && entry != _checkedEntry) {
+        _budget.chargeExtendedHeader(entry);
+        _checkedEntry = entry;
+      }
+      return super.read(buffer, offset, length);
+    }
+  }
+
   /// Limits entry paths across sequential archive extractions. Not thread-safe.
   public static final class ArchivePathBudget {
     private final int _maxDepth;
@@ -297,6 +322,22 @@ public class TarCompressionUtils {
       _maxDepth = maxDepth;
       _maxNameLength = maxNameLength;
       _remainingPathWork = maxPathWork;
+    }
+
+    private void chargeExtendedHeader(TarArchiveEntry entry)
+        throws ArchivePathLimitException {
+      // Allow a multibyte name plus its terminator, and one TAR record of framing for PAX metadata.
+      long maxHeaderBytes = 4L * _maxNameLength + 1;
+      if (entry.isPaxHeader() || entry.isGlobalPaxHeader()) {
+        maxHeaderBytes += TarConstants.DEFAULT_RCDSIZE;
+      } else if (!entry.isGNULongNameEntry() && !entry.isGNULongLinkEntry()) {
+        return;
+      }
+      long size = entry.getSize();
+      if (size > maxHeaderBytes || size > _remainingPathWork) {
+        throw new ArchivePathLimitException("Archive extended header exceeds the path limit");
+      }
+      _remainingPathWork -= size;
     }
 
     private void charge(String entryName)

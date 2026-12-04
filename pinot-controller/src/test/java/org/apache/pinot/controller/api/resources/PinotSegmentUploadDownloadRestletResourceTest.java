@@ -66,6 +66,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.expectThrows;
 
 
 public class PinotSegmentUploadDownloadRestletResourceTest {
@@ -282,6 +283,18 @@ public class PinotSegmentUploadDownloadRestletResourceTest {
     tempFiles.forEach(FileUtils::deleteQuietly);
     assertEquals(listTempEntries(SegmentUploadConstants.ALL_SEGMENTS_METADATA_TAR_FILE_PREFIX,
         SegmentUploadConstants.ALL_SEGMENTS_METADATA_DIR_PREFIX), tempEntriesBefore);
+
+    // A rejected archive uses the same cleanup path and reports a request-size error.
+    tempFiles.clear();
+    try (InputStream retryInput = FileUtils.openInputStream(uberTarFile)) {
+      when(mockBodyPart.getValueAs(InputStream.class)).thenReturn(retryInput);
+      ControllerApplicationException failure = expectThrows(ControllerApplicationException.class,
+          () -> PinotSegmentUploadDownloadRestletResource.createSegmentsMetadataInfoMap(mockMultiPart, tempFiles,
+              new ArchivePathBudget(1, 256, 1024)));
+      assertEquals(failure.getResponse().getStatus(), Response.Status.REQUEST_ENTITY_TOO_LARGE.getStatusCode());
+    } finally {
+      tempFiles.forEach(FileUtils::deleteQuietly);
+    }
   }
 
   /// Names of the entries directly under the JVM temp directory that start with any of the given prefixes. Used to

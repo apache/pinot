@@ -891,7 +891,7 @@ public class PinotSegmentUploadDownloadRestletResource {
     try {
       return new DefaultMetadataExtractor().extractMetadata(archive, tempSegmentDir, pathBudget);
     } catch (ArchivePathLimitException e) {
-      throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.BAD_REQUEST);
+      throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.REQUEST_ENTITY_TOO_LARGE);
     }
   }
 
@@ -1363,7 +1363,7 @@ public class PinotSegmentUploadDownloadRestletResource {
         segmentsMetadataFiles.addAll(metadataFiles);
       }
     } catch (ArchivePathLimitException e) {
-      throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.BAD_REQUEST);
+      throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.REQUEST_ENTITY_TOO_LARGE);
     } catch (IOException e) {
       throw new ControllerApplicationException(LOGGER, "Failed to unzip the segment metadata files. ",
           Response.Status.INTERNAL_SERVER_ERROR, e);

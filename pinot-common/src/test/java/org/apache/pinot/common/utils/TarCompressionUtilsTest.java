@@ -52,6 +52,7 @@ import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
 
 
@@ -315,6 +316,25 @@ public class TarCompressionUtilsTest {
     assertThrows(ArchivePathLimitException.class,
         () -> TarCompressionUtils.untar(archive, nextOutputDir, new ArchivePathBudget(2, 7, 20)));
     assertFalse(new File(nextOutputDir, "dir/data").exists());
+  }
+
+  @Test
+  public void testExtendedPathHeaderLimit()
+      throws IOException {
+    for (int format : List.of(TarArchiveOutputStream.LONGFILE_GNU, TarArchiveOutputStream.LONGFILE_POSIX)) {
+      File archive = new File(TAR_DIR, "extended.tar.gz");
+      try (OutputStream fileOut = Files.newOutputStream(archive.toPath());
+          OutputStream gzOut = COMPRESSOR_STREAM_FACTORY.createCompressorOutputStream(CompressorStreamFactory.GZIP,
+              fileOut);
+          TarArchiveOutputStream tarOut = new TarArchiveOutputStream(gzOut)) {
+        tarOut.setLongFileMode(format);
+        tarOut.putArchiveEntry(new TarArchiveEntry("dir/".repeat(175) + "data"));
+        tarOut.closeArchiveEntry();
+      }
+      ArchivePathLimitException failure = expectThrows(ArchivePathLimitException.class,
+          () -> TarCompressionUtils.untar(archive, UNTAR_DIR, new ArchivePathBudget(2, 16, 4096)));
+      assertEquals(failure.getMessage(), "Archive extended header exceeds the path limit");
+    }
   }
 
   @Test
