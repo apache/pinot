@@ -391,6 +391,40 @@ public class DictionaryExpressionFilterQueriesTest extends BaseQueriesTest {
     }
   }
 
+  /// With the AND restriction push-down, a parent AND restricts the scan of a nullable column to its candidates, so
+  /// `auto` keeps the scan of the dictionary ids.
+  @Test
+  public void testOperatorChoiceWithAndRestrictionPushdown() {
+    QueryContext queryContext = QueryContextConverterUtils.getQueryContext(
+        "SELECT COUNT(*) FROM testTable WHERE BITAND(BITSET_NO_INDEX, 33) = 0");
+    queryContext.setSchema(SCHEMA);
+    queryContext.setNullHandlingEnabled(true);
+    queryContext.setExpressionDictFilterMode(ExpressionDictFilterMode.AUTO);
+    queryContext.setAndRestrictionPushdownEnabled(true);
+    FilterPlanNode filterPlanNode = new FilterPlanNode(new SegmentContext(_segment), queryContext);
+    assertSame(filterPlanNode.run().getClass(), ScanBasedFilterOperator.class);
+    assertEquals(filterPlanNode.getPredicateEvaluators().size(), 1);
+  }
+
+  /// An AND of an indexed predicate and a scan on a nullable column, with the AND restriction push-down on and off,
+  /// gives the same rows as the per-row path.
+  @Test
+  public void testSameResultWithAndRestrictionPushdown() {
+    String query = "SELECT BITSET_NO_INDEX, COUNT(*) FROM testTable WHERE BITAND(BITSET, 1) = 0 AND "
+        + "BITAND(BITSET_NO_INDEX, 33) = 0 GROUP BY BITSET_NO_INDEX ORDER BY BITSET_NO_INDEX LIMIT 1000";
+    for (boolean nullHandling : new boolean[]{false, true}) {
+      List<List<Object>> expected = getRows(query, options(nullHandling, ExpressionDictFilterMode.OFF, null));
+      for (String pushdownMode : List.of("NEVER", "ALWAYS")) {
+        for (ExpressionDictFilterMode mode : ExpressionDictFilterMode.values()) {
+          Map<String, String> options = options(nullHandling, mode, null);
+          options.put(QueryOptionKey.AND_RESTRICTION_PUSHDOWN_MODE, pushdownMode);
+          assertEquals(getRows(query, options), expected,
+              "nullHandling: " + nullHandling + ", mode: " + mode + ", push-down: " + pushdownMode);
+        }
+      }
+    }
+  }
+
   private Map<String, String> options(boolean nullHandling, ExpressionDictFilterMode mode,
       @Nullable Integer threshold) {
     Map<String, String> options = new HashMap<>();
@@ -404,7 +438,11 @@ public class DictionaryExpressionFilterQueriesTest extends BaseQueriesTest {
 
   private List<List<Object>> getRows(String query, boolean nullHandling, ExpressionDictFilterMode mode,
       @Nullable Integer threshold) {
-    BrokerResponseNative response = getBrokerResponse(query, options(nullHandling, mode, threshold));
+    return getRows(query, options(nullHandling, mode, threshold));
+  }
+
+  private List<List<Object>> getRows(String query, Map<String, String> options) {
+    BrokerResponseNative response = getBrokerResponse(query, options);
     assertTrue(response.getExceptions().isEmpty(), "Query: " + query + ", exceptions: " + response.getExceptions());
     List<List<Object>> rows = new ArrayList<>();
     for (Object[] row : response.getResultTable().getRows()) {
