@@ -170,9 +170,8 @@ public class BenchmarkDictionaryExpressionFilter extends BaseQueriesTest {
     /// A group by on two columns after the filter.
     GROUP_BY("SELECT ENTITY_ID, MONTH, COUNT(*) FROM T WHERE %s" + BITSET_PREDICATE
         + " GROUP BY ENTITY_ID, MONTH LIMIT 100000", true),
-    /// Filter and count on a copy of the bit set without inverted index. Under null handling and without the AND
-    /// restriction push-down, `auto` keeps the per-row path for it, because the scan of the dictionary ids would read
-    /// the whole segment inside the AND.
+    /// Filter and count on a copy of the bit set without inverted index. The scan of the dictionary ids skips the null
+    /// rows itself, so the AND restricts it to the rows of the other filters with or without the push-down.
     COUNT_NO_INDEX("SELECT COUNT(*) FROM T WHERE %s" + BITSET_NO_INDEX_PREDICATE, true),
     /// A string function on a STRING column with 8,000 values.
     SUBSTR("SELECT COUNT(*) FROM T WHERE %s" + CATEGORY_PREDICATE, false),

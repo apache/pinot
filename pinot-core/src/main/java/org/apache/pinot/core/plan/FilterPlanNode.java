@@ -334,9 +334,7 @@ public class FilterPlanNode implements PlanNode {
     BaseFilterOperator filterOperator =
         FilterOperatorUtils.getDictionaryExpressionLeafFilterOperator(_queryContext, predicateEvaluator, dataSource,
             numDocs, mode);
-    if (filterOperator != null) {
-      _predicateEvaluators.add(Pair.of(predicate, predicateEvaluator));
-    }
+    _predicateEvaluators.add(Pair.of(predicate, predicateEvaluator));
     return filterOperator;
   }
 
