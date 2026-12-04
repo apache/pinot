@@ -22,10 +22,12 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.collect.Lists;
 import java.io.File;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.RandomStringUtils;
+import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.plugin.ingestion.batch.common.BaseSegmentPushJobRunner;
 import org.apache.pinot.plugin.ingestion.batch.standalone.SegmentMetadataPushJobRunner;
 import org.apache.pinot.plugin.ingestion.batch.standalone.SegmentTarPushJobRunner;
@@ -55,6 +57,7 @@ import org.testng.annotations.Test;
 /// todo: add test for URI push
 public class SegmentUploadIntegrationTest extends BaseClusterIntegrationTest {
   private static String _tableNameSuffix;
+  private List<String> _originalAllowedSources;
 
   @Override
   protected Map<String, String> getStreamConfigs() {
@@ -91,6 +94,19 @@ public class SegmentUploadIntegrationTest extends BaseClusterIntegrationTest {
       throws IOException {
     _tableNameSuffix = RandomStringUtils.secure().nextAlphabetic(12);
     TestUtils.ensureDirectoriesExistAndEmpty(_tempDir, _segmentDir, _tarDir);
+    ControllerConf controllerConf = _controllerStarter.getConfig();
+    _originalAllowedSources = controllerConf.getProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, List.of());
+    List<String> sourceDirs = new ArrayList<>(_originalAllowedSources);
+    sourceDirs.add(getTableName() + "=" + _tarDir.toURI());
+    controllerConf.setProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, sourceDirs);
+  }
+
+  @AfterMethod(alwaysRun = true)
+  public void restoreAllowedSources() {
+    if (_originalAllowedSources != null) {
+      _controllerStarter.getConfig()
+          .setProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, _originalAllowedSources);
+    }
   }
 
   @BeforeClass

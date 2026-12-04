@@ -18,9 +18,18 @@
  */
 package org.apache.pinot.controller.api.upload;
 
+import java.io.IOException;
+import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import javax.ws.rs.core.Response;
+import org.apache.commons.io.FileUtils;
+import org.apache.pinot.common.utils.URIUtils;
+import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
 import org.apache.pinot.segment.spi.ColumnMetadata;
 import org.apache.pinot.segment.spi.SegmentMetadata;
@@ -48,6 +57,73 @@ public class SegmentValidationUtilsTest {
   private static final String SEGMENT_NAME = "testSegment";
   private static final String PARTITION_COLUMN = "pk";
   private static final int NUM_PARTITIONS = 4;
+
+  @Test
+  public void testLocalMetadataCopySource()
+      throws IOException {
+    Path tempDir = Files.createTempDirectory("metadata-copy-source");
+    try {
+      Path dataDir = Files.createDirectory(tempDir.resolve("deep-store"));
+      Path tableDir = Files.createDirectory(dataDir.resolve(RAW_TABLE_NAME));
+      Path localStage = Files.createFile(tableDir.resolve(SEGMENT_NAME + ".tmp"));
+      Path extraDir = Files.createDirectory(tempDir.resolve("staging,daily"));
+      Path externalStage = Files.createFile(extraDir.resolve("segment+part.tar.gz"));
+      Path otherDir = Files.createDirectory(tempDir.resolve("staging,daily-other"));
+      Path otherStage = Files.createFile(otherDir.resolve("segment.tar.gz"));
+      Path link = Files.createSymbolicLink(tableDir.resolve("link.tar.gz"), otherStage);
+
+      ControllerConf conf = new ControllerConf();
+      String stagingUri = extraDir.toUri().toString().replace(",", "%2C");
+      String tableStagingEntry = RAW_TABLE_NAME + "=" + stagingUri;
+      conf.setProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, tableStagingEntry);
+      List<String> stagingDirs = conf.getSegmentUploadAllowedSources(RAW_TABLE_NAME);
+      assertEquals(conf.getSegmentUploadAllowedSources(RAW_TABLE_NAME.toLowerCase(Locale.ROOT)), List.of());
+
+      String shared = "s3://shared/staging=approved/";
+      conf.setProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, shared + "," + tableStagingEntry);
+      assertEquals(conf.getSegmentUploadAllowedSources(null), List.of(shared));
+      assertEquals(conf.getSegmentUploadAllowedSources(RAW_TABLE_NAME), List.of(shared, stagingUri));
+
+      URI dataUri = URI.create(dataDir.toUri().toString().replaceFirst("/$", ""));
+      assertEquals(SegmentValidationUtils.validateMetadataCopySource(localStage.toUri().toString(), dataUri,
+          RAW_TABLE_NAME, List.of()), URIUtils.getPath(dataUri.toString(), RAW_TABLE_NAME, SEGMENT_NAME + ".tmp"));
+      String externalUri = externalStage.toUri().toString().replace("+", "%2B");
+      assertEquals(SegmentValidationUtils.validateMetadataCopySource(externalUri, dataDir.toUri(),
+          RAW_TABLE_NAME, stagingDirs),
+          externalStage.toRealPath().toUri().toString().replace("+", "%2B"));
+      Files.delete(localStage);
+      assertEquals(SegmentValidationUtils.validateMetadataCopySource(localStage.toUri().toString(), dataUri,
+          RAW_TABLE_NAME, List.of()), URIUtils.getPath(dataUri.toString(), RAW_TABLE_NAME, SEGMENT_NAME + ".tmp"));
+      for (Path rejected : List.of(otherStage, link, tableDir)) {
+        ControllerApplicationException exception = expectThrows(ControllerApplicationException.class,
+            () -> SegmentValidationUtils.validateMetadataCopySource(rejected.toUri().toString(), dataDir.toUri(),
+                RAW_TABLE_NAME, stagingDirs));
+        assertEquals(exception.getResponse().getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
+      }
+    } finally {
+      FileUtils.deleteDirectory(tempDir.toFile());
+    }
+  }
+
+  @Test
+  public void testRemoteMetadataCopySource() {
+    URI dataDir = URI.create("gs://deep-store/segments");
+    List<String> stagingDirs = List.of("gs://deep-store/jobs");
+    String source = "gs://deep-store/jobs/run/part.tar.gz";
+    assertEquals(SegmentValidationUtils.validateMetadataCopySource(source, dataDir, RAW_TABLE_NAME,
+        stagingDirs), source);
+    for (String rejected : List.of("gs://other-bucket/jobs/run/part.tar.gz",
+        "gs://deep-store/jobs-other/run/part.tar.gz", "gs://deep-store/jobs/%2e%2e/part.tar.gz")) {
+      assertThrows(ControllerApplicationException.class,
+          () -> SegmentValidationUtils.validateMetadataCopySource(rejected, dataDir, RAW_TABLE_NAME,
+              stagingDirs));
+    }
+    URI azureData = URI.create("abfss://deep@account.example/segments");
+    String azureStage = "abfss://stage@account.example/jobs";
+    assertThrows(ControllerApplicationException.class,
+        () -> SegmentValidationUtils.validateMetadataCopySource(azureStage + "/part.tar.gz", azureData,
+            RAW_TABLE_NAME, List.of(azureStage)));
+  }
 
   @Test
   public void testValidateUpsertSegmentPartitionMetadataAcceptsSinglePartitionId() {

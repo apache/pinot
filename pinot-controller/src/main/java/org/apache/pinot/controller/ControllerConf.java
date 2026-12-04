@@ -401,6 +401,11 @@ public class ControllerConf extends PinotConfiguration {
   /// Positive path-work budget shared by all archive extractions in a single segment upload request.
   public static final String SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_WORK =
       "controller.segment.upload.archive.max.path.work";
+  /// Comma-separated trusted source directories for segment uploads. Use rawTableName=directoryURI to scope a
+  /// directory to one table, or directoryURI for a staging area shared by all authorized uploaders.
+  /// Match the stored raw table name exactly, including case, even when table lookup is case-insensitive.
+  /// Percent-encode commas in directory URI paths as %2C.
+  public static final String SEGMENT_UPLOAD_ALLOWED_SOURCES = "controller.segment.upload.allowedSources";
   public static final String REALTIME_SEGMENT_METADATA_COMMIT_NUMLOCKS =
       "controller.realtime.segment.metadata.commit.numLocks";
   public static final String ENABLE_STORAGE_QUOTA_CHECK = "controller.enable.storage.quota.check";
@@ -1354,6 +1359,30 @@ public class ControllerConf extends PinotConfiguration {
 
   public void setSegmentUploadTimeoutInMillis(long segmentUploadTimeoutInMillis) {
     setProperty(SEGMENT_UPLOAD_TIMEOUT_IN_MILLIS, segmentUploadTimeoutInMillis);
+  }
+
+  public List<String> getSegmentUploadAllowedSources(@Nullable String rawTableName) {
+    List<String> allowed = new ArrayList<>();
+    for (String value : getProperty(SEGMENT_UPLOAD_ALLOWED_SOURCES, List.of())) {
+      for (String entry : StringUtils.split(value, ',')) {
+        addSegmentUploadAllowedSource(entry.trim(), rawTableName, allowed);
+      }
+    }
+    return allowed;
+  }
+
+  private static void addSegmentUploadAllowedSource(String entry, @Nullable String rawTableName,
+      List<String> allowed) {
+    if (!entry.isEmpty()) {
+      // An equals sign after the URI scheme is part of the URI, not a table selector.
+      int selector = entry.indexOf('=');
+      int scheme = entry.indexOf(':');
+      if (selector < 0 || (scheme >= 0 && scheme < selector)) {
+        allowed.add(entry);
+      } else if (rawTableName != null && entry.substring(0, selector).equals(rawTableName)) {
+        allowed.add(entry.substring(selector + 1));
+      }
+    }
   }
 
   public int getRealtimeSegmentMetadataCommitNumLocks() {
