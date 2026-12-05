@@ -47,6 +47,7 @@ import org.apache.pinot.segment.local.data.manager.SegmentDataManager;
 import org.apache.pinot.segment.local.data.manager.TableDataManager;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.SegmentContext;
+import org.apache.pinot.spi.config.table.QueryConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.exception.BadQueryRequestException;
@@ -101,6 +102,7 @@ public class LogicalTableExecutionInfo implements TableExecutionInfo {
       return;
     }
     String logicalPolicy = queryOptions.get(RlsUtils.LOGICAL_TABLE_RLS_FILTER_KEY);
+    boolean disableLogicalGroovy = queryOptions.containsKey(RlsUtils.LOGICAL_TABLE_RLS_DISABLE_GROOVY_KEY);
     Expression logicalFilter = null;
     Map<IndexSegment, SegmentRowFilter> rowFilters = new IdentityHashMap<>();
     for (SingleTableExecutionInfo tableExecutionInfo : _tableExecutionInfos) {
@@ -113,13 +115,20 @@ public class LogicalTableExecutionInfo implements TableExecutionInfo {
       SegmentRowFilter rowFilter;
       try {
         Pair<TableConfig, Schema> tableConfigAndSchema = tableDataManager.getCachedTableConfigAndSchema();
+        TableConfig tableConfig = tableConfigAndSchema.getLeft();
         Schema schema = tableConfigAndSchema.getRight();
+        QueryConfig queryConfig = tableConfig.getQueryConfig();
+        boolean disableGroovy =
+            disableLogicalGroovy || (queryConfig != null && Boolean.TRUE.equals(queryConfig.getDisableGroovy()));
         Expression expression = policy != null
-            ? compileBackingTableRowFilter(policy, tableConfigAndSchema.getLeft(), schema)
+            ? compileBackingTableRowFilter(policy, tableConfig, schema, disableGroovy)
             : null;
         if (logicalPolicy != null) {
           if (logicalFilter == null) {
             logicalFilter = RlsFiltersRewriter.compileRowFilter(logicalPolicy);
+          }
+          if (disableGroovy) {
+            RlsFiltersRewriter.rejectGroovyInRowFilter(logicalFilter);
           }
           // Apply the logical policy as written, after the backing table's overrides.
           Expression perTableLogicalFilter = logicalFilter.deepCopy();
@@ -142,8 +151,13 @@ public class LogicalTableExecutionInfo implements TableExecutionInfo {
     }
   }
 
-  private static Expression compileBackingTableRowFilter(String policy, TableConfig tableConfig, Schema schema) {
-    Expression expression = QUERY_OPTIMIZER.optimizeFilter(RlsFiltersRewriter.compileRowFilter(policy), schema);
+  private static Expression compileBackingTableRowFilter(String policy, TableConfig tableConfig, Schema schema,
+      boolean disableGroovy) {
+    Expression expression = RlsFiltersRewriter.compileRowFilter(policy);
+    if (disableGroovy) {
+      RlsFiltersRewriter.rejectGroovyInRowFilter(expression);
+    }
+    expression = QUERY_OPTIMIZER.optimizeFilter(expression, schema);
     Map<Expression, Expression> overrides = ServerQueryExecutorV1Impl.getRowFilterExpressionOverrideMap(tableConfig);
     if (overrides == null) {
       return expression;
@@ -151,6 +165,9 @@ public class LogicalTableExecutionInfo implements TableExecutionInfo {
     expression = QueryOptimizer.applyExpressionOverrideToFilterOperands(expression, overrides);
     if (RequestUtils.containsCrossTableFunction(expression)) {
       throw new IllegalArgumentException("Cross-table functions are not supported in row filters");
+    }
+    if (disableGroovy) {
+      RlsFiltersRewriter.rejectGroovyInRowFilter(expression);
     }
     return QUERY_OPTIMIZER.optimizeFilter(expression, schema);
   }
