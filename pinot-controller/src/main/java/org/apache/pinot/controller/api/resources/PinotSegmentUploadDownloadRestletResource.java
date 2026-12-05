@@ -511,6 +511,8 @@ public class PinotSegmentUploadDownloadRestletResource {
     File tempTarFile = null;
     File tempSegmentDir = null;
     try {
+      ResourceUtils.checkMaterializedViewWrite(realtimeTableName, headers, _pinotHelixResourceManager,
+          _accessControlFactory, LOGGER);
       ControllerFilePathProvider provider = ControllerFilePathProvider.getInstance();
       String tempFileName = TMP_DIR_PREFIX + UUID.randomUUID();
       tempTarFile = new File(provider.getFileUploadTempDir(), tempFileName);
