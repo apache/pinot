@@ -20,8 +20,18 @@ package org.apache.pinot.controller.api.resources;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.InputStream;
+import java.net.URI;
+import java.util.ConcurrentModificationException;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.commons.lang3.tuple.ImmutablePair;
+import org.apache.pinot.common.metadata.ZKMetadataProvider;
+import org.apache.pinot.common.metrics.ControllerMetrics;
+import org.apache.pinot.common.utils.SimpleHttpResponse;
+import org.apache.pinot.common.utils.http.HttpClient;
+import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
 import org.apache.pinot.controller.helix.core.WatermarkInductionResult;
@@ -31,6 +41,7 @@ import org.apache.pinot.spi.config.table.TableConfigValidator;
 import org.apache.pinot.spi.config.table.TableConfigValidatorRegistry;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.FieldSpec;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.exception.ConfigValidationException;
 import org.apache.pinot.spi.stream.LongMsgOffset;
@@ -38,15 +49,141 @@ import org.apache.pinot.spi.stream.StreamConfig;
 import org.apache.pinot.spi.stream.StreamMetadata;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.ArgumentMatchers.same;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 
 public class PinotTableRestletResourceTest {
+
+  @Test
+  public void testTableUpdateRejectsMetadataChangedDuringValidation()
+      throws Exception {
+    String tableName = "concurrentMigration";
+    String tableNameWithType = tableName + "_OFFLINE";
+    TableConfig table = new TableConfigBuilder(TableType.OFFLINE).setTableName(tableName).build();
+    Schema schema = new Schema.SchemaBuilder().setSchemaName(tableName)
+        .addSingleValueDimension("raw", DataType.STRING).build();
+    PinotHelixResourceManager manager = mock(PinotHelixResourceManager.class);
+    when(manager.hasTable(tableNameWithType)).thenReturn(true);
+    PinotTableRestletResource resource = new PinotTableRestletResource();
+    resource._pinotHelixResourceManager = manager;
+    resource._controllerConf = new ControllerConf();
+    resource._controllerMetrics = mock(ControllerMetrics.class);
+    AtomicInteger schemaVersion = new AtomicInteger(3);
+    AtomicInteger tableVersion = new AtomicInteger(5);
+    AtomicBoolean prepared = new AtomicBoolean();
+    doAnswer(invocation -> {
+      prepared.set(true);
+      return null;
+    }).when(manager).prepareTableConfigUpdate(tableNameWithType);
+    doThrow(new ConcurrentModificationException("Table or schema changed during validation"))
+        .when(manager).updateTableConfig(any(TableConfig.class), eq(false), eq(5), eq(3), eq(0));
+    try (MockedStatic<ZKMetadataProvider> metadata = mockStatic(ZKMetadataProvider.class);
+        MockedStatic<TableConfigValidationUtils> validation = mockStatic(TableConfigValidationUtils.class)) {
+      metadata.when(() -> ZKMetadataProvider.getSchemaWithVersion(null, tableName))
+          .thenAnswer(invocation -> {
+            assertTrue(prepared.get(), "Promotion must precede validation snapshots");
+            return ImmutablePair.of(schema, schemaVersion.get());
+          });
+      metadata.when(() -> ZKMetadataProvider.getTableConfigForUpdate(null, tableNameWithType))
+          .thenAnswer(invocation -> {
+            assertTrue(prepared.get(), "Promotion must precede validation snapshots");
+            return ImmutablePair.of(table, tableVersion.get());
+          });
+      validation.when(() -> TableConfigValidationUtils.validateTableConfig(any(TableConfig.class), same(schema),
+          isNull(), same(manager), same(resource._controllerConf), isNull(), same(table))).thenAnswer(invocation -> {
+            // A migration commits after the REST request captured the metadata used for validation.
+            schemaVersion.incrementAndGet();
+            tableVersion.incrementAndGet();
+            return null;
+          });
+
+      ControllerApplicationException failure = expectThrows(ControllerApplicationException.class,
+          () -> resource.updateTableConfig(tableName, null, false, null, table.toJsonString()));
+
+      assertEquals(failure.getResponse().getStatus(), 409);
+      assertEquals(schemaVersion.get(), 4);
+      assertEquals(tableVersion.get(), 6);
+      verify(manager).updateTableConfig(any(TableConfig.class), eq(false), eq(5), eq(3), eq(0));
+      metadata.verify(() -> ZKMetadataProvider.getSchemaWithVersion(null, tableName));
+      metadata.verify(() -> ZKMetadataProvider.getTableConfigForUpdate(null, tableNameWithType));
+    }
+  }
+
+  @DataProvider
+  public Object[][] changedSchema() {
+    return new Object[][]{{true}, {false}};
+  }
+
+  @Test(dataProvider = "changedSchema")
+  public void testCopyTableUsesValidatedSchemaAndWatermarks(boolean changedSchema)
+      throws Exception {
+    Schema schema = new Schema.SchemaBuilder().setSchemaName("events").addSingleValueDimension("raw", DataType.BOOLEAN)
+        .build();
+    Schema storedSchema = changedSchema
+        ? new Schema.SchemaBuilder().setSchemaName("events").addSingleValueDimension("raw", DataType.STRING).build()
+        : schema;
+    TableConfig table = new TableConfigBuilder(TableType.REALTIME).setTableName("events").setStreamConfigs(
+        Map.of("streamType", "kafka", "stream.kafka.topic.name", "events", "stream.kafka.decoder.class.name",
+            "decoder")).build();
+    CopyTablePayload payload = new CopyTablePayload("http://source:9000", null, "broker", "server", null);
+    HttpClient client = mock(HttpClient.class);
+    when(client.sendGetRequest(any(URI.class), isNull())).thenReturn(
+        new SimpleHttpResponse(200, schema.toSingleLineJsonString()),
+        new SimpleHttpResponse(200, JsonUtils.objectToString(Map.of("REALTIME", table))),
+        new SimpleHttpResponse(200, "{\"watermarks\":[{\"partitionGroupId\":0,\"sequenceNumber\":2,\"offset\":10}]}"));
+    PinotTableRestletResource resource = new PinotTableRestletResource();
+    PinotHelixResourceManager manager = mock(PinotHelixResourceManager.class);
+    when(manager.getConfigMigrationGeneration("events")).thenReturn(7);
+    resource._pinotHelixResourceManager = manager;
+    doAnswer(invocation -> {
+      invocation.<Schema>getArgument(0).updateBooleanFieldsIfNeeded(storedSchema);
+      return null;
+    }).when(manager).addSchema(any(Schema.class), eq(true), eq(false));
+    PinotLLCRealtimeSegmentManager segmentManager = mock(PinotLLCRealtimeSegmentManager.class);
+    when(manager.getRealtimeSegmentManager()).thenReturn(segmentManager);
+    when(segmentManager.getPartitionCountMap(anyList())).thenReturn(Map.of(0, 1));
+    try (MockedStatic<HttpClient> http = mockStatic(HttpClient.class, CALLS_REAL_METHODS);
+        MockedStatic<TableConfigValidationUtils> validation = mockStatic(TableConfigValidationUtils.class);
+        MockedStatic<ZKMetadataProvider> metadata = mockStatic(ZKMetadataProvider.class)) {
+      http.when(HttpClient::getInstance).thenReturn(client);
+      validation.when(() -> TableConfigValidationUtils.getValidatedSchemaVersion(any(), any())).thenCallRealMethod();
+      metadata.when(() -> ZKMetadataProvider.getSchemaWithVersion(null, "events"))
+          .thenReturn(ImmutablePair.of(storedSchema, 3));
+
+      if (changedSchema) {
+        ControllerApplicationException failure = expectThrows(ControllerApplicationException.class,
+            () -> resource.copyTable("events", JsonUtils.objectToString(payload), false, false, null));
+        assertEquals(failure.getResponse().getStatus(), 409);
+        verify(manager, never()).addTable(any(TableConfig.class), anyList(), anyInt(), anyInt());
+      } else {
+        resource.copyTable("events", JsonUtils.objectToString(payload), false, false, null);
+        verify(manager).addTable(any(TableConfig.class), argThat(streams -> streams.size() == 1
+            && streams.get(0).getPartitionGroupMetadataList().get(0).getSequenceNumber() == 2), eq(3), eq(7));
+      }
+    }
+  }
 
   @Test
   public void testTweakRealtimeTableConfig() throws Exception {

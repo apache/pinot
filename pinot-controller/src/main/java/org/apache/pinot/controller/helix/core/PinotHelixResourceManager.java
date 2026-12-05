@@ -19,6 +19,7 @@
 package org.apache.pinot.controller.helix.core;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.cache.CacheBuilder;
@@ -38,6 +39,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.ConcurrentModificationException;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -141,6 +143,8 @@ import org.apache.pinot.common.utils.LogicalTableConfigUtils;
 import org.apache.pinot.common.utils.ZkStarter;
 import org.apache.pinot.common.utils.config.AccessControlUserConfigUtils;
 import org.apache.pinot.common.utils.config.InstanceUtils;
+import org.apache.pinot.common.utils.config.SchemaSerDeUtils;
+import org.apache.pinot.common.utils.config.TableConfigSerDeUtils;
 import org.apache.pinot.common.utils.config.TagNameUtils;
 import org.apache.pinot.common.utils.config.TierConfigUtils;
 import org.apache.pinot.common.utils.helix.HelixHelper;
@@ -177,13 +181,16 @@ import org.apache.pinot.materializedview.metadata.MaterializedViewDefinitionMeta
 import org.apache.pinot.materializedview.metadata.MaterializedViewDefinitionMetadataBuilder;
 import org.apache.pinot.materializedview.metadata.MaterializedViewDefinitionMetadataUtils;
 import org.apache.pinot.materializedview.metadata.MaterializedViewRuntimeMetadataUtils;
+import org.apache.pinot.segment.local.utils.SchemaUtils;
 import org.apache.pinot.segment.local.utils.TableConfigUtils;
 import org.apache.pinot.segment.spi.SegmentMetadata;
 import org.apache.pinot.spi.auth.AuthProvider;
+import org.apache.pinot.spi.config.ConfigUtils;
 import org.apache.pinot.spi.config.DatabaseConfig;
 import org.apache.pinot.spi.config.instance.Instance;
 import org.apache.pinot.spi.config.instance.InstanceConfigValidatorRegistry;
 import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableConfigValidatorRegistry;
 import org.apache.pinot.spi.config.table.TableStatsHumanReadable;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.config.table.TagOverrideConfig;
@@ -211,6 +218,7 @@ import org.apache.pinot.spi.utils.CommonConstants.Helix.StateModel.SegmentStateM
 import org.apache.pinot.spi.utils.IngestionConfigUtils;
 import org.apache.pinot.spi.utils.InstanceTypeUtils;
 import org.apache.pinot.spi.utils.JsonUtils;
+import org.apache.pinot.spi.utils.TableConfigDecoratorRegistry;
 import org.apache.pinot.spi.utils.TimeUtils;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.spi.utils.retry.RetryPolicies;
@@ -230,6 +238,7 @@ public class PinotHelixResourceManager {
   private static final int MAX_SEGMENT_ZK_METADATA_REMOVAL_ATTEMPTS = 5;
   public static final String APPEND = "APPEND";
   private static final int DEFAULT_LINEAGE_UPDATER_LOCKERS_SIZE = 500;
+  private static final String MIGRATION_GENERATION_ROOT = "/CONFIGS/CONFIG_MIGRATION_GENERATION";
   private static final String API_REQUEST_ID_PREFIX = "api-";
 
   private enum LineageUpdateType {
@@ -1760,6 +1769,125 @@ public class PinotHelixResourceManager {
     }
   }
 
+  /// Updates an existing schema with optimistic concurrency and refreshes its servers only after a successful write.
+  /// Returns false for an unchanged schema, a stale version, a deleted schema, or a rejected persistence operation.
+  public boolean updateSchema(Schema schema, int expectedVersion, int expectedGeneration)
+      throws SchemaBackwardIncompatibleException, KeeperException {
+    Schema oldSchema = getSchemaForVersionedUpdate(schema.getSchemaName(), expectedVersion);
+    if (oldSchema == null) {
+      return false;
+    }
+    schema.validate();
+    if (!validateSchemaUpdate(schema, oldSchema, false)) {
+      return false;
+    }
+    try {
+      versionedConfigWrite(schema.getSchemaName(), expectedGeneration, false)
+          .set(ZKMetadataProvider.constructPropertyStorePathForSchema(schema.getSchemaName()),
+              SchemaSerDeUtils.toZNRecord(schema), expectedVersion).execute();
+    } catch (KeeperException.BadVersionException | KeeperException.NoNodeException
+        | KeeperException.NodeExistsException e) {
+      return false;
+    }
+    refreshTablesUsingSchema(schema.getSchemaName());
+    return true;
+  }
+
+  /// Finds every stored physical table sharing a schema, including configs that cannot currently be read or decorated.
+  /// Migration must validate all of these records before removing shared schema transforms.
+  public List<String> getTableNamesForSchemaMigration(String schemaName)
+      throws TableNotFoundException {
+    List<String> tableNames = new ArrayList<>(2);
+    for (TableType tableType : List.of(TableType.OFFLINE, TableType.REALTIME)) {
+      String tableName = TableNameBuilder.forType(tableType).tableNameWithType(schemaName);
+      if (ZKMetadataProvider.isTableConfigExists(_propertyStore, tableName)) {
+        tableNames.add(tableName);
+      }
+    }
+    if (tableNames.isEmpty()) {
+      throw new TableNotFoundException("Table '" + schemaName + "' not found.");
+    }
+    return tableNames;
+  }
+
+  /// Atomically updates affected table configs before removing their shared schema's legacy transforms.
+  /// Every table version is checked, including tables whose existing overrides require no config change.
+  /// Stale/deleted records leave all definitions unchanged, and refreshes are sent only after the transaction succeeds.
+  public boolean updateSchemaAndTableConfigs(Schema schema, int expectedSchemaVersion,
+      Map<String, Pair<TableConfig, Integer>> tableConfigs, int expectedGeneration)
+      throws SchemaBackwardIncompatibleException, TableConfigBackwardIncompatibleException, TableNotFoundException,
+      IOException, KeeperException {
+    Schema oldSchema = getSchemaForVersionedUpdate(schema.getSchemaName(), expectedSchemaVersion);
+    if (oldSchema == null || !validateSchemaUpdate(schema, oldSchema, false)) {
+      return false;
+    }
+    ZkMultiWriteBuilder transaction = versionedConfigWrite(schema.getSchemaName(), expectedGeneration, false);
+    List<TableConfig> effectiveConfigs = new ArrayList<>(tableConfigs.size());
+    List<String> changedTables = new ArrayList<>(tableConfigs.size());
+    for (Map.Entry<String, Pair<TableConfig, Integer>> entry : tableConfigs.entrySet()) {
+      String tableName = entry.getKey();
+      TableConfig rawConfig = entry.getValue().getLeft();
+      int expectedVersion = entry.getValue().getRight();
+      Preconditions.checkArgument(expectedVersion >= 0 && tableName.equals(rawConfig.getTableName())
+              && schema.getSchemaName().equals(TableNameBuilder.extractRawTableName(tableName)),
+          "Expected a versioned physical table using schema: %s", schema.getSchemaName());
+      Pair<TableConfig, Integer> original =
+          ZKMetadataProvider.getTableConfigWithVersion(_propertyStore, tableName, false, false);
+      if (original == null || original.getRight() != expectedVersion) {
+        return false;
+      }
+      TableConfig effective = TableConfigDecoratorRegistry.applyDecorator(
+          ConfigUtils.applyConfigWithEnvVariablesAndSystemProperties(rawConfig));
+      TableConfig existingEffective = TableConfigDecoratorRegistry.applyDecorator(
+          ConfigUtils.applyConfigWithEnvVariablesAndSystemProperties(original.getLeft()));
+      TableConfigUtils.validate(effective, schema, null, existingEffective);
+      TableConfigValidatorRegistry.validate(effective, schema);
+      validateExistingTableConfig(rawConfig, effective, expectedVersion, false, true);
+      effectiveConfigs.add(effective);
+      String path = ZKMetadataProvider.constructPropertyStorePathForResourceConfig(tableName);
+      transaction.check(path, expectedVersion);
+      if (!JsonUtils.objectToJsonNode(rawConfig).equals(JsonUtils.objectToJsonNode(original.getLeft()))) {
+        transaction.set(path, TableConfigSerDeUtils.toZNRecord(rawConfig), expectedVersion);
+        changedTables.add(tableName);
+      }
+    }
+    SchemaUtils.validate(schema, effectiveConfigs, false, oldSchema);
+    if (!new HashSet<>(getTableNamesForSchemaMigration(schema.getSchemaName())).equals(tableConfigs.keySet())) {
+      return false;
+    }
+    transaction.set(ZKMetadataProvider.constructPropertyStorePathForSchema(schema.getSchemaName()),
+        SchemaSerDeUtils.toZNRecord(schema), expectedSchemaVersion);
+    try {
+      transaction.execute();
+    } catch (KeeperException.BadVersionException | KeeperException.NoNodeException
+        | KeeperException.NodeExistsException e) {
+      return false;
+    }
+    for (String tableName : changedTables) {
+      sendTableConfigRefreshMessage(tableName);
+    }
+    refreshTablesUsingSchema(schema.getSchemaName());
+    return true;
+  }
+
+  @Nullable
+  private Schema getSchemaForVersionedUpdate(String schemaName, int expectedVersion) {
+    Preconditions.checkArgument(expectedVersion >= 0, "Expected schema version must be nonnegative");
+    Pair<Schema, Integer> schemaAndVersion =
+        ZKMetadataProvider.getSchemaWithVersion(_propertyStore, schemaName);
+    if (schemaAndVersion == null || schemaAndVersion.getRight() != expectedVersion) {
+      return null;
+    }
+    Stat stat = new Stat();
+    ZNRecord stored = _propertyStore.get(ZKMetadataProvider.constructPropertyStorePathForSchema(schemaName),
+        stat, AccessOption.PERSISTENT);
+    if (stored == null || stat.getVersion() != expectedVersion
+        || !preservesStoredRecord(stored, SchemaSerDeUtils.toZNRecord(schemaAndVersion.getLeft()))) {
+      return null;
+    }
+    return schemaAndVersion.getLeft();
+  }
+
   /// Reloads all segments of the tables using the given schema. Logical table schemas are skipped because no
   /// segments are backed by them.
   private void reloadTablesUsingSchema(String schemaName)
@@ -1798,11 +1926,19 @@ public class PinotHelixResourceManager {
   /// backward-compatible with the existing schema.
   private void updateSchema(Schema schema, Schema oldSchema, boolean forceTableSchemaUpdate)
       throws SchemaBackwardIncompatibleException {
+    if (validateSchemaUpdate(schema, oldSchema, forceTableSchemaUpdate)) {
+      ZKMetadataProvider.setSchema(_propertyStore, schema);
+      LOGGER.info("Updated schema: {}", schema.getSchemaName());
+    }
+  }
+
+  private boolean validateSchemaUpdate(Schema schema, Schema oldSchema, boolean forceTableSchemaUpdate)
+      throws SchemaBackwardIncompatibleException {
     String schemaName = schema.getSchemaName();
     schema.updateBooleanFieldsIfNeeded(oldSchema);
     if (schema.equals(oldSchema)) {
       LOGGER.info("New schema: {} is the same as the existing schema, not updating it", schemaName);
-      return;
+      return false;
     }
 
     boolean isBackwardCompatible = schema.isBackwardCompatibleWith(oldSchema);
@@ -1875,21 +2011,36 @@ public class PinotHelixResourceManager {
         throw new SchemaBackwardIncompatibleException(errorMsg.toString());
       }
     }
-    ZKMetadataProvider.setSchema(_propertyStore, schema);
-    LOGGER.info("Updated schema: {}", schemaName);
+    return true;
   }
 
   /// Deletes the given schema. Returns `true` when schema exists, `false` when schema does not exist.
   public boolean deleteSchema(String schemaName) {
     LOGGER.info("Deleting schema: {}", schemaName);
     String propertyStorePath = ZKMetadataProvider.constructPropertyStorePathForSchema(schemaName);
-    if (_propertyStore.exists(propertyStorePath, AccessOption.PERSISTENT)) {
-      _propertyStore.remove(propertyStorePath, AccessOption.PERSISTENT);
-      LOGGER.info("Deleted schema: {}", schemaName);
-      return true;
-    } else {
+    if (!_propertyStore.exists(propertyStorePath, AccessOption.PERSISTENT)) {
       return false;
     }
+    // Delete both copies when the schema was promoted from the legacy root. Advancing the generation in
+    // the same transaction fences migration snapshots even if a subsequent create resets the schema version.
+    promoteFallbackRecord(propertyStorePath);
+    String currentRoot = PropertyPathBuilder.propertyStore(_helixClusterName);
+    String fallbackPath = "/" + _helixClusterName + "/HELIX_PROPERTYSTORE" + propertyStorePath;
+    ZkMultiWriteBuilder transaction = new ZkMultiWriteBuilder(getOrBuildMultiWriteZkClient(), "");
+    if (_helixDataAccessor.getBaseDataAccessor().exists(fallbackPath, AccessOption.PERSISTENT)) {
+      transaction.delete(fallbackPath);
+    }
+    String generationPath = prepareConfigMigrationGeneration(schemaName);
+    try {
+      transaction.set(currentRoot + generationPath, new ZNRecord(schemaName))
+          .delete(currentRoot + propertyStorePath).execute();
+    } catch (KeeperException.NoNodeException e) {
+      return false;
+    } catch (KeeperException e) {
+      throw new IllegalStateException("Failed to delete schema: " + schemaName, e);
+    }
+    LOGGER.info("Deleted schema: {}", schemaName);
+    return true;
   }
 
   @Nullable
@@ -2009,6 +2160,22 @@ public class PinotHelixResourceManager {
   /// @throws TableAlreadyExistsException if the table already exists
   public void addTable(TableConfig tableConfig, List<StreamMetadata> streamMetadataList)
       throws IOException {
+    prepareTableConfigUpdate(tableConfig.getTableName());
+    String schemaName = TableNameBuilder.extractRawTableName(tableConfig.getTableName());
+    int generation = getConfigMigrationGeneration(schemaName);
+    Pair<Schema, Integer> schemaAndVersion = ZKMetadataProvider.getSchemaWithVersion(_propertyStore, schemaName);
+    if (schemaAndVersion == null || schemaAndVersion.getLeft() == null) {
+      throw new InvalidTableConfigException("No readable schema defined for table: " + tableConfig.getTableName());
+    }
+    addTable(tableConfig, streamMetadataList, schemaAndVersion.getRight(), generation);
+  }
+
+  /// Creates a table only while the schema used to validate its candidate remains current.
+  /// After [#prepareTableConfigUpdate(String)], capture the generation first, then the schema version.
+  public void addTable(TableConfig tableConfig, List<StreamMetadata> streamMetadataList, int expectedSchemaVersion,
+      int expectedGeneration)
+      throws IOException {
+    Preconditions.checkArgument(expectedSchemaVersion >= 0, "Expected schema version must be nonnegative");
     String tableNameWithType = tableConfig.getTableName();
     LOGGER.info("Adding table {}: Start", tableNameWithType);
     if (streamMetadataList != null && !streamMetadataList.isEmpty()) {
@@ -2044,18 +2211,12 @@ public class PinotHelixResourceManager {
     IdealState idealState =
         PinotTableIdealStateBuilder.buildEmptyIdealStateFor(tableNameWithType, tableConfig.getReplication());
     TableType tableType = tableConfig.getTableType();
-    // Ensure that table is not created if schema is not present
-    if (ZKMetadataProvider.getSchema(_propertyStore, rawTableName) == null) {
-      throw new InvalidTableConfigException("No schema defined for table: " + tableNameWithType);
-    }
     Preconditions.checkState(tableType == TableType.OFFLINE || tableType == TableType.REALTIME,
         "Invalid table type: %s", tableType);
 
     // Add table config
     LOGGER.info("Adding table {}: Creating table config in the property store", tableNameWithType);
-    if (!ZKMetadataProvider.createTableConfig(_propertyStore, tableConfig)) {
-      throw new RuntimeException("Failed to create table config for table: " + tableNameWithType);
-    }
+    createTableConfigWithSchemaVersion(tableConfig, expectedSchemaVersion, expectedGeneration);
 
     try {
       // Read table config from ZK to ensure we get consistent view across all APIs (e.g. environment variables applied,
@@ -2101,6 +2262,113 @@ public class PinotHelixResourceManager {
     persistMaterializedViewDefinitionMetadataBestEffort(tableConfig);
     notifyMaterializedViewConsistencyManagerForTableCreate(tableConfig);
     LOGGER.info("Adding table {}: Successfully added table", tableNameWithType);
+  }
+
+  /// Physical-table creation and schema deletion advance this persistent znode in the same transaction.
+  /// Capture its version before taking migration snapshots to detect replacements and new hybrid siblings.
+  /// A missing node means the tables predate this fence.
+  public int getConfigMigrationGeneration(String schemaName) {
+    Stat stat = _propertyStore.getStat(MIGRATION_GENERATION_ROOT + "/" + schemaName, AccessOption.PERSISTENT);
+    return stat != null ? stat.getVersion() : -1;
+  }
+
+  /// Checks the generation captured before validation, advancing it on a physical table creation.
+  private ZkMultiWriteBuilder versionedConfigWrite(String schemaName, int expectedGeneration, boolean advance) {
+    Preconditions.checkArgument(expectedGeneration >= -1, "Expected generation must be -1 or nonnegative");
+    ZkMultiWriteBuilder transaction = multiWriteZK();
+    String path = MIGRATION_GENERATION_ROOT + "/" + schemaName;
+    if (expectedGeneration >= 0) {
+      return advance
+          ? transaction.set(path, new ZNRecord(schemaName), expectedGeneration)
+          : transaction.check(path, expectedGeneration);
+    }
+    if (!_propertyStore.exists(MIGRATION_GENERATION_ROOT, AccessOption.PERSISTENT)) {
+      _propertyStore.create(MIGRATION_GENERATION_ROOT, new ZNRecord("CONFIG_MIGRATION_GENERATION"),
+          AccessOption.PERSISTENT);
+    }
+    transaction.create(path, new ZNRecord(schemaName));
+    // ZooKeeper has no check-absent operation. A create followed by a delete asserts absence atomically.
+    return advance ? transaction : transaction.delete(path, 0);
+  }
+
+  private String prepareConfigMigrationGeneration(String schemaName) {
+    String path = MIGRATION_GENERATION_ROOT + "/" + schemaName;
+    if (!_propertyStore.exists(path, AccessOption.PERSISTENT)) {
+      // Concurrent writers can initialize this record. Each write transaction advances its current version.
+      _propertyStore.create(path, new ZNRecord(schemaName), AccessOption.PERSISTENT);
+    }
+    return path;
+  }
+
+  /// Fences schema cleanup against new physical tables without including the schema payload in the transaction.
+  @VisibleForTesting
+  void createTableConfigWithSchemaVersion(TableConfig tableConfig)
+      throws IOException {
+    createTableConfigWithSchemaVersion(tableConfig, -1,
+        getConfigMigrationGeneration(TableNameBuilder.extractRawTableName(tableConfig.getTableName())));
+  }
+
+  private void createTableConfigWithSchemaVersion(TableConfig tableConfig, int expectedSchemaVersion,
+      int expectedGeneration)
+      throws IOException {
+    String tableName = tableConfig.getTableName();
+    String schemaName = TableNameBuilder.extractRawTableName(tableName);
+    String schemaPath = ZKMetadataProvider.constructPropertyStorePathForSchema(schemaName);
+    String tablePath = ZKMetadataProvider.constructPropertyStorePathForResourceConfig(tableName);
+    String tableParent = tablePath.substring(0, tablePath.lastIndexOf('/'));
+    for (int attempt = 0; attempt < 3; attempt++) {
+      Stat stat = new Stat();
+      ZNRecord schemaRecord = _propertyStore.get(schemaPath, stat, AccessOption.PERSISTENT);
+      if (schemaRecord == null) {
+        throw new InvalidTableConfigException("No schema defined for table: " + tableName);
+      }
+      if (expectedSchemaVersion >= 0 && stat.getVersion() != expectedSchemaVersion) {
+        throw new ConcurrentModificationException("Schema changed while creating table: " + tableName
+            + "; retry the request with the current definitions");
+      }
+      try {
+        Preconditions.checkNotNull(SchemaSerDeUtils.fromZNRecord(schemaRecord));
+      } catch (Exception e) {
+        throw new InvalidTableConfigException("Invalid schema defined for table: " + tableName, e);
+      }
+      // create() targets the current root, while exists() can find only a legacy fallback parent.
+      _propertyStore.create(tableParent, new ZNRecord("TABLE"), AccessOption.PERSISTENT);
+      try {
+        versionedConfigWrite(schemaName, expectedGeneration, true).check(schemaPath, stat.getVersion())
+            .create(tablePath, TableConfigSerDeUtils.toZNRecord(tableConfig)).execute();
+        return;
+      } catch (KeeperException.BadVersionException e) {
+        if (expectedSchemaVersion >= 0) {
+          throw new ConcurrentModificationException("Schema changed while creating table: " + tableName
+              + "; retry the request with the current definitions", e);
+        }
+        if (attempt == 2) {
+          throw new IOException("Schema changed while creating table: " + tableName + "; retry the request", e);
+        }
+      } catch (KeeperException.NodeExistsException e) {
+        if (_propertyStore.exists(tablePath, AccessOption.PERSISTENT)) {
+          throw new TableAlreadyExistsException("Table config for " + tableName + " already exists");
+        }
+        throw new ConcurrentModificationException("Definition changed while creating table: " + tableName
+            + "; retry the request with the current definitions", e);
+      } catch (KeeperException.NoNodeException e) {
+        if (expectedSchemaVersion >= 0) {
+          throw new ConcurrentModificationException("Schema changed while creating table: " + tableName
+              + "; retry the request with the current definitions", e);
+        }
+        if (!_propertyStore.exists(schemaPath, AccessOption.PERSISTENT)) {
+          throw new InvalidTableConfigException("No schema defined for table: " + tableName);
+        }
+        // AutoFallbackPropertyStore can read a schema that exists only in HELIX_PROPERTYSTORE. An identity update
+        // promotes its exact raw record to PROPERTYSTORE before retrying the version-fenced transaction.
+        if (!_propertyStore.update(schemaPath, existing -> existing, AccessOption.PERSISTENT)) {
+          throw new IOException("Failed to promote schema while creating table: " + tableName, e);
+        }
+      } catch (KeeperException e) {
+        throw new IOException("Failed to create table config for table: " + tableName, e);
+      }
+    }
+    throw new IOException("Schema changed while creating table: " + tableName + "; retry the request");
   }
 
   /// Adds a logical table.
@@ -2500,9 +2768,96 @@ public class PinotHelixResourceManager {
   /// @throws TableConfigBackwardIncompatibleException if config changes are backward incompatible and force is false
   public void updateTableConfig(TableConfig tableConfig, boolean force)
       throws IOException, TableConfigBackwardIncompatibleException {
+    String tableName = tableConfig.getTableName();
+    prepareTableConfigUpdate(tableName);
+    String schemaName = TableNameBuilder.extractRawTableName(tableName);
+    int generation = getConfigMigrationGeneration(schemaName);
+    Pair<Schema, Integer> schemaAndVersion = ZKMetadataProvider.getSchemaWithVersion(_propertyStore, schemaName);
+    Pair<TableConfig, Integer> tableAndVersion =
+        ZKMetadataProvider.getTableConfigWithVersion(_propertyStore, tableName);
+    Preconditions.checkState(schemaAndVersion != null && schemaAndVersion.getLeft() != null && tableAndVersion != null,
+        "Missing schema or table config for table: %s", tableName);
+    updateTableConfig(tableConfig, force, tableAndVersion.getRight(), schemaAndVersion.getRight(), generation);
+  }
+
+  /// Applies an explicit table-only edit to the incarnation and version from which it was derived.
+  public void updateTableConfigAtVersion(TableConfig tableConfig, boolean force, int expectedTableVersion,
+      int expectedGeneration)
+      throws IOException, TableConfigBackwardIncompatibleException {
+    updateTableConfigAtVersion(tableConfig, force, expectedTableVersion, -1, expectedGeneration);
+  }
+
+  /// Atomically fences a table update against both definitions used during validation. A stale candidate must be
+  /// rebuilt and validated again; retrying it after schema transforms move into the table would lose derived values.
+  /// After [#prepareTableConfigUpdate(String)], capture the generation first, then both definition versions.
+  public void updateTableConfig(TableConfig tableConfig, boolean force, int expectedTableVersion,
+      int expectedSchemaVersion, int expectedGeneration)
+      throws IOException, TableConfigBackwardIncompatibleException {
+    Preconditions.checkArgument(expectedSchemaVersion >= 0, "Expected schema version must be nonnegative");
+    updateTableConfigAtVersion(tableConfig, force, expectedTableVersion, expectedSchemaVersion, expectedGeneration);
+  }
+
+  private void updateTableConfigAtVersion(TableConfig tableConfig, boolean force, int expectedTableVersion,
+      int expectedSchemaVersion, int expectedGeneration)
+      throws IOException, TableConfigBackwardIncompatibleException {
+    Preconditions.checkArgument(expectedTableVersion >= 0, "Expected table version must be nonnegative");
     validateTableTenantConfig(tableConfig);
     validateTableTaskMinionInstanceTagConfig(tableConfig);
-    setExistingTableConfig(tableConfig, -1, force);
+    validateExistingTableConfig(tableConfig, tableConfig, expectedTableVersion, force, false);
+    String tableName = tableConfig.getTableName();
+    String schemaName = TableNameBuilder.extractRawTableName(tableName);
+    String tablePath = ZKMetadataProvider.constructPropertyStorePathForResourceConfig(tableName);
+    try {
+      ZkMultiWriteBuilder transaction = versionedConfigWrite(schemaName, expectedGeneration, false);
+      if (expectedSchemaVersion >= 0) {
+        transaction.check(ZKMetadataProvider.constructPropertyStorePathForSchema(schemaName), expectedSchemaVersion);
+      }
+      transaction.set(tablePath, TableConfigSerDeUtils.toZNRecord(tableConfig), expectedTableVersion).execute();
+    } catch (KeeperException.BadVersionException | KeeperException.NoNodeException
+        | KeeperException.NodeExistsException e) {
+      throw new ConcurrentModificationException("Schema or table config changed while updating table: " + tableName
+          + "; retry the request with the current definitions", e);
+    } catch (KeeperException e) {
+      throw new IOException("Failed to update table config for table: " + tableName, e);
+    }
+    refreshExistingTableConfig(tableConfig);
+    sendTableConfigSchemaRefreshMessage(tableName);
+  }
+
+  /// Promotes legacy-only definitions before capturing versions for an explicit write or enabled migration.
+  /// Versions from different roots can coincide, so promotion must never occur after validation snapshots are taken.
+  public void prepareTableConfigUpdate(String tableName) {
+    promoteFallbackRecord(ZKMetadataProvider.constructPropertyStorePathForSchema(
+        TableNameBuilder.extractRawTableName(tableName)));
+    promoteFallbackRecord(ZKMetadataProvider.constructPropertyStorePathForResourceConfig(tableName));
+  }
+
+  private void promoteFallbackRecord(String path) {
+    String clusterPath = "/" + getHelixClusterName();
+    String currentPath = PropertyPathBuilder.propertyStore(getHelixClusterName()) + path;
+    var accessor = _helixDataAccessor.getBaseDataAccessor();
+    if (accessor.exists(currentPath, AccessOption.PERSISTENT)) {
+      return;
+    }
+    String fallbackPath = clusterPath + "/HELIX_PROPERTYSTORE" + path;
+    Stat stat = new Stat();
+    ZNRecord record = accessor.get(fallbackPath, stat, AccessOption.PERSISTENT);
+    if (record == null) {
+      return;
+    }
+    String parent = path.substring(0, path.lastIndexOf('/'));
+    _propertyStore.create(parent, new ZNRecord(parent.substring(parent.lastIndexOf('/') + 1)), AccessOption.PERSISTENT);
+    try {
+      // Fence fallback edits/deletion as well as current-root creation; never resurrect a deleted definition.
+      new ZkMultiWriteBuilder(getOrBuildMultiWriteZkClient(), "").check(fallbackPath, stat.getVersion())
+          .create(currentPath, record).execute();
+    } catch (KeeperException.NodeExistsException e) {
+      // A concurrent writer already promoted the definition. The caller will capture its current version next.
+    } catch (KeeperException.BadVersionException | KeeperException.NoNodeException e) {
+      throw new ConcurrentModificationException("Definition changed while preparing table update: " + path, e);
+    } catch (KeeperException e) {
+      throw new IllegalStateException("Failed to prepare table update: " + path, e);
+    }
   }
 
   /// Sets the given table config into zookeeper bypassing validations in updateTableConfig
@@ -2617,7 +2972,51 @@ public class PinotHelixResourceManager {
   /// @throws TableConfigBackwardIncompatibleException if config changes are backward incompatible and force is false
   public void setExistingTableConfig(TableConfig tableConfig, int expectedVersion, boolean force)
       throws TableConfigBackwardIncompatibleException {
+    validateExistingTableConfig(tableConfig, tableConfig, expectedVersion, force, false);
+    if (!ZKMetadataProvider.setTableConfig(_propertyStore, tableConfig, expectedVersion)) {
+      throw new RuntimeException(
+          "Failed to update table config in Zookeeper for table: " + tableConfig.getTableName() + " with"
+              + " expected version: " + expectedVersion);
+    }
+    refreshExistingTableConfig(tableConfig);
+    sendTableConfigSchemaRefreshMessage(tableConfig.getTableName());
+  }
+
+  /// Version-checks a migration against both the config and the generation in which it was read. Ingestion
+  /// migrations only refresh cached metadata: reapplying placement could undo a later operator update.
+  public void updateTableConfigForMigration(TableConfig rawTableConfig, TableConfig tableConfig, int expectedVersion,
+      int expectedGeneration)
+      throws TableConfigBackwardIncompatibleException, IOException, KeeperException {
+    Preconditions.checkArgument(expectedVersion >= 0, "Expected table config version must be nonnegative");
+    validateExistingTableConfig(rawTableConfig, tableConfig, expectedVersion, false, true);
+    String tableName = rawTableConfig.getTableName();
+    versionedConfigWrite(TableNameBuilder.extractRawTableName(tableName), expectedGeneration, false)
+        .set(ZKMetadataProvider.constructPropertyStorePathForResourceConfig(tableName),
+            TableConfigSerDeUtils.toZNRecord(rawTableConfig), expectedVersion).execute();
+    sendTableConfigRefreshMessage(tableName);
+    sendTableConfigSchemaRefreshMessage(tableName);
+  }
+
+  private void validateExistingTableConfig(TableConfig rawTableConfig, TableConfig tableConfig, int expectedVersion,
+      boolean force, boolean checkRoundTrip)
+      throws TableConfigBackwardIncompatibleException {
+    Preconditions.checkArgument(rawTableConfig.getTableName().equals(tableConfig.getTableName()),
+        "Stored and effective table config names must match");
     String tableNameWithType = tableConfig.getTableName();
+    if (checkRoundTrip) {
+      Stat stat = new Stat();
+      String path = ZKMetadataProvider.constructPropertyStorePathForResourceConfig(tableNameWithType);
+      ZNRecord stored = _propertyStore.get(path, stat, AccessOption.PERSISTENT);
+      Preconditions.checkState(stored != null && stat.getVersion() == expectedVersion,
+          "Stored table config changed before migration: %s", tableNameWithType);
+      try {
+        Preconditions.checkState(preservesStoredRecord(stored,
+                TableConfigSerDeUtils.toZNRecord(TableConfigSerDeUtils.fromZNRecord(stored))),
+            "Automatic migration would lose stored table config fields: %s", tableNameWithType);
+      } catch (IOException e) {
+        throw new IllegalStateException("Failed to check stored table config: " + tableNameWithType, e);
+      }
+    }
     TableConfig existingTableConfig = getTableConfig(tableNameWithType);
     if (existingTableConfig != null) {
       List<String> violations = TableConfigUtils.validateBackwardCompatibility(tableConfig, existingTableConfig);
@@ -2635,13 +3034,10 @@ public class PinotHelixResourceManager {
         }
       }
     }
+  }
 
-    if (!ZKMetadataProvider.setTableConfig(_propertyStore, tableConfig, expectedVersion)) {
-      throw new RuntimeException(
-          "Failed to update table config in Zookeeper for table: " + tableNameWithType + " with" + " expected version: "
-              + expectedVersion);
-    }
-
+  private void refreshExistingTableConfig(TableConfig tableConfig) {
+    String tableNameWithType = tableConfig.getTableName();
     // Update IdealState replication
     IdealState idealState = _helixAdmin.getResourceIdealState(_helixClusterName, tableNameWithType);
     Preconditions.checkArgument(idealState != null,
@@ -2662,7 +3058,59 @@ public class PinotHelixResourceManager {
 
     // Refresh brokers and servers so in-memory table config caches observe the update.
     sendTableConfigRefreshMessage(tableNameWithType);
-    sendTableConfigSchemaRefreshMessage(tableNameWithType);
+  }
+
+  /// Automatic migration must not discard fields understood by another version or a plugin. Added defaults are
+  /// harmless, but every stored value (including empty containers and extra ZNRecord fields) must survive parsing.
+  private static boolean preservesStoredRecord(ZNRecord stored, ZNRecord roundTripped) {
+    return Objects.equals(stored.getId(), roundTripped.getId())
+        && Arrays.equals(stored.getRawPayload(), roundTripped.getRawPayload())
+        && preservesStoredJson(JsonUtils.objectToJsonNode(stored.getSimpleFields()),
+            JsonUtils.objectToJsonNode(roundTripped.getSimpleFields()))
+        && preservesStoredJson(JsonUtils.objectToJsonNode(stored.getMapFields()),
+            JsonUtils.objectToJsonNode(roundTripped.getMapFields()))
+        && preservesStoredJson(JsonUtils.objectToJsonNode(stored.getListFields()),
+            JsonUtils.objectToJsonNode(roundTripped.getListFields()));
+  }
+
+  private static boolean preservesStoredJson(JsonNode stored, @Nullable JsonNode roundTripped) {
+    if (stored.equals(roundTripped)) {
+      return true;
+    }
+    if (roundTripped == null) {
+      return false;
+    }
+    if (stored.isObject()) {
+      if (!roundTripped.isObject()) {
+        return false;
+      }
+      for (Map.Entry<String, JsonNode> field : stored.properties()) {
+        if (!preservesStoredJson(field.getValue(), roundTripped.get(field.getKey()))) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (stored.isArray()) {
+      if (!roundTripped.isArray() || stored.size() != roundTripped.size()) {
+        return false;
+      }
+      for (int i = 0; i < stored.size(); i++) {
+        if (!preservesStoredJson(stored.get(i), roundTripped.get(i))) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (stored.isTextual() && roundTripped.isTextual()) {
+      try {
+        return preservesStoredJson(JsonUtils.stringToJsonNode(stored.textValue()),
+            JsonUtils.stringToJsonNode(roundTripped.textValue()));
+      } catch (IOException e) {
+        return false;
+      }
+    }
+    return false;
   }
 
   public void deleteUser(String username) {
