@@ -35,6 +35,7 @@ import java.util.Map;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.StringUtils;
@@ -58,6 +59,7 @@ import software.amazon.awssdk.services.s3.LegacyMd5Plugin;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.S3ClientBuilder;
 import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.AccessDeniedException;
 import software.amazon.awssdk.services.s3.model.CommonPrefix;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CompletedMultipartUpload;
@@ -84,6 +86,7 @@ import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectResponse;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.model.S3Object;
+import software.amazon.awssdk.services.s3.model.S3Request;
 import software.amazon.awssdk.services.s3.model.ServerSideEncryption;
 import software.amazon.awssdk.services.s3.model.StorageClass;
 import software.amazon.awssdk.services.s3.model.UploadPartRequest;
@@ -98,6 +101,7 @@ public class S3PinotFS extends BasePinotFS {
   private static final Logger LOGGER = LoggerFactory.getLogger(S3PinotFS.class);
 
   private static final String DELIMITER = "/";
+  private static final List<String> RESOURCE_FIELDS = List.of("Bucket", "Key", "Prefix", "SourceBucket", "SourceKey");
   public static final String S3_SCHEME = "s3";
   public static final String S3A_SCHEME = "s3a";
   public static final String SCHEME_SEPARATOR = "://";
@@ -264,13 +268,20 @@ public class S3PinotFS extends BasePinotFS {
 
   /// Executes the given S3 operation, retrying once after refreshing AWS credentials if an [S3Exception] occurs.
   ///
+  /// `AccessDenied` is not retried: a refresh cannot grant a missing permission, and it closes the S3 client under
+  /// calls that are still using it.
+  ///
+  /// @param request the request `action` sends, named in the error if S3 denies access
   /// @param action the S3 operation to execute
   /// @param <T> the type of the result returned by the operation
   /// @return the result of the S3 operation
-  /// @throws IOException if the operation fails after credential refresh
-  private <T> T retryWithS3CredentialRefresh(Supplier<T> action) throws IOException {
+  /// @throws IOException if S3 denies access or the retry fails
+  private <T> T retryWithS3CredentialRefresh(S3Request request, Supplier<T> action) throws IOException {
     try {
       return action.get();
+    } catch (AccessDeniedException e) {
+      throw new IOException("Access denied by S3 for " + describe(request)
+          + ", not retrying with refreshed credentials: " + e.getMessage(), e);
     } catch (S3Exception e) {
       int statusCode = e.statusCode();
       // Only attempt credential refresh and retry for S3Exception with 401/403 status code
@@ -288,6 +299,13 @@ public class S3PinotFS extends BasePinotFS {
       }
       throw e;
     }
+  }
+
+  /// Unlike `toString()`, leaves out payloads such as the part list of a multipart upload.
+  private static String describe(S3Request request) {
+    return RESOURCE_FIELDS.stream()
+        .flatMap(field -> request.getValueForField(field, String.class).map(value -> field + "=" + value).stream())
+        .collect(Collectors.joining(", ", request.getClass().getSimpleName() + "(", ")"));
   }
 
   /// Initialized the \_s3Client directly with provided client.
@@ -355,7 +373,7 @@ public class S3PinotFS extends BasePinotFS {
         .bucket(uri.getHost())
         .key(path)
         .build();
-    return retryWithS3CredentialRefresh(() -> _s3Client.headObject(headObjectRequest));
+    return retryWithS3CredentialRefresh(headObjectRequest, () -> _s3Client.headObject(headObjectRequest));
   }
 
   private boolean isPathTerminatedByDelimiter(URI uri) {
@@ -412,7 +430,7 @@ public class S3PinotFS extends BasePinotFS {
       String path = sanitizePath(base.relativize(uri).getPath());
       HeadObjectRequest headObjectRequest = HeadObjectRequest.builder().bucket(uri.getHost()).key(path).build();
 
-      retryWithS3CredentialRefresh(() -> _s3Client.headObject(headObjectRequest));
+      retryWithS3CredentialRefresh(headObjectRequest, () -> _s3Client.headObject(headObjectRequest));
       return true;
     } catch (NoSuchKeyException e) {
       return false;
@@ -440,7 +458,8 @@ public class S3PinotFS extends BasePinotFS {
     }
 
     ListObjectsV2Request listObjectsV2Request = listObjectsV2RequestBuilder.build();
-    listObjectsV2Response = retryWithS3CredentialRefresh(() -> _s3Client.listObjectsV2(listObjectsV2Request));
+    listObjectsV2Response = retryWithS3CredentialRefresh(listObjectsV2Request, () ->
+        _s3Client.listObjectsV2(listObjectsV2Request));
 
     for (S3Object s3Object : listObjectsV2Response.contents()) {
       if (s3Object.key().equals(prefix)) {
@@ -464,7 +483,8 @@ public class S3PinotFS extends BasePinotFS {
       String dstPath = sanitizePath(dstUri.getPath());
       CopyObjectRequest copyReq =
           generateCopyObjectRequest(srcUri.getHost(), sanitizePath(srcUri.getPath()), dstUri, dstPath, null);
-      CopyObjectResponse copyObjectResponse = retryWithS3CredentialRefresh(() -> _s3Client.copyObject(copyReq));
+      CopyObjectResponse copyObjectResponse = retryWithS3CredentialRefresh(copyReq, () ->
+          _s3Client.copyObject(copyReq));
       return copyObjectResponse.sdkHttpResponse().isSuccessful();
     } catch (S3Exception e) {
       throw new IOException(e);
@@ -484,7 +504,7 @@ public class S3PinotFS extends BasePinotFS {
       }
 
       PutObjectRequest putObjectRequest = generatePutObjectRequest(uri, path);
-      PutObjectResponse putObjectResponse = retryWithS3CredentialRefresh(() ->
+      PutObjectResponse putObjectResponse = retryWithS3CredentialRefresh(putObjectRequest, () ->
           _s3Client.putObject(putObjectRequest, RequestBody.fromBytes(new byte[0])));
       return putObjectResponse.sdkHttpResponse().isSuccessful();
     } catch (Throwable t) {
@@ -550,7 +570,8 @@ public class S3PinotFS extends BasePinotFS {
         .delete(Delete.builder().objects(objectsToDelete).build())
         .build();
 
-    DeleteObjectsResponse deleteResponse = retryWithS3CredentialRefresh(() -> _s3Client.deleteObjects(deleteRequest));
+    DeleteObjectsResponse deleteResponse = retryWithS3CredentialRefresh(deleteRequest, () ->
+        _s3Client.deleteObjects(deleteRequest));
     if (deleteResponse.hasErrors()) {
       LOGGER.info("Failed to delete {} objects", deleteResponse.errors().size());
     }
@@ -585,16 +606,18 @@ public class S3PinotFS extends BasePinotFS {
 
         if (prefix.equals(DELIMITER)) {
           ListObjectsV2Request listObjectsV2Request = listObjectsV2RequestBuilder.build();
-          listObjectsV2Response = retryWithS3CredentialRefresh(() -> _s3Client.listObjectsV2(listObjectsV2Request));
+          listObjectsV2Response = retryWithS3CredentialRefresh(listObjectsV2Request, () ->
+              _s3Client.listObjectsV2(listObjectsV2Request));
         } else {
           ListObjectsV2Request listObjectsV2Request = listObjectsV2RequestBuilder.prefix(prefix).build();
-          listObjectsV2Response = retryWithS3CredentialRefresh(() -> _s3Client.listObjectsV2(listObjectsV2Request));
+          listObjectsV2Response = retryWithS3CredentialRefresh(listObjectsV2Request, () ->
+              _s3Client.listObjectsV2(listObjectsV2Request));
         }
         boolean deleteSucceeded = true;
         for (S3Object s3Object : listObjectsV2Response.contents()) {
           DeleteObjectRequest deleteObjectRequest =
               DeleteObjectRequest.builder().bucket(segmentUri.getHost()).key(s3Object.key()).build();
-          DeleteObjectResponse deleteObjectResponse = retryWithS3CredentialRefresh(() ->
+          DeleteObjectResponse deleteObjectResponse = retryWithS3CredentialRefresh(deleteObjectRequest, () ->
               _s3Client.deleteObject(deleteObjectRequest));
 
           deleteSucceeded &= deleteObjectResponse.sdkHttpResponse().isSuccessful();
@@ -605,7 +628,7 @@ public class S3PinotFS extends BasePinotFS {
         DeleteObjectRequest deleteObjectRequest =
             DeleteObjectRequest.builder().bucket(segmentUri.getHost()).key(prefix).build();
 
-        DeleteObjectResponse deleteObjectResponse = retryWithS3CredentialRefresh(() ->
+        DeleteObjectResponse deleteObjectResponse = retryWithS3CredentialRefresh(deleteObjectRequest, () ->
             _s3Client.deleteObject(deleteObjectRequest));
 
         return deleteObjectResponse.sdkHttpResponse().isSuccessful();
@@ -762,7 +785,7 @@ public class S3PinotFS extends BasePinotFS {
         }
         final ListObjectsV2Request listObjectsV2Request = listObjectsV2RequestBuilder.build();
         LOGGER.debug("Trying to send ListObjectsV2Request {}", listObjectsV2Request);
-        final ListObjectsV2Response listObjectsV2Response = retryWithS3CredentialRefresh(() ->
+        final ListObjectsV2Response listObjectsV2Response = retryWithS3CredentialRefresh(listObjectsV2Request, () ->
             _s3Client.listObjectsV2(listObjectsV2Request));
         for (final S3Object s3Object : listObjectsV2Response.contents()) {
           if (s3Object.key().equals(fileUri.getPath())) {
@@ -833,7 +856,7 @@ public class S3PinotFS extends BasePinotFS {
         }
         ListObjectsV2Request listObjectsV2Request = listObjectsV2RequestBuilder.build();
         LOGGER.debug("Trying to send ListObjectsV2Request {}", listObjectsV2Request);
-        ListObjectsV2Response listObjectsV2Response = retryWithS3CredentialRefresh(() ->
+        ListObjectsV2Response listObjectsV2Response = retryWithS3CredentialRefresh(listObjectsV2Request, () ->
             _s3Client.listObjectsV2(listObjectsV2Request));
         LOGGER.debug("Getting ListObjectsV2Response: {}", listObjectsV2Response);
         List<S3Object> filesReturned = listObjectsV2Response.contents();
@@ -859,7 +882,7 @@ public class S3PinotFS extends BasePinotFS {
     String prefix = sanitizePath(base.relativize(srcUri).getPath());
     GetObjectRequest getObjectRequest = GetObjectRequest.builder().bucket(srcUri.getHost()).key(prefix).build();
 
-    retryWithS3CredentialRefresh(() ->
+    retryWithS3CredentialRefresh(getObjectRequest, () ->
         _s3Client.getObject(getObjectRequest, ResponseTransformer.toFile(dstFile)));
   }
 
@@ -873,7 +896,7 @@ public class S3PinotFS extends BasePinotFS {
       LOGGER.info("Copy {} from local to {}", srcFile.getAbsolutePath(), dstUri);
       String prefix = sanitizePath(getBase(dstUri).relativize(dstUri).getPath());
       PutObjectRequest putObjectRequest = generatePutObjectRequest(dstUri, prefix);
-      retryWithS3CredentialRefresh(() -> _s3Client.putObject(putObjectRequest, srcFile.toPath()));
+      retryWithS3CredentialRefresh(putObjectRequest, () -> _s3Client.putObject(putObjectRequest, srcFile.toPath()));
     }
   }
 
@@ -886,8 +909,9 @@ public class S3PinotFS extends BasePinotFS {
     if (_storageClass != null) {
       createMultipartUploadRequestBuilder.storageClass(_storageClass);
     }
-    CreateMultipartUploadResponse multipartUpload = retryWithS3CredentialRefresh(() ->
-        _s3Client.createMultipartUpload(createMultipartUploadRequestBuilder.build()));
+    CreateMultipartUploadRequest createMultipartUploadRequest = createMultipartUploadRequestBuilder.build();
+    CreateMultipartUploadResponse multipartUpload = retryWithS3CredentialRefresh(createMultipartUploadRequest, () ->
+        _s3Client.createMultipartUpload(createMultipartUploadRequest));
     String uploadId = multipartUpload.uploadId();
     // Upload parts sequentially to overcome the 5GB limit of a single PutObject call.
     // TODO: parts can be uploaded in parallel for higher throughput, given a thread pool.
@@ -918,9 +942,11 @@ public class S3PinotFS extends BasePinotFS {
         partNum++;
       }
       // complete the multipart upload
-      retryWithS3CredentialRefresh(() -> _s3Client.completeMultipartUpload(
-          CompleteMultipartUploadRequest.builder().uploadId(uploadId).bucket(bucket).key(prefix)
-              .multipartUpload(CompletedMultipartUpload.builder().parts(parts).build()).build()));
+      CompleteMultipartUploadRequest completeMultipartUploadRequest = CompleteMultipartUploadRequest.builder()
+          .uploadId(uploadId).bucket(bucket).key(prefix)
+          .multipartUpload(CompletedMultipartUpload.builder().parts(parts).build()).build();
+      retryWithS3CredentialRefresh(completeMultipartUploadRequest, () ->
+          _s3Client.completeMultipartUpload(completeMultipartUploadRequest));
     } catch (Exception e) {
       LOGGER.error("Failed to upload file {} to {} in parts. Abort upload request: {}", srcFile, dstUri, uploadId, e);
       _s3Client.abortMultipartUpload(
@@ -954,7 +980,7 @@ public class S3PinotFS extends BasePinotFS {
 
       ListObjectsV2Request listObjectsV2Request =
           ListObjectsV2Request.builder().bucket(uri.getHost()).prefix(prefix).maxKeys(2).build();
-      ListObjectsV2Response listObjectsV2Response = retryWithS3CredentialRefresh(() ->
+      ListObjectsV2Response listObjectsV2Response = retryWithS3CredentialRefresh(listObjectsV2Request, () ->
           _s3Client.listObjectsV2(listObjectsV2Request));
       return listObjectsV2Response.hasContents();
     } catch (NoSuchKeyException e) {
@@ -978,13 +1004,14 @@ public class S3PinotFS extends BasePinotFS {
       String path = sanitizePath(uri.getPath());
       CopyObjectRequest request = generateCopyObjectRequest(uri.getHost(), path, uri, path,
           Map.of("lastModified", String.valueOf(System.currentTimeMillis())));
-      retryWithS3CredentialRefresh(() -> _s3Client.copyObject(request));
+      retryWithS3CredentialRefresh(request, () -> _s3Client.copyObject(request));
       long newUpdateTime = getS3ObjectMetadata(uri).lastModified().toEpochMilli();
       return newUpdateTime > s3ObjectMetadata.lastModified().toEpochMilli();
     } catch (NoSuchKeyException e) {
       String path = sanitizePath(uri.getPath());
       PutObjectRequest putObjectRequest = generatePutObjectRequest(uri, path);
-      retryWithS3CredentialRefresh(() -> _s3Client.putObject(putObjectRequest, RequestBody.fromBytes(new byte[0])));
+      retryWithS3CredentialRefresh(putObjectRequest, () ->
+          _s3Client.putObject(putObjectRequest, RequestBody.fromBytes(new byte[0])));
       return true;
     } catch (S3Exception e) {
       throw new IOException(e);
@@ -1042,7 +1069,7 @@ public class S3PinotFS extends BasePinotFS {
       String path = sanitizePath(uri.getPath());
       GetObjectRequest getObjectRequest = GetObjectRequest.builder().bucket(uri.getHost()).key(path).build();
 
-      return retryWithS3CredentialRefresh(() -> _s3Client.getObject(getObjectRequest));
+      return retryWithS3CredentialRefresh(getObjectRequest, () -> _s3Client.getObject(getObjectRequest));
     } catch (S3Exception e) {
       throw e;
     }
