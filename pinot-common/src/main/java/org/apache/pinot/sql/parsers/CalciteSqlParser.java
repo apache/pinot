@@ -1386,6 +1386,12 @@ public class CalciteSqlParser {
           return RequestUtils.getIdentifierExpression(pathBuilder.toString());
         }
         canonicalName = RequestUtils.canonicalizeFunctionNamePreservingSpecialKey(functionName);
+        AggregationFunctionType aliasedFunction = AggregationFunctionType.fromStandardSqlAlias(canonicalName);
+        if (aliasedFunction != null) {
+          // A standard SQL alias such as STDDEV is rewritten to Pinot's own name here, so that servers which do not
+          // know the alias can still execute the query.
+          canonicalName = RequestUtils.canonicalizeFunctionNamePreservingSpecialKey(aliasedFunction.getName());
+        }
         if ((functionNode.getFunctionQuantifier() != null) && ("DISTINCT".equals(
             functionNode.getFunctionQuantifier().toString()))) {
           if (canonicalName.equals("count")) {
