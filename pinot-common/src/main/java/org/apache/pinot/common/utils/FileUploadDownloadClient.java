@@ -1083,6 +1083,14 @@ public class FileUploadDownloadClient implements AutoCloseable {
         httpHeaders, maxStreamRateInByte);
   }
 
+  /// Streams and extracts a segment without following redirects.
+  public File downloadUntarFileStreamedWithoutRedirects(URI uri, File dest, AuthProvider authProvider,
+      List<Header> httpHeaders, long maxStreamRateInByte, int connectionRequestTimeoutMs, int socketTimeoutMs)
+      throws IOException, HttpErrorStatusException {
+    return _httpClient.downloadUntarFileStreamed(uri, connectionRequestTimeoutMs, socketTimeoutMs, dest, authProvider,
+        httpHeaders, maxStreamRateInByte, false);
+  }
+
   /// Generate a param list with a table name attribute.
   ///
   /// @param tableName table name

@@ -26,11 +26,13 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import org.apache.commons.io.FileUtils;
 import org.apache.hc.core5.http.HttpStatus;
 import org.apache.pinot.common.exception.HttpErrorStatusException;
 import org.apache.pinot.common.utils.FileUploadDownloadClient;
+import org.apache.pinot.common.utils.RoundRobinURIProvider;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.retry.AttemptsExceededException;
 import org.apache.pinot.spi.utils.retry.RetriableOperationException;
@@ -137,6 +139,37 @@ public class HttpSegmentFetcherTest {
   }
 
   @Test
+  public void testGuardedFetchValidatesResolvedAddresses()
+      throws Exception {
+    URI publicAddress = URI.create("https://192.0.2.10/segment");
+    validateAddresses("staging.example", new RoundRobinURIProvider(List.of(publicAddress), false), false);
+    for (String host : List.of("127.0.0.1", "169.254.1.2", "0.0.0.0")) {
+      URI restricted = URI.create("https://" + host + "/segment");
+      RoundRobinURIProvider addresses = new RoundRobinURIProvider(List.of(publicAddress, restricted), false);
+      Assert.expectThrows(IllegalArgumentException.class,
+          () -> validateAddresses("staging.example", addresses, false));
+    }
+
+    URI local = URI.create("http://127.0.0.1/segment");
+    RoundRobinURIProvider loopback = new RoundRobinURIProvider(List.of(local), false);
+    Assert.expectThrows(IllegalArgumentException.class, () -> validateAddresses("localhost", loopback, false));
+    validateAddresses("localhost", loopback, true);
+  }
+
+  @Test
+  public void testStoredSegmentUsesGuardedStreams()
+      throws Exception {
+    FileUploadDownloadClient client = mock(FileUploadDownloadClient.class);
+    URI uri = URI.create("https://192.0.2.25/segment");
+    when(client.downloadUntarFileStreamedWithoutRedirects(any(), any(), any(), any(), anyLong(), anyInt(), anyInt()))
+        .thenReturn(SEGMENT_FILE);
+    HttpSegmentFetcher fetcher = getSegmentFetcher(client);
+    AtomicInteger attempts = new AtomicInteger();
+    Assert.assertEquals(fetcher.fetchAndStreamUntarStoredSegmentToLocal(uri, SEGMENT_FILE, -1, attempts), SEGMENT_FILE);
+    Assert.assertEquals(attempts.get(), 0);
+  }
+
+  @Test
   public void testUploadFetchDoesNotFollowRedirects()
       throws Exception {
     HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -164,6 +197,12 @@ public class HttpSegmentFetcherTest {
       Assert.assertEquals(((HttpErrorStatusException) exception.getCause()).getStatusCode(),
           HttpStatus.SC_MOVED_TEMPORARILY);
       Assert.assertEquals(dest.length(), 0L);
+
+      RetriableOperationException streamed = Assert.expectThrows(RetriableOperationException.class,
+          () -> fetcher.fetchAndStreamUntarStoredSegmentToLocal(redirect, dest, -1, new AtomicInteger()));
+      Assert.assertTrue(streamed.getCause() instanceof HttpErrorStatusException);
+      Assert.assertEquals(((HttpErrorStatusException) streamed.getCause()).getStatusCode(),
+          HttpStatus.SC_MOVED_TEMPORARILY);
 
       fetcher.fetchSegmentToLocal(redirect, dest);
       Assert.assertEquals(dest.length(), 1L);

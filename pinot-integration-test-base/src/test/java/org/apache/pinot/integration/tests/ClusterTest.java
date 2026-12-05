@@ -98,6 +98,7 @@ public abstract class ClusterTest extends ControllerTest {
   protected static final String TEMP_DIR =
       FileUtils.getTempDirectoryPath() + File.separator + System.currentTimeMillis();
   protected static final String TEMP_SERVER_DIR = TEMP_DIR + File.separator + "PinotServer";
+  protected static final File TEST_SEGMENT_STAGING_DIR = new File(TEMP_DIR, "segment-staging");
   protected static final String TEMP_MINION_DIR = TEMP_DIR + File.separator + "PinotMinion";
   protected static final Random RANDOM = new Random(System.currentTimeMillis());
 
@@ -251,6 +252,17 @@ public abstract class ClusterTest extends ControllerTest {
         TEMP_SERVER_DIR + File.separator + "segmentTar-" + serverId);
     serverConf.setProperty(Server.CONFIG_OF_SEGMENT_FORMAT_VERSION, "v3");
     serverConf.setProperty(Server.CONFIG_OF_SHUTDOWN_ENABLE_QUERY_CHECK, false);
+
+    // No-copy batch fixtures point servers at test-owned staging or controller storage.
+    List<String> approvedSources = new ArrayList<>();
+    approvedSources.add(TEST_SEGMENT_STAGING_DIR.toURI().toString());
+    if (_controllerConfig != null) {
+      URI controllerStore = URIUtils.getUri(_controllerConfig.getDataDir());
+      if (CommonConstants.Segment.LOCAL_SEGMENT_SCHEME.equals(controllerStore.getScheme())) {
+        approvedSources.add(controllerStore.toString());
+      }
+    }
+    serverConf.setProperty(Server.CONFIG_OF_SEGMENT_DOWNLOAD_ALLOWED_SOURCES, approvedSources);
 
     int serverAdminApiPort = _serverPortRange.findOpenPort(_nextServerPort);
     serverConf.setProperty(Server.CONFIG_OF_ADMIN_API_PORT, serverAdminApiPort);

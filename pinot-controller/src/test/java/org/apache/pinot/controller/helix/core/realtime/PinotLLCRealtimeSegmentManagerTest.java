@@ -28,6 +28,7 @@ import java.io.IOException;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.charset.Charset;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -1433,6 +1434,54 @@ public class PinotLLCRealtimeSegmentManagerTest {
     Assert.assertEquals(committingSegmentDescriptor.getSegmentLocation(),
         URIUtils.getUri(tableDir.toString(), URIUtils.encode(segmentName)).toString());
     assertFalse(segmentFile.exists());
+  }
+
+  @Test
+  public void testCommitSegmentFileValidatesStagingSources()
+      throws Exception {
+    File tempDir = Files.createTempDirectory("llc-commit-staging").toFile();
+    try {
+      File deepStore = new File(tempDir, "deep-store");
+      File tableDir = new File(deepStore, RAW_TABLE_NAME);
+      FileUtils.forceMkdir(tableDir);
+      File stagingDir = new File(tempDir, "staging");
+      FileUtils.forceMkdir(stagingDir);
+      ControllerConf conf = new ControllerConf();
+      conf.setDataDir(deepStore.toString());
+      PinotHelixResourceManager resourceManager = FakePinotLLCRealtimeSegmentManager.createMockedResourceManager();
+      FakePinotLLCRealtimeSegmentManager segmentManager = new FakePinotLLCRealtimeSegmentManager(resourceManager, conf);
+
+      String segmentName = new LLCSegmentName(RAW_TABLE_NAME, 0, 0, CURRENT_TIME_MS).getSegmentName();
+      File segmentFile = new File(stagingDir, SegmentCompletionUtils.generateTmpSegmentFileName(segmentName));
+      FileUtils.write(segmentFile, "segment contents");
+      File otherFile = new File(stagingDir, "other-file");
+      FileUtils.write(otherFile, "unrelated contents");
+
+      CommittingSegmentDescriptor descriptor = new CommittingSegmentDescriptor(segmentName,
+          PARTITION_OFFSET.toString(), 0, segmentFile.toURI().toString());
+      assertThrows(IllegalArgumentException.class, () -> segmentManager.commitSegmentFile(REALTIME_TABLE_NAME,
+          descriptor));
+      assertTrue(segmentFile.exists());
+
+      conf.setProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, RAW_TABLE_NAME + "=" + stagingDir.toURI());
+      CommittingSegmentDescriptor unexpectedFile = new CommittingSegmentDescriptor(segmentName,
+          PARTITION_OFFSET.toString(), 0, otherFile.toURI().toString());
+      assertThrows(IllegalArgumentException.class, () -> segmentManager.commitSegmentFile(REALTIME_TABLE_NAME,
+          unexpectedFile));
+      assertTrue(otherFile.exists());
+      File finalSegment = new File(tableDir, segmentName);
+      assertFalse(finalSegment.exists());
+
+      descriptor.setMetadataTarLocation(otherFile.toURI().toString());
+      segmentManager.commitSegmentFile(REALTIME_TABLE_NAME, descriptor);
+      assertEquals(descriptor.getSegmentLocation(), finalSegment.toURI().toString());
+      assertTrue(finalSegment.exists());
+      assertFalse(segmentFile.exists());
+      assertTrue(otherFile.exists());
+      assertFalse(new File(tableDir, segmentName + Constants.METADATA_TAR_GZ_FILE_EXT).exists());
+    } finally {
+      FileUtils.deleteDirectory(tempDir);
+    }
   }
 
   @Test

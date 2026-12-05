@@ -1511,7 +1511,9 @@ public class BaseTableDataManagerTest {
     when(zkMetadata.getSegmentName()).thenReturn(SEGMENT_NAME);
     when(zkMetadata.getDownloadUrl()).thenReturn("file://" + tempTarFile.getAbsolutePath());
 
-    BaseTableDataManager tableDataManager = createTableManager();
+    InstanceDataManagerConfig config = createDefaultInstanceDataManagerConfig();
+    when(config.getSegmentDownloadAllowedSources()).thenReturn(List.of(TEMP_DIR.toURI().toString()));
+    BaseTableDataManager tableDataManager = createTableManager(config);
     File indexDir = tableDataManager.downloadSegment(zkMetadata);
     assertEquals(FileUtils.readFileToString(new File(indexDir, fileName)), "this is from somewhere remote");
 
@@ -1534,6 +1536,22 @@ public class BaseTableDataManagerTest {
     } catch (AttemptsExceededException e) {
       assertEquals(e.getMessage(), "Operation failed after 0 attempts");
     }
+  }
+
+  @Test
+  public void testStoredDownloadDenialUsesPeerFallback()
+      throws Exception {
+    SegmentZKMetadata metadata = mock(SegmentZKMetadata.class);
+    when(metadata.getSegmentName()).thenReturn(SEGMENT_NAME);
+    when(metadata.getDownloadUrl()).thenReturn(new File(TEMP_DIR, "unconfigured-segment").toURI().toString());
+
+    BaseTableDataManager tableDataManager = spy(createTableManager());
+    tableDataManager._peerDownloadScheme = "http";
+    File peerResult = new File(TEMP_DIR, "peer-result");
+    doReturn(peerResult).when(tableDataManager).downloadSegmentFromPeers(metadata);
+
+    assertEquals(tableDataManager.downloadSegment(metadata), peerResult);
+    verify(tableDataManager).downloadSegmentFromPeers(metadata);
   }
 
   @Test
