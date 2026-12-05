@@ -42,6 +42,7 @@ import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableTaskConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.FieldSpec;
+import org.apache.pinot.spi.data.LogicalTableConfig;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.utils.CommonConstants.MaterializedViewTask;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
@@ -51,6 +52,7 @@ import org.glassfish.grizzly.http.server.Request;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.testng.Assert.ThrowingRunnable;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
@@ -59,6 +61,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -191,6 +194,71 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
       assertEquals(exception.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
       verify(resource._pinotHelixResourceManager, never()).addTable(any(TableConfig.class));
     }
+  }
+
+  @Test
+  public void materializedViewSourceAuthorizationRejectsLogicalTable() {
+    PinotDdlRestletResource resource = newResource();
+    String logicalTable = "warehouse.OrderRollup";
+    when(resource._pinotHelixResourceManager.getActualLogicalTableName("warehouse.orderrollup", null))
+        .thenReturn(logicalTable);
+    when(resource._pinotHelixResourceManager.getLogicalTableConfig(logicalTable))
+        .thenReturn(mock(LogicalTableConfig.class));
+
+    ControllerApplicationException exception = expectThrows(ControllerApplicationException.class,
+        () -> MaterializedViewSourceAuthorization.check("SELECT ts FROM warehouse.orderrollup", null, mockHeaders(),
+            resource._pinotHelixResourceManager, resource._accessControlFactory));
+    assertEquals(exception.getResponse().getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
+    assertTrue(exception.getMessage().contains("physical tables"), exception.getMessage());
+  }
+
+  @Test
+  public void materializedViewSourceAuthorizationChecksHybridMembers() {
+    PinotDdlRestletResource resource = newResource();
+    HttpHeaders headers = mockHeaders();
+    PinotHelixResourceManager resourceManager = resource._pinotHelixResourceManager;
+    String source = "warehouse.Orders";
+    String offline = source + "_OFFLINE";
+    String realtime = "warehouse.ORDERS_REALTIME";
+    when(resourceManager.getActualTableName("warehouse.orders", null)).thenReturn(source);
+    when(resourceManager.getActualTableName("warehouse.orders_OFFLINE", null)).thenReturn(offline);
+    when(resourceManager.getActualTableName(source + "_REALTIME", null)).thenReturn(realtime);
+    when(resourceManager.getTableConfig(offline)).thenReturn(mock(TableConfig.class));
+    when(resourceManager.getTableConfig(realtime)).thenReturn(mock(TableConfig.class));
+    AccessControl accessControl = mock(AccessControl.class, Mockito.CALLS_REAL_METHODS);
+    when(resource._accessControlFactory.create()).thenReturn(accessControl);
+    when(accessControl.hasAccess(realtime, AccessType.READ, headers, "/sql")).thenReturn(false);
+
+    MaterializedViewSourceAuthorization.check("SELECT ts FROM warehouse.orders_OFFLINE", null, headers,
+        resourceManager, resource._accessControlFactory);
+    verify(accessControl).hasAccess(offline, AccessType.READ, headers, "/sql");
+    verify(accessControl).hasAccess(headers, TargetType.TABLE, offline, Actions.Table.QUERY);
+    verify(accessControl, never()).hasAccess(realtime, AccessType.READ, headers, "/sql");
+
+    String untypedQuery = "SELECT ts FROM warehouse.orders";
+    ThrowingRunnable sourceCheck = () -> MaterializedViewSourceAuthorization
+        .check(untypedQuery, null, headers, resourceManager, resource._accessControlFactory);
+    assertEquals(expectThrows(ControllerApplicationException.class, sourceCheck).getResponse().getStatus(),
+        Response.Status.FORBIDDEN.getStatusCode());
+    when(accessControl.hasAccess(realtime, AccessType.READ, headers, "/sql")).thenReturn(true);
+    when(accessControl.hasAccess(headers, TargetType.TABLE, realtime, Actions.Table.QUERY)).thenReturn(false);
+    assertEquals(expectThrows(ControllerApplicationException.class, sourceCheck).getResponse().getStatus(),
+        Response.Status.FORBIDDEN.getStatusCode());
+
+    when(accessControl.hasAccess(headers, TargetType.TABLE, realtime, Actions.Table.QUERY)).thenReturn(true);
+    ControllerApplicationException exception = expectThrows(ControllerApplicationException.class, sourceCheck);
+    assertEquals(exception.getResponse().getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
+    assertTrue(exception.getMessage().contains("untyped hybrid"), exception.getMessage());
+
+    when(resourceManager.getTableConfig(offline)).thenReturn(null);
+    exception = expectThrows(ControllerApplicationException.class, sourceCheck);
+    assertEquals(exception.getResponse().getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
+    assertTrue(exception.getMessage().contains("OFFLINE"), exception.getMessage());
+    exception = expectThrows(ControllerApplicationException.class,
+        () -> MaterializedViewSourceAuthorization.check("SELECT ts FROM " + realtime, null, headers, resourceManager,
+            resource._accessControlFactory));
+    assertEquals(exception.getResponse().getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
+    assertTrue(exception.getMessage().contains("OFFLINE"), exception.getMessage());
   }
 
   @Test
@@ -1093,7 +1161,8 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
   private static PinotDdlRestletResource newResource() {
     PinotDdlRestletResource resource = new PinotDdlRestletResource();
     resource._pinotHelixResourceManager = mock(PinotHelixResourceManager.class);
-    when(resource._pinotHelixResourceManager.getActualTableName(SOURCE, null)).thenReturn(SOURCE);
+    when(resource._pinotHelixResourceManager.getActualTableName(anyString(), isNull()))
+        .thenAnswer(invocation -> invocation.getArgument(0));
     resource._pinotHelixTaskResourceManager = mock(PinotHelixTaskResourceManager.class);
     resource._pinotTaskManager = mock(PinotTaskManager.class);
     resource._controllerConf = mock(ControllerConf.class);

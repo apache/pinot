@@ -39,6 +39,7 @@ import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
 import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.utils.CommonConstants.MaterializedViewTask;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
@@ -86,21 +87,55 @@ final class MaterializedViewSourceAuthorization {
           Response.Status.BAD_REQUEST);
     }
     String rawTable = TableNameBuilder.extractRawTableName(sourceTable);
-    String typedTable = TableNameBuilder.getTableTypeFromTableName(sourceTable) != null
-        ? sourceTable : TableNameBuilder.OFFLINE.tableNameWithType(rawTable);
-    AccessControlUtils.validatePermission(rawTable, AccessType.READ, headers, "/sql", accessControl);
-    if (!accessControl.hasAccess(headers, TargetType.TABLE, rawTable, Actions.Table.QUERY)
-        || !accessControl.hasAccess(headers, TargetType.TABLE, typedTable, Actions.Table.QUERY)) {
+    String logicalTable = resourceManager.getActualLogicalTableName(rawTable, null);
+    boolean logicalSource = logicalTable != null && resourceManager.getLogicalTableConfig(logicalTable) != null;
+    String queryTarget = logicalSource ? logicalTable : rawTable;
+    AccessControlUtils.validatePermission(queryTarget, AccessType.READ, headers, "/sql", accessControl);
+    if (!accessControl.hasAccess(headers, TargetType.TABLE, queryTarget, Actions.Table.QUERY)) {
       throw new ControllerApplicationException(LOGGER, "Permission denied", Response.Status.FORBIDDEN);
     }
-    TableConfig sourceConfig = resourceManager.getTableConfig(typedTable);
+    if (logicalSource) {
+      throw new ControllerApplicationException(LOGGER, "Materialized view sources must be physical tables",
+          Response.Status.BAD_REQUEST);
+    }
+
+    TableType sourceType = TableNameBuilder.getTableTypeFromTableName(sourceTable);
+    if (sourceType == TableType.REALTIME) {
+      authorizeTypedSource(sourceTable, headers, accessControl);
+      throw new ControllerApplicationException(LOGGER, "Materialized view source must be an OFFLINE table",
+          Response.Status.BAD_REQUEST);
+    }
+    String offlineTable = sourceType == TableType.OFFLINE ? sourceTable
+        : resourceManager.getActualTableName(TableNameBuilder.OFFLINE.tableNameWithType(rawTable), null);
+    TableConfig sourceConfig = resourceManager.getTableConfig(offlineTable);
+    if (sourceType == null) {
+      String realtimeTable = resourceManager.getActualTableName(
+          TableNameBuilder.REALTIME.tableNameWithType(rawTable), null);
+      if (resourceManager.getTableConfig(realtimeTable) != null) {
+        if (sourceConfig != null) {
+          authorizeTypedSource(offlineTable, headers, accessControl);
+        }
+        authorizeTypedSource(realtimeTable, headers, accessControl);
+        throw new ControllerApplicationException(LOGGER, sourceConfig != null
+            ? "Materialized view source cannot be an untyped hybrid table"
+            : "Materialized view source must be an OFFLINE table", Response.Status.BAD_REQUEST);
+      }
+    }
+    authorizeTypedSource(offlineTable, headers, accessControl);
     if (sourceConfig != null) {
-      Map<Expression, Expression> overrides = TableCache.createExpressionOverrideMap(typedTable,
+      Map<Expression, Expression> overrides = TableCache.createExpressionOverrideMap(offlineTable,
           sourceConfig.getQueryConfig());
       if (overrides != null && overrides.values().stream().anyMatch(RequestUtils::containsCrossTableFunction)) {
         throw new ControllerApplicationException(LOGGER, "Materialized view source must use single-table expressions",
             Response.Status.BAD_REQUEST);
       }
+    }
+  }
+
+  private static void authorizeTypedSource(String tableName, HttpHeaders headers, AccessControl accessControl) {
+    if (!accessControl.hasAccess(tableName, AccessType.READ, headers, "/sql")
+        || !accessControl.hasAccess(headers, TargetType.TABLE, tableName, Actions.Table.QUERY)) {
+      throw new ControllerApplicationException(LOGGER, "Permission denied", Response.Status.FORBIDDEN);
     }
   }
 
