@@ -464,8 +464,8 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
 
     // Runs before the query context opens, because each subquery opens its own. As in the single-stage engine, they
     // run before the query is checked for access and quota, and each is checked like any other query.
-    List<String> idSetSubqueries =
-        rewriteIdSetSubqueries(requestId, query, sqlNodeAndOptions, requesterIdentity, httpHeaders, activeDeadlineMs);
+    List<String> idSetSubqueries = rewriteIdSetSubqueries(requestId, query, sqlNodeAndOptions, requesterIdentity,
+        requestContext, httpHeaders, activeDeadlineMs);
     if (!idSetSubqueries.isEmpty()) {
       // Keeps the time of the subqueries out of the compilation time of the query
       queryTimer = new Timer(queryTimer.getRemainingTimeMs(), TimeUnit.MILLISECONDS);
@@ -911,7 +911,8 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
   /// Runs the IdSet subqueries of the query, or not to explain it, and replaces them with their IdSets. See
   /// [IdSetSubqueryRewriter]. Returns the subqueries that were replaced.
   private List<String> rewriteIdSetSubqueries(long requestId, String query, SqlNodeAndOptions sqlNodeAndOptions,
-      @Nullable RequesterIdentity requesterIdentity, @Nullable HttpHeaders httpHeaders, long deadlineMs) {
+      @Nullable RequesterIdentity requesterIdentity, RequestContext requestContext, @Nullable HttpHeaders httpHeaders,
+      long deadlineMs) {
     SqlNode sqlNode = sqlNodeAndOptions.getSqlNode();
     boolean explain = sqlNode.getKind() == SqlKind.EXPLAIN;
     SqlNode queryNode = explain ? ((SqlExplain) sqlNode).getExplicandum() : sqlNode;
@@ -925,7 +926,8 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
       @Nullable
       @Override
       public String run(String subquery) {
-        return runIdSetSubquery(requestId, subquery, queryOptions, requesterIdentity, httpHeaders, deadlineMs);
+        return runIdSetSubquery(requestId, subquery, queryOptions, requesterIdentity, requestContext, httpHeaders,
+            deadlineMs);
       }
     });
   }
@@ -961,7 +963,8 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
   /// the query.
   @Nullable
   private String runIdSetSubquery(long requestId, String subquery, Map<String, String> queryOptions,
-      @Nullable RequesterIdentity requesterIdentity, @Nullable HttpHeaders httpHeaders, long deadlineMs) {
+      @Nullable RequesterIdentity requesterIdentity, RequestContext parentContext, @Nullable HttpHeaders httpHeaders,
+      long deadlineMs) {
     SqlNodeAndOptions sqlNodeAndOptions;
     try {
       sqlNodeAndOptions = RequestUtils.parseQuery(subquery);
@@ -975,6 +978,11 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
     }
     RequestUtils.setOptions(sqlNodeAndOptions, queryOptions);
     Map<String, String> options = sqlNodeAndOptions.getOptions();
+    boolean trackCursorDependencies = QueryOptionsUtils.isGetCursor(queryOptions);
+    if (trackCursorDependencies) {
+      // Subqueries do not store cursors themselves, but their dependencies belong to the outer cursor.
+      options.put(QueryOptionKey.GET_CURSOR, "true");
+    }
     long timeLeftMs = getTimeLeftMs(subquery, deadlineMs);
     Long timeoutMs = QueryOptionsUtils.getTimeoutMs(options);
     options.put(QueryOptionKey.TIMEOUT_MS,
@@ -985,7 +993,7 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
     // Like BaseBrokerRequestHandler.handleRequest, except for the first access check and the application quota, which
     // the query passed
     long subqueryRequestId = _requestIdGenerator.get();
-    RequestContext requestContext = new DefaultRequestContext();
+    DefaultRequestContext requestContext = new DefaultRequestContext();
     requestContext.setRequestArrivalTimeMillis(System.currentTimeMillis());
     requestContext.setBrokerId(_brokerId);
     requestContext.setRequestId(subqueryRequestId);
@@ -1020,6 +1028,11 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
     if (rows.size() > 1) {
       throw QueryErrorCode.QUERY_EXECUTION.asException(
           "Subquery must return at most one row, got: " + rows.size() + " for: " + subquery);
+    }
+    if (trackCursorDependencies) {
+      parentContext.addCursorSubqueryTables(response.getTablesQueried());
+      parentContext.addCursorSubqueryTables(requestContext.getCursorSubqueryTables());
+      parentContext.addAuthorizedLookupTables(requestContext.getAuthorizedLookupTables());
     }
     return rows.isEmpty() ? null : (String) rows.get(0)[0];
   }

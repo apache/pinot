@@ -38,6 +38,7 @@ import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.spi.auth.broker.RequesterIdentity;
 import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.exception.QueryException;
+import org.apache.pinot.spi.trace.CursorDependencyTracker;
 import org.apache.pinot.spi.trace.RequestContext;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.Request;
 import org.apache.pinot.sql.parsers.SqlNodeAndOptions;
@@ -149,14 +150,17 @@ public class BrokerRequestHandlerDelegate implements BrokerRequestHandler {
       }
     }
 
-    BrokerResponse response = requestHandler.handleRequest(request, sqlNodeAndOptions, requesterIdentity,
-        requestContext, httpHeaders);
-
-    if (response.getExceptionsSize() == 0 && QueryOptionsUtils.isGetCursor(sqlNodeAndOptions.getOptions())) {
-      response = getCursorResponse(QueryOptionsUtils.getCursorNumRows(sqlNodeAndOptions.getOptions()), response,
-          requestContext);
+    boolean getCursor = QueryOptionsUtils.isGetCursor(sqlNodeAndOptions.getOptions());
+    try (CursorDependencyTracker tracker = getCursor && (requestContext.getAuthorizedLookupTables() == null
+        || requestContext.getCursorSubqueryTables() == null) ? CursorDependencyTracker.open(requestContext) : null) {
+      BrokerResponse response = requestHandler.handleRequest(request, sqlNodeAndOptions, requesterIdentity,
+          requestContext, httpHeaders);
+      if (getCursor && response.getExceptionsSize() == 0) {
+        return getCursorResponse(QueryOptionsUtils.getCursorNumRows(sqlNodeAndOptions.getOptions()), response,
+            requestContext);
+      }
+      return response;
     }
-    return response;
   }
 
   @Override
