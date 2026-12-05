@@ -25,6 +25,10 @@ import org.apache.pinot.spi.utils.CommonConstants;
 
 
 public class RlsUtils {
+  /// Broker-owned policy on the logical name, kept separate from policies keyed by a backing table.
+  public static final String LOGICAL_TABLE_RLS_FILTER_KEY = CommonConstants.RLS_FILTERS;
+  /// Carries the broker and logical-table Groovy restriction to backing-table policy compilation.
+  public static final String LOGICAL_TABLE_RLS_DISABLE_GROOVY_KEY = CommonConstants.RLS_FILTERS + ".disableGroovy";
 
   private RlsUtils() {
   }

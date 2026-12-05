@@ -21,8 +21,11 @@ package org.apache.pinot.core.query.pruner;
 import com.google.common.collect.ImmutableSet;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import javax.annotation.Nullable;
+import org.apache.pinot.common.request.context.FilterContext;
 import org.apache.pinot.core.query.request.context.QueryContext;
+import org.apache.pinot.core.query.request.context.QueryContext.SegmentRowFilter;
 import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.SegmentMetadata;
@@ -73,6 +76,20 @@ public class SelectionQuerySegmentPrunerTest {
     result = _segmentPruner.prune(indexSegments, queryContext);
     assertEquals(result.size(), 1);
     assertSame(result.get(0), indexSegments.get(0));
+  }
+
+  @Test
+  public void testBackingTableRowFilterDisablesCountBasedPruning() {
+    List<IndexSegment> segments = List.of(getIndexSegment(0L, 4L, 10), getIndexSegment(5L, 9L, 10));
+    FilterContext policy = QueryContextConverterUtils.getQueryContext(
+        "SELECT * FROM testTable WHERE testColumn = 6").getFilter();
+    for (String orderBy : List.of("", " ORDER BY testColumn")) {
+      QueryContext query = QueryContextConverterUtils.getQueryContext("SELECT * FROM logicalTable" + orderBy
+          + " LIMIT 1");
+      query.setSegmentRowFilters(Map.of(segments.get(0), new SegmentRowFilter(policy, SCHEMA)));
+      assertFalse(_segmentPruner.isApplicableTo(query));
+      assertSame(_segmentPruner.prune(segments, query), segments);
+    }
   }
 
   @Test
