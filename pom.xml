@@ -295,7 +295,7 @@
     <!-- Runtime dependencies of pulsar-client-all that no imported BOM manages. pinot-patched-pulsar-client-all
          declares them again: keep them at the versions pulsar-client-all declares. -->
     <pulsar.slog.version>0.10.1</pulsar.slog.version>
-    <pulsar.opentelemetry-api-incubator.version>1.66.0-alpha</pulsar.opentelemetry-api-incubator.version>
+    <pulsar.opentelemetry-api-incubator.version>1.68.0-alpha</pulsar.opentelemetry-api-incubator.version>
     <flink.version>2.3.1</flink.version>
 
     <!-- Apache Commons Libraries -->
