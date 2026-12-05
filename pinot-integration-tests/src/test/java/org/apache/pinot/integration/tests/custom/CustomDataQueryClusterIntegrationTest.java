@@ -42,6 +42,7 @@ import org.apache.kafka.common.PartitionInfo;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.apache.pinot.broker.broker.helix.BaseBrokerStarter;
 import org.apache.pinot.controller.BaseControllerStarter;
+import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
 import org.apache.pinot.controller.helix.core.minion.PinotHelixTaskResourceManager;
 import org.apache.pinot.controller.helix.core.minion.PinotTaskManager;
@@ -320,6 +321,29 @@ public abstract class CustomDataQueryClusterIntegrationTest extends CustomSuiteH
         ClusterIntegrationTestUtils.buildSegmentFromAvro(avroFile, tableConfig, schema, segmentIndex++, _segmentDir,
             _tarDir);
         uploadSegments(getTableName(), _tarDir);
+      }
+    }
+  }
+
+  @Override
+  protected void uploadSegments(String tableName, TableType tableType, List<File> tarDirs)
+      throws Exception {
+    // The shared controller only knows the suite owner's fixture directory at startup.
+    ControllerConf controllerConf = getSharedControllerStarter().getConfig();
+    String sourcesKey = ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES;
+    synchronized (controllerConf) {
+      Object originalSources = controllerConf.getRawProperty(sourcesKey);
+      List<String> stagingDirs = new ArrayList<>(controllerConf.getCommaSeparatedList(sourcesKey, List.of()));
+      tarDirs.forEach(dir -> stagingDirs.add(dir.toURI().toString()));
+      controllerConf.setProperty(sourcesKey, stagingDirs);
+      try {
+        super.uploadSegments(tableName, tableType, tarDirs);
+      } finally {
+        if (originalSources == null) {
+          controllerConf.clearProperty(sourcesKey);
+        } else {
+          controllerConf.setProperty(sourcesKey, originalSources);
+        }
       }
     }
   }

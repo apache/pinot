@@ -101,6 +101,7 @@ import org.apache.pinot.controller.api.access.AccessControlFactory;
 import org.apache.pinot.controller.api.events.MetadataEventNotifierFactory;
 import org.apache.pinot.controller.api.resources.ControllerFilePathProvider;
 import org.apache.pinot.controller.api.resources.InvalidControllerConfigException;
+import org.apache.pinot.controller.api.upload.SegmentUploadSourcePolicy;
 import org.apache.pinot.controller.helix.RealtimeConsumerMonitor;
 import org.apache.pinot.controller.helix.SegmentStatusChecker;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
@@ -266,6 +267,7 @@ public abstract class BaseControllerStarter implements ServiceStartable {
     applyCustomConfigs(_config);
     _config.validateSegmentMetadataEntryLimits();
     _config.validateSegmentUploadArchiveLimits();
+    SegmentUploadSourcePolicy.validateConfiguredSources(_config);
     _config.setClusterIngestionGroovyDisabled(ingestionGroovyDisabled);
 
     PinotInsecureMode.setPinotInInsecureMode(_config.getProperty(CommonConstants.CONFIG_OF_PINOT_INSECURE_MODE, false));

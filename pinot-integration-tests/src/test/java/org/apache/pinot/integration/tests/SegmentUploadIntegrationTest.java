@@ -70,7 +70,7 @@ import static org.testng.Assert.expectThrows;
 public class SegmentUploadIntegrationTest extends SharedOfflineUploadIntegrationTestSuite {
   private static String _tableNameSuffix;
   private Boolean _originalRejectOutOfRetention;
-  private List<String> _originalAllowedSources;
+  private Object _originalAllowedSources;
 
   @Override
   @BeforeClass
@@ -125,17 +125,20 @@ public class SegmentUploadIntegrationTest extends SharedOfflineUploadIntegration
     _tableNameSuffix = RandomStringUtils.secure().nextAlphabetic(12);
     TestUtils.ensureDirectoriesExistAndEmpty(_tempDir, _segmentDir, _tarDir);
     ControllerConf controllerConf = getSharedControllerStarter().getConfig();
-    _originalAllowedSources = controllerConf.getProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, List.of());
-    List<String> sourceDirs = new ArrayList<>(_originalAllowedSources);
+    _originalAllowedSources = controllerConf.getRawProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES);
+    List<String> sourceDirs = new ArrayList<>(controllerConf.getCommaSeparatedList(
+        ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, List.of()));
     sourceDirs.add(getTableName() + "=" + _tarDir.toURI());
     controllerConf.setProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, sourceDirs);
   }
 
   @AfterMethod(alwaysRun = true)
   public void restoreAllowedSources() {
-    if (_originalAllowedSources != null) {
-      getSharedControllerStarter().getConfig()
-          .setProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, _originalAllowedSources);
+    ControllerConf controllerConf = getSharedControllerStarter().getConfig();
+    if (_originalAllowedSources == null) {
+      controllerConf.clearProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES);
+    } else {
+      controllerConf.setProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, _originalAllowedSources);
     }
   }
 
