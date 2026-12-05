@@ -580,6 +580,8 @@ public class MemoryEstimator {
 
     private SegmentGeneratorConfig getSegmentGeneratorConfig(File csvDataFile, String outDir) {
       SegmentGeneratorConfig segmentGeneratorConfig = new SegmentGeneratorConfig(_tableConfig, _schema);
+      // Throwaway segment used only to estimate memory, so skip the fsync.
+      segmentGeneratorConfig.setDurableOutput(false);
       segmentGeneratorConfig.setInputFilePath(csvDataFile.getPath());
       segmentGeneratorConfig.setFormat(FileFormat.CSV);
       segmentGeneratorConfig.setOutDir(outDir);
