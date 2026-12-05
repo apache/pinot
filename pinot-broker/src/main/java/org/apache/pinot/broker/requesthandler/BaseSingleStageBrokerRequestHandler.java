@@ -45,6 +45,7 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
+import javax.ws.rs.ForbiddenException;
 import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.Response;
@@ -517,7 +518,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     AtomicBoolean rlsFiltersApplied = new AtomicBoolean(false);
     if (logicalTableConfig != null) {
       AuthorizationResult authorizationResult =
-          hasTableAccess(requesterIdentity, physicalTableNames, requestContext, httpHeaders);
+          hasTableAccess(requesterIdentity, physicalTableNames, requestContext, httpHeaders, TableAccessType.PHYSICAL);
       if (!authorizationResult.hasAccess()) {
         throwAccessDeniedError(requestId, query, requestContext, tableName, authorizationResult);
       }
@@ -541,10 +542,14 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
 
       if (_enableRowColumnLevelAuth) {
         QueryConfig queryConfig = logicalTableConfig.getQueryConfig();
-        Boolean disableGroovy = queryConfig != null ? queryConfig.getDisableGroovy() : null;
+        boolean disableGroovy =
+            _disableGroovy || (queryConfig != null && Boolean.TRUE.equals(queryConfig.getDisableGroovy()));
         try {
           rlsFiltersApplied.set(applyLogicalTableRlsFilters(accessControl, requesterIdentity, rawTableName,
-              physicalTableNames, serverPinotQuery, disableGroovy != null ? disableGroovy : _disableGroovy));
+              physicalTableNames, serverPinotQuery, disableGroovy));
+        } catch (ForbiddenException e) {
+          throwAccessDeniedError(requestId, query, requestContext, tableName,
+              new BasicAuthorizationResultImpl(false, e.getMessage()));
         } catch (RuntimeException e) {
           LOGGER.error("Unable to apply row-level security for request {} on logical table {}.", requestId,
               rawTableName, e);
@@ -1522,25 +1527,16 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
   private static boolean applyLogicalTableRlsFilters(AccessControl accessControl,
       @Nullable RequesterIdentity requesterIdentity, String logicalTableName, Set<String> physicalTableNames,
       PinotQuery serverPinotQuery, boolean disableGroovy) {
-    // Access to a logical table is derived from its backing tables. Providers may require a grant on the logical
-    // name to supply a policy for that name, but that grant is not required to query the table.
-    List<String> logicalFilters = accessControl.authorize(requesterIdentity, Set.of(logicalTableName)).hasAccess()
-        ? accessControl.getRowColFilters(requesterIdentity, logicalTableName).getRLSFilters().orElse(List.of())
-        : List.of();
+    List<String> logicalFilters = getRowFiltersForLogicalScan(accessControl, requesterIdentity, logicalTableName);
     Map<String, String> policies = new HashMap<>();
     if (!logicalFilters.isEmpty()) {
       policies.put(RlsUtils.LOGICAL_TABLE_RLS_FILTER_KEY, combineRowFilters(logicalFilters.stream(), disableGroovy));
     }
     for (String physicalTableName : physicalTableNames) {
-      List<String> typedFilters =
-          accessControl.getRowColFilters(requesterIdentity, physicalTableName).getRLSFilters().orElse(List.of());
-      List<String> rawFilters = List.of();
+      List<String> typedFilters = getRowFiltersForLogicalScan(accessControl, requesterIdentity, physicalTableName);
       String rawTableName = TableNameBuilder.extractRawTableName(physicalTableName);
-      // Some providers only return filters for names the caller can access.
-      if (!rawTableName.equals(physicalTableName)
-          && accessControl.authorize(requesterIdentity, Set.of(rawTableName)).hasAccess()) {
-        rawFilters = accessControl.getRowColFilters(requesterIdentity, rawTableName).getRLSFilters().orElse(List.of());
-      }
+      List<String> rawFilters = rawTableName.equals(physicalTableName)
+          ? List.of() : getRowFiltersForLogicalScan(accessControl, requesterIdentity, rawTableName);
       if (!typedFilters.isEmpty() || !rawFilters.isEmpty()) {
         String policy = combineRowFilters(Stream.concat(typedFilters.stream(), rawFilters.stream()), disableGroovy);
         policies.put(RlsUtils.buildRlsFilterKey(physicalTableName), policy);
@@ -1549,6 +1545,9 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     if (policies.isEmpty()) {
       return false;
     }
+    if (disableGroovy) {
+      policies.put(RlsUtils.LOGICAL_TABLE_RLS_DISABLE_GROOVY_KEY, "true");
+    }
     Map<String, String> queryOptions = serverPinotQuery.getQueryOptions();
     if (queryOptions == null) {
       serverPinotQuery.setQueryOptions(policies);
@@ -1556,6 +1555,12 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       queryOptions.putAll(policies);
     }
     return true;
+  }
+
+  private static List<String> getRowFiltersForLogicalScan(AccessControl accessControl,
+      @Nullable RequesterIdentity requesterIdentity, String exactTableName) {
+    return accessControl.getRowFiltersForLogicalScan(requesterIdentity, exactTableName)
+        .orElseThrow(() -> new ForbiddenException("Cannot apply all row filters for the logical-table query"));
   }
 
   private static String combineRowFilters(Stream<String> filters, boolean disableGroovy) {

@@ -48,6 +48,7 @@ import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.env.PinotConfiguration;
+import org.apache.pinot.spi.exception.BadQueryRequestException;
 import org.apache.pinot.spi.utils.CommonConstants.Server;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
@@ -64,6 +65,7 @@ import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 
 public class LogicalTableExecutionInfoTest {
@@ -309,6 +311,35 @@ public class LogicalTableExecutionInfoTest {
           .run().nextBlock().getBlockDocIdSet().iterator();
       assertEquals(documents.next(), i);
       assertEquals(documents.next(), Constants.EOF);
+    }
+  }
+
+  @Test
+  public void testRowFiltersRespectBothGroovyConstraints() {
+    String groovyCall = "GROOVY('{\"returnType\":\"INT\",\"isSingleValue\":true}', '1')";
+    Schema schema = new Schema.SchemaBuilder().setSchemaName("backing")
+        .addSingleValueDimension("scopeKey", DataType.INT).build();
+    for (boolean disableOnBroker : List.of(false, true)) {
+      Map<String, String> overrides = disableOnBroker ? Map.of("scopeKey", groovyCall) : null;
+      TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName("backing")
+          .setQueryConfig(new QueryConfig(null, !disableOnBroker, null, overrides, null, null)).build();
+      String tableName = tableConfig.getTableName();
+      TableDataManager tableDataManager = mock(TableDataManager.class);
+      when(tableDataManager.getTableName()).thenReturn(tableName);
+      when(tableDataManager.getCachedTableConfigAndSchema()).thenReturn(Pair.of(tableConfig, schema));
+      SingleTableExecutionInfo table = mockSingleTableExecutionInfo(List.of(mockIndexSegment(1)), null);
+      when(table.getTableDataManager()).thenReturn(tableDataManager);
+
+      PinotQuery query = CalciteSqlParser.compileToPinotQuery("SELECT COUNT(*) FROM logicalTable");
+      if (disableOnBroker) {
+        query.putToQueryOptions(RlsUtils.LOGICAL_TABLE_RLS_DISABLE_GROOVY_KEY, "true");
+        query.putToQueryOptions(RlsUtils.buildRlsFilterKey(tableName), "scopeKey = 1");
+      } else {
+        query.putToQueryOptions(RlsUtils.LOGICAL_TABLE_RLS_FILTER_KEY, groovyCall + " = 1");
+      }
+      QueryContext queryContext = QueryContextConverterUtils.getQueryContext(query);
+      LogicalTableExecutionInfo executionInfo = new LogicalTableExecutionInfo(List.of(table));
+      expectThrows(BadQueryRequestException.class, () -> executionInfo.applyRowFilters(queryContext));
     }
   }
 

@@ -50,6 +50,7 @@ import org.apache.pinot.common.metrics.BrokerMetrics;
 import org.apache.pinot.common.request.BrokerRequest;
 import org.apache.pinot.common.request.Expression;
 import org.apache.pinot.common.request.Function;
+import org.apache.pinot.common.request.InstanceRequest;
 import org.apache.pinot.common.request.PinotQuery;
 import org.apache.pinot.common.response.BrokerResponse;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
@@ -61,6 +62,7 @@ import org.apache.pinot.core.routing.SegmentsToQuery;
 import org.apache.pinot.core.routing.TableRouteInfo;
 import org.apache.pinot.core.routing.timeboundary.TimeBoundaryInfo;
 import org.apache.pinot.core.transport.ServerInstance;
+import org.apache.pinot.core.transport.ServerRoutingInstance;
 import org.apache.pinot.materializedview.context.MaterializedViewContext;
 import org.apache.pinot.materializedview.handler.DefaultMaterializedViewHandler;
 import org.apache.pinot.materializedview.handler.MaterializedViewCompileContext;
@@ -77,11 +79,13 @@ import org.apache.pinot.spi.auth.TableRowColAccessResult;
 import org.apache.pinot.spi.auth.TableRowColAccessResultImpl;
 import org.apache.pinot.spi.auth.broker.RequesterIdentity;
 import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.config.table.TenantConfig;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.LogicalTableConfig;
 import org.apache.pinot.spi.data.PhysicalTableConfig;
 import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.data.TimeBoundaryConfig;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.eventlistener.query.BrokerQueryEventListenerFactory;
 import org.apache.pinot.spi.exception.BadQueryRequestException;
@@ -96,6 +100,7 @@ import org.apache.pinot.spi.utils.CommonConstants.Broker;
 import org.apache.pinot.spi.utils.CommonConstants.Query.Range;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.apache.pinot.spi.utils.builder.LogicalTableConfigBuilder;
+import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.sql.FilterKind;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
@@ -1486,6 +1491,124 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     assertNull(dispatched.get());
   }
 
+  @Test
+  public void testLogicalTableRlsSurvivesHybridFanout()
+      throws Exception {
+    String logical = "events";
+    String raw = "faroEvents";
+    String offline = "faroEvents_OFFLINE";
+    String realtime = "faroEvents_REALTIME";
+    Map<String, List<String>> policies = Map.of(
+        logical, List.of("level > 0"), offline, List.of("level < 4"), realtime, List.of("level < 6"));
+    AtomicReference<Map<ServerRoutingInstance, InstanceRequest>> dispatched = new AtomicReference<>();
+    BaseSingleStageBrokerRequestHandler handler = newRlsHandler(true, policies, new AtomicReference<>(),
+        BrokerResponseNative.empty(), (tableCache, routingManager) -> {
+          Schema schema = new Schema.SchemaBuilder().setSchemaName(raw)
+              .addSingleValueDimension("level", DataType.INT)
+              .addDateTime("eventTime", DataType.LONG, "1:MILLISECONDS:EPOCH", "1:MILLISECONDS").build();
+          when(tableCache.getActualLogicalTableName(logical)).thenReturn(logical);
+          when(tableCache.getSchema(logical)).thenReturn(schema);
+          when(tableCache.getSchema(raw)).thenReturn(schema);
+          when(tableCache.getLogicalTableConfig(logical)).thenReturn(new LogicalTableConfigBuilder()
+              .setTableName(logical).setRefOfflineTableName(offline).setRefRealtimeTableName(realtime)
+              .setPhysicalTableConfigMap(
+                  Map.of(offline, new PhysicalTableConfig(), realtime, new PhysicalTableConfig()))
+              .setTimeBoundaryConfig(new TimeBoundaryConfig("min", Map.of("includedTables", List.of(offline))))
+              .build());
+          when(tableCache.getTableConfig(offline)).thenReturn(
+              new TableConfigBuilder(TableType.OFFLINE).setTableName(raw).setTimeColumnName("eventTime").build());
+          when(tableCache.getTableConfig(realtime)).thenReturn(
+              new TableConfigBuilder(TableType.REALTIME).setTableName(raw).setTimeColumnName("eventTime").build());
+          when(routingManager.routingExists(realtime)).thenReturn(true);
+          when(routingManager.getTimeBoundaryInfo(offline)).thenReturn(new TimeBoundaryInfo("eventTime", "100"));
+          RoutingTable routingTable = routingManager.getRoutingTable(new BrokerRequest(), 0L);
+          when(routingManager.getRoutingTable(any(), eq(realtime), anyLong())).thenReturn(routingTable);
+          allowLogicalTableRls(routingManager);
+        }, (original, route) -> dispatched.set(route.getRequestMap(1L, "broker1", false)));
+
+    BrokerResponse response = handler.handleRequest("SELECT COUNT(*) FROM events");
+    assertTrue(response.getExceptions().isEmpty(), response.getExceptions().toString());
+    Map<ServerRoutingInstance, InstanceRequest> requests = dispatched.get();
+    assertNotNull(requests);
+    assertEquals(requests.size(), 2);
+    Set<TableType> tableTypes = new HashSet<>();
+    for (Map.Entry<ServerRoutingInstance, InstanceRequest> entry : requests.entrySet()) {
+      TableType type = entry.getKey().getTableType();
+      tableTypes.add(type);
+      InstanceRequest request = entry.getValue();
+      assertEquals(request.getTableSegmentsInfoListSize(), 1);
+      assertEquals(request.getTableSegmentsInfoList().getFirst().getTableName(),
+          type == TableType.OFFLINE ? offline : realtime);
+      PinotQuery query = request.getQuery().getPinotQuery();
+      Map<String, String> options = query.getQueryOptions();
+      assertEquals(options.get(RlsUtils.LOGICAL_TABLE_RLS_FILTER_KEY), "( level > 0 )");
+      assertEquals(options.get(RlsUtils.buildRlsFilterKey(offline)), "( level < 4 )");
+      assertEquals(options.get(RlsUtils.buildRlsFilterKey(realtime)), "( level < 6 )");
+      Function timeFilter = query.getFilterExpression().getFunctionCall();
+      assertEquals(timeFilter.getOperands().getFirst().getIdentifier().getName(), "eventTime");
+      assertEquals(timeFilter.getOperator(),
+          (type == TableType.OFFLINE ? FilterKind.LESS_THAN_OR_EQUAL : FilterKind.GREATER_THAN).name());
+    }
+    assertEquals(tableTypes, Set.of(TableType.OFFLINE, TableType.REALTIME));
+  }
+
+  @Test
+  public void testLogicalTableRlsIsSentWithGapfillInnerQuery()
+      throws Exception {
+    String logical = "events";
+    String backing = "faroEvents_OFFLINE";
+    AtomicReference<BrokerRequest> dispatched = new AtomicReference<>();
+    AtomicReference<BrokerRequest> original = new AtomicReference<>();
+    BaseSingleStageBrokerRequestHandler handler = newRlsHandler(true,
+        Map.of(logical, List.of("level > 0"), backing, List.of("level < 4")), dispatched, BrokerResponseNative.empty(),
+        (tableCache, routingManager) -> configureOfflineLogicalTable(tableCache, routingManager, logical, backing),
+        (request, route) -> original.set(request));
+
+    BrokerResponse response = handler.handleRequest("SELECT timeBucket, level FROM (SELECT "
+        + "GAPFILL(ts, '1:MILLISECONDS:SIMPLE_DATE_FORMAT:yyyy-MM-dd HH:mm:ss.SSS', "
+        + "'2026-01-01 00:00:00.000', '2026-01-01 02:00:00.000', '1:HOURS', TIMESERIESON(level)) AS timeBucket, "
+        + "level FROM events) LIMIT 10");
+    assertTrue(response.getExceptions().isEmpty(), response.getExceptions().toString());
+    assertNotNull(original.get().getPinotQuery().getDataSource().getSubquery());
+    PinotQuery query = dispatched.get().getPinotQuery();
+    assertNull(query.getDataSource().getSubquery());
+    assertEquals(query.getSelectList(),
+        CalciteSqlParser.compileToPinotQuery("SELECT ts AS timeBucket, level FROM events").getSelectList());
+    Map<String, String> options = query.getQueryOptions();
+    assertEquals(options.get(RlsUtils.LOGICAL_TABLE_RLS_FILTER_KEY), "( level > 0 )");
+    assertEquals(options.get(RlsUtils.buildRlsFilterKey(backing)), "( level < 4 )");
+  }
+
+  @Test
+  public void testLogicalTableRlsRejectsLookupBeforeDispatch()
+      throws Exception {
+    String backing = "faroEvents_OFFLINE";
+    AtomicReference<BrokerRequest> dispatched = new AtomicReference<>();
+    BaseSingleStageBrokerRequestHandler handler = newRlsHandler(true, Map.of(backing, List.of("level < 4")),
+        dispatched, BrokerResponseNative.empty(),
+        (tableCache, routingManager) -> configureOfflineLogicalTable(tableCache, routingManager, "events", backing));
+    WebApplicationException error = expectThrows(WebApplicationException.class,
+        () -> handler.handleRequest("SELECT lookup('details', 'label', 'key', level) FROM events"));
+    assertEquals(error.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
+    assertTrue(error.getMessage().contains("Cross-table functions are not allowed on logical table"),
+        error.getMessage());
+    assertNull(dispatched.get());
+  }
+
+  private static void configureOfflineLogicalTable(TableCache tableCache, BrokerRoutingManager routingManager,
+      String logical, String backing) {
+    when(tableCache.getActualLogicalTableName(logical)).thenReturn(logical);
+    Schema schema = tableCache.getSchema("faroEvents");
+    when(tableCache.getSchema(logical)).thenReturn(schema);
+    when(tableCache.getLogicalTableConfig(logical)).thenReturn(offlineLogicalTable(logical, backing));
+    allowLogicalTableRls(routingManager);
+  }
+
+  private static void allowLogicalTableRls(BrokerRoutingManager routingManager) {
+    InstanceCapability capability = InstanceCapability.SSE_LOGICAL_TABLE_RLS;
+    when(routingManager.getMinServerCapabilityRevision(capability)).thenReturn(capability.revision());
+  }
+
   private static LogicalTableConfig offlineLogicalTable(String logical, String physical) {
     return new LogicalTableConfigBuilder().setTableName(logical)
         .setPhysicalTableConfigMap(Map.of(physical, new PhysicalTableConfig())).setRefOfflineTableName(physical)
@@ -1504,6 +1627,14 @@ public class BaseSingleStageBrokerRequestHandlerTest {
       Map<String, List<String>> policies, AtomicReference<BrokerRequest> capturedServerRequest,
       BrokerResponseNative serverResponse,
       BiConsumer<TableCache, BrokerRoutingManager> configureRouting) {
+    return newRlsHandler(enableRls, policies, capturedServerRequest, serverResponse, configureRouting,
+        (original, route) -> { });
+  }
+
+  private static BaseSingleStageBrokerRequestHandler newRlsHandler(boolean enableRls,
+      Map<String, List<String>> policies, AtomicReference<BrokerRequest> capturedServerRequest,
+      BrokerResponseNative serverResponse, BiConsumer<TableCache, BrokerRoutingManager> configureRouting,
+      BiConsumer<BrokerRequest, TableRouteInfo> onDispatch) {
     String rawTable = "faroEvents";
     String offlineTable = "faroEvents_OFFLINE";
     Schema schema = new Schema.SchemaBuilder()
@@ -1582,6 +1713,7 @@ public class BaseSingleStageBrokerRequestHandlerTest {
           TableRouteInfo route, long timeoutMs, ServerStats serverStats,
           RequestContext requestContext) {
         capturedServerRequest.set(serverBrokerRequest);
+        onDispatch.accept(originalBrokerRequest, route);
         return serverResponse;
       }
     };
