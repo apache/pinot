@@ -169,7 +169,7 @@ public class PinotSink<T> implements Sink<T> {
         segmentUploader.init(_tableConfig);
         _segmentWriter = segmentWriter;
         _segmentUploader = segmentUploader;
-        LOG.info("Open Pinot sink with the table {}", _tableConfig.toJsonString());
+        LOG.info("Open Pinot sink for table {}", _tableConfig.getTableName());
       } catch (Exception e) {
         shutdownExecutorNow();
         closeQuietly(segmentWriter);

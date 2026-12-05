@@ -89,6 +89,7 @@ const UserPage = () => {
                 usernameWithComponent: item.usernameWithComponent,
                 tables: item.tables ? item.tables: ["ALL"],
                 permissions: item.permissions ? item.permissions : PERMISSIONS,
+                fineGrainedPermissions: item.fineGrainedPermissions,
                 password: item.password
             }
         })

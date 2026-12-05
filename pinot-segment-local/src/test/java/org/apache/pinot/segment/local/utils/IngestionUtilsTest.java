@@ -20,6 +20,7 @@ package org.apache.pinot.segment.local.utils;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
+import java.net.URI;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -27,6 +28,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableConfigRedactionUtils;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.config.table.ingestion.AggregationConfig;
 import org.apache.pinot.spi.config.table.ingestion.ComplexTypeConfig;
@@ -38,13 +40,30 @@ import org.apache.pinot.spi.data.DimensionFieldSpec;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.TimeGranularitySpec;
+import org.apache.pinot.spi.ingestion.batch.BatchConfig;
+import org.apache.pinot.spi.ingestion.batch.BatchConfigProperties;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 
+import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
+
 
 /// Tests fields extraction from Schema dna TableConfig for ingestion
 public class IngestionUtilsTest {
+
+  @Test
+  public void testOutputFileSystemRejectsRedactedCredentialsOnlyWhenUsed() {
+    String secretProperty = BatchConfigProperties.OUTPUT_FS_PROP_PREFIX + ".secretKey";
+    Map<String, String> properties = TableConfigRedactionUtils.redactProperties(Map.of(secretProperty, "synthetic"));
+    BatchConfig batchConfig = new BatchConfig("testTable_OFFLINE", properties);
+    assertNotNull(IngestionUtils.getOutputPinotFS(batchConfig, URI.create("file:///segments")));
+    IllegalArgumentException error = expectThrows(IllegalArgumentException.class,
+        () -> IngestionUtils.getOutputPinotFS(batchConfig, URI.create("test-storage://staging/segments")));
+    assertTrue(error.getMessage().contains("Output filesystem configuration contains a redacted credential"));
+  }
 
   /// Transform functions have moved to table config. This test remains for backward compatible handling testing
   @Test
