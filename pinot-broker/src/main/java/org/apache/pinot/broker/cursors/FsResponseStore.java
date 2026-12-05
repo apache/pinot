@@ -204,7 +204,7 @@ public class FsResponseStore extends AbstractResponseStore {
     URI metadataFile = combinePath(queryDir, String.format(RESPONSE_FILE_NAME_FORMAT, _fileExtension));
 
     try (OutputStream tempResponseFileOS = Files.newOutputStream(tempResponseFile)) {
-      _responseSerde.serialize(response, tempResponseFileOS);
+      _responseSerde.serializeCursorMetadata(response, tempResponseFileOS);
     }
 
     try {

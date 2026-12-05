@@ -1494,6 +1494,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
         }
       }
     }
+    requestContext.addAuthorizedLookupTables(lookupTableNames);
   }
 
   private void authorizeRewrittenLookups(BrokerRequest[] requests, Set<String> authorizedLookupTableNames,
@@ -1736,6 +1737,8 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
         throw new QueryException(QueryErrorCode.fromErrorCode(exception.getErrorCode()),
             "Caught exception while executing subquery: " + subquery + ": " + exception.getMessage());
       }
+      // Recursive requests share the context, so nested scans and their lookups accumulate independently.
+      requestContext.addCursorSubqueryTables(response.getTablesQueried());
       String serializedIdSet = (String) response.getResultTable().getRows().get(0)[0];
       function.setOperator(IN_ID_SET);
       operands.set(1, RequestUtils.getLiteralExpression(serializedIdSet));
