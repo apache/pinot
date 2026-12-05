@@ -77,8 +77,13 @@ public class BasicAuthPrincipal {
 
   /// Checks both grant names for the same physical OFFLINE table. A denial on either name takes precedence.
   public boolean hasLookupTable(String offlineTableName) {
-    String rawTableName = TableNameBuilder.extractRawTableName(offlineTableName);
-    return (isTableIncluded(offlineTableName) || isTableIncluded(rawTableName)) && isTableNotExcluded(offlineTableName);
+    return hasPhysicalTable(offlineTableName);
+  }
+
+  /// A grant on the raw table covers either type. An exclusion on the physical or raw name takes precedence.
+  public boolean hasPhysicalTable(String tableName) {
+    return (isTableIncluded(tableName) || isTableIncluded(TableNameBuilder.extractRawTableName(tableName)))
+        && isTableNotExcluded(tableName);
   }
 
   /// Returns whether this principal is scoped to every table, i.e. it carries neither an allow-list nor an
