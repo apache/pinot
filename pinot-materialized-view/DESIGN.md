@@ -94,6 +94,33 @@ of a slightly more complex split predicate.  This is a focused broker-side
 follow-up that requires no changes to the partition-state engine or the
 on-the-wire metadata shape.
 
+### 1.2 Access control for refresh
+
+A refresh reads source data as the configured Minion task principal. Treat the
+materialized destination as a separately published dataset and grant access to
+the view accordingly. Restrict view provisioning to principals trusted to
+publish the data that the task principal can read.
+
+The built-in refresh path supports a single physical OFFLINE source. A broker
+with `pinot.broker.enable.row.column.level.auth` enabled refuses refresh requests
+because the creator's effective policy cannot be established from the task
+principal. The broker checks the source route and supported query shape when
+executing a refresh.
+
+When the controller authorizes a source during provisioning, it evaluates the
+caller at submission time. Revoking the creator's grant later leaves scheduled
+refreshes under the task principal, and existing segments remain subject to the
+destination's access policy. To halt further materialization, stop scheduling
+the affected refreshes and stop or drain their pending and running tasks.
+Review grants on the destination and retire stored segments when appropriate.
+
+During a rolling upgrade, pause and drain refreshes and restrict provisioning
+until all controllers, eligible gRPC brokers, and Minions are upgraded.
+Keep the broker authorization setting consistent across eligible endpoints.
+Clusters that require row- or column-level source authorization keep built-in
+refreshes paused under this policy. Other clusters can resume refreshes after
+verifying the intended source and destination policies.
+
 ## 2. The fixed-partition extension
 
 ### 2.1 Two shapes to support

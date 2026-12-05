@@ -236,6 +236,7 @@ public class GrpcMaterializedViewQueryExecutor implements MaterializedViewQueryE
         .putAllMetadata(authHeaders)
         /// Set AFTER auth headers so the forced flag wins even if an auth header reused the key.
         .putMetadata(CommonConstants.Broker.Request.QueryOptionKey.ENABLE_MATERIALIZED_VIEW_REWRITE, "false")
+        .putMetadata(CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_REFRESH, "true")
         .build();
   }
 
