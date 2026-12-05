@@ -97,26 +97,29 @@ public class ResourceUtils {
   /// Checks publication authority for the resolved physical destination of a segment mutation.
   static void checkMaterializedViewWrite(String tableNameWithType, HttpHeaders headers,
       PinotHelixResourceManager resourceManager, AccessControlFactory accessControlFactory, Logger logger) {
-    if (TableNameBuilder.isOfflineTableResource(tableNameWithType)) {
-      checkMaterializedViewWrite(tableNameWithType, resourceManager.getTableConfig(tableNameWithType), headers,
-          resourceManager, accessControlFactory, logger);
-    }
+    checkMaterializedViewWrite(tableNameWithType, null, headers, resourceManager, accessControlFactory, logger);
   }
 
   static void checkMaterializedViewWrite(String tableNameWithType, @Nullable TableConfig tableConfig,
       HttpHeaders headers, PinotHelixResourceManager resourceManager, AccessControlFactory accessControlFactory,
       Logger logger) {
-    if (!TableNameBuilder.isOfflineTableResource(tableNameWithType)) {
+    // Both table types store segments under the raw table name.
+    String offlineTableName = tableNameWithType;
+    if (TableNameBuilder.isRealtimeTableResource(tableNameWithType)) {
+      offlineTableName = TableNameBuilder.extractRawTableName(tableNameWithType) + "_" + TableType.OFFLINE;
+    } else if (!TableNameBuilder.isOfflineTableResource(tableNameWithType)) {
       return;
     }
+    TableConfig offlineTableConfig = tableConfig != null && offlineTableName.equals(tableNameWithType)
+        ? tableConfig : resourceManager.getTableConfig(offlineTableName);
     // Protect views both before the scheduler persists a definition and while a definition can serve rewrites.
-    boolean materializedView = tableConfig != null && tableConfig.isMaterializedView();
+    boolean materializedView = offlineTableConfig != null && offlineTableConfig.isMaterializedView();
     if (!materializedView) {
       String definitionPath = ZKMetadataProvider.constructPropertyStorePathForMaterializedViewDefinition(
-          tableNameWithType);
+          offlineTableName);
       materializedView = resourceManager.getPropertyStore().exists(definitionPath, AccessOption.PERSISTENT);
     }
-    if (materializedView && !accessControlFactory.create().canWriteMaterializedView(headers, tableNameWithType)) {
+    if (materializedView && !accessControlFactory.create().canWriteMaterializedView(headers, offlineTableName)) {
       throw new ControllerApplicationException(logger, "Managed materialized view write permission required",
           Response.Status.FORBIDDEN);
     }

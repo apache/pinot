@@ -99,7 +99,8 @@ on-the-wire metadata shape.
 Materialized view tables are system-managed. Refresh tasks publish their
 segments, and any maintenance that changes those segments requires a trusted
 publisher. When the broker rewrites a source query, it trusts the view's
-segments to represent the result of the view definition.
+segments to represent the result of the view definition. A managed view and a
+realtime table cannot be configured with the same raw table name.
 
 With file-backed or ZooKeeper Basic Auth, add the Minion publisher's principal
 name to the controller's
@@ -107,8 +108,10 @@ name to the controller's
 grant it the destination table's `CREATE` and `UPDATE` permissions for
 refresh. Configure the matching publisher credential on Minions with
 `task.materializedview.auth.token` or `task.materializedview.auth.provider.class`.
-The refresh task uses its existing task credentials to read the source and
-list existing view segments.
+Use this principal exclusively for managed view publication and keep the
+general Minion `task.auth` principal out of the publisher list. The refresh task
+uses its existing task credentials to read the source and list existing view
+segments.
 
 Custom controller `AccessControl` implementations must override
 `canWriteMaterializedView` to authorize their publishers. The default method
