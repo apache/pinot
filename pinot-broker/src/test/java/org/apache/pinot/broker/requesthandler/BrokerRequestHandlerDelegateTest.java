@@ -18,11 +18,14 @@
  */
 package org.apache.pinot.broker.requesthandler;
 
+import org.apache.pinot.broker.grpc.GrpcRequesterIdentity;
+import org.apache.pinot.common.proto.Broker;
 import org.apache.pinot.common.response.BrokerResponse;
 import org.apache.pinot.common.response.broker.QueryProcessingException;
 import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.trace.DefaultRequestContext;
 import org.apache.pinot.spi.trace.RequestContext;
+import org.apache.pinot.spi.utils.CommonConstants.Broker.Grpc;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.Request;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.testng.annotations.Test;
@@ -31,13 +34,14 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
 
 
 /// Tests that [BrokerRequestHandlerDelegate] answers a DML statement with an error rather than handing it to a query
 /// engine: the gRPC and custom request containers reach the delegate without the authorization of the REST endpoint,
-/// which is the only path a `DELETE` is authorized and executed on.
+/// which is the only path a `DELETE` is authorized and executed on. Also checks the engine restriction for refreshes.
 public class BrokerRequestHandlerDelegateTest {
 
   @Test
@@ -57,5 +61,25 @@ public class BrokerRequestHandlerDelegateTest {
     assertTrue(exception.getMessage().contains("broker SQL endpoint"), exception.getMessage());
     assertEquals(requestContext.getErrorCode(), QueryErrorCode.SQL_PARSING.getId());
     verify(singleStageHandler, never()).handleRequest(any(), any(), any(), any(), any());
+  }
+
+  @Test
+  public void testMaterializedViewRefreshDoesNotReachMultistageEngine()
+      throws Exception {
+    BaseSingleStageBrokerRequestHandler singleStageHandler = mock(BaseSingleStageBrokerRequestHandler.class);
+    MultiStageBrokerRequestHandler multiStageHandler = mock(MultiStageBrokerRequestHandler.class);
+    BrokerRequestHandlerDelegate delegate = new BrokerRequestHandlerDelegate(singleStageHandler, multiStageHandler,
+        null, null);
+    GrpcRequesterIdentity identity = GrpcRequesterIdentity.fromRequest(Broker.BrokerRequest.newBuilder()
+        .putMetadata(Grpc.MATERIALIZED_VIEW_REFRESH, "true").build());
+
+    RequestContext requestContext = new DefaultRequestContext();
+    BrokerResponse response = delegate.handleRequest(JsonUtils.newObjectNode()
+        .put(Request.SQL, "SET useMultistageEngine = true; SELECT COUNT(*) FROM testTable"), null, identity,
+        requestContext, null);
+
+    assertEquals(response.getExceptions().get(0).getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
+    assertEquals(requestContext.getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
+    verifyNoInteractions(singleStageHandler, multiStageHandler);
   }
 }

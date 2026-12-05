@@ -183,7 +183,8 @@ public class GrpcMaterializedViewQueryExecutorTest {
   @Test
   public void testBuildMaterializationRequestForcesRewriteOffViaMetadata() {
     String baseSql = "SELECT a, SUM(b) FROM t WHERE ts >= 1 AND ts < 2 GROUP BY a LIMIT 10";
-    Map<String, String> authHeaders = Map.of("Authorization", "Bearer token");
+    Map<String, String> authHeaders = Map.of("Authorization", "Bearer token",
+        CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_REFRESH, "false");
 
     Broker.BrokerRequest request =
         GrpcMaterializedViewQueryExecutor.buildMaterializationRequest(baseSql, authHeaders);
@@ -198,7 +199,7 @@ public class GrpcMaterializedViewQueryExecutorTest {
         request.getMetadataMap().get(CommonConstants.Broker.Request.QueryOptionKey.ENABLE_MATERIALIZED_VIEW_REWRITE),
         "false", "Materialization request must force enableMaterializedViewRewrite=false via metadata");
 
-    /// Auth headers are preserved alongside the forced flag.
+    assertEquals(request.getMetadataMap().get(CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_REFRESH), "true");
     assertEquals(request.getMetadataMap().get("Authorization"), "Bearer token", "Auth headers must be preserved");
   }
 
