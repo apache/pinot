@@ -1097,8 +1097,11 @@ public class CommonConstants {
         /// Use false in order to mimic behavior of Pinot 1.2.0 and previous.
         public static final String EXPLAIN_ASKING_SERVERS = "explainAskingServers";
 
-        // Can be applied to aggregation and group-by queries to ask servers to directly return final results instead of
-        // intermediate results for aggregations.
+        /// Requests final aggregation results from servers. For GROUP BY, each complete group must be served by one
+        /// server. With null handling disabled, the legacy MSE planner can finalize the terminal GROUP BY on OFFLINE
+        /// leaves when a grouping column matches a verified segment partition function and the route places each
+        /// partition on one server. Aggregates feeding a join, set operation or another aggregate keep their original
+        /// worker layout. Each leaf's result type follows the plan.
         public static final String SERVER_RETURN_FINAL_RESULT = "serverReturnFinalResult";
         // Can be applied to group-by queries to ask servers to directly return final results instead of intermediate
         // results for aggregations. Different from SERVER_RETURN_FINAL_RESULT, this option should be used when the

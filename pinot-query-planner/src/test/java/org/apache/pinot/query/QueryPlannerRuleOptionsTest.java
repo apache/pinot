@@ -19,10 +19,14 @@
 package org.apache.pinot.query;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import org.apache.calcite.sql.SqlNode;
+import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pinot.calcite.rel.rules.PinotAggregateTypeArgumentRewriteRule;
 import org.apache.pinot.common.utils.config.QueryOptionsUtils;
+import org.apache.pinot.query.planner.physical.DispatchablePlanFragment;
+import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.PlannerRuleNames;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
@@ -34,6 +38,69 @@ import static org.testng.Assert.*;
 
 
 public class QueryPlannerRuleOptionsTest extends QueryEnvironmentTestBase {
+
+  @Test
+  public void testServerReturnFinalResultWithUnpartitionedGroups() {
+    // Table a is partitioned by col2. The same col1 group can appear on both workers.
+    String explain = "EXPLAIN PLAN FOR SELECT col1, COUNT(DISTINCT col2) FROM a GROUP BY col1";
+    String options = "SET usePhysicalOptimizer=true; ";
+    long requestId = RANDOM_REQUEST_ID_GEN.nextLong();
+    assertEquals(_queryEnvironment.explainQuery(options + "SET serverReturnFinalResult=true; " + explain, requestId),
+        _queryEnvironment.explainQuery(options + explain, requestId));
+  }
+
+  @Test
+  public void testServerReturnFinalResultWithPartitionedGroups() {
+    String table = "events_OFFLINE";
+    Schema schema = getSchemaBuilder("events").build();
+    List<String> first = List.of("p0_1", "p0_2");
+    List<String> second = List.of("p1_1");
+    QueryEnvironment environment = getQueryEnvironment(3, 1, 2, Map.of(table, schema), Map.of(table, first),
+        Map.of(table, second), Map.of(table, Pair.of("col6", List.of(first, second))));
+    String option = "SET serverReturnFinalResult=true; ";
+    String query = "SELECT col6, col3, COUNT(DISTINCT col1) FROM events WHERE col3 > 0 GROUP BY col6, col3";
+    String explain = "EXPLAIN PLAN FOR ";
+    String directPlan = environment.explainQuery(option + "SET enableNullHandling=false; " + explain + query, 0);
+    assertTrue(directPlan.contains("aggType=[DIRECT]"), directPlan);
+    assertFalse(directPlan.contains("aggType=[FINAL]"), directPlan);
+    DispatchablePlanFragment leaf = environment.planQuery(option + query).getQueryStagesWithoutRoot().first();
+    assertEquals(leaf.getWorkerIdToSegmentsMap().get(0).get("OFFLINE").getSegments().stream().sorted().toList(), first);
+    assertEquals(leaf.getWorkerIdToSegmentsMap().get(1).get("OFFLINE").getSegments(), second);
+
+    String ordered = option + "SET enableNullHandling=false; " + explain
+        + "SELECT col6, COUNT(*) AS n FROM events GROUP BY col6 HAVING COUNT(*) > 1 ORDER BY n DESC LIMIT 5";
+    assertTrue(environment.explainQuery(ordered, 0).contains("aggType=[DIRECT]"));
+
+    // The join can depend on the partition layout produced by the original FINAL stages on its inputs.
+    String join = "SET enableNullHandling=false; SET inferPartitionHint=true; " + explain
+        + "WITH x AS (SELECT col6, COUNT(*) AS n FROM events GROUP BY col6) "
+        + "SELECT x.n, y.n FROM x JOIN (SELECT col6, MAX(col3) AS n FROM events GROUP BY col6) y ON x.col6=y.col6";
+    String joinPlan = environment.explainQuery(option + join, 0);
+    assertTrue(joinPlan.contains("aggType=[FINAL]"), joinPlan);
+    assertFalse(joinPlan.contains("aggType=[DIRECT]"), joinPlan);
+    assertEquals(joinPlan, environment.explainQuery(join, 0));
+
+    QueryEnvironment split = getQueryEnvironment(3, 1, 2, Map.of(table, schema), Map.of(table, List.of("p0_1")),
+        Map.of(table, List.of("p0_2", "p1_1")), Map.of(table, Pair.of("col6", List.of(first, second))));
+    assertTrue(split.explainQuery(option + explain + query, 0).contains("aggType=[FINAL]"));
+
+    for (String fallback : List.of(explain + query, option + "SET multiStageLeafLimit=5; " + explain + query,
+        explain + query.replace("events", "events /*+ tableOptions(_use_group_by_route='true') */"),
+        option + explain + "SELECT col1, COUNT(DISTINCT col6) FROM events GROUP BY col1",
+        option + explain + "SELECT ABS(col6), COUNT(*) FROM events GROUP BY ABS(col6)",
+        option + explain + query.replace("SELECT ",
+            "SELECT /*+ aggOptions(is_partitioned_by_group_by_keys='false') */ "))) {
+      String plan = environment.explainQuery(fallback, 0);
+      assertTrue(plan.contains("aggType=[FINAL]"), plan);
+    }
+    // With null handling enabled, historical segments can restore the same SQL NULL from different sentinels.
+    // Table-level null handling ignores notNull, and even column-based notNull can postdate the segments.
+    schema.getFieldSpecFor("col6").setNotNull(true);
+    String nullablePlan = option + "SET enableNullHandling=true; " + explain + query;
+    assertTrue(environment.explainQuery(nullablePlan, 0).contains("aggType=[FINAL]"));
+    schema.setEnableColumnBasedNullHandling(true);
+    assertTrue(environment.explainQuery(nullablePlan, 0).contains("aggType=[FINAL]"));
+  }
 
   private String explainQueryWithRuleDisabled(String query, String ruleToSkip) {
     SqlNodeAndOptions parsed = CalciteSqlParser.compileToSqlNodeAndOptions(query);
