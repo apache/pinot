@@ -220,9 +220,10 @@ public final class StoredSegmentSourcePolicy {
     for (InstanceConfig instance : accessor.<InstanceConfig>getChildValues(keys.instanceConfigs(), true)) {
       if (instance.getInstanceName().startsWith(CommonConstants.Helix.PREFIX_OF_CONTROLLER_INSTANCE)
           && instance.containsTag(CommonConstants.Helix.CONTROLLER_INSTANCE)) {
+        ExtraInstanceConfig extraConfig = new ExtraInstanceConfig(instance);
         addOrigin(origins, CommonConstants.HTTP_PROTOCOL, instance.getHostName(), instance.getPort());
-        addOrigin(origins, CommonConstants.HTTPS_PROTOCOL, instance.getHostName(),
-            new ExtraInstanceConfig(instance).getTlsPort());
+        addOrigin(origins, CommonConstants.HTTPS_PROTOCOL, instance.getHostName(), extraConfig.getTlsPort());
+        addControllerVip(origins, extraConfig.getControllerVipUrl());
       }
     }
     // In legacy deployments the cluster leader need not have a tagged controller participant.
@@ -236,6 +237,19 @@ public final class StoredSegmentSourcePolicy {
       }
     }
     return Set.copyOf(origins);
+  }
+
+  private static void addControllerVip(Set<HttpOrigin> origins, @Nullable String vipUrl) {
+    if (vipUrl != null) {
+      try {
+        URI vip = URI.create(vipUrl);
+        if (isHttp(vip) && vip.getRawQuery() == null && (vip.getPath().isEmpty() || "/".equals(vip.getPath()))) {
+          origins.add(HttpOrigin.from(vip));
+        }
+      } catch (IllegalArgumentException e) {
+        // Ignore incomplete controller registrations.
+      }
+    }
   }
 
   private static void addOrigin(Set<HttpOrigin> origins, String scheme, @Nullable String host, @Nullable String port) {

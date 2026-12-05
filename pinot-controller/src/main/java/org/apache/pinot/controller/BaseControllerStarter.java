@@ -70,6 +70,7 @@ import org.apache.pinot.common.config.DefaultClusterConfigChangeHandler;
 import org.apache.pinot.common.config.TlsConfig;
 import org.apache.pinot.common.evaluator.GroovyFunctionEvaluator;
 import org.apache.pinot.common.function.FunctionRegistry;
+import org.apache.pinot.common.helix.ExtraInstanceConfig;
 import org.apache.pinot.common.http.PoolingHttpClientConnectionManagerHelper;
 import org.apache.pinot.common.metadata.ZKMetadataProvider;
 import org.apache.pinot.common.metrics.ControllerGauge;
@@ -1080,6 +1081,12 @@ public abstract class BaseControllerStarter implements ServiceStartable {
           }
         }
       }
+    }
+    String controllerVip = _config.generateVipUrl();
+    ExtraInstanceConfig extraConfig = new ExtraInstanceConfig(instanceConfig);
+    if (!controllerVip.equals(extraConfig.getControllerVipUrl())) {
+      extraConfig.setControllerVipUrl(controllerVip);
+      updated = true;
     }
     updated |= HelixHelper.addDefaultTags(instanceConfig, () -> List.of(Helix.CONTROLLER_INSTANCE));
     updated |= HelixHelper.removeDisabledPartitions(instanceConfig);

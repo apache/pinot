@@ -54,7 +54,9 @@ public class StoredSegmentSourcePolicyTest {
     controller.setHostName("localhost");
     controller.setPort("9000");
     controller.addTag(Helix.CONTROLLER_INSTANCE);
-    new ExtraInstanceConfig(controller).setTlsPort("9443");
+    ExtraInstanceConfig controllerEndpoints = new ExtraInstanceConfig(controller);
+    controllerEndpoints.setTlsPort("9443");
+    controllerEndpoints.setControllerVipUrl("https://vip.example.test:8443");
     when(accessor.<InstanceConfig>getChildValues(keys.instanceConfigs(), true)).thenReturn(List.of(controller));
     when(accessor.<LiveInstance>getProperty(keys.controllerLeader())).thenReturn(new LiveInstance("localhost_9001"));
     StoredSegmentSourcePolicy policy = policy(null, List.of("https://proxy.example.test/segments"), () -> accessor);
@@ -62,12 +64,14 @@ public class StoredSegmentSourcePolicyTest {
     String httpRoute = URIUtils.constructDownloadUrl("http://localhost:9000", "metrics", SEGMENT);
     String httpsRoute = URIUtils.constructDownloadUrl("https://localhost:9443", "metrics", SEGMENT);
     String legacyRoute = URIUtils.constructDownloadUrl("http://localhost:9001", "metrics", SEGMENT);
+    String vipRoute = URIUtils.constructDownloadUrl("https://vip.example.test:8443", "metrics", SEGMENT);
     String proxyRoute = URIUtils.constructDownloadUrl("https://proxy.example.test:443", "metrics", SEGMENT);
 
-    for (String route : List.of(httpRoute, httpsRoute, legacyRoute, proxyRoute)) {
+    for (String route : List.of(httpRoute, httpsRoute, legacyRoute, vipRoute, proxyRoute)) {
       assertEquals(policy.validate(route, TABLE, SEGMENT), URI.create(route));
     }
     assertThrows(IllegalArgumentException.class, () -> policy.validate(httpRoute, "other_OFFLINE", SEGMENT));
+    assertThrows(IllegalArgumentException.class, () -> policy.validate(vipRoute, "other_OFFLINE", SEGMENT));
     assertThrows(IllegalArgumentException.class,
         () -> policy.validate("https://proxy.example.test/archive/example.tar.gz", TABLE, SEGMENT));
   }
