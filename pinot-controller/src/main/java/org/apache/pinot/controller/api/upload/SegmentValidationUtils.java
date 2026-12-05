@@ -18,22 +18,12 @@
  */
 package org.apache.pinot.controller.api.upload;
 
-import java.io.File;
-import java.io.IOException;
 import java.net.URI;
-import java.net.URISyntaxException;
-import java.nio.file.Files;
-import java.nio.file.LinkOption;
-import java.nio.file.Path;
-import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import javax.ws.rs.core.Response;
 import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.lang3.StringUtils;
-import org.apache.pinot.common.utils.URIUtils;
-import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
 import org.apache.pinot.controller.validation.StorageQuotaChecker;
 import org.apache.pinot.segment.spi.ColumnMetadata;
@@ -47,11 +37,8 @@ import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.config.table.assignment.InstanceAssignmentConfig;
 import org.apache.pinot.spi.config.table.assignment.InstancePartitionsType;
 import org.apache.pinot.spi.config.table.assignment.InstanceReplicaGroupPartitionConfig;
-import org.apache.pinot.spi.filesystem.LocalPinotFS;
 import org.apache.pinot.spi.filesystem.PinotFS;
 import org.apache.pinot.spi.filesystem.PinotFSFactory;
-import org.apache.pinot.spi.plugin.PluginManager;
-import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.TimeUtils;
 import org.joda.time.Interval;
 import org.slf4j.Logger;
@@ -65,152 +52,19 @@ public class SegmentValidationUtils {
 
   private static final Logger LOGGER = LoggerFactory.getLogger(SegmentValidationUtils.class);
 
-  /// Validates a source before probing its size or copying it with the controller's storage credentials.
-  /// Built-in staging uses files directly in the destination table directory. Controller configuration can grant
-  /// access to separate staging directories for that table. Those directories must contain only trusted staging data.
-  public static String validateMetadataCopySource(String source, URI dataDir, String rawTableName,
-      List<String> stagingDirs) {
-    try {
-      URI sourceUri = new URI(source);
-      if (dataDir.getScheme().equals(sourceUri.getScheme()) && isAbsoluteStoragePath(sourceUri)
-          && !rawTableName.isEmpty() && !rawTableName.equals(".") && !rawTableName.equals("..")
-          && rawTableName.indexOf('/') < 0 && rawTableName.indexOf('\\') < 0 && rawTableName.indexOf('%') < 0
-          && rawTableName.indexOf('?') < 0 && rawTableName.indexOf('#') < 0) {
-        String scheme = sourceUri.getScheme();
-        boolean localFileSystem = PinotFSFactory.isSchemeRegisteredWith(scheme, LocalPinotFS.class);
-        if (CommonConstants.Segment.LOCAL_SEGMENT_SCHEME.equals(scheme)) {
-          if (localFileSystem && sourceUri.getRawAuthority() == null) {
-            Path sourcePath = resolveLocalStoragePath(sourceUri);
-            Path tableDir = localStoragePath(dataDir).toRealPath().resolve(URIUtils.decode(rawTableName));
-            if (Files.isRegularFile(sourcePath, LinkOption.NOFOLLOW_LINKS)
-                || Files.notExists(sourcePath, LinkOption.NOFOLLOW_LINKS)) {
-              if (tableDir.equals(sourcePath.getParent())) {
-                // Use the controller's spelling of the directory to preserve in-place pushes and sidecar checks.
-                String fileName = URIUtils.encode(sourcePath.getFileName().toString());
-                return URIUtils.getUri(dataDir.toString(), rawTableName, fileName).toString();
-              }
-              if (stagingDirs.stream().anyMatch(dir -> isLocalStagingSource(sourcePath, dir))) {
-                return sourcePath.toUri().toASCIIString().replace("+", "%2B");
-              }
-            }
-          }
-        } else if (!localFileSystem) {
-          URI tableDir = URIUtils.getUri(dataDir.toString(), rawTableName);
-          boolean bucketFileSystem = usesUriBucket(scheme);
-          boolean sameAuthority = Objects.equals(sourceUri.getRawAuthority(), dataDir.getRawAuthority());
-          if (isRemoteStagingSource(sourceUri, tableDir, true, bucketFileSystem)
-              || ((sameAuthority || bucketFileSystem)
-                  && stagingDirs.stream().anyMatch(dir -> isRemoteStagingSource(sourceUri, dir, bucketFileSystem)))) {
-            return source;
-          }
-        }
-      }
-    } catch (URISyntaxException | IOException | IllegalArgumentException e) {
-      LOGGER.debug("Could not validate the metadata upload source", e);
+  /// Looks up an approved source's size, or returns -1 when no size is available.
+  public static long getSegmentSizeFromFile(URI source) {
+    String scheme = source.getScheme();
+    // An existing controller-managed HTTP URL can be retained on refresh without a source lookup.
+    if ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)) {
+      return -1;
     }
-    throw new ControllerApplicationException(LOGGER, "Metadata upload source must be in the table directory or in "
-        + "a staging directory configured by " + ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES,
-        Response.Status.BAD_REQUEST);
-  }
-
-  private static boolean isAbsoluteStoragePath(URI uri) {
-    return uri.getRawPath() != null && uri.getRawPath().startsWith("/")
-        && uri.getRawQuery() == null && uri.getRawFragment() == null;
-  }
-
-  private static Path localStoragePath(URI uri) {
-    // Match LocalPinotFS, which form-decodes the raw URI path.
-    return new File(URIUtils.decode(uri.getRawPath())).toPath();
-  }
-
-  private static Path resolveLocalStoragePath(URI uri)
-      throws IOException {
-    Path path = localStoragePath(uri);
-    if (!path.equals(path.normalize())) {
-      throw new IllegalArgumentException("Storage path must be normalized");
+    try (PinotFS pinotFS = PinotFSFactory.create(scheme)) {
+      return pinotFS.length(source);
+    } catch (Exception e) {
+      LOGGER.warn("Could not determine segment source size ({}): {}", scheme, e.getClass().getSimpleName());
+      return -1;
     }
-    // An idempotent upload can arrive after staging cleanup. Resolve all existing ancestors, including symlinks,
-    // while allowing the missing portion to remain absent. A dangling symlink fails to resolve.
-    Path existing = path;
-    while (existing.getParent() != null && Files.notExists(existing, LinkOption.NOFOLLOW_LINKS)) {
-      existing = existing.getParent();
-    }
-    return existing.toRealPath().resolve(existing.relativize(path));
-  }
-
-  private static boolean isLocalStagingSource(Path source, String stagingDir) {
-    try {
-      URI uri = URIUtils.getUri(stagingDir);
-      if (CommonConstants.Segment.LOCAL_SEGMENT_SCHEME.equals(uri.getScheme()) && uri.getRawAuthority() == null
-          && isAbsoluteStoragePath(uri)) {
-        Path root = resolveLocalStoragePath(uri);
-        return !source.equals(root) && source.startsWith(root);
-      }
-    } catch (IOException | IllegalArgumentException e) {
-      // An unavailable staging directory does not grant access.
-    }
-    return false;
-  }
-
-  private static boolean usesUriBucket(String scheme) {
-    // S3 and GCS select the bucket from the URI. Other plugins can use a single configured namespace regardless
-    // of the authority, so only accept alternate authorities when the corresponding plugin is registered.
-    return switch (scheme) {
-      case "s3", "s3a" -> isRegisteredBucketFileSystem(scheme, "pinot-s3", "S3PinotFS");
-      case "gs" -> isRegisteredBucketFileSystem(scheme, "pinot-gcs", "GcsPinotFS");
-      default -> false;
-    };
-  }
-
-  private static boolean isRegisteredBucketFileSystem(String scheme, String pluginName, String simpleClassName) {
-    String className = "org.apache.pinot.plugin.filesystem." + simpleClassName;
-    return isRegisteredFileSystem(scheme, className) || isRegisteredFileSystem(scheme, pluginName + ":" + className);
-  }
-
-  private static boolean isRegisteredFileSystem(String scheme, String className) {
-    try {
-      Class<? extends PinotFS> pluginClass = PluginManager.get().loadClass(className).asSubclass(PinotFS.class);
-      return PinotFSFactory.isSchemeRegisteredWith(scheme, pluginClass);
-    } catch (Exception | LinkageError e) {
-      // The optional plugin or plugin realm may be absent.
-      return false;
-    }
-  }
-
-  private static boolean isRemoteStagingSource(URI source, String stagingDir, boolean bucketFileSystem) {
-    try {
-      return isRemoteStagingSource(source, URIUtils.getUri(stagingDir), false, bucketFileSystem);
-    } catch (IllegalArgumentException e) {
-      return false;
-    }
-  }
-
-  private static boolean isRemoteStagingSource(URI source, URI root, boolean directChild, boolean collapseSeparators) {
-    // Some plugins form-decode the raw URI path. Require containment under both path interpretations.
-    return source.getScheme().equals(root.getScheme())
-        && Objects.equals(source.getRawAuthority(), root.getRawAuthority()) && isAbsoluteStoragePath(root)
-        && isStagingPath(source.getPath(), root.getPath(), directChild, collapseSeparators)
-        && isStagingPath(URIUtils.decode(source.getRawPath()), URIUtils.decode(root.getRawPath()), directChild,
-            collapseSeparators);
-  }
-
-  private static boolean isStagingPath(String source, String root, boolean directChild, boolean collapseSeparators) {
-    if (source.indexOf('%') >= 0 || source.indexOf('\\') >= 0) {
-      return false;
-    }
-    Path sourcePath = Path.of(source);
-    Path rootPath = Path.of(root);
-    if (!sourcePath.equals(sourcePath.normalize()) || !rootPath.equals(rootPath.normalize())) {
-      return false;
-    }
-    if (collapseSeparators) {
-      // S3 and GCS collapse consecutive separators when looking up object keys.
-      return directChild ? rootPath.equals(sourcePath.getParent())
-          : !rootPath.equals(sourcePath) && sourcePath.startsWith(rootPath);
-    }
-    String prefix = root.endsWith("/") ? root : root + "/";
-    return source.startsWith(prefix) && source.length() > prefix.length() && !source.endsWith("/")
-        && (!directChild || source.indexOf('/', prefix.length()) < 0);
   }
 
   public static void validateTimeInterval(SegmentMetadata segmentMetadata, TableConfig tableConfig) {

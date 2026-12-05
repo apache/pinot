@@ -30,6 +30,7 @@ import org.apache.avro.file.DataFileWriter;
 import org.apache.avro.generic.GenericData;
 import org.apache.helix.task.TaskState;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
+import org.apache.pinot.common.utils.URIUtils;
 import org.apache.pinot.controller.helix.core.minion.PinotHelixTaskResourceManager;
 import org.apache.pinot.controller.helix.core.minion.TaskSchedulingContext;
 import org.apache.pinot.core.common.MinionConstants;
@@ -400,6 +401,8 @@ public class RefreshSegmentMinionTest extends CustomDataQueryClusterIntegrationT
     Map<String, String> tableTaskConfigs = new HashMap<>();
     tableTaskConfigs.put(BatchConfigProperties.PUSH_MODE, BatchConfigProperties.SegmentPushType.METADATA.name());
     tableTaskConfigs.put(MinionTaskUtils.ALLOW_METADATA_PUSH_WITH_LOCAL_FS, "true");
+    tableTaskConfigs.put(BatchConfigProperties.OUTPUT_SEGMENT_DIR_URI,
+        URIUtils.getUri(getSharedControllerStarter().getConfig().getDataDir(), TABLE_NAME).toString());
     return new TableTaskConfig(
         Map.of(MinionConstants.RefreshSegmentTask.TASK_TYPE, tableTaskConfigs));
   }

@@ -26,6 +26,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.reflect.Method;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
@@ -47,6 +48,9 @@ import org.apache.pinot.common.utils.TarCompressionUtils.ArchivePathBudget;
 import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
 import org.apache.pinot.controller.api.upload.SegmentMetadataInfo;
+import org.apache.pinot.controller.api.upload.SegmentUploadSourcePolicy;
+import org.apache.pinot.controller.api.upload.SegmentUploadSourcePolicy.Mode;
+import org.apache.pinot.controller.api.upload.SegmentValidationUtils;
 import org.apache.pinot.segment.local.constants.SegmentUploadConstants;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.crypt.NoOpPinotCrypter;
@@ -415,12 +419,13 @@ public class PinotSegmentUploadDownloadRestletResourceTest {
     File allSegmentsMetadataTarFile = new File(segmentDir, "allSegments.tar.gz");
     TarCompressionUtils.createCompressedTarFile(segmentDir, allSegmentsMetadataTarFile);
 
-    // test
-    long segmentSizeInBytes =
-        PinotSegmentUploadDownloadRestletResource.getSegmentSizeFromFile(allSegmentsMetadataTarFile.toURI().toString());
-
-    // verify
-    Assert.assertTrue(segmentSizeInBytes > 0);
+    SegmentUploadSourcePolicy policy = new SegmentUploadSourcePolicy(_tempDir.toURI(), List.of());
+    URI source = allSegmentsMetadataTarFile.toURI();
+    Assert.expectThrows(IllegalArgumentException.class,
+        () -> policy.validate(source, "otherTable", Mode.METADATA_REFERENCE));
+    URI approvedSource = policy.validate(source, segmentDir.getName(), Mode.METADATA_REFERENCE);
+    Assert.assertEquals(SegmentValidationUtils.getSegmentSizeFromFile(approvedSource),
+        allSegmentsMetadataTarFile.length());
   }
 
   @Test

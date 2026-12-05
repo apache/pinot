@@ -100,6 +100,7 @@ import org.apache.pinot.controller.api.access.AccessControlFactory;
 import org.apache.pinot.controller.api.events.MetadataEventNotifierFactory;
 import org.apache.pinot.controller.api.resources.ControllerFilePathProvider;
 import org.apache.pinot.controller.api.resources.InvalidControllerConfigException;
+import org.apache.pinot.controller.api.upload.SegmentUploadSourcePolicy;
 import org.apache.pinot.controller.helix.RealtimeConsumerMonitor;
 import org.apache.pinot.controller.helix.SegmentStatusChecker;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
@@ -258,6 +259,7 @@ public abstract class BaseControllerStarter implements ServiceStartable {
     boolean configuredVeto = hasLocalIngestionGroovyVeto();
     applyCustomConfigs(_config);
     _config.validateSegmentUploadArchiveLimits();
+    SegmentUploadSourcePolicy.validateConfiguredSources(_config);
 
     // A controller-local restriction in 1.6 takes precedence even after a live cluster update.
     boolean localDisablesGroovy = configuredVeto || hasLocalIngestionGroovyVeto();

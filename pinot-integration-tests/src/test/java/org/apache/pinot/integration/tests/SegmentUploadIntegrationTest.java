@@ -57,7 +57,7 @@ import org.testng.annotations.Test;
 /// todo: add test for URI push
 public class SegmentUploadIntegrationTest extends BaseClusterIntegrationTest {
   private static String _tableNameSuffix;
-  private List<String> _originalAllowedSources;
+  private Object _originalAllowedSources;
 
   @Override
   protected Map<String, String> getStreamConfigs() {
@@ -95,17 +95,20 @@ public class SegmentUploadIntegrationTest extends BaseClusterIntegrationTest {
     _tableNameSuffix = RandomStringUtils.secure().nextAlphabetic(12);
     TestUtils.ensureDirectoriesExistAndEmpty(_tempDir, _segmentDir, _tarDir);
     ControllerConf controllerConf = _controllerStarter.getConfig();
-    _originalAllowedSources = controllerConf.getProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, List.of());
-    List<String> sourceDirs = new ArrayList<>(_originalAllowedSources);
+    _originalAllowedSources = controllerConf.getRawProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES);
+    List<String> sourceDirs = new ArrayList<>(controllerConf.getProperty(
+        ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, List.of()));
     sourceDirs.add(getTableName() + "=" + _tarDir.toURI());
     controllerConf.setProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, sourceDirs);
   }
 
   @AfterMethod(alwaysRun = true)
   public void restoreAllowedSources() {
-    if (_originalAllowedSources != null) {
-      _controllerStarter.getConfig()
-          .setProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, _originalAllowedSources);
+    ControllerConf controllerConf = _controllerStarter.getConfig();
+    if (_originalAllowedSources == null) {
+      controllerConf.clearProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES);
+    } else {
+      controllerConf.setProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, _originalAllowedSources);
     }
   }
 
