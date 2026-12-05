@@ -144,6 +144,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
   protected TableUpsertMetadataManager _tableUpsertMetadataManager;
 
   protected InstanceDataManagerConfig _instanceDataManagerConfig;
+  private StoredSegmentSourcePolicy _storedSegmentSourcePolicy;
   protected String _instanceId;
   protected HelixManager _helixManager;
   protected ZkHelixPropertyStore<ZNRecord> _propertyStore;
@@ -203,6 +204,8 @@ public abstract class BaseTableDataManager implements TableDataManager {
     _reloadJobStatusCache = requireNonNull(reloadJobStatusCache, "reloadJobStatusCache cannot be null");
     _instanceId = instanceDataManagerConfig.getInstanceId();
     _helixManager = helixManager;
+    _storedSegmentSourcePolicy = new StoredSegmentSourcePolicy(instanceDataManagerConfig,
+        helixManager::getHelixDataAccessor);
     _propertyStore = helixManager.getHelixPropertyStore();
     _segmentLocks = segmentLocks;
     _segmentReloadSemaphore = segmentReloadSemaphore;
@@ -1606,8 +1609,8 @@ public abstract class BaseTableDataManager implements TableDataManager {
           return downloadSegmentFromDeepStore(zkMetadata);
         } catch (Exception e) {
           if (_peerDownloadScheme != null) {
-            _logger.warn("Caught exception while downloading segment: {} from: {}, trying to download from peers",
-                segmentName, downloadUrl, e);
+            _logger.warn("Deep store download failed for segment: {}, trying to download from peers", segmentName,
+                e);
             return downloadSegmentFromPeers(zkMetadata);
           } else {
             throw e;
@@ -1625,8 +1628,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
   protected File downloadSegmentFromDeepStore(SegmentZKMetadata zkMetadata)
       throws Exception {
     String segmentName = zkMetadata.getSegmentName();
-    String downloadUrl = zkMetadata.getDownloadUrl();
-    _logger.info("Downloading segment: {} from: {}", segmentName, downloadUrl);
+    _logger.info("Downloading segment: {} from its stored location", segmentName);
     File tempRootDir = getTmpSegmentDataDir("tmp-" + segmentName + "-" + UUID.randomUUID());
     if (_segmentDownloadSemaphore != null) {
       long startTime = System.currentTimeMillis();
@@ -1652,29 +1654,30 @@ public abstract class BaseTableDataManager implements TableDataManager {
           _numSegmentsAcquiredDownloadSemaphore.incrementAndGet());
       long downloadStartTime = System.currentTimeMillis();
       try {
+        URI source = _storedSegmentSourcePolicy.validate(zkMetadata.getDownloadUrl(), _tableNameWithType, segmentName);
         File untarredSegmentDir;
         if (_isStreamSegmentDownloadUntar && zkMetadata.getCrypterName() == null) {
           _logger.info("Downloading segment: {} using streamed download-untar with maxStreamRateInByte: {}",
               segmentName, _streamSegmentDownloadUntarRateLimitBytesPerSec);
           AtomicInteger failedAttempts = new AtomicInteger(0);
           try {
-            untarredSegmentDir = SegmentFetcherFactory.fetchAndStreamUntarToLocal(downloadUrl, tempRootDir,
+            untarredSegmentDir = SegmentFetcherFactory.fetchAndStreamUntarStoredSegmentToLocal(source, tempRootDir,
                 _streamSegmentDownloadUntarRateLimitBytesPerSec, failedAttempts);
-            _logger.info("Downloaded and untarred segment: {} from: {}, failed attempts: {}", segmentName, downloadUrl,
-                failedAttempts.get());
+            _logger.info("Downloaded and untarred segment: {}, failed attempts: {}", segmentName, failedAttempts.get());
           } finally {
             _serverMetrics.addMeteredTableValue(_tableNameWithType,
                 ServerMeter.SEGMENT_STREAMED_DOWNLOAD_UNTAR_FAILURES, failedAttempts.get());
           }
         } else {
           File segmentTarFile = new File(tempRootDir, segmentName + TarCompressionUtils.TAR_COMPRESSED_FILE_EXTENSION);
-          SegmentFetcherFactory.fetchAndDecryptSegmentToLocal(downloadUrl, segmentTarFile, zkMetadata.getCrypterName());
-          _logger.info("Downloaded tarred segment: {} from: {} to: {}, file length: {}", segmentName, downloadUrl,
-              segmentTarFile, segmentTarFile.length());
+          SegmentFetcherFactory.fetchAndDecryptStoredSegmentToLocal(source, segmentTarFile,
+              zkMetadata.getCrypterName());
+          _logger.info("Downloaded tarred segment: {} to: {}, file length: {}", segmentName, segmentTarFile,
+              segmentTarFile.length());
           untarredSegmentDir = untarSegment(segmentName, segmentTarFile, tempRootDir);
         }
         File indexDir = moveSegment(segmentName, untarredSegmentDir);
-        _logger.info("Downloaded segment: {} from: {} to: {}", segmentName, downloadUrl, indexDir);
+        _logger.info("Downloaded segment: {} to: {}", segmentName, indexDir);
         return indexDir;
       } catch (Exception e) {
         _serverMetrics.addMeteredTableValue(_tableNameWithType, ServerMeter.SEGMENT_DOWNLOAD_FROM_REMOTE_FAILURES, 1);

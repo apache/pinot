@@ -1,0 +1,132 @@
+/**
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package org.apache.pinot.core.data.manager;
+
+import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.function.Supplier;
+import org.apache.commons.io.FileUtils;
+import org.apache.helix.HelixDataAccessor;
+import org.apache.helix.PropertyKey;
+import org.apache.helix.model.InstanceConfig;
+import org.apache.helix.model.LiveInstance;
+import org.apache.pinot.common.helix.ExtraInstanceConfig;
+import org.apache.pinot.common.utils.URIUtils;
+import org.apache.pinot.spi.config.instance.InstanceDataManagerConfig;
+import org.apache.pinot.spi.utils.CommonConstants.Helix;
+import org.testng.annotations.Test;
+
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertThrows;
+
+
+public class StoredSegmentSourcePolicyTest {
+  private static final String TABLE = "metrics_OFFLINE";
+  private static final String SEGMENT = "segment +%";
+
+  @Test
+  public void testManagedControllerAndExplicitProxy()
+      throws Exception {
+    HelixDataAccessor accessor = mock(HelixDataAccessor.class);
+    PropertyKey.Builder keys = new PropertyKey.Builder("test");
+    when(accessor.keyBuilder()).thenReturn(keys);
+    InstanceConfig controller = new InstanceConfig("Controller_localhost_9000");
+    controller.setHostName("localhost");
+    controller.setPort("9000");
+    controller.addTag(Helix.CONTROLLER_INSTANCE);
+    ExtraInstanceConfig controllerEndpoints = new ExtraInstanceConfig(controller);
+    controllerEndpoints.setTlsPort("9443");
+    controllerEndpoints.setControllerVipUrl("https://vip.example.test:8443");
+    when(accessor.<InstanceConfig>getChildValues(keys.instanceConfigs(), true)).thenReturn(List.of(controller));
+    when(accessor.<LiveInstance>getProperty(keys.controllerLeader())).thenReturn(new LiveInstance("localhost_9001"));
+    StoredSegmentSourcePolicy policy = policy(null, List.of("https://proxy.example.test/segments"), () -> accessor);
+
+    String httpRoute = URIUtils.constructDownloadUrl("http://localhost:9000", "metrics", SEGMENT);
+    String httpsRoute = URIUtils.constructDownloadUrl("https://localhost:9443", "metrics", SEGMENT);
+    String legacyRoute = URIUtils.constructDownloadUrl("http://localhost:9001", "metrics", SEGMENT);
+    String vipRoute = URIUtils.constructDownloadUrl("https://vip.example.test:8443", "metrics", SEGMENT);
+    String proxyRoute = URIUtils.constructDownloadUrl("https://proxy.example.test:443", "metrics", SEGMENT);
+
+    for (String route : List.of(httpRoute, httpsRoute, legacyRoute, vipRoute, proxyRoute)) {
+      assertEquals(policy.validate(route, TABLE, SEGMENT), URI.create(route));
+    }
+    assertThrows(IllegalArgumentException.class, () -> policy.validate(httpRoute, "other_OFFLINE", SEGMENT));
+    assertThrows(IllegalArgumentException.class, () -> policy.validate(vipRoute, "other_OFFLINE", SEGMENT));
+    assertThrows(IllegalArgumentException.class,
+        () -> policy.validate("https://proxy.example.test/archive/example.tar.gz", TABLE, SEGMENT));
+  }
+
+  @Test
+  public void testLocalTableStorageAndStaging()
+      throws Exception {
+    Path workspace = Files.createTempDirectory("stored-segment-policy");
+    try {
+      Path store = Files.createDirectory(workspace.resolve("store"));
+      Path tableRoot = Files.createDirectory(store.resolve("metrics"));
+      Path managed = Files.writeString(tableRoot.resolve("segment +%.tar.gz"), "managed");
+      Path staging = Files.createDirectory(workspace.resolve("staging"));
+      Path staged = Files.writeString(staging.resolve("segment.tar.gz"), "staged");
+      Path sibling = Files.writeString(workspace.resolve("example.tar.gz"), "sibling");
+      Path alias = Files.createSymbolicLink(staging.resolve("example.tar.gz"), sibling);
+      Path tableAlias = Files.createSymbolicLink(store.resolve("other"), tableRoot);
+      StoredSegmentSourcePolicy policy = policy(localUri(store), List.of(localUri(staging)), () -> null);
+
+      URI managedUri = URI.create(localUri(managed.toRealPath()));
+      assertEquals(policy.validate(localUri(managed), TABLE, SEGMENT), managedUri);
+      assertEquals(policy.validate(URI.create(localUri(managed)).getRawPath(), TABLE, SEGMENT), managedUri);
+      assertEquals(policy.validate(localUri(staged), TABLE, SEGMENT), URI.create(localUri(staged.toRealPath())));
+      assertThrows(IllegalArgumentException.class, () -> policy.validate(localUri(managed), "other_OFFLINE", SEGMENT));
+      assertThrows(IllegalArgumentException.class,
+          () -> policy.validate(localUri(tableAlias.resolve(managed.getFileName())), "other_OFFLINE", SEGMENT));
+      assertThrows(IllegalArgumentException.class, () -> policy.validate(localUri(sibling), TABLE, SEGMENT));
+      assertThrows(IllegalArgumentException.class, () -> policy.validate(localUri(alias), TABLE, SEGMENT));
+    } finally {
+      FileUtils.deleteDirectory(workspace.toFile());
+    }
+  }
+
+  @Test
+  public void testConfiguredPrefixesAndNativeStorage() {
+    StoredSegmentSourcePolicy policy = policy(null, List.of("https://staging.example.test/uploads/"), () -> null);
+    String stagingSource = "https://staging.example.test/uploads/example.tar.gz?token=value";
+    String nativeStorage = "s3://example-bucket/pinot/metrics/example.tar.gz";
+    assertEquals(policy.validate(stagingSource, TABLE, SEGMENT), URI.create(stagingSource));
+    assertEquals(policy.validate(nativeStorage, TABLE, SEGMENT), URI.create(nativeStorage));
+    assertThrows(IllegalArgumentException.class,
+        () -> policy.validate("https://staging.example.test/uploads-other/example.tar.gz", TABLE, SEGMENT));
+    assertThrows(IllegalArgumentException.class,
+        () -> policy(null, List.of("https://staging.example.test/uploads/?token=value"), () -> null));
+  }
+
+  private static StoredSegmentSourcePolicy policy(String store, List<String> sources,
+      Supplier<HelixDataAccessor> accessor) {
+    InstanceDataManagerConfig config = mock(InstanceDataManagerConfig.class);
+    when(config.getSegmentStoreUri()).thenReturn(store);
+    when(config.getSegmentDownloadAllowedSources()).thenReturn(sources);
+    return new StoredSegmentSourcePolicy(config, accessor);
+  }
+
+  private static String localUri(Path path) {
+    return path.toUri().toASCIIString().replace("+", "%2B");
+  }
+}
