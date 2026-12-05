@@ -1702,6 +1702,9 @@ public class CommonConstants {
     public static final String SEGMENT_STORE_URI = "segment.store.uri";
     public static final String CONFIG_OF_SEGMENT_STORE_URI =
         INSTANCE_DATA_MANAGER_CONFIG_PREFIX + "." + SEGMENT_STORE_URI;
+    public static final String SEGMENT_DOWNLOAD_ALLOWED_SOURCES = "segment.download.allowedSources";
+    public static final String CONFIG_OF_SEGMENT_DOWNLOAD_ALLOWED_SOURCES =
+        INSTANCE_DATA_MANAGER_CONFIG_PREFIX + "." + SEGMENT_DOWNLOAD_ALLOWED_SOURCES;
     public static final String TABLE_DATA_MANAGER_PROVIDER_CLASS = "table.data.manager.provider.class";
     public static final String CONFIG_OF_TABLE_DATA_MANAGER_PROVIDER_CLASS =
         INSTANCE_DATA_MANAGER_CONFIG_PREFIX + "." + TABLE_DATA_MANAGER_PROVIDER_CLASS;

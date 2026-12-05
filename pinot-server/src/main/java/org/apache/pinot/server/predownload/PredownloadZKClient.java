@@ -219,8 +219,8 @@ public class PredownloadZKClient implements AutoCloseable {
         continue;
       }
       predownloadSegmentInfo.updateSegmentInfo(segmentZKMetadata);
-      LOGGER.info("Update segment {} with download path {} and CRC number {}", predownloadSegmentInfo.getSegmentName(),
-          predownloadSegmentInfo.getDownloadUrl(), predownloadSegmentInfo.getCrc());
+      LOGGER.info("Updated segment {} with CRC {}", predownloadSegmentInfo.getSegmentName(),
+          predownloadSegmentInfo.getCrc());
     }
   }
 }

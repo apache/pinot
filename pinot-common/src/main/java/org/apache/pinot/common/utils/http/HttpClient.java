@@ -467,26 +467,37 @@ public class HttpClient implements AutoCloseable {
   public File downloadUntarFileStreamed(URI uri, int connectionRequestTimeoutMs, int socketTimeoutMs, File dest,
       AuthProvider authProvider, List<Header> httpHeaders, long maxStreamRateInByte)
       throws IOException, HttpErrorStatusException {
+    return downloadUntarFileStreamed(uri, connectionRequestTimeoutMs, socketTimeoutMs, dest, authProvider, httpHeaders,
+        maxStreamRateInByte, true);
+  }
+
+  /// Downloads and extracts a segment using the requested redirect policy.
+  public File downloadUntarFileStreamed(URI uri, int connectionRequestTimeoutMs, int socketTimeoutMs, File dest,
+      AuthProvider authProvider, List<Header> httpHeaders, long maxStreamRateInByte, boolean followRedirects)
+      throws IOException, HttpErrorStatusException {
     ClassicHttpRequest request = getDownloadFileRequest(uri, authProvider, httpHeaders);
     File ret;
 
     RequestConfig requestConfig =
         RequestConfig.custom().setConnectionRequestTimeout(Timeout.ofMilliseconds(connectionRequestTimeoutMs))
-            .setResponseTimeout(Timeout.ofMilliseconds(socketTimeoutMs)).build();
+            .setResponseTimeout(Timeout.ofMilliseconds(socketTimeoutMs)).setRedirectsEnabled(followRedirects).build();
     HttpClientContext clientContext = HttpClientContext.create();
     clientContext.setRequestConfig(requestConfig);
 
     try (CloseableHttpResponse response = _httpClient.execute(request, clientContext)) {
       int statusCode = response.getCode();
       if (statusCode >= 300) {
-        throw new HttpErrorStatusException(HttpClient.getErrorMessage(request, response), statusCode);
+        String message = followRedirects ? HttpClient.getErrorMessage(request, response)
+            : "Unexpected HTTP download status: " + statusCode;
+        throw new HttpErrorStatusException(message, statusCode);
       }
 
       try (InputStream inputStream = response.getEntity().getContent()) {
         ret = TarCompressionUtils.untarWithRateLimiter(inputStream, dest, maxStreamRateInByte).get(0);
       }
 
-      LOGGER.info("Downloaded from: {} to: {} with rate limiter; Response status code: {}", uri, dest, statusCode);
+      LOGGER.info("Downloaded from: {} to: {} with rate limiter; Response status code: {}",
+          followRedirects ? uri : uri.getHost(), dest, statusCode);
 
       return ret;
     }

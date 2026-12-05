@@ -23,6 +23,7 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.net.URI;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -277,7 +278,7 @@ public class PredownloadSchedulerTest {
     try (MockedStatic<SegmentFetcherFactory> segmentFetcherFactoryMockedStatic = mockStatic(
         SegmentFetcherFactory.class)) {
       segmentFetcherFactoryMockedStatic.when(
-              () -> SegmentFetcherFactory.fetchAndDecryptSegmentToLocal(anyString(), any(), anyString()))
+              () -> SegmentFetcherFactory.fetchAndDecryptStoredSegmentToLocal(any(URI.class), any(), anyString()))
           .then(invocation -> null);
       try (MockedStatic<TarCompressionUtils> tarCompressionUtilsMockedStatic = mockStatic(TarCompressionUtils.class)) {
         PredownloadCompletionReason reason = _predownloadScheduler.downloadSegments();
@@ -288,10 +289,11 @@ public class PredownloadSchedulerTest {
     try (MockedStatic<SegmentFetcherFactory> segmentFetcherFactoryMockedStatic = mockStatic(
         SegmentFetcherFactory.class)) {
       segmentFetcherFactoryMockedStatic.when(
-              () -> SegmentFetcherFactory.fetchAndDecryptSegmentToLocal(anyString(), any(), anyString()))
+              () -> SegmentFetcherFactory.fetchAndDecryptStoredSegmentToLocal(any(URI.class), any(), anyString()))
           .then(invocation -> null);
       segmentFetcherFactoryMockedStatic.when(
-              () -> SegmentFetcherFactory.fetchAndStreamUntarToLocal(anyString(), any(), anyLong(), any()))
+              () -> SegmentFetcherFactory.fetchAndStreamUntarStoredSegmentToLocal(
+                  any(URI.class), any(), anyLong(), any()))
           .thenAnswer(invocation -> {
             File untaredFile = new File(testFolder, "streamingUntared");
             if (!untaredFile.exists() && !untaredFile.mkdirs()) {
@@ -529,7 +531,8 @@ public class PredownloadSchedulerTest {
     try (MockedStatic<SegmentFetcherFactory> sfMock = mockStatic(SegmentFetcherFactory.class)) {
       // 3-arg (deep store) throws — simulating exhausted deep store retries
       sfMock.when(
-              () -> SegmentFetcherFactory.fetchAndDecryptSegmentToLocal(anyString(), any(File.class), anyString()))
+              () -> SegmentFetcherFactory.fetchAndDecryptStoredSegmentToLocal(
+                  any(URI.class), any(File.class), anyString()))
           .thenThrow(new AttemptsExceededException("deep store failed", 3));
       // 5-arg (peer) succeeds — supplier lambda is not invoked by mock, so no ZK call needed
       sfMock.when(
@@ -591,8 +594,8 @@ public class PredownloadSchedulerTest {
     try (MockedStatic<SegmentFetcherFactory> sfMock = mockStatic(SegmentFetcherFactory.class)) {
       // deep store streamed (single-URI) download throws — simulating exhausted deep store retries
       sfMock.when(
-              () -> SegmentFetcherFactory.fetchAndStreamUntarToLocal(anyString(), any(File.class), anyLong(),
-                  any(AtomicInteger.class)))
+              () -> SegmentFetcherFactory.fetchAndStreamUntarStoredSegmentToLocal(
+                  any(URI.class), any(File.class), anyLong(), any(AtomicInteger.class)))
           .thenThrow(new AttemptsExceededException("deep store streamed failed", 3));
       // peer streamed (multi-peer supplier) download succeeds
       sfMock.when(
@@ -639,7 +642,8 @@ public class PredownloadSchedulerTest {
 
     try (MockedStatic<SegmentFetcherFactory> sfMock = mockStatic(SegmentFetcherFactory.class)) {
       sfMock.when(
-              () -> SegmentFetcherFactory.fetchAndDecryptSegmentToLocal(anyString(), any(File.class), anyString()))
+              () -> SegmentFetcherFactory.fetchAndDecryptStoredSegmentToLocal(
+                  any(URI.class), any(File.class), anyString()))
           .thenThrow(new AttemptsExceededException("deep store failed", 3));
 
       try (MockedStatic<TarCompressionUtils> tarMock = mockStatic(TarCompressionUtils.class)) {
@@ -681,7 +685,8 @@ public class PredownloadSchedulerTest {
 
     try (MockedStatic<SegmentFetcherFactory> sfMock = mockStatic(SegmentFetcherFactory.class)) {
       sfMock.when(
-              () -> SegmentFetcherFactory.fetchAndDecryptSegmentToLocal(anyString(), any(File.class), anyString()))
+              () -> SegmentFetcherFactory.fetchAndDecryptStoredSegmentToLocal(
+                  any(URI.class), any(File.class), anyString()))
           .thenThrow(new AttemptsExceededException("deep store failed", 3));
       sfMock.when(
               () -> SegmentFetcherFactory.fetchAndDecryptSegmentToLocal(
@@ -727,7 +732,8 @@ public class PredownloadSchedulerTest {
 
     try (MockedStatic<SegmentFetcherFactory> sfMock = mockStatic(SegmentFetcherFactory.class)) {
       sfMock.when(
-              () -> SegmentFetcherFactory.fetchAndDecryptSegmentToLocal(anyString(), any(File.class), anyString()))
+              () -> SegmentFetcherFactory.fetchAndDecryptStoredSegmentToLocal(
+                  any(URI.class), any(File.class), anyString()))
           .thenAnswer(inv -> null);
       try (MockedStatic<TarCompressionUtils> tarMock = mockStatic(TarCompressionUtils.class)) {
         tarMock.when(() -> TarCompressionUtils.untar(any(File.class), any(File.class)))
@@ -778,7 +784,8 @@ public class PredownloadSchedulerTest {
 
     try (MockedStatic<SegmentFetcherFactory> sfMock = mockStatic(SegmentFetcherFactory.class)) {
       sfMock.when(
-              () -> SegmentFetcherFactory.fetchAndDecryptSegmentToLocal(anyString(), any(File.class), anyString()))
+              () -> SegmentFetcherFactory.fetchAndDecryptStoredSegmentToLocal(
+                  any(URI.class), any(File.class), anyString()))
           .thenThrow(new AttemptsExceededException("deep store failed", 3));
       sfMock.when(
               () -> SegmentFetcherFactory.fetchAndDecryptSegmentToLocal(
@@ -833,7 +840,8 @@ public class PredownloadSchedulerTest {
 
     try (MockedStatic<SegmentFetcherFactory> sfMock = mockStatic(SegmentFetcherFactory.class)) {
       sfMock.when(
-              () -> SegmentFetcherFactory.fetchAndDecryptSegmentToLocal(anyString(), any(File.class), anyString()))
+              () -> SegmentFetcherFactory.fetchAndDecryptStoredSegmentToLocal(
+                  any(URI.class), any(File.class), anyString()))
           .thenThrow(new AttemptsExceededException("deep store failed", 3));
       sfMock.when(
               () -> SegmentFetcherFactory.fetchAndDecryptSegmentToLocal(
