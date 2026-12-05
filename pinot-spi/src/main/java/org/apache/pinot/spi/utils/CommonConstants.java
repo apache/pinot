@@ -1617,6 +1617,8 @@ public class CommonConstants {
       public static final String DEFAULT_COMPRESSION = "ZSTD";
       public static final String ENCODING = "encoding";
       public static final String DEFAULT_ENCODING = "JSON";
+      /// Request metadata that restricts the query to a supported materialized-view source.
+      public static final String MATERIALIZED_VIEW_REFRESH = "materializedViewRefresh";
     }
 
     public static final String PREFIX_OF_CONFIG_OF_PINOT_FS_FACTORY = "pinot.broker.storage.factory";
