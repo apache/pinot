@@ -279,7 +279,7 @@
     <!-- Keep at the version hadoop-common declares; pinot-patched-hadoop-shaded-guava rebuilds it. -->
     <hadoop-shaded-guava.version>1.5.0</hadoop-shaded-guava.version>
     <!-- Managed only in the thin-plugins profile, see there. -->
-    <threeten-extra.version>1.8.0</threeten-extra.version>
+    <threeten-extra.version>1.11.0</threeten-extra.version>
     <clearspring-stream-lib.version>2.9.8</clearspring-stream-lib.version>
     <datasketches-java.version>9.1.0</datasketches-java.version>
     <picocli.version>4.7.7</picocli.version>
