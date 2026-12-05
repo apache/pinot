@@ -33,6 +33,7 @@ import java.util.Map;
 import java.util.Random;
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream;
+import org.apache.commons.compress.archivers.tar.TarConstants;
 import org.apache.commons.compress.compressors.CompressorException;
 import org.apache.commons.compress.compressors.CompressorOutputStream;
 import org.apache.commons.compress.compressors.CompressorStreamFactory;
@@ -40,6 +41,7 @@ import org.apache.commons.io.FileUtils;
 import org.apache.commons.io.IOUtils;
 import org.apache.pinot.common.utils.TarCompressionUtils.ArchivePathBudget;
 import org.apache.pinot.common.utils.TarCompressionUtils.ArchivePathLimitException;
+import org.apache.pinot.common.utils.TarCompressionUtils.PathBudgetTarInputStream;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
@@ -354,6 +356,39 @@ public class TarCompressionUtilsTest {
       }
       ArchivePathLimitException failure = expectThrows(ArchivePathLimitException.class,
           () -> TarCompressionUtils.untar(archive, UNTAR_DIR, new ArchivePathBudget(2, 16, 4096)));
+      assertEquals(failure.getMessage(), "Archive extended header exceeds the path limit");
+    }
+  }
+
+  @Test
+  public void testConsecutiveExtendedHeaders()
+      throws IOException {
+    String fileName = "segment-" + "x".repeat(100);
+    ByteArrayOutputStream archive = new ByteArrayOutputStream();
+    try (TarArchiveOutputStream tarOut = new TarArchiveOutputStream(archive)) {
+      tarOut.setLongFileMode(TarArchiveOutputStream.LONGFILE_GNU);
+      tarOut.putArchiveEntry(new TarArchiveEntry("metadata", TarConstants.LF_PAX_GLOBAL_EXTENDED_HEADER));
+      tarOut.putArchiveEntry(new TarArchiveEntry(fileName));
+      tarOut.closeArchiveEntry();
+      tarOut.putArchiveEntry(new TarArchiveEntry("metadata.properties"));
+      tarOut.closeArchiveEntry();
+    }
+
+    byte[] archiveBytes = archive.toByteArray();
+    long headerWork = 2L * TarConstants.DEFAULT_RCDSIZE + fileName.length() + 1;
+    try (PathBudgetTarInputStream tarIn = new PathBudgetTarInputStream(new ByteArrayInputStream(archiveBytes),
+        new ArchivePathBudget(1, fileName.length(), headerWork), 2)) {
+      assertEquals(tarIn.getNextEntry().getName(), fileName);
+      assertEquals(tarIn.getNextEntry().getName(), "metadata.properties");
+    }
+    try (PathBudgetTarInputStream tarIn = new PathBudgetTarInputStream(new ByteArrayInputStream(archiveBytes),
+        new ArchivePathBudget(1, fileName.length(), headerWork), 1)) {
+      ArchivePathLimitException failure = expectThrows(ArchivePathLimitException.class, tarIn::getNextEntry);
+      assertEquals(failure.getMessage(), "Archive has too many consecutive extended headers");
+    }
+    try (PathBudgetTarInputStream tarIn = new PathBudgetTarInputStream(new ByteArrayInputStream(archiveBytes),
+        new ArchivePathBudget(1, fileName.length(), headerWork - 1), 2)) {
+      ArchivePathLimitException failure = expectThrows(ArchivePathLimitException.class, tarIn::getNextEntry);
       assertEquals(failure.getMessage(), "Archive extended header exceeds the path limit");
     }
   }
