@@ -538,26 +538,39 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
       HttpHeaders httpHeaders, QueryEnvironment.CompiledQuery compiledQuery) {
     Set<String> tables = compiledQuery.getTableNames();
     if (tables != null && !tables.isEmpty()) {
-      TableAuthorizationResult authorization = hasTableAccess(requesterIdentity, tables, requestContext, httpHeaders);
-      if (!authorization.hasAccess()) {
-        throwTableAccessError(authorization);
-      }
+      Set<String> canonicalTables = tables;
+      Set<String> logicalTables = Set.of();
       Set<String> sources = new HashSet<>();
       for (String table : tables) {
         String logicalTableName = _tableCache.getActualLogicalTableName(table);
         if (logicalTableName != null) {
+          if (logicalTables.isEmpty()) {
+            logicalTables = new HashSet<>();
+          }
+          logicalTables.add(logicalTableName);
+          if (!logicalTableName.equals(table)) {
+            if (canonicalTables == tables) {
+              canonicalTables = new HashSet<>(tables);
+            }
+            canonicalTables.remove(table);
+            canonicalTables.add(logicalTableName);
+          }
           LogicalTableConfig config = _tableCache.getLogicalTableConfig(logicalTableName);
           if (config != null) {
             sources.addAll(config.getPhysicalTableConfigMap().keySet());
           }
         }
       }
-      TableAuthorizationResult tableAuthorizationResult =
-          authorizeLogicalSources(requesterIdentity, requestContext, httpHeaders, sources);
-      if (!tableAuthorizationResult.hasAccess()) {
-        throwTableAccessError(tableAuthorizationResult);
+      TableAuthorizationResult authorization =
+          hasTableAccess(requesterIdentity, canonicalTables, requestContext, httpHeaders);
+      if (authorization.hasAccess()) {
+        authorization = authorizeLogicalSources(requesterIdentity, requestContext, httpHeaders, sources);
       }
-      return _enableRowColumnLevelAuth && applyRlsFilters(requesterIdentity, tables, compiledQuery.getOptions());
+      if (!authorization.hasAccess()) {
+        throwTableAccessError(authorization);
+      }
+      return _enableRowColumnLevelAuth
+          && applyRlsFilters(requesterIdentity, canonicalTables, logicalTables, compiledQuery.getOptions());
     }
     return false;
   }
@@ -583,6 +596,22 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
         getPlannedLogicalTableSources(fragments));
   }
 
+  @VisibleForTesting
+  TableAuthorizationResult authorizeServerExplainSources(RequesterIdentity requesterIdentity,
+      RequestContext requestContext, HttpHeaders httpHeaders, DispatchablePlanFragment fragment,
+      Map<String, String> queryOptions) {
+    Set<String> sources = getPlannedLogicalTableSources(List.of(fragment));
+    TableAuthorizationResult authorization =
+        authorizeLogicalSources(requesterIdentity, requestContext, httpHeaders, sources);
+    String tableName = fragment.getTableName();
+    if (authorization.hasAccess() && !sources.isEmpty() && tableName != null
+        && RlsUtils.isRlsAppliedForTable(queryOptions, tableName)) {
+      // Restrict policy-bearing logical scans to broker-local EXPLAIN.
+      return new TableAuthorizationResult(Set.of(tableName));
+    }
+    return authorization;
+  }
+
   private TableAuthorizationResult authorizeLogicalSources(RequesterIdentity requesterIdentity,
       RequestContext requestContext, HttpHeaders httpHeaders, Set<String> sources) {
     if (sources.isEmpty()) {
@@ -605,13 +634,16 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
   /// Returns `true` if an RLS filter was added for at least one table.
   @VisibleForTesting
   boolean applyRlsFilters(@Nullable RequesterIdentity requesterIdentity, Set<String> tables,
-      Map<String, String> queryOptions) {
+      Set<String> logicalTables, Map<String, String> queryOptions) {
     AccessControl accessControl = _accessControlFactory.create();
     boolean applied = false;
     for (String tableName : tables) {
-      List<String> rowFilters = accessControl.getRowColFilters(requesterIdentity, tableName).getRLSFilters()
-          .orElse(null);
-      if (rowFilters == null || rowFilters.isEmpty()) {
+      List<String> rowFilters = logicalTables.contains(tableName)
+          ? accessControl.getRowFiltersForLogicalScan(requesterIdentity, tableName)
+              .orElseThrow(() -> new WebApplicationException(
+                  "Permission denied. Cannot apply the row-level security filter.", Response.Status.FORBIDDEN))
+          : accessControl.getRowColFilters(requesterIdentity, tableName).getRLSFilters().orElse(List.of());
+      if (rowFilters.isEmpty()) {
         continue;
       }
       String combinedFilters =
@@ -842,7 +874,7 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
             return List.of();
           }
           TableAuthorizationResult authorization =
-              authorizePlannedSources(requesterIdentity, requestContext, httpHeaders, List.of(fragment));
+              authorizeServerExplainSources(requesterIdentity, requestContext, httpHeaders, fragment, queryOptions);
           if (!authorization.hasAccess()) {
             deniedAccess.set(authorization);
             return List.of();

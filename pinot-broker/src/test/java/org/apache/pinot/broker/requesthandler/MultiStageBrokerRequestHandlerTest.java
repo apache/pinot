@@ -22,6 +22,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
@@ -109,7 +110,6 @@ import org.testng.annotations.Test;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.ArgumentMatchers.anySet;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
@@ -603,35 +603,39 @@ public class MultiStageBrokerRequestHandlerTest extends QueryEnvironmentTestBase
         mock(FailureDetector.class), null, accessControlFactory);
 
     Map<String, String> queryOptions = new HashMap<>();
-    Assert.assertFalse(handler.applyRlsFilters(null, Set.of("empty", "absent"), queryOptions));
+    Assert.assertFalse(handler.applyRlsFilters(null, Set.of("empty", "absent"), Set.of(), queryOptions));
     assertEquals(queryOptions, Map.of());
 
-    Assert.assertTrue(handler.applyRlsFilters(null, Set.of("empty", "absent", "filtered"), queryOptions));
+    Assert.assertTrue(handler.applyRlsFilters(null, Set.of("empty", "absent", "filtered"), Set.of(), queryOptions));
     assertEquals(queryOptions,
         Map.of(RlsUtils.buildRlsFilterKey("filtered"), "( col1 = 'a' ) AND ( col2 = 'b' )"));
 
     when(accessControl.getRowColFilters(any(), eq("filtered"))).thenReturn(
         new TableRowColAccessResultImpl(List.of("lookup('dimension', 'name', 'id', col1) = 'a'")));
-    expectThrows(QueryException.class, () -> handler.applyRlsFilters(null, Set.of("filtered"), new HashMap<>()));
+    expectThrows(QueryException.class,
+        () -> handler.applyRlsFilters(null, Set.of("filtered"), Set.of(), new HashMap<>()));
   }
 
   @Test
   public void testLogicalTableSourceAuthorization()
       throws Exception {
     String logicalName = "analytics.Events";
+    String requestedName = "analytics.events";
     String configuredSource = "analytics.EventsArchive_OFFLINE";
     String routedSource = "analytics.EventsCurrent_REALTIME";
     LogicalTableConfig config = new LogicalTableConfig();
     config.setPhysicalTableConfigMap(Map.of(configuredSource, new PhysicalTableConfig()));
     TableCache tableCache = mock(TableCache.class);
-    when(tableCache.getActualLogicalTableName(logicalName)).thenReturn(logicalName);
+    when(tableCache.getActualLogicalTableName(requestedName)).thenReturn(logicalName);
     when(tableCache.getLogicalTableConfig(logicalName)).thenReturn(config);
     QueryEnvironment.CompiledQuery query = mock(QueryEnvironment.CompiledQuery.class);
-    when(query.getTableNames()).thenReturn(Set.of(logicalName));
+    when(query.getTableNames()).thenReturn(Set.of(requestedName));
+    Map<String, String> queryOptions = new HashMap<>();
+    when(query.getOptions()).thenReturn(queryOptions);
 
     AccessControl accessControl = mock(AccessControl.class);
     when(accessControl.hasAccess(any(), eq(TargetType.TABLE), anyString(), eq(Actions.Table.QUERY))).thenReturn(true);
-    when(accessControl.authorize(any(), anySet())).thenReturn(TableAuthorizationResult.success());
+    when(accessControl.authorize(any(), eq(Set.of(logicalName)))).thenReturn(TableAuthorizationResult.success());
     when(accessControl.authorizePhysicalTables(any(), eq(Set.of(configuredSource))))
         .thenReturn(new TableAuthorizationResult(Set.of(configuredSource)), TableAuthorizationResult.success());
     when(accessControl.authorizePhysicalTables(any(), eq(Set.of(routedSource))))
@@ -643,25 +647,37 @@ public class MultiStageBrokerRequestHandlerTest extends QueryEnvironmentTestBase
     try (MockedConstruction<QueryDispatcher> ignored = mockConstruction(QueryDispatcher.class)) {
       PinotConfiguration settings = new PinotConfiguration(Map.of(
           CommonConstants.Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH, true));
-      when(accessControl.getRowColFilters(requester, logicalName)).thenReturn(new TableRowColAccessResultImpl());
+      when(accessControl.getRowFiltersForLogicalScan(requester, logicalName))
+          .thenReturn(Optional.of(List.of("id > 0")));
       MultiStageBrokerRequestHandler handler = newHandler(settings, mock(RoutingManager.class),
           mock(FailureDetector.class), null, accessControlFactory, tableCache);
       try {
         WebApplicationException denied = expectThrows(WebApplicationException.class,
             () -> handler.checkAuthorization(requester, new DefaultRequestContext(), headers, query));
         assertEquals(denied.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
-        handler.checkAuthorization(requester, new DefaultRequestContext(), headers, query);
+        Assert.assertTrue(handler.checkAuthorization(requester, new DefaultRequestContext(), headers, query));
+        Assert.assertTrue(RlsUtils.isRlsAppliedForTable(queryOptions, logicalName));
+        Assert.assertFalse(RlsUtils.isRlsAppliedForTable(queryOptions, requestedName));
 
         // A plan can route a different source after a mapping refresh.
         WorkerMetadata worker = new WorkerMetadata(0, Map.of());
         worker.setLogicalTableSegmentsMap(Map.of(routedSource, new SegmentsToQuery(List.of("segment"))));
         DispatchablePlanFragment fragment = mock(DispatchablePlanFragment.class);
+        when(fragment.getTableName()).thenReturn(logicalName);
         when(fragment.getWorkerMetadataList()).thenReturn(List.of(worker));
         assertEquals(handler.authorizePlannedSources(requester, new DefaultRequestContext(), headers,
             List.of(fragment)).getFailedTables(), Set.of(routedSource));
         Assert.assertTrue(handler.authorizePlannedSources(requester, new DefaultRequestContext(), headers,
             List.of(fragment)).hasAccess());
+        Assert.assertTrue(handler.authorizeServerExplainSources(requester, new DefaultRequestContext(), headers,
+            fragment, Map.of()).hasAccess());
+        assertEquals(handler.authorizeServerExplainSources(requester, new DefaultRequestContext(), headers,
+            fragment, queryOptions).getFailedTables(), Set.of(logicalName));
 
+        when(accessControl.getRowFiltersForLogicalScan(requester, logicalName)).thenReturn(Optional.empty());
+        assertEquals(expectThrows(WebApplicationException.class,
+            () -> handler.checkAuthorization(requester, new DefaultRequestContext(), headers, query))
+            .getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
         when(accessControl.hasPhysicalTableRowFilters(requester, routedSource)).thenReturn(true);
         assertEquals(handler.authorizePlannedSources(requester, new DefaultRequestContext(), headers, List.of(fragment))
             .getFailedTables(), Set.of(routedSource));
