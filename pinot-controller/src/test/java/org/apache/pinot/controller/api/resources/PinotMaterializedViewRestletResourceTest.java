@@ -70,7 +70,7 @@ public class PinotMaterializedViewRestletResourceTest {
     String currentSql = "SELECT eventTime, city, count(*) AS cnt FROM events "
         + "WHERE callback = "
         + "'https://${MV_URI_USER}:literal-password@registry.example/path?access_token=${MV_URI_TOKEN}&region=west' "
-        + "AND status = 'PAID' GROUP BY eventTime, city";
+        + "AND page_token = 'page-1' GROUP BY eventTime, city";
     Map<String, String> partitionExprMaps = new LinkedHashMap<>();
     partitionExprMaps.put(
         "lookup('https://map-user:map-password@format.example/path?token=map-token&region=west')",
@@ -93,7 +93,7 @@ public class PinotMaterializedViewRestletResourceTest {
     assertTrue(displayedSql.contains("${MV_URI_TOKEN}"), displayedSql);
     assertTrue(displayedSql.contains("registry.example/path"), displayedSql);
     assertTrue(displayedSql.contains("region=west"), displayedSql);
-    assertTrue(displayedSql.contains("status = 'PAID'"), displayedSql);
+    assertTrue(displayedSql.contains("page_token = 'page-1'"), displayedSql);
     assertTrue(displayedSql.contains(TableConfigRedactionUtils.REDACTION_MARKER), displayedSql);
 
     for (String credential : List.of("map-user", "map-password", "map-token",

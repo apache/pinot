@@ -85,6 +85,7 @@ import org.apache.pinot.segment.local.utils.TableConfigUtils.ValidationType;
 import org.apache.pinot.spi.config.TableConfigs;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableConfigRedactionUtils;
+import org.apache.pinot.spi.config.table.TableConfigRedactionUtils.UnresolvedCredentialException;
 import org.apache.pinot.spi.config.table.TableConfigValidatorRegistry;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.LogicalTableConfig;
@@ -407,7 +408,9 @@ public class TableConfigsRestletResource {
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Update the TableConfigs provided by the tableConfigsStr json",
       notes = "Submit TableConfigs without redaction markers, or the entire versioned GET response with "
-          + "its original baseVersions. Only the versioned request checks for changes since the GET.")
+          + "its original baseVersions. Only the versioned request checks for changes since the GET. "
+          + "Grant this operation only to editors trusted with the table's ingestion credentials, "
+          + "including credentials supplied by external providers.")
   public ConfigSuccessResponse updateConfig(
       @ApiParam(value = "TableConfigs name i.e. raw table name", required = true) @PathParam("tableName")
       String tableName,
@@ -472,6 +475,8 @@ public class TableConfigsRestletResource {
           new ExistingTableConfigs(storedOfflineTableConfig, storedRealtimeTableConfig));
     } catch (IOException e) {
       throw new ControllerApplicationException(LOGGER, "Invalid TableConfigs JSON", Response.Status.BAD_REQUEST);
+    } catch (UnresolvedCredentialException e) {
+      throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.BAD_REQUEST);
     } catch (ControllerApplicationException e) {
       throw e;
     } catch (Exception e) {

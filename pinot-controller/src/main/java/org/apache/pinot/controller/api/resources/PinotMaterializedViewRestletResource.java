@@ -291,7 +291,7 @@ public class PinotMaterializedViewRestletResource {
     ObjectNode node = JsonUtils.newObjectNode();
     node.put("materializedViewTableName", TableConfigRedactionUtils.redactStructuredText(
         definition.getMaterializedViewTableNameWithType()));
-    node.put("definedSQL", TableConfigRedactionUtils.redactStructuredText(definition.getDefinedSql()));
+    node.put("definedSQL", TableConfigRedactionUtils.redactExpression(definition.getDefinedSql()));
     node.set("baseTables", JsonUtils.objectToJsonNode(
         definition.getBaseTables().stream().map(TableConfigRedactionUtils::redactStructuredText).toList()));
     node.set("partitionExprMaps", JsonUtils.objectToJsonNode(

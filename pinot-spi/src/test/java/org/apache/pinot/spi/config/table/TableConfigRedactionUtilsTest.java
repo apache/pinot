@@ -24,8 +24,13 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.apache.pinot.spi.config.table.ingestion.BatchIngestionConfig;
+import org.apache.pinot.spi.config.table.ingestion.ComplexTypeConfig;
+import org.apache.pinot.spi.config.table.ingestion.FilterConfig;
 import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
+import org.apache.pinot.spi.config.table.ingestion.SchemaConformingTransformerConfig;
 import org.apache.pinot.spi.config.table.ingestion.StreamIngestionConfig;
+import org.apache.pinot.spi.config.table.ingestion.TransformConfig;
+import org.apache.pinot.spi.utils.CommonConstants.MaterializedViewTask;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.testng.annotations.Test;
 
@@ -74,12 +79,61 @@ public class TableConfigRedactionUtilsTest {
     UpsertConfig upsert = new UpsertConfig(UpsertConfig.Mode.PARTIAL);
     upsert.setPartialUpsertStrategies(Map.of("api_key", UpsertConfig.Strategy.INCREMENT));
     stored.setUpsertConfig(upsert);
+    indexing.setNoDictionaryConfig(Map.of("device_token", "SNAPPY"));
+    indexing.setMultiColumnTextIndexConfig(
+        new MultiColumnTextIndexConfig(List.of("search_token"), null, Map.of("search_token", Map.of("stem", "true"))));
+    stored.setQueryConfig(new QueryConfig(null, null, null, Map.of("device_token", "page_token"), null, null));
+    IngestionConfig ingestion = new IngestionConfig();
+    ingestion.setComplexTypeConfig(new ComplexTypeConfig(null, null, null, Map.of("device_token", "event")));
+    SchemaConformingTransformerConfig transformer = new SchemaConformingTransformerConfig();
+    transformer.setColumnNameToJsonKeyPathMap(Map.of("device_token", "payload.deviceToken"));
+    ingestion.setSchemaConformingTransformerConfig(transformer);
+    stored.setIngestionConfig(ingestion);
 
     TableConfig redacted = TableConfigRedactionUtils.redact(stored);
     assertEquals(redacted.getIndexingConfig().toJsonNode(), indexing.toJsonNode());
     assertEquals(redacted.getUpsertConfig().toJsonNode(), upsert.toJsonNode());
+    assertEquals(redacted.getQueryConfig().toJsonNode(), stored.getQueryConfig().toJsonNode());
+    assertEquals(redacted.getIngestionConfig().toJsonNode(), ingestion.toJsonNode());
     assertEquals(redacted.getCustomConfig().getCustomConfigs().get("input.fs.prop.jsonKey"), MARKER);
     assertEquals(TableConfigRedactionUtils.restoreRedactedValues(redacted, stored).toJsonNode(), stored.toJsonNode());
+    Map<String, String> codecs = Map.of("device_token", "SNAPPY", "page_token", "LZ4");
+    redacted.getIndexingConfig().setNoDictionaryConfig(codecs);
+    assertEquals(TableConfigRedactionUtils.restoreRedactedValues(redacted, stored)
+        .getIndexingConfig().getNoDictionaryConfig(), codecs);
+  }
+
+  @Test
+  public void testExpressionComparisonsAndCredentialLiterals() {
+    String transform = "Groovy({device_token == null ? 0 : 1}, device_token)";
+    String filter = "page_token = 'example'";
+    String sql = "SELECT page_token FROM source WHERE page_token = 'example' "
+        + "AND endpoint = 'https://example-user:example-pass@host.test/path?token=example-token'";
+    String nestedConfig = "concat('AccountKey=''example-value'';Region=test', '')";
+    IngestionConfig ingestion = new IngestionConfig();
+    ingestion.setFilterConfig(new FilterConfig(filter));
+    ingestion.setTransformConfigs(List.of(new TransformConfig("transform", transform),
+        new TransformConfig("nested_config", nestedConfig),
+        new TransformConfig("placeholder", "${EXPRESSION:password=synthetic-value}")));
+    TableConfig stored = new TableConfigBuilder(TableType.OFFLINE).setTableName("expressions").build();
+    stored.setTaskConfig(new TableTaskConfig(Map.of(MaterializedViewTask.TASK_TYPE,
+        Map.of(MaterializedViewTask.DEFINED_SQL_KEY, sql))));
+    stored.setIngestionConfig(ingestion);
+
+    TableConfig redacted = TableConfigRedactionUtils.redact(stored);
+    assertEquals(redacted.getIngestionConfig().getTransformConfigs().get(0).getTransformFunction(), transform);
+    assertEquals(redacted.getIngestionConfig().getFilterConfig().getFilterFunction(), filter);
+    assertEquals(redacted.getTaskConfig().getConfigsForTaskType(MaterializedViewTask.TASK_TYPE)
+        .get(MaterializedViewTask.DEFINED_SQL_KEY), sql.replace("example-user", MARKER)
+        .replace("example-pass", MARKER).replace("example-token", MARKER));
+    assertEquals(redacted.getIngestionConfig().getTransformConfigs().get(1).getTransformFunction(),
+        nestedConfig.replace("example-value", MARKER));
+    assertEquals(redacted.getIngestionConfig().getTransformConfigs().get(2).getTransformFunction(),
+        "${EXPRESSION:password=" + MARKER + "}");
+    assertEquals(TableConfigRedactionUtils.restoreRedactedValues(redacted, stored).toJsonNode(), stored.toJsonNode());
+    assertEquals(TableConfigRedactionUtils.redactStructuredText("password==example-value"), "password=" + MARKER);
+    assertEquals(TableConfigRedactionUtils.redactExpression("concat('password=example-value"),
+        "concat('password=" + MARKER);
   }
 
   @Test
@@ -144,6 +198,42 @@ public class TableConfigRedactionUtilsTest {
       assertThrows(IllegalArgumentException.class,
           () -> TableConfigRedactionUtils.restoreRedactedValues(edited, stored));
     }
+  }
+
+  @Test
+  public void testAzureFilesystemUriContainerIsResourceIdentity() {
+    String abfss = "abfss://input-data@account.dfs.core.windows.net/path";
+    for (String uri : List.of(abfss, abfss.replace("abfss:", "abfs:"),
+        "wasb://input-data@account.blob.core.chinacloudapi.cn/path",
+        "wasbs://input-data@account.blob.core.usgovcloudapi.net/path")) {
+      assertEquals(TableConfigRedactionUtils.redactStructuredText(uri), uri);
+    }
+
+    String taskType = "SegmentGenerationAndPushTask";
+    String inputDir = "inputDirURI";
+    TableConfig stored = new TableConfigBuilder(TableType.OFFLINE).setTableName("azureUri")
+        .setTaskConfig(new TableTaskConfig(Map.of(taskType, Map.of(inputDir, abfss, "schedule", "old")))).build();
+    TableConfig submitted = TableConfigRedactionUtils.redact(stored);
+    submitted.getTaskConfig().getConfigsForTaskType(taskType).put("schedule", "new");
+    assertEquals(TableConfigRedactionUtils.restoreRedactedValues(submitted, stored)
+        .getTaskConfig().getConfigsForTaskType(taskType), Map.of(inputDir, abfss, "schedule", "new"));
+
+    String signedUri = abfss + "?sig=synthetic&sv=1";
+    TableConfig signed = tableWithCustomConfigs(Map.of(inputDir, signedUri));
+    TableConfig redactedSigned = TableConfigRedactionUtils.redact(signed);
+    Map<String, String> signedProperties = redactedSigned.getCustomConfig().getCustomConfigs();
+    assertEquals(signedProperties.get(inputDir), abfss + "?sig=" + MARKER + "&sv=1");
+    assertEquals(TableConfigRedactionUtils.restoreRedactedValues(redactedSigned, signed)
+        .getCustomConfig().getCustomConfigs().get(inputDir), signedUri);
+    signedProperties.compute(inputDir, (key, value) -> value.replace("input-data", "other-data"));
+    assertThrows(IllegalArgumentException.class,
+        () -> TableConfigRedactionUtils.restoreRedactedValues(redactedSigned, signed));
+
+    assertEquals(TableConfigRedactionUtils.redactStructuredText(
+            "abfss://user:synthetic@account.dfs.core.windows.net/path"),
+        "abfss://" + MARKER + ":" + MARKER + "@account.dfs.core.windows.net/path");
+    assertEquals(TableConfigRedactionUtils.redactStructuredText("abfss://user@store.example/path"),
+        "abfss://" + MARKER + "@store.example/path");
   }
 
   @Test
@@ -291,12 +381,18 @@ public class TableConfigRedactionUtilsTest {
   }
 
   @Test
-  public void testRestoreStructuredCredentialsWhileApplyingBenignArrayEdit() {
+  public void testRestoreRequiresCredentialsForEditedTier() {
     TableConfig stored = tableConfigWithCredentials();
     TableConfig submitted = TableConfigRedactionUtils.redact(stored);
-    submitted.getTierConfigsList().get(0).getTierBackendProperties().compute("connection.string",
+    Map<String, String> submittedTier = submitted.getTierConfigsList().get(0).getTierBackendProperties();
+    submittedTier.compute("connection.string",
         (key, value) -> value.replace("EndpointSuffix=core.test", "EndpointSuffix=edited.test"));
+    assertThrows(TableConfigRedactionUtils.UnresolvedCredentialException.class,
+        () -> TableConfigRedactionUtils.restoreRedactedValues(submitted, stored));
 
+    submittedTier.putAll(stored.getTierConfigsList().get(0).getTierBackendProperties());
+    submittedTier.compute("connection.string",
+        (key, value) -> value.replace("EndpointSuffix=core.test", "EndpointSuffix=edited.test"));
     TableConfig restored = TableConfigRedactionUtils.restoreRedactedValues(submitted, stored);
 
     String uri = restored.getIndexingConfig().getStreamConfigs().get(URI_KEY);
@@ -391,7 +487,7 @@ public class TableConfigRedactionUtilsTest {
   }
 
   @Test
-  public void testRestoreSamePositionMultiElementArrayWithBenignEdit() {
+  public void testRestoreRequiresCredentialsForEditedArrayElement() {
     Map<String, String> first = new LinkedHashMap<>();
     first.put("streamType", "kafka");
     first.put("stream.kafka.topic.name", "first-topic");
@@ -411,16 +507,31 @@ public class TableConfigRedactionUtilsTest {
         .setIngestionConfig(ingestionConfig)
         .build();
     TableConfig submitted = TableConfigRedactionUtils.redact(stored);
-    submitted.getIngestionConfig().getStreamIngestionConfig().getStreamConfigMaps().get(1)
-        .put("stream.kafka.consumer.prop.fetch.min.bytes", "2");
+    Map<String, String> editedStream =
+        submitted.getIngestionConfig().getStreamIngestionConfig().getStreamConfigMaps().get(1);
+    editedStream.put("stream.kafka.consumer.prop.fetch.min.bytes", "2");
+    assertThrows(TableConfigRedactionUtils.UnresolvedCredentialException.class,
+        () -> TableConfigRedactionUtils.restoreRedactedValues(submitted, stored));
 
+    editedStream.put("password", "replacement-password");
     TableConfig restored = TableConfigRedactionUtils.restoreRedactedValues(submitted, stored);
 
     List<Map<String, String>> streams = restored.getIngestionConfig().getStreamIngestionConfig()
         .getStreamConfigMaps();
     assertEquals(streams.get(0).get("password"), "first-password");
-    assertEquals(streams.get(1).get("password"), "second-password");
+    assertEquals(streams.get(1).get("password"), "replacement-password");
     assertEquals(streams.get(1).get("stream.kafka.consumer.prop.fetch.min.bytes"), "2");
+  }
+
+  @Test
+  public void testRestoreRejectsEditedBatchArrayElementWithMarker() {
+    TableConfig stored = tableConfigWithCredentials();
+    TableConfig submitted = TableConfigRedactionUtils.redact(stored);
+    submitted.getIngestionConfig().getBatchIngestionConfig().getBatchConfigMaps().get(0)
+        .put("inputFormat", "csv");
+
+    assertThrows(TableConfigRedactionUtils.UnresolvedCredentialException.class,
+        () -> TableConfigRedactionUtils.restoreRedactedValues(submitted, stored));
   }
 
   @Test

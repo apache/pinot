@@ -129,6 +129,7 @@ import org.apache.pinot.segment.local.utils.TableConfigUtils;
 import org.apache.pinot.segment.local.utils.TableConfigUtils.ValidationType;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableConfigRedactionUtils;
+import org.apache.pinot.spi.config.table.TableConfigRedactionUtils.UnresolvedCredentialException;
 import org.apache.pinot.spi.config.table.TableConfigValidatorRegistry;
 import org.apache.pinot.spi.config.table.TableStatsHumanReadable;
 import org.apache.pinot.spi.config.table.TableStatus;
@@ -881,7 +882,9 @@ public class PinotTableRestletResource {
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Updates table config for a table",
       notes = "Submit a table config without redaction markers, or the entire versioned GET response with "
-          + "its original baseVersions. Only the versioned request checks for changes since the GET.")
+          + "its original baseVersions. Only the versioned request checks for changes since the GET. "
+          + "Grant this operation only to editors trusted with the table's ingestion credentials, "
+          + "including credentials supplied by external providers.")
   public ConfigSuccessResponse updateTableConfig(
       @ApiParam(value = "Name of the table to update", required = true) @PathParam("tableName") String tableName,
       @ApiParam(value = TableConfigValidationUtils.VALIDATION_TYPES_TO_SKIP_DESCRIPTION)
@@ -951,6 +954,8 @@ public class PinotTableRestletResource {
       }
     } catch (IOException e) {
       throw new ControllerApplicationException(LOGGER, "Invalid table config JSON", Response.Status.BAD_REQUEST);
+    } catch (UnresolvedCredentialException e) {
+      throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.BAD_REQUEST);
     } catch (ControllerApplicationException e) {
       throw e;
     } catch (Exception e) {

@@ -285,6 +285,8 @@ public class TableConfigRedactionResourceTest {
   @Test
   public void testBareExtractedMaskedBodiesAreRejected()
       throws Exception {
+    String expectedMessage = "Unable to retain a redacted credential. Fetch a fresh versioned configuration and leave "
+        + "the affected entry unchanged, or supply the credential again.";
     TableConfig stored = tableConfigWithCredentials();
     PinotHelixResourceManager resourceManager = mockResourceManager(stored);
     PinotTableRestletResource tableResource = new PinotTableRestletResource();
@@ -298,6 +300,7 @@ public class TableConfigRedactionResourceTest {
         () -> tableResource.updateTableConfig(
             RAW_TABLE_NAME, null, false, headersWithoutDatabase(), extractedTableConfig));
     assertEquals(tableError.getResponse().getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
+    assertEquals(tableError.getMessage(), expectedMessage);
 
     TableConfigsRestletResource combinedResource = new TableConfigsRestletResource();
     combinedResource._pinotHelixResourceManager = resourceManager;
@@ -308,7 +311,12 @@ public class TableConfigRedactionResourceTest {
         () -> combinedResource.updateConfig(
             RAW_TABLE_NAME, null, false, false, extractedTableConfigs, headersWithoutDatabase()));
     assertEquals(combinedError.getResponse().getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
+    assertEquals(combinedError.getMessage(), expectedMessage);
     verify(resourceManager, never()).updateTableConfig(Mockito.any(TableConfig.class), Mockito.anyInt(), eq(false));
+    verify(resourceManager, never()).updateTableConfigsAtomically(Mockito.any(Schema.class), Mockito.anyInt(),
+        Mockito.anyMap(), Mockito.anyMap(), eq(false), eq(false));
+    verify(resourceManager, never()).updateTableConfigsAtomicallyWithSchemaCheck(Mockito.any(Schema.class),
+        Mockito.anyInt(), Mockito.anyMap(), Mockito.anyMap(), eq(false));
   }
 
   @Test
