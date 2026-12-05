@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.common.utils;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.util.concurrent.RateLimiter;
 import java.io.BufferedInputStream;
@@ -289,24 +290,57 @@ public class TarCompressionUtils {
 
   /// Enforces the path budget on extension headers that Commons Compress handles inside getNextEntry().
   /// Like the underlying TAR reader, this stream is not thread-safe.
-  private static final class PathBudgetTarInputStream extends TarArchiveInputStream {
+  static final class PathBudgetTarInputStream extends TarArchiveInputStream {
+    private static final int MAX_CONSECUTIVE_EXTENDED_HEADERS = 16;
+
     private final ArchivePathBudget _budget;
+    private final int _maxConsecutiveExtendedHeaders;
+    private int _entryReadDepth;
     private TarArchiveEntry _checkedEntry;
 
     private PathBudgetTarInputStream(InputStream inputStream, ArchivePathBudget budget) {
+      this(inputStream, budget, MAX_CONSECUTIVE_EXTENDED_HEADERS);
+    }
+
+    @VisibleForTesting
+    PathBudgetTarInputStream(InputStream inputStream, ArchivePathBudget budget, int maxConsecutiveExtendedHeaders) {
       super(inputStream);
       _budget = budget;
+      _maxConsecutiveExtendedHeaders = maxConsecutiveExtendedHeaders;
+    }
+
+    @Override
+    public TarArchiveEntry getNextEntry()
+        throws IOException {
+      // Commons Compress re-enters getNextEntry() while processing extension records.
+      if (_entryReadDepth > _maxConsecutiveExtendedHeaders) {
+        throw new ArchivePathLimitException("Archive has too many consecutive extended headers");
+      }
+      if (_entryReadDepth > 0) {
+        chargeCurrentEntry();
+      }
+      _entryReadDepth++;
+      try {
+        return super.getNextEntry();
+      } finally {
+        _entryReadDepth--;
+      }
     }
 
     @Override
     public int read(byte[] buffer, int offset, int length)
         throws IOException {
+      chargeCurrentEntry();
+      return super.read(buffer, offset, length);
+    }
+
+    private void chargeCurrentEntry()
+        throws ArchivePathLimitException {
       TarArchiveEntry entry = getCurrentEntry();
       if (entry != null && entry != _checkedEntry) {
         _budget.chargeExtendedHeader(entry);
         _checkedEntry = entry;
       }
-      return super.read(buffer, offset, length);
     }
   }
 
@@ -334,10 +368,10 @@ public class TarCompressionUtils {
         return;
       }
       long size = entry.getSize();
-      if (size > maxHeaderBytes || size > _remainingPathWork) {
+      if (size < 0 || size > maxHeaderBytes || size > _remainingPathWork - TarConstants.DEFAULT_RCDSIZE) {
         throw new ArchivePathLimitException("Archive extended header exceeds the path limit");
       }
-      _remainingPathWork -= size;
+      _remainingPathWork -= size + TarConstants.DEFAULT_RCDSIZE;
     }
 
     private void charge(String entryName)
