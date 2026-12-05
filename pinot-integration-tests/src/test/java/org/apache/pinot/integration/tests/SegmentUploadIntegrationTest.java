@@ -73,6 +73,14 @@ public class SegmentUploadIntegrationTest extends SharedOfflineUploadIntegration
   private Object _originalAllowedSources;
 
   @Override
+  protected void overrideControllerConf(Map<String, Object> properties) {
+    super.overrideControllerConf(properties);
+    // A managed download can use the controller's advertised VIP instead of its participant address.
+    properties.put(ControllerConf.CONTROLLER_HOST, "127.0.0.1");
+    properties.put(ControllerConf.CONTROLLER_VIP_HOST, "localhost");
+  }
+
+  @Override
   @BeforeClass
   public void setUp() {
     ControllerConf controllerConf = getSharedControllerStarter().getConfig();
