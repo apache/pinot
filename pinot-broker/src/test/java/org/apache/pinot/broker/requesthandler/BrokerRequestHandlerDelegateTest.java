@@ -36,11 +36,13 @@ import org.apache.pinot.sql.parsers.SqlNodeAndOptions;
 import org.testng.annotations.Test;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 
@@ -71,9 +73,12 @@ public class BrokerRequestHandlerDelegateTest {
 
     SqlNodeAndOptions query = CalciteSqlParser.compileToSqlNodeAndOptions("SELECT 1");
     query.setExtraOptions(Map.of(QueryOptionKey.GET_CURSOR, "true", QueryOptionKey.CURSOR_NUM_ROWS, "10"));
+    RequestContext customContext = mock(RequestContext.class, CALLS_REAL_METHODS);
     assertSame(delegate.handleRequest(JsonUtils.newObjectNode().put(Request.SQL, "SELECT 1"), query, null,
-        new DefaultRequestContext(), null), cursor);
+        customContext, null), cursor);
     verify(responseStore).storeResponse(response, Set.of("first_OFFLINE", "second_OFFLINE"), Set.of("source"));
+    assertNull(customContext.getAuthorizedLookupTables());
+    assertNull(customContext.getCursorSubqueryTables());
   }
 
   @Test
