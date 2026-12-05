@@ -265,7 +265,7 @@ public abstract class BaseControllerStarter implements ServiceStartable {
         ControllerConf.DEFAULT_DISABLE_GROOVY);
     applyCustomConfigs(_config);
     _config.validateSegmentMetadataEntryLimits();
-    _config.validateSegmentUploadArchivePathLimits();
+    _config.validateSegmentUploadArchiveLimits();
     _config.setClusterIngestionGroovyDisabled(ingestionGroovyDisabled);
 
     PinotInsecureMode.setPinotInInsecureMode(_config.getProperty(CommonConstants.CONFIG_OF_PINOT_INSECURE_MODE, false));

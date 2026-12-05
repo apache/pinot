@@ -31,7 +31,6 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
-import java.util.zip.GZIPInputStream;
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream;
 import org.apache.commons.compress.compressors.CompressorException;
@@ -116,20 +115,23 @@ public class TarCompressionUtilsTest {
 
   @Test
   public void testExpandedByteLimitIsInclusive()
-      throws IOException {
+      throws IOException, CompressorException {
     File metadata = new File(DATA_DIR, "metadata.properties");
     FileUtils.writeStringToFile(metadata, "segment.name=testSegment", StandardCharsets.UTF_8);
-    File archive = new File(TAR_DIR, "metadata.tar.gz");
-    TarCompressionUtils.createCompressedTarFile(metadata, archive);
-    long expandedBytes;
-    try (InputStream in = new GZIPInputStream(Files.newInputStream(archive.toPath()))) {
-      expandedBytes = in.transferTo(OutputStream.nullOutputStream());
-    }
+    for (String extension : TarCompressionUtils.COMPRESSOR_NAME_BY_FILE_EXTENSIONS.keySet()) {
+      File archive = new File(TAR_DIR, "metadata" + extension);
+      TarCompressionUtils.createCompressedTarFile(metadata, archive);
+      long expandedBytes;
+      try (InputStream bufferedIn = new BufferedInputStream(Files.newInputStream(archive.toPath()));
+          InputStream in = COMPRESSOR_STREAM_FACTORY.createCompressorInputStream(bufferedIn)) {
+        expandedBytes = in.transferTo(OutputStream.nullOutputStream());
+      }
 
-    assertEquals(TarCompressionUtils.untarWithLimits(archive, UNTAR_DIR, expandedBytes, 1),
-        List.of(new File(UNTAR_DIR, metadata.getName())));
-    expectThrows(TarCompressionUtils.ArchiveExtractionLimitException.class,
-        () -> TarCompressionUtils.untarWithLimits(archive, UNTAR_DIR, expandedBytes - 1, 1));
+      assertEquals(TarCompressionUtils.untarWithLimits(archive, UNTAR_DIR, expandedBytes, 1),
+          List.of(new File(UNTAR_DIR, metadata.getName())));
+      expectThrows(TarCompressionUtils.ArchiveExtractionLimitException.class,
+          () -> TarCompressionUtils.untarWithLimits(archive, UNTAR_DIR, expandedBytes - 1, 1));
+    }
   }
 
   @DataProvider(name = "lz4Implementations")

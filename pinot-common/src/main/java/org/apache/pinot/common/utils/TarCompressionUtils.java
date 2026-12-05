@@ -337,8 +337,10 @@ public class TarCompressionUtils {
         : new PathBudgetTarInputStream(tarStream, pathBudget);
   }
 
-  /// The archive exceeded the extraction budget supplied by its caller.
-  public static final class ArchiveExtractionLimitException extends IOException {
+  /// The archive exceeded a byte, entry, or path limit supplied by its caller.
+  public static class ArchiveExtractionLimitException extends IOException {
+    private static final long serialVersionUID = 1L;
+
     private ArchiveExtractionLimitException(String message) {
       super(message);
     }
@@ -426,7 +428,7 @@ public class TarCompressionUtils {
   }
 
   /// Signals that an archive entry exceeded a path limit.
-  public static final class ArchivePathLimitException extends IOException {
+  public static final class ArchivePathLimitException extends ArchiveExtractionLimitException {
     private static final long serialVersionUID = 1L;
 
     private ArchivePathLimitException(String message) {

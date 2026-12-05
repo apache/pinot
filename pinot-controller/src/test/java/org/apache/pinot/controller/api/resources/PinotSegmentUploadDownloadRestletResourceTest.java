@@ -24,7 +24,10 @@ import java.io.File;
 import java.io.FileReader;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -33,10 +36,12 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
+import java.util.zip.GZIPInputStream;
 import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.Response;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.tuple.Pair;
+import org.apache.pinot.common.utils.FileUploadDownloadClient.FileUploadType;
 import org.apache.pinot.common.utils.TarCompressionUtils;
 import org.apache.pinot.common.utils.TarCompressionUtils.ArchivePathBudget;
 import org.apache.pinot.controller.ControllerConf;
@@ -260,11 +265,62 @@ public class PinotSegmentUploadDownloadRestletResourceTest {
         new ControllerConf(Map.of(ControllerConf.SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_DEPTH, "2"));
 
     ControllerApplicationException failure = expectThrows(ControllerApplicationException.class,
-        () -> resource.getSegmentMetadata(archive, outputDir));
+        () -> resource.getSegmentMetadata(archive, outputDir, FileUploadType.SEGMENT));
     assertEquals(failure.getResponse().getStatus(), Response.Status.REQUEST_ENTITY_TOO_LARGE.getStatusCode());
     File allowedDir = new File(outputDir, "segment/index");
     Assert.assertTrue(allowedDir.isDirectory());
     Assert.assertFalse(new File(allowedDir, "column").exists());
+  }
+
+  @DataProvider
+  public Object[][] segmentArchiveLimits() {
+    return new Object[][]{
+        {FileUploadType.METADATA, ControllerConf.SEGMENT_UPLOAD_METADATA_MAX_EXPANDED_BYTES,
+            ControllerConf.SEGMENT_UPLOAD_METADATA_MAX_ENTRIES},
+        {FileUploadType.SEGMENT, ControllerConf.SEGMENT_UPLOAD_ARCHIVE_MAX_EXPANDED_BYTES,
+            ControllerConf.SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRIES},
+        {FileUploadType.URI, ControllerConf.SEGMENT_UPLOAD_ARCHIVE_MAX_EXPANDED_BYTES,
+            ControllerConf.SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRIES}
+    };
+  }
+
+  @Test(dataProvider = "segmentArchiveLimits")
+  public void testGetSegmentMetadataUsesUploadTypeArchiveLimits(FileUploadType uploadType, String bytesKey,
+      String entriesKey)
+      throws Exception {
+    File segmentDir = new File(_tempDir, SEGMENT_NAME);
+    FileUtils.writeStringToFile(new File(segmentDir, "metadata.properties"),
+        "segment.name=" + SEGMENT_NAME + "\nsegment.total.docs=0\n", StandardCharsets.UTF_8);
+    File archive = new File(_tempDir, "segment.tar.gz");
+    TarCompressionUtils.createCompressedTarFile(segmentDir, archive);
+    long expandedBytes;
+    try (InputStream input = new GZIPInputStream(Files.newInputStream(archive.toPath()))) {
+      expandedBytes = input.transferTo(OutputStream.nullOutputStream());
+    }
+
+    PinotSegmentUploadDownloadRestletResource resource = new PinotSegmentUploadDownloadRestletResource();
+    resource._controllerConf = new ControllerConf(Map.of(
+        ControllerConf.SEGMENT_UPLOAD_METADATA_MAX_EXPANDED_BYTES, 1,
+        ControllerConf.SEGMENT_UPLOAD_METADATA_MAX_ENTRIES, 1,
+        ControllerConf.SEGMENT_UPLOAD_ARCHIVE_MAX_EXPANDED_BYTES, 1,
+        ControllerConf.SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRIES, 1));
+    resource._controllerConf.setProperty(bytesKey, expandedBytes);
+    resource._controllerConf.setProperty(entriesKey, 2);
+    assertEquals(resource.getSegmentMetadata(archive, new File(_tempDir, "accepted"), uploadType).getName(),
+        SEGMENT_NAME);
+
+    resource._controllerConf.setProperty(bytesKey, expandedBytes - 1);
+    ControllerApplicationException byteFailure = expectThrows(ControllerApplicationException.class,
+        () -> resource.getSegmentMetadata(archive, new File(_tempDir, "bytesRejected"), uploadType));
+    assertEquals(byteFailure.getResponse().getStatus(), Response.Status.REQUEST_ENTITY_TOO_LARGE.getStatusCode());
+    Assert.assertTrue(byteFailure.getMessage().contains("byte limit"), byteFailure.getMessage());
+
+    resource._controllerConf.setProperty(bytesKey, expandedBytes);
+    resource._controllerConf.setProperty(entriesKey, 1);
+    ControllerApplicationException entryFailure = expectThrows(ControllerApplicationException.class,
+        () -> resource.getSegmentMetadata(archive, new File(_tempDir, "entriesRejected"), uploadType));
+    assertEquals(entryFailure.getResponse().getStatus(), Response.Status.REQUEST_ENTITY_TOO_LARGE.getStatusCode());
+    Assert.assertTrue(entryFailure.getMessage().contains("entry limit"), entryFailure.getMessage());
   }
 
   @DataProvider
