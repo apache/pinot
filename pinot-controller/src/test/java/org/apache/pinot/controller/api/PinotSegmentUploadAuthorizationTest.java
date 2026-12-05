@@ -266,6 +266,53 @@ public class PinotSegmentUploadAuthorizationTest extends ControllerTest {
     }
   }
 
+  @Test
+  public void testArchiveLimitsReturnHttp413()
+      throws Exception {
+    String baseUrl = getControllerBaseApiUrl();
+    HttpServer segmentServer = startSegmentServer(Map.of(SEGMENT_A, _segmentA), new AtomicInteger());
+    String httpSegmentUri = segmentUrl(segmentServer, SEGMENT_A);
+    String stagingSegmentUri = _segmentA.toURI().toString();
+    Response.Status limitStatus = Response.Status.REQUEST_ENTITY_TOO_LARGE;
+    _controllerConfig.setProperty(ControllerConf.SEGMENT_UPLOAD_ARCHIVE_MAX_EXPANDED_BYTES, 1L);
+    _controllerConfig.setProperty(ControllerConf.SEGMENT_UPLOAD_METADATA_MAX_EXPANDED_BYTES, 1L);
+    try (FileUploadDownloadClient client = new FileUploadDownloadClient()) {
+      URI uploadUri = URI.create(baseUrl + "/segments");
+      URI v2UploadUri = URI.create(baseUrl + "/v2/segments");
+      for (URI uri : List.of(uploadUri, v2UploadUri)) {
+        assertHttpStatus(limitStatus, () -> uploadMultipart(client, uri, _segmentA, TABLE_A, List.of()));
+        assertHttpStatus(limitStatus, () -> uploadJson(client, uri, httpSegmentUri, TABLE_A, List.of()));
+      }
+      _controllerConfig.clearProperty(ControllerConf.SEGMENT_UPLOAD_ARCHIVE_MAX_EXPANDED_BYTES);
+
+      List<Header> metadataHeaders = List.of(
+          new BasicHeader(FileUploadDownloadClient.CustomHeaders.UPLOAD_TYPE, "METADATA"),
+          new BasicHeader(FileUploadDownloadClient.CustomHeaders.DOWNLOAD_URI, stagingSegmentUri),
+          new BasicHeader(FileUploadDownloadClient.CustomHeaders.COPY_SEGMENT_TO_DEEP_STORE, "true"));
+      for (String path : List.of("/v2/segments", "/segments/reingested")) {
+        assertHttpStatus(limitStatus,
+            () -> client.uploadSegmentMetadata(URI.create(baseUrl + path), SEGMENT_A, _segmentA, metadataHeaders,
+                uploadParameters(TABLE_A), HttpClient.DEFAULT_SOCKET_TIMEOUT_MS));
+      }
+
+      File batchTar = createBatchMetadataTar(_segmentA, SEGMENT_A, stagingSegmentUri);
+      URI batchUri = URI.create(baseUrl + "/segments/batchUpload");
+      List<Header> batchHeaders = List.of(new BasicHeader(FileUploadDownloadClient.CustomHeaders.UPLOAD_TYPE,
+          "METADATA"));
+      assertHttpStatus(limitStatus, () -> client.uploadSegmentMetadata(batchUri, batchTar.getName(), batchTar,
+          batchHeaders, uploadParameters(TABLE_A), HttpClient.DEFAULT_SOCKET_TIMEOUT_MS));
+      _controllerConfig.clearProperty(ControllerConf.SEGMENT_UPLOAD_METADATA_MAX_EXPANDED_BYTES);
+      _controllerConfig.setProperty(ControllerConf.BATCH_SEGMENT_METADATA_MAX_EXPANDED_BYTES, 1L);
+      assertHttpStatus(limitStatus, () -> client.uploadSegmentMetadata(batchUri, batchTar.getName(), batchTar,
+          batchHeaders, uploadParameters(TABLE_A), HttpClient.DEFAULT_SOCKET_TIMEOUT_MS));
+    } finally {
+      _controllerConfig.clearProperty(ControllerConf.SEGMENT_UPLOAD_ARCHIVE_MAX_EXPANDED_BYTES);
+      _controllerConfig.clearProperty(ControllerConf.SEGMENT_UPLOAD_METADATA_MAX_EXPANDED_BYTES);
+      _controllerConfig.clearProperty(ControllerConf.BATCH_SEGMENT_METADATA_MAX_EXPANDED_BYTES);
+      segmentServer.stop(0);
+    }
+  }
+
   private void addTable(String tableName)
       throws Exception {
     Schema schema = new Schema.SchemaBuilder().setSchemaName(tableName)

@@ -81,8 +81,8 @@ import org.apache.pinot.common.utils.DatabaseUtils;
 import org.apache.pinot.common.utils.FileUploadDownloadClient;
 import org.apache.pinot.common.utils.FileUploadDownloadClient.FileUploadType;
 import org.apache.pinot.common.utils.TarCompressionUtils;
+import org.apache.pinot.common.utils.TarCompressionUtils.ArchiveExtractionLimitException;
 import org.apache.pinot.common.utils.TarCompressionUtils.ArchivePathBudget;
-import org.apache.pinot.common.utils.TarCompressionUtils.ArchivePathLimitException;
 import org.apache.pinot.common.utils.URIUtils;
 import org.apache.pinot.common.utils.UploadedRealtimeSegmentName;
 import org.apache.pinot.common.utils.fetcher.SegmentFetcherFactory;
@@ -146,6 +146,7 @@ public class PinotSegmentUploadDownloadRestletResource {
   private static final Logger LOGGER = LoggerFactory.getLogger(PinotSegmentUploadDownloadRestletResource.class);
   private static final String TMP_DIR_PREFIX = "tmp-";
   private static final String ENCRYPTED_SUFFIX = "_encrypted";
+  private static final String ARCHIVE_LIMIT_RESPONSE = "Upload archive exceeds a configured byte, entry, or path limit";
 
   @Inject
   PinotHelixResourceManager _pinotHelixResourceManager;
@@ -354,7 +355,7 @@ public class PinotSegmentUploadDownloadRestletResource {
         decryptFile(crypterClassNameInHeader, tempEncryptedFile, tempDecryptedFile);
       }
 
-      SegmentMetadata segmentMetadata = getSegmentMetadata(tempDecryptedFile, tempSegmentDir);
+      SegmentMetadata segmentMetadata = getSegmentMetadata(tempDecryptedFile, tempSegmentDir, uploadType);
 
       // Fetch segment name
       String segmentName = segmentMetadata.getName();
@@ -516,7 +517,7 @@ public class PinotSegmentUploadDownloadRestletResource {
         }
       }
 
-      SegmentMetadata segmentMetadata = getSegmentMetadata(tempTarFile, tempSegmentDir);
+      SegmentMetadata segmentMetadata = getSegmentMetadata(tempTarFile, tempSegmentDir, FileUploadType.METADATA);
       String segmentName = segmentMetadata.getName();
 
       String clientAddress = InetAddress.getByName(request.getRemoteAddr()).getHostName();
@@ -607,7 +608,7 @@ public class PinotSegmentUploadDownloadRestletResource {
     try {
       ArchivePathBudget pathBudget = newArchivePathBudget();
       Map<String, SegmentMetadataInfo> segmentsMetadataInfoMap =
-          createSegmentsMetadataInfoMap(multiPart, tempFiles, pathBudget);
+          createSegmentsMetadataInfoMap(multiPart, tempFiles, _controllerConf, pathBudget);
       LOGGER.info("Uploading segments in batch mode of size: {}", segmentsMetadataInfoMap.size());
       int entryCount = 0;
       for (Map.Entry<String, SegmentMetadataInfo> entry : segmentsMetadataInfoMap.entrySet()) {
@@ -646,7 +647,7 @@ public class PinotSegmentUploadDownloadRestletResource {
           decryptFile(crypterClassNameInHeader, tempEncryptedFile, tempDecryptedFile);
         }
 
-        SegmentMetadata segmentMetadata = getSegmentMetadata(tempDecryptedFile, tempSegmentDir, pathBudget);
+        SegmentMetadata segmentMetadata = getSegmentMetadata(tempDecryptedFile, tempSegmentDir, uploadType, pathBudget);
         String segmentMetadataTableName =
             normalizeTableName(segmentMetadata.getTableName(), tableType, headers, "segment metadata table name");
         validateMatchingTableName(rawTableName, segmentMetadataTableName, "segment metadata table name");
@@ -882,18 +883,29 @@ public class PinotSegmentUploadDownloadRestletResource {
   }
 
   @VisibleForTesting
-  SegmentMetadata getSegmentMetadata(File archive, File tempSegmentDir)
+  SegmentMetadata getSegmentMetadata(File archive, File tempSegmentDir, FileUploadType uploadType)
       throws Exception {
-    return getSegmentMetadata(archive, tempSegmentDir, newArchivePathBudget());
+    return getSegmentMetadata(archive, tempSegmentDir, uploadType, newArchivePathBudget());
   }
 
-  private static SegmentMetadata getSegmentMetadata(File archive, File tempSegmentDir, ArchivePathBudget pathBudget)
+  private SegmentMetadata getSegmentMetadata(File archive, File tempSegmentDir, FileUploadType uploadType,
+      ArchivePathBudget pathBudget)
       throws Exception {
+    boolean metadataOnly = uploadType == FileUploadType.METADATA;
+    long maxExpandedBytes = metadataOnly ? _controllerConf.getSegmentUploadMetadataMaxExpandedBytes()
+        : _controllerConf.getSegmentUploadArchiveMaxExpandedBytes();
+    int maxEntries = metadataOnly ? _controllerConf.getSegmentUploadMetadataMaxEntries()
+        : _controllerConf.getSegmentUploadArchiveMaxEntries();
     try {
-      return new DefaultMetadataExtractor().extractMetadata(archive, tempSegmentDir, pathBudget);
-    } catch (ArchivePathLimitException e) {
-      throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.REQUEST_ENTITY_TOO_LARGE);
+      return new DefaultMetadataExtractor().extractMetadata(archive, tempSegmentDir, maxExpandedBytes, maxEntries,
+          pathBudget);
+    } catch (ArchiveExtractionLimitException e) {
+      throw archiveLimitExceeded(e);
     }
+  }
+
+  private static ControllerApplicationException archiveLimitExceeded(ArchiveExtractionLimitException e) {
+    return new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.REQUEST_ENTITY_TOO_LARGE);
   }
 
   private void decryptFile(String crypterClassName, File tempEncryptedFile, File tempDecryptedFile) {
@@ -918,6 +930,7 @@ public class PinotSegmentUploadDownloadRestletResource {
       @ApiResponse(code = 409, message = "Segment already exists or another parallel push in progress"),
       @ApiResponse(code = 410, message = "Segment to refresh does not exist"),
       @ApiResponse(code = 412, message = "CRC check fails"),
+      @ApiResponse(code = 413, message = ARCHIVE_LIMIT_RESPONSE),
       @ApiResponse(code = 500, message = "Internal error")
   })
   @TrackInflightRequestMetrics
@@ -961,6 +974,7 @@ public class PinotSegmentUploadDownloadRestletResource {
       @ApiResponse(code = 409, message = "Segment already exists or another parallel push in progress"),
       @ApiResponse(code = 410, message = "Segment to refresh does not exist"),
       @ApiResponse(code = 412, message = "CRC check fails"),
+      @ApiResponse(code = 413, message = ARCHIVE_LIMIT_RESPONSE),
       @ApiResponse(code = 500, message = "Internal error")
   })
   @TrackInflightRequestMetrics
@@ -1002,6 +1016,7 @@ public class PinotSegmentUploadDownloadRestletResource {
       @ApiResponse(code = 409, message = "Segment already exists or another parallel push in progress"),
       @ApiResponse(code = 410, message = "Segment to refresh does not exist"),
       @ApiResponse(code = 412, message = "CRC check fails"),
+      @ApiResponse(code = 413, message = ARCHIVE_LIMIT_RESPONSE),
       @ApiResponse(code = 500, message = "Internal error")
   })
   @TrackInflightRequestMetrics
@@ -1063,6 +1078,7 @@ public class PinotSegmentUploadDownloadRestletResource {
       @ApiResponse(code = 409, message = "Segment already exists or another parallel push in progress"),
       @ApiResponse(code = 410, message = "Segment to refresh does not exist"),
       @ApiResponse(code = 412, message = "CRC check fails"),
+      @ApiResponse(code = 413, message = ARCHIVE_LIMIT_RESPONSE),
       @ApiResponse(code = 500, message = "Internal error")
   })
   @TrackInflightRequestMetrics
@@ -1106,6 +1122,7 @@ public class PinotSegmentUploadDownloadRestletResource {
       @ApiResponse(code = 409, message = "Segment already exists or another parallel push in progress"),
       @ApiResponse(code = 410, message = "Segment to refresh does not exist"),
       @ApiResponse(code = 412, message = "CRC check fails"),
+      @ApiResponse(code = 413, message = ARCHIVE_LIMIT_RESPONSE),
       @ApiResponse(code = 500, message = "Internal error")
   })
   @TrackInflightRequestMetrics
@@ -1258,6 +1275,7 @@ public class PinotSegmentUploadDownloadRestletResource {
       @ApiResponse(code = 403, message = "Segment validation fails"),
       @ApiResponse(code = 409, message = "Segment already exists or another parallel push in progress"),
       @ApiResponse(code = 412, message = "CRC check fails"),
+      @ApiResponse(code = 413, message = ARCHIVE_LIMIT_RESPONSE),
       @ApiResponse(code = 500, message = "Internal error")
   })
   @TrackInflightRequestMetrics
@@ -1333,7 +1351,7 @@ public class PinotSegmentUploadDownloadRestletResource {
 // would contain the mappings from segment names to segment download URI's.
   @VisibleForTesting
   static Map<String, SegmentMetadataInfo> createSegmentsMetadataInfoMap(FormDataMultiPart multiPart,
-      List<File> tempFiles, ArchivePathBudget pathBudget) {
+      List<File> tempFiles, ControllerConf controllerConf, ArchivePathBudget pathBudget) {
     List<BodyPart> bodyParts = multiPart.getBodyParts();
     validateMultiPartForBatchSegmentUpload(bodyParts);
     FormDataBodyPart bodyPartFromReq = (FormDataBodyPart) bodyParts.get(0);
@@ -1358,13 +1376,14 @@ public class PinotSegmentUploadDownloadRestletResource {
     tempFiles.add(allSegmentsMetadataDir);
     try {
       FileUtils.forceMkdir(allSegmentsMetadataDir);
-      List<File> metadataFiles =
-          TarCompressionUtils.untar(allSegmentsMetadataTarFile, allSegmentsMetadataDir, pathBudget);
+      List<File> metadataFiles = TarCompressionUtils.untarWithLimits(allSegmentsMetadataTarFile, allSegmentsMetadataDir,
+          controllerConf.getBatchSegmentMetadataMaxExpandedBytes(), controllerConf.getBatchSegmentMetadataMaxEntries(),
+          pathBudget);
       if (!metadataFiles.isEmpty()) {
         segmentsMetadataFiles.addAll(metadataFiles);
       }
-    } catch (ArchivePathLimitException e) {
-      throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.REQUEST_ENTITY_TOO_LARGE);
+    } catch (ArchiveExtractionLimitException e) {
+      throw archiveLimitExceeded(e);
     } catch (IOException e) {
       throw new ControllerApplicationException(LOGGER, "Failed to unzip the segment metadata files. ",
           Response.Status.INTERNAL_SERVER_ERROR, e);

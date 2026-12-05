@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.common.utils;
 
+import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -95,6 +96,27 @@ public class TarCompressionUtilsTest {
     untarredFile = new File(UNTAR_DIR, "untarred");
     TarCompressionUtils.untarOneFile(compressedTarFile, fileName, untarredFile);
     assertEquals(FileUtils.readFileToString(untarredFile, StandardCharsets.UTF_8), fileContent);
+  }
+
+  @Test
+  public void testExpandedByteLimitIsInclusive()
+      throws IOException, CompressorException {
+    File metadata = new File(DATA_DIR, "metadata.properties");
+    FileUtils.writeStringToFile(metadata, "segment.name=testSegment", StandardCharsets.UTF_8);
+    for (String extension : TarCompressionUtils.COMPRESSOR_NAME_BY_FILE_EXTENSIONS.keySet()) {
+      File archive = new File(TAR_DIR, "metadata" + extension);
+      TarCompressionUtils.createCompressedTarFile(metadata, archive);
+      long expandedBytes;
+      try (InputStream bufferedIn = new BufferedInputStream(Files.newInputStream(archive.toPath()));
+          InputStream in = COMPRESSOR_STREAM_FACTORY.createCompressorInputStream(bufferedIn)) {
+        expandedBytes = in.transferTo(OutputStream.nullOutputStream());
+      }
+
+      assertEquals(TarCompressionUtils.untarWithLimits(archive, UNTAR_DIR, expandedBytes, 1),
+          List.of(new File(UNTAR_DIR, metadata.getName())));
+      expectThrows(TarCompressionUtils.ArchiveExtractionLimitException.class,
+          () -> TarCompressionUtils.untarWithLimits(archive, UNTAR_DIR, expandedBytes - 1, 1));
+    }
   }
 
   @Test

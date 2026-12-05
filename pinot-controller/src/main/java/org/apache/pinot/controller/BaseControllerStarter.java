@@ -257,7 +257,7 @@ public abstract class BaseControllerStarter implements ServiceStartable {
         _helixClusterName);
     boolean configuredVeto = hasLocalIngestionGroovyVeto();
     applyCustomConfigs(_config);
-    _config.validateSegmentUploadArchivePathLimits();
+    _config.validateSegmentUploadArchiveLimits();
 
     // A controller-local restriction in 1.6 takes precedence even after a live cluster update.
     boolean localDisablesGroovy = configuredVeto || hasLocalIngestionGroovyVeto();
