@@ -25,6 +25,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
 import org.apache.hc.core5.http.Header;
 import org.apache.hc.core5.http.NameValuePair;
@@ -44,7 +45,9 @@ import org.apache.pinot.core.minion.PinotTaskConfig;
 import org.apache.pinot.core.util.PeerServerSegmentFinder;
 import org.apache.pinot.minion.MinionContext;
 import org.apache.pinot.minion.executor.PinotTaskExecutor;
+import org.apache.pinot.segment.spi.SegmentMetadata;
 import org.apache.pinot.spi.auth.AuthProvider;
+import org.apache.pinot.spi.config.table.SegmentZKPropsConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.Schema;
@@ -100,6 +103,48 @@ public abstract class BaseTaskExecutor implements PinotTaskExecutor {
      * and task status would be left unchanged without proper cleanup.
      */
     return segmentZKMetadata == null ? -1 : segmentZKMetadata.getCrc();
+  }
+
+  /// Returns the stream start/end offsets to keep when the given segment is rebuilt under the same name, or `null` if
+  /// the segment has none.
+  ///
+  /// The offsets are not derived from the data, so they are lost unless carried over to the rebuilt segment, and a
+  /// segment with LLC segment name needs them in order to be uploaded as a new segment (e.g. to another table). The
+  /// ones kept in the segment ZK metadata are preferred. They are the ones the table works with, and the controller
+  /// takes the offsets of an uploaded segment over to the segment ZK metadata, so a rebuilt segment that carries them
+  /// leaves them as they are. They also bring the offsets back to a segment that lost them in an earlier rebuild. When
+  /// the segment ZK metadata has none, the ones recorded in the segment are kept.
+  @Nullable
+  protected SegmentZKPropsConfig getStreamOffsets(String tableNameWithType, String segmentName,
+      SegmentMetadata segmentMetadata) {
+    SegmentZKPropsConfig streamOffsets = getStreamOffsetsFromZK(tableNameWithType, segmentName);
+    return streamOffsets != null ? streamOffsets
+        : toStreamOffsets(segmentMetadata.getStartOffset(), segmentMetadata.getEndOffset());
+  }
+
+  /// Returns the stream start/end offsets kept in the segment ZK metadata, or `null` if there are none. Only the
+  /// segments of a real-time table have them, so the segment ZK metadata is not read for other tables.
+  @Nullable
+  protected SegmentZKPropsConfig getStreamOffsetsFromZK(String tableNameWithType, String segmentName) {
+    if (!TableNameBuilder.isRealtimeTableResource(tableNameWithType)) {
+      return null;
+    }
+    SegmentZKMetadata segmentZKMetadata =
+        ZKMetadataProvider.getSegmentZKMetadata(MINION_CONTEXT.getHelixPropertyStore(), tableNameWithType, segmentName);
+    return segmentZKMetadata != null ? toStreamOffsets(segmentZKMetadata.getStartOffset(),
+        segmentZKMetadata.getEndOffset()) : null;
+  }
+
+  /// Returns the given stream start/end offsets, or `null` unless both of them are available.
+  @Nullable
+  private static SegmentZKPropsConfig toStreamOffsets(@Nullable String startOffset, @Nullable String endOffset) {
+    if (startOffset == null || endOffset == null) {
+      return null;
+    }
+    SegmentZKPropsConfig streamOffsets = new SegmentZKPropsConfig();
+    streamOffsets.setStartOffset(startOffset);
+    streamOffsets.setEndOffset(endOffset);
+    return streamOffsets;
   }
 
   protected void reportSegmentDownloadMetrics(File indexDir, String tableNameWithType, String taskType) {

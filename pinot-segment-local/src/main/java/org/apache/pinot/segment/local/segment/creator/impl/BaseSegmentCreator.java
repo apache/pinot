@@ -36,6 +36,7 @@ import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.configuration2.PropertiesConfiguration;
+import org.apache.commons.configuration2.convert.ListDelimiterHandler;
 import org.apache.commons.configuration2.ex.ConfigurationException;
 import org.apache.pinot.common.metrics.MinionMeter;
 import org.apache.pinot.common.metrics.MinionMetrics;
@@ -620,10 +621,25 @@ public abstract class BaseSegmentCreator implements SegmentCreator {
 
     SegmentZKPropsConfig segmentZKPropsConfig = _config.getSegmentZKPropsConfig();
     if (segmentZKPropsConfig != null) {
-      properties.setProperty(Realtime.START_OFFSET, segmentZKPropsConfig.getStartOffset());
-      properties.setProperty(Realtime.END_OFFSET, segmentZKPropsConfig.getEndOffset());
+      setStreamOffset(properties, Realtime.START_OFFSET, segmentZKPropsConfig.getStartOffset());
+      setStreamOffset(properties, Realtime.END_OFFSET, segmentZKPropsConfig.getEndOffset());
     }
     CommonsConfigurationUtils.saveToFile(properties, metadataFile);
+  }
+
+  /// Sets the given stream offset as a single value, or clears the property when there is no offset.
+  ///
+  /// A stream offset is an opaque string which can contain commas. Setting it as is splits it into a list on the
+  /// commas, where reading it as a string returns only the part before the first comma. The commas are escaped so that
+  /// the offset stays in one piece, in a way that is also read back in full by the readers that do not put a split
+  /// offset back together. A comma that follows a backslash cannot be kept this way.
+  private static void setStreamOffset(PropertiesConfiguration properties, String key, @Nullable String offset) {
+    if (offset == null) {
+      properties.clearProperty(key);
+    } else {
+      properties.setProperty(key,
+          properties.getListDelimiterHandler().escape(offset, ListDelimiterHandler.NOOP_TRANSFORMER));
+    }
   }
 
   /// Adds column metadata information to the properties configuration.

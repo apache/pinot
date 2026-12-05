@@ -111,6 +111,8 @@ public class UpsertCompactionTaskExecutor extends BaseSingleSegmentConversionExe
       compactedRecordReader.init(indexDir, null, null);
       SegmentGeneratorConfig config = getSegmentGeneratorConfig(workingDir, tableConfig, segmentMetadata, segmentName,
           getSchema(tableNameWithType));
+      // Keep the stream start/end offsets, which are lost unless carried over to the compacted segment
+      config.setSegmentZKPropsConfig(getStreamOffsets(tableNameWithType, segmentName, segmentMetadata));
       SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
       driver.init(config, compactedRecordReader);
       driver.build();
