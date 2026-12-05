@@ -1327,7 +1327,9 @@ public class BaseTableDataManagerTest {
     SegmentZKMetadata zkMetadata = mock(SegmentZKMetadata.class);
     when(zkMetadata.getSegmentName()).thenReturn(SEGMENT_NAME);
     when(zkMetadata.getCrc()).thenReturn(crc);
-    when(zkMetadata.getDownloadUrl()).thenReturn("file://somewhere");
+    File invalidArchive = new File(TEMP_DIR, "invalid.tar.gz");
+    FileUtils.writeStringToFile(invalidArchive, "invalid archive", StandardCharsets.UTF_8);
+    when(zkMetadata.getDownloadUrl()).thenReturn(invalidArchive.toURI().toString());
 
     BaseTableDataManager tableDataManager = createTableManager();
     tableDataManager.addNewOnlineSegment(zkMetadata, new IndexLoadingConfig());
@@ -1336,14 +1338,8 @@ public class BaseTableDataManagerTest {
     assertEquals(new SegmentMetadataImpl(indexDir).getTotalDocs(), 5);
 
     FileUtils.deleteQuietly(indexDir);
-    try {
-      tableDataManager.addNewOnlineSegment(zkMetadata, new IndexLoadingConfig());
-      fail();
-    } catch (Exception e) {
-      // As expected, when local segment dir is missing, it tries to download
-      // raw segment from deep store, but it would fail with bad download uri.
-      assertEquals(e.getMessage(), "Operation failed after 3 attempts");
-    }
+    // The missing local copy forces a download, which fails when the staged archive is unpacked.
+    assertThrows(IOException.class, () -> tableDataManager.addNewOnlineSegment(zkMetadata, new IndexLoadingConfig()));
   }
 
   @Test
@@ -1511,9 +1507,7 @@ public class BaseTableDataManagerTest {
     when(zkMetadata.getSegmentName()).thenReturn(SEGMENT_NAME);
     when(zkMetadata.getDownloadUrl()).thenReturn("file://" + tempTarFile.getAbsolutePath());
 
-    InstanceDataManagerConfig config = createDefaultInstanceDataManagerConfig();
-    when(config.getSegmentDownloadAllowedSources()).thenReturn(List.of(TEMP_DIR.toURI().toString()));
-    BaseTableDataManager tableDataManager = createTableManager(config);
+    BaseTableDataManager tableDataManager = createTableManager();
     File indexDir = tableDataManager.downloadSegment(zkMetadata);
     assertEquals(FileUtils.readFileToString(new File(indexDir, fileName)), "this is from somewhere remote");
 
@@ -1543,9 +1537,14 @@ public class BaseTableDataManagerTest {
       throws Exception {
     SegmentZKMetadata metadata = mock(SegmentZKMetadata.class);
     when(metadata.getSegmentName()).thenReturn(SEGMENT_NAME);
-    when(metadata.getDownloadUrl()).thenReturn(new File(TEMP_DIR, "unconfigured-segment").toURI().toString());
+    File unconfiguredArchive = new File(TEMP_DIR, "unconfigured-segment.tar.gz");
+    FileUtils.touch(unconfiguredArchive);
+    when(metadata.getDownloadUrl()).thenReturn(unconfiguredArchive.toURI().toString());
 
-    BaseTableDataManager tableDataManager = spy(createTableManager());
+    InstanceDataManagerConfig config = createDefaultInstanceDataManagerConfig();
+    when(config.getSegmentDownloadAllowedSources()).thenReturn(List.of());
+    BaseTableDataManager tableDataManager = spy(createTableManager(config));
+    assertThrows(IllegalArgumentException.class, () -> tableDataManager.downloadSegment(metadata));
     tableDataManager._peerDownloadScheme = "http";
     File peerResult = new File(TEMP_DIR, "peer-result");
     doReturn(peerResult).when(tableDataManager).downloadSegmentFromPeers(metadata);
@@ -2015,6 +2014,7 @@ public class BaseTableDataManagerTest {
   protected static InstanceDataManagerConfig createDefaultInstanceDataManagerConfig() {
     InstanceDataManagerConfig config = mock(InstanceDataManagerConfig.class);
     when(config.getInstanceDataDir()).thenReturn(TEMP_DIR.getAbsolutePath());
+    when(config.getSegmentDownloadAllowedSources()).thenReturn(List.of(TEMP_DIR.toURI().toString()));
     // Check CRC matching on segment load time.
     when(config.shouldCheckCRCOnSegmentLoad()).thenReturn(true);
     return config;
