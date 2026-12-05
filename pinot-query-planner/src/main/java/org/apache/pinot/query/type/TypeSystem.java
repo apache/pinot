@@ -29,7 +29,7 @@ import org.apache.calcite.sql.type.SqlTypeUtil;
 public class TypeSystem extends RelDataTypeSystemImpl {
   public static final TypeSystem INSTANCE = new TypeSystem();
 
-  private static final int MAX_DECIMAL_SCALE = 1000;
+  public static final int MAX_DECIMAL_SCALE = 1000;
   private static final int MAX_DECIMAL_PRECISION = 2000;
 
   // Pinot stores TIMESTAMP as epoch-millis (LONG), i.e. millisecond precision (3 fractional digits). This is also
