@@ -44,6 +44,7 @@ import org.apache.commons.compress.archivers.tar.TarConstants;
 import org.apache.commons.compress.compressors.CompressorException;
 import org.apache.commons.compress.compressors.CompressorStreamFactory;
 import org.apache.commons.io.IOUtils;
+import org.apache.commons.io.input.BoundedInputStream;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pinot.common.compression.Lz4CompressorStreamProvider;
 
@@ -199,7 +200,25 @@ public class TarCompressionUtils {
   public static List<File> untar(File inputFile, File outputDir, @Nullable ArchivePathBudget pathBudget)
       throws IOException {
     try (InputStream fileIn = Files.newInputStream(inputFile.toPath())) {
-      return untarWithRateLimiter(fileIn, outputDir, NO_DISK_WRITE_RATE_LIMIT, pathBudget);
+      return untar(fileIn, outputDir, NO_DISK_WRITE_RATE_LIMIT, -1, -1, pathBudget);
+    }
+  }
+
+  /// Extracts a compressed TAR with positive limits on decompressed bytes and file/directory entries.
+  /// The byte limit applies to both the TAR stream and the total size of the extracted files.
+  public static List<File> untarWithLimits(File inputFile, File outputDir, long maxExpandedBytes, int maxEntries)
+      throws IOException {
+    return untarWithLimits(inputFile, outputDir, maxExpandedBytes, maxEntries, null);
+  }
+
+  /// Extracts a compressed TAR with byte and entry limits and an optional shared path budget.
+  public static List<File> untarWithLimits(File inputFile, File outputDir, long maxExpandedBytes, int maxEntries,
+      @Nullable ArchivePathBudget pathBudget)
+      throws IOException {
+    Preconditions.checkArgument(maxExpandedBytes > 0, "Archive byte limit must be positive");
+    Preconditions.checkArgument(maxEntries > 0, "Archive entry limit must be positive");
+    try (InputStream fileIn = Files.newInputStream(inputFile.toPath())) {
+      return untar(fileIn, outputDir, NO_DISK_WRITE_RATE_LIMIT, maxExpandedBytes, maxEntries, pathBudget);
     }
   }
 
@@ -217,11 +236,11 @@ public class TarCompressionUtils {
   /// For security reason, the untarred files must reside in the output directory.
   public static List<File> untarWithRateLimiter(InputStream inputStream, File outputDir, long maxStreamRateInByte)
       throws IOException {
-    return untarWithRateLimiter(inputStream, outputDir, maxStreamRateInByte, null);
+    return untar(inputStream, outputDir, maxStreamRateInByte, -1, -1, null);
   }
 
-  private static List<File> untarWithRateLimiter(InputStream inputStream, File outputDir, long maxStreamRateInByte,
-      @Nullable ArchivePathBudget pathBudget)
+  private static List<File> untar(InputStream inputStream, File outputDir, long maxStreamRateInByte,
+      long maxExpandedBytes, int maxEntries, @Nullable ArchivePathBudget pathBudget)
       throws IOException {
     String outputDirCanonicalPath = outputDir.getCanonicalPath();
     // Prevent partial path traversal
@@ -229,12 +248,26 @@ public class TarCompressionUtils {
       outputDirCanonicalPath += File.separator;
     }
     List<File> untarredFiles = new ArrayList<>();
+    long remainingFileBytes = maxExpandedBytes;
     try (InputStream bufferedIn = new BufferedInputStream(inputStream);
         InputStream compressorIn = COMPRESSOR_STREAM_FACTORY.createCompressorInputStream(bufferedIn);
-        TarArchiveInputStream tarIn = pathBudget == null ? new TarArchiveInputStream(compressorIn)
-            : new PathBudgetTarInputStream(compressorIn, pathBudget)) {
-      ArchiveEntry entry;
+        TarArchiveInputStream tarIn = newTarInputStream(compressorIn, maxExpandedBytes, pathBudget)) {
+      TarArchiveEntry entry;
       while ((entry = tarIn.getNextEntry()) != null) {
+        if (maxEntries > 0 && untarredFiles.size() == maxEntries) {
+          throw new ArchiveExtractionLimitException("Archive exceeds the entry limit");
+        }
+        if (maxExpandedBytes > 0) {
+          // The logical size can exceed the TAR stream size for sparse files.
+          long fileBytes = entry.getRealSize();
+          if (fileBytes < 0) {
+            throw new IOException("Invalid archive entry size");
+          }
+          if (fileBytes > remainingFileBytes) {
+            throw new ArchiveExtractionLimitException("Archive exceeds the expanded byte limit");
+          }
+          remainingFileBytes -= fileBytes;
+        }
         String entryName = entry.getName();
         if (pathBudget != null) {
           pathBudget.charge(entryName);
@@ -285,6 +318,32 @@ public class TarCompressionUtils {
       throw new IOException(e);
     }
     return untarredFiles;
+  }
+
+  private static TarArchiveInputStream newTarInputStream(InputStream inputStream, long maxExpandedBytes,
+      @Nullable ArchivePathBudget pathBudget)
+      throws IOException {
+    InputStream tarStream = inputStream;
+    if (maxExpandedBytes > 0) {
+      tarStream = BoundedInputStream.builder().setInputStream(inputStream).setMaxCount(maxExpandedBytes)
+          .setPropagateClose(false).setOnMaxCount((max, count) -> {
+            // A read at the limit can be the TAR reader checking for the end of the stream.
+            if (inputStream.read() != -1) {
+              throw new ArchiveExtractionLimitException("Archive exceeds the expanded byte limit");
+            }
+          }).get();
+    }
+    return pathBudget == null ? new TarArchiveInputStream(tarStream)
+        : new PathBudgetTarInputStream(tarStream, pathBudget);
+  }
+
+  /// The archive exceeded a byte, entry, or path limit supplied by its caller.
+  public static class ArchiveExtractionLimitException extends IOException {
+    private static final long serialVersionUID = 1L;
+
+    private ArchiveExtractionLimitException(String message) {
+      super(message);
+    }
   }
 
   /// Enforces the path budget on extension headers that Commons Compress handles inside getNextEntry().
@@ -369,7 +428,7 @@ public class TarCompressionUtils {
   }
 
   /// Signals that an archive entry exceeded a path limit.
-  public static final class ArchivePathLimitException extends IOException {
+  public static final class ArchivePathLimitException extends ArchiveExtractionLimitException {
     private static final long serialVersionUID = 1L;
 
     private ArchivePathLimitException(String message) {

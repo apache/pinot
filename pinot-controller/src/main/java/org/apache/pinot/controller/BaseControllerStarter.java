@@ -266,7 +266,7 @@ public abstract class BaseControllerStarter implements ServiceStartable {
         ControllerConf.DEFAULT_DISABLE_GROOVY);
     applyCustomConfigs(_config);
     _config.validateSegmentMetadataEntryLimits();
-    _config.validateSegmentUploadArchivePathLimits();
+    _config.validateSegmentUploadArchiveLimits();
     SegmentUploadSourcePolicy.validateConfiguredSources(_config);
     _config.setClusterIngestionGroovyDisabled(ingestionGroovyDisabled);
 
