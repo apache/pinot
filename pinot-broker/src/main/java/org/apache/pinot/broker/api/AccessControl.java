@@ -19,6 +19,7 @@
 package org.apache.pinot.broker.api;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import javax.annotation.Nullable;
 import javax.ws.rs.core.HttpHeaders;
@@ -132,13 +133,12 @@ public interface AccessControl extends FineGrainedAccessControl {
     return hasPhysicalTableRowFilters(requesterIdentity, offlineTableName);
   }
 
-  /// Checks both policy names for a routed physical source.
+  /// Checks both names of a routed physical source. An unreadable policy also requires enforcement.
   default boolean hasPhysicalTableRowFilters(RequesterIdentity requesterIdentity, String tableName) {
     String rawTableName = TableNameBuilder.extractRawTableName(tableName);
-    return getRowColFilters(requesterIdentity, tableName).getRLSFilters()
-        .filter(filters -> !filters.isEmpty()).isPresent()
-        || getRowColFilters(requesterIdentity, rawTableName).getRLSFilters()
-            .filter(filters -> !filters.isEmpty()).isPresent();
+    return !getRowFiltersForLogicalScan(requesterIdentity, tableName).map(List::isEmpty).orElse(false)
+        || (!rawTableName.equals(tableName)
+            && !getRowFiltersForLogicalScan(requesterIdentity, rawTableName).map(List::isEmpty).orElse(false));
   }
 
   /// Verifies that the requester can delete rows from the table with a SQL `DELETE` statement. The broker calls it
@@ -172,6 +172,14 @@ public interface AccessControl extends FineGrainedAccessControl {
   /// @return [TableRowColAccessResult] with the result of the access control check
   default TableRowColAccessResult getRowColFilters(RequesterIdentity requesterIdentity, String table) {
     return TableRowColAccessResultImpl.unrestricted();
+  }
+
+  /// Looks up row filters for one exact name after the logical scan's sources have been authorized.
+  /// An empty list means there is no policy at that name. An empty [Optional] means a policy is configured
+  /// but cannot be read, so the caller must reject the scan. Lookup failures must also reject the scan.
+  /// Providers whose filter lookup hides policies for ungranted names must override this method.
+  default Optional<List<String>> getRowFiltersForLogicalScan(RequesterIdentity requesterIdentity, String exactName) {
+    return Optional.of(getRowColFilters(requesterIdentity, exactName).getRLSFilters().orElse(List.of()));
   }
 
   /// Checks for row filters on a table the caller has already been authorized to access. For a typed table, also

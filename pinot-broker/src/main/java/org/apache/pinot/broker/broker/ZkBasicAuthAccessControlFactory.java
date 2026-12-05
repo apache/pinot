@@ -23,6 +23,7 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BiPredicate;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import javax.ws.rs.NotAuthorizedException;
@@ -99,6 +100,17 @@ public class ZkBasicAuthAccessControlFactory extends AccessControlFactory {
 
     @Override
     public TableAuthorizationResult authorize(RequesterIdentity requesterIdentity, Set<String> tables) {
+      return authorizeTables(requesterIdentity, tables,
+          (principal, table) -> principal.hasTable(TableNameBuilder.extractRawTableName(table)));
+    }
+
+    @Override
+    public TableAuthorizationResult authorizePhysicalTables(RequesterIdentity requesterIdentity, Set<String> tables) {
+      return authorizeTables(requesterIdentity, tables, BasicAuthPrincipal::hasPhysicalTable);
+    }
+
+    private TableAuthorizationResult authorizeTables(RequesterIdentity requesterIdentity, Set<String> tables,
+        BiPredicate<BasicAuthPrincipal, String> hasTableAccess) {
       Optional<ZkBasicAuthPrincipal> principalOpt = getPrincipalAuth(requesterIdentity);
       if (!principalOpt.isPresent()) {
         throw new NotAuthorizedException("Basic");
@@ -110,7 +122,7 @@ public class ZkBasicAuthAccessControlFactory extends AccessControlFactory {
       ZkBasicAuthPrincipal principal = principalOpt.get();
       Set<String> failedTables = new HashSet<>();
       for (String table : tables) {
-        if (!principal.hasTable(TableNameBuilder.extractRawTableName(table))) {
+        if (!hasTableAccess.test(principal, table)) {
           failedTables.add(table);
         }
       }

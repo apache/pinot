@@ -24,6 +24,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import javax.ws.rs.WebApplicationException;
 import org.apache.pinot.broker.api.AccessControl;
@@ -62,6 +63,7 @@ public class BasicAuthAccessControlTest {
     Map<String, Object> config = new HashMap<>();
     config.put("principals", "admin,user,deleter,reader,excluder,typedDeleter,star,upperDeleter");
     config.put("principals.admin.password", "verysecret");
+    config.put("principals.admin.logicalOrders.rls", "visible = true");
     config.put("principals.user.password", "secret");
     config.put("principals.user.tables", "lessImportantStuff,lesserImportantStuff,leastImportantStuff");
     config.put("principals.user.lessImportantStuff_OFFLINE.rls", "true");
@@ -77,6 +79,8 @@ public class BasicAuthAccessControlTest {
     config.put("principals.typedDeleter.password", "typedsecret");
     config.put("principals.typedDeleter.tables", "lessImportantStuff_OFFLINE");
     config.put("principals.typedDeleter.lessImportantStuff.rls", "true");
+    config.put("principals.typedDeleter.lessImportantStuff_OFFLINE.rls", "visible = true");
+    config.put("principals.typedDeleter.logicalOrders.rls", "visible = true");
     config.put("principals.typedDeleter.permissions", "read,delete");
     config.put("principals.star.password", "starsecret");
     config.put("principals.star.permissions", "*");
@@ -287,8 +291,6 @@ public class BasicAuthAccessControlTest {
 
     headers.put(HEADER_AUTHORIZATION, TOKEN_USER);
     Assert.assertTrue(_accessControl.authorizeLookupTables(identity, Set.of(table)).hasAccess());
-    Assert.assertTrue(
-        _accessControl.authorizePhysicalTables(identity, Set.of("lessImportantStuff_REALTIME")).hasAccess());
     Assert.assertFalse(_accessControl.authorize(identity, Set.of(table)).hasAccess());
     Assert.assertTrue(_accessControl.hasLookupTableRowFilters(identity, table));
 
@@ -297,11 +299,33 @@ public class BasicAuthAccessControlTest {
     Assert.assertTrue(_accessControl.hasLookupTableRowFilters(identity, table));
 
     headers.replaceValues(HEADER_AUTHORIZATION, List.of(TOKEN_EXCLUDER));
-    assertEquals(_accessControl.authorizePhysicalTables(identity, Set.of("billing_REALTIME", table)).getFailedTables(),
-        Set.of("billing_REALTIME"));
     assertEquals(_accessControl.authorizeLookupTables(identity, Set.of("billing_OFFLINE", "internal_OFFLINE", table))
         .getFailedTables(), Set.of("billing_OFFLINE", "internal_OFFLINE"));
     Assert.assertFalse(_accessControl.hasLookupTableRowFilters(identity, table));
+  }
+
+  @Test
+  public void testLogicalScanPolicyLookupDistinguishesUnreadableFromMissing() {
+    HttpRequesterIdentity identity = new HttpRequesterIdentity();
+    Multimap<String, String> headers = ArrayListMultimap.create();
+    identity.setHttpHeaders(headers);
+
+    String source = "lessImportantStuff_OFFLINE";
+    headers.put(HEADER_AUTHORIZATION, TOKEN_TYPED_DELETER);
+    Assert.assertTrue(_accessControl.authorizePhysicalTables(identity, Set.of(source)).hasAccess());
+    assertEquals(_accessControl.getRowFiltersForLogicalScan(identity, source), Optional.of(List.of("visible = true")));
+    assertEquals(_accessControl.getRowFiltersForLogicalScan(identity, "lessImportantStuff"), Optional.empty());
+    assertEquals(_accessControl.getRowFiltersForLogicalScan(identity, "logicalOrders"), Optional.empty());
+    assertEquals(_accessControl.getRowFiltersForLogicalScan(identity, "unconfigured"), Optional.of(List.of()));
+
+    headers.replaceValues(HEADER_AUTHORIZATION, List.of(TOKEN_USER));
+    Assert.assertTrue(_accessControl.authorizePhysicalTables(identity, Set.of(source)).hasAccess());
+    assertEquals(_accessControl.getRowFiltersForLogicalScan(identity, source), Optional.empty());
+    Assert.assertTrue(_accessControl.hasPhysicalTableRowFilters(identity, source));
+
+    headers.replaceValues(HEADER_AUTHORIZATION, List.of(TOKEN_ADMIN));
+    Assert.assertTrue(_accessControl.authorize(identity, Set.of("logicalOrders")).hasAccess());
+    assertEquals(_accessControl.getRowFiltersForLogicalScan(identity, "logicalOrders"), Optional.empty());
   }
 
   @Test

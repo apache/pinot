@@ -44,7 +44,6 @@ import org.apache.pinot.spi.auth.TableRowColAccessResult;
 import org.apache.pinot.spi.auth.TableRowColAccessResultImpl;
 import org.apache.pinot.spi.auth.broker.RequesterIdentity;
 import org.apache.pinot.spi.env.PinotConfiguration;
-import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 
 
 /// Basic Authentication based on http headers. Configured via the "pinot.broker.access.control" family of properties.
@@ -74,9 +73,9 @@ public class BasicAuthAccessControlFactory extends AccessControlFactory {
 
   @Override
   public void init(PinotConfiguration configuration) {
-    // Keep policy keys for both names of a physical table even when the principal has only one grant.
-    // Ordinary queries use the filters parsed for the principal.
-    Map<String, Boolean> physicalRowFilterKeys = configuration.getKeys().stream()
+    // Keep configured policy keys even when the name is absent from the principal's table grants.
+    // Ordinary queries continue using the principal's parsed filters.
+    Map<String, Boolean> rowFilterKeys = configuration.getKeys().stream()
         .filter(key -> key.startsWith(PREFIX + ".") && key.endsWith(RLS_SUFFIX))
         .filter(key -> {
           String filters = configuration.getProperty(key);
@@ -84,7 +83,7 @@ public class BasicAuthAccessControlFactory extends AccessControlFactory {
         })
         .collect(Collectors.toMap(key -> key, key -> Boolean.TRUE));
     _accessControl = new BasicAuthAccessControl(BasicAuthPrincipalUtils.extractBasicAuthPrincipals(configuration,
-        PREFIX), new PinotConfiguration(physicalRowFilterKeys, Map.of()));
+        PREFIX), new PinotConfiguration(rowFilterKeys, Map.of()));
   }
 
   @Override
@@ -95,11 +94,11 @@ public class BasicAuthAccessControlFactory extends AccessControlFactory {
   /// Access Control using header-based basic http authentication
   private static class BasicAuthAccessControl implements AccessControl {
     private final Map<String, BasicAuthPrincipal> _token2principal;
-    private final PinotConfiguration _physicalRowFilterKeys;
+    private final PinotConfiguration _rowFilterKeys;
 
-    public BasicAuthAccessControl(Collection<BasicAuthPrincipal> principals, PinotConfiguration physicalRowFilterKeys) {
+    public BasicAuthAccessControl(Collection<BasicAuthPrincipal> principals, PinotConfiguration rowFilterKeys) {
       _token2principal = principals.stream().collect(Collectors.toMap(BasicAuthPrincipal::getToken, p -> p));
-      _physicalRowFilterKeys = physicalRowFilterKeys;
+      _rowFilterKeys = rowFilterKeys;
     }
 
     @Override
@@ -179,13 +178,14 @@ public class BasicAuthAccessControlFactory extends AccessControlFactory {
     }
 
     @Override
-    public boolean hasPhysicalTableRowFilters(RequesterIdentity requesterIdentity, String tableName) {
+    public Optional<List<String>> getRowFiltersForLogicalScan(RequesterIdentity requesterIdentity, String exactName) {
       BasicAuthPrincipal principal = getPrincipalOpt(requesterIdentity)
           .orElseThrow(() -> new IllegalStateException("Principal is not authorized"));
-      String principalPrefix = PREFIX + "." + principal.getName() + ".";
-      String rawTableName = TableNameBuilder.extractRawTableName(tableName);
-      return _physicalRowFilterKeys.containsKey(principalPrefix + tableName + RLS_SUFFIX)
-          || _physicalRowFilterKeys.containsKey(principalPrefix + rawTableName + RLS_SUFFIX);
+      if (!_rowFilterKeys.containsKey(PREFIX + "." + principal.getName() + "." + exactName + RLS_SUFFIX)) {
+        return Optional.of(List.of());
+      }
+      return principal.hasTable(exactName) ? principal.getRLSFilters(exactName).filter(filters -> !filters.isEmpty())
+          : Optional.empty();
     }
 
     @Override
