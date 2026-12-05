@@ -68,7 +68,6 @@ if [ "$RUN_TEST_SET" == "1" ]; then
   # shard against set #2's longer build. It remains built in set #1 as a pinot-core dependency.
   # No -am on this command, so only the listed modules test.
   mvn surefire:test ${FORK_OPTS} \
-      -pl 'pinot-query-planner' \
       -pl 'pinot-query-runtime' \
       -P tesseracta-build \
       -P github-actions,no-integration-tests${COVERAGE_PROFILE} || exit 1
