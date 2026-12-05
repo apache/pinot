@@ -146,6 +146,23 @@ public class PluginManagerTest {
     manager.registerBackwardCompatiblePluginName("legacy-plugin", "current-plugin");
     assertSame(manager.loadClass("legacy-plugin", String.class.getName()), String.class);
     assertEquals(manager.<String>createInstance("legacy-plugin:" + String.class.getName()), "");
+    assertEquals(manager.createTypedInstance("legacy-plugin:" + String.class.getName(), CharSequence.class), "");
+  }
+
+  @Test
+  public void testTypedCreationChecksTypeBeforeInitialization()
+      throws Exception {
+    PluginManager manager = PluginManager.get();
+    assertThrows(ClassCastException.class,
+        () -> manager.createTypedInstance(UnrelatedPlugin.class.getName(), CharSequence.class));
+    assertEquals(manager.createTypedInstance(String.class.getName(), CharSequence.class), "");
+  }
+
+  /// A class that must be rejected without running its initializer.
+  public static class UnrelatedPlugin {
+    static {
+      Assert.fail("An unrelated plugin must not be initialized");
+    }
   }
 
   private static void restoreProperty(String name, String value) {
@@ -458,6 +475,8 @@ public class PluginManagerTest {
     Set<ClassLoader> loaders = pm.getPluginClassLoaders();
     Assert.assertEquals(loaders.size(), 1,
         "New-style plugin must appear in getPluginClassLoaders()");
+    assertEquals(
+        pm.createTypedInstance("new-style-plugin-for-cl-test:" + String.class.getName(), CharSequence.class), "");
   }
 
   @Test
