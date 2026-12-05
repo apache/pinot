@@ -95,16 +95,25 @@ import org.slf4j.LoggerFactory;
 ///   - `postProcess` – advances watermark to windowEndMs
 public class MaterializedViewTaskExecutor extends BaseTaskExecutor {
   private static final Logger LOGGER = LoggerFactory.getLogger(MaterializedViewTaskExecutor.class);
+  static final String PUBLICATION_AUTH_NAMESPACE = "task.materializedview.auth";
 
   private final MinionTaskZkMetadataManager _minionTaskZkMetadataManager;
   private final MinionConf _minionConf;
   private final MaterializedViewQueryExecutor _queryExecutor;
+  private final AuthProvider _publicationAuthProvider;
 
   public MaterializedViewTaskExecutor(MinionTaskZkMetadataManager minionTaskZkMetadataManager,
       MinionConf minionConf, MaterializedViewQueryExecutor queryExecutor) {
+    this(minionTaskZkMetadataManager, minionConf, queryExecutor,
+        AuthProviderUtils.extractAuthProvider(minionConf, PUBLICATION_AUTH_NAMESPACE));
+  }
+
+  MaterializedViewTaskExecutor(MinionTaskZkMetadataManager minionTaskZkMetadataManager,
+      MinionConf minionConf, MaterializedViewQueryExecutor queryExecutor, AuthProvider publicationAuthProvider) {
     _minionTaskZkMetadataManager = minionTaskZkMetadataManager;
     _minionConf = minionConf;
     _queryExecutor = queryExecutor;
+    _publicationAuthProvider = publicationAuthProvider;
   }
 
   public void preProcess(PinotTaskConfig pinotTaskConfig) {
@@ -198,9 +207,9 @@ public class MaterializedViewTaskExecutor extends BaseTaskExecutor {
     Schema schema = getSchema(tableName);
 
     eventObserver.notifyProgress(pinotTaskConfig, "Executing query for MV table: " + tableName);
-    AuthProvider authProvider = resolveAuthProvider(configs);
+    AuthProvider readAuthProvider = resolveAuthProvider(configs);
     String uploadURL = configs.get(MinionConstants.UPLOAD_URL_KEY);
-    Map<String, String> authHeaders = AuthProviderUtils.makeAuthHeadersMap(authProvider);
+    Map<String, String> queryAuthHeaders = AuthProviderUtils.makeAuthHeadersMap(readAuthProvider);
 
     String maxRecordsStr = configs.get(MaterializedViewTask.MAX_NUM_RECORDS_PER_SEGMENT_KEY);
     int maxNumRecordsPerSegment = maxRecordsStr != null
@@ -230,7 +239,7 @@ public class MaterializedViewTaskExecutor extends BaseTaskExecutor {
       int segIdx = 0;
 
       try (MaterializedViewQueryExecutor.QueryHandle queryHandle =
-          _queryExecutor.executeQuery(definedSQL, authHeaders)) {
+          _queryExecutor.executeQuery(definedSQL, queryAuthHeaders)) {
         DataSchema dataSchema = queryHandle.getDataSchema();
         FieldSpec[] fieldSpecs = resolveOutputFieldSpecs(dataSchema, schema);
         Iterator<Object[]> rowIterator = queryHandle.rows();
@@ -274,7 +283,7 @@ public class MaterializedViewTaskExecutor extends BaseTaskExecutor {
         if (MaterializedViewTask.TASK_MODE_OVERWRITE.equals(taskMode)) {
           validateSourceFingerprintAtCommit(configs, tableName, windowStartMs, windowEndMs, taskFingerprint);
           replaceWindowSegments(tableName, windowStartMs, windowEndMs, List.of(),
-              uploadURL, authProvider);
+              uploadURL, readAuthProvider);
         }
         postProcess(pinotTaskConfig);
         return new SegmentConversionResult.Builder()
@@ -292,7 +301,7 @@ public class MaterializedViewTaskExecutor extends BaseTaskExecutor {
 
       validateSourceFingerprintAtCommit(configs, tableName, windowStartMs, windowEndMs, taskFingerprint);
       String lineageEntryId =
-          startWindowSegmentReplace(tableName, windowStartMs, windowEndMs, segmentsTo, uploadURL, authProvider);
+          startWindowSegmentReplace(tableName, windowStartMs, windowEndMs, segmentsTo, uploadURL, readAuthProvider);
 
       try {
         // Phase 3: Upload all segments
@@ -304,7 +313,7 @@ public class MaterializedViewTaskExecutor extends BaseTaskExecutor {
           eventObserver.notifyProgress(pinotTaskConfig,
               String.format("Uploading segment %d/%d: %s", i + 1, numSegments, segmentName));
 
-          List<Header> httpHeaders = getSegmentPushMetadataHeaders(pinotTaskConfig, authProvider, result);
+          List<Header> httpHeaders = getSegmentPushMetadataHeaders(pinotTaskConfig, _publicationAuthProvider, result);
           List<NameValuePair> parameters = getSegmentPushCommonParams(tableName);
           SegmentConversionUtils.uploadSegment(configs, httpHeaders, parameters, tableName, segmentName,
               uploadURL, tarFile);
@@ -320,7 +329,7 @@ public class MaterializedViewTaskExecutor extends BaseTaskExecutor {
           validateSourceFingerprintAtCommit(configs, tableName, windowStartMs, windowEndMs, taskFingerprint);
           SegmentConversionUtils.endSegmentReplace(
               tableName, uploadURL, lineageEntryId,
-              _minionConf.getEndReplaceSegmentsTimeoutMs(), authProvider);
+              _minionConf.getEndReplaceSegmentsTimeoutMs(), _publicationAuthProvider);
           LOGGER.info("Ended segment replace for table: {}, lineageEntryId: {}", tableName, lineageEntryId);
         }
       } catch (Exception e) {
@@ -328,7 +337,7 @@ public class MaterializedViewTaskExecutor extends BaseTaskExecutor {
         // If revert itself fails, the next startSegmentReplace will mark the previous entry as
         // REVERTED and clean up leftover segments — same recovery contract as ConsistentDataPushUtils.
         if (lineageEntryId != null) {
-          revertWindowSegmentReplace(tableName, lineageEntryId, uploadURL, authProvider);
+          revertWindowSegmentReplace(tableName, lineageEntryId, uploadURL);
         }
         throw e;
       }
@@ -341,24 +350,25 @@ public class MaterializedViewTaskExecutor extends BaseTaskExecutor {
     }
   }
 
-  private void replaceWindowSegments(String tableName, long windowStartMs, long windowEndMs, List<String> segmentsTo,
-      String uploadURL, AuthProvider authProvider)
+  @VisibleForTesting
+  void replaceWindowSegments(String tableName, long windowStartMs, long windowEndMs, List<String> segmentsTo,
+      String uploadURL, AuthProvider readAuthProvider)
       throws Exception {
     String lineageEntryId =
-        startWindowSegmentReplace(tableName, windowStartMs, windowEndMs, segmentsTo, uploadURL, authProvider);
+        startWindowSegmentReplace(tableName, windowStartMs, windowEndMs, segmentsTo, uploadURL, readAuthProvider);
     if (lineageEntryId != null) {
       SegmentConversionUtils.endSegmentReplace(
-          tableName, uploadURL, lineageEntryId, _minionConf.getEndReplaceSegmentsTimeoutMs(), authProvider);
+          tableName, uploadURL, lineageEntryId, _minionConf.getEndReplaceSegmentsTimeoutMs(), _publicationAuthProvider);
       LOGGER.info("Ended segment replace for table: {}, lineageEntryId: {}", tableName, lineageEntryId);
     }
   }
 
   private String startWindowSegmentReplace(String tableName, long windowStartMs, long windowEndMs,
-      List<String> segmentsTo, String uploadURL, AuthProvider authProvider)
+      List<String> segmentsTo, String uploadURL, AuthProvider readAuthProvider)
       throws Exception {
     String segmentPrefix = tableName + "_" + windowStartMs + "_" + windowEndMs;
     Set<String> allExistingSegments = SegmentConversionUtils.getSegmentNamesForTable(
-        tableName, new URI(uploadURL).resolve("/"), authProvider);
+        tableName, new URI(uploadURL).resolve("/"), readAuthProvider);
     List<String> segmentsFrom = new ArrayList<>();
     for (String name : allExistingSegments) {
       if (name.equals(segmentPrefix) || name.startsWith(segmentPrefix + "_")) {
@@ -370,7 +380,7 @@ public class MaterializedViewTaskExecutor extends BaseTaskExecutor {
       return null;
     }
     String lineageEntryId = SegmentConversionUtils.startSegmentReplace(
-        tableName, uploadURL, new StartReplaceSegmentsRequest(segmentsFrom, segmentsTo), authProvider);
+        tableName, uploadURL, new StartReplaceSegmentsRequest(segmentsFrom, segmentsTo), _publicationAuthProvider);
     LOGGER.info("Started segment replace for table: {}, lineageEntryId: {}, segmentsFrom: {}, segmentsTo: {}",
         tableName, lineageEntryId, segmentsFrom, segmentsTo);
     return lineageEntryId;
@@ -386,13 +396,12 @@ public class MaterializedViewTaskExecutor extends BaseTaskExecutor {
   /// Failures are swallowed (logged only): if the controller is unreachable now, the
   /// next `startSegmentReplace` call will mark the previous entry as REVERTED and clean
   /// up any leftover segments.
-  private void revertWindowSegmentReplace(String tableNameWithType, String lineageEntryId, String uploadURL,
-      AuthProvider authProvider) {
+  private void revertWindowSegmentReplace(String tableNameWithType, String lineageEntryId, String uploadURL) {
     String rawTableName = TableNameBuilder.extractRawTableName(tableNameWithType);
     try (FileUploadDownloadClient client = new FileUploadDownloadClient()) {
       URI revertUri = FileUploadDownloadClient.getRevertReplaceSegmentsURI(
           new URI(uploadURL), rawTableName, TableType.OFFLINE.name(), lineageEntryId, true);
-      client.revertReplaceSegments(revertUri, authProvider);
+      client.revertReplaceSegments(revertUri, _publicationAuthProvider);
       LOGGER.info("Reverted segment replace for table: {}, lineageEntryId: {}", tableNameWithType, lineageEntryId);
     } catch (Exception revertException) {
       LOGGER.error("Failed to revert segment replace for table: {}, lineageEntryId: {}. Next "
@@ -417,7 +426,7 @@ public class MaterializedViewTaskExecutor extends BaseTaskExecutor {
       throws Exception {
     Map<String, String> configs = pinotTaskConfig.getConfigs();
     String uploadURL = configs.get(MinionConstants.UPLOAD_URL_KEY);
-    AuthProvider authProvider = resolveAuthProvider(configs);
+    AuthProvider readAuthProvider = resolveAuthProvider(configs);
 
     // Commit-time backfill guard: the scheduler dispatched DELETE because the source window had
     // zero overlapping segments, but a backfill may have landed since.  If the source is no
@@ -446,7 +455,7 @@ public class MaterializedViewTaskExecutor extends BaseTaskExecutor {
 
     String segmentPrefix = tableName + "_" + windowStartMs + "_" + windowEndMs;
     Set<String> allExistingSegments = SegmentConversionUtils.getSegmentNamesForTable(
-        tableName, new URI(uploadURL).resolve("/"), authProvider);
+        tableName, new URI(uploadURL).resolve("/"), readAuthProvider);
     List<String> segmentsFrom = new ArrayList<>();
     for (String name : allExistingSegments) {
       if (name.equals(segmentPrefix) || name.startsWith(segmentPrefix + "_")) {
@@ -459,13 +468,13 @@ public class MaterializedViewTaskExecutor extends BaseTaskExecutor {
       String lineageEntryId = SegmentConversionUtils.startSegmentReplace(
           tableName, uploadURL,
           new StartReplaceSegmentsRequest(segmentsFrom, segmentsTo),
-          authProvider);
+          _publicationAuthProvider);
       LOGGER.info("Started segment delete-replace for table: {}, lineageEntryId: {}, segmentsFrom: {}",
           tableName, lineageEntryId, segmentsFrom);
 
       SegmentConversionUtils.endSegmentReplace(
           tableName, uploadURL, lineageEntryId,
-          _minionConf.getEndReplaceSegmentsTimeoutMs(), authProvider);
+          _minionConf.getEndReplaceSegmentsTimeoutMs(), _publicationAuthProvider);
       LOGGER.info("Ended segment delete-replace for table: {}, lineageEntryId: {}", tableName, lineageEntryId);
     } else {
       LOGGER.info("No existing segments found for prefix: {} in table: {}. Nothing to delete.",
