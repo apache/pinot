@@ -66,6 +66,8 @@ public class ZkBasicAuthAccessControlFactoryTest {
     List<UserConfig> users = List.of(
         brokerUser("deleter", "delsecret", List.of("orders"), null, List.of(AccessType.READ, AccessType.DELETE)),
         brokerUser("reader", "readsecret", List.of("orders"), null, List.of(AccessType.READ)),
+        brokerUser("typedReader", "typedsecret", List.of("orders_OFFLINE", "billing", "internal_OFFLINE"),
+            List.of("billing_REALTIME", "internal"), List.of(AccessType.READ)),
         brokerUser("unrestricted", "unrsecret", null, null, null),
         brokerUser("excluder", "exclsecret", null, List.of("billing"), List.of(AccessType.READ, AccessType.DELETE)),
         // Users of another component are not broker users
@@ -104,6 +106,17 @@ public class ZkBasicAuthAccessControlFactoryTest {
     expectThrows(NotAuthorizedException.class, () -> _accessControl.authorize(identity(null, null), Set.of()));
     expectThrows(NotAuthorizedException.class,
         () -> _accessControl.authorize(identity("deleter", "wrongsecret"), Set.of("orders")));
+  }
+
+  @Test
+  public void testPhysicalSourceAuthorizationUsesBothGrantNamesAndExclusions() {
+    assertTrue(_accessControl.authorizePhysicalTables(identity("reader", "readsecret"),
+        Set.of("orders_OFFLINE", "orders_REALTIME")).hasAccess());
+    HttpRequesterIdentity typedReader = identity("typedReader", "typedsecret");
+    assertEquals(_accessControl.authorizePhysicalTables(typedReader,
+        Set.of("orders_OFFLINE", "orders_REALTIME", "billing_OFFLINE", "billing_REALTIME", "internal_OFFLINE"))
+        .getFailedTables(), Set.of("orders_REALTIME", "billing_REALTIME", "internal_OFFLINE"));
+    assertFalse(_accessControl.authorize(typedReader, Set.of("orders_OFFLINE")).hasAccess());
   }
 
   @Test
