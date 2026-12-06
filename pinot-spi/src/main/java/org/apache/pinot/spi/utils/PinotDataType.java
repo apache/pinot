@@ -519,11 +519,17 @@ public enum PinotDataType {
   BIG_DECIMAL {
     @Override
     public int toInt(Object value) {
+      if (value instanceof BigDecimal) {
+        return (int) saturatedLongValue((BigDecimal) value, MIN_INT_DECIMAL, MAX_INT_DECIMAL);
+      }
       return ((Number) value).intValue();
     }
 
     @Override
     public long toLong(Object value) {
+      if (value instanceof BigDecimal) {
+        return saturatedLongValue((BigDecimal) value, MIN_LONG_DECIMAL, MAX_LONG_DECIMAL);
+      }
       return ((Number) value).longValue();
     }
 
@@ -554,7 +560,7 @@ public enum PinotDataType {
 
     @Override
     public Timestamp toTimestamp(Object value) {
-      return new Timestamp(((Number) value).longValue());
+      return new Timestamp(toLong(value));
     }
 
     @Override
@@ -1407,6 +1413,11 @@ public enum PinotDataType {
 
   OBJECT_ARRAY;
 
+  private static final BigDecimal MIN_INT_DECIMAL = BigDecimal.valueOf(Integer.MIN_VALUE);
+  private static final BigDecimal MAX_INT_DECIMAL = BigDecimal.valueOf(Integer.MAX_VALUE);
+  private static final BigDecimal MIN_LONG_DECIMAL = BigDecimal.valueOf(Long.MIN_VALUE);
+  private static final BigDecimal MAX_LONG_DECIMAL = BigDecimal.valueOf(Long.MAX_VALUE);
+
   /// NOTE: override toInt(), toLong(), toFloat(), toDouble(), toBoolean(), toTimestamp(), toString(), and
   /// toBytes() for single-value types.
 
@@ -2036,6 +2047,19 @@ public enum PinotDataType {
 
   private static double anyToDouble(Object val) {
     return getSingleValueType(val).toDouble(val);
+  }
+
+  /// Truncates `value` toward zero and saturates it at `[min, max]`, which is what a `double` to `int`/`long`
+  /// cast does. JSON floats used to be decoded as `Double`, so this keeps an out-of-range decimal at the nearest
+  /// bound; `BigDecimal.intValue()`/`longValue()` would instead keep only its low-order bits.
+  private static long saturatedLongValue(BigDecimal value, BigDecimal min, BigDecimal max) {
+    if (value.compareTo(max) >= 0) {
+      return max.longValue();
+    }
+    if (value.compareTo(min) <= 0) {
+      return min.longValue();
+    }
+    return value.longValue();
   }
 
   private static BigDecimal anyToBigDecimal(Object val) {

@@ -269,6 +269,32 @@ public class PinotDataTypeTest {
         new boolean[]{false, true});
   }
 
+  /// JSON floats used to be decoded as Double, whose narrowing to int/long saturates. A BigDecimal outside the
+  /// target range must saturate the same way instead of keeping only its low-order bits.
+  @Test
+  public void testBigDecimalNarrowingSaturates() {
+    String[] literals = {"3000000000.0", "-3000000000.0", "1E+19", "-1E+19", "2147483647.9", "-2.5"};
+    int[] expectedInts = {Integer.MAX_VALUE, Integer.MIN_VALUE, Integer.MAX_VALUE, Integer.MIN_VALUE,
+        Integer.MAX_VALUE, -2};
+    long[] expectedLongs = {3_000_000_000L, -3_000_000_000L, Long.MAX_VALUE, Long.MIN_VALUE, 2_147_483_647L, -2L};
+    for (int i = 0; i < literals.length; i++) {
+      BigDecimal decimal = new BigDecimal(literals[i]);
+      Double legacyDouble = Double.valueOf(literals[i]);
+      assertEquals(INT.convert(decimal, BIG_DECIMAL), expectedInts[i], literals[i]);
+      assertEquals(INT.convert(decimal, BIG_DECIMAL), INT.convert(legacyDouble, DOUBLE), literals[i]);
+      assertEquals(LONG.convert(decimal, BIG_DECIMAL), expectedLongs[i], literals[i]);
+      assertEquals(LONG.convert(decimal, BIG_DECIMAL), LONG.convert(legacyDouble, DOUBLE), literals[i]);
+      assertEquals(TIMESTAMP.convert(decimal, BIG_DECIMAL), new Timestamp(expectedLongs[i]), literals[i]);
+      assertEquals(TIMESTAMP.convert(decimal, BIG_DECIMAL), TIMESTAMP.convert(legacyDouble, DOUBLE), literals[i]);
+    }
+
+    // Mixed-type MV array: the Integer element goes through BIG_DECIMAL as well and keeps its own value.
+    assertEquals(PRIMITIVE_INT_ARRAY.convert(new Object[]{new BigDecimal("3000000000.0"), 1}, BIG_DECIMAL_ARRAY),
+        new int[]{Integer.MAX_VALUE, 1});
+    assertEquals(PRIMITIVE_LONG_ARRAY.convert(new Object[]{new BigDecimal("-1E+19"), 1}, BIG_DECIMAL_ARRAY),
+        new long[]{Long.MIN_VALUE, 1L});
+  }
+
   @Test
   public void testCharacter() {
     assertEquals(STRING.convert('a', CHARACTER), "a");

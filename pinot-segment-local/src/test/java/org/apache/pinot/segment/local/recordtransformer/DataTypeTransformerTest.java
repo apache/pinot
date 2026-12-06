@@ -487,4 +487,31 @@ public class DataTypeTransformerTest {
     transformer.transform(empty);
     assertNull(empty.getValue("decimals"));
   }
+
+  /// Out-of-range JSON floats saturate in INT and LONG columns, as they did when JSON floats were decoded as
+  /// Double, instead of wrapping around.
+  @Test
+  public void testTransformDecodedOutOfRangeDecimals()
+      throws Exception {
+    Schema schema = new Schema.SchemaBuilder().addSingleValueDimension("i", FieldSpec.DataType.INT)
+        .addSingleValueDimension("l", FieldSpec.DataType.LONG)
+        .addSingleValueDimension("negI", FieldSpec.DataType.INT)
+        .addSingleValueDimension("negL", FieldSpec.DataType.LONG)
+        .addMultiValueDimension("ints", FieldSpec.DataType.INT).build();
+    TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME).setTableName("test").build();
+    DataTypeTransformer transformer = new DataTypeTransformer(tableConfig, schema);
+    JSONMessageDecoder decoder = new JSONMessageDecoder();
+    decoder.init(Map.of(), schema.getPhysicalColumnNames(), "testTopic");
+
+    String json = "{\"i\":3000000000.0,\"l\":1e19,\"negI\":-3000000000.0,\"negL\":-1e19,"
+        + "\"ints\":[3000000000.0,1]}";
+    GenericRow row = decoder.decode(json.getBytes(UTF_8), new GenericRow());
+    assertTrue(row.getValue("i") instanceof BigDecimal);
+    transformer.transform(row);
+    assertEquals(row.getValue("i"), Integer.MAX_VALUE);
+    assertEquals(row.getValue("l"), Long.MAX_VALUE);
+    assertEquals(row.getValue("negI"), Integer.MIN_VALUE);
+    assertEquals(row.getValue("negL"), Long.MIN_VALUE);
+    assertEquals(row.getValue("ints"), new Integer[]{Integer.MAX_VALUE, 1});
+  }
 }
