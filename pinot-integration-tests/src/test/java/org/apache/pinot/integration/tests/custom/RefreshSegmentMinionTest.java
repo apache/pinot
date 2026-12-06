@@ -30,6 +30,7 @@ import org.apache.avro.file.DataFileWriter;
 import org.apache.avro.generic.GenericData;
 import org.apache.helix.task.TaskState;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
+import org.apache.pinot.common.utils.URIUtils;
 import org.apache.pinot.controller.helix.core.minion.PinotHelixTaskResourceManager;
 import org.apache.pinot.controller.helix.core.minion.TaskSchedulingContext;
 import org.apache.pinot.core.common.MinionConstants;
@@ -144,7 +145,7 @@ public class RefreshSegmentMinionTest extends CustomDataQueryClusterIntegrationT
 
     String refreshKey = MinionConstants.RefreshSegmentTask.TASK_TYPE + MinionConstants.TASK_TIME_SUFFIX;
     Map<String, String> segmentRefreshTime = new HashMap<>();
-    for (SegmentZKMetadata metadata : getSharedHelixResourceManager().getSegmentsZKMetadata(offlineTableName)) {
+    for (SegmentZKMetadata metadata : getHelixResourceManager().getSegmentsZKMetadata(offlineTableName)) {
       Map<String, String> customMap = metadata.getCustomMap();
       assertTrue(customMap.containsKey(refreshKey));
       segmentRefreshTime.put(metadata.getSegmentName(), customMap.get(refreshKey));
@@ -155,7 +156,7 @@ public class RefreshSegmentMinionTest extends CustomDataQueryClusterIntegrationT
             .setTablesToSchedule(Set.of(offlineTableName))
             .setTasksToSchedule(Set.of(MinionConstants.RefreshSegmentTask.TASK_TYPE)),
         getTaskManager());
-    for (SegmentZKMetadata metadata : getSharedHelixResourceManager().getSegmentsZKMetadata(offlineTableName)) {
+    for (SegmentZKMetadata metadata : getHelixResourceManager().getSegmentsZKMetadata(offlineTableName)) {
       Map<String, String> customMap = metadata.getCustomMap();
       assertTrue(customMap.containsKey(refreshKey));
       assertEquals(segmentRefreshTime.get(metadata.getSegmentName()), customMap.get(refreshKey));
@@ -215,7 +216,7 @@ public class RefreshSegmentMinionTest extends CustomDataQueryClusterIntegrationT
     assertEquals(postQuery(query).get("numEntriesScannedInFilter").asLong(), 0L);
 
     // Remove inverted index for flightNum, add for intCol
-    TableConfig tableConfig = getSharedHelixResourceManager().getOfflineTableConfig(TABLE_NAME);
+    TableConfig tableConfig = getHelixResourceManager().getOfflineTableConfig(TABLE_NAME);
     IndexingConfig indexingConfig = tableConfig.getIndexingConfig();
     indexingConfig.setInvertedIndexColumns(Arrays.asList(INT_COL, STRING_COL));
     updateTableConfig(tableConfig);
@@ -261,7 +262,7 @@ public class RefreshSegmentMinionTest extends CustomDataQueryClusterIntegrationT
     updateSchema(schema);
 
     // Add transform configs for the new columns
-    TableConfig tableConfig = getSharedHelixResourceManager().getOfflineTableConfig(TABLE_NAME);
+    TableConfig tableConfig = getHelixResourceManager().getOfflineTableConfig(TABLE_NAME);
     List<TransformConfig> transformConfigs = List.of(
         new TransformConfig("derivedLongCol", LONG_COL),
         new TransformConfig("derivedStringCol", STRING_COL));
@@ -282,7 +283,7 @@ public class RefreshSegmentMinionTest extends CustomDataQueryClusterIntegrationT
 
     // Verify refresh metadata is set
     String refreshKey = MinionConstants.RefreshSegmentTask.TASK_TYPE + MinionConstants.TASK_TIME_SUFFIX;
-    for (SegmentZKMetadata metadata : getSharedHelixResourceManager().getSegmentsZKMetadata(offlineTableName)) {
+    for (SegmentZKMetadata metadata : getHelixResourceManager().getSegmentsZKMetadata(offlineTableName)) {
       assertTrue(metadata.getCustomMap().containsKey(refreshKey));
     }
 
@@ -305,7 +306,7 @@ public class RefreshSegmentMinionTest extends CustomDataQueryClusterIntegrationT
     String offlineTableName = TableNameBuilder.OFFLINE.tableNameWithType(getTableName());
 
     Map<String, Long> segmentCrc = new HashMap<>();
-    for (SegmentZKMetadata metadata : getSharedHelixResourceManager().getSegmentsZKMetadata(offlineTableName)) {
+    for (SegmentZKMetadata metadata : getHelixResourceManager().getSegmentsZKMetadata(offlineTableName)) {
       segmentCrc.put(metadata.getSegmentName(), metadata.getCrc());
     }
 
@@ -320,7 +321,7 @@ public class RefreshSegmentMinionTest extends CustomDataQueryClusterIntegrationT
     waitForTaskToComplete();
 
     // CRCs should not change since no refresh was needed
-    for (SegmentZKMetadata metadata : getSharedHelixResourceManager().getSegmentsZKMetadata(offlineTableName)) {
+    for (SegmentZKMetadata metadata : getHelixResourceManager().getSegmentsZKMetadata(offlineTableName)) {
       assertEquals(segmentCrc.get(metadata.getSegmentName()), metadata.getCrc(), "CRC should not change");
     }
   }
@@ -330,7 +331,7 @@ public class RefreshSegmentMinionTest extends CustomDataQueryClusterIntegrationT
       throws Exception {
     // Update table config to use METADATA push mode and clear any leftover ingestion config
     String offlineTableName = TableNameBuilder.OFFLINE.tableNameWithType(getTableName());
-    TableConfig tableConfig = getSharedHelixResourceManager().getOfflineTableConfig(TABLE_NAME);
+    TableConfig tableConfig = getHelixResourceManager().getOfflineTableConfig(TABLE_NAME);
     tableConfig.setTaskConfig(getRefreshSegmentMetadataPushTaskConfig());
     tableConfig.setIngestionConfig(null);
     updateTableConfig(tableConfig);
@@ -352,7 +353,7 @@ public class RefreshSegmentMinionTest extends CustomDataQueryClusterIntegrationT
 
     // Verify refresh metadata is set
     String refreshKey = MinionConstants.RefreshSegmentTask.TASK_TYPE + MinionConstants.TASK_TIME_SUFFIX;
-    for (SegmentZKMetadata metadata : getSharedHelixResourceManager().getSegmentsZKMetadata(offlineTableName)) {
+    for (SegmentZKMetadata metadata : getHelixResourceManager().getSegmentsZKMetadata(offlineTableName)) {
       assertTrue(metadata.getCustomMap().containsKey(refreshKey));
     }
 
@@ -360,7 +361,8 @@ public class RefreshSegmentMinionTest extends CustomDataQueryClusterIntegrationT
     waitForServerSegmentDownload(aVoid -> {
       try {
         JsonNode response = postQuery("SELECT " + LONG_COL + " FROM " + TABLE_NAME + " LIMIT 10");
-        return response.get("resultTable").get("dataSchema").get("columnDataTypes").toString().contains("FLOAT");
+        // The result can be absent while the server is still loading refreshed segments.
+        return "FLOAT".equals(response.path("resultTable").path("dataSchema").path("columnDataTypes").path(0).asText());
       } catch (Exception e) {
         throw new RuntimeException(e);
       }
@@ -369,7 +371,7 @@ public class RefreshSegmentMinionTest extends CustomDataQueryClusterIntegrationT
     // Reset schema and task config back to original
     schema = createSchema();
     forceUpdateSchema(schema);
-    tableConfig = getSharedHelixResourceManager().getOfflineTableConfig(TABLE_NAME);
+    tableConfig = getHelixResourceManager().getOfflineTableConfig(TABLE_NAME);
     tableConfig.setTaskConfig(getRefreshSegmentTaskConfig());
     updateTableConfig(tableConfig);
   }
@@ -400,6 +402,8 @@ public class RefreshSegmentMinionTest extends CustomDataQueryClusterIntegrationT
     Map<String, String> tableTaskConfigs = new HashMap<>();
     tableTaskConfigs.put(BatchConfigProperties.PUSH_MODE, BatchConfigProperties.SegmentPushType.METADATA.name());
     tableTaskConfigs.put(MinionTaskUtils.ALLOW_METADATA_PUSH_WITH_LOCAL_FS, "true");
+    tableTaskConfigs.put(BatchConfigProperties.OUTPUT_SEGMENT_DIR_URI,
+        URIUtils.getUri(getSharedControllerStarter().getConfig().getDataDir(), TABLE_NAME).toString());
     return new TableTaskConfig(
         Map.of(MinionConstants.RefreshSegmentTask.TASK_TYPE, tableTaskConfigs));
   }
