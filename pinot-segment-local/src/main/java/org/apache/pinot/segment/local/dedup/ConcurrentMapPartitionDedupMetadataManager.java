@@ -110,6 +110,7 @@ class ConcurrentMapPartitionDedupMetadataManager extends BasePartitionDedupMetad
 
   @Override
   public boolean supportsRecordPresenceCheck() {
+    // Exact class: a subclass overriding checkRecordPresentOrUpdate() keeps claim-before-write unless it opts in.
     return getClass() == ConcurrentMapPartitionDedupMetadataManager.class;
   }
 

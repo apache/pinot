@@ -499,6 +499,7 @@ public class ConcurrentMapPartitionUpsertMetadataManagerForConsistentDeletes
 
   @Override
   public boolean supportsOutOfOrderRecordCheck() {
+    // Exact class: a subclass overriding doAddRecord() keeps the addRecord()-first order unless it opts in.
     return getClass() == ConcurrentMapPartitionUpsertMetadataManagerForConsistentDeletes.class;
   }
 

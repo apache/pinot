@@ -378,6 +378,7 @@ public class ConcurrentMapPartitionUpsertMetadataManager extends BasePartitionUp
 
   @Override
   public boolean supportsOutOfOrderRecordCheck() {
+    // Exact class: a subclass overriding doAddRecord() keeps the addRecord()-first order unless it opts in.
     return getClass() == ConcurrentMapPartitionUpsertMetadataManager.class;
   }
 
