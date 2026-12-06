@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.segment.local.indexsegment.mutable;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
@@ -177,10 +178,15 @@ public class MutableSegmentImpl implements MutableSegment {
   private volatile boolean _unrecoverableIndexingFailure;
   private boolean _lastIndexingOperationPublished;
   /// Test-only interceptor invoked immediately before each mutable-index write, including fallback writes.
+  @VisibleForTesting
   @Nullable
   IndexWriteInterceptor _indexWriteInterceptor;
   /// Reused on the single consuming thread. Reset at the start of each [#index] call.
   private final RowWriteState _rowWriteState = new RowWriteState();
+  /// One reusable prepared write per metric column, used only by [#aggregateMetrics] on the consuming thread.
+  /// `null` when metrics aggregation is disabled.
+  @Nullable
+  private final PreparedMetricWrite[] _preparedMetricWrites;
   private final File _consumerDir;
 
   private final Map<String, IndexContainer> _indexContainerMap = new HashMap<>();
@@ -319,6 +325,13 @@ public class MutableSegmentImpl implements MutableSegment {
     Map<String, Pair<String, ValueAggregator>> metricsAggregators = Map.of();
     if (_recordIdMap != null) {
       metricsAggregators = getMetricsAggregators(config);
+      PreparedMetricWrite[] preparedMetricWrites = new PreparedMetricWrite[_physicalMetricFieldSpecs.size()];
+      for (int i = 0; i < preparedMetricWrites.length; i++) {
+        preparedMetricWrites[i] = new PreparedMetricWrite();
+      }
+      _preparedMetricWrites = preparedMetricWrites;
+    } else {
+      _preparedMetricWrites = null;
     }
 
     Set<IndexType> specialIndexes =
@@ -1107,7 +1120,7 @@ public class MutableSegmentImpl implements MutableSegment {
       value = valueAggregator.getInitialAggregatedValue(value);
       addAggregatedForwardValue(forwardIndex, valueAggregator, dataType, value, docId, column);
       indexContainer._valuesInfo.updateSVNumValues();
-      state._columnsWithCanonicalForward.add(column);
+      indexContainer.markForwardWritten(state);
       return true;
     } catch (Exception e) {
       recordOrDeferIndexingError(column, StandardIndexes.forward(), e);
@@ -1227,7 +1240,7 @@ public class MutableSegmentImpl implements MutableSegment {
       try {
         maybeIntercept(column, StandardIndexes.openStruct(), value, docId);
         openStructIndex.add(value, -1, docId);
-        state._columnsWithCanonicalForward.add(column);
+        indexContainer.markForwardWritten(state);
       } catch (Exception e) {
         recordOrDeferIndexingError(column, StandardIndexes.openStruct(), e);
         state.noteError(e);
@@ -1239,7 +1252,7 @@ public class MutableSegmentImpl implements MutableSegment {
           Object defaultValue = getDefaultNullValueForIndexing(indexContainer._fieldSpec);
           maybeIntercept(column, StandardIndexes.openStruct(), defaultValue, docId);
           openStructIndex.add(defaultValue, -1, docId);
-          state._columnsWithCanonicalForward.add(column);
+          indexContainer.markForwardWritten(state);
         } catch (Exception fallbackError) {
           state.noteRepairFailure(fallbackError);
           return false;
@@ -1247,7 +1260,7 @@ public class MutableSegmentImpl implements MutableSegment {
         defaultSubstituted = true;
       }
     } else {
-      state._columnsWithCanonicalForward.add(column);
+      indexContainer.markForwardWritten(state);
     }
     indexContainer._valuesInfo.updateSVNumValues();
     return !defaultSubstituted;
@@ -1259,12 +1272,12 @@ public class MutableSegmentImpl implements MutableSegment {
       RowWriteState state) {
     boolean hadError = false;
     MutableIndex forwardIndex = indexContainer._mutableIndexes.get(StandardIndexes.forward());
-    if (forwardIndex != null && !state._columnsWithCanonicalForward.contains(column)) {
+    if (forwardIndex != null && !indexContainer.isForwardWritten(state)) {
       try {
         maybeIntercept(column, StandardIndexes.forward(), value, docId);
         forwardIndex.add(value, dictId, docId);
         updateIndexCapacityThresholdBreached(forwardIndex, StandardIndexes.forward(), column);
-        state._columnsWithCanonicalForward.add(column);
+        indexContainer.markForwardWritten(state);
       } catch (Exception e) {
         recordOrDeferIndexingError(column, StandardIndexes.forward(), e);
         state.noteError(e);
@@ -1287,7 +1300,7 @@ public class MutableSegmentImpl implements MutableSegment {
           parsedJsonValue = null;
           maybeIntercept(column, StandardIndexes.forward(), value, docId);
           forwardIndex.add(value, dictId, docId);
-          state._columnsWithCanonicalForward.add(column);
+          indexContainer.markForwardWritten(state);
         } catch (Exception fallbackError) {
           _logger.error("Failed to write default forward index for column: {} at docId: {}", column, docId,
               fallbackError);
@@ -1304,7 +1317,7 @@ public class MutableSegmentImpl implements MutableSegment {
     hadError |=
         writeSecondaryIndexes(docId, column, indexContainer, value, dictId, parsedJsonValue, null, null, true, state);
 
-    if (state._columnsWithCanonicalForward.contains(column)) {
+    if (indexContainer.isForwardWritten(state)) {
       indexContainer._valuesInfo.updateSVNumValues();
     }
 
@@ -1339,12 +1352,12 @@ public class MutableSegmentImpl implements MutableSegment {
     boolean hadError = false;
     indexContainer._valuesInfo.updateVarByteMVMaxRowLengthInBytes(values, dataType.getStoredType());
     MutableIndex forwardIndex = indexContainer._mutableIndexes.get(StandardIndexes.forward());
-    if (forwardIndex != null && !state._columnsWithCanonicalForward.contains(column)) {
+    if (forwardIndex != null && !indexContainer.isForwardWritten(state)) {
       try {
         maybeIntercept(column, StandardIndexes.forward(), values, docId);
         forwardIndex.add(values, dictIds, docId);
         updateIndexCapacityThresholdBreached(forwardIndex, StandardIndexes.forward(), column);
-        state._columnsWithCanonicalForward.add(column);
+        indexContainer.markForwardWritten(state);
       } catch (Exception e) {
         recordOrDeferIndexingError(column, StandardIndexes.forward(), e);
         state.noteError(e);
@@ -1366,7 +1379,7 @@ public class MutableSegmentImpl implements MutableSegment {
           isNull = true;
           maybeIntercept(column, StandardIndexes.forward(), values, docId);
           forwardIndex.add(values, dictIds, docId);
-          state._columnsWithCanonicalForward.add(column);
+          indexContainer.markForwardWritten(state);
         } catch (Exception fallbackError) {
           _logger.error("Failed to write default MV forward index for column: {} at docId: {}", column, docId,
               fallbackError);
@@ -1382,7 +1395,7 @@ public class MutableSegmentImpl implements MutableSegment {
 
     hadError |= writeSecondaryIndexes(docId, column, indexContainer, null, -1, null, values, dictIds, false, state);
 
-    if (state._columnsWithCanonicalForward.contains(column)) {
+    if (indexContainer.isForwardWritten(state)) {
       indexContainer._valuesInfo.updateMVNumValues(values.length);
     }
 
@@ -1402,19 +1415,19 @@ public class MutableSegmentImpl implements MutableSegment {
       int dictId, @Nullable Object parsedJsonValue, Object[] mvValues, int[] dictIds, boolean singleValue,
       RowWriteState state) {
     boolean hadError = false;
-    for (Map.Entry<IndexType, MutableIndex> indexEntry : indexContainer._mutableIndexes.entrySet()) {
-      IndexType indexType = indexEntry.getKey();
-      if (indexType.equals(StandardIndexes.forward()) || indexType.equals(StandardIndexes.openStruct())) {
+    IndexType<?, ?, ?>[] secondaryIndexTypes = indexContainer._secondaryIndexTypes;
+    MutableIndex[] secondaryIndexes = indexContainer._secondaryIndexes;
+    long[] secondaryWrittenRowIds = indexContainer._secondaryWrittenRowIds;
+    long rowId = state._rowId;
+    for (int i = 0; i < secondaryIndexes.length; i++) {
+      if (secondaryWrittenRowIds[i] == rowId) {
         continue;
       }
-      String secondaryKey = column + "/" + indexType.getId();
-      if (state._committedSecondaries.contains(secondaryKey)) {
-        continue;
-      }
+      IndexType<?, ?, ?> indexType = secondaryIndexTypes[i];
       try {
         Object interceptValue = singleValue ? svValue : mvValues;
         maybeIntercept(column, indexType, interceptValue, docId);
-        MutableIndex mutableIndex = indexEntry.getValue();
+        MutableIndex mutableIndex = secondaryIndexes[i];
         if (singleValue) {
           if (parsedJsonValue != null && svValue instanceof String && mutableIndex instanceof MutableJsonIndexImpl) {
             // Feed the JSON index the parsed value cached by the DataTypeTransformer, so it flattens the document
@@ -1429,7 +1442,7 @@ public class MutableSegmentImpl implements MutableSegment {
           mutableIndex.add(mvValues, dictIds, docId);
         }
         updateIndexCapacityThresholdBreached(mutableIndex, indexType, column);
-        state._committedSecondaries.add(secondaryKey);
+        secondaryWrittenRowIds[i] = rowId;
       } catch (Exception e) {
         recordOrDeferIndexingError(column, indexType, e);
         state.noteError(e);
@@ -1448,7 +1461,7 @@ public class MutableSegmentImpl implements MutableSegment {
   }
 
   private void indexDefaultNullColumn(int docId, String column, IndexContainer indexContainer, RowWriteState state) {
-    if (state._columnsWithCanonicalForward.contains(column)) {
+    if (indexContainer.isForwardWritten(state)) {
       return;
     }
     if (isMetadataColumn(column) || isRegisteredAggregationKeyColumn(indexContainer)) {
@@ -1466,12 +1479,12 @@ public class MutableSegmentImpl implements MutableSegment {
         openStructIndex.add(defaultValue, -1, docId);
       }
       indexContainer._valuesInfo.updateSVNumValues();
-      state._columnsWithCanonicalForward.add(column);
+      indexContainer.markForwardWritten(state);
       return;
     }
     MutableIndex forwardIndex = indexContainer._mutableIndexes.get(StandardIndexes.forward());
     if (forwardIndex == null) {
-      state._columnsWithCanonicalForward.add(column);
+      indexContainer.markForwardWritten(state);
       return;
     }
     if (fieldSpec.isSingleValueField()) {
@@ -1484,7 +1497,7 @@ public class MutableSegmentImpl implements MutableSegment {
       maybeIntercept(column, StandardIndexes.forward(), defaultValue, docId);
       forwardIndex.add(defaultValue, dictId, docId);
       indexContainer._valuesInfo.updateSVNumValues();
-      state._columnsWithCanonicalForward.add(column);
+      indexContainer.markForwardWritten(state);
       writeSecondaryIndexes(docId, column, indexContainer, defaultValue, dictId, null, null, null, true, state);
     } else {
       Object[] defaultValues = (Object[]) defaultValue;
@@ -1497,14 +1510,14 @@ public class MutableSegmentImpl implements MutableSegment {
       maybeIntercept(column, StandardIndexes.forward(), defaultValues, docId);
       forwardIndex.add(defaultValues, dictIds, docId);
       indexContainer._valuesInfo.updateMVNumValues(defaultValues.length);
-      state._columnsWithCanonicalForward.add(column);
+      indexContainer.markForwardWritten(state);
       writeSecondaryIndexes(docId, column, indexContainer, null, -1, null, defaultValues, dictIds, false, state);
     }
   }
 
   private void indexDefaultAggregatedValue(int docId, String column, IndexContainer indexContainer,
       RowWriteState state) {
-    if (state._columnsWithCanonicalForward.contains(column)) {
+    if (indexContainer.isForwardWritten(state)) {
       return;
     }
     ValueAggregator valueAggregator = indexContainer._valueAggregator;
@@ -1513,7 +1526,7 @@ public class MutableSegmentImpl implements MutableSegment {
     Object value = valueAggregator.getInitialAggregatedValue(null);
     addAggregatedForwardValue(forwardIndex, valueAggregator, dataType, value, docId, column);
     indexContainer._valuesInfo.updateSVNumValues();
-    state._columnsWithCanonicalForward.add(column);
+    indexContainer.markForwardWritten(state);
   }
 
   /// Wraps a raw comparison-column value as a Comparable without a per-row schema lookup: a byte[] (a BYTES or UUID
@@ -1647,8 +1660,10 @@ public class MutableSegmentImpl implements MutableSegment {
 
   /// Prepares every metric update, then commits them. A failure during prepare leaves prior metrics untouched. A
   /// failure during commit restores already-written metrics; if restore also fails the segment is marked terminal.
+  /// The prepared writes are reused across rows, so the rollup itself allocates no bookkeeping per row.
   private void aggregateMetrics(GenericRow row, int docId) {
-    List<PreparedMetricWrite> prepared = new ArrayList<>();
+    PreparedMetricWrite[] writes = _preparedMetricWrites;
+    int numPrepared = 0;
     for (MetricFieldSpec metricFieldSpec : _physicalMetricFieldSpecs) {
       String column = metricFieldSpec.getName();
       IndexContainer indexContainer = _indexContainerMap.get(column);
@@ -1665,24 +1680,26 @@ public class MutableSegmentImpl implements MutableSegment {
       }
       MutableForwardIndex forwardIndex =
           (MutableForwardIndex) indexContainer._mutableIndexes.get(StandardIndexes.forward());
-      prepared.add(
-          prepareMetricWrite(column, valueAggregator, forwardIndex, metricFieldSpec.getDataType(), value, docId));
+      prepareMetricWrite(writes[numPrepared], column, valueAggregator, forwardIndex, metricFieldSpec.getDataType(),
+          value, docId);
+      numPrepared++;
     }
 
-    List<PreparedMetricWrite> committed = new ArrayList<>();
+    int numCommitted = 0;
     try {
-      for (PreparedMetricWrite write : prepared) {
-        maybeIntercept(write._column, StandardIndexes.forward(), write.interceptValue(), docId);
+      while (numCommitted < numPrepared) {
+        PreparedMetricWrite write = writes[numCommitted];
+        maybeInterceptMetricWrite(write, false, docId);
         commitMetricWrite(write, docId);
-        committed.add(write);
+        numCommitted++;
       }
     } catch (Exception e) {
       Exception restoreError = null;
-      for (int i = committed.size() - 1; i >= 0; i--) {
+      for (int i = numCommitted - 1; i >= 0; i--) {
+        PreparedMetricWrite write = writes[i];
         try {
-          maybeIntercept(committed.get(i)._column, StandardIndexes.forward(), committed.get(i).restoreInterceptValue(),
-              docId);
-          restoreMetricWrite(committed.get(i), docId);
+          maybeInterceptMetricWrite(write, true, docId);
+          restoreMetricWrite(write, docId);
         } catch (Exception restoreException) {
           _unrecoverableIndexingFailure = true;
           if (restoreError == null) {
@@ -1699,78 +1716,94 @@ public class MutableSegmentImpl implements MutableSegment {
     }
   }
 
-  private PreparedMetricWrite prepareMetricWrite(String column, ValueAggregator valueAggregator,
+  /// Boxes the metric value only when the test-only interceptor is installed.
+  private void maybeInterceptMetricWrite(PreparedMetricWrite write, boolean restore, int docId) {
+    IndexWriteInterceptor interceptor = _indexWriteInterceptor;
+    if (interceptor != null) {
+      interceptor.beforeAdd(write._column, StandardIndexes.forward(),
+          restore ? write.restoreInterceptValue() : write.interceptValue(), docId);
+    }
+  }
+
+  /// Computes the new value for one metric into `write` without writing it. The old value is kept exactly as read
+  /// from the forward index, so a restore is bit-exact; the new value is cast to the column's data type.
+  private static void prepareMetricWrite(PreparedMetricWrite write, String column, ValueAggregator valueAggregator,
       MutableForwardIndex forwardIndex, DataType dataType, Object rawValue, int docId) {
+    write._column = column;
+    write._forwardIndex = forwardIndex;
     switch (valueAggregator.getAggregatedValueType()) {
-      case DOUBLE: {
-        double oldDoubleValue;
-        double newDoubleValue;
-        MetricWriteKind kind;
+      case DOUBLE:
         switch (dataType) {
-          case INT:
-            oldDoubleValue = forwardIndex.getInt(docId);
-            newDoubleValue = (double) valueAggregator.applyRawValue(oldDoubleValue, rawValue);
-            kind = MetricWriteKind.INT;
+          case INT: {
+            int oldValue = forwardIndex.getInt(docId);
+            double newValue = (double) valueAggregator.applyRawValue((double) oldValue, rawValue);
+            write.prepareInt(oldValue, (int) newValue);
             break;
-          case LONG:
-            oldDoubleValue = forwardIndex.getLong(docId);
-            newDoubleValue = (double) valueAggregator.applyRawValue(oldDoubleValue, rawValue);
-            kind = MetricWriteKind.LONG;
+          }
+          case LONG: {
+            long oldValue = forwardIndex.getLong(docId);
+            double newValue = (double) valueAggregator.applyRawValue((double) oldValue, rawValue);
+            write.prepareLong(oldValue, (long) newValue);
             break;
-          case FLOAT:
-            oldDoubleValue = forwardIndex.getFloat(docId);
-            newDoubleValue = (double) valueAggregator.applyRawValue(oldDoubleValue, rawValue);
-            kind = MetricWriteKind.FLOAT;
+          }
+          case FLOAT: {
+            float oldValue = forwardIndex.getFloat(docId);
+            double newValue = (double) valueAggregator.applyRawValue((double) oldValue, rawValue);
+            write.prepareFloat(oldValue, (float) newValue);
             break;
-          case DOUBLE:
-            oldDoubleValue = forwardIndex.getDouble(docId);
-            newDoubleValue = (double) valueAggregator.applyRawValue(oldDoubleValue, rawValue);
-            kind = MetricWriteKind.DOUBLE;
+          }
+          case DOUBLE: {
+            double oldValue = forwardIndex.getDouble(docId);
+            double newValue = (double) valueAggregator.applyRawValue(oldValue, rawValue);
+            write.prepareDouble(oldValue, newValue);
             break;
+          }
           default:
             throw new UnsupportedOperationException(String.format("Aggregation type %s of %s not supported for %s",
                 valueAggregator.getAggregatedValueType(), valueAggregator.getAggregationType(), dataType));
         }
-        return PreparedMetricWrite.numeric(column, forwardIndex, kind, oldDoubleValue, newDoubleValue);
-      }
-      case LONG: {
-        long oldLongValue;
-        long newLongValue;
-        MetricWriteKind kind;
+        break;
+      case LONG:
         switch (dataType) {
-          case INT:
-            oldLongValue = forwardIndex.getInt(docId);
-            newLongValue = (long) valueAggregator.applyRawValue(oldLongValue, rawValue);
-            kind = MetricWriteKind.INT;
+          case INT: {
+            int oldValue = forwardIndex.getInt(docId);
+            long newValue = (long) valueAggregator.applyRawValue((long) oldValue, rawValue);
+            write.prepareInt(oldValue, (int) newValue);
             break;
-          case LONG:
-            oldLongValue = forwardIndex.getLong(docId);
-            newLongValue = (long) valueAggregator.applyRawValue(oldLongValue, rawValue);
-            kind = MetricWriteKind.LONG;
+          }
+          case LONG: {
+            long oldValue = forwardIndex.getLong(docId);
+            long newValue = (long) valueAggregator.applyRawValue(oldValue, rawValue);
+            write.prepareLong(oldValue, newValue);
             break;
-          case FLOAT:
-            oldLongValue = (long) forwardIndex.getFloat(docId);
-            newLongValue = (long) valueAggregator.applyRawValue(oldLongValue, rawValue);
-            kind = MetricWriteKind.FLOAT;
+          }
+          case FLOAT: {
+            float oldValue = forwardIndex.getFloat(docId);
+            long newValue = (long) valueAggregator.applyRawValue((long) oldValue, rawValue);
+            write.prepareFloat(oldValue, (float) newValue);
             break;
-          case DOUBLE:
-            oldLongValue = (long) forwardIndex.getDouble(docId);
-            newLongValue = (long) valueAggregator.applyRawValue(oldLongValue, rawValue);
-            kind = MetricWriteKind.DOUBLE;
+          }
+          case DOUBLE: {
+            double oldValue = forwardIndex.getDouble(docId);
+            long newValue = (long) valueAggregator.applyRawValue((long) oldValue, rawValue);
+            write.prepareDouble(oldValue, (double) newValue);
             break;
+          }
           default:
             throw new UnsupportedOperationException(String.format("Aggregation type %s of %s not supported for %s",
                 valueAggregator.getAggregatedValueType(), valueAggregator.getAggregationType(), dataType));
         }
-        return PreparedMetricWrite.numeric(column, forwardIndex, kind, oldLongValue, newLongValue);
-      }
+        break;
       case BYTES: {
-        Object oldValue = valueAggregator.deserializeAggregatedValue(forwardIndex.getBytes(docId));
-        // AVG and sketch aggregators can mutate oldValue in place. Preserve rollback bytes before applying the row.
-        byte[] oldBytes = valueAggregator.serializeAggregatedValue(oldValue);
-        Object newValue = valueAggregator.applyRawValue(oldValue, rawValue);
-        return PreparedMetricWrite.bytes(column, forwardIndex, oldBytes,
-            valueAggregator.serializeAggregatedValue(newValue));
+        // The mutable forward index returns a copy of the stored bytes (FixedByteSVMutableForwardIndex reads through
+        // FixedByteSingleValueMultiColReader.getBytes), so they stay valid as rollback bytes even though AVG and
+        // sketch aggregators mutate the deserialized value in place. This also requires deserializeAggregatedValue()
+        // not to keep a writable view of the array; the fixed-size aggregators allowed here all copy it.
+        byte[] oldBytes = forwardIndex.getBytes(docId);
+        Object newValue =
+            valueAggregator.applyRawValue(valueAggregator.deserializeAggregatedValue(oldBytes), rawValue);
+        write.prepareBytes(oldBytes, valueAggregator.serializeAggregatedValue(newValue));
+        break;
       }
       default:
         throw new UnsupportedOperationException(
@@ -1780,43 +1813,29 @@ public class MutableSegmentImpl implements MutableSegment {
   }
 
   private static void commitMetricWrite(PreparedMetricWrite write, int docId) {
-    switch (write._kind) {
-      case INT:
-        write._forwardIndex.setInt(docId, write._newNumber.intValue());
-        break;
-      case LONG:
-        write._forwardIndex.setLong(docId, write._newNumber.longValue());
-        break;
-      case FLOAT:
-        write._forwardIndex.setFloat(docId, write._newNumber.floatValue());
-        break;
-      case DOUBLE:
-        write._forwardIndex.setDouble(docId, write._newNumber.doubleValue());
-        break;
-      case BYTES:
-        write._forwardIndex.setBytes(docId, write._newBytes);
-        break;
-      default:
-        throw new UnsupportedOperationException("Unsupported metric write kind: " + write._kind);
-    }
+    writeMetricValue(write, docId, write._newBits, write._newBytes);
   }
 
   private static void restoreMetricWrite(PreparedMetricWrite write, int docId) {
+    writeMetricValue(write, docId, write._oldBits, write._oldBytes);
+  }
+
+  private static void writeMetricValue(PreparedMetricWrite write, int docId, long bits, @Nullable byte[] bytes) {
     switch (write._kind) {
       case INT:
-        write._forwardIndex.setInt(docId, write._oldNumber.intValue());
+        write._forwardIndex.setInt(docId, (int) bits);
         break;
       case LONG:
-        write._forwardIndex.setLong(docId, write._oldNumber.longValue());
+        write._forwardIndex.setLong(docId, bits);
         break;
       case FLOAT:
-        write._forwardIndex.setFloat(docId, write._oldNumber.floatValue());
+        write._forwardIndex.setFloat(docId, Float.intBitsToFloat((int) bits));
         break;
       case DOUBLE:
-        write._forwardIndex.setDouble(docId, write._oldNumber.doubleValue());
+        write._forwardIndex.setDouble(docId, Double.longBitsToDouble(bits));
         break;
       case BYTES:
-        write._forwardIndex.setBytes(docId, write._oldBytes);
+        write._forwardIndex.setBytes(docId, bytes);
         break;
       default:
         throw new UnsupportedOperationException("Unsupported metric write kind: " + write._kind);
@@ -2380,11 +2399,12 @@ public class MutableSegmentImpl implements MutableSegment {
   private record MultiValueLimit(String column, int maxNumMultiValues) {
   }
 
-  /// Per-row publication tracker for issue #16316. Records which columns reached a canonical forward value and
-  /// which secondary indexes were committed so repair is idempotent.
+  /// Per-row publication tracker for issue #16316. Each [#index] call gets a new [#_rowId]; an [IndexContainer] stamps
+  /// its canonical forward write and each committed secondary write with it, so repair is idempotent without per-row
+  /// collections.
   private static final class RowWriteState {
-    final Set<String> _columnsWithCanonicalForward = new HashSet<>();
-    final Set<String> _committedSecondaries = new HashSet<>();
+    /// Identifies the row being indexed. Starts at 0 and is incremented before each row, so 0 never matches a row.
+    long _rowId;
     boolean _incomplete;
     boolean _repairFailed;
     @Nullable
@@ -2413,8 +2433,7 @@ public class MutableSegmentImpl implements MutableSegment {
     }
 
     void reset() {
-      _columnsWithCanonicalForward.clear();
-      _committedSecondaries.clear();
+      _rowId++;
       _incomplete = false;
       _repairFailed = false;
       _firstError = null;
@@ -2436,48 +2455,75 @@ public class MutableSegmentImpl implements MutableSegment {
     BYTES
   }
 
-  /// Prepared in-place metric update. All metrics are computed before any forward-index write.
+  /// Prepared in-place metric update. All metrics of a row are prepared before any forward-index write. Instances are
+  /// reused across rows by [#aggregateMetrics] and are only accessed on the consuming thread. Numeric values are kept
+  /// as raw bits of the stored type, so a restore writes back exactly the value that was read.
   private static final class PreparedMetricWrite {
-    final String _column;
-    final MutableForwardIndex _forwardIndex;
-    final MetricWriteKind _kind;
+    String _column;
+    MutableForwardIndex _forwardIndex;
+    MetricWriteKind _kind;
+    /// INT and LONG keep the value itself; FLOAT and DOUBLE keep [Float#floatToRawIntBits] and
+    /// [Double#doubleToRawLongBits].
+    long _oldBits;
+    long _newBits;
     @Nullable
-    final Number _oldNumber;
+    byte[] _oldBytes;
     @Nullable
-    final Number _newNumber;
-    @Nullable
-    final byte[] _oldBytes;
-    @Nullable
-    final byte[] _newBytes;
+    byte[] _newBytes;
 
-    private PreparedMetricWrite(String column, MutableForwardIndex forwardIndex, MetricWriteKind kind,
-        @Nullable Number oldNumber, @Nullable Number newNumber, @Nullable byte[] oldBytes,
-        @Nullable byte[] newBytes) {
-      _column = column;
-      _forwardIndex = forwardIndex;
-      _kind = kind;
-      _oldNumber = oldNumber;
-      _newNumber = newNumber;
+    void prepareInt(int oldValue, int newValue) {
+      _kind = MetricWriteKind.INT;
+      _oldBits = oldValue;
+      _newBits = newValue;
+    }
+
+    void prepareLong(long oldValue, long newValue) {
+      _kind = MetricWriteKind.LONG;
+      _oldBits = oldValue;
+      _newBits = newValue;
+    }
+
+    void prepareFloat(float oldValue, float newValue) {
+      _kind = MetricWriteKind.FLOAT;
+      _oldBits = Float.floatToRawIntBits(oldValue);
+      _newBits = Float.floatToRawIntBits(newValue);
+    }
+
+    void prepareDouble(double oldValue, double newValue) {
+      _kind = MetricWriteKind.DOUBLE;
+      _oldBits = Double.doubleToRawLongBits(oldValue);
+      _newBits = Double.doubleToRawLongBits(newValue);
+    }
+
+    void prepareBytes(byte[] oldBytes, byte[] newBytes) {
+      _kind = MetricWriteKind.BYTES;
       _oldBytes = oldBytes;
       _newBytes = newBytes;
     }
 
-    static PreparedMetricWrite numeric(String column, MutableForwardIndex forwardIndex, MetricWriteKind kind,
-        Number oldNumber, Number newNumber) {
-      return new PreparedMetricWrite(column, forwardIndex, kind, oldNumber, newNumber, null, null);
-    }
-
-    static PreparedMetricWrite bytes(String column, MutableForwardIndex forwardIndex, byte[] oldBytes,
-        byte[] newBytes) {
-      return new PreparedMetricWrite(column, forwardIndex, MetricWriteKind.BYTES, null, null, oldBytes, newBytes);
-    }
-
     Object interceptValue() {
-      return _kind == MetricWriteKind.BYTES ? _newBytes : _newNumber;
+      return boxedValue(_newBits, _newBytes);
     }
 
     Object restoreInterceptValue() {
-      return _kind == MetricWriteKind.BYTES ? _oldBytes : _oldNumber;
+      return boxedValue(_oldBits, _oldBytes);
+    }
+
+    private Object boxedValue(long bits, @Nullable byte[] bytes) {
+      switch (_kind) {
+        case INT:
+          return (int) bits;
+        case LONG:
+          return bits;
+        case FLOAT:
+          return Float.intBitsToFloat((int) bits);
+        case DOUBLE:
+          return Double.longBitsToDouble(bits);
+        case BYTES:
+          return bytes;
+        default:
+          throw new UnsupportedOperationException("Unsupported metric write kind: " + _kind);
+      }
     }
   }
 
@@ -2491,6 +2537,15 @@ public class MutableSegmentImpl implements MutableSegment {
     final Map<IndexType, MutableIndex> _mutableIndexes;
     final String _sourceColumn;
     final ValueAggregator _valueAggregator;
+    /// Every mutable index except forward and open-struct, in `_mutableIndexes` iteration order. Secondary indexes
+    /// are fed the finalized forward value by [#writeSecondaryIndexes].
+    final IndexType<?, ?, ?>[] _secondaryIndexTypes;
+    final MutableIndex[] _secondaryIndexes;
+    /// Per secondary index, the [RowWriteState#_rowId] of the last row it committed. Consuming thread only.
+    final long[] _secondaryWrittenRowIds;
+    /// The [RowWriteState#_rowId] of the last row whose canonical forward value this column holds. Consuming thread
+    /// only.
+    long _forwardWrittenRowId;
 
     volatile Comparable _minValue;
     volatile Comparable _maxValue;
@@ -2519,6 +2574,28 @@ public class MutableSegmentImpl implements MutableSegment {
       _valuesInfo = valuesInfo;
       _sourceColumn = sourceColumn;
       _valueAggregator = valueAggregator;
+      // The index map is not modified after construction, so this order matches iterating it per row.
+      List<IndexType<?, ?, ?>> secondaryIndexTypes = new ArrayList<>();
+      List<MutableIndex> secondaryIndexes = new ArrayList<>();
+      for (Map.Entry<IndexType, MutableIndex> entry : mutableIndexes.entrySet()) {
+        IndexType<?, ?, ?> indexType = entry.getKey();
+        if (!indexType.equals(StandardIndexes.forward()) && !indexType.equals(StandardIndexes.openStruct())) {
+          secondaryIndexTypes.add(indexType);
+          secondaryIndexes.add(entry.getValue());
+        }
+      }
+      _secondaryIndexTypes = secondaryIndexTypes.toArray(new IndexType<?, ?, ?>[0]);
+      _secondaryIndexes = secondaryIndexes.toArray(new MutableIndex[0]);
+      _secondaryWrittenRowIds = new long[_secondaryIndexes.length];
+    }
+
+    /// Whether this column already holds its canonical forward value for the row being indexed.
+    boolean isForwardWritten(RowWriteState state) {
+      return _forwardWrittenRowId == state._rowId;
+    }
+
+    void markForwardWritten(RowWriteState state) {
+      _forwardWrittenRowId = state._rowId;
     }
 
     DataSource toDataSource() {
