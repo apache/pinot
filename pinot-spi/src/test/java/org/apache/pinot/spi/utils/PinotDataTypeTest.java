@@ -158,15 +158,16 @@ public class PinotDataTypeTest {
     assertSame(BIG_DECIMAL_ARRAY.convert(decimals, BIG_DECIMAL_ARRAY), decimals);
   }
 
+  /// A String element falls back to STRING.toBigDecimal, which trims like the other array converters' fallbacks.
   @Test
   public void testToBigDecimalArrayWithNumericString() {
     BigDecimal decimal = new BigDecimal("1.50");
     assertEquals(BIG_DECIMAL_ARRAY.toBigDecimalArray(new Object[]{decimal, "2.75"}),
         new BigDecimal[]{decimal, new BigDecimal("2.75")});
+    assertEquals(BIG_DECIMAL_ARRAY.toBigDecimalArray(new Object[]{decimal, " 2.75 "}),
+        new BigDecimal[]{decimal, new BigDecimal("2.75")});
     assertThrows(NumberFormatException.class,
         () -> BIG_DECIMAL_ARRAY.toBigDecimalArray(new Object[]{decimal, "bad"}));
-    assertThrows(NumberFormatException.class,
-        () -> BIG_DECIMAL_ARRAY.toBigDecimalArray(new Object[]{decimal, " 2.75 "}));
   }
 
   @DataProvider
