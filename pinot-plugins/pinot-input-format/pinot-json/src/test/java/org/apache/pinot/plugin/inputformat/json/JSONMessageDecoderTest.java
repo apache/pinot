@@ -240,6 +240,25 @@ public class JSONMessageDecoderTest {
     assertEquals(row.getValue("decimalMetric"), new BigDecimal(PRECISE_DECIMAL));
   }
 
+  /// `1e999999999` is short as text but its plain form is a billion characters, which a STRING column would
+  /// build through `toPlainString()`. Such literals are outside the `double` range, so they keep the value they
+  /// had before decimals were decoded as BigDecimal: an infinity or a zero.
+  @Test
+  public void testHugeExponentLiteralKeepsLegacyDouble()
+      throws Exception {
+    JSONMessageDecoder decoder = new JSONMessageDecoder();
+    decoder.init(Map.of(), Set.of("s", "t", "n", "a"), "testTopic");
+
+    String json = "{\"s\":1e999999999,\"t\":1e-999999999,\"n\":-1e999999999,\"a\":[1e999999999,1.5]}";
+    GenericRow row = decoder.decode(json.getBytes(StandardCharsets.UTF_8), new GenericRow());
+
+    assertEquals(row.getValue("s"), Double.POSITIVE_INFINITY);
+    assertEquals(row.getValue("t"), 0.0d);
+    assertEquals(row.getValue("n"), Double.NEGATIVE_INFINITY);
+    assertEquals(row.getValue("a"), new Object[]{Double.POSITIVE_INFINITY, new BigDecimal("1.5")});
+    assertEquals(PinotDataType.STRING.convert(row.getValue("s"), PinotDataType.DOUBLE), "Infinity");
+  }
+
   public static class DecimalTypeRecordExtractor implements RecordExtractor<Map<String, Object>> {
     @Override
     public void init(Set<String> fields, RecordExtractorConfig config) {

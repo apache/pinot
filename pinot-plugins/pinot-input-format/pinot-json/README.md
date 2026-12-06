@@ -46,6 +46,14 @@ do `instanceof Double` (or otherwise assume Jackson's default `Double`) must acc
 `STRING` column stores `BigDecimal.toPlainString()` rather than `Double.toString()` (so `1.23e10` becomes
 `12300000000` instead of `1.23E10`). There is no opt-out flag.
 
+**Extreme exponents.** A floating literal whose `BigDecimal` scale is beyond ±10,000 (for example
+`1e999999999` or `1e-999999999`) is kept as `Double` instead: writing it out in plain notation for a
+`STRING` column takes about as many characters as the exponent's magnitude (a billion for `1e999999999`).
+With Jackson's default limit of 1000 characters per number, every such literal is outside the `double`
+range, so it becomes an infinity or a zero, the same value it had before decimals were decoded as
+`BigDecimal`. The bound is applied by `JSONRecordExtractor.convert`; a custom `recordExtractorClass`
+receives the raw `BigDecimal` and must apply its own bound if it needs one.
+
 > The `jsonFormat` property applies to the **stream decoder** (`JSONMessageDecoder`) only. Batch ingestion via
 > `JSONRecordReader` always reads text JSON.
 
