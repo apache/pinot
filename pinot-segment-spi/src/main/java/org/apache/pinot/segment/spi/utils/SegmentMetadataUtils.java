@@ -19,18 +19,108 @@
 package org.apache.pinot.segment.spi.utils;
 
 import com.google.common.base.Preconditions;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.util.Collection;
 import java.util.Map;
+import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 import org.apache.commons.configuration2.PropertiesConfiguration;
+import org.apache.commons.configuration2.convert.ListDelimiterHandler;
 import org.apache.commons.configuration2.ex.ConfigurationException;
+import org.apache.commons.configuration2.io.FileHandler;
 import org.apache.pinot.segment.spi.SegmentMetadata;
+import org.apache.pinot.segment.spi.V1Constants.MetadataKeys.Segment.Realtime;
 import org.apache.pinot.segment.spi.store.SegmentDirectory;
 import org.apache.pinot.segment.spi.store.SegmentDirectoryPaths;
 import org.apache.pinot.spi.env.CommonsConfigurationUtils;
+import org.apache.pinot.spi.env.PropertyIOFactoryKind;
 
 
 public class SegmentMetadataUtils {
   private SegmentMetadataUtils() {
+  }
+
+  /// Sets the given stream offset as a single value under the given key of the given segment metadata, or clears the
+  /// property when there is no offset.
+  ///
+  /// A stream offset is an opaque string. Set as is, an offset with commas would be stored as a list split on the
+  /// commas, and reading it as a string returns only the part before the first comma, so the commas are escaped. The
+  /// offset is then read back exactly by [#getStreamOffset] and by a plain [PropertiesConfiguration#getString], which
+  /// is how older versions read it, also after the segment metadata is loaded and saved again, unless
+  /// [#isStreamOffsetPreserved] says otherwise.
+  public static void setStreamOffset(PropertiesConfiguration properties, String key, @Nullable String offset) {
+    if (offset == null) {
+      properties.clearProperty(key);
+    } else {
+      properties.setProperty(key,
+          properties.getListDelimiterHandler().escape(offset, ListDelimiterHandler.NOOP_TRANSFORMER));
+    }
+  }
+
+  /// Returns the stream offset stored under the given key of the given segment metadata, or `null` if there is none.
+  ///
+  /// The raw value is returned, because [PropertiesConfiguration#getString] would interpolate variables such as
+  /// `${segment.name}` in it. Segments used to be written with an offset that has commas split into a list on them,
+  /// and the offset of such a segment is put back together. Whitespace next to a comma and some backslashes were
+  /// already lost when such a segment was written, and cannot be restored.
+  @Nullable
+  public static String getStreamOffset(PropertiesConfiguration properties, String key) {
+    Object value = properties.getProperty(key);
+    if (value instanceof Collection) {
+      return ((Collection<?>) value).stream().map(String::valueOf).collect(Collectors.joining(","));
+    }
+    return value != null ? value.toString() : null;
+  }
+
+  /// Returns whether the given stream offset is read back exactly from segment metadata written with
+  /// [#setStreamOffset], both by [#getStreamOffset] and by a plain [PropertiesConfiguration#getString], which is how
+  /// older versions read it, also after the segment metadata is loaded and saved again, which every segment build does
+  /// when it converts the segment format. It is not when the offset has:
+  /// - a variable reference like `${...}`, which [PropertiesConfiguration#getString] interpolates
+  /// - leading or trailing whitespace, which is trimmed
+  /// - a comma along with two backslashes in a row or a backslash before a comma, because backslash escapes in a value
+  ///   with a comma are processed again each time the segment metadata is loaded
+  /// - a character that is not written correctly, such as a supplementary character
+  ///
+  /// The offset is written to segment metadata in memory, which is loaded, saved and loaded again to check it.
+  public static boolean isStreamOffsetPreserved(String offset) {
+    if (offset.contains("${")) {
+      return false;
+    }
+    try {
+      PropertiesConfiguration properties =
+          CommonsConfigurationUtils.fromInputStream(null, true, PropertyIOFactoryKind.DefaultIOFactory);
+      setStreamOffset(properties, Realtime.START_OFFSET, offset);
+      for (int i = 0; i < 2; i++) {
+        properties = saveAndLoad(properties);
+        if (!offset.equals(getStreamOffset(properties, Realtime.START_OFFSET)) || !offset.equals(
+            properties.getString(Realtime.START_OFFSET, null))) {
+          return false;
+        }
+      }
+      return true;
+    } catch (ConfigurationException e) {
+      return false;
+    }
+  }
+
+  private static PropertiesConfiguration saveAndLoad(PropertiesConfiguration properties)
+      throws ConfigurationException {
+    ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+    new FileHandler(properties).save(outputStream);
+    return CommonsConfigurationUtils.fromInputStream(new ByteArrayInputStream(outputStream.toByteArray()), true,
+        PropertyIOFactoryKind.DefaultIOFactory);
+  }
+
+  /// Checks that the given stream start/end offsets of the given segment are read back exactly from the metadata of a
+  /// segment rebuilt with them, see [#isStreamOffsetPreserved]. Otherwise uploading the rebuilt segment would change
+  /// the offsets in the segment ZK metadata.
+  public static void checkStreamOffsetsPreserved(String segmentName, String startOffset, String endOffset) {
+    Preconditions.checkState(isStreamOffsetPreserved(startOffset) && isStreamOffsetPreserved(endOffset),
+        "Cannot keep stream start offset: [%s] and end offset: [%s] of segment: %s, they would not be read back "
+            + "exactly from the segment metadata", startOffset, endOffset, segmentName);
   }
 
   public static PropertiesConfiguration getPropertiesConfiguration(File indexDir)

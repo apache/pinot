@@ -909,6 +909,9 @@ public class SegmentMetadataImplTest {
         {"commas", "p0,100", "p0,200"},
         {"commasAndWhitespace", "{p0=100, p1=110}", "{p0=200, p1=210}"},
         {"commasOnly", ",", ",,"},
+        // Backslashes, along with commas as long as no backslash is followed by another one or by a comma
+        {"escapedQuote", "{\"k\":\"a\\\"b\",\"c\":1}", "{\"k\":\"a\\\"b\",\"c\":2}"},
+        {"backslashes", "a\\b,c\\", "\\\\"},
         // Only one of the offsets
         {"startOffsetOnly", "100", null},
         {"endOffsetOnly", null, "200"}
@@ -929,6 +932,68 @@ public class SegmentMetadataImplTest {
       PropertiesConfiguration properties = SegmentMetadataUtils.getPropertiesConfiguration(segmentDir);
       assertEquals(properties.getString(V1Constants.MetadataKeys.Segment.Realtime.START_OFFSET, null), startOffset);
       assertEquals(properties.getString(V1Constants.MetadataKeys.Segment.Realtime.END_OFFSET, null), endOffset);
+
+      // So a rewrite keeps them
+      for (String offset : new String[]{startOffset, endOffset}) {
+        if (offset != null) {
+          assertTrue(SegmentMetadataUtils.isStreamOffsetPreserved(offset), offset);
+        }
+      }
+    } finally {
+      FileUtils.deleteQuietly(segmentDir);
+    }
+  }
+
+  @DataProvider(name = "streamOffsetsNotPreserved")
+  public Object[][] streamOffsetsNotPreserved() {
+    return new Object[][]{
+        // testCase, offset
+        {"variable", "p0,${segment.name},100"},
+        {"leadingWhitespace", " 100"},
+        {"trailingWhitespace", "100 "},
+        {"escapedBackslash", "{\"k\":\"a\\\\b\",\"c\":1}"},
+        {"backslashBeforeComma", "p0\\,100"},
+        {"supplementaryCharacter", "p0\uD83D\uDE00"}
+    };
+  }
+
+  /// A stream offset which a segment build does not keep exactly for every version is not kept by a rewrite either,
+  /// see [SegmentMetadataUtils#isStreamOffsetPreserved].
+  @Test(dataProvider = "streamOffsetsNotPreserved")
+  public void testStreamOffsetsNotPreserved(String testCase, String offset)
+      throws Exception {
+    File segmentDir = buildSegmentWithStreamOffsets(testCase, offset, offset);
+    try {
+      SegmentMetadataImpl metadata = new SegmentMetadataImpl(segmentDir);
+      PropertiesConfiguration properties = SegmentMetadataUtils.getPropertiesConfiguration(segmentDir);
+      String oldVersionStartOffset =
+          properties.getString(V1Constants.MetadataKeys.Segment.Realtime.START_OFFSET, null);
+      assertTrue(!offset.equals(metadata.getStartOffset()) || !offset.equals(oldVersionStartOffset),
+          metadata.getStartOffset() + " / " + oldVersionStartOffset);
+      assertFalse(SegmentMetadataUtils.isStreamOffsetPreserved(offset));
+    } finally {
+      FileUtils.deleteQuietly(segmentDir);
+    }
+  }
+
+  /// A stream offset is read as it is stored, while reading it as a plain string, the way older versions do,
+  /// interpolates variables in it. A rewrite does not keep such an offset, see
+  /// [SegmentMetadataUtils#isStreamOffsetPreserved].
+  @Test
+  public void testStreamOffsetsNotInterpolated()
+      throws Exception {
+    String startOffset = "p0,${segment.name},100";
+    String endOffset = "${segment.name}";
+    File segmentDir = buildSegmentWithStreamOffsets("notInterpolated", startOffset, endOffset);
+    try {
+      SegmentMetadataImpl metadata = new SegmentMetadataImpl(segmentDir);
+      assertEquals(metadata.getStartOffset(), startOffset);
+      assertEquals(metadata.getEndOffset(), endOffset);
+
+      PropertiesConfiguration properties = SegmentMetadataUtils.getPropertiesConfiguration(segmentDir);
+      assertEquals(properties.getString(V1Constants.MetadataKeys.Segment.Realtime.START_OFFSET),
+          "p0,streamOffsetsSegment,100");
+      assertEquals(properties.getString(V1Constants.MetadataKeys.Segment.Realtime.END_OFFSET), "streamOffsetsSegment");
     } finally {
       FileUtils.deleteQuietly(segmentDir);
     }

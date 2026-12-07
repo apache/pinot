@@ -59,6 +59,8 @@ import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 
 /// Tests the segment metadata that [RefreshSegmentTaskExecutor#convert(PinotTaskConfig, File, File)] must carry over
@@ -105,6 +107,9 @@ public class RefreshSegmentTaskExecutorTest {
         {"zkOffsets", null, null, "300", "400", "300", "400"},
         // Offsets are opaque strings which can contain commas
         {"zkOffsetsWithCommas", null, null, "p0,100", "p0,200", "p0,100", "p0,200"},
+        // Backslashes, along with commas as long as no backslash is followed by another one or by a comma
+        {"zkOffsetsWithBackslashes", null, null, "{\"k\":\"a\\\"b\",\"c\":1}", "a\\b,c\\",
+            "{\"k\":\"a\\\"b\",\"c\":1}", "a\\b,c\\"},
         // A segment with only one of the offsets gets both from the segment ZK metadata, never one from each
         {"segmentStartOffsetOnly", "100", null, "300", "400", "300", "400"},
         {"segmentEndOffsetOnly", null, "200", "300", "400", "300", "400"},
@@ -144,6 +149,37 @@ public class RefreshSegmentTaskExecutorTest {
     String testCase = "noSegmentZKMetadata";
     File originalIndexDir = buildSegment(new File(TEMP_DIR, "originalSegment-" + testCase), "100", "200");
     convertAndVerifyStreamOffsets(testCase, originalIndexDir, null, "100", "200");
+  }
+
+  @DataProvider(name = "streamOffsetsNotPreserved")
+  public Object[][] streamOffsetsNotPreserved() {
+    return new Object[][]{
+        // testCase, segment start/end offset, segment ZK metadata start/end offset
+        // Older versions interpolate variables when they read an offset
+        {"zkOffsetsWithVariable", "100", "200", "p0,${segment.name},100", "p0,${segment.name},200"},
+        {"segmentOffsetsWithVariable", "${segment.name}", "200", null, null},
+        // Leading and trailing whitespace is trimmed when an offset is read
+        {"zkStartOffsetWithWhitespace", "100", "200", " 300", "400"},
+        {"zkEndOffsetWithWhitespace", "100", "200", "300", "400 "},
+        // Backslash escapes in an offset with a comma are processed again each time the segment metadata is loaded
+        {"zkOffsetsWithEscapedBackslash", "100", "200", "{\"k\":\"a\\\\b\",\"c\":1}", "{\"k\":\"a\\\\b\",\"c\":2}"},
+        {"zkOffsetsWithBackslashBeforeComma", "100", "200", "p0\\,300", "p0\\,400"}
+    };
+  }
+
+  /// A segment whose stream offsets would not be read back exactly from the rebuilt segment must not be rebuilt, as
+  /// uploading the rebuilt segment would change the offsets in the segment ZK metadata.
+  @Test(dataProvider = "streamOffsetsNotPreserved")
+  public void testConvertFailsWhenStreamOffsetsAreNotPreserved(String testCase, @Nullable String segmentStartOffset,
+      @Nullable String segmentEndOffset, @Nullable String zkStartOffset, @Nullable String zkEndOffset)
+      throws Exception {
+    File originalIndexDir =
+        buildSegment(new File(TEMP_DIR, "originalSegment-" + testCase), segmentStartOffset, segmentEndOffset);
+    mockHelixPropertyStore(newSegmentZKMetadata(zkStartOffset, zkEndOffset));
+
+    IllegalStateException exception =
+        expectThrows(IllegalStateException.class, () -> convert(testCase, originalIndexDir));
+    assertTrue(exception.getMessage().contains(SEGMENT_NAME), exception.getMessage());
   }
 
   @DataProvider(name = "streamOffsetsSplitIntoList")
@@ -186,11 +222,8 @@ public class RefreshSegmentTaskExecutorTest {
   private void convertAndVerifyStreamOffsets(String testCase, File originalIndexDir, @Nullable String zkStartOffset,
       @Nullable String zkEndOffset, @Nullable String expectedStartOffset, @Nullable String expectedEndOffset)
       throws Exception {
-    SegmentZKMetadata segmentZKMetadata = new SegmentZKMetadata(SEGMENT_NAME);
-    segmentZKMetadata.setStartOffset(zkStartOffset);
-    segmentZKMetadata.setEndOffset(zkEndOffset);
-    convertAndVerifyStreamOffsets(testCase, originalIndexDir, segmentZKMetadata, expectedStartOffset,
-        expectedEndOffset);
+    convertAndVerifyStreamOffsets(testCase, originalIndexDir, newSegmentZKMetadata(zkStartOffset, zkEndOffset),
+        expectedStartOffset, expectedEndOffset);
   }
 
   /// Refreshes the given segment with the given segment ZK metadata, or none, then verifies the stream start/end
@@ -200,14 +233,7 @@ public class RefreshSegmentTaskExecutorTest {
       @Nullable String expectedEndOffset)
       throws Exception {
     ZkHelixPropertyStore<ZNRecord> helixPropertyStore = mockHelixPropertyStore(segmentZKMetadata);
-
-    RefreshSegmentTaskExecutor executor = new RefreshSegmentTaskExecutor();
-    executor.setMinionEventObserver(MinionTaskTestUtils.getMinionProgressObserver());
-    PinotTaskConfig pinotTaskConfig = new PinotTaskConfig(MinionConstants.RefreshSegmentTask.TASK_TYPE,
-        Map.of(MinionConstants.TABLE_NAME_KEY, REALTIME_TABLE_NAME, MinionConstants.SEGMENT_NAME_KEY, SEGMENT_NAME));
-    File refreshedIndexDir =
-        executor.convert(pinotTaskConfig, originalIndexDir, new File(TEMP_DIR, "refreshedSegment-" + testCase))
-            .getFile();
+    File refreshedIndexDir = convert(testCase, originalIndexDir);
 
     // The segment got the new column, so it was rebuilt
     SegmentMetadataImpl refreshedSegmentMetadata = new SegmentMetadataImpl(refreshedIndexDir);
@@ -225,6 +251,24 @@ public class RefreshSegmentTaskExecutorTest {
 
     // The segment ZK metadata is read once for the stream offsets
     Mockito.verify(helixPropertyStore).get(SEGMENT_ZK_METADATA_PATH, null, AccessOption.PERSISTENT);
+  }
+
+  /// Refreshes the given segment, and returns the index directory of the refreshed segment.
+  private File convert(String testCase, File originalIndexDir)
+      throws Exception {
+    RefreshSegmentTaskExecutor executor = new RefreshSegmentTaskExecutor();
+    executor.setMinionEventObserver(MinionTaskTestUtils.getMinionProgressObserver());
+    PinotTaskConfig pinotTaskConfig = new PinotTaskConfig(MinionConstants.RefreshSegmentTask.TASK_TYPE,
+        Map.of(MinionConstants.TABLE_NAME_KEY, REALTIME_TABLE_NAME, MinionConstants.SEGMENT_NAME_KEY, SEGMENT_NAME));
+    return executor.convert(pinotTaskConfig, originalIndexDir, new File(TEMP_DIR, "refreshedSegment-" + testCase))
+        .getFile();
+  }
+
+  private static SegmentZKMetadata newSegmentZKMetadata(@Nullable String startOffset, @Nullable String endOffset) {
+    SegmentZKMetadata segmentZKMetadata = new SegmentZKMetadata(SEGMENT_NAME);
+    segmentZKMetadata.setStartOffset(startOffset);
+    segmentZKMetadata.setEndOffset(endOffset);
+    return segmentZKMetadata;
   }
 
   /// Builds a segment with LLC segment name and only column [#D1]. The stream start/end offsets are recorded in the

@@ -31,6 +31,7 @@ import org.apache.pinot.segment.local.segment.readers.PinotSegmentRecordReader;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorCustomConfigs;
 import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
+import org.apache.pinot.segment.spi.utils.SegmentMetadataUtils;
 import org.apache.pinot.spi.config.instance.InstanceType;
 import org.apache.pinot.spi.config.table.SegmentZKPropsConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
@@ -139,6 +140,8 @@ public class SegmentPurger {
           endOffset = segmentMetadata.getEndOffset();
         }
         if (startOffset != null && endOffset != null) {
+          // Fail before the purged segment is uploaded if it would change the offsets in the segment ZK metadata
+          SegmentMetadataUtils.checkStreamOffsetsPreserved(segmentName, startOffset, endOffset);
           SegmentZKPropsConfig segmentZKPropsConfig = new SegmentZKPropsConfig();
           segmentZKPropsConfig.setStartOffset(startOffset);
           segmentZKPropsConfig.setEndOffset(endOffset);

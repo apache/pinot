@@ -46,6 +46,7 @@ import org.apache.pinot.core.util.PeerServerSegmentFinder;
 import org.apache.pinot.minion.MinionContext;
 import org.apache.pinot.minion.executor.PinotTaskExecutor;
 import org.apache.pinot.segment.spi.SegmentMetadata;
+import org.apache.pinot.segment.spi.utils.SegmentMetadataUtils;
 import org.apache.pinot.spi.auth.AuthProvider;
 import org.apache.pinot.spi.config.table.SegmentZKPropsConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
@@ -114,12 +115,22 @@ public abstract class BaseTaskExecutor implements PinotTaskExecutor {
   /// takes the offsets of an uploaded segment over to the segment ZK metadata, so a rebuilt segment that carries them
   /// leaves them as they are. They also bring the offsets back to a segment that lost them in an earlier rebuild. When
   /// the segment ZK metadata has none, the ones recorded in the segment are kept.
+  ///
+  /// Throws an [IllegalStateException] when the offsets would not be read back exactly from the rebuilt segment, so
+  /// that the rebuild fails before the segment is uploaded and changes them, see
+  /// [SegmentMetadataUtils#checkStreamOffsetsPreserved].
   @Nullable
   protected SegmentZKPropsConfig getStreamOffsets(String tableNameWithType, String segmentName,
       SegmentMetadata segmentMetadata) {
     SegmentZKPropsConfig streamOffsets = getStreamOffsetsFromZK(tableNameWithType, segmentName);
-    return streamOffsets != null ? streamOffsets
-        : toStreamOffsets(segmentMetadata.getStartOffset(), segmentMetadata.getEndOffset());
+    if (streamOffsets == null) {
+      streamOffsets = toStreamOffsets(segmentMetadata.getStartOffset(), segmentMetadata.getEndOffset());
+    }
+    if (streamOffsets != null) {
+      SegmentMetadataUtils.checkStreamOffsetsPreserved(segmentName, streamOffsets.getStartOffset(),
+          streamOffsets.getEndOffset());
+    }
+    return streamOffsets;
   }
 
   /// Returns the stream start/end offsets kept in the segment ZK metadata, or `null` if there are none. Only the

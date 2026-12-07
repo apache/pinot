@@ -58,6 +58,7 @@ import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotEquals;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 
 public class SegmentPurgerTest {
@@ -328,6 +329,42 @@ public class SegmentPurgerTest {
     assertEquals(purgedSegmentMetadata.getName(), LLC_SEGMENT_NAME);
     assertEquals(purgedSegmentMetadata.getStartOffset(), expectedStartOffset);
     assertEquals(purgedSegmentMetadata.getEndOffset(), expectedEndOffset);
+  }
+
+  @DataProvider(name = "streamOffsetsNotPreserved")
+  public Object[][] streamOffsetsNotPreserved() {
+    return new Object[][]{
+        // testCase, segment start/end offset, supplied start/end offset
+        // Older versions interpolate variables when they read an offset
+        {"suppliedOffsetsWithVariable", "100", "200", "p0,${segment.name},100", "p0,${segment.name},200"},
+        {"segmentOffsetsWithVariable", "100", "${segment.name}", null, null},
+        // Leading and trailing whitespace is trimmed when an offset is read
+        {"suppliedOffsetsWithWhitespace", "100", "200", " 300", "400 "},
+        // Backslash escapes in an offset with a comma are processed again each time the segment metadata is loaded
+        {"suppliedOffsetsWithBackslashBeforeComma", "100", "200", "p0\\,300", "p0\\,400"}
+    };
+  }
+
+  /// A segment whose stream offsets would not be read back exactly from the purged segment must not be purged, as
+  /// uploading the purged segment would change the offsets in the segment ZK metadata.
+  @Test(dataProvider = "streamOffsetsNotPreserved")
+  public void testPurgeSegmentFailsWhenStreamOffsetsAreNotPreserved(String testCase,
+      @Nullable String segmentStartOffset, @Nullable String segmentEndOffset, @Nullable String suppliedStartOffset,
+      @Nullable String suppliedEndOffset)
+      throws Exception {
+    File originalIndexDir =
+        buildLLCSegmentWithStreamOffsets(new File(TEMP_DIR, "originalLLCSegment-" + testCase), segmentStartOffset,
+            segmentEndOffset);
+    SegmentZKPropsConfig suppliedStreamOffsets = new SegmentZKPropsConfig();
+    suppliedStreamOffsets.setStartOffset(suppliedStartOffset);
+    suppliedStreamOffsets.setEndOffset(suppliedEndOffset);
+
+    SegmentPurger.RecordPurger recordPurger = row -> row.getValue(D1).equals(0);
+    SegmentPurger segmentPurger =
+        new SegmentPurger(originalIndexDir, new File(TEMP_DIR, "purgedLLCSegment-" + testCase), _tableConfig, _schema,
+            recordPurger, null, null, () -> suppliedStreamOffsets);
+    IllegalStateException exception = expectThrows(IllegalStateException.class, segmentPurger::purgeSegment);
+    assertTrue(exception.getMessage().contains(LLC_SEGMENT_NAME), exception.getMessage());
   }
 
   /// When no stream offsets are supplied, the ones recorded in the original segment are kept, and a segment without

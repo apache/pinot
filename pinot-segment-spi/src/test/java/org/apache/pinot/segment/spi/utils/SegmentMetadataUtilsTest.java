@@ -30,6 +30,7 @@ import org.apache.pinot.segment.spi.store.SegmentDirectory;
 import org.apache.pinot.spi.env.CommonsConfigurationUtils;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.mockito.Mockito.mock;
@@ -37,10 +38,16 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotEquals;
+import static org.testng.Assert.assertThrows;
+import static org.testng.Assert.assertTrue;
 
 
 /// Verifies segment metadata property parsing, including compression-statistics fields.
 public class SegmentMetadataUtilsTest {
+  private static final String SEGMENT_NAME = "streamOffsetsSegment";
+  private static final String START_OFFSET = V1Constants.MetadataKeys.Segment.Realtime.START_OFFSET;
+
   private File _indexDir;
 
   @BeforeMethod
@@ -76,5 +83,96 @@ public class SegmentMetadataUtilsTest {
     assertEquals(persisted.getString("newKey"), "newValue");
     assertFalse(persisted.containsKey("existingKey"));
     verify(segmentDirectory).reloadMetadata();
+  }
+
+  @DataProvider(name = "preservedStreamOffsets")
+  public Object[][] preservedStreamOffsets() {
+    return new Object[][]{
+        // Kafka and Kinesis offsets
+        {"12345"},
+        {"{\"shardId-000000000000\":\"49590338271490256608559692538361571095921575989136588898\"}"},
+        // Commas, with or without whitespace next to them
+        {"p0,100"},
+        {"{p0=100, p1=110}"},
+        {",,"},
+        // Backslashes, along with commas as long as no backslash is followed by another one or by a comma
+        {"{\"k\":\"a\\\"b\",\"c\":1}"},
+        {"a\\b,c\\"},
+        {"a\\b"},
+        {"\\\\"},
+        // Characters that the properties file escapes
+        {"k=v:w#x!y"},
+        {"caf\u00e9"},
+        {"tab\tand\nnewline"},
+        {""}
+    };
+  }
+
+  /// A stream offset is read back exactly, both by [SegmentMetadataUtils#getStreamOffset] and by a plain
+  /// `getString()`, which is how older versions read it, also after the segment metadata is loaded and saved again.
+  @Test(dataProvider = "preservedStreamOffsets")
+  public void testStreamOffsetPreserved(String offset)
+      throws Exception {
+    PropertiesConfiguration properties = writeAndReadStreamOffset(offset);
+    assertEquals(SegmentMetadataUtils.getStreamOffset(properties, START_OFFSET), offset);
+    assertEquals(properties.getString(START_OFFSET, null), offset);
+    SegmentMetadataUtils.savePropertiesConfiguration(properties, _indexDir);
+    properties = SegmentMetadataUtils.getPropertiesConfiguration(_indexDir);
+    assertEquals(SegmentMetadataUtils.getStreamOffset(properties, START_OFFSET), offset);
+    assertEquals(properties.getString(START_OFFSET, null), offset);
+    assertTrue(SegmentMetadataUtils.isStreamOffsetPreserved(offset));
+    SegmentMetadataUtils.checkStreamOffsetsPreserved(SEGMENT_NAME, offset, offset);
+  }
+
+  @DataProvider(name = "notPreservedStreamOffsets")
+  public Object[][] notPreservedStreamOffsets() {
+    return new Object[][]{
+        // A plain getString() interpolates variables
+        {"p0,${segment.name},100"},
+        {"${sys:user.name}"},
+        // Leading and trailing whitespace is trimmed
+        {" p0"},
+        {"p0 "},
+        // Backslash escapes in a value with a comma are processed again when it is loaded, so an escaped backslash in
+        // a JSON string loses a backslash, and a backslash before a comma splits the offset
+        {"{\"k\":\"a\\\\b\",\"c\":1}"},
+        {"p0\\,100"},
+        // A supplementary character is not written correctly
+        {"p0\uD83D\uDE00"}
+    };
+  }
+
+  /// A rewrite must not keep a stream offset which some version does not read back exactly, as it would change the
+  /// offset in the segment ZK metadata on upload.
+  @Test(dataProvider = "notPreservedStreamOffsets")
+  public void testStreamOffsetNotPreserved(String offset)
+      throws Exception {
+    PropertiesConfiguration properties = writeAndReadStreamOffset(offset);
+    assertNotEquals(properties.getString(START_OFFSET, null), offset);
+    assertFalse(SegmentMetadataUtils.isStreamOffsetPreserved(offset));
+    assertThrows(IllegalStateException.class,
+        () -> SegmentMetadataUtils.checkStreamOffsetsPreserved(SEGMENT_NAME, offset, "100"));
+    assertThrows(IllegalStateException.class,
+        () -> SegmentMetadataUtils.checkStreamOffsetsPreserved(SEGMENT_NAME, "100", offset));
+  }
+
+  /// A stream offset is not interpolated, unlike a plain `getString()` of it.
+  @Test
+  public void testStreamOffsetNotInterpolated()
+      throws Exception {
+    String offset = "p0,${segment.name},100";
+    PropertiesConfiguration properties = writeAndReadStreamOffset(offset);
+    assertEquals(SegmentMetadataUtils.getStreamOffset(properties, START_OFFSET), offset);
+    assertEquals(properties.getString(START_OFFSET, null), "p0," + SEGMENT_NAME + ",100");
+  }
+
+  /// Writes the given stream offset to the segment metadata file next to the segment name, and loads it back.
+  private PropertiesConfiguration writeAndReadStreamOffset(String offset)
+      throws Exception {
+    PropertiesConfiguration properties = SegmentMetadataUtils.getPropertiesConfiguration(_indexDir);
+    properties.setProperty(V1Constants.MetadataKeys.Segment.SEGMENT_NAME, SEGMENT_NAME);
+    SegmentMetadataUtils.setStreamOffset(properties, START_OFFSET, offset);
+    SegmentMetadataUtils.savePropertiesConfiguration(properties, _indexDir);
+    return SegmentMetadataUtils.getPropertiesConfiguration(_indexDir);
   }
 }
