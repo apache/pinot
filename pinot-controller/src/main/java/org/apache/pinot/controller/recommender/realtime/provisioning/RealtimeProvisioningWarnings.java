@@ -25,11 +25,15 @@ import org.apache.pinot.spi.utils.DataSizeUtils;
 
 /// Builds human-readable sanity-check warnings for realtime provisioning estimates.
 ///
-/// These are advisory only: recommendation matrices are left unchanged. Thresholds are
-/// named constants so they can be tuned in review without hunting through string literals.
+/// These are advisory only: estimates in the recommendation matrices are never replaced. The only marker in the
+/// matrices is [MemoryEstimator#OVER_HOST_MEMORY_MARKER] on active memory that exceeds max usable host memory.
+/// Thresholds are named constants so they can be tuned in review without hunting through string literals.
 /// See [#8339](https://github.com/apache/pinot/issues/8339).
 ///
 /// Warnings name the highest estimate in the grid so operators can find that cell in the printed matrix.
+/// The memory warning also counts the over-limit combinations.
+///
+/// Stateless and thread-safe.
 public final class RealtimeProvisioningWarnings {
 
   /// Segment sizes above this often risk long consumption pauses, heap pressure during
@@ -54,12 +58,18 @@ public final class RealtimeProvisioningWarnings {
     Cell maxActiveMemory = maxSegment;
     Cell maxSegments = maxSegment;
     boolean hasNotApplicable = false;
+    int numApplicable = 0;
+    int numOverHostMemory = 0;
     for (int i = 0; i < estimates.length; i++) {
       for (int j = 0; j < estimates[i].length; j++) {
         Estimate estimate = estimates[i][j];
         if (estimate == null) {
           hasNotApplicable = true;
           continue;
+        }
+        numApplicable++;
+        if (estimate.activeMemoryBytes() > maxUsableHostMemoryBytes) {
+          numOverHostMemory++;
         }
         maxSegment = maxSegment.max(estimate.segmentSizeBytes(), i, j);
         maxActiveMemory = maxActiveMemory.max(estimate.activeMemoryBytes(), i, j);
@@ -79,14 +89,15 @@ public final class RealtimeProvisioningWarnings {
           formatComparedSize(LARGE_SEGMENT_SIZE_BYTES, maxSegment.value()), REALTIME_TUNING_DOCS_URL));
     }
 
-    if (maxActiveMemory.row() >= 0 && maxActiveMemory.value() > maxUsableHostMemoryBytes) {
+    if (numOverHostMemory > 0) {
       warnings.add(String.format(
-          "Estimated active memory for some host/hour combinations (up to %s at %s) exceeds max usable host memory "
-              + "(%s). Those combinations may OOM or thrash; prefer more hosts, shorter retention in memory, "
-              + "or a higher -maxUsableHostMemory if the hosts truly have that capacity. Docs: %s",
-          formatComparedSize(maxActiveMemory.value(), maxUsableHostMemoryBytes),
-          maxActiveMemory.label(numHours, numHosts), formatComparedSize(maxUsableHostMemoryBytes,
-              maxActiveMemory.value()), REALTIME_TUNING_DOCS_URL));
+          "Estimated active memory exceeds max usable host memory (%s) for %d of %d host/hour combinations; "
+              + "those cells are marked %s in the memory used per host matrix (worst: %s at %s). These "
+              + "combinations may OOM or thrash; prefer more hosts, shorter retention in memory, or a higher "
+              + "-maxUsableHostMemory if the hosts truly have that capacity. Docs: %s",
+          formatComparedSize(maxUsableHostMemoryBytes, maxActiveMemory.value()), numOverHostMemory, numApplicable,
+          MemoryEstimator.OVER_HOST_MEMORY_MARKER, formatComparedSize(maxActiveMemory.value(),
+              maxUsableHostMemoryBytes), maxActiveMemory.label(numHours, numHosts), REALTIME_TUNING_DOCS_URL));
     }
 
     if (maxSegments.value() > HIGH_SEGMENTS_PER_HOST_THRESHOLD) {
@@ -118,8 +129,6 @@ public final class RealtimeProvisioningWarnings {
     for (int i = 0; i < warnings.size(); i++) {
       sb.append("  ").append(i + 1).append(") ").append(warnings.get(i)).append('\n');
     }
-    sb.append("See ").append(REALTIME_TUNING_DOCS_URL)
-        .append(" for guidance on balancing segment size, segment count, hosts, and latency.\n");
     return sb.toString();
   }
 

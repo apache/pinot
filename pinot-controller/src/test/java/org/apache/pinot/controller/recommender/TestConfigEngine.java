@@ -22,6 +22,7 @@ import java.io.File;
 import java.io.IOException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
@@ -460,32 +461,42 @@ public class TestConfigEngine {
   @Test
   void testRealtimeProvisioningRuleWithHighIngestionRate()
       throws Exception {
-    // Total memory for some options may exceed max usable host memory; values are still populated
-    // and WARNINGS entries call out the over-limit combinations (see #8339).
+    // Total memory for some options exceeds max usable host memory. Those cells keep their value with the
+    // over-limit marker, and the WARNINGS entry calls them out (see #8339). Every numHours value (2..12) is within
+    // the 24h retention, so no cell may be NA.
     ConfigManager output = runRecommenderDriver("recommenderInput/RealtimeProvisioningInput_highIngestionRate.json");
     Map<String, Map<String, String>> recommendations = output.getRealtimeProvisioningRecommendations();
-    assertRealtimeProvisioningRecommendation(recommendations.get(OPTIMAL_SEGMENT_SIZE));
-    assertRealtimeProvisioningRecommendation(recommendations.get(NUM_ROWS_IN_SEGMENT));
-    assertRealtimeProvisioningRecommendation(recommendations.get(NUM_SEGMENTS_QUERIED_PER_HOST));
-    assertRealtimeProvisioningRecommendation(recommendations.get(CONSUMING_MEMORY_PER_HOST));
-    assertRealtimeProvisioningRecommendation(recommendations.get(TOTAL_MEMORY_USED_PER_HOST));
-
-    // Over-memory cells must be numeric sizes (not NA); advisory Warnings map must be present.
-    Map<String, String> totalMemory = recommendations.get(TOTAL_MEMORY_USED_PER_HOST);
-    boolean sawNumericCell = false;
-    for (Map.Entry<String, String> e : totalMemory.entrySet()) {
-      if (e.getKey().startsWith("numHours")) {
-        String cell = e.getValue().trim().split("\\s+")[0];
-        if (!MemoryEstimator.NOT_APPLICABLE.equals(cell)) {
-          sawNumericCell = true;
-          break;
-        }
+    for (String matrixKey : List.of(OPTIMAL_SEGMENT_SIZE, NUM_ROWS_IN_SEGMENT, NUM_SEGMENTS_QUERIED_PER_HOST,
+        CONSUMING_MEMORY_PER_HOST, TOTAL_MEMORY_USED_PER_HOST)) {
+      Map<String, String> matrix = recommendations.get(matrixKey);
+      assertRealtimeProvisioningRecommendation(matrix);
+      for (String cell : getMatrixCells(matrix)) {
+        assertNotEquals(cell, MemoryEstimator.NOT_APPLICABLE, matrixKey);
       }
     }
-    assertTrue(sawNumericCell, "Expected at least one non-NA total-memory cell for high ingestion rate");
+    List<String> totalMemoryCells = getMatrixCells(recommendations.get(TOTAL_MEMORY_USED_PER_HOST));
+    assertTrue(totalMemoryCells.stream().anyMatch(cell -> cell.endsWith(MemoryEstimator.OVER_HOST_MEMORY_MARKER)),
+        "Expected at least one over-limit total-memory cell: " + totalMemoryCells);
+
     Map<String, String> warnings = recommendations.get(WARNINGS);
     assertNotNull(warnings, "High ingestion rate should produce WARNINGS");
-    assertFalse(warnings.isEmpty());
+    List<String> expectedKeys = new ArrayList<>();
+    for (int i = 1; i <= warnings.size(); i++) {
+      expectedKeys.add(String.valueOf(i));
+    }
+    assertEquals(new ArrayList<>(warnings.keySet()), expectedKeys);
+    assertTrue(warnings.values().stream().anyMatch(warning -> warning.contains("exceeds max usable host memory")),
+        warnings.toString());
+  }
+
+  @Test
+  void testRealtimeProvisioningRuleOmitsWarningsWhenNoneApply()
+      throws Exception {
+    // Low ingestion rate, 72h retention and 60G hosts: nothing to report, so there is no WARNINGS entry.
+    ConfigManager output = runRecommenderDriver("recommenderInput/RealtimeProvisioningInput_timeColumn.json");
+    Map<String, Map<String, String>> recommendations = output.getRealtimeProvisioningRecommendations();
+    assertNotNull(recommendations.get(TOTAL_MEMORY_USED_PER_HOST));
+    assertFalse(recommendations.containsKey(WARNINGS), String.valueOf(recommendations.get(WARNINGS)));
   }
 
   @Test
@@ -559,5 +570,19 @@ public class TestConfigEngine {
     String numHostsRow = matrix.get("numHosts -   ");
     String[] numHosts = numHostsRow.replaceAll("\\s+", ",").split(",");
     assertEquals(numHosts, new String[]{"3", "6", "9", "12", "15", "18", "21"});
+  }
+
+  /// Returns every cell of the numHours rows; each row must have one cell per numHosts value.
+  private static List<String> getMatrixCells(Map<String, String> matrix) {
+    int numHosts = matrix.get("numHosts -   ").trim().split("\\s+").length;
+    List<String> cells = new ArrayList<>();
+    for (Map.Entry<String, String> entry : matrix.entrySet()) {
+      if (entry.getKey().startsWith("numHours")) {
+        String[] rowCells = entry.getValue().trim().split("\\s+");
+        assertEquals(rowCells.length, numHosts, entry.getKey());
+        cells.addAll(Arrays.asList(rowCells));
+      }
+    }
+    return cells;
   }
 }

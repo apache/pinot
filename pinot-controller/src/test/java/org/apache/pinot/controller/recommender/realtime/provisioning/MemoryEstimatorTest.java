@@ -127,16 +127,24 @@ public class MemoryEstimatorTest {
       long limitBetweenActiveAndMapped = active + (mapped - active) / 2;
       MemoryEstimator mappedOnly = estimateMemory(fixtureDir, sample, schema, tableConfig, limitBetweenActiveAndMapped);
       assertEquals(mappedOnly.getWarnings(), baseline.getWarnings(), "Mapped memory alone should not warn");
+      assertEquals(mappedOnly.getActiveMemoryPerHost()[0], memory[0], "Mapped memory alone should not mark cells");
 
       MemoryEstimator overLimit = estimateMemory(fixtureDir, sample, schema, tableConfig, 1);
-      assertEquals(overLimit.getActiveMemoryPerHost()[0], memory[0]);
+      String[] markedRow = new String[memory[0].length];
+      for (int j = 0; j < markedRow.length; j++) {
+        markedRow[j] = memory[0][j].replace("/", MemoryEstimator.OVER_HOST_MEMORY_MARKER + "/");
+      }
+      assertEquals(overLimit.getActiveMemoryPerHost()[0], markedRow);
       assertEquals(overLimit.getOptimalSegmentSize()[0], baseline.getOptimalSegmentSize()[0]);
       assertEquals(overLimit.getConsumingMemoryPerHost()[0], baseline.getConsumingMemoryPerHost()[0]);
       assertEquals(overLimit.getNumRowsInSegment()[0], baseline.getNumRowsInSegment()[0]);
       assertEquals(overLimit.getNumSegmentsQueriedPerHost()[0], baseline.getNumSegmentsQueriedPerHost()[0]);
       assertEquals(overLimit.getActiveMemoryPerHost()[1], memory[1]);
       assertEquals(overLimit.getWarnings().size(), 2);
-      assertTrue(overLimit.getWarnings().get(0).contains("at numHours=1,numHosts=1) exceeds max usable host memory"));
+      String memoryWarning = overLimit.getWarnings().get(0);
+      assertTrue(memoryWarning.contains("exceeds max usable host memory (1B) for 2 of 2 host/hour combinations"),
+          memoryWarning);
+      assertTrue(memoryWarning.contains("at numHours=1,numHosts=1)"), memoryWarning);
       assertEquals(overLimit.getWarnings().get(1), baseline.getWarnings().get(0));
     } finally {
       FileUtils.deleteDirectory(fixtureDir);

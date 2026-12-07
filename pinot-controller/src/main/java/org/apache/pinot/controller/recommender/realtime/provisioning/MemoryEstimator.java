@@ -72,6 +72,9 @@ import org.slf4j.LoggerFactory;
 public class MemoryEstimator {
 
   public static final String NOT_APPLICABLE = "NA";
+  /// Appended to the active memory of a cell whose active memory per host exceeds the max usable host memory,
+  /// e.g. `151.2G*/1.23T`. The estimate itself is still shown.
+  public static final String OVER_HOST_MEMORY_MARKER = "*";
   private static final String STATS_FILE_NAME = "stats.ser";
   private static final String STATS_FILE_COPY_NAME = "stats.copy.ser";
 
@@ -296,11 +299,14 @@ public class MemoryEstimator {
           long mappedMemoryPerHost = totalMemoryForConsumingSegmentsPerHost + (numCompletedSegmentsPerPartition
               * totalConsumingPartitionsPerHost * completedSegmentSizeBytes);
 
-          // Always surface computed values (including when over max usable host memory) so callers can
-          // display them with warnings instead of opaque "NA" cells. Combinations where
-          // numHoursToConsume > retentionHours remain NA (skipped above).
-          _activeMemoryPerHost[i][j] =
-              DataSizeUtils.fromBytes(activeMemoryPerHostBytes) + "/" + DataSizeUtils.fromBytes(mappedMemoryPerHost);
+          // Always surface computed values so callers can display them with warnings instead of opaque "NA"
+          // cells. Active memory over max usable host memory is marked with OVER_HOST_MEMORY_MARKER.
+          // Combinations where numHoursToConsume > retentionHours remain NA (skipped above).
+          String activeMemoryPerHost = DataSizeUtils.fromBytes(activeMemoryPerHostBytes);
+          if (activeMemoryPerHostBytes > _maxUsableHostMemory) {
+            activeMemoryPerHost += OVER_HOST_MEMORY_MARKER;
+          }
+          _activeMemoryPerHost[i][j] = activeMemoryPerHost + "/" + DataSizeUtils.fromBytes(mappedMemoryPerHost);
           _consumingMemoryPerHost[i][j] = DataSizeUtils.fromBytes(totalMemoryForConsumingSegmentsPerHost);
           _optimalSegmentSize[i][j] = DataSizeUtils.fromBytes(completedSegmentSizeBytes);
           _numRowsInSegment[i][j] = String.valueOf(totalDocs);

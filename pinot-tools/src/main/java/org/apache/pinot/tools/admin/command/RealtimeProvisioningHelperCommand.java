@@ -25,7 +25,6 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.Arrays;
-import java.util.List;
 import java.util.concurrent.TimeUnit;
 import org.apache.commons.io.IOUtils;
 import org.apache.commons.lang3.StringUtils;
@@ -299,12 +298,8 @@ public class RealtimeProvisioningHelperCommand extends AbstractBaseAdminCommand 
     LOGGER.info("\nTotal number of segments queried per host (for all partitions)");
     displayResults(memoryEstimator.getNumSegmentsQueriedPerHost(), numHosts, numHours);
 
-    List<String> warnings = memoryEstimator.getWarnings();
-    String warningsDisplay = RealtimeProvisioningWarnings.formatForDisplay(warnings);
-    if (!warningsDisplay.isEmpty()) {
-      System.out.print(warningsDisplay);
-      LOGGER.warn("Realtime provisioning sanity checks produced {} warning(s)", warnings.size());
-    }
+    // Prints nothing when there are no warnings.
+    System.out.print(RealtimeProvisioningWarnings.formatForDisplay(memoryEstimator.getWarnings()));
     return true;
   }
 

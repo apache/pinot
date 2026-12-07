@@ -59,7 +59,7 @@ public class RealtimeProvisioningWarningsTest {
     assertTrue(warnings.get(0).contains(segmentSize + " bytes at numHours=2,numHosts=3"), warnings.toString());
     assertTrue(warnings.get(0).contains("threshold " + segmentLimit + " bytes"), warnings.toString());
     assertTrue(warnings.get(1).contains(activeMemory + " bytes at numHours=2,numHosts=3"), warnings.toString());
-    assertTrue(warnings.get(1).contains("exceeds max usable host memory (" + MAX_HOST_MEMORY + " bytes)"),
+    assertTrue(warnings.get(1).contains("exceeds max usable host memory (" + MAX_HOST_MEMORY + " bytes) for 1 of 1 "),
         warnings.toString());
     assertTrue(warnings.get(2).contains("5001 at numHours=2,numHosts=3"), warnings.toString());
   }
@@ -78,6 +78,10 @@ public class RealtimeProvisioningWarningsTest {
     assertEquals(warnings.size(), 4);
     assertTrue(warnings.get(0).contains("5G at numHours=2,numHosts=6"), warnings.toString());
     assertTrue(warnings.get(1).contains("60G at numHours=2,numHosts=6"), warnings.toString());
+    // 50G and 60G are over the 48G limit, 40G and 30G are not; the NA row is not counted.
+    assertTrue(warnings.get(1).contains("for 2 of 4 host/hour combinations"), warnings.toString());
+    assertTrue(warnings.get(1).contains("marked " + MemoryEstimator.OVER_HOST_MEMORY_MARKER + " in the memory"),
+        warnings.toString());
     assertTrue(warnings.get(2).contains("9000 at numHours=4,numHosts=3"), warnings.toString());
     assertTrue(warnings.get(3).contains("NA because numHoursToConsume exceeds the retention hours"),
         warnings.toString());
@@ -86,7 +90,9 @@ public class RealtimeProvisioningWarningsTest {
     for (int i = 0; i < warnings.size(); i++) {
       assertTrue(display.contains((i + 1) + ") " + warnings.get(i)), display);
     }
+    // The docs link comes from the messages themselves; there is no separate footer after the last warning.
     assertTrue(display.contains(RealtimeProvisioningWarnings.REALTIME_TUNING_DOCS_URL), display);
+    assertTrue(display.endsWith(warnings.get(warnings.size() - 1) + "\n"), display);
   }
 
   @Test
