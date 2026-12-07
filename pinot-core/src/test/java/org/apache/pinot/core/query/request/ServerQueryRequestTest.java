@@ -19,21 +19,61 @@
 package org.apache.pinot.core.query.request;
 
 import java.util.List;
+import java.util.Map;
 import javax.annotation.Nullable;
 import org.apache.pinot.common.metrics.ServerMetrics;
+import org.apache.pinot.common.proto.Server.ServerRequest;
 import org.apache.pinot.common.request.InstanceRequest;
 import org.apache.pinot.common.request.TableSegmentsInfo;
+import org.apache.pinot.common.request.context.ExpressionContext;
+import org.apache.pinot.common.request.context.RequestContextUtils;
+import org.apache.pinot.common.utils.grpc.ServerGrpcRequestBuilder;
+import org.apache.pinot.core.operator.transform.function.GroovyTransformFunction;
+import org.apache.pinot.core.operator.transform.function.TransformFunctionFactory;
+import org.apache.pinot.core.query.request.context.QueryContext;
+import org.apache.pinot.spi.exception.BadQueryRequestException;
 import org.apache.pinot.sql.parsers.CalciteSqlCompiler;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 
-/// Tests how a request answers whether it has segments to read, which depends on which of its two mutually
-/// exclusive segment representations is populated.
+/// Tests server request decoding, including segment selection and the policy applied to query transforms.
 public class ServerQueryRequestTest {
+
+  private static final String GROOVY_EXPRESSION =
+      "groovy('{\"returnType\":\"INT\",\"isSingleValue\":true}', '1 + 2')";
+
+  @Test
+  public void shouldRestrictGroovyForBothGrpcPayloadTypes()
+      throws Exception {
+    String sql = "SELECT 1 FROM (SELECT 1 FROM tbl_OFFLINE) AS nestedTable";
+    ServerGrpcRequestBuilder builder = new ServerGrpcRequestBuilder().setSegments(List.of("segment1"))
+        .setBrokerId("broker");
+    ServerRequest sqlRequest = builder.setSql(sql).build();
+    ServerRequest serializedRequest = builder.setBrokerRequest(CalciteSqlCompiler.compileToBrokerRequest(sql)).build();
+    ExpressionContext script = RequestContextUtils.getExpression(GROOVY_EXPRESSION);
+    ExpressionContext array = RequestContextUtils.getExpression("arrayValueConstructor(1, 2)");
+    for (ServerRequest request : List.of(sqlRequest, serializedRequest)) {
+      QueryContext context = new ServerQueryRequest(request, ServerMetrics.get()).getQueryContext();
+      for (QueryContext query : List.of(context, context.getSubquery())) {
+        BadQueryRequestException error = expectThrows(BadQueryRequestException.class,
+            () -> TransformFunctionFactory.get(script, Map.of(), query));
+        assertTrue(error.getMessage().contains("Groovy is disabled for server gRPC queries"), error.getMessage());
+        assertFalse(TransformFunctionFactory.get(array, Map.of(), query).getResultMetadata().isSingleValue());
+      }
+    }
+  }
+
+  @Test
+  public void shouldPreserveGroovyForNettyInstanceRequests() {
+    QueryContext context = request(List.of("segment1"), null).getQueryContext();
+    ExpressionContext script = RequestContextUtils.getExpression(GROOVY_EXPRESSION);
+    assertTrue(TransformFunctionFactory.get(script, Map.of(), context) instanceof GroovyTransformFunction);
+  }
 
   @Test
   public void shouldHaveSegmentsWhenTheFlatListIsPopulated() {
