@@ -646,8 +646,7 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
       if (rowFilters.isEmpty()) {
         continue;
       }
-      String combinedFilters =
-          rowFilters.stream().map(filter -> "( " + filter + " )").collect(Collectors.joining(" AND "));
+      String combinedFilters = RlsUtils.combineRowFilters(rowFilters.stream());
       try {
         RlsFiltersRewriter.compileRowFilter(combinedFilters);
       } catch (RuntimeException e) {

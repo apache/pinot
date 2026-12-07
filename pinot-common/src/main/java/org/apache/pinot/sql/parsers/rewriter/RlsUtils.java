@@ -19,7 +19,9 @@
 package org.apache.pinot.sql.parsers.rewriter;
 
 import java.util.Map;
+import java.util.StringJoiner;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import org.apache.logging.log4j.util.Strings;
 import org.apache.pinot.spi.utils.CommonConstants;
 
@@ -31,6 +33,13 @@ public class RlsUtils {
   public static final String LOGICAL_TABLE_RLS_DISABLE_GROOVY_KEY = CommonConstants.RLS_FILTERS + ".disableGroovy";
 
   private RlsUtils() {
+  }
+
+  /// Combines row filters with AND, preserving the precedence of each predicate.
+  public static String combineRowFilters(Stream<String> filters) {
+    StringJoiner combined = new StringJoiner(" ) AND ( ", "( ", " )").setEmptyValue("");
+    filters.forEachOrdered(combined::add);
+    return combined.toString();
   }
 
   public static String buildRlsFilterKey(String tableName) {
