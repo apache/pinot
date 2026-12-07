@@ -29,6 +29,8 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.regex.Pattern;
+import javax.annotation.Nullable;
 import org.apache.pinot.common.cursors.AbstractResponseStore;
 import org.apache.pinot.common.metrics.BrokerMetrics;
 import org.apache.pinot.common.response.BrokerResponse;
@@ -57,6 +59,8 @@ public class FsResponseStore extends AbstractResponseStore {
   private static final String RESULT_TABLE_FILE_NAME_FORMAT = "resultTable.%s";
   private static final String RESPONSE_FILE_NAME_FORMAT = "response.%s";
   private static final String URI_SEPARATOR = "/";
+  // Some filesystems strip trailing dots when resolving a path component.
+  private static final Pattern REQUEST_ID_PATTERN = Pattern.compile("[A-Za-z0-9_.-]*[A-Za-z0-9_-]");
 
   public static final String TEMP_DIR = "temp.dir";
   public static final String DATA_DIR = "data.dir";
@@ -76,6 +80,15 @@ public class FsResponseStore extends AbstractResponseStore {
     String newPath =
         baseUri.getPath().endsWith(URI_SEPARATOR) ? baseUri.getPath() + path : baseUri.getPath() + URI_SEPARATOR + path;
     return new URI(baseUri.getScheme(), baseUri.getHost(), newPath, null);
+  }
+
+  @Nullable
+  private URI resolveResponseDirectory(@Nullable String requestId)
+      throws URISyntaxException {
+    if (requestId == null || !REQUEST_ID_PATTERN.matcher(requestId).matches()) {
+      return null;
+    }
+    return combinePath(_dataDir, requestId);
   }
 
   @Override
@@ -111,8 +124,11 @@ public class FsResponseStore extends AbstractResponseStore {
   @Override
   public boolean exists(String requestId)
       throws Exception {
+    URI queryDir = resolveResponseDirectory(requestId);
+    if (queryDir == null) {
+      return false;
+    }
     PinotFS pinotFS = PinotFSFactory.create(_dataDir.getScheme());
-    URI queryDir = combinePath(_dataDir, requestId);
     return pinotFS.exists(queryDir);
   }
 
@@ -156,8 +172,11 @@ public class FsResponseStore extends AbstractResponseStore {
   @Override
   protected boolean deleteResponseImpl(String requestId)
       throws Exception {
+    URI queryDir = resolveResponseDirectory(requestId);
+    if (queryDir == null) {
+      return false;
+    }
     PinotFS pinotFS = PinotFSFactory.create(_dataDir.getScheme());
-    URI queryDir = combinePath(_dataDir, requestId);
     try {
       pinotFS.delete(queryDir, true);
       return true;
