@@ -34,6 +34,7 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.common.segment.generation.SegmentGenerationUtils;
 import org.apache.pinot.common.utils.TarCompressionUtils;
@@ -139,10 +140,13 @@ public class SegmentGenerationJobUtils implements Serializable {
   /// move, so direct callers of this overload cannot exceed the cap that
   /// [#getStagingCopyParallelism] enforces.
   ///
-  /// On partial failure, remaining in-flight moves are allowed to finish, then an [IOException] is thrown
-  /// with any additional failures attached as suppressed exceptions. On interruption, all outstanding
-  /// moves are cancelled, moves already in progress are awaited, the interrupt status is restored, and an
-  /// [IOException] is thrown. This method never returns while a worker is still inside [PinotFS#move].
+  /// Failure handling depends on the effective parallelism. With an effective parallelism of 1, files are moved
+  /// one at a time on the calling thread and the first failure is thrown immediately, so the remaining files are
+  /// not moved. With more than one worker, a failure does not cancel the other moves: every submitted move runs to
+  /// completion, then the first failure (in listing order) is thrown as an [IOException] with any further failures
+  /// attached as suppressed exceptions. On interruption, all outstanding moves are cancelled, moves already in
+  /// progress are awaited, the interrupt status is restored, and an [IOException] is thrown. This method never
+  /// returns while a worker is still inside [PinotFS#move].
   ///
   /// @param fs filesystem used for both source and destination (must be safe for concurrent move of
   ///     distinct paths)
@@ -169,8 +173,9 @@ public class SegmentGenerationJobUtils implements Serializable {
       return;
     }
 
+    AtomicInteger threadIndex = new AtomicInteger();
     ExecutorService executor = Executors.newFixedThreadPool(effectiveParallelism, r -> {
-      Thread t = new Thread(r, "pinot-staging-copy");
+      Thread t = new Thread(r, "pinot-staging-copy-" + threadIndex.getAndIncrement());
       t.setDaemon(true);
       return t;
     });
@@ -213,8 +218,8 @@ public class SegmentGenerationJobUtils implements Serializable {
       }
     } finally {
       executor.shutdownNow();
-      // Callers delete the staging dir once this returns, so an interrupted move must not still be running.
-      // ponytail: unbounded wait; a hung move hangs the job rather than racing the runners' staging cleanup
+      // Callers delete the staging dir once this returns, so no worker may still be inside PinotFS.move. The wait is
+      // unbounded on purpose: a hung move hangs the job instead of racing the runners' staging cleanup.
       Uninterruptibles.awaitTerminationUninterruptibly(executor);
     }
   }
