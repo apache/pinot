@@ -19,6 +19,7 @@
 package org.apache.pinot.broker.api;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import org.apache.pinot.common.request.BrokerRequest;
 import org.apache.pinot.core.auth.FineGrainedAccessControl;
@@ -117,16 +118,25 @@ public interface AccessControl extends FineGrainedAccessControl {
   /// Authorizes the physical OFFLINE tables read by the single-stage `LOOKUP` function.
   default TableAuthorizationResult authorizeLookupTables(RequesterIdentity requesterIdentity,
       Set<String> offlineTableNames) {
-    return authorize(requesterIdentity, offlineTableNames);
+    return authorizePhysicalTables(requesterIdentity, offlineTableNames);
+  }
+
+  /// Authorizes the exact physical sources selected by a broker on behalf of the caller.
+  default TableAuthorizationResult authorizePhysicalTables(RequesterIdentity requesterIdentity, Set<String> tables) {
+    return authorize(requesterIdentity, tables);
   }
 
   /// Returns whether a row-level filter applies to the physical OFFLINE target of an authorized `LOOKUP`.
   default boolean hasLookupTableRowFilters(RequesterIdentity requesterIdentity, String offlineTableName) {
-    String rawTableName = TableNameBuilder.extractRawTableName(offlineTableName);
-    return getRowColFilters(requesterIdentity, offlineTableName).getRLSFilters()
-        .filter(filters -> !filters.isEmpty()).isPresent()
-        || getRowColFilters(requesterIdentity, rawTableName).getRLSFilters()
-            .filter(filters -> !filters.isEmpty()).isPresent();
+    return hasPhysicalTableRowFilters(requesterIdentity, offlineTableName);
+  }
+
+  /// Checks both names of a routed physical source. An unreadable policy also requires enforcement.
+  default boolean hasPhysicalTableRowFilters(RequesterIdentity requesterIdentity, String tableName) {
+    String rawTableName = TableNameBuilder.extractRawTableName(tableName);
+    return !getRowFiltersForLogicalScan(requesterIdentity, tableName).map(List::isEmpty).orElse(false)
+        || (!rawTableName.equals(tableName)
+            && !getRowFiltersForLogicalScan(requesterIdentity, rawTableName).map(List::isEmpty).orElse(false));
   }
 
   /// Returns RLS/CLS filters for a particular table. By default, there are no RLS/CLS filters on any table.
@@ -135,6 +145,14 @@ public interface AccessControl extends FineGrainedAccessControl {
   /// @return [TableRowColAccessResult] with the result of the access control check
   default TableRowColAccessResult getRowColFilters(RequesterIdentity requesterIdentity, String table) {
     return TableRowColAccessResultImpl.unrestricted();
+  }
+
+  /// Looks up row filters for one exact name after the logical scan's sources have been authorized.
+  /// An empty list means there is no policy at that name. An empty [Optional] means a policy is configured
+  /// but cannot be read, so the caller must reject the scan. Lookup failures must also reject the scan.
+  /// Providers whose filter lookup hides policies for ungranted names must override this method.
+  default Optional<List<String>> getRowFiltersForLogicalScan(RequesterIdentity requesterIdentity, String exactName) {
+    return Optional.of(getRowColFilters(requesterIdentity, exactName).getRLSFilters().orElse(List.of()));
   }
 
   /// Checks for row filters on a table the caller has already been authorized to access. For a typed table, also

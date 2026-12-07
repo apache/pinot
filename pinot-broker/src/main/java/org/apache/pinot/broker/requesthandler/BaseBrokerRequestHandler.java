@@ -253,12 +253,24 @@ public abstract class BaseBrokerRequestHandler implements BrokerRequestHandler {
 
   protected TableAuthorizationResult hasTableAccess(RequesterIdentity requesterIdentity, Set<String> tableNames,
       RequestContext requestContext, HttpHeaders httpHeaders, boolean lookupTables) {
+    return hasTableAccess(requesterIdentity, tableNames, requestContext, httpHeaders,
+        lookupTables ? TableAccessType.LOOKUP : TableAccessType.QUERY);
+  }
+
+  protected enum TableAccessType {
+    QUERY, LOOKUP, PHYSICAL
+  }
+
+  protected TableAuthorizationResult hasTableAccess(RequesterIdentity requesterIdentity, Set<String> tableNames,
+      RequestContext requestContext, HttpHeaders httpHeaders, TableAccessType type) {
     final long startTimeNs = System.nanoTime();
     AccessControl accessControl = _accessControlFactory.create();
 
-    TableAuthorizationResult tableAuthorizationResult = lookupTables
-        ? accessControl.authorizeLookupTables(requesterIdentity, tableNames)
-        : accessControl.authorize(requesterIdentity, tableNames);
+    TableAuthorizationResult tableAuthorizationResult = switch (type) {
+      case QUERY -> accessControl.authorize(requesterIdentity, tableNames);
+      case LOOKUP -> accessControl.authorizeLookupTables(requesterIdentity, tableNames);
+      case PHYSICAL -> accessControl.authorizePhysicalTables(requesterIdentity, tableNames);
+    };
 
     Set<String> failedTables = tableNames.stream()
         .filter(table -> !accessControl.hasAccess(httpHeaders, TargetType.TABLE, table, Actions.Table.QUERY))

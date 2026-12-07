@@ -24,6 +24,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import javax.ws.rs.WebApplicationException;
 import org.apache.pinot.broker.api.AccessControl;
@@ -54,6 +55,7 @@ public class BasicAuthAccessControlTest {
     Map<String, Object> config = new HashMap<>();
     config.put("principals", "admin,user,excluder,typedDeleter");
     config.put("principals.admin.password", "verysecret");
+    config.put("principals.admin.logicalOrders.rls", "visible = true");
     config.put("principals.user.password", "secret");
     config.put("principals.user.tables", "lessImportantStuff,lesserImportantStuff,leastImportantStuff");
     config.put("principals.user.lessImportantStuff_OFFLINE.rls", "true");
@@ -62,6 +64,8 @@ public class BasicAuthAccessControlTest {
     config.put("principals.typedDeleter.password", "typedsecret");
     config.put("principals.typedDeleter.tables", "lessImportantStuff_OFFLINE");
     config.put("principals.typedDeleter.lessImportantStuff.rls", "true");
+    config.put("principals.typedDeleter.lessImportantStuff_OFFLINE.rls", "visible = true");
+    config.put("principals.typedDeleter.logicalOrders.rls", "visible = true");
 
     _tableNames = new HashSet<>();
     _tableNames.add("lessImportantStuff");
@@ -230,5 +234,29 @@ public class BasicAuthAccessControlTest {
     Assert.assertEquals(_accessControl.authorizeLookupTables(identity, lookupTables).getFailedTables(),
         Set.of("billing_OFFLINE", "internal_OFFLINE"));
     Assert.assertFalse(_accessControl.hasLookupTableRowFilters(identity, table));
+  }
+
+  @Test
+  public void testLogicalScanPolicyLookupDistinguishesUnreadableFromMissing() {
+    HttpRequesterIdentity identity = new HttpRequesterIdentity();
+    Multimap<String, String> headers = ArrayListMultimap.create();
+    identity.setHttpHeaders(headers);
+
+    String source = "lessImportantStuff_OFFLINE";
+    headers.put(HEADER_AUTHORIZATION, TOKEN_TYPED_DELETER);
+    Assert.assertTrue(_accessControl.authorizePhysicalTables(identity, Set.of(source)).hasAccess());
+    Assert.assertEquals(_accessControl.getRowFiltersForLogicalScan(identity, source), Optional.of(List.of("visible = true")));
+    Assert.assertEquals(_accessControl.getRowFiltersForLogicalScan(identity, "lessImportantStuff"), Optional.empty());
+    Assert.assertEquals(_accessControl.getRowFiltersForLogicalScan(identity, "logicalOrders"), Optional.empty());
+    Assert.assertEquals(_accessControl.getRowFiltersForLogicalScan(identity, "unconfigured"), Optional.of(List.of()));
+
+    headers.replaceValues(HEADER_AUTHORIZATION, List.of(TOKEN_USER));
+    Assert.assertTrue(_accessControl.authorizePhysicalTables(identity, Set.of(source)).hasAccess());
+    Assert.assertEquals(_accessControl.getRowFiltersForLogicalScan(identity, source), Optional.empty());
+    Assert.assertTrue(_accessControl.hasPhysicalTableRowFilters(identity, source));
+
+    headers.replaceValues(HEADER_AUTHORIZATION, List.of(TOKEN_ADMIN));
+    Assert.assertTrue(_accessControl.authorize(identity, Set.of("logicalOrders")).hasAccess());
+    Assert.assertEquals(_accessControl.getRowFiltersForLogicalScan(identity, "logicalOrders"), Optional.empty());
   }
 }

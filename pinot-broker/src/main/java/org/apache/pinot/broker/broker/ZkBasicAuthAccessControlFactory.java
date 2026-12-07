@@ -20,10 +20,9 @@ package org.apache.pinot.broker.broker;
 
 import java.util.Collection;
 import java.util.HashSet;
-import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.stream.Collectors;
+import java.util.function.BiPredicate;
 import javax.ws.rs.NotAuthorizedException;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.helix.store.zk.ZkHelixPropertyStore;
@@ -39,6 +38,7 @@ import org.apache.pinot.core.auth.ZkBasicAuthPrincipal;
 import org.apache.pinot.spi.auth.AuthorizationResult;
 import org.apache.pinot.spi.auth.TableAuthorizationResult;
 import org.apache.pinot.spi.auth.broker.RequesterIdentity;
+import org.apache.pinot.spi.config.user.UserConfig;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 
@@ -69,7 +69,6 @@ public class ZkBasicAuthAccessControlFactory extends AccessControlFactory {
 
   /// Access Control using header-based basic http authentication
   private static class BasicAuthAccessControl implements AccessControl {
-    private Map<String, ZkBasicAuthPrincipal> _name2principal;
     private final AccessControlUserCache _userCache;
 
     public BasicAuthAccessControl(AccessControlUserCache userCache) {
@@ -93,6 +92,17 @@ public class ZkBasicAuthAccessControlFactory extends AccessControlFactory {
 
     @Override
     public TableAuthorizationResult authorize(RequesterIdentity requesterIdentity, Set<String> tables) {
+      return authorizeTables(requesterIdentity, tables,
+          (principal, table) -> principal.hasTable(TableNameBuilder.extractRawTableName(table)));
+    }
+
+    @Override
+    public TableAuthorizationResult authorizePhysicalTables(RequesterIdentity requesterIdentity, Set<String> tables) {
+      return authorizeTables(requesterIdentity, tables, BasicAuthPrincipal::hasPhysicalTable);
+    }
+
+    private TableAuthorizationResult authorizeTables(RequesterIdentity requesterIdentity, Set<String> tables,
+        BiPredicate<BasicAuthPrincipal, String> hasTableAccess) {
       Optional<ZkBasicAuthPrincipal> principalOpt = getPrincipalAuth(requesterIdentity);
       if (!principalOpt.isPresent()) {
         throw new NotAuthorizedException("Basic");
@@ -104,7 +114,7 @@ public class ZkBasicAuthAccessControlFactory extends AccessControlFactory {
       ZkBasicAuthPrincipal principal = principalOpt.get();
       Set<String> failedTables = new HashSet<>();
       for (String table : tables) {
-        if (!principal.hasTable(TableNameBuilder.extractRawTableName(table))) {
+        if (!hasTableAccess.test(principal, table)) {
           failedTables.add(table);
         }
       }
@@ -120,10 +130,6 @@ public class ZkBasicAuthAccessControlFactory extends AccessControlFactory {
         return Optional.empty();
       }
 
-      Map<String, ZkBasicAuthPrincipal> name2principal =
-          BasicAuthPrincipalUtils.extractBasicAuthPrincipals(_userCache.getAllBrokerUserConfig()).stream()
-              .collect(Collectors.toMap(BasicAuthPrincipal::getName, p -> p));
-
       for (String token : tokens) {
         String username = BasicAuthTokenUtils.extractUsername(token);
         String password = BasicAuthTokenUtils.extractPassword(token);
@@ -132,12 +138,14 @@ public class ZkBasicAuthAccessControlFactory extends AccessControlFactory {
           continue;
         }
 
-        ZkBasicAuthPrincipal principal = name2principal.get(username);
-        if (principal == null) {
+        UserConfig userConfig = _userCache.getBrokerUserConfigForUsername(username);
+        if (userConfig == null) {
           continue;
         }
 
-        if (passwordMatches(principal, password)) {
+        ZkBasicAuthPrincipal principal = BasicAuthPrincipalUtils.extractBasicAuthPrincipal(userConfig);
+        // A user config can change while credentials are being verified.
+        if (passwordMatches(principal, password) && _userCache.getBrokerUserConfigForUsername(username) == userConfig) {
           return Optional.of(principal);
         }
       }
