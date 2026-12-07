@@ -33,9 +33,11 @@ import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.common.request.Expression;
 import org.apache.pinot.common.request.PinotQuery;
+import org.apache.pinot.common.request.context.FilterContext;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
 import org.apache.pinot.core.common.BlockDocIdSet;
 import org.apache.pinot.core.common.Operator;
+import org.apache.pinot.core.operator.blocks.results.GroupByResultsBlock;
 import org.apache.pinot.core.operator.blocks.results.SelectionResultsBlock;
 import org.apache.pinot.core.operator.dociditerators.RestrictedScanDocIdIterator;
 import org.apache.pinot.core.operator.docidsets.AndRestrictionPushdown;
@@ -43,10 +45,13 @@ import org.apache.pinot.core.operator.filter.BaseFilterOperator;
 import org.apache.pinot.core.operator.filter.EmptyFilterOperator;
 import org.apache.pinot.core.operator.filter.RowLevelSecurityFilterOperator;
 import org.apache.pinot.core.plan.FilterPlanNode;
+import org.apache.pinot.core.plan.GroupByPlanNode;
 import org.apache.pinot.core.plan.Plan;
 import org.apache.pinot.core.plan.SelectionPlanNode;
 import org.apache.pinot.core.plan.maker.InstancePlanMakerImplV2;
 import org.apache.pinot.core.plan.maker.PlanMaker;
+import org.apache.pinot.core.query.aggregation.groupby.AggregationGroupByResult;
+import org.apache.pinot.core.query.aggregation.groupby.GroupKeyGenerator;
 import org.apache.pinot.core.query.optimizer.QueryOptimizer;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
@@ -655,6 +660,37 @@ public class RowLevelSecurityScanQueriesTest extends BaseQueriesTest {
     assertEquals(groups.size(), 1);
     assertEquals(groups.get(0)[0], "A");
     assertTrue(groupBy.getNumDocsScanned() < NUM_ROWS / 2, "The star-tree must answer the group-by");
+  }
+
+  @Test
+  public void testLogicalTableStarTreeRequiresMatchingPolicy() {
+    Schema logicalSchema = new Schema.SchemaBuilder().setSchemaName("logicalTable")
+        .addSingleValueDimension("tenant", DataType.STRING).addSingleValueDimension("bucket", DataType.INT).build();
+    FilterContext policy = QueryContextConverterUtils.getQueryContext("SELECT * FROM testTable WHERE " + RLS_FILTER)
+        .getFilter();
+    for (String where : List.of(RLS_FILTER, "bucket < 2")) {
+      QueryContext queryContext = QueryContextConverterUtils.getQueryContext(
+          "SELECT tenant, COUNT(*) FROM logicalTable WHERE " + where + " GROUP BY tenant");
+      queryContext.setSchema(logicalSchema);
+      queryContext.setSegmentRowFilters(Map.of(_starTreeSegment, new QueryContext.SegmentRowFilter(policy, _schema)));
+      queryContext.setEndTimeMs(Long.MAX_VALUE);
+      boolean matchingWhere = where.equals(RLS_FILTER);
+      long expectedCount = matchingWhere ? NUM_ROWS / 2 : NUM_ROWS / 10;
+      try (QueryThreadContext ignored = QueryThreadContext.openForSseTest()) {
+        Operator<GroupByResultsBlock> operator =
+            new GroupByPlanNode(new SegmentContext(_starTreeSegment), queryContext).run();
+        AggregationGroupByResult groups = operator.nextBlock().getAggregationGroupByResult();
+        try {
+          assertEquals(groups.getNumGroups(), 1, where);
+          GroupKeyGenerator.GroupKey group = groups.getGroupKeyIterator().next();
+          assertEquals(group._keys[0], "A", where);
+          assertEquals(groups.getResultForGroupId(0, group._groupId), expectedCount, where);
+          assertEquals(operator.getExecutionStatistics().getNumDocsScanned(), matchingWhere ? 1 : expectedCount, where);
+        } finally {
+          groups.closeGroupKeyGenerator();
+        }
+      }
+    }
   }
 
   /// In a consuming segment, the inverted index on the RLS column grows after the plan read the number of

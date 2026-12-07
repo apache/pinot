@@ -1530,7 +1530,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     List<String> logicalFilters = getRowFiltersForLogicalScan(accessControl, requesterIdentity, logicalTableName);
     Map<String, String> policies = new HashMap<>();
     if (!logicalFilters.isEmpty()) {
-      policies.put(RlsUtils.LOGICAL_TABLE_RLS_FILTER_KEY, combineRowFilters(logicalFilters.stream(), disableGroovy));
+      policies.put(RlsUtils.LOGICAL_TABLE_RLS_FILTER_KEY, combineRowFilters(logicalFilters.stream()));
     }
     for (String physicalTableName : physicalTableNames) {
       List<String> typedFilters = getRowFiltersForLogicalScan(accessControl, requesterIdentity, physicalTableName);
@@ -1538,12 +1538,17 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       List<String> rawFilters = rawTableName.equals(physicalTableName)
           ? List.of() : getRowFiltersForLogicalScan(accessControl, requesterIdentity, rawTableName);
       if (!typedFilters.isEmpty() || !rawFilters.isEmpty()) {
-        String policy = combineRowFilters(Stream.concat(typedFilters.stream(), rawFilters.stream()), disableGroovy);
+        String policy = combineRowFilters(Stream.concat(typedFilters.stream(), rawFilters.stream()));
         policies.put(RlsUtils.buildRlsFilterKey(physicalTableName), policy);
       }
     }
     if (policies.isEmpty()) {
       return false;
+    }
+    // Equivalent policy text uses the same Groovy setting throughout the request. Validate it once, but keep
+    // the key of every table that requires it.
+    for (String policy : new HashSet<>(policies.values())) {
+      validateGroovyScript(RlsFiltersRewriter.compileRowFilter(policy), disableGroovy);
     }
     if (disableGroovy) {
       policies.put(RlsUtils.LOGICAL_TABLE_RLS_DISABLE_GROOVY_KEY, "true");
@@ -1563,10 +1568,8 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
         .orElseThrow(() -> new ForbiddenException("Cannot apply all row filters for the logical-table query"));
   }
 
-  private static String combineRowFilters(Stream<String> filters, boolean disableGroovy) {
-    String policy = filters.distinct().collect(Collectors.joining(" ) AND ( ", "( ", " )"));
-    validateGroovyScript(RlsFiltersRewriter.compileRowFilter(policy), disableGroovy);
-    return policy;
+  private static String combineRowFilters(Stream<String> filters) {
+    return filters.distinct().collect(Collectors.joining(" ) AND ( ", "( ", " )"));
   }
 
   private static boolean hasAuthorizedLogicalTableRoutes(LogicalTableRouteInfo routeInfo,

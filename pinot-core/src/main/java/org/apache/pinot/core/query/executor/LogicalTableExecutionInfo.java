@@ -103,7 +103,7 @@ public class LogicalTableExecutionInfo implements TableExecutionInfo {
     }
     String logicalPolicy = queryOptions.get(RlsUtils.LOGICAL_TABLE_RLS_FILTER_KEY);
     boolean disableLogicalGroovy = queryOptions.containsKey(RlsUtils.LOGICAL_TABLE_RLS_DISABLE_GROOVY_KEY);
-    Expression logicalFilter = null;
+    Map<String, Expression> parsedPolicies = new HashMap<>();
     Map<IndexSegment, SegmentRowFilter> rowFilters = new IdentityHashMap<>();
     for (SingleTableExecutionInfo tableExecutionInfo : _tableExecutionInfos) {
       TableDataManager tableDataManager = tableExecutionInfo.getTableDataManager();
@@ -120,13 +120,14 @@ public class LogicalTableExecutionInfo implements TableExecutionInfo {
         QueryConfig queryConfig = tableConfig.getQueryConfig();
         boolean disableGroovy =
             disableLogicalGroovy || (queryConfig != null && Boolean.TRUE.equals(queryConfig.getDisableGroovy()));
-        Expression expression = policy != null
-            ? compileBackingTableRowFilter(policy, tableConfig, schema, disableGroovy)
-            : null;
+        Expression expression = null;
+        if (policy != null) {
+          Expression parsedPolicy = parsedPolicies.computeIfAbsent(policy, RlsFiltersRewriter::compileRowFilter);
+          expression = optimizeBackingTableRowFilter(parsedPolicy, tableConfig, schema, disableGroovy);
+        }
         if (logicalPolicy != null) {
-          if (logicalFilter == null) {
-            logicalFilter = RlsFiltersRewriter.compileRowFilter(logicalPolicy);
-          }
+          Expression logicalFilter =
+              parsedPolicies.computeIfAbsent(logicalPolicy, RlsFiltersRewriter::compileRowFilter);
           if (disableGroovy) {
             RlsFiltersRewriter.rejectGroovyInRowFilter(logicalFilter);
           }
@@ -151,13 +152,13 @@ public class LogicalTableExecutionInfo implements TableExecutionInfo {
     }
   }
 
-  private static Expression compileBackingTableRowFilter(String policy, TableConfig tableConfig, Schema schema,
-      boolean disableGroovy) {
-    Expression expression = RlsFiltersRewriter.compileRowFilter(policy);
+  private static Expression optimizeBackingTableRowFilter(Expression parsedPolicy, TableConfig tableConfig,
+      Schema schema, boolean disableGroovy) {
     if (disableGroovy) {
-      RlsFiltersRewriter.rejectGroovyInRowFilter(expression);
+      RlsFiltersRewriter.rejectGroovyInRowFilter(parsedPolicy);
     }
-    expression = QUERY_OPTIMIZER.optimizeFilter(expression, schema);
+    // Optimization and table overrides can mutate the AST. Preserve the parsed policy for other backing tables.
+    Expression expression = QUERY_OPTIMIZER.optimizeFilter(parsedPolicy.deepCopy(), schema);
     Map<Expression, Expression> overrides = ServerQueryExecutorV1Impl.getRowFilterExpressionOverrideMap(tableConfig);
     if (overrides == null) {
       return expression;

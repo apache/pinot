@@ -83,13 +83,57 @@ public class SelectionQuerySegmentPrunerTest {
     List<IndexSegment> segments = List.of(getIndexSegment(0L, 4L, 10), getIndexSegment(5L, 9L, 10));
     FilterContext policy = QueryContextConverterUtils.getQueryContext(
         "SELECT * FROM testTable WHERE testColumn = 6").getFilter();
-    for (String orderBy : List.of("", " ORDER BY testColumn")) {
-      QueryContext query = QueryContextConverterUtils.getQueryContext("SELECT * FROM logicalTable" + orderBy
-          + " LIMIT 1");
+    for (String suffix : List.of(" LIMIT 1", " ORDER BY testColumn LIMIT 2", " ORDER BY testColumn LIMIT 1, 1")) {
+      QueryContext query = QueryContextConverterUtils.getQueryContext("SELECT * FROM logicalTable" + suffix);
       query.setSegmentRowFilters(Map.of(segments.get(0), new SegmentRowFilter(policy, SCHEMA)));
       assertFalse(_segmentPruner.isApplicableTo(query));
       assertSame(_segmentPruner.prune(segments, query), segments);
     }
+  }
+
+  @Test
+  public void testProtectedPhysicalTop1RequiresProofOfTheRowFilter() {
+    List<IndexSegment> segments = rangePartitionedSegments();
+    segments.forEach(this::useIntOrderBounds);
+    QueryContext query =
+        queryWithSchema("SELECT * FROM testTable WHERE testColumn >= 0 ORDER BY testColumn DESC LIMIT 1");
+    query.setRowFilter(query.getFilter());
+    assertTrue(_segmentPruner.isApplicableTo(query));
+    assertEquals(_segmentPruner.prune(segments, query), List.of(segments.getLast()));
+
+    // The unrestricted min/max still ranks these segments, but the high segment only partially matches the policy.
+    query = queryWithSchema("SELECT * FROM testTable WHERE testColumn >= 48 ORDER BY testColumn DESC LIMIT 1");
+    query.setRowFilter(query.getFilter());
+    assertSame(_segmentPruner.prune(segments, query), segments);
+  }
+
+  @Test
+  public void testProtectedLogicalTop1KeepsOverlappingRangesAndRequiresStableCounts() {
+    IndexSegment worse = getIndexSegment(0L, 9L, 10);
+    IndexSegment tied = getIndexSegment(10L, 20L, 10);
+    IndexSegment overlapping = getIndexSegment(15L, 25L, 10);
+    IndexSegment proving = getIndexSegment(20L, 29L, 10);
+    List<IndexSegment> segments = List.of(worse, tied, overlapping, proving);
+    FilterContext policy = queryWithSchema("SELECT * FROM testTable WHERE testColumn >= 20").getFilter();
+    Map<IndexSegment, SegmentRowFilter> policies = Map.of(proving, new SegmentRowFilter(policy, SCHEMA));
+
+    QueryContext query = queryWithSchema("SELECT * FROM logicalTable ORDER BY testColumn DESC LIMIT 1");
+    query.setSegmentRowFilters(policies);
+    assertTrue(_segmentPruner.isApplicableTo(query));
+    assertEquals(_segmentPruner.prune(segments, query), List.of(tied, overlapping, proving));
+
+    QueryContext where = queryWithSchema(
+        "SELECT * FROM logicalTable WHERE testColumn > 24 ORDER BY testColumn DESC LIMIT 1");
+    where.setSegmentRowFilters(policies);
+    assertFalse(_segmentPruner.isApplicableTo(where));
+    assertSame(_segmentPruner.prune(segments, where), segments);
+
+    useIntOrderBounds(tied);
+    assertSame(_segmentPruner.prune(segments, query), segments);
+
+    when(proving.hasDeletedDocIds()).thenReturn(true);
+    List<IndexSegment> maskedSegments = List.of(worse, proving);
+    assertSame(_segmentPruner.prune(maskedSegments, query), maskedSegments);
   }
 
   @Test
@@ -497,6 +541,15 @@ public class SelectionQuerySegmentPrunerTest {
     return queryContext;
   }
 
+  private void useIntOrderBounds(IndexSegment segment) {
+    DataSourceMetadata metadata = segment.getDataSource(ORDER_BY_COLUMN, SCHEMA).getDataSourceMetadata();
+    int min = ((Number) metadata.getMinValue()).intValue();
+    int max = ((Number) metadata.getMaxValue()).intValue();
+    when(metadata.getDataType()).thenReturn(FieldSpec.DataType.INT);
+    when(metadata.getMinValue()).thenReturn(min);
+    when(metadata.getMaxValue()).thenReturn(max);
+  }
+
   private IndexSegment getIndexSegment(@Nullable Long minValue, @Nullable Long maxValue, int totalDocs) {
     return getIndexSegment(minValue, maxValue, totalDocs, false);
   }
@@ -512,6 +565,7 @@ public class SelectionQuerySegmentPrunerTest {
       boolean upsert, @Nullable String filterMinValue, @Nullable String filterMaxValue) {
     IndexSegment indexSegment = mock(IndexSegment.class);
     when(indexSegment.getColumnNames()).thenReturn(ImmutableSet.of("foo", "testColumn"));
+    when(indexSegment.getPhysicalColumnNames()).thenReturn(ImmutableSet.of("foo", "testColumn"));
     DataSource dataSource = mock(DataSource.class);
     when(indexSegment.getDataSource(eq(ORDER_BY_COLUMN), any(Schema.class))).thenReturn(dataSource);
     DataSourceMetadata dataSourceMetadata = mock(DataSourceMetadata.class);
@@ -519,6 +573,8 @@ public class SelectionQuerySegmentPrunerTest {
     when(dataSourceMetadata.getMinValue()).thenReturn(minValue);
     when(dataSourceMetadata.getMaxValue()).thenReturn(maxValue);
     when(dataSourceMetadata.getDataType()).thenReturn(FieldSpec.DataType.LONG);
+    when(dataSourceMetadata.isSingleValue()).thenReturn(true);
+    when(dataSourceMetadata.getNumDocs()).thenReturn(totalDocs);
     DataSource filterDataSource = mock(DataSource.class);
     when(indexSegment.getDataSource(eq(FILTER_COLUMN), any(Schema.class))).thenReturn(filterDataSource);
     DataSourceMetadata filterMetadata = mock(DataSourceMetadata.class);

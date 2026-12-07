@@ -455,8 +455,8 @@ public class AggregationFunctionUtils {
     if (filterOperator.isResultEmpty()) {
       return null;
     }
-    return StarTreeUtils.createStarTreeBasedAggregationInfo(segmentContext.getIndexSegment(), queryContext,
-        aggregationFunctions, filter, predicateEvaluators);
+    return StarTreeUtils.createStarTreeBasedAggregationInfo(segmentContext, queryContext, aggregationFunctions, filter,
+        predicateEvaluators);
   }
 
   /// Builds [AggregationInfo] for aggregations without using star-tree index.

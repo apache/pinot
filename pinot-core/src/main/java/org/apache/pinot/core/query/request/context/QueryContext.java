@@ -301,6 +301,10 @@ public class QueryContext implements QueryScopedCache {
     return _rowFilter != null || !_segmentRowFilters.isEmpty();
   }
 
+  public boolean hasSegmentRowFilters() {
+    return !_segmentRowFilters.isEmpty();
+  }
+
   /// Sets the policies for a logical table before planning, keyed by acquired segment identity.
   public void setSegmentRowFilters(Map<IndexSegment, SegmentRowFilter> segmentRowFilters) {
     _segmentRowFilters = Collections.unmodifiableMap(segmentRowFilters);
@@ -599,8 +603,13 @@ public class QueryContext implements QueryScopedCache {
   }
 
   public boolean isSkipStarTree() {
-    // A star tree cannot enforce a per-segment policy that is absent from the shared WHERE clause.
-    return _skipStarTree || !_segmentRowFilters.isEmpty();
+    // Planners that do not verify segment policy coverage must skip star-tree.
+    return _skipStarTree || hasSegmentRowFilters();
+  }
+
+  /// Returns the requested skip setting for a planner that also verifies any segment policy.
+  public boolean isStarTreeDisabledByQueryOption() {
+    return _skipStarTree;
   }
 
   public void setSkipStarTree(boolean skipStarTree) {

@@ -266,14 +266,17 @@ public class LogicalTableExecutionInfoTest {
     for (int i = 0; i < tableNames.size(); i++) {
       String column = columns.get(i);
       TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(tableNames.get(i))
-          .setQueryConfig(new QueryConfig(null, null, null, Map.of("scopeKey", column), null, null)).build();
+          .setQueryConfig(new QueryConfig(null, null, null, Map.of("scopeKey", column, "sourceKey", column), null,
+              null)).build();
       String tableName = tableConfig.getTableName();
       Schema schema = new Schema.SchemaBuilder().setSchemaName(tableNames.get(i))
           .addSingleValueDimension(column, DataType.STRING)
+          .addSingleValueDimension("sourceKey", DataType.STRING)
           .addSingleValueDimension("scopeKey", DataType.STRING).build();
       boolean hasBackingPolicy = i < 2;
       if (hasBackingPolicy) {
-        query.putToQueryOptions(RlsUtils.buildRlsFilterKey(tableName), column + " IS NULL");
+        // Each table must optimize a separate copy of this policy despite the identical policy text.
+        query.putToQueryOptions(RlsUtils.buildRlsFilterKey(tableName), "sourceKey IS NULL");
       }
 
       // Each physical table has its own segment with the same name and a different set of matching documents.

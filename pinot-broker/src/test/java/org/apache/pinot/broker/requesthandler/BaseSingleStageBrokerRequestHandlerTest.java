@@ -104,8 +104,10 @@ import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.sql.FilterKind;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
+import org.apache.pinot.sql.parsers.rewriter.RlsFiltersRewriter;
 import org.apache.pinot.sql.parsers.rewriter.RlsUtils;
 import org.apache.pinot.util.TestUtils;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.slf4j.MDC;
 import org.testng.Assert;
@@ -1499,7 +1501,7 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     String offline = "faroEvents_OFFLINE";
     String realtime = "faroEvents_REALTIME";
     Map<String, List<String>> policies = Map.of(
-        logical, List.of("level > 0"), offline, List.of("level < 4"), realtime, List.of("level < 6"));
+        logical, List.of("level > 0"), offline, List.of("level > 0"), realtime, List.of("level < 6"));
     AtomicReference<Map<ServerRoutingInstance, InstanceRequest>> dispatched = new AtomicReference<>();
     BaseSingleStageBrokerRequestHandler handler = newRlsHandler(true, policies, new AtomicReference<>(),
         BrokerResponseNative.empty(), (tableCache, routingManager) -> {
@@ -1526,8 +1528,13 @@ public class BaseSingleStageBrokerRequestHandlerTest {
           allowLogicalTableRls(routingManager);
         }, (original, route) -> dispatched.set(route.getRequestMap(1L, "broker1", false)));
 
-    BrokerResponse response = handler.handleRequest("SELECT COUNT(*) FROM events");
-    assertTrue(response.getExceptions().isEmpty(), response.getExceptions().toString());
+    try (MockedStatic<RlsFiltersRewriter> rewriter =
+        Mockito.mockStatic(RlsFiltersRewriter.class, Mockito.CALLS_REAL_METHODS)) {
+      BrokerResponse response = handler.handleRequest("SELECT COUNT(*) FROM events");
+      assertTrue(response.getExceptions().isEmpty(), response.getExceptions().toString());
+      rewriter.verify(() -> RlsFiltersRewriter.compileRowFilter("( level > 0 )"));
+      rewriter.verify(() -> RlsFiltersRewriter.compileRowFilter("( level < 6 )"));
+    }
     Map<ServerRoutingInstance, InstanceRequest> requests = dispatched.get();
     assertNotNull(requests);
     assertEquals(requests.size(), 2);
@@ -1542,7 +1549,7 @@ public class BaseSingleStageBrokerRequestHandlerTest {
       PinotQuery query = request.getQuery().getPinotQuery();
       Map<String, String> options = query.getQueryOptions();
       assertEquals(options.get(RlsUtils.LOGICAL_TABLE_RLS_FILTER_KEY), "( level > 0 )");
-      assertEquals(options.get(RlsUtils.buildRlsFilterKey(offline)), "( level < 4 )");
+      assertEquals(options.get(RlsUtils.buildRlsFilterKey(offline)), "( level > 0 )");
       assertEquals(options.get(RlsUtils.buildRlsFilterKey(realtime)), "( level < 6 )");
       Function timeFilter = query.getFilterExpression().getFunctionCall();
       assertEquals(timeFilter.getOperands().getFirst().getIdentifier().getName(), "eventTime");
