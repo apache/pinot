@@ -18,6 +18,9 @@
  */
 package org.apache.pinot.plugin.minion.tasks;
 
+import java.lang.reflect.Field;
+import java.util.concurrent.atomic.AtomicReference;
+import org.apache.pinot.common.metrics.MinionMetrics;
 import org.apache.pinot.minion.event.DefaultMinionTaskObserverStorageManager;
 import org.apache.pinot.minion.event.MinionProgressObserver;
 
@@ -31,5 +34,17 @@ public class MinionTaskTestUtils {
     MinionProgressObserver progressObserver = new MinionProgressObserver();
     progressObserver.init(DefaultMinionTaskObserverStorageManager.getDefaultInstance());
     return progressObserver;
+  }
+
+  /// Replaces the process-global [MinionMetrics] and returns the previous instance, which the caller must restore.
+  /// Executors read the instance when they are constructed. [MinionMetrics#register] only replaces the NOOP instance,
+  /// so tests that need a mock swap the holder directly; this is the only place that reflects on it.
+  public static MinionMetrics setMinionMetrics(MinionMetrics minionMetrics)
+      throws ReflectiveOperationException {
+    Field field = MinionMetrics.class.getDeclaredField("MINION_METRICS_INSTANCE");
+    field.setAccessible(true);
+    @SuppressWarnings("unchecked")
+    AtomicReference<MinionMetrics> holder = (AtomicReference<MinionMetrics>) field.get(null);
+    return holder.getAndSet(minionMetrics);
   }
 }

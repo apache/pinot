@@ -38,6 +38,7 @@ import org.apache.pinot.common.utils.TarCompressionUtils;
 import org.apache.pinot.core.common.MinionConstants;
 import org.apache.pinot.core.minion.PinotTaskConfig;
 import org.apache.pinot.minion.MinionContext;
+import org.apache.pinot.minion.event.MinionEventObserver;
 import org.apache.pinot.minion.event.MinionEventObservers;
 import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
@@ -120,26 +121,23 @@ public class BaseSingleSegmentConversionExecutorTest {
   public void testExecuteTaskSkipsWhenZkCrcChanged()
       throws Exception {
     MinionMetrics metrics = Mockito.mock(MinionMetrics.class);
-    // Swap process-global metrics so the CRC_SKIP_ZK_CHANGED meter is observable.
-    java.lang.reflect.Field field = MinionMetrics.class.getDeclaredField("MINION_METRICS_INSTANCE");
-    field.setAccessible(true);
-    @SuppressWarnings("unchecked")
-    java.util.concurrent.atomic.AtomicReference<MinionMetrics> ref =
-        (java.util.concurrent.atomic.AtomicReference<MinionMetrics>) field.get(null);
-    MinionMetrics previous = ref.getAndSet(metrics);
+    MinionMetrics previousMetrics = MinionTaskTestUtils.setMinionMetrics(metrics);
+    MinionEventObserver previousObserver = MinionEventObservers.getInstance().getMinionEventObserver(TASK_ID);
+    MinionEventObserver observer = Mockito.mock(MinionEventObserver.class);
+    MinionEventObservers.getInstance().addMinionEventObserver(TASK_ID, observer);
     try {
-      TestSingleSegmentConversionExecutor executor = new TestSingleSegmentConversionExecutor(_segmentCrc) {
-        @Override
-        protected long getSegmentCrc(String tableNameWithType, String segmentName) {
-          return _segmentCrc + 1;
-        }
-      };
-      SegmentConversionResult result = executor.executeTask(createTaskConfig(_segmentCrc));
+      // The segment CRC in ZK no longer matches the CRC the task was generated with.
+      TestSingleSegmentConversionExecutor executor = new TestSingleSegmentConversionExecutor(_segmentCrc + 1);
+      PinotTaskConfig taskConfig = createTaskConfig(_segmentCrc);
+      SegmentConversionResult result = executor.executeTask(taskConfig);
       Assert.assertNull(result.getFile());
       Assert.assertEquals(result.getSegmentName(), SEGMENT_NAME);
-      Mockito.verify(metrics).addMeteredTableValue(TABLE_NAME_WITH_TYPE, MinionMeter.CRC_SKIP_ZK_CHANGED, 1L);
+      Mockito.verify(metrics)
+          .addMeteredTableValue(TABLE_NAME_WITH_TYPE, MinionMeter.SEGMENT_CRC_CHANGED_TASK_SKIPPED, 1L);
+      Mockito.verify(observer).notifyProgress(Mockito.eq(taskConfig), Mockito.contains("segment CRC in ZK changed"));
     } finally {
-      ref.set(previous);
+      MinionTaskTestUtils.setMinionMetrics(previousMetrics);
+      MinionEventObservers.getInstance().addMinionEventObserver(TASK_ID, previousObserver);
     }
   }
 

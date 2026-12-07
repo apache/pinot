@@ -43,12 +43,12 @@ public enum MinionMeter implements AbstractMetrics.Meter {
   DROPPED_RECORD_COUNT("rows", false),
   CORRUPTED_RECORD_COUNT("rows", false),
   STAR_TREE_INDEX_BUILD_FAILURES("segments", false),
-  // Upsert compaction CRC / skip observability (issue #13491 residual hardening)
-  CRC_SKIP_ZK_CHANGED("segments", false),
-  CRC_MISMATCH_DEEPSTORE("segments", false),
-  CRC_MISMATCH_SERVER_BITMAP("segments", false),
-  VALID_DOC_IDS_UNAVAILABLE("segments", false),
-  COMPACTION_SKIP_EMPTY_VALID_DOCS("segments", false);
+  // Single-segment conversion task skipped because the segment CRC in ZK changed after the task was generated
+  SEGMENT_CRC_CHANGED_TASK_SKIPPED("segments", false),
+  // Upsert compaction: CRC checks and skips before the compacted segment is built
+  UPSERT_COMPACTION_DEEPSTORE_CRC_MISMATCH("segments", false),
+  UPSERT_COMPACTION_VALID_DOC_IDS_FETCH_FAILURES("segments", false),
+  UPSERT_COMPACTION_EMPTY_VALID_DOC_IDS_SKIPPED("segments", false);
 
   private final String _meterName;
   private final String _unit;

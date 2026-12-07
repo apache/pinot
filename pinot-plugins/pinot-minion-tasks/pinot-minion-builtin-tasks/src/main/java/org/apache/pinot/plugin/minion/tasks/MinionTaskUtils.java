@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.plugin.minion.tasks;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import java.net.URI;
 import java.text.SimpleDateFormat;
@@ -334,37 +335,18 @@ public class MinionTaskUtils {
   /// - `EQUAL` (default): the bitmap every server agrees on.
   /// - `MOST_VALID_DOCS`: the bitmap with the highest valid-doc count.
   ///
-  /// Returns null if no server produced a usable bitmap in `UNSAFE` mode. The other modes require every server to
-  /// supply a usable bitmap. A 404 throws [NotFoundException], and other failures throw [IllegalStateException].
+  /// Returns null if no server produced a usable bitmap. Non-`UNSAFE` modes throw instead of skipping:
+  /// [NotFoundException] when a server has no validDocIds (e.g. snapshot not yet written); [IllegalStateException]
+  /// for other fetch failures, CRC mismatches, non-GOOD status, or `EQUAL`-mode consensus failures.
   @Nullable
   public static RoaringBitmap getValidDocIdFromServerMatchingCrc(String tableNameWithType, String segmentName,
       String validDocIdsType, MinionContext minionContext, long expectedCrc, long expectedDataCrc,
       String comparisonModeStr) {
-    return getValidDocIdFromServerMatchingCrc(tableNameWithType, segmentName, validDocIdsType, minionContext,
-        expectedCrc, expectedDataCrc, comparisonModeStr, false);
-  }
-
-  /// Exposes a confirmed missing snapshot to the compaction executor. In `UNSAFE` mode, check all replicas so the
-  /// executor can try the next eligible replica before treating a missing snapshot as terminal.
-  @Nullable
-  public static RoaringBitmap getValidDocIdsForCompaction(String tableNameWithType, String segmentName,
-      String validDocIdsType, MinionContext minionContext, long expectedCrc, long expectedDataCrc,
-      String comparisonModeStr) {
-    return getValidDocIdFromServerMatchingCrc(tableNameWithType, segmentName, validDocIdsType, minionContext,
-        expectedCrc, expectedDataCrc, comparisonModeStr, true);
-  }
-
-  @Nullable
-  private static RoaringBitmap getValidDocIdFromServerMatchingCrc(String tableNameWithType, String segmentName,
-      String validDocIdsType, MinionContext minionContext, long expectedCrc, long expectedDataCrc,
-      String comparisonModeStr, boolean reportMissingSnapshot) {
     MinionConstants.ValidDocIdsConsensusMode consensusMode = parseValidDocIdsConsensusMode(comparisonModeStr);
     String clusterName = minionContext.getHelixManager().getClusterName();
     HelixAdmin helixAdmin = minionContext.getHelixManager().getClusterManagmentTool();
     List<String> servers = getServers(segmentName, tableNameWithType, helixAdmin, clusterName);
     List<RoaringBitmap> matchingBitmaps = new ArrayList<>();
-    ValidDocIdsSnapshotNotFoundException missingSnapshot = null;
-    int missingSnapshotCount = 0;
 
     for (String server : servers) {
       InstanceConfig instanceConfig = helixAdmin.getInstanceConfig(clusterName, server);
@@ -379,21 +361,13 @@ public class MinionTaskUtils {
       } catch (Exception e) {
         String errorMessage =
             "Unable to retrieve validDocIds bitmap for segment: " + segmentName + " from endpoint: " + endpoint;
-        if (reportMissingSnapshot && e instanceof NotFoundException notFound
-            && "true".equals(notFound.getResponse().getHeaderString(
-                ValidDocIdsBitmapResponse.MISSING_SNAPSHOT_HEADER))) {
-          missingSnapshot = new ValidDocIdsSnapshotNotFoundException(errorMessage, notFound);
-          if (consensusMode != MinionConstants.ValidDocIdsConsensusMode.UNSAFE) {
-            throw missingSnapshot;
-          }
-          missingSnapshotCount++;
-        }
         if (consensusMode == MinionConstants.ValidDocIdsConsensusMode.UNSAFE) {
           LOGGER.warn(errorMessage, e);
           continue;
         }
         if (e instanceof NotFoundException) {
-          // Older servers use the same status for a missing segment and an absent snapshot.
+          // Preserve the type: a 404 means the server has no validDocIds for the segment (e.g. a not-yet-written
+          // snapshot), which callers may handle with a documented fallback, unlike infrastructure failures.
           throw new NotFoundException(errorMessage, e);
         }
         throw new IllegalStateException(errorMessage, e);
@@ -412,7 +386,7 @@ public class MinionTaskUtils {
           LOGGER.warn("CRC mismatch for segment: {} from endpoint {}, skipping", segmentName, endpoint);
           continue;
         } else {
-          throw new ValidDocIdsCrcMismatchException(
+          throw new IllegalStateException(
               "CRC mismatch for segment: " + segmentName + ", expected: " + expectedCrc + ", actual from endpoint "
                   + endpoint + ": " + crcFromValidDocIdsBitmap);
         }
@@ -444,9 +418,6 @@ public class MinionTaskUtils {
     }
 
     if (matchingBitmaps.isEmpty()) {
-      if (missingSnapshot != null && missingSnapshotCount == servers.size()) {
-        throw missingSnapshot;
-      }
       return null;
     }
 
@@ -478,20 +449,6 @@ public class MinionTaskUtils {
           maxCard, segmentName, servers.size());
     }
     return maxCardinalityMap;
-  }
-
-  /// A server explicitly reports that it has the segment but cannot supply the requested snapshot.
-  public static final class ValidDocIdsSnapshotNotFoundException extends NotFoundException {
-    ValidDocIdsSnapshotNotFoundException(String message, NotFoundException cause) {
-      super(message, cause.getResponse(), cause);
-    }
-  }
-
-  /// A replica's bitmap does not match the CRC of the input segment.
-  public static final class ValidDocIdsCrcMismatchException extends IllegalStateException {
-    public ValidDocIdsCrcMismatchException(String message) {
-      super(message);
-    }
   }
 
   /// Picks the replica whose validDocIds the generator should use, or null to skip the segment, applying the same
@@ -587,9 +544,9 @@ public class MinionTaskUtils {
 
   /// Whether two segment copies hold the same data. Matches on the full segment CRC, or - when those differ - on the
   /// data CRC (a checksum over only the forward index and dictionary, so index/metadata-only changes don't affect
-  /// it) when both copies report one (`>= 0`). A negative data CRC means "not reported". Mirrors the logic of
-  /// `BaseTableDataManager.hasSameCRC` and is used by both the generator's pre-scheduling check and the executor's
-  /// per-server / deepstore checks.
+  /// it) when both copies report one (`>= 0`). A negative segment or data CRC means "not reported", so two copies
+  /// that both lack a segment CRC do not match. Mirrors the data CRC fallback of `BaseTableDataManager.hasSameCRC`
+  /// and is used by the generator's pre-scheduling check and by the executor's per-server and deepstore checks.
   public static boolean crcMatches(long segmentCrc, long dataCrc, long otherSegmentCrc, long otherDataCrc) {
     if (segmentCrc >= 0 && segmentCrc == otherSegmentCrc) {
       return true;
@@ -597,16 +554,10 @@ public class MinionTaskUtils {
     return dataCrc >= 0 && otherDataCrc >= 0 && dataCrc == otherDataCrc;
   }
 
-  /// String overload of {@link #crcMatches(long, long, long, long)}; null/unparseable CRC values are treated as
-  /// unavailable (`-1`).
-  public static boolean crcMatches(@Nullable String segmentCrc, @Nullable String dataCrc,
-      @Nullable String otherSegmentCrc, @Nullable String otherDataCrc) {
-    return crcMatches(parseCrc(segmentCrc), parseCrc(dataCrc), parseCrc(otherSegmentCrc), parseCrc(otherDataCrc));
-  }
-
-  /// Parses a CRC string, returning `-1` ("unavailable") when it is null or unparseable. Values that parse but are
-  /// negative (e.g. {@link Long#MIN_VALUE} from absent on-disk data CRC) are also treated as unavailable.
-  public static long parseCrc(@Nullable String crc) {
+  /// Parses a CRC string, returning `-1` ("unavailable") when it is null, unparseable or negative (an absent data
+  /// CRC is reported as [Long#MIN_VALUE]).
+  @VisibleForTesting
+  static long parseCrc(@Nullable String crc) {
     if (crc == null) {
       return -1;
     }
