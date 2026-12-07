@@ -21,11 +21,14 @@ package org.apache.pinot.segment.local.segment.creator;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.Map;
+import javax.annotation.Nullable;
 import org.apache.pinot.segment.local.segment.creator.impl.stats.ColumnarSegmentPreIndexStatsContainer;
 import org.apache.pinot.segment.spi.creator.SegmentCreationDataSource;
 import org.apache.pinot.segment.spi.creator.SegmentPreIndexStatsContainer;
 import org.apache.pinot.segment.spi.creator.StatsCollectorConfig;
+import org.apache.pinot.spi.data.readers.BatchColumnReaderFactory;
 import org.apache.pinot.spi.data.readers.ColumnReader;
+import org.apache.pinot.spi.data.readers.ColumnReaderFactory;
 import org.apache.pinot.spi.data.readers.RecordReader;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -44,17 +47,30 @@ public class ColumnarSegmentCreationDataSource implements SegmentCreationDataSou
   private static final Logger LOGGER = LoggerFactory.getLogger(ColumnarSegmentCreationDataSource.class);
 
   private final Map<String, ColumnReader> _columnReaders;
+  @Nullable
+  private final BatchColumnReaderFactory _batchFactory;
 
   /// Create a ColumnarSegmentCreationDataSource.
   ///
   /// @param columnReaders Map of column name to ColumnReader instances
   public ColumnarSegmentCreationDataSource(Map<String, ColumnReader> columnReaders) {
     _columnReaders = columnReaders;
+    _batchFactory = null;
+  }
+
+  /// The initialized factory remains owned by its caller. Use batch scans only if it supports them.
+  public ColumnarSegmentCreationDataSource(ColumnReaderFactory factory)
+      throws IOException {
+    _columnReaders = factory.getAllColumnReaders();
+    _batchFactory = factory instanceof BatchColumnReaderFactory batchFactory ? batchFactory : null;
   }
 
   @Override
   public SegmentPreIndexStatsContainer gatherStats(StatsCollectorConfig statsCollectorConfig) {
     LOGGER.info("Gathering stats using columnar approach for {} columns", _columnReaders.size());
+    if (_batchFactory != null && !_columnReaders.isEmpty()) {
+      return new ColumnarSegmentPreIndexStatsContainer(statsCollectorConfig, _batchFactory);
+    }
     return new ColumnarSegmentPreIndexStatsContainer(statsCollectorConfig, _columnReaders);
   }
 
@@ -71,6 +87,11 @@ public class ColumnarSegmentCreationDataSource implements SegmentCreationDataSou
   /// @return Map of column name to ColumnReader
   public Map<String, ColumnReader> getColumnReaders() {
     return _columnReaders;
+  }
+
+  @Nullable
+  public BatchColumnReaderFactory getBatchFactory() {
+    return _batchFactory;
   }
 
   @Override

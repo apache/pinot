@@ -23,9 +23,10 @@ import java.io.Closeable;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.LinkedHashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -40,6 +41,7 @@ import org.apache.arrow.vector.ipc.message.ArrowBlock;
 import org.apache.arrow.vector.types.pojo.DictionaryEncoding;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.pinot.common.utils.ArrowAllocators;
+import org.apache.pinot.spi.data.readers.BatchColumnReaderFactory.ColumnBatchConsumer;
 
 
 /// Reads an Apache Arrow IPC file **one record batch at a time** through the seekable
@@ -50,9 +52,8 @@ import org.apache.pinot.common.utils.ArrowAllocators;
 ///
 /// Peak memory therefore equals the largest record batch, which is a write-time, producer-chosen
 /// property — the same memory model as the row-major [ArrowRecordReader]. Reading a column to
-/// completion re-loads every batch (Arrow Java loads whole batches), so the column-major consumer
-/// pays `N x` batch loads across `N` columns; this read amplification is the accepted
-/// cost of Arrow's horizontal record-batch layout. Dictionary-encoded columns are decoded per batch
+/// completion can re-load every batch (Arrow Java loads whole batches). Batch-first scans instead
+/// consume all selected columns before moving to the next batch. Dictionary-encoded columns are decoded per batch
 /// (mirroring the row-major [ArrowRecordExtractor]); the transient decoded vectors are released
 /// when the next batch loads.
 ///
@@ -65,13 +66,14 @@ final class BatchedArrowFileSource implements Closeable {
   private final VectorSchemaRoot _root;
   private final List<ArrowBlock> _blocks;
   private final Map<Long, Dictionary> _dictionaries;
-  private final Set<String> _availableColumns;
+  private final Map<String, FieldVector> _vectors;
   private final boolean _extractRawTimeValues;
   // Cumulative first global docId of each batch; length numBatches + 1, last entry == total docs.
   private final int[] _batchStartDoc;
-  private final int _totalDocs;
+  private int _numIndexedBatches;
 
   private int _loadedBatchIdx = -1;
+  private long _batchGeneration;
   // Decoded vectors for the currently-loaded batch, keyed by column; closed when the next batch loads.
   private final Map<String, FieldVector> _decodedCache = new HashMap<>();
 
@@ -87,27 +89,15 @@ final class BatchedArrowFileSource implements Closeable {
       _blocks = _reader.getRecordBlocks();
       _dictionaries = _reader.getDictionaryVectors();
 
-      Set<String> names = new LinkedHashSet<>();
-      for (FieldVector vector : _root.getFieldVectors()) {
-        names.add(vector.getField().getName());
+      // VectorSchemaRoot.getVector(String) scans the schema. Index its stable vector handles once.
+      Map<String, FieldVector> vectors = new LinkedHashMap<>();
+      for (Field field : _root.getSchema().getFields()) {
+        vectors.putIfAbsent(field.getName(), _root.getVector(field));
       }
-      _availableColumns = Collections.unmodifiableSet(names);
+      _vectors = Collections.unmodifiableMap(vectors);
 
-      // One up-front pass over the batch footers to learn each batch's row count, giving total docs
-      // and the per-batch global docId offsets. This loads one batch at a time (one-batch-resident);
-      // its cost is amortised into the column-major consumer's per-column re-reads.
+      // Fill offsets as batches are read. Opening the file must not read record-batch payloads.
       _batchStartDoc = new int[_blocks.size() + 1];
-      int total = 0;
-      for (int i = 0; i < _blocks.size(); i++) {
-        _batchStartDoc[i] = total;
-        _reader.loadRecordBatch(_blocks.get(i));
-        total += _root.getRowCount();
-      }
-      _batchStartDoc[_blocks.size()] = total;
-      _totalDocs = total;
-      // The footer pass above left the last batch resident; record it so the first columnVector()
-      // call can skip a reload when it targets that batch.
-      _loadedBatchIdx = _blocks.isEmpty() ? -1 : _blocks.size() - 1;
       initialized = true;
     } finally {
       if (!initialized) {
@@ -117,15 +107,23 @@ final class BatchedArrowFileSource implements Closeable {
   }
 
   int getTotalDocs() {
-    return _totalDocs;
+    // Whole-column random access needs the offsets; a batch-first build learns them in its stats pass.
+    try {
+      while (_numIndexedBatches < _blocks.size()) {
+        loadBatch(_numIndexedBatches);
+      }
+    } catch (IOException e) {
+      throw new UncheckedIOException("Failed reading Arrow record batch " + _numIndexedBatches, e);
+    }
+    return _batchStartDoc[_blocks.size()];
+  }
+
+  int numBatches() {
+    return _blocks.size();
   }
 
   Set<String> getAvailableColumns() {
-    return _availableColumns;
-  }
-
-  boolean hasColumn(String columnName) {
-    return _availableColumns.contains(columnName);
+    return _vectors.keySet();
   }
 
   boolean extractRawTimeValues() {
@@ -136,10 +134,13 @@ final class BatchedArrowFileSource implements Closeable {
     return _batchStartDoc[batchIdx];
   }
 
-  /// The batch index currently resident, or -1 if none. A column reader's cached per-batch delegate
-  /// is valid only while this equals the batch it was built for (the shared cursor may have moved).
-  int loadedBatchIdx() {
-    return _loadedBatchIdx;
+  /// Identifies the lifetime of the resident vectors, even when a scan returns to the same batch.
+  long batchGeneration() {
+    return _batchGeneration;
+  }
+
+  long bytesRead() {
+    return _reader.bytesRead();
   }
 
   /// Index of the batch owning `docId` (binary search over the cumulative offsets).
@@ -160,7 +161,7 @@ final class BatchedArrowFileSource implements Closeable {
   /// The effective Arrow [Field] of a column — the decoded value field for dictionary-encoded
   /// columns, the raw field otherwise. Used for type predicates without loading any batch data.
   Field effectiveField(String columnName) {
-    FieldVector source = _root.getVector(columnName);
+    FieldVector source = _vectors.get(columnName);
     Dictionary dictionary = resolveDictionary(source);
     if (dictionary == null) {
       return source.getField();
@@ -173,20 +174,35 @@ final class BatchedArrowFileSource implements Closeable {
   /// (decoded if dictionary-encoded). The returned vector is valid only until the next batch loads.
   FieldVector columnVector(String columnName, int batchIdx)
       throws IOException {
-    ensureBatchLoaded(batchIdx);
+    loadBatch(batchIdx);
     FieldVector cached = _decodedCache.get(columnName);
     if (cached != null) {
       return cached;
     }
-    FieldVector source = _root.getVector(columnName);
-    Dictionary dictionary = resolveDictionary(source);
-    if (dictionary == null) {
+    FieldVector source = _vectors.get(columnName);
+    FieldVector decoded = decodeDictionary(source);
+    if (decoded == null) {
       // Raw vector owned by the VectorSchemaRoot; refilled in place on the next loadRecordBatch.
       return source;
     }
-    FieldVector decoded = (FieldVector) DictionaryEncoder.decode(source, dictionary);
     _decodedCache.put(columnName, decoded);
     return decoded;
+  }
+
+  /// The root owns the encoded batch. Keep only the current column's expanded dictionary values alongside it.
+  void visitColumn(String column, int batchIdx, ColumnBatchConsumer consumer)
+      throws IOException {
+    FieldVector source = _vectors.get(column);
+    try (FieldVector decoded = decodeDictionary(source)) {
+      consumer.accept(_batchStartDoc[batchIdx],
+          new ArrowColumnReader(column, decoded != null ? decoded : source, _extractRawTimeValues));
+    }
+  }
+
+  @Nullable
+  private FieldVector decodeDictionary(FieldVector source) {
+    Dictionary dictionary = resolveDictionary(source);
+    return dictionary != null ? (FieldVector) DictionaryEncoder.decode(source, dictionary) : null;
   }
 
   /// The bound dictionary for `source` if it is dictionary-encoded, or `null` otherwise.
@@ -204,14 +220,26 @@ final class BatchedArrowFileSource implements Closeable {
     return dictionary;
   }
 
-  private void ensureBatchLoaded(int batchIdx)
+  int loadBatch(int batchIdx)
       throws IOException {
-    if (_loadedBatchIdx == batchIdx) {
-      return;
+    if (_loadedBatchIdx != batchIdx) {
+      closeDecoded();
+      // Sequential reads avoid ArrowFileReader.loadRecordBatch's linear lookup in the footer.
+      boolean sequential = _loadedBatchIdx >= 0 && batchIdx == _loadedBatchIdx + 1;
+      // Invalidate borrowed vectors before I/O, even if a failed read leaves the Arrow cursor advanced.
+      _loadedBatchIdx = -1;
+      _batchGeneration++;
+      boolean loaded = sequential ? _reader.loadNextBatch() : _reader.loadRecordBatch(_blocks.get(batchIdx));
+      if (!loaded) {
+        throw new IOException("Missing Arrow record batch " + batchIdx);
+      }
+      if (batchIdx == _numIndexedBatches) {
+        _batchStartDoc[batchIdx + 1] = Math.addExact(_batchStartDoc[batchIdx], _root.getRowCount());
+        _numIndexedBatches++;
+      }
+      _loadedBatchIdx = batchIdx;
     }
-    closeDecoded();
-    _reader.loadRecordBatch(_blocks.get(batchIdx));
-    _loadedBatchIdx = batchIdx;
+    return _root.getRowCount();
   }
 
   private void closeDecoded() {

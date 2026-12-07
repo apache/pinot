@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.plugin.inputformat.arrow;
 
+import com.google.common.base.Preconditions;
 import java.io.File;
 import java.io.IOException;
 import java.util.Collections;
@@ -26,11 +27,11 @@ import java.util.Map;
 import java.util.Set;
 import javax.annotation.Nullable;
 import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.data.readers.BatchColumnReaderFactory;
 import org.apache.pinot.spi.data.readers.ColumnReader;
-import org.apache.pinot.spi.data.readers.ColumnReaderFactory;
 
 
-/// [ColumnReaderFactory] backed by an Apache Arrow IPC file on disk.
+/// [BatchColumnReaderFactory] backed by an Apache Arrow IPC file on disk.
 ///
 /// File-specialised companion to [ArrowColumnReaderFactory] (which takes a caller-managed
 /// reader): this class opens and owns the file, the [org.apache.arrow.vector.ipc.ArrowFileReader],
@@ -38,8 +39,8 @@ import org.apache.pinot.spi.data.readers.ColumnReaderFactory;
 /// [BatchedArrowFileSource], and closes them on [#close].
 ///
 /// **Memory model — one record batch resident.** See [BatchedArrowFileSource] for the
-/// batch-bounded reading model and its read-amplification trade-off; the per-column [BatchedArrowColumnReader] s
-/// created here share that source's single batch cursor. A pathological
+/// batch-bounded reading model. [#scanBatches] serves all selected columns from the resident batch;
+/// the whole-column readers also share the same cursor. A pathological
 /// single oversized batch is bounded by [#CONFIG_ALLOCATOR_LIMIT], which throws a catchable
 /// Arrow `OutOfMemoryException` at the ceiling rather than exhausting the heap.
 ///
@@ -51,11 +52,11 @@ import org.apache.pinot.spi.data.readers.ColumnReaderFactory;
 /// Dictionary-encoded columns are supported; see [BatchedArrowFileSource] for how each batch
 /// is decoded against its bound dictionary.
 ///
-/// This class is not thread-safe. `@SuppressWarnings("serial")`: [ColumnReaderFactory]
+/// This class is not thread-safe. `@SuppressWarnings("serial")`: [BatchColumnReaderFactory]
 /// is [java.io.Serializable] by SPI contract, but this factory holds non-serializable Arrow
 /// handles and is never serialized.
 @SuppressWarnings("serial")
-public class ArrowFileColumnReaderFactory implements ColumnReaderFactory {
+public class ArrowFileColumnReaderFactory implements BatchColumnReaderFactory {
 
   /// Default allocator limit when no `configs` override is supplied. Matches
   /// [ArrowRecordReaderConfig#DEFAULT_ALLOCATOR_LIMIT] so users get the same
@@ -167,6 +168,28 @@ public class ArrowFileColumnReaderFactory implements ColumnReaderFactory {
   public Map<String, ColumnReader> getAllColumnReaders() {
     requireInitialized();
     return Collections.unmodifiableMap(_columnReaders);
+  }
+
+  @Override
+  public int scanBatches(Set<String> columns, ColumnBatchConsumer consumer)
+      throws IOException {
+    requireInitialized();
+    for (int batch = 0; batch < _source.numBatches(); batch++) {
+      if (_source.loadBatch(batch) == 0) {
+        continue;
+      }
+      for (String column : columns) {
+        Preconditions.checkState(_columnReaders.containsKey(column), "Failed to find column reader for column: %s",
+            column);
+        _source.visitColumn(column, batch, consumer);
+      }
+    }
+    return _source.getTotalDocs();
+  }
+
+  long bytesRead() {
+    requireInitialized();
+    return _source.bytesRead();
   }
 
   private void requireInitialized() {

@@ -1,0 +1,44 @@
+/**
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package org.apache.pinot.spi.data.readers;
+
+import java.io.IOException;
+import java.util.Set;
+
+
+/// Optional access to a columnar source in repeatable, ordered batches. Scans are synchronous and must not
+/// overlap each other or reads through the factory's whole-column readers.
+public interface BatchColumnReaderFactory extends ColumnReaderFactory {
+
+  /// For each nonempty batch in source order, visit every requested column before advancing.
+  /// Rows start at document zero on each scan. All columns of a batch cover the same rows.
+  /// @param columns columns to visit, which must be among the factory's selected columns
+  /// @return the total number of rows visited
+  int scanBatches(Set<String> columns, ColumnBatchConsumer consumer)
+      throws IOException;
+
+  @FunctionalInterface
+  interface ColumnBatchConsumer {
+    /// The reader uses zero-based row IDs within this batch and is valid only during this call.
+    /// The factory owns it; consumers must not retain or close it.
+    /// @param startDocId segment document ID of row zero in this batch
+    void accept(int startDocId, ColumnReader reader)
+        throws IOException;
+  }
+}

@@ -182,6 +182,13 @@ public class SegmentColumnarIndexCreator extends BaseSegmentCreator {
       throws IOException {
     // The statistics pass already traversed this reader; reset it to document 0 for this index-writing pass.
     columnReader.rewind();
+    indexColumnBatch(columnName, columnReader, 0);
+  }
+
+  /// Append this batch in local row order. Index creators append at their existing positions; the
+  /// null vector takes an explicit global document ID instead.
+  void indexColumnBatch(String columnName, ColumnReader columnReader, int startDocId)
+      throws IOException {
     List<IndexCreator> creatorsByIndex = _colIndexes.get(columnName).getIndexCreators();
     NullValueVectorCreator nullVec = _colIndexes.get(columnName).getNullValueVectorCreator();
     FieldSpec fieldSpec = _schema.getFieldSpecFor(columnName);
@@ -201,14 +208,18 @@ public class SegmentColumnarIndexCreator extends BaseSegmentCreator {
     // path below, which stays the single source of truth for null and type handling.
     if (fieldSpec.isSingleValueField()
         && indexSingleValuePrimitive(columnName, fieldSpec, destDataType, columnReader, dictionaryCreator,
-            creatorsByIndex, nullVec, numDocs)) {
-      _columnMajorTypedFastPathColumns++;
+            creatorsByIndex, nullVec, numDocs, startDocId)) {
+      if (startDocId == 0) {
+        _columnMajorTypedFastPathColumns++;
+      }
       return;
     }
     // Multi-value columns, non-primitive single-value types, and fast-path primitives whose reader serves a
     // different physical type all fall through to the Object path below (the single source of truth for null
     // and type handling).
-    _columnMajorObjectPathColumns++;
+    if (startDocId == 0) {
+      _columnMajorObjectPathColumns++;
+    }
 
     Object reuseColumnValueToIndex;
     for (int docId = 0; docId < numDocs; docId++) {
@@ -220,7 +231,7 @@ public class SegmentColumnarIndexCreator extends BaseSegmentCreator {
       // DataTypeTransformer would (null -> column default, coerce to the column's stored type), shared
       // with the stats path via ColumnarValueNormalizer.
       if (rawValue == null && nullVec != null) {
-        nullVec.setNull(docId);
+        nullVec.setNull(startDocId + docId);
       }
       reuseColumnValueToIndex = ColumnarValueNormalizer.normalize(columnName, fieldSpec, destDataType, rawValue);
 
@@ -247,7 +258,7 @@ public class SegmentColumnarIndexCreator extends BaseSegmentCreator {
   /// including whole-value-null marking in the null-value vector.
   private boolean indexSingleValuePrimitive(String columnName, FieldSpec fieldSpec, PinotDataType destDataType,
       ColumnReader columnReader, SegmentDictionaryCreator dictionaryCreator, List<IndexCreator> creatorsByIndex,
-      NullValueVectorCreator nullVec, int numDocs)
+      NullValueVectorCreator nullVec, int numDocs, int startDocId)
       throws IOException {
     PinotDataType valueType = columnReader.getValueType();
     switch (fieldSpec.getDataType()) {
@@ -258,7 +269,8 @@ public class SegmentColumnarIndexCreator extends BaseSegmentCreator {
         for (int docId = 0; docId < numDocs; docId++) {
           if (columnReader.isNull(docId)) {
             indexSingleValueRow(dictionaryCreator,
-                normalizeNullRow(columnName, fieldSpec, destDataType, columnReader, nullVec, docId), creatorsByIndex);
+                normalizeNullRow(columnName, fieldSpec, destDataType, columnReader, nullVec, docId, startDocId),
+                creatorsByIndex);
           } else {
             int value = columnReader.getInt(docId);
             int dictId = dictionaryCreator != null ? dictionaryCreator.indexOfSV(value) : -1;
@@ -276,7 +288,8 @@ public class SegmentColumnarIndexCreator extends BaseSegmentCreator {
         for (int docId = 0; docId < numDocs; docId++) {
           if (columnReader.isNull(docId)) {
             indexSingleValueRow(dictionaryCreator,
-                normalizeNullRow(columnName, fieldSpec, destDataType, columnReader, nullVec, docId), creatorsByIndex);
+                normalizeNullRow(columnName, fieldSpec, destDataType, columnReader, nullVec, docId, startDocId),
+                creatorsByIndex);
           } else {
             long value = columnReader.getLong(docId);
             int dictId = dictionaryCreator != null ? dictionaryCreator.indexOfSV(value) : -1;
@@ -294,7 +307,8 @@ public class SegmentColumnarIndexCreator extends BaseSegmentCreator {
         for (int docId = 0; docId < numDocs; docId++) {
           if (columnReader.isNull(docId)) {
             indexSingleValueRow(dictionaryCreator,
-                normalizeNullRow(columnName, fieldSpec, destDataType, columnReader, nullVec, docId), creatorsByIndex);
+                normalizeNullRow(columnName, fieldSpec, destDataType, columnReader, nullVec, docId, startDocId),
+                creatorsByIndex);
           } else {
             float value = columnReader.getFloat(docId);
             int dictId = dictionaryCreator != null ? dictionaryCreator.indexOfSV(value) : -1;
@@ -312,7 +326,8 @@ public class SegmentColumnarIndexCreator extends BaseSegmentCreator {
         for (int docId = 0; docId < numDocs; docId++) {
           if (columnReader.isNull(docId)) {
             indexSingleValueRow(dictionaryCreator,
-                normalizeNullRow(columnName, fieldSpec, destDataType, columnReader, nullVec, docId), creatorsByIndex);
+                normalizeNullRow(columnName, fieldSpec, destDataType, columnReader, nullVec, docId, startDocId),
+                creatorsByIndex);
           } else {
             double value = columnReader.getDouble(docId);
             int dictId = dictionaryCreator != null ? dictionaryCreator.indexOfSV(value) : -1;
@@ -333,11 +348,11 @@ public class SegmentColumnarIndexCreator extends BaseSegmentCreator {
   /// null-value vector only for an actual `null`, and return the normalized value (the column
   /// default) for the shared single-value row helper to index.
   private Object normalizeNullRow(String columnName, FieldSpec fieldSpec, PinotDataType destDataType,
-      ColumnReader columnReader, NullValueVectorCreator nullVec, int docId)
+      ColumnReader columnReader, NullValueVectorCreator nullVec, int docId, int startDocId)
       throws IOException {
     Object rawValue = columnReader.getValue(docId);
     if (rawValue == null && nullVec != null) {
-      nullVec.setNull(docId);
+      nullVec.setNull(startDocId + docId);
     }
     return ColumnarValueNormalizer.normalize(columnName, fieldSpec, destDataType, rawValue);
   }
