@@ -105,30 +105,32 @@ public final class BasicAuthPrincipalUtils {
   }
 
   public static List<ZkBasicAuthPrincipal> extractBasicAuthPrincipals(List<UserConfig> userConfigList) {
-    return userConfigList.stream()
-        .map(user -> {
-          String name = user.getUserName().trim();
-          Preconditions.checkArgument(StringUtils.isNotBlank(name), "%s is not a valid username", name);
-          String password = user.getPassword().trim();
-          Preconditions.checkArgument(StringUtils.isNotBlank(password), "must provide a password for %s", name);
-          String component = user.getComponentType().toString();
-          String role = user.getRoleType().toString();
+    return userConfigList.stream().map(BasicAuthPrincipalUtils::extractBasicAuthPrincipal)
+        .collect(Collectors.toList());
+  }
 
-          Set<String> tables = Optional.ofNullable(user.getTables())
-              .orElseGet(() -> List.of())
-              .stream().collect(Collectors.toSet());
-          Set<String> excludeTables = Optional.ofNullable(user.getExcludeTables())
-              .orElseGet(() -> List.of())
-              .stream().collect(Collectors.toSet());
-          Set<String> permissions = Optional.ofNullable(user.getPermissions())
-              .orElseGet(() -> List.of())
-              .stream().map(x -> x.toString())
-              .collect(Collectors.toSet());
-          //todo: Handle RLS filters properly
-          return new ZkBasicAuthPrincipal(name,
-              BasicAuthTokenUtils.toBasicAuthToken(name, password), password, component, role,
-              tables, excludeTables, permissions, Map.of());
-        }).collect(Collectors.toList());
+  public static ZkBasicAuthPrincipal extractBasicAuthPrincipal(UserConfig user) {
+    String name = user.getUserName().trim();
+    Preconditions.checkArgument(StringUtils.isNotBlank(name), "%s is not a valid username", name);
+    String password = user.getPassword().trim();
+    Preconditions.checkArgument(StringUtils.isNotBlank(password), "must provide a password for %s", name);
+    String component = user.getComponentType().toString();
+    String role = user.getRoleType().toString();
+
+    Set<String> tables = Optional.ofNullable(user.getTables())
+        .orElseGet(() -> List.of())
+        .stream().collect(Collectors.toSet());
+    Set<String> excludeTables = Optional.ofNullable(user.getExcludeTables())
+        .orElseGet(() -> List.of())
+        .stream().collect(Collectors.toSet());
+    Set<String> permissions = Optional.ofNullable(user.getPermissions())
+        .orElseGet(() -> List.of())
+        .stream().map(x -> x.toString())
+        .collect(Collectors.toSet());
+    //todo: Handle RLS filters properly
+    return new ZkBasicAuthPrincipal(name,
+        BasicAuthTokenUtils.toBasicAuthToken(name, password), password, component, role,
+        tables, excludeTables, permissions, Map.of());
   }
 
   /// Authorizes a principal to delete rows from a table. Shared by the file-based and the ZooKeeper broker basic auth
