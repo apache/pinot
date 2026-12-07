@@ -115,23 +115,26 @@ public interface PartitionUpsertMetadataManager extends Closeable {
   /// and its offset are null when no consuming segment asked for the snapshot, e.g. on OFFLINE tables.
   default void takeSnapshotAndRemoveExpiredPrimaryKeys(@Nullable String consumingSegmentName,
       @Nullable String consumedUpToOffset) {
-    Runnable snapshot = consumingSegmentName != null ? () -> takeSnapshot(consumingSegmentName, consumedUpToOffset)
-        : this::takeSnapshot;
-    if (getContext().getMetadataTTL() > 0) {
-      // If upsertMetadataTTL is enabled, we will remove expired primary keys from upsertMetadata
-      // AFTER taking a snapshot. Taking the snapshot first is crucial to capture the final
-      // state of each key before it exits the TTL window. Out-of-TTL segments are skipped in
-      // the doAddSegment flow, and the snapshot is used to enableUpsert on the immutable out-of-TTL segment.
-      // If no snapshot is found, the entire segment is marked as valid and queryable.
-      snapshot.run();
-      removeExpiredPrimaryKeys();
-    } else {
+    boolean metadataTTLEnabled = getContext().getMetadataTTL() > 0;
+    if (!metadataTTLEnabled) {
       // We should remove deleted-keys first and then take a snapshot. This is because the deletedKeysTTL
       // flow removes keys from the map and updates to remove valid doc IDs. By taking the snapshot immediately
       // after this process, we save one commit cycle, ensuring that the deletion of valid doc IDs is reflected
       // immediately
       removeExpiredPrimaryKeys();
-      snapshot.run();
+    }
+    if (consumingSegmentName != null) {
+      takeSnapshot(consumingSegmentName, consumedUpToOffset);
+    } else {
+      takeSnapshot();
+    }
+    if (metadataTTLEnabled) {
+      // If upsertMetadataTTL is enabled, we will remove expired primary keys from upsertMetadata
+      // AFTER taking a snapshot. Taking the snapshot first is crucial to capture the final
+      // state of each key before it exits the TTL window. Out-of-TTL segments are skipped in
+      // the doAddSegment flow, and the snapshot is used to enableUpsert on the immutable out-of-TTL segment.
+      // If no snapshot is found, the entire segment is marked as valid and queryable.
+      removeExpiredPrimaryKeys();
     }
   }
 
