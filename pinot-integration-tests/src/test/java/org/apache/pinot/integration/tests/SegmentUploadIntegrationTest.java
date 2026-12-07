@@ -23,6 +23,7 @@ import com.google.common.collect.Lists;
 import java.io.File;
 import java.io.IOException;
 import java.net.URI;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.apache.commons.io.FileUtils;
@@ -50,6 +51,7 @@ import org.apache.pinot.spi.utils.JsonUtils;
 import org.apache.pinot.util.TestUtils;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
+import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
@@ -68,6 +70,7 @@ import static org.testng.Assert.expectThrows;
 public class SegmentUploadIntegrationTest extends SharedOfflineUploadIntegrationTestSuite {
   private static String _tableNameSuffix;
   private Boolean _originalRejectOutOfRetention;
+  private Object _originalAllowedSources;
 
   @Override
   @BeforeClass
@@ -121,6 +124,22 @@ public class SegmentUploadIntegrationTest extends SharedOfflineUploadIntegration
       throws IOException {
     _tableNameSuffix = RandomStringUtils.secure().nextAlphabetic(12);
     TestUtils.ensureDirectoriesExistAndEmpty(_tempDir, _segmentDir, _tarDir);
+    ControllerConf controllerConf = getSharedControllerStarter().getConfig();
+    _originalAllowedSources = controllerConf.getRawProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES);
+    List<String> sourceDirs = new ArrayList<>(controllerConf.getCommaSeparatedList(
+        ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, List.of()));
+    sourceDirs.add(getTableName() + "=" + _tarDir.toURI());
+    controllerConf.setProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, sourceDirs);
+  }
+
+  @AfterMethod(alwaysRun = true)
+  public void restoreAllowedSources() {
+    ControllerConf controllerConf = getSharedControllerStarter().getConfig();
+    if (_originalAllowedSources == null) {
+      controllerConf.clearProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES);
+    } else {
+      controllerConf.setProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, _originalAllowedSources);
+    }
   }
 
   @Test

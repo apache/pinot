@@ -28,9 +28,11 @@ import java.util.Optional;
 import java.util.Random;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import org.apache.commons.configuration2.Configuration;
+import org.apache.commons.configuration2.ex.ConversionException;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.helix.controller.rebalancer.strategy.AutoRebalanceStrategy;
 import org.apache.pinot.common.protocols.SegmentCompletionProtocol;
@@ -378,6 +380,40 @@ public class ControllerConf extends PinotConfiguration {
   // Amount of the time the segment can take from the beginning of upload to the end of upload. Used when parallel push
   // protection is enabled. If the upload does not finish within the timeout, next upload can override the previous one.
   public static final String SEGMENT_UPLOAD_TIMEOUT_IN_MILLIS = "controller.segment.upload.timeoutInMillis";
+  /// Comma-separated trusted source directories for segment uploads. Use rawTableName=directoryURI to scope a
+  /// directory to one table, or directoryURI for a staging area shared by all authorized uploaders.
+  /// Match the stored raw table name exactly, including case, even when table lookup is case-insensitive.
+  /// Percent-encode commas in directory URI paths as %2C.
+  public static final String SEGMENT_UPLOAD_ALLOWED_SOURCES = "controller.segment.upload.allowedSources";
+  /// Maximum bytes for both the expanded metadata TAR (including framing) and the total extracted file size of
+  /// each batch segment upload. Defaults to 512 MiB. Larger batches return HTTP 413 and must be submitted as smaller
+  /// jobs or use a higher controller limit.
+  public static final String BATCH_SEGMENT_METADATA_MAX_EXPANDED_BYTES =
+      "controller.segment.upload.batch.metadata.max.expanded.bytes";
+  /// Maximum number of files and directories in each batch upload metadata TAR. Defaults to 100,000.
+  public static final String BATCH_SEGMENT_METADATA_MAX_ENTRIES =
+      "controller.segment.upload.batch.metadata.max.entries";
+  /// Maximum bytes for both the expanded TAR (including framing) and the total extracted file size of a single
+  /// metadata archive, including reingest and per-segment metadata within a batch. Defaults to 512 MiB.
+  public static final String SEGMENT_UPLOAD_METADATA_MAX_EXPANDED_BYTES =
+      "controller.segment.upload.metadata.max.expanded.bytes";
+  /// Maximum number of files and directories in each single segment metadata TAR. Defaults to 100,000.
+  public static final String SEGMENT_UPLOAD_METADATA_MAX_ENTRIES = "controller.segment.upload.metadata.max.entries";
+  /// Maximum bytes for both the expanded TAR (including framing) and the total extracted file size of a full
+  /// segment archive in SEGMENT or URI mode. Defaults to 16 GiB. Increase it if valid uploads return HTTP 413.
+  public static final String SEGMENT_UPLOAD_ARCHIVE_MAX_EXPANDED_BYTES =
+      "controller.segment.upload.archive.max.expanded.bytes";
+  /// Maximum number of files and directories in each full segment TAR. Defaults to 100,000.
+  public static final String SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRIES = "controller.segment.upload.archive.max.entries";
+  /// Positive maximum number of path components in a segment upload archive entry.
+  public static final String SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_DEPTH =
+      "controller.segment.upload.archive.max.path.depth";
+  /// Positive maximum number of characters in a segment upload archive entry name.
+  public static final String SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRY_NAME_LENGTH =
+      "controller.segment.upload.archive.max.entry.name.length";
+  /// Positive path-work budget shared by all archive extractions in a single segment upload request.
+  public static final String SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_WORK =
+      "controller.segment.upload.archive.max.path.work";
   /// If true, the controller may reject single-segment uploads with HTTP 403 when segment data end is past the table
   /// data retention window (see {@link org.apache.pinot.controller.api.upload.SegmentValidationUtils}).
   ///
@@ -440,6 +476,15 @@ public class ControllerConf extends PinotConfiguration {
   public static final String DEFAULT_REBALANCE_PRE_CHECKER =
       "org.apache.pinot.controller.helix.core.rebalance.DefaultRebalancePreChecker";
   public static final long DEFAULT_SEGMENT_UPLOAD_TIMEOUT_IN_MILLIS = 600_000L; // 10 minutes
+  public static final long DEFAULT_BATCH_SEGMENT_METADATA_MAX_EXPANDED_BYTES = 512L * 1024 * 1024;
+  public static final int DEFAULT_BATCH_SEGMENT_METADATA_MAX_ENTRIES = 100_000;
+  public static final long DEFAULT_SEGMENT_UPLOAD_METADATA_MAX_EXPANDED_BYTES = 512L * 1024 * 1024;
+  public static final int DEFAULT_SEGMENT_UPLOAD_METADATA_MAX_ENTRIES = 100_000;
+  public static final long DEFAULT_SEGMENT_UPLOAD_ARCHIVE_MAX_EXPANDED_BYTES = 16L * 1024 * 1024 * 1024;
+  public static final int DEFAULT_SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRIES = 100_000;
+  public static final int DEFAULT_SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_DEPTH = 32;
+  public static final int DEFAULT_SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRY_NAME_LENGTH = 4_096;
+  public static final long DEFAULT_SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_WORK = 64L * 1024 * 1024;
   /// Default for {@link #SEGMENT_UPLOAD_REJECT_OUT_OF_RETENTION}: disabled until explicitly enabled.
   public static final boolean DEFAULT_SEGMENT_UPLOAD_REJECT_OUT_OF_RETENTION = false;
   public static final int DEFAULT_MIN_NUM_CHARS_IN_IS_TO_TURN_ON_COMPRESSION = -1;
@@ -1294,12 +1339,98 @@ public class ControllerConf extends PinotConfiguration {
     return getProperty(SEGMENT_UPLOAD_TIMEOUT_IN_MILLIS, DEFAULT_SEGMENT_UPLOAD_TIMEOUT_IN_MILLIS);
   }
 
+  public long getBatchSegmentMetadataMaxExpandedBytes() {
+    return getProperty(BATCH_SEGMENT_METADATA_MAX_EXPANDED_BYTES, DEFAULT_BATCH_SEGMENT_METADATA_MAX_EXPANDED_BYTES);
+  }
+
+  public int getBatchSegmentMetadataMaxEntries() {
+    return getProperty(BATCH_SEGMENT_METADATA_MAX_ENTRIES, DEFAULT_BATCH_SEGMENT_METADATA_MAX_ENTRIES);
+  }
+
+  public long getSegmentUploadMetadataMaxExpandedBytes() {
+    return getProperty(SEGMENT_UPLOAD_METADATA_MAX_EXPANDED_BYTES, DEFAULT_SEGMENT_UPLOAD_METADATA_MAX_EXPANDED_BYTES);
+  }
+
+  public int getSegmentUploadMetadataMaxEntries() {
+    return getProperty(SEGMENT_UPLOAD_METADATA_MAX_ENTRIES, DEFAULT_SEGMENT_UPLOAD_METADATA_MAX_ENTRIES);
+  }
+
+  public long getSegmentUploadArchiveMaxExpandedBytes() {
+    return getProperty(SEGMENT_UPLOAD_ARCHIVE_MAX_EXPANDED_BYTES, DEFAULT_SEGMENT_UPLOAD_ARCHIVE_MAX_EXPANDED_BYTES);
+  }
+
+  public int getSegmentUploadArchiveMaxEntries() {
+    return getProperty(SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRIES, DEFAULT_SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRIES);
+  }
+
+  public int getSegmentUploadArchiveMaxPathDepth() {
+    return getProperty(SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_DEPTH, DEFAULT_SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_DEPTH);
+  }
+
+  public int getSegmentUploadArchiveMaxEntryNameLength() {
+    return getProperty(SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRY_NAME_LENGTH,
+        DEFAULT_SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRY_NAME_LENGTH);
+  }
+
+  public long getSegmentUploadArchiveMaxPathWork() {
+    return getProperty(SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_WORK, DEFAULT_SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_WORK);
+  }
+
+  /// Validates all segment upload archive limits after applying controller configuration overrides.
+  public void validateSegmentUploadArchiveLimits() {
+    validateArchiveLimit(BATCH_SEGMENT_METADATA_MAX_EXPANDED_BYTES, this::getBatchSegmentMetadataMaxExpandedBytes);
+    validateArchiveLimit(BATCH_SEGMENT_METADATA_MAX_ENTRIES, this::getBatchSegmentMetadataMaxEntries);
+    validateArchiveLimit(SEGMENT_UPLOAD_METADATA_MAX_EXPANDED_BYTES, this::getSegmentUploadMetadataMaxExpandedBytes);
+    validateArchiveLimit(SEGMENT_UPLOAD_METADATA_MAX_ENTRIES, this::getSegmentUploadMetadataMaxEntries);
+    validateArchiveLimit(SEGMENT_UPLOAD_ARCHIVE_MAX_EXPANDED_BYTES, this::getSegmentUploadArchiveMaxExpandedBytes);
+    validateArchiveLimit(SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRIES, this::getSegmentUploadArchiveMaxEntries);
+    validateArchiveLimit(SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_DEPTH, this::getSegmentUploadArchiveMaxPathDepth);
+    validateArchiveLimit(SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRY_NAME_LENGTH, this::getSegmentUploadArchiveMaxEntryNameLength);
+    validateArchiveLimit(SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_WORK, this::getSegmentUploadArchiveMaxPathWork);
+  }
+
+  private static void validateArchiveLimit(String key, LongSupplier configuredLimit) {
+    long limit;
+    try {
+      limit = configuredLimit.getAsLong();
+    } catch (NumberFormatException | ConversionException e) {
+      throw new IllegalStateException(key + " must be a positive integer", e);
+    }
+    Preconditions.checkState(limit > 0, "%s must be positive", key);
+  }
+
   public int getMinNumCharsInISToTurnOnCompression() {
     return getProperty(MIN_NUM_CHARS_IN_IS_TO_TURN_ON_COMPRESSION, DEFAULT_MIN_NUM_CHARS_IN_IS_TO_TURN_ON_COMPRESSION);
   }
 
   public void setSegmentUploadTimeoutInMillis(long segmentUploadTimeoutInMillis) {
     setProperty(SEGMENT_UPLOAD_TIMEOUT_IN_MILLIS, segmentUploadTimeoutInMillis);
+  }
+
+  public List<String> getSegmentUploadAllowedSources(@Nullable String rawTableName) {
+    return getSegmentUploadAllowedSources(rawTableName, false);
+  }
+
+  /// Returns every configured source prefix for startup validation, regardless of table scope.
+  public List<String> getAllSegmentUploadAllowedSources() {
+    return getSegmentUploadAllowedSources(null, true);
+  }
+
+  private List<String> getSegmentUploadAllowedSources(@Nullable String rawTableName, boolean includeAllTables) {
+    List<String> allowed = new ArrayList<>();
+    for (String entry : getCommaSeparatedList(SEGMENT_UPLOAD_ALLOWED_SOURCES, List.of())) {
+      // An equals sign after the URI scheme is part of the URI, not a table selector.
+      int selector = entry.indexOf('=');
+      int scheme = entry.indexOf(':');
+      if (selector < 0 || (scheme >= 0 && scheme < selector)) {
+        allowed.add(entry);
+      } else if (selector == 0) {
+        throw new IllegalArgumentException("Empty table name in " + SEGMENT_UPLOAD_ALLOWED_SOURCES);
+      } else if (includeAllTables || entry.substring(0, selector).equals(rawTableName)) {
+        allowed.add(entry.substring(selector + 1));
+      }
+    }
+    return allowed;
   }
 
   /// @return whether out-of-retention single-segment upload rejection is enabled

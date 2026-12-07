@@ -376,7 +376,7 @@ public class MutableNoDictColumnStatistics implements ColumnStatistics, CLPStats
 
   @Override
   public int getTotalNumberOfEntries() {
-    return _dataSourceMetadata.getNumDocs();
+    return _dataSourceMetadata.getNumValues();
   }
 
   @Override

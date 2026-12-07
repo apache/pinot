@@ -135,7 +135,8 @@ public abstract class BaseLogicalTableIntegrationTest extends BaseClusterIntegra
       String tableName = entry.getKey();
       List<File> avroFilesForTable = entry.getValue();
 
-      File tarDir = new File(_tarDir, tableName);
+      // Each member stages its tar files under the root configured for the shared controller.
+      File tarDir = new File(new File(_sharedClusterTestSuite._tarDir, getClass().getSimpleName()), tableName);
 
       TestUtils.ensureDirectoriesExistAndEmpty(tarDir);
 

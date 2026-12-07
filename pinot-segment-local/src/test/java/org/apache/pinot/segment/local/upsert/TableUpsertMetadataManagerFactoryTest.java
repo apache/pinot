@@ -37,9 +37,11 @@ import org.testng.annotations.Test;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
+import static org.testng.Assert.fail;
 
 
 public class TableUpsertMetadataManagerFactoryTest {
@@ -50,6 +52,14 @@ public class TableUpsertMetadataManagerFactoryTest {
       .addDateTimeField("timeCol", DataType.LONG, "TIMESTAMP", "1:MILLISECONDS")
       .setPrimaryKeyColumns(List.of("myCol"))
       .build();
+  private static boolean _customManagerInitialized;
+
+  /// Test implementation that records class initialization.
+  public static class CustomUpsertMetadataManager extends ConcurrentMapTableUpsertMetadataManager {
+    static {
+      _customManagerInitialized = true;
+    }
+  }
 
   private TableConfig createTableConfig(UpsertConfig upsertConfig) {
     return new TableConfigBuilder(TableType.REALTIME)
@@ -57,6 +67,37 @@ public class TableUpsertMetadataManagerFactoryTest {
         .setTimeColumnName("timeCol")
         .setUpsertConfig(upsertConfig)
         .build();
+  }
+
+  private static class UnrelatedType {
+    static {
+      fail("An unrelated type must not be initialized");
+    }
+  }
+
+  @Test
+  public void testRejectsUnrelatedTypeBeforeInitialization() {
+    UpsertConfig config = new UpsertConfig(UpsertConfig.Mode.FULL);
+    config.setMetadataManagerClass(UnrelatedType.class.getName());
+    RuntimeException error = expectThrows(RuntimeException.class, () -> TableUpsertMetadataManagerFactory.create(
+        new PinotConfiguration(), createTableConfig(config), SCHEMA, mock(TableDataManager.class), null));
+    assertEquals(error.getCause().getClass(), ClassCastException.class);
+  }
+
+  @Test
+  public void testCreateForCustomManagerClass()
+      throws IOException {
+    UpsertConfig config = new UpsertConfig(UpsertConfig.Mode.FULL);
+    config.setMetadataManagerClass(CustomUpsertMetadataManager.class.getName());
+    TableDataManager tableDataManager = mock(TableDataManager.class);
+    when(tableDataManager.getTableDataDir()).thenReturn(new File(RAW_TABLE_NAME));
+
+    assertFalse(_customManagerInitialized);
+    try (TableUpsertMetadataManager manager = TableUpsertMetadataManagerFactory.create(new PinotConfiguration(),
+        createTableConfig(config), SCHEMA, tableDataManager, null)) {
+      assertEquals(manager.getClass(), CustomUpsertMetadataManager.class);
+      assertTrue(_customManagerInitialized);
+    }
   }
 
   @Test
