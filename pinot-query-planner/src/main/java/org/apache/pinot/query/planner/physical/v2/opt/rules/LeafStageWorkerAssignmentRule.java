@@ -208,7 +208,7 @@ public class LeafStageWorkerAssignmentRule extends PRelOptRule {
       TableScanMetadata filteredMetadata =
           segmentFilter.filterTableScanSegments(metadata, _physicalPlannerContext.getQueryOptions());
       Set<Integer> workerIds = metadata.getWorkedIdToSegmentsMap().keySet();
-      Map<Integer, Map<String, List<String>>> filteredWorkerMap =
+      Map<Integer, Map<String, SegmentsToQuery>> filteredWorkerMap =
           filteredMetadata != null ? filteredMetadata.getWorkedIdToSegmentsMap() : null;
       Preconditions.checkState(filteredWorkerMap != null && filteredWorkerMap.keySet().equals(workerIds),
           "Leaf stage segment filter must keep the workers of the table scan %s: expected workers %s but got %s",

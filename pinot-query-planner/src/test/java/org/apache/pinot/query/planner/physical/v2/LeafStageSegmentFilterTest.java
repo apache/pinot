@@ -26,6 +26,7 @@ import java.util.Set;
 import org.apache.pinot.common.config.provider.TableCache;
 import org.apache.pinot.core.routing.MockRoutingManagerFactory;
 import org.apache.pinot.core.routing.RoutingManager;
+import org.apache.pinot.core.routing.SegmentsToQuery;
 import org.apache.pinot.query.QueryEnvironment;
 import org.apache.pinot.query.QueryEnvironmentTestBase;
 import org.apache.pinot.query.planner.physical.DispatchablePlanFragment;
@@ -82,11 +83,15 @@ public class LeafStageSegmentFilterTest {
       @Override
       public TableScanMetadata filterTableScanSegments(TableScanMetadata metadata,
           Map<String, String> queryOptions) {
-        Map<Integer, Map<String, List<String>>> narrowed = new HashMap<>();
-        for (Map.Entry<Integer, Map<String, List<String>>> worker : metadata.getWorkedIdToSegmentsMap().entrySet()) {
-          Map<String, List<String>> byType = new HashMap<>();
-          for (Map.Entry<String, List<String>> segments : worker.getValue().entrySet()) {
-            byType.put(segments.getKey(), segments.getValue().stream().filter("c2"::equals).toList());
+        Map<Integer, Map<String, SegmentsToQuery>> narrowed = new HashMap<>();
+        for (Map.Entry<Integer, Map<String, SegmentsToQuery>> worker
+            : metadata.getWorkedIdToSegmentsMap().entrySet()) {
+          Map<String, SegmentsToQuery> byType = new HashMap<>();
+          for (Map.Entry<String, SegmentsToQuery> segments : worker.getValue().entrySet()) {
+            SegmentsToQuery segmentsToQuery = segments.getValue();
+            byType.put(segments.getKey(),
+                new SegmentsToQuery(segmentsToQuery.getSegments().stream().filter("c2"::equals).toList(),
+                    segmentsToQuery.getOptionalSegments().stream().filter("c2"::equals).toList()));
           }
           narrowed.put(worker.getKey(), byType);
         }
@@ -103,9 +108,9 @@ public class LeafStageSegmentFilterTest {
     WorkerManager workerManager = new WorkerManager("Broker_localhost", "localhost", 3, _routingManager) {
       @Override
       public TableScanMetadata filterTableScanSegments(TableScanMetadata metadata, Map<String, String> queryOptions) {
-        Map<Integer, Map<String, List<String>>> emptied = new HashMap<>();
+        Map<Integer, Map<String, SegmentsToQuery>> emptied = new HashMap<>();
         for (Integer workerId : metadata.getWorkedIdToSegmentsMap().keySet()) {
-          emptied.put(workerId, Map.of("OFFLINE", List.of()));
+          emptied.put(workerId, Map.of("OFFLINE", new SegmentsToQuery(List.of())));
         }
         return new TableScanMetadata(metadata.getScannedTables(), emptied, metadata.getTableOptions(),
             metadata.getUnavailableSegmentsMap(), metadata.getTimeBoundaryInfo());
@@ -143,8 +148,11 @@ public class LeafStageSegmentFilterTest {
   private static Set<String> leafSegments(DispatchableSubPlan plan) {
     Set<String> segments = new HashSet<>();
     for (DispatchablePlanFragment fragment : plan.getQueryStageMap().values()) {
-      for (Map<String, List<String>> byType : fragment.getWorkerIdToSegmentsMap().values()) {
-        byType.values().forEach(segments::addAll);
+      for (Map<String, SegmentsToQuery> byType : fragment.getWorkerIdToSegmentsMap().values()) {
+        for (SegmentsToQuery segmentsToQuery : byType.values()) {
+          segments.addAll(segmentsToQuery.getSegments());
+          segments.addAll(segmentsToQuery.getOptionalSegments());
+        }
       }
     }
     return segments;
