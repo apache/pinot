@@ -35,6 +35,7 @@ import org.apache.helix.model.InstanceConfig;
 import org.apache.pinot.common.failuredetector.FailureDetector;
 import org.apache.pinot.common.metrics.BrokerMetrics;
 import org.apache.pinot.common.proto.Worker;
+import org.apache.pinot.common.response.broker.QueryProcessingException;
 import org.apache.pinot.core.transport.ServerInstance;
 import org.apache.pinot.core.transport.server.routing.stats.ServerRoutingStatsManager;
 import org.apache.pinot.query.QueryEnvironment;
@@ -45,9 +46,12 @@ import org.apache.pinot.query.planner.physical.DispatchablePlanFragment;
 import org.apache.pinot.query.planner.physical.DispatchableSubPlan;
 import org.apache.pinot.query.routing.QueryServerInstance;
 import org.apache.pinot.query.runtime.QueryRunner;
+import org.apache.pinot.query.service.dispatch.streaming.StreamingQuerySession;
+import org.apache.pinot.query.service.dispatch.streaming.StreamingQuerySession.OpChainFailure;
 import org.apache.pinot.query.service.server.QueryServer;
 import org.apache.pinot.query.testutils.QueryTestUtils;
 import org.apache.pinot.spi.env.PinotConfiguration;
+import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.metrics.PinotMetricUtils;
 import org.apache.pinot.spi.metrics.PinotMetricsRegistry;
 import org.apache.pinot.spi.query.QueryThreadContext;
@@ -59,7 +63,14 @@ import org.mockito.Mockito;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
+
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertSame;
+import static org.testng.Assert.assertTrue;
 
 
 public class QueryDispatcherTest extends QueryTestSet {
@@ -510,5 +521,72 @@ public class QueryDispatcherTest extends QueryTestSet {
     }
 
     statsManager.shutDown();
+  }
+
+  @DataProvider
+  public Object[][] streamModeErrors() {
+    QueryProcessingException cancelled = new QueryProcessingException(QueryErrorCode.QUERY_CANCELLATION,
+        "Received 1 error from stage 1 on Server_2: Cancelled on: Server_2");
+    QueryProcessingException timedOut =
+        new QueryProcessingException(QueryErrorCode.EXECUTION_TIMEOUT, "Timed out on Server_2");
+    int resourceLimit = QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED.getId();
+    OpChainFailure failure = new OpChainFailure(resourceLimit,
+        "Error block from stage 3 worker 1 on Server_1. Msg: {SERVER_RESOURCE_LIMIT_EXCEEDED=too many groups}");
+    QueryProcessingException reported = new QueryProcessingException(resourceLimit, failure.errorMessage());
+    return new Object[][]{
+        // The cancellation hides the failure that caused it.
+        {cancelled, failure, reported},
+        // An error that is not a cancellation reached stage 0 first, so it is real.
+        {timedOut, failure, timedOut},
+        // Nothing to report: no failure caused the cancel, the cause is a cancellation itself, or a server older than
+        // OpChainComplete.error_code sent it.
+        {cancelled, null, cancelled},
+        {cancelled, new OpChainFailure(QueryErrorCode.QUERY_CANCELLATION.getId(), "Cancelled on: Server_1"), cancelled},
+        {cancelled, new OpChainFailure(0, "too many groups"), cancelled}
+    };
+  }
+
+  /// In stream mode the broker's own fan-out cancel can hide the failure that triggered it. The broker reports that
+  /// failure instead, when it is known.
+  @Test(dataProvider = "streamModeErrors")
+  public void testResolveStreamModeError(QueryProcessingException error, OpChainFailure fanOutCause,
+      QueryProcessingException expected) {
+    QueryProcessingException resolved = QueryDispatcher.resolveStreamModeError(error, fanOutCause);
+    if (expected == error) {
+      assertSame(resolved, error);
+    } else {
+      assertNotNull(resolved);
+      assertEquals(resolved.getErrorCode(), expected.getErrorCode());
+      assertEquals(resolved.getMessage(), expected.getMessage());
+    }
+  }
+
+  @Test
+  public void testResolveStreamModeErrorWithoutError() {
+    assertNull(QueryDispatcher.resolveStreamModeError(null,
+        new OpChainFailure(QueryErrorCode.QUERY_EXECUTION.getId(), "boom")));
+  }
+
+  /// A user cancel of a stream-mode query goes over the unary cancel RPC, outside the session. The dispatcher still
+  /// marks the session, so that a failure the cancel causes does not replace the cancellation in the response.
+  @Test
+  public void testCancelMarksStreamSession()
+      throws Exception {
+    DispatchableSubPlan plan = _queryEnvironment.planQuery("SELECT * FROM a");
+    long requestId = REQUEST_ID_GEN.getAndIncrement();
+    StreamingQuerySession session = new StreamingQuerySession(requestId, 100);
+    try (QueryThreadContext ignore = QueryThreadContext.openForMseTest()) {
+      _queryDispatcher.submitWithStream(requestId, plan, 10_000L, new HashSet<>(), Map.of(), session);
+    }
+
+    assertTrue(_queryDispatcher.cancel(requestId));
+    // This failure also fans out a cancel, which closes the streams that the submit opened
+    session.recordOpChainComplete(Worker.OpChainComplete.newBuilder()
+        .setStageId(1)
+        .setSuccess(false)
+        .setErrorCode(QueryErrorCode.QUERY_EXECUTION.getId())
+        .setErrorMsg("Mailbox closed")
+        .build());
+    assertNull(session.getFanOutCause());
   }
 }

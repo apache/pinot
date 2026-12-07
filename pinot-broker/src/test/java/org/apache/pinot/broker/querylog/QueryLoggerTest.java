@@ -244,6 +244,21 @@ public class QueryLoggerTest {
   }
 
   @Test
+  public void shouldTruncateQueryReceivedToMaxQueryLength() {
+    // Given: a query longer than the configured max length, e.g. one carrying a large vector literal
+    when(_logRateLimiter.tryAcquire()).thenReturn(true);
+    QueryLogger queryLogger = new QueryLogger(_logRateLimiter, 20, true, true,
+        SqlRedactionMode.NONE, _logger, _droppedRateLimiter);
+
+    // When:
+    queryLogger.logQueryReceived(123L, "SELECT * FROM foo WHERE vectorSimilarity(v, ARRAY[0.1, 0.2, 0.3], 10)",
+        null);
+
+    // Then: the received record honors the same limit as the completion record
+    assertEquals(_infoLog, List.of("SQL query for request 123: SELECT * FROM foo WH"));
+  }
+
+  @Test
   public void shouldMarkOnlyTheQueryReceivedRecord() {
     // Given:
     Mockito.when(_logRateLimiter.tryAcquire()).thenReturn(true);
