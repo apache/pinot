@@ -41,6 +41,7 @@ import org.apache.pinot.common.metrics.ControllerMetrics;
 import org.apache.pinot.common.tier.Tier;
 import org.apache.pinot.common.utils.FileUploadDownloadClient;
 import org.apache.pinot.common.utils.FileUploadDownloadClient.FileUploadType;
+import org.apache.pinot.common.utils.TarCompressionUtils;
 import org.apache.pinot.common.utils.URIUtils;
 import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
@@ -259,8 +260,8 @@ public class ZKOperator {
   }
 
   private void processExistingSegment(TableConfig tableConfig, SegmentMetadata segmentMetadata,
-      FileUploadType uploadType, ZNRecord existingSegmentMetadataZNRecord, @Nullable URI finalSegmentLocationURI,
-      File segmentFile, @Nullable String sourceDownloadURIStr, String segmentDownloadURIStr,
+      FileUploadType uploadType, ZNRecord existingSegmentMetadataZNRecord, @Nullable URI plainSegmentLocationURI,
+      File segmentFile, @Nullable String sourceDownloadURIStr, String plainSegmentDownloadURIStr,
       @Nullable String crypterName, long segmentSizeInBytes, boolean enableParallelPushProtection, HttpHeaders headers)
       throws Exception {
     String tableNameWithType = tableConfig.getTableName();
@@ -271,6 +272,14 @@ public class ZKOperator {
     SegmentZKMetadata segmentZKMetadata = new SegmentZKMetadata(existingSegmentMetadataZNRecord);
     long existingCrc = segmentZKMetadata.getCrc();
     checkCRC(headers, tableNameWithType, segmentName, existingCrc);
+
+    // A METADATA push without a copy names the segment file <segment>.tar.gz. Copy over that file and keep its URL,
+    // so a refresh does not leave it behind next to a new plain-named copy.
+    boolean keepTarGzName =
+        plainSegmentLocationURI != null && isTarGzFileOf(segmentZKMetadata.getDownloadUrl(), plainSegmentLocationURI);
+    URI finalSegmentLocationURI =
+        keepTarGzName ? URIUtils.getUri(segmentZKMetadata.getDownloadUrl()) : plainSegmentLocationURI;
+    String segmentDownloadURIStr = keepTarGzName ? segmentZKMetadata.getDownloadUrl() : plainSegmentDownloadURIStr;
 
     // Check segment upload start time when parallel push protection enabled
     if (enableParallelPushProtection) {
@@ -349,7 +358,7 @@ public class ZKOperator {
             "New segment crc {} is different than the existing segment crc {}. Updating ZK metadata and refreshing "
                 + "segment {}", newCrc, existingCrc, segmentName);
         if (finalSegmentLocationURI != null) {
-          invalidateStaleMetadataTar(segmentName, uploadType, sourceDownloadURIStr, finalSegmentLocationURI);
+          invalidateStaleMetadataTar(segmentName, uploadType, sourceDownloadURIStr, plainSegmentLocationURI);
           copySegmentToDeepStore(tableNameWithType, segmentName, uploadType, segmentFile, sourceDownloadURIStr,
               finalSegmentLocationURI);
         }
@@ -385,6 +394,20 @@ public class ZKOperator {
             tableNameWithType, expectedVersion);
       }
       throw e;
+    }
+  }
+
+  /// True when the download URL is the plain segment location with a .tar.gz extension.
+  private static boolean isTarGzFileOf(@Nullable String downloadUrl, URI plainSegmentLocationURI) {
+    if (downloadUrl == null || !downloadUrl.endsWith(TarCompressionUtils.TAR_GZ_FILE_EXTENSION)) {
+      return false;
+    }
+    try {
+      // normalize() drops the empty path part a trailing slash on the data dir leaves in the plain location.
+      return URIUtils.getUri(downloadUrl).normalize()
+          .equals(URIUtils.getUri(plainSegmentLocationURI + TarCompressionUtils.TAR_GZ_FILE_EXTENSION).normalize());
+    } catch (Exception e) {
+      return false;
     }
   }
 
@@ -675,7 +698,7 @@ public class ZKOperator {
 
   private void copyFromSegmentURIToDeepStore(URI sourceDownloadURI, URI finalSegmentLocationURI)
       throws Exception {
-    if (sourceDownloadURI.equals(finalSegmentLocationURI)) {
+    if (sourceDownloadURI.normalize().equals(finalSegmentLocationURI.normalize())) {
       LOGGER.info("Skip copying segment as sourceDownloadURI: {} is the same as finalSegmentLocationURI",
           sourceDownloadURI);
     } else {
@@ -695,7 +718,8 @@ public class ZKOperator {
       throws Exception {
     URI metadataTarURI = URIUtils.getUri(finalSegmentLocationURI + Constants.METADATA_TAR_GZ_FILE_EXT);
     if (uploadType == FileUploadType.METADATA
-        && SegmentPushUtils.generateSegmentMetadataURI(sourceDownloadURIStr, segmentName).equals(metadataTarURI)) {
+        && SegmentPushUtils.generateSegmentMetadataURI(sourceDownloadURIStr, segmentName).normalize()
+        .equals(metadataTarURI.normalize())) {
       return;
     }
     PinotFS pinotFS = PinotFSFactory.create(finalSegmentLocationURI.getScheme());

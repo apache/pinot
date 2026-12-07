@@ -454,6 +454,31 @@ public class ZKOperatorTest {
   }
 
   @Test
+  public void testRefreshWithMetadataPushKeepsSameJobSidecarWhenDataDirHasATrailingSlash()
+      throws Exception {
+    PinotFSFactory.init(new PinotConfiguration());
+    ZKOperator zkOperator = new ZKOperator(_resourceManager, mock(ControllerConf.class), mock(ControllerMetrics.class));
+    HttpHeaders httpHeaders = mock(HttpHeaders.class);
+    File tableDir = new File(DATA_DIR, OFFLINE_TABLE_NAME);
+    String segmentName = "sidecarMetadataPushSameJobTrailingSlashSegment";
+    File sourceTar = new File(tableDir, segmentName + ".tar.gz");
+    FileUtils.write(sourceTar, "segment bytes", "UTF-8");
+    File sidecar = new File(tableDir, segmentName + Constants.METADATA_TAR_GZ_FILE_EXT);
+    FileUtils.write(sidecar, "current metadata", "UTF-8");
+    // A data dir configured with a trailing slash puts an empty part in the path the controller builds.
+    URI finalLocation = URI.create("file:" + tableDir.getAbsolutePath() + "//" + segmentName);
+
+    zkOperator.completeSegmentOperations(OFFLINE_TABLE_CONFIG, mockSegmentMetadata(segmentName, 1L),
+        FileUploadType.METADATA, finalLocation, null, sourceTar.toURI().toString(), finalLocation.toString(),
+        "crypter", 10, true, true, httpHeaders);
+    zkOperator.completeSegmentOperations(OFFLINE_TABLE_CONFIG, mockSegmentMetadata(segmentName, 2L),
+        FileUploadType.METADATA, finalLocation, null, sourceTar.toURI().toString(), finalLocation.toString(),
+        "crypter", 10, true, true, httpHeaders);
+
+    assertEquals(FileUtils.readFileToString(sidecar, "UTF-8"), "current metadata");
+  }
+
+  @Test
   public void testRefreshWithMetadataPushDeletesStaleSidecarWhenSourceIsElsewhere()
       throws Exception {
     PinotFSFactory.init(new PinotConfiguration());
@@ -479,6 +504,127 @@ public class ZKOperatorTest {
         "crypter", 10, true, true, httpHeaders);
 
     assertFalse(sidecar.exists());
+  }
+
+  @Test
+  public void testRefreshWithCopyKeepsTheTarGzNameOfTheSegmentFile()
+      throws Exception {
+    PinotFSFactory.init(new PinotConfiguration());
+    ZKOperator zkOperator = new ZKOperator(_resourceManager, mock(ControllerConf.class), mock(ControllerMetrics.class));
+    HttpHeaders httpHeaders = mock(HttpHeaders.class);
+    File tableDir = new File(DATA_DIR, OFFLINE_TABLE_NAME);
+    String segmentName = "tarGzNamedSegment";
+    // A METADATA push without a copy leaves the segment at <segment>.tar.gz and records that URL.
+    File tarGzSegmentFile = new File(tableDir, segmentName + ".tar.gz");
+    FileUtils.write(tarGzSegmentFile, "old segment bytes", "UTF-8");
+    String tarGzDownloadUrl = tarGzSegmentFile.toURI().toString();
+    zkOperator.completeSegmentOperations(OFFLINE_TABLE_CONFIG, mockSegmentMetadata(segmentName, 1L),
+        FileUploadType.METADATA, null, null, tarGzDownloadUrl, tarGzDownloadUrl, "crypter", 10, true, true,
+        httpHeaders);
+
+    // A same-name refresh stages its tar under another name and asks the controller to copy it into place.
+    File stagedTar = new File(tableDir, segmentName + ".task1.tar.gz");
+    FileUtils.write(stagedTar, "new segment bytes", "UTF-8");
+    File plainSegmentFile = new File(tableDir, segmentName);
+    URI plainLocation = plainSegmentFile.toURI();
+    zkOperator.completeSegmentOperations(OFFLINE_TABLE_CONFIG, mockSegmentMetadata(segmentName, 2L),
+        FileUploadType.METADATA, plainLocation, null, stagedTar.toURI().toString(), plainLocation.toString(),
+        "crypter", 10, true, true, httpHeaders);
+
+    assertEquals(FileUtils.readFileToString(tarGzSegmentFile, "UTF-8"), "new segment bytes");
+    assertFalse(plainSegmentFile.exists());
+    SegmentZKMetadata segmentZKMetadata = _resourceManager.getSegmentZKMetadata(OFFLINE_TABLE_NAME, segmentName);
+    assertEquals(segmentZKMetadata.getDownloadUrl(), tarGzDownloadUrl);
+    assertEquals(segmentZKMetadata.getCrc(), 2L);
+  }
+
+  @Test
+  public void testRefreshWithCopyKeepsTheTarGzNameWhenDataDirHasATrailingSlash()
+      throws Exception {
+    PinotFSFactory.init(new PinotConfiguration());
+    ZKOperator zkOperator = new ZKOperator(_resourceManager, mock(ControllerConf.class), mock(ControllerMetrics.class));
+    HttpHeaders httpHeaders = mock(HttpHeaders.class);
+    File tableDir = new File(DATA_DIR, OFFLINE_TABLE_NAME);
+    String segmentName = "tarGzNamedSegmentTrailingSlash";
+    File tarGzSegmentFile = new File(tableDir, segmentName + ".tar.gz");
+    FileUtils.write(tarGzSegmentFile, "old segment bytes", "UTF-8");
+    String tarGzDownloadUrl = tarGzSegmentFile.toURI().toString();
+    zkOperator.completeSegmentOperations(OFFLINE_TABLE_CONFIG, mockSegmentMetadata(segmentName, 1L),
+        FileUploadType.METADATA, null, null, tarGzDownloadUrl, tarGzDownloadUrl, "crypter", 10, true, true,
+        httpHeaders);
+
+    File stagedTar = new File(tableDir, segmentName + ".task1.tar.gz");
+    FileUtils.write(stagedTar, "new segment bytes", "UTF-8");
+    // A data dir configured with a trailing slash puts an empty part in the path the controller builds.
+    URI plainLocation = URI.create("file:" + tableDir.getAbsolutePath() + "//" + segmentName);
+    zkOperator.completeSegmentOperations(OFFLINE_TABLE_CONFIG, mockSegmentMetadata(segmentName, 2L),
+        FileUploadType.METADATA, plainLocation, null, stagedTar.toURI().toString(), plainLocation.toString(),
+        "crypter", 10, true, true, httpHeaders);
+
+    assertEquals(FileUtils.readFileToString(tarGzSegmentFile, "UTF-8"), "new segment bytes");
+    assertFalse(new File(tableDir, segmentName).exists());
+    assertEquals(_resourceManager.getSegmentZKMetadata(OFFLINE_TABLE_NAME, segmentName).getDownloadUrl(),
+        tarGzDownloadUrl);
+  }
+
+  /// A job that rewrites the segment's .tar.gz file in place and asks for a copy has nothing to copy.
+  @Test
+  public void testRefreshWithCopyFromTheLiveTarGzFileLeavesItInPlace()
+      throws Exception {
+    PinotFSFactory.init(new PinotConfiguration());
+    ZKOperator zkOperator = new ZKOperator(_resourceManager, mock(ControllerConf.class), mock(ControllerMetrics.class));
+    HttpHeaders httpHeaders = mock(HttpHeaders.class);
+    File tableDir = new File(DATA_DIR, OFFLINE_TABLE_NAME);
+    String segmentName = "tarGzNamedSegmentRewrittenInPlace";
+    File tarGzSegmentFile = new File(tableDir, segmentName + ".tar.gz");
+    FileUtils.write(tarGzSegmentFile, "old segment bytes", "UTF-8");
+    String tarGzDownloadUrl = tarGzSegmentFile.toURI().toString();
+    zkOperator.completeSegmentOperations(OFFLINE_TABLE_CONFIG, mockSegmentMetadata(segmentName, 1L),
+        FileUploadType.METADATA, null, null, tarGzDownloadUrl, tarGzDownloadUrl, "crypter", 10, true, true,
+        httpHeaders);
+
+    FileUtils.write(tarGzSegmentFile, "new segment bytes", "UTF-8");
+    URI plainLocation = URI.create("file:" + tableDir.getAbsolutePath() + "//" + segmentName);
+    String sourceWithEmptyPart = "file:" + tableDir.getAbsolutePath() + "//" + segmentName + ".tar.gz";
+    zkOperator.completeSegmentOperations(OFFLINE_TABLE_CONFIG, mockSegmentMetadata(segmentName, 2L),
+        FileUploadType.METADATA, plainLocation, null, sourceWithEmptyPart, plainLocation.toString(), "crypter", 10,
+        true, true, httpHeaders);
+
+    assertEquals(FileUtils.readFileToString(tarGzSegmentFile, "UTF-8"), "new segment bytes");
+    assertFalse(new File(tableDir, segmentName).exists());
+    assertEquals(_resourceManager.getSegmentZKMetadata(OFFLINE_TABLE_NAME, segmentName).getDownloadUrl(),
+        tarGzDownloadUrl);
+  }
+
+  /// The state a controller without this change leaves: the plain file is live and the old .tar.gz file sits next
+  /// to it. A refresh keeps using the plain file, as before.
+  @Test
+  public void testRefreshWithCopyKeepsThePlainNameWhenTheDownloadUrlIsPlain()
+      throws Exception {
+    PinotFSFactory.init(new PinotConfiguration());
+    ZKOperator zkOperator = new ZKOperator(_resourceManager, mock(ControllerConf.class), mock(ControllerMetrics.class));
+    HttpHeaders httpHeaders = mock(HttpHeaders.class);
+    File tableDir = new File(DATA_DIR, OFFLINE_TABLE_NAME);
+    String segmentName = "plainNamedSegmentWithOldTarGz";
+    File plainSegmentFile = new File(tableDir, segmentName);
+    File oldTarGzFile = new File(tableDir, segmentName + ".tar.gz");
+    FileUtils.write(oldTarGzFile, "left behind", "UTF-8");
+    File stagedTar = new File(tableDir, segmentName + ".task1.tar.gz");
+    FileUtils.write(stagedTar, "first bytes", "UTF-8");
+    URI plainLocation = plainSegmentFile.toURI();
+    zkOperator.completeSegmentOperations(OFFLINE_TABLE_CONFIG, mockSegmentMetadata(segmentName, 1L),
+        FileUploadType.METADATA, plainLocation, null, stagedTar.toURI().toString(), plainLocation.toString(),
+        "crypter", 10, true, true, httpHeaders);
+
+    FileUtils.write(stagedTar, "new segment bytes", "UTF-8");
+    zkOperator.completeSegmentOperations(OFFLINE_TABLE_CONFIG, mockSegmentMetadata(segmentName, 2L),
+        FileUploadType.METADATA, plainLocation, null, stagedTar.toURI().toString(), plainLocation.toString(),
+        "crypter", 10, true, true, httpHeaders);
+
+    assertEquals(FileUtils.readFileToString(plainSegmentFile, "UTF-8"), "new segment bytes");
+    assertEquals(FileUtils.readFileToString(oldTarGzFile, "UTF-8"), "left behind");
+    assertEquals(_resourceManager.getSegmentZKMetadata(OFFLINE_TABLE_NAME, segmentName).getDownloadUrl(),
+        plainLocation.toString());
   }
 
   private SegmentMetadata mockSegmentMetadata(String segmentName, long crc) {

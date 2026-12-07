@@ -40,6 +40,7 @@ import java.util.Set;
 import java.util.TimeZone;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.StringUtils;
@@ -685,6 +686,161 @@ public class SegmentDeletionManagerTest {
   }
 
   @Test
+  public void testBothSegmentFilesDeletedWithoutRetention()
+      throws Exception {
+    File dataDir = Files.createTempDirectory("pinot-test-").toFile();
+    dataDir.deleteOnExit();
+    SegmentDeletionManager manager = newManagerWithLocalFs(dataDir, false);
+    File tableDir = createLiveSegment(dataDir, "seg1", true, false);
+    createTestFileWithAge(new File(tableDir, "seg1" + TarCompressionUtils.TAR_GZ_FILE_EXTENSION).getAbsolutePath(), 30);
+
+    manager.removeSegmentsFromStoreInBatch(TABLE_NAME, List.of("seg1"), 0L);
+
+    Assert.assertEquals(tableDir.list().length, 0);
+  }
+
+  @DataProvider
+  public Object[][] newerSegmentFile() {
+    return new Object[][]{{"plain"}, {"tarGz"}};
+  }
+
+  @Test(dataProvider = "newerSegmentFile")
+  public void testNewerSegmentFileIsRetainedWhenPlainAndTarGzExist(String newerFile)
+      throws Exception {
+    File dataDir = Files.createTempDirectory("pinot-test-").toFile();
+    dataDir.deleteOnExit();
+    SegmentDeletionManager manager = newManagerWithLocalFs(dataDir, false);
+    File tableDir = new File(dataDir, TABLE_NAME);
+    File plainFile = new File(tableDir, "seg1");
+    File tarGzFile = new File(tableDir, "seg1" + TarCompressionUtils.TAR_GZ_FILE_EXTENSION);
+    FileUtils.writeStringToFile(plainFile, "plain", StandardCharsets.UTF_8);
+    FileUtils.writeStringToFile(tarGzFile, "tarGz", StandardCharsets.UTF_8);
+    // The file written last is the one the segment's download URL pointed at.
+    long now = System.currentTimeMillis();
+    plainFile.setLastModified(newerFile.equals("plain") ? now : now - TimeUnit.DAYS.toMillis(1));
+    tarGzFile.setLastModified(newerFile.equals("tarGz") ? now : now - TimeUnit.DAYS.toMillis(1));
+
+    manager.removeSegmentsFromStoreInBatch(TABLE_NAME, List.of("seg1"), null);
+
+    Assert.assertEquals(tableDir.list().length, 0);
+    File deletedTableDir = new File(dataDir, SegmentDeletionManager.DELETED_SEGMENTS + File.separator + TABLE_NAME);
+    Assert.assertEquals(sortedNames(deletedTableDir), List.of("seg1"));
+    Assert.assertEquals(FileUtils.readFileToString(new File(deletedTableDir, "seg1"), StandardCharsets.UTF_8),
+        newerFile);
+  }
+
+  @Test
+  public void testBothSegmentFilesLeftWhenNeitherIsNewer()
+      throws Exception {
+    File dataDir = Files.createTempDirectory("pinot-test-").toFile();
+    dataDir.deleteOnExit();
+    SegmentDeletionManager manager = newManagerWithLocalFs(dataDir, false);
+    File tableDir = createLiveSegment(dataDir, "seg1", true, false);
+    File tarGzFile = new File(tableDir, "seg1" + TarCompressionUtils.TAR_GZ_FILE_EXTENSION);
+    tarGzFile.createNewFile();
+    tarGzFile.setLastModified(new File(tableDir, "seg1").lastModified());
+
+    manager.removeSegmentsFromStoreInBatch(TABLE_NAME, List.of("seg1"), null);
+
+    // As before this change: the plain file is archived and the other one is left for the untracked segment sweep.
+    Assert.assertEquals(sortedNames(tableDir), List.of("seg1.tar.gz"));
+  }
+
+  @DataProvider
+  public Object[][] liveSegmentFile() {
+    return new Object[][]{{"plain", true}, {"plain", false}, {"tarGz", true}, {"tarGz", false}};
+  }
+
+  /// The older file is the live one here, as when a newer tar was staged for a push that never finished.
+  @Test(dataProvider = "liveSegmentFile")
+  public void testFileNamedByDownloadUrlIsRetainedEvenWhenOlder(String liveFile, boolean zkMetadataAlreadyRemoved)
+      throws Exception {
+    File dataDir = Files.createTempDirectory("pinot-test-").toFile();
+    dataDir.deleteOnExit();
+    Map<String, Object> properties = new HashMap<>();
+    properties.put(CommonConstants.Controller.PREFIX_OF_CONFIG_OF_PINOT_FS_FACTORY + ".class",
+        LocalPinotFS.class.getName());
+    PinotFSFactory.init(new PinotConfiguration(properties));
+    File tableDir = new File(dataDir, TABLE_NAME);
+    File plainFile = new File(tableDir, "seg1");
+    File tarGzFile = new File(tableDir, "seg1" + TarCompressionUtils.TAR_GZ_FILE_EXTENSION);
+    FileUtils.writeStringToFile(plainFile, "plain", StandardCharsets.UTF_8);
+    FileUtils.writeStringToFile(tarGzFile, "tarGz", StandardCharsets.UTF_8);
+    long now = System.currentTimeMillis();
+    plainFile.setLastModified(liveFile.equals("plain") ? now - TimeUnit.DAYS.toMillis(1) : now);
+    tarGzFile.setLastModified(liveFile.equals("tarGz") ? now - TimeUnit.DAYS.toMillis(1) : now);
+
+    // The segment's ZK metadata is readable only until the deletion removes it.
+    ZNRecord znRecord = new ZNRecord("seg1");
+    znRecord.setSimpleField(CommonConstants.Segment.DOWNLOAD_URL,
+        (liveFile.equals("plain") ? plainFile : tarGzFile).getAbsolutePath());
+    AtomicBoolean removedFromZk = new AtomicBoolean();
+    ZkHelixPropertyStore<ZNRecord> propertyStore = makePropertyStore();
+    when(propertyStore.get(constructPropertyStorePathForSegment(TABLE_NAME, "seg1"), null,
+        AccessOption.PERSISTENT)).thenAnswer(invocation -> removedFromZk.get() ? null : znRecord);
+    when(propertyStore.remove(anyList(), anyInt())).thenAnswer(invocation -> {
+      removedFromZk.set(true);
+      return new boolean[]{true};
+    });
+    DeletingManager manager = new DeletingManager(dataDir.getAbsolutePath(), makeHelixAdmin(), propertyStore);
+
+    if (zkMetadataAlreadyRemoved) {
+      // Segment deletion: the download URL is read before the ZK metadata is removed.
+      manager.deleteSegmentsNow(TABLE_NAME, List.of("seg1"));
+      Assert.assertTrue(removedFromZk.get());
+    } else {
+      // Table deletion: the ZK metadata is still there when the files are removed.
+      manager.removeSegmentsFromStoreInBatch(TABLE_NAME, List.of("seg1"), null);
+    }
+
+    Assert.assertEquals(tableDir.list().length, 0);
+    File deletedTableDir = new File(dataDir, SegmentDeletionManager.DELETED_SEGMENTS + File.separator + TABLE_NAME);
+    Assert.assertEquals(sortedNames(deletedTableDir), List.of("seg1"));
+    Assert.assertEquals(FileUtils.readFileToString(new File(deletedTableDir, "seg1"), StandardCharsets.UTF_8),
+        liveFile);
+  }
+
+  @Test
+  public void testTarGzFileOfALiveSegmentWithThatNameIsLeftAlone()
+      throws Exception {
+    File dataDir = Files.createTempDirectory("pinot-test-").toFile();
+    dataDir.deleteOnExit();
+    Map<String, Object> properties = new HashMap<>();
+    properties.put(CommonConstants.Controller.PREFIX_OF_CONFIG_OF_PINOT_FS_FACTORY + ".class",
+        LocalPinotFS.class.getName());
+    PinotFSFactory.init(new PinotConfiguration(properties));
+    File tableDir = createLiveSegment(dataDir, "seg1", true, false);
+    String tarGzNamedSegment = "seg1" + TarCompressionUtils.TAR_GZ_FILE_EXTENSION;
+    createTestFileWithAge(new File(tableDir, tarGzNamedSegment).getAbsolutePath(), 10);
+    ZkHelixPropertyStore<ZNRecord> propertyStore = makePropertyStore();
+    when(propertyStore.get(constructPropertyStorePathForSegment(TABLE_NAME, tarGzNamedSegment), null,
+        AccessOption.PERSISTENT)).thenReturn(new ZNRecord(tarGzNamedSegment));
+    SegmentDeletionManager manager =
+        new SegmentDeletionManager(dataDir.getAbsolutePath(), makeHelixAdmin(), CLUSTER_NAME, propertyStore, 7);
+
+    for (Long retentionMs : new Long[]{null, 0L}) {
+      createLiveSegment(dataDir, "seg1", true, false);
+      manager.removeSegmentsFromStoreInBatch(TABLE_NAME, List.of("seg1"), retentionMs);
+      Assert.assertEquals(sortedNames(tableDir), List.of(tarGzNamedSegment));
+    }
+  }
+
+  @Test
+  public void testSidecarOfAnotherSegmentIsNotTakenForATarGzFile()
+      throws Exception {
+    File dataDir = Files.createTempDirectory("pinot-test-").toFile();
+    dataDir.deleteOnExit();
+    SegmentDeletionManager manager = newManagerWithLocalFs(dataDir, false);
+    // foo.metadata.tar.gz is the sidecar of segment foo, not the .tar.gz file of segment foo.metadata.
+    File tableDir = createLiveSegment(dataDir, "foo", true, true);
+    createLiveSegment(dataDir, "foo.metadata", true, false);
+
+    manager.removeSegmentsFromStoreInBatch(TABLE_NAME, List.of("foo.metadata"), 0L);
+
+    Assert.assertEquals(sortedNames(tableDir), List.of("foo", "foo" + METADATA_TAR_GZ_EXT));
+  }
+
+  @Test
   public void testSidecarDeletedWhenRetentionIsZero()
       throws Exception {
     File dataDir = Files.createTempDirectory("pinot-test-").toFile();
@@ -962,8 +1118,19 @@ public class SegmentDeletionManagerTest {
 
     @Override
     public void removeSegmentsFromStoreInBatch(String tableNameWithType, Collection<String> segments,
-        @Nullable Long deletedSegmentsRetentionMs) {
+        @Nullable Long deletedSegmentsRetentionMs, @Nullable Map<String, String> downloadUrls) {
       _segmentsRemovedFromStore.addAll(segments);
+    }
+  }
+
+  /// Runs the real deletion, ZK metadata first and deep store files after, without the delay.
+  private static class DeletingManager extends SegmentDeletionManager {
+    DeletingManager(String dataDir, HelixAdmin helixAdmin, ZkHelixPropertyStore<ZNRecord> propertyStore) {
+      super(dataDir, helixAdmin, CLUSTER_NAME, propertyStore, 7);
+    }
+
+    void deleteSegmentsNow(String tableName, Collection<String> segments) {
+      deleteSegmentFromPropertyStoreAndLocal(tableName, segments, null, 0L);
     }
   }
 

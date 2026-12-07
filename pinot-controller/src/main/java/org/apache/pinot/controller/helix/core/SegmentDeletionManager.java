@@ -27,6 +27,7 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -61,6 +62,7 @@ import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.filesystem.FileMetadata;
 import org.apache.pinot.spi.filesystem.PinotFS;
 import org.apache.pinot.spi.filesystem.PinotFSFactory;
+import org.apache.pinot.spi.ingestion.batch.spec.Constants;
 import org.apache.pinot.spi.utils.TimeUtils;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.slf4j.Logger;
@@ -213,12 +215,15 @@ public class SegmentDeletionManager {
       PinotSegmentLifecycleEventListenerManager.getInstance()
           .notifyListeners(new SegmentDeletionEventDetails(tableName, segmentsToDelete));
 
+      // Read before the ZK metadata is removed, to tell which deep store file each segment was served from.
+      Map<String, String> downloadUrls = getDownloadUrls(tableName, segmentsToDelete);
+
       deletedSegments = deleteSegmentsFromPropertyStore(tableName, segmentsToDelete);
 
       // Best effort remove segments from deep store.
       // If this fails (e.g. controller crashes, deep store unavailable), future runs of RetentionManager
       // will attempt to delete orphan deep store entries. Check getSegmentsToDeleteFromDeepstore()
-      removeSegmentsFromStoreInBatch(tableName, deletedSegments, deletedSegmentsRetentionMs);
+      removeSegmentsFromStoreInBatch(tableName, deletedSegments, deletedSegmentsRetentionMs, downloadUrls);
     }
 
     Set<String> segmentsToRetryLater = new HashSet<>(segmentIds);
@@ -305,6 +310,13 @@ public class SegmentDeletionManager {
 
   public void removeSegmentsFromStoreInBatch(String tableNameWithType, Collection<String> segments,
       @Nullable Long deletedSegmentsRetentionMs) {
+    removeSegmentsFromStoreInBatch(tableNameWithType, segments, deletedSegmentsRetentionMs, null);
+  }
+
+  /// Removes the segments' files from deep store. `downloadUrls` holds the download URL of each segment whose ZK
+  /// metadata is already removed. Pass null when the ZK metadata is still there, and it is read from ZK.
+  public void removeSegmentsFromStoreInBatch(String tableNameWithType, Collection<String> segments,
+      @Nullable Long deletedSegmentsRetentionMs, @Nullable Map<String, String> downloadUrls) {
     if (_dataDir == null) {
       LOGGER.info("dataDir is not configured, won't delete segment from disk for table: {}", tableNameWithType);
       return;
@@ -323,6 +335,30 @@ public class SegmentDeletionManager {
       URI fileToDeleteURI = getFileToDeleteURI(rawTableName, segmentId);
       if (fileToDeleteURI == null) {
         continue;
+      }
+      URI extraTarGzFileURI =
+          getExtraTarGzFileURI(pinotFS, tableNameWithType, rawTableName, segmentId, fileToDeleteURI);
+      if (extraTarGzFileURI != null) {
+        if (retentionMs <= 0) {
+          filesToDelete.add(extraTarGzFileURI);
+        } else {
+          // Only one file is kept for retention: the one the segment's download URL names. When the URL names
+          // neither, the file written last is the one a finished push left. Leave both when that cannot be told.
+          String downloadUrl =
+              downloadUrls != null ? downloadUrls.get(segmentId) : getDownloadUrl(tableNameWithType, segmentId);
+          Boolean keepTarGz;
+          if (isSameFile(downloadUrl, extraTarGzFileURI)) {
+            keepTarGz = true;
+          } else if (isSameFile(downloadUrl, fileToDeleteURI)) {
+            keepTarGz = false;
+          } else {
+            keepTarGz = isNewer(pinotFS, extraTarGzFileURI, fileToDeleteURI);
+          }
+          if (keepTarGz != null) {
+            filesToDelete.add(keepTarGz ? fileToDeleteURI : extraTarGzFileURI);
+            fileToDeleteURI = keepTarGz ? extraTarGzFileURI : fileToDeleteURI;
+          }
+        }
       }
       if (retentionMs <= 0) {
         filesToDelete.add(fileToDeleteURI);
@@ -414,6 +450,83 @@ public class SegmentDeletionManager {
     }
   }
 
+
+  /// Returns the download URL of each segment that has one in ZK. Empty when no deleted file is retained.
+  private Map<String, String> getDownloadUrls(String tableNameWithType, List<String> segments) {
+    Map<String, String> downloadUrls = new HashMap<>();
+    if (_dataDir == null) {
+      return downloadUrls;
+    }
+    for (String segmentId : segments) {
+      String downloadUrl = getDownloadUrl(tableNameWithType, segmentId);
+      if (downloadUrl != null) {
+        downloadUrls.put(segmentId, downloadUrl);
+      }
+    }
+    return downloadUrls;
+  }
+
+  @Nullable
+  private String getDownloadUrl(String tableNameWithType, String segmentId) {
+    try {
+      SegmentZKMetadata segmentZKMetadata =
+          ZKMetadataProvider.getSegmentZKMetadata(_propertyStore, tableNameWithType, segmentId);
+      return segmentZKMetadata != null ? segmentZKMetadata.getDownloadUrl() : null;
+    } catch (Exception e) {
+      LOGGER.warn("Could not read the download URL of segment: {} of table: {}", segmentId, tableNameWithType, e);
+      return null;
+    }
+  }
+
+  private static boolean isSameFile(@Nullable String downloadUrl, URI fileUri) {
+    if (downloadUrl == null) {
+      return false;
+    }
+    try {
+      return URIUtils.getUri(downloadUrl).normalize().equals(fileUri.normalize());
+    } catch (Exception e) {
+      return false;
+    }
+  }
+
+  /// True when the first file was written after the second, false when before, null when equal or unreadable.
+  @Nullable
+  private static Boolean isNewer(PinotFS pinotFS, URI first, URI second) {
+    try {
+      long firstModified = pinotFS.lastModified(first);
+      long secondModified = pinotFS.lastModified(second);
+      return firstModified == secondModified ? null : firstModified > secondModified;
+    } catch (Exception e) {
+      LOGGER.warn("Could not compare last modified time of: {} and: {}", first, second, e);
+      return null;
+    }
+  }
+
+  /// Returns the segment's .tar.gz file when the plain file is the one being deleted and both exist, else null. An
+  /// older refresh could leave both, and only the untracked segment sweep, off by default, removes the second one.
+  @Nullable
+  private URI getExtraTarGzFileURI(PinotFS pinotFS, String tableNameWithType, String rawTableName, String segmentId,
+      URI fileToDeleteURI) {
+    String tarGzSegmentName = segmentId + TarCompressionUtils.TAR_GZ_FILE_EXTENSION;
+    if (tarGzSegmentName.endsWith(Constants.METADATA_TAR_GZ_FILE_EXT)) {
+      // For a segment named x.metadata this name is the metadata sidecar of segment x, not a copy of this segment.
+      return null;
+    }
+    try {
+      URI tarGzFileUri = URIUtils.getUri(_dataDir, rawTableName, URIUtils.encode(tarGzSegmentName));
+      if (fileToDeleteURI.equals(tarGzFileUri) || !pinotFS.exists(tarGzFileUri)) {
+        return null;
+      }
+      // Leave the file alone if it belongs to a live segment whose own name ends with .tar.gz.
+      if (ZKMetadataProvider.getSegmentZKMetadata(_propertyStore, tableNameWithType, tarGzSegmentName) != null) {
+        return null;
+      }
+      return tarGzFileUri;
+    } catch (Exception e) {
+      LOGGER.warn("Could not check for a .tar.gz file of segment: {} in deep store", segmentId, e);
+      return null;
+    }
+  }
 
   /// Retrieves the URI for segment deletion by checking two possible segment file variants in deep store.
   /// Looks for the segment file in two formats:
