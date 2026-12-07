@@ -38,6 +38,8 @@ import org.apache.commons.compress.compressors.CompressorOutputStream;
 import org.apache.commons.compress.compressors.CompressorStreamFactory;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.io.IOUtils;
+import org.apache.pinot.common.utils.TarCompressionUtils.ArchivePathBudget;
+import org.apache.pinot.common.utils.TarCompressionUtils.ArchivePathLimitException;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
@@ -48,7 +50,9 @@ import static org.apache.pinot.common.compression.Lz4CompressorStreamProvider.LZ
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
 
 
@@ -107,6 +111,27 @@ public class TarCompressionUtilsTest {
     untarredFile = new File(UNTAR_DIR, "untarred");
     TarCompressionUtils.untarOneFile(compressedTarFile, fileName, untarredFile);
     assertEquals(FileUtils.readFileToString(untarredFile, StandardCharsets.UTF_8), fileContent);
+  }
+
+  @Test
+  public void testExpandedByteLimitIsInclusive()
+      throws IOException, CompressorException {
+    File metadata = new File(DATA_DIR, "metadata.properties");
+    FileUtils.writeStringToFile(metadata, "segment.name=testSegment", StandardCharsets.UTF_8);
+    for (String extension : TarCompressionUtils.COMPRESSOR_NAME_BY_FILE_EXTENSIONS.keySet()) {
+      File archive = new File(TAR_DIR, "metadata" + extension);
+      TarCompressionUtils.createCompressedTarFile(metadata, archive);
+      long expandedBytes;
+      try (InputStream bufferedIn = new BufferedInputStream(Files.newInputStream(archive.toPath()));
+          InputStream in = COMPRESSOR_STREAM_FACTORY.createCompressorInputStream(bufferedIn)) {
+        expandedBytes = in.transferTo(OutputStream.nullOutputStream());
+      }
+
+      assertEquals(TarCompressionUtils.untarWithLimits(archive, UNTAR_DIR, expandedBytes, 1),
+          List.of(new File(UNTAR_DIR, metadata.getName())));
+      expectThrows(TarCompressionUtils.ArchiveExtractionLimitException.class,
+          () -> TarCompressionUtils.untarWithLimits(archive, UNTAR_DIR, expandedBytes - 1, 1));
+    }
   }
 
   @DataProvider(name = "lz4Implementations")
@@ -289,6 +314,48 @@ public class TarCompressionUtilsTest {
     assertFalse(new File(untarredDir, excludedFile.getName()).exists());
     assertTrue(new File(untarredDir, "metadata.properties").isFile());
     assertTrue(new File(new File(untarredDir, "nested"), nestedFile.getName()).isFile());
+  }
+
+  @Test
+  public void testArchivePathBudget()
+      throws IOException {
+    File sourceDir = new File(DATA_DIR, "dir");
+    FileUtils.write(new File(sourceDir, "data"), "content", StandardCharsets.UTF_8);
+    File archive = new File(TAR_DIR, "dir.tar.gz");
+    TarCompressionUtils.createCompressedTarFile(sourceDir, archive);
+
+    // The directory entry costs 4 units and the two-component file entry costs 16.
+    ArchivePathBudget budget = new ArchivePathBudget(2, 8, 20);
+    assertEquals(TarCompressionUtils.untar(archive, UNTAR_DIR, budget).size(), 2);
+
+    File nextOutputDir = new File(TEMP_DIR, "next");
+    assertThrows(ArchivePathLimitException.class, () -> TarCompressionUtils.untar(archive, nextOutputDir, budget));
+    assertFalse(nextOutputDir.exists());
+
+    assertThrows(ArchivePathLimitException.class,
+        () -> TarCompressionUtils.untar(archive, nextOutputDir, new ArchivePathBudget(1, 8, 20)));
+    assertThrows(ArchivePathLimitException.class,
+        () -> TarCompressionUtils.untar(archive, nextOutputDir, new ArchivePathBudget(2, 7, 20)));
+    assertFalse(new File(nextOutputDir, "dir/data").exists());
+  }
+
+  @Test
+  public void testExtendedPathHeaderLimit()
+      throws IOException {
+    for (int format : List.of(TarArchiveOutputStream.LONGFILE_GNU, TarArchiveOutputStream.LONGFILE_POSIX)) {
+      File archive = new File(TAR_DIR, "extended.tar.gz");
+      try (OutputStream fileOut = Files.newOutputStream(archive.toPath());
+          OutputStream gzOut = COMPRESSOR_STREAM_FACTORY.createCompressorOutputStream(CompressorStreamFactory.GZIP,
+              fileOut);
+          TarArchiveOutputStream tarOut = new TarArchiveOutputStream(gzOut)) {
+        tarOut.setLongFileMode(format);
+        tarOut.putArchiveEntry(new TarArchiveEntry("dir/".repeat(175) + "data"));
+        tarOut.closeArchiveEntry();
+      }
+      ArchivePathLimitException failure = expectThrows(ArchivePathLimitException.class,
+          () -> TarCompressionUtils.untar(archive, UNTAR_DIR, new ArchivePathBudget(2, 16, 4096)));
+      assertEquals(failure.getMessage(), "Archive extended header exceeds the path limit");
+    }
   }
 
   @Test

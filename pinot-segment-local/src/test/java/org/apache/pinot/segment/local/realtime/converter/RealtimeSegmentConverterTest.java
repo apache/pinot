@@ -56,6 +56,7 @@ import org.apache.pinot.segment.spi.ColumnMetadata;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.V1Constants;
 import org.apache.pinot.segment.spi.creator.SegmentVersion;
+import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.index.DictionaryIndexConfig;
 import org.apache.pinot.segment.spi.index.ForwardIndexConfig;
 import org.apache.pinot.segment.spi.index.StandardIndexes;
@@ -64,6 +65,7 @@ import org.apache.pinot.segment.spi.index.column.ColumnIndexContainer;
 import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
 import org.apache.pinot.segment.spi.index.mutable.ThreadSafeMutableRoaringBitmap;
 import org.apache.pinot.segment.spi.index.reader.Dictionary;
+import org.apache.pinot.segment.spi.index.reader.RangeIndexReader;
 import org.apache.pinot.segment.spi.index.reader.TextIndexReader;
 import org.apache.pinot.segment.spi.partition.PartitionFunction;
 import org.apache.pinot.segment.spi.partition.PartitionFunctionFactory;
@@ -88,6 +90,7 @@ import org.apache.pinot.spi.utils.JsonUtils;
 import org.apache.pinot.spi.utils.ReadMode;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
+import org.roaringbitmap.buffer.MutableRoaringBitmap;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
@@ -564,6 +567,96 @@ public class RealtimeSegmentConverterTest implements PinotBuffersAfterMethodChec
     } finally {
       mutable.destroy();
     }
+  }
+
+  @DataProvider
+  public Object[][] multiValueEntryCounts() {
+    return new Object[][]{{false, false}, {false, true}, {true, false}, {true, true}};
+  }
+
+  /// A sealed MV column must record the total number of values, not the number of docs. Vector search relies on it
+  /// (`cosineDistance` reuses HNSW scores only when `numValues == numDocs * dimension`), and the raw range index
+  /// sizes its buffers from it.
+  @Test(dataProvider = "multiValueEntryCounts")
+  public void testSealedMultiValueColumnCountsAllEntries(boolean columnMajor, boolean raw)
+      throws Exception {
+    String tableName = "mvEntries" + (columnMajor ? "Col" : "Row") + (raw ? "Raw" : "Dict");
+    String segmentName = tableName + "__0__0__123456";
+    File tmpDir = new File(TMP_DIR, tableName);
+    FileUtils.forceMkdir(tmpDir);
+    Schema schema = new Schema.SchemaBuilder().setSchemaName(tableName)
+        .addMultiValueDimension("v", DataType.FLOAT)
+        .addDateTime("ts", DataType.LONG, "1:MILLISECONDS:EPOCH", "1:MILLISECONDS").build();
+    TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME).setTableName(tableName)
+        .setTimeColumnName("ts").setColumnMajorSegmentBuilderEnabled(columnMajor)
+        .setNoDictionaryColumns(raw ? List.of("v") : List.of())
+        .setRangeIndexColumns(raw ? List.of("v") : List.of()).build();
+    RealtimeSegmentConfig.Builder builder = new RealtimeSegmentConfig.Builder()
+        .setTableNameWithType(tableConfig.getTableName()).setSegmentName(segmentName).setStreamName(tableName)
+        .setSchema(schema).setTimeColumnName("ts").setCapacity(10).setAvgNumMultiValues(2)
+        .setSegmentZKMetadata(getSegmentZKMetadata(segmentName)).setOffHeap(true)
+        .setMemoryManager(new DirectMemoryManager(segmentName))
+        .setStatsHistory(RealtimeSegmentStatsHistory.deserializeFrom(new File(tmpDir, "stats")))
+        .setConsumerDir(new File(tmpDir, "consumer").getAbsolutePath());
+    if (raw) {
+      builder.setIndex(Set.of("v"), StandardIndexes.dictionary(), DictionaryIndexConfig.DISABLED)
+          .setIndex(Set.of("v"), StandardIndexes.forward(),
+              ForwardIndexConfig.getDefault(FieldConfig.EncodingType.RAW));
+    }
+    MutableSegmentImpl mutableSegment = new MutableSegmentImpl(builder.build(), null);
+    try {
+      // 3 docs holding 1 + 2 + 3 = 6 values
+      for (int numValues = 1; numValues <= 3; numValues++) {
+        Float[] values = new Float[numValues];
+        Arrays.fill(values, (float) numValues);
+        GenericRow row = new GenericRow();
+        row.putValue("ts", 1793750400000L);
+        row.putValue("v", values);
+        mutableSegment.index(row, null);
+      }
+      File outputDir = new File(tmpDir, "output");
+      RealtimeSegmentConverter converter = new RealtimeSegmentConverter(mutableSegment, new SegmentZKPropsConfig(),
+          outputDir.getAbsolutePath(), schema, tableConfig.getTableName(), tableConfig, segmentName, false);
+      converter.build(SegmentVersion.v3);
+
+      File indexDir = new File(outputDir, segmentName);
+      ColumnMetadata columnMetadata = new SegmentMetadataImpl(indexDir).getColumnMetadataFor("v");
+      assertEquals(columnMetadata.hasDictionary(), !raw);
+      assertEquals(columnMetadata.getTotalNumberOfEntries(), 6);
+      assertEquals(columnMetadata.getMaxNumberOfMultiValues(), 3);
+      ImmutableSegment immutableSegment = ImmutableSegmentLoader.load(indexDir, new IndexLoadingConfig(tableConfig,
+          schema));
+      try {
+        DataSource dataSource = immutableSegment.getDataSource("v");
+        assertEquals(dataSource.getDataSourceMetadata().getNumValues(), 6);
+        if (raw) {
+          // Doc 2's values are written last, so an index sized by doc count loses them
+          @SuppressWarnings("unchecked")
+          RangeIndexReader<ImmutableRoaringBitmap> rangeIndex =
+              (RangeIndexReader<ImmutableRoaringBitmap>) dataSource.getRangeIndex();
+          assertNotNull(rangeIndex);
+          assertTrue(rangeCandidates(rangeIndex, 3f).contains(2));
+          assertTrue(rangeCandidates(rangeIndex, 1f).contains(0));
+        }
+      } finally {
+        immutableSegment.destroy();
+      }
+    } finally {
+      mutableSegment.destroy();
+    }
+  }
+
+  /// Docs the range index may match for `value`: its fully matching docs plus the ones left for a forward-index check.
+  private static MutableRoaringBitmap rangeCandidates(RangeIndexReader<ImmutableRoaringBitmap> rangeIndex,
+      float value) {
+    MutableRoaringBitmap candidates = new MutableRoaringBitmap();
+    for (ImmutableRoaringBitmap docIds : Arrays.asList(rangeIndex.getMatchingDocIds(value, value),
+        rangeIndex.getPartiallyMatchingDocIds(value, value))) {
+      if (docIds != null) {
+        candidates.or(docIds);
+      }
+    }
+    return candidates;
   }
 
   @Test

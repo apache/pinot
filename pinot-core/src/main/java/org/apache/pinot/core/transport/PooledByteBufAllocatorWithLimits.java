@@ -18,11 +18,11 @@
  */
 package org.apache.pinot.core.transport;
 
-import io.grpc.netty.shaded.io.netty.util.internal.SystemPropertyUtil;
 import io.netty.buffer.PooledByteBufAllocator;
 import io.netty.buffer.PooledByteBufAllocatorMetric;
 import io.netty.util.NettyRuntime;
 import io.netty.util.internal.PlatformDependent;
+import io.netty.util.internal.SystemPropertyUtil;
 import java.lang.reflect.Field;
 import java.util.concurrent.atomic.AtomicLong;
 import org.slf4j.Logger;
@@ -43,8 +43,8 @@ public class PooledByteBufAllocatorWithLimits {
   /// allocator: pooled arenas retain chunk memory after the buffers allocated from them are released, and free space
   /// in one allocator's pool can never serve another allocator's allocations, so per-connection allocators can retain
   /// many times the intended amount of direct memory and exhaust it. Note that the reduced arena count limits the
-  /// worst case retention but is not a hard cap on direct memory usage. The gRPC based transports use shaded Netty
-  /// classes and maintain their own allocators.
+  /// worst case retention but is not a hard cap on direct memory usage. The gRPC transports maintain their own
+  /// allocators.
   public static PooledByteBufAllocator getSharedBufferAllocatorWithLimits() {
     PooledByteBufAllocator sharedAllocator = _sharedBufferAllocatorWithLimits;
     if (sharedAllocator == null) {
