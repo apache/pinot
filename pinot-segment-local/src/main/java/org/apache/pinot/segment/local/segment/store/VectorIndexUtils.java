@@ -23,9 +23,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
-import java.util.Arrays;
 import java.util.Collection;
-import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
@@ -121,28 +119,12 @@ public class VectorIndexUtils {
     if (segDir == null) {
       return Set.of();
     }
-    Set<String> entries = listEntryNames(segDir);
-    Set<String> columnsWithIndex = new HashSet<>();
-    for (String column : columns) {
-      if (entries.contains(column + Indexes.VECTOR_HNSW_INDEX_FILE_EXTENSION)
-          || entries.contains(column + Indexes.VECTOR_V99_HNSW_INDEX_FILE_EXTENSION)
-          || entries.contains(column + Indexes.VECTOR_V912_HNSW_INDEX_FILE_EXTENSION)
-          || entries.contains(column + Indexes.VECTOR_INDEX_FILE_EXTENSION)
-          || entries.contains(column + Indexes.VECTOR_V99_INDEX_FILE_EXTENSION)
-          || entries.contains(column + Indexes.VECTOR_V912_INDEX_FILE_EXTENSION)
-          || entries.contains(column + Indexes.VECTOR_IVF_FLAT_INDEX_FILE_EXTENSION)
-          || entries.contains(column + Indexes.VECTOR_IVF_PQ_INDEX_FILE_EXTENSION)) {
-        columnsWithIndex.add(column);
-      }
-    }
-    return columnsWithIndex;
-  }
-
-  /// Names of the entries directly inside `dir`, files and directories alike (an HNSW vector index is
-  /// a Lucene directory), or empty when it cannot be listed.
-  private static Set<String> listEntryNames(File dir) {
-    String[] names = dir.list();
-    return names == null ? Set.of() : new HashSet<>(Arrays.asList(names));
+    // An HNSW vector index is a Lucene directory; entries of either kind count
+    return SidecarFileUtils.getColumnsWithEntrySuffix(segDir, columns, Indexes.VECTOR_HNSW_INDEX_FILE_EXTENSION,
+        Indexes.VECTOR_V99_HNSW_INDEX_FILE_EXTENSION, Indexes.VECTOR_V912_HNSW_INDEX_FILE_EXTENSION,
+        Indexes.VECTOR_INDEX_FILE_EXTENSION, Indexes.VECTOR_V99_INDEX_FILE_EXTENSION,
+        Indexes.VECTOR_V912_INDEX_FILE_EXTENSION, Indexes.VECTOR_IVF_FLAT_INDEX_FILE_EXTENSION,
+        Indexes.VECTOR_IVF_PQ_INDEX_FILE_EXTENSION);
   }
 
   /// Returns `true` when the V1/V2 segment directory holds an IVF vector index in the

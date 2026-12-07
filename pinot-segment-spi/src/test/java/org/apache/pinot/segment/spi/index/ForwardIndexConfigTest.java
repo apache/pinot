@@ -120,6 +120,53 @@ public class ForwardIndexConfigTest {
   }
 
   @Test
+  public void defaultConfigIsSharedPerEncoding() {
+    ForwardIndexConfig dictionary = ForwardIndexConfig.getDefault(FieldConfig.EncodingType.DICTIONARY);
+    ForwardIndexConfig raw = ForwardIndexConfig.getDefault(FieldConfig.EncodingType.RAW);
+    assertSame(ForwardIndexConfig.getDefault(FieldConfig.EncodingType.DICTIONARY), dictionary);
+    assertSame(ForwardIndexConfig.getDefault(FieldConfig.EncodingType.RAW), raw);
+    assertEquals(raw.getEncodingType(), FieldConfig.EncodingType.RAW);
+    // The shared default equals a freshly built one
+    assertEquals(dictionary, new ForwardIndexConfig.Builder(FieldConfig.EncodingType.DICTIONARY).build());
+  }
+
+  @Test
+  public void defaultConfigFollowsChangedStaticDefaults() {
+    String chunkSize = ForwardIndexConfig.getDefaultTargetMaxChunkSize();
+    int writerVersion = ForwardIndexConfig.getDefaultRawWriterVersion();
+    int docsPerChunk = ForwardIndexConfig.getDefaultTargetDocsPerChunk();
+    ForwardIndexConfig before = ForwardIndexConfig.getDefault(FieldConfig.EncodingType.RAW);
+    try {
+      ForwardIndexConfig.setDefaultTargetMaxChunkSize("256K");
+      ForwardIndexConfig config = ForwardIndexConfig.getDefault(FieldConfig.EncodingType.RAW);
+      assertNotSame(config, before);
+      assertEquals(config.getTargetMaxChunkSize(), "256K");
+      assertEquals(config.getTargetMaxChunkSizeBytes(), 256 * 1024);
+
+      ForwardIndexConfig.setDefaultRawIndexWriterVersion(writerVersion + 1);
+      assertEquals(ForwardIndexConfig.getDefault(FieldConfig.EncodingType.RAW).getRawIndexWriterVersion(),
+          writerVersion + 1);
+
+      ForwardIndexConfig.setDefaultTargetDocsPerChunk(docsPerChunk + 1);
+      assertEquals(ForwardIndexConfig.getDefault(FieldConfig.EncodingType.RAW).getTargetDocsPerChunk(),
+          docsPerChunk + 1);
+    } finally {
+      ForwardIndexConfig.setDefaultTargetMaxChunkSize(chunkSize);
+      ForwardIndexConfig.setDefaultRawIndexWriterVersion(writerVersion);
+      ForwardIndexConfig.setDefaultTargetDocsPerChunk(docsPerChunk);
+    }
+    assertEquals(ForwardIndexConfig.getDefault(FieldConfig.EncodingType.RAW), before);
+  }
+
+  @Test
+  public void explicitChunkSizeOtherThanDefaultIsParsed() {
+    ForwardIndexConfig config = new ForwardIndexConfig.Builder(FieldConfig.EncodingType.RAW)
+        .withTargetMaxChunkSize(512 * 1024)
+        .build();
+    assertEquals(config.getTargetMaxChunkSizeBytes(), 512 * 1024);
+  }
+
+  @Test
   public void explicitEncodingIsSerialized() {
     ForwardIndexConfig config = new ForwardIndexConfig.Builder(FieldConfig.EncodingType.DICTIONARY)
         .withRawIndexWriterVersion(6)

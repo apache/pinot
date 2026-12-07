@@ -240,8 +240,13 @@ public class SegmentPreProcessor implements AutoCloseable {
   }
 
   private IndexHandler createHandler(IndexType<?, ?, ?> type, Map<String, FieldIndexConfigs> configsByCol) {
-    return type.createIndexHandler(_segmentDirectory, configsByCol, schemaWithMaterializedChildColumns(configsByCol),
-        _tableConfig);
+    return createHandler(type, configsByCol, schemaWithMaterializedChildColumns(configsByCol));
+  }
+
+  /// Both process() and needProcess() create handlers here, so the check and the reload build them the same way.
+  private IndexHandler createHandler(IndexType<?, ?, ?> type, Map<String, FieldIndexConfigs> configsByCol,
+      Schema schema) {
+    return type.createIndexHandler(_segmentDirectory, configsByCol, schema, _tableConfig);
   }
 
   /// The table schema plus one entry per OPEN_STRUCT materialized child that has index configs.
@@ -296,10 +301,15 @@ public class SegmentPreProcessor implements AutoCloseable {
       // OPEN_STRUCT child configs are resolved here for the same reason process() resolves them: without them a
       // key's index settings are invisible, and a reload that would apply them is never triggered in the first
       // place. A derived copy is used so a config shared across segments does not pick up this segment's children.
-      Map<String, FieldIndexConfigs> configsByCol =
+      // Derive the schema and fill in missing columns once for all handlers, not once per handler. The schema comes
+      // from the configured columns only, so it is derived before the fill-in.
+      Map<String, FieldIndexConfigs> configuredByCol =
           _indexLoadingConfig.withOpenStructChildConfigs(segmentMetadata).getFieldIndexConfigByColName();
+      Schema handlerSchema = schemaWithMaterializedChildColumns(configuredByCol);
+      Map<String, FieldIndexConfigs> filledConfigsByCol =
+          BaseIndexHandler.fillMissingSegmentColumns(configuredByCol, segmentMetadata);
       for (IndexType<?, ?, ?> type : IndexService.getInstance().getAllIndexes()) {
-        if (createHandler(type, configsByCol).needUpdateIndices(segmentReader)) {
+        if (createHandler(type, filledConfigsByCol, handlerSchema).needUpdateIndices(segmentReader)) {
           LOGGER.info("Found index type: {} needs updates in segment: {}", type, segmentName);
           return true;
         }

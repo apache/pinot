@@ -229,17 +229,9 @@ public class TextIndexUtils {
     if (segDir == null) {
       return Set.of();
     }
-    Set<String> entries = listEntryNames(segDir);
-    Set<String> columnsWithIndex = new HashSet<>();
-    for (String column : columns) {
-      if (entries.contains(column + Indexes.LUCENE_TEXT_INDEX_FILE_EXTENSION)
-          || entries.contains(column + Indexes.LUCENE_V9_TEXT_INDEX_FILE_EXTENSION)
-          || entries.contains(column + Indexes.LUCENE_V99_TEXT_INDEX_FILE_EXTENSION)
-          || entries.contains(column + Indexes.LUCENE_V912_TEXT_INDEX_FILE_EXTENSION)) {
-        columnsWithIndex.add(column);
-      }
-    }
-    return columnsWithIndex;
+    return SidecarFileUtils.getColumnsWithEntrySuffix(segDir, columns, Indexes.LUCENE_TEXT_INDEX_FILE_EXTENSION,
+        Indexes.LUCENE_V9_TEXT_INDEX_FILE_EXTENSION, Indexes.LUCENE_V99_TEXT_INDEX_FILE_EXTENSION,
+        Indexes.LUCENE_V912_TEXT_INDEX_FILE_EXTENSION);
   }
 
   /// Which of `columns` still have a deprecated native text index file in `segDir`.
@@ -253,21 +245,8 @@ public class TextIndexUtils {
     if (segDir == null) {
       return Set.of();
     }
-    Set<String> entries = listEntryNames(segDir);
-    Set<String> columnsWithIndex = new HashSet<>();
-    for (String column : columns) {
-      if (entries.contains(column + Indexes.DEPRECATED_NATIVE_TEXT_INDEX_FILE_EXTENSION)) {
-        columnsWithIndex.add(column);
-      }
-    }
-    return columnsWithIndex;
-  }
-
-  /// Names of the entries directly inside `dir`, files and directories alike (a Lucene text index is
-  /// a directory), or empty when it cannot be listed.
-  private static Set<String> listEntryNames(File dir) {
-    String[] names = dir.list();
-    return names == null ? Set.of() : new HashSet<>(Arrays.asList(names));
+    return SidecarFileUtils.getColumnsWithEntrySuffix(segDir, columns,
+        Indexes.DEPRECATED_NATIVE_TEXT_INDEX_FILE_EXTENSION);
   }
 
   public static List<String> extractStopWordsInclude(String colName,
