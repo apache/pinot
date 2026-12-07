@@ -209,7 +209,7 @@ public class BaseTableDataManagerPartitionMetadataTest {
   /// Verifies how many times the OFFLINE upsert snapshot was taken. It's taken after a segment is added to or replaced
   /// in its partition, and not when that fails or the segment is preloaded.
   private static void verifyUpsertSnapshotTaken(PartitionUpsertMetadataManager partition, int numTaken) {
-    verify(partition, times(numTaken)).takeSnapshot();
+    verify(partition, times(numTaken)).takeSnapshotAndRemoveExpiredPrimaryKeys(null, null);
   }
 
   private static BaseTableDataManager createTableManager(PartitionUpsertMetadataManager partition) {

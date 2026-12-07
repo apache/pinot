@@ -163,17 +163,8 @@ public class OfflineTableDataManager extends BaseTableDataManager {
       if (_shutDown) {
         return;
       }
-      // Same order as RealtimeSegmentDataManager
       synchronized (_upsertPartitionLocks.computeIfAbsent(partitionId, k -> new Object())) {
-        if (context.getMetadataTTL() > 0) {
-          // Snapshot first, to keep the keys' state before they are removed
-          partitionUpsertMetadataManager.takeSnapshot();
-          partitionUpsertMetadataManager.removeExpiredPrimaryKeys();
-        } else {
-          // Remove first, so the snapshot has the removed deletes
-          partitionUpsertMetadataManager.removeExpiredPrimaryKeys();
-          partitionUpsertMetadataManager.takeSnapshot();
-        }
+        partitionUpsertMetadataManager.takeSnapshotAndRemoveExpiredPrimaryKeys(null, null);
       }
     } catch (Exception e) {
       // Don't fail the add. The next add retries.

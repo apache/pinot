@@ -44,6 +44,7 @@ import org.testng.annotations.Test;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -193,6 +194,7 @@ public class OfflineTableDataManagerTest {
     when(context.getMetadataTTL()).thenReturn(metadataTTL);
     PartitionUpsertMetadataManager partitionManager = mock(PartitionUpsertMetadataManager.class);
     when(partitionManager.getContext()).thenReturn(context);
+    doCallRealMethod().when(partitionManager).takeSnapshotAndRemoveExpiredPrimaryKeys(any(), any());
     return partitionManager;
   }
 
