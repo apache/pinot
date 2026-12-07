@@ -1787,9 +1787,9 @@ public class RealtimeSegmentDataManagerTest {
           assertFalse(successor.getConsumerSemaphoreAcquired().get());
           assertEquals(coordinator.getSemaphore().availablePermits(), 1);
         } else {
-          assertTrue(successor._consumeLoopStarted.await(2, TimeUnit.SECONDS),
+          awaitSuccessorWokenThenConsuming(successor,
               "Ordinary rollover must start before the five-second readiness poll or CurrentState publication");
-          consumerThread.join(2000);
+          consumerThread.join(10_000);
           assertFalse(consumerThread.isAlive(), "The one-record consumer did not finish");
           assertFalse(successor._postConsumeStoppedCalled, "Startup must not enter the consumer error path");
         }
@@ -1858,9 +1858,9 @@ public class RealtimeSegmentDataManagerTest {
             assertFalse(successor.getConsumerSemaphoreAcquired().get());
             assertEquals(coordinator.getSemaphore().availablePermits(), 1);
           } else {
-            assertTrue(successor._consumeLoopStarted.await(2, TimeUnit.SECONDS),
+            awaitSuccessorWokenThenConsuming(successor,
                 "Local release must start the successor without waiting for the five-second readiness poll");
-            consumerThread.join(2000);
+            consumerThread.join(10_000);
             assertFalse(consumerThread.isAlive(), "The one-record consumer did not finish");
             assertFalse(successor._postConsumeStoppedCalled, "Startup must not enter the consumer error path");
           }
@@ -1877,6 +1877,16 @@ public class RealtimeSegmentDataManagerTest {
         }
       }
     }
+  }
+
+  /// The wake-up must beat the five-second readiness poll, so taking the partition permit is held to a short bound.
+  /// The stream consumer is created on the worker after that, and the fake consumer reads a whole Avro file, so the
+  /// consume loop gets a longer bound.
+  private static void awaitSuccessorWokenThenConsuming(FakeRealtimeSegmentDataManager successor, String message)
+      throws InterruptedException {
+    TestUtils.waitForCondition(ignored -> successor.getConsumerSemaphoreAcquired().get()
+        || successor._consumeLoopStarted.getCount() == 0, 10, 2000, message);
+    assertTrue(successor._consumeLoopStarted.await(10, TimeUnit.SECONDS), "The woken successor did not consume");
   }
 
   private static void awaitStartupWait(Thread consumerThread) {
