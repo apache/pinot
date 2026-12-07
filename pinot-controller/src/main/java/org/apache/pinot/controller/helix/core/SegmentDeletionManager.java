@@ -451,8 +451,9 @@ public class SegmentDeletionManager {
   }
 
 
-  /// Returns the download URL of each segment that has one in ZK. Empty when no deleted file is retained.
-  private Map<String, String> getDownloadUrls(String tableNameWithType, List<String> segments) {
+  /// Returns the download URL of each segment that has one in ZK. Call it before the ZK metadata is removed, and
+  /// pass the result to [#removeSegmentsFromStoreInBatch(String, Collection, Long, Map)].
+  protected Map<String, String> getDownloadUrls(String tableNameWithType, List<String> segments) {
     Map<String, String> downloadUrls = new HashMap<>();
     if (_dataDir == null) {
       return downloadUrls;
