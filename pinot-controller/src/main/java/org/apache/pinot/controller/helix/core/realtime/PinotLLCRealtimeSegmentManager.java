@@ -872,9 +872,11 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
     return segmentZKMetadata;
   }
 
+  /// Records the server's `endOfPartitionGroup` stop reason at the committed end offset, in the same ZK write as the
+  /// status change. Other stop reasons leave the segment unmarked, so the stream plugin decides as before.
   private static void recordEndOfPartitionGroup(SegmentZKMetadata metadata, CommittingSegmentDescriptor descriptor) {
     if (SegmentCompletionProtocol.REASON_END_OF_PARTITION_GROUP.equals(descriptor.getStopReason())) {
-      metadata.markEndOfPartitionGroup();
+      metadata.markEndOffsetAsEndOfPartitionGroup();
     }
   }
 
@@ -2338,7 +2340,7 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
     PartitionGroupConsumptionStatus status = new PartitionGroupConsumptionStatus(partitionGroupId, streamPartitionId,
         sequenceNumber, offsetFactory.create(metadata.getStartOffset()),
         endOffset != null ? offsetFactory.create(endOffset) : null, metadata.getStatus().toString());
-    status.setEndOfPartitionGroup(endOffset != null && metadata.isEndOfPartitionGroup());
+    status.setEndOfPartitionGroup(metadata.isEndOffsetConfirmedEndOfPartitionGroup());
     return status;
   }
 

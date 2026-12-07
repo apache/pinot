@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.plugin.stream.kinesis;
 
+import com.google.common.annotations.VisibleForTesting;
 import java.io.IOException;
 import java.math.BigInteger;
 import java.util.ArrayList;
@@ -179,6 +180,8 @@ public class KinesisStreamMetadataProvider implements StreamMetadataProvider {
         continue;
       }
       Shard newShard = entry.getValue();
+      // Add the new shard once each parent is either absent (root shard), expired (not listed any more) or consumed to
+      // its end. A shard created by a merge has two parents and waits for both.
       if (isParentFinished(newShard.parentShardId(), shardIdToShardMap, shardsEnded)
           && isParentFinished(newShard.adjacentParentShardId(), shardIdToShardMap, shardsEnded)) {
         // TODO: Revisit this. Kinesis starts consuming AFTER the start sequence number, and we might miss the first
@@ -221,38 +224,50 @@ public class KinesisStreamMetadataProvider implements StreamMetadataProvider {
     return parentId == null || !shards.containsKey(parentId) || endedShards.contains(parentId);
   }
 
-  /// A closed shard can be retired from a committed terminal signal, a matching durable sequence, or an explicitly
-  /// terminal empty fetch. An empty response can have a live iterator with readable records ahead of it.
+  /// Returns whether the closed shard was consumed to its end, i.e. whether it can be retired. In order:
+  /// 1. A checkpoint that is not a Kinesis offset of this shard is unexpected: log it and keep the shard.
+  /// 2. The committing server reported `endOfPartitionGroup` at this checkpoint (recorded by the controller): retire.
+  /// 3. The checkpoint sequence number is at or past the shard's ending sequence number: retire.
+  /// 4. Otherwise probe from the checkpoint, at most [#MAX_END_OF_SHARD_PROBES] fetches within `timeoutMillis` for this
+  ///    shard. Records mean the shard is not consumed; an empty fetch with an exhausted iterator means it is. An empty
+  ///    fetch with a live iterator may still have records ahead of it, so the shard is kept when probing is exhausted.
   private boolean consumedEndOfShard(String shardId, StreamPartitionMsgOffset checkpoint,
       PartitionGroupConsumptionStatus consumptionStatus, String endingSequenceNumber, int timeoutMillis)
       throws IOException, TimeoutException {
     if (!(checkpoint instanceof KinesisPartitionGroupOffset kinesisOffset)
         || !shardId.equals(kinesisOffset.getShardId())) {
-      throw new IOException("Invalid Kinesis checkpoint for shard " + shardId + ": " + checkpoint);
+      LOGGER.error("Unexpected checkpoint {} for closed shard {}; keeping the shard", checkpoint, shardId);
+      return false;
     }
     if (consumptionStatus.isEndOfPartitionGroup()) {
       return true;
     }
     String sequenceNumber = kinesisOffset.getSequenceNumber();
     if (!isSequenceNumber(sequenceNumber)) {
+      LOGGER.warn("Could not confirm end of closed shard {} from non-numeric checkpoint sequence number {}; keeping it "
+          + "until a server reports endOfPartitionGroup", shardId, sequenceNumber);
       return false;
     }
+    // The ending sequence number of a closed shard is an upper bound of its range, not necessarily the sequence number
+    // of its last record, so this rarely applies. It is an optimisation only; it is not what retires a merged parent.
     if (isSequenceNumber(endingSequenceNumber)
         && new BigInteger(sequenceNumber).compareTo(new BigInteger(endingSequenceNumber)) >= 0) {
       // The iterator resumes AFTER the last committed record.
       return true;
     }
 
-    long startMs = currentTimeMillis();
+    long startMs = nowMs();
+    int numProbes = 0;
     try (PartitionGroupConsumer consumer =
         _kinesisStreamConsumerFactory.createPartitionGroupConsumer(_clientId, consumptionStatus)) {
-      for (int attempt = 0; attempt < MAX_END_OF_SHARD_PROBES; attempt++) {
-        long remainingMs = timeoutMillis - (currentTimeMillis() - startMs);
+      while (numProbes < MAX_END_OF_SHARD_PROBES) {
+        long remainingMs = timeoutMillis - (nowMs() - startMs);
         if (remainingMs <= 0) {
           break;
         }
         int fetchTimeoutMs = (int) Math.min(Math.max(1, _fetchTimeoutMs), remainingMs);
         MessageBatch<?> batch = consumer.fetchMessages(checkpoint, fetchTimeoutMs);
+        numProbes++;
         if (batch.getMessageCount() > 0) {
           return false;
         }
@@ -261,6 +276,8 @@ public class KinesisStreamMetadataProvider implements StreamMetadataProvider {
         }
       }
     }
+    LOGGER.warn("Could not confirm end of closed shard {} from checkpoint {} after {} probes in {} ms; keeping it "
+        + "until a server reports endOfPartitionGroup", shardId, checkpoint, numProbes, nowMs() - startMs);
     return false;
   }
 
@@ -269,7 +286,9 @@ public class KinesisStreamMetadataProvider implements StreamMetadataProvider {
         && sequenceNumber.chars().allMatch(character -> character >= '0' && character <= '9');
   }
 
-  long currentTimeMillis() {
+  /// Monotonic clock in milliseconds (not wall-clock time), used for the end-of-shard probe budget.
+  @VisibleForTesting
+  long nowMs() {
     return TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
   }
 

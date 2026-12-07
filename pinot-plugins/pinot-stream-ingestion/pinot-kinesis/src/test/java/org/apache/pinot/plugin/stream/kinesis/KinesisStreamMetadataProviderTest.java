@@ -18,7 +18,6 @@
  */
 package org.apache.pinot.plugin.stream.kinesis;
 
-import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -56,7 +55,6 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.expectThrows;
 
 
 public class KinesisStreamMetadataProviderTest {
@@ -92,14 +90,14 @@ public class KinesisStreamMetadataProviderTest {
     return new StreamConfig("", props);
   }
 
-  /// Provider whose end-of-shard probe loop reads `nowMs` instead of the wall clock, so the time budget is
+  /// Provider whose end-of-shard probe loop reads `clockMs` instead of the monotonic clock, so the time budget is
   /// driven entirely by what the mocked consumer does.
-  private KinesisStreamMetadataProvider providerWithClock(StreamConfig streamConfig, AtomicLong nowMs) {
+  private KinesisStreamMetadataProvider providerWithClock(StreamConfig streamConfig, AtomicLong clockMs) {
     return new KinesisStreamMetadataProvider(CLIENT_ID, streamConfig, _kinesisConnectionHandler,
         _streamConsumerFactory) {
       @Override
-      long currentTimeMillis() {
-        return nowMs.get();
+      long nowMs() {
+        return clockMs.get();
       }
     };
   }
@@ -390,9 +388,24 @@ public class KinesisStreamMetadataProviderTest {
     assertEquals(partitionIds(_kinesisStreamMetadataProvider, getStreamConfig(), List.of(status), TIMEOUT), List.of(0));
     status.setEndOfPartitionGroup(true);
     assertEquals(partitionIds(_kinesisStreamMetadataProvider, getStreamConfig(), List.of(status), TIMEOUT), List.of(1));
+    // A checkpoint of another shard is unexpected: it keeps the parent (even with the marker) instead of failing the
+    // metadata fetch for the whole table, and the child is not admitted.
     status.setEndOffset(wrongShard);
-    expectThrows(IOException.class,
-        () -> partitionIds(_kinesisStreamMetadataProvider, getStreamConfig(), List.of(status), TIMEOUT));
+    assertEquals(partitionIds(_kinesisStreamMetadataProvider, getStreamConfig(), List.of(status), TIMEOUT), List.of(0));
+    verify(_streamConsumerFactory, never()).createPartitionGroupConsumer(anyString(), any());
+  }
+
+  @Test
+  public void testNonKinesisEndOffsetKeepsParent()
+      throws Exception {
+    KinesisPartitionGroupOffset start = new KinesisPartitionGroupOffset(SHARD_ID_0, "1");
+    PartitionGroupConsumptionStatus status =
+        new PartitionGroupConsumptionStatus(0, 1, start, new LongMsgOffset(1), "DONE");
+    when(_kinesisConnectionHandler.getShards()).thenReturn(List.of(closedShard(SHARD_ID_0, "100"), childShard()));
+
+    assertEquals(partitionIds(_kinesisStreamMetadataProvider, getStreamConfig(), List.of(status), TIMEOUT), List.of(0));
+    status.setEndOfPartitionGroup(true);
+    assertEquals(partitionIds(_kinesisStreamMetadataProvider, getStreamConfig(), List.of(status), TIMEOUT), List.of(0));
     verify(_streamConsumerFactory, never()).createPartitionGroupConsumer(anyString(), any());
   }
 
