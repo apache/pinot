@@ -78,7 +78,8 @@ public class SegmentMetadataUtils {
   /// [#setStreamOffset], both by [#getStreamOffset] and by a plain [PropertiesConfiguration#getString], which is how
   /// older versions read it, also after the segment metadata is loaded and saved again, which every segment build does
   /// when it converts the segment format. It is not when the offset has:
-  /// - a variable reference like `${...}`, which [PropertiesConfiguration#getString] interpolates
+  /// - a variable reference like `${...}`, which [PropertiesConfiguration#getString] interpolates. A `${` without a
+  ///   later `}` is not a reference and is kept as is
   /// - leading or trailing whitespace, which is trimmed
   /// - a comma along with two backslashes in a row or a backslash before a comma, because backslash escapes in a value
   ///   with a comma are processed again each time the segment metadata is loaded
@@ -86,7 +87,10 @@ public class SegmentMetadataUtils {
   ///
   /// The offset is written to segment metadata in memory, which is loaded, saved and loaded again to check it.
   public static boolean isStreamOffsetPreserved(String offset) {
-    if (offset.contains("${")) {
+    // A reference may resolve in the actual segment metadata (e.g. `${segment.name}`) but not in the one used for the
+    // check below, so reject any reference upfront
+    int variableStart = offset.indexOf("${");
+    if (variableStart >= 0 && offset.indexOf('}', variableStart + 2) >= 0) {
       return false;
     }
     try {

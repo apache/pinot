@@ -912,6 +912,8 @@ public class SegmentMetadataImplTest {
         // Backslashes, along with commas as long as no backslash is followed by another one or by a comma
         {"escapedQuote", "{\"k\":\"a\\\"b\",\"c\":1}", "{\"k\":\"a\\\"b\",\"c\":2}"},
         {"backslashes", "a\\b,c\\", "\\\\"},
+        // A `${` without a later `}` is not a variable reference
+        {"unclosedVariable", "p0,100${open", "}${"},
         // Only one of the offsets
         {"startOffsetOnly", "100", null},
         {"endOffsetOnly", null, "200"}

@@ -100,6 +100,9 @@ public class SegmentMetadataUtilsTest {
         {"a\\b,c\\"},
         {"a\\b"},
         {"\\\\"},
+        // A `${` without a later `}` is not a variable reference
+        {"p0,100${open"},
+        {"}${"},
         // Characters that the properties file escapes
         {"k=v:w#x!y"},
         {"caf\u00e9"},
