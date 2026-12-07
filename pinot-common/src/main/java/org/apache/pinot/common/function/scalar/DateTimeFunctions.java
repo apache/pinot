@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.common.function.scalar;
 
+import com.google.common.base.Preconditions;
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
@@ -1086,10 +1087,11 @@ public class DateTimeFunctions {
   /// Aligns a given timestamp to the bin boundary at or before it, where bins are defined by the specified duration
   /// string and anchored at an origin timestamp.
   ///
-  /// @param binWidthStr The width of each bin in Period format (e.g., "15m" for 15 minutes, "2d" for 2 days).
+  /// @param binWidthStr The positive width of each bin in Period format (e.g., "15m" for 15 minutes, "2d" for 2 days).
   /// @param sourceTimestamp The timestamp to be aligned.
   /// @param originTimestamp The origin timestamp from which binning starts.
   /// @return A java.sql.Timestamp aligned to the bin boundary at or before the source.
+  /// @throws IllegalArgumentException if the bin width is not positive.
   @ScalarFunction
   public static Timestamp dateBin(String binWidthStr, Timestamp sourceTimestamp, Timestamp originTimestamp) {
     long originMillis = originTimestamp.getTime();
@@ -1103,12 +1105,14 @@ public class DateTimeFunctions {
   /// Utility method to align a given timestamp in epoch millis to the bin boundary at or before it, where bins are
   /// defined by the specified duration string and anchored at an origin timestamp in epoch millis.
   ///
-  /// @param binWidthStr The width of each bin as an ISO-8601 duration string (e.g., "PT15M" for 15 minutes).
+  /// @param binWidthStr The positive width of each bin in Period format (e.g., "15m" for 15 minutes).
   /// @param sourceMillisEpoch The source time in epoch millis to be aligned.
   /// @param originMillisEpoch The origin time in epoch millis from which binning starts.
   /// @return The bin boundary at or before the source, in epoch millis.
+  /// @throws IllegalArgumentException if the bin width is not positive.
   public static long dateBin(String binWidthStr, long sourceMillisEpoch, long originMillisEpoch) {
     long binWidthMillis = TimeUtils.convertPeriodToMillis(binWidthStr);
+    Preconditions.checkArgument(binWidthMillis > 0, "Bin width must be greater than zero: %s", binWidthStr);
     long offsetFromOrigin = sourceMillisEpoch - originMillisEpoch;
     // Use floor division so the bin boundary is always at or before the source, even when the source is before the
     // origin. Plain integer division truncates toward zero, which for a negative offset would pick the boundary after

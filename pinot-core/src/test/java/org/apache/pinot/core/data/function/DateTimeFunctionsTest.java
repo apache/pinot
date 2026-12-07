@@ -40,6 +40,7 @@ import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
 
 
@@ -568,6 +569,15 @@ public class DateTimeFunctionsTest {
     // Source exactly on a bin boundary before the origin stays on that boundary.
     assertEquals(DateTimeFunctions.dateBin("15m", Timestamp.valueOf("2023-12-31 23:45:00.0"),
         Timestamp.valueOf("2024-01-01 00:00:00.0")), Timestamp.valueOf("2023-12-31 23:45:00.0"));
+  }
+
+  @Test
+  public void testDateBinInvalidWidth() {
+    for (String binWidth : List.of("0s", "-15m")) {
+      IllegalArgumentException exception = expectThrows(IllegalArgumentException.class,
+          () -> DateTimeFunctions.dateBin(binWidth, new Timestamp(100000L), new Timestamp(0L)));
+      assertEquals(exception.getMessage(), "Bin width must be greater than zero: " + binWidth);
+    }
   }
 
   @Test
