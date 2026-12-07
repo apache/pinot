@@ -400,8 +400,6 @@ public class RefreshSegmentTaskExecutor extends BaseSingleSegmentConversionExecu
         // must not be overwritten with the old trusted fingerprint.
         if (columnMetadata.getTransformFunctionProvenanceVersion() == ColumnMetadata.UNAVAILABLE) {
           properties.clearProperty(V1Constants.MetadataKeys.Column.getKeyFor(column,
-              V1Constants.MetadataKeys.Column.TRANSFORM_FUNCTION));
-          properties.clearProperty(V1Constants.MetadataKeys.Column.getKeyFor(column,
               V1Constants.MetadataKeys.Column.TRANSFORM_FUNCTION_BASE64));
           properties.clearProperty(V1Constants.MetadataKeys.Column.getKeyFor(column,
               V1Constants.MetadataKeys.Column.TRANSFORM_FUNCTION_PROVENANCE_VERSION));

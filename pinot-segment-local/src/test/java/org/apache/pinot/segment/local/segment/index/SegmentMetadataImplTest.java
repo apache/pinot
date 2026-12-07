@@ -417,13 +417,51 @@ public class SegmentMetadataImplTest {
     assertEquals(Files.readAllBytes(properties.toPath()), canonicalMetadata);
   }
 
+  /// The segment metadata JSON shows which expression generated a column, but not the provenance version or
+  /// fingerprint, which are internal reload bookkeeping. Columns without a transform function report a null expression.
+  @Test
+  public void testColumnMetadataJsonExposesOnlyTransformFunction()
+      throws Exception {
+    String column = "daysSinceEpoch";
+    String transformFunction = "Groovy({x + '😀'.length()}, x)";
+    String fingerprint = Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
+    setTransformProvenance(column, transformFunction, Column.DEPENDENCY_AWARE_TRANSFORM_PROVENANCE_VERSION,
+        fingerprint);
+
+    assertColumnJsonExposesOnlyTransformFunction(new SegmentMetadataImpl(_segmentDirectory), column, transformFunction);
+    try (SegmentMetadataImpl mapped = SegmentMetadataImpl.loadMapped(_segmentDirectory)) {
+      assertColumnJsonExposesOnlyTransformFunction(mapped, column, transformFunction);
+    }
+  }
+
+  private static void assertColumnJsonExposesOnlyTransformFunction(SegmentMetadataImpl metadata, String trackedColumn,
+      String transformFunction) {
+    assertEquals(metadata.getColumnMetadataFor(trackedColumn).getTransformFunctionProvenanceVersion(),
+        Column.DEPENDENCY_AWARE_TRANSFORM_PROVENANCE_VERSION);
+    JsonNode columns = metadata.toJson(null).get("columns");
+    assertEquals(columns.size(), metadata.getAllColumns().size());
+    boolean foundTrackedColumn = false;
+    for (JsonNode columnJson : columns) {
+      assertFalse(columnJson.has("transformFunctionProvenanceVersion"), columnJson.toString());
+      assertFalse(columnJson.has("transformFunctionFingerprint"), columnJson.toString());
+      assertTrue(columnJson.has("transformFunction"), columnJson.toString());
+      if (columnJson.get("columnName").asText().equals(trackedColumn)) {
+        assertEquals(columnJson.get("transformFunction").asText(), transformFunction);
+        foundTrackedColumn = true;
+      } else {
+        assertTrue(columnJson.get("transformFunction").isNull(), columnJson.toString());
+      }
+    }
+    assertTrue(foundTrackedColumn);
+  }
+
   private void setTransformProvenance(String column, @Nullable String transformFunction, int provenanceVersion,
       @Nullable String fingerprint)
       throws Exception {
     File properties = SegmentDirectoryPaths.findMetadataFile(_segmentDirectory);
     PropertiesConfiguration config = CommonsConfigurationUtils.fromFile(properties);
-    for (String key : List.of(Column.TRANSFORM_FUNCTION, Column.TRANSFORM_FUNCTION_BASE64,
-        Column.TRANSFORM_FUNCTION_PROVENANCE_VERSION, Column.TRANSFORM_FUNCTION_FINGERPRINT)) {
+    for (String key : List.of(Column.TRANSFORM_FUNCTION_BASE64, Column.TRANSFORM_FUNCTION_PROVENANCE_VERSION,
+        Column.TRANSFORM_FUNCTION_FINGERPRINT)) {
       config.clearProperty(Column.getKeyFor(column, key));
     }
     if (transformFunction != null) {

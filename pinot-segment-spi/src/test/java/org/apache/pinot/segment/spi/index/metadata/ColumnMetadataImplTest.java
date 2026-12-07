@@ -59,7 +59,6 @@ import org.testng.annotations.Test;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotEquals;
-import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNotSame;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
@@ -778,18 +777,15 @@ public class ColumnMetadataImplTest {
     assertEquals(metadata.getCardinality(), 1);
   }
 
+  /// The expression is read only from `transformFunctionBase64`; a raw `transformFunction` property is ignored.
   @Test
-  public void rawTransformFunctionFallbackSupportsIntermediateArtifacts() {
-    String transformFunction = "Groovy({x + ',' + y}, x, y)";
-    String escapedTransformFunction =
-        CommonsConfigurationUtils.replaceSpecialCharacterInPropertyValue(transformFunction);
-    assertNotNull(escapedTransformFunction);
+  public void rawTransformFunctionPropertyIsIgnored() {
     PropertiesConfiguration config = baseConfig("col");
-    config.setProperty(Column.getKeyFor("col", Column.TRANSFORM_FUNCTION), escapedTransformFunction);
+    config.setProperty(Column.getKeyFor("col", "transformFunction"), "plus(x, 1)");
 
     ColumnMetadataImpl metadata = ColumnMetadataImpl.fromPropertiesConfiguration(config, 1, "col");
 
-    assertEquals(metadata.getTransformFunction(), transformFunction);
+    assertNull(metadata.getTransformFunction());
     assertEquals(metadata.getTransformFunctionProvenanceVersion(), ColumnMetadata.UNAVAILABLE);
   }
 

@@ -660,19 +660,14 @@ public class ColumnMetadataImpl implements ColumnMetadata {
   @Nullable
   private static String extractTransformFunction(String column, PropertiesConfiguration config)
       throws CharacterCodingException {
-    Object encodedProperty = config.getProperty(Column.getKeyFor(column, Column.TRANSFORM_FUNCTION_BASE64));
-    if (encodedProperty != null) {
-      byte[] bytes = Base64.getDecoder().decode(encodedProperty.toString());
-      return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
+    // The Base64 alphabet has no list delimiter or `${`, so the stored value needs no unescaping or interpolation
+    // guard, and the decoded expression keeps every Unicode character.
+    String encoded = config.getString(Column.getKeyFor(column, Column.TRANSFORM_FUNCTION_BASE64), null);
+    if (encoded == null) {
+      return null;
     }
-    // Use getProperty() rather than getString() so Commons Configuration does not interpolate `${...}`
-    // (same reason min/max values are read with getProperty()). This fallback reads intermediate branch artifacts;
-    // new writers use the Base64 key above so every Unicode expression is lossless.
-    Object transformFunctionProperty = config.getProperty(Column.getKeyFor(column, Column.TRANSFORM_FUNCTION));
-    String transformFunction = transformFunctionProperty != null ? transformFunctionProperty.toString() : null;
-    return transformFunction != null
-        ? CommonsConfigurationUtils.recoverSpecialCharacterInPropertyValue(transformFunction)
-        : null;
+    byte[] bytes = Base64.getDecoder().decode(encoded);
+    return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
   }
 
   /// Parses the [FieldSpec] of the given column. DIMENSION, METRIC, TIME and DATE_TIME specs are returned from
@@ -1037,7 +1032,7 @@ public class ColumnMetadataImpl implements ColumnMetadata {
       return this;
     }
 
-    public Builder setTransformFunction(String transformFunction) {
+    public Builder setTransformFunction(@Nullable String transformFunction) {
       _transformFunction = transformFunction;
       return this;
     }
@@ -1047,7 +1042,7 @@ public class ColumnMetadataImpl implements ColumnMetadata {
       return this;
     }
 
-    public Builder setTransformFunctionFingerprint(String transformFunctionFingerprint) {
+    public Builder setTransformFunctionFingerprint(@Nullable String transformFunctionFingerprint) {
       _transformFunctionFingerprint = transformFunctionFingerprint;
       return this;
     }

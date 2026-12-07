@@ -722,8 +722,6 @@ public class DefaultColumnHandlerTest {
       throws Exception {
     PropertiesConfiguration segmentProperties = SegmentMetadataUtils.getPropertiesConfiguration(indexDir);
     segmentProperties.clearProperty(
-        V1Constants.MetadataKeys.Column.getKeyFor(column, V1Constants.MetadataKeys.Column.TRANSFORM_FUNCTION));
-    segmentProperties.clearProperty(
         V1Constants.MetadataKeys.Column.getKeyFor(column, V1Constants.MetadataKeys.Column.TRANSFORM_FUNCTION_BASE64));
     segmentProperties.clearProperty(V1Constants.MetadataKeys.Column.getKeyFor(column,
         V1Constants.MetadataKeys.Column.TRANSFORM_FUNCTION_PROVENANCE_VERSION));

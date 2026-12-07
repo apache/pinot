@@ -19,6 +19,7 @@
 package org.apache.pinot.segment.local.segment.index.loader;
 
 import java.io.File;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import org.apache.commons.configuration2.PropertiesConfiguration;
@@ -31,10 +32,14 @@ import org.apache.pinot.segment.spi.ColumnMetadata;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.V1Constants;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
+import org.apache.pinot.segment.spi.index.StandardIndexes;
 import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
 import org.apache.pinot.segment.spi.index.reader.ForwardIndexReader;
 import org.apache.pinot.segment.spi.index.reader.ForwardIndexReaderContext;
 import org.apache.pinot.segment.spi.index.startree.StarTreeV2;
+import org.apache.pinot.segment.spi.index.startree.StarTreeV2Metadata;
+import org.apache.pinot.segment.spi.loader.SegmentDirectoryLoader;
+import org.apache.pinot.segment.spi.loader.SegmentDirectoryLoaderRegistry;
 import org.apache.pinot.segment.spi.store.SegmentDirectory;
 import org.apache.pinot.segment.spi.utils.SegmentMetadataUtils;
 import org.apache.pinot.spi.config.table.StarTreeIndexConfig;
@@ -47,15 +52,25 @@ import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.utils.ReadMode;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
+import org.mockito.MockedStatic;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.spy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 
 /// Reload must rebuild star-trees when an UPDATE_*_TRANSFORM_FUNCTION changes values of a star-tree column, remove
@@ -202,6 +217,52 @@ public class DerivedColumnStarTreeReloadTest {
     assertEquals(readStarTreeGrandTotal(indexDir), 66L);
   }
 
+  /// On a first load (restart or download) there is no reload backup. A failure while publishing the replacement column
+  /// fails the load so the directory is not served, and still leaves no star-tree over the old values because the tree
+  /// is removed on disk before any column is replaced. If the partly published directory is reused on a retry, the
+  /// replacement completes and the star-tree is rebuilt from the new values.
+  @Test
+  public void testFirstLoadFailureAfterInvalidationLeavesNoStaleIndex()
+      throws Exception {
+    File indexDir = buildBaseSegment("firstLoadFailure");
+    Schema schema = schemaWithDerived();
+    preprocess(indexDir, tableConfig(ORIGINAL_TRANSFORM, true), schema);
+    assertEquals(readStarTreeGrandTotal(indexDir), 63L);
+
+    // Fail while publishing the staged forward index of the derived column, after the star-tree was invalidated.
+    IOException publishFailure = new IOException("Injected failure publishing the replacement forward index");
+    SegmentDirectoryLoader realLoader = SegmentDirectoryLoaderRegistry.getDefaultSegmentDirectoryLoader();
+    SegmentDirectoryLoader failingLoader = (uri, context) -> {
+      SegmentDirectory directory = spy(realLoader.load(uri, context));
+      doAnswer(invocation -> {
+        SegmentDirectory.Writer writer = spy((SegmentDirectory.Writer) invocation.callRealMethod());
+        doThrow(publishFailure).when(writer).newIndexFor(eq(DERIVED), eq(StandardIndexes.forward()), anyLong());
+        return writer;
+      }).when(directory).createWriter();
+      return directory;
+    };
+    IndexLoadingConfig updatedConfig = new IndexLoadingConfig(tableConfig(UPDATED_TRANSFORM, true), schema);
+    try (MockedStatic<SegmentDirectoryLoaderRegistry> registry =
+        mockStatic(SegmentDirectoryLoaderRegistry.class, CALLS_REAL_METHODS)) {
+      registry.when(SegmentDirectoryLoaderRegistry::getDefaultSegmentDirectoryLoader).thenReturn(failingLoader);
+      assertSame(expectThrows(IOException.class, () -> ImmutableSegmentLoader.load(indexDir, updatedConfig)),
+          publishFailure);
+    }
+
+    assertFalse(new File(indexDir, "star_tree_index").exists());
+    assertFalse(new File(new File(indexDir, "v3"), "star_tree_index").exists());
+    List<StarTreeV2Metadata> starTreeMetadata = new SegmentMetadataImpl(indexDir).getStarTreeV2MetadataList();
+    assertTrue(starTreeMetadata == null || starTreeMetadata.isEmpty());
+    // The staging directory is cleaned up as well.
+    File[] stagingDirs = indexDir.listFiles((dir, name) -> name.startsWith("default-column-"));
+    assertNotNull(stagingDirs);
+    assertEquals(stagingDirs.length, 0);
+
+    // Reusing the partly published directory on a retry finishes the replacement and rebuilds the star-tree.
+    preprocess(indexDir, tableConfig(UPDATED_TRANSFORM, true), schema);
+    assertEquals(readStarTreeGrandTotal(indexDir), 66L);
+  }
+
   private static File buildBaseSegment(String dirName)
       throws Exception {
     File outDir = new File(TEMP_DIR, dirName);
@@ -306,8 +367,6 @@ public class DerivedColumnStarTreeReloadTest {
   private static void removeTransformFunctionFromMetadata(File indexDir, String column)
       throws Exception {
     PropertiesConfiguration segmentProperties = SegmentMetadataUtils.getPropertiesConfiguration(indexDir);
-    segmentProperties.clearProperty(
-        V1Constants.MetadataKeys.Column.getKeyFor(column, V1Constants.MetadataKeys.Column.TRANSFORM_FUNCTION));
     segmentProperties.clearProperty(V1Constants.MetadataKeys.Column.getKeyFor(column,
         V1Constants.MetadataKeys.Column.TRANSFORM_FUNCTION_BASE64));
     segmentProperties.clearProperty(V1Constants.MetadataKeys.Column.getKeyFor(column,

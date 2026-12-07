@@ -230,7 +230,7 @@ public abstract class BaseDefaultColumnHandler implements DefaultColumnHandler {
 
   @Override
   public Set<String> getColumnsWithPendingTransformValueChanges() {
-    return collectTransformValueChanges(computeDefaultColumnActionMap());
+    return computeDefaultColumnActions().transformValueChanges();
   }
 
   @Override
@@ -242,7 +242,8 @@ public abstract class BaseDefaultColumnHandler implements DefaultColumnHandler {
   @Override
   public void updateDefaultColumns(BeforePublish beforePublish)
       throws Exception {
-    Map<String, DefaultColumnAction> defaultColumnActionMap = computeDefaultColumnActionMap();
+    DefaultColumnActions defaultColumnActions = computeDefaultColumnActions();
+    Map<String, DefaultColumnAction> defaultColumnActionMap = defaultColumnActions.actionMap();
     if (LOGGER.isDebugEnabled()) {
       LOGGER.debug("Update default columns with actionMap: {}", defaultColumnActionMap);
     }
@@ -250,7 +251,8 @@ public abstract class BaseDefaultColumnHandler implements DefaultColumnHandler {
       return;
     }
 
-    Set<String> changingColumns = collectTransformValueChanges(defaultColumnActionMap);
+    // Copied because the staged publish adds the structurally replaced columns before invalidating shared indexes.
+    Set<String> changingColumns = new HashSet<>(defaultColumnActions.transformValueChanges());
     defaultColumnActionMap = orderByDependencies(defaultColumnActionMap);
     try {
       if (changingColumns.isEmpty()) {
@@ -361,7 +363,11 @@ public abstract class BaseDefaultColumnHandler implements DefaultColumnHandler {
       beforePublish.invalidate(changingColumns);
       // Re-read metadata so this save retains the shared-index invalidation already recorded on disk.
       _segmentProperties = SegmentMetadataUtils.getPropertiesConfiguration(_segmentMetadata);
-      // Publication failures propagate to the server reload transaction, which restores the prior segment.
+      // A failure from here on leaves the directory partly published. On reload, BaseTableDataManager restores the
+      // backup it took before preprocessing. On a first load (restart or download) there is no backup: the load fails
+      // and the directory is not served. If a partly published directory is reused (crash or retry), the star-tree is
+      // already removed and the multi-column text index is already marked on disk by beforePublish, so both are
+      // rebuilt from the new values.
       for (Map.Entry<String, DefaultColumnAction> entry : actionMap.entrySet()) {
         String column = entry.getKey();
         if (!entry.getValue().isAddAction()) {
@@ -395,6 +401,9 @@ public abstract class BaseDefaultColumnHandler implements DefaultColumnHandler {
     }
     if (changedColumns.isEmpty()) {
       return changedColumns;
+    }
+    if (_transformFunctionsByColumn == null) {
+      buildTransformConfigIndex();
     }
 
     Map<String, List<String>> dependents = new HashMap<>();
@@ -434,6 +443,12 @@ public abstract class BaseDefaultColumnHandler implements DefaultColumnHandler {
   /// @return Action Map for each column.
   @VisibleForTesting
   Map<String, DefaultColumnAction> computeDefaultColumnActionMap() {
+    return computeDefaultColumnActions().actionMap();
+  }
+
+  /// Computes the action needed for each column, together with the existing columns whose values a transform change
+  /// regenerates (see [#collectTransformValueChanges]), so that one run walks the dependency graph only once.
+  private DefaultColumnActions computeDefaultColumnActions() {
     Map<String, DefaultColumnAction> defaultColumnActionMap = new HashMap<>();
 
     // Compute ADD and UPDATE actions.
@@ -549,7 +564,8 @@ public abstract class BaseDefaultColumnHandler implements DefaultColumnHandler {
       }
     }
 
-    for (String column : collectTransformValueChanges(defaultColumnActionMap)) {
+    Set<String> transformValueChanges = collectTransformValueChanges(defaultColumnActionMap);
+    for (String column : transformValueChanges) {
       DefaultColumnAction action = switch (_schema.getFieldSpecFor(column).getFieldType()) {
         case DIMENSION -> DefaultColumnAction.UPDATE_DIMENSION_TRANSFORM_FUNCTION;
         case METRIC -> DefaultColumnAction.UPDATE_METRIC_TRANSFORM_FUNCTION;
@@ -559,7 +575,12 @@ public abstract class BaseDefaultColumnHandler implements DefaultColumnHandler {
       };
       defaultColumnActionMap.putIfAbsent(column, action);
     }
-    return defaultColumnActionMap;
+    return new DefaultColumnActions(defaultColumnActionMap, transformValueChanges);
+  }
+
+  /// The actions of one run, and the existing columns among them whose values a transform change regenerates. Adding
+  /// the dependents' actions to the map does not change that set, so it is not recomputed from the final map.
+  private record DefaultColumnActions(Map<String, DefaultColumnAction> actionMap, Set<String> transformValueChanges) {
   }
 
   /// Legacy or unsupported provenance cannot establish that the persisted values had a different generating function.
