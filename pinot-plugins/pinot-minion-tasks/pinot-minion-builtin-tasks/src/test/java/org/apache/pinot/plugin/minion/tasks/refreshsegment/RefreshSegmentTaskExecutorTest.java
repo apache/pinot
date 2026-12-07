@@ -137,6 +137,15 @@ public class RefreshSegmentTaskExecutorTest {
         expectedEndOffset);
   }
 
+  /// The stream offsets recorded in the original segment are kept when there is no segment ZK metadata at all.
+  @Test
+  public void testConvertKeepsStreamOffsetsWithoutSegmentZKMetadata()
+      throws Exception {
+    String testCase = "noSegmentZKMetadata";
+    File originalIndexDir = buildSegment(new File(TEMP_DIR, "originalSegment-" + testCase), "100", "200");
+    convertAndVerifyStreamOffsets(testCase, originalIndexDir, null, "100", "200");
+  }
+
   @DataProvider(name = "streamOffsetsSplitIntoList")
   public Object[][] streamOffsetsSplitIntoList() {
     return new Object[][]{
@@ -177,7 +186,20 @@ public class RefreshSegmentTaskExecutorTest {
   private void convertAndVerifyStreamOffsets(String testCase, File originalIndexDir, @Nullable String zkStartOffset,
       @Nullable String zkEndOffset, @Nullable String expectedStartOffset, @Nullable String expectedEndOffset)
       throws Exception {
-    ZkHelixPropertyStore<ZNRecord> helixPropertyStore = mockHelixPropertyStore(zkStartOffset, zkEndOffset);
+    SegmentZKMetadata segmentZKMetadata = new SegmentZKMetadata(SEGMENT_NAME);
+    segmentZKMetadata.setStartOffset(zkStartOffset);
+    segmentZKMetadata.setEndOffset(zkEndOffset);
+    convertAndVerifyStreamOffsets(testCase, originalIndexDir, segmentZKMetadata, expectedStartOffset,
+        expectedEndOffset);
+  }
+
+  /// Refreshes the given segment with the given segment ZK metadata, or none, then verifies the stream start/end
+  /// offsets of the refreshed segment.
+  private void convertAndVerifyStreamOffsets(String testCase, File originalIndexDir,
+      @Nullable SegmentZKMetadata segmentZKMetadata, @Nullable String expectedStartOffset,
+      @Nullable String expectedEndOffset)
+      throws Exception {
+    ZkHelixPropertyStore<ZNRecord> helixPropertyStore = mockHelixPropertyStore(segmentZKMetadata);
 
     RefreshSegmentTaskExecutor executor = new RefreshSegmentTaskExecutor();
     executor.setMinionEventObserver(MinionTaskTestUtils.getMinionProgressObserver());
@@ -231,15 +253,10 @@ public class RefreshSegmentTaskExecutorTest {
     return new File(outputDir, SEGMENT_NAME);
   }
 
-  /// Sets up the property store of the minion with the table config, the table schema and the segment ZK metadata,
-  /// which has the stream start/end offsets that are given.
-  private ZkHelixPropertyStore<ZNRecord> mockHelixPropertyStore(@Nullable String zkStartOffset,
-      @Nullable String zkEndOffset)
+  /// Sets up the property store of the minion with the table config, the table schema and the given segment ZK
+  /// metadata, or none.
+  private ZkHelixPropertyStore<ZNRecord> mockHelixPropertyStore(@Nullable SegmentZKMetadata segmentZKMetadata)
       throws Exception {
-    SegmentZKMetadata segmentZKMetadata = new SegmentZKMetadata(SEGMENT_NAME);
-    segmentZKMetadata.setStartOffset(zkStartOffset);
-    segmentZKMetadata.setEndOffset(zkEndOffset);
-
     @SuppressWarnings("unchecked")
     ZkHelixPropertyStore<ZNRecord> helixPropertyStore = Mockito.mock(ZkHelixPropertyStore.class);
     Mockito.when(helixPropertyStore.get("/CONFIGS/TABLE/" + REALTIME_TABLE_NAME, null, AccessOption.PERSISTENT))
@@ -247,7 +264,7 @@ public class RefreshSegmentTaskExecutorTest {
     Mockito.when(helixPropertyStore.get("/SCHEMAS/" + RAW_TABLE_NAME, null, AccessOption.PERSISTENT))
         .thenReturn(SchemaSerDeUtils.toZNRecord(_tableSchema));
     Mockito.when(helixPropertyStore.get(SEGMENT_ZK_METADATA_PATH, null, AccessOption.PERSISTENT))
-        .thenReturn(segmentZKMetadata.toZNRecord());
+        .thenReturn(segmentZKMetadata != null ? segmentZKMetadata.toZNRecord() : null);
     MinionContext.getInstance().setHelixPropertyStore(helixPropertyStore);
     return helixPropertyStore;
   }
