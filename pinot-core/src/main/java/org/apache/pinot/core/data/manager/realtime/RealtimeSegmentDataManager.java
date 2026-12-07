@@ -341,8 +341,8 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
   final String _clientId;
   private final TransformPipeline _transformPipeline;
   private volatile PartitionGroupConsumer _partitionGroupConsumer;
-  // Read by the ONLINE transition after stop() has joined the consumer thread.
-  private boolean _consumptionInitialized;
+  // Set by the consumer thread once snapshot/TTL initialization completes; read by the ONLINE transition.
+  private volatile boolean _consumptionInitialized;
   private StreamMetadataProvider _partitionMetadataProvider = null;
   private final File _resourceTmpDir;
   private final String _tableNameWithType;
@@ -1081,11 +1081,8 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
         if (_shouldStop || _streamConsumerClosed.get()) {
           return;
         }
-        if (_partitionGroupConsumer == null) {
-          if (!makeStreamConsumer("Starting")) {
-            return;
-          }
-          _idleTimer.markStreamCreated();
+        if (_partitionGroupConsumer == null && !makeStreamConsumer("Starting")) {
+          return;
         }
 
         // ONLINE can stop the worker during creation and reuse the consumer for catch-up. Complete the metadata
