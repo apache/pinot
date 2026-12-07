@@ -85,6 +85,16 @@ public class StreamingQuerySession {
   /// cancel idempotently.
   private boolean _peerErrorObserved = false;
 
+  /// True once the broker has started to cancel the query: through [#fanOutCancel()], or through
+  /// [#markCancelStarted()] for a cancel that goes another way (a user cancel uses the unary cancel RPC). Guarded by
+  /// [#_lock].
+  private boolean _cancelStarted = false;
+
+  /// The opchain failure that triggered the fan-out cancel, or `null` when none did: no peer error yet, or a stream
+  /// error or a cancel that the broker started came first. Guarded by [#_lock].
+  @Nullable
+  private OpChainFailure _fanOutCause;
+
   /// Set once [#snapshotCoverage()] has been taken (the broker has stopped waiting for stats). After this, late
   /// [#recordOpChainComplete] reports are ignored: the broker is about to flatten/serialize the snapshot on its
   /// own thread, and merging into the live accumulator would mutate [StatMap]s the broker may be reading. The
@@ -164,6 +174,11 @@ public class StreamingQuerySession {
         if (!_peerErrorObserved) {
           _peerErrorObserved = true;
           shouldFanOutCancel = true;
+          // After the broker has started a cancel, a failure can be a side effect of that cancel (for example a
+          // mailbox that the cancel closed), not the cause of the query error.
+          if (!_cancelStarted) {
+            _fanOutCause = new OpChainFailure(message.getErrorCode(), message.getErrorMsg());
+          }
         }
       }
       if (decodeError != null) {
@@ -281,6 +296,7 @@ public class StreamingQuerySession {
     Set<StreamingServerHandle> snapshot;
     _lock.lock();
     try {
+      _cancelStarted = true;
       snapshot = new LinkedHashSet<>(_openStreams);
     } finally {
       _lock.unlock();
@@ -297,6 +313,29 @@ public class StreamingQuerySession {
       } catch (Throwable t) {
         LOGGER.warn("Failed to fan out cancel on request {}", _requestId, t);
       }
+    }
+  }
+
+  /// Records that the broker has started to cancel the query outside this session, for example a user cancel, which
+  /// uses the unary cancel RPC. After this, no opchain failure becomes the fan-out cause (see [#getFanOutCause()]).
+  public void markCancelStarted() {
+    _lock.lock();
+    try {
+      _cancelStarted = true;
+    } finally {
+      _lock.unlock();
+    }
+  }
+
+  /// Returns the opchain failure that triggered the fan-out cancel, or `null` when none did: no peer error yet, or a
+  /// stream error or a cancel that the broker started came first.
+  @Nullable
+  public OpChainFailure getFanOutCause() {
+    _lock.lock();
+    try {
+      return _fanOutCause;
+    } finally {
+      _lock.unlock();
     }
   }
 
@@ -331,6 +370,14 @@ public class StreamingQuerySession {
     } finally {
       _lock.unlock();
     }
+  }
+
+  /// A failure that an opchain reported in [Worker.OpChainComplete].
+  ///
+  /// @param errorCode `QueryErrorCode` id of the failure, or 0 when the server did not send one (servers older than
+  ///                  `OpChainComplete.error_code`)
+  /// @param errorMessage the message of the failure, which names the server where it occurred
+  public record OpChainFailure(int errorCode, String errorMessage) {
   }
 
   /// Snapshot of the accumulator and per-stage counters at a point in time.

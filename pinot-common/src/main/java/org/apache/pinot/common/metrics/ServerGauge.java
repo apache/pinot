@@ -139,13 +139,9 @@ public enum ServerGauge implements AbstractMetrics.Gauge {
   /// Exports the total amount of direct memory allocated by Netty
   /// It is basically an adaptor for io.netty.util.internal.PlatformDependent.usedDirectMemory()
   NETTY_TOTAL_USED_DIRECT_MEMORY("bytes", true),
-  /// Exports the max amount of direct memory that can be allocated by the shaded Netty code used by gRPC
-  /// It is basically an adaptor for io.grpc.netty.shaded.io.netty.util.internal.PlatformDependent.maxDirectMemory()
-  ///
-  /// This value can be changed by setting the JVM option -Dio.grpc.netty.shaded.io.netty.maxDirectMemory
+  /// Exports the process-wide Netty direct memory limit shared by gRPC.
   GRPC_TOTAL_MAX_DIRECT_MEMORY("bytes", true),
-  /// Exports the total amount of direct memory allocated by the shaded Netty code used by gRPC
-  /// It is basically an adaptor for io.grpc.netty.shaded.io.netty.util.internal.PlatformDependent.usedDirectMemory()
+  /// Exports the process-wide Netty direct memory usage shared by gRPC.
   GRPC_TOTAL_USED_DIRECT_MEMORY("bytes", true),
 
   // how many message are there in the server's message queue in helix
