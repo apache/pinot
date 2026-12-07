@@ -40,6 +40,8 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anySet;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 
@@ -90,7 +92,7 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
     setupMinimumIngestionLag(segMngrA1, Long.MAX_VALUE);
     setupMinimumIngestionLag(segMngrB0, Long.MAX_VALUE);
 
-    //              current offset          latest stream offset    minimum ingestion lag
+    //              stream position         latest stream offset    minimum ingestion lag
     // segA0              15                       20                     MAX_VALUE
     // segA1              150                      200                    MAX_VALUE
     // segB0              1500                     2000                   MAX_VALUE
@@ -119,17 +121,17 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
 
     assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 3);
 
-    //              current offset          latest stream offset
+    //              stream position         latest stream offset
     // segA0              20                       20
     // segA1              300                      200
     // segB0              1998                     2000
     when(segMngrA0.getStreamPosition()).thenReturn(new LongMsgOffset(20));
-    // The unexpected case where currentOffset > latestOffset
+    // The unexpected case where the stream position is past the latest offset
     when(segMngrA1.getStreamPosition()).thenReturn(new LongMsgOffset(300));
     when(segMngrB0.getStreamPosition()).thenReturn(new LongMsgOffset(1998));
     assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 1);
 
-    //              current offset          latest stream offset
+    //              stream position         latest stream offset
     // segA0              20                       20
     // segA1              200                      200
     // segB0              2000                     2000
@@ -159,14 +161,14 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
     when(segA0Provider.supportsOffsetLag()).thenReturn(true);
 
     // The partition is still one offset behind before it polls past the commit marker.
-    when(segMngrA0.getCurrentOffset()).thenReturn(new LongMsgOffset(10));
     when(segMngrA0.getStreamPosition()).thenReturn(new LongMsgOffset(10));
     when(segA0Provider.fetchLatestStreamOffset(anySet(), anyLong())).thenReturn(Map.of(0, new LongMsgOffset(11)));
     assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 1);
 
-    // The empty poll advances the stream position past the marker while the checkpoint stays at 10.
+    // The empty poll moves the stream position past the marker while the current offset stays at 10.
     when(segMngrA0.getStreamPosition()).thenReturn(new LongMsgOffset(11));
     assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 0);
+    verify(segMngrA0, never()).getCurrentOffset();
   }
 
   @Test
@@ -207,7 +209,7 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
     // ensure high lag values are handled - offset catchup will be used
     setupMinimumIngestionLag(segMngrA0, Long.MAX_VALUE);
 
-    //              current offset          latest stream offset    minimum ingestion lag
+    //              stream position         latest stream offset    minimum ingestion lag
     // segA0              0                       20                     MAX_VALUE
     // segA1 (segment is absent)
     // segB0 (table is absent)
@@ -601,13 +603,13 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
     setupMinimumIngestionLag(segMngrA1, 5L);
     setupMinimumIngestionLag(segMngrB0, Long.MAX_VALUE);
 
-    //              current offset          latest stream offset    minimum ingestion lag
+    //              stream position         latest stream offset    minimum ingestion lag
     // segA0              null                    20                     MAX_VALUE (unknown)
     // segA1              0                       200                    5 (caught up)
     // segB0              0                       null                   MAX_VALUE (unknown)
     assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 2);
 
-    //              current offset          latest stream offset    minimum ingestion lag
+    //              stream position         latest stream offset    minimum ingestion lag
     // segA0              20                      20                     MAX_VALUE (offset caught up)
     // segA1              0                       200                    5 (caught up)
     // segB0              0                       0                      MAX_VALUE (offset caught up)

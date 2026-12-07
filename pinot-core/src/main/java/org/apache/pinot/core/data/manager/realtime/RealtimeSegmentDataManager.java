@@ -737,8 +737,8 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
   /// Returns how far the stream has been read: `_currentOffset`, or the furthest next offset reported by a batch
   /// without messages when that is ahead of it. A Kafka consumer moves past transaction markers without delivering
   /// anything, so on a transactional topic a caught-up consumer sits one past the last commit marker while
-  /// `_currentOffset` stays one past the last record. This position feeds server startup freshness, consumption lag
-  /// ([#getConsumerPartitionState]), and [ServerGauge#HIGHEST_STREAM_OFFSET_CONSUMED].
+  /// `_currentOffset` stays one past the last record. This position feeds the server startup catch-up checks,
+  /// consumption lag ([#getConsumerPartitionState]), and [ServerGauge#HIGHEST_STREAM_OFFSET_CONSUMED].
   /// Fetching, catch-up, and the end offset a segment commits keep using [#getCurrentOffset()].
   public StreamPartitionMsgOffset getStreamPosition() {
     StreamPartitionMsgOffset currentOffset = _currentOffset;

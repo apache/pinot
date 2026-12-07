@@ -87,7 +87,8 @@ public class ExactlyOnceKafkaRealtimeClusterIntegrationTest {
       long expectedRecords = RECORDS_PER_TRANSACTIONAL_PHASE;
       pushTransactionalData(owner, lease, avroFiles, expectedRecords);
       waitForPinotCount(owner, lease, expectedRecords, 1_200_000L);
-      // Empty read_committed polls move the reported stream position past the final commit marker.
+      // Readiness reads the same stream position as records lag; this pins that an idle read_committed partition
+      // reports zero lag once the final commit marker is passed.
       waitForZeroConsumingRecordLag(owner, lease, 120_000L);
     } catch (Throwable t) {
       primaryFailure = t;
