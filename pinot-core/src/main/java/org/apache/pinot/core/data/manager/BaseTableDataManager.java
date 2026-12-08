@@ -204,8 +204,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
     _reloadJobStatusCache = requireNonNull(reloadJobStatusCache, "reloadJobStatusCache cannot be null");
     _instanceId = instanceDataManagerConfig.getInstanceId();
     _helixManager = helixManager;
-    _storedSegmentSourcePolicy = new StoredSegmentSourcePolicy(instanceDataManagerConfig,
-        helixManager::getHelixDataAccessor);
+    _storedSegmentSourcePolicy = new StoredSegmentSourcePolicy(instanceDataManagerConfig, helixManager);
     _propertyStore = helixManager.getHelixPropertyStore();
     _segmentLocks = segmentLocks;
     _segmentReloadSemaphore = segmentReloadSemaphore;

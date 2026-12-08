@@ -19,20 +19,24 @@
 package org.apache.pinot.core.data.manager;
 
 import com.google.common.base.Suppliers;
+import com.google.common.cache.CacheBuilder;
+import com.google.common.cache.CacheLoader;
+import com.google.common.cache.LoadingCache;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
-import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import javax.annotation.Nullable;
 import org.apache.helix.HelixDataAccessor;
+import org.apache.helix.HelixManager;
 import org.apache.helix.PropertyKey;
 import org.apache.helix.model.InstanceConfig;
 import org.apache.helix.model.LiveInstance;
@@ -52,6 +56,14 @@ public final class StoredSegmentSourcePolicy {
   private static final String FILE = PinotFSFactory.LOCAL_PINOT_FS_SCHEME;
   private static final Pattern DOT_SEGMENT = Pattern.compile("(^|/)\\.{1,2}(/|$)");
 
+  private static final Duration CONTROLLER_ORIGINS_TTL = Duration.ofSeconds(30);
+
+  // Weak keys compare manager identity and allow unused managers to be garbage collected.
+  // The cached origins are immutable and do not retain the manager.
+  private static final LoadingCache<HelixManager, Set<HttpOrigin>> CONTROLLER_ORIGINS_BY_MANAGER =
+      CacheBuilder.newBuilder().weakKeys().expireAfterWrite(CONTROLLER_ORIGINS_TTL)
+          .build(CacheLoader.from(manager -> getControllerOrigins(manager.getHelixDataAccessor())));
+
   @Nullable
   private final Path _localSegmentStore;
   private final List<Path> _localStagingRoots;
@@ -59,6 +71,15 @@ public final class StoredSegmentSourcePolicy {
   private final Supplier<Set<HttpOrigin>> _controllerOrigins;
 
   public StoredSegmentSourcePolicy(InstanceDataManagerConfig config, Supplier<HelixDataAccessor> dataAccessor) {
+    this(Suppliers.memoizeWithExpiration(() -> getControllerOrigins(dataAccessor.get()), CONTROLLER_ORIGINS_TTL),
+        config);
+  }
+
+  StoredSegmentSourcePolicy(InstanceDataManagerConfig config, HelixManager helixManager) {
+    this(() -> CONTROLLER_ORIGINS_BY_MANAGER.getUnchecked(helixManager), config);
+  }
+
+  private StoredSegmentSourcePolicy(Supplier<Set<HttpOrigin>> controllerOrigins, InstanceDataManagerConfig config) {
     String segmentStore = config.getSegmentStoreUri();
     _localSegmentStore = segmentStore == null || segmentStore.isBlank() ? null : getLocalSegmentStore(segmentStore);
     List<Path> localStagingRoots = new ArrayList<>();
@@ -83,8 +104,7 @@ public final class StoredSegmentSourcePolicy {
     }
     _localStagingRoots = List.copyOf(localStagingRoots);
     _httpPrefixes = List.copyOf(httpPrefixes);
-    _controllerOrigins = Suppliers.memoizeWithExpiration(() -> getControllerOrigins(dataAccessor.get()),
-        30, TimeUnit.SECONDS);
+    _controllerOrigins = controllerOrigins;
   }
 
   public URI validate(@Nullable String location, String tableNameWithType, String segmentName) {

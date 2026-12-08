@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.function.Supplier;
 import org.apache.commons.io.FileUtils;
 import org.apache.helix.HelixDataAccessor;
+import org.apache.helix.HelixManager;
 import org.apache.helix.PropertyKey;
 import org.apache.helix.model.InstanceConfig;
 import org.apache.helix.model.LiveInstance;
@@ -35,6 +36,7 @@ import org.apache.pinot.spi.utils.CommonConstants.Helix;
 import org.testng.annotations.Test;
 
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertThrows;
@@ -74,6 +76,40 @@ public class StoredSegmentSourcePolicyTest {
     assertThrows(IllegalArgumentException.class, () -> policy.validate(vipRoute, "other_OFFLINE", SEGMENT));
     assertThrows(IllegalArgumentException.class,
         () -> policy.validate("https://proxy.example.test/archive/example.tar.gz", TABLE, SEGMENT));
+  }
+
+  @Test
+  public void testControllerOriginsSharedOnlyByManager() {
+    PropertyKey.Builder keys = new PropertyKey.Builder("test");
+    HelixDataAccessor accessor = mock(HelixDataAccessor.class);
+    when(accessor.keyBuilder()).thenReturn(keys);
+    InstanceConfig controller = new InstanceConfig("Controller_localhost_9000");
+    controller.setHostName("localhost");
+    controller.setPort("9000");
+    controller.addTag(Helix.CONTROLLER_INSTANCE);
+    when(accessor.<InstanceConfig>getChildValues(keys.instanceConfigs(), true)).thenReturn(List.of(controller));
+    HelixManager manager = mock(HelixManager.class);
+    when(manager.getHelixDataAccessor()).thenReturn(accessor);
+
+    HelixDataAccessor otherAccessor = mock(HelixDataAccessor.class);
+    when(otherAccessor.keyBuilder()).thenReturn(keys);
+    when(otherAccessor.<InstanceConfig>getChildValues(keys.instanceConfigs(), true)).thenReturn(List.of());
+    HelixManager otherManager = mock(HelixManager.class);
+    when(otherManager.getHelixDataAccessor()).thenReturn(otherAccessor);
+
+    InstanceDataManagerConfig config = mock(InstanceDataManagerConfig.class);
+    StoredSegmentSourcePolicy firstPolicy = new StoredSegmentSourcePolicy(config, manager);
+    StoredSegmentSourcePolicy secondPolicy = new StoredSegmentSourcePolicy(config, manager);
+    StoredSegmentSourcePolicy otherPolicy = new StoredSegmentSourcePolicy(config, otherManager);
+    String firstRoute = URIUtils.constructDownloadUrl("http://localhost:9000", "metrics", SEGMENT);
+    String secondRoute = URIUtils.constructDownloadUrl("http://localhost:9000", "other", SEGMENT);
+
+    assertEquals(firstPolicy.validate(firstRoute, TABLE, SEGMENT), URI.create(firstRoute));
+    assertEquals(secondPolicy.validate(secondRoute, "other_OFFLINE", SEGMENT), URI.create(secondRoute));
+    assertThrows(IllegalArgumentException.class, () -> otherPolicy.validate(firstRoute, TABLE, SEGMENT));
+    verify(manager).getHelixDataAccessor();
+    verify(accessor).getChildValues(keys.instanceConfigs(), true);
+    verify(otherAccessor).getChildValues(keys.instanceConfigs(), true);
   }
 
   @Test
