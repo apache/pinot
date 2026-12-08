@@ -140,6 +140,8 @@ public class StoredSegmentSourcePolicyTest {
       Path store = Files.createDirectory(workspace.resolve("store"));
       Path tableRoot = Files.createDirectory(store.resolve("metrics"));
       Path managed = Files.writeString(tableRoot.resolve("segment +%.tar.gz"), "managed");
+      Path plusTableRoot = Files.createDirectory(store.resolve("metrics archive"));
+      Path plusTableSegment = Files.writeString(plusTableRoot.resolve("segment.tar.gz"), "managed");
       Path staging = Files.createDirectory(workspace.resolve("staging"));
       Path staged = Files.writeString(staging.resolve("segment.tar.gz"), "staged");
       Path sibling = Files.writeString(workspace.resolve("example.tar.gz"), "sibling");
@@ -150,6 +152,11 @@ public class StoredSegmentSourcePolicyTest {
       URI managedUri = URI.create(localUri(managed.toRealPath()));
       assertEquals(policy.validate(localUri(managed), TABLE, SEGMENT), managedUri);
       assertEquals(policy.validate(URI.create(localUri(managed)).getRawPath(), TABLE, SEGMENT), managedUri);
+      String plusTableSource = URIUtils.getUri(localUri(store), "metrics+archive", "segment.tar.gz").toString();
+      assertEquals(policy.validate(plusTableSource, "metrics+archive_OFFLINE", SEGMENT),
+          URI.create(localUri(plusTableSegment.toRealPath())));
+      assertThrows(IllegalArgumentException.class,
+          () -> policy.validate(plusTableSource, "metrics%20archive_OFFLINE", SEGMENT));
       assertEquals(policy.validate(localUri(staged), TABLE, SEGMENT), URI.create(localUri(staged.toRealPath())));
       assertThrows(IllegalArgumentException.class, () -> policy.validate(localUri(managed), "other_OFFLINE", SEGMENT));
       assertThrows(IllegalArgumentException.class,

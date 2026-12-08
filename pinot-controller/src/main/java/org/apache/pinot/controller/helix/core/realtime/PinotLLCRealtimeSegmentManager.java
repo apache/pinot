@@ -639,11 +639,13 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
       String segmentFileName, String location) {
     try {
       URI source = sourcePolicy.validate(URIUtils.getUri(location), rawTableName, Mode.REALTIME_COMMIT);
-      String path = CommonConstants.Segment.LOCAL_SEGMENT_SCHEME.equals(source.getScheme())
-          ? URIUtils.decode(source.getRawPath()) : source.getPath();
+      boolean local = CommonConstants.Segment.LOCAL_SEGMENT_SCHEME.equals(source.getScheme());
+      String path = local ? URIUtils.decode(source.getRawPath()) : source.getPath();
       String sourceName = path.substring(path.lastIndexOf('/') + 1);
       String prefix = SegmentCompletionUtils.getTmpSegmentNamePrefix(segmentFileName);
-      Preconditions.checkArgument(sourceName.startsWith(prefix));
+      // LocalPinotFS decodes the raw '+' from direct server uploads as a space.
+      Preconditions.checkArgument(
+          sourceName.startsWith(prefix) || (local && sourceName.startsWith(prefix.replace('+', ' '))));
       String suffix = sourceName.substring(prefix.length());
       Preconditions.checkArgument(UUID.fromString(suffix).toString().equals(suffix));
       return source;

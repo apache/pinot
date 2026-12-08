@@ -1485,6 +1485,41 @@ public class PinotLLCRealtimeSegmentManagerTest {
   }
 
   @Test
+  public void testCommitSegmentFileFromDirectLocalUploadWithPlusInTableName()
+      throws Exception {
+    File tempDir = Files.createTempDirectory("llc-local-commit").toFile();
+    try {
+      String rawTableName = "orders+archive";
+      String realtimeTableName = TableNameBuilder.REALTIME.tableNameWithType(rawTableName);
+      String segmentName = new LLCSegmentName(rawTableName, 0, 0, CURRENT_TIME_MS).getSegmentName();
+      String stagingFileName = SegmentCompletionUtils.generateTmpSegmentFileName(segmentName);
+      File tableDir = new File(tempDir, "orders archive");
+      FileUtils.forceMkdir(tableDir);
+      File uploadFile = new File(tempDir, "upload");
+      FileUtils.write(uploadFile, "segment contents");
+      URI stagingUri = URIUtils.getUri(tempDir.getPath(), rawTableName, stagingFileName);
+      PinotFSFactory.create(stagingUri.getScheme()).copyFromLocalFile(uploadFile, stagingUri);
+      File stagingFile = new File(tableDir, stagingFileName.replace('+', ' '));
+      assertTrue(stagingFile.isFile());
+
+      ControllerConf conf = new ControllerConf();
+      conf.setDataDir(tempDir.getPath());
+      PinotHelixResourceManager resourceManager = FakePinotLLCRealtimeSegmentManager.createMockedResourceManager();
+      FakePinotLLCRealtimeSegmentManager segmentManager = new FakePinotLLCRealtimeSegmentManager(resourceManager, conf);
+      CommittingSegmentDescriptor descriptor = new CommittingSegmentDescriptor(segmentName, PARTITION_OFFSET.toString(),
+          0, stagingUri.toString());
+      segmentManager.commitSegmentFile(realtimeTableName, descriptor);
+
+      assertEquals(descriptor.getSegmentLocation(),
+          segmentManager.createSegmentPath(rawTableName, segmentName).toString());
+      assertTrue(new File(tableDir, segmentName).isFile());
+      assertFalse(stagingFile.exists());
+    } finally {
+      FileUtils.deleteDirectory(tempDir);
+    }
+  }
+
+  @Test
   public void testSegmentAlreadyThereAndExtraneousFilesDeleted()
       throws Exception {
     PinotFSFactory.init(new PinotConfiguration());
