@@ -64,28 +64,39 @@ public class MaterializedViewTaskSchedulerTest {
   public void testAppendTimeRangeNoWhereClause() {
     String sql = "SELECT col1, SUM(col2) FROM myTable GROUP BY col1";
     String result = MaterializedViewTaskScheduler.appendTimeRange(sql, "ts", "100", "200");
-    assertEquals(result, "SELECT col1, SUM(col2) FROM myTable WHERE ts >= 100 AND ts < 200 GROUP BY col1");
+    assertEquals(result, "SELECT col1, SUM(col2) FROM myTable WHERE \"ts\" >= 100 AND \"ts\" < 200 GROUP BY col1");
   }
 
   @Test
   public void testAppendTimeRangeWithExistingWhere() {
     String sql = "SELECT col1 FROM myTable WHERE col2 = 'foo' GROUP BY col1";
     String result = MaterializedViewTaskScheduler.appendTimeRange(sql, "ts", "100", "200");
-    assertEquals(result, "SELECT col1 FROM myTable WHERE col2 = 'foo' AND ts >= 100 AND ts < 200 GROUP BY col1");
+    assertEquals(result,
+        "SELECT col1 FROM myTable WHERE col2 = 'foo' AND \"ts\" >= 100 AND \"ts\" < 200 GROUP BY col1");
   }
 
   @Test
   public void testAppendTimeRangeWithLimit() {
     String sql = "SELECT col1 FROM myTable GROUP BY col1 LIMIT 50";
     String result = MaterializedViewTaskScheduler.appendTimeRange(sql, "ts", "100", "200");
-    assertEquals(result, "SELECT col1 FROM myTable WHERE ts >= 100 AND ts < 200 GROUP BY col1 LIMIT 50");
+    assertEquals(result, "SELECT col1 FROM myTable WHERE \"ts\" >= 100 AND \"ts\" < 200 GROUP BY col1 LIMIT 50");
   }
 
   @Test
   public void testAppendTimeRangeStripsTrailingSemicolon() {
     String sql = "SELECT col1 FROM myTable;";
     String result = MaterializedViewTaskScheduler.appendTimeRange(sql, "ts", "100", "200");
-    assertEquals(result, "SELECT col1 FROM myTable WHERE ts >= 100 AND ts < 200");
+    assertEquals(result, "SELECT col1 FROM myTable WHERE \"ts\" >= 100 AND \"ts\" < 200");
+  }
+
+  @Test
+  public void testAppendTimeRangeReservedWordTimeColumn() {
+    // `date` is a reserved word: unquoted, `date >= 20694` fails to parse.
+    String sql = "SELECT \"date\", SUM(col1) FROM myTable WHERE col2 IS NOT NULL GROUP BY \"date\"";
+    String result = MaterializedViewTaskScheduler.appendTimeRange(sql, "date", "20694", "20695");
+    assertEquals(result, "SELECT \"date\", SUM(col1) FROM myTable WHERE col2 IS NOT NULL "
+        + "AND \"date\" >= 20694 AND \"date\" < 20695 GROUP BY \"date\"");
+    assertEquals(MaterializedViewAnalyzer.tryExtractDeclaredLimit(result + " LIMIT 10"), Optional.of(10));
   }
 
   // ---------------------------------------------------------------------------
@@ -102,7 +113,7 @@ public class MaterializedViewTaskSchedulerTest {
     // filter must AND-append at the real end of the WHERE conditions.
     assertTrue(result.contains("'Acme WHERE Co'"), "literal text was modified: " + result);
     assertTrue(result.contains("'GROUP BY hack'"), "literal text was modified: " + result);
-    assertTrue(result.endsWith("AND ts >= 100 AND ts < 200"), "filter not appended at end: " + result);
+    assertTrue(result.endsWith("AND \"ts\" >= 100 AND \"ts\" < 200"), "filter not appended at end: " + result);
   }
 
   @Test
@@ -111,7 +122,7 @@ public class MaterializedViewTaskSchedulerTest {
     String sql = "SELECT col1 FROM myTable WHERE comment = 'It''s a WHERE test'";
     String result = MaterializedViewTaskScheduler.appendTimeRange(sql, "ts", "100", "200");
     assertTrue(result.contains("'It''s a WHERE test'"), "doubled-quote literal modified: " + result);
-    assertTrue(result.endsWith("AND ts >= 100 AND ts < 200"), "filter not appended at end: " + result);
+    assertTrue(result.endsWith("AND \"ts\" >= 100 AND \"ts\" < 200"), "filter not appended at end: " + result);
   }
 
   @Test
@@ -121,7 +132,7 @@ public class MaterializedViewTaskSchedulerTest {
     String result = MaterializedViewTaskScheduler.appendTimeRange(sql, "ts", "100", "200");
     assertTrue(result.startsWith("SELECT \"WHERE\" FROM myTable"),
         "quoted identifier was modified: " + result);
-    assertTrue(result.contains("WHERE ts >= 100"), "WHERE clause should be inserted: " + result);
+    assertTrue(result.contains("WHERE \"ts\" >= 100"), "WHERE clause should be inserted: " + result);
   }
 
   // Line-comment handling intentionally not exhaustively tested:
@@ -139,7 +150,7 @@ public class MaterializedViewTaskSchedulerTest {
     // boundary-aware scanner requires whitespace/punctuation on both sides.
     String sql = "SELECT WHERETO, GROUPING_SET FROM myTable";
     String result = MaterializedViewTaskScheduler.appendTimeRange(sql, "ts", "100", "200");
-    assertEquals(result, "SELECT WHERETO, GROUPING_SET FROM myTable WHERE ts >= 100 AND ts < 200");
+    assertEquals(result, "SELECT WHERETO, GROUPING_SET FROM myTable WHERE \"ts\" >= 100 AND \"ts\" < 200");
   }
 
   @Test
@@ -147,7 +158,7 @@ public class MaterializedViewTaskSchedulerTest {
     String sql = "SELECT col FROM myTable /* WHERE x AND GROUP BY y */ GROUP BY col";
     String result = MaterializedViewTaskScheduler.appendTimeRange(sql, "ts", "100", "200");
     assertTrue(result.contains("/* WHERE x AND GROUP BY y */"), "block comment modified: " + result);
-    assertTrue(result.contains("WHERE ts >= 100 AND ts < 200 GROUP BY col"),
+    assertTrue(result.contains("WHERE \"ts\" >= 100 AND \"ts\" < 200 GROUP BY col"),
         "filter not inserted before real GROUP BY: " + result);
   }
 
