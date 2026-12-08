@@ -458,7 +458,14 @@ public class PluginManager {
   /// The class is then instantiated through its public no-argument constructor.
   public <T> T createTypedInstance(String className, Class<T> expectedType)
       throws ReflectiveOperationException {
-    return loadClass(className).asSubclass(expectedType).getConstructor().newInstance();
+    Class<?> loadedClass = loadClass(className);
+    Class<? extends T> typedClass;
+    try {
+      typedClass = loadedClass.asSubclass(expectedType);
+    } catch (ClassCastException e) {
+      throw new ClassCastException(loadedClass.getName() + " is not assignable to " + expectedType.getName());
+    }
+    return typedClass.getConstructor().newInstance();
   }
 
   /// Create an instance of the className. The className can be in any of the following formats
