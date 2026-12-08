@@ -21,6 +21,7 @@ package org.apache.pinot.materializedview.executor;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
+import io.grpc.Context;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -31,6 +32,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.helix.HelixManager;
 import org.apache.helix.model.InstanceConfig;
@@ -80,22 +82,36 @@ public class GrpcMaterializedViewQueryExecutor implements MaterializedViewQueryE
   @Override
   public QueryHandle executeQuery(String sql, Map<String, String> authHeaders)
       throws IOException {
+    return executeQuery(sql, authHeaders, null);
+  }
+
+  @Override
+  public QueryHandle executeQuery(String sql, Map<String, String> authHeaders, @Nullable String viewTableName)
+      throws IOException {
     Pair<String, Integer> broker = selectBroker();
     LOGGER.info("Selected broker gRPC endpoint: {}:{}", broker.getLeft(), broker.getRight());
 
     BrokerGrpcQueryClient client = getOrCreateClient(broker.getLeft(), broker.getRight());
+    Broker.BrokerRequest brokerRequest = buildMaterializationRequest(sql, authHeaders, viewTableName);
+    Context.CancellableContext callContext = Context.current().withCancellation();
+    Context previousContext = callContext.attach();
+    try {
+      return openQueryHandle(broker, sql, client.submit(brokerRequest), callContext);
+    } catch (IOException | RuntimeException | Error e) {
+      callContext.cancel(e);
+      throw e;
+    } finally {
+      callContext.detach(previousContext);
+    }
+  }
 
-    Broker.BrokerRequest brokerRequest = buildMaterializationRequest(sql, authHeaders);
-    Iterator<Broker.BrokerResponse> responseIterator = client.submit(brokerRequest);
-
+  private static QueryHandle openQueryHandle(Pair<String, Integer> broker, String sql,
+      Iterator<Broker.BrokerResponse> responseIterator, Context.CancellableContext callContext)
+      throws IOException {
     Preconditions.checkState(responseIterator.hasNext(),
         "gRPC broker %s:%d returned no response for query: %s. Check broker health and gRPC connectivity.",
         broker.getLeft(), broker.getRight(), sql);
-    Broker.BrokerResponse metadataResponse = responseIterator.next();
-    JsonNode metadataJson = JsonUtils.bytesToJsonNode(metadataResponse.getPayload().toByteArray());
-    if (metadataJson.has("exceptions") && !metadataJson.get("exceptions").isEmpty()) {
-      throw new IOException("Query execution failed with exceptions: " + metadataJson.get("exceptions"));
-    }
+    validateResponseMetadata(broker, responseIterator.next());
 
     // The broker gRPC protocol always sends the schema frame after metadata, even for queries
     // that match zero rows.  A missing schema therefore indicates a real protocol error
@@ -110,7 +126,22 @@ public class GrpcMaterializedViewQueryExecutor implements MaterializedViewQueryE
     Broker.BrokerResponse schemaResponse = responseIterator.next();
     DataSchema dataSchema = DataSchema.fromBytes(schemaResponse.getPayload().asReadOnlyByteBuffer());
 
-    return new GrpcQueryHandle(broker, dataSchema, responseIterator);
+    return new GrpcQueryHandle(broker, dataSchema, responseIterator, callContext);
+  }
+
+  @VisibleForTesting
+  static void validateResponseMetadata(Pair<String, Integer> broker, Broker.BrokerResponse metadataResponse)
+      throws IOException {
+    JsonNode metadataJson = JsonUtils.bytesToJsonNode(metadataResponse.getPayload().toByteArray());
+    if (metadataJson.has("exceptions") && !metadataJson.get("exceptions").isEmpty()) {
+      throw new IOException("Query execution failed with exceptions: " + metadataJson.get("exceptions"));
+    }
+    String policyVersion =
+        metadataResponse.getMetadataMap().get(CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_REFRESH_POLICY_VERSION);
+    if (!CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_REFRESH_POLICY_VERSION_1.equals(policyVersion)) {
+      throw new IOException("gRPC broker " + broker.getLeft() + ":" + broker.getRight()
+          + " did not acknowledge the required materialized-view refresh source policy");
+    }
   }
 
   /// Streaming handle that decodes one gRPC data frame at a time. Heap residency is bounded by
@@ -119,13 +150,15 @@ public class GrpcMaterializedViewQueryExecutor implements MaterializedViewQueryE
     private final Pair<String, Integer> _broker;
     private final DataSchema _dataSchema;
     private final Iterator<Broker.BrokerResponse> _responseIterator;
+    private final Context.CancellableContext _callContext;
     private final FrameRowIterator _rowIterator;
 
     private GrpcQueryHandle(Pair<String, Integer> broker, DataSchema dataSchema,
-        Iterator<Broker.BrokerResponse> responseIterator) {
+        Iterator<Broker.BrokerResponse> responseIterator, Context.CancellableContext callContext) {
       _broker = broker;
       _dataSchema = dataSchema;
       _responseIterator = responseIterator;
+      _callContext = callContext;
       _rowIterator = new FrameRowIterator();
     }
 
@@ -144,8 +177,12 @@ public class GrpcMaterializedViewQueryExecutor implements MaterializedViewQueryE
       // Drain any remaining gRPC frames so the underlying call's server-streaming RPC is
       // properly terminated. The Helix-managed channel is shared and cached; not draining
       // here would leak the stream until the channel closes.
-      while (_responseIterator.hasNext()) {
-        _responseIterator.next();
+      try {
+        while (_responseIterator.hasNext()) {
+          _responseIterator.next();
+        }
+      } finally {
+        _callContext.close();
       }
     }
 
@@ -230,14 +267,20 @@ public class GrpcMaterializedViewQueryExecutor implements MaterializedViewQueryE
   /// at the broker side is unconditional.  Safe to force: disabling MV rewrite only forgoes an
   /// optimization, never changes results.
   @VisibleForTesting
-  static Broker.BrokerRequest buildMaterializationRequest(String sql, Map<String, String> authHeaders) {
-    return Broker.BrokerRequest.newBuilder()
+  static Broker.BrokerRequest buildMaterializationRequest(String sql, Map<String, String> authHeaders,
+      @Nullable String viewTableName) {
+    Broker.BrokerRequest.Builder builder = Broker.BrokerRequest.newBuilder()
         .setSql(sql)
         .putAllMetadata(authHeaders)
         /// Set AFTER auth headers so the forced flag wins even if an auth header reused the key.
         .putMetadata(CommonConstants.Broker.Request.QueryOptionKey.ENABLE_MATERIALIZED_VIEW_REWRITE, "false")
-        .putMetadata(CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_REFRESH, "true")
-        .build();
+        .putMetadata(CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_REFRESH, "true");
+    if (viewTableName != null) {
+      builder.putMetadata(CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_NAME, viewTableName);
+    } else {
+      builder.removeMetadata(CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_NAME);
+    }
+    return builder.build();
   }
 
   /// Discovers all gRPC-enabled brokers from Helix and selects one using round-robin.

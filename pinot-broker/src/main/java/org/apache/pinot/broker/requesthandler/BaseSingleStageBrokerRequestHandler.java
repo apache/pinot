@@ -451,7 +451,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     boolean materializedViewRefresh = GrpcRequesterIdentity.isMaterializedViewRefresh(requesterIdentity);
     if (materializedViewRefresh && _enableRowColumnLevelAuth) {
       // A Minion's policy cannot establish which rows or columns the view creator may materialize.
-      return rejectMaterializedViewRefresh(requestContext,
+      return rejectMaterializedViewRefresh(requesterIdentity, requestContext,
           "Materialized-view refresh is unavailable when row- or column-level authorization is enabled");
     }
     /// Strip any user-supplied `MATERIALIZED_VIEW_REWRITE` query option so the broker-internal
@@ -706,7 +706,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     }
 
     if (materializedViewRefresh && (logicalTableConfig != null || !routeInfo.isOffline())) {
-      return rejectMaterializedViewRefresh(requestContext,
+      return rejectMaterializedViewRefresh(requesterIdentity, requestContext,
           "Materialized-view refresh requires one physical OFFLINE source");
     }
 
@@ -774,9 +774,12 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
         offlineTableName != null ? _tableCache.getExpressionOverrideMap(offlineTableName) : null;
     Map<Expression, Expression> realtimeOverrides =
         realtimeTableName != null ? _tableCache.getExpressionOverrideMap(realtimeTableName) : null;
-    if (materializedViewRefresh && hasCrossTableOverride(offlineOverrides)) {
-      return rejectMaterializedViewRefresh(requestContext,
-          "Materialized-view refresh does not support cross-table expression overrides");
+    if (materializedViewRefresh) {
+      if (hasCrossTableOverride(offlineOverrides)) {
+        return rejectMaterializedViewRefresh(requesterIdentity, requestContext,
+            "Materialized-view refresh does not support cross-table expression overrides");
+      }
+      GrpcRequesterIdentity.markMaterializedViewRefreshValidated(requesterIdentity);
     }
     // Servers can apply table overrides to the independent row filter even if the broker's WHERE tree differs.
     if (rlsFiltersApplied
@@ -1230,7 +1233,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       DataSource source = pinotQuery.getDataSource();
       if (source == null || !source.isSetTableName() || source.isSetJoin() || source.isSetSubquery()
           || hasCrossTableFunction(pinotQuery)) {
-        return new CompileResult(rejectMaterializedViewRefresh(requestContext,
+        return new CompileResult(rejectMaterializedViewRefresh(requesterIdentity, requestContext,
             "Materialized-view refresh requires a single-table query"));
       }
     }
@@ -2510,22 +2513,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
   /// [RequestUtils#isCrossTableFunction(String)] for the functions.
   @VisibleForTesting
   static boolean hasCrossTableFunction(PinotQuery pinotQuery) {
-    return hasCrossTableFunction(pinotQuery.getSelectList())
-        || RequestUtils.containsCrossTableFunction(pinotQuery.getFilterExpression())
-        || RequestUtils.containsCrossTableFunction(pinotQuery.getHavingExpression())
-        || hasCrossTableFunction(pinotQuery.getGroupByList())
-        || hasCrossTableFunction(pinotQuery.getOrderByList());
-  }
-
-  private static boolean hasCrossTableFunction(@Nullable List<Expression> expressions) {
-    if (expressions != null) {
-      for (Expression expression : expressions) {
-        if (RequestUtils.containsCrossTableFunction(expression)) {
-          return true;
-        }
-      }
-    }
-    return false;
+    return RequestUtils.containsCrossTableFunctions(pinotQuery);
   }
 
   private static boolean hasCrossTableOverride(@Nullable Map<Expression, Expression> expressionOverrides) {
@@ -2533,8 +2521,23 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
         && expressionOverrides.values().stream().anyMatch(RequestUtils::containsCrossTableFunction);
   }
 
-  private static BrokerResponseNative rejectMaterializedViewRefresh(RequestContext requestContext, String message) {
+  private BrokerResponseNative rejectMaterializedViewRefresh(@Nullable RequesterIdentity requesterIdentity,
+      RequestContext requestContext, String message) {
     requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
+    String claimedView = GrpcRequesterIdentity.getMaterializedViewRefreshTableName(requesterIdentity);
+    TableConfig viewConfig = claimedView != null ? _tableCache.getTableConfig(claimedView) : null;
+    // Only use a known view as a metric label. Request metadata may contain an arbitrary name.
+    String view = viewConfig != null && viewConfig.isMaterializedView()
+        ? TableNameBuilder.extractRawTableName(viewConfig.getTableName()) : null;
+    String source = requestContext.getTableName();
+    String metricTable = view != null ? view : source;
+    if (metricTable != null) {
+      _brokerMetrics.addMeteredTableValue(metricTable, BrokerMeter.QUERY_VALIDATION_EXCEPTIONS, 1);
+    } else {
+      _brokerMetrics.addMeteredGlobalValue(BrokerMeter.QUERY_VALIDATION_EXCEPTIONS, 1);
+    }
+    LOGGER.warn("Rejected materialized-view refresh for request {}, view {}, source {}, reason {}",
+        requestContext.getRequestId(), view, source, message);
     return new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION, message);
   }
 

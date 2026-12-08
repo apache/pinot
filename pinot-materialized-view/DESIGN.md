@@ -101,11 +101,16 @@ materialized destination as a separately published dataset and grant access to
 the view accordingly. Restrict view provisioning to principals trusted to
 publish the data that the task principal can read.
 
-The built-in refresh path supports a single physical OFFLINE source. A broker
-with `pinot.broker.enable.row.column.level.auth` enabled refuses refresh requests
+The built-in refresh path uses the single-stage engine and a single physical
+OFFLINE source. A broker with `pinot.broker.enable.row.column.level.auth`
+enabled refuses refresh requests
 because the creator's effective policy cannot be established from the task
-principal. The broker checks the source route and supported query shape when
-executing a refresh.
+principal. The scheduler logs the view and reason when the definition or source
+configuration makes it ineligible, then rechecks on each cycle. A bare source
+name that gains a REALTIME sibling and a source that gains a cross-table
+expression override are both ineligible. The broker checks the live route and
+policy again at execution and records policy rejections in
+`QUERY_VALIDATION_EXCEPTIONS` for the view when its config is known.
 
 When the controller authorizes a source during provisioning, it evaluates the
 caller at submission time. Revoking the creator's grant later leaves scheduled
@@ -116,10 +121,14 @@ Review grants on the destination and retire stored segments when appropriate.
 
 During a rolling upgrade, pause and drain refreshes and restrict provisioning
 until all controllers, eligible gRPC brokers, and Minions are upgraded.
-Keep the broker authorization setting consistent across eligible endpoints.
-Clusters that require row- or column-level source authorization keep built-in
-refreshes paused under this policy. Other clusters can resume refreshes after
-verifying the intended source and destination policies.
+A new Minion accepts results only after the broker acknowledges refresh
+validation. Keep the broker authorization setting consistent across eligible
+endpoints. Clusters that require row- or column-level source authorization keep
+built-in refreshes paused under this policy. Before resuming elsewhere, review
+source and destination policies, remove any enabled `useMultistageEngine` from
+stored definitions, and verify each source is eligible. If a view is intended
+to read only the OFFLINE side of an otherwise hybrid table, use the explicit
+OFFLINE source name.
 
 ## 2. The fixed-partition extension
 
