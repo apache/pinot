@@ -112,15 +112,12 @@ public interface PartitionUpsertMetadataManager extends Closeable {
   void removeExpiredPrimaryKeys();
 
   /// Takes the snapshot and removes expired primary keys, in the order the TTL configs need. The consuming segment
-  /// and its offset are null when no consuming segment asked for the snapshot, e.g. on OFFLINE tables.
+  /// and its offset are null when no consuming segment asked for the snapshot.
   default void takeSnapshotAndRemoveExpiredPrimaryKeys(@Nullable String consumingSegmentName,
       @Nullable String consumedUpToOffset) {
     boolean metadataTTLEnabled = getContext().getMetadataTTL() > 0;
     if (!metadataTTLEnabled) {
-      // We should remove deleted-keys first and then take a snapshot. This is because the deletedKeysTTL
-      // flow removes keys from the map and updates to remove valid doc IDs. By taking the snapshot immediately
-      // after this process, we save one commit cycle, ensuring that the deletion of valid doc IDs is reflected
-      // immediately
+      // deletedKeysTTL removal changes valid doc ids, so take the snapshot after it
       removeExpiredPrimaryKeys();
     }
     if (consumingSegmentName != null) {
@@ -129,13 +126,16 @@ public interface PartitionUpsertMetadataManager extends Closeable {
       takeSnapshot();
     }
     if (metadataTTLEnabled) {
-      // If upsertMetadataTTL is enabled, we will remove expired primary keys from upsertMetadata
-      // AFTER taking a snapshot. Taking the snapshot first is crucial to capture the final
-      // state of each key before it exits the TTL window. Out-of-TTL segments are skipped in
-      // the doAddSegment flow, and the snapshot is used to enableUpsert on the immutable out-of-TTL segment.
-      // If no snapshot is found, the entire segment is marked as valid and queryable.
+      // metadataTTL removal forgets keys, so persist their valid doc ids in the snapshot first. Out-of-TTL segments
+      // restore their valid doc ids from the snapshot on load.
       removeExpiredPrimaryKeys();
     }
+  }
+
+  /// Takes the snapshot and removes expired primary keys when no consuming segment asked for the snapshot, e.g. on
+  /// OFFLINE tables.
+  default void takeSnapshotAndRemoveExpiredPrimaryKeys() {
+    takeSnapshotAndRemoveExpiredPrimaryKeys(null, null);
   }
 
   /// Stops the metadata manager. After invoking this method, no access to the metadata will be accepted.

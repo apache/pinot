@@ -194,6 +194,7 @@ public class OfflineTableDataManagerTest {
     when(context.getMetadataTTL()).thenReturn(metadataTTL);
     PartitionUpsertMetadataManager partitionManager = mock(PartitionUpsertMetadataManager.class);
     when(partitionManager.getContext()).thenReturn(context);
+    doCallRealMethod().when(partitionManager).takeSnapshotAndRemoveExpiredPrimaryKeys();
     doCallRealMethod().when(partitionManager).takeSnapshotAndRemoveExpiredPrimaryKeys(any(), any());
     return partitionManager;
   }

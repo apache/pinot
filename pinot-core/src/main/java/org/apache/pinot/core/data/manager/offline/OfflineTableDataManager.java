@@ -19,6 +19,7 @@
 package org.apache.pinot.core.data.manager.offline;
 
 import java.io.IOException;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -123,54 +124,58 @@ public class OfflineTableDataManager extends BaseTableDataManager {
       return;
     }
     try {
-      // Wait until all ONLINE segments of the partition on this server are loaded. A segment with an unknown partition
-      // blocks all partitions.
-      List<String> segments = TableStateUtils.getSegmentsInGivenStateForThisInstance(_helixManager,
-          _tableNameWithType, SegmentStateModel.ONLINE);
-      if (segments.isEmpty()) {
-        return;
-      }
-      // Drop the segments no longer assigned to this server
-      _loadingSegmentPartitions.keySet().retainAll(segments);
-      for (String segmentName : segments) {
-        if (_segmentDataManagerMap.get(segmentName) instanceof ImmutableSegmentDataManager segmentDataManager
-            && segmentDataManager.isPartitionMetadataInitialized()) {
-          _loadingSegmentPartitions.remove(segmentName);
-          continue;
-        }
-        Integer segmentPartitionId = _loadingSegmentPartitions.get(segmentName);
-        if (segmentPartitionId == null) {
-          // Read ZK outside the map's lock
-          try {
-            segmentPartitionId =
-                SegmentUtils.getSegmentPartitionId(segmentName, _tableNameWithType, _helixManager, null);
-          } catch (Exception e) {
-            _logger.warn("Failed to read the partition of segment: {}", segmentName, e);
-          }
-          if (segmentPartitionId == null) {
-            _logger.warn("Skipping upsert snapshot and removal of expired primary keys for all partitions until "
-                + "segment: {} with unknown partition is loaded", segmentName);
-            return;
-          }
-          _loadingSegmentPartitions.putIfAbsent(segmentName, segmentPartitionId);
-        }
-        if (segmentPartitionId == partitionId) {
-          _logger.info("Skipping upsert snapshot and removal of expired primary keys for partition: {} until segment: "
-              + "{} is loaded", partitionId, segmentName);
-          return;
-        }
-      }
-      if (_shutDown) {
+      if (!arePartitionSegmentsLoaded(partitionId) || _shutDown) {
         return;
       }
       synchronized (_upsertPartitionLocks.computeIfAbsent(partitionId, k -> new Object())) {
-        partitionUpsertMetadataManager.takeSnapshotAndRemoveExpiredPrimaryKeys(null, null);
+        partitionUpsertMetadataManager.takeSnapshotAndRemoveExpiredPrimaryKeys();
       }
     } catch (Exception e) {
       // Don't fail the add. The next add retries.
       _logger.warn("Caught exception while taking upsert snapshot or removing expired primary keys for partition: {}",
           partitionId, e);
     }
+  }
+
+  /// Returns whether all ONLINE segments of the partition on this server are loaded. A segment with an unknown
+  /// partition blocks all partitions.
+  private boolean arePartitionSegmentsLoaded(int partitionId) {
+    List<String> segments =
+        TableStateUtils.getSegmentsInGivenStateForThisInstance(_helixManager, _tableNameWithType,
+            SegmentStateModel.ONLINE);
+    if (segments.isEmpty()) {
+      return false;
+    }
+    // Drop the segments no longer assigned to this server
+    _loadingSegmentPartitions.keySet().retainAll(new HashSet<>(segments));
+    for (String segmentName : segments) {
+      if (_segmentDataManagerMap.get(segmentName) instanceof ImmutableSegmentDataManager segmentDataManager
+          && segmentDataManager.isPartitionMetadataInitialized()) {
+        _loadingSegmentPartitions.remove(segmentName);
+        continue;
+      }
+      Integer segmentPartitionId = _loadingSegmentPartitions.get(segmentName);
+      if (segmentPartitionId == null) {
+        // Read ZK outside the map's lock
+        try {
+          segmentPartitionId = SegmentUtils.getSegmentPartitionId(segmentName, _tableNameWithType, _helixManager, null);
+        } catch (Exception e) {
+          _logger.warn("Failed to read the partition of segment: {}", segmentName, e);
+        }
+        if (segmentPartitionId == null) {
+          _logger.warn("Skipping upsert snapshot and removal of expired primary keys for all partitions until "
+              + "segment: {} with unknown partition is loaded", segmentName);
+          return false;
+        }
+        _loadingSegmentPartitions.putIfAbsent(segmentName, segmentPartitionId);
+      }
+      if (segmentPartitionId == partitionId) {
+        _logger.info("Skipping upsert snapshot and removal of expired primary keys for partition: {} until segment: "
+            + "{} is loaded", partitionId, segmentName);
+        return false;
+      }
+    }
+    return true;
   }
 
   @Override

@@ -228,7 +228,7 @@ public class UpsertSnapshotRestartIntegrationTest extends BaseClusterIntegration
       throws Exception {
     String table = "upsertSnapshotRestart_offlineReload";
     String offlineTable = TableNameBuilder.OFFLINE.tableNameWithType(table);
-    TableConfig tableConfig = createOfflineTableWithExpiredKey(table, 1, "reload");
+    createOfflineTableWithExpiredKey(table, "reload");
     Map<String, IndexSegment> segmentsBeforeReload = new HashMap<>();
     for (String segmentName : _helixResourceManager.getSegmentsFor(offlineTable, false)) {
       segmentsBeforeReload.put(segmentName, segment(0, offlineTable, segmentName));
@@ -244,7 +244,7 @@ public class UpsertSnapshotRestartIntegrationTest extends BaseClusterIntegration
     TestUtils.waitForCondition(aVoid -> MetricValueUtils.getPartitionGaugeValue(ServerMetrics.get(), offlineTable, 0,
         ServerGauge.UPSERT_PRIMARY_KEYS_COUNT) == NUM_KEYS, 500L, WAIT_MS,
         "expected the key only in segA and segB to be removed again as out of TTL");
-    assertValidDocsWithExpiredKey(0, offlineTable, tableConfig);
+    assertValidDocsWithExpiredKey(0, offlineTable);
     assertRows(rowsQuery(table), expectedRowsWithExpiredKey());
     dropOfflineTable(table);
   }
@@ -259,10 +259,10 @@ public class UpsertSnapshotRestartIntegrationTest extends BaseClusterIntegration
       throws Exception {
     String table = "upsertSnapshotRestart_offlineRebalance";
     String offlineTable = TableNameBuilder.OFFLINE.tableNameWithType(table);
-    TableConfig tableConfig = createOfflineTableWithExpiredKey(table, 1, "rebalance");
+    createOfflineTableWithExpiredKey(table, "rebalance");
 
     _serverStarters.add(startOneServer(1));
-    tableConfig = createOfflineUpsertTableConfig(table, 2);
+    TableConfig tableConfig = createOfflineUpsertTableConfig(table, 2);
     tableConfig.getValidationConfig().setReplication("2");
     updateTableConfig(tableConfig);
     RebalanceConfig rebalanceConfig = new RebalanceConfig();
@@ -276,8 +276,8 @@ public class UpsertSnapshotRestartIntegrationTest extends BaseClusterIntegration
           .getLastSnapshotPass();
       return pass != null && pass.consistent() && pass.numSegments() == 3;
     }, 500L, WAIT_MS, "expected the new server to take the snapshot once all the segments are loaded");
-    assertValidDocsWithExpiredKey(1, offlineTable, tableConfig);
-    assertValidDocsWithExpiredKey(0, offlineTable, tableConfig);
+    assertValidDocsWithExpiredKey(1, offlineTable);
+    assertValidDocsWithExpiredKey(0, offlineTable);
     // Each query is served by either replica-group
     for (int i = 0; i < 10; i++) {
       assertRows(rowsQuery(table), expectedRowsWithExpiredKey());
@@ -288,13 +288,13 @@ public class UpsertSnapshotRestartIntegrationTest extends BaseClusterIntegration
   /// Creates an OFFLINE upsert table and uploads segA and segB with keys 1 to NUM_KEYS + 1, segB being newer, then segC
   /// with keys 1 to NUM_KEYS, so that key NUM_KEYS + 1 is out of TTL with its latest row in segB and an older one in
   /// segA. Waits until the TTL cleanup removed it.
-  private TableConfig createOfflineTableWithExpiredKey(String table, int numReplicaGroups, String segmentPrefix)
+  private void createOfflineTableWithExpiredKey(String table, String segmentPrefix)
       throws Exception {
     String offlineTable = TableNameBuilder.OFFLINE.tableNameWithType(table);
     Schema schema = createSchema();
     schema.setSchemaName(table);
     addSchema(schema);
-    TableConfig tableConfig = createOfflineUpsertTableConfig(table, numReplicaGroups);
+    TableConfig tableConfig = createOfflineUpsertTableConfig(table);
     addTableConfig(tableConfig);
     uploadOfflineSegment(tableConfig, schema, PHASE1_BASE_TS, NUM_KEYS + 1, segmentPrefix + "A");
     uploadOfflineSegment(tableConfig, schema, PHASE1_BASE_TS + SEG_B_OFFSET, NUM_KEYS + 1, segmentPrefix + "B");
@@ -304,11 +304,10 @@ public class UpsertSnapshotRestartIntegrationTest extends BaseClusterIntegration
         ServerGauge.UPSERT_PRIMARY_KEYS_COUNT) == NUM_KEYS, 500L, WAIT_MS,
         "expected the key only in segA and segB to be removed as out of TTL");
     assertRows(rowsQuery(table), expectedRowsWithExpiredKey());
-    return tableConfig;
   }
 
   /// segA has no valid doc, segB only the expired key, and segC every other key.
-  private void assertValidDocsWithExpiredKey(int serverIndex, String offlineTable, TableConfig tableConfig) {
+  private void assertValidDocsWithExpiredKey(int serverIndex, String offlineTable) {
     Map<String, Integer> numValidDocs = new HashMap<>();
     for (String segmentName : _helixResourceManager.getSegmentsFor(offlineTable, false)) {
       int numValid = ((ImmutableSegmentImpl) segment(serverIndex, offlineTable, segmentName)).getValidDocIds()
