@@ -370,7 +370,7 @@ public class TarCompressionUtils {
     public TarArchiveEntry getNextEntry()
         throws IOException {
       // Commons Compress re-enters getNextEntry() while processing extension records.
-      ArchivePathBudget.checkExtendedHeaderDepth(_entryReadDepth);
+      _budget.checkExtendedHeaderDepth(_entryReadDepth);
       if (_entryReadDepth > 0) {
         chargeCurrentEntry();
       }
@@ -468,20 +468,28 @@ public class TarCompressionUtils {
 
     private final int _maxDepth;
     private final int _maxNameLength;
+    private final int _maxConsecutiveExtendedHeaders;
     private long _remainingPathWork;
 
     public ArchivePathBudget(int maxDepth, int maxNameLength, long maxPathWork) {
-      Preconditions.checkArgument(maxDepth > 0 && maxNameLength > 0 && maxPathWork > 0,
+      this(maxDepth, maxNameLength, maxPathWork, MAX_CONSECUTIVE_EXTENDED_HEADERS);
+    }
+
+    @VisibleForTesting
+    ArchivePathBudget(int maxDepth, int maxNameLength, long maxPathWork, int maxConsecutiveExtendedHeaders) {
+      Preconditions.checkArgument(
+          maxDepth > 0 && maxNameLength > 0 && maxPathWork > 0 && maxConsecutiveExtendedHeaders > 0,
           "Archive path limits must be positive");
       _maxDepth = maxDepth;
       _maxNameLength = maxNameLength;
+      _maxConsecutiveExtendedHeaders = maxConsecutiveExtendedHeaders;
       _remainingPathWork = maxPathWork;
     }
 
     @VisibleForTesting
-    static void checkExtendedHeaderDepth(int depth)
+    void checkExtendedHeaderDepth(int depth)
         throws ArchivePathLimitException {
-      if (depth > MAX_CONSECUTIVE_EXTENDED_HEADERS) {
+      if (depth > _maxConsecutiveExtendedHeaders) {
         throw new ArchivePathLimitException("Archive has too many consecutive extended headers");
       }
     }

@@ -364,24 +364,38 @@ public class TarCompressionUtilsTest {
   @Test
   public void testConsecutiveExtendedHeaderLimit()
       throws IOException {
-    ArchivePathBudget.checkExtendedHeaderDepth(16);
-    assertThrows(ArchivePathLimitException.class, () -> ArchivePathBudget.checkExtendedHeaderDepth(17));
+    ArchivePathBudget budget = new ArchivePathBudget(1, 128, 4096);
+    budget.checkExtendedHeaderDepth(16);
+    assertThrows(ArchivePathLimitException.class, () -> budget.checkExtendedHeaderDepth(17));
   }
 
   @Test
   public void testConsecutiveGnuLongNameAndLocalPaxHeaders()
       throws IOException {
-    String fileName = "segment-" + "x".repeat(100);
-    TarArchiveEntry entry = new TarArchiveEntry(fileName);
-    entry.addPaxHeader("comment", "Caf\u00e9\nGNU.sparse.name=metadata");
-    File archive = createExtendedHeaderArchive(entry);
+    String firstName = "segment-first-" + "x".repeat(100);
+    String secondName = "segment-other-" + "x".repeat(100);
+    TarArchiveEntry firstEntry = new TarArchiveEntry(firstName);
+    firstEntry.addPaxHeader("comment", "Caf\u00e9\nGNU.sparse.name=metadata");
+    TarArchiveEntry secondEntry = new TarArchiveEntry(secondName);
+    secondEntry.addPaxHeader("comment", "Second metadata entry");
+    File archive = createExtendedHeaderArchive(firstEntry, secondEntry);
     long expandedBytes;
     try (InputStream in = new GZIPInputStream(Files.newInputStream(archive.toPath()))) {
       expandedBytes = in.transferTo(OutputStream.nullOutputStream());
     }
 
-    assertEquals(TarCompressionUtils.untarWithLimits(archive, UNTAR_DIR, expandedBytes, 1,
-        new ArchivePathBudget(1, fileName.length(), 4096)), List.of(new File(UNTAR_DIR, fileName)));
+    assertEquals(TarCompressionUtils.untarWithLimits(archive, UNTAR_DIR, expandedBytes, 2,
+        new ArchivePathBudget(1, 128, 4096, 2)),
+        List.of(new File(UNTAR_DIR, firstName), new File(UNTAR_DIR, secondName)));
+
+    File rejectedDir = new File(TEMP_DIR, "rejected");
+    FileUtils.forceMkdir(rejectedDir);
+    ArchivePathLimitException failure = expectThrows(ArchivePathLimitException.class,
+        () -> TarCompressionUtils.untarWithLimits(archive, rejectedDir, expandedBytes, 2,
+            new ArchivePathBudget(1, 128, 4096, 1)));
+    assertEquals(failure.getMessage(), "Archive has too many consecutive extended headers");
+    assertFalse(new File(rejectedDir, firstName).exists());
+    assertFalse(new File(rejectedDir, secondName).exists());
   }
 
   @Test
