@@ -1496,7 +1496,7 @@ public class PinotLLCRealtimeSegmentManagerTest {
       File tableDir = new File(tempDir, "orders archive");
       FileUtils.forceMkdir(tableDir);
       File uploadFile = new File(tempDir, "upload");
-      FileUtils.write(uploadFile, "segment contents");
+      Files.writeString(uploadFile.toPath(), "segment contents");
       URI stagingUri = URIUtils.getUri(tempDir.getPath(), rawTableName, stagingFileName);
       PinotFSFactory.create(stagingUri.getScheme()).copyFromLocalFile(uploadFile, stagingUri);
       File stagingFile = new File(tableDir, stagingFileName.replace('+', ' '));
