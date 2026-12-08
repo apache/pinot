@@ -88,13 +88,12 @@ public class TruncateDecimalTransformFunction extends BaseTransformFunction {
     double[] leftValues = _leftTransformFunction.transformToDoubleValuesSV(valueBlock);
     if (_fixedScale) {
       for (int i = 0; i < length; i++) {
-        _doubleValuesSV[i] = BigDecimal.valueOf(leftValues[i]).setScale(_scale, RoundingMode.DOWN).doubleValue();
+        _doubleValuesSV[i] = truncate(leftValues[i], _scale);
       }
     } else if (_rightTransformFunction != null) {
       int[] rightValues = _rightTransformFunction.transformToIntValuesSV(valueBlock);
       for (int i = 0; i < length; i++) {
-        _doubleValuesSV[i] =
-            BigDecimal.valueOf(leftValues[i]).setScale(rightValues[i], RoundingMode.DOWN).doubleValue();
+        _doubleValuesSV[i] = truncate(leftValues[i], rightValues[i]);
       }
     } else {
       for (int i = 0; i < length; i++) {
@@ -117,5 +116,13 @@ public class TruncateDecimalTransformFunction extends BaseTransformFunction {
       }
     }
     return _doubleValuesSV;
+  }
+
+  private static double truncate(double value, int scale) {
+    if (!Double.isFinite(value)) {
+      // NaN and +/- Inf are returned as is, like the no-scale path and round_decimal
+      return value;
+    }
+    return BigDecimal.valueOf(value).setScale(scale, RoundingMode.DOWN).doubleValue();
   }
 }
