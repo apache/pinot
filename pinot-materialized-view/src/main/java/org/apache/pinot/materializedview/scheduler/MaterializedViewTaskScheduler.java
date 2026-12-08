@@ -581,7 +581,9 @@ public class MaterializedViewTaskScheduler {
     // non-numeric values so the SQL parser treats them as string literals.
     String quotedStart = isNumeric(windowStart) ? windowStart : "'" + windowStart + "'";
     String quotedEnd = isNumeric(windowEnd) ? windowEnd : "'" + windowEnd + "'";
-    String timeFilter = timeColumn + " >= " + quotedStart + " AND " + timeColumn + " < " + quotedEnd;
+    // Quote the column so a reserved word (e.g. `date`) still parses as an identifier.
+    String quotedColumn = "\"" + timeColumn + "\"";
+    String timeFilter = quotedColumn + " >= " + quotedStart + " AND " + quotedColumn + " < " + quotedEnd;
 
     // Remove trailing semicolon for easier manipulation
     String trimmed = sql.trim();
