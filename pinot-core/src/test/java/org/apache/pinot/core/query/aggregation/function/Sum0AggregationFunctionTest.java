@@ -226,6 +226,28 @@ public class Sum0AggregationFunctionTest {
   }
 
   @Test
+  public void testGroupByMvMatchesSumRowLocalSubtotalRounding() {
+    // Row 0 seeds group 0 with 1e16; Row 1 has [-1e16, 1.0]. Computing a row-local subtotal first yields
+    // (-1e16 + 1.0) == -1e16 and 1e16 + (-1e16) == 0.0, matching SumAggregationFunction instead of
+    // (1e16 + (-1e16)) + 1.0 == 1.0.
+    double[][] mvValues = {{1e16}, {-1e16, 1.0}};
+    BlockValSet blockValSet = SyntheticBlockValSets.DoubleMV.create(new RoaringBitmap(), mvValues);
+
+    SumAggregationFunction sumFn = new SumAggregationFunction(List.of(COLUMN), true);
+    GroupByResultHolder sumHolder = sumFn.createGroupByResultHolder(2, 2);
+    sumHolder.ensureCapacity(1);
+    sumFn.aggregateGroupBySV(mvValues.length, new int[]{0, 0}, sumHolder, Map.of(COLUMN, blockValSet));
+
+    Sum0AggregationFunction sum0Fn = new Sum0AggregationFunction(List.of(COLUMN), true);
+    GroupByResultHolder sum0Holder = sum0Fn.createGroupByResultHolder(2, 2);
+    sum0Holder.ensureCapacity(1);
+    sum0Fn.aggregateGroupBySV(mvValues.length, new int[]{0, 0}, sum0Holder, Map.of(COLUMN, blockValSet));
+
+    assertEquals(sum0Fn.extractGroupByResult(sum0Holder, 0), sumFn.extractGroupByResult(sumHolder, 0));
+    assertEquals(sum0Fn.extractGroupByResult(sum0Holder, 0), 0.0);
+  }
+
+  @Test
   public void testMergeWithNullAndZero() {
     Sum0AggregationFunction function = new Sum0AggregationFunction(List.of(COLUMN), true);
     assertEquals(AggregationFunctionUtils.merge(function, null, null), null);

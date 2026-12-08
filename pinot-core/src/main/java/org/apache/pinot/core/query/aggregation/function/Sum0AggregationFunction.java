@@ -90,12 +90,12 @@ public class Sum0AggregationFunction extends SumAggregationFunction {
         for (int i = from; i < to; i++) {
           double[] values = valuesArray[i];
           if (values.length > 0) {
-            int groupKey = groupKeyArray[i];
-            double sum = groupByResultHolder.getDoubleResult(groupKey);
+            double sum = DEFAULT_VALUE;
             for (double value : values) {
               sum += value;
             }
-            groupByResultHolder.setValueForKey(groupKey, sum);
+            int groupKey = groupKeyArray[i];
+            groupByResultHolder.setValueForKey(groupKey, groupByResultHolder.getDoubleResult(groupKey) + sum);
           }
         }
       });
