@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.common.utils;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.util.concurrent.RateLimiter;
 import java.io.BufferedInputStream;
@@ -28,6 +29,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
@@ -349,54 +351,163 @@ public class TarCompressionUtils {
   /// Enforces the path budget on extension headers that Commons Compress handles inside getNextEntry().
   /// Like the underlying TAR reader, this stream is not thread-safe.
   private static final class PathBudgetTarInputStream extends TarArchiveInputStream {
+    private final BufferedInputStream _input;
     private final ArchivePathBudget _budget;
+    private int _entryReadDepth;
     private TarArchiveEntry _checkedEntry;
 
     private PathBudgetTarInputStream(InputStream inputStream, ArchivePathBudget budget) {
+      this(new BufferedInputStream(inputStream), budget);
+    }
+
+    private PathBudgetTarInputStream(BufferedInputStream inputStream, ArchivePathBudget budget) {
       super(inputStream);
+      _input = inputStream;
       _budget = budget;
+    }
+
+    @Override
+    public TarArchiveEntry getNextEntry()
+        throws IOException {
+      // Commons Compress re-enters getNextEntry() while processing extension records.
+      _budget.checkExtendedHeaderDepth(_entryReadDepth);
+      if (_entryReadDepth > 0) {
+        chargeCurrentEntry();
+      }
+      _entryReadDepth++;
+      try {
+        return super.getNextEntry();
+      } finally {
+        _entryReadDepth--;
+      }
     }
 
     @Override
     public int read(byte[] buffer, int offset, int length)
         throws IOException {
+      chargeCurrentEntry();
+      return super.read(buffer, offset, length);
+    }
+
+    @Override
+    protected byte[] readRecord()
+        throws IOException {
+      byte[] record = super.readRecord();
+      // Commons Compress also calls readRecord() during its EOF lookahead.
+      if (record != null && !isAtEOF()) {
+        byte entryType = record[TarConstants.LF_OFFSET];
+        if (entryType == TarConstants.LF_GNUTYPE_SPARSE || entryType == TarConstants.LF_PAX_GLOBAL_EXTENDED_HEADER) {
+          throw new ArchivePathLimitException("Archive uses unsupported extended metadata");
+        }
+      }
+      return record;
+    }
+
+    private void chargeCurrentEntry()
+        throws IOException {
       TarArchiveEntry entry = getCurrentEntry();
       if (entry != null && entry != _checkedEntry) {
         _budget.chargeExtendedHeader(entry);
+        if (entry.isPaxHeader()) {
+          validatePaxKeys(entry.getSize());
+        }
         _checkedEntry = entry;
       }
-      return super.read(buffer, offset, length);
+    }
+
+    private void validatePaxKeys(long size)
+        throws IOException {
+      if (size >= Integer.MAX_VALUE) {
+        throw new ArchivePathLimitException("Archive extended header exceeds the path limit");
+      }
+      int length = (int) size;
+      // Inspect the already budgeted body before Commons Compress handles sparse metadata. The buffer sits above
+      // the expanded byte counter so replay does not charge the same bytes twice.
+      _input.mark(length);
+      byte[] bytes = _input.readNBytes(length);
+      if (bytes.length != length) {
+        throw new IOException("Truncated TAR PAX header");
+      }
+      _input.reset();
+      // ISO-8859-1 preserves byte offsets, including for values written in UTF-8.
+      String body = new String(bytes, StandardCharsets.ISO_8859_1);
+      for (int start = 0; start < length; ) {
+        if (body.charAt(start) == '\n') {
+          // Commons Compress accepts blank lines between records.
+          start++;
+          continue;
+        }
+        int separator = body.indexOf(' ', start);
+        int recordLength;
+        try {
+          recordLength = Integer.parseInt(body, start, separator, 10);
+        } catch (IndexOutOfBoundsException | NumberFormatException e) {
+          throw new IOException("Invalid TAR PAX record length");
+        }
+        if (recordLength > length - start || recordLength <= separator - start + 2) {
+          throw new IOException("Invalid TAR PAX record length");
+        }
+        int end = start + recordLength;
+        int equals = body.indexOf('=', separator + 1);
+        if (equals < 0 || equals >= end - 1 || body.charAt(end - 1) != '\n') {
+          throw new IOException("Invalid TAR PAX record");
+        }
+        String key = body.substring(separator + 1, equals);
+        if (key.startsWith("GNU.sparse.")
+            || ("SCHILY.filetype".equals(key) && "sparse".equals(body.substring(equals + 1, end - 1)))) {
+          throw new ArchivePathLimitException("Archive uses unsupported sparse metadata");
+        }
+        start = end;
+      }
     }
   }
 
   /// A request-scoped path budget shared by sequential archive extractions within that request.
   public static final class ArchivePathBudget {
+    private static final int MAX_CONSECUTIVE_EXTENDED_HEADERS = 16;
+
     private final int _maxDepth;
     private final int _maxNameLength;
+    private final int _maxConsecutiveExtendedHeaders;
     private long _remainingPathWork;
 
     public ArchivePathBudget(int maxDepth, int maxNameLength, long maxPathWork) {
-      Preconditions.checkArgument(maxDepth > 0 && maxNameLength > 0 && maxPathWork > 0,
+      this(maxDepth, maxNameLength, maxPathWork, MAX_CONSECUTIVE_EXTENDED_HEADERS);
+    }
+
+    @VisibleForTesting
+    ArchivePathBudget(int maxDepth, int maxNameLength, long maxPathWork, int maxConsecutiveExtendedHeaders) {
+      Preconditions.checkArgument(
+          maxDepth > 0 && maxNameLength > 0 && maxPathWork > 0 && maxConsecutiveExtendedHeaders > 0,
           "Archive path limits must be positive");
       _maxDepth = maxDepth;
       _maxNameLength = maxNameLength;
+      _maxConsecutiveExtendedHeaders = maxConsecutiveExtendedHeaders;
       _remainingPathWork = maxPathWork;
+    }
+
+    @VisibleForTesting
+    void checkExtendedHeaderDepth(int depth)
+        throws ArchivePathLimitException {
+      if (depth > _maxConsecutiveExtendedHeaders) {
+        throw new ArchivePathLimitException("Archive has too many consecutive extended headers");
+      }
     }
 
     private void chargeExtendedHeader(TarArchiveEntry entry)
         throws ArchivePathLimitException {
       // Allow a multibyte name plus its terminator, and one TAR record of framing for PAX metadata.
       long maxHeaderBytes = 4L * _maxNameLength + 1;
-      if (entry.isPaxHeader() || entry.isGlobalPaxHeader()) {
+      if (entry.isPaxHeader()) {
         maxHeaderBytes += TarConstants.DEFAULT_RCDSIZE;
       } else if (!entry.isGNULongNameEntry() && !entry.isGNULongLinkEntry()) {
         return;
       }
       long size = entry.getSize();
-      if (size > maxHeaderBytes || size > _remainingPathWork) {
+      if (size < 0 || size > maxHeaderBytes || size > _remainingPathWork - TarConstants.DEFAULT_RCDSIZE) {
         throw new ArchivePathLimitException("Archive extended header exceeds the path limit");
       }
-      _remainingPathWork -= size;
+      _remainingPathWork -= size + TarConstants.DEFAULT_RCDSIZE;
     }
 
     private void charge(String entryName)
