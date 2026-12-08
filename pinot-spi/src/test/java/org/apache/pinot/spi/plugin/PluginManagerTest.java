@@ -33,6 +33,9 @@ import javax.tools.ToolProvider;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.data.readers.RecordReader;
+import org.apache.pinot.spi.filesystem.LocalPinotFS;
+import org.apache.pinot.spi.filesystem.PinotFS;
+import org.apache.pinot.spi.stream.StreamConsumerFactory;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
@@ -107,6 +110,24 @@ public class PluginManagerTest {
     expectedPluginNamesAndPaths.put("p3", _p3.getParentFile().getAbsolutePath());
 
     Assert.assertEquals(actualPluginNamesAndPaths, expectedPluginNamesAndPaths);
+  }
+
+  @Test
+  public void testTypedCreationChecksTypeBeforeInitialization()
+      throws Exception {
+    PluginManager manager = PluginManager.get();
+    String className = UnrelatedPlugin.class.getName();
+    ClassCastException error = Assert.expectThrows(ClassCastException.class,
+        () -> manager.createTypedInstance(className, CharSequence.class));
+    Assert.assertEquals(error.getMessage(), className + " is not assignable to java.lang.CharSequence");
+    Assert.assertEquals(manager.createTypedInstance(String.class.getName(), CharSequence.class), "");
+  }
+
+  /// A class that must be rejected without running its initializer.
+  public static class UnrelatedPlugin {
+    static {
+      Assert.fail("An unrelated plugin must not be initialized");
+    }
   }
 
   @Test
@@ -358,8 +379,16 @@ public class PluginManagerTest {
     File newStyleDir = new File(_tempDir, "new-style-plugin-for-cl-test");
     newStyleDir.mkdirs();
     Files.createFile(newStyleDir.toPath().resolve("pinot-plugin.properties"));
+    String className = "UnrelatedRealmPlugin";
+    File source = new File(_tempDir, className + ".java");
+    Files.writeString(source.toPath(), "public class " + className + " {"
+        + " static { if (true) throw new AssertionError(\"Unrelated plugin was initialized\"); } }");
+    Assert.assertEquals(ToolProvider.getSystemJavaCompiler().run(null, null, null, "-d", _tempDir.getAbsolutePath(),
+        source.getAbsolutePath()), 0, "Failed to compile the realm test fixture");
     try (JarOutputStream jos = new JarOutputStream(new FileOutputStream(new File(newStyleDir, "dummy.jar")))) {
-      // intentionally empty JAR
+      jos.putNextEntry(new JarEntry(className + ".class"));
+      Files.copy(_tempDir.toPath().resolve(className + ".class"), jos);
+      jos.closeEntry();
     }
     File oldStyleDir = new File(_tempDir, "old-style-plugin-for-cl-test");
     oldStyleDir.mkdirs();
@@ -378,6 +407,17 @@ public class PluginManagerTest {
     Set<ClassLoader> loaders = pm.getPluginClassLoaders();
     Assert.assertEquals(loaders.size(), 1,
         "New-style plugin must appear in getPluginClassLoaders()");
+    Assert.assertEquals(
+        pm.createTypedInstance("new-style-plugin-for-cl-test:" + String.class.getName(), CharSequence.class), "");
+    Assert.assertSame(pm.createTypedInstance(
+        "new-style-plugin-for-cl-test:org.apache.pinot.filesystem.LocalPinotFS", PinotFS.class).getClass(),
+        LocalPinotFS.class);
+    String qualifiedName = "new-style-plugin-for-cl-test:" + className;
+    Assert.assertSame(pm.loadClass(qualifiedName).getClassLoader(), loaders.iterator().next());
+    ClassCastException error = Assert.expectThrows(ClassCastException.class,
+        () -> pm.createTypedInstance(qualifiedName, StreamConsumerFactory.class));
+    Assert.assertEquals(error.getMessage(),
+        className + " is not assignable to " + StreamConsumerFactory.class.getName());
   }
 
   @Test

@@ -61,8 +61,12 @@ public class CLPLogMessageDecoder implements StreamMessageDecoder<byte[]> {
       recordExtractorClass = CLPLogRecordExtractor.class.getName();
       recordExtractorConfigClass = CLPLogRecordExtractorConfig.class.getName();
     }
-    _recordExtractor = PluginManager.get().createInstance(recordExtractorClass);
-    RecordExtractorConfig config = PluginManager.get().createInstance(recordExtractorConfigClass);
+    @SuppressWarnings("unchecked") // The generic input type is erased at runtime.
+    RecordExtractor<Map<String, Object>> extractor =
+        PluginManager.get().createTypedInstance(recordExtractorClass, RecordExtractor.class);
+    _recordExtractor = extractor;
+    RecordExtractorConfig config =
+        PluginManager.get().createTypedInstance(recordExtractorConfigClass, RecordExtractorConfig.class);
     config.init(props);
     if (_recordExtractor instanceof CLPLogRecordExtractor) {
       ((CLPLogRecordExtractor) _recordExtractor).init(fieldsToRead, config, topicName);

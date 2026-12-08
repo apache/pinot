@@ -242,7 +242,8 @@ public class StatelessRealtimeSegmentWriter implements Closeable {
   private StreamMessageDecoder createMessageDecoder(Set<String> fieldsToRead) {
     String decoderClass = _streamConfig.getDecoderClass();
     try {
-      StreamMessageDecoder decoder = PluginManager.get().createInstance(decoderClass);
+      StreamMessageDecoder<?> decoder = PluginManager.get().createTypedInstance(decoderClass,
+          StreamMessageDecoder.class);
       decoder.init(fieldsToRead, _streamConfig, _tableConfig, _schema);
       return decoder;
     } catch (Exception e) {
