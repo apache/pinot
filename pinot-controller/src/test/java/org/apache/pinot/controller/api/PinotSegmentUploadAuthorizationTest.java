@@ -40,8 +40,10 @@ import org.apache.hc.core5.http.NameValuePair;
 import org.apache.hc.core5.http.message.BasicHeader;
 import org.apache.hc.core5.http.message.BasicNameValuePair;
 import org.apache.hc.core5.net.URIBuilder;
+import org.apache.helix.store.zk.ZkHelixPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.pinot.common.exception.HttpErrorStatusException;
+import org.apache.pinot.common.metadata.ZKMetadataProvider;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.utils.FileUploadDownloadClient;
 import org.apache.pinot.common.utils.SimpleHttpResponse;
@@ -73,6 +75,7 @@ import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
+import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
 
 
@@ -354,20 +357,33 @@ public class PinotSegmentUploadAuthorizationTest extends ControllerTest {
     String segmentName = "segmentView";
     addTable(tableName);
     File segment = buildSegment(tableName, segmentName, segmentName, 1);
-    MaterializedViewDefinitionMetadataUtils.persist(_helixResourceManager.getPropertyStore(),
+    ZkHelixPropertyStore<ZNRecord> propertyStore = _helixResourceManager.getPropertyStore();
+    MaterializedViewDefinitionMetadataUtils.persist(propertyStore,
         new MaterializedViewDefinitionMetadata(tableNameWithType, List.of(TABLE_A), "SELECT value FROM " + TABLE_A,
             Map.of(), null), -1);
 
     URI uploadUri = URI.create(getControllerBaseApiUrl() + "/v2/segments");
-    DestinationAccessControlFactory.setAllowedTables(Set.of(tableName));
+    // Seed the REALTIME config of a pre-existing table pair without starting ingestion.
+    TableConfig realtimeConfig = new TableConfigBuilder(TableType.REALTIME).setTableName(tableName).build();
+    assertTrue(ZKMetadataProvider.createTableConfig(propertyStore, realtimeConfig));
+    DestinationAccessControlFactory.setAllowedTables(Set.of(tableName, realtimeConfig.getTableName()));
     try (FileUploadDownloadClient client = new FileUploadDownloadClient()) {
-      HttpErrorStatusException failure = assertHttpStatus(Response.Status.FORBIDDEN,
-          () -> uploadMultipart(client, uploadUri, segment, tableName, List.of()));
-      assertTrue(failure.getMessage().contains("Managed materialized view write permission required"),
-          failure.getMessage());
-      assertNoSegmentState(tableName, tableNameWithType, segmentName);
+      for (TableType tableType : List.of(TableType.OFFLINE, TableType.REALTIME)) {
+        HttpErrorStatusException failure = assertHttpStatus(Response.Status.FORBIDDEN,
+            () -> client.uploadSegment(uploadUri, segment.getName(), segment, tableName, tableType));
+        assertTrue(failure.getMessage().contains("Managed materialized view write permission required"),
+            failure.getMessage());
+        assertNoSegmentState(tableName, TableNameBuilder.forType(tableType).tableNameWithType(tableName), segmentName);
+      }
+      URI recoveryUri = URI.create(getControllerBaseApiUrl() + "/segments/" + realtimeConfig.getTableName()
+          + "/uploadFromServerToDeepstore");
+      SimpleHttpResponse response = getHttpClient().sendPostRequest(recoveryUri, null, Map.of());
+      assertEquals(response.getStatusCode(), Response.Status.FORBIDDEN.getStatusCode(), response.getResponse());
+      assertTrue(response.getResponse().contains("Managed materialized view write permission required"),
+          response.getResponse());
     } finally {
       DestinationAccessControlFactory.setAllowedTables(Set.of(TABLE_A));
+      ZKMetadataProvider.removeResourceConfigFromPropertyStore(propertyStore, realtimeConfig.getTableName());
     }
   }
 

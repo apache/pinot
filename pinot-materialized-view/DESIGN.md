@@ -157,6 +157,10 @@ trusted access to the controller.
 
 For a rolling upgrade with authenticated controllers, provision the publisher
 and update Minions to use it before upgrading the controllers.
+If a managed view already shares a raw table name with a realtime table,
+controller uploads and segment recovery require the view's publisher permission.
+Realtime cleanup preserves segment files still referenced by the managed view.
+Resolve the name conflict and verify the view data before relying on query rewrite.
 
 ## 2. The fixed-partition extension
 

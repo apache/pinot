@@ -49,11 +49,14 @@ import org.apache.helix.model.ExternalView;
 import org.apache.helix.model.IdealState;
 import org.apache.helix.store.zk.ZkHelixPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
+import org.apache.pinot.common.metadata.ZKMetadataProvider;
 import org.apache.pinot.common.utils.TarCompressionUtils;
+import org.apache.pinot.common.utils.helix.FakePropertyStore;
 import org.apache.pinot.controller.LeadControllerManager;
 import org.apache.pinot.controller.helix.core.SegmentDeletionManager;
 import org.apache.pinot.spi.config.table.SegmentsValidationAndRetentionConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.filesystem.FileMetadata;
 import org.apache.pinot.spi.filesystem.LocalPinotFS;
@@ -61,6 +64,7 @@ import org.apache.pinot.spi.filesystem.PinotFS;
 import org.apache.pinot.spi.filesystem.PinotFSFactory;
 import org.apache.pinot.spi.ingestion.batch.spec.Constants;
 import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.apache.pinot.util.TestUtils;
 import org.joda.time.DateTime;
 import org.mockito.invocation.InvocationOnMock;
@@ -620,6 +624,38 @@ public class SegmentDeletionManagerTest {
         return false;
       }
     }, 2000L, 10_000L, "Unable to verify table deletion with retention");
+  }
+
+  @Test
+  public void testRealtimeCleanupPreservesSharedMaterializedViewSegment()
+      throws Exception {
+    PinotFSFactory.init(new PinotConfiguration(Map.of(
+        CommonConstants.Controller.PREFIX_OF_CONFIG_OF_PINOT_FS_FACTORY + ".class", LocalPinotFS.class.getName())));
+    File dataDir = Files.createTempDirectory("pinot-test-").toFile();
+    FakePropertyStore propertyStore = new FakePropertyStore();
+    SegmentDeletionManager manager = createDeletionManager(dataDir.getAbsolutePath(), makeHelixAdmin(), CLUSTER_NAME,
+        propertyStore, 7);
+    try {
+      String viewTable = TABLE_NAME + "_OFFLINE";
+      String sharedSegment = "sharedSegment";
+      String realtimeSegment = "realtimeSegment";
+      TableConfig viewConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME)
+          .setIsMaterializedView(true).build();
+      Assert.assertTrue(ZKMetadataProvider.setTableConfig(propertyStore, viewConfig));
+      Assert.assertTrue(propertyStore.set(constructPropertyStorePathForSegment(viewTable, sharedSegment),
+          new ZNRecord(sharedSegment), AccessOption.PERSISTENT));
+      File tableDir = createLiveSegment(dataDir, sharedSegment, true, true);
+      createLiveSegment(dataDir, realtimeSegment, true, true);
+
+      manager.removeSegmentsFromStoreInBatch(TABLE_NAME + "_REALTIME", List.of(sharedSegment, realtimeSegment), 0L);
+      Assert.assertEquals(sortedNames(tableDir), List.of(sharedSegment, sharedSegment + METADATA_TAR_GZ_EXT));
+
+      manager.removeSegmentsFromStoreInBatch(viewTable, List.of(sharedSegment), 0L);
+      Assert.assertEquals(sortedNames(tableDir), List.of());
+    } finally {
+      manager.stop();
+      FileUtils.deleteDirectory(dataDir);
+    }
   }
 
   @Test

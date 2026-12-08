@@ -440,10 +440,11 @@ public class PinotSegmentRestletResource {
   @ApiOperation(value = "Upload realtime segments from server to deep store",
       notes = "Uploads realtime segments from servers (with online replicas) to deep store. "
           + "When forceMode=false (default), only uploads segments missing from deep store. "
-          + "When forceMode=true, bypasses all checks and reuploads segments even if they already exist.")
+          + "When forceMode=true, reuploads segments even if they already exist in deep store.")
   @ApiResponses(value = {
       @ApiResponse(code = 200, message = "Success"),
       @ApiResponse(code = 400, message = "Bad request - table must be a realtime table"),
+      @ApiResponse(code = 403, message = "Managed materialized view write permission required"),
       @ApiResponse(code = 404, message = "Table not found"),
       @ApiResponse(code = 500, message = "Internal server error")
   })
@@ -452,7 +453,7 @@ public class PinotSegmentRestletResource {
       @PathParam("tableNameWithType") String tableNameWithType,
       @ApiParam(value = "List of segment names to upload. If not provided, uploads all segments.",
           allowMultiple = true) @QueryParam("segmentNames") @Nullable List<String> segmentNames,
-      @ApiParam(value = "Force mode: when true, bypasses checks and reuploads even if segments exist in deep store",
+      @ApiParam(value = "Force mode: when true, reuploads segments even if they exist in deep store",
           defaultValue = "false") @QueryParam("forceMode") @DefaultValue("false") boolean forceMode,
       @Context HttpHeaders headers) {
     tableNameWithType = DatabaseUtils.translateTableName(tableNameWithType, headers);
@@ -471,6 +472,8 @@ public class PinotSegmentRestletResource {
       throw new ControllerApplicationException(LOGGER,
           "Table config not found for table: " + tableNameWithType, Status.NOT_FOUND);
     }
+    ResourceUtils.checkMaterializedViewWrite(tableNameWithType, tableConfig, headers, _pinotHelixResourceManager,
+        _accessControlFactory, LOGGER);
 
     // Get segments to upload
     List<SegmentZKMetadata> segmentsToUpload;
