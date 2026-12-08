@@ -86,6 +86,8 @@ public class QueryContext {
   private final Map<String, String> _queryOptions;
   private final Map<ExpressionContext, ExpressionContext> _expressionOverrideHints;
   private final ExplainMode _explain;
+  // Supplied by the server transport, independently of query options.
+  private final boolean _groovyDisabled;
 
   // Values that the segments of the query share, by value type. The query context owns the map, so the values can be
   // collected with it. A ClassValue would keep each value in its type's cache until later queries clear it.
@@ -175,7 +177,7 @@ public class QueryContext {
       @Nullable List<ExpressionContext> groupByExpressions, @Nullable FilterContext havingFilter,
       @Nullable List<OrderByExpressionContext> orderByExpressions, int limit, int offset,
       Map<String, String> queryOptions, @Nullable Map<ExpressionContext, ExpressionContext> expressionOverrideHints,
-      ExplainMode explain) {
+      ExplainMode explain, boolean groovyDisabled) {
     _tableName = tableName;
     _subquery = subquery;
     _selectExpressions = selectExpressions;
@@ -192,6 +194,7 @@ public class QueryContext {
     _queryOptions = queryOptions;
     _expressionOverrideHints = expressionOverrideHints;
     _explain = explain;
+    _groovyDisabled = groovyDisabled;
   }
 
   private boolean isSameOrderAndGroupByColumns(QueryContext context) {
@@ -223,6 +226,10 @@ public class QueryContext {
   @Nullable
   public QueryContext getSubquery() {
     return _subquery;
+  }
+
+  public boolean isGroovyDisabled() {
+    return _groovyDisabled;
   }
 
   /// Returns a list of expressions in the SELECT clause.
@@ -796,6 +803,7 @@ public class QueryContext {
     private Map<String, String> _queryOptions;
     private Map<ExpressionContext, ExpressionContext> _expressionOverrideHints;
     private ExplainMode _explain = ExplainMode.NONE;
+    private boolean _groovyDisabled;
 
     public Builder() {
       _selectExpressions = List.of();
@@ -888,6 +896,11 @@ public class QueryContext {
       return this;
     }
 
+    public Builder setGroovyDisabled(boolean groovyDisabled) {
+      _groovyDisabled = groovyDisabled;
+      return this;
+    }
+
     public QueryContext build() {
       // TODO: Add validation logic here
 
@@ -897,7 +910,7 @@ public class QueryContext {
       QueryContext queryContext =
           new QueryContext(_tableName, _subquery, _selectExpressions, _distinct, _aliasList,
               _filter, _rowFilterExpression, _rowFilter, _groupByExpressions, _havingFilter, _orderByExpressions,
-              _limit, _offset, _queryOptions, _expressionOverrideHints, _explain);
+              _limit, _offset, _queryOptions, _expressionOverrideHints, _explain, _groovyDisabled);
       queryContext.setNullHandlingEnabled(QueryOptionsUtils.isNullHandlingEnabled(_queryOptions));
       queryContext.setServerReturnFinalResult(QueryOptionsUtils.isServerReturnFinalResult(_queryOptions));
       queryContext.setServerReturnFinalResultKeyUnpartitioned(

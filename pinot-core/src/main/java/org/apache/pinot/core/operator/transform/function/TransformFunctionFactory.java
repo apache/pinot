@@ -339,6 +339,10 @@ public class TransformFunctionFactory {
         TransformFunction transformFunction;
         Class<? extends TransformFunction> transformFunctionClass = TRANSFORM_FUNCTION_MAP.get(functionName);
         if (transformFunctionClass != null) {
+          if (queryContext.isGroovyDisabled()
+              && GroovyTransformFunction.class.isAssignableFrom(transformFunctionClass)) {
+            throw new BadQueryRequestException("Groovy is disabled for server gRPC queries");
+          }
           // Transform function
           try {
             transformFunction = transformFunctionClass.getDeclaredConstructor().newInstance();
