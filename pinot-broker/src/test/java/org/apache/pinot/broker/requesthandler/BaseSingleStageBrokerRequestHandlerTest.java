@@ -44,6 +44,7 @@ import org.apache.pinot.broker.broker.AllowAllAccessControlFactory;
 import org.apache.pinot.broker.queryquota.QueryQuotaManager;
 import org.apache.pinot.broker.routing.manager.BrokerRoutingManager;
 import org.apache.pinot.common.config.provider.TableCache;
+import org.apache.pinot.common.failuredetector.FailureDetector;
 import org.apache.pinot.common.metrics.BrokerMeter;
 import org.apache.pinot.common.metrics.BrokerMetrics;
 import org.apache.pinot.common.request.BrokerRequest;
@@ -74,6 +75,7 @@ import org.apache.pinot.spi.auth.TableAuthorizationResult;
 import org.apache.pinot.spi.auth.TableRowColAccessResult;
 import org.apache.pinot.spi.auth.TableRowColAccessResultImpl;
 import org.apache.pinot.spi.auth.broker.RequesterIdentity;
+import org.apache.pinot.spi.config.table.QueryConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TenantConfig;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
@@ -660,6 +662,45 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     BrokerResponseNative response = handleRequest(handler,
         "SELECT * FROM myTable WHERE IN_SUBQUERY(created_15min, 'SELECT ID_SET(created_15min) FROM') = 1", null);
     assertSingleException(response, QueryErrorCode.SQL_PARSING, "Failed to parse subquery");
+  }
+
+  @Test
+  public void testGrpcBrokerRejectsGroovyBeforeRouting()
+      throws Exception {
+    String tableName = "myTable_OFFLINE";
+    TableCache tableCache = mock(TableCache.class);
+    TableConfig tableConfig = mock(TableConfig.class);
+    when(tableCache.getActualTableName("myTable")).thenReturn(tableName);
+    when(tableCache.getTableConfig(tableName)).thenReturn(tableConfig);
+    when(tableCache.getSchema("myTable")).thenReturn(
+        new Schema.SchemaBuilder().setSchemaName("myTable").addSingleValueDimension("score", DataType.INT).build());
+    when(tableCache.getColumnNameMap("myTable")).thenReturn(Map.of("score", "score"));
+    when(tableConfig.getQueryConfig()).thenReturn(new QueryConfig(null, false, null, null, null, null));
+    when(tableConfig.getTenantConfig()).thenReturn(new TenantConfig("tier_BROKER", "tier_SERVER", null));
+    BrokerRoutingManager routingManager = mock(BrokerRoutingManager.class);
+    when(routingManager.routingExists(tableName)).thenReturn(true);
+    QueryQuotaManager queryQuotaManager = mock(QueryQuotaManager.class);
+    when(queryQuotaManager.acquire(anyString())).thenReturn(true);
+    when(queryQuotaManager.acquireDatabase(anyString())).thenReturn(true);
+    when(queryQuotaManager.acquireApplication(anyString())).thenReturn(true);
+
+    PinotConfiguration config = new PinotConfiguration();
+    config.setProperty(Broker.DISABLE_GROOVY, false);
+    BrokerMetrics.register(mock(BrokerMetrics.class));
+    BrokerQueryEventListenerFactory.init(config);
+    GrpcBrokerRequestHandler handler =
+        new GrpcBrokerRequestHandler(config, "testBrokerId", new BrokerRequestIdGenerator(), routingManager,
+            new AllowAllAccessControlFactory(), queryQuotaManager, tableCache, mock(FailureDetector.class),
+            ThreadAccountantUtils.getNoOpAccountant(), null);
+    try {
+      BrokerResponseNative response = handleRequest(handler,
+          "SELECT groovy('{\"returnType\":\"INT\",\"isSingleValue\":true}', 'arg0 + 1', score) FROM myTable", null);
+      assertSingleException(response, QueryErrorCode.QUERY_VALIDATION,
+          "Groovy transform functions are disabled for gRPC server queries");
+      verify(routingManager, never()).getRoutingTable(any(), anyLong());
+    } finally {
+      handler.shutDown();
+    }
   }
 
   private static BrokerResponseNative handleRequest(BaseSingleStageBrokerRequestHandler handler, String sql,

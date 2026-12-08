@@ -87,6 +87,7 @@ import org.apache.pinot.common.utils.DatabaseUtils;
 import org.apache.pinot.common.utils.config.QueryOptionsUtils;
 import org.apache.pinot.common.utils.request.QueryFingerprintUtils;
 import org.apache.pinot.common.utils.request.RequestUtils;
+import org.apache.pinot.common.utils.request.RequestUtils.CrossTableFunction;
 import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.core.query.optimizer.QueryOptimizer;
@@ -687,7 +688,10 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
 
     HandlerContext handlerContext =
         getHandlerContext(offlineTableQueryConfig, realtimeTableQueryConfig, pinotQuery.getQueryOptions());
-    validateGroovyScript(serverPinotQuery, handlerContext._disableGroovy);
+    boolean transportSupportsGroovy = isGroovySupportedByTransport();
+    if (transportSupportsGroovy) {
+      validateGroovyScript(serverPinotQuery, handlerContext._disableGroovy);
+    }
     if (handlerContext._useApproximateFunction) {
       handleApproximateFunctionOverride(serverPinotQuery, handlerContext._distinctCountParams,
           handlerContext._percentileParams);
@@ -786,6 +790,22 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     if (offlineOverrides != null || realtimeOverrides != null || materializedViewContext.isFullRewrite()) {
       authorizeRewrittenLookups(new BrokerRequest[]{offlineBrokerRequest, realtimeBrokerRequest}, lookupTableNames,
           requestId, query, requestContext, userTableName, requesterIdentity, httpHeaders, accessControl);
+    }
+
+    // Validate the actual server requests, including expressions introduced by table rewrites.
+    if (!transportSupportsGroovy) {
+      try {
+        if (offlineBrokerRequest != null) {
+          validateGroovyScript(offlineBrokerRequest.getPinotQuery(), GroovyPolicy.DISABLED_FOR_GRPC);
+        }
+        if (realtimeBrokerRequest != null) {
+          validateGroovyScript(realtimeBrokerRequest.getPinotQuery(), GroovyPolicy.DISABLED_FOR_GRPC);
+        }
+      } catch (BadQueryRequestException e) {
+        requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
+        _brokerMetrics.addMeteredTableValue(rawTableName, BrokerMeter.QUERY_VALIDATION_EXCEPTIONS, 1);
+        return new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION, e.getMessage());
+      }
     }
 
     // Check if response can be sent without server query evaluation.
@@ -1999,50 +2019,79 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     }
   }
 
-  /// Verifies that no groovy is present in the PinotQuery when disabled.
+  /// Whether the server listener accepts Groovy transforms when broker and table policy allow them.
+  protected boolean isGroovySupportedByTransport() {
+    return true;
+  }
+
+  private enum GroovyPolicy {
+    ALLOWED(null),
+    DISABLED("Groovy transform functions are disabled for queries"),
+    DISABLED_FOR_GRPC("Groovy transform functions are disabled for gRPC server queries");
+
+    @Nullable
+    final String _disabledReason;
+
+    GroovyPolicy(@Nullable String disabledReason) {
+      _disabledReason = disabledReason;
+    }
+  }
+
+  /// Verifies that no Groovy is present in the PinotQuery when disabled.
   @VisibleForTesting
   static void validateGroovyScript(PinotQuery pinotQuery, boolean disableGroovy) {
+    validateGroovyScript(pinotQuery, disableGroovy ? GroovyPolicy.DISABLED : GroovyPolicy.ALLOWED);
+  }
+
+  private static void validateGroovyScript(PinotQuery pinotQuery, GroovyPolicy policy) {
     List<Expression> selectList = pinotQuery.getSelectList();
     for (Expression expression : selectList) {
-      validateGroovyScript(expression, disableGroovy);
+      validateGroovyScript(expression, policy);
     }
     List<Expression> orderByList = pinotQuery.getOrderByList();
     if (orderByList != null) {
       for (Expression expression : orderByList) {
         // NOTE: Order-by is always a Function with the ordering of the Expression
-        validateGroovyScript(expression.getFunctionCall().getOperands().get(0), disableGroovy);
+        validateGroovyScript(expression.getFunctionCall().getOperands().get(0), policy);
       }
     }
     Expression havingExpression = pinotQuery.getHavingExpression();
     if (havingExpression != null) {
-      validateGroovyScript(havingExpression, disableGroovy);
+      validateGroovyScript(havingExpression, policy);
     }
     Expression filterExpression = pinotQuery.getFilterExpression();
     if (filterExpression != null) {
-      validateGroovyScript(filterExpression, disableGroovy);
+      validateGroovyScript(filterExpression, policy);
     }
     List<Expression> groupByList = pinotQuery.getGroupByList();
     if (groupByList != null) {
       for (Expression expression : groupByList) {
-        validateGroovyScript(expression, disableGroovy);
+        validateGroovyScript(expression, policy);
       }
+    }
+    DataSource dataSource = pinotQuery.getDataSource();
+    if (policy == GroovyPolicy.DISABLED_FOR_GRPC && dataSource != null && dataSource.isSetSubquery()) {
+      validateGroovyScript(dataSource.getSubquery(), policy);
     }
   }
 
-  private static void validateGroovyScript(Expression expression, boolean disableGroovy) {
+  private static void validateGroovyScript(Expression expression, GroovyPolicy policy) {
     Function function = expression.getFunctionCall();
     if (function == null) {
       return;
     }
     if (function.getOperator().equals("groovy")) {
-      if (disableGroovy) {
-        throw new BadQueryRequestException("Groovy transform functions are disabled for queries");
-      } else {
-        groovySecureAnalysis(function);
+      if (policy._disabledReason != null) {
+        throw new BadQueryRequestException(policy._disabledReason);
       }
+      groovySecureAnalysis(function);
+    } else if (policy == GroovyPolicy.DISABLED_FOR_GRPC
+        && RequestUtils.classifyCrossTableFunction(function.getOperator())
+            == CrossTableFunction.IN_PARTITIONED_SUBQUERY) {
+      validateGroovyScript(compilePartitionedSubquery(function.getOperands()), policy);
     }
     for (Expression operandExpression : function.getOperands()) {
-      validateGroovyScript(operandExpression, disableGroovy);
+      validateGroovyScript(operandExpression, policy);
     }
   }
 
