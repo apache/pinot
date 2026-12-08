@@ -22,13 +22,19 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.collect.Sets;
 import java.io.IOException;
+import java.net.URI;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import javax.ws.rs.core.Response;
 import org.apache.pinot.client.admin.PinotAdminClient;
+import org.apache.pinot.common.utils.SimpleHttpResponse;
 import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.helix.ControllerTest;
+import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
 import org.apache.pinot.core.realtime.impl.fakestream.FakeStreamConfigUtils;
+import org.apache.pinot.materializedview.metadata.MaterializedViewDefinitionMetadata;
+import org.apache.pinot.materializedview.metadata.MaterializedViewDefinitionMetadataUtils;
 import org.apache.pinot.spi.config.TableConfigs;
 import org.apache.pinot.spi.config.table.SegmentsValidationAndRetentionConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
@@ -54,6 +60,8 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 import org.testng.collections.Lists;
 
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
@@ -513,6 +521,47 @@ public class TableConfigsRestletResourceTest extends ControllerTest {
         tableConfigsResponse.getRealtime().getIndexingConfig().getInvertedIndexColumns().contains("dimA"));
 
     adminClient.getTableClient().deleteTableConfigs(tableName, null);
+  }
+
+  @Test
+  public void testRealtimeUpdateOfManagedViewLeavesTableConfigsUnchanged()
+      throws Exception {
+    PinotAdminClient adminClient = getOrCreateAdminClient();
+    PinotHelixResourceManager resourceManager = DEFAULT_INSTANCE.getHelixResourceManager();
+    String tableName = "managedViewRealtimeUpdate";
+    String viewName = TableNameBuilder.OFFLINE.tableNameWithType(tableName);
+    TableConfigs original = new TableConfigs(tableName, createDummySchema(tableName),
+        createOfflineTableConfig(tableName), null);
+    adminClient.getTableClient().createTableConfigs(original.toJsonString(), null, null);
+    try {
+      // Model an existing managed view from its persisted definition.
+      String sourceTable = "managedViewSource";
+      MaterializedViewDefinitionMetadataUtils.persist(resourceManager.getPropertyStore(),
+          new MaterializedViewDefinitionMetadata(viewName, List.of(sourceTable),
+              "SELECT timeColumn FROM " + sourceTable, Map.of(), null), -1);
+      try {
+        TableConfigs storedBefore = adminClient.getTableClient().getTableConfigsObject(tableName);
+        Schema updatedSchema = createDummySchema(tableName);
+        updatedSchema.addField(new MetricFieldSpec("newMetric", FieldSpec.DataType.LONG));
+        TableConfig updatedOffline = createOfflineTableConfig(tableName);
+        updatedOffline.getValidationConfig().setRetentionTimeValue("49");
+        TableConfig realtime = createRealtimeTableConfig(tableName);
+        TableConfigs update = new TableConfigs(tableName, updatedSchema, updatedOffline, realtime);
+
+        URI updateUri = URI.create(DEFAULT_INSTANCE.getControllerRequestURLBuilder().forTableConfigsUpdate(tableName));
+        SimpleHttpResponse response = getHttpClient().sendJsonPutRequest(updateUri, update.toJsonString());
+        assertEquals(response.getStatusCode(), Response.Status.CONFLICT.getStatusCode(), response.getResponse());
+        assertTrue(response.getResponse().contains("A materialized view already uses the REALTIME table name"),
+            response.getResponse());
+        TableConfigs storedAfter = adminClient.getTableClient().getTableConfigsObject(tableName);
+        assertEquals(storedAfter.toJsonObject(), storedBefore.toJsonObject());
+        assertNull(resourceManager.getTableConfig(realtime.getTableName()));
+      } finally {
+        MaterializedViewDefinitionMetadataUtils.delete(resourceManager.getPropertyStore(), viewName);
+      }
+    } finally {
+      adminClient.getTableClient().deleteTableConfigs(tableName, null);
+    }
   }
 
   @Test
