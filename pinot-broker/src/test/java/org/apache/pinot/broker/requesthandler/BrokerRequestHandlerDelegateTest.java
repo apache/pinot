@@ -86,6 +86,25 @@ public class BrokerRequestHandlerDelegateTest {
   }
 
   @Test
+  public void testOrdinaryQueryDoesNotInitializeCustomCursorScope()
+      throws Exception {
+    BaseSingleStageBrokerRequestHandler handler = mock(BaseSingleStageBrokerRequestHandler.class);
+    AbstractResponseStore store = mock(AbstractResponseStore.class);
+    BrokerRequestHandlerDelegate delegate = new BrokerRequestHandlerDelegate(handler, null, null, store);
+    BrokerResponseNative response = new BrokerResponseNative();
+    when(handler.handleRequest(any(), any(), any(), any(), any())).thenReturn(response);
+
+    SqlNodeAndOptions query = CalciteSqlParser.compileToSqlNodeAndOptions("SELECT 1");
+    query.setExtraOptions(Map.of(QueryOptionKey.GET_CURSOR, "false"));
+    RequestContext customContext = mock(RequestContext.class, CALLS_REAL_METHODS);
+    assertSame(delegate.handleRequest(JsonUtils.newObjectNode().put(Request.SQL, "SELECT 1"), query, null,
+        customContext, null), response);
+    verify(customContext, never()).getAuthorizedLookupTables();
+    verify(customContext, never()).getCursorSubqueryTables();
+    verifyNoInteractions(store);
+  }
+
+  @Test
   public void testDeleteDoesNotReachTheQueryEngines()
       throws Exception {
     BaseSingleStageBrokerRequestHandler singleStageHandler = mock(BaseSingleStageBrokerRequestHandler.class);

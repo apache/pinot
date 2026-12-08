@@ -1069,9 +1069,7 @@ public class BaseSingleStageBrokerRequestHandlerTest {
         scope.setRequestArrivalTimeMillis(System.currentTimeMillis());
         response = (BrokerResponseNative) handler.handleRequest(
             JsonUtils.newObjectNode().put(Broker.Request.SQL, query), null, null, scope, null);
-        if (function.equals("lookup")) {
-          assertEquals(scope.getAuthorizedLookupTables(), Set.of("dimTable_OFFLINE"));
-        }
+        assertEquals(scope.getAuthorizedLookupTables(), Set.of());
       }
       assertFalse(response.getRLSFiltersApplied(), function);
       assertNotNull(serverRequest.get(), function);
@@ -1079,14 +1077,19 @@ public class BaseSingleStageBrokerRequestHandlerTest {
           function);
     }
 
-    try (RequestScope scope = Tracing.getTracer().createRequestScope()) {
-      scope.setRequestArrivalTimeMillis(System.currentTimeMillis());
-      String sql = "SELECT col1 FROM myTable WHERE IN_SUBQUERY(col1, 'SELECT ID_SET(col1) FROM myTable') = 1";
-      BrokerResponse response = handler.handleRequest(JsonUtils.newObjectNode().put(Broker.Request.SQL, sql),
-          null, null, scope, null);
-      assertEquals(response.getExceptionsSize(), 0, response.toString());
-      assertEquals(scope.getCursorSubqueryTables(), Set.of("myTable"));
-      assertEquals(scope.getAuthorizedLookupTables(), Set.of());
+    for (boolean getCursor : List.of(false, true)) {
+      String subquery = "SET getCursor = " + !getCursor + "; SELECT ID_SET(col1) FROM myTable "
+          + "WHERE lookup('dimTable', 'dimValue', 'dimKey', col1) = 'synthetic'";
+      String sql = "SET getCursor = " + getCursor + "; SELECT col1 FROM myTable WHERE IN_SUBQUERY(col1, '"
+          + subquery.replace("'", "''") + "') = 1";
+      try (RequestScope scope = Tracing.getTracer().createRequestScope()) {
+        scope.setRequestArrivalTimeMillis(System.currentTimeMillis());
+        BrokerResponse response = handler.handleRequest(JsonUtils.newObjectNode().put(Broker.Request.SQL, sql),
+            null, null, scope, null);
+        assertEquals(response.getExceptionsSize(), 0, response.toString());
+        assertEquals(scope.getCursorSubqueryTables(), getCursor ? Set.of("myTable") : Set.of());
+        assertEquals(scope.getAuthorizedLookupTables(), getCursor ? Set.of("dimTable_OFFLINE") : Set.of());
+      }
     }
 
     // The broker must also check a dimension dependency introduced by a table's expression override.
