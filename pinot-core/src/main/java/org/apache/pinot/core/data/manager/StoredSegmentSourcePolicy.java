@@ -155,7 +155,8 @@ public final class StoredSegmentSourcePolicy {
   private URI validateLocal(URI source, String rawTableName) {
     Path path = localPath(source);
     if (_localSegmentStore != null && isName(rawTableName)) {
-      Path tableRoot = _localSegmentStore.resolve(rawTableName);
+      // LocalPinotFS form-decodes '+' in the managed URI. Keep the table name a literal path component otherwise.
+      Path tableRoot = _localSegmentStore.resolve(rawTableName.replace('+', ' '));
       Path allowedPath = resolveWithin(path, tableRoot, _localSegmentStore);
       if (allowedPath != null) {
         return toLocalUri(allowedPath);
