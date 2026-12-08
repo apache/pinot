@@ -18,10 +18,18 @@
  */
 package org.apache.pinot.queries;
 
+import java.util.Map;
+import org.apache.pinot.common.request.context.FilterContext;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.core.operator.query.DictionaryBasedDistinctOperator;
 import org.apache.pinot.core.operator.query.DistinctOperator;
+import org.apache.pinot.core.plan.DistinctPlanNode;
 import org.apache.pinot.core.query.distinct.table.DistinctTable;
+import org.apache.pinot.core.query.request.context.QueryContext;
+import org.apache.pinot.core.query.request.context.QueryContext.SegmentRowFilter;
+import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
+import org.apache.pinot.segment.spi.IndexSegment;
+import org.apache.pinot.segment.spi.SegmentContext;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
@@ -47,6 +55,22 @@ public class InnerSegmentDistinctSingleValueQueriesTest extends BaseSingleValueQ
       assertNotNull(values);
       assertEquals(values.length, 1);
     }
+  }
+
+  @Test
+  public void testDistinctAppliesBackingTableRowFilter() {
+    IndexSegment segment = getIndexSegment();
+    int allowed = segment.getDataSource("column1").getDictionary().getIntValue(0);
+    FilterContext policy = QueryContextConverterUtils.getQueryContext(
+        "SELECT * FROM testTable WHERE column1 = " + allowed).getFilter();
+    QueryContext query = QueryContextConverterUtils.getQueryContext("SELECT DISTINCT column1 FROM logicalTable");
+    query.setSegmentRowFilters(Map.of(segment, new SegmentRowFilter(policy, SCHEMA)));
+
+    DistinctPlanNode plan = new DistinctPlanNode(new SegmentContext(segment), query);
+    DistinctTable result = plan.run().nextBlock().getDistinctTable();
+    assertNotNull(result);
+    assertEquals(result.size(), 1);
+    assertEquals(result.getRows().get(0)[0], allowed);
   }
 
   @Test

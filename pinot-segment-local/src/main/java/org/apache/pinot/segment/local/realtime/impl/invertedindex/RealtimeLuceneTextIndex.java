@@ -360,27 +360,6 @@ public class RealtimeLuceneTextIndex implements MutableTextIndex {
     return actualDocIDs;
   }
 
-  private Constructor<QueryParserBase> getQueryParserWithStringAndAnalyzerTypeConstructor(String queryParserClassName)
-          throws ReflectiveOperationException {
-    // Fail-fast if the query parser is specified class is not QueryParseBase class
-    final Class<?> queryParserClass = Class.forName(queryParserClassName);
-    if (!QueryParserBase.class.isAssignableFrom(queryParserClass)) {
-      throw new ReflectiveOperationException("The specified lucene query parser class " + queryParserClassName
-              + " is not assignable from " + QueryParserBase.class.getName());
-    }
-    // Fail-fast if the query parser does not have the required constructor used by this class
-    try {
-      queryParserClass.getConstructor(String.class, Analyzer.class);
-    } catch (NoSuchMethodException ex) {
-      throw new NoSuchMethodException("The specified lucene query parser class " + queryParserClassName
-              + " is not assignable because the class does not have the required constructor method with parameter "
-              + "type [String.class, Analyzer.class]"
-      );
-    }
-
-    return (Constructor<QueryParserBase>) queryParserClass.getConstructor(String.class, Analyzer.class);
-  }
-
   @Override
   public void commit() {
     if (!_reuseMutableIndex) {

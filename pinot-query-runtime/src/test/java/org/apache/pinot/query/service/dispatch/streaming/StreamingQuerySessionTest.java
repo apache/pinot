@@ -31,6 +31,7 @@ import org.apache.pinot.common.datatable.StatMap;
 import org.apache.pinot.common.proto.Worker;
 import org.apache.pinot.query.runtime.operator.AggregateOperator;
 import org.apache.pinot.query.runtime.operator.MultiStageOperator;
+import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 
@@ -146,12 +147,75 @@ public class StreamingQuerySessionTest {
 
     // Server B reports an error; should fan-out cancel to A and C (and B itself, since fan-out walks all open
     // streams — they're best-effort anyway).
-    session.recordOpChainComplete(buildErrorOpChainComplete(0, 1, "boom"));
+    session.recordOpChainComplete(buildErrorOpChainComplete(0, 1, QueryErrorCode.QUERY_EXECUTION, "boom"));
     Assert.assertEquals(cancelCalls.get(), 3);
 
     // A second error does not re-fire fan-out (idempotent).
-    session.recordOpChainComplete(buildErrorOpChainComplete(0, 2, "boom2"));
+    session.recordOpChainComplete(buildErrorOpChainComplete(0, 2, QueryErrorCode.QUERY_EXECUTION, "boom2"));
     Assert.assertEquals(cancelCalls.get(), 3);
+  }
+
+  /// The session keeps the opchain failure that triggered the fan-out cancel. Later failures, usually the
+  /// cancellations that the fan-out caused, do not replace it.
+  @Test
+  public void testFanOutCauseIsTheFailureThatTriggeredTheCancel()
+      throws IOException {
+    StreamingQuerySession session = new StreamingQuerySession(1L, 3);
+    session.recordOpChainComplete(buildOpChainComplete(1, 0, 1, 5));
+    Assert.assertNull(session.getFanOutCause(), "a successful report must not set a cause");
+
+    session.recordOpChainComplete(
+        buildErrorOpChainComplete(2, 1, QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED, "too many groups"));
+    session.recordOpChainComplete(
+        buildErrorOpChainComplete(1, 2, QueryErrorCode.QUERY_CANCELLATION, "Cancelled on: Server_1"));
+
+    Assert.assertEquals(session.getFanOutCause(), new StreamingQuerySession.OpChainFailure(
+        QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED.getId(), "too many groups"));
+  }
+
+  /// A server older than `OpChainComplete.error_code` sends no error code, and the cause keeps 0 for it.
+  @Test
+  public void testFanOutCauseWithoutErrorCode() {
+    StreamingQuerySession session = new StreamingQuerySession(1L, 1);
+    session.recordOpChainComplete(Worker.OpChainComplete.newBuilder()
+        .setStageId(2)
+        .setWorkerId(0)
+        .setSuccess(false)
+        .setErrorMsg("boom")
+        .build());
+
+    Assert.assertEquals(session.getFanOutCause(), new StreamingQuerySession.OpChainFailure(0, "boom"));
+  }
+
+  /// When a stream error triggers the fan-out cancel, no opchain failure caused it.
+  @Test
+  public void testNoFanOutCauseWhenStreamErrorComesFirst() {
+    StreamingQuerySession session = new StreamingQuerySession(1L, 2);
+    StreamingServerHandle dead = req -> {
+    };
+    session.registerStream(dead);
+    session.recordStreamError(dead, new RuntimeException("transport"), 1);
+    session.recordOpChainComplete(buildErrorOpChainComplete(0, 1, QueryErrorCode.QUERY_EXECUTION, "boom"));
+
+    Assert.assertNull(session.getFanOutCause());
+  }
+
+  /// After the broker has started a cancel itself, a failure can be a side effect of that cancel, so it does not
+  /// become the cause. The broker cancels through the session after a reducer error, and through the unary cancel RPC
+  /// for a user cancel.
+  @Test
+  public void testNoFanOutCauseAfterBrokerCancel() {
+    StreamingQuerySession fannedOut = new StreamingQuerySession(1L, 1);
+    fannedOut.fanOutCancel();
+    fannedOut.recordOpChainComplete(
+        buildErrorOpChainComplete(0, 1, QueryErrorCode.QUERY_EXECUTION, "Mailbox closed"));
+    Assert.assertNull(fannedOut.getFanOutCause());
+
+    StreamingQuerySession userCancelled = new StreamingQuerySession(2L, 1);
+    userCancelled.markCancelStarted();
+    userCancelled.recordOpChainComplete(
+        buildErrorOpChainComplete(0, 1, QueryErrorCode.QUERY_EXECUTION, "Mailbox closed"));
+    Assert.assertNull(userCancelled.getFanOutCause());
   }
 
   /// Stream onError (transport failure) drains the latch and triggers fan-out cancel; the dispatcher's
@@ -345,12 +409,14 @@ public class StreamingQuerySessionTest {
         .build();
   }
 
-  private static Worker.OpChainComplete buildErrorOpChainComplete(int stageId, int workerId, String errorMsg) {
+  private static Worker.OpChainComplete buildErrorOpChainComplete(int stageId, int workerId,
+      QueryErrorCode errorCode, String errorMsg) {
     return Worker.OpChainComplete.newBuilder()
         .setStageId(stageId)
         .setWorkerId(workerId)
         .setSuccess(false)
         .setErrorMsg(errorMsg)
+        .setErrorCode(errorCode.getId())
         .build();
   }
 

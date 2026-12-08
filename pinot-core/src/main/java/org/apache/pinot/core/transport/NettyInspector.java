@@ -47,8 +47,7 @@ public class NettyInspector {
         }
     );
     KNOWN_INSTANCES = new CopyOnWriteArrayList<>(new NettyInstance[] {
-        new NettyInstance.UnshadedNettyInstance(),
-        new NettyInstance.GrpcNettyInstance()
+        new NettyInstance.UnshadedNettyInstance()
     });
   }
 
@@ -58,11 +57,14 @@ public class NettyInspector {
 
   public static void registerMetrics(AbstractMetrics<?, ?, ?, ?> metrics) {
     for (NettyInstance instance : KNOWN_INSTANCES) {
-      metrics.setOrUpdateGauge(instance.getName() + "NettyDirectMemoryUsed",
-          instance::getUsedDirectMemory);
-      metrics.setOrUpdateGauge(instance.getName() + "NettyDirectMemoryMax",
-          instance::getMaxDirectMemory);
+      registerMetrics(metrics, instance);
     }
+    registerMetrics(metrics, new NettyInstance.GrpcNettyInstance());
+  }
+
+  private static void registerMetrics(AbstractMetrics<?, ?, ?, ?> metrics, NettyInstance instance) {
+    metrics.setOrUpdateGauge(instance.getName() + "NettyDirectMemoryUsed", instance::getUsedDirectMemory);
+    metrics.setOrUpdateGauge(instance.getName() + "NettyDirectMemoryMax", instance::getMaxDirectMemory);
   }
 
   /// Logs the values of all constants for all Netty instances, and logs warnings if any checks fail.

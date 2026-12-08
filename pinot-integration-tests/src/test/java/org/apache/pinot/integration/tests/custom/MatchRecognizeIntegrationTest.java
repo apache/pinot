@@ -598,7 +598,7 @@ public class MatchRecognizeIntegrationTest extends CustomDataQueryClusterIntegra
       throws Exception {
     setUseMultiStageQueryEngine(useMultiStageQueryEngine);
     // The fixture really is spread over several segments, so the exchange below the match operator is exercised.
-    int numSegments = getSharedHelixResourceManager()
+    int numSegments = getHelixResourceManager()
         .getSegmentsFor(TableNameBuilder.OFFLINE.tableNameWithType(getTableName()), false).size();
     assertTrue(numSegments > 1, "Expected the fixture to span more than one segment, but found " + numSegments);
 
@@ -793,7 +793,7 @@ public class MatchRecognizeIntegrationTest extends CustomDataQueryClusterIntegra
     String capability = InstanceCapability.MSE_MATCH_RECOGNIZE.name();
     String expectedError = "does not advertise the instance capability '" + capability + "'";
     String serverInstanceId = getSharedServerStarters().get(0).getInstanceId();
-    InstanceConfig instanceConfig = getSharedHelixResourceManager().getHelixInstanceConfig(serverInstanceId);
+    InstanceConfig instanceConfig = getHelixResourceManager().getHelixInstanceConfig(serverInstanceId);
     assertEquals(instanceConfig.getRecord().getMapField(CommonConstants.Helix.Instance.CAPABILITIES_KEY)
         .get(capability), "1");
     setCapabilityRevision(serverInstanceId, capability, "0");
@@ -810,7 +810,7 @@ public class MatchRecognizeIntegrationTest extends CustomDataQueryClusterIntegra
   }
 
   private void setCapabilityRevision(String instanceId, String capability, String revision) {
-    HelixAdmin helixAdmin = getSharedHelixResourceManager().getHelixAdmin();
+    HelixAdmin helixAdmin = getHelixResourceManager().getHelixAdmin();
     InstanceConfig instanceConfig = helixAdmin.getInstanceConfig(getHelixClusterName(), instanceId);
     Map<String, String> capabilities =
         new HashMap<>(instanceConfig.getRecord().getMapField(CommonConstants.Helix.Instance.CAPABILITIES_KEY));
