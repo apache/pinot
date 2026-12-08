@@ -522,7 +522,7 @@ public class InstancePlanMakerImplV2 implements PlanMaker {
     }
     Map<ExpressionContext, ExpressionContext> applicableHints = getApplicableHints(hints, segmentContexts);
     if (!applicableHints.isEmpty()) {
-      rewriteQueryContextWithHints(queryContext, applicableHints);
+      rewriteQueryContextWithHints(queryContext, applicableHints, segmentContexts);
     }
   }
 
@@ -594,7 +594,7 @@ public class InstancePlanMakerImplV2 implements PlanMaker {
   }
 
   private static void rewriteQueryContextWithHints(QueryContext queryContext,
-      Map<ExpressionContext, ExpressionContext> hints) {
+      Map<ExpressionContext, ExpressionContext> hints, List<SegmentContext> segmentContexts) {
     Set<FunctionContext> changedFunctions = Collections.newSetFromMap(new IdentityHashMap<>());
     Map<String, Set<Integer>> hintFunctionArities = getHintFunctionArities(hints);
     // FILTER predicates have separate contexts; aggregation inputs are visited through SELECT/HAVING/ORDER-BY.
@@ -627,14 +627,25 @@ public class InstancePlanMakerImplV2 implements PlanMaker {
     if (queryContext.getFilter() != null) {
       overrideWithExpressionHints(queryContext.getFilter(), hints, hintFunctionArities, changedFunctions);
     }
-    if (queryContext.getRowFilter() != null) {
-      overrideWithExpressionHints(queryContext.getRowFilter(), hints, hintFunctionArities, changedFunctions);
+    FilterContext rowFilter = queryContext.getRowFilter();
+    if (rowFilter != null) {
+      overrideWithExpressionHints(rowFilter, hints, hintFunctionArities, changedFunctions);
     }
     if (queryContext.getHavingFilter() != null) {
       overrideWithExpressionHints(queryContext.getHavingFilter(), hints, hintFunctionArities, changedFunctions);
     }
     if (!changedFunctions.isEmpty()) {
       queryContext.prepareForExecution(changedFunctions);
+    }
+    if (rowFilter == null && queryContext.hasRowFilter()) {
+      // Segments from the same backing table share a policy. Apply the common hints once per policy.
+      Set<FilterContext> rewrittenFilters = Collections.newSetFromMap(new IdentityHashMap<>());
+      for (SegmentContext segmentContext : segmentContexts) {
+        FilterContext segmentRowFilter = queryContext.getRowFilter(segmentContext.getIndexSegment());
+        if (segmentRowFilter != null && rewrittenFilters.add(segmentRowFilter)) {
+          overrideWithExpressionHints(segmentRowFilter, hints, hintFunctionArities, changedFunctions);
+        }
+      }
     }
   }
 

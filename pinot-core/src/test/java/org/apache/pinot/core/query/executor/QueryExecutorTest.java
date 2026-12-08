@@ -228,6 +228,22 @@ public class QueryExecutorTest {
     assertEquals(((AggregationResultsBlock) instanceResponse.getResultsBlock()).getResults().get(0), 0.0);
   }
 
+
+  @Test
+  public void testLogicalTableAggregationsApplyRowFilters() {
+    TableSegmentsInfo backingTable = newTableSegmentsInfo(OFFLINE_TABLE_NAME, _segmentNames, null);
+    Map<String, String> policies = Map.of(RlsUtils.LOGICAL_TABLE_RLS_FILTER_KEY, "orderAmount >= 100",
+        RlsUtils.buildRlsFilterKey(OFFLINE_TABLE_NAME), "orderAmount < 900");
+    // The fixture loads two copies of the same input data.
+    Map<String, Number> expected = Map.of("COUNT(*)", 47430L, "MIN(orderAmount)", 100.0,
+        "MAX(orderAmount)", 899.0, "COUNT(*) FILTER (WHERE orderAmount >= 700)", 11430L);
+    for (Map.Entry<String, Number> aggregation : expected.entrySet()) {
+      InstanceRequest request = newLogicalTableRequest("SELECT " + aggregation.getKey() + " FROM logicalTable_OFFLINE",
+          backingTable);
+      request.getQuery().getPinotQuery().setQueryOptions(new HashMap<>(policies));
+      assertEquals(aggregate(request), aggregation.getValue(), aggregation.getKey());
+    }
+  }
   /// The broker rejects IN_PARTITIONED_SUBQUERY for a principal with row filters. A server behind an older broker,
   /// which stamps the row filters in the query options but lets the function through, fails the query instead: the
   /// subquery reaches it as a string literal the filters do not cover, so it would build its ID_SET from every row.

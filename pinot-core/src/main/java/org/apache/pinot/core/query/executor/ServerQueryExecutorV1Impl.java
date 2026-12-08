@@ -278,7 +278,9 @@ public class ServerQueryExecutorV1Impl implements QueryExecutor {
 
     InstanceResponseBlock instanceResponse = null;
     try {
-      if (queryContext.getRowFilterExpression() != null && executionInfo instanceof SingleTableExecutionInfo
+      if (executionInfo instanceof LogicalTableExecutionInfo logicalTableExecutionInfo) {
+        logicalTableExecutionInfo.applyRowFilters(queryContext);
+      } else if (queryContext.getRowFilterExpression() != null && executionInfo instanceof SingleTableExecutionInfo
           && !QueryOptionsUtils.isUseMultistageEngine(queryContext.getQueryOptions())) {
         // SSE brokers apply physical table overrides to WHERE. Resolve the same map locally for the independent
         // RLS policy, including requests from an older broker. MSE does not apply these table overrides to WHERE.
@@ -360,7 +362,7 @@ public class ServerQueryExecutorV1Impl implements QueryExecutor {
           consumingSegmentsInfo.getNumConsumingSegmentsQueried(), minConsumingFreshnessTimeMs);
     }
 
-    if (queryContext.getRowFilter() != null) {
+    if (queryContext.hasRowFilter()) {
       hideTableLayoutStats(instanceResponse);
       addRowFilterEntriesScanned(instanceResponse, queryContext.getRowFilterNumEntriesScanned());
       _serverMetrics.addTimedTableValue(tableNameWithType, ServerTimer.RLS_FILTER_TIME_MS,

@@ -42,6 +42,7 @@ import org.apache.pinot.core.plan.maker.InstancePlanMakerImplV2;
 import org.apache.pinot.core.query.aggregation.function.AggregationFunction;
 import org.apache.pinot.core.query.aggregation.function.AggregationFunctionFactory;
 import org.apache.pinot.core.util.GroupByUtils;
+import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.data.Schema;
@@ -76,6 +77,7 @@ public class QueryContext {
   private final Expression _rowFilterExpression;
   @Nullable
   private FilterContext _rowFilter;
+  private Map<IndexSegment, SegmentRowFilter> _segmentRowFilters = Map.of();
   @Nullable
   private Map<Expression, Expression> _rowFilterExpressionOverrideMap;
   private final List<ExpressionContext> _groupByExpressions;
@@ -261,6 +263,40 @@ public class QueryContext {
   @Nullable
   public FilterContext getRowFilter() {
     return _rowFilter;
+  }
+
+  /// Returns the policy for this segment, including a single-table query's shared policy.
+  @Nullable
+  public FilterContext getRowFilter(IndexSegment segment) {
+    if (_segmentRowFilters.isEmpty()) {
+      return _rowFilter;
+    }
+    SegmentRowFilter rowFilter = _segmentRowFilters.get(segment);
+    return rowFilter != null ? rowFilter.filter() : null;
+  }
+
+  /// Returns a backing table policy and the schema used to resolve virtual columns in it.
+  @Nullable
+  public SegmentRowFilter getSegmentRowFilter(IndexSegment segment) {
+    return _segmentRowFilters.get(segment);
+  }
+
+  /// Returns whether any scan in this query has a row-level security filter.
+  public boolean hasRowFilter() {
+    return _rowFilter != null || !_segmentRowFilters.isEmpty();
+  }
+
+  public boolean hasSegmentRowFilters() {
+    return !_segmentRowFilters.isEmpty();
+  }
+
+  /// Sets the policies for a logical table before planning, keyed by acquired segment identity.
+  public void setSegmentRowFilters(Map<IndexSegment, SegmentRowFilter> segmentRowFilters) {
+    _segmentRowFilters = Collections.unmodifiableMap(segmentRowFilters);
+  }
+
+  /// The compiled policy and its physical table schema. Both are shared read-only during execution.
+  public record SegmentRowFilter(FilterContext filter, Schema schema) {
   }
 
   /// Returns the row-level security (RLS) filter as the broker sent it, before any optimization, or `null` if the
@@ -509,8 +545,10 @@ public class QueryContext {
   }
 
   public boolean isSkipStarTree() {
-    return _skipStarTree;
+    // Planners that do not verify segment policy coverage must skip star-tree.
+    return _skipStarTree || hasSegmentRowFilters();
   }
+
 
   public void setSkipStarTree(boolean skipStarTree) {
     _skipStarTree = skipStarTree;
@@ -532,7 +570,7 @@ public class QueryContext {
   /// say: every nested AND must restrict its composite children to the documents the RLS filter matches, so that no
   /// user expression is evaluated on a row the RLS filter hides.
   public boolean isAndRestrictionPushdownEnabled() {
-    return _andRestrictionPushdownEnabled || _rowFilter != null;
+    return _andRestrictionPushdownEnabled || hasRowFilter();
   }
 
   public void setAndRestrictionPushdownEnabled(boolean andRestrictionPushdownEnabled) {
