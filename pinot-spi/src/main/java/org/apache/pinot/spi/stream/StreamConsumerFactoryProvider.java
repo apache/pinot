@@ -31,7 +31,8 @@ public abstract class StreamConsumerFactoryProvider {
   public static StreamConsumerFactory create(StreamConfig streamConfig) {
     StreamConsumerFactory factory = null;
     try {
-      factory = PluginManager.get().createInstance(streamConfig.getConsumerFactoryClassName());
+      factory = PluginManager.get().createTypedInstance(streamConfig.getConsumerFactoryClassName(),
+          StreamConsumerFactory.class);
     } catch (Exception e) {
       ExceptionUtils.rethrow(e);
     }

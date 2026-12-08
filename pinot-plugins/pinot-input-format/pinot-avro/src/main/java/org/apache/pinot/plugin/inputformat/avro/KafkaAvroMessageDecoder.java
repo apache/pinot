@@ -118,10 +118,13 @@ public class KafkaAvroMessageDecoder implements StreamMessageDecoder<byte[]> {
     }
     RecordExtractorConfig config = null;
     if (recordExtractorConfigClass != null) {
-      config = PluginManager.get().createInstance(recordExtractorConfigClass);
+      config = PluginManager.get().createTypedInstance(recordExtractorConfigClass, RecordExtractorConfig.class);
       config.init(props);
     }
-    _avroRecordExtractor = PluginManager.get().createInstance(recordExtractorClass);
+    @SuppressWarnings("unchecked") // The generic input type is erased at runtime.
+    RecordExtractor<GenericData.Record> extractor =
+        PluginManager.get().createTypedInstance(recordExtractorClass, RecordExtractor.class);
+    _avroRecordExtractor = extractor;
     _avroRecordExtractor.init(fieldsToRead, config);
     _decoderFactory = new DecoderFactory();
     _hashToSchemaMap = new HashToSchemaMap();

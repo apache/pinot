@@ -454,6 +454,20 @@ public class PluginManager {
     return className == null ? null : PLUGINS_BACKWARD_COMPATIBLE_CLASS_NAME_MAP.getOrDefault(className, className);
   }
 
+  /// Loads a class by its bare or plugin-qualified name and checks its type before initialization.
+  /// The class is then instantiated through its public no-argument constructor.
+  public <T> T createTypedInstance(String className, Class<T> expectedType)
+      throws ReflectiveOperationException {
+    Class<?> loadedClass = loadClass(className);
+    Class<? extends T> typedClass;
+    try {
+      typedClass = loadedClass.asSubclass(expectedType);
+    } catch (ClassCastException e) {
+      throw new ClassCastException(loadedClass.getName() + " is not assignable to " + expectedType.getName());
+    }
+    return typedClass.getConstructor().newInstance();
+  }
+
   /// Create an instance of the className. The className can be in any of the following formats
   ///
   /// - com.x.y.foo
