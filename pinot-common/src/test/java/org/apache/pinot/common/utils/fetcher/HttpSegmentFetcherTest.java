@@ -143,17 +143,21 @@ public class HttpSegmentFetcherTest {
       throws Exception {
     URI publicAddress = URI.create("https://192.0.2.10/segment");
     validateAddresses("staging.example", new RoundRobinURIProvider(List.of(publicAddress), false), false);
-    for (String host : List.of("127.0.0.1", "169.254.1.2", "0.0.0.0")) {
+    for (String host : List.of("169.254.1.2", "0.0.0.0")) {
       URI restricted = URI.create("https://" + host + "/segment");
       RoundRobinURIProvider addresses = new RoundRobinURIProvider(List.of(publicAddress, restricted), false);
       Assert.expectThrows(IllegalArgumentException.class,
           () -> validateAddresses("staging.example", addresses, false));
+      Assert.expectThrows(IllegalArgumentException.class,
+          () -> validateAddresses("controller.example.test", addresses, true));
     }
 
-    URI local = URI.create("http://127.0.0.1/segment");
+    URI local = URI.create("http://127.0.1.1/segment");
     RoundRobinURIProvider loopback = new RoundRobinURIProvider(List.of(local), false);
-    Assert.expectThrows(IllegalArgumentException.class, () -> validateAddresses("localhost", loopback, false));
-    validateAddresses("localhost", loopback, true);
+    for (String host : List.of("localhost", "controller.example.test")) {
+      Assert.expectThrows(IllegalArgumentException.class, () -> validateAddresses(host, loopback, false));
+      validateAddresses(host, loopback, true);
+    }
   }
 
   @Test
