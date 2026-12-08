@@ -173,6 +173,29 @@ public class ResponseStoreResourceTest {
   }
 
   @Test
+  public void testCursorRequiresStoredSubqueryPermissions()
+      throws Exception {
+    CursorResponseNative response = new CursorResponseNative();
+    Set<String> tables = Set.of("events", "categories");
+    response.setTablesQueried(tables);
+    response.setAuthorizedLookupTables(Set.of());
+    when(_responseStore.exists("cursor")).thenReturn(true);
+    when(_responseStore.readResponse("cursor")).thenReturn(response);
+    when(_request.getHeaderNames()).thenReturn(List.of());
+    when(_request.getRequestURL()).thenReturn(new StringBuilder("http://localhost/responseStore/cursor"));
+    when(_accessControlFactory.create()).thenReturn(_accessControl);
+    when(_accessControl.authorize(any(), eq(tables)))
+        .thenReturn(new TableAuthorizationResult(Set.of("categories")));
+
+    WebApplicationException denied = expectThrows(WebApplicationException.class,
+        () -> _resource.getSqlQueryMetadata("cursor", _request, _httpHeaders));
+    assertEquals(denied.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
+    _resource.getSqlQueryResult("cursor", 0, 10, _request, _httpHeaders, _asyncResponse);
+    verify(_asyncResponse).resume(any(WebApplicationException.class));
+    verify(_responseStore, never()).handleCursorRequest("cursor", 0, 10);
+  }
+
+  @Test
   public void testRejectsCursorWithoutVerifiedLookupScope()
       throws Exception {
     CursorResponseNative response = new CursorResponseNative();
