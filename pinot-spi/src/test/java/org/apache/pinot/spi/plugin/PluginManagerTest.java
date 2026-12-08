@@ -45,6 +45,7 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.expectThrows;
+import static org.testng.Assert.fail;
 
 public class PluginManagerTest {
 
@@ -165,7 +166,7 @@ public class PluginManagerTest {
   /// A class that must be rejected without running its initializer.
   public static class UnrelatedPlugin {
     static {
-      Assert.fail("An unrelated plugin must not be initialized");
+      fail("An unrelated plugin must not be initialized");
     }
   }
 
