@@ -331,8 +331,6 @@ public class ServerPlanRequestUtils {
   }
 
   private static List<Expression> computeInOperands(List<Object[]> dataContainer, DataSchema dataSchema, int colIdx) {
-    final DataSchema.ColumnDataType columnDataType = dataSchema.getColumnDataType(colIdx);
-    final FieldSpec.DataType storedType = columnDataType.getStoredType().toDataType();
     // A null key never matches in the semi join, so it is left out of the IN list
     List<Object> values = new ArrayList<>(dataContainer.size());
     for (Object[] row : dataContainer) {
@@ -341,11 +339,13 @@ public class ServerPlanRequestUtils {
         values.add(value);
       }
     }
-    final int numRows = values.size();
+    int numRows = values.size();
     if (numRows == 0) {
       return List.of();
     }
-    List<Expression> expressions = new ArrayList<>();
+    DataSchema.ColumnDataType columnDataType = dataSchema.getColumnDataType(colIdx);
+    FieldSpec.DataType storedType = columnDataType.getStoredType().toDataType();
+    List<Expression> expressions = new ArrayList<>(numRows);
     switch (storedType) {
       case INT:
         int[] arrInt = new int[numRows];
