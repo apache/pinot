@@ -515,6 +515,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
 
     Set<String> physicalTableNames = logicalTableConfig != null
         ? Set.copyOf(logicalTableConfig.getPhysicalTableConfigMap().keySet()) : Set.of();
+    boolean transportSupportsGroovy = isGroovySupportedByTransport();
     boolean rlsFiltersApplied = false;
     if (logicalTableConfig != null) {
       AuthorizationResult authorizationResult =
@@ -544,9 +545,11 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
         QueryConfig queryConfig = logicalTableConfig.getQueryConfig();
         boolean disableGroovy =
             _disableGroovy || (queryConfig != null && Boolean.TRUE.equals(queryConfig.getDisableGroovy()));
+        GroovyPolicy groovyPolicy =
+            transportSupportsGroovy ? GroovyPolicy.fromDisableFlag(disableGroovy) : GroovyPolicy.DISABLED_FOR_GRPC;
         try {
           rlsFiltersApplied = applyLogicalTableRlsFilters(accessControl, requesterIdentity, rawTableName,
-              physicalTableNames, serverPinotQuery, disableGroovy);
+              physicalTableNames, serverPinotQuery, groovyPolicy);
         } catch (ForbiddenException e) {
           throwAccessDeniedError(requestId, query, requestContext, tableName,
               new BasicAuthorizationResultImpl(false, e.getMessage()));
@@ -725,7 +728,6 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
 
     HandlerContext handlerContext =
         getHandlerContext(offlineTableQueryConfig, realtimeTableQueryConfig, pinotQuery.getQueryOptions());
-    boolean transportSupportsGroovy = isGroovySupportedByTransport();
     if (transportSupportsGroovy) {
       validateGroovyScript(serverPinotQuery, handlerContext._disableGroovy);
     }
@@ -1544,7 +1546,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
   /// Sends the logical policy separately so backing-table expression overrides only affect backing policies.
   private static boolean applyLogicalTableRlsFilters(AccessControl accessControl,
       @Nullable RequesterIdentity requesterIdentity, String logicalTableName, Set<String> physicalTableNames,
-      PinotQuery serverPinotQuery, boolean disableGroovy) {
+      PinotQuery serverPinotQuery, GroovyPolicy groovyPolicy) {
     List<String> logicalFilters = getRowFiltersForLogicalScan(accessControl, requesterIdentity, logicalTableName);
     Map<String, String> policies = new HashMap<>();
     if (!logicalFilters.isEmpty()) {
@@ -1568,9 +1570,9 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     // Equivalent policy text uses the same Groovy setting throughout the request. Validate it once, but keep
     // the key of every table that requires it.
     for (String policy : new HashSet<>(policies.values())) {
-      validateGroovyScript(RlsFiltersRewriter.compileRowFilter(policy), disableGroovy);
+      validateGroovyScript(RlsFiltersRewriter.compileRowFilter(policy), groovyPolicy);
     }
-    if (disableGroovy) {
+    if (groovyPolicy != GroovyPolicy.ALLOWED) {
       policies.put(RlsUtils.LOGICAL_TABLE_RLS_DISABLE_GROOVY_KEY, "true");
     }
     Map<String, String> queryOptions = serverPinotQuery.getQueryOptions();
@@ -2138,12 +2140,16 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     GroovyPolicy(@Nullable String disabledReason) {
       _disabledReason = disabledReason;
     }
+
+    static GroovyPolicy fromDisableFlag(boolean disableGroovy) {
+      return disableGroovy ? DISABLED : ALLOWED;
+    }
   }
 
   /// Verifies that no Groovy is present in the PinotQuery when disabled.
   @VisibleForTesting
   static void validateGroovyScript(PinotQuery pinotQuery, boolean disableGroovy) {
-    validateGroovyScript(pinotQuery, disableGroovy ? GroovyPolicy.DISABLED : GroovyPolicy.ALLOWED);
+    validateGroovyScript(pinotQuery, GroovyPolicy.fromDisableFlag(disableGroovy));
   }
 
   private static void validateGroovyScript(PinotQuery pinotQuery, GroovyPolicy policy) {

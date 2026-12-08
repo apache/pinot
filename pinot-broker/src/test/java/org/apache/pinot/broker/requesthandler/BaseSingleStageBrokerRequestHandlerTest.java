@@ -120,8 +120,10 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
@@ -1507,6 +1509,35 @@ public class BaseSingleStageBrokerRequestHandlerTest {
   }
 
   @Test
+  public void testLogicalTableRlsHonorsGrpcGroovyPolicy()
+      throws Exception {
+    String logical = "events";
+    String backing = "faroEvents_OFFLINE";
+    Map<String, List<String>> policies = new HashMap<>();
+    policies.put(logical, List.of("level > 0"));
+    AtomicReference<BrokerRequest> dispatched = new AtomicReference<>();
+    PinotConfiguration config = new PinotConfiguration(Map.of(Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH,
+        true, Broker.DISABLE_GROOVY, false));
+    BaseSingleStageBrokerRequestHandler handler = spy(newRlsHandler(config, policies, dispatched,
+        BrokerResponseNative.empty(),
+        (tableCache, routingManager) -> configureOfflineLogicalTable(tableCache, routingManager, logical, backing),
+        (request, route) -> { }));
+    doReturn(false).when(handler).isGroovySupportedByTransport();
+
+    String sql = "SELECT COUNT(*) FROM events";
+    BrokerResponse accepted = handler.handleRequest(sql);
+    assertTrue(accepted.getExceptions().isEmpty(), accepted.getExceptions().toString());
+    assertEquals(dispatched.get().getPinotQuery().getQueryOptions().get(RlsUtils.LOGICAL_TABLE_RLS_DISABLE_GROOVY_KEY),
+        "true");
+
+    dispatched.set(null);
+    policies.put(backing, List.of("groovy('{\"returnType\":\"INT\",\"isSingleValue\":true}', 'arg0 + 1', level) > 0"));
+    BrokerResponseNative rejected = (BrokerResponseNative) handler.handleRequest(sql);
+    assertSingleException(rejected, QueryErrorCode.QUERY_VALIDATION, "Cannot apply row-level security");
+    assertNull(dispatched.get());
+  }
+
+  @Test
   public void testLogicalTableRejectsChangedBackingTablesWithoutRls()
       throws Exception {
     String logical = "events";
@@ -1683,6 +1714,15 @@ public class BaseSingleStageBrokerRequestHandlerTest {
       Map<String, List<String>> policies, AtomicReference<BrokerRequest> capturedServerRequest,
       BrokerResponseNative serverResponse, BiConsumer<TableCache, BrokerRoutingManager> configureRouting,
       BiConsumer<BrokerRequest, TableRouteInfo> onDispatch) {
+    PinotConfiguration config = new PinotConfiguration(
+        Map.of(Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH, Boolean.toString(enableRls)));
+    return newRlsHandler(config, policies, capturedServerRequest, serverResponse, configureRouting, onDispatch);
+  }
+
+  private static BaseSingleStageBrokerRequestHandler newRlsHandler(PinotConfiguration config,
+      Map<String, List<String>> policies, AtomicReference<BrokerRequest> capturedServerRequest,
+      BrokerResponseNative serverResponse, BiConsumer<TableCache, BrokerRoutingManager> configureRouting,
+      BiConsumer<BrokerRequest, TableRouteInfo> onDispatch) {
     String rawTable = "faroEvents";
     String offlineTable = "faroEvents_OFFLINE";
     Schema schema = new Schema.SchemaBuilder()
@@ -1740,8 +1780,6 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     when(accessControlFactory.create()).thenReturn(accessControl);
 
     BrokerMetrics.register(mock(BrokerMetrics.class));
-    PinotConfiguration config = new PinotConfiguration(
-        Map.of(Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH, Boolean.toString(enableRls)));
     BrokerQueryEventListenerFactory.init(config);
 
     return new BaseSingleStageBrokerRequestHandler(config, "broker1", new BrokerRequestIdGenerator(),
