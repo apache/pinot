@@ -56,6 +56,9 @@ public class SegmentGenerationUtils {
 
   private static final String OFFLINE = "OFFLINE";
   private static final String REALTIME = "REALTIME";
+  private static final String RESPONSE_TYPE = "responseType";
+  private static final String CONFIGS = "configs";
+  private static final String REDACTED_TABLE_CONFIG_RESPONSE_TYPE = "redactedTableConfig";
   public static final String PINOT_PLUGINS_TAR_GZ = "pinot-plugins.tar.gz";
   public static final String PINOT_PLUGINS_DIR = "pinot-plugins-dir";
 
@@ -153,6 +156,13 @@ public class SegmentGenerationUtils {
     } catch (IOException e) {
       // Both the input and Jackson's exception can include literal config values.
       throw new RuntimeException("Failed to decode table config into JSON");
+    }
+    if (REDACTED_TABLE_CONFIG_RESPONSE_TYPE.equals(tableJsonNode.path(RESPONSE_TYPE).asText())) {
+      JsonNode configsNode = tableJsonNode.get(CONFIGS);
+      if (configsNode == null || !configsNode.isObject()) {
+        throw new RuntimeException("Failed to decode table config: invalid controller response envelope");
+      }
+      tableJsonNode = configsNode;
     }
     if (tableJsonNode.has(OFFLINE)) {
       tableJsonNode = tableJsonNode.get(OFFLINE);

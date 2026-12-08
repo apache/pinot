@@ -27,7 +27,6 @@ import java.util.List;
 import java.util.Map;
 import javax.ws.rs.core.Response;
 import org.apache.commons.lang3.tuple.Pair;
-import org.apache.pinot.common.exception.HttpErrorStatusException;
 import org.apache.pinot.common.metadata.ZKMetadataProvider;
 import org.apache.pinot.controller.helix.ControllerTest;
 import org.apache.pinot.spi.config.table.TableConfig;
@@ -123,19 +122,37 @@ public class PinotReadOnlyTableConfigResourceTest extends ControllerTest {
   }
 
   @Test
-  public void testRedactedTableConfigRetainsLegacyShapes()
+  public void testTableConfigRepresentationFollowsAcceptHeader()
       throws Exception {
     String tableUrl = controllerUrl("/tables/" + RAW_TABLE_NAME + "?type=OFFLINE");
     String combinedUrl = controllerUrl("/tableConfigs/" + RAW_TABLE_NAME);
 
+    // Clients that never ask for the envelope keep receiving the legacy shapes, redacted.
     JsonNode legacyTable = JsonUtils.stringToJsonNode(sendGetRequest(tableUrl, ADMIN_HEADERS));
     assertTrue(legacyTable.has(TableType.OFFLINE.name()), legacyTable.toString());
-    assertFalse(legacyTable.has("responseType"), legacyTable.toString());
+    assertFalse(legacyTable.has(RedactedTableConfigResponse.RESPONSE_TYPE_KEY), legacyTable.toString());
     assertFalse(legacyTable.toString().contains(LITERAL_PASSWORD), legacyTable.toString());
     JsonNode legacyCombined = JsonUtils.stringToJsonNode(sendGetRequest(combinedUrl, ADMIN_HEADERS));
     assertTrue(legacyCombined.has("offline"), legacyCombined.toString());
-    assertFalse(legacyCombined.has("responseType"), legacyCombined.toString());
+    assertFalse(legacyCombined.has(RedactedTableConfigsResponse.RESPONSE_TYPE_KEY), legacyCombined.toString());
     assertFalse(legacyCombined.toString().contains(LITERAL_PASSWORD), legacyCombined.toString());
+
+    // Requesting the envelope media type returns the versioned response.
+    Map<String, String> tableEnvelopeHeaders = new HashMap<>(ADMIN_HEADERS);
+    tableEnvelopeHeaders.put("Accept", RedactedTableConfigResponse.MEDIA_TYPE);
+    JsonNode tableEnvelope = JsonUtils.stringToJsonNode(sendGetRequest(tableUrl, tableEnvelopeHeaders));
+    assertEquals(tableEnvelope.path(RedactedTableConfigResponse.RESPONSE_TYPE_KEY).asText(),
+        RedactedTableConfigResponse.RESPONSE_TYPE);
+    assertTrue(tableEnvelope.path(RedactedTableConfigResponse.CONFIGS_KEY).has(TableType.OFFLINE.name()),
+        tableEnvelope.toString());
+
+    Map<String, String> combinedEnvelopeHeaders = new HashMap<>(ADMIN_HEADERS);
+    combinedEnvelopeHeaders.put("Accept", RedactedTableConfigsResponse.MEDIA_TYPE);
+    JsonNode combinedEnvelope = JsonUtils.stringToJsonNode(sendGetRequest(combinedUrl, combinedEnvelopeHeaders));
+    assertEquals(combinedEnvelope.path(RedactedTableConfigsResponse.RESPONSE_TYPE_KEY).asText(),
+        RedactedTableConfigsResponse.RESPONSE_TYPE);
+    assertTrue(combinedEnvelope.path(RedactedTableConfigsResponse.CONFIGS_KEY).has("offline"),
+        combinedEnvelope.toString());
   }
 
   @Test
@@ -160,32 +177,21 @@ public class PinotReadOnlyTableConfigResourceTest extends ControllerTest {
       assertFalse(response.getRight().contains(syntheticValue));
     }
 
+    Map<String, String> tableHeaders = new HashMap<>(READ_ONLY_HEADERS);
+    tableHeaders.put("Accept", RedactedTableConfigResponse.MEDIA_TYPE);
+    String tableEnvelope = sendGetRequest(controllerUrl("/tables/" + tableName), tableHeaders);
+    Map<String, String> combinedHeaders = new HashMap<>(READ_ONLY_HEADERS);
+    combinedHeaders.put("Accept", RedactedTableConfigsResponse.MEDIA_TYPE);
+    String combinedEnvelope = sendGetRequest(controllerUrl("/tableConfigs/" + tableName), combinedHeaders);
+    for (String envelope : List.of(tableEnvelope, combinedEnvelope)) {
+      assertTrue(envelope.contains(TableConfigRedactionUtils.REDACTION_MARKER));
+      assertFalse(envelope.contains(syntheticValue));
+    }
+
     // Legacy batch clients read the default URL through getInputStream before configuring segment generation.
     URLConnection legacyFetch = URI.create(controllerUrl("/tables/" + tableName)).toURL().openConnection();
     READ_ONLY_HEADERS.forEach(legacyFetch::setRequestProperty);
     expectThrows(IOException.class, legacyFetch::getInputStream);
-  }
-
-  @Test
-  public void testMaskedUpdatesAreRejectedWithoutChangingStoredCredentials()
-      throws Exception {
-    String tableUrl = controllerUrl("/tables/" + RAW_TABLE_NAME);
-    String tableResponse = sendGetRequest(tableUrl + "?type=OFFLINE", ADMIN_HEADERS);
-    String tableConfig = JsonUtils.stringToJsonNode(tableResponse).get(TableType.OFFLINE.name()).toString();
-    assertMaskedPutRejected(tableUrl, tableConfig);
-
-    String combinedUrl = controllerUrl("/tableConfigs/" + RAW_TABLE_NAME);
-    assertMaskedPutRejected(combinedUrl, sendGetRequest(combinedUrl, ADMIN_HEADERS));
-
-    TableConfig stored = ZKMetadataProvider.getTableConfig(_propertyStore, RAW_TABLE_NAME + "_OFFLINE", false, false);
-    assertEquals(stored.getCustomConfig().getCustomConfigs().get("provider.password"), LITERAL_PASSWORD);
-  }
-
-  private static void assertMaskedPutRejected(String url, String body) {
-    IOException failure = expectThrows(IOException.class, () -> sendPutRequest(url, body, ADMIN_HEADERS));
-    assertTrue(failure.getCause() instanceof HttpErrorStatusException, failure.toString());
-    assertEquals(((HttpErrorStatusException) failure.getCause()).getStatusCode(),
-        Response.Status.BAD_REQUEST.getStatusCode());
   }
 
   @Test

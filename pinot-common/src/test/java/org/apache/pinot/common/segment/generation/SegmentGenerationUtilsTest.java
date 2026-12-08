@@ -41,6 +41,22 @@ import org.testng.annotations.Test;
 public class SegmentGenerationUtilsTest {
 
   @Test
+  public void testParseTableConfigFromRedactedEnvelope()
+      throws Exception {
+    TableConfig offline = new TableConfigBuilder(TableType.OFFLINE).setTableName("myTable").build();
+    TableConfig realtime = new TableConfigBuilder(TableType.REALTIME).setTableName("myTable").build();
+    String response = "{\"responseType\":\"redactedTableConfig\",\"responseVersion\":1,"
+        + "\"tableName\":{\"raw\":\"myTable\"},\"baseVersions\":{\"OFFLINE\":3,\"REALTIME\":5},"
+        + "\"configs\":{\"OFFLINE\":" + JsonUtils.objectToString(offline) + ",\"REALTIME\":"
+        + JsonUtils.objectToString(realtime) + "}}";
+
+    TableConfig parsed = SegmentGenerationUtils.parseTableConfig(response);
+
+    Assert.assertEquals(parsed.getTableName(), "myTable_OFFLINE");
+    Assert.assertEquals(parsed.getTableType(), TableType.OFFLINE);
+  }
+
+  @Test
   public void testParseTableConfigRetainsLegacyResponseSupport()
       throws Exception {
     TableConfig realtime = new TableConfigBuilder(TableType.REALTIME).setTableName("myTable").build();

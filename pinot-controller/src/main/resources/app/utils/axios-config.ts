@@ -20,30 +20,20 @@
 import axios from 'axios';
 import { AuthWorkflow } from 'Models';
 import app_state from '../app_state';
-import { AxiosError, AxiosRequestConfig } from "axios";
+import { AxiosError, InternalAxiosRequestConfig } from "axios";
 
 const isDev = process.env.NODE_ENV !== 'production';
 
 // Returns axios request interceptor
 export const getAxiosRequestInterceptor = (
     accessToken?: string
-): ((requestConfig: AxiosRequestConfig) => AxiosRequestConfig) => {
+): ((requestConfig: InternalAxiosRequestConfig) => InternalAxiosRequestConfig) => {
     const requestInterceptor = (
-        requestConfig: AxiosRequestConfig
-    ): AxiosRequestConfig => {
-        // If access token is available, attach it to the request
-        // basic auth
-        if (app_state.authWorkflow === AuthWorkflow.BASIC && app_state.authToken) {
-            requestConfig.headers = {
-                Authorization: app_state.authToken,
-            };
-        }
-
-        // OIDC auth
-        if (accessToken) {
-            requestConfig.headers = {
-                Authorization: accessToken,
-            };
+        requestConfig: InternalAxiosRequestConfig
+    ): InternalAxiosRequestConfig => {
+        const token = accessToken || (app_state.authWorkflow === AuthWorkflow.BASIC && app_state.authToken);
+        if (token) {
+            requestConfig.headers.set('Authorization', token);
         }
 
         return requestConfig;
