@@ -17,6 +17,7 @@
  * under the License.
  */
 package org.apache.pinot.controller.api.resources;
+
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -100,6 +101,7 @@ import org.apache.pinot.controller.api.access.AccessControlFactory;
 import org.apache.pinot.controller.api.access.AccessType;
 import org.apache.pinot.controller.api.access.Authenticate;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
+import org.apache.pinot.controller.api.exception.ControllerApplicationException.ExceptionLogMode;
 import org.apache.pinot.controller.api.exception.InvalidTableConfigException;
 import org.apache.pinot.controller.api.exception.TableAlreadyExistsException;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
@@ -123,6 +125,8 @@ import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.segment.local.utils.TableConfigUtils;
 import org.apache.pinot.segment.local.utils.TableConfigUtils.ValidationType;
 import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableConfigRedactionUtils;
+import org.apache.pinot.spi.config.table.TableConfigRedactionUtils.UnresolvedCredentialException;
 import org.apache.pinot.spi.config.table.TableConfigValidatorRegistry;
 import org.apache.pinot.spi.config.table.TableStatsHumanReadable;
 import org.apache.pinot.spi.config.table.TableStatus;
@@ -139,7 +143,6 @@ import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.Enablement;
 import org.apache.pinot.spi.utils.IngestionConfigUtils;
 import org.apache.pinot.spi.utils.JsonUtils;
-import org.apache.pinot.spi.utils.Obfuscator;
 import org.apache.pinot.spi.utils.builder.ControllerRequestURLBuilder;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.spi.utils.retry.RetryPolicies;
@@ -228,13 +231,14 @@ public class PinotTableRestletResource {
     EnumSet<ValidationType> skipTypes = TableConfigValidationUtils.parseValidationTypesToSkip(typesToSkip);
     // TODO introduce a table config ctor with json string.
     Pair<TableConfig, Map<String, Object>> tableConfigAndUnrecognizedProperties;
-    TableConfig tableConfig;
+    TableConfig tableConfig = null;
     String tableNameWithType;
     Schema schema;
     try {
       tableConfigAndUnrecognizedProperties =
           JsonUtils.stringToObjectAndUnrecognizedProperties(tableConfigStr, TableConfig.class);
       tableConfig = tableConfigAndUnrecognizedProperties.getLeft();
+      TableConfigRedactionUtils.rejectRedactedValues(tableConfig);
       tableNameWithType = DatabaseUtils.translateTableName(tableConfig.getTableName(), httpHeaders);
       tableConfig.setTableName(tableNameWithType);
 
@@ -253,10 +257,13 @@ public class PinotTableRestletResource {
       Preconditions.checkState(schema != null, "Failed to find schema for table: %s", tableNameWithType);
 
       TableConfigTunerUtils.applyTunerConfigs(_pinotHelixResourceManager, tableConfig, schema, Map.of());
+    } catch (IOException e) {
+      throw new ControllerApplicationException(LOGGER, "Invalid table config JSON", Response.Status.BAD_REQUEST);
     } catch (TableAlreadyExistsException e) {
       throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.CONFLICT, e);
     } catch (Exception e) {
-      throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.BAD_REQUEST, e);
+      throw new ControllerApplicationException(LOGGER, redactedConfigError("Invalid table config", e, tableConfig),
+          Response.Status.BAD_REQUEST);
     }
 
     MaterializedViewSourceAuthorization.check(tableConfig, httpHeaders, _pinotHelixResourceManager,
@@ -265,7 +272,8 @@ public class PinotTableRestletResource {
       TableConfigValidationUtils.validateTableConfig(
           tableConfig, schema, skipTypes, _pinotHelixResourceManager, _controllerConf, _pinotTaskManager);
     } catch (Exception e) {
-      throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.BAD_REQUEST, e);
+      throw new ControllerApplicationException(LOGGER, redactedConfigError("Invalid table config", e, tableConfig),
+          Response.Status.BAD_REQUEST);
     }
 
     try {
@@ -276,21 +284,22 @@ public class PinotTableRestletResource {
       // TODO: validate that table was created successfully
       // (in realtime case, metadata might not have been created but would be created successfully in the next run of
       // the validation manager)
-      LOGGER.info("Successfully added table: {} with config: {}", tableNameWithType,
-          Obfuscator.DEFAULT.toJsonString(tableConfig));
+      LOGGER.info("Successfully added table: {}", tableNameWithType);
       return new ConfigSuccessResponse("Table " + tableNameWithType + " successfully added",
           tableConfigAndUnrecognizedProperties.getRight());
     } catch (Exception e) {
       _controllerMetrics.addMeteredGlobalValue(ControllerMeter.CONTROLLER_TABLE_ADD_ERROR, 1L);
       if (e instanceof InvalidTableConfigException) {
-        String errStr = String.format("Invalid table config for table %s: %s", tableNameWithType, e.getMessage());
-        throw new ControllerApplicationException(LOGGER, errStr, Response.Status.BAD_REQUEST, e);
+        throw new ControllerApplicationException(LOGGER,
+            redactedConfigError("Invalid table config for table " + tableNameWithType, e, tableConfig),
+            Response.Status.BAD_REQUEST);
       } else if (e instanceof TableAlreadyExistsException) {
         throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.CONFLICT, e);
       } else if (e instanceof ControllerApplicationException) {
         throw e;
       } else {
-        throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.INTERNAL_SERVER_ERROR, e);
+        throw new ControllerApplicationException(LOGGER, "Failed to add table " + tableNameWithType,
+            Response.Status.INTERNAL_SERVER_ERROR, e, ExceptionLogMode.TYPE_ONLY);
       }
     }
   }
@@ -307,11 +316,11 @@ public class PinotTableRestletResource {
       @ApiParam(value = "Dry run mode") @QueryParam("dryRun") @DefaultValue("true") boolean dryRun,
       @Context HttpHeaders headers) {
     try {
-      LOGGER.info("[copyTable] received request for table: {}, payload: {}", tableName, payload);
+      LOGGER.info("[copyTable] received request for table: {}", tableName);
       tableName = DatabaseUtils.translateTableName(tableName, headers);
 
-      if (_pinotHelixResourceManager.getTableConfig(TableNameBuilder.REALTIME.tableNameWithType(tableName)) != null
-          || _pinotHelixResourceManager.getTableConfig(TableNameBuilder.OFFLINE.tableNameWithType(tableName)) != null) {
+      if (_pinotHelixResourceManager.hasRealtimeTable(tableName)
+          || _pinotHelixResourceManager.hasOfflineTable(tableName)) {
         throw new TableAlreadyExistsException("Table config for " + tableName
             + " already exists. If this is unexpected, try deleting the table to remove all metadata associated"
             + " with it before attempting to recreate.");
@@ -321,7 +330,7 @@ public class PinotTableRestletResource {
       String sourceControllerUri = copyTablePayload.getSourceClusterUri();
       Map<String, String> requestHeaders = copyTablePayload.getHeaders();
 
-      LOGGER.info("[copyTable] Start copying table: {} from source: {}", tableName, sourceControllerUri);
+      LOGGER.info("[copyTable] Start copying table: {}", tableName);
 
       ControllerRequestURLBuilder urlBuilder = ControllerRequestURLBuilder.baseUrl(sourceControllerUri);
 
@@ -357,6 +366,7 @@ public class PinotTableRestletResource {
         ObjectNode realtimeTableConfigNode = (ObjectNode) tableConfigNode.get(TableType.REALTIME.name());
         tweakRealtimeTableConfig(realtimeTableConfigNode, copyTablePayload);
         realtimeTableConfig = JsonUtils.jsonNodeToObject(realtimeTableConfigNode, TableConfig.class);
+        TableConfigRedactionUtils.rejectRedactedValues(realtimeTableConfig);
         if (realtimeTableConfig.getUpsertConfig() != null) {
           throw new IllegalStateException("upsert table copy not supported");
         }
@@ -364,13 +374,17 @@ public class PinotTableRestletResource {
         // prevents copying a legacy non-immutable transform into a new ingestion pipeline.
         TableConfigValidationUtils.validateTableConfig(
             realtimeTableConfig, schema, null, _pinotHelixResourceManager, _controllerConf, _pinotTaskManager);
+      } catch (UnresolvedCredentialException e) {
+        throw new ControllerApplicationException(LOGGER, "Copied table config contains redacted credentials",
+            Response.Status.BAD_REQUEST);
       } catch (ConfigValidationException | IllegalArgumentException | IllegalStateException e) {
-        throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.BAD_REQUEST, e);
+        throw new ControllerApplicationException(LOGGER, "Invalid copied table config", Response.Status.BAD_REQUEST);
       }
       LOGGER.info("[copyTable] Successfully fetched and tweaked table config for table: {}", tableName);
 
       if (dryRun) {
-        return new CopyTableResponse("success", "Dry run", schema, realtimeTableConfig, watermarkInductionResult);
+        return new CopyTableResponse("success", "Dry run", schema,
+            TableConfigRedactionUtils.redact(realtimeTableConfig), watermarkInductionResult);
       }
 
       List<StreamConfig> streamConfigs = IngestionConfigUtils.getStreamConfigs(realtimeTableConfig);
@@ -388,16 +402,15 @@ public class PinotTableRestletResource {
       }
       if (verbose) {
         response.setSchema(schema);
-        response.setTableConfig(realtimeTableConfig);
+        response.setTableConfig(TableConfigRedactionUtils.redact(realtimeTableConfig));
         response.setWatermarkInductionResult(watermarkInductionResult);
       }
       return response;
     } catch (ControllerApplicationException e) {
       throw e;
     } catch (Exception e) {
-      LOGGER.error("[copyTable] Error copying table: {}", tableName, e);
-      throw new ControllerApplicationException(LOGGER, "Error copying table: " + e.getMessage(),
-          Response.Status.INTERNAL_SERVER_ERROR, e);
+      throw new ControllerApplicationException(LOGGER, "Error copying table: " + tableName,
+          Response.Status.INTERNAL_SERVER_ERROR, e, ExceptionLogMode.TYPE_ONLY);
     }
   }
 
@@ -577,7 +590,7 @@ public class PinotTableRestletResource {
   @Path("/tables/{tableName}")
   @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_TABLE_CONFIG)
   @Produces(MediaType.APPLICATION_JSON)
-  @ApiOperation(value = "Lists the table configs")
+  @ApiOperation(value = "Lists the table configs", notes = "Returns redacted configs keyed by table type")
   public String listTableConfigs(
       @ApiParam(value = "Name of the table", required = true) @PathParam("tableName") String tableName,
       @ApiParam(value = "realtime|offline") @QueryParam("type") String tableTypeStr, @Context HttpHeaders headers) {
@@ -589,14 +602,14 @@ public class PinotTableRestletResource {
           && _pinotHelixResourceManager.hasOfflineTable(tableName)) {
         TableConfig tableConfig = _pinotHelixResourceManager.getOfflineTableConfig(tableName, false, false);
         Preconditions.checkNotNull(tableConfig);
-        ret.set(TableType.OFFLINE.name(), tableConfig.toJsonNode());
+        ret.set(TableType.OFFLINE.name(), TableConfigRedactionUtils.redact(tableConfig).toJsonNode());
       }
 
       if ((tableTypeStr == null || TableType.REALTIME.name().equalsIgnoreCase(tableTypeStr))
           && _pinotHelixResourceManager.hasRealtimeTable(tableName)) {
         TableConfig tableConfig = _pinotHelixResourceManager.getRealtimeTableConfig(tableName, false, false);
         Preconditions.checkNotNull(tableConfig);
-        ret.set(TableType.REALTIME.name(), tableConfig.toJsonNode());
+        ret.set(TableType.REALTIME.name(), TableConfigRedactionUtils.redact(tableConfig).toJsonNode());
       }
 
       if (ret.isEmpty()) {
@@ -607,7 +620,8 @@ public class PinotTableRestletResource {
     } catch (TableNotFoundException e) {
       throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.NOT_FOUND, e);
     } catch (Exception e) {
-      throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.INTERNAL_SERVER_ERROR, e);
+      throw new ControllerApplicationException(LOGGER, "Failed to retrieve table config",
+          Response.Status.INTERNAL_SERVER_ERROR, e, ExceptionLogMode.TYPE_ONLY);
     }
   }
 
@@ -692,7 +706,7 @@ public class PinotTableRestletResource {
   public static void tableTasksCleanup(String tableWithType, boolean ignoreActiveTasks,
       PinotHelixResourceManager pinotHelixResourceManager, PinotHelixTaskResourceManager pinotHelixTaskResourceManager)
       throws IOException {
-    TableConfig tableConfig = pinotHelixResourceManager.getTableConfig(tableWithType);
+    TableConfig tableConfig = getUnresolvedTableConfig(pinotHelixResourceManager, tableWithType);
     if (tableConfig == null || tableConfig.getTaskConfig() == null) {
       return;
     }
@@ -708,8 +722,7 @@ public class PinotTableRestletResource {
       try {
         pinotHelixResourceManager.updateTableConfig(tableConfig);
       } catch (Exception e) {
-        LOGGER.warn("Unable to remove the task schedules, going ahead with table deletion anyways. "
-            + "Reason for failure : {}", e.getMessage());
+        LOGGER.warn("Unable to remove task schedules before table deletion for {}", tableWithType);
       }
     }
     List<String> pendingTasks = new ArrayList<>();
@@ -735,6 +748,19 @@ public class PinotTableRestletResource {
           + ": " + pendingTasks + ". The task schedules have been cleared, so new tasks should not be generated. "
           + "Please try again once there are no more active tasks", Response.Status.BAD_REQUEST);
     }
+  }
+
+  @Nullable
+  static TableConfig getUnresolvedTableConfig(PinotHelixResourceManager resourceManager, String tableWithType) {
+    String rawTableName = TableNameBuilder.extractRawTableName(tableWithType);
+    TableType tableType = TableNameBuilder.getTableTypeFromTableName(tableWithType);
+    if (tableType == TableType.REALTIME) {
+      return resourceManager.getRealtimeTableConfig(rawTableName, false, false);
+    }
+    if (tableType == TableType.OFFLINE) {
+      return resourceManager.getOfflineTableConfig(rawTableName, false, false);
+    }
+    return null;
   }
 
   //   Return true iff the table is of the expectedType based on the given tableName and tableType. The truth table:
@@ -770,7 +796,10 @@ public class PinotTableRestletResource {
   @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.UPDATE_TABLE_CONFIG)
   @Authenticate(AccessType.UPDATE)
   @Produces(MediaType.APPLICATION_JSON)
-  @ApiOperation(value = "Updates table config for a table", notes = "Updates table config for a table")
+  @ApiOperation(value = "Updates table config for a table",
+      notes = "Submit an authored table config without redaction markers. "
+          + "Grant this operation only to editors trusted with the table's ingestion credentials, "
+          + "including credentials supplied by external providers.")
   public ConfigSuccessResponse updateTableConfig(
       @ApiParam(value = "Name of the table to update", required = true) @PathParam("tableName") String tableName,
       @ApiParam(value = TableConfigValidationUtils.VALIDATION_TYPES_TO_SKIP_DESCRIPTION)
@@ -782,13 +811,14 @@ public class PinotTableRestletResource {
       throws Exception {
     EnumSet<ValidationType> skipTypes = TableConfigValidationUtils.parseValidationTypesToSkip(typesToSkip);
     Pair<TableConfig, Map<String, Object>> tableConfigAndUnrecognizedProperties;
-    TableConfig tableConfig;
+    TableConfig tableConfig = null;
     String tableNameWithType;
     Schema schema;
     try {
       tableConfigAndUnrecognizedProperties =
           JsonUtils.stringToObjectAndUnrecognizedProperties(tableConfigString, TableConfig.class);
       tableConfig = tableConfigAndUnrecognizedProperties.getLeft();
+      TableConfigRedactionUtils.rejectRedactedValues(tableConfig);
       tableNameWithType = DatabaseUtils.translateTableName(tableConfig.getTableName(), headers);
       tableConfig.setTableName(tableNameWithType);
       String tableNameFromPath = DatabaseUtils.translateTableName(
@@ -804,12 +834,19 @@ public class PinotTableRestletResource {
       MaterializedViewSourceAuthorization.check(tableConfig, headers, _pinotHelixResourceManager,
           _accessControlFactory);
       TableConfigValidationUtils.validateTableConfig(tableConfig, schema, skipTypes, _pinotHelixResourceManager,
-          _controllerConf, _pinotTaskManager, _pinotHelixResourceManager.getTableConfig(tableNameWithType));
+          _controllerConf, _pinotTaskManager,
+          getUnresolvedTableConfig(_pinotHelixResourceManager, tableNameWithType));
+    } catch (IOException e) {
+      throw new ControllerApplicationException(LOGGER, "Invalid table config JSON", Response.Status.BAD_REQUEST);
+    } catch (UnresolvedCredentialException e) {
+      throw new ControllerApplicationException(LOGGER, "Table config contains redacted credentials",
+          Response.Status.BAD_REQUEST);
     } catch (WebApplicationException e) {
       throw e;
     } catch (Exception e) {
-      String msg = String.format("Invalid table config: %s with error: %s", tableName, e.getMessage());
-      throw new ControllerApplicationException(LOGGER, msg, Response.Status.BAD_REQUEST, e);
+      throw new ControllerApplicationException(LOGGER,
+          redactedConfigError("Invalid table config: " + tableName, e, tableConfig),
+          Response.Status.BAD_REQUEST);
     }
 
     try {
@@ -818,20 +855,20 @@ public class PinotTableRestletResource {
             Response.Status.NOT_FOUND);
       }
       _pinotHelixResourceManager.updateTableConfig(tableConfig, force);
-    } catch (TableConfigBackwardIncompatibleException e) {
-      String errStr = String.format("Failed to update configuration for %s due to: %s", tableName, e.getMessage());
+    } catch (TableConfigBackwardIncompatibleException | InvalidTableConfigException e) {
       _controllerMetrics.addMeteredGlobalValue(ControllerMeter.CONTROLLER_TABLE_UPDATE_ERROR, 1L);
-      throw new ControllerApplicationException(LOGGER, errStr, Response.Status.BAD_REQUEST, e);
-    } catch (InvalidTableConfigException e) {
-      String errStr = String.format("Failed to update configuration for %s due to: %s", tableName, e.getMessage());
-      _controllerMetrics.addMeteredGlobalValue(ControllerMeter.CONTROLLER_TABLE_UPDATE_ERROR, 1L);
-      throw new ControllerApplicationException(LOGGER, errStr, Response.Status.BAD_REQUEST, e);
-    } catch (Exception e) {
+      throw new ControllerApplicationException(LOGGER,
+          redactedConfigError("Failed to update configuration for " + tableName, e, tableConfig),
+          Response.Status.BAD_REQUEST);
+    } catch (ControllerApplicationException e) {
       _controllerMetrics.addMeteredGlobalValue(ControllerMeter.CONTROLLER_TABLE_UPDATE_ERROR, 1L);
       throw e;
+    } catch (Exception e) {
+      _controllerMetrics.addMeteredGlobalValue(ControllerMeter.CONTROLLER_TABLE_UPDATE_ERROR, 1L);
+      throw new ControllerApplicationException(LOGGER, "Failed to update configuration for " + tableName,
+          Response.Status.INTERNAL_SERVER_ERROR, e, ExceptionLogMode.TYPE_ONLY);
     }
-    LOGGER.info("Successfully updated table: {} with new config: {}", tableNameWithType,
-        Obfuscator.DEFAULT.toJsonString(tableConfig));
+    LOGGER.info("Successfully updated table: {}", tableNameWithType);
     return new ConfigSuccessResponse("Table config updated for " + tableName,
         tableConfigAndUnrecognizedProperties.getRight());
   }
@@ -852,8 +889,7 @@ public class PinotTableRestletResource {
       tableConfigAndUnrecognizedProperties =
           JsonUtils.stringToObjectAndUnrecognizedProperties(tableConfigStr, TableConfig.class);
     } catch (IOException e) {
-      String msg = String.format("Invalid table config json string: %s. Reason: %s", tableConfigStr, e.getMessage());
-      throw new ControllerApplicationException(LOGGER, msg, Response.Status.BAD_REQUEST, e);
+      throw new ControllerApplicationException(LOGGER, "Invalid table config JSON", Response.Status.BAD_REQUEST);
     }
     TableConfig tableConfig = tableConfigAndUnrecognizedProperties.getLeft();
     String tableNameWithType = DatabaseUtils.translateTableName(tableConfig.getTableName(), httpHeaders);
@@ -881,7 +917,7 @@ public class PinotTableRestletResource {
         throw new SchemaNotFoundException("Failed to find schema for table: " + tableNameWithType);
       }
       TableConfigUtils.validate(tableConfig, schema, skipTypes,
-          _pinotHelixResourceManager.getTableConfig(tableNameWithType));
+          getUnresolvedTableConfig(_pinotHelixResourceManager, tableNameWithType));
       TaskConfigUtils.validateTaskConfigs(tableConfig, schema, _pinotTaskManager, skipTypes);
       TableConfigValidatorRegistry.validate(tableConfig, schema);
       ObjectNode tableConfigValidateStr = JsonUtils.newObjectNode();
@@ -892,9 +928,17 @@ public class PinotTableRestletResource {
       }
       return tableConfigValidateStr;
     } catch (Exception e) {
-      String msg = String.format("Invalid table config: %s. %s", tableNameWithType, e.getMessage());
-      throw new ControllerApplicationException(LOGGER, msg, Response.Status.BAD_REQUEST, e);
+      throw new ControllerApplicationException(LOGGER,
+          redactedConfigError("Invalid table config: " + tableNameWithType, e, tableConfig),
+          Response.Status.BAD_REQUEST);
     }
+  }
+
+  private static String redactedConfigError(String prefix, Exception exception, @Nullable TableConfig tableConfig) {
+    if (tableConfig == null) {
+      return prefix;
+    }
+    return prefix + ": " + TableConfigRedactionUtils.redactDiagnostic(exception.getMessage(), tableConfig);
   }
 
   @POST
