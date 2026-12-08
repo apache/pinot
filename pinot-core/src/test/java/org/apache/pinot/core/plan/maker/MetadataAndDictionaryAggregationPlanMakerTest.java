@@ -390,8 +390,28 @@ public class MetadataAndDictionaryAggregationPlanMakerTest {
         PLAN_MAKER.makeSegmentPlanNode(new SegmentContext(_predictableSegment), queryContext).run();
     List<Object> results = ((AggregationResultsBlock) operator.nextBlock()).getResults();
     assertNotNull(results);
+    // minLong(doubleCol) scans 1.5 as 1
+    assertEquals(results.get(0), 1L);
     // sum(intCol) = (11 + ... + 20) over the two row copies
     assertEquals(((Number) results.get(1)).doubleValue(), 310.0);
+  }
+
+  /// With a scanned aggregation present, MINSTRING/MAXSTRING over a numeric column used to be resolved from the
+  /// numeric dictionary by the partial path. They must be scanned now, which rejects the numeric input.
+  @Test(dataProvider = "stringMinMaxOnIntColumnWithScannedAggregation")
+  public void testStringMinMaxOnIntColumnWithScannedAggregationIsRejected(String query) {
+    QueryContext queryContext = QueryContextConverterUtils.getQueryContext(query);
+    Operator<?> operator =
+        PLAN_MAKER.makeSegmentPlanNode(new SegmentContext(_predictableSegment), queryContext).run();
+    expectThrows(BadQueryRequestException.class, operator::nextBlock);
+  }
+
+  @DataProvider(name = "stringMinMaxOnIntColumnWithScannedAggregation")
+  public Object[][] stringMinMaxOnIntColumnWithScannedAggregation() {
+    return new Object[][]{
+        {"select minString(intCol), sum(intCol) from " + PREDICTABLE_TABLE_NAME},
+        {"select maxString(intCol), sum(intCol) from " + PREDICTABLE_TABLE_NAME}
+    };
   }
 
   /// MINLONG/MAXLONG over an integer column are still resolved from the dictionary.

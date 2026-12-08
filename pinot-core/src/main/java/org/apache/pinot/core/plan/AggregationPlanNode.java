@@ -278,9 +278,9 @@ public class AggregationPlanNode implements PlanNode {
       return false;
     }
 
-    // MINLONG/MAXLONG only accept integer columns and MINSTRING/MAXSTRING only accept STRING columns. A dictionary does
-    // not make them resolvable on other types: the resolver would throw for MINLONG over DOUBLE, and return the raw
-    // dictionary value for MINSTRING over INT. Leave those to the scan, which applies the function's own validation.
+    // The dictionary/metadata resolver supports MINLONG/MAXLONG only on INT/LONG columns (it throws for e.g. DOUBLE)
+    // and MINSTRING/MAXSTRING only on STRING columns (it would return the raw dictionary value for e.g. INT). Leave
+    // other types to the scan, which converts numeric input for MINLONG/MAXLONG and rejects it for MINSTRING/MAXSTRING.
     DataType storedType = dataSource.getDataSourceMetadata().getDataType().getStoredType();
     if ((functionType == MINLONG || functionType == MAXLONG) && storedType != DataType.INT
         && storedType != DataType.LONG) {
