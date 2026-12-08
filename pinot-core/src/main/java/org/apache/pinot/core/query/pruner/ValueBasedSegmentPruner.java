@@ -306,8 +306,11 @@ abstract public class ValueBasedSegmentPruner implements SegmentPruner {
         Comparable lowerValue = lower.equals(RangePredicate.UNBOUNDED) ? null : convertValue(lower, dt);
         Comparable upperValue = upper.equals(RangePredicate.UNBOUNDED) ? null : convertValue(upper, dt);
         // TODO: Range validation should be performed on the broker.
-        boolean empty = lowerValue != null && upperValue != null
-            && lowerValue.compareTo(upperValue) > (pred.isLowerInclusive() && pred.isUpperInclusive() ? 0 : -1);
+        boolean empty = false;
+        if (lowerValue != null && upperValue != null) {
+          int comparison = lowerValue.compareTo(upperValue);
+          empty = comparison > 0 || (comparison == 0 && !(pred.isLowerInclusive() && pred.isUpperInclusive()));
+        }
         cached = new CachedRange(dt, lowerValue, upperValue, empty);
         _cache.put(pred, cached);
       }

@@ -72,14 +72,18 @@ public interface DataSourceMetadata {
       @Nullable Comparable upperBound, boolean upperInclusive) {
     if (upperBound != null) {
       Comparable min = getMinValue();
-      if (min != null && upperBound.compareTo(min) < (upperInclusive ? 0 : 1)) {
-        return true;
+      if (min != null) {
+        int comparison = upperBound.compareTo(min);
+        if (comparison < 0 || (comparison == 0 && !upperInclusive)) {
+          return true;
+        }
       }
     }
     if (lowerBound != null) {
       Comparable max = getMaxValue();
-      if (max != null && lowerBound.compareTo(max) > (lowerInclusive ? 0 : -1)) {
-        return true;
+      if (max != null) {
+        int comparison = lowerBound.compareTo(max);
+        return comparison > 0 || (comparison == 0 && !lowerInclusive);
       }
     }
     return false;

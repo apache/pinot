@@ -444,11 +444,16 @@ public class SegmentMetadataImplTest {
         DataSourceMetadata doubles = getDataSourceMetadata(mapped, "doubles");
         assertTrue(doubles.isOutsideMinMaxRange(0.0d, true, 0.0d, true));
         assertFalse(doubles.isOutsideMinMaxRange(-0.0d, true, -0.0d, true));
+        assertTrue(doubles.isOutsideMinMaxRange(List.of(0.0d)));
+        assertFalse(doubles.isOutsideMinMaxRange(List.of(-0.0d)));
         assertEquals(doubles.getMinValue(), Double.valueOf(-0.0d));
         DataSourceMetadata floats = getDataSourceMetadata(mapped, "floats");
         assertTrue(floats.isOutsideMinMaxRange(null, false, Float.MAX_VALUE, true));
         assertFalse(floats.isOutsideMinMaxRange(Float.NaN, true, null, false));
         assertTrue(floats.isOutsideMinMaxRange(Float.NaN, false, null, false));
+        assertTrue(floats.isOutsideMinMaxRange(List.of(Float.MAX_VALUE)));
+        assertFalse(floats.isOutsideMinMaxRange(List.of(Float.POSITIVE_INFINITY)));
+        assertFalse(floats.isOutsideMinMaxRange(List.of(Float.NaN)));
 
         DataSourceMetadata strings = getDataSourceMetadata(mapped, "strings");
         assertTrue(strings.isOutsideMinMaxRange(null, false, "beta", false));
