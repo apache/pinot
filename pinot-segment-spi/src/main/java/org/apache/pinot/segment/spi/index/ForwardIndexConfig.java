@@ -24,6 +24,7 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.common.base.Preconditions;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -170,8 +171,8 @@ public class ForwardIndexConfig extends IndexConfig {
   private static final ForwardIndexConfig[] DEFAULTS = new ForwardIndexConfig[EncodingType.values().length];
 
   /// Returns the config used for a column that has no forward index config. The instance is shared, because this is
-  /// called for every column whenever index configs are resolved, such as on every reload check. Callers must not
-  /// modify its [#getConfigs()] map.
+  /// called for every column whenever index configs are resolved, such as on every reload check. Sharing is safe
+  /// because the config is immutable, including its [#getConfigs()] map.
   ///
   /// The same instance is returned until a static default the builder captures changes, so a different instance
   /// tells callers that cache resolved configs that those defaults changed.
@@ -257,7 +258,9 @@ public class ForwardIndexConfig extends IndexConfig {
         "%s must be between 1 and %s, found: %s", MAX_NUM_MULTI_VALUES, MAX_SUPPORTED_NUM_MULTI_VALUES,
         maxNumMultiValues);
     _maxNumMultiValues = maxNumMultiValues;
-    _configs = configs != null ? configs : new HashMap<>();
+    // Read-only: the default config is shared JVM-wide by getDefault(), and Builder(other) passes this map on as is.
+    // A null value is allowed in JSON, so the copy is wrapped rather than built with Map.copyOf().
+    _configs = configs == null || configs.isEmpty() ? Map.of() : Collections.unmodifiableMap(new HashMap<>(configs));
     if (_compressionCodec != null) {
       _chunkCompressionType = toChunkCompressionType(_compressionCodec);
       _dictIdCompressionType =

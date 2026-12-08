@@ -131,6 +131,24 @@ public class ForwardIndexConfigTest {
   }
 
   @Test
+  public void configsMapIsReadOnly()
+      throws JsonProcessingException {
+    // A write through the shared default, or through a config built from it, would reach every column
+    ForwardIndexConfig shared = ForwardIndexConfig.getDefault(FieldConfig.EncodingType.RAW);
+    assertThrows(UnsupportedOperationException.class, () -> shared.getConfigs().put("k", "v"));
+    ForwardIndexConfig derived = new ForwardIndexConfig.Builder(shared).withTargetDocsPerChunk(10).build();
+    assertThrows(UnsupportedOperationException.class, () -> derived.getConfigs().put("k", "v"));
+    assertTrue(shared.getConfigs().isEmpty());
+
+    // Configs from JSON are copied, null values included, and read-only too
+    String json = "{\"encodingType\": \"RAW\", \"configs\": {\"maxDenseKeys\": 5, \"denseKeys\": null}}";
+    ForwardIndexConfig fromJson = JsonUtils.stringToObject(json, ForwardIndexConfig.class);
+    assertEquals(fromJson.getConfigs().get("maxDenseKeys"), 5);
+    assertTrue(fromJson.getConfigs().containsKey("denseKeys"));
+    assertThrows(UnsupportedOperationException.class, () -> fromJson.getConfigs().put("k", "v"));
+  }
+
+  @Test
   public void defaultConfigFollowsChangedStaticDefaults() {
     String chunkSize = ForwardIndexConfig.getDefaultTargetMaxChunkSize();
     int writerVersion = ForwardIndexConfig.getDefaultRawWriterVersion();
