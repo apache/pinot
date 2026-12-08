@@ -43,6 +43,7 @@ import org.apache.pinot.segment.spi.creator.name.SimpleSegmentNameGenerator;
 import org.apache.pinot.segment.spi.creator.name.UploadedRealtimeSegmentNameGenerator;
 import org.apache.pinot.spi.auth.AuthProvider;
 import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableConfigRedactionUtils;
 import org.apache.pinot.spi.config.table.ingestion.AggregationConfig;
 import org.apache.pinot.spi.config.table.ingestion.BatchIngestionConfig;
 import org.apache.pinot.spi.config.table.ingestion.ComplexTypeConfig;
@@ -282,8 +283,15 @@ public final class IngestionUtils {
       fileURIScheme = PinotFSFactory.LOCAL_PINOT_FS_SCHEME;
     }
     if (!PinotFSFactory.isSchemeSupported(fileURIScheme)) {
+      String prefix = BatchConfigProperties.OUTPUT_FS_PROP_PREFIX + ".";
+      Map<String, String> outputFsProps = IngestionConfigUtils.getConfigMapWithPrefix(batchConfig.getBatchConfigMap(),
+          prefix);
+      outputFsProps.forEach((key, value) ->
+          Preconditions.checkArgument(!TableConfigRedactionUtils.isRedactedProperty(prefix + key, value),
+              "Output filesystem configuration contains a redacted credential. "
+                  + "Provide the filesystem credentials in the job configuration."));
       registerPinotFS(fileURIScheme, batchConfig.getOutputFsClassName(),
-          IngestionConfigUtils.getOutputFsProps(batchConfig.getBatchConfigMap()));
+          new PinotConfiguration(outputFsProps));
     }
     return PinotFSFactory.create(fileURIScheme);
   }
