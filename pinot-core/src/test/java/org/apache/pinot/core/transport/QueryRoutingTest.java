@@ -24,6 +24,7 @@ import com.google.common.util.concurrent.Uninterruptibles;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
+import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
@@ -45,6 +46,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -97,6 +99,7 @@ import static org.testng.Assert.*;
 public class QueryRoutingTest {
   private static final BrokerRequest BROKER_REQUEST =
       CalciteSqlCompiler.compileToBrokerRequest("SELECT * FROM testTable");
+  private static final long PING_PRIMING_REQUEST_ID = 123L;
 
   private QueryRouter _queryRouter;
   private ServerRoutingStatsManager _serverRoutingStatsManager;
@@ -1371,6 +1374,62 @@ public class QueryRoutingTest {
     }
   }
 
+  @Test
+  public void testPingAcceptsLegacyTableMissingReplyWithoutClosingConnection()
+      throws Exception {
+    PingReplyHandler handler = new PingReplyHandler(false);
+    _queryServer = new QueryServer(0, null, handler);
+    initializeTestFixtures(startAndGetPort(_queryServer));
+    QueryRouter queryRouter = newQueryRouterWithoutStats();
+    try {
+      DataTable response = queryRouter.submitQuery(PING_PRIMING_REQUEST_ID, "testTable", BROKER_REQUEST, _routingTable,
+          null, null, 5_000L).getFinalResponses().get(_offlineServerRoutingInstance).getDataTable();
+      assertNotNull(response);
+      assertTrue(response.getExceptions().isEmpty(), "The priming query must succeed");
+      Channel serverConnection = handler._primingConnection.get(5, TimeUnit.SECONDS);
+      ServerChannels channels = queryRouter.getServerChannels();
+      Channel brokerConnection = channels.getOrCreateServerChannel(_offlineServerRoutingInstance)._channel;
+
+      assertTrue(queryRouter.ping(_serverInstance, 5_000L), "A decoded table-missing reply proves liveness");
+      ChannelFuture tableMissingWrite = handler._tableMissingWrite.get(5, TimeUnit.SECONDS);
+      tableMissingWrite.get(5, TimeUnit.SECONDS);
+      assertSame(tableMissingWrite.channel(), serverConnection,
+          "The server must send the table-missing reply over the priming query's connection");
+      // Check on the event loop so an incorrectly queued close cannot race the assertion.
+      assertTrue(brokerConnection.eventLoop().submit(brokerConnection::isActive).get(5, TimeUnit.SECONDS),
+          "The connection that carried the legacy reply must stay active");
+      assertSame(channels.getOrCreateServerChannel(_offlineServerRoutingInstance)._channel, brokerConnection);
+    } finally {
+      queryRouter.shutDown();
+    }
+  }
+
+  @Test
+  public void testPingRejectsUndecodableReply()
+      throws Exception {
+    _queryServer = new QueryServer(0, null, new PingReplyHandler(true));
+    initializeTestFixtures(startAndGetPort(_queryServer));
+    QueryRouter queryRouter = newQueryRouterWithoutStats();
+    try {
+      AsyncQueryResponse pendingQuery = queryRouter.submitQuery(PING_PRIMING_REQUEST_ID, "testTable", BROKER_REQUEST,
+          _routingTable, null, null, 10_000L);
+
+      assertFalse(queryRouter.ping(_serverInstance, 5_000L), "An undecodable reply must not prove ping liveness");
+      // The pending query on the same connection distinguishes a decode failure from an unanswered ping.
+      DataTable response = pendingQuery.getFinalResponses().get(_offlineServerRoutingInstance).getDataTable();
+      assertNotNull(response, "The broker must have handled a decode failure, not just closed a silent connection");
+      assertEquals(response.getExceptions().keySet(), Set.of(QueryErrorCode.DESERIALIZATION_ERROR.getId()));
+    } finally {
+      queryRouter.shutDown();
+    }
+  }
+
+  private static QueryRouter newQueryRouterWithoutStats() {
+    ServerRoutingStatsManager statsManager =
+        new ServerRoutingStatsManager(new PinotConfiguration(), BrokerMetrics.get());
+    return new QueryRouter("testBroker", null, null, statsManager, ThreadAccountantUtils.getNoOpAccountant());
+  }
+
   /// The property that keeps busy servers in routing: the ping is answered from the server's network thread, so it
   /// comes back at once even while a query to that server is stuck.
   @Test
@@ -1564,6 +1623,42 @@ public class QueryRoutingTest {
       pingConnection.finishAndReleaseAll();
       freshConnection.finishAndReleaseAll();
       queryRouter.shutDown();
+    }
+  }
+
+  /// Handles the fallback SQL by table name, like a legacy server that ignores the ping flag.
+  @ChannelHandler.Sharable
+  private static class PingReplyHandler extends SimpleChannelInboundHandler<ByteBuf> {
+    private final boolean _malformedReply;
+    private final SettableFuture<Channel> _primingConnection = SettableFuture.create();
+    private final SettableFuture<ChannelFuture> _tableMissingWrite = SettableFuture.create();
+
+    PingReplyHandler(boolean malformedReply) {
+      _malformedReply = malformedReply;
+    }
+
+    @Override
+    protected void channelRead0(ChannelHandlerContext ctx, ByteBuf msg)
+        throws Exception {
+      byte[] requestBytes = new byte[msg.readableBytes()];
+      msg.readBytes(requestBytes);
+      InstanceRequest request = new InstanceRequest();
+      new TDeserializer(new TCompactProtocol.Factory()).deserialize(request, requestBytes);
+      String tableName = request.getQuery().getPinotQuery().getDataSource().getTableName();
+      if ("pinotBrokerPing_OFFLINE".equals(tableName)) {
+        if (_malformedReply) {
+          ctx.writeAndFlush(Unpooled.wrappedBuffer(new byte[0]));
+        } else {
+          DataTable dataTable = DataTableBuilderFactory.getEmptyDataTable();
+          dataTable.getMetadata().put(MetadataKey.REQUEST_ID.getName(), Long.toString(request.getRequestId()));
+          dataTable.addException(QueryErrorCode.SERVER_TABLE_MISSING, "Failed to find table: pinotBrokerPing_OFFLINE");
+          _tableMissingWrite.set(ctx.writeAndFlush(Unpooled.wrappedBuffer(dataTable.toBytes())));
+        }
+      } else if (!_malformedReply && request.getRequestId() == PING_PRIMING_REQUEST_ID
+          && "testTable".equals(tableName)) {
+        _primingConnection.set(ctx.channel());
+        ctx.writeAndFlush(Unpooled.wrappedBuffer(dataTableBytesWithRequestId(request.getRequestId())));
+      }
     }
   }
 

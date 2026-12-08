@@ -216,7 +216,8 @@ public class AsyncQueryResponse implements QueryResponse {
     _responseMap.get(serverRoutingInstance).markRequestSent(requestSentLatencyMs);
   }
 
-   void receiveDeserializationError(ServerRoutingInstance serverRoutingInstance, @Nullable Channel channel,      Exception exception, int responseSize, int deserializationTimeMs) {
+  void receiveDeserializationError(ServerRoutingInstance serverRoutingInstance, @Nullable Channel channel,
+      Exception exception, int responseSize, int deserializationTimeMs) {
     if (!shouldActOnServerDown(serverRoutingInstance, channel)) {
       return;
     }

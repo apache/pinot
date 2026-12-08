@@ -101,7 +101,8 @@ public class DataTableHandler extends SimpleChannelInboundHandler<ByteBuf> {
       // Closing the channel is used as a conservative recovery policy (note that LengthFieldBasedFrameDecoder
       // has already isolated this frame before DataTable parsing, a deserialization exception does not itself establish
       // broken TCP framing, and the completion guard handles late responses for requests already completed).
-      try {        _queryRouter.markServerDeserializationError(_serverRoutingInstance, ctx.channel(), e, responseSize,
+      try {
+        _queryRouter.markServerDeserializationError(_serverRoutingInstance, ctx.channel(), e, responseSize,
             (int) (System.currentTimeMillis() - deserializationStartTimeMs));
       } finally {
         ctx.close();

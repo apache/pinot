@@ -47,6 +47,7 @@ import org.apache.pinot.core.transport.server.routing.stats.ServerRoutingStatsMa
 import org.apache.pinot.spi.accounting.ThreadAccountant;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.env.PinotConfiguration;
+import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.utils.CommonConstants.Broker;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.sql.parsers.CalciteSqlCompiler;
@@ -276,7 +277,8 @@ public class QueryRouter {
       }
       for (SentPing sentPing : sentPings) {
         DataTable dataTable = sentPing.response().getFinalResponses().values().iterator().next().getDataTable();
-        if (dataTable == null || !dataTable.getExceptions().isEmpty()) {
+        // A decoded error (such as a legacy server's table-missing reply) proves liveness; a synthetic error does not.
+        if (dataTable == null || dataTable.getExceptions().containsKey(QueryErrorCode.DESERIALIZATION_ERROR.getId())) {
           answered = false;
           sentPing.channel().close();
         }
@@ -461,12 +463,13 @@ public class QueryRouter {
     }
   }
 
-   void markServerDeserializationError(ServerRoutingInstance serverRoutingInstance, @Nullable Channel channel,
-       Exception exception, int responseSize, int deserializationTimeMs) {
-     for (AsyncQueryResponse asyncQueryResponse : _asyncQueryResponseMap.values()) {
-       asyncQueryResponse.receiveDeserializationError(serverRoutingInstance, channel, exception, 0, 0);
-     }
-   }
+  void markServerDeserializationError(ServerRoutingInstance serverRoutingInstance, @Nullable Channel channel,
+      Exception exception, int responseSize, int deserializationTimeMs) {
+    for (AsyncQueryResponse asyncQueryResponse : _asyncQueryResponseMap.values()) {
+      asyncQueryResponse.receiveDeserializationError(serverRoutingInstance, channel, exception, 0, 0);
+    }
+  }
+
   /// Marks a server as unavailable for every in-flight query. Called when a server's channel goes inactive
   /// ([DataTableHandler]) or a request write to it fails ([ServerChannels]). Queries submitted with
   /// `skipUnavailableServers=true` degrade to partial results for this genuine unavailability; others are failed.
