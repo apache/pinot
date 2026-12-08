@@ -619,7 +619,7 @@ public class PinotDdlRestletResource {
 
   private void rejectRedactionMarkers(TableConfig tableConfig) {
     try {
-      TableConfigRedactionUtils.rejectRedactedValues(tableConfig);
+      TableConfigRedactionUtils.restoreRedactedValues(tableConfig, null);
     } catch (IllegalArgumentException e) {
       throw new ControllerApplicationException(LOGGER,
           "A redacted credential cannot be used when creating a table", Response.Status.BAD_REQUEST);

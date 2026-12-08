@@ -36,7 +36,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.function.UnaryOperator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.annotation.Nullable;
@@ -44,7 +43,7 @@ import org.apache.pinot.spi.utils.CommonConstants.MaterializedViewTask;
 import org.apache.pinot.spi.utils.JsonUtils;
 
 
-/// Produces the display-safe form of a table config and rejects display markers on write.
+/// Produces the display-safe form of a table config and merges that form back into the stored config on update.
 ///
 /// Redaction is recursive so plugin-owned stream, batch, filesystem, decoder, provider, task, and custom property maps
 /// receive the same treatment as first-class table config fields. Literal values under credential-bearing keys are
@@ -59,8 +58,11 @@ import org.apache.pinot.spi.utils.JsonUtils;
 /// JSON with credential-bearing keys). A new credential property must use a recognized suffix or be added to the
 /// list.
 ///
-/// The redaction marker is reserved in credential-bearing positions. Configs submitted for persistence must
-/// supply credential values or unresolved references in those positions.
+/// The redaction marker is reserved in credential-bearing positions. During an update, an unchanged marker restores
+/// the corresponding value from the unresolved stored config. Standalone property maps with markers must retain
+/// their non-credential values, because plugin properties may redirect the credentials. A marker-bearing array
+/// element must match its redacted stored form. For a table tier, `segmentAge` may change while all other fields
+/// must match. An unchanged array preserves its order, and a moved element must match exactly one stored element.
 ///
 /// Grant table configuration updates only to editors trusted with the table's ingestion credentials. An editor can
 /// change the settings that control how connectors use credentials supplied by environment variables, files, or
@@ -120,6 +122,9 @@ public final class TableConfigRedactionUtils {
   private static final Pattern GROOVY_SCRIPT_TOKEN_PATTERN = Pattern.compile(GROOVY_LITERAL_PATTERN
       + "|(?<![\\w$])(?<key>[a-zA-Z_$][\\w$]*+)\\s*+=(?!=|~)\\s*+");
   private static final Pattern NON_ALPHANUMERIC_PATTERN = Pattern.compile("[^a-z0-9]");
+  private static final Pattern JAAS_MODULE_PATTERN = Pattern.compile(
+      "(?i)(?<![a-z0-9_.$-])[0-9.-]*+([a-z_$][a-z0-9_.$-]*+)\\s++"
+          + "(?:required|requisite|sufficient|optional)\\b");
 
   private TableConfigRedactionUtils() {
   }
@@ -127,7 +132,8 @@ public final class TableConfigRedactionUtils {
   /// Returns a deep-copied table config with displayable credentials replaced by [#REDACTION_MARKER].
   public static TableConfig redact(TableConfig tableConfig) {
     Objects.requireNonNull(tableConfig, "tableConfig must not be null");
-    JsonNode redacted = transformTableConfig(tableConfig, node -> redactNode(node, null, false));
+    JsonNode redacted = transformTableConfig(tableConfig, null,
+        (input, stored, tableRoot) -> redactNode(input, null, false));
     return toTableConfig(redacted, "Unable to create redacted table config");
   }
 
@@ -187,39 +193,54 @@ public final class TableConfigRedactionUtils {
     return value != null && isPlaceholder(value);
   }
 
-  /// Internal controller guard that rejects redaction markers in table configurations submitted for persistence.
+  /// Returns a deep-copied submitted config with unchanged redaction markers restored from the unresolved stored
+  /// config. New literal values are retained as intentional credential replacements.
   ///
-  /// @throws UnresolvedCredentialException if a credential is still represented by a marker
-  public static void rejectRedactedValues(TableConfig tableConfig) {
-    Objects.requireNonNull(tableConfig, "tableConfig must not be null");
-    transformTableConfig(tableConfig, node -> {
-      if (containsRestorableMarker(node, null, false)) {
-        throw new UnresolvedCredentialException();
-      }
-      return node;
+  /// @throws UnresolvedCredentialException if a marker has no unambiguous stored credential to restore
+  public static TableConfig restoreRedactedValues(TableConfig submitted, @Nullable TableConfig stored) {
+    Objects.requireNonNull(submitted, "submitted table config must not be null");
+    JsonNode restored = transformTableConfig(submitted, stored, (input, previous, tableRoot) -> {
+      validateStandalonePropertyMaps(input, previous, null, false);
+      return restoreNode(input, previous, null, false, tableRoot);
     });
+    return toTableConfig(restored, "Unable to restore redacted table config");
   }
 
-  private static JsonNode transformTableConfig(TableConfig input, UnaryOperator<JsonNode> transform) {
+  private static JsonNode transformTableConfig(TableConfig input, @Nullable TableConfig stored,
+      TableConfigTransform transform) {
     JsonNode config = input.toJsonNode();
+    JsonNode previous = stored == null ? null : stored.toJsonNode();
     markTableExpressions(config);
+    if (previous != null) {
+      markTableExpressions(previous);
+    }
     Map<JsonPointer, ObjectNode> semanticMaps = new HashMap<>();
     for (JsonPointer path : SEMANTIC_KEY_MAPS) {
       JsonNode columns = config.at(path);
       if (!columns.isObject()) {
         continue;
       }
+      JsonNode storedColumns = previous == null ? null : previous.at(path);
       ObjectNode transformed = JsonUtils.newObjectNode();
       for (Map.Entry<String, JsonNode> column : columns.properties()) {
-        transformed.set(column.getKey(), transform.apply(column.getValue()));
+        transformed.set(column.getKey(), transform.apply(column.getValue(),
+            storedColumns == null ? null : storedColumns.get(column.getKey()), false));
       }
       semanticMaps.put(path, transformed);
       ((ObjectNode) config.at(path.head())).remove(path.last().getMatchingProperty());
+      if (previous != null && previous.at(path.head()).isObject()) {
+        ((ObjectNode) previous.at(path.head())).remove(path.last().getMatchingProperty());
+      }
     }
-    JsonNode result = transform.apply(config);
+    JsonNode result = transform.apply(config, previous, true);
     semanticMaps.forEach((path, columns) ->
         ((ObjectNode) result.at(path.head())).set(path.last().getMatchingProperty(), columns));
     return result;
+  }
+
+  @FunctionalInterface
+  private interface TableConfigTransform {
+    JsonNode apply(JsonNode input, @Nullable JsonNode stored, boolean tableRoot);
   }
 
   private static void markTableExpressions(JsonNode config) {
@@ -229,6 +250,7 @@ public final class TableConfigRedactionUtils {
     }
     markExpression(config.at(MATERIALIZED_VIEW_TASK), MaterializedViewTask.DEFINED_SQL_KEY);
     markExpressions(config.at(EXPRESSION_OVERRIDES));
+    // Keep these expressions in the enrichment array so restoreArray can still bind credentials to each full element.
     for (JsonNode enrichment : config.at(ENRICHMENT_CONFIGS)) {
       markExpressions(getEnrichmentExpressions(enrichment));
     }
@@ -287,6 +309,78 @@ public final class TableConfigRedactionUtils {
     } catch (IOException e) {
       return value;
     }
+  }
+
+  /// Returns whether replacing the JSON Pointer target with the supplied literal would reproduce its current masked
+  /// representation under this policy. This permits whole-leaf JAAS and URI replacements without allowing an override
+  /// to change non-credential content such as a URI host or JAAS principal.
+  public static boolean isValidCredentialOverride(JsonNode tableConfigNode, String jsonPointer, String replacement) {
+    Objects.requireNonNull(tableConfigNode, "tableConfigNode must not be null");
+    Objects.requireNonNull(jsonPointer, "jsonPointer must not be null");
+    Objects.requireNonNull(replacement, "replacement must not be null");
+    String[] segments = jsonPointer.split("/", -1);
+    if (segments.length <= 1 || !segments[0].isEmpty()) {
+      return false;
+    }
+    JsonNode node = tableConfigNode;
+    boolean parentSensitive = false;
+    String fieldName = null;
+    for (int i = 1; i < segments.length; i++) {
+      String segment = decodeJsonPointerSegment(segments[i]);
+      if (node.isObject()) {
+        JsonNode parent = node;
+        fieldName = SEMANTIC_KEY_MAPS.stream().anyMatch(path -> tableConfigNode.at(path) == parent) ? null : segment;
+        parentSensitive |= isSensitiveKey(fieldName);
+        node = parent.get(segment);
+      } else if (node.isArray()) {
+        int index;
+        try {
+          index = Integer.parseInt(segment);
+        } catch (NumberFormatException e) {
+          return false;
+        }
+        node = index >= 0 && index < node.size() ? node.get(index) : null;
+      } else {
+        return false;
+      }
+      if (node == null) {
+        return false;
+      }
+    }
+    if (!node.isTextual()) {
+      return false;
+    }
+    String current = node.textValue();
+    if (isExpressionPath(tableConfigNode, JsonPointer.compile(jsonPointer))) {
+      return expressionContainsMarker(current) && redactExpression(replacement).equals(current);
+    }
+    boolean hasPolicyMarker = isPlaceholder(current) ? isMaskedPlaceholder(current)
+        : parentSensitive && REDACTION_MARKER.equals(current) || containsCredentialMarker(current);
+    return hasPolicyMarker && redactText(fieldName, replacement, parentSensitive).equals(current);
+  }
+
+  private static boolean isExpressionPath(JsonNode config, JsonPointer path) {
+    JsonPointer parent = path.head();
+    String field = path.last().getMatchingProperty();
+    if (EXPRESSION_OVERRIDES.equals(parent) || "filterFunction".equals(field) && FILTER_CONFIG.equals(parent)
+        || "transformFunction".equals(field) && TRANSFORM_CONFIGS.equals(parent.head())
+        || MaterializedViewTask.DEFINED_SQL_KEY.equals(field) && MATERIALIZED_VIEW_TASK.equals(parent)) {
+      return true;
+    }
+    JsonNode map = config.at(parent);
+    if (!map.isObject()) {
+      return false;
+    }
+    for (JsonNode enrichment : config.at(ENRICHMENT_CONFIGS)) {
+      if (map == getEnrichmentExpressions(enrichment)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static String decodeJsonPointerSegment(String segment) {
+    return segment.replace("~1", "/").replace("~0", "~");
   }
 
   private static boolean containsPlaceholder(JsonNode node) {
@@ -433,6 +527,378 @@ public final class TableConfigRedactionUtils {
     return node.deepCopy();
   }
 
+  private static JsonNode restoreNode(JsonNode submitted, @Nullable JsonNode stored, @Nullable String fieldName,
+      boolean parentSensitive) {
+    return restoreNode(submitted, stored, fieldName, parentSensitive, false);
+  }
+
+  private static JsonNode restoreNode(JsonNode submitted, @Nullable JsonNode stored, @Nullable String fieldName,
+      boolean parentSensitive, boolean tableRoot) {
+    if (submitted instanceof ExpressionNode) {
+      if (!expressionContainsMarker(submitted.textValue())) {
+        return submitted;
+      }
+      if (stored != null && stored.isTextual() && submitted.textValue().equals(redactExpression(stored.textValue()))) {
+        return stored;
+      }
+      throw unresolvedMarker();
+    }
+    boolean sensitive = parentSensitive || isSensitiveKey(fieldName);
+    if (submitted.isObject()) {
+      validateObjectSecurityIdentity((ObjectNode) submitted, stored, fieldName, sensitive);
+      ObjectNode copy = (ObjectNode) submitted.deepCopy();
+      for (Map.Entry<String, JsonNode> field : copy.properties()) {
+        JsonNode storedChild = stored != null && stored.isObject() ? stored.get(field.getKey()) : null;
+        String key = field.getKey();
+        JsonNode value = field.getValue();
+        if (tableRoot && TableConfig.TIER_CONFIGS_LIST_KEY.equals(key) && value.isArray()) {
+          copy.set(key, restoreArray((ArrayNode) value, storedChild, key, sensitive, true));
+        } else {
+          copy.set(key, restoreNode(value, storedChild, key, sensitive));
+        }
+      }
+      return copy;
+    }
+    if (submitted.isArray()) {
+      return restoreArray((ArrayNode) submitted, stored, fieldName, sensitive, false);
+    }
+    if (sensitive && submitted.isTextual() && REDACTION_MARKER.equals(submitted.textValue())) {
+      if (stored == null || stored.isContainerNode()) {
+        throw unresolvedMarker();
+      }
+      return stored.deepCopy();
+    }
+    if (!submitted.isTextual()) {
+      return submitted.deepCopy();
+    }
+
+    String submittedValue = submitted.textValue();
+    String storedValue = stored != null && stored.isTextual() ? stored.textValue() : null;
+    if (isMaskedPlaceholder(submittedValue)) {
+      // Only the stored placeholder for the same variable can supply the masked default.
+      if (storedValue == null || !isPlaceholder(storedValue)
+          || !placeholderKey(storedValue).equals(placeholderKey(submittedValue))
+          || !redactText(fieldName, storedValue, sensitive).equals(submittedValue)) {
+        throw unresolvedMarker();
+      }
+      return JsonUtils.objectToJsonNode(storedValue);
+    }
+    if (isPlaceholder(submittedValue)) {
+      return submitted.deepCopy();
+    }
+    if (sensitive) {
+      if (submittedValue.contains(REDACTION_MARKER)) {
+        throw unresolvedMarker();
+      }
+      return submitted.deepCopy();
+    }
+
+    if (storedValue != null) {
+      String redactedStoredValue = redactText(fieldName, storedValue, false);
+      if (!storedValue.equals(redactedStoredValue) && submittedValue.equals(redactedStoredValue)) {
+        return JsonUtils.objectToJsonNode(storedValue);
+      }
+    }
+    if (containsCredentialMarker(submittedValue)) {
+      if (storedValue == null) {
+        throw unresolvedMarker();
+      }
+      return JsonUtils.objectToJsonNode(restoreStructuredCredentials(submittedValue, storedValue));
+    }
+    return submitted.deepCopy();
+  }
+
+  private static void validateStandalonePropertyMaps(JsonNode submitted, @Nullable JsonNode stored,
+      @Nullable String fieldName, boolean parentSensitive) {
+    if (stored == null || !submitted.isObject() || !stored.isObject()) {
+      // Arrays have their own credential binding in restoreArray.
+      return;
+    }
+    if (isFlatPropertyMap(submitted) || isFlatPropertyMap(stored)) {
+      if (containsRestorableMarker(submitted, fieldName, parentSensitive)
+          && !redactNode(submitted, fieldName, parentSensitive)
+              .equals(redactNode(stored, fieldName, parentSensitive))) {
+        throw unresolvedMarker();
+      }
+      return;
+    }
+    boolean sensitive = parentSensitive || isSensitiveKey(fieldName);
+    for (Map.Entry<String, JsonNode> field : submitted.properties()) {
+      validateStandalonePropertyMaps(field.getValue(), stored.get(field.getKey()), field.getKey(), sensitive);
+    }
+  }
+
+  private static boolean isFlatPropertyMap(JsonNode object) {
+    return object.properties().stream()
+        .allMatch(field -> field.getValue().isTextual() || field.getValue().isNull());
+  }
+
+  private static JsonNode restoreArray(ArrayNode submitted, @Nullable JsonNode stored, @Nullable String fieldName,
+      boolean sensitive, boolean tierConfigs) {
+    ArrayNode previous = stored != null && stored.isArray() ? (ArrayNode) stored : JsonUtils.newArrayNode();
+    ArrayNode redactedPrevious = (ArrayNode) redactNode(previous, fieldName, sensitive);
+    ArrayNode restored = JsonUtils.newArrayNode();
+    if (submitted.equals(redactedPrevious)) {
+      // Preserve duplicates by position only when the whole array is unchanged.
+      for (int i = 0; i < submitted.size(); i++) {
+        restored.add(restoreNode(submitted.get(i), previous.get(i), fieldName, sensitive));
+      }
+      return restored;
+    }
+    if (tierConfigs) {
+      for (int i = 0; i < redactedPrevious.size(); i++) {
+        redactedPrevious.set(i, tierCredentialBinding(redactedPrevious.get(i)));
+      }
+    }
+    boolean[] usedStoredElements = new boolean[previous.size()];
+    for (JsonNode submittedElement : submitted) {
+      if (!containsRestorableMarker(submittedElement, fieldName, sensitive)) {
+        restored.add(restoreNode(submittedElement, null, fieldName, sensitive));
+        continue;
+      }
+      JsonNode credentialBinding = tierConfigs ? tierCredentialBinding(submittedElement) : submittedElement;
+      int match = findExactStoredArrayElement(credentialBinding, redactedPrevious, usedStoredElements);
+      if (match < 0) {
+        throw unresolvedMarker();
+      }
+      usedStoredElements[match] = true;
+      restored.add(restoreNode(submittedElement, previous.get(match), fieldName, sensitive));
+    }
+    return restored;
+  }
+
+  private static JsonNode tierCredentialBinding(JsonNode tier) {
+    // Segment age controls when segments move. Keep every other field in the comparison, including backend options.
+    JsonNode age = tier.get("segmentAge");
+    if (age == null || containsRestorableMarker(age, "segmentAge", false)) {
+      return tier;
+    }
+    ObjectNode binding = tier.deepCopy();
+    binding.remove("segmentAge");
+    return binding;
+  }
+
+  private static int findExactStoredArrayElement(JsonNode submittedElement, JsonNode redactedStored,
+      boolean[] usedStoredElements) {
+    int candidate = -1;
+    for (int i = 0; i < redactedStored.size(); i++) {
+      if (!usedStoredElements[i] && submittedElement.equals(redactedStored.get(i))) {
+        if (candidate >= 0) {
+          return -1;
+        }
+        candidate = i;
+      }
+    }
+    return candidate;
+  }
+
+  private static void validateObjectSecurityIdentity(ObjectNode submitted, @Nullable JsonNode stored,
+      @Nullable String fieldName, boolean parentSensitive) {
+    if (stored == null || !stored.isObject()
+        || !containsRestorableMarker(submitted, fieldName, parentSensitive)) {
+      return;
+    }
+    ObjectNode redactedStored = (ObjectNode) redactNode(stored, fieldName, parentSensitive);
+    rejectNormalizedKeyAliases(submitted);
+    Map<String, String> submittedIdentity = new HashMap<>();
+    collectObjectSecurityIdentity(submitted, "", fieldName, parentSensitive, submittedIdentity);
+    Map<String, String> storedIdentity = new HashMap<>();
+    collectObjectSecurityIdentity(redactedStored, "", fieldName, parentSensitive, storedIdentity);
+    if (!submittedIdentity.equals(storedIdentity)) {
+      throw unresolvedMarker();
+    }
+    validateCredentialPairs(submitted, redactedStored);
+    validateCredentialEndpointBindings(submitted, redactedStored);
+  }
+
+  private static void rejectNormalizedKeyAliases(JsonNode node) {
+    if (node.isObject()) {
+      Map<String, String> normalizedToRaw = new HashMap<>();
+      for (Map.Entry<String, JsonNode> field : node.properties()) {
+        if (field.getValue() instanceof ExpressionNode) {
+          continue;
+        }
+        String normalized = normalizeKey(field.getKey());
+        String previous = normalizedToRaw.putIfAbsent(normalized, field.getKey());
+        if (previous != null && !previous.equals(field.getKey())) {
+          throw unresolvedMarker();
+        }
+        rejectNormalizedKeyAliases(field.getValue());
+      }
+    } else if (node.isArray()) {
+      for (JsonNode element : node) {
+        rejectNormalizedKeyAliases(element);
+      }
+    }
+  }
+
+  private static void collectObjectSecurityIdentity(JsonNode node, String path, @Nullable String fieldName,
+      boolean parentSensitive, Map<String, String> identity) {
+    if (node.isObject()) {
+      for (Map.Entry<String, JsonNode> field : node.properties()) {
+        String childPath = path.isEmpty() ? field.getKey() : path + "." + field.getKey();
+        JsonNode value = field.getValue();
+        if (isObjectOwnerIdentityField(field.getKey()) && value.isValueNode()
+            && !containsRestorableMarker(value, field.getKey(), parentSensitive)) {
+          identity.put(childPath, value.toString());
+        }
+        collectObjectSecurityIdentity(value, childPath, field.getKey(), parentSensitive, identity);
+      }
+      return;
+    }
+    // Array elements are matched and validated independently by restoreArray.
+  }
+
+  private static boolean isObjectOwnerIdentityField(@Nullable String fieldName) {
+    if (fieldName == null) {
+      return false;
+    }
+    String normalized = normalizeKey(fieldName);
+    return normalized.equals("user") || normalized.equals("username") || normalized.equals("principal")
+        || normalized.equals("accountname")
+        || normalized.endsWith("brokerlist") || normalized.endsWith("bootstrapservers")
+        || isExecutableClassSelectorKey(normalized)
+        || normalized.endsWith("clientemail");
+  }
+
+  private static boolean isExecutableClassSelectorKey(String normalizedKey) {
+    return normalizedKey.equals("class") || normalizedKey.endsWith("interceptorclasses")
+        || normalizedKey.endsWith("metricreporters") || normalizedKey.endsWith("partitionassignmentstrategy")
+        || normalizedKey.endsWith("deserializer") || normalizedKey.endsWith("serializer")
+        || normalizedKey.endsWith("partitionerclass") || normalizedKey.endsWith("oauthprovidertype")
+        || normalizedKey.contains("fsazureaccountoauthprovidertype")
+        || normalizedKey.endsWith("securityproviders")
+        || normalizedKey.endsWith("classname")
+        || normalizedKey.endsWith("factoryclass") || normalizedKey.endsWith("providerclass")
+        || normalizedKey.endsWith("decoderclass") || normalizedKey.endsWith("callbackhandlerclass")
+        || normalizedKey.endsWith("loginmoduleclass") || normalizedKey.endsWith("loginclass")
+        || normalizedKey.endsWith("credentialsprovider")
+        || normalizedKey.endsWith("credentialprovider");
+  }
+
+  private static void validateCredentialPairs(ObjectNode submitted, ObjectNode redactedStored) {
+    Map<String, JsonNode> submittedFields = normalizedFields(submitted);
+    Map<String, JsonNode> storedFields = normalizedFields(redactedStored);
+    validateCredentialPair(submittedFields, storedFields,
+        List.of("accesskey", "accesskeyid", "awsaccesskeyid"), List.of("secretkey", "secretaccesskey"));
+    validateCredentialPair(submittedFields, storedFields,
+        List.of("clientid", "applicationid"), List.of("clientsecret"));
+    validateCredentialPair(submittedFields, storedFields,
+        List.of("sharedaccesskeyname", "sharedaccesspolicyname"), List.of("sharedaccesskey"));
+    validateCredentialPair(submittedFields, storedFields,
+        List.of("username", "user", "principal", "accountname"),
+        List.of("passwords", "password", "passwd", "pwd", "passphrases", "passphrase"));
+    for (Map.Entry<String, JsonNode> field : submitted.properties()) {
+      JsonNode storedChild = redactedStored.get(field.getKey());
+      if (field.getValue().isObject() && storedChild != null && storedChild.isObject()) {
+        validateCredentialPairs((ObjectNode) field.getValue(), (ObjectNode) storedChild);
+      }
+    }
+  }
+
+  private static void validateCredentialEndpointBindings(ObjectNode submitted, ObjectNode redactedStored) {
+    Map<String, String> submittedEndpoints = collectEndpointBindings(submitted);
+    Map<String, String> storedEndpoints = collectEndpointBindings(redactedStored);
+    for (Map.Entry<String, JsonNode> field : submitted.properties()) {
+      String normalizedKey = normalizeKey(field.getKey());
+      String credentialSuffix = sensitiveBindingSuffix(normalizedKey);
+      if (credentialSuffix == null || !containsRestorableMarker(field.getValue(), field.getKey(), false)) {
+        continue;
+      }
+      String prefix = normalizedKey.substring(0, normalizedKey.length() - credentialSuffix.length());
+      if (!endpointBindingsForPrefix(submittedEndpoints, prefix)
+          .equals(endpointBindingsForPrefix(storedEndpoints, prefix))) {
+        throw unresolvedMarker();
+      }
+    }
+  }
+
+  private static Map<String, String> collectEndpointBindings(ObjectNode node) {
+    Map<String, String> endpoints = new HashMap<>();
+    for (Map.Entry<String, JsonNode> field : node.properties()) {
+      String normalizedKey = normalizeKey(field.getKey());
+      String endpointSuffix = endpointBindingSuffix(normalizedKey);
+      JsonNode value = field.getValue();
+      if (endpointSuffix != null && value.isValueNode()
+          && !containsRestorableMarker(value, field.getKey(), false)) {
+        String prefix = normalizedKey.substring(0, normalizedKey.length() - endpointSuffix.length());
+        endpoints.put(prefix + ':' + normalizedKey, value.toString());
+      }
+    }
+    return endpoints;
+  }
+
+  private static Map<String, String> endpointBindingsForPrefix(Map<String, String> bindings, String prefix) {
+    Map<String, String> result = new HashMap<>();
+    String mapPrefix = prefix + ':';
+    for (Map.Entry<String, String> binding : bindings.entrySet()) {
+      if (binding.getKey().startsWith(mapPrefix)) {
+        result.put(binding.getKey(), binding.getValue());
+      }
+    }
+    return result;
+  }
+
+  @Nullable
+  private static String endpointBindingSuffix(String normalizedKey) {
+    return matchingSuffix(normalizedKey,
+        List.of("bootstrapservers", "serviceurl", "baseurl", "endpoint", "server", "host", "url", "uri"));
+  }
+
+  @Nullable
+  private static String sensitiveBindingSuffix(String normalizedKey) {
+    return matchingSuffix(normalizedKey, List.of(
+        "secretaccesskey", "sharedaccesskey", "accesskeyid", "accesskey", "secretkey", "privatekey",
+        "accountkey", "storagekey", "clientkey", "hmackey", "encryptionkey", "signingkey", "apikey",
+        "passphrases", "passphrase", "passwords", "password", "credentials", "credential", "secrets",
+        "secret", "tokens", "token", "passwd", "pwd", "signature", "authorization", "authheader", "auth"));
+  }
+
+  private static Map<String, JsonNode> normalizedFields(ObjectNode node) {
+    Map<String, JsonNode> fields = new HashMap<>();
+    for (Map.Entry<String, JsonNode> field : node.properties()) {
+      fields.put(normalizeKey(field.getKey()), field.getValue());
+    }
+    return fields;
+  }
+
+  private static void validateCredentialPair(Map<String, JsonNode> submitted, Map<String, JsonNode> stored,
+      List<String> identityKeys, List<String> secretKeys) {
+    for (Map.Entry<String, JsonNode> secret : submitted.entrySet()) {
+      String secretSuffix = matchingSuffix(secret.getKey(), secretKeys);
+      if (secretSuffix == null || !containsRestorableMarker(secret.getValue(), null, true)) {
+        continue;
+      }
+      String prefix = secret.getKey().substring(0, secret.getKey().length() - secretSuffix.length());
+      JsonNode submittedIdentity = firstFieldWithPrefix(submitted, identityKeys, prefix);
+      JsonNode storedIdentity = firstFieldWithPrefix(stored, identityKeys, prefix);
+      if (!Objects.equals(submittedIdentity, storedIdentity)) {
+        throw unresolvedMarker();
+      }
+    }
+  }
+
+  @Nullable
+  private static JsonNode firstFieldWithPrefix(Map<String, JsonNode> fields, List<String> keys, String prefix) {
+    for (Map.Entry<String, JsonNode> field : fields.entrySet()) {
+      String suffix = matchingSuffix(field.getKey(), keys);
+      if (suffix != null && field.getKey().substring(0, field.getKey().length() - suffix.length()).equals(prefix)) {
+        return field.getValue();
+      }
+    }
+    return null;
+  }
+
+  @Nullable
+  private static String matchingSuffix(String normalizedKey, List<String> suffixes) {
+    for (String suffix : suffixes) {
+      if (normalizedKey.equals(suffix) || normalizedKey.endsWith(suffix)) {
+        return suffix;
+      }
+    }
+    return null;
+  }
+
   private static boolean containsRestorableMarker(JsonNode node, @Nullable String fieldName,
       boolean parentSensitive) {
     if (node instanceof ExpressionNode) {
@@ -468,10 +934,16 @@ public final class TableConfigRedactionUtils {
     return sensitive || containsCredentialMarker(value);
   }
 
-  /// A submitted config still contains a marker in a credential-bearing position.
+  private static UnresolvedCredentialException unresolvedMarker() {
+    return new UnresolvedCredentialException();
+  }
+
+  /// A submitted redaction marker could not be bound to its original credential. The message is safe to return
+  /// to the caller because it contains only fixed guidance.
   public static final class UnresolvedCredentialException extends IllegalArgumentException {
     private UnresolvedCredentialException() {
-      super("The table config contains a redacted credential. Supply the credential or an unresolved reference.");
+      super("Unable to retain a redacted credential. Fetch a fresh versioned configuration and leave the affected "
+          + "entry unchanged, or supply the credential again.");
     }
   }
 
@@ -487,7 +959,8 @@ public final class TableConfigRedactionUtils {
   }
 
   /// Redacts the default segment of a `${VAR:default}` placeholder: wholesale under a credential-bearing key, and by
-  /// the structured-text policy elsewhere so a URI or assignment default still hides its credentials.
+  /// the structured-text policy elsewhere so a URI or assignment default still hides its credentials. The variable
+  /// name is preserved because the restore path matches on it.
   private static String redactPlaceholder(String placeholder, boolean sensitive) {
     int defaultStart = placeholderDefaultStart(placeholder);
     if (defaultStart < 0 || defaultStart == placeholder.length() - 1) {
@@ -504,7 +977,13 @@ public final class TableConfigRedactionUtils {
     return separator < 0 ? -1 : separator + 1;
   }
 
-  /// Returns whether a placeholder's default carries [#REDACTION_MARKER].
+  private static String placeholderKey(String placeholder) {
+    int separator = placeholder.indexOf(':', 2);
+    return placeholder.substring(2, separator < 0 ? placeholder.length() - 1 : separator);
+  }
+
+  /// Returns whether a placeholder's default carries [#REDACTION_MARKER], meaning [#redactPlaceholder] produced it
+  /// and only the stored config can restore the default.
   private static boolean isMaskedPlaceholder(String value) {
     if (!isPlaceholder(value)) {
       return false;
@@ -589,6 +1068,11 @@ public final class TableConfigRedactionUtils {
     } catch (IllegalArgumentException e) {
       return null;
     }
+  }
+
+  private static String normalizeQueryKey(String key) {
+    String decoded = decodeQueryKey(key);
+    return normalizeKey(decoded != null ? decoded : key);
   }
 
   private static String normalizeKey(String key) {
@@ -750,6 +1234,238 @@ public final class TableConfigRedactionUtils {
       }
     }
     return false;
+  }
+
+  private static String restoreStructuredCredentials(String submitted, String stored) {
+    JsonNode submittedJson = tryParseStructuredJson(submitted);
+    JsonNode storedJson = tryParseStructuredJson(stored);
+    if (submittedJson != null || storedJson != null) {
+      if (submittedJson == null || storedJson == null || submittedJson.isObject() != storedJson.isObject()) {
+        throw unresolvedMarker();
+      }
+      return restoreNode(submittedJson, storedJson, null, false).toString();
+    }
+    String redactedStored = redactStructuredCredentials(stored);
+    if (!structuredSecurityIdentity(submitted).equals(structuredSecurityIdentity(redactedStored))) {
+      throw unresolvedMarker();
+    }
+    validateStructuredCredentialPairs(submitted, redactedStored);
+    String restoredUris = restoreUriCredentials(submitted, stored);
+    return restoreCredentialAssignments(restoredUris, stored);
+  }
+
+  private static String structuredSecurityIdentity(String value) {
+    StringBuilder identity = new StringBuilder();
+    Matcher moduleMatcher = JAAS_MODULE_PATTERN.matcher(value);
+    while (moduleMatcher.find()) {
+      identity.append("module:").append(moduleMatcher.group(1)).append(';');
+    }
+    Matcher assignmentMatcher = CREDENTIAL_ASSIGNMENT_PATTERN.matcher(value);
+    while (assignmentMatcher.find()) {
+      String key = assignmentMatcher.group(2);
+      if (!isSecurityIdentityAssignmentKey(key)) {
+        continue;
+      }
+      String assignmentValue = unquote(assignmentMatcher.group(3));
+      identity.append(normalizeKey(key)).append(':').append(assignmentValue).append(';');
+    }
+    return identity.toString();
+  }
+
+  private static boolean isSecurityIdentityAssignmentKey(String key) {
+    String normalized = normalizeKey(key);
+    return normalized.equals("user") || normalized.equals("username") || normalized.equals("principal")
+        || normalized.equals("accountname") || normalized.endsWith("clientid") || normalized.endsWith("applicationid")
+        || normalized.endsWith("accesskeyid") || normalized.endsWith("sharedaccesskeyname")
+        || normalized.endsWith("sharedaccesspolicyname") || normalized.endsWith("accesskeyname")
+        || normalized.endsWith("endpoint") || normalized.endsWith("host") || normalized.endsWith("server")
+        || normalized.endsWith("url") || normalized.endsWith("uri")
+        || isExecutableClassSelectorKey(normalized);
+  }
+
+  private static void validateStructuredCredentialPairs(String submitted, String redactedStored) {
+    Map<String, List<String>> submittedValues = collectAssignmentValues(submitted);
+    Map<String, List<String>> storedValues = collectAssignmentValues(redactedStored);
+    validateStructuredCredentialPair(submittedValues, storedValues,
+        List.of("username", "user", "principal", "accountname"),
+        List.of("passwords", "password", "passwd", "pwd", "passphrases", "passphrase"));
+  }
+
+  private static Map<String, List<String>> collectAssignmentValues(String value) {
+    Map<String, List<String>> result = new HashMap<>();
+    List<UriSpan> uriSpans = findUriSpans(value);
+    int offset = 0;
+    for (UriSpan span : uriSpans) {
+      collectAllAssignmentValues(value.substring(offset, span._start), result);
+      offset = span._end;
+    }
+    collectAllAssignmentValues(value.substring(offset), result);
+    return result;
+  }
+
+  private static void collectAllAssignmentValues(String segment, Map<String, List<String>> values) {
+    Matcher matcher = CREDENTIAL_ASSIGNMENT_PATTERN.matcher(segment);
+    while (matcher.find()) {
+      values.computeIfAbsent(normalizeKey(matcher.group(2)), ignored -> new ArrayList<>())
+          .add(unquote(matcher.group(3)));
+    }
+  }
+
+  private static void validateStructuredCredentialPair(Map<String, List<String>> submitted,
+      Map<String, List<String>> stored, List<String> identityKeys, List<String> secretKeys) {
+    for (Map.Entry<String, List<String>> secret : submitted.entrySet()) {
+      String secretSuffix = matchingSuffix(secret.getKey(), secretKeys);
+      if (secretSuffix == null || secret.getValue().stream().noneMatch(TableConfigRedactionUtils::markerValue)) {
+        continue;
+      }
+      String prefix = secret.getKey().substring(0, secret.getKey().length() - secretSuffix.length());
+      if (!Objects.equals(uniqueAssignmentIdentity(submitted, identityKeys, prefix),
+          uniqueAssignmentIdentity(stored, identityKeys, prefix))) {
+        throw unresolvedMarker();
+      }
+    }
+  }
+
+  private static boolean markerValue(String value) {
+    return !isPlaceholder(value) && value.contains(REDACTION_MARKER);
+  }
+
+  @Nullable
+  private static String uniqueAssignmentIdentity(Map<String, List<String>> values, List<String> keys,
+      String prefix) {
+    String identity = null;
+    for (Map.Entry<String, List<String>> field : values.entrySet()) {
+      String suffix = matchingSuffix(field.getKey(), keys);
+      if (suffix == null
+          || !field.getKey().substring(0, field.getKey().length() - suffix.length()).equals(prefix)) {
+        continue;
+      }
+      for (String value : field.getValue()) {
+        if (identity != null && !identity.equals(value)) {
+          throw unresolvedMarker();
+        }
+        identity = value;
+      }
+    }
+    return identity;
+  }
+
+  private static String restoreUriCredentials(String submitted, String stored) {
+    List<UriSpan> submittedSpans = findUriSpans(submitted);
+    List<UriSpan> storedSpans = findUriSpans(stored);
+    boolean[] usedStoredUris = new boolean[storedSpans.size()];
+    StringBuilder result = new StringBuilder(submitted.length());
+    int offset = 0;
+    for (UriSpan submittedSpan : submittedSpans) {
+      String submittedUri = submitted.substring(submittedSpan._start, submittedSpan._end);
+      result.append(submitted, offset, submittedSpan._start);
+      if (!uriContainsCredentialMarker(submittedUri)) {
+        result.append(submittedUri);
+      } else {
+        int match = findStoredUri(submittedUri, stored, storedSpans, usedStoredUris);
+        if (match < 0) {
+          throw unresolvedMarker();
+        }
+        UriSpan storedSpan = storedSpans.get(match);
+        String storedUri = stored.substring(storedSpan._start, storedSpan._end);
+        result.append(restoreUri(submittedUri, storedUri));
+        usedStoredUris[match] = true;
+      }
+      offset = submittedSpan._end;
+    }
+    result.append(submitted, offset, submitted.length());
+    return result.toString();
+  }
+
+  private static int findStoredUri(String submittedUri, String stored, List<UriSpan> storedSpans,
+      boolean[] usedStoredUris) {
+    int match = -1;
+    for (int i = 0; i < storedSpans.size(); i++) {
+      if (usedStoredUris[i]) {
+        continue;
+      }
+      UriSpan span = storedSpans.get(i);
+      String candidate = stored.substring(span._start, span._end);
+      if (submittedUri.equals(redactUri(candidate))) {
+        if (match >= 0) {
+          return -1;
+        }
+        match = i;
+      }
+    }
+    return match;
+  }
+
+  private static String restoreCredentialAssignments(String submitted, String stored) {
+    Map<String, List<String>> storedValues = collectCredentialAssignmentValues(stored);
+    List<UriSpan> uriSpans = findUriSpans(submitted);
+    StringBuilder result = new StringBuilder(submitted.length());
+    int offset = 0;
+    for (UriSpan span : uriSpans) {
+      result.append(restoreCredentialAssignmentsInSegment(submitted.substring(offset, span._start), storedValues));
+      result.append(submitted, span._start, span._end);
+      offset = span._end;
+    }
+    result.append(restoreCredentialAssignmentsInSegment(submitted.substring(offset), storedValues));
+    return result.toString();
+  }
+
+  private static Map<String, List<String>> collectCredentialAssignmentValues(String value) {
+    Map<String, List<String>> result = new HashMap<>();
+    List<UriSpan> uriSpans = findUriSpans(value);
+    int offset = 0;
+    for (UriSpan span : uriSpans) {
+      collectCredentialAssignmentValuesFromSegment(value.substring(offset, span._start), result);
+      offset = span._end;
+    }
+    collectCredentialAssignmentValuesFromSegment(value.substring(offset), result);
+    return result;
+  }
+
+  private static void collectCredentialAssignmentValuesFromSegment(String segment,
+      Map<String, List<String>> values) {
+    Matcher matcher = CREDENTIAL_ASSIGNMENT_PATTERN.matcher(segment);
+    while (matcher.find()) {
+      if (isSensitiveKey(matcher.group(2))) {
+        values.computeIfAbsent(normalizeKey(matcher.group(2)), ignored -> new ArrayList<>()).add(matcher.group(3));
+      }
+    }
+  }
+
+  private static String restoreCredentialAssignmentsInSegment(String segment,
+      Map<String, List<String>> storedValues) {
+    Matcher matcher = CREDENTIAL_ASSIGNMENT_PATTERN.matcher(segment);
+    StringBuffer result = new StringBuffer();
+    while (matcher.find()) {
+      if (!isSensitiveKey(matcher.group(2))) {
+        continue;
+      }
+      String submittedValue = unquote(matcher.group(3));
+      if (isPlaceholder(submittedValue)) {
+        continue;
+      }
+      if (REDACTION_MARKER.equals(submittedValue)) {
+        String storedValue = uniqueStoredValue(storedValues.get(normalizeKey(matcher.group(2))));
+        matcher.appendReplacement(result, Matcher.quoteReplacement(matcher.group(1) + storedValue));
+      } else if (submittedValue.contains(REDACTION_MARKER)) {
+        throw unresolvedMarker();
+      }
+    }
+    matcher.appendTail(result);
+    return result.toString();
+  }
+
+  private static String uniqueStoredValue(@Nullable List<String> storedValues) {
+    if (storedValues == null || storedValues.isEmpty()) {
+      throw unresolvedMarker();
+    }
+    String value = storedValues.get(0);
+    for (int i = 1; i < storedValues.size(); i++) {
+      if (!value.equals(storedValues.get(i))) {
+        throw unresolvedMarker();
+      }
+    }
+    return value;
   }
 
   private static String unquote(String value) {
@@ -933,6 +1649,15 @@ public final class TableConfigRedactionUtils {
     return parts.rebuild(redactUserInfo(parts._userInfo), redactQuery(parts._query), redactFragment(parts._fragment));
   }
 
+  private static String restoreUri(String submitted, String stored) {
+    UriParts submittedParts = new UriParts(submitted);
+    UriParts storedParts = new UriParts(stored);
+    String userInfo = restoreUserInfo(submittedParts._userInfo, storedParts._userInfo);
+    String query = restoreQuery(submittedParts._query, storedParts._query);
+    String fragment = restoreFragment(submittedParts._fragment, storedParts._fragment);
+    return submittedParts.rebuild(userInfo, query, fragment);
+  }
+
   private static boolean uriContainsCredentialMarker(String uri) {
     UriParts parts = new UriParts(uri);
     if (parts._userInfo != null) {
@@ -948,7 +1673,16 @@ public final class TableConfigRedactionUtils {
 
   private static String redactFragment(String fragment) {
     String parameters = parameterLikeFragment(fragment);
-    return parameters != null ? redactQueryParameters(parameters) : fragment;
+    return parameters != null ? transformQuery(parameters, null) : fragment;
+  }
+
+  private static String restoreFragment(String submitted, String stored) {
+    String submittedParameters = parameterLikeFragment(submitted);
+    if (submittedParameters == null || !queryContainsCredentialMarker(submittedParameters)) {
+      return submitted;
+    }
+    String storedParameters = parameterLikeFragment(stored);
+    return transformQuery(submittedParameters, collectQueryValues(storedParameters));
   }
 
   @Nullable
@@ -972,14 +1706,49 @@ public final class TableConfigRedactionUtils {
   }
 
   @Nullable
+  private static String restoreUserInfo(@Nullable String submitted, @Nullable String stored) {
+    if (submitted == null || !submitted.contains(REDACTION_MARKER)) {
+      return submitted;
+    }
+    if (stored == null) {
+      throw unresolvedMarker();
+    }
+    List<String> submittedParts = splitOutsidePlaceholders(submitted, ':');
+    List<String> storedParts = splitOutsidePlaceholders(stored, ':');
+    if (submittedParts.size() != storedParts.size()) {
+      throw unresolvedMarker();
+    }
+    for (int i = 0; i < submittedParts.size(); i++) {
+      String part = submittedParts.get(i);
+      if (isPlaceholder(part)) {
+        continue;
+      } else if (REDACTION_MARKER.equals(part)) {
+        submittedParts.set(i, storedParts.get(i));
+      } else if (part.contains(REDACTION_MARKER)) {
+        throw unresolvedMarker();
+      }
+    }
+    return String.join(":", submittedParts);
+  }
+
+  @Nullable
   private static String redactQuery(@Nullable String query) {
     if (query == null || query.length() <= 1) {
       return query;
     }
-    return redactQueryParameters(query);
+    return transformQuery(query, null);
   }
 
-  private static String redactQueryParameters(String query) {
+  @Nullable
+  private static String restoreQuery(@Nullable String submitted, @Nullable String stored) {
+    if (submitted == null || !submitted.contains(REDACTION_MARKER)) {
+      return submitted;
+    }
+    Map<String, List<String>> storedValues = collectQueryValues(stored);
+    return transformQuery(submitted, storedValues);
+  }
+
+  private static String transformQuery(String query, @Nullable Map<String, List<String>> storedValues) {
     StringBuilder result = new StringBuilder(query.length());
     int start = 0;
     int placeholderDepth = 0;
@@ -1002,7 +1771,7 @@ public final class TableConfigRedactionUtils {
           continue;
         }
       }
-      result.append(redactQueryParameter(query.substring(start, i)));
+      result.append(transformQueryParameter(query.substring(start, i), storedValues));
       if (i < query.length()) {
         result.append(query.charAt(i));
       }
@@ -1011,7 +1780,8 @@ public final class TableConfigRedactionUtils {
     return result.toString();
   }
 
-  private static String redactQueryParameter(String parameter) {
+  private static String transformQueryParameter(String parameter,
+      @Nullable Map<String, List<String>> storedValues) {
     int equalsIndex = parameter.indexOf('=');
     if (equalsIndex < 0) {
       return parameter;
@@ -1020,9 +1790,28 @@ public final class TableConfigRedactionUtils {
     String keyPrefix = parameter.substring(0, equalsIndex + 1);
     String value = parameter.substring(equalsIndex + 1);
     if (isSensitiveQueryKey(key)) {
-      return keyPrefix + (isPlaceholder(value) ? value : REDACTION_MARKER);
+      if (storedValues == null) {
+        return keyPrefix + (isPlaceholder(value) ? value : REDACTION_MARKER);
+      }
+      if (isPlaceholder(value)) {
+        return parameter;
+      }
+      if (REDACTION_MARKER.equals(value)) {
+        return keyPrefix + uniqueStoredValue(storedValues.get(normalizeQueryKey(key)));
+      }
+      if (value.contains(REDACTION_MARKER)) {
+        throw unresolvedMarker();
+      }
+      return parameter;
     }
-    return keyPrefix + redactQueryValue(value);
+    if (storedValues == null) {
+      return keyPrefix + redactQueryValue(value);
+    }
+    if (queryValueContainsCredentialMarker(value)) {
+      String storedValue = uniqueStoredValue(storedValues.get(normalizeQueryKey(key)));
+      return keyPrefix + restoreQueryValue(value, storedValue);
+    }
+    return parameter;
   }
 
   private static String redactQueryValue(String value) {
@@ -1036,6 +1825,18 @@ public final class TableConfigRedactionUtils {
     }
     String redactedDecoded = redactStructuredCredentials(decoded);
     return redactedDecoded.equals(decoded) ? value : encodeQueryValue(redactedDecoded);
+  }
+
+  private static String restoreQueryValue(String submitted, String stored) {
+    if (containsCredentialMarker(submitted)) {
+      return restoreStructuredCredentials(submitted, stored);
+    }
+    String decodedSubmitted = decodeQueryValue(submitted);
+    String decodedStored = decodeQueryValue(stored);
+    if (decodedSubmitted == null || decodedStored == null || !containsCredentialMarker(decodedSubmitted)) {
+      throw unresolvedMarker();
+    }
+    return encodeQueryValue(restoreStructuredCredentials(decodedSubmitted, decodedStored));
   }
 
   private static boolean queryValueContainsCredentialMarker(String value) {
@@ -1066,6 +1867,23 @@ public final class TableConfigRedactionUtils {
 
   private static String stripQueryPrefix(String key) {
     return key.startsWith("?") ? key.substring(1) : key;
+  }
+
+  private static Map<String, List<String>> collectQueryValues(@Nullable String query) {
+    Map<String, List<String>> result = new HashMap<>();
+    if (query == null) {
+      return result;
+    }
+    for (String parameter : splitQuery(query)) {
+      int equalsIndex = parameter.indexOf('=');
+      if (equalsIndex < 0) {
+        continue;
+      }
+      String key = stripQueryPrefix(parameter.substring(0, equalsIndex));
+      result.computeIfAbsent(normalizeQueryKey(key), ignored -> new ArrayList<>())
+          .add(parameter.substring(equalsIndex + 1));
+    }
+    return result;
   }
 
   private static boolean queryContainsCredentialMarker(@Nullable String query) {
