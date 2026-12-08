@@ -172,6 +172,15 @@ public class OfflineTableDataManagerTest {
     doThrow(new RuntimeException("test")).when(partitionManager).takeSnapshot();
     new TestOfflineTableDataManager(() -> true).onUpsertSegmentAdded(0, partitionManager);
     verify(partitionManager).takeSnapshot();
+
+    // Without metadata TTL, a failed removal skips the snapshot, so it doesn't save valid doc ids the removal didn't
+    // finish
+    partitionManager = mockPartitionManager(0);
+    when(partitionManager.getContext().getDeletedKeysTTL()).thenReturn(30.0);
+    doThrow(new RuntimeException("test")).when(partitionManager).removeExpiredPrimaryKeys();
+    new TestOfflineTableDataManager(() -> true).onUpsertSegmentAdded(0, partitionManager);
+    verify(partitionManager).removeExpiredPrimaryKeys();
+    verify(partitionManager, never()).takeSnapshot();
   }
 
   /// Nothing runs once the table is shut down.

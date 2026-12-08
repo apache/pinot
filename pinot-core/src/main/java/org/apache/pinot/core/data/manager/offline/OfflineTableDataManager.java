@@ -126,7 +126,7 @@ public class OfflineTableDataManager extends BaseTableDataManager {
       return;
     }
     try {
-      if (!arePartitionSegmentsLoaded(partitionId) || _shutDown) {
+      if (_shutDown || !arePartitionSegmentsLoaded(partitionId)) {
         return;
       }
       synchronized (_upsertPartitionLocks.computeIfAbsent(partitionId, k -> new Object())) {
