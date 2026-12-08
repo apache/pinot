@@ -45,6 +45,7 @@ import org.apache.pinot.broker.broker.AllowAllAccessControlFactory;
 import org.apache.pinot.broker.queryquota.QueryQuotaManager;
 import org.apache.pinot.broker.routing.manager.BrokerRoutingManager;
 import org.apache.pinot.common.config.provider.TableCache;
+import org.apache.pinot.common.failuredetector.FailureDetector;
 import org.apache.pinot.common.metrics.BrokerMeter;
 import org.apache.pinot.common.metrics.BrokerMetrics;
 import org.apache.pinot.common.request.BrokerRequest;
@@ -78,6 +79,7 @@ import org.apache.pinot.spi.auth.TableAuthorizationResult;
 import org.apache.pinot.spi.auth.TableRowColAccessResult;
 import org.apache.pinot.spi.auth.TableRowColAccessResultImpl;
 import org.apache.pinot.spi.auth.broker.RequesterIdentity;
+import org.apache.pinot.spi.config.table.QueryConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.config.table.TenantConfig;
@@ -118,8 +120,10 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
@@ -673,6 +677,45 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     BrokerResponseNative response = handleRequest(handler,
         "SELECT * FROM myTable WHERE IN_SUBQUERY(created_15min, 'SELECT ID_SET(created_15min) FROM') = 1", null);
     assertSingleException(response, QueryErrorCode.SQL_PARSING, "Failed to parse subquery");
+  }
+
+  @Test
+  public void testGrpcBrokerRejectsGroovyBeforeRouting()
+      throws Exception {
+    String tableName = "myTable_OFFLINE";
+    TableCache tableCache = mock(TableCache.class);
+    TableConfig tableConfig = mock(TableConfig.class);
+    when(tableCache.getActualTableName("myTable")).thenReturn(tableName);
+    when(tableCache.getTableConfig(tableName)).thenReturn(tableConfig);
+    when(tableCache.getSchema("myTable")).thenReturn(
+        new Schema.SchemaBuilder().setSchemaName("myTable").addSingleValueDimension("score", DataType.INT).build());
+    when(tableCache.getColumnNameMap("myTable")).thenReturn(Map.of("score", "score"));
+    when(tableConfig.getQueryConfig()).thenReturn(new QueryConfig(null, false, null, null, null, null));
+    when(tableConfig.getTenantConfig()).thenReturn(new TenantConfig("tier_BROKER", "tier_SERVER", null));
+    BrokerRoutingManager routingManager = mock(BrokerRoutingManager.class);
+    when(routingManager.routingExists(tableName)).thenReturn(true);
+    QueryQuotaManager queryQuotaManager = mock(QueryQuotaManager.class);
+    when(queryQuotaManager.acquire(anyString())).thenReturn(true);
+    when(queryQuotaManager.acquireDatabase(anyString())).thenReturn(true);
+    when(queryQuotaManager.acquireApplication(anyString())).thenReturn(true);
+
+    PinotConfiguration config = new PinotConfiguration();
+    config.setProperty(Broker.DISABLE_GROOVY, false);
+    BrokerMetrics.register(mock(BrokerMetrics.class));
+    BrokerQueryEventListenerFactory.init(config);
+    GrpcBrokerRequestHandler handler =
+        new GrpcBrokerRequestHandler(config, "testBrokerId", new BrokerRequestIdGenerator(), routingManager,
+            new AllowAllAccessControlFactory(), queryQuotaManager, tableCache, mock(FailureDetector.class),
+            ThreadAccountantUtils.getNoOpAccountant(), null);
+    try {
+      BrokerResponseNative response = handleRequest(handler,
+          "SELECT groovy('{\"returnType\":\"INT\",\"isSingleValue\":true}', 'arg0 + 1', score) FROM myTable", null);
+      assertSingleException(response, QueryErrorCode.QUERY_VALIDATION,
+          "Groovy transform functions are disabled for gRPC server queries");
+      verify(routingManager, never()).getRoutingTable(any(), anyLong());
+    } finally {
+      handler.shutDown();
+    }
   }
 
   private static BrokerResponseNative handleRequest(BaseSingleStageBrokerRequestHandler handler, String sql,
@@ -1466,6 +1509,35 @@ public class BaseSingleStageBrokerRequestHandlerTest {
   }
 
   @Test
+  public void testLogicalTableRlsHonorsGrpcGroovyPolicy()
+      throws Exception {
+    String logical = "events";
+    String backing = "faroEvents_OFFLINE";
+    Map<String, List<String>> policies = new HashMap<>();
+    policies.put(logical, List.of("level > 0"));
+    AtomicReference<BrokerRequest> dispatched = new AtomicReference<>();
+    PinotConfiguration config = new PinotConfiguration(Map.of(Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH,
+        true, Broker.DISABLE_GROOVY, false));
+    BaseSingleStageBrokerRequestHandler handler = spy(newRlsHandler(config, policies, dispatched,
+        BrokerResponseNative.empty(),
+        (tableCache, routingManager) -> configureOfflineLogicalTable(tableCache, routingManager, logical, backing),
+        (request, route) -> { }));
+    doReturn(false).when(handler).isGroovySupportedByTransport();
+
+    String sql = "SELECT COUNT(*) FROM events";
+    BrokerResponse accepted = handler.handleRequest(sql);
+    assertTrue(accepted.getExceptions().isEmpty(), accepted.getExceptions().toString());
+    assertEquals(dispatched.get().getPinotQuery().getQueryOptions().get(RlsUtils.LOGICAL_TABLE_RLS_DISABLE_GROOVY_KEY),
+        "true");
+
+    dispatched.set(null);
+    policies.put(backing, List.of("groovy('{\"returnType\":\"INT\",\"isSingleValue\":true}', 'arg0 + 1', level) > 0"));
+    BrokerResponseNative rejected = (BrokerResponseNative) handler.handleRequest(sql);
+    assertSingleException(rejected, QueryErrorCode.QUERY_VALIDATION, "Cannot apply row-level security");
+    assertNull(dispatched.get());
+  }
+
+  @Test
   public void testLogicalTableRejectsChangedBackingTablesWithoutRls()
       throws Exception {
     String logical = "events";
@@ -1642,6 +1714,15 @@ public class BaseSingleStageBrokerRequestHandlerTest {
       Map<String, List<String>> policies, AtomicReference<BrokerRequest> capturedServerRequest,
       BrokerResponseNative serverResponse, BiConsumer<TableCache, BrokerRoutingManager> configureRouting,
       BiConsumer<BrokerRequest, TableRouteInfo> onDispatch) {
+    PinotConfiguration config = new PinotConfiguration(
+        Map.of(Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH, Boolean.toString(enableRls)));
+    return newRlsHandler(config, policies, capturedServerRequest, serverResponse, configureRouting, onDispatch);
+  }
+
+  private static BaseSingleStageBrokerRequestHandler newRlsHandler(PinotConfiguration config,
+      Map<String, List<String>> policies, AtomicReference<BrokerRequest> capturedServerRequest,
+      BrokerResponseNative serverResponse, BiConsumer<TableCache, BrokerRoutingManager> configureRouting,
+      BiConsumer<BrokerRequest, TableRouteInfo> onDispatch) {
     String rawTable = "faroEvents";
     String offlineTable = "faroEvents_OFFLINE";
     Schema schema = new Schema.SchemaBuilder()
@@ -1699,8 +1780,6 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     when(accessControlFactory.create()).thenReturn(accessControl);
 
     BrokerMetrics.register(mock(BrokerMetrics.class));
-    PinotConfiguration config = new PinotConfiguration(
-        Map.of(Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH, Boolean.toString(enableRls)));
     BrokerQueryEventListenerFactory.init(config);
 
     return new BaseSingleStageBrokerRequestHandler(config, "broker1", new BrokerRequestIdGenerator(),
