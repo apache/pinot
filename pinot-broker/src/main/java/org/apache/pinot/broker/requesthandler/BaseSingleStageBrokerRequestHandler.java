@@ -39,12 +39,12 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
+import javax.ws.rs.ForbiddenException;
 import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.Response;
@@ -85,6 +85,7 @@ import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.common.utils.DatabaseUtils;
 import org.apache.pinot.common.utils.config.QueryOptionsUtils;
+import org.apache.pinot.common.utils.helix.InstanceCapability;
 import org.apache.pinot.common.utils.request.QueryFingerprintUtils;
 import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.common.utils.request.RequestUtils.CrossTableFunction;
@@ -99,6 +100,7 @@ import org.apache.pinot.core.query.utils.rewriter.ParentAggregationResultRewrite
 import org.apache.pinot.core.query.utils.rewriter.ResultRewriterFactory;
 import org.apache.pinot.core.routing.ImplicitHybridTableRouteInfo;
 import org.apache.pinot.core.routing.ImplicitHybridTableRouteProvider;
+import org.apache.pinot.core.routing.LogicalTableRouteInfo;
 import org.apache.pinot.core.routing.LogicalTableRouteProvider;
 import org.apache.pinot.core.routing.MultiClusterRoutingContext;
 import org.apache.pinot.core.routing.RoutingManager;
@@ -511,11 +513,12 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
 
     TableRouteProvider routeProvider;
 
-    AtomicBoolean rlsFiltersApplied = new AtomicBoolean(false);
+    Set<String> physicalTableNames = logicalTableConfig != null
+        ? Set.copyOf(logicalTableConfig.getPhysicalTableConfigMap().keySet()) : Set.of();
+    boolean rlsFiltersApplied = false;
     if (logicalTableConfig != null) {
-      Set<String> physicalTableNames = logicalTableConfig.getPhysicalTableConfigMap().keySet();
       AuthorizationResult authorizationResult =
-          hasTableAccess(requesterIdentity, physicalTableNames, requestContext, httpHeaders);
+          hasTableAccess(requesterIdentity, physicalTableNames, requestContext, httpHeaders, TableAccessType.PHYSICAL);
       if (!authorizationResult.hasAccess()) {
         throwAccessDeniedError(requestId, query, requestContext, tableName, authorizationResult);
       }
@@ -535,6 +538,34 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
                 _queryLogger.redactQuery(query, requestContext.getQueryFingerprint()), tableName);
         requestContext.setErrorCode(QueryErrorCode.TOO_MANY_REQUESTS);
         return new BrokerResponseNative(QueryErrorCode.TOO_MANY_REQUESTS, errorMessage);
+      }
+
+      if (_enableRowColumnLevelAuth) {
+        QueryConfig queryConfig = logicalTableConfig.getQueryConfig();
+        boolean disableGroovy =
+            _disableGroovy || (queryConfig != null && Boolean.TRUE.equals(queryConfig.getDisableGroovy()));
+        try {
+          rlsFiltersApplied = applyLogicalTableRlsFilters(accessControl, requesterIdentity, rawTableName,
+              physicalTableNames, serverPinotQuery, disableGroovy);
+        } catch (ForbiddenException e) {
+          throwAccessDeniedError(requestId, query, requestContext, tableName,
+              new BasicAuthorizationResultImpl(false, e.getMessage()));
+        } catch (RuntimeException e) {
+          LOGGER.error("Unable to apply row-level security for request {} on logical table {}.", requestId,
+              rawTableName, e);
+          _brokerMetrics.addMeteredTableValue(rawTableName, BrokerMeter.QUERY_VALIDATION_EXCEPTIONS, 1);
+          requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
+          return new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION,
+              "Cannot apply row-level security for logical table: " + rawTableName);
+        }
+        if (rlsFiltersApplied) {
+          if (compileResult._hasCrossTableFunction) {
+            throwAccessDeniedError(requestId, query, requestContext, tableName,
+                new BasicAuthorizationResultImpl(false, "Cross-table functions are not allowed on logical table "
+                    + rawTableName + " when row-level security filters apply"));
+          }
+          _brokerMetrics.addMeteredTableValue(rawTableName, BrokerMeter.RLS_FILTERS_APPLIED, 1);
+        }
       }
 
       routeProvider = _logicalTableRouteProvider;
@@ -557,8 +588,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
           // The row filters cover the queried table only, while a cross-table function (lookup(), IN_SUBQUERY,
           // IN_PARTITIONED_SUBQUERY) reads rows from somewhere else: IN_PARTITIONED_SUBQUERY runs its subquery on the
           // server outside that WHERE clause and leaked the hidden rows. Reject them all rather than decide each one,
-          // so a new one is covered the day it is added. Physical tables only: the logical-table path above applies
-          // no row filters at all today.
+          // so a new one is covered the day it is added.
           if (compileResult._hasCrossTableFunction) {
             throwAccessDeniedError(requestId, query, requestContext, tableName,
                 new BasicAuthorizationResultImpl(false, "Cross-table functions are not allowed on table "
@@ -573,8 +603,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
           /// pre-MV codebase byte-for-byte.
           Map<String, String> queryOptions =
               serverPinotQuery.getQueryOptions() == null ? new HashMap<>() : serverPinotQuery.getQueryOptions();
-          String combinedFilters =
-              rowFilters.stream().map(filter -> "( " + filter + " )").collect(Collectors.joining(" AND "));
+          String combinedFilters = RlsUtils.combineRowFilters(rowFilters.stream());
           queryOptions.put(RlsUtils.buildRlsFilterKey(rawTableName), combinedFilters);
           serverPinotQuery.setQueryOptions(queryOptions);
           try {
@@ -582,7 +611,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
             // compileRequest() optimized the query before the RLS filter was in its WHERE clause. Optimize it again,
             // as the server optimizes its copy of the RLS filter, so that both copies match the same rows.
             _queryOptimizer.optimize(serverPinotQuery, schema);
-            rlsFiltersApplied.set(true);
+            rlsFiltersApplied = true;
             _brokerMetrics.addMeteredTableValue(rawTableName, BrokerMeter.RLS_FILTERS_APPLIED, 1);
           } catch (Exception e) {
             // Fail closed: the query must not run without its row-level security filter. Do not put the filter or
@@ -639,7 +668,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     /// `rlsFilters-<rawTableName>` query option, so after a swap to the MV it would find no RLS filter for the MV
     /// table, and the user expressions would run on the rows that the RLS filter hides.
     // TODO: Support the MV rewrite under RLS (the MV can lack the columns of the RLS filter)
-    if (_materializedViewHandler != null && !rlsFiltersApplied.get()
+    if (_materializedViewHandler != null && !rlsFiltersApplied
         && QueryOptionsUtils.isMaterializedViewRewriteEnabled(serverPinotQuery.getQueryOptions())) {
       MaterializedViewCompileOutcome outcome = applyMaterializedViewRewriteAtCompile(
           requestId, serverPinotQuery, tableName, rawTableName, schema, _tableCache.isIgnoreCase());
@@ -676,6 +705,14 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       requestContext.setErrorCode(QueryErrorCode.BROKER_RESOURCE_MISSING);
       _brokerMetrics.addMeteredGlobalValue(BrokerMeter.RESOURCE_MISSING_EXCEPTIONS, 1);
       return BrokerResponseNative.NO_TABLE_RESULT;
+    }
+
+    // Routing reads the logical-table config again. Query only backing tables authorized above.
+    if (logicalTableConfig != null
+        && !hasAuthorizedLogicalTableRoutes((LogicalTableRouteInfo) routeInfo, physicalTableNames)) {
+      requestContext.setErrorCode(QueryErrorCode.BROKER_RESOURCE_MISSING);
+      return new BrokerResponseNative(QueryErrorCode.BROKER_RESOURCE_MISSING,
+          "The logical table's backing tables changed while planning the query");
     }
 
     String offlineTableName = routeInfo.getOfflineTableName();
@@ -730,7 +767,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     Map<Expression, Expression> realtimeOverrides =
         realtimeTableName != null ? _tableCache.getExpressionOverrideMap(realtimeTableName) : null;
     // Servers can apply table overrides to the independent row filter even if the broker's WHERE tree differs.
-    if (rlsFiltersApplied.get()
+    if (rlsFiltersApplied
         && (hasCrossTableOverride(offlineOverrides) || hasCrossTableOverride(realtimeOverrides))) {
       throwAccessDeniedError(requestId, query, requestContext, userTableName,
           new BasicAuthorizationResultImpl(false, "Cross-table expression overrides are not allowed with row filters"));
@@ -979,6 +1016,15 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       }
     }
 
+    // Check after routing so a server added during planning cannot be missed by an earlier capability check.
+    InstanceCapability capability = InstanceCapability.SSE_LOGICAL_TABLE_RLS;
+    if (logicalTableConfig != null && rlsFiltersApplied
+        && selectedRoutingManager.getMinServerCapabilityRevision(capability) < capability.revision()) {
+      requestContext.setErrorCode(QueryErrorCode.BROKER_RESOURCE_MISSING);
+      return new BrokerResponseNative(QueryErrorCode.BROKER_RESOURCE_MISSING,
+          "Logical-table row-level security requires compatible servers");
+    }
+
     // Execute the query
     // TODO: Replace ServerStats with ServerRoutingStatsEntry.
     ServerStats serverStats = new ServerStats();
@@ -994,7 +1040,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       BrokerResponseNative viewSplitResponse = tryExecuteMaterializedViewSplit(requestId, query, sqlNodeAndOptions,
           requesterIdentity, requestContext, brokerRequest, serverPinotQuery, schema, materializedViewContext,
           routeInfo, remainingTimeMs, errorMsgs, numPrunedSegmentsTotal, database, tableName, userRawTableName,
-          rlsFiltersApplied.get(), serverStats, selectedRoutingManager, routeProvider, queryWasLogged,
+          rlsFiltersApplied, serverStats, selectedRoutingManager, routeProvider, queryWasLogged,
           requests -> authorizeRewrittenLookups(requests, lookupTableNames, requestId, query,
               requestContext, userTableName, requesterIdentity, httpHeaders, accessControl));
       if (viewSplitResponse != null) {
@@ -1142,7 +1188,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
           BrokerMetrics.getTagForPreferredPool(sqlNodeAndOptions.getOptions()), String.valueOf(pool));
     }
 
-    brokerResponse.setRLSFiltersApplied(rlsFiltersApplied.get());
+    brokerResponse.setRLSFiltersApplied(rlsFiltersApplied);
 
     // Record per-server stats on the SSE BrokerResponse so downstream consumers can read it.
     brokerResponse.setServerStats(serverStats.getServerStats());
@@ -1152,7 +1198,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
         new QueryLogger.QueryLogParams(requestContext, tableName, brokerResponse,
             QueryLogger.QueryLogParams.QueryEngine.SINGLE_STAGE, requesterIdentity, serverStats, workloadName),
         queryWasLogged);
-    if (rlsFiltersApplied.get()) {
+    if (rlsFiltersApplied) {
       RlsResponseUtils.hideTableLayoutStats(brokerResponse);
     }
 
@@ -1493,6 +1539,63 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       failureMessage = "Reason: " + failureMessage;
     }
     throw new WebApplicationException("Permission denied." + failureMessage, Response.Status.FORBIDDEN);
+  }
+
+  /// Sends the logical policy separately so backing-table expression overrides only affect backing policies.
+  private static boolean applyLogicalTableRlsFilters(AccessControl accessControl,
+      @Nullable RequesterIdentity requesterIdentity, String logicalTableName, Set<String> physicalTableNames,
+      PinotQuery serverPinotQuery, boolean disableGroovy) {
+    List<String> logicalFilters = getRowFiltersForLogicalScan(accessControl, requesterIdentity, logicalTableName);
+    Map<String, String> policies = new HashMap<>();
+    if (!logicalFilters.isEmpty()) {
+      policies.put(RlsUtils.LOGICAL_TABLE_RLS_FILTER_KEY,
+          RlsUtils.combineRowFilters(logicalFilters.stream().distinct()));
+    }
+    for (String physicalTableName : physicalTableNames) {
+      List<String> typedFilters = getRowFiltersForLogicalScan(accessControl, requesterIdentity, physicalTableName);
+      String rawTableName = TableNameBuilder.extractRawTableName(physicalTableName);
+      List<String> rawFilters = rawTableName.equals(physicalTableName)
+          ? List.of() : getRowFiltersForLogicalScan(accessControl, requesterIdentity, rawTableName);
+      if (!typedFilters.isEmpty() || !rawFilters.isEmpty()) {
+        String policy =
+            RlsUtils.combineRowFilters(Stream.concat(typedFilters.stream(), rawFilters.stream()).distinct());
+        policies.put(RlsUtils.buildRlsFilterKey(physicalTableName), policy);
+      }
+    }
+    if (policies.isEmpty()) {
+      return false;
+    }
+    // Equivalent policy text uses the same Groovy setting throughout the request. Validate it once, but keep
+    // the key of every table that requires it.
+    for (String policy : new HashSet<>(policies.values())) {
+      validateGroovyScript(RlsFiltersRewriter.compileRowFilter(policy), disableGroovy);
+    }
+    if (disableGroovy) {
+      policies.put(RlsUtils.LOGICAL_TABLE_RLS_DISABLE_GROOVY_KEY, "true");
+    }
+    Map<String, String> queryOptions = serverPinotQuery.getQueryOptions();
+    if (queryOptions == null) {
+      serverPinotQuery.setQueryOptions(policies);
+    } else {
+      queryOptions.putAll(policies);
+    }
+    return true;
+  }
+
+  private static List<String> getRowFiltersForLogicalScan(AccessControl accessControl,
+      @Nullable RequesterIdentity requesterIdentity, String exactTableName) {
+    return accessControl.getRowFiltersForLogicalScan(requesterIdentity, exactTableName)
+        .orElseThrow(() -> new ForbiddenException("Cannot apply all row filters for the logical-table query"));
+  }
+
+  private static boolean hasAuthorizedLogicalTableRoutes(LogicalTableRouteInfo routeInfo,
+      Set<String> physicalTableNames) {
+    List<ImplicitHybridTableRouteInfo> offlineTables = routeInfo.getOfflineTables();
+    List<ImplicitHybridTableRouteInfo> realtimeTables = routeInfo.getRealtimeTables();
+    return (offlineTables == null || offlineTables.stream()
+        .allMatch(table -> physicalTableNames.contains(table.getOfflineTableName())))
+        && (realtimeTables == null || realtimeTables.stream()
+        .allMatch(table -> physicalTableNames.contains(table.getRealtimeTableName())));
   }
 
   private void authorizeLookupTables(Set<String> lookupTableNames, long requestId, String query,

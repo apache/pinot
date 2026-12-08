@@ -81,7 +81,7 @@ public class TextScoreTransformFunction extends BaseTransformFunction {
   @Override
   public void init(List<TransformFunction> arguments, Map<String, ColumnContext> columnContextMap,
       QueryContext queryContext) {
-    if (queryContext.getRowFilter() != null) {
+    if (queryContext.hasRowFilter()) {
       throw new IllegalArgumentException("TEXT_SCORE is not supported when row-level security filters apply");
     }
     super.init(arguments, columnContextMap, queryContext);
