@@ -133,8 +133,8 @@ final class MaterializedViewSourceAuthorization {
   }
 
   private static void authorizeTypedSource(String tableName, HttpHeaders headers, AccessControl accessControl) {
-    if (!accessControl.hasAccess(tableName, AccessType.READ, headers, "/sql")
-        || !accessControl.hasAccess(headers, TargetType.TABLE, tableName, Actions.Table.QUERY)) {
+    AccessControlUtils.validatePermission(tableName, AccessType.READ, headers, "/sql", accessControl);
+    if (!accessControl.hasAccess(headers, TargetType.TABLE, tableName, Actions.Table.QUERY)) {
       throw new ControllerApplicationException(LOGGER, "Permission denied", Response.Status.FORBIDDEN);
     }
   }

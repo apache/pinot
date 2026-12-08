@@ -62,6 +62,7 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -178,6 +179,8 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
     when(resource._pinotHelixResourceManager.getActualTableName("warehouse.orders_OFFLINE", null))
         .thenReturn(typedSource);
     AccessControl accessControl = mock(AccessControl.class, Mockito.CALLS_REAL_METHODS);
+    when(accessControl.hasAccess(anyString(), eq(AccessType.READ), eq(headers), eq("/sql")))
+        .thenAnswer(invocation -> source.equals(invocation.getArgument(0)));
     when(resource._accessControlFactory.create()).thenReturn(accessControl);
     String sql = buildCreateMaterializedViewSql(false).replace("FROM " + SOURCE, "FROM " + writtenSource);
     DdlExecutionRequest request = new DdlExecutionRequest(sql);
@@ -185,7 +188,8 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
     try (QuietValidationMocks ignored = new QuietValidationMocks()) {
       assertEquals(resource.executeDdl(request, true, headers, mockRequest()).getStatus(),
           Response.Status.OK.getStatusCode());
-      verify(accessControl).hasAccess(source, AccessType.READ, headers, "/sql");
+      verify(accessControl, atLeastOnce()).hasAccess(source, AccessType.READ, headers, "/sql");
+      verify(accessControl, never()).hasAccess(typedSource, AccessType.READ, headers, "/sql");
       verify(accessControl).hasAccess(headers, TargetType.TABLE, source, Actions.Table.QUERY);
 
       when(accessControl.hasAccess(headers, TargetType.TABLE, typedSource, Actions.Table.QUERY)).thenReturn(false);
@@ -219,7 +223,8 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
     PinotHelixResourceManager resourceManager = resource._pinotHelixResourceManager;
     String source = "warehouse.Orders";
     String offline = source + "_OFFLINE";
-    String realtime = "warehouse.ORDERS_REALTIME";
+    String realtimeRaw = "warehouse.ORDERS";
+    String realtime = realtimeRaw + "_REALTIME";
     when(resourceManager.getActualTableName("warehouse.orders", null)).thenReturn(source);
     when(resourceManager.getActualTableName("warehouse.orders_OFFLINE", null)).thenReturn(offline);
     when(resourceManager.getActualTableName(source + "_REALTIME", null)).thenReturn(realtime);
@@ -227,20 +232,20 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
     when(resourceManager.getTableConfig(realtime)).thenReturn(mock(TableConfig.class));
     AccessControl accessControl = mock(AccessControl.class, Mockito.CALLS_REAL_METHODS);
     when(resource._accessControlFactory.create()).thenReturn(accessControl);
-    when(accessControl.hasAccess(realtime, AccessType.READ, headers, "/sql")).thenReturn(false);
+    when(accessControl.hasAccess(realtimeRaw, AccessType.READ, headers, "/sql")).thenReturn(false);
 
     MaterializedViewSourceAuthorization.check("SELECT ts FROM warehouse.orders_OFFLINE", null, headers,
         resourceManager, resource._accessControlFactory);
-    verify(accessControl).hasAccess(offline, AccessType.READ, headers, "/sql");
+    verify(accessControl, atLeastOnce()).hasAccess(source, AccessType.READ, headers, "/sql");
     verify(accessControl).hasAccess(headers, TargetType.TABLE, offline, Actions.Table.QUERY);
-    verify(accessControl, never()).hasAccess(realtime, AccessType.READ, headers, "/sql");
+    verify(accessControl, never()).hasAccess(realtimeRaw, AccessType.READ, headers, "/sql");
 
     String untypedQuery = "SELECT ts FROM warehouse.orders";
     ThrowingRunnable sourceCheck = () -> MaterializedViewSourceAuthorization
         .check(untypedQuery, null, headers, resourceManager, resource._accessControlFactory);
     assertEquals(expectThrows(ControllerApplicationException.class, sourceCheck).getResponse().getStatus(),
         Response.Status.FORBIDDEN.getStatusCode());
-    when(accessControl.hasAccess(realtime, AccessType.READ, headers, "/sql")).thenReturn(true);
+    when(accessControl.hasAccess(realtimeRaw, AccessType.READ, headers, "/sql")).thenReturn(true);
     when(accessControl.hasAccess(headers, TargetType.TABLE, realtime, Actions.Table.QUERY)).thenReturn(false);
     assertEquals(expectThrows(ControllerApplicationException.class, sourceCheck).getResponse().getStatus(),
         Response.Status.FORBIDDEN.getStatusCode());
