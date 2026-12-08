@@ -206,52 +206,7 @@ public class BloomFilterSegmentPrunerTest {
     File indexDir = Files.createTempDirectory("literalFormsBloomSegment").toFile();
     ImmutableSegment segment = null;
     try {
-      Schema schema = new Schema.SchemaBuilder().addSingleValueDimension("floatCol", DataType.FLOAT)
-          .addSingleValueDimension("doubleCol", DataType.DOUBLE)
-          .addSingleValueDimension("decimalCol", DataType.BIG_DECIMAL)
-          .addSingleValueDimension("timestampCol", DataType.TIMESTAMP)
-          .addSingleValueDimension("boolCol", DataType.BOOLEAN).build();
-      List<String> columns = List.of("floatCol", "doubleCol", "decimalCol", "timestampCol", "boolCol");
-      TableConfigBuilder builder = new TableConfigBuilder(TableType.OFFLINE).setTableName("testTable");
-      if (noDictionary) {
-        builder.setNoDictionaryColumns(columns);
-      }
-      TableConfig tableConfig = builder.build();
-      Map<String, BloomFilterConfig> bloomConfigs = new HashMap<>();
-      for (String column : columns) {
-        bloomConfigs.put(column, new BloomFilterConfig(1e-9, 0, false));
-      }
-      TableConfig bloomTableConfig = tableConfig;
-      if (!createOnLoad) {
-        tableConfig.getIndexingConfig().setBloomFilterConfigs(bloomConfigs);
-      } else {
-        bloomTableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName("testTable").build();
-        bloomTableConfig.getIndexingConfig().setBloomFilterConfigs(bloomConfigs);
-      }
-
-      GenericRow row = new GenericRow();
-      row.putValue("floatCol", 1.0f);
-      row.putValue("doubleCol", 1.0d);
-      row.putValue("decimalCol", new BigDecimal("1.50"));
-      row.putValue("timestampCol", 1700000000000L);
-      row.putValue("boolCol", true);
-      GenericRow row2 = new GenericRow();
-      row2.putValue("floatCol", 100.0f);
-      row2.putValue("doubleCol", 100.0d);
-      row2.putValue("decimalCol", new BigDecimal("100"));
-      row2.putValue("timestampCol", 1700000001000L);
-      row2.putValue("boolCol", false);
-
-      SegmentGeneratorConfig generatorConfig = new SegmentGeneratorConfig(tableConfig, schema);
-      generatorConfig.setSegmentName("literalFormsSegment");
-      generatorConfig.setOutDir(indexDir.getAbsolutePath());
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(generatorConfig, new GenericRowRecordReader(List.of(row, row2)));
-      driver.build();
-      File segmentDir = new File(indexDir, "literalFormsSegment");
-      segment = createOnLoad ? ImmutableSegmentLoader.load(segmentDir, new IndexLoadingConfig(bloomTableConfig, schema))
-          : ImmutableSegmentLoader.load(segmentDir, ReadMode.mmap);
-
+      segment = buildLiteralFormsSegment(indexDir, noDictionary, createOnLoad, false);
       String[] predicates = {
           "floatCol = 1", "floatCol = 1.0", "floatCol = '1'", "floatCol = 100", "floatCol = 1e2",
           "doubleCol = 1", "doubleCol = 1.0", "doubleCol = '1'", "doubleCol = 100", "doubleCol = 1e2",
@@ -261,13 +216,13 @@ public class BloomFilterSegmentPrunerTest {
           "timestampCol = '" + new Timestamp(1700000000000L) + "'",
           "boolCol = true", "boolCol = 'true'", "boolCol = 1", "boolCol = '1'", "boolCol = false", "boolCol = 0"
       };
-      List<String> wronglyPruned = new ArrayList<>();
-      for (String predicate : predicates) {
-        if (runPruner(segment, "SELECT COUNT(*) FROM testTable WHERE " + predicate)) {
-          wronglyPruned.add(predicate);
-        }
-      }
-      assertTrue(wronglyPruned.isEmpty(), "wrongly pruned: " + wronglyPruned);
+      assertNotPruned(segment, predicates);
+
+      // The filter holds the toString() form of the ingested value on every build path, which is what servers
+      // without the normalized lookup hash for the literals 1.5 and 1e2
+      BloomFilterReader decimalBloomFilter = segment.getDataSource("decimalCol").getBloomFilter();
+      assertTrue(mightContain(decimalBloomFilter, new BigDecimal("1.5").toString()));
+      assertTrue(mightContain(decimalBloomFilter, new BigDecimal("1e2").toString()));
     } finally {
       if (segment != null) {
         segment.destroy();
@@ -276,17 +231,127 @@ public class BloomFilterSegmentPrunerTest {
     }
   }
 
-  /// Segments created before BIG_DECIMAL values were normalized for the bloom filter hold the scientific form of the
-  /// value, which must still match.
+  /// A column that allows trailing zeros keeps e.g. {@code 1.50} in the bloom filter, which a query spelling the value
+  /// the same way as a string literal must still match. An unquoted {@code 1.50} is parsed as {@code 1.5} before it
+  /// reaches the pruner, and cannot match an unnormalized filter.
+  @Test(dataProvider = "literalFormModes")
+  public void testBloomFilterKeepsSegmentForTrailingZerosLiteral(boolean noDictionary, boolean createOnLoad)
+      throws Exception {
+    File indexDir = Files.createTempDirectory("trailingZerosBloomSegment").toFile();
+    ImmutableSegment segment = null;
+    try {
+      segment = buildLiteralFormsSegment(indexDir, noDictionary, createOnLoad, true);
+      assertNotPruned(segment, "decimalCol = '1.50'", "decimalCol = 100", "decimalCol = '100'");
+    } finally {
+      if (segment != null) {
+        segment.destroy();
+      }
+      FileUtils.deleteDirectory(indexDir);
+    }
+  }
+
   @Test
-  public void testBigDecimalBloomFilterStillMatchesLegacyScientificForm() {
-    BloomFilterReader bloomFilter = mock(BloomFilterReader.class);
-    GuavaBloomFilterReaderUtils.Hash128AsLongs legacyHash = GuavaBloomFilterReaderUtils.hashAsLongs("1E-7");
-    when(bloomFilter.mightContain(legacyHash.getHash1(), legacyHash.getHash2())).thenReturn(true);
+  public void testBigDecimalBloomFilterMatchesIngestedScientificForm() {
+    BloomFilterReader bloomFilter = bloomFilterContaining("1E-7");
     ValueBasedSegmentPruner.ValueCache valueCache = new ValueBasedSegmentPruner.ValueCache();
     EqPredicate predicate = new EqPredicate(ExpressionContext.forIdentifier("decimalCol"), "0.0000001");
 
     assertTrue(valueCache.get(predicate, DataType.BIG_DECIMAL).mightBeContained(bloomFilter));
+  }
+
+  /// Stripping the trailing zeros of this value overflows the scale, so only the original form is checked instead of
+  /// failing the query.
+  @Test
+  public void testBigDecimalBloomFilterFallsBackWhenNormalizationOverflows() {
+    String value = "100e2147483647";
+    BloomFilterReader bloomFilter = bloomFilterContaining(new BigDecimal(value).toString());
+    ValueBasedSegmentPruner.ValueCache valueCache = new ValueBasedSegmentPruner.ValueCache();
+    EqPredicate predicate = new EqPredicate(ExpressionContext.forIdentifier("decimalCol"), value);
+
+    assertTrue(valueCache.get(predicate, DataType.BIG_DECIMAL).mightBeContained(bloomFilter));
+  }
+
+  private ImmutableSegment buildLiteralFormsSegment(File indexDir, boolean noDictionary, boolean createOnLoad,
+      boolean allowTrailingZeros)
+      throws Exception {
+    Schema schema = new Schema.SchemaBuilder().addSingleValueDimension("floatCol", DataType.FLOAT)
+        .addSingleValueDimension("doubleCol", DataType.DOUBLE)
+        .addSingleValueDimension("decimalCol", DataType.BIG_DECIMAL)
+        .addSingleValueDimension("timestampCol", DataType.TIMESTAMP)
+        .addSingleValueDimension("boolCol", DataType.BOOLEAN).build();
+    schema.getFieldSpecFor("decimalCol").setAllowTrailingZeros(allowTrailingZeros);
+    List<String> columns = List.of("floatCol", "doubleCol", "decimalCol", "timestampCol", "boolCol");
+    Map<String, BloomFilterConfig> bloomConfigs = new HashMap<>();
+    for (String column : columns) {
+      bloomConfigs.put(column, new BloomFilterConfig(1e-9, 0, false));
+    }
+    TableConfig tableConfig = literalFormsTableConfig(noDictionary, columns);
+    TableConfig bloomTableConfig = literalFormsTableConfig(noDictionary, columns);
+    if (createOnLoad) {
+      bloomTableConfig.getIndexingConfig().setBloomFilterConfigs(bloomConfigs);
+    } else {
+      tableConfig.getIndexingConfig().setBloomFilterConfigs(bloomConfigs);
+    }
+
+    GenericRow row = new GenericRow();
+    row.putValue("floatCol", 1.0f);
+    row.putValue("doubleCol", 1.0d);
+    row.putValue("decimalCol", new BigDecimal("1.50"));
+    row.putValue("timestampCol", 1700000000000L);
+    row.putValue("boolCol", true);
+    GenericRow row2 = new GenericRow();
+    row2.putValue("floatCol", 100.0f);
+    row2.putValue("doubleCol", 100.0d);
+    row2.putValue("decimalCol", new BigDecimal("100"));
+    row2.putValue("timestampCol", 1700000001000L);
+    row2.putValue("boolCol", false);
+
+    SegmentGeneratorConfig generatorConfig = new SegmentGeneratorConfig(tableConfig, schema);
+    generatorConfig.setSegmentName("literalFormsSegment");
+    generatorConfig.setOutDir(indexDir.getAbsolutePath());
+    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
+    driver.init(generatorConfig, new GenericRowRecordReader(List.of(row, row2)));
+    driver.build();
+    File segmentDir = new File(indexDir, "literalFormsSegment");
+    ImmutableSegment segment =
+        createOnLoad ? ImmutableSegmentLoader.load(segmentDir, new IndexLoadingConfig(bloomTableConfig, schema))
+            : ImmutableSegmentLoader.load(segmentDir, ReadMode.mmap);
+    for (String column : columns) {
+      DataSource dataSource = segment.getDataSource(column);
+      assertEquals(dataSource.getDictionary() == null, noDictionary, column);
+      assertNotNull(dataSource.getBloomFilter(), column);
+    }
+    return segment;
+  }
+
+  private static TableConfig literalFormsTableConfig(boolean noDictionary, List<String> columns) {
+    TableConfigBuilder builder = new TableConfigBuilder(TableType.OFFLINE).setTableName("testTable");
+    if (noDictionary) {
+      builder.setNoDictionaryColumns(columns);
+    }
+    return builder.build();
+  }
+
+  private void assertNotPruned(IndexSegment segment, String... predicates) {
+    List<String> wronglyPruned = new ArrayList<>();
+    for (String predicate : predicates) {
+      if (runPruner(segment, "SELECT COUNT(*) FROM testTable WHERE " + predicate)) {
+        wronglyPruned.add(predicate);
+      }
+    }
+    assertTrue(wronglyPruned.isEmpty(), "wrongly pruned: " + wronglyPruned);
+  }
+
+  private static boolean mightContain(BloomFilterReader bloomFilter, String value) {
+    GuavaBloomFilterReaderUtils.Hash128AsLongs hash = GuavaBloomFilterReaderUtils.hashAsLongs(value);
+    return bloomFilter.mightContain(hash.getHash1(), hash.getHash2());
+  }
+
+  private static BloomFilterReader bloomFilterContaining(String value) {
+    BloomFilterReader bloomFilter = mock(BloomFilterReader.class);
+    GuavaBloomFilterReaderUtils.Hash128AsLongs hash = GuavaBloomFilterReaderUtils.hashAsLongs(value);
+    when(bloomFilter.mightContain(hash.getHash1(), hash.getHash2())).thenReturn(true);
+    return bloomFilter;
   }
 
   @DataProvider(name = "literalFormModes")

@@ -121,8 +121,8 @@ public class BloomFilterHandler extends BaseIndexHandler {
       int length = dictionary.length();
       boolean bigDecimal = columnMetadata.getDataType().getStoredType() == DataType.BIG_DECIMAL;
       for (int i = 0; i < length; i++) {
-        bloomFilterCreator.add(bigDecimal ? BloomFilterCreator.toBloomFilterString(dictionary.getBigDecimalValue(i))
-            : dictionary.getStringValue(i));
+        // A BIG_DECIMAL dictionary returns the plain string, but the segment creator hashes toString()
+        bloomFilterCreator.add(bigDecimal ? dictionary.getBigDecimalValue(i).toString() : dictionary.getStringValue(i));
       }
       bloomFilterCreator.seal();
     }
@@ -161,6 +161,11 @@ public class BloomFilterHandler extends BaseIndexHandler {
           case DOUBLE:
             for (int i = 0; i < numDocs; i++) {
               bloomFilterCreator.add(Double.toString(forwardIndexReader.getDouble(i, readerContext)));
+            }
+            break;
+          case BIG_DECIMAL:
+            for (int i = 0; i < numDocs; i++) {
+              bloomFilterCreator.add(forwardIndexReader.getBigDecimal(i, readerContext).toString());
             }
             break;
           case STRING:
