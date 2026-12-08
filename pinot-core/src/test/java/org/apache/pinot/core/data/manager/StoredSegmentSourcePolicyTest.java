@@ -21,6 +21,7 @@ package org.apache.pinot.core.data.manager;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Collections;
 import java.util.List;
 import java.util.function.Supplier;
 import org.apache.commons.io.FileUtils;
@@ -59,7 +60,10 @@ public class StoredSegmentSourcePolicyTest {
     ExtraInstanceConfig controllerEndpoints = new ExtraInstanceConfig(controller);
     controllerEndpoints.setTlsPort("9443");
     controllerEndpoints.setControllerVipUrl("https://vip.example.test:8443");
-    when(accessor.<InstanceConfig>getChildValues(keys.instanceConfigs(), true)).thenReturn(List.of(controller));
+    List<PropertyKey> controllerKeys = List.of(keys.instanceConfig(controller.getInstanceName()));
+    when(accessor.getChildNames(keys.instanceConfigs()))
+        .thenReturn(List.of(controller.getInstanceName(), "Server_localhost_8098"));
+    when(accessor.<InstanceConfig>getProperty(controllerKeys, true)).thenReturn(List.of(controller));
     when(accessor.<LiveInstance>getProperty(keys.controllerLeader())).thenReturn(new LiveInstance("localhost_9001"));
     StoredSegmentSourcePolicy policy = policy(null, List.of("https://proxy.example.test/segments"), () -> accessor);
 
@@ -74,6 +78,14 @@ public class StoredSegmentSourcePolicyTest {
     }
     assertThrows(IllegalArgumentException.class, () -> policy.validate(httpRoute, "other_OFFLINE", SEGMENT));
     assertThrows(IllegalArgumentException.class, () -> policy.validate(vipRoute, "other_OFFLINE", SEGMENT));
+    String literalSemicolonSegment = "snapshot;daily";
+    String literalSemicolonRoute =
+        URIUtils.constructDownloadUrl("http://localhost:9000", "metrics", literalSemicolonSegment);
+    assertEquals(policy.validate(literalSemicolonRoute, TABLE, literalSemicolonSegment),
+        URI.create(literalSemicolonRoute));
+    String tableMatrixParameter = URIUtils.constructDownloadUrl("http://localhost:9000", "metrics;view=daily", SEGMENT);
+    assertThrows(IllegalArgumentException.class,
+        () -> policy.validate(tableMatrixParameter, "metrics;view=daily_OFFLINE", SEGMENT));
     assertThrows(IllegalArgumentException.class,
         () -> policy.validate("https://proxy.example.test/archive/example.tar.gz", TABLE, SEGMENT));
   }
@@ -87,13 +99,20 @@ public class StoredSegmentSourcePolicyTest {
     controller.setHostName("localhost");
     controller.setPort("9000");
     controller.addTag(Helix.CONTROLLER_INSTANCE);
-    when(accessor.<InstanceConfig>getChildValues(keys.instanceConfigs(), true)).thenReturn(List.of(controller));
+    List<PropertyKey> controllerKeys = List.of(keys.instanceConfig(controller.getInstanceName()));
+    when(accessor.getChildNames(keys.instanceConfigs()))
+        .thenReturn(List.of(controller.getInstanceName(), "Server_localhost_8098"));
+    when(accessor.<InstanceConfig>getProperty(controllerKeys, true)).thenReturn(List.of(controller));
     HelixManager manager = mock(HelixManager.class);
     when(manager.getHelixDataAccessor()).thenReturn(accessor);
 
     HelixDataAccessor otherAccessor = mock(HelixDataAccessor.class);
     when(otherAccessor.keyBuilder()).thenReturn(keys);
-    when(otherAccessor.<InstanceConfig>getChildValues(keys.instanceConfigs(), true)).thenReturn(List.of());
+    String missingController = "Controller_missing_9001";
+    List<PropertyKey> otherControllerKeys = List.of(keys.instanceConfig(missingController));
+    when(otherAccessor.getChildNames(keys.instanceConfigs())).thenReturn(List.of(missingController));
+    when(otherAccessor.<InstanceConfig>getProperty(otherControllerKeys, true))
+        .thenReturn(Collections.singletonList(null));
     HelixManager otherManager = mock(HelixManager.class);
     when(otherManager.getHelixDataAccessor()).thenReturn(otherAccessor);
 
@@ -108,8 +127,9 @@ public class StoredSegmentSourcePolicyTest {
     assertEquals(secondPolicy.validate(secondRoute, "other_OFFLINE", SEGMENT), URI.create(secondRoute));
     assertThrows(IllegalArgumentException.class, () -> otherPolicy.validate(firstRoute, TABLE, SEGMENT));
     verify(manager).getHelixDataAccessor();
-    verify(accessor).getChildValues(keys.instanceConfigs(), true);
-    verify(otherAccessor).getChildValues(keys.instanceConfigs(), true);
+    verify(accessor).getChildNames(keys.instanceConfigs());
+    verify(accessor).getProperty(controllerKeys, true);
+    verify(otherAccessor).getProperty(otherControllerKeys, true);
   }
 
   @Test
@@ -152,6 +172,12 @@ public class StoredSegmentSourcePolicyTest {
         () -> policy.validate("https://staging.example.test/uploads-other/example.tar.gz", TABLE, SEGMENT));
     assertThrows(IllegalArgumentException.class,
         () -> policy(null, List.of("https://staging.example.test/uploads/?token=value"), () -> null));
+    assertThrows(IllegalArgumentException.class,
+        () -> policy.validate("https://staging.example.test/uploads/example.tar.gz;version=1", TABLE, SEGMENT));
+    assertThrows(IllegalArgumentException.class,
+        () -> policy.validate("https://staging.example.test/uploads/example.tar.gz%3Bversion=1", TABLE, SEGMENT));
+    assertThrows(IllegalArgumentException.class, () -> policy.validate("peer://server.example.test/segment", TABLE,
+        SEGMENT));
   }
 
   private static StoredSegmentSourcePolicy policy(String store, List<String> sources,

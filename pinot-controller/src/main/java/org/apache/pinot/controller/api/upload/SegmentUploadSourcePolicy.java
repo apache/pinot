@@ -57,7 +57,8 @@ public final class SegmentUploadSourcePolicy {
     URI_COPY,
     SEGMENT_REFERENCE,
     METADATA_REFERENCE,
-    METADATA_COPY
+    METADATA_COPY,
+    REALTIME_COMMIT
   }
 
   /// Validates all configured prefixes, including table-specific ones, without accessing storage.
@@ -77,8 +78,9 @@ public final class SegmentUploadSourcePolicy {
 
     String scheme = source.getScheme();
     boolean sameScheme = scheme.equals(_dataDir.getScheme());
-    boolean metadata = mode == Mode.METADATA_COPY || mode == Mode.METADATA_REFERENCE;
-    Preconditions.checkArgument(isAbsoluteStoragePath(source) && (mode != Mode.METADATA_COPY || sameScheme)
+    boolean copy = mode == Mode.METADATA_COPY || mode == Mode.REALTIME_COMMIT;
+    boolean metadata = copy || mode == Mode.METADATA_REFERENCE;
+    Preconditions.checkArgument(isAbsoluteStoragePath(source) && (!copy || sameScheme)
         && ((metadata && sameScheme) || PinotFSFactory.isSchemeSupported(scheme)), NOT_ALLOWED);
     if (rawTableName != null) {
       Preconditions.checkArgument(isValidTableName(rawTableName), NOT_ALLOWED);
@@ -97,8 +99,10 @@ public final class SegmentUploadSourcePolicy {
     boolean hadoopFileSystem = ("hdfs".equals(scheme) || "viewfs".equals(scheme))
         && isRegisteredFileSystem(scheme, "pinot-hdfs", "HadoopPinotFS");
     boolean sameAuthority = Objects.equals(source.getRawAuthority(), _dataDir.getRawAuthority());
-    // Copy operations use the deep-store namespace. Hadoop references on another scheme use their own filesystem.
-    boolean configuredNamespace = !metadata || sameAuthority || bucketFileSystem || (!sameScheme && hadoopFileSystem);
+    // A legacy Hadoop commit can use a different URI spelling for the same filesystem. Require its exact
+    // scheme, authority and staging directory in the allowlist. Hadoop still checks the source filesystem on move.
+    boolean configuredNamespace = !metadata || sameAuthority || bucketFileSystem
+        || (hadoopFileSystem && (!sameScheme || mode == Mode.REALTIME_COMMIT));
     Preconditions.checkArgument((tableDir != null
         && isRemoteStagingSource(source, tableDir, true, bucketFileSystem, hadoopFileSystem))
         || (configuredNamespace && _allowedSources.stream()

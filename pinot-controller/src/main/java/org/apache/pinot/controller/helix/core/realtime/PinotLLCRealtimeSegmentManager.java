@@ -638,7 +638,7 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
   private static URI validateCommitSource(SegmentUploadSourcePolicy sourcePolicy, String rawTableName,
       String segmentFileName, String location) {
     try {
-      URI source = sourcePolicy.validate(URIUtils.getUri(location), rawTableName, Mode.METADATA_COPY);
+      URI source = sourcePolicy.validate(URIUtils.getUri(location), rawTableName, Mode.REALTIME_COMMIT);
       String path = CommonConstants.Segment.LOCAL_SEGMENT_SCHEME.equals(source.getScheme())
           ? URIUtils.decode(source.getRawPath()) : source.getPath();
       String sourceName = path.substring(path.lastIndexOf('/') + 1);

@@ -93,13 +93,13 @@ public class HttpSegmentFetcher extends BaseSegmentFetcher {
     fetchSegmentToLocal(downloadURI, dest, true, true);
   }
 
-  private void fetchSegmentToLocal(URI downloadURI, File dest, boolean guarded, boolean allowLocalhost)
+  private void fetchSegmentToLocal(URI downloadURI, File dest, boolean guarded, boolean trustedStoredOrigin)
       throws Exception {
     // Create a RoundRobinURIProvider to round robin IP addresses when retry uploading. Otherwise may always try to
     // download from a same broken host as: 1) DNS may not RR the IP addresses 2) OS cache the DNS resolution result.
     RoundRobinURIProvider uriProvider = new RoundRobinURIProvider(List.of(downloadURI), true);
     if (guarded) {
-      validateAddresses(downloadURI.getHost(), uriProvider, allowLocalhost);
+      validateAddresses(downloadURI.getHost(), uriProvider, trustedStoredOrigin);
     }
 
     int retryCount = getRetryCount(uriProvider);
@@ -155,10 +155,9 @@ public class HttpSegmentFetcher extends BaseSegmentFetcher {
   }
 
   @VisibleForTesting
-  static void validateAddresses(String host, RoundRobinURIProvider uriProvider, boolean allowLocalhost) {
-    // The caller approves the original origin before resolving its address.
-    boolean allowLoopback = InetAddresses.isUriInetAddress(host)
-        || (allowLocalhost && "localhost".equalsIgnoreCase(host));
+  static void validateAddresses(String host, RoundRobinURIProvider uriProvider, boolean trustedStoredOrigin) {
+    // The server policy approves stored origins before resolution, including controller hostnames on the same host.
+    boolean allowLoopback = trustedStoredOrigin || InetAddresses.isUriInetAddress(host);
     for (int i = 0; i < uriProvider.numAddresses(); i++) {
       InetAddress address = InetAddresses.forUriString(uriProvider.next().getHost());
       if (address.isAnyLocalAddress() || address.isLinkLocalAddress() || address.isMulticastAddress()

@@ -54,7 +54,7 @@ import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 public final class StoredSegmentSourcePolicy {
   private static final String NOT_ALLOWED = "Stored segment source is not allowed";
   private static final String FILE = PinotFSFactory.LOCAL_PINOT_FS_SCHEME;
-  private static final Pattern DOT_SEGMENT = Pattern.compile("(^|/)\\.{1,2}(/|$)");
+  private static final Pattern DOT_SEGMENT = Pattern.compile("(^|/)\\.{1,2}([/;]|$)");
 
   private static final Duration CONTROLLER_ORIGINS_TTL = Duration.ofSeconds(30);
 
@@ -66,8 +66,7 @@ public final class StoredSegmentSourcePolicy {
 
   @Nullable
   private final Path _localSegmentStore;
-  private final List<Path> _localStagingRoots;
-  private final List<HttpPrefix> _httpPrefixes;
+  private final AllowedSources _allowedSources;
   private final Supplier<Set<HttpOrigin>> _controllerOrigins;
 
   public StoredSegmentSourcePolicy(InstanceDataManagerConfig config, Supplier<HelixDataAccessor> dataAccessor) {
@@ -82,11 +81,21 @@ public final class StoredSegmentSourcePolicy {
   private StoredSegmentSourcePolicy(Supplier<Set<HttpOrigin>> controllerOrigins, InstanceDataManagerConfig config) {
     String segmentStore = config.getSegmentStoreUri();
     _localSegmentStore = segmentStore == null || segmentStore.isBlank() ? null : getLocalSegmentStore(segmentStore);
+    _allowedSources = parseConfiguredSources(config.getSegmentDownloadAllowedSources());
+    _controllerOrigins = controllerOrigins;
+  }
+
+  /// Validates the server's configured sources at startup, without consulting storage or Helix.
+  public static void validateConfiguredSources(List<String> sources) {
+    parseConfiguredSources(sources);
+  }
+
+  private static AllowedSources parseConfiguredSources(List<String> sources) {
     List<Path> localStagingRoots = new ArrayList<>();
     List<HttpPrefix> httpPrefixes = new ArrayList<>();
-    for (String allowedSource : config.getSegmentDownloadAllowedSources()) {
+    for (int i = 0; i < sources.size(); i++) {
       try {
-        URI source = URI.create(allowedSource);
+        URI source = URI.create(sources.get(i));
         if (source.getRawQuery() != null) {
           throw notAllowed();
         }
@@ -98,13 +107,12 @@ public final class StoredSegmentSourcePolicy {
           throw notAllowed();
         }
       } catch (IllegalArgumentException e) {
+        // Use the position to identify the entry without logging URI credentials or query parameters.
         throw new IllegalArgumentException("Invalid URI in "
-            + CommonConstants.Server.CONFIG_OF_SEGMENT_DOWNLOAD_ALLOWED_SOURCES);
+            + CommonConstants.Server.CONFIG_OF_SEGMENT_DOWNLOAD_ALLOWED_SOURCES + " (entry " + (i + 1) + ")");
       }
     }
-    _localStagingRoots = List.copyOf(localStagingRoots);
-    _httpPrefixes = List.copyOf(httpPrefixes);
-    _controllerOrigins = controllerOrigins;
+    return new AllowedSources(List.copyOf(localStagingRoots), List.copyOf(httpPrefixes));
   }
 
   public URI validate(@Nullable String location, String tableNameWithType, String segmentName) {
@@ -120,10 +128,11 @@ public final class StoredSegmentSourcePolicy {
       HttpOrigin origin = HttpOrigin.from(source);
       // Preserve the exact encoding Pinot uses in managed URLs, including encoded literal percent signs.
       boolean managedPath = source.getRawQuery() == null && isName(rawTableName) && rawTableName.indexOf('%') < 0
-          && isName(segmentName)
-          && URIUtils.constructDownloadUrl("", rawTableName, segmentName).equals(source.getRawPath());
+          && rawTableName.indexOf(';') < 0 && isName(segmentName)
+          && URIUtils.constructDownloadUrl("", rawTableName, segmentName).equals(source.getRawPath())
+          && !DOT_SEGMENT.matcher(source.getPath()).find();
       String path = managedPath ? source.getPath() : httpPath(source);
-      for (HttpPrefix prefix : _httpPrefixes) {
+      for (HttpPrefix prefix : _allowedSources.httpPrefixes()) {
         if (prefix.matches(origin, path)) {
           return source;
         }
@@ -136,7 +145,8 @@ public final class StoredSegmentSourcePolicy {
     if (scheme == null || FILE.equalsIgnoreCase(scheme)) {
       return validateLocal(source, rawTableName);
     }
-    if (PinotFSFactory.isSchemeRegisteredWith(scheme, LocalPinotFS.class)) {
+    // Peer-only metadata uses the empty marker. Peer URLs are discovered separately from Helix.
+    if ("peer".equalsIgnoreCase(scheme) || PinotFSFactory.isSchemeRegisteredWith(scheme, LocalPinotFS.class)) {
       throw notAllowed();
     }
     return source;
@@ -151,7 +161,7 @@ public final class StoredSegmentSourcePolicy {
         return toLocalUri(allowedPath);
       }
     }
-    for (Path root : _localStagingRoots) {
+    for (Path root : _allowedSources.localStagingRoots()) {
       Path allowedPath = resolveWithin(path, root, root);
       if (allowedPath != null) {
         return toLocalUri(allowedPath);
@@ -214,7 +224,7 @@ public final class StoredSegmentSourcePolicy {
   private static String httpPath(URI uri) {
     String rawPath = uri.getRawPath();
     String path = uri.getPath();
-    if (path.indexOf('%') >= 0 || path.indexOf('\\') >= 0 || DOT_SEGMENT.matcher(path).find()
+    if (path.indexOf('%') >= 0 || path.indexOf('\\') >= 0 || path.indexOf(';') >= 0 || DOT_SEGMENT.matcher(path).find()
         || path.chars().anyMatch(Character::isISOControl) || rawPath.toLowerCase(Locale.ROOT).contains("%2f")) {
       throw notAllowed();
     }
@@ -237,8 +247,11 @@ public final class StoredSegmentSourcePolicy {
     }
     Set<HttpOrigin> origins = new HashSet<>();
     PropertyKey.Builder keys = accessor.keyBuilder();
-    for (InstanceConfig instance : accessor.<InstanceConfig>getChildValues(keys.instanceConfigs(), true)) {
-      if (instance.getInstanceName().startsWith(CommonConstants.Helix.PREFIX_OF_CONTROLLER_INSTANCE)
+    List<PropertyKey> controllerKeys = accessor.getChildNames(keys.instanceConfigs()).stream()
+        .filter(name -> name.startsWith(CommonConstants.Helix.PREFIX_OF_CONTROLLER_INSTANCE))
+        .map(keys::instanceConfig).toList();
+    for (InstanceConfig instance : accessor.<InstanceConfig>getProperty(controllerKeys, true)) {
+      if (instance != null && instance.getInstanceName().startsWith(CommonConstants.Helix.PREFIX_OF_CONTROLLER_INSTANCE)
           && instance.containsTag(CommonConstants.Helix.CONTROLLER_INSTANCE)) {
         ExtraInstanceConfig extraConfig = new ExtraInstanceConfig(instance);
         addOrigin(origins, CommonConstants.HTTP_PROTOCOL, instance.getHostName(), instance.getPort());
@@ -291,6 +304,9 @@ public final class StoredSegmentSourcePolicy {
 
   private static IllegalArgumentException notAllowed() {
     return new IllegalArgumentException(NOT_ALLOWED);
+  }
+
+  private record AllowedSources(List<Path> localStagingRoots, List<HttpPrefix> httpPrefixes) {
   }
 
   private record HttpPrefix(HttpOrigin origin, String path) {
