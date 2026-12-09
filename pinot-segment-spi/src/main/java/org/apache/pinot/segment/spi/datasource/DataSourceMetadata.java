@@ -67,6 +67,10 @@ public interface DataSourceMetadata {
 
   /// Returns whether the available column bounds rule out the given predicate range.
   /// A null predicate endpoint or missing column bound leaves that side unbounded.
+  ///
+  /// Endpoints must use the column's stored-type internal representation, the type [#getMinValue()] returns:
+  /// `Integer` for INT and BOOLEAN, `Long` for LONG and TIMESTAMP, `Float`, `Double`, `BigDecimal`, `String`, and
+  /// `ByteArray` for BYTES-backed types such as UUID. Implementations may throw [ClassCastException] for other types.
   @SuppressWarnings({"rawtypes", "unchecked"})
   default boolean isOutsideMinMaxRange(@Nullable Comparable lowerBound, boolean lowerInclusive,
       @Nullable Comparable upperBound, boolean upperInclusive) {
@@ -89,7 +93,8 @@ public interface DataSourceMetadata {
     return false;
   }
 
-  /// Returns whether all values in an IN predicate fall outside the available column bounds.
+  /// Returns whether all values in an IN predicate fall outside the available column bounds. An empty list returns
+  /// `true`. Values must use the stored-type internal representation described for the range variant above.
   @SuppressWarnings({"rawtypes", "unchecked"})
   default boolean isOutsideMinMaxRange(List<? extends Comparable<?>> values) {
     if (values.isEmpty()) {

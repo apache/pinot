@@ -315,6 +315,13 @@ public class SegmentMetadataImplTest {
       mapped.close();
       expectThrows(IllegalStateException.class, column::getCardinality);
       expectThrows(IllegalStateException.class, column::getParentColumn);
+      // Min/max reads skip the store monitor, but they still reject reads that start after close.
+      MappedColumnMetadata mappedColumn = (MappedColumnMetadata) column;
+      assertTrue(mappedColumn.isFixedWidth());
+      expectThrows(IllegalStateException.class, column::getMinValue);
+      expectThrows(IllegalStateException.class, column::getMaxValue);
+      expectThrows(IllegalStateException.class, () -> mappedColumn.isOutsideFixedWidthRange(0, true, 0, true));
+      expectThrows(IllegalStateException.class, () -> mappedColumn.isOutsideFixedWidthRange(List.of(0)));
     }
   }
 
@@ -418,6 +425,10 @@ public class SegmentMetadataImplTest {
           """);
       try (SegmentMetadataImpl mapped = SegmentMetadataImpl.loadMapped(segmentDir)) {
         assertTrue(mapped.isMapped());
+        assertTrue(((MappedColumnMetadata) mapped.getColumnMetadataFor("ints")).isFixedWidth());
+        assertTrue(((MappedColumnMetadata) mapped.getColumnMetadataFor("doubles")).isFixedWidth());
+        assertFalse(((MappedColumnMetadata) mapped.getColumnMetadataFor("strings")).isFixedWidth());
+        assertFalse(((MappedColumnMetadata) mapped.getColumnMetadataFor("uuids")).isFixedWidth());
         DataSourceMetadata ints = getDataSourceMetadata(mapped, "ints");
         assertFalse(ints.isOutsideMinMaxRange(null, false, Integer.MIN_VALUE, true));
         assertFalse(ints.isOutsideMinMaxRange(-7, true, null, false));
@@ -763,13 +774,13 @@ public class SegmentMetadataImplTest {
       // An unsupported sidecar version must rebuild from canonical metadata.
       byte[] unsupportedVersion = Files.readAllBytes(sidecar.toPath());
       ByteBuffer header = ByteBuffer.wrap(unsupportedVersion).order(ByteOrder.BIG_ENDIAN);
-      header.putInt(4, 2);
+      header.putInt(4, 3);
       header.putInt(40, sidecarCrc(unsupportedVersion));
       Files.write(sidecar.toPath(), unsupportedVersion);
       try (SegmentMetadataImpl mapped = SegmentMetadataImpl.loadMapped(segmentDir)) {
         assertEquals(mapped.getSchema(), eager.getSchema());
       }
-      assertEquals(ByteBuffer.wrap(Files.readAllBytes(sidecar.toPath())).order(ByteOrder.BIG_ENDIAN).getInt(4), 1);
+      assertEquals(ByteBuffer.wrap(Files.readAllBytes(sidecar.toPath())).order(ByteOrder.BIG_ENDIAN).getInt(4), 2);
     } finally {
       FileUtils.deleteQuietly(segmentDir);
     }

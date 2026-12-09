@@ -89,7 +89,7 @@ public class ImmutableDataSource extends BaseDataSource {
     @Override
     public boolean isOutsideMinMaxRange(@Nullable Comparable lowerBound, boolean lowerInclusive,
         @Nullable Comparable upperBound, boolean upperInclusive) {
-      if (_columnMetadata instanceof MappedColumnMetadata mapped && getDataType().getStoredType().isFixedWidth()) {
+      if (_columnMetadata instanceof MappedColumnMetadata mapped && mapped.isFixedWidth()) {
         return mapped.isOutsideFixedWidthRange(lowerBound, lowerInclusive, upperBound, upperInclusive);
       }
       return DataSourceMetadata.super.isOutsideMinMaxRange(lowerBound, lowerInclusive, upperBound, upperInclusive);
@@ -97,7 +97,7 @@ public class ImmutableDataSource extends BaseDataSource {
 
     @Override
     public boolean isOutsideMinMaxRange(List<? extends Comparable<?>> values) {
-      if (_columnMetadata instanceof MappedColumnMetadata mapped && getDataType().getStoredType().isFixedWidth()) {
+      if (_columnMetadata instanceof MappedColumnMetadata mapped && mapped.isFixedWidth()) {
         return mapped.isOutsideFixedWidthRange(values);
       }
       return DataSourceMetadata.super.isOutsideMinMaxRange(values);

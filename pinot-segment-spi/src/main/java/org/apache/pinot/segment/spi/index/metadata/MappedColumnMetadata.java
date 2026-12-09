@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.segment.spi.index.metadata;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.core.type.TypeReference;
 import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
@@ -43,11 +44,14 @@ import org.apache.pinot.spi.utils.JsonUtils;
 /// Data-source metadata delegates to this live view. Serving callers must hold the owning segment's acquired
 /// reference for the full read; the segment manager's reference count delays destruction and unmapping until readers
 /// release it. Standalone callers must keep the owning mapped metadata open. Buffer-backed reads after close throw.
+/// Min/max reads do not synchronize with close, so they must not race with it.
 public final class MappedColumnMetadata implements ColumnMetadata {
   private static final long INDEX_SIZE_MASK = 0xffffffffffffL;
 
   private final MappedSegmentMetadataStore _store;
   private final int _ordinal;
+  // Pruning checks this per segment for every predicate. A record's stored type never changes.
+  private final boolean _fixedWidth;
   @Nullable
   private volatile PartitionFunction _partitionFunction;
   private volatile boolean _partitionFunctionLoaded;
@@ -74,6 +78,7 @@ public final class MappedColumnMetadata implements ColumnMetadata {
   MappedColumnMetadata(MappedSegmentMetadataStore store, int ordinal) {
     _store = store;
     _ordinal = ordinal;
+    _fixedWidth = store.fieldSpec(ordinal).getDataType().getStoredType().isFixedWidth();
   }
 
   @Override
@@ -125,15 +130,21 @@ public final class MappedColumnMetadata implements ColumnMetadata {
   @Nullable
   @Override
   public Comparable<?> getMinValue() {
-    return getFieldSpec().getDataType().getStoredType().isFixedWidth()
-        ? _store.value(_ordinal, true) : bounds()._minimum;
+    return _fixedWidth ? _store.value(_ordinal, true) : bounds()._minimum;
   }
 
   @Nullable
   @Override
   public Comparable<?> getMaxValue() {
-    return getFieldSpec().getDataType().getStoredType().isFixedWidth()
-        ? _store.value(_ordinal, false) : bounds()._maximum;
+    return _fixedWidth ? _store.value(_ordinal, false) : bounds()._maximum;
+  }
+
+  /// Returns whether the column's stored type is fixed-width. Its min/max values are then read from the mapped record
+  /// on each call rather than cached, and [#isOutsideFixedWidthRange] can check predicates against them.
+  /// Not serialized, so mapped and eager metadata produce the same JSON.
+  @JsonIgnore
+  public boolean isFixedWidth() {
+    return _fixedWidth;
   }
 
   /// Uses the mapped primitive bounds to rule out the given predicate range on a fixed-width column.
