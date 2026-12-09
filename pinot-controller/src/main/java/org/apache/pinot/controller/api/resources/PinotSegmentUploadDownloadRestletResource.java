@@ -397,6 +397,8 @@ public class PinotSegmentUploadDownloadRestletResource {
         throw new ControllerApplicationException(LOGGER, "Failed to find table: " + tableNameWithType,
             Response.Status.BAD_REQUEST);
       }
+      ResourceUtils.checkMaterializedViewWrite(tableNameWithType, tableConfig, headers, _pinotHelixResourceManager,
+          _accessControlFactory, LOGGER);
       if (tableConfig.getIngestionConfig() == null || tableConfig.getIngestionConfig().isSegmentTimeValueCheck()) {
         SegmentValidationUtils.validateTimeInterval(segmentMetadata, tableConfig);
       }
@@ -506,6 +508,8 @@ public class PinotSegmentUploadDownloadRestletResource {
     File tempTarFile = null;
     File tempSegmentDir = null;
     try {
+      ResourceUtils.checkMaterializedViewWrite(realtimeTableName, headers, _pinotHelixResourceManager,
+          _accessControlFactory, LOGGER);
       ControllerFilePathProvider provider = ControllerFilePathProvider.getInstance();
       String tempFileName = TMP_DIR_PREFIX + UUID.randomUUID();
       tempTarFile = new File(provider.getFileUploadTempDir(), tempFileName);
@@ -579,6 +583,8 @@ public class PinotSegmentUploadDownloadRestletResource {
       throw new ControllerApplicationException(LOGGER, "Failed to fetch table config for table: " + tableNameWithType,
           Response.Status.BAD_REQUEST);
     }
+    ResourceUtils.checkMaterializedViewWrite(tableNameWithType, tableConfig, headers, _pinotHelixResourceManager,
+        _accessControlFactory, LOGGER);
 
     String clientAddress;
     try {
@@ -1192,6 +1198,8 @@ public class PinotSegmentUploadDownloadRestletResource {
     }
     String tableNameWithType =
         ResourceUtils.getExistingTableNamesWithType(_pinotHelixResourceManager, tableName, tableType, LOGGER).get(0);
+    ResourceUtils.checkMaterializedViewWrite(tableNameWithType, headers, _pinotHelixResourceManager,
+        _accessControlFactory, LOGGER);
     try {
       String segmentLineageEntryId = _pinotHelixResourceManager.startReplaceSegments(tableNameWithType,
           startReplaceSegmentsRequest.getSegmentsFrom(), startReplaceSegmentsRequest.getSegmentsTo(), forceCleanup,
@@ -1230,6 +1238,8 @@ public class PinotSegmentUploadDownloadRestletResource {
     }
     String tableNameWithType =
         ResourceUtils.getExistingTableNamesWithType(_pinotHelixResourceManager, tableName, tableType, LOGGER).get(0);
+    ResourceUtils.checkMaterializedViewWrite(tableNameWithType, headers, _pinotHelixResourceManager,
+        _accessControlFactory, LOGGER);
     try {
       // Check that the segment lineage entry id is valid
       Preconditions.checkNotNull(segmentLineageEntryId, "'segmentLineageEntryId' should not be null");
@@ -1271,6 +1281,8 @@ public class PinotSegmentUploadDownloadRestletResource {
     }
     String tableNameWithType =
         ResourceUtils.getExistingTableNamesWithType(_pinotHelixResourceManager, tableName, tableType, LOGGER).get(0);
+    ResourceUtils.checkMaterializedViewWrite(tableNameWithType, headers, _pinotHelixResourceManager,
+        _accessControlFactory, LOGGER);
     try {
       // Check that the segment lineage entry id is valid
       Preconditions.checkNotNull(segmentLineageEntryId, "'segmentLineageEntryId' should not be null");

@@ -57,6 +57,7 @@ import org.apache.pinot.materializedview.consistency.MaterializedViewConsistency
 import org.apache.pinot.segment.local.utils.SegmentPushUtils;
 import org.apache.pinot.spi.config.table.SegmentsValidationAndRetentionConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.filesystem.FileMetadata;
 import org.apache.pinot.spi.filesystem.PinotFS;
 import org.apache.pinot.spi.filesystem.PinotFSFactory;
@@ -303,6 +304,18 @@ public class SegmentDeletionManager {
     long retentionMs =
         (deletedSegmentsRetentionMs == null) ? _defaultDeletedSegmentsRetentionMs : deletedSegmentsRetentionMs;
     String rawTableName = TableNameBuilder.extractRawTableName(tableNameWithType);
+    String sharedView = null;
+    if (!segments.isEmpty() && TableNameBuilder.isRealtimeTableResource(tableNameWithType)) {
+      // Legacy REALTIME tables can share the raw-name storage directory with an OFFLINE view.
+      String offlineTableName = rawTableName + "_" + TableType.OFFLINE;
+      TableConfig offlineConfig = ZKMetadataProvider.getTableConfig(_propertyStore, offlineTableName, false, false);
+      if ((offlineConfig != null && offlineConfig.isMaterializedView())
+          || _propertyStore.exists(
+              ZKMetadataProvider.constructPropertyStorePathForMaterializedViewDefinition(offlineTableName),
+              AccessOption.PERSISTENT)) {
+        sharedView = offlineTableName;
+      }
+    }
 
     List<URI> filesToDelete = new ArrayList<>();
     List<URI> metadataFilesToDelete = new ArrayList<>();
@@ -310,6 +323,10 @@ public class SegmentDeletionManager {
     PinotFS pinotFS = PinotFSFactory.create(URIUtils.getUri(_dataDir).getScheme());
 
     for (String segmentId : segments) {
+      if (sharedView != null && ZKMetadataProvider.isSegmentExisted(_propertyStore, sharedView, segmentId)) {
+        LOGGER.debug("Preserving segment {} still referenced by materialized view {}", segmentId, sharedView);
+        continue;
+      }
       URI fileToDeleteURI = getFileToDeleteURI(rawTableName, segmentId);
       if (fileToDeleteURI == null) {
         continue;

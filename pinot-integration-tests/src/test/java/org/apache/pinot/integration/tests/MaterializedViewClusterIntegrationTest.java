@@ -20,6 +20,7 @@ package org.apache.pinot.integration.tests;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import java.io.File;
+import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -27,8 +28,10 @@ import java.util.List;
 import java.util.Map;
 import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
+import org.apache.hc.core5.http.Header;
 import org.apache.helix.store.HelixPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
+import org.apache.pinot.common.exception.HttpErrorStatusException;
 import org.apache.pinot.common.utils.TarCompressionUtils;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
 import org.apache.pinot.materializedview.metadata.MaterializedViewDefinitionMetadata;
@@ -177,6 +180,30 @@ public class MaterializedViewClusterIntegrationTest extends BaseClusterIntegrati
   }
 
   @Override
+  protected void overrideControllerConf(Map<String, Object> properties) {
+    BasicAuthTestUtils.addControllerConfiguration(properties);
+    // The other user has ordinary update permission on this view, but is not a designated publisher.
+    properties.put("controller.admin.access.control.principals.user.tables", MATERIALIZED_VIEW_FULL_TABLE_NAME);
+    properties.put("controller.admin.access.control.principals.user.permissions", "update");
+    properties.put("controller.admin.access.control.materializedViewWriterPrincipals", "admin");
+  }
+
+  @Override
+  protected void overrideServerConf(PinotConfiguration serverConf) {
+    BasicAuthTestUtils.addServerConfiguration(serverConf);
+  }
+
+  @Override
+  protected Map<String, String> getAdminClientHeaders() {
+    return BasicAuthTestUtils.AUTH_HEADER;
+  }
+
+  @Override
+  protected List<Header> getSegmentUploadAuthHeaders() {
+    return List.of(BasicAuthTestUtils.AUTH_HEADER_BASIC);
+  }
+
+  @Override
   protected void overrideBrokerConf(PinotConfiguration brokerConf) {
     brokerConf.setProperty(Broker.CONFIG_OF_BROKER_QUERY_ENABLE_MATERIALIZED_VIEW_REWRITE, true);
   }
@@ -247,6 +274,18 @@ public class MaterializedViewClusterIntegrationTest extends BaseClusterIntegrati
     }, 100L, 30_000L,
         "MV " + expectedMaterializedViewOfflineTable + " not registered with the broker cache",
         Duration.ofSeconds(6));
+  }
+
+  @Test
+  public void testViewUpdateRequiresDesignatedPublisher() {
+    String url = getControllerBaseApiUrl() + "/segments/" + MATERIALIZED_VIEW_FULL_TABLE_OFFLINE
+        + "/updateZKTimeInterval";
+    IOException error =
+        expectThrows(IOException.class, () -> sendPostRequest(url, "", BasicAuthTestUtils.AUTH_HEADER_USER));
+    HttpErrorStatusException status = (HttpErrorStatusException) error.getCause();
+    assertEquals(status.getStatusCode(), 403);
+    assertTrue(status.getMessage().contains("Managed materialized view write permission required"),
+        status.getMessage());
   }
 
   @AfterClass

@@ -1973,23 +1973,9 @@ public class PinotHelixResourceManager {
       LOGGER.info("Adding table {} with {} stream metadata entries", tableNameWithType, streamMetadataList.size());
     }
 
-    if (getTableConfig(tableNameWithType) != null) {
-      throw new TableAlreadyExistsException("Table config for " + tableNameWithType
-          + " already exists. If this is unexpected, try deleting the table to remove all metadata associated"
-          + " with it before attempting to recreate.");
-    }
-
+    checkTableCreationConflicts(tableConfig);
     String rawTableName = TableNameBuilder.extractRawTableName(tableNameWithType);
-    if (ZKMetadataProvider.isLogicalTableExists(_propertyStore, rawTableName)) {
-      throw new TableAlreadyExistsException("Logical table '" + rawTableName
-          + "' already exists. Please use a different name for the physical table.");
-    }
-    if (_helixAdmin.getResourceExternalView(_helixClusterName, tableNameWithType) != null) {
-      throw new TableAlreadyExistsException("External view for " + tableNameWithType
-          + " still exists. If the table is just deleted, please wait for the clean up to finish before recreating it. "
-          + "If the external view is not removed after a long time, try restarting the servers showing up in the "
-          + "external view");
-    }
+    TableType tableType = tableConfig.getTableType();
 
     LOGGER.info("Adding table {}: Validate table configs", tableNameWithType);
     validateTableTenantConfig(tableConfig);
@@ -2001,7 +1987,6 @@ public class PinotHelixResourceManager {
 
     IdealState idealState =
         PinotTableIdealStateBuilder.buildEmptyIdealStateFor(tableNameWithType, tableConfig.getReplication());
-    TableType tableType = tableConfig.getTableType();
     // Ensure that table is not created if schema is not present
     if (ZKMetadataProvider.getSchema(_propertyStore, rawTableName) == null) {
       throw new InvalidTableConfigException("No schema defined for table: " + tableNameWithType);
@@ -2059,6 +2044,45 @@ public class PinotHelixResourceManager {
     persistMaterializedViewDefinitionMetadataBestEffort(tableConfig);
     notifyMaterializedViewConsistencyManagerForTableCreate(tableConfig);
     LOGGER.info("Adding table {}: Successfully added table", tableNameWithType);
+  }
+
+  /// Checks for existing metadata or shared names that conflict with creating the table.
+  /// @throws TableAlreadyExistsException if the table cannot be created because of a conflict
+  public void checkTableCreationConflicts(TableConfig tableConfig) {
+    String tableNameWithType = tableConfig.getTableName();
+    if (getTableConfig(tableNameWithType) != null) {
+      throw new TableAlreadyExistsException("Table config for " + tableNameWithType
+          + " already exists. If this is unexpected, try deleting the table to remove all metadata associated"
+          + " with it before attempting to recreate.");
+    }
+
+    String rawTableName = TableNameBuilder.extractRawTableName(tableNameWithType);
+    if (ZKMetadataProvider.isLogicalTableExists(_propertyStore, rawTableName)) {
+      throw new TableAlreadyExistsException(
+          "Logical table '" + rawTableName + "' already exists. Please use a different name for the physical table.");
+    }
+    // The OFFLINE and REALTIME variants share segment storage under the raw table name.
+    if (TableNameBuilder.isRealtimeTableResource(tableNameWithType)) {
+      String offlineTableName = rawTableName + "_" + TableType.OFFLINE;
+      TableConfig offlineConfig = getTableConfig(offlineTableName);
+      String definitionPath = ZKMetadataProvider.constructPropertyStorePathForMaterializedViewDefinition(
+          offlineTableName);
+      if ((offlineConfig != null && offlineConfig.isMaterializedView())
+          || _propertyStore.exists(definitionPath, AccessOption.PERSISTENT)) {
+        throw new TableAlreadyExistsException(
+            "A materialized view already uses the REALTIME table name '" + rawTableName + "'.");
+      }
+    } else if (tableConfig.isMaterializedView()
+        && getTableConfig(rawTableName + "_" + TableType.REALTIME) != null) {
+      throw new TableAlreadyExistsException(
+          "A REALTIME table already uses the materialized view name '" + rawTableName + "'.");
+    }
+    if (_helixAdmin.getResourceExternalView(_helixClusterName, tableNameWithType) != null) {
+      throw new TableAlreadyExistsException("External view for " + tableNameWithType
+          + " still exists. If the table is just deleted, please wait for the clean up to finish before recreating it. "
+          + "If the external view is not removed after a long time, try restarting the servers showing up in the "
+          + "external view");
+    }
   }
 
   /// Adds a logical table.
@@ -2518,7 +2542,7 @@ public class PinotHelixResourceManager {
       List<String> violations = TableConfigUtils.validateBackwardCompatibility(tableConfig, existingTableConfig);
       if (!violations.isEmpty()) {
         String tableName = tableConfig.getTableName();
-        if (force) {
+        if (force && !existingTableConfig.isMaterializedView() && !tableConfig.isMaterializedView()) {
           LOGGER.warn("Forcing a config update for table: {} with violations: {}."
               + "This may cause data inconsistencies or data loss. Be cautious during compactions, and "
               + "pause consumption beforehand and disable SNAPSHOT mode in upsertConfig and restart for the changes"

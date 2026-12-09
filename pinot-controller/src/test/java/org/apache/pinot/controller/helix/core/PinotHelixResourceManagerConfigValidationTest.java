@@ -30,11 +30,15 @@ import org.apache.pinot.common.metadata.ZKMetadataProvider;
 import org.apache.pinot.common.utils.config.InstanceUtils;
 import org.apache.pinot.common.utils.helix.FakePropertyStore;
 import org.apache.pinot.controller.ControllerConf;
+import org.apache.pinot.controller.api.exception.TableAlreadyExistsException;
 import org.apache.pinot.controller.helix.core.lineage.LineageManager;
 import org.apache.pinot.spi.config.instance.Instance;
 import org.apache.pinot.spi.config.instance.InstanceConfigValidatorRegistry;
 import org.apache.pinot.spi.config.instance.InstanceType;
+import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.exception.ConfigValidationException;
+import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.mockito.Mockito;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
@@ -88,6 +92,27 @@ public class PinotHelixResourceManagerConfigValidationTest {
     _resourceManager.initUserACLConfig(conf);
     assertEquals(ZKMetadataProvider.getAllUserName(store).size(), 3);
     _resourceManager.initUserACLConfig(new ControllerConf());
+  }
+
+  @Test
+  public void testAddTableRejectsMaterializedViewAndRealtimeNameConflict()
+      throws Exception {
+    FakePropertyStore store = new FakePropertyStore();
+    setField("_propertyStore", store);
+    for (TableType existingType : List.of(TableType.OFFLINE, TableType.REALTIME)) {
+      String rawTableName = "sharedTable" + existingType;
+      TableType newType = existingType == TableType.OFFLINE ? TableType.REALTIME : TableType.OFFLINE;
+      TableConfig existingConfig = new TableConfigBuilder(existingType).setTableName(rawTableName)
+          .setIsMaterializedView(existingType == TableType.OFFLINE).build();
+      TableConfig newConfig = new TableConfigBuilder(newType).setTableName(rawTableName)
+          .setIsMaterializedView(newType == TableType.OFFLINE).build();
+      assertTrue(ZKMetadataProvider.setTableConfig(store, existingConfig));
+
+      TableAlreadyExistsException conflict =
+          expectThrows(TableAlreadyExistsException.class, () -> _resourceManager.addTable(newConfig));
+      assertTrue(conflict.getMessage().contains(rawTableName));
+      assertNull(_resourceManager.getTableConfig(newConfig.getTableName()));
+    }
   }
 
   @Test

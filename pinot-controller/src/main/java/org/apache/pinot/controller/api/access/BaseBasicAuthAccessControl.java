@@ -18,10 +18,13 @@
  */
 package org.apache.pinot.controller.api.access;
 
+import java.util.Arrays;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import javax.ws.rs.NotAuthorizedException;
 import javax.ws.rs.core.HttpHeaders;
@@ -31,19 +34,37 @@ import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.core.auth.ZkBasicAuthPrincipal;
 import org.apache.pinot.spi.config.user.ComponentType;
 import org.apache.pinot.spi.config.user.RoleType;
+import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 
 /// Shared controller BasicAuth policy, independent of how principals are loaded and credentials are verified.
-/// Thread-safe; its only state is the set of principals already reported in a table-scope denial log. Subclass
+/// Thread-safe. Its only mutable state is the set of principals already reported in a table-scope denial log. Subclass
 /// principal resolution must also be thread-safe.
 abstract class BaseBasicAuthAccessControl<P extends BasicAuthPrincipal> implements AccessControl {
   private static final Logger LOGGER = LoggerFactory.getLogger(BaseBasicAuthAccessControl.class);
 
+  static final String MATERIALIZED_VIEW_WRITER_PRINCIPALS =
+      "controller.admin.access.control.materializedViewWriterPrincipals";
+
+  private final Set<String> _materializedViewWriterPrincipals;
+
   /// Principal names already reported by [#warnOnceAboutTableScope]; bounded by the number of configured principals.
   private final Set<String> _tableScopeDenialsReported = ConcurrentHashMap.newKeySet();
+
+  protected BaseBasicAuthAccessControl(PinotConfiguration configuration) {
+    _materializedViewWriterPrincipals = configuration.getProperty(MATERIALIZED_VIEW_WRITER_PRINCIPALS, List.of())
+        .stream().flatMap(value -> Arrays.stream(value.split(","))).map(String::trim).filter(value -> !value.isEmpty())
+        .collect(Collectors.toUnmodifiableSet());
+  }
+
+  @Override
+  public final boolean canWriteMaterializedView(HttpHeaders httpHeaders, String tableNameWithType) {
+    return !_materializedViewWriterPrincipals.isEmpty() && getPrincipal(httpHeaders).map(BasicAuthPrincipal::getName)
+        .filter(_materializedViewWriterPrincipals::contains).isPresent();
+  }
 
   @Override
   public final boolean protectAnnotatedOnly() {

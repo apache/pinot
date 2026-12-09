@@ -35,6 +35,7 @@ import java.util.Set;
 import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
+import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.helix.AccessOption;
 import org.apache.helix.HelixAdmin;
@@ -42,11 +43,14 @@ import org.apache.helix.model.ExternalView;
 import org.apache.helix.model.IdealState;
 import org.apache.helix.store.zk.ZkHelixPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
+import org.apache.pinot.common.metadata.ZKMetadataProvider;
 import org.apache.pinot.common.utils.TarCompressionUtils;
+import org.apache.pinot.common.utils.helix.FakePropertyStore;
 import org.apache.pinot.controller.LeadControllerManager;
 import org.apache.pinot.controller.helix.core.SegmentDeletionManager;
 import org.apache.pinot.spi.config.table.SegmentsValidationAndRetentionConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.filesystem.FileMetadata;
 import org.apache.pinot.spi.filesystem.LocalPinotFS;
@@ -54,6 +58,7 @@ import org.apache.pinot.spi.filesystem.PinotFS;
 import org.apache.pinot.spi.filesystem.PinotFSFactory;
 import org.apache.pinot.spi.ingestion.batch.spec.Constants;
 import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.apache.pinot.util.TestUtils;
 import org.joda.time.DateTime;
 import org.mockito.invocation.InvocationOnMock;
@@ -67,6 +72,8 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertTrue;
 
 
 public class SegmentDeletionManagerTest {
@@ -546,6 +553,40 @@ public class SegmentDeletionManagerTest {
         return false;
       }
     }, 2000L, 10_000L, "Unable to verify table deletion with retention");
+  }
+
+  @Test
+  public void testRealtimeCleanupPreservesSharedMaterializedViewSegment()
+      throws Exception {
+    PinotFSFactory.init(new PinotConfiguration(Map.of(
+        CommonConstants.Controller.PREFIX_OF_CONFIG_OF_PINOT_FS_FACTORY + ".class", LocalPinotFS.class.getName())));
+    File dataDir = Files.createTempDirectory("pinot-test-").toFile();
+    FakePropertyStore propertyStore = new FakePropertyStore();
+    SegmentDeletionManager manager = createDeletionManager(dataDir.getAbsolutePath(), makeHelixAdmin(), CLUSTER_NAME,
+        propertyStore, 7);
+    try {
+      String viewTable = TABLE_NAME + "_OFFLINE";
+      String sharedSegment = "sharedSegment";
+      String realtimeSegment = "realtimeSegment";
+      TableConfig viewConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME)
+          .setIsMaterializedView(true).build();
+      assertTrue(ZKMetadataProvider.setTableConfig(propertyStore, viewConfig));
+      assertTrue(propertyStore.set(constructPropertyStorePathForSegment(viewTable, sharedSegment),
+          new ZNRecord(sharedSegment), AccessOption.PERSISTENT));
+      createTableAndSegmentFiles(dataDir, List.of(sharedSegment, realtimeSegment));
+      File tableDir = new File(dataDir, TABLE_NAME);
+
+      manager.removeSegmentsFromStoreInBatch(TABLE_NAME + "_REALTIME", List.of(sharedSegment, realtimeSegment), 0L);
+      assertEquals(tableDir.listFiles().length, 2);
+      assertTrue(new File(tableDir, sharedSegment).isFile());
+      assertTrue(new File(tableDir, sharedSegment + Constants.METADATA_TAR_GZ_FILE_EXT).isFile());
+
+      manager.removeSegmentsFromStoreInBatch(viewTable, List.of(sharedSegment), 0L);
+      assertEquals(tableDir.listFiles().length, 0);
+    } finally {
+      manager.stop();
+      FileUtils.deleteDirectory(dataDir);
+    }
   }
 
   public void createTableAndSegmentFiles(File tempDir, List<String> segmentIds)
