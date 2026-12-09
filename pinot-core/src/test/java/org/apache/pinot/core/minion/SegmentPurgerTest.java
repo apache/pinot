@@ -285,18 +285,12 @@ public class SegmentPurgerTest {
   public Object[][] suppliedStreamOffsets() {
     return new Object[][]{
         // testCase, segment start/end offset, supplied start/end offset, expected start/end offset
+        // The full selection policy is covered by SegmentMetadataUtilsTest, these purge a segment for each source
         // The supplied stream offsets are preferred over the ones recorded in the original segment
         {"suppliedPreferred", "100", "200", "300", "400", "300", "400"},
-        // They also bring the offsets back to a segment that lost them in an earlier rewrite
-        {"suppliedUsed", null, null, "300", "400", "300", "400"},
         {"suppliedWithCommasUsed", null, null, "p0,100", "p0,200", "p0,100", "p0,200"},
-        // A segment with only one of the offsets gets both of the supplied ones, never one from each
-        {"segmentStartOffsetOnly", "100", null, "300", "400", "300", "400"},
-        {"segmentEndOffsetOnly", null, "200", "300", "400", "300", "400"},
-        // Half of the offsets are not usable, and the two halves are never put together
-        {"suppliedIncompleteSegmentKept", "100", "200", "300", null, "100", "200"},
-        {"suppliedIncomplete", null, null, "300", null, null, null},
-        {"segmentAndSuppliedIncomplete", "100", null, null, "400", null, null}
+        // The ones recorded in the original segment are kept when only one of the offsets is supplied
+        {"suppliedIncompleteSegmentKept", "100", "200", "300", null, "100", "200"}
     };
   }
 
@@ -335,13 +329,10 @@ public class SegmentPurgerTest {
   public Object[][] streamOffsetsNotPreserved() {
     return new Object[][]{
         // testCase, segment start/end offset, supplied start/end offset
-        // Older versions interpolate variables when they read an offset
+        // The offsets that are not preserved are covered by SegmentMetadataUtilsTest, these fail a purge for each
+        // source. Older versions interpolate variables when they read an offset
         {"suppliedOffsetsWithVariable", "100", "200", "p0,${segment.name},100", "p0,${segment.name},200"},
-        {"segmentOffsetsWithVariable", "100", "${segment.name}", null, null},
-        // Leading and trailing whitespace is trimmed when an offset is read
-        {"suppliedOffsetsWithWhitespace", "100", "200", " 300", "400 "},
-        // Backslash escapes in an offset with a comma are processed again each time the segment metadata is loaded
-        {"suppliedOffsetsWithBackslashBeforeComma", "100", "200", "p0\\,300", "p0\\,400"}
+        {"segmentOffsetsWithVariable", "100", "${segment.name}", null, null}
     };
   }
 

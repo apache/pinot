@@ -101,25 +101,19 @@ public class RefreshSegmentTaskExecutorTest {
   public Object[][] streamOffsets() {
     return new Object[][]{
         // testCase, segment start/end offset, segment ZK metadata start/end offset, expected start/end offset
+        // The full selection policy is covered by SegmentMetadataUtilsTest, these rebuild a segment for each source
         // The stream offsets in the segment ZK metadata are preferred over the ones recorded in the original segment
         {"zkOffsetsPreferred", "100", "200", "300", "400", "300", "400"},
-        // They also bring the offsets back to a segment that lost them in an earlier rewrite
-        {"zkOffsets", null, null, "300", "400", "300", "400"},
         // Offsets are opaque strings which can contain commas
         {"zkOffsetsWithCommas", null, null, "p0,100", "p0,200", "p0,100", "p0,200"},
         // Backslashes, along with commas as long as no backslash is followed by another one or by a comma
         {"zkOffsetsWithBackslashes", null, null, "{\"k\":\"a\\\"b\",\"c\":1}", "a\\b,c\\",
             "{\"k\":\"a\\\"b\",\"c\":1}", "a\\b,c\\"},
-        // A segment with only one of the offsets gets both from the segment ZK metadata, never one from each
-        {"segmentStartOffsetOnly", "100", null, "300", "400", "300", "400"},
-        {"segmentEndOffsetOnly", null, "200", "300", "400", "300", "400"},
         // The stream offsets recorded in the original segment are kept when the segment ZK metadata has none
         {"segmentOffsets", "100", "200", null, null, "100", "200"},
         {"segmentOffsetsWithCommas", "p0,100", "p0,200", null, null, "p0,100", "p0,200"},
-        // Half of the offsets are not usable, and the two halves are never put together
+        // or only one of them
         {"zkOffsetsIncompleteSegmentOffsetsKept", "100", "200", "300", null, "100", "200"},
-        {"zkOffsetsIncomplete", null, null, "300", null, null, null},
-        {"segmentAndZKOffsetsIncomplete", "100", null, null, "400", null, null},
         // A segment without stream offsets stays without them
         {"noOffsets", null, null, null, null, null, null}
     };
@@ -155,15 +149,10 @@ public class RefreshSegmentTaskExecutorTest {
   public Object[][] streamOffsetsNotPreserved() {
     return new Object[][]{
         // testCase, segment start/end offset, segment ZK metadata start/end offset
-        // Older versions interpolate variables when they read an offset
+        // The offsets that are not preserved are covered by SegmentMetadataUtilsTest, these fail a rebuild for each
+        // source. Older versions interpolate variables when they read an offset
         {"zkOffsetsWithVariable", "100", "200", "p0,${segment.name},100", "p0,${segment.name},200"},
-        {"segmentOffsetsWithVariable", "${segment.name}", "200", null, null},
-        // Leading and trailing whitespace is trimmed when an offset is read
-        {"zkStartOffsetWithWhitespace", "100", "200", " 300", "400"},
-        {"zkEndOffsetWithWhitespace", "100", "200", "300", "400 "},
-        // Backslash escapes in an offset with a comma are processed again each time the segment metadata is loaded
-        {"zkOffsetsWithEscapedBackslash", "100", "200", "{\"k\":\"a\\\\b\",\"c\":1}", "{\"k\":\"a\\\\b\",\"c\":2}"},
-        {"zkOffsetsWithBackslashBeforeComma", "100", "200", "p0\\,300", "p0\\,400"}
+        {"segmentOffsetsWithVariable", "${segment.name}", "200", null, null}
     };
   }
 

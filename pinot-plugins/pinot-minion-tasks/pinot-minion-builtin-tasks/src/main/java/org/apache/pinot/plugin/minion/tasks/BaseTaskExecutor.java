@@ -114,27 +114,21 @@ public abstract class BaseTaskExecutor implements PinotTaskExecutor {
   /// ones kept in the segment ZK metadata are preferred. They are the ones the table works with, and the controller
   /// takes the offsets of an uploaded segment over to the segment ZK metadata, so a rebuilt segment that carries them
   /// leaves them as they are. They also bring the offsets back to a segment that lost them in an earlier rebuild. When
-  /// the segment ZK metadata has none, the ones recorded in the segment are kept.
+  /// the segment ZK metadata has none, the ones recorded in the segment are kept, see
+  /// [SegmentMetadataUtils#resolveStreamOffsetsForRewrite].
   ///
   /// Throws an [IllegalStateException] when the offsets would not be read back exactly from the rebuilt segment, so
-  /// that the rebuild fails before the segment is uploaded and changes them, see
-  /// [SegmentMetadataUtils#checkStreamOffsetsPreserved].
+  /// that the rebuild fails before the segment is uploaded and changes them.
   @Nullable
   protected SegmentZKPropsConfig getStreamOffsets(String tableNameWithType, String segmentName,
       SegmentMetadata segmentMetadata) {
-    SegmentZKPropsConfig streamOffsets = getStreamOffsetsFromZK(tableNameWithType, segmentName);
-    if (streamOffsets == null) {
-      streamOffsets = toStreamOffsets(segmentMetadata.getStartOffset(), segmentMetadata.getEndOffset());
-    }
-    if (streamOffsets != null) {
-      SegmentMetadataUtils.checkStreamOffsetsPreserved(segmentName, streamOffsets.getStartOffset(),
-          streamOffsets.getEndOffset());
-    }
-    return streamOffsets;
+    return SegmentMetadataUtils.resolveStreamOffsetsForRewrite(segmentMetadata,
+        getStreamOffsetsFromZK(tableNameWithType, segmentName));
   }
 
-  /// Returns the stream start/end offsets kept in the segment ZK metadata, or `null` if there are none. Only the
-  /// segments of a real-time table have them, so the segment ZK metadata is not read for other tables.
+  /// Returns the stream start/end offsets kept in the segment ZK metadata, either of which can be `null`, or `null` if
+  /// there is no segment ZK metadata. Only the segments of a real-time table have them, so the segment ZK metadata is
+  /// not read for other tables.
   @Nullable
   protected SegmentZKPropsConfig getStreamOffsetsFromZK(String tableNameWithType, String segmentName) {
     if (!TableNameBuilder.isRealtimeTableResource(tableNameWithType)) {
@@ -142,19 +136,12 @@ public abstract class BaseTaskExecutor implements PinotTaskExecutor {
     }
     SegmentZKMetadata segmentZKMetadata =
         ZKMetadataProvider.getSegmentZKMetadata(MINION_CONTEXT.getHelixPropertyStore(), tableNameWithType, segmentName);
-    return segmentZKMetadata != null ? toStreamOffsets(segmentZKMetadata.getStartOffset(),
-        segmentZKMetadata.getEndOffset()) : null;
-  }
-
-  /// Returns the given stream start/end offsets, or `null` unless both of them are available.
-  @Nullable
-  private static SegmentZKPropsConfig toStreamOffsets(@Nullable String startOffset, @Nullable String endOffset) {
-    if (startOffset == null || endOffset == null) {
+    if (segmentZKMetadata == null) {
       return null;
     }
     SegmentZKPropsConfig streamOffsets = new SegmentZKPropsConfig();
-    streamOffsets.setStartOffset(startOffset);
-    streamOffsets.setEndOffset(endOffset);
+    streamOffsets.setStartOffset(segmentZKMetadata.getStartOffset());
+    streamOffsets.setEndOffset(segmentZKMetadata.getEndOffset());
     return streamOffsets;
   }
 

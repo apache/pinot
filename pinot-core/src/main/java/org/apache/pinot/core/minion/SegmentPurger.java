@@ -129,23 +129,15 @@ public class SegmentPurger {
       // rebuilt segment. Keep them when the segment name is kept, so that the rebuilt segment still describes the
       // stream range it was consumed from, which a segment with LLC segment name needs in order to be uploaded as a
       // new segment (e.g. to another table). A renamed segment is a different segment, so it does not inherit them.
-      // The offsets supplied by the caller are preferred over the ones recorded in the original segment, which are
-      // kept when the caller has none. Both offsets come from the same place, never one from each.
+      // The offsets supplied by the caller are preferred over the ones recorded in the original segment, and the
+      // purge fails before the purged segment is uploaded if it would change them, see
+      // SegmentMetadataUtils.resolveStreamOffsetsForRewrite().
       if (segmentName.equals(_segmentGeneratorConfig.getSegmentName())) {
-        SegmentZKPropsConfig streamOffsets = _streamOffsetsSupplier != null ? _streamOffsetsSupplier.get() : null;
-        String startOffset = streamOffsets != null ? streamOffsets.getStartOffset() : null;
-        String endOffset = streamOffsets != null ? streamOffsets.getEndOffset() : null;
-        if (startOffset == null || endOffset == null) {
-          startOffset = segmentMetadata.getStartOffset();
-          endOffset = segmentMetadata.getEndOffset();
-        }
-        if (startOffset != null && endOffset != null) {
-          // Fail before the purged segment is uploaded if it would change the offsets in the segment ZK metadata
-          SegmentMetadataUtils.checkStreamOffsetsPreserved(segmentName, startOffset, endOffset);
-          SegmentZKPropsConfig segmentZKPropsConfig = new SegmentZKPropsConfig();
-          segmentZKPropsConfig.setStartOffset(startOffset);
-          segmentZKPropsConfig.setEndOffset(endOffset);
-          _segmentGeneratorConfig.setSegmentZKPropsConfig(segmentZKPropsConfig);
+        SegmentZKPropsConfig preferredOffsets = _streamOffsetsSupplier != null ? _streamOffsetsSupplier.get() : null;
+        SegmentZKPropsConfig streamOffsets =
+            SegmentMetadataUtils.resolveStreamOffsetsForRewrite(segmentMetadata, preferredOffsets);
+        if (streamOffsets != null) {
+          _segmentGeneratorConfig.setSegmentZKPropsConfig(streamOffsets);
         }
       }
 
