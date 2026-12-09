@@ -19,6 +19,7 @@
 package org.apache.pinot.broker.requesthandler;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -77,6 +78,7 @@ import org.apache.pinot.query.runtime.operator.MultiStageOperator;
 import org.apache.pinot.query.runtime.plan.MultiStageQueryStats;
 import org.apache.pinot.query.runtime.plan.pipeline.PipelineBreakerOperator;
 import org.apache.pinot.query.service.dispatch.QueryDispatcher;
+import org.apache.pinot.query.service.dispatch.QueryDispatcher.QueryResult.StageCoverage;
 import org.apache.pinot.spi.accounting.ThreadAccountantUtils;
 import org.apache.pinot.spi.auth.TableAuthorizationResult;
 import org.apache.pinot.spi.auth.TableRowColAccessResultImpl;
@@ -171,21 +173,28 @@ public class MultiStageBrokerRequestHandlerTest extends QueryEnvironmentTestBase
   public void testRefreshRejectsIncompleteAggregationAndStageStats() {
     BrokerResponseNativeV2 response = new BrokerResponseNativeV2();
     DataSchema schema = new DataSchema(new String[]{"col"}, new ColumnDataType[]{ColumnDataType.INT});
-    response.setResultTable(new ResultTable(schema, List.of()));
-    MultiStageBrokerRequestHandler.validateCompleteRefreshResult(response, null);
+    response.setResultTable(new ResultTable(schema, List.<Object[]>of(new Object[]{42})));
+    // With legacy stats suppressed the result has rows and no warning flags, even if upstream results were truncated.
+    expectThrows(QueryException.class,
+        () -> MultiStageBrokerRequestHandler.validateCompleteRefreshResult(response, null, false));
+    MultiStageBrokerRequestHandler.validateCompleteRefreshResult(response, null, true);
+    expectThrows(QueryException.class,
+        () -> MultiStageBrokerRequestHandler.validateCompleteRefreshResult(response, List.of(), false));
+    List<StageCoverage> complete = Arrays.asList(null, new StageCoverage(1, 0, 0));
+    MultiStageBrokerRequestHandler.validateCompleteRefreshResult(response, complete, false);
     expectThrows(QueryException.class, () -> MultiStageBrokerRequestHandler.validateCompleteRefreshResult(response,
-        List.of(new QueryDispatcher.QueryResult.StageCoverage(1, 0, 1))));
+        List.of(new StageCoverage(1, 0, 1)), false));
     expectThrows(QueryException.class, () -> MultiStageBrokerRequestHandler.validateCompleteRefreshResult(response,
-        List.of(new QueryDispatcher.QueryResult.StageCoverage(1, 1, 0))));
+        List.of(new StageCoverage(1, 1, 0)), false));
 
     response.mergeGroupsTrimmed(true);
     expectThrows(QueryException.class,
-        () -> MultiStageBrokerRequestHandler.validateCompleteRefreshResult(response, null));
+        () -> MultiStageBrokerRequestHandler.validateCompleteRefreshResult(response, complete, false));
     BrokerResponseNativeV2 approximated = new BrokerResponseNativeV2();
     approximated.setResultTable(response.getResultTable());
     approximated.mergeApproximatedResult(true);
     expectThrows(QueryException.class,
-        () -> MultiStageBrokerRequestHandler.validateCompleteRefreshResult(approximated, null));
+        () -> MultiStageBrokerRequestHandler.validateCompleteRefreshResult(approximated, complete, false));
   }
 
   private static BrokerResponse handleRefresh(MultiStageBrokerRequestHandler handler, String query)
@@ -281,7 +290,7 @@ public class MultiStageBrokerRequestHandlerTest extends QueryEnvironmentTestBase
     when(queryQuotaManager.acquire(anyString())).thenReturn(true);
     when(queryQuotaManager.acquireDatabase(anyString())).thenReturn(true);
     when(queryQuotaManager.acquireApplication(anyString())).thenReturn(true);
-    AtomicReference<String> ignoreMissingAtPlanning = new AtomicReference<>();
+    AtomicReference<Map<String, String>> optionsAtPlanning = new AtomicReference<>();
     AtomicReference<DispatchableSubPlan> throttledPlan = new AtomicReference<>();
     try (MockedConstruction<QueryDispatcher> dispatchers = mockConstruction(QueryDispatcher.class)) {
       MultiStageBrokerRequestHandler handler = new MultiStageBrokerRequestHandler(config, "testBrokerId",
@@ -291,7 +300,7 @@ public class MultiStageBrokerRequestHandlerTest extends QueryEnvironmentTestBase
         @Override
         protected void prepareCompiledQueryForPlanning(QueryEnvironment.CompiledQuery compiledQuery, long requestId,
             RequestContext context, HttpHeaders headers) {
-          ignoreMissingAtPlanning.set(compiledQuery.getOptions().get(QueryOptionKey.IGNORE_MISSING_SEGMENTS));
+          optionsAtPlanning.set(Map.copyOf(compiledQuery.getOptions()));
         }
 
         @Override
@@ -321,15 +330,18 @@ public class MultiStageBrokerRequestHandlerTest extends QueryEnvironmentTestBase
       try {
         String query = "SELECT col1, COUNT(*) FROM a GROUP BY col1";
 
-        BrokerResponse rejected = handleRefresh(handler, "SET ignoreMissingSegments=true; " + query);
+        BrokerResponse rejected =
+            handleRefresh(handler, "SET ignoreMissingSegments=true; SET streamStats=false; " + query);
         assertEquals(rejected.getExceptions().getFirst().getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
         Assert.assertTrue(rejected.getExceptions().getFirst().getMessage().contains("Rejected refresh plan"));
-        assertEquals(ignoreMissingAtPlanning.get(), "false");
+        assertEquals(optionsAtPlanning.get().get(QueryOptionKey.IGNORE_MISSING_SEGMENTS), "false");
+        assertEquals(optionsAtPlanning.get().get(QueryOptionKey.STREAM_STATS), "true");
         assertNull(throttledPlan.get());
 
         // The mocked throttler stops the query before it runs
         BrokerResponse response = handler.handleRequest(query);
         assertEquals(response.getExceptions().get(0).getErrorCode(), QueryErrorCode.EXECUTION_TIMEOUT.getId());
+        assertNull(optionsAtPlanning.get().get(QueryOptionKey.STREAM_STATS));
         Map<Integer, DispatchablePlanFragment> stages = throttledPlan.get().getQueryStageMap();
         assertEquals(stages.size(), 3);
         stages.forEach(

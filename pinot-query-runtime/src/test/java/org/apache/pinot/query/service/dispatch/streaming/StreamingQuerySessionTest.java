@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.query.service.dispatch.streaming;
 
+import com.google.common.collect.ImmutableSetMultimap;
 import com.google.protobuf.ByteString;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
@@ -40,6 +41,25 @@ import org.testng.annotations.Test;
 /// as soon as all expected opchains have reported, without waiting for the timeout), timeout fall-through, and
 /// fan-out cancel behaviour.
 public class StreamingQuerySessionTest {
+
+  @Test
+  public void testVerifiedCoverageRequiresOwnStatsFromEachAssignedWorker()
+      throws IOException {
+    Worker.OpChainComplete first = buildOpChainComplete(1, 0, 2, 5);
+    Worker.OpChainComplete second = buildOpChainComplete(1, 1, 2, 10);
+    ImmutableSetMultimap<Integer, Integer> workers = ImmutableSetMultimap.of(1, 0, 1, 1);
+
+    // One good tree for this stage must not hide an absent or misattributed tree from another worker.
+    for (Worker.OpChainComplete incomplete : List.of(second.toBuilder().clearStats().build(),
+        second.toBuilder().setStats(second.getStats().toBuilder().setCurrentStageId(2)).build())) {
+      StreamingQuerySession session = new StreamingQuerySession(1L, 2, workers);
+      session.recordOpChainComplete(first);
+      session.recordOpChainComplete(incomplete);
+      StreamingQuerySession.Coverage coverage = session.snapshotCoverage();
+      Assert.assertEquals((int) coverage.getRespondedByStage().get(1), 1);
+      Assert.assertEquals((int) coverage.getMergeFailedByStage().get(1), 1);
+    }
+  }
 
   /// Early completion: when all expected opchains report before the wait window, awaitCompletion returns true
   /// immediately rather than burning the full timeout.

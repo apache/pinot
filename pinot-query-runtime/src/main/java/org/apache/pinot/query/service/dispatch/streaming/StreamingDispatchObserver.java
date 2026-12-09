@@ -136,8 +136,9 @@ public class StreamingDispatchObserver
               _server, _expectedOpChainsForThisServer);
           break;
         }
-        _session.recordOpChainComplete(message.getOpchain());
-        _opChainsReportedForThisServer++;
+        if (_session.tryRecordOpChainComplete(message.getOpchain())) {
+          _opChainsReportedForThisServer++;
+        }
         break;
       case DONE:
         int remaining = Math.max(0, _expectedOpChainsForThisServer - _opChainsReportedForThisServer);

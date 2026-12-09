@@ -437,9 +437,9 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
     MaterializedViewRefreshValidator refreshValidator = null;
     if (GrpcRequesterIdentity.isMaterializedViewRefresh(requesterIdentity)) {
       refreshValidator = validateMaterializedViewRefresh(requesterIdentity, query, sqlNodeAndOptions);
-      // A missing segment must fail materialization at both broker and server. Pin the option before compiling.
-      sqlNodeAndOptions.getOptions()
-          .put(CommonConstants.Broker.Request.QueryOptionKey.IGNORE_MISSING_SEGMENTS, "false");
+      // Refresh results need every segment and every dispatched worker's operator stats to detect truncation.
+      sqlNodeAndOptions.getOptions().put(QueryOptionKey.IGNORE_MISSING_SEGMENTS, "false");
+      sqlNodeAndOptions.getOptions().put(QueryOptionKey.STREAM_STATS, "true");
     }
     QueryFingerprint queryFingerprint = null;
     String queryHash = CommonConstants.Broker.DEFAULT_QUERY_HASH;
@@ -1251,7 +1251,7 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
         _opchainsStartedMeter.mark(opChainCount);
         try {
           queryResults = _queryDispatcher.submitAndReduce(requestContext, dispatchableSubPlan,
-              timer.getRemainingTimeMs(), query.getOptions(), _serverRoutingStatsManager);
+              timer.getRemainingTimeMs(), query.getOptions(), _serverRoutingStatsManager, refreshValidator != null);
         } catch (QueryException e) {
           throw e;
         } catch (Throwable t) {
@@ -1397,7 +1397,7 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
       }
 
       if (refreshValidator != null && brokerResponse.getExceptions().isEmpty()) {
-        validateCompleteRefreshResult(brokerResponse, queryResults.getStageCoverage());
+        validateCompleteRefreshResult(brokerResponse, queryResults.getStageCoverage(), allLeafStagesEmpty);
         GrpcRequesterIdentity.markMaterializedViewRefreshValidated(requesterIdentity);
       }
       return brokerResponse;
@@ -1477,12 +1477,15 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
 
   @VisibleForTesting
   static void validateCompleteRefreshResult(BrokerResponseNativeV2 response,
-      @Nullable List<QueryDispatcher.QueryResult.StageCoverage> stageCoverage) {
+      @Nullable List<QueryDispatcher.QueryResult.StageCoverage> stageCoverage, boolean allLeafStagesEmpty) {
     if (response.getResultTable() == null || response.isPartialResult() || response.isGroupsTrimmed()
         || response.isApproximatedResult() || response.getNumSegmentsPrunedInvalid() > 0) {
       throw QueryErrorCode.QUERY_EXECUTION.asException("Materialized-view refresh returned an incomplete result");
     }
-    if (hasIncompleteStageCoverage(stageCoverage)) {
+    // An empty-leaf plan executes only on the broker and has no remote workers to report stats.
+    if (!allLeafStagesEmpty && (stageCoverage == null
+        || stageCoverage.stream().noneMatch(stage -> stage != null && stage.getResponded() > 0)
+        || hasIncompleteStageCoverage(stageCoverage))) {
       throw QueryErrorCode.QUERY_EXECUTION.asException("Could not verify all materialized-view refresh stage results");
     }
   }
