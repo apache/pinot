@@ -93,6 +93,10 @@ public class JsonMatchFilterOperator extends BaseFilterOperator {
   @Override
   public String toExplainString() {
     StringBuilder stringBuilder = new StringBuilder(EXPLAIN_NAME).append("(indexLookUp:json_index");
+    String subIndexes = _jsonIndex.explainSubIndexes(_predicate.getValue());
+    if (subIndexes != null) {
+      stringBuilder.append(",subIndexes:").append(subIndexes);
+    }
     stringBuilder.append(",operator:").append(_predicate.getType());
     stringBuilder.append(",predicate:").append(_predicate);
     return stringBuilder.append(')').toString();
@@ -107,6 +111,10 @@ public class JsonMatchFilterOperator extends BaseFilterOperator {
   protected void explainAttributes(ExplainAttributeBuilder attributeBuilder) {
     super.explainAttributes(attributeBuilder);
     attributeBuilder.putString("indexLookUp", "json_index");
+    String subIndexes = _jsonIndex.explainSubIndexes(_predicate.getValue());
+    if (subIndexes != null) {
+      attributeBuilder.putString("subIndexes", subIndexes);
+    }
     attributeBuilder.putString("operator", _predicate.getType().name());
     attributeBuilder.putString("predicate", _predicate.toString());
   }

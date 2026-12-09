@@ -93,4 +93,11 @@ public interface JsonIndexReader extends IndexReader {
   default boolean isPathIndexed(String jsonPath) {
     return true;
   }
+
+  /// Returns the sub-indexes that answer each predicate of the given filter, for EXPLAIN output, or null when the
+  /// reader has no sub-indexes to report (the default). E.g. a composite JSON index can report an FST sub-index.
+  @Nullable
+  default String explainSubIndexes(String filterString) {
+    return null;
+  }
 }
