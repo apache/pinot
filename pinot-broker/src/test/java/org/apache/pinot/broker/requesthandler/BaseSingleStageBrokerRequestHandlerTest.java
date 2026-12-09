@@ -21,6 +21,7 @@ package org.apache.pinot.broker.requesthandler;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.collect.ImmutableMultimap;
 import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -58,8 +59,10 @@ import org.apache.pinot.common.request.PinotQuery;
 import org.apache.pinot.common.response.BrokerResponse;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
 import org.apache.pinot.common.response.broker.QueryProcessingException;
+import org.apache.pinot.common.response.broker.ResultTable;
 import org.apache.pinot.common.utils.helix.InstanceCapability;
 import org.apache.pinot.common.utils.request.RequestUtils;
+import org.apache.pinot.core.query.utils.idset.IdSets;
 import org.apache.pinot.core.routing.RoutingTable;
 import org.apache.pinot.core.routing.SegmentsToQuery;
 import org.apache.pinot.core.routing.TableRouteInfo;
@@ -1061,11 +1064,32 @@ public class BaseSingleStageBrokerRequestHandlerTest {
 
       // Allowed, and left for the server to resolve, when no row filter applies to the principal
       rowFilters.set(List.of());
-      BrokerResponseNative response = (BrokerResponseNative) handler.handleRequest(query);
+      BrokerResponseNative response;
+      try (RequestScope scope = Tracing.getTracer().createRequestScope()) {
+        scope.setRequestArrivalTimeMillis(System.currentTimeMillis());
+        response = (BrokerResponseNative) handler.handleRequest(
+            JsonUtils.newObjectNode().put(Broker.Request.SQL, query), null, null, scope, null);
+        assertEquals(scope.getAuthorizedLookupTables(), Set.of());
+      }
       assertFalse(response.getRLSFiltersApplied(), function);
       assertNotNull(serverRequest.get(), function);
       assertTrue(BaseSingleStageBrokerRequestHandler.hasCrossTableFunction(serverRequest.get().getPinotQuery()),
           function);
+    }
+
+    for (boolean getCursor : List.of(false, true)) {
+      String subquery = "SET getCursor = " + !getCursor + "; SELECT ID_SET(col1) FROM myTable "
+          + "WHERE lookup('dimTable', 'dimValue', 'dimKey', col1) = 'synthetic'";
+      String sql = "SET getCursor = " + getCursor + "; SELECT col1 FROM myTable WHERE IN_SUBQUERY(col1, '"
+          + subquery.replace("'", "''") + "') = 1";
+      try (RequestScope scope = Tracing.getTracer().createRequestScope()) {
+        scope.setRequestArrivalTimeMillis(System.currentTimeMillis());
+        BrokerResponse response = handler.handleRequest(JsonUtils.newObjectNode().put(Broker.Request.SQL, sql),
+            null, null, scope, null);
+        assertEquals(response.getExceptionsSize(), 0, response.toString());
+        assertEquals(scope.getCursorSubqueryTables(), getCursor ? Set.of("myTable") : Set.of());
+        assertEquals(scope.getAuthorizedLookupTables(), getCursor ? Set.of("dimTable_OFFLINE") : Set.of());
+      }
     }
 
     // The broker must also check a dimension dependency introduced by a table's expression override.
@@ -1082,7 +1106,9 @@ public class BaseSingleStageBrokerRequestHandlerTest {
   /// A handler that records the request it would send to the servers instead of sending it.
   private static BaseSingleStageBrokerRequestHandler newServerRequestCapturingHandler(PinotConfiguration config,
       BrokerRoutingManager routingManager, AccessControlFactory accessControlFactory,
-      QueryQuotaManager queryQuotaManager, TableCache tableCache, AtomicReference<BrokerRequest> serverRequest) {
+      QueryQuotaManager queryQuotaManager, TableCache tableCache, AtomicReference<BrokerRequest> serverRequest)
+      throws IOException {
+    String emptyIdSet = IdSets.create(DataType.STRING).toBase64String();
     return new BaseSingleStageBrokerRequestHandler(config, "testBrokerId", new BrokerRequestIdGenerator(),
         routingManager, accessControlFactory, queryQuotaManager, tableCache, ThreadAccountantUtils.getNoOpAccountant(),
         null, null) {
@@ -1099,7 +1125,14 @@ public class BaseSingleStageBrokerRequestHandlerTest {
           BrokerRequest serverBrokerRequest, TableRouteInfo route, long timeoutMs, ServerStats serverStats,
           RequestContext requestContext) {
         serverRequest.set(serverBrokerRequest);
-        return BrokerResponseNative.empty();
+        BrokerResponseNative response = BrokerResponseNative.empty();
+        Expression projection = serverBrokerRequest.getPinotQuery().getSelectList().get(0);
+        if (projection.isSetFunctionCall() && projection.getFunctionCall().getOperator().equalsIgnoreCase("idset")) {
+          ResultTable result = mock(ResultTable.class);
+          when(result.getRows()).thenReturn(List.<Object[]>of(new Object[]{emptyIdSet}));
+          response.setResultTable(result);
+        }
+        return response;
       }
 
       @Override

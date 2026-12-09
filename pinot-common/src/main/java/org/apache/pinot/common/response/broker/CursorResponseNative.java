@@ -19,6 +19,8 @@
 package org.apache.pinot.common.response.broker;
 
 import com.fasterxml.jackson.annotation.JsonPropertyOrder;
+import java.util.Set;
+import javax.annotation.Nullable;
 import org.apache.pinot.common.response.BrokerResponse;
 import org.apache.pinot.common.response.CursorResponse;
 
@@ -50,6 +52,7 @@ public class CursorResponseNative extends BrokerResponseNative implements Cursor
   private String _brokerHost;
   private int _brokerPort;
   private long _bytesWritten;
+  private Set<String> _authorizedLookupTables;
 
   public CursorResponseNative() {
   }
@@ -99,6 +102,19 @@ public class CursorResponseNative extends BrokerResponseNative implements Cursor
     setExplainPlanNumMatchAllFilterSegments(response.getExplainPlanNumMatchAllFilterSegments());
     setTraceInfo(response.getTraceInfo());
     setTablesQueried(response.getTablesQueried());
+    if (response instanceof CursorResponse) {
+      setAuthorizedLookupTables(((CursorResponse) response).getAuthorizedLookupTables());
+    }
+  }
+
+  @Nullable
+  @Override
+  public Set<String> getAuthorizedLookupTables() {
+    return _authorizedLookupTables;
+  }
+
+  public void setAuthorizedLookupTables(@Nullable Set<String> tableNames) {
+    _authorizedLookupTables = tableNames != null ? Set.copyOf(tableNames) : null;
   }
 
   @Override
