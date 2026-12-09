@@ -186,16 +186,13 @@ public class PinotDdlRestletResource {
       throw badRequest("DDL statement exceeds maximum length of " + MAX_DDL_SQL_CHARS + " characters.");
     }
 
-    // Compile context carries the TableCache (for the MV schema inferer's Calcite catalog)
-    // and the request-header database (so an unqualified `FROM <src>` resolves under the
-    // operator's intended database). The `_pinotHelixResourceManager == null` branch is the
-    // unit-test escape hatch for non-inferer DDL forms (CREATE TABLE, DROP, SHOW, SHOW CREATE,
-    // explicit-column CREATE MATERIALIZED VIEW). The inferer surfaces a clear "no TableCache
-    // configured" error if it ever runs under STATELESS in production.
+    // Schema inference reads the source catalog during compilation, before executeCreateMaterializedView.
     String requestDatabase = httpHeaders == null ? null : httpHeaders.getHeaderString(DATABASE);
     DdlCompileContext compileCtx = (_pinotHelixResourceManager == null)
         ? DdlCompileContext.STATELESS
-        : new DdlCompileContext(_pinotHelixResourceManager.getTableCache(), requestDatabase);
+        : new DdlCompileContext(_pinotHelixResourceManager.getTableCache(), requestDatabase,
+            (definedSql, database) -> MaterializedViewSourceAuthorization.check(definedSql, database, httpHeaders,
+                _pinotHelixResourceManager, _accessControlFactory));
 
     CompiledDdl compiled;
     try {
@@ -203,15 +200,13 @@ public class PinotDdlRestletResource {
     } catch (DdlCompilationException e) {
       throw badRequest(e.getMessage());
     }
-    // Any other RuntimeException is a programmer error or unexpected upstream failure;
-    // let it propagate to the JAX-RS default handler as 500 so monitoring fires on it
-    // instead of seeing it as a user-facing 400.
+    // Let JAX-RS handle authorization failures and unexpected runtime errors.
 
     DdlOperation op = compiled.getOperation();
     String requestedDatabase = compiled.getDatabaseName();
     String effectiveDatabase = resolveDatabase(requestedDatabase, httpHeaders);
 
-    // Authorization is performed inside each execute*() method, AFTER the target table name has
+    // Destination authorization is performed inside each execute*() method, AFTER the target table name has
     // been DB-translated. Authorizing on the pre-translation name would let a header-supplied
     // database substitute past the auth check.
     //
@@ -387,6 +382,8 @@ public class PinotDdlRestletResource {
     // the post-tuner shape, otherwise a tuner-introduced setting bypasses validation.
     TableConfigTunerUtils.applyTunerConfigs(_pinotHelixResourceManager, create.getTableConfig(),
         schemaForValidation, Map.of());
+    MaterializedViewSourceAuthorization.check(create.getTableConfig(), headers, _pinotHelixResourceManager,
+        _accessControlFactory);
     // Refresh the response's tableConfig snapshot now that tuners have run; otherwise the
     // response advertises a pre-tuner config while ZK persists the post-tuner shape (and dry-run
     // would mis-predict what a real CREATE would write).
@@ -756,6 +753,8 @@ public class PinotDdlRestletResource {
     // by the compiler; tuners only fill in defaulted index/segment configs.
     TableConfigTunerUtils.applyTunerConfigs(_pinotHelixResourceManager, create.getTableConfig(),
         schemaForValidation, Map.of());
+    MaterializedViewSourceAuthorization.check(create.getTableConfig(), headers, _pinotHelixResourceManager,
+        _accessControlFactory);
     response.setTableConfig(toJson(create.getTableConfig()));
 
     // validateTableConfig fans out to TaskConfigUtils.validateTaskConfigs which triggers
