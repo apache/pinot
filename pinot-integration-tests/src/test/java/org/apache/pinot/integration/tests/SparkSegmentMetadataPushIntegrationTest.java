@@ -24,6 +24,7 @@ import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 import org.apache.commons.io.FileUtils;
+import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.plugin.ingestion.batch.spark3.SparkSegmentMetadataPushJobRunner;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
@@ -86,6 +87,12 @@ public class SparkSegmentMetadataPushIntegrationTest extends BaseClusterIntegrat
   public void setUpTest()
       throws IOException {
     TestUtils.ensureDirectoriesExistAndEmpty(_tempDir, _segmentDir, _tarDir);
+  }
+
+  @Override
+  protected void overrideControllerConf(Map<String, Object> properties) {
+    super.overrideControllerConf(properties);
+    properties.put(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, _tarDir.toURI().toString());
   }
 
   @BeforeClass

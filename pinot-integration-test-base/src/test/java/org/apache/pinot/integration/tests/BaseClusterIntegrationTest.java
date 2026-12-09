@@ -70,6 +70,7 @@ import org.apache.pinot.common.restlet.resources.ValidDocIdsType;
 import org.apache.pinot.common.utils.LLCSegmentName;
 import org.apache.pinot.common.utils.TarCompressionUtils;
 import org.apache.pinot.common.utils.config.TagNameUtils;
+import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.helix.core.minion.PinotHelixTaskResourceManager;
 import org.apache.pinot.controller.util.ConsumingSegmentInfoReader.ConsumingSegmentInfo;
 import org.apache.pinot.controller.util.ConsumingSegmentInfoReader.ConsumingSegmentsInfoMap;
@@ -152,6 +153,14 @@ public abstract class BaseClusterIntegrationTest extends ClusterTest {
   protected org.apache.pinot.client.Connection _pinotConnectionV2;
   protected Connection _h2Connection;
   protected QueryGenerator _queryGenerator;
+
+  @Override
+  public Map<String, Object> getDefaultControllerConfiguration() {
+    Map<String, Object> properties = super.getDefaultControllerConfiguration();
+    // Metadata-only uploads reference segment archives in this test's temporary directory.
+    properties.putIfAbsent(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, _tempDir.toURI().toString());
+    return properties;
+  }
 
   /// The following getters can be overridden to change default settings.
 

@@ -322,7 +322,9 @@ public class ServerQueryExecutorV1Impl implements QueryExecutor {
 
     InstanceResponseBlock instanceResponse = null;
     try {
-      if (queryContext.getRowFilterExpression() != null && executionInfo instanceof SingleTableExecutionInfo
+      if (executionInfo instanceof LogicalTableExecutionInfo logicalTableExecutionInfo) {
+        logicalTableExecutionInfo.applyRowFilters(queryContext);
+      } else if (queryContext.getRowFilterExpression() != null && executionInfo instanceof SingleTableExecutionInfo
           && !QueryOptionsUtils.isUseMultistageEngine(queryContext.getQueryOptions())) {
         // SSE brokers apply physical table overrides to WHERE. Resolve the same map locally for the independent
         // RLS policy, including requests from an older broker. MSE does not apply these table overrides to WHERE.
@@ -404,7 +406,7 @@ public class ServerQueryExecutorV1Impl implements QueryExecutor {
           consumingSegmentsInfo.getNumConsumingSegmentsQueried(), minConsumingFreshnessTimeMs);
     }
 
-    if (queryContext.getRowFilter() != null) {
+    if (queryContext.hasRowFilter()) {
       hideTableLayoutStats(instanceResponse);
       addRowFilterEntriesScanned(instanceResponse, queryContext.getRowFilterNumEntriesScanned());
       _serverMetrics.addTimedTableValue(tableNameWithType, ServerTimer.RLS_FILTER_TIME_MS,
@@ -637,7 +639,7 @@ public class ServerQueryExecutorV1Impl implements QueryExecutor {
       Preconditions.checkState(subqueryExpression.getType() == ExpressionContext.Type.LITERAL,
           "Second argument of IN_PARTITIONED_SUBQUERY must be a literal (subquery)");
       QueryContext subquery =
-          QueryContextConverterUtils.getQueryContext(subqueryExpression.getLiteral().getStringValue());
+          QueryContextConverterUtils.getSubqueryContext(subqueryExpression.getLiteral().getStringValue(), queryContext);
       // Subquery should be an ID_SET aggregation only query
       //noinspection rawtypes
       AggregationFunction[] aggregationFunctions = subquery.getAggregationFunctions();
@@ -647,7 +649,6 @@ public class ServerQueryExecutorV1Impl implements QueryExecutor {
           "Subquery in IN_PARTITIONED_SUBQUERY should be an ID_SET aggregation only query, found: %s",
           subqueryExpression.toString());
       // Execute the subquery
-      subquery.setEndTimeMs(queryContext.getEndTimeMs());
       // Make a clone of indexSegments because the method might modify the list
       InstanceResponseBlock instanceResponse =
           executeInternal(executionInfo, subquery, timerContext, executorService, null, false, null);

@@ -21,6 +21,7 @@ package org.apache.pinot.broker.grpc;
 import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.Multimap;
 import java.util.Map;
+import javax.annotation.Nullable;
 import org.apache.pinot.common.proto.Broker;
 import org.apache.pinot.common.proto.Server;
 import org.apache.pinot.spi.auth.broker.RequesterIdentity;
@@ -29,6 +30,7 @@ import org.apache.pinot.spi.utils.CommonConstants;
 
 public class GrpcRequesterIdentity extends RequesterIdentity {
   private Multimap<String, String> _metadata;
+  private boolean _materializedViewRefreshValidated;
 
   public static GrpcRequesterIdentity fromRequest(Server.ServerRequest request) {
     Multimap<String, String> metadata = ArrayListMultimap.create();
@@ -56,6 +58,32 @@ public class GrpcRequesterIdentity extends RequesterIdentity {
 
   public void setMetadata(Multimap<String, String> metadata) {
     _metadata = metadata;
+  }
+
+  /// The refresh marker only adds execution restrictions to the request.
+  public static boolean isMaterializedViewRefresh(@Nullable RequesterIdentity requesterIdentity) {
+    return requesterIdentity instanceof GrpcRequesterIdentity identity && identity._metadata != null
+        && identity._metadata.containsEntry(CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_REFRESH, "true");
+  }
+
+  @Nullable
+  public static String getMaterializedViewRefreshTableName(@Nullable RequesterIdentity requesterIdentity) {
+    if (requesterIdentity instanceof GrpcRequesterIdentity identity && isMaterializedViewRefresh(identity)) {
+      return identity._metadata.get(CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_NAME).stream()
+          .findFirst().orElse(null);
+    }
+    return null;
+  }
+
+  /// Records validation in broker-owned state so a request cannot supply its own acknowledgment.
+  public static void markMaterializedViewRefreshValidated(@Nullable RequesterIdentity requesterIdentity) {
+    if (requesterIdentity instanceof GrpcRequesterIdentity identity && isMaterializedViewRefresh(identity)) {
+      identity._materializedViewRefreshValidated = true;
+    }
+  }
+
+  boolean hasValidatedMaterializedViewRefresh() {
+    return _materializedViewRefreshValidated;
   }
 
   /// Following the same logic of

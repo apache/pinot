@@ -225,7 +225,7 @@ public class ServerQueryLogger {
   /// filter.
   private static long getRowFilterTimeMs(ServerQueryRequest request) {
     QueryContext queryContext = request.getQueryContext();
-    return queryContext.getRowFilter() != null ? TimeUnit.NANOSECONDS.toMillis(queryContext.getRowFilterTimeNs())
+    return queryContext.hasRowFilter() ? TimeUnit.NANOSECONDS.toMillis(queryContext.getRowFilterTimeNs())
         : -1;
   }
 

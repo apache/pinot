@@ -336,6 +336,38 @@ public class ControllerConfTest {
   }
 
   @Test
+  public void testSegmentUploadArchiveLimitDefaults() {
+    ControllerConf conf = new ControllerConf();
+    conf.validateSegmentUploadArchiveLimits();
+    Assert.assertEquals(conf.getSegmentUploadMetadataMaxExpandedBytes(), 512L * 1024 * 1024);
+    Assert.assertEquals(conf.getSegmentUploadMetadataMaxEntries(), 100_000);
+    Assert.assertEquals(conf.getSegmentUploadArchiveMaxExpandedBytes(), 16L * 1024 * 1024 * 1024);
+    Assert.assertEquals(conf.getSegmentUploadArchiveMaxEntries(), 100_000);
+  }
+
+  @Test
+  public void testSegmentUploadArchiveLimitValidation() {
+    for (String key : List.of(ControllerConf.BATCH_SEGMENT_METADATA_MAX_EXPANDED_BYTES,
+        ControllerConf.BATCH_SEGMENT_METADATA_MAX_ENTRIES, ControllerConf.SEGMENT_UPLOAD_METADATA_MAX_EXPANDED_BYTES,
+        ControllerConf.SEGMENT_UPLOAD_METADATA_MAX_ENTRIES, ControllerConf.SEGMENT_UPLOAD_ARCHIVE_MAX_EXPANDED_BYTES,
+        ControllerConf.SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRIES, ControllerConf.SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_DEPTH,
+        ControllerConf.SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRY_NAME_LENGTH,
+        ControllerConf.SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_WORK)) {
+      ControllerConf conf = new ControllerConf(Map.of(key, 0));
+      IllegalStateException zero = expectThrows(IllegalStateException.class, conf::validateSegmentUploadArchiveLimits);
+      assertTrue(zero.getMessage().startsWith(key), zero.getMessage());
+
+      conf.setProperty(key, "invalid");
+      IllegalStateException malformed =
+          expectThrows(IllegalStateException.class, conf::validateSegmentUploadArchiveLimits);
+      assertTrue(malformed.getMessage().startsWith(key), malformed.getMessage());
+
+      conf.setProperty(key, 1);
+      conf.validateSegmentUploadArchiveLimits();
+    }
+  }
+
+  @Test
   public void testSegmentUploadRejectOutOfRetentionDefault() {
     ControllerConf conf = new ControllerConf();
     assertFalse(conf.isSegmentUploadRejectOutOfRetention());

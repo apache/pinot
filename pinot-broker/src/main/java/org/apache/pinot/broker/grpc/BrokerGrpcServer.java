@@ -26,17 +26,17 @@ import io.grpc.Grpc;
 import io.grpc.Server;
 import io.grpc.ServerTransportFilter;
 import io.grpc.Status;
-import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
-import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
-import io.grpc.netty.shaded.io.netty.buffer.PooledByteBufAllocator;
-import io.grpc.netty.shaded.io.netty.buffer.PooledByteBufAllocatorMetric;
-import io.grpc.netty.shaded.io.netty.channel.ChannelOption;
-import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
-import io.grpc.netty.shaded.io.netty.handler.ssl.SslContext;
-import io.grpc.netty.shaded.io.netty.handler.ssl.SslContextBuilder;
-import io.grpc.netty.shaded.io.netty.handler.ssl.SslProvider;
-import io.grpc.netty.shaded.io.netty.util.internal.PlatformDependent;
+import io.grpc.netty.GrpcSslContexts;
+import io.grpc.netty.NettyServerBuilder;
 import io.grpc.stub.StreamObserver;
+import io.netty.buffer.PooledByteBufAllocator;
+import io.netty.buffer.PooledByteBufAllocatorMetric;
+import io.netty.channel.ChannelOption;
+import io.netty.handler.ssl.ClientAuth;
+import io.netty.handler.ssl.SslContext;
+import io.netty.handler.ssl.SslContextBuilder;
+import io.netty.handler.ssl.SslProvider;
+import io.netty.util.internal.PlatformDependent;
 import java.io.IOException;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -59,7 +59,6 @@ import org.apache.pinot.common.response.encoder.ResponseEncoderFactory;
 import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.common.utils.tls.RenewableTlsUtils;
 import org.apache.pinot.common.utils.tls.TlsUtils;
-import org.apache.pinot.spi.auth.broker.RequesterIdentity;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.trace.DefaultRequestContext;
@@ -167,10 +166,7 @@ public class BrokerGrpcServer extends PinotQueryBrokerGrpc.PinotQueryBrokerImplB
     brokerMetrics.setOrUpdateGlobalGauge(BrokerGauge.GRPC_NETTY_POOLED_CACHE_SIZE_NORMAL, metric::normalCacheSize);
     brokerMetrics.setOrUpdateGlobalGauge(BrokerGauge.GRPC_NETTY_POOLED_THREADLOCALCACHE, metric::numThreadLocalCaches);
     brokerMetrics.setOrUpdateGlobalGauge(BrokerGauge.GRPC_NETTY_POOLED_CHUNK_SIZE, metric::chunkSize);
-    // Notice here we are using io.grpc.netty.shaded.io.netty.util.internal.PlatformDependent instead of
-    // io.netty.util.internal.PlatformDependent because gRPC shades Netty to avoid version conflicts.
-    // This also means it uses a different pool of direct memory and a different setting of max direct memory.
-    //
+    // gRPC shares the process-wide Netty direct memory limit and usage.
     // Also notice these two metrics are also set by GrpcQueryService. Both are set to the same value, so it
     // doesn't matter which one _wins_ in the metrics system.
     brokerMetrics.setOrUpdateGlobalGauge(BrokerGauge.GRPC_TOTAL_MAX_DIRECT_MEMORY, PlatformDependent::maxDirectMemory);
@@ -260,12 +256,12 @@ public class BrokerGrpcServer extends PinotQueryBrokerGrpc.PinotQueryBrokerImplB
           .put(CommonConstants.Broker.Request.QueryOptionKey.ENABLE_MATERIALIZED_VIEW_REWRITE, mvRewriteOverride);
     }
 
-    RequesterIdentity requesterIdentify = GrpcRequesterIdentity.fromRequest(request);
+    GrpcRequesterIdentity requesterIdentity = GrpcRequesterIdentity.fromRequest(request);
     RequestContext requestContext = new DefaultRequestContext();
     BrokerResponse brokerResponse;
     try {
       brokerResponse =
-          _brokerRequestHandler.handleRequest(requestJsonNode, sqlNodeAndOptions, requesterIdentify, requestContext,
+          _brokerRequestHandler.handleRequest(requestJsonNode, sqlNodeAndOptions, requesterIdentity, requestContext,
               null);
     } catch (Exception e) {
       _brokerMetrics.addMeteredGlobalValue(BrokerMeter.GRPC_QUERY_EXCEPTIONS, 1);
@@ -302,10 +298,13 @@ public class BrokerGrpcServer extends PinotQueryBrokerGrpc.PinotQueryBrokerImplB
 
     // First block is metadata
     try {
-      Broker.BrokerResponse metadataBlock =
-          Broker.BrokerResponse.newBuilder()
-              .setPayload(ByteString.copyFrom(brokerResponse.toMetadataJsonString().getBytes()))
-              .build();
+      Broker.BrokerResponse.Builder metadataBlockBuilder = Broker.BrokerResponse.newBuilder()
+          .setPayload(ByteString.copyFrom(brokerResponse.toMetadataJsonString().getBytes()));
+      if (requesterIdentity.hasValidatedMaterializedViewRefresh()) {
+        metadataBlockBuilder.putMetadata(CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_REFRESH_POLICY_VERSION,
+            CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_REFRESH_POLICY_VERSION_1);
+      }
+      Broker.BrokerResponse metadataBlock = metadataBlockBuilder.build();
       responseObserver.onNext(metadataBlock);
       totalBytesSent += metadataBlock.getSerializedSize();
     } catch (IOException e) {

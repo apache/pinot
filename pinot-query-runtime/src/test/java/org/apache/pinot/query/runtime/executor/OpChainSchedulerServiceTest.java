@@ -59,6 +59,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 
@@ -391,6 +392,37 @@ public class OpChainSchedulerServiceTest {
 
     assertTrue(completed.await(10, TimeUnit.SECONDS), "expected completion listener to fire on error");
     assertTrue(seenError.get() != null, "expected error to be propagated to listener");
+  }
+
+  /// An op chain that ends with an error block fails with the error code of that block and hands its stats to the
+  /// listener. The error message tells where the error started and leaves the stats out, because in stream-stats mode
+  /// the broker can show it to the client.
+  @Test
+  public void shouldFireCompletionListenerWithErrorBlockError()
+      throws InterruptedException {
+    CountDownLatch completed = new CountDownLatch(1);
+    Mockito.when(_operatorA.nextBlock()).thenReturn(
+        new ErrorMseBlock(3, 1, "Server_1", Map.of(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED, "too many groups")));
+    Mockito.doAnswer(inv -> MultiStageQueryStats.emptyStats(0)).when(_operatorA).calculateStats();
+
+    OpChainSchedulerService schedulerService = new OpChainSchedulerService(_executor);
+    AtomicReference<Throwable> seenError = new AtomicReference<>();
+    AtomicReference<MultiStageQueryStats> seenStats = new AtomicReference<>();
+    schedulerService.registerCompletionListener(123L, (id, root, stats, ctx, error) -> {
+      seenError.set(error);
+      seenStats.set(stats);
+      completed.countDown();
+    });
+    try (QueryThreadContext ignore = QueryThreadContext.openForMseTest()) {
+      schedulerService.register(getChain(_operatorA));
+    }
+
+    assertTrue(completed.await(10, TimeUnit.SECONDS), "expected completion listener to fire on error");
+    assertEquals(QueryErrorCode.fromThrowable(seenError.get(), QueryErrorCode.UNKNOWN),
+        QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED);
+    assertEquals(seenError.get().getMessage(),
+        "Error block from stage 3 worker 1 on Server_1. Msg: {SERVER_RESOURCE_LIMIT_EXCEEDED=too many groups}");
+    assertNotNull(seenStats.get());
   }
 
   @Test

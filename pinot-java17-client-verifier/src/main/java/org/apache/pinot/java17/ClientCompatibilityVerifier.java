@@ -16,7 +16,7 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-package org.apache.pinot.java11;
+package org.apache.pinot.java17;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.google.protobuf.ByteString;
@@ -82,45 +82,27 @@ import org.apache.pinot.tsdb.spi.plan.LeafTimeSeriesPlanNode;
 import org.apache.pinot.tsdb.spi.plan.serde.TimeSeriesPlanSerde;
 
 
-/// Verifies that Pinot's consumer-facing client and SPI artifacts actually work on an older JVM, by being run _by_ that
-/// JVM.
+/// Exercises the Java and JDBC clients and SPI artifacts on the minimum supported JVM.
+/// Scans their runtime classpath for dependency bytecode that the JVM cannot load.
 ///
-/// Six modules (pinot-spi, pinot-segment-spi, pinot-timeseries-spi, pinot-common, pinot-java-client and
-/// pinot-jdbc-client) hard-code a compiler `release` of 11 so that third-party plugins and embedding applications
-/// are not forced onto the JDK that Pinot's services require. `--release` makes Pinot's own code in those modules
-/// Java 11 clean, but it says nothing about their transitive dependency closure: a routine dependency bump can drop a
-/// Java 17+ jar into the client's classpath, and nothing in the build would notice. This verifier closes that gap.
+/// The build requires JDK 25. The verifier runs on Java 17 by default and fails if the selected JVM does
+/// not match the target. The checks run sequentially on the calling thread without a test framework.
 ///
-/// It must be launched by a JVM at the target feature release (11 by default) -- running it on the build JDK proves
-/// nothing, so [#checkJvmIsAtTargetFeatureVersion] fails loudly in that case. The build itself still requires JDK
-/// 25 (`requireJavaVersion` in the root pom), so CI builds the artifacts with JDK 25 and then runs this class
-/// under Java 11.
-///
-/// Usage: `java -cp <runtime closure> org.apache.pinot.java11.Java11CompatibilityVerifier [targetJavaFeatureVersion]` .
-/// Exits 0 if every check passes, 1 otherwise.
-///
-/// The assertions go through a local [#require] helper rather than TestNG on purpose. A test framework on the
-/// classpath would be scanned by [#checkClasspathClosureIsLoadable] alongside the real dependencies, so a TestNG
-/// or byte-buddy release that dropped Java 11 support would fail this job for a reason no Pinot consumer would ever
-/// hit.
-///
-/// Not thread-safe, and deliberately single-threaded: checks run sequentially on the calling thread so that a failure
-/// maps to exactly one named check.
-public final class Java11CompatibilityVerifier {
-  private static final int DEFAULT_TARGET_JAVA_FEATURE_VERSION = 11;
+/// Usage: `java -cp <runtime closure> org.apache.pinot.java17.ClientCompatibilityVerifier [targetJavaFeatureVersion]`.
+public final class ClientCompatibilityVerifier {
+  private static final int DEFAULT_TARGET_JAVA_FEATURE_VERSION = 17;
   private static final String SAMPLE_BROKER_RESPONSE_RESOURCE = "sample-broker-response.json";
   private static final String JDBC_SERVICE_DESCRIPTOR = "META-INF/services/java.sql.Driver";
   private static final String SAMPLE_TABLE_NAME = "baseballStats";
   private static final String JVM_VERSION_CHECK = "jvm-is-at-target-feature-version";
 
-  /// Every module that hard-codes a Java 11 compiler release. All of them have to be on the verified closure, otherwise
-  /// this job quietly checks less than it advertises. Add to this list when a seventh module gets pinned.
-  private static final List<String> JAVA11_PINNED_MODULES = List.of(
+  /// The client runtime classpath must include the client libraries, common code, and the SPI artifacts.
+  private static final List<String> REQUIRED_MODULES = List.of(
       "pinot-spi", "pinot-segment-spi", "pinot-timeseries-spi", "pinot-common", "pinot-java-client",
       "pinot-jdbc-client");
 
   /// Encoders and compression codecs that must stay covered. Iterating whatever the factories happen to return would
-  /// let a refactor drop ARROW or ZSTD -- and with them arrow-memory-netty and the JNI codecs, the most likely sources
+  /// let a refactor drop ARROW or ZSTD -- and with them Arrow memory and the JNI codecs, the most likely sources
   /// of a Java version floor bump -- while the job stayed green.
   private static final List<String> REQUIRED_RESPONSE_ENCODERS = List.of("JSON", "ARROW");
   private static final List<String> REQUIRED_COMPRESSION_CODECS = List.of("ZSTD", "SNAPPY", "LZ4", "GZIP", "DEFLATE");
@@ -135,7 +117,7 @@ public final class Java11CompatibilityVerifier {
   private final String _sampleBrokerResponseJson;
   private final JsonNode _sampleBrokerResponse;
 
-  private Java11CompatibilityVerifier(int targetJavaFeatureVersion)
+  private ClientCompatibilityVerifier(int targetJavaFeatureVersion)
       throws IOException {
     _targetJavaFeatureVersion = targetJavaFeatureVersion;
     _sampleBrokerResponseJson = readResource(SAMPLE_BROKER_RESPONSE_RESOURCE);
@@ -154,12 +136,12 @@ public final class Java11CompatibilityVerifier {
     int targetJavaFeatureVersion = DEFAULT_TARGET_JAVA_FEATURE_VERSION;
     if (args.length > 1) {
       throw new IllegalArgumentException(
-          "Usage: Java11CompatibilityVerifier [targetJavaFeatureVersion], got: " + Arrays.toString(args));
+          "Usage: ClientCompatibilityVerifier [targetJavaFeatureVersion], got: " + Arrays.toString(args));
     }
     if (args.length == 1) {
       targetJavaFeatureVersion = Integer.parseInt(args[0].trim());
     }
-    System.exit(new Java11CompatibilityVerifier(targetJavaFeatureVersion).run());
+    System.exit(new ClientCompatibilityVerifier(targetJavaFeatureVersion).run());
   }
 
   private int run() {
@@ -234,8 +216,7 @@ public final class Java11CompatibilityVerifier {
         System.getProperty("java.home"));
   }
 
-  /// Walks the whole runtime closure looking for bytecode this JVM could not load. `--release 11` covers Pinot's
-  /// own class files; this is the part that covers everybody else's.
+  /// Scans the full runtime classpath for bytecode above the target JVM's supported version.
   private void checkClasspathClosureIsLoadable()
       throws IOException {
     String classpath = System.getProperty("java.class.path");
@@ -251,7 +232,7 @@ public final class Java11CompatibilityVerifier {
     //  - third-party bytecode specifically must have been read. Counting the verifier's own
     //    target/classes towards that would make the guard unfalsifiable, which is why the scanner
     //    keeps the archive and directory counts apart;
-    //  - every Java-11-pinned module must be present, so that making one of them optional or
+    //  - every required Pinot module must be present, so that making one of them optional or
     //    provided shrinks coverage loudly instead of silently.
     require(result.getArchivesScanned() >= MIN_EXPECTED_ARCHIVES,
         "only %d jars on the classpath, expected at least %d -- the runtime closure was not resolved properly",
@@ -259,7 +240,7 @@ public final class Java11CompatibilityVerifier {
     require(result.getClassFilesInArchives() >= MIN_EXPECTED_CLASS_FILES_IN_ARCHIVES,
         "only %d class files inspected inside jars, expected at least %d -- the scan is broken, not the closure",
         result.getClassFilesInArchives(), MIN_EXPECTED_CLASS_FILES_IN_ARCHIVES);
-    assertPinnedModulesArePresent(result.getArchiveNames());
+    assertRequiredModulesArePresent(result.getArchiveNames());
 
     for (String skipped : result.getSkippedEntries()) {
       // A `pom`-type dependency (groovy-all) legitimately lands on the classpath as a .pom. Anything
@@ -287,11 +268,10 @@ public final class Java11CompatibilityVerifier {
     }
   }
 
-  /// Fails unless a jar is on the closure for every module that pins its bytecode to Java 11. Without this, dropping
-  /// one of them from the closure leaves every check passing while silently verifying less than the job claims to.
-  private static void assertPinnedModulesArePresent(List<String> archiveNames) {
+  /// Ensures the resolved classpath covers every Pinot artifact exercised by this verifier.
+  private static void assertRequiredModulesArePresent(List<String> archiveNames) {
     List<String> missing = new ArrayList<>();
-    for (String artifactId : JAVA11_PINNED_MODULES) {
+    for (String artifactId : REQUIRED_MODULES) {
       boolean found = false;
       for (String archiveName : archiveNames) {
         // Jar names are <artifactId>-<version>.jar; require the '-' so pinot-spi does not match
@@ -306,8 +286,8 @@ public final class Java11CompatibilityVerifier {
       }
     }
     require(missing.isEmpty(),
-        "these Java 11 pinned modules are not on the verified closure, so this job is no longer checking them: %s. "
-            + "Either restore the dependency or update JAVA11_PINNED_MODULES.", missing);
+        "these required modules are not on the verified closure, so this job is no longer checking them: %s. "
+            + "Either restore the dependency or update REQUIRED_MODULES.", missing);
   }
 
   /// pinot-spi schema deserialization, which is Jackson plus the SPI's own field spec model.
@@ -366,7 +346,7 @@ public final class Java11CompatibilityVerifier {
       throws IOException {
     int size = 64;
     try (PinotDataBuffer buffer = PinotDataBuffer.allocateDirect(size, ByteOrder.LITTLE_ENDIAN,
-        "java11-verifier")) {
+        "java17-verifier")) {
       require(buffer.size() == size, "unexpected buffer size: %d", buffer.size());
       buffer.putInt(0, 0xCAFEBABE);
       buffer.putLong(8, 1750000000000L);
@@ -705,8 +685,7 @@ public final class Java11CompatibilityVerifier {
     for (DriverPropertyInfo info : propertyInfo) {
       propertyNames.add(info.name);
     }
-    // Membership, not position: a future driver property added ahead of "tenant" is not a Java 11
-    // problem and must not turn this job red.
+    // JDBC can report the tenant property in any position.
     require(propertyNames.contains("tenant"), "the driver did not report a tenant property: %s", propertyNames);
     require(driver.getMajorVersion() > 0, "unexpected driver major version: %d", driver.getMajorVersion());
   }
@@ -786,7 +765,7 @@ public final class Java11CompatibilityVerifier {
 
   private static String readResource(String resource)
       throws IOException {
-    try (InputStream inputStream = Java11CompatibilityVerifier.class.getClassLoader()
+    try (InputStream inputStream = ClientCompatibilityVerifier.class.getClassLoader()
         .getResourceAsStream(resource)) {
       if (inputStream == null) {
         throw new IOException("Resource not found on the classpath: " + resource);
