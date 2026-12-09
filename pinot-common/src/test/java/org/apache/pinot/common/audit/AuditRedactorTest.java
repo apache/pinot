@@ -53,7 +53,8 @@ public class AuditRedactorTest {
         {"snowflake.password"}, {"restOauthClientSecret"}, {"privateKey"}, {"passphrase"},
         // Hadoop S3A, GCS, BigQuery, Delta Lake, Pulsar and tier-storage SSE keys.
         {"fs.s3a.access.key"}, {"fs.s3a.secret.key"}, {"fs.gs.auth.service.account.json.keyfile"},
-        {"gcpKey"}, {"gcpKeyPath"}, {"sql.bigquery.jsonKey"}, {"delta.ingestion.table.gcs.keyFile"},
+        {"gcpKey"}, {"gcpKeyPath"}, {"serviceAccountJson"}, {"sql.bigquery.jsonKey"},
+        {"delta.ingestion.table.gcs.keyFile"},
         {"delta.ingestion.table.gcs.keyContentBase64"}, {"stream.pulsar.credsFilePath"},
         {"stream.pulsar.authenticationToken"}, {"sseKmsKeyId"}, {"private_key_id"},
         // Confluent Cloud API key, and its schema registry user info under any prefix.

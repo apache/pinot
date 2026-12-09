@@ -39,6 +39,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
@@ -212,7 +213,7 @@ public class GrpcMaterializedViewQueryExecutorTest {
   }
 
   @Test
-  public void testRefreshRequiresPolicyAcknowledgmentAndPreservesBrokerErrors()
+  public void testRefreshRequiresPolicyAcknowledgmentAndSanitizesBrokerErrors()
       throws IOException {
     Pair<String, Integer> broker = Pair.of("broker", 8090);
     String versionKey = CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_REFRESH_POLICY_VERSION;
@@ -222,19 +223,39 @@ public class GrpcMaterializedViewQueryExecutorTest {
     IOException unsupported = expectThrows(IOException.class,
         () -> GrpcMaterializedViewQueryExecutor.validateResponseMetadata(broker, response.build()));
     assertTrue(unsupported.getMessage().contains("did not acknowledge"));
+    assertEquals(GrpcMaterializedViewQueryExecutor.safeQueryExecutionFailure(unsupported).getMessage(),
+        unsupported.getMessage());
 
     response.setPayload(ByteString.copyFromUtf8("{\"exceptions\":[{\"message\":\"Refresh denied\"}]}"));
     IOException denied = expectThrows(IOException.class,
         () -> GrpcMaterializedViewQueryExecutor.validateResponseMetadata(broker, response.build()));
-    assertTrue(denied.getMessage().contains("Refresh denied"));
+    assertEquals(denied.getMessage(), "Broker returned one or more query execution exceptions");
+    assertNull(denied.getCause());
 
     response.putMetadata(versionKey, CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_REFRESH_POLICY_VERSION_1);
     denied = expectThrows(IOException.class,
         () -> GrpcMaterializedViewQueryExecutor.validateResponseMetadata(broker, response.build()));
-    assertTrue(denied.getMessage().contains("Refresh denied"));
+    assertEquals(denied.getMessage(), "Broker returned one or more query execution exceptions");
 
     response.setPayload(ByteString.copyFromUtf8("{}"));
     GrpcMaterializedViewQueryExecutor.validateResponseMetadata(broker, response.build());
+  }
+
+  @Test
+  public void testFailureDiagnosticsDoNotExposeExceptionMessages() {
+    String opaqueLiteral = "opaque-resolved-literal";
+
+    IOException executionFailure = GrpcMaterializedViewQueryExecutor.safeQueryExecutionFailure(
+        new IOException("Broker rejected SQL containing " + opaqueLiteral));
+    RuntimeException streamFailure = GrpcMaterializedViewQueryExecutor.safeQueryStreamFailure(
+        new IllegalStateException("Remote stream failed for " + opaqueLiteral));
+
+    assertTrue(executionFailure.getMessage().contains(IOException.class.getName()));
+    assertFalse(executionFailure.getMessage().contains(opaqueLiteral));
+    assertNull(executionFailure.getCause());
+    assertTrue(streamFailure.getMessage().contains(IllegalStateException.class.getName()));
+    assertFalse(streamFailure.getMessage().contains(opaqueLiteral));
+    assertNull(streamFailure.getCause());
   }
 
   private InstanceConfig buildBrokerConfig(String instanceName, String hostname, int grpcPort) {

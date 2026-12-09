@@ -30,6 +30,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.pinot.segment.local.utils.IngestionUtils;
 import org.apache.pinot.spi.auth.AuthProvider;
 import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableConfigRedactionUtils;
 import org.apache.pinot.spi.filesystem.PinotFS;
 import org.apache.pinot.spi.ingestion.batch.BatchConfig;
 import org.apache.pinot.spi.ingestion.batch.BatchConfigProperties;
@@ -75,9 +76,13 @@ public class SegmentUploaderDefault implements SegmentUploader {
 
     _batchConfig = new BatchConfig(_tableNameWithType, batchConfigMap);
 
-    Preconditions.checkState(StringUtils.isNotBlank(_batchConfig.getPushControllerURI()),
+    String controllerUri = _batchConfig.getPushControllerURI();
+    Preconditions.checkState(StringUtils.isNotBlank(controllerUri),
         "Must provide: %s in batchConfigs for table: %s", BatchConfigProperties.PUSH_CONTROLLER_URI,
         _tableNameWithType);
+    Preconditions.checkArgument(
+        !TableConfigRedactionUtils.isRedactedProperty(BatchConfigProperties.PUSH_CONTROLLER_URI, controllerUri),
+        "Segment upload controller URI contains a redacted credential. Configure the upload URI in the job.");
 
     LOGGER.info("Initialized {} for table: {}", SegmentUploaderDefault.class.getName(), _tableNameWithType);
   }
