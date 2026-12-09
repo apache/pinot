@@ -35,6 +35,7 @@ import org.apache.pinot.core.operator.blocks.results.AggregationResultsBlock;
 import org.apache.pinot.core.operator.blocks.results.GroupByResultsBlock;
 import org.apache.pinot.core.operator.query.AggregationOperator;
 import org.apache.pinot.core.operator.query.GroupByOperator;
+import org.apache.pinot.core.operator.query.NonScanBasedAggregationOperator;
 import org.apache.pinot.core.query.aggregation.groupby.AggregationGroupByResult;
 import org.apache.pinot.core.query.aggregation.groupby.GroupKeyGenerator;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
@@ -163,11 +164,13 @@ public class DistinctCountBitmapQueriesTest extends BaseQueriesTest {
             + "DISTINCTCOUNTBITMAP(doubleColumn), DISTINCTCOUNTBITMAP(stringColumn), DISTINCTCOUNTBITMAP(bytesColumn)"
             + " FROM testTable";
 
+    // Dictionary based: every row is selected, so the values are read from the dictionaries instead of the rows
+
     // Inner segment
-    AggregationOperator aggregationOperator = getOperator(query);
-    AggregationResultsBlock resultsBlock = aggregationOperator.nextBlock();
-    QueriesTestUtils.testInnerSegmentExecutionStatistics(aggregationOperator.getExecutionStatistics(), NUM_RECORDS, 0,
-        6 * NUM_RECORDS, NUM_RECORDS);
+    NonScanBasedAggregationOperator nonScanOperator = getOperator(query);
+    AggregationResultsBlock resultsBlock = nonScanOperator.nextBlock();
+    QueriesTestUtils.testInnerSegmentExecutionStatistics(nonScanOperator.getExecutionStatistics(), NUM_RECORDS, 0, 0,
+        NUM_RECORDS);
     List<Object> aggregationResult = resultsBlock.getResults();
     assertNotNull(aggregationResult);
     for (int i = 0; i < 6; i++) {
@@ -176,8 +179,23 @@ public class DistinctCountBitmapQueriesTest extends BaseQueriesTest {
 
     // Inter segments
     Object[] expectedResults = Arrays.stream(_expectedResults).boxed().toArray();
-    QueriesTestUtils.testInterSegmentsResult(getBrokerResponse(query), 4 * NUM_RECORDS, 0, 4 * 6 * NUM_RECORDS,
-        4 * NUM_RECORDS, expectedResults);
+    QueriesTestUtils.testInterSegmentsResult(getBrokerResponse(query), 4 * NUM_RECORDS, 0, 0, 4 * NUM_RECORDS,
+        expectedResults);
+
+    // Scan based: the filter selects every row, but not in a way the planner can tell
+    query += " WHERE intColumn < 500 OR intColumn >= 500";
+
+    // Inner segment
+    AggregationOperator aggregationOperator = getOperator(query);
+    resultsBlock = aggregationOperator.nextBlock();
+    assertEquals(aggregationOperator.getExecutionStatistics().getNumDocsScanned(), NUM_RECORDS);
+    assertEquals(aggregationOperator.getExecutionStatistics().getNumEntriesScannedPostFilter(), 6 * NUM_RECORDS);
+    // The two paths must build the same bitmaps, not only bitmaps of the same size, because the bitmaps of segments
+    // that took different paths get merged
+    assertEquals(resultsBlock.getResults(), aggregationResult);
+
+    // Inter segments
+    QueriesTestUtils.testInterSegmentsResult(getBrokerResponse(query), expectedResults);
   }
 
   @Test

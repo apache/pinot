@@ -799,6 +799,14 @@ public class DistinctCountBitmapAggregationFunction extends BaseSingleInputAggre
     }
   }
 
+  /// Returns the bitmap of the hash codes of all the values in the dictionary: the result of the aggregation over
+  /// every row of a dictionary-encoded column, built without reading the rows.
+  public static RoaringBitmap toValueBitmap(Dictionary dictionary) {
+    DictIdsWrapper dictIdsWrapper = new DictIdsWrapper(dictionary);
+    dictIdsWrapper._dictIdBitmap.add(0L, dictionary.length());
+    return convertToValueBitmap(dictIdsWrapper);
+  }
+
   /// Helper method to read dictionary and convert dictionary ids to hash code of the values for dictionary-encoded
   /// expression.
   private static RoaringBitmap convertToValueBitmap(DictIdsWrapper dictIdsWrapper) {

@@ -45,6 +45,8 @@ import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.request.context.FilterContext;
 import org.apache.pinot.common.request.context.predicate.Predicate;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
+import org.apache.pinot.common.utils.RoaringBitmapUnion;
+import org.apache.pinot.common.utils.RoaringBitmapUtils;
 import org.apache.pinot.common.utils.config.QueryOptionsUtils;
 import org.apache.pinot.core.common.BlockValSet;
 import org.apache.pinot.core.common.datatable.DataTableBuilder;
@@ -73,6 +75,7 @@ import org.apache.pinot.spi.exception.BadQueryRequestException;
 import org.apache.pinot.spi.query.QueryThreadContext;
 import org.apache.pinot.spi.utils.ByteArray;
 import org.apache.pinot.spi.utils.UuidUtils;
+import org.roaringbitmap.RoaringBitmap;
 
 
 /// The `AggregationFunctionUtils` class provides utility methods for aggregation function.
@@ -673,6 +676,10 @@ public class AggregationFunctionUtils {
         result = ((DistinctCountOffHeapAggregationFunction) aggregationFunction).extractAggregationResult(
             Objects.requireNonNull(dataSource.getDictionary()));
         break;
+      case DISTINCTCOUNTBITMAP:
+      case DISTINCTCOUNTBITMAPMV:
+        result = getDistinctCountBitmapResult(dataSource, explainPlanName);
+        break;
       case DISTINCTCOUNTHLL:
       case DISTINCTCOUNTHLLMV:
         result = getDistinctCountHLLResult(dataSource,
@@ -844,6 +851,26 @@ public class AggregationFunctionUtils {
       default:
         throw new IllegalStateException();
     }
+  }
+
+  /// Resolves DISTINCTCOUNTBITMAP from the dictionary, which holds every value of the column exactly once. Reading it
+  /// instead of the rows keeps the work proportional to the number of distinct values.
+  private static RoaringBitmap getDistinctCountBitmapResult(DataSource dataSource, String explainPlanName) {
+    Dictionary dictionary = dataSource.getDictionary();
+    assert dictionary != null;
+    DataSourceMetadata metadata = dataSource.getDataSourceMetadata();
+    if (metadata.getDataType() == DataType.BYTES && metadata.isSingleValue()) {
+      // Logical single-value BYTES dictionary entries are serialized RoaringBitmap objects.
+      RoaringBitmapUnion union = new RoaringBitmapUnion();
+      int length = dictionary.length();
+      for (int i = 0; i < length; i++) {
+        QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
+        union.add(RoaringBitmapUtils.deserialize(dictionary.getBytesValue(i)));
+      }
+      return union.take();
+    }
+    QueryThreadContext.checkTerminationAndSampleUsage(explainPlanName);
+    return DistinctCountBitmapAggregationFunction.toValueBitmap(dictionary);
   }
 
   private static HyperLogLog getDistinctValueHLL(Dictionary dictionary, int log2m, String explainPlanName) {
