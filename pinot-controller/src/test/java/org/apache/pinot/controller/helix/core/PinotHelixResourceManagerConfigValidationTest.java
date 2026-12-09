@@ -29,6 +29,7 @@ import org.apache.helix.PropertyKey;
 import org.apache.helix.model.InstanceConfig;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.helix.zookeeper.zkclient.DataUpdater;
+import org.apache.pinot.common.exception.TableConfigBackwardIncompatibleException;
 import org.apache.pinot.common.metadata.ZKMetadataProvider;
 import org.apache.pinot.common.utils.config.InstanceUtils;
 import org.apache.pinot.common.utils.helix.FakePropertyStore;
@@ -39,9 +40,11 @@ import org.apache.pinot.spi.config.instance.Instance;
 import org.apache.pinot.spi.config.instance.InstanceConfigValidatorRegistry;
 import org.apache.pinot.spi.config.instance.InstanceType;
 import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableTaskConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.exception.ConfigValidationException;
 import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.spi.utils.CommonConstants.MaterializedViewTask;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.mockito.ArgumentMatchers;
 import org.mockito.Mockito;
@@ -80,6 +83,24 @@ public class PinotHelixResourceManagerConfigValidationTest {
   @AfterMethod
   public void tearDown() {
     InstanceConfigValidatorRegistry.reset();
+  }
+
+  @Test
+  public void testForcedUpdatePreservesCustomRefreshDefinition()
+      throws Exception {
+    FakePropertyStore store = new FakePropertyStore();
+    setField("_propertyStore", store);
+    String originalSql = "SELECT city FROM orders";
+    TableConfig view = new TableConfigBuilder(TableType.OFFLINE).setTableName("view").setIsMaterializedView(true)
+        .setTaskConfig(new TableTaskConfig(Map.of("CustomRefresh", Map.of(MaterializedViewTask.DEFINED_SQL_KEY,
+            originalSql)))).build();
+    ZKMetadataProvider.setTableConfig(store, view);
+    view.setTaskConfig(new TableTaskConfig(Map.of("CustomRefresh",
+        Map.of(MaterializedViewTask.DEFINED_SQL_KEY, "SELECT price FROM orders"))));
+    expectThrows(TableConfigBackwardIncompatibleException.class,
+        () -> _resourceManager.setExistingTableConfig(view, -1, true));
+    assertEquals(ZKMetadataProvider.getTableConfig(store, view.getTableName()).getTaskConfig()
+        .getConfigsForTaskType("CustomRefresh").get(MaterializedViewTask.DEFINED_SQL_KEY), originalSql);
   }
 
   @Test

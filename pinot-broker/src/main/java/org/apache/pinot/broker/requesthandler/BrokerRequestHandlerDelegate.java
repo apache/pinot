@@ -138,10 +138,11 @@ public class BrokerRequestHandlerDelegate implements BrokerRequestHandler {
 
     BaseBrokerRequestHandler requestHandler = _singleStageBrokerRequestHandler;
     if (QueryOptionsUtils.isUseMultistageEngine(sqlNodeAndOptions.getOptions())) {
-      if (GrpcRequesterIdentity.isMaterializedViewRefresh(requesterIdentity)) {
+      if (GrpcRequesterIdentity.isMaterializedViewRefresh(requesterIdentity)
+          && GrpcRequesterIdentity.getMaterializedViewRefreshTableName(requesterIdentity) == null) {
         requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
         return new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION,
-            "Materialized-view refresh requires the single-stage query engine");
+            "Multi-stage materialized-view refresh requires a named destination");
       }
       if (_multiStageBrokerRequestHandler != null) {
         requestHandler = _multiStageBrokerRequestHandler;

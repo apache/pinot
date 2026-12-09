@@ -112,6 +112,13 @@ expression override are both ineligible. The broker checks the live route and
 policy again at execution and records policy rejections in
 `QUERY_VALIDATION_EXCEPTIONS` for the view when its config is known.
 
+Custom multi-stage refresh tasks must identify every source to the controller
+so it can check the caller's permissions when the view is provisioned. Their
+broker handler must validate the named view and its query before planning,
+then verify the sources in the execution plan before dispatch. The broker
+acknowledges a successful refresh only after these checks and query execution.
+The default multi-stage handler rejects refresh requests.
+
 When the controller authorizes a source during provisioning, it evaluates the
 caller at submission time. Revoking the creator's grant later leaves scheduled
 refreshes under the task principal, and existing segments remain subject to the

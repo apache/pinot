@@ -19,11 +19,13 @@
 package org.apache.pinot.sql.ddl.compile;
 
 import java.util.Map;
+import java.util.Set;
 import javax.annotation.Nullable;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.SqlNodeList;
+import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 
 
@@ -89,6 +91,20 @@ public interface MaterializedViewDdlHandler {
   /// @return the minion task type stamped onto the builder (e.g. `MaterializedViewTask`)
   String applyTaskConfig(Map<String, String> properties, String definedSql, @Nullable String schedule,
       TableConfigBuilder builder);
+
+  /// Returns every source read by this handler's custom refresh task for controller authorization on DDL and table
+  /// config writes. Return null for a task this handler does not own so the controller applies built-in rules.
+  /// Throw [IllegalArgumentException] if the complete source set cannot be determined.
+  @Nullable
+  default Set<String> getCustomRefreshSources(TableConfig tableConfig) {
+    return null;
+  }
+
+  /// Returns the canonical form of a custom refresh task after source authorization and when comparing a stored
+  /// definition on update. Only the task config may differ. Leave the input untouched.
+  default TableConfig normalizeRefreshTask(TableConfig tableConfig) {
+    return tableConfig;
+  }
 
   /// Returns true iff `node` or any descendant is a [SqlKind#JOIN] call. Walks the
   /// `SqlCall#getOperandList` / `SqlNodeList` axes so the traversal stays wrapper-agnostic

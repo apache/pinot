@@ -52,6 +52,7 @@ import org.apache.pinot.spi.config.table.StarTreeAggregationConfig;
 import org.apache.pinot.spi.config.table.StarTreeIndexConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableCustomConfig;
+import org.apache.pinot.spi.config.table.TableTaskConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.config.table.TagOverrideConfig;
 import org.apache.pinot.spi.config.table.TenantConfig;
@@ -5641,6 +5642,22 @@ public class TableConfigUtilsTest {
     List<String> violations = TableConfigUtils.validateBackwardCompatibility(newConfig, existingConfig);
     assertEquals(violations.size(), 1);
     assertTrue(violations.get(0).contains("definedSQL is immutable"));
+  }
+
+  @Test
+  public void testCustomMaterializedViewTaskAndQueryAreImmutable() {
+    String sql = "SELECT city FROM orders";
+    Map<String, String> definition = Map.of(CommonConstants.MaterializedViewTask.DEFINED_SQL_KEY, sql);
+    TableConfig existing = buildMaterializedViewTableConfig(sql);
+    existing.setTaskConfig(new TableTaskConfig(Map.of("CustomRefresh", definition)));
+    TableConfig update = buildMaterializedViewTableConfig(sql);
+    assertFalse(TableConfigUtils.validateBackwardCompatibility(update, existing).isEmpty());
+    update.setTaskConfig(new TableTaskConfig(Map.of("CustomRefresh",
+        Map.of(CommonConstants.MaterializedViewTask.DEFINED_SQL_KEY, "SELECT price FROM orders"))));
+    assertFalse(TableConfigUtils.validateBackwardCompatibility(update, existing).isEmpty());
+    update.setTaskConfig(new TableTaskConfig(Map.of("CustomRefresh",
+        Map.of(CommonConstants.MaterializedViewTask.DEFINED_SQL_KEY, sql, "schedule", "0 0 * * * ?"))));
+    assertTrue(TableConfigUtils.validateBackwardCompatibility(update, existing).isEmpty());
   }
 
   @Test

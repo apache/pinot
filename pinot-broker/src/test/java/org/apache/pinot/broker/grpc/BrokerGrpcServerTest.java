@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.broker.grpc;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import io.grpc.stub.StreamObserver;
 import java.io.IOException;
 import java.net.ServerSocket;
@@ -214,6 +215,27 @@ public class BrokerGrpcServerTest {
     verify(_brokerMetrics).addMeteredGlobalValue(
         eq(BrokerMeter.GRPC_BYTES_RECEIVED), eq((long) request.getSerializedSize()));
     verify(_brokerMetrics).addMeteredGlobalValue(eq(BrokerMeter.GRPC_BYTES_SENT), anyLong());
+  }
+
+  @Test
+  public void testRefreshUsesProtocolSqlAndKeepsAuthenticationMetadata()
+      throws Exception {
+    String query = "SELECT col FROM testTable";
+    Broker.BrokerRequest request = Broker.BrokerRequest.newBuilder().setSql(query)
+        .putMetadata(CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_REFRESH, "true")
+        .putMetadata(CommonConstants.Broker.Request.SQL, "metadata")
+        .putMetadata(CommonConstants.Broker.Request.QUERY_OPTIONS, "trace=true")
+        .putMetadata("test-auth", "test-value").build();
+    when(_brokerRequestHandler.handleRequest(any(), any(), any(), any(), any())).thenAnswer(invocation -> {
+      JsonNode body = invocation.getArgument(0);
+      assertEquals(body.get(CommonConstants.Broker.Request.SQL).asText(), query);
+      assertFalse(body.has(CommonConstants.Broker.Request.QUERY_OPTIONS));
+      GrpcRequesterIdentity identity = invocation.getArgument(2);
+      assertTrue(identity.getMetadata().containsEntry("test-auth", "test-value"));
+      return new BrokerResponseNative();
+    });
+    _brokerGrpcServer.submit(request, createMockStreamObserver(new ArrayList<>()));
+    verify(_brokerRequestHandler).handleRequest(any(), any(), any(), any(), any());
   }
 
   @Test

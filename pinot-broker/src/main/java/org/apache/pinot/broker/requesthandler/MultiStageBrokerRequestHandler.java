@@ -55,6 +55,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.hc.client5.http.io.HttpClientConnectionManager;
 import org.apache.pinot.broker.api.AccessControl;
 import org.apache.pinot.broker.broker.AccessControlFactory;
+import org.apache.pinot.broker.grpc.GrpcRequesterIdentity;
 import org.apache.pinot.broker.querylog.QueryLogger;
 import org.apache.pinot.broker.queryquota.QueryQuotaManager;
 import org.apache.pinot.common.config.TlsConfig;
@@ -433,6 +434,13 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
   protected BrokerResponse handleRequestThrowing(long requestId, String query, SqlNodeAndOptions sqlNodeAndOptions,
       @Nullable RequesterIdentity requesterIdentity, RequestContext requestContext, HttpHeaders httpHeaders)
       throws QueryException, WebApplicationException {
+    MaterializedViewRefreshValidator refreshValidator = null;
+    if (GrpcRequesterIdentity.isMaterializedViewRefresh(requesterIdentity)) {
+      refreshValidator = validateMaterializedViewRefresh(requesterIdentity, query, sqlNodeAndOptions);
+      // A missing segment must fail materialization at both broker and server. Pin the option before compiling.
+      sqlNodeAndOptions.getOptions()
+          .put(CommonConstants.Broker.Request.QueryOptionKey.IGNORE_MISSING_SEGMENTS, "false");
+    }
     QueryFingerprint queryFingerprint = null;
     String queryHash = CommonConstants.Broker.DEFAULT_QUERY_HASH;
     if (_enableQueryFingerprinting) {
@@ -464,8 +472,10 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
 
     // Runs before the query context opens, because each subquery opens its own. As in the single-stage engine, they
     // run before the query is checked for access and quota, and each is checked like any other query.
-    List<String> idSetSubqueries = rewriteIdSetSubqueries(requestId, query, sqlNodeAndOptions, requesterIdentity,
-        requestContext, httpHeaders, activeDeadlineMs);
+    // Keep refresh subqueries in the same plan so every source is checked before any rows are read.
+    List<String> idSetSubqueries = refreshValidator != null ? List.of()
+        : rewriteIdSetSubqueries(requestId, query, sqlNodeAndOptions, requesterIdentity, requestContext, httpHeaders,
+            activeDeadlineMs);
     if (!idSetSubqueries.isEmpty()) {
       // Keeps the time of the subqueries out of the compilation time of the query
       queryTimer = new Timer(queryTimer.getRemainingTimeMs(), TimeUnit.MILLISECONDS);
@@ -496,9 +506,57 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
             idSetSubqueries, lookupRowFilterCheck);
       } else {
         return query(compiledQuery, requestId, requesterIdentity, requestContext, httpHeaders, queryTimer,
-            rlsFiltersApplied, queryWasLogged, workloadName, lookupRowFilterCheck);
+            rlsFiltersApplied, queryWasLogged, workloadName, lookupRowFilterCheck, refreshValidator);
       }
     }
+  }
+
+  private MaterializedViewRefreshValidator validateMaterializedViewRefresh(RequesterIdentity identity, String query,
+      SqlNodeAndOptions sqlNodeAndOptions) {
+    String view = GrpcRequesterIdentity.getMaterializedViewRefreshTableName(identity);
+    if (view == null || view.isBlank() || sqlNodeAndOptions.getSqlType() != PinotSqlType.DQL
+        || !sqlNodeAndOptions.getSqlNode().getKind().belongsTo(SqlKind.QUERY)
+        || QueryOptionsUtils.isGetCursor(sqlNodeAndOptions.getOptions())) {
+      throw QueryErrorCode.QUERY_VALIDATION.asException("Materialized-view refresh requires a named view and query");
+    }
+    AccessControl accessControl = _accessControlFactory.create();
+    requireUnrestrictedRefreshTables(accessControl, Set.of(view));
+    MaterializedViewRefreshValidator validator = prepareMaterializedViewRefresh(view, query, sqlNodeAndOptions,
+        accessControl);
+    if (validator == null) {
+      throw QueryErrorCode.QUERY_VALIDATION.asException("Multi-stage materialized-view refresh is unsupported");
+    }
+    return (compiledTables, plan) -> {
+      validator.validatePlan(compiledTables, plan);
+      Set<String> tables = new HashSet<>(compiledTables);
+      tables.addAll(plan.getTableNames());
+      tables.addAll(getPlannedLogicalTableSources(plan.getQueryStageMap().values()));
+      tables.add(view);
+      requireUnrestrictedRefreshTables(accessControl, tables);
+    };
+  }
+
+  private static void requireUnrestrictedRefreshTables(AccessControl accessControl, Set<String> tables) {
+    if (!accessControl.allowsUnrestrictedTableReads(tables)) {
+      throw QueryErrorCode.QUERY_VALIDATION.asException("Materialized-view refresh requires unrestricted table reads");
+    }
+  }
+
+  /// Validates the named destination and source query before any refresh work runs. A downstream implementation
+  /// supporting multi-stage materialization must verify unrestricted reads of the stored definition's sources
+  /// and supply a validator for the sources the planner will dispatch.
+  /// The built-in materialized-view task requires the single-stage engine.
+  protected MaterializedViewRefreshValidator prepareMaterializedViewRefresh(String viewTableName, String query,
+      SqlNodeAndOptions sqlNodeAndOptions, AccessControl accessControl) {
+    throw QueryErrorCode.QUERY_VALIDATION.asException(
+        "Materialized-view refresh requires the single-stage query engine");
+  }
+
+  /// Per-request validation against the materialized view's definition. Throw if a source is unsupported or the
+  /// compiled or final plan cannot be verified. Invoked after ordinary query authorization, before execution.
+  @FunctionalInterface
+  protected interface MaterializedViewRefreshValidator {
+    void validatePlan(Set<String> compiledTables, DispatchableSubPlan plan);
   }
 
   /// Compiles the query.
@@ -1069,7 +1127,7 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
   private BrokerResponse query(QueryEnvironment.CompiledQuery query, long requestId,
       RequesterIdentity requesterIdentity, RequestContext requestContext, HttpHeaders httpHeaders, Timer timer,
       boolean rlsFiltersApplied, boolean queryWasLogged, String workloadName,
-      @Nullable Predicate<String> lookupRowFilterCheck)
+      @Nullable Predicate<String> lookupRowFilterCheck, @Nullable MaterializedViewRefreshValidator refreshValidator)
       throws QueryException, WebApplicationException {
     QueryEnvironment.QueryPlannerResult queryPlanResult = callAsync(requestId, query.getTextQuery(),
         () -> query.planQuery(requestId), timer);
@@ -1117,6 +1175,9 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
     }
 
     checkLookupJoinRowFilters(dispatchableSubPlan, lookupRowFilterCheck);
+    if (refreshValidator != null) {
+      refreshValidator.validatePlan(query.getTableNames(), dispatchableSubPlan);
+    }
 
     // Validate QPS quota
     if (hasExceededQPSQuota(query.getDatabase(), tableNames, requestContext)) {
@@ -1266,16 +1327,15 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
       }
 
       fillOldBrokerResponseStats(brokerResponse, queryResults.getQueryStats(), dispatchableSubPlan,
-          queryResults.getStageCoverage(), queryResults.getStageStatsTrees());
+          queryResults.getStageCoverage(), queryResults.getStageStatsTrees(),
+          refreshValidator != null && brokerResponse.getExceptions().isEmpty());
 
       if (QueryOptionsUtils.isStreamStats(query.getOptions(), _streamStatsDefault)) {
         _brokerMetrics.addMeteredGlobalValue(BrokerMeter.MSE_STREAM_STATS_QUERIES, 1);
         // Only flag incomplete coverage on the SUCCESS path. A failed/timed-out query returns partial coverage by
         // definition (via tryRecoverWithStream), so emitting here would spike the meter on every failed stream query
         // and undercut its purpose as a "persistent stats gap" alert for otherwise-healthy queries.
-        List<QueryDispatcher.QueryResult.StageCoverage> coverage = queryResults.getStageCoverage();
-        if (processingException == null && coverage != null && coverage.stream()
-            .anyMatch(c -> c != null && (c.getMissing() > 0 || c.getMergeFailed() > 0))) {
+        if (processingException == null && hasIncompleteStageCoverage(queryResults.getStageCoverage())) {
           _brokerMetrics.addMeteredGlobalValue(BrokerMeter.MSE_STREAM_STATS_INCOMPLETE_COVERAGE, 1);
         }
       }
@@ -1336,6 +1396,10 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
         RlsResponseUtils.hideTableLayoutStats(brokerResponse);
       }
 
+      if (refreshValidator != null && brokerResponse.getExceptions().isEmpty()) {
+        validateCompleteRefreshResult(brokerResponse, queryResults.getStageCoverage());
+        GrpcRequesterIdentity.markMaterializedViewRefreshValidated(requesterIdentity);
+      }
       return brokerResponse;
     } finally {
       _queryThrottler.release(estimatedNumQueryThreads);
@@ -1411,10 +1475,28 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
     }
   }
 
+  @VisibleForTesting
+  static void validateCompleteRefreshResult(BrokerResponseNativeV2 response,
+      @Nullable List<QueryDispatcher.QueryResult.StageCoverage> stageCoverage) {
+    if (response.getResultTable() == null || response.isPartialResult() || response.isGroupsTrimmed()
+        || response.isApproximatedResult() || response.getNumSegmentsPrunedInvalid() > 0) {
+      throw QueryErrorCode.QUERY_EXECUTION.asException("Materialized-view refresh returned an incomplete result");
+    }
+    if (hasIncompleteStageCoverage(stageCoverage)) {
+      throw QueryErrorCode.QUERY_EXECUTION.asException("Could not verify all materialized-view refresh stage results");
+    }
+  }
+
+  private static boolean hasIncompleteStageCoverage(
+      @Nullable List<QueryDispatcher.QueryResult.StageCoverage> coverage) {
+    return coverage != null && coverage.stream()
+        .anyMatch(stage -> stage != null && (stage.getMissing() > 0 || stage.getMergeFailed() > 0));
+  }
+
   private void fillOldBrokerResponseStats(BrokerResponseNativeV2 brokerResponse,
       List<MultiStageQueryStats.StageStats.Closed> queryStats, DispatchableSubPlan dispatchableSubPlan,
       @Nullable List<QueryDispatcher.QueryResult.StageCoverage> stageCoverage,
-      @Nullable Map<Integer, StageStatsTreeNode> stageStatsTrees) {
+      @Nullable Map<Integer, StageStatsTreeNode> stageStatsTrees, boolean requireCompleteStats) {
     try {
       Map<Integer, DispatchablePlanFragment> queryStageMap = dispatchableSubPlan.getQueryStageMap();
 
@@ -1433,6 +1515,10 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
         brokerResponse.addBrokerStats(brokerPruningStats);
       }
     } catch (Exception e) {
+      if (requireCompleteStats) {
+        // Aggregation trimming and approximation are reported through these stats.
+        throw QueryErrorCode.QUERY_EXECUTION.asException("Could not verify materialized-view refresh stage results", e);
+      }
       LOGGER.warn("Error encountered while collecting multi-stage stats", e);
       brokerResponse.setStageStats(JsonNodeFactory.instance.objectNode()
           .put("error", "Error encountered while collecting multi-stage stats - " + e));
