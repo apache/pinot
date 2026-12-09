@@ -32,7 +32,7 @@ import org.apache.pinot.core.operator.blocks.results.DistinctResultsBlock;
 import org.apache.pinot.core.query.distinct.table.DistinctTable;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImplTestUtils;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.ImmutableSegment;
@@ -312,8 +312,7 @@ public class InvertedIndexDistinctOperatorQueriesTest extends BaseQueriesTest {
     config.setOutDir(new File(INDEX_DIR, "nullSegment_dir").getAbsolutePath());
     config.setDefaultNullHandlingEnabled(true);
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(records));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, new GenericRowRecordReader(records));
     driver.build();
 
     ImmutableSegment segment = ImmutableSegmentLoader.load(
@@ -357,8 +356,7 @@ public class InvertedIndexDistinctOperatorQueriesTest extends BaseQueriesTest {
     config.setSegmentName(segmentName);
     config.setOutDir(segmentDir.getAbsolutePath());
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(records));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, new GenericRowRecordReader(records));
     driver.build();
 
     ImmutableSegment segment = ImmutableSegmentLoader.load(

@@ -73,7 +73,7 @@ import org.apache.pinot.segment.local.data.manager.TableDataManager;
 import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl;
 import org.apache.pinot.segment.local.realtime.impl.RealtimeSegmentStatsHistory;
 import org.apache.pinot.segment.local.segment.creator.Fixtures;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.upsert.PartitionUpsertMetadataManager;
@@ -1901,8 +1901,7 @@ public class RealtimeSegmentDataManagerTest {
     generatorConfig.setSegmentName(segmentName);
     List<GenericRow> rows = List.of(Fixtures.createSingleRow(1L), Fixtures.createSingleRow(2L));
     try (GenericRowRecordReader recordReader = new GenericRowRecordReader(rows)) {
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(generatorConfig, recordReader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(generatorConfig, recordReader);
       driver.build();
     }
     return new SegmentMetadataImpl(new File(resourceDir, segmentName)).getCrc();

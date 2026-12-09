@@ -47,7 +47,7 @@ import org.apache.pinot.segment.local.data.manager.SegmentDataManager;
 import org.apache.pinot.segment.local.data.manager.TableDataManager;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentImpl;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.upsert.DocIdsSnapshot;
 import org.apache.pinot.segment.local.upsert.PartitionUpsertMetadataManager;
@@ -847,8 +847,8 @@ public class TablesResourceTest extends BaseResourceTest {
     SegmentGeneratorConfig dictConfig = new SegmentGeneratorConfig(dictTableConfig, schema);
     dictConfig.setOutDir(tableDataDir.getAbsolutePath());
     dictConfig.setSegmentName("mixedDictRaw_dict");
-    SegmentIndexCreationDriverImpl dictDriver = new SegmentIndexCreationDriverImpl();
-    dictDriver.init(dictConfig, new GenericRowRecordReader(rows));
+    SegmentIndexCreationDriver dictDriver = new SegmentIndexCreationDriver(dictConfig,
+        new GenericRowRecordReader(rows));
     dictDriver.build();
     ImmutableSegment dictSegment =
         ImmutableSegmentLoader.load(new File(tableDataDir, dictDriver.getSegmentName()), ReadMode.mmap);
@@ -864,8 +864,7 @@ public class TablesResourceTest extends BaseResourceTest {
     SegmentGeneratorConfig rawConfig = new SegmentGeneratorConfig(rawTableConfig, schema);
     rawConfig.setOutDir(tableDataDir.getAbsolutePath());
     rawConfig.setSegmentName("mixedDictRaw_raw");
-    SegmentIndexCreationDriverImpl rawDriver = new SegmentIndexCreationDriverImpl();
-    rawDriver.init(rawConfig, new GenericRowRecordReader(rows));
+    SegmentIndexCreationDriver rawDriver = new SegmentIndexCreationDriver(rawConfig, new GenericRowRecordReader(rows));
     rawDriver.build();
     ImmutableSegment rawSegment =
         ImmutableSegmentLoader.load(new File(tableDataDir, rawDriver.getSegmentName()), ReadMode.mmap);
@@ -1006,8 +1005,7 @@ public class TablesResourceTest extends BaseResourceTest {
         new TableConfigBuilder(TableType.OFFLINE).setTableName(tableNameWithType).build(), schemaBuilder.build());
     config.setOutDir(new File(_tempDir, tableNameWithType).getAbsolutePath());
     config.setSegmentName(segmentName);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(rows));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, new GenericRowRecordReader(rows));
     driver.build();
     return ImmutableSegmentLoader.load(new File(config.getOutDir(), driver.getSegmentName()), ReadMode.mmap);
   }
