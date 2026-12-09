@@ -1401,10 +1401,12 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     if (_enableDistinctCountBitmapOverride) {
       handleDistinctCountBitmapOverride(serverPinotQuery);
     }
-    // Order a GROUP BY without ORDER BY on its group keys when the servers then take the sorted combine, so that every
-    // server and the reduce, which reads this query, keep the same groups. The materialized view rewrite runs later and
-    // sees the ordering as if the user wrote it.
-    ORDER_BY_GROUP_KEYS_REWRITER.rewrite(serverPinotQuery);
+    // Order a GROUP BY on all its group keys, unless the query option turns it off, so that every server and the
+    // reduce, which reads this query, keep the same groups. The materialized view rewrite runs later and sees the
+    // ordering as if the user wrote it.
+    if (QueryOptionsUtils.isOrderByGroupKeysRewriteEnabled(serverPinotQuery.getQueryOptions())) {
+      ORDER_BY_GROUP_KEYS_REWRITER.rewrite(serverPinotQuery);
+    }
 
     Schema schema = _tableCache.getSchema(rawTableName);
     _queryOptimizer.optimize(serverPinotQuery, schema);
@@ -1882,6 +1884,12 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       if (_enableNullHandling != null) {
         sqlNodeAndOptions.getOptions()
             .putIfAbsent(Broker.Request.QueryOptionKey.ENABLE_NULL_HANDLING, _enableNullHandling);
+      }
+
+      // Add order-by-group-keys rewrite option from broker config only if there is no override in the query
+      if (_enableOrderByGroupKeysRewrite != null) {
+        sqlNodeAndOptions.getOptions()
+            .putIfAbsent(QueryOptionKey.ENABLE_ORDER_BY_GROUP_KEYS_REWRITE, _enableOrderByGroupKeysRewrite);
       }
 
       // Add auto rewrite aggregation type option from broker config only if there is no override in the query

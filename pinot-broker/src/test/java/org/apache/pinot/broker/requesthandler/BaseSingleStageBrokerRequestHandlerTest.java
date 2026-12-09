@@ -23,6 +23,7 @@ import com.google.common.collect.ImmutableMultimap;
 import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -36,6 +37,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import javax.annotation.Nullable;
 import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.core.Response;
@@ -1045,7 +1047,7 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     AtomicReference<BrokerRequest> serverRequest = new AtomicReference<>();
     BaseSingleStageBrokerRequestHandler handler =
         newServerRequestCapturingHandler(config, routingManager, accessControlFactory, queryQuotaManager, tableCache,
-            serverRequest);
+            serverRequest::set);
 
     Map<String, String> queries = Map.of(
         "IN_PARTITIONED_SUBQUERY",
@@ -1104,10 +1106,11 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     assertNull(serverRequest.get());
   }
 
-  /// A handler that records the request it would send to the servers instead of sending it.
+  /// A handler that passes each request it would send to the servers, a subquery's included, to `serverRequests`
+  /// instead of sending it.
   private static BaseSingleStageBrokerRequestHandler newServerRequestCapturingHandler(PinotConfiguration config,
       BrokerRoutingManager routingManager, AccessControlFactory accessControlFactory,
-      QueryQuotaManager queryQuotaManager, TableCache tableCache, AtomicReference<BrokerRequest> serverRequest)
+      QueryQuotaManager queryQuotaManager, TableCache tableCache, Consumer<BrokerRequest> serverRequests)
       throws IOException {
     String emptyIdSet = IdSets.create(DataType.STRING).toBase64String();
     return new BaseSingleStageBrokerRequestHandler(config, "testBrokerId", new BrokerRequestIdGenerator(),
@@ -1125,7 +1128,7 @@ public class BaseSingleStageBrokerRequestHandlerTest {
       protected BrokerResponseNative processBrokerRequest(long requestId, BrokerRequest originalBrokerRequest,
           BrokerRequest serverBrokerRequest, TableRouteInfo route, long timeoutMs, ServerStats serverStats,
           RequestContext requestContext) {
-        serverRequest.set(serverBrokerRequest);
+        serverRequests.accept(serverBrokerRequest);
         BrokerResponseNative response = BrokerResponseNative.empty();
         Expression projection = serverBrokerRequest.getPinotQuery().getSelectList().get(0);
         if (projection.isSetFunctionCall() && projection.getFunctionCall().getOperator().equalsIgnoreCase("idset")) {
@@ -1252,6 +1255,77 @@ public class BaseSingleStageBrokerRequestHandlerTest {
         "SET sortAggregateLimitThreshold = 100; SELECT ts, SUM(revenue) FROM baseTable GROUP BY ts LIMIT 100");
     assertTrue(response.getExceptions().isEmpty(), response.getExceptions().toString());
     assertEquals(serverRequest.get().getPinotQuery().getOrderByListSize(), 0);
+  }
+
+  /// The query option turns the whole rewrite off, completing a written ORDER BY included, and the broker config sets
+  /// its default, for a subquery too; the query option overrides the broker config.
+  @Test
+  public void testOrderByGroupKeysRewriteSwitch()
+      throws Exception {
+    String tableName = "baseTable_OFFLINE";
+    TableCache tableCache = mock(TableCache.class);
+    TableConfig tableCfg = mock(TableConfig.class);
+    when(tableCache.getActualTableName(anyString())).thenReturn(tableName);
+    when(tableCache.getColumnNameMap(anyString())).thenReturn(Map.of("ts", "ts", "revenue", "revenue"));
+    when(tableCfg.getTenantConfig()).thenReturn(new TenantConfig("tier_BROKER", "tier_SERVER", null));
+    when(tableCache.getTableConfig(tableName)).thenReturn(tableCfg);
+    BrokerRoutingManager routingManager = mock(BrokerRoutingManager.class);
+    when(routingManager.routingExists(tableName)).thenReturn(true);
+    when(routingManager.getQueryTimeoutMs(tableName)).thenReturn(10000L);
+    RoutingTable rt = mock(RoutingTable.class);
+    when(rt.getServerInstanceToSegmentsMap()).thenReturn(
+        Map.of(new ServerInstance(new InstanceConfig("Server_localhost_9000")),
+            new SegmentsToQuery(List.of("segment01"), List.of())));
+    when(routingManager.getRoutingTable(any(), anyLong())).thenReturn(rt);
+    QueryQuotaManager queryQuotaManager = mock(QueryQuotaManager.class);
+    when(queryQuotaManager.acquire(anyString())).thenReturn(true);
+    when(queryQuotaManager.acquireDatabase(anyString())).thenReturn(true);
+    when(queryQuotaManager.acquireApplication(anyString())).thenReturn(true);
+    BrokerMetrics.register(mock(BrokerMetrics.class));
+    PinotConfiguration config = new PinotConfiguration();
+    BrokerQueryEventListenerFactory.init(config);
+    List<BrokerRequest> serverRequests = new ArrayList<>();
+    BaseSingleStageBrokerRequestHandler handler =
+        newServerRequestCapturingHandler(config, routingManager, new AllowAllAccessControlFactory(), queryQuotaManager,
+            tableCache, serverRequests::add);
+    String noOrderBy = "SELECT ts, SUM(revenue) FROM baseTable GROUP BY ts LIMIT 100";
+    String someKeys =
+        "SELECT ts, revenue, COUNT(*) FROM baseTable GROUP BY ts, revenue ORDER BY revenue DESC LIMIT 100";
+    String withSubquery =
+        "SELECT COUNT(*) FROM baseTable WHERE IN_SUBQUERY(ts, 'SELECT ID_SET(ts) FROM baseTable GROUP BY revenue') = 1";
+
+    // Off in the query: no ORDER BY is added, and a written one is not completed
+    assertEquals(firstServerQuery(handler, serverRequests,
+        "SET enableOrderByGroupKeysRewrite = false; " + noOrderBy).getOrderByListSize(), 0);
+    PinotQuery asWritten =
+        firstServerQuery(handler, serverRequests, "SET enableOrderByGroupKeysRewrite = false; " + someKeys);
+    assertEquals(asWritten.getOrderByList(), CalciteSqlParser.compileToPinotQuery(someKeys).getOrderByList());
+    assertTrue(QueryContextConverterUtils.getQueryContext(asWritten).isUnsafeTrim());
+    // On by default, for a subquery too
+    assertEquals(firstServerQuery(handler, serverRequests, withSubquery).getOrderByList(),
+        CalciteSqlParser.compileToPinotQuery("SELECT ID_SET(ts) FROM baseTable GROUP BY revenue ORDER BY revenue")
+            .getOrderByList());
+
+    // Off in the broker config, for a subquery too, and back on in the query
+    config = new PinotConfiguration(Map.of(Broker.CONFIG_OF_BROKER_QUERY_ENABLE_ORDER_BY_GROUP_KEYS_REWRITE, "false"));
+    handler = newServerRequestCapturingHandler(config, routingManager, new AllowAllAccessControlFactory(),
+        queryQuotaManager, tableCache, serverRequests::add);
+    assertEquals(firstServerQuery(handler, serverRequests, noOrderBy).getOrderByListSize(), 0);
+    assertEquals(firstServerQuery(handler, serverRequests, withSubquery).getOrderByListSize(), 0);
+    List<Expression> orderedOnTs = CalciteSqlParser.compileToPinotQuery(
+        "SELECT ts, SUM(revenue) FROM baseTable GROUP BY ts ORDER BY ts LIMIT 100").getOrderByList();
+    assertEquals(firstServerQuery(handler, serverRequests,
+        "SET enableOrderByGroupKeysRewrite = true; " + noOrderBy).getOrderByList(), orderedOnTs);
+  }
+
+  /// Sends the query and returns the first query the broker sent to the servers for it, its subquery if it has one.
+  private static PinotQuery firstServerQuery(BaseSingleStageBrokerRequestHandler handler,
+      List<BrokerRequest> serverRequests, String query)
+      throws Exception {
+    serverRequests.clear();
+    BrokerResponseNative response = (BrokerResponseNative) handler.handleRequest(query);
+    assertTrue(response.getExceptions().isEmpty(), response.getExceptions().toString());
+    return serverRequests.get(0).getPinotQuery();
   }
 
   /// A query with an RLS filter skips the MV rewrite: the broker looks up the RLS filter of the base table

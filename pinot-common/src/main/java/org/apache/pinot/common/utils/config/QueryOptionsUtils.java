@@ -395,6 +395,16 @@ public class QueryOptionsUtils {
     return value == null || Boolean.parseBoolean(value);
   }
 
+  /// Returns whether the single-stage broker orders a GROUP BY query on all its group-by expressions, see
+  /// [QueryOptionKey#ENABLE_ORDER_BY_GROUP_KEYS_REWRITE]. Defaults to `true` when the option is absent.
+  public static boolean isOrderByGroupKeysRewriteEnabled(Map<String, String> queryOptions) {
+    if (queryOptions == null) {
+      return true;
+    }
+    String value = queryOptions.get(QueryOptionKey.ENABLE_ORDER_BY_GROUP_KEYS_REWRITE);
+    return value == null || Boolean.parseBoolean(value);
+  }
+
   /// Returns whether ANY_VALUE(expr) is rewritten to take the data type of `expr`. Defaults to `false`.
   public static boolean isInferAnyValueType(@Nullable Map<String, String> queryOptions) {
     return queryOptions != null && Boolean.parseBoolean(queryOptions.get(QueryOptionKey.INFER_ANY_VALUE_TYPE));

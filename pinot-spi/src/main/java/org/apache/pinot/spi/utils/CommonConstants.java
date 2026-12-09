@@ -395,6 +395,10 @@ public class CommonConstants {
         "pinot.broker.query.log.sqlRedaction";
     public static final String DEFAULT_BROKER_QUERY_LOG_SQL_REDACTION = "none";
     public static final String CONFIG_OF_BROKER_QUERY_ENABLE_NULL_HANDLING = "pinot.broker.query.enable.null.handling";
+    /// Default of the query option [Request.QueryOptionKey#ENABLE_ORDER_BY_GROUP_KEYS_REWRITE] for the queries that do
+    /// not set it. Unset, the rewrite is on.
+    public static final String CONFIG_OF_BROKER_QUERY_ENABLE_ORDER_BY_GROUP_KEYS_REWRITE =
+        "pinot.broker.query.enable.order.by.group.keys.rewrite";
     /// How query option keys supplied through SQL `SET` / `OPTION(...)` on DQL queries are validated.
     /// Cluster config key: `pinot.broker.query.option.validationMode`, applied live and not read from the broker
     /// instance config. One of `QueryOptionsUtils.SqlQueryOptionValidationMode`: `NONE` (default, unknown keys are
@@ -981,6 +985,14 @@ public class CommonConstants {
         /// This will help in getting accurate and correct result for queries
         /// with group by and limit but  without order by
         public static final String ACCURATE_GROUP_BY_WITHOUT_ORDER_BY = "accurateGroupByWithoutOrderBy";
+
+        /// Whether the single-stage broker orders a GROUP BY query on all its group-by expressions before it sends the
+        /// query to the servers (`OrderByGroupKeysRewriter`): it appends to an ORDER BY the group-by expressions it
+        /// does not order on, and orders a GROUP BY without ORDER BY on its group-by expressions when the servers then
+        /// merge it in the sorted combine. Every server and the broker then keep the same groups. `false` sends the
+        /// query as written. Default `true`, or the broker config
+        /// [Broker#CONFIG_OF_BROKER_QUERY_ENABLE_ORDER_BY_GROUP_KEYS_REWRITE] when it is set.
+        public static final String ENABLE_ORDER_BY_GROUP_KEYS_REWRITE = "enableOrderByGroupKeysRewrite";
 
         /// For GROUP BY GROUPING SETS / ROLLUP / CUBE: when enabled (OPT-IN, default off), each segment
         /// aggregates only the base grouping (the union of all grouping-set columns) using the regular group-by

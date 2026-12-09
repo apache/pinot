@@ -441,6 +441,38 @@ public class GroupByTrimmingTest extends CustomDataQueryClusterIntegrationTest {
   }
 
   @Test
+  public void testSSQEGroupsTrimmedAtSegmentLevelWithOrderBySomeGroupByKeysAsWrittenIsNotSafe()
+      throws Exception {
+    setUseMultiStageQueryEngine(false);
+    // With the rewrite off, the broker sends the query as written, ordered by j alone, so trimming it is not safe
+    String asWritten = "SET enableOrderByGroupKeysRewrite = false; ";
+    String query = "SELECT i, j, COUNT(*) FROM " + getTableName() + " GROUP BY i, j ORDER BY j DESC LIMIT 5";
+
+    Connection conn = getPinotConnection();
+    assertTrimFlagNotSet(conn.execute(asWritten + query));
+
+    ResultSetGroup result = conn.execute("SET minSegmentGroupTrimSize=5; " + asWritten + query);
+    assertTrimFlagSet(result);
+
+    assertEquals(toResultStr(result),
+        "\"i\"[\"INT\"],\t\"j\"[\"LONG\"],\t\"count(*)\"[\"LONG\"]\n"
+            + "99,\t999,\t4\n"
+            + "98,\t998,\t4\n"
+            + "97,\t997,\t4\n"
+            + "96,\t996,\t4\n"
+            + "95,\t995,\t4");
+
+    assertEquals(toExplainStr(postQuery(asWritten + "EXPLAIN PLAN FOR " + query), false),
+        "BROKER_REDUCE(sort:[j DESC],limit:5),\t1,\t0\n"
+            + "COMBINE_GROUP_BY,\t2,\t1\n"
+            + "PLAN_START(numSegmentsForThisPlan:4),\t-1,\t-1\n"
+            + "GROUP_BY(groupKeys:i, j, aggregations:count(*)),\t3,\t2\n" // <- trimming happens here
+            + "PROJECT(i, j),\t4,\t3\n"
+            + "DOC_ID_SET,\t5,\t4\n"
+            + "FILTER_MATCH_ENTIRE_SEGMENT(docs:1000),\t6,\t5\n");
+  }
+
+  @Test
   public void testSSQEGroupsTrimmedAtSegmentLevelWithOrderByAllGroupByKeysAndHavingIsNotSafe()
       throws Exception {
     setUseMultiStageQueryEngine(false);

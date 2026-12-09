@@ -54,6 +54,8 @@ import org.apache.pinot.sql.parsers.CalciteSqlParser;
 ///
 /// This rewriter is not in [QueryRewriterFactory#DEFAULT_QUERY_REWRITERS_CLASS_NAMES]. The single-stage broker applies
 /// it to the query it sends to the servers, so materialized view definitions and the multi-stage engine are unchanged.
+/// The broker skips it when the query option `enableOrderByGroupKeysRewrite` is `false`; the broker config
+/// `pinot.broker.query.enable.order.by.group.keys.rewrite` sets the option's default, `true` when unset.
 ///
 /// E.g.
 /// SELECT col1, col2, SUM(col3) FROM foo GROUP BY col1, col2 ORDER BY SUM(col3) DESC, col1 DESC LIMIT 10

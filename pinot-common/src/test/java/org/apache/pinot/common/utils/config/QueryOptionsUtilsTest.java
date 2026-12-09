@@ -142,6 +142,15 @@ public class QueryOptionsUtilsTest {
   }
 
   @Test
+  public void orderByGroupKeysRewriteDefaultsToEnabled() {
+    assertTrue(QueryOptionsUtils.isOrderByGroupKeysRewriteEnabled(null));
+    assertTrue(QueryOptionsUtils.isOrderByGroupKeysRewriteEnabled(new HashMap<>()));
+    assertTrue(QueryOptionsUtils.isOrderByGroupKeysRewriteEnabled(Map.of(ENABLE_ORDER_BY_GROUP_KEYS_REWRITE, "true")));
+    assertFalse(
+        QueryOptionsUtils.isOrderByGroupKeysRewriteEnabled(Map.of(ENABLE_ORDER_BY_GROUP_KEYS_REWRITE, "false")));
+  }
+
+  @Test
   public void shouldExtractTableSamplerOption() {
     assertEquals(QueryOptionsUtils.getTableSampler(Map.of(TABLE_SAMPLER, "firstOnly")), "firstOnly");
     assertNull(QueryOptionsUtils.getTableSampler(Map.of()));
