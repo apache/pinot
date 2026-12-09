@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.controller.api.resources;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.base.Preconditions;
@@ -31,6 +32,7 @@ import io.swagger.annotations.SwaggerDefinition;
 import java.io.IOException;
 import java.util.Collections;
 import java.util.EnumSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import javax.annotation.Nullable;
@@ -53,6 +55,7 @@ import javax.ws.rs.core.Response;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pinot.common.exception.SchemaBackwardIncompatibleException;
 import org.apache.pinot.common.exception.TableConfigBackwardIncompatibleException;
+import org.apache.pinot.common.exception.TableConfigVersionMismatchException;
 import org.apache.pinot.common.metadata.ZKMetadataProvider;
 import org.apache.pinot.common.metrics.ControllerMeter;
 import org.apache.pinot.common.metrics.ControllerMetrics;
@@ -85,6 +88,7 @@ import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableConfigRedactionUtils;
 import org.apache.pinot.spi.config.table.TableConfigRedactionUtils.UnresolvedCredentialException;
 import org.apache.pinot.spi.config.table.TableConfigValidatorRegistry;
+import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.LogicalTableConfig;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.utils.JsonUtils;
@@ -160,28 +164,59 @@ public class TableConfigsRestletResource {
   /// tableName_OFFLINE,
   /// realtime table config for tableName_REALTIME and schema for tableName
   @GET
-  @Produces(MediaType.APPLICATION_JSON)
+  @Produces({MediaType.APPLICATION_JSON, RedactedTableConfigsResponse.MEDIA_TYPE})
   @Path("/tableConfigs/{tableName}")
   @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_TABLE_CONFIGS)
   @Authenticate(AccessType.READ)
   @ApiOperation(value = "Get the TableConfigs for a given raw tableName",
-      notes = "Returns the schema and redacted table configs for a given raw table name")
+      notes = "Returns the redacted TableConfigs. Request the " + RedactedTableConfigsResponse.MEDIA_TYPE
+          + " media type for the versioned response, and submit that complete response to PUT when retaining "
+          + "redaction markers.")
   public String getConfig(
       @ApiParam(value = "Raw table name", required = true) @PathParam("tableName") String tableName,
       @Context HttpHeaders headers) {
     try {
       tableName = DatabaseUtils.translateTableName(tableName, headers);
-      Schema schema = _pinotHelixResourceManager.getTableSchema(tableName);
-      if (schema == null) {
+      Pair<Schema, Integer> schemaWithVersion = _pinotHelixResourceManager.getSchemaWithVersion(tableName);
+      if (schemaWithVersion == null) {
         throw new NotFoundException(
             String.format("Schema does not exist for table %s Use POST to create it first.", tableName));
       }
-      TableConfig offlineTableConfig = _pinotHelixResourceManager.getOfflineTableConfig(tableName, false, false);
-      TableConfig realtimeTableConfig = _pinotHelixResourceManager.getRealtimeTableConfig(tableName, false, false);
+      Schema schema = schemaWithVersion.getLeft();
+      Pair<TableConfig, Integer> offlineTableConfigWithVersion =
+          _pinotHelixResourceManager.getTableConfigWithVersion(
+              TableNameBuilder.OFFLINE.tableNameWithType(tableName), false, false);
+      Pair<TableConfig, Integer> realtimeTableConfigWithVersion =
+          _pinotHelixResourceManager.getTableConfigWithVersion(
+              TableNameBuilder.REALTIME.tableNameWithType(tableName), false, false);
+      TableConfig offlineTableConfig =
+          offlineTableConfigWithVersion != null ? offlineTableConfigWithVersion.getLeft() : null;
+      TableConfig realtimeTableConfig =
+          realtimeTableConfigWithVersion != null ? realtimeTableConfigWithVersion.getLeft() : null;
+      Map<String, Integer> baseVersions = new LinkedHashMap<>();
+      baseVersions.put(RedactedTableConfigsResponse.SCHEMA_VERSION_KEY, schemaWithVersion.getRight());
+      if (offlineTableConfigWithVersion != null) {
+        baseVersions.put(RedactedTableConfigsResponse.OFFLINE_VERSION_KEY, offlineTableConfigWithVersion.getRight());
+      } else {
+        baseVersions.put(RedactedTableConfigsResponse.OFFLINE_VERSION_KEY,
+            RedactedTableConfigsResponse.ABSENT_VERSION);
+      }
+      if (realtimeTableConfigWithVersion != null) {
+        baseVersions.put(RedactedTableConfigsResponse.REALTIME_VERSION_KEY,
+            realtimeTableConfigWithVersion.getRight());
+      } else {
+        baseVersions.put(RedactedTableConfigsResponse.REALTIME_VERSION_KEY,
+            RedactedTableConfigsResponse.ABSENT_VERSION);
+      }
       TableConfigs config = new TableConfigs(tableName, schema,
           offlineTableConfig != null ? TableConfigRedactionUtils.redact(offlineTableConfig) : null,
           realtimeTableConfig != null ? TableConfigRedactionUtils.redact(realtimeTableConfig) : null);
-      return config.toJsonString();
+      if (!RedactedTableConfigsResponse.isRequested(headers)) {
+        // Legacy representation without version information. Redacted values that still carry markers cannot be
+        // submitted back as a bare TableConfigs body, so editing clients must request the envelope instead.
+        return config.toJsonString();
+      }
+      return JsonUtils.objectToString(new RedactedTableConfigsResponse(config, baseVersions));
     } catch (Exception e) {
       throw new ControllerApplicationException(LOGGER, "Failed to retrieve TableConfigs",
           Response.Status.INTERNAL_SERVER_ERROR, e, ExceptionLogMode.TYPE_ONLY);
@@ -213,7 +248,20 @@ public class TableConfigsRestletResource {
       throw new ControllerApplicationException(LOGGER, "Invalid TableConfigs JSON", Response.Status.BAD_REQUEST);
     }
     TableConfigs tableConfigs = tableConfigsAndUnrecognizedProps.getLeft();
-    rejectRedactedValues(tableConfigs);
+    TableConfig offlineTableConfig = tableConfigs.getOffline();
+    TableConfig realtimeTableConfig = tableConfigs.getRealtime();
+    try {
+      if (offlineTableConfig != null) {
+        offlineTableConfig = TableConfigRedactionUtils.restoreRedactedValues(offlineTableConfig, null);
+      }
+      if (realtimeTableConfig != null) {
+        realtimeTableConfig = TableConfigRedactionUtils.restoreRedactedValues(realtimeTableConfig, null);
+      }
+    } catch (IllegalArgumentException e) {
+      throw new ControllerApplicationException(LOGGER, "Invalid TableConfigs", Response.Status.BAD_REQUEST);
+    }
+    tableConfigs = new TableConfigs(tableConfigs.getTableName(), tableConfigs.getSchema(), offlineTableConfig,
+        realtimeTableConfig);
     String databaseName = DatabaseUtils.extractDatabaseFromHttpHeaders(httpHeaders);
     String rawTableName = DatabaseUtils.translateTableName(tableConfigs.getTableName(), databaseName);
     if (_pinotHelixResourceManager.hasOfflineTable(rawTableName) || _pinotHelixResourceManager.hasRealtimeTable(
@@ -234,8 +282,8 @@ public class TableConfigsRestletResource {
     validateConfig(tableConfigs, databaseName, skipTypes, httpHeaders);
     tableConfigs.setTableName(rawTableName);
 
-    TableConfig offlineTableConfig = tableConfigs.getOffline();
-    TableConfig realtimeTableConfig = tableConfigs.getRealtime();
+    offlineTableConfig = tableConfigs.getOffline();
+    realtimeTableConfig = tableConfigs.getRealtime();
     Schema schema = tableConfigs.getSchema();
 
     try {
@@ -363,10 +411,11 @@ public class TableConfigsRestletResource {
   @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.UPDATE_TABLE_CONFIGS)
   @Authenticate(AccessType.UPDATE)
   @Produces(MediaType.APPLICATION_JSON)
-  @ApiOperation(value = "Update the TableConfigs provided by the tableConfigsStr json", notes = "Update the "
-      + "TableConfigs provided by the tableConfigsStr json. Omit redaction markers from authored configs. "
-      + "Grant this operation only to editors trusted with ingestion credentials, "
-      + "including credentials supplied by external providers.")
+  @ApiOperation(value = "Update the TableConfigs provided by the tableConfigsStr json",
+      notes = "Submit TableConfigs without redaction markers, or the entire versioned GET response with "
+          + "its original baseVersions. Only the versioned request checks for changes since the GET. "
+          + "Grant this operation only to editors trusted with the table's ingestion credentials, "
+          + "including credentials supplied by external providers.")
   public ConfigSuccessResponse updateConfig(
       @ApiParam(value = "TableConfigs name i.e. raw table name", required = true) @PathParam("tableName")
       String tableName,
@@ -380,25 +429,63 @@ public class TableConfigsRestletResource {
     EnumSet<ValidationType> skipTypes = TableConfigValidationUtils.parseValidationTypesToSkip(typesToSkip);
     String databaseName = DatabaseUtils.extractDatabaseFromHttpHeaders(headers);
     tableName = DatabaseUtils.translateTableName(tableName, databaseName);
-    Pair<TableConfigs, Map<String, Object>> tableConfigsAndUnrecognizedProps;
-    TableConfigs tableConfigs = null;
+    ParsedTableConfigsUpdate parsedUpdate;
+    TableConfigs tableConfigs;
+    Pair<Schema, Integer> storedSchemaWithVersion;
+    Map<TableType, TableConfig> storedTableConfigs = new LinkedHashMap<>();
+    Map<TableType, Integer> expectedVersions = new LinkedHashMap<>();
+    TableType typeToCreate = null;
     try {
-      tableConfigsAndUnrecognizedProps =
-          JsonUtils.stringToObjectAndUnrecognizedProperties(tableConfigsStr, TableConfigs.class);
-      tableConfigs = tableConfigsAndUnrecognizedProps.getLeft();
-      rejectRedactedValues(tableConfigs);
-      validateConfig(tableConfigs, databaseName, skipTypes, headers);
+      parsedUpdate = parseTableConfigsUpdate(tableConfigsStr);
+      tableConfigs = parsedUpdate._tableConfigs;
       Preconditions.checkState(
           DatabaseUtils.translateTableName(tableConfigs.getTableName(), databaseName).equals(tableName),
           "'tableName' in TableConfigs: %s must match provided tableName: %s", tableConfigs.getTableName(), tableName);
       tableConfigs.setTableName(tableName);
+      TableConfig offlineTableConfig = tableConfigs.getOffline();
+      TableConfig realtimeTableConfig = tableConfigs.getRealtime();
+      storedSchemaWithVersion = _pinotHelixResourceManager.getSchemaWithVersion(tableName);
+      if (storedSchemaWithVersion == null) {
+        throw staleTableConfigsResponse();
+      }
+      if (parsedUpdate._envelope
+          && !parsedUpdate._baseVersions.get(RedactedTableConfigsResponse.SCHEMA_VERSION_KEY)
+          .equals(storedSchemaWithVersion.getRight())) {
+        throw staleTableConfigsResponse();
+      }
+
+      Pair<TableConfig, Integer> storedOfflineTableConfigWithVersion =
+          _pinotHelixResourceManager.getTableConfigWithVersion(
+              TableNameBuilder.OFFLINE.tableNameWithType(tableName), false, false);
+      Pair<TableConfig, Integer> storedRealtimeTableConfigWithVersion =
+          _pinotHelixResourceManager.getTableConfigWithVersion(
+              TableNameBuilder.REALTIME.tableNameWithType(tableName), false, false);
+      typeToCreate = compareTableTypeSnapshot(TableType.OFFLINE, offlineTableConfig,
+          storedOfflineTableConfigWithVersion, parsedUpdate, storedTableConfigs, expectedVersions, typeToCreate);
+      typeToCreate = compareTableTypeSnapshot(TableType.REALTIME, realtimeTableConfig,
+          storedRealtimeTableConfigWithVersion, parsedUpdate, storedTableConfigs, expectedVersions, typeToCreate);
+
+      TableConfig storedOfflineTableConfig = storedTableConfigs.get(TableType.OFFLINE);
+      TableConfig storedRealtimeTableConfig = storedTableConfigs.get(TableType.REALTIME);
+      if (offlineTableConfig != null) {
+        offlineTableConfig =
+            TableConfigRedactionUtils.restoreRedactedValues(offlineTableConfig, storedOfflineTableConfig);
+      }
+      if (realtimeTableConfig != null) {
+        realtimeTableConfig =
+            TableConfigRedactionUtils.restoreRedactedValues(realtimeTableConfig, storedRealtimeTableConfig);
+      }
+      tableConfigs = new TableConfigs(tableName, tableConfigs.getSchema(), offlineTableConfig, realtimeTableConfig);
+      validateConfig(tableConfigs, databaseName, skipTypes, headers,
+          new ExistingTableConfigs(storedOfflineTableConfig, storedRealtimeTableConfig));
     } catch (IOException e) {
       throw new ControllerApplicationException(LOGGER, "Invalid TableConfigs JSON", Response.Status.BAD_REQUEST);
+    } catch (UnresolvedCredentialException e) {
+      throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.BAD_REQUEST);
     } catch (WebApplicationException e) {
       throw e;
     } catch (Exception e) {
-      throw new ControllerApplicationException(LOGGER,
-          redactedTableConfigsError("Invalid TableConfigs: " + tableName, e, tableConfigs),
+      throw new ControllerApplicationException(LOGGER, "Invalid TableConfigs: " + tableName,
           Response.Status.BAD_REQUEST);
     }
 
@@ -408,49 +495,64 @@ public class TableConfigsRestletResource {
           String.format("TableConfigs: %s does not exist. Use POST to create it first.", tableName),
           Response.Status.BAD_REQUEST);
     }
+    if (typeToCreate != null && parsedUpdate._envelope) {
+      throw new ControllerApplicationException(LOGGER,
+          "A versioned TableConfigs edit cannot add a missing table type; use the table creation flow, then "
+              + "retrieve a fresh TableConfigs response before editing",
+          Response.Status.CONFLICT);
+    }
 
     TableConfig offlineTableConfig = tableConfigs.getOffline();
     TableConfig realtimeTableConfig = tableConfigs.getRealtime();
     Schema schema = tableConfigs.getSchema();
 
     try {
+      Map<TableType, TableConfig> submittedTableConfigs = new LinkedHashMap<>();
       if (offlineTableConfig != null) {
-        applyTuning(offlineTableConfig, schema);
+        submittedTableConfigs.put(TableType.OFFLINE, offlineTableConfig);
       }
       if (realtimeTableConfig != null) {
-        applyTuning(realtimeTableConfig, schema);
+        submittedTableConfigs.put(TableType.REALTIME, realtimeTableConfig);
       }
-      MaterializedViewSourceAuthorization.check(offlineTableConfig, headers, _pinotHelixResourceManager,
-          _accessControlFactory);
-      MaterializedViewSourceAuthorization.check(realtimeTableConfig, headers, _pinotHelixResourceManager,
-          _accessControlFactory);
+      for (TableConfig tableConfig : submittedTableConfigs.values()) {
+        applyTuning(tableConfig, schema);
+      }
+      for (TableConfig tableConfig : submittedTableConfigs.values()) {
+        MaterializedViewSourceAuthorization.check(tableConfig, headers, _pinotHelixResourceManager,
+            _accessControlFactory);
+      }
 
-      _pinotHelixResourceManager.updateSchema(schema, reload, forceTableSchemaUpdate);
-      LOGGER.info("Updated schema: {}", tableName);
-
-      if (offlineTableConfig != null) {
-        if (_pinotHelixResourceManager.hasOfflineTable(tableName)) {
-          _pinotHelixResourceManager.updateTableConfig(offlineTableConfig, forceTableSchemaUpdate);
-          LOGGER.info("Updated offline table config: {}", tableName);
-        } else {
-          _pinotHelixResourceManager.addTable(offlineTableConfig);
-          LOGGER.info("Created offline table config: {}", tableName);
+      if (typeToCreate == null) {
+        _pinotHelixResourceManager.updateTableConfigsAtomically(schema, storedSchemaWithVersion.getRight(),
+            submittedTableConfigs, expectedVersions, reload, forceTableSchemaUpdate);
+        LOGGER.info("Atomically updated TableConfigs: {}", tableName);
+      } else {
+        // Keep the legacy literal-body behavior for adding a missing type. Versioned envelopes use the snapshot-gated
+        // path above so a marker-bearing edit can never race a schema or existing-type update.
+        _pinotHelixResourceManager.updateSchema(schema, reload, forceTableSchemaUpdate);
+        for (Map.Entry<TableType, TableConfig> entry : submittedTableConfigs.entrySet()) {
+          if (entry.getKey() == typeToCreate) {
+            _pinotHelixResourceManager.addTable(entry.getValue());
+          } else {
+            _pinotHelixResourceManager.updateTableConfig(
+                entry.getValue(), expectedVersions.get(entry.getKey()), forceTableSchemaUpdate);
+          }
         }
       }
-      if (realtimeTableConfig != null) {
-        if (_pinotHelixResourceManager.hasRealtimeTable(tableName)) {
-          _pinotHelixResourceManager.updateTableConfig(realtimeTableConfig, forceTableSchemaUpdate);
-          LOGGER.info("Updated realtime table config: {}", tableName);
-        } else {
-          _pinotHelixResourceManager.addTable(realtimeTableConfig);
-          LOGGER.info("Created realtime table config: {}", tableName);
-        }
-      }
+    } catch (TableConfigVersionMismatchException e) {
+      _controllerMetrics.addMeteredGlobalValue(ControllerMeter.CONTROLLER_TABLE_UPDATE_ERROR, 1L);
+      throw new ControllerApplicationException(LOGGER,
+          "TableConfigs changed while the update was in progress; retry the request", Response.Status.CONFLICT);
     } catch (SchemaBackwardIncompatibleException e) {
       _controllerMetrics.addMeteredGlobalValue(ControllerMeter.CONTROLLER_TABLE_UPDATE_ERROR, 1L);
       throw new ControllerApplicationException(LOGGER,
           "Submitted schema is not backward-compatible with the existing schema", Response.Status.BAD_REQUEST);
-    } catch (TableConfigBackwardIncompatibleException | InvalidTableConfigException e) {
+    } catch (TableConfigBackwardIncompatibleException e) {
+      _controllerMetrics.addMeteredGlobalValue(ControllerMeter.CONTROLLER_TABLE_UPDATE_ERROR, 1L);
+      throw new ControllerApplicationException(LOGGER,
+          redactedTableConfigsError("Invalid TableConfigs for: " + tableName, e, tableConfigs),
+          Response.Status.BAD_REQUEST);
+    } catch (InvalidTableConfigException e) {
       _controllerMetrics.addMeteredGlobalValue(ControllerMeter.CONTROLLER_TABLE_UPDATE_ERROR, 1L);
       throw new ControllerApplicationException(LOGGER,
           redactedTableConfigsError("Invalid TableConfigs for: " + tableName, e, tableConfigs),
@@ -465,7 +567,93 @@ public class TableConfigsRestletResource {
     }
 
     return new ConfigSuccessResponse("TableConfigs updated for " + tableName,
-        tableConfigsAndUnrecognizedProps.getRight());
+        parsedUpdate._unrecognizedProperties);
+  }
+
+  @Nullable
+  private static TableType compareTableTypeSnapshot(TableType tableType, @Nullable TableConfig submittedConfig,
+      @Nullable Pair<TableConfig, Integer> storedConfigWithVersion, ParsedTableConfigsUpdate parsedUpdate,
+      Map<TableType, TableConfig> storedConfigs, Map<TableType, Integer> expectedVersions,
+      @Nullable TableType typeToCreate) {
+    String versionKey = tableType == TableType.OFFLINE
+        ? RedactedTableConfigsResponse.OFFLINE_VERSION_KEY
+        : RedactedTableConfigsResponse.REALTIME_VERSION_KEY;
+    if (parsedUpdate._envelope) {
+      int baseVersion = parsedUpdate._baseVersions.get(versionKey);
+      if (baseVersion == RedactedTableConfigsResponse.ABSENT_VERSION) {
+        if (storedConfigWithVersion != null) {
+          throw staleTableConfigsResponse();
+        }
+        if (submittedConfig != null) {
+          Preconditions.checkState(typeToCreate == null,
+              "A TableConfigs update cannot create more than one table type");
+          return tableType;
+        }
+        return typeToCreate;
+      }
+      if (storedConfigWithVersion == null || baseVersion != storedConfigWithVersion.getRight()) {
+        throw staleTableConfigsResponse();
+      }
+      storedConfigs.put(tableType, storedConfigWithVersion.getLeft());
+      expectedVersions.put(tableType, baseVersion);
+      return typeToCreate;
+    }
+
+    if (submittedConfig == null) {
+      return typeToCreate;
+    }
+    if (storedConfigWithVersion == null) {
+      Preconditions.checkState(typeToCreate == null,
+          "A TableConfigs update cannot create more than one table type");
+      return tableType;
+    }
+    storedConfigs.put(tableType, storedConfigWithVersion.getLeft());
+    expectedVersions.put(tableType, storedConfigWithVersion.getRight());
+    return typeToCreate;
+  }
+
+  private static ParsedTableConfigsUpdate parseTableConfigsUpdate(String tableConfigsString)
+      throws IOException {
+    JsonNode requestNode = JsonUtils.stringToJsonNode(tableConfigsString);
+    if (RedactedTableConfigsResponse.isEnvelope(requestNode)) {
+      Pair<RedactedTableConfigsResponse, Map<String, Object>> responseAndUnrecognizedProperties =
+          JsonUtils.stringToObjectAndUnrecognizedProperties(
+              tableConfigsString, RedactedTableConfigsResponse.class);
+      return new ParsedTableConfigsUpdate(responseAndUnrecognizedProperties.getLeft().getConfigs(),
+          responseAndUnrecognizedProperties.getLeft().getBaseVersions(),
+          true, responseAndUnrecognizedProperties.getRight());
+    }
+
+    Pair<TableConfigs, Map<String, Object>> tableConfigsAndUnrecognizedProperties =
+        JsonUtils.stringToObjectAndUnrecognizedProperties(tableConfigsString, TableConfigs.class);
+    TableConfigs tableConfigs = tableConfigsAndUnrecognizedProperties.getLeft();
+    TableConfig offline = tableConfigs.getOffline() != null
+        ? TableConfigRedactionUtils.restoreRedactedValues(tableConfigs.getOffline(), null) : null;
+    TableConfig realtime = tableConfigs.getRealtime() != null
+        ? TableConfigRedactionUtils.restoreRedactedValues(tableConfigs.getRealtime(), null) : null;
+    return new ParsedTableConfigsUpdate(
+        new TableConfigs(tableConfigs.getTableName(), tableConfigs.getSchema(), offline, realtime), Map.of(),
+        false, tableConfigsAndUnrecognizedProperties.getRight());
+  }
+
+  private static ControllerApplicationException staleTableConfigsResponse() {
+    return new ControllerApplicationException(LOGGER,
+        "TableConfigs changed after they were read; retrieve them again before updating", Response.Status.CONFLICT);
+  }
+
+  private static final class ParsedTableConfigsUpdate {
+    private final TableConfigs _tableConfigs;
+    private final Map<String, Integer> _baseVersions;
+    private final boolean _envelope;
+    private final Map<String, Object> _unrecognizedProperties;
+
+    private ParsedTableConfigsUpdate(TableConfigs tableConfigs, Map<String, Integer> baseVersions, boolean envelope,
+        Map<String, Object> unrecognizedProperties) {
+      _tableConfigs = tableConfigs;
+      _baseVersions = baseVersions;
+      _envelope = envelope;
+      _unrecognizedProperties = unrecognizedProperties;
+    }
   }
 
   /// Validates the [TableConfigs] as provided in the tableConfigsStr json, by validating the schema,
@@ -583,6 +771,11 @@ public class TableConfigsRestletResource {
   /// configs and does not check for conflicts with existing tables in the cluster.
   private void validateConfig(TableConfigs tableConfigs, String database,
       @Nullable EnumSet<ValidationType> skipTypes, HttpHeaders headers) {
+    validateConfig(tableConfigs, database, skipTypes, headers, null);
+  }
+
+  private void validateConfig(TableConfigs tableConfigs, String database, @Nullable EnumSet<ValidationType> skipTypes,
+      HttpHeaders headers, @Nullable ExistingTableConfigs existingTableConfigs) {
     String rawTableName = DatabaseUtils.translateTableName(tableConfigs.getTableName(), database);
     TableConfig offlineTableConfig = tableConfigs.getOffline();
     TableConfig realtimeTableConfig = tableConfigs.getRealtime();
@@ -610,8 +803,11 @@ public class TableConfigsRestletResource {
         Preconditions.checkState(offlineRawTableName.equals(rawTableName),
             "Name in 'offline' table config: %s must be equal to 'tableName': %s", offlineRawTableName, rawTableName);
         TableConfigUtils.validateTableName(offlineTableConfig);
+        TableConfig existingOfflineTableConfig = existingTableConfigs != null
+            ? existingTableConfigs._offline : _pinotHelixResourceManager.getOfflineTableConfig(rawTableName, false,
+                false);
         TableConfigUtils.validate(offlineTableConfig, schema, skipTypes,
-            _pinotHelixResourceManager.getOfflineTableConfig(rawTableName, false, false));
+            existingOfflineTableConfig);
         TaskConfigUtils.validateTaskConfigs(tableConfigs.getOffline(), schema, _pinotTaskManager, skipTypes);
         TableConfigValidatorRegistry.validate(offlineTableConfig, schema);
       }
@@ -621,8 +817,11 @@ public class TableConfigsRestletResource {
         Preconditions.checkState(realtimeRawTableName.equals(rawTableName),
             "Name in 'realtime' table config: %s must be equal to 'tableName': %s", realtimeRawTableName, rawTableName);
         TableConfigUtils.validateTableName(realtimeTableConfig);
+        TableConfig existingRealtimeTableConfig = existingTableConfigs != null
+            ? existingTableConfigs._realtime : _pinotHelixResourceManager.getRealtimeTableConfig(rawTableName, false,
+                false);
         TableConfigUtils.validate(realtimeTableConfig, schema, skipTypes,
-            _pinotHelixResourceManager.getRealtimeTableConfig(rawTableName, false, false));
+            existingRealtimeTableConfig);
         TaskConfigUtils.validateTaskConfigs(tableConfigs.getRealtime(), schema, _pinotTaskManager, skipTypes);
         TableConfigValidatorRegistry.validate(realtimeTableConfig, schema);
       }
@@ -636,25 +835,17 @@ public class TableConfigsRestletResource {
     }
   }
 
-  private static void rejectRedactedValues(TableConfigs tableConfigs) {
-    try {
-      if (tableConfigs.getOffline() != null) {
-        TableConfigRedactionUtils.rejectRedactedValues(tableConfigs.getOffline());
-      }
-      if (tableConfigs.getRealtime() != null) {
-        TableConfigRedactionUtils.rejectRedactedValues(tableConfigs.getRealtime());
-      }
-    } catch (UnresolvedCredentialException e) {
-      throw new ControllerApplicationException(LOGGER, "TableConfigs contain redacted credentials",
-          Response.Status.BAD_REQUEST);
+  private static final class ExistingTableConfigs {
+    private final TableConfig _offline;
+    private final TableConfig _realtime;
+
+    private ExistingTableConfigs(@Nullable TableConfig offline, @Nullable TableConfig realtime) {
+      _offline = offline;
+      _realtime = realtime;
     }
   }
 
-  private static String redactedTableConfigsError(String prefix, Exception exception,
-      @Nullable TableConfigs tableConfigs) {
-    if (tableConfigs == null) {
-      return prefix;
-    }
+  private static String redactedTableConfigsError(String prefix, Exception exception, TableConfigs tableConfigs) {
     String diagnostic = exception.getMessage();
     if (tableConfigs.getOffline() != null) {
       diagnostic = TableConfigRedactionUtils.redactDiagnostic(diagnostic, tableConfigs.getOffline());
