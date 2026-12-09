@@ -19,7 +19,6 @@
 package org.apache.pinot.query.runtime.blocks;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import java.util.PriorityQueue;
 import java.util.concurrent.CyclicBarrier;
@@ -43,7 +42,6 @@ import static org.testng.Assert.assertNotSame;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertThrows;
-import static org.testng.Assert.assertTrue;
 
 
 public class RowHeapDataBlockProjectionTest {
@@ -101,8 +99,8 @@ public class RowHeapDataBlockProjectionTest {
     assertThrows(IllegalArgumentException.class, () -> block().project(new int[]{0}, PROJECTED));
   }
 
-  /// The aggregation functions of a view follow its columns: the function of an OBJECT column moves with the column,
-  /// and `copyObjectColumns` on the view copies that column through it.
+  /// The aggregation functions of a view follow its columns: the function of an OBJECT column moves with the column.
+  /// `copyObjectColumns` on the view copies that column through it, and `asSerialized` serializes it with it.
   @Test
   @SuppressWarnings({"rawtypes", "unchecked"})
   public void viewRemapsTheAggregationFunctions() {
@@ -130,6 +128,32 @@ public class RowHeapDataBlockProjectionTest {
     assertNotSame(copiedRow[0], stepEvents);
     assertEquals(((PriorityQueue<FunnelStepEvent>) copiedRow[0]).peek(), new FunnelStepEvent(1000L, 0));
     assertEquals(copiedRow[1], "user0");
+
+    // A remote mailbox serializes the view. The receiver deserializes the OBJECT column with the same function.
+    DataBlock dataBlock = view.asSerialized().getDataBlock();
+    assertEquals(dataBlock.getDataSchema(), projected);
+    Object[] funnel = DataBlockExtractUtils.extractAggResult(dataBlock, 0, aggFunction);
+    assertEquals(funnel.length, 1);
+    assertNotSame(funnel[0], stepEvents);
+    assertEquals(((PriorityQueue<FunnelStepEvent>) funnel[0]).peek(), new FunnelStepEvent(1000L, 0));
+    assertEquals(DataBlockExtractUtils.extractKey(dataBlock, 1), new Object[]{"user0"});
+  }
+
+  /// Sort operators emit a sublist of a larger buffer. The view keeps only the rows of the block, not that buffer.
+  @Test
+  public void viewDoesNotKeepTheListOfTheSourceBlock() {
+    List<Object[]> buffer = new ArrayList<>();
+    for (int i = 0; i < 10; i++) {
+      buffer.add(new Object[]{i, "s" + i, i * 10L});
+    }
+    List<Object[]> page = buffer.subList(2, 4);
+    RowHeapDataBlock view = new RowHeapDataBlock(page, SCHEMA).project(new int[]{2, 0}, PROJECTED);
+
+    // Changes to the buffer after the projection do not reach the view.
+    buffer.set(2, new Object[]{-1, "x", -1L});
+    assertRows(view.getRows(), List.of(new Object[]{20L, 2}, new Object[]{30L, 3}));
+    assertRows(DataBlockExtractUtils.extractRows(view.asSerialized().getDataBlock()),
+        List.of(new Object[]{20L, 2}, new Object[]{30L, 3}));
   }
 
   /// `BroadcastExchange` shares blocks by reference, so several threads can read the same view at the same time: local
@@ -170,7 +194,9 @@ public class RowHeapDataBlockProjectionTest {
   }
 
   private static void assertRows(List<Object[]> actual, List<Object[]> expected) {
-    assertTrue(Arrays.deepEquals(actual.toArray(), expected.toArray()),
-        Arrays.deepToString(actual.toArray()) + " != " + Arrays.deepToString(expected.toArray()));
+    assertEquals(actual.size(), expected.size(), "Number of rows");
+    for (int i = 0; i < expected.size(); i++) {
+      assertEquals(actual.get(i), expected.get(i), "Row " + i);
+    }
   }
 }

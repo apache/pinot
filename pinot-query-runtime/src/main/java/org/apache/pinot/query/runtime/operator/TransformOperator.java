@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.query.runtime.operator;
 
+import com.google.common.base.Preconditions;
 import java.util.ArrayList;
 import java.util.List;
 import javax.annotation.Nullable;
@@ -64,24 +65,34 @@ public class TransformOperator extends MultiStageOperator {
     _input = input;
     List<RexExpression> projects = node.getProjects();
     _resultColumnSize = projects.size();
-    _transformOperandsList = new ArrayList<>(_resultColumnSize);
-    boolean nullHandlingEnabled = QueryOptionsUtils.isNullHandlingEnabled(context.getOpChainMetadata());
-    for (RexExpression rexExpression : projects) {
-      _transformOperandsList.add(
-          TransformOperandFactory.getTransformOperand(rexExpression, inputSchema, nullHandlingEnabled));
-    }
     _resultSchema = node.getDataSchema();
-    _columnMap = toColumnMap(projects);
+    _columnMap = toColumnMap(projects, inputSchema);
+    if (_columnMap != null) {
+      // Blocks are projected as views, so the operands are never used.
+      _transformOperandsList = List.of();
+    } else {
+      _transformOperandsList = new ArrayList<>(_resultColumnSize);
+      boolean nullHandlingEnabled = QueryOptionsUtils.isNullHandlingEnabled(context.getOpChainMetadata());
+      for (RexExpression rexExpression : projects) {
+        _transformOperandsList.add(
+            TransformOperandFactory.getTransformOperand(rexExpression, inputSchema, nullHandlingEnabled));
+      }
+    }
   }
 
+  /// Returns the input column of each output column when every projection is a column reference, or null otherwise.
+  /// Fails on a reference to a column that the input does not have, as the operand of the reference would.
   @Nullable
-  private static int[] toColumnMap(List<RexExpression> projects) {
+  private static int[] toColumnMap(List<RexExpression> projects, DataSchema inputSchema) {
     int[] columnMap = new int[projects.size()];
     for (int i = 0; i < columnMap.length; i++) {
       if (!(projects.get(i) instanceof RexExpression.InputRef)) {
         return null;
       }
-      columnMap[i] = ((RexExpression.InputRef) projects.get(i)).getIndex();
+      int index = ((RexExpression.InputRef) projects.get(i)).getIndex();
+      Preconditions.checkArgument(index >= 0 && index < inputSchema.size(),
+          "Column reference %s is out of the bounds of the input schema with %s columns", index, inputSchema.size());
+      columnMap[i] = index;
     }
     return columnMap;
   }

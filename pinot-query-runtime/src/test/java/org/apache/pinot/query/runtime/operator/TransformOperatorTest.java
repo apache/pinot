@@ -42,6 +42,7 @@ import static org.mockito.Mockito.when;
 import static org.mockito.MockitoAnnotations.openMocks;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 
 
@@ -98,6 +99,17 @@ public class TransformOperatorTest {
     assertTrue(Arrays.deepEquals(DataBlockExtractUtils.extractRows(result.asSerialized().getDataBlock()).toArray(),
         expected));
     assertTrue(Arrays.deepEquals(result.asRowHeap().getRows().toArray(), expected));
+  }
+
+  /// A column reference out of the input schema fails when the operator is created, also when the operator projects
+  /// blocks as views and creates no operand.
+  @Test
+  public void shouldRejectReferencesOutOfTheInputSchema() {
+    DataSchema inputSchema = new DataSchema(new String[]{"intCol"}, new ColumnDataType[]{ColumnDataType.INT});
+    DataSchema resultSchema = new DataSchema(new String[]{"intCol", "other"},
+        new ColumnDataType[]{ColumnDataType.INT, ColumnDataType.INT});
+    List<RexExpression> projects = List.of(new RexExpression.InputRef(0), new RexExpression.InputRef(1));
+    assertThrows(IllegalArgumentException.class, () -> getOperator(inputSchema, resultSchema, projects));
   }
 
   @Test

@@ -93,14 +93,11 @@ public class RowHeapDataBlock implements MseBlock.Data {
   @SuppressWarnings("rawtypes")
   public RowHeapDataBlock(List<Object[]> rows, DataSchema dataSchema,
       @Nullable AggregationFunction[] aggFunctions) {
-    _dataSchema = dataSchema;
-    _rows = rows;
-    _columnMap = null;
-    _aggFunctions = aggFunctions;
+    this(rows, null, dataSchema, aggFunctions);
   }
 
   @SuppressWarnings("rawtypes")
-  private RowHeapDataBlock(List<Object[]> sourceRows, int[] columnMap, DataSchema dataSchema,
+  private RowHeapDataBlock(List<Object[]> sourceRows, @Nullable int[] columnMap, DataSchema dataSchema,
       @Nullable AggregationFunction[] aggFunctions) {
     _dataSchema = dataSchema;
     _rows = sourceRows;
@@ -118,6 +115,11 @@ public class RowHeapDataBlock implements MseBlock.Data {
   /// A view keeps every column of the source rows alive for as long as the view lives, also after [#getRows()]
   /// creates the projected rows. A local receiver can therefore queue wider rows than with a copy, up to the capacity
   /// of its mailbox queue. A view can be shared between threads, see the class Javadoc.
+  ///
+  /// The view keeps only the rows of this block, not the list that holds them. Operators such as `FullSortOperator`
+  /// emit a [List#subList(int, int)] of a larger buffer. If the view kept that list, it would keep the whole buffer
+  /// alive, also the rows that the block does not contain. So the view copies the row references of any list that
+  /// is not an [ArrayList] into a new one. This copies one reference per row, not the rows.
   @SuppressWarnings("rawtypes")
   public RowHeapDataBlock project(int[] columnMap, DataSchema projectedSchema) {
     Preconditions.checkArgument(columnMap.length == projectedSchema.size(),
@@ -140,7 +142,9 @@ public class RowHeapDataBlock implements MseBlock.Data {
         projectedAggFunctions[i] = aggIndex >= 0 ? _aggFunctions[aggIndex] : null;
       }
     }
-    return new RowHeapDataBlock(_rows, sourceColumnMap, projectedSchema, projectedAggFunctions);
+    // The rows of a view are already detached from the list of the operator that created them.
+    List<Object[]> sourceRows = _columnMap != null || _rows instanceof ArrayList ? _rows : new ArrayList<>(_rows);
+    return new RowHeapDataBlock(sourceRows, sourceColumnMap, projectedSchema, projectedAggFunctions);
   }
 
   @Override
