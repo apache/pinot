@@ -39,6 +39,7 @@ import java.util.Set;
 import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
 import java.util.zip.CRC32C;
+import javax.annotation.Nullable;
 import org.apache.commons.configuration2.PropertiesConfiguration;
 import org.apache.commons.configuration2.ex.ConfigurationException;
 import org.apache.commons.io.FileUtils;
@@ -67,9 +68,11 @@ import org.apache.pinot.segment.spi.memory.PinotDataBuffer;
 import org.apache.pinot.segment.spi.store.ColumnIndexUtils;
 import org.apache.pinot.segment.spi.store.SegmentDirectory;
 import org.apache.pinot.segment.spi.store.SegmentDirectoryPaths;
+import org.apache.pinot.segment.spi.utils.SegmentMetadataUtils;
 import org.apache.pinot.spi.config.instance.InstanceDataManagerConfig;
 import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.config.table.OpenStructIndexConfig;
+import org.apache.pinot.spi.config.table.SegmentZKPropsConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.ComplexFieldSpec;
@@ -87,6 +90,7 @@ import org.apache.pinot.util.TestUtils;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.mockito.Mockito.mock;
@@ -891,6 +895,167 @@ public class SegmentMetadataImplTest {
     } finally {
       FileUtils.deleteQuietly(segmentDir);
     }
+  }
+
+  @DataProvider(name = "streamOffsets")
+  public Object[][] streamOffsets() {
+    return new Object[][]{
+        // testCase, start offset, end offset
+        // Kafka offsets are numbers
+        {"kafka", "100", "200"},
+        // Kinesis offsets are JSON strings
+        {"kinesis", "{\"shardId-000000000000\":\"100\"}", "{\"shardId-000000000000\":\"200\"}"},
+        // The offsets of a custom stream are opaque strings which can contain commas, with or without whitespace
+        {"commas", "p0,100", "p0,200"},
+        {"commasAndWhitespace", "{p0=100, p1=110}", "{p0=200, p1=210}"},
+        {"commasOnly", ",", ",,"},
+        // Backslashes, along with commas as long as no backslash is followed by another one or by a comma
+        {"escapedQuote", "{\"k\":\"a\\\"b\",\"c\":1}", "{\"k\":\"a\\\"b\",\"c\":2}"},
+        {"backslashes", "a\\b,c\\", "\\\\"},
+        // A `${` without a later `}` is not a variable reference
+        {"unclosedVariable", "p0,100${open", "}${"},
+        // Only one of the offsets
+        {"startOffsetOnly", "100", null},
+        {"endOffsetOnly", null, "200"}
+    };
+  }
+
+  /// A stream offset is an opaque string, which must be read back the way it was given when the segment was built.
+  @Test(dataProvider = "streamOffsets")
+  public void testStreamOffsets(String testCase, @Nullable String startOffset, @Nullable String endOffset)
+      throws Exception {
+    File segmentDir = buildSegmentWithStreamOffsets(testCase, startOffset, endOffset);
+    try {
+      SegmentMetadataImpl metadata = new SegmentMetadataImpl(segmentDir);
+      assertEquals(metadata.getStartOffset(), startOffset);
+      assertEquals(metadata.getEndOffset(), endOffset);
+
+      // Older versions read the offsets as plain strings, and must get them in full as well
+      PropertiesConfiguration properties = SegmentMetadataUtils.getPropertiesConfiguration(segmentDir);
+      assertEquals(properties.getString(V1Constants.MetadataKeys.Segment.Realtime.START_OFFSET, null), startOffset);
+      assertEquals(properties.getString(V1Constants.MetadataKeys.Segment.Realtime.END_OFFSET, null), endOffset);
+
+      // So a rewrite keeps them
+      for (String offset : new String[]{startOffset, endOffset}) {
+        if (offset != null) {
+          assertTrue(SegmentMetadataUtils.isStreamOffsetPreserved(offset), offset);
+        }
+      }
+    } finally {
+      FileUtils.deleteQuietly(segmentDir);
+    }
+  }
+
+  @DataProvider(name = "streamOffsetsNotPreserved")
+  public Object[][] streamOffsetsNotPreserved() {
+    return new Object[][]{
+        // testCase, offset
+        {"variable", "p0,${segment.name},100"},
+        {"leadingWhitespace", " 100"},
+        {"trailingWhitespace", "100 "},
+        {"escapedBackslash", "{\"k\":\"a\\\\b\",\"c\":1}"},
+        {"backslashBeforeComma", "p0\\,100"},
+        {"supplementaryCharacter", "p0\uD83D\uDE00"}
+    };
+  }
+
+  /// A stream offset which a segment build does not keep exactly for every version is not kept by a rewrite either,
+  /// see [SegmentMetadataUtils#isStreamOffsetPreserved].
+  @Test(dataProvider = "streamOffsetsNotPreserved")
+  public void testStreamOffsetsNotPreserved(String testCase, String offset)
+      throws Exception {
+    File segmentDir = buildSegmentWithStreamOffsets(testCase, offset, offset);
+    try {
+      SegmentMetadataImpl metadata = new SegmentMetadataImpl(segmentDir);
+      PropertiesConfiguration properties = SegmentMetadataUtils.getPropertiesConfiguration(segmentDir);
+      String oldVersionStartOffset =
+          properties.getString(V1Constants.MetadataKeys.Segment.Realtime.START_OFFSET, null);
+      assertTrue(!offset.equals(metadata.getStartOffset()) || !offset.equals(oldVersionStartOffset),
+          metadata.getStartOffset() + " / " + oldVersionStartOffset);
+      assertFalse(SegmentMetadataUtils.isStreamOffsetPreserved(offset));
+    } finally {
+      FileUtils.deleteQuietly(segmentDir);
+    }
+  }
+
+  /// A stream offset is read as it is stored, while reading it as a plain string, the way older versions do,
+  /// interpolates variables in it. A rewrite does not keep such an offset, see
+  /// [SegmentMetadataUtils#isStreamOffsetPreserved].
+  @Test
+  public void testStreamOffsetsNotInterpolated()
+      throws Exception {
+    String startOffset = "p0,${segment.name},100";
+    String endOffset = "${segment.name}";
+    File segmentDir = buildSegmentWithStreamOffsets("notInterpolated", startOffset, endOffset);
+    try {
+      SegmentMetadataImpl metadata = new SegmentMetadataImpl(segmentDir);
+      assertEquals(metadata.getStartOffset(), startOffset);
+      assertEquals(metadata.getEndOffset(), endOffset);
+
+      PropertiesConfiguration properties = SegmentMetadataUtils.getPropertiesConfiguration(segmentDir);
+      assertEquals(properties.getString(V1Constants.MetadataKeys.Segment.Realtime.START_OFFSET),
+          "p0,streamOffsetsSegment,100");
+      assertEquals(properties.getString(V1Constants.MetadataKeys.Segment.Realtime.END_OFFSET), "streamOffsetsSegment");
+    } finally {
+      FileUtils.deleteQuietly(segmentDir);
+    }
+  }
+
+  /// Segments used to be written with a stream offset split into a list on its commas, where reading it as a plain
+  /// string returns only the part before the first comma. The offsets of such a segment must be put back together.
+  @Test
+  public void testStreamOffsetsSplitIntoList()
+      throws Exception {
+    String startOffset = "p0,100";
+    String endOffset = "p0,200,";
+    File segmentDir = buildSegmentWithStreamOffsets("splitIntoList", startOffset, endOffset);
+    try {
+      // Set the offsets as is, the way they used to be written
+      PropertiesConfiguration properties = SegmentMetadataUtils.getPropertiesConfiguration(segmentDir);
+      properties.setProperty(V1Constants.MetadataKeys.Segment.Realtime.START_OFFSET, startOffset);
+      properties.setProperty(V1Constants.MetadataKeys.Segment.Realtime.END_OFFSET, endOffset);
+      SegmentMetadataUtils.savePropertiesConfiguration(properties, segmentDir);
+      properties = SegmentMetadataUtils.getPropertiesConfiguration(segmentDir);
+      assertEquals(properties.getList(V1Constants.MetadataKeys.Segment.Realtime.START_OFFSET), List.of("p0", "100"));
+      assertEquals(properties.getString(V1Constants.MetadataKeys.Segment.Realtime.START_OFFSET), "p0");
+      assertEquals(properties.getList(V1Constants.MetadataKeys.Segment.Realtime.END_OFFSET),
+          List.of("p0", "200", ""));
+      assertEquals(properties.getString(V1Constants.MetadataKeys.Segment.Realtime.END_OFFSET), "p0");
+
+      SegmentMetadataImpl metadata = new SegmentMetadataImpl(segmentDir);
+      assertEquals(metadata.getStartOffset(), startOffset);
+      assertEquals(metadata.getEndOffset(), endOffset);
+    } finally {
+      FileUtils.deleteQuietly(segmentDir);
+    }
+  }
+
+  /// Builds a small segment that records the given stream start/end offsets, the way a committed realtime segment
+  /// does.
+  private static File buildSegmentWithStreamOffsets(String testCase, @Nullable String startOffset,
+      @Nullable String endOffset)
+      throws Exception {
+    Schema schema = new Schema.SchemaBuilder().setSchemaName("testStreamOffsets")
+        .addSingleValueDimension("dim", FieldSpec.DataType.INT)
+        .build();
+    TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME).setTableName("testStreamOffsets").build();
+    SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
+    config.setOutDir(new File(INDEX_DIR, "streamOffsets-" + testCase).getAbsolutePath());
+    config.setSegmentName("streamOffsetsSegment");
+    SegmentZKPropsConfig segmentZKPropsConfig = new SegmentZKPropsConfig();
+    segmentZKPropsConfig.setStartOffset(startOffset);
+    segmentZKPropsConfig.setEndOffset(endOffset);
+    config.setSegmentZKPropsConfig(segmentZKPropsConfig);
+    List<GenericRow> rows = new ArrayList<>();
+    for (int i = 0; i < 10; i++) {
+      GenericRow row = new GenericRow();
+      row.putValue("dim", i);
+      rows.add(row);
+    }
+    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
+    driver.init(config, new GenericRowRecordReader(rows));
+    driver.build();
+    return driver.getOutputDirectory();
   }
 
   private static File buildOpenStructSegment(String parent)
