@@ -381,6 +381,24 @@ public class MinionTaskUtilsTest {
   }
 
   @Test
+  public void testCrcMatchesRejectsTwoUnavailableSegmentCrcs() {
+    // Two copies that both lack a segment CRC are not known to be the same segment.
+    assertFalse(MinionTaskUtils.crcMatches(-1, -1, -1, -1));
+    // A matching data CRC still identifies the same data.
+    assertTrue(MinionTaskUtils.crcMatches(-1, 5, -1, 5));
+  }
+
+  @Test
+  public void testParseCrc() {
+    assertEquals(MinionTaskUtils.parseCrc("1000"), 1000L);
+    assertEquals(MinionTaskUtils.parseCrc(null), -1L);
+    assertEquals(MinionTaskUtils.parseCrc("not-a-number"), -1L);
+    // Absent on-disk data CRC is serialized as Long.MIN_VALUE; treat as unavailable.
+    assertEquals(MinionTaskUtils.parseCrc(String.valueOf(Long.MIN_VALUE)), -1L);
+    assertEquals(MinionTaskUtils.parseCrc("-1"), -1L);
+  }
+
+  @Test
   public void testExecutorDataCrcFallbackMatch() {
     List<Object> responses = List.of(makeResponse("seg1", "2000", "5000", "server1", makeBitmap(4)));
     RoaringBitmap result = getValidDocIdFromServerMatchingCrcWithMockedReader("myTable_REALTIME", "seg1", 1000L,

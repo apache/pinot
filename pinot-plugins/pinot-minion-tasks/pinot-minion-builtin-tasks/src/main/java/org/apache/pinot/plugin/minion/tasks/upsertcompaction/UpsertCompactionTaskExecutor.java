@@ -18,9 +18,13 @@
  */
 package org.apache.pinot.plugin.minion.tasks.upsertcompaction;
 
+import com.google.common.annotations.VisibleForTesting;
 import java.io.File;
 import java.util.Map;
+import javax.ws.rs.NotFoundException;
 import org.apache.commons.io.FileUtils;
+import org.apache.pinot.common.metadata.ZKMetadataProvider;
+import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadataCustomMapModifier;
 import org.apache.pinot.common.metrics.MinionMeter;
 import org.apache.pinot.core.common.MinionConstants;
@@ -67,13 +71,8 @@ public class UpsertCompactionTaskExecutor extends BaseSingleSegmentConversionExe
     long crcFromDeepStorageSegment = segmentMetadata.getCrc();
     boolean ignoreCrcMismatch = Boolean.parseBoolean(configs.getOrDefault(UpsertCompactionTask.IGNORE_CRC_MISMATCH_KEY,
         String.valueOf(UpsertCompactionTask.DEFAULT_IGNORE_CRC_MISMATCH)));
-    if (!ignoreCrcMismatch && originalSegmentCrcFromTaskGenerator != crcFromDeepStorageSegment) {
-      String message = "Crc mismatched between ZK and deepstore copy of segment: " + segmentName
-          + ". Expected crc from ZK: " + originalSegmentCrcFromTaskGenerator + ", crc from deepstore: "
-          + crcFromDeepStorageSegment;
-      LOGGER.error(message);
-      throw new IllegalStateException(message);
-    }
+    validateDeepStoreCrc(tableNameWithType, segmentName, originalSegmentCrcFromTaskGenerator, crcFromDeepStorageSegment,
+        segmentMetadata.getDataCrc(), ignoreCrcMismatch);
 
     // Executor-only: read comparison mode string from task config (no auth resolution or URL hits).
     Map<String, String> taskConfigs =
@@ -82,20 +81,32 @@ public class UpsertCompactionTaskExecutor extends BaseSingleSegmentConversionExe
         ? taskConfigs.getOrDefault(MinionConstants.UpsertCompactionTask.VALID_DOC_IDS_CONSENSUS_MODE_KEY,
             MinionConstants.UpsertCompactionTask.DEFAULT_VALID_DOC_IDS_CONSENSUS_MODE)
         : MinionConstants.UpsertCompactionTask.DEFAULT_VALID_DOC_IDS_CONSENSUS_MODE;
-    RoaringBitmap validDocIds =
-        MinionTaskUtils.getValidDocIdFromServerMatchingCrc(tableNameWithType, segmentName, validDocIdsTypeStr,
-            MINION_CONTEXT, originalSegmentCrcFromTaskGenerator, segmentMetadata.getDataCrc(), consensusMode);
+    RoaringBitmap validDocIds;
+    try {
+      validDocIds = MinionTaskUtils.getValidDocIdFromServerMatchingCrc(tableNameWithType, segmentName,
+          validDocIdsTypeStr, MINION_CONTEXT, originalSegmentCrcFromTaskGenerator, segmentMetadata.getDataCrc(),
+          consensusMode);
+    } catch (IllegalStateException | NotFoundException e) {
+      // Rethrow unchanged; only make the failure visible in metrics and task progress.
+      reportValidDocIdsFetchFailure(pinotTaskConfig, tableNameWithType, e.getMessage());
+      throw e;
+    }
     if (validDocIds == null) {
       // no valid crc match found or no validDocIds obtained from all servers
       // error out the task instead of silently failing so that we can track it via task-error metrics
       String message = "No validDocIds found from all servers. They either failed to download or did not match crc from"
           + " segment copy obtained from deepstore / servers. Expected crc: " + originalSegmentCrcFromTaskGenerator;
       LOGGER.error(message);
+      reportValidDocIdsFetchFailure(pinotTaskConfig, tableNameWithType, message);
       throw new IllegalStateException(message);
     }
     if (validDocIds.isEmpty()) {
       // prevents empty segment generation
-      LOGGER.info("validDocIds is empty, skip the task. Table: {}, segment: {}", tableNameWithType, segmentName);
+      String skipMessage = "Skipped: validDocIds is empty. Table: " + tableNameWithType + ", segment: " + segmentName;
+      LOGGER.info(skipMessage);
+      _minionMetrics.addMeteredTableValue(tableNameWithType, MinionMeter.UPSERT_COMPACTION_EMPTY_VALID_DOC_IDS_SKIPPED,
+          1L);
+      _eventObserver.notifyProgress(pinotTaskConfig, skipMessage);
       if (indexDir.exists() && !FileUtils.deleteQuietly(indexDir)) {
         LOGGER.warn("Failed to delete input segment: {}", indexDir.getAbsolutePath());
       }
@@ -135,6 +146,53 @@ public class UpsertCompactionTaskExecutor extends BaseSingleSegmentConversionExe
     }
 
     return result;
+  }
+
+  /// Checks that the downloaded (deepstore) copy is the segment the task was generated for. The segment CRCs must be
+  /// equal or, when they differ, the data CRC in ZK must equal the data CRC of the downloaded copy (see
+  /// [MinionTaskUtils#crcMatches]). Skipped when `ignoreCrcMismatch` is set.
+  @VisibleForTesting
+  void validateDeepStoreCrc(String tableNameWithType, String segmentName, long expectedSegmentCrc,
+      long deepstoreSegmentCrc, long deepstoreDataCrc, boolean ignoreCrcMismatch) {
+    if (ignoreCrcMismatch || expectedSegmentCrc == deepstoreSegmentCrc) {
+      return;
+    }
+    // The ZK data CRC is only needed (and only read) when the segment CRCs differ.
+    long zkDataCrc = getZkDataCrc(tableNameWithType, segmentName, expectedSegmentCrc);
+    if (MinionTaskUtils.crcMatches(expectedSegmentCrc, zkDataCrc, deepstoreSegmentCrc, deepstoreDataCrc)) {
+      LOGGER.info("Segment CRC differs between ZK: {} and deepstore copy: {} of segment: {}, but data CRC: {} matches",
+          expectedSegmentCrc, deepstoreSegmentCrc, segmentName, zkDataCrc);
+      return;
+    }
+    String message = "Crc mismatched between ZK and deepstore copy of segment: " + segmentName
+        + ". Expected crc from ZK: " + expectedSegmentCrc + ", crc from deepstore: " + deepstoreSegmentCrc
+        + ", data crc from ZK: " + zkDataCrc + ", data crc from deepstore: " + deepstoreDataCrc;
+    LOGGER.error(message);
+    _minionMetrics.addMeteredTableValue(tableNameWithType, MinionMeter.UPSERT_COMPACTION_DEEPSTORE_CRC_MISMATCH, 1L);
+    throw new IllegalStateException(message);
+  }
+
+  private void reportValidDocIdsFetchFailure(PinotTaskConfig pinotTaskConfig, String tableNameWithType,
+      String message) {
+    _minionMetrics.addMeteredTableValue(tableNameWithType, MinionMeter.UPSERT_COMPACTION_VALID_DOC_IDS_FETCH_FAILURES,
+        1L);
+    _eventObserver.notifyProgress(pinotTaskConfig, "Failed to get validDocIds: " + message);
+  }
+
+  /// Returns the data CRC recorded in ZK for the segment, or -1 when the metadata or the data CRC is absent, or when
+  /// the segment CRC in ZK is no longer `expectedSegmentCrc` (the segment was replaced after the task was generated,
+  /// so its data CRC says nothing about the version this task works on). The `useDataCrc` flag is not consulted: it
+  /// only controls whether servers may keep a local copy instead of replacing it, while compaction only needs both
+  /// copies to have the same forward index and dictionary, which is also how the per-server check uses the data CRC
+  /// of the downloaded copy.
+  @VisibleForTesting
+  long getZkDataCrc(String tableNameWithType, String segmentName, long expectedSegmentCrc) {
+    SegmentZKMetadata segmentZKMetadata =
+        ZKMetadataProvider.getSegmentZKMetadata(MINION_CONTEXT.getHelixPropertyStore(), tableNameWithType, segmentName);
+    if (segmentZKMetadata == null || segmentZKMetadata.getCrc() != expectedSegmentCrc) {
+      return -1;
+    }
+    return segmentZKMetadata.getDataCrc();
   }
 
   private static SegmentGeneratorConfig getSegmentGeneratorConfig(File workingDir, TableConfig tableConfig,

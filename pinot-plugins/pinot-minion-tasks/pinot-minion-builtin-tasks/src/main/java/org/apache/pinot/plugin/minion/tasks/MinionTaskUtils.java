@@ -544,24 +544,26 @@ public class MinionTaskUtils {
 
   /// Whether two segment copies hold the same data. Matches on the full segment CRC, or - when those differ - on the
   /// data CRC (a checksum over only the forward index and dictionary, so index/metadata-only changes don't affect
-  /// it) when both copies report one (`>= 0`). A negative data CRC means "not reported". Mirrors the logic of
-  /// `BaseTableDataManager.hasSameCRC` and is used by both the generator's pre-scheduling check and the executor's
-  /// per-server check.
-  @VisibleForTesting
-  static boolean crcMatches(long segmentCrc, long dataCrc, long otherSegmentCrc, long otherDataCrc) {
-    if (segmentCrc == otherSegmentCrc) {
+  /// it) when both copies report one (`>= 0`). A negative segment or data CRC means "not reported", so two copies
+  /// that both lack a segment CRC do not match. Mirrors the data CRC fallback of `BaseTableDataManager.hasSameCRC`
+  /// and is used by the generator's pre-scheduling check and by the executor's per-server and deepstore checks.
+  public static boolean crcMatches(long segmentCrc, long dataCrc, long otherSegmentCrc, long otherDataCrc) {
+    if (segmentCrc >= 0 && segmentCrc == otherSegmentCrc) {
       return true;
     }
     return dataCrc >= 0 && otherDataCrc >= 0 && dataCrc == otherDataCrc;
   }
 
-  /// Parses a CRC string, returning `-1` ("unavailable") when it is null or unparseable.
-  private static long parseCrc(@Nullable String crc) {
+  /// Parses a CRC string, returning `-1` ("unavailable") when it is null, unparseable or negative (an absent data
+  /// CRC is reported as [Long#MIN_VALUE]).
+  @VisibleForTesting
+  static long parseCrc(@Nullable String crc) {
     if (crc == null) {
       return -1;
     }
     try {
-      return Long.parseLong(crc);
+      long parsed = Long.parseLong(crc);
+      return parsed >= 0 ? parsed : -1;
     } catch (NumberFormatException e) {
       return -1;
     }

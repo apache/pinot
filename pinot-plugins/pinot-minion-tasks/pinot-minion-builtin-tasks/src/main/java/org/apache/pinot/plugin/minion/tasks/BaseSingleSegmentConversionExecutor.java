@@ -90,8 +90,12 @@ public abstract class BaseSingleSegmentConversionExecutor extends BaseTaskExecut
 
     long currentSegmentCrc = getSegmentCrc(tableNameWithType, segmentName);
     if (Long.parseLong(originalSegmentCrc) != currentSegmentCrc) {
-      LOGGER.info("Segment CRC does not match, skip the task. Original CRC: {}, current CRC: {}", originalSegmentCrc,
-          currentSegmentCrc);
+      String skipMessage = "Skipped: segment CRC in ZK changed since task generation. Original CRC: "
+          + originalSegmentCrc + ", current CRC: " + currentSegmentCrc;
+      LOGGER.info("Segment CRC does not match, skip the task. Table: {}, segment: {}. {}", tableNameWithType,
+          segmentName, skipMessage);
+      _minionMetrics.addMeteredTableValue(tableNameWithType, MinionMeter.SEGMENT_CRC_CHANGED_TASK_SKIPPED, 1L);
+      _eventObserver.notifyProgress(pinotTaskConfig, skipMessage);
       return new SegmentConversionResult.Builder().setTableNameWithType(tableNameWithType).setSegmentName(segmentName)
           .build();
     }

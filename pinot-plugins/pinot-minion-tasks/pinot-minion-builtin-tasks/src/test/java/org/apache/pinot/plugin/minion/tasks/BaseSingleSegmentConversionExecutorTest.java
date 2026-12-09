@@ -31,12 +31,14 @@ import org.apache.commons.io.FileUtils;
 import org.apache.hc.core5.http.Header;
 import org.apache.hc.core5.http.HttpHeaders;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadataCustomMapModifier;
+import org.apache.pinot.common.metrics.MinionMeter;
 import org.apache.pinot.common.metrics.MinionMetrics;
 import org.apache.pinot.common.utils.FileUploadDownloadClient;
 import org.apache.pinot.common.utils.TarCompressionUtils;
 import org.apache.pinot.core.common.MinionConstants;
 import org.apache.pinot.core.minion.PinotTaskConfig;
 import org.apache.pinot.minion.MinionContext;
+import org.apache.pinot.minion.event.MinionEventObserver;
 import org.apache.pinot.minion.event.MinionEventObservers;
 import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
@@ -113,6 +115,30 @@ public class BaseSingleSegmentConversionExecutorTest {
     MinionContext.getInstance().setDataDir(DATA_DIR);
     // executeTask resolves the event observer from the registry by task id; register one so it is non-null.
     MinionEventObservers.getInstance().addMinionEventObserver(TASK_ID, MinionTaskTestUtils.getMinionProgressObserver());
+  }
+
+  @Test
+  public void testExecuteTaskSkipsWhenZkCrcChanged()
+      throws Exception {
+    MinionMetrics metrics = Mockito.mock(MinionMetrics.class);
+    MinionMetrics previousMetrics = MinionTaskTestUtils.setMinionMetrics(metrics);
+    MinionEventObserver previousObserver = MinionEventObservers.getInstance().getMinionEventObserver(TASK_ID);
+    MinionEventObserver observer = Mockito.mock(MinionEventObserver.class);
+    MinionEventObservers.getInstance().addMinionEventObserver(TASK_ID, observer);
+    try {
+      // The segment CRC in ZK no longer matches the CRC the task was generated with.
+      TestSingleSegmentConversionExecutor executor = new TestSingleSegmentConversionExecutor(_segmentCrc + 1);
+      PinotTaskConfig taskConfig = createTaskConfig(_segmentCrc);
+      SegmentConversionResult result = executor.executeTask(taskConfig);
+      Assert.assertNull(result.getFile());
+      Assert.assertEquals(result.getSegmentName(), SEGMENT_NAME);
+      Mockito.verify(metrics)
+          .addMeteredTableValue(TABLE_NAME_WITH_TYPE, MinionMeter.SEGMENT_CRC_CHANGED_TASK_SKIPPED, 1L);
+      Mockito.verify(observer).notifyProgress(Mockito.eq(taskConfig), Mockito.contains("segment CRC in ZK changed"));
+    } finally {
+      MinionTaskTestUtils.setMinionMetrics(previousMetrics);
+      MinionEventObservers.getInstance().addMinionEventObserver(TASK_ID, previousObserver);
+    }
   }
 
   @Test
