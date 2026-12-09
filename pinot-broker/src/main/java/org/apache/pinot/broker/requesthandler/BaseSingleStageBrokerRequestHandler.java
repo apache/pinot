@@ -56,6 +56,7 @@ import org.apache.hc.client5.http.io.HttpClientConnectionManager;
 import org.apache.hc.core5.http.io.entity.EntityUtils;
 import org.apache.pinot.broker.api.AccessControl;
 import org.apache.pinot.broker.broker.AccessControlFactory;
+import org.apache.pinot.broker.grpc.GrpcRequesterIdentity;
 import org.apache.pinot.broker.querylog.QueryLogger;
 import org.apache.pinot.broker.queryquota.QueryQuotaManager;
 import org.apache.pinot.common.auth.AuthProviderUtils;
@@ -448,6 +449,12 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       JsonNode request, @Nullable RequesterIdentity requesterIdentity, RequestContext requestContext,
       @Nullable HttpHeaders httpHeaders, AccessControl accessControl, boolean queryWasLogged)
       throws Exception {
+    boolean materializedViewRefresh = GrpcRequesterIdentity.isMaterializedViewRefresh(requesterIdentity);
+    if (materializedViewRefresh && _enableRowColumnLevelAuth) {
+      // A Minion's policy cannot establish which rows or columns the view creator may materialize.
+      return rejectMaterializedViewRefresh(requesterIdentity, requestContext,
+          "Materialized-view refresh is unavailable when row- or column-level authorization is enabled");
+    }
     /// Strip any user-supplied `MATERIALIZED_VIEW_REWRITE` query option so the broker-internal
     /// marker stamped during a committed `FULL_REWRITE` swap is the only path that can produce
     /// it.  Without this guard a hostile client could spoof the marker and bypass
@@ -462,7 +469,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     long compilationStartTimeNs = System.nanoTime();
     CompileResult compileResult =
         compileRequest(requestId, query, sqlNodeAndOptions, request, requesterIdentity, requestContext, httpHeaders,
-            accessControl);
+            accessControl, materializedViewRefresh);
 
     if (compileResult._errorOrLiteralOnlyBrokerResponse != null) {
       /*
@@ -671,7 +678,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     /// `rlsFilters-<rawTableName>` query option, so after a swap to the MV it would find no RLS filter for the MV
     /// table, and the user expressions would run on the rows that the RLS filter hides.
     // TODO: Support the MV rewrite under RLS (the MV can lack the columns of the RLS filter)
-    if (_materializedViewHandler != null && !rlsFiltersApplied
+    if (!materializedViewRefresh && _materializedViewHandler != null && !rlsFiltersApplied
         && QueryOptionsUtils.isMaterializedViewRewriteEnabled(serverPinotQuery.getQueryOptions())) {
       MaterializedViewCompileOutcome outcome = applyMaterializedViewRewriteAtCompile(
           requestId, serverPinotQuery, tableName, rawTableName, schema, _tableCache.isIgnoreCase());
@@ -700,6 +707,11 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
           _queryLogger.redactQuery(query, requestContext.getQueryFingerprint()));
       requestContext.setErrorCode(QueryErrorCode.TABLE_DOES_NOT_EXIST);
       return BrokerResponseNative.TABLE_DOES_NOT_EXIST;
+    }
+
+    if (materializedViewRefresh && (logicalTableConfig != null || !routeInfo.isOffline())) {
+      return rejectMaterializedViewRefresh(requesterIdentity, requestContext,
+          "Materialized-view refresh requires one physical OFFLINE source");
     }
 
     if (!routeInfo.isRouteExists()) {
@@ -768,6 +780,13 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
         offlineTableName != null ? _tableCache.getExpressionOverrideMap(offlineTableName) : null;
     Map<Expression, Expression> realtimeOverrides =
         realtimeTableName != null ? _tableCache.getExpressionOverrideMap(realtimeTableName) : null;
+    if (materializedViewRefresh) {
+      if (hasCrossTableOverride(offlineOverrides)) {
+        return rejectMaterializedViewRefresh(requesterIdentity, requestContext,
+            "Materialized-view refresh does not support cross-table expression overrides");
+      }
+      GrpcRequesterIdentity.markMaterializedViewRefreshValidated(requesterIdentity);
+    }
     // Servers can apply table overrides to the independent row filter even if the broker's WHERE tree differs.
     if (rlsFiltersApplied
         && (hasCrossTableOverride(offlineOverrides) || hasCrossTableOverride(realtimeOverrides))) {
@@ -1209,7 +1228,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
 
   private CompileResult compileRequest(long requestId, String query, SqlNodeAndOptions sqlNodeAndOptions,
       JsonNode request, @Nullable RequesterIdentity requesterIdentity, RequestContext requestContext,
-      @Nullable HttpHeaders httpHeaders, AccessControl accessControl) {
+      @Nullable HttpHeaders httpHeaders, AccessControl accessControl, boolean materializedViewRefresh) {
     PinotQuery pinotQuery;
     try {
       pinotQuery = CalciteSqlParser.compileToPinotQuery(sqlNodeAndOptions);
@@ -1229,6 +1248,15 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       } else {
         return new CompileResult(
             new BrokerResponseNative(QueryErrorCode.SQL_PARSING, e.getMessage()));
+      }
+    }
+
+    if (materializedViewRefresh) {
+      DataSource source = pinotQuery.getDataSource();
+      if (source == null || !source.isSetTableName() || source.isSetJoin() || source.isSetSubquery()
+          || hasCrossTableFunction(pinotQuery)) {
+        return new CompileResult(rejectMaterializedViewRefresh(requesterIdentity, requestContext,
+            "Materialized-view refresh requires a single-table query"));
       }
     }
 
@@ -2540,27 +2568,32 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
   /// [RequestUtils#isCrossTableFunction(String)] for the functions.
   @VisibleForTesting
   static boolean hasCrossTableFunction(PinotQuery pinotQuery) {
-    return hasCrossTableFunction(pinotQuery.getSelectList())
-        || RequestUtils.containsCrossTableFunction(pinotQuery.getFilterExpression())
-        || RequestUtils.containsCrossTableFunction(pinotQuery.getHavingExpression())
-        || hasCrossTableFunction(pinotQuery.getGroupByList())
-        || hasCrossTableFunction(pinotQuery.getOrderByList());
-  }
-
-  private static boolean hasCrossTableFunction(@Nullable List<Expression> expressions) {
-    if (expressions != null) {
-      for (Expression expression : expressions) {
-        if (RequestUtils.containsCrossTableFunction(expression)) {
-          return true;
-        }
-      }
-    }
-    return false;
+    return RequestUtils.containsCrossTableFunctions(pinotQuery);
   }
 
   private static boolean hasCrossTableOverride(@Nullable Map<Expression, Expression> expressionOverrides) {
     return expressionOverrides != null
         && expressionOverrides.values().stream().anyMatch(RequestUtils::containsCrossTableFunction);
+  }
+
+  private BrokerResponseNative rejectMaterializedViewRefresh(@Nullable RequesterIdentity requesterIdentity,
+      RequestContext requestContext, String message) {
+    requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
+    String claimedView = GrpcRequesterIdentity.getMaterializedViewRefreshTableName(requesterIdentity);
+    TableConfig viewConfig = claimedView != null ? _tableCache.getTableConfig(claimedView) : null;
+    // Only use a known view as a metric label. Request metadata may contain an arbitrary name.
+    String view = viewConfig != null && viewConfig.isMaterializedView()
+        ? TableNameBuilder.extractRawTableName(viewConfig.getTableName()) : null;
+    String source = requestContext.getTableName();
+    String metricTable = view != null ? view : source;
+    if (metricTable != null) {
+      _brokerMetrics.addMeteredTableValue(metricTable, BrokerMeter.QUERY_VALIDATION_EXCEPTIONS, 1);
+    } else {
+      _brokerMetrics.addMeteredGlobalValue(BrokerMeter.QUERY_VALIDATION_EXCEPTIONS, 1);
+    }
+    LOGGER.warn("Rejected materialized-view refresh for request {}, view {}, source {}, reason {}",
+        requestContext.getRequestId(), view, source, message);
+    return new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION, message);
   }
 
   /// Fixes the column names to the actual column names in the given expression.
