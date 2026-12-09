@@ -25,6 +25,7 @@ import javax.annotation.Nullable;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.request.context.FilterContext;
+import org.apache.pinot.common.request.context.predicate.IsNotNullPredicate;
 import org.apache.pinot.common.request.context.predicate.IsNullPredicate;
 import org.apache.pinot.common.request.context.predicate.Predicate;
 import org.apache.pinot.common.request.context.predicate.RegexpLikePredicate;
@@ -615,6 +616,54 @@ public class FilterPlanNodeTest {
 
     String reason = (String) method.invoke(null, null, true);
     assertEquals(reason, "vector_index_missing_on_mutable_segment");
+  }
+
+  @DataProvider(name = "nullValueVectorsWithoutNulls")
+  public Object[][] nullValueVectorsWithoutNulls() {
+    NullValueVectorReader emptyNullValueVector = mock(NullValueVectorReader.class);
+    when(emptyNullValueVector.getNullBitmap()).thenReturn(bitmapOf());
+    return new Object[][]{{null}, {emptyNullValueVector}};
+  }
+
+  /// A column without any null row gives the null checks a constant answer, whether the segment has no null value
+  /// vector for the column or an empty one. The callers that look for a match-all or empty filter (for example to
+  /// aggregate from the dictionary) only see it when the planner returns the constant operator.
+  @Test(dataProvider = "nullValueVectorsWithoutNulls")
+  public void testNullChecksAreConstantOnColumnWithoutNulls(@Nullable NullValueVectorReader nullValueVector) {
+    assertTrue(planNullCheck(nullValueVector, false).isResultEmpty());
+    assertTrue(planNullCheck(nullValueVector, true).isResultMatchingAll());
+  }
+
+  @Test
+  public void testNullChecksReadTheNullValueVectorOnColumnWithNulls() {
+    NullValueVectorReader nullValueVector = mock(NullValueVectorReader.class);
+    when(nullValueVector.getNullBitmap()).thenReturn(bitmapOf(1, 3));
+
+    BaseFilterOperator isNull = planNullCheck(nullValueVector, false);
+    assertFalse(isNull.isResultEmpty());
+    assertEquals(getFilteredDocIds(isNull), bitmapOf(1, 3));
+
+    BaseFilterOperator isNotNull = planNullCheck(nullValueVector, true);
+    assertFalse(isNotNull.isResultMatchingAll());
+    assertEquals(getFilteredDocIds(isNotNull), bitmapOf(0, 2, 4));
+  }
+
+  /// Plans `col IS NULL` or `col IS NOT NULL` on a segment of 5 documents.
+  private static BaseFilterOperator planNullCheck(@Nullable NullValueVectorReader nullValueVector,
+      boolean isNotNull) {
+    DataSource dataSource = mock(DataSource.class);
+    when(dataSource.getNullValueVector()).thenReturn(nullValueVector);
+    IndexSegment segment = mock(IndexSegment.class);
+    SegmentMetadata metadata = mock(SegmentMetadata.class);
+    when(metadata.getTotalDocs()).thenReturn(5);
+    when(segment.getSegmentMetadata()).thenReturn(metadata);
+    when(segment.getDataSource("col", null)).thenReturn(dataSource);
+
+    ExpressionContext column = ExpressionContext.forIdentifier("col");
+    QueryContext queryContext = mock(QueryContext.class);
+    when(queryContext.getFilter()).thenReturn(
+        FilterContext.forPredicate(isNotNull ? new IsNotNullPredicate(column) : new IsNullPredicate(column)));
+    return new FilterPlanNode(new SegmentContext(segment), queryContext).run();
   }
 
   private int getNumberOfFilteredDocs(SegmentContext segmentContext, QueryContext queryContext) {
