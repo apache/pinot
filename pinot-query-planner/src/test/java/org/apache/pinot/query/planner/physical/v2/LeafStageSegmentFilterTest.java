@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.query.planner.physical.v2;
 
+import com.google.common.base.Throwables;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -67,6 +68,8 @@ public class LeafStageSegmentFilterTest {
         factory.registerSegment(2, entry.getKey(), segment);
       }
     }
+    factory.registerOptionalSegment(2, "c_OFFLINE", "c4");
+    factory.registerOptionalSegment(2, "c_OFFLINE", "c5");
     _routingManager = factory.buildRoutingManager(null);
     _tableCache = factory.buildTableCache();
   }
@@ -74,15 +77,39 @@ public class LeafStageSegmentFilterTest {
   @Test
   public void testDefaultWorkerManagerKeepsAllSegments() {
     WorkerManager workerManager = new WorkerManager("Broker_localhost", "localhost", 3, _routingManager);
-    assertEquals(leafSegments(plan(workerManager)), Set.of("c1", "c2", "c3"));
+    assertLeafSegments(plan(workerManager, QUERY), Set.of("c1", "c2", "c3"), Set.of("c4", "c5"));
   }
 
   @Test
   public void testFilterNarrowsLeafSegmentsAndKeepsWorkers() {
-    WorkerManager workerManager = new WorkerManager("Broker_localhost", "localhost", 3, _routingManager) {
+    assertLeafSegments(plan(filterTableC(), QUERY), Set.of("c2"), Set.of("c4"));
+  }
+
+  @Test
+  public void testLookupJoinAllowsFilteredFactTable() {
+    String query = "SELECT /*+ joinOptions(join_strategy='lookup') */ c.col1, b.col2 "
+        + "FROM c JOIN b_REALTIME b ON c.col1 = b.col1";
+    assertLeafSegments(plan(filterTableC(), query), Set.of("c2"), Set.of("c4"));
+  }
+
+  @Test
+  public void testLookupJoinRejectsFilteredDimensionTable() {
+    String query = "SELECT /*+ joinOptions(join_strategy='lookup') */ b.col1, c.col2 "
+        + "FROM b_REALTIME b JOIN c ON b.col1 = c.col1";
+    QueryException exception = expectThrows(QueryException.class, () -> plan(filterTableC(), query));
+    assertTrue(exception.getMessage().contains("Cannot filter segments of lookup join dimension table c"),
+        exception.getMessage());
+  }
+
+  private WorkerManager filterTableC() {
+    return new WorkerManager("Broker_localhost", "localhost", 3, _routingManager) {
       @Override
       public TableScanMetadata filterTableScanSegments(TableScanMetadata metadata,
           Map<String, String> queryOptions) {
+        if (!metadata.getScannedTables().contains("c")) {
+          return metadata;
+        }
+        Set<String> retained = Set.of("c2", "c4");
         Map<Integer, Map<String, SegmentsToQuery>> narrowed = new HashMap<>();
         for (Map.Entry<Integer, Map<String, SegmentsToQuery>> worker
             : metadata.getWorkedIdToSegmentsMap().entrySet()) {
@@ -90,8 +117,8 @@ public class LeafStageSegmentFilterTest {
           for (Map.Entry<String, SegmentsToQuery> segments : worker.getValue().entrySet()) {
             SegmentsToQuery segmentsToQuery = segments.getValue();
             byType.put(segments.getKey(),
-                new SegmentsToQuery(segmentsToQuery.getSegments().stream().filter("c2"::equals).toList(),
-                    segmentsToQuery.getOptionalSegments().stream().filter("c2"::equals).toList()));
+                new SegmentsToQuery(segmentsToQuery.getSegments().stream().filter(retained::contains).toList(),
+                    segmentsToQuery.getOptionalSegments().stream().filter(retained::contains).toList()));
           }
           narrowed.put(worker.getKey(), byType);
         }
@@ -99,8 +126,6 @@ public class LeafStageSegmentFilterTest {
             metadata.getUnavailableSegmentsMap(), metadata.getTimeBoundaryInfo());
       }
     };
-    DispatchableSubPlan plan = plan(workerManager);
-    assertEquals(leafSegments(plan), Set.of("c2"));
   }
 
   @Test
@@ -116,7 +141,7 @@ public class LeafStageSegmentFilterTest {
             metadata.getUnavailableSegmentsMap(), metadata.getTimeBoundaryInfo());
       }
     };
-    assertEquals(leafSegments(plan(workerManager)), Set.of());
+    assertLeafSegments(plan(workerManager, QUERY), Set.of(), Set.of());
   }
 
   @Test
@@ -128,12 +153,24 @@ public class LeafStageSegmentFilterTest {
             metadata.getUnavailableSegmentsMap(), metadata.getTimeBoundaryInfo());
       }
     };
-    QueryException exception = expectThrows(QueryException.class, () -> plan(workerManager));
-    assertTrue(exception.getMessage().contains("must keep the workers of the table scan c: expected workers [0, 1]"),
-        exception.getMessage());
+    QueryException exception = expectThrows(QueryException.class, () -> plan(workerManager, QUERY));
+    assertTrue(exception.getMessage().contains("must keep the workers of the table scan c"), exception.getMessage());
   }
 
-  private DispatchableSubPlan plan(WorkerManager workerManager) {
+  @Test
+  public void testFilterCannotRemoveWorkerInPlace() {
+    WorkerManager workerManager = new WorkerManager("Broker_localhost", "localhost", 3, _routingManager) {
+      @Override
+      public TableScanMetadata filterTableScanSegments(TableScanMetadata metadata, Map<String, String> queryOptions) {
+        metadata.getWorkedIdToSegmentsMap().remove(0);
+        return metadata;
+      }
+    };
+    QueryException exception = expectThrows(QueryException.class, () -> plan(workerManager, QUERY));
+    assertTrue(Throwables.getRootCause(exception) instanceof UnsupportedOperationException, exception.getMessage());
+  }
+
+  private DispatchableSubPlan plan(WorkerManager workerManager, String query) {
     QueryEnvironment queryEnvironment = new QueryEnvironment(
         QueryEnvironment.configBuilder()
             .requestId(-1L)
@@ -142,19 +179,24 @@ public class LeafStageSegmentFilterTest {
             .workerManager(workerManager)
             .defaultUsePhysicalOptimizer(true)
             .build());
-    return queryEnvironment.planQuery(QUERY);
+    try (QueryEnvironment.CompiledQuery compiledQuery = queryEnvironment.compile(query)) {
+      return compiledQuery.planQuery(0).getQueryPlan();
+    }
   }
 
-  private static Set<String> leafSegments(DispatchableSubPlan plan) {
+  private static void assertLeafSegments(DispatchableSubPlan plan, Set<String> expectedSegments,
+      Set<String> expectedOptionalSegments) {
+    DispatchablePlanFragment leaf = plan.getQueryStageMap().values().stream()
+        .filter(fragment -> "c".equals(fragment.getTableName())).findFirst().orElseThrow();
+    assertEquals(leaf.getWorkerIdToSegmentsMap().keySet(), Set.of(0, 1));
     Set<String> segments = new HashSet<>();
-    for (DispatchablePlanFragment fragment : plan.getQueryStageMap().values()) {
-      for (Map<String, SegmentsToQuery> byType : fragment.getWorkerIdToSegmentsMap().values()) {
-        for (SegmentsToQuery segmentsToQuery : byType.values()) {
-          segments.addAll(segmentsToQuery.getSegments());
-          segments.addAll(segmentsToQuery.getOptionalSegments());
-        }
-      }
+    Set<String> optionalSegments = new HashSet<>();
+    for (Map<String, SegmentsToQuery> byType : leaf.getWorkerIdToSegmentsMap().values()) {
+      SegmentsToQuery offline = byType.get("OFFLINE");
+      segments.addAll(offline.getSegments());
+      optionalSegments.addAll(offline.getOptionalSegments());
     }
-    return segments;
+    assertEquals(segments, expectedSegments);
+    assertEquals(optionalSegments, expectedOptionalSegments);
   }
 }

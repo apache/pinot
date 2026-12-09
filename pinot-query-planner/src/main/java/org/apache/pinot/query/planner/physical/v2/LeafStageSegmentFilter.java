@@ -21,20 +21,17 @@ package org.apache.pinot.query.planner.physical.v2;
 import java.util.Map;
 
 
-/// Extension point that lets the V2 physical optimizer narrow the segments that a physical leaf-stage table scan reads,
-/// once the routing table has been turned into a per-worker assignment. It is the V2 counterpart of the
-/// `WorkerManager` hook that the V1 worker assignment calls for the same purpose.
+/// Filters the required and optional segments the broker dispatches for a physical table scan in the V2 optimizer.
+/// Upsert servers can add recently loaded segments during acquisition to keep updated rows visible, including segments
+/// removed from the broker's assignment. The planner rejects a filter that narrows the dimension side of a lookup
+/// join because the server looks up keys in the full dimension table.
 ///
 /// The filter runs for scans of physical tables only; scans of logical tables are not passed to it.
 ///
-/// An implementation must keep every worker id of the metadata it is given, because the data distribution of the scan
-/// was already derived from those workers. A worker whose segments are all filtered out stays in the assignment with
-/// empty segment lists. A worker's `SegmentsToQuery` holds its optional segments next to its segments, and the server
-/// queries the optional segments it has loaded, so a filter has to narrow both lists. Segments can be removed only by
-/// replacing the per-worker `SegmentsToQuery` (or the whole map): the objects and maps that are handed over can be
-/// shared with the routing table, and the inner maps can be immutable, so they must not be modified in place. The same
-/// goes for the unavailable-segments map, which the caller does not filter: a filter that wants to change it returns a
-/// new metadata with a copy. The time boundary is not filtered either.
+/// Treat the input as read-only because its segment lists can be shared with the routing table. To narrow the
+/// assignment, return new metadata with filtered required and optional lists for each affected worker and table type.
+/// Keep every worker ID, even when both lists are empty, because the scan's distribution already uses those IDs.
+/// Preserve the time boundary and copy the unavailable-segments map if it also needs filtering.
 public interface LeafStageSegmentFilter {
 
   /// Returns the metadata to use for the scan, which can be the given instance when nothing is filtered.
