@@ -260,7 +260,7 @@
     <ayza.version>10.1.2</ayza.version>
     <jbcrypt.version>0.4</jbcrypt.version>
     <scala-xml.version>2.5.0</scala-xml.version>
-    <plexus-classworlds.version>2.12.1</plexus-classworlds.version>
+    <plexus-classworlds.version>2.12.2</plexus-classworlds.version>
     <protobuf-dynamic.version>1.0.1</protobuf-dynamic.version>
     <localstack-utils.version>0.2.23</localstack-utils.version>
     <jsr305.version>3.0.2</jsr305.version>
