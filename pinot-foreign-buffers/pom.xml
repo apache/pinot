@@ -35,9 +35,9 @@
 
   <!--
     This module provides a java.lang.foreign (Panama FFM) based PinotDataBuffer implementation. It is kept separate
-    from pinot-segment-spi (which is pinned to Java 11 bytecode for driver/client consumers) because the Foreign
+    from pinot-segment-spi (which targets Java 17 bytecode for driver/client consumers) because the Foreign
     Function & Memory API requires Java 21+. It therefore inherits the project-wide Java 25 release level and must not
-    be depended on by any Java 11 artifact. The factory is selected at runtime by class name via the
+    be depended on by any Java 17 artifact. The factory is selected at runtime by class name via the
     pinot.offheap.buffer.factory config or the PINOT_BUFFER_LIBRARY environment variable.
   -->
 

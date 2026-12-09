@@ -16,7 +16,7 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-package org.apache.pinot.java11;
+package org.apache.pinot.java17;
 
 import com.google.common.annotations.VisibleForTesting;
 import java.io.DataInputStream;
@@ -42,12 +42,10 @@ import java.util.zip.ZipFile;
 /// Scans every entry of a classpath and reports any class file whose bytecode version is newer than a given Java
 /// feature release can load.
 ///
-/// This complements the hard-coded compiler `release` of 11 on Pinot's client and SPI modules. That pin
-/// guarantees Pinot's _own_ bytecode is Java 11 clean, but says nothing about the transitive third-party closure those
-/// modules drag in. A dependency bump that pulls in a Java 17+ jar would otherwise only be discovered by a user hitting
-/// [UnsupportedClassVersionError] at runtime.
+/// Compiler release targets constrain Pinot's own bytecode. This scan independently checks the transitive runtime
+/// dependencies for class versions above the supported Java release.
 ///
-/// Two categories of entry are deliberately _not_ violations, because a Java 11 JVM never loads them:
+/// Two categories of entry are skipped because the target JVM never loads them:
 ///   - `module-info.class` descriptors, which are compiled at the version of the JDK that built the jar and are
 ///     ignored entirely on the classpath.
 ///   - Entries under `META-INF/versions/<n>/` that this JVM would not select. A JVM only performs multi-release
@@ -58,7 +56,7 @@ import java.util.zip.ZipFile;
 ///
 /// This class is not thread-safe; a [Result] is produced by a single [#scan] call.
 final class ClasspathClosureScanner {
-  /// Class file major version for Java 11 is 55; each later feature release adds one.
+  /// A Java release's class file major version is its feature version plus 44.
   private static final int CLASS_FILE_MAJOR_VERSION_OFFSET = 44;
   private static final int CLASS_FILE_MAGIC = 0xCAFEBABE;
   private static final String MULTI_RELEASE_PREFIX = "META-INF/versions/";

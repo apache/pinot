@@ -61,7 +61,7 @@
     <module>pinot-connectors</module>
     <module>pinot-segment-local</module>
     <module>pinot-compatibility-verifier</module>
-    <module>pinot-java11-client-verifier</module>
+    <module>pinot-java17-client-verifier</module>
     <module>pinot-query-planner-spi</module>
     <module>pinot-query-planner</module>
     <module>pinot-query-runtime</module>
@@ -118,10 +118,9 @@
     <pinot.root>${basedir}</pinot.root>
     <build.profile.id>dev</build.profile.id>
     <!--
-      Pinot services build against Java 25 by default. SPI/client modules consumed
-      by external JVMs (pinot-spi, pinot-segment-spi, pinot-timeseries-spi,
-      pinot-common, pinot-java-client, pinot-jdbc-client) hard-code Java 11
-      bytecode in their own maven-compiler-plugin configuration.
+      Pinot services build against Java 25 by default. pinot-common, pinot-java-client,
+      pinot-jdbc-client, pinot-spi, pinot-segment-spi, and pinot-timeseries-spi
+      pin their Java 17 targets in their own maven-compiler-plugin configuration.
     -->
     <jdk.version>25</jdk.version>
     <!-- OS classifier for platform-specific protoc/grpc binaries, overridden by OS detection profiles -->
