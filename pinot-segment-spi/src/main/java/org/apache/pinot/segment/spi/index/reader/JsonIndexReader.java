@@ -95,7 +95,9 @@ public interface JsonIndexReader extends IndexReader {
   }
 
   /// Returns the sub-indexes that answer each predicate of the given filter, for EXPLAIN output, or null when the
-  /// reader has no sub-indexes to report (the default). E.g. a composite JSON index can report an FST sub-index.
+  /// reader has no sub-indexes to report (the default). The result has one `<path>:<subIndex>` entry per predicate, in
+  /// filter order, formatted as `[<path>:<subIndex>, ...]`, e.g. `[$.city:fst, $.age:range]`. A path can repeat when
+  /// several predicates use it.
   @Nullable
   default String explainSubIndexes(String filterString) {
     return null;

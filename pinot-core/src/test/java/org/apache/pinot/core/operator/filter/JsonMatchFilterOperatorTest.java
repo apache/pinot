@@ -26,6 +26,7 @@ import org.testng.annotations.Test;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 
 
 public class JsonMatchFilterOperatorTest {
@@ -39,9 +40,11 @@ public class JsonMatchFilterOperatorTest {
     String operatorAndPredicate = "operator:JSON_MATCH,predicate:" + predicate + ")";
 
     assertEquals(operator.toExplainString(), "FILTER_JSON_INDEX(indexLookUp:json_index," + operatorAndPredicate);
+    assertFalse(operator.getExplainInfo().getAttributes().containsKey("subIndexes"));
 
     when(jsonIndex.explainSubIndexes(filter)).thenReturn("[$.city:inverted]");
     assertEquals(operator.toExplainString(),
         "FILTER_JSON_INDEX(indexLookUp:json_index,subIndexes:[$.city:inverted]," + operatorAndPredicate);
+    assertEquals(operator.getExplainInfo().getAttributes().get("subIndexes").getString(), "[$.city:inverted]");
   }
 }
