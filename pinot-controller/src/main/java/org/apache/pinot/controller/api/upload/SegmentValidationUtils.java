@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.controller.api.upload;
 
+import java.net.URI;
 import java.util.Map;
 import java.util.OptionalLong;
 import java.util.Set;
@@ -36,6 +37,8 @@ import org.apache.pinot.spi.config.table.SegmentPartitionConfig;
 import org.apache.pinot.spi.config.table.SegmentsValidationAndRetentionConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.filesystem.PinotFS;
+import org.apache.pinot.spi.filesystem.PinotFSFactory;
 import org.apache.pinot.spi.utils.TimeUtils;
 import org.joda.time.Interval;
 import org.slf4j.Logger;
@@ -48,6 +51,21 @@ public class SegmentValidationUtils {
   }
 
   private static final Logger LOGGER = LoggerFactory.getLogger(SegmentValidationUtils.class);
+
+  /// Looks up an approved source's size, or returns -1 when no size is available.
+  public static long getSegmentSizeFromFile(URI source) {
+    String scheme = source.getScheme();
+    // An existing controller-managed HTTP URL can be retained on refresh without a source lookup.
+    if ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)) {
+      return -1;
+    }
+    try (PinotFS pinotFS = PinotFSFactory.create(scheme)) {
+      return pinotFS.length(source);
+    } catch (Exception e) {
+      LOGGER.warn("Could not determine segment source size ({}): {}", scheme, e.getClass().getSimpleName());
+      return -1;
+    }
+  }
 
   public static void validateTimeInterval(SegmentMetadata segmentMetadata, TableConfig tableConfig) {
     Interval timeInterval = segmentMetadata.getTimeInterval();

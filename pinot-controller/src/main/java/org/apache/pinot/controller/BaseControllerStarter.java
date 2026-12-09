@@ -22,7 +22,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.primitives.Longs;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
-import io.grpc.netty.shaded.io.netty.handler.ssl.SslContext;
+import io.netty.handler.ssl.SslContext;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -101,6 +101,7 @@ import org.apache.pinot.controller.api.access.AccessControlFactory;
 import org.apache.pinot.controller.api.events.MetadataEventNotifierFactory;
 import org.apache.pinot.controller.api.resources.ControllerFilePathProvider;
 import org.apache.pinot.controller.api.resources.InvalidControllerConfigException;
+import org.apache.pinot.controller.api.upload.SegmentUploadSourcePolicy;
 import org.apache.pinot.controller.helix.RealtimeConsumerMonitor;
 import org.apache.pinot.controller.helix.SegmentStatusChecker;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
@@ -183,7 +184,6 @@ public abstract class BaseControllerStarter implements ServiceStartable {
   private static final String METRICS_REGISTRY_NAME = "pinot.controller.metrics";
   private static final Long DATA_DIRECTORY_MISSING_VALUE = 1000000L;
   private static final Long DATA_DIRECTORY_EXCEPTION_VALUE = 1100000L;
-  private static final String METADATA_EVENT_NOTIFIER_PREFIX = "metadata.event.notifier";
   private static final String MAX_STATE_TRANSITIONS_PER_INSTANCE = "MaxStateTransitionsPerInstance";
   private static final String MAX_STATE_TRANSITIONS_PER_RESOURCE = "MaxStateTransitionsPerResource";
 
@@ -266,6 +266,8 @@ public abstract class BaseControllerStarter implements ServiceStartable {
         ControllerConf.DEFAULT_DISABLE_GROOVY);
     applyCustomConfigs(_config);
     _config.validateSegmentMetadataEntryLimits();
+    _config.validateSegmentUploadArchiveLimits();
+    SegmentUploadSourcePolicy.validateConfiguredSources(_config);
     _config.setClusterIngestionGroovyDisabled(ingestionGroovyDisabled);
 
     PinotInsecureMode.setPinotInInsecureMode(_config.getProperty(CommonConstants.CONFIG_OF_PINOT_INSECURE_MODE, false));
@@ -748,8 +750,8 @@ public abstract class BaseControllerStarter implements ServiceStartable {
       throw new RuntimeException("Caught exception while creating new AccessControlFactory instance", e);
     }
 
-    final MetadataEventNotifierFactory metadataEventNotifierFactory =
-        MetadataEventNotifierFactory.loadFactory(_config.subset(METADATA_EVENT_NOTIFIER_PREFIX), _helixResourceManager);
+    final MetadataEventNotifierFactory metadataEventNotifierFactory = MetadataEventNotifierFactory.loadFactory(
+        _config.subset(CommonConstants.Minion.METADATA_EVENT_OBSERVER_PREFIX), _helixResourceManager);
 
     // Created once the components an executor may use exist, see the Javadoc of the hook
     _sqlQueryExecutor = createSqlQueryExecutor();

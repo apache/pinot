@@ -41,6 +41,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import javax.ws.rs.WebApplicationException;
@@ -80,6 +82,7 @@ import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.common.utils.tls.TlsUtils;
 import org.apache.pinot.core.routing.MultiClusterRoutingContext;
 import org.apache.pinot.core.routing.RoutingManager;
+import org.apache.pinot.core.routing.SegmentsToQuery;
 import org.apache.pinot.core.transport.ServerInstance;
 import org.apache.pinot.core.transport.server.routing.stats.ServerRoutingStatsManager;
 import org.apache.pinot.query.ImmutableQueryEnvironment;
@@ -89,9 +92,11 @@ import org.apache.pinot.query.planner.explain.AskingServerStageExplainer;
 import org.apache.pinot.query.planner.logical.SpoolMode;
 import org.apache.pinot.query.planner.physical.DispatchablePlanFragment;
 import org.apache.pinot.query.planner.physical.DispatchableSubPlan;
+import org.apache.pinot.query.planner.plannode.JoinNode;
 import org.apache.pinot.query.planner.plannode.PlanNode;
 import org.apache.pinot.query.routing.QueryServerInstance;
 import org.apache.pinot.query.routing.WorkerManager;
+import org.apache.pinot.query.routing.WorkerMetadata;
 import org.apache.pinot.query.runtime.MultiStageStatsTreeBuilder;
 import org.apache.pinot.query.runtime.plan.MultiStageQueryStats;
 import org.apache.pinot.query.runtime.plan.StageStatsTreeNode;
@@ -100,6 +105,7 @@ import org.apache.pinot.spi.accounting.ThreadAccountant;
 import org.apache.pinot.spi.auth.TableAuthorizationResult;
 import org.apache.pinot.spi.auth.broker.RequesterIdentity;
 import org.apache.pinot.spi.config.instance.InstanceType;
+import org.apache.pinot.spi.data.LogicalTableConfig;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.exception.QueryException;
@@ -111,9 +117,11 @@ import org.apache.pinot.spi.trace.QueryFingerprint;
 import org.apache.pinot.spi.trace.RequestContext;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
+import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
 import org.apache.pinot.sql.parsers.PinotSqlType;
 import org.apache.pinot.sql.parsers.SqlNodeAndOptions;
+import org.apache.pinot.sql.parsers.rewriter.RlsFiltersRewriter;
 import org.apache.pinot.sql.parsers.rewriter.RlsUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -456,8 +464,8 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
 
     // Runs before the query context opens, because each subquery opens its own. As in the single-stage engine, they
     // run before the query is checked for access and quota, and each is checked like any other query.
-    List<String> idSetSubqueries =
-        rewriteIdSetSubqueries(requestId, query, sqlNodeAndOptions, requesterIdentity, httpHeaders, activeDeadlineMs);
+    List<String> idSetSubqueries = rewriteIdSetSubqueries(requestId, query, sqlNodeAndOptions, requesterIdentity,
+        requestContext, httpHeaders, activeDeadlineMs);
     if (!idSetSubqueries.isEmpty()) {
       // Keeps the time of the subqueries out of the compilation time of the query
       queryTimer = new Timer(queryTimer.getRemainingTimeMs(), TimeUnit.MILLISECONDS);
@@ -475,16 +483,20 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
             httpHeaders, queryTimer)) {
       validatePhysicalTablesWithMultiClusterRouting(compiledQuery.getTableNames(), compiledQuery.getOptions());
       boolean rlsFiltersApplied = checkAuthorization(requesterIdentity, requestContext, httpHeaders, compiledQuery);
+      Predicate<String> lookupRowFilterCheck = _enableRowColumnLevelAuth
+          ? tableName -> _accessControlFactory.create().hasLookupTableRowFilters(requesterIdentity, tableName)
+          : null;
 
       // Apply broker-default query options before branching to EXPLAIN/execute so both paths see the same options.
       applyBrokerDefaultQueryOptions(compiledQuery.getOptions());
       prepareCompiledQueryForPlanning(compiledQuery, requestId, requestContext, httpHeaders);
 
       if (sqlNodeAndOptions.getSqlNode().getKind() == SqlKind.EXPLAIN) {
-        return explain(compiledQuery, requestId, requestContext, queryTimer, idSetSubqueries);
+        return explain(compiledQuery, requestId, requesterIdentity, requestContext, httpHeaders, queryTimer,
+            idSetSubqueries, lookupRowFilterCheck);
       } else {
         return query(compiledQuery, requestId, requesterIdentity, requestContext, httpHeaders, queryTimer,
-            rlsFiltersApplied, queryWasLogged, workloadName);
+            rlsFiltersApplied, queryWasLogged, workloadName, lookupRowFilterCheck);
       }
     }
   }
@@ -521,39 +533,171 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
     }
   }
 
-  private boolean checkAuthorization(RequesterIdentity requesterIdentity, RequestContext requestContext,
+  @VisibleForTesting
+  boolean checkAuthorization(RequesterIdentity requesterIdentity, RequestContext requestContext,
       HttpHeaders httpHeaders, QueryEnvironment.CompiledQuery compiledQuery) {
     Set<String> tables = compiledQuery.getTableNames();
     if (tables != null && !tables.isEmpty()) {
-      TableAuthorizationResult tableAuthorizationResult =
-          hasTableAccess(requesterIdentity, tables, requestContext, httpHeaders);
-      if (!tableAuthorizationResult.hasAccess()) {
-        throwTableAccessError(tableAuthorizationResult);
+      Set<String> canonicalTables = tables;
+      Set<String> logicalTables = Set.of();
+      Set<String> sources = new HashSet<>();
+      for (String table : tables) {
+        String logicalTableName = _tableCache.getActualLogicalTableName(table);
+        if (logicalTableName != null) {
+          if (logicalTables.isEmpty()) {
+            logicalTables = new HashSet<>();
+          }
+          logicalTables.add(logicalTableName);
+          if (!logicalTableName.equals(table)) {
+            if (canonicalTables == tables) {
+              canonicalTables = new HashSet<>(tables);
+            }
+            canonicalTables.remove(table);
+            canonicalTables.add(logicalTableName);
+          }
+          LogicalTableConfig config = _tableCache.getLogicalTableConfig(logicalTableName);
+          if (config != null) {
+            sources.addAll(config.getPhysicalTableConfigMap().keySet());
+          }
+        }
       }
-      return _enableRowColumnLevelAuth && applyRlsFilters(requesterIdentity, tables, compiledQuery.getOptions());
+      TableAuthorizationResult authorization =
+          hasTableAccess(requesterIdentity, canonicalTables, requestContext, httpHeaders);
+      if (authorization.hasAccess()) {
+        authorization = authorizeLogicalSources(requesterIdentity, requestContext, httpHeaders, sources);
+      }
+      if (!authorization.hasAccess()) {
+        throwTableAccessError(authorization);
+      }
+      return _enableRowColumnLevelAuth
+          && applyRlsFilters(requesterIdentity, canonicalTables, logicalTables, compiledQuery.getOptions());
     }
     return false;
+  }
+
+  private static Set<String> getPlannedLogicalTableSources(Collection<DispatchablePlanFragment> fragments) {
+    Set<String> tables = new HashSet<>();
+    // The logical mapping may have changed since compilation. Check the physical names the plan will actually send.
+    for (DispatchablePlanFragment fragment : fragments) {
+      for (WorkerMetadata worker : fragment.getWorkerMetadataList()) {
+        Map<String, SegmentsToQuery> sources = worker.getLogicalTableSegmentsMap();
+        if (sources != null) {
+          tables.addAll(sources.keySet());
+        }
+      }
+    }
+    return tables;
+  }
+
+  @VisibleForTesting
+  TableAuthorizationResult authorizePlannedSources(RequesterIdentity requesterIdentity, RequestContext requestContext,
+      HttpHeaders httpHeaders, Collection<DispatchablePlanFragment> fragments) {
+    return authorizeLogicalSources(requesterIdentity, requestContext, httpHeaders,
+        getPlannedLogicalTableSources(fragments));
+  }
+
+  @VisibleForTesting
+  TableAuthorizationResult authorizeServerExplainSources(RequesterIdentity requesterIdentity,
+      RequestContext requestContext, HttpHeaders httpHeaders, DispatchablePlanFragment fragment,
+      Map<String, String> queryOptions) {
+    Set<String> sources = getPlannedLogicalTableSources(List.of(fragment));
+    TableAuthorizationResult authorization =
+        authorizeLogicalSources(requesterIdentity, requestContext, httpHeaders, sources);
+    String tableName = fragment.getTableName();
+    if (authorization.hasAccess() && !sources.isEmpty() && tableName != null
+        && RlsUtils.isRlsAppliedForTable(queryOptions, tableName)) {
+      // Restrict policy-bearing logical scans to broker-local EXPLAIN.
+      return new TableAuthorizationResult(Set.of(tableName));
+    }
+    return authorization;
+  }
+
+  private TableAuthorizationResult authorizeLogicalSources(RequesterIdentity requesterIdentity,
+      RequestContext requestContext, HttpHeaders httpHeaders, Set<String> sources) {
+    if (sources.isEmpty()) {
+      return TableAuthorizationResult.success();
+    }
+    TableAuthorizationResult result =
+        hasTableAccess(requesterIdentity, sources, requestContext, httpHeaders, TableAccessType.PHYSICAL);
+    if (result.hasAccess() && _enableRowColumnLevelAuth) {
+      // The plan scans the logical table. A predicate keyed by a backing table would never reach that scan.
+      AccessControl accessControl = _accessControlFactory.create();
+      for (String source : sources) {
+        if (accessControl.hasPhysicalTableRowFilters(requesterIdentity, source)) {
+          return new TableAuthorizationResult(Set.of(source));
+        }
+      }
+    }
+    return result;
   }
 
   /// Returns `true` if an RLS filter was added for at least one table.
   @VisibleForTesting
   boolean applyRlsFilters(@Nullable RequesterIdentity requesterIdentity, Set<String> tables,
-      Map<String, String> queryOptions) {
+      Set<String> logicalTables, Map<String, String> queryOptions) {
     AccessControl accessControl = _accessControlFactory.create();
     boolean applied = false;
     for (String tableName : tables) {
-      List<String> rowFilters = accessControl.getRowColFilters(requesterIdentity, tableName).getRLSFilters()
-          .orElse(null);
-      if (rowFilters == null || rowFilters.isEmpty()) {
+      List<String> rowFilters = logicalTables.contains(tableName)
+          ? accessControl.getRowFiltersForLogicalScan(requesterIdentity, tableName)
+              .orElseThrow(() -> new WebApplicationException(
+                  "Permission denied. Cannot apply the row-level security filter.", Response.Status.FORBIDDEN))
+          : accessControl.getRowColFilters(requesterIdentity, tableName).getRLSFilters().orElse(List.of());
+      if (rowFilters.isEmpty()) {
         continue;
       }
-      String combinedFilters =
-          rowFilters.stream().map(filter -> "( " + filter + " )").collect(Collectors.joining(" AND "));
+      String combinedFilters = RlsUtils.combineRowFilters(rowFilters.stream());
+      try {
+        RlsFiltersRewriter.compileRowFilter(combinedFilters);
+      } catch (RuntimeException e) {
+        // Do not expose the configured policy or its parse error.
+        throw QueryErrorCode.QUERY_VALIDATION.asException("Cannot apply the row-level security filter");
+      }
       queryOptions.put(RlsUtils.buildRlsFilterKey(tableName), combinedFilters);
       _brokerMetrics.addMeteredTableValue(tableName, BrokerMeter.RLS_FILTERS_APPLIED, 1);
       applied = true;
     }
     return applied;
+  }
+
+  @VisibleForTesting
+  static void checkLookupJoinRowFilters(@Nullable DispatchableSubPlan plan,
+      @Nullable Predicate<String> lookupRowFilterCheck) {
+    // A broker-only empty plan has already replaced its table scans with empty values.
+    if (plan == null || plan.isAllLeafStagesEmpty() || lookupRowFilterCheck == null) {
+      return;
+    }
+    for (DispatchablePlanFragment fragment : plan.getQueryStageMap().values()) {
+      if (hasRowFilteredLookupJoin(fragment, lookupRowFilterCheck)) {
+        throw new WebApplicationException(
+            "Permission denied. Lookup joins cannot read dimension tables with row filters.",
+            Response.Status.FORBIDDEN);
+      }
+    }
+  }
+
+  /// Lookup joins probe the dimension table without executing the right-side scan. The stage metadata identifies the
+  /// routed table used to construct that scan's server request, including the resolved table spelling.
+  private static boolean hasRowFilteredLookupJoin(DispatchablePlanFragment fragment,
+      Predicate<String> lookupRowFilterCheck) {
+    if (!hasLookupJoin(fragment.getPlanFragment().getFragmentRoot())) {
+      return false;
+    }
+    String tableName = fragment.getTableName();
+    return tableName == null || lookupRowFilterCheck.test(
+        TableNameBuilder.OFFLINE.tableNameWithType(TableNameBuilder.extractRawTableName(tableName)));
+  }
+
+  private static boolean hasLookupJoin(PlanNode node) {
+    if (node instanceof JoinNode join && join.getJoinStrategy() == JoinNode.JoinStrategy.LOOKUP) {
+      return true;
+    }
+    for (PlanNode input : node.getInputs()) {
+      if (hasLookupJoin(input)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private ImmutableQueryEnvironment.Config getQueryEnvConf(HttpHeaders httpHeaders, Map<String, String> queryOptions,
@@ -564,6 +708,9 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
     boolean defaultUseLeafServerForIntermediateStage = _config.getProperty(
         CommonConstants.Broker.CONFIG_OF_USE_LEAF_SERVER_FOR_INTERMEDIATE_STAGE,
         CommonConstants.Broker.DEFAULT_USE_LEAF_SERVER_FOR_INTERMEDIATE_STAGE);
+    boolean enableReplicatedLeafOptionalSegments = _config.getProperty(
+        CommonConstants.Broker.CONFIG_OF_MSE_ENABLE_REPLICATED_LEAF_OPTIONAL_SEGMENTS,
+        CommonConstants.Broker.DEFAULT_MSE_ENABLE_REPLICATED_LEAF_OPTIONAL_SEGMENTS);
     boolean defaultEnableGroupTrim = _config.getProperty(CommonConstants.Broker.CONFIG_OF_MSE_ENABLE_GROUP_TRIM,
         CommonConstants.Broker.DEFAULT_MSE_ENABLE_GROUP_TRIM);
     boolean defaultEnableDynamicFilteringSemiJoin = _config.getProperty(
@@ -631,6 +778,7 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
         .defaultSpoolMode(_defaultSpoolMode)
         .defaultUnnestColumnPruning(defaultUnnestColumnPruning)
         .defaultUseLeafServerForIntermediateStage(defaultUseLeafServerForIntermediateStage)
+        .enableReplicatedLeafOptionalSegments(enableReplicatedLeafOptionalSegments)
         .defaultEnableGroupTrim(defaultEnableGroupTrim)
         .useApproximateFunction(useApproximateFunction)
         .approximateFunctionDistinctCountParams(approximateFunctionSettings._distinctCountParams)
@@ -707,20 +855,48 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
   /// Throws using the same conventions as handleRequestThrowing.
   ///
   /// @param idSetSubqueries the IdSet subqueries that did not run, see [IdSetSubqueryRewriter]
-  private BrokerResponse explain(QueryEnvironment.CompiledQuery query, long requestId, RequestContext requestContext,
-      Timer timer, List<String> idSetSubqueries)
+  private BrokerResponse explain(QueryEnvironment.CompiledQuery query, long requestId,
+      RequesterIdentity requesterIdentity, RequestContext requestContext, HttpHeaders httpHeaders, Timer timer,
+      List<String> idSetSubqueries, @Nullable Predicate<String> lookupRowFilterCheck)
       throws WebApplicationException, QueryException {
     Map<String, String> queryOptions = query.getOptions();
 
     boolean askServers = QueryOptionsUtils.isExplainAskingServers(queryOptions)
         .orElse(_explainAskingServerDefault);
+    AtomicReference<TableAuthorizationResult> deniedAccess = new AtomicReference<>();
     @Nullable
     AskingServerStageExplainer.OnServerExplainer fragmentToPlanNode = askServers
-        ? fragment -> requestPhysicalPlan(fragment, requestContext, timer.getRemainingTimeMs(), queryOptions)
+        ? fragment -> {
+          // Skip server requests for a forbidden stage and report the permission error on the request thread.
+          if (deniedAccess.get() != null
+              || (lookupRowFilterCheck != null && hasRowFilteredLookupJoin(fragment, lookupRowFilterCheck))) {
+            return List.of();
+          }
+          TableAuthorizationResult authorization =
+              authorizeServerExplainSources(requesterIdentity, requestContext, httpHeaders, fragment, queryOptions);
+          if (!authorization.hasAccess()) {
+            deniedAccess.set(authorization);
+            return List.of();
+          }
+          return requestPhysicalPlan(fragment, requestContext, timer.getRemainingTimeMs(), queryOptions);
+        }
         : null;
 
     QueryEnvironment.QueryPlannerResult queryPlanResult = callAsync(requestId, query.getTextQuery(),
         () -> query.explain(requestId, fragmentToPlanNode), timer);
+    TableAuthorizationResult denied = deniedAccess.get();
+    if (denied != null) {
+      throwTableAccessError(denied);
+    }
+    DispatchableSubPlan planToExplain = queryPlanResult.getQueryPlan();
+    if (planToExplain != null) {
+      TableAuthorizationResult authorization = authorizePlannedSources(requesterIdentity, requestContext, httpHeaders,
+          planToExplain.getQueryStageMap().values());
+      if (!authorization.hasAccess()) {
+        throwTableAccessError(authorization);
+      }
+    }
+    checkLookupJoinRowFilters(planToExplain, lookupRowFilterCheck);
     String plan = queryPlanResult.getExplainPlan();
     Map<String, String> extraFields = queryPlanResult.getExtraFields();
     if (!idSetSubqueries.isEmpty()) {
@@ -735,7 +911,8 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
   /// Runs the IdSet subqueries of the query, or not to explain it, and replaces them with their IdSets. See
   /// [IdSetSubqueryRewriter]. Returns the subqueries that were replaced.
   private List<String> rewriteIdSetSubqueries(long requestId, String query, SqlNodeAndOptions sqlNodeAndOptions,
-      @Nullable RequesterIdentity requesterIdentity, @Nullable HttpHeaders httpHeaders, long deadlineMs) {
+      @Nullable RequesterIdentity requesterIdentity, RequestContext requestContext, @Nullable HttpHeaders httpHeaders,
+      long deadlineMs) {
     SqlNode sqlNode = sqlNodeAndOptions.getSqlNode();
     boolean explain = sqlNode.getKind() == SqlKind.EXPLAIN;
     SqlNode queryNode = explain ? ((SqlExplain) sqlNode).getExplicandum() : sqlNode;
@@ -749,7 +926,8 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
       @Nullable
       @Override
       public String run(String subquery) {
-        return runIdSetSubquery(requestId, subquery, queryOptions, requesterIdentity, httpHeaders, deadlineMs);
+        return runIdSetSubquery(requestId, subquery, queryOptions, requesterIdentity, requestContext, httpHeaders,
+            deadlineMs);
       }
     });
   }
@@ -785,7 +963,8 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
   /// the query.
   @Nullable
   private String runIdSetSubquery(long requestId, String subquery, Map<String, String> queryOptions,
-      @Nullable RequesterIdentity requesterIdentity, @Nullable HttpHeaders httpHeaders, long deadlineMs) {
+      @Nullable RequesterIdentity requesterIdentity, RequestContext parentContext, @Nullable HttpHeaders httpHeaders,
+      long deadlineMs) {
     SqlNodeAndOptions sqlNodeAndOptions;
     try {
       sqlNodeAndOptions = RequestUtils.parseQuery(subquery);
@@ -799,6 +978,11 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
     }
     RequestUtils.setOptions(sqlNodeAndOptions, queryOptions);
     Map<String, String> options = sqlNodeAndOptions.getOptions();
+    boolean trackCursorDependencies = QueryOptionsUtils.isGetCursor(queryOptions);
+    if (trackCursorDependencies) {
+      // Subqueries do not store cursors themselves, but their dependencies belong to the outer cursor.
+      options.put(QueryOptionKey.GET_CURSOR, "true");
+    }
     long timeLeftMs = getTimeLeftMs(subquery, deadlineMs);
     Long timeoutMs = QueryOptionsUtils.getTimeoutMs(options);
     options.put(QueryOptionKey.TIMEOUT_MS,
@@ -809,7 +993,7 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
     // Like BaseBrokerRequestHandler.handleRequest, except for the first access check and the application quota, which
     // the query passed
     long subqueryRequestId = _requestIdGenerator.get();
-    RequestContext requestContext = new DefaultRequestContext();
+    DefaultRequestContext requestContext = new DefaultRequestContext();
     requestContext.setRequestArrivalTimeMillis(System.currentTimeMillis());
     requestContext.setBrokerId(_brokerId);
     requestContext.setRequestId(subqueryRequestId);
@@ -845,6 +1029,11 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
       throw QueryErrorCode.QUERY_EXECUTION.asException(
           "Subquery must return at most one row, got: " + rows.size() + " for: " + subquery);
     }
+    if (trackCursorDependencies) {
+      parentContext.addCursorSubqueryTables(response.getTablesQueried());
+      parentContext.addCursorSubqueryTables(requestContext.getCursorSubqueryTables());
+      parentContext.addAuthorizedLookupTables(requestContext.getAuthorizedLookupTables());
+    }
     return rows.isEmpty() ? null : (String) rows.get(0)[0];
   }
 
@@ -879,7 +1068,8 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
 
   private BrokerResponse query(QueryEnvironment.CompiledQuery query, long requestId,
       RequesterIdentity requesterIdentity, RequestContext requestContext, HttpHeaders httpHeaders, Timer timer,
-      boolean rlsFiltersApplied, boolean queryWasLogged, String workloadName)
+      boolean rlsFiltersApplied, boolean queryWasLogged, String workloadName,
+      @Nullable Predicate<String> lookupRowFilterCheck)
       throws QueryException, WebApplicationException {
     QueryEnvironment.QueryPlannerResult queryPlanResult = callAsync(requestId, query.getTextQuery(),
         () -> query.planQuery(requestId), timer);
@@ -918,9 +1108,15 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
     // Validate table access.
     TableAuthorizationResult tableAuthorizationResult =
         hasTableAccess(requesterIdentity, tableNames, requestContext, httpHeaders);
+    if (tableAuthorizationResult.hasAccess()) {
+      tableAuthorizationResult = authorizePlannedSources(requesterIdentity, requestContext, httpHeaders,
+          dispatchableSubPlan.getQueryStageMap().values());
+    }
     if (!tableAuthorizationResult.hasAccess()) {
       throwTableAccessError(tableAuthorizationResult);
     }
+
+    checkLookupJoinRowFilters(dispatchableSubPlan, lookupRowFilterCheck);
 
     // Validate QPS quota
     if (hasExceededQPSQuota(query.getDatabase(), tableNames, requestContext)) {

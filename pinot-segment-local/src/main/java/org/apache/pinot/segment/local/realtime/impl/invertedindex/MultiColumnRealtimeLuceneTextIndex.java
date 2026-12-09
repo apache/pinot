@@ -32,6 +32,7 @@ import javax.annotation.Nullable;
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.index.IndexWriter;
+import org.apache.lucene.index.StoredFields;
 import org.apache.lucene.queryparser.classic.QueryParserBase;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
@@ -379,9 +380,10 @@ public class MultiColumnRealtimeLuceneTextIndex implements MultiColumnTextIndexR
     IntIterator luceneDocIDIterator = luceneDocIds.getIntIterator();
     MutableRoaringBitmap actualDocIDs = new MutableRoaringBitmap();
     try {
+      StoredFields storedFields = indexSearcher.storedFields();
       while (luceneDocIDIterator.hasNext()) {
         int luceneDocId = luceneDocIDIterator.next();
-        Document document = indexSearcher.doc(luceneDocId);
+        Document document = storedFields.document(luceneDocId);
         int pinotDocId = Integer.parseInt(document.get(LuceneTextIndexCreator.PINOT_DOC_ID_STORED_FIELD_NAME));
         actualDocIDs.add(pinotDocId);
       }
@@ -391,27 +393,6 @@ public class MultiColumnRealtimeLuceneTextIndex implements MultiColumnTextIndexR
       throw new RuntimeException(e);
     }
     return actualDocIDs;
-  }
-
-  private Constructor<QueryParserBase> getQueryParserWithStringAndAnalyzerTypeConstructor(String queryParserClassName)
-      throws ReflectiveOperationException {
-    // Fail-fast if the query parser is specified class is not QueryParseBase class
-    final Class<?> queryParserClass = Class.forName(queryParserClassName);
-    if (!QueryParserBase.class.isAssignableFrom(queryParserClass)) {
-      throw new ReflectiveOperationException("The specified lucene query parser class " + queryParserClassName
-          + " is not assignable from " + QueryParserBase.class.getName());
-    }
-    // Fail-fast if the query parser does not have the required constructor used by this class
-    try {
-      queryParserClass.getConstructor(String.class, Analyzer.class);
-    } catch (NoSuchMethodException ex) {
-      throw new NoSuchMethodException("The specified lucene query parser class " + queryParserClassName
-          + " is not assignable because the class does not have the required constructor method with parameter "
-          + "type [String.class, Analyzer.class]"
-      );
-    }
-
-    return (Constructor<QueryParserBase>) queryParserClass.getConstructor(String.class, Analyzer.class);
   }
 
   public void commit() {

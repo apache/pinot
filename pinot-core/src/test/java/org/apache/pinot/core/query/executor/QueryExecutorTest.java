@@ -280,6 +280,22 @@ public class QueryExecutorTest {
     assertTrue(error.contains("Failed to find table: otherTable_OFFLINE"), error);
   }
 
+  @Test
+  public void testLogicalTableAggregationsApplyRowFilters() {
+    TableSegmentsInfo backingTable = newTableSegmentsInfo(OFFLINE_TABLE_NAME, _segmentNames, null);
+    Map<String, String> policies = Map.of(RlsUtils.LOGICAL_TABLE_RLS_FILTER_KEY, "orderAmount >= 100",
+        RlsUtils.buildRlsFilterKey(OFFLINE_TABLE_NAME), "orderAmount < 900");
+    // The fixture loads two copies of the same input data.
+    Map<String, Number> expected = Map.of("COUNT(*)", 47430L, "MIN(orderAmount)", 100.0,
+        "MAX(orderAmount)", 899.0, "COUNT(*) FILTER (WHERE orderAmount >= 700)", 11430L);
+    for (Map.Entry<String, Number> aggregation : expected.entrySet()) {
+      InstanceRequest request = newLogicalTableRequest("SELECT " + aggregation.getKey() + " FROM logicalTable_OFFLINE",
+          backingTable);
+      request.getQuery().getPinotQuery().setQueryOptions(new HashMap<>(policies));
+      assertEquals(aggregate(request), aggregation.getValue(), aggregation.getKey());
+    }
+  }
+
   private static TableSegmentsInfo newTableSegmentsInfo(String tableNameWithType, List<String> segments,
       @Nullable List<String> optionalSegments) {
     TableSegmentsInfo tableSegmentsInfo = new TableSegmentsInfo();

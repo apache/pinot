@@ -22,6 +22,7 @@ import java.util.Map;
 import org.apache.commons.collections4.MapUtils;
 import org.apache.logging.log4j.util.Strings;
 import org.apache.pinot.common.request.Expression;
+import org.apache.pinot.common.request.Function;
 import org.apache.pinot.common.request.PinotQuery;
 import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
@@ -61,7 +62,7 @@ public class RlsFiltersRewriter implements QueryRewriter {
       return pinotQuery;
     }
 
-    Expression expression = CalciteSqlParser.compileToExpression(rowFilters);
+    Expression expression = compileRowFilter(rowFilters);
     Expression existingFilterExpression = pinotQuery.getFilterExpression();
     if (existingFilterExpression != null) {
       Expression combinedFilterExpression =
@@ -71,5 +72,28 @@ public class RlsFiltersRewriter implements QueryRewriter {
       pinotQuery.setFilterExpression(expression);
     }
     return pinotQuery;
+  }
+
+  /// Compiles a row filter that can be evaluated without reading another table.
+  public static Expression compileRowFilter(String rowFilters) {
+    Expression expression = CalciteSqlParser.compileToExpression(rowFilters);
+    if (RequestUtils.containsCrossTableFunction(expression)) {
+      throw new IllegalArgumentException("Cross-table functions are not supported in row filters");
+    }
+    return expression;
+  }
+
+  /// Checks the predicate AST before the server optimizes or evaluates a policy with scripting disabled.
+  public static void rejectGroovyInRowFilter(Expression expression) {
+    Function function = expression.getFunctionCall();
+    if (function == null) {
+      return;
+    }
+    if (function.getOperator().equalsIgnoreCase("groovy")) {
+      throw new IllegalArgumentException("Groovy transform functions are disabled for row filters");
+    }
+    for (Expression operand : function.getOperands()) {
+      rejectGroovyInRowFilter(operand);
+    }
   }
 }

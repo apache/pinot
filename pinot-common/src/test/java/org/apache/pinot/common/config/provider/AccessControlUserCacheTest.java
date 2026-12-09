@@ -70,6 +70,26 @@ public class AccessControlUserCacheTest {
     assertNull(cache.getControllerUserConfigForUsername("ambiguousUser"));
   }
 
+  @Test
+  public void testBrokerUserLookup()
+      throws Exception {
+    UserConfig legacyUser = new UserConfig(" legacy_user ", "password", ComponentType.BROKER.name(),
+        RoleType.USER.name(), List.of("orders"), null, null);
+    UserConfig controllerUser = new UserConfig("legacy_user", "password", ComponentType.CONTROLLER.name(),
+        RoleType.USER.name(), null, null, null);
+    UserConfig first = new UserConfig("ambiguous", "password", ComponentType.BROKER.name(),
+        RoleType.USER.name(), null, null, null);
+    UserConfig second = new UserConfig(" ambiguous ", "otherPassword", ComponentType.BROKER.name(),
+        RoleType.USER.name(), null, null, null);
+    AccessControlUserCache cache = createCache(List.of(legacyUser, controllerUser, first, second));
+
+    assertEquals(cache.getBrokerUserConfigForUsername("legacy_user").getUserName(), " legacy_user ");
+    assertNull(cache.getBrokerUserConfigForUsername(" legacy_user "));
+    assertNull(cache.getBrokerUserConfigForUsername("ambiguous"));
+    assertNull(cache.getBrokerUserConfigForUsername("absent"));
+    assertEquals(cache.getAllBrokerUserConfig().size(), 3);
+  }
+
   private static AccessControlUserCache createCache(List<UserConfig> userConfigs)
       throws Exception {
     @SuppressWarnings("unchecked")

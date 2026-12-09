@@ -28,9 +28,12 @@ import org.apache.pinot.common.request.context.predicate.EqPredicate;
 import org.apache.pinot.common.request.context.predicate.NotEqPredicate;
 import org.apache.pinot.common.request.context.predicate.Predicate;
 import org.apache.pinot.common.request.context.predicate.RangePredicate;
+import org.apache.pinot.core.query.request.context.ExplainMode;
 import org.apache.pinot.core.query.request.context.QueryContext;
+import org.apache.pinot.core.query.request.context.QueryContext.SegmentRowFilter;
 import org.apache.pinot.core.query.request.context.utils.QueryContextUtils;
 import org.apache.pinot.segment.spi.IndexSegment;
+import org.apache.pinot.segment.spi.SegmentMetadata;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.datasource.DataSourceMetadata;
 import org.apache.pinot.spi.data.FieldSpec;
@@ -50,7 +53,8 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 ///   matches, 0 otherwise). Using this lower bound on matching rows keeps the boundary safe, so segments are never
 ///   pruned when they might still hold a top-n matching row. The optimization is skipped when null handling is active
 ///   for the order-by/predicate columns because nulls are stored as a default value that pollutes the min/max
-///   metadata (see #18685).
+///   metadata (see #18685). Protected top-1 queries can also prune when stable bounds prove that the remaining
+///   segments cannot beat a segment that is entirely within the row policy.
 @SuppressWarnings({"rawtypes", "unchecked"})
 public class SelectionQuerySegmentPruner implements SegmentPruner {
 
@@ -63,7 +67,9 @@ public class SelectionQuerySegmentPruner implements SegmentPruner {
     if (!QueryContextUtils.isSelectionQuery(query)) {
       return false;
     }
-    // Without a filter (or for LIMIT 0, where we just keep one segment for the schema), pruning is always applicable.
+    if (query.hasRowFilter()) {
+      return query.getLimit() == 0 || isProtectedTop1Eligible(query);
+    }
     if (query.getFilter() == null || query.getLimit() == 0) {
       return true;
     }
@@ -92,10 +98,11 @@ public class SelectionQuerySegmentPruner implements SegmentPruner {
       return List.of(segments.get(0));
     }
 
-    // Skip pruning when a post-selection doc mask makes the raw total-doc count overstate the surviving rows, which
-    // would otherwise under-return under LIMIT. Both signals are set uniformly across a table's segments, so the
-    // first segment suffices: upsert's valid-doc index, or an externally-supplied deleted-doc set. Skipping keeps
-    // results correct -- every segment is still scanned and the mask applied during the scan.
+    if (query.hasRowFilter()) {
+      return isApplicableTo(query) ? pruneProtectedTop1(segments, query) : segments;
+    }
+
+    // The upsert and deleted-doc signals are uniform for an ordinary table, so the first segment suffices.
     IndexSegment firstSegment = segments.get(0);
     if (firstSegment.getValidDocIds() != null || firstSegment.hasDeletedDocIds()) {
       return segments;
@@ -107,6 +114,101 @@ public class SelectionQuerySegmentPruner implements SegmentPruner {
       return query.getFilter() == null ? pruneSelectionOnly(segments, query) : segments;
     } else {
       return pruneSelectionOrderBy(segments, query);
+    }
+  }
+
+  /// The broker may also put the identical physical policy into WHERE. Other user predicates do not participate
+  /// in this proof. Server expression overrides for physical policies have not run at this point.
+  private static boolean isProtectedTop1Eligible(QueryContext query) {
+    List<OrderByExpressionContext> orderBy = query.getOrderByExpressions();
+    FilterContext filter = query.getFilter();
+    return query.getLimit() == 1 && query.getOffset() == 0 && orderBy != null && orderBy.size() == 1
+        && orderBy.get(0).getExpression().getType() == ExpressionContext.Type.IDENTIFIER
+        && (filter == null || filter.equals(query.getRowFilter())) && !query.isNullHandlingEnabled()
+        && query.getExplain() == ExplainMode.NONE && query.getRowFilterExpressionOverrideMap() == null;
+  }
+
+  /// An immutable, unmasked segment that fully satisfies its policy and has at least one row provides a worst
+  /// possible value for the top row. Drop only segments whose best possible value is strictly worse.
+  private List<IndexSegment> pruneProtectedTop1(List<IndexSegment> segments, QueryContext query) {
+    OrderByExpressionContext orderBy = query.getOrderByExpressions().get(0);
+    String column = orderBy.getExpression().getIdentifier();
+    boolean ascending = orderBy.isAsc();
+    DataType orderType = null;
+    long[] bestValues = new long[segments.size()];
+    long boundary = ascending ? Long.MAX_VALUE : Long.MIN_VALUE;
+    boolean provedMatch = false;
+    for (int i = 0; i < segments.size(); i++) {
+      IndexSegment segment = segments.get(i);
+      SegmentMetadata segmentMetadata = segment.getSegmentMetadata();
+      if (segmentMetadata.isMutableSegment() || segment.getValidDocIds() != null || segment.hasDeletedDocIds()
+          || !segment.getPhysicalColumnNames().contains(column)) {
+        return segments;
+      }
+      DataSource orderSource = segment.getDataSource(column, query.getSchema());
+      DataSourceMetadata metadata = orderSource.getDataSourceMetadata();
+      DataType dataType = metadata.getDataType();
+      Comparable min = metadata.getMinValue();
+      Comparable max = metadata.getMaxValue();
+      if ((orderType != null && orderType != dataType) || !metadata.isSingleValue()
+          || !hasIntegralBounds(dataType, min, max)) {
+        return segments;
+      }
+      orderType = dataType;
+      long minValue = ((Number) min).longValue();
+      long maxValue = ((Number) max).longValue();
+      bestValues[i] = ascending ? minValue : maxValue;
+      int totalDocs = segmentMetadata.getTotalDocs();
+      if (totalDocs > 0 && metadata.getNumDocs() == totalDocs
+          && policyCoversBounds(segment, query, column, orderSource, dataType, min, max)) {
+        long worst = ascending ? maxValue : minValue;
+        boundary = ascending ? Math.min(boundary, worst) : Math.max(boundary, worst);
+        provedMatch = true;
+      }
+    }
+    if (!provedMatch) {
+      return segments;
+    }
+
+    List<IndexSegment> selectedSegments = new ArrayList<>(segments.size());
+    for (int i = 0; i < segments.size(); i++) {
+      if (ascending ? bestValues[i] <= boundary : bestValues[i] >= boundary) {
+        selectedSegments.add(segments.get(i));
+      }
+    }
+    return selectedSegments.size() == segments.size() ? segments : selectedSegments;
+  }
+
+  private static boolean hasIntegralBounds(DataType dataType, Comparable min, Comparable max) {
+    if (dataType == DataType.INT) {
+      return min instanceof Integer low && max instanceof Integer high && low <= high;
+    }
+    return dataType == DataType.LONG && min instanceof Long low && max instanceof Long high && low <= high;
+  }
+
+  private boolean policyCoversBounds(IndexSegment segment, QueryContext query, String column, DataSource orderSource,
+      DataType dataType, Comparable min, Comparable max) {
+    FilterContext policy = query.getRowFilter(segment);
+    FilterContext filter = query.getFilter();
+    if (filter != null && !filter.equals(policy)) {
+      return false;
+    }
+    if (policy == null) {
+      return true;
+    }
+    if (policy.getType() != FilterContext.Type.PREDICATE || !(policy.getPredicate() instanceof RangePredicate range)
+        || range.getLhs().getType() != ExpressionContext.Type.IDENTIFIER
+        || !column.equals(range.getLhs().getIdentifier())) {
+      return false;
+    }
+    SegmentRowFilter segmentPolicy = query.getSegmentRowFilter(segment);
+    if (segmentPolicy != null && segment.getDataSource(column, segmentPolicy.schema()) != orderSource) {
+      return false;
+    }
+    try {
+      return rangeFullyMatches(range, min, max, dataType);
+    } catch (RuntimeException e) {
+      return false;
     }
   }
 

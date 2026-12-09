@@ -22,11 +22,13 @@ import com.fasterxml.jackson.databind.JsonNode;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.concurrent.Executor;
 import javax.annotation.Nullable;
 import javax.ws.rs.core.HttpHeaders;
 import org.apache.calcite.sql.SqlDelete;
 import org.apache.hc.client5.http.io.HttpClientConnectionManager;
+import org.apache.pinot.broker.grpc.GrpcRequesterIdentity;
 import org.apache.pinot.common.cursors.AbstractResponseStore;
 import org.apache.pinot.common.response.BrokerResponse;
 import org.apache.pinot.common.response.CursorResponse;
@@ -36,6 +38,7 @@ import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.spi.auth.broker.RequesterIdentity;
 import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.exception.QueryException;
+import org.apache.pinot.spi.trace.CursorDependencyTracker;
 import org.apache.pinot.spi.trace.RequestContext;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.Request;
 import org.apache.pinot.sql.parsers.SqlNodeAndOptions;
@@ -135,6 +138,11 @@ public class BrokerRequestHandlerDelegate implements BrokerRequestHandler {
 
     BaseBrokerRequestHandler requestHandler = _singleStageBrokerRequestHandler;
     if (QueryOptionsUtils.isUseMultistageEngine(sqlNodeAndOptions.getOptions())) {
+      if (GrpcRequesterIdentity.isMaterializedViewRefresh(requesterIdentity)) {
+        requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
+        return new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION,
+            "Materialized-view refresh requires the single-stage query engine");
+      }
       if (_multiStageBrokerRequestHandler != null) {
         requestHandler = _multiStageBrokerRequestHandler;
       } else {
@@ -142,13 +150,17 @@ public class BrokerRequestHandlerDelegate implements BrokerRequestHandler {
       }
     }
 
-    BrokerResponse response = requestHandler.handleRequest(request, sqlNodeAndOptions, requesterIdentity,
-        requestContext, httpHeaders);
-
-    if (response.getExceptionsSize() == 0 && QueryOptionsUtils.isGetCursor(sqlNodeAndOptions.getOptions())) {
-      response = getCursorResponse(QueryOptionsUtils.getCursorNumRows(sqlNodeAndOptions.getOptions()), response);
+    boolean getCursor = QueryOptionsUtils.isGetCursor(sqlNodeAndOptions.getOptions());
+    try (CursorDependencyTracker tracker = getCursor && (requestContext.getAuthorizedLookupTables() == null
+        || requestContext.getCursorSubqueryTables() == null) ? CursorDependencyTracker.open(requestContext) : null) {
+      BrokerResponse response = requestHandler.handleRequest(request, sqlNodeAndOptions, requesterIdentity,
+          requestContext, httpHeaders);
+      if (getCursor && response.getExceptionsSize() == 0) {
+        return getCursorResponse(QueryOptionsUtils.getCursorNumRows(sqlNodeAndOptions.getOptions()), response,
+            requestContext);
+      }
+      return response;
     }
-    return response;
   }
 
   @Override
@@ -164,9 +176,10 @@ public class BrokerRequestHandlerDelegate implements BrokerRequestHandler {
 
   @Override
   public BrokerResponse handleExplainTimeSeriesRequest(String lang, String rawQueryParamString,
-      Map<String, String> queryParams) {
+      Map<String, String> queryParams, RequesterIdentity requesterIdentity, HttpHeaders httpHeaders) {
     if (_timeSeriesRequestHandler != null) {
-      return _timeSeriesRequestHandler.handleExplainTimeSeriesRequest(lang, rawQueryParamString, queryParams);
+      return _timeSeriesRequestHandler.handleExplainTimeSeriesRequest(lang, rawQueryParamString, queryParams,
+          requesterIdentity, httpHeaders);
     }
     throw new QueryException(QueryErrorCode.INTERNAL, "Time series query engine not enabled.");
   }
@@ -215,14 +228,19 @@ public class BrokerRequestHandlerDelegate implements BrokerRequestHandler {
     return _singleStageBrokerRequestHandler.getRequestIdByClientId(clientQueryId);
   }
 
-  private CursorResponse getCursorResponse(Integer numRows, BrokerResponse response)
+  private CursorResponse getCursorResponse(Integer numRows, BrokerResponse response, RequestContext requestContext)
       throws Exception {
     if (numRows == null) {
       throw new RuntimeException(
           "numRows not specified when requesting a cursor for request id: " + response.getRequestId());
     }
+    Set<String> authorizedLookupTables = requestContext.getAuthorizedLookupTables();
+    Set<String> subqueryTables = requestContext.getCursorSubqueryTables();
+    if (authorizedLookupTables == null || subqueryTables == null) {
+      throw QueryErrorCode.QUERY_VALIDATION.asException("Cursor authorization scope is unavailable");
+    }
     long cursorStoreStartTimeMs = System.currentTimeMillis();
-    _responseStore.storeResponse(response);
+    _responseStore.storeResponse(response, authorizedLookupTables, subqueryTables);
     long cursorStoreTimeMs = System.currentTimeMillis() - cursorStoreStartTimeMs;
     CursorResponse cursorResponse = _responseStore.handleCursorRequest(response.getRequestId(), 0, numRows);
     cursorResponse.setCursorResultWriteTimeMs(cursorStoreTimeMs);

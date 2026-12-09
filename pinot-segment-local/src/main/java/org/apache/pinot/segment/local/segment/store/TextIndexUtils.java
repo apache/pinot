@@ -44,13 +44,16 @@ import org.apache.lucene.index.MultiDocValues;
 import org.apache.lucene.index.NumericDocValues;
 import org.apache.lucene.index.StoredFieldVisitor;
 import org.apache.lucene.index.StoredFields;
+import org.apache.lucene.queryparser.classic.QueryParser;
 import org.apache.lucene.queryparser.classic.QueryParserBase;
+import org.apache.lucene.queryparser.complexPhrase.ComplexPhraseQueryParser;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.pinot.segment.local.segment.creator.impl.text.LuceneTextIndexCreator;
 import org.apache.pinot.segment.local.segment.index.readers.text.LuceneTextIndexBufferReader;
 import org.apache.pinot.segment.local.segment.index.readers.text.MultiColumnLuceneTextIndexReader;
 import org.apache.pinot.segment.local.segment.index.text.CaseAwareStandardAnalyzer;
 import org.apache.pinot.segment.local.segment.index.text.TextIndexConfigBuilder;
+import org.apache.pinot.segment.local.segment.index.text.lucene.parsers.BoundedRegexpQueryParser;
 import org.apache.pinot.segment.spi.V1Constants;
 import org.apache.pinot.segment.spi.V1Constants.Indexes;
 import org.apache.pinot.segment.spi.index.StandardIndexes;
@@ -61,6 +64,7 @@ import org.apache.pinot.spi.config.provider.PinotClusterConfigChangeListener;
 import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.env.CommonsConfigurationUtils;
 import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.spi.utils.PinotReflectionUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -378,16 +382,17 @@ public class TextIndexUtils {
       argValues.add(parseSupportedTypeValues(luceneAnalyzerClassArgs.get(i), argClasses.get(i)));
     }
 
-    // Initialize the custom analyzer class with custom analyzer args
-    Class<?> luceneAnalyzerClass = Class.forName(luceneAnalyzerClassName);
-    if (!Analyzer.class.isAssignableFrom(luceneAnalyzerClass)) {
+    Class<? extends Analyzer> luceneAnalyzerClass;
+    try {
+      luceneAnalyzerClass = PinotReflectionUtils.loadClassWithoutInitializing(luceneAnalyzerClassName, Analyzer.class,
+          TextIndexUtils.class.getClassLoader());
+    } catch (ClassCastException e) {
       String exceptionMessage = "Custom analyzer must be a child of " + Analyzer.class.getCanonicalName();
       LOGGER.error(exceptionMessage);
-      throw new ReflectiveOperationException(exceptionMessage);
+      throw new ReflectiveOperationException(exceptionMessage, e);
     }
 
-    // Return a new instance of custom lucene analyzer class
-    return (Analyzer) luceneAnalyzerClass.getConstructor(argClasses.toArray(new Class<?>[0]))
+    return luceneAnalyzerClass.getConstructor(argClasses.toArray(new Class<?>[0]))
         .newInstance(argValues.toArray(new Object[0]));
   }
 
@@ -399,38 +404,31 @@ public class TextIndexUtils {
     return v2;
   }
 
-  /// Parse the Java value type specified in the type string
-  /// @param valueTypeString FQCN of the value type class or the name of the primitive value type
-  /// @return Class object of the value type
+  /// Resolves the supported analyzer constructor argument type names.
+  /// @param valueTypeString Fully qualified class name for String or a boxed primitive, or a primitive's TYPE name
   /// @throws ClassNotFoundException when the value type is not supported
   public static Class<?> parseSupportedTypes(String valueTypeString)
       throws ClassNotFoundException {
-    try {
-      // Support both primitive types + class
-      switch (valueTypeString) {
-        case "java.lang.Byte.TYPE":
-          return Byte.TYPE;
-        case "java.lang.Short.TYPE":
-          return Short.TYPE;
-        case "java.lang.Integer.TYPE":
-          return Integer.TYPE;
-        case "java.lang.Long.TYPE":
-          return Long.TYPE;
-        case "java.lang.Float.TYPE":
-          return Float.TYPE;
-        case "java.lang.Double.TYPE":
-          return Double.TYPE;
-        case "java.lang.Boolean.TYPE":
-          return Boolean.TYPE;
-        case "java.lang.Character.TYPE":
-          return Character.TYPE;
-        default:
-          return Class.forName(valueTypeString);
-      }
-    } catch (ClassNotFoundException ex) {
-      LOGGER.error("Analyzer argument class type not found: " + valueTypeString);
-      throw ex;
-    }
+    return switch (valueTypeString) {
+      case "java.lang.String" -> String.class;
+      case "java.lang.Byte" -> Byte.class;
+      case "java.lang.Short" -> Short.class;
+      case "java.lang.Integer" -> Integer.class;
+      case "java.lang.Long" -> Long.class;
+      case "java.lang.Float" -> Float.class;
+      case "java.lang.Double" -> Double.class;
+      case "java.lang.Boolean" -> Boolean.class;
+      case "java.lang.Character" -> Character.class;
+      case "java.lang.Byte.TYPE" -> byte.class;
+      case "java.lang.Short.TYPE" -> short.class;
+      case "java.lang.Integer.TYPE" -> int.class;
+      case "java.lang.Long.TYPE" -> long.class;
+      case "java.lang.Float.TYPE" -> float.class;
+      case "java.lang.Double.TYPE" -> double.class;
+      case "java.lang.Boolean.TYPE" -> boolean.class;
+      case "java.lang.Character.TYPE" -> char.class;
+      default -> throw new ClassNotFoundException("Unsupported analyzer argument type: " + valueTypeString);
+    };
   }
 
   /// Attempt to coerce string into supported value type
@@ -503,7 +501,12 @@ public class TextIndexUtils {
       String queryParserClassName)
       throws ReflectiveOperationException {
     // Fail-fast if the query parser is specified class is not QueryParseBase class
-    final Class<?> queryParserClass = Class.forName(queryParserClassName);
+    Class<?> queryParserClass = Class.forName(queryParserClassName, false, TextIndexUtils.class.getClassLoader());
+    if (queryParserClass == QueryParser.class) {
+      queryParserClass = BoundedRegexpQueryParser.class;
+    } else if (queryParserClass == ComplexPhraseQueryParser.class) {
+      queryParserClass = BoundedRegexpQueryParser.ComplexPhrase.class;
+    }
     if (!QueryParserBase.class.isAssignableFrom(queryParserClass)) {
       throw new ReflectiveOperationException(
           "The specified lucene query parser class " + queryParserClassName + " is not assignable from "

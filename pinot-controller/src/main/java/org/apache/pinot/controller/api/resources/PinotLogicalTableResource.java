@@ -28,8 +28,10 @@ import io.swagger.annotations.ApiResponses;
 import io.swagger.annotations.Authorization;
 import io.swagger.annotations.SecurityDefinition;
 import io.swagger.annotations.SwaggerDefinition;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import javax.inject.Inject;
 import javax.ws.rs.Consumes;
 import javax.ws.rs.DELETE;
@@ -43,6 +45,7 @@ import javax.ws.rs.core.Context;
 import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.MediaType;
 import javax.ws.rs.core.Response;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pinot.common.exception.TableNotFoundException;
 import org.apache.pinot.common.utils.DatabaseUtils;
@@ -57,8 +60,11 @@ import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.Authorize;
 import org.apache.pinot.core.auth.ManualAuthorization;
 import org.apache.pinot.core.auth.TargetType;
+import org.apache.pinot.core.routing.timeboundary.TimeBoundaryStrategyService;
 import org.apache.pinot.spi.data.LogicalTableConfig;
+import org.apache.pinot.spi.data.TimeBoundaryConfig;
 import org.apache.pinot.spi.utils.JsonUtils;
+import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.glassfish.grizzly.http.server.Request;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -143,6 +149,7 @@ public class PinotLogicalTableResource {
         Actions.Table.CREATE_TABLE, _accessControlFactory, LOGGER);
 
     LogicalTableConfigUtils.translatePhysicalTableNamesWithDB(logicalTableConfig, httpHeaders);
+    authorizePhysicalTables(logicalTableConfig, request, httpHeaders);
     SuccessResponse successResponse = addLogicalTable(logicalTableConfig);
     return new ConfigSuccessResponse(successResponse.getStatus(), logicalTableConfigAndUnrecognizedProps.getRight());
   }
@@ -162,7 +169,7 @@ public class PinotLogicalTableResource {
   })
   public SuccessResponse updateLogicalTable(
       @ApiParam(value = "Name of the logical table", required = true) @PathParam("tableName") String tableName,
-      @Context HttpHeaders headers, String logicalTableJsonString) {
+      @Context HttpHeaders headers, @Context Request request, String logicalTableJsonString) {
     Pair<LogicalTableConfig, Map<String, Object>> logicalTableConfigAndUnrecognizedProps =
         getLogicalAndUnrecognizedPropertiesFromJson(logicalTableJsonString);
     LogicalTableConfig logicalTableConfig = logicalTableConfigAndUnrecognizedProps.getLeft();
@@ -173,6 +180,7 @@ public class PinotLogicalTableResource {
     tableName = DatabaseUtils.translateTableName(tableName, headers);
     logicalTableConfig.setTableName(tableName);
     LogicalTableConfigUtils.translatePhysicalTableNamesWithDB(logicalTableConfig, headers);
+    authorizePhysicalTables(logicalTableConfig, request, headers);
     SuccessResponse successResponse = updateLogicalTable(logicalTableConfig);
     return new ConfigSuccessResponse(successResponse.getStatus(), logicalTableConfigAndUnrecognizedProps.getRight());
   }
@@ -196,6 +204,33 @@ public class PinotLogicalTableResource {
     } else {
       throw new ControllerApplicationException(LOGGER, "Failed to delete logical table",
           Response.Status.INTERNAL_SERVER_ERROR);
+    }
+  }
+
+  private void authorizePhysicalTables(LogicalTableConfig logicalTableConfig, Request request, HttpHeaders headers) {
+    // Adding a physical table to a logical table prevents deletion of that physical table while it is referenced.
+    Set<String> physicalTableNames = new LinkedHashSet<>(logicalTableConfig.getPhysicalTableConfigMap().keySet());
+    TimeBoundaryConfig boundary = logicalTableConfig.getTimeBoundaryConfig();
+    // The config validator rejects missing strategy names before persisting the mapping.
+    if (boundary != null && StringUtils.isNotEmpty(boundary.getBoundaryStrategy())) {
+      try {
+        List<?> boundaryTables = TimeBoundaryStrategyService.getInstance()
+            .getTimeBoundaryStrategy(boundary.getBoundaryStrategy()).getTimeBoundaryTableNames(logicalTableConfig);
+        Preconditions.checkArgument(boundaryTables != null, "Time boundary source tables must be a list");
+        for (Object boundaryTable : boundaryTables) {
+          if (!(boundaryTable instanceof String tableName)) {
+            throw new IllegalArgumentException("Time boundary source tables must be non-null strings");
+          }
+          physicalTableNames.add(tableName);
+        }
+      } catch (IllegalArgumentException | ClassCastException e) {
+        throw new ControllerApplicationException(LOGGER, "Invalid time boundary configuration",
+            Response.Status.BAD_REQUEST, e);
+      }
+    }
+    for (String physicalTableName : physicalTableNames) {
+      ResourceUtils.checkPermissionAndAccess(TableNameBuilder.extractRawTableName(physicalTableName), request, headers,
+          AccessType.UPDATE, Actions.Table.UPDATE_TABLE_CONFIG, _accessControlFactory, LOGGER);
     }
   }
 

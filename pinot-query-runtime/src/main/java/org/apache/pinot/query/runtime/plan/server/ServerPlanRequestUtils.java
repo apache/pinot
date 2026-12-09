@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.query.runtime.plan.server;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -43,10 +44,12 @@ import org.apache.pinot.core.data.manager.LogicalTableContext;
 import org.apache.pinot.core.query.executor.QueryExecutor;
 import org.apache.pinot.core.query.optimizer.QueryOptimizer;
 import org.apache.pinot.core.query.request.ServerQueryRequest;
+import org.apache.pinot.core.routing.SegmentsToQuery;
 import org.apache.pinot.core.routing.timeboundary.TimeBoundaryInfo;
 import org.apache.pinot.query.planner.plannode.PlanNode;
 import org.apache.pinot.query.routing.StageMetadata;
 import org.apache.pinot.query.routing.StagePlan;
+import org.apache.pinot.query.routing.WorkerMetadata;
 import org.apache.pinot.query.runtime.operator.MultiStageOperator;
 import org.apache.pinot.query.runtime.operator.OpChain;
 import org.apache.pinot.query.runtime.plan.OpChainConverterDispatcher;
@@ -57,6 +60,7 @@ import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.utils.ByteArray;
 import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.sql.FilterKind;
 import org.apache.pinot.sql.parsers.rewriter.NonAggregationGroupByToDistinctQueryRewriter;
@@ -153,18 +157,18 @@ public class ServerPlanRequestUtils {
       PinotQuery pinotQuery, InstanceDataManager instanceDataManager) {
     StageMetadata stageMetadata = executionContext.getStageMetadata();
     String rawTableName = TableNameBuilder.extractRawTableName(stageMetadata.getTableName());
-    Map<String, List<String>> tableSegmentsMap = executionContext.getWorkerMetadata().getTableSegmentsMap();
+    Map<String, SegmentsToQuery> tableSegmentsMap = executionContext.getWorkerMetadata().getTableSegmentsMap();
     assert tableSegmentsMap != null;
     TimeBoundaryInfo timeBoundary = stageMetadata.getTimeBoundary();
     int numRequests = tableSegmentsMap.size();
     if (numRequests == 1) {
-      Map.Entry<String, List<String>> entry = tableSegmentsMap.entrySet().iterator().next();
+      Map.Entry<String, SegmentsToQuery> entry = tableSegmentsMap.entrySet().iterator().next();
       return List.of(compileInstanceRequest(executionContext, pinotQuery, timeBoundary,
           TableType.valueOf(entry.getKey()), rawTableName, entry.getValue(), instanceDataManager));
     } else {
       assert numRequests == 2;
-      List<String> offlineSegments = tableSegmentsMap.get(TableType.OFFLINE.name());
-      List<String> realtimeSegments = tableSegmentsMap.get(TableType.REALTIME.name());
+      SegmentsToQuery offlineSegments = tableSegmentsMap.get(TableType.OFFLINE.name());
+      SegmentsToQuery realtimeSegments = tableSegmentsMap.get(TableType.REALTIME.name());
       assert offlineSegments != null && realtimeSegments != null;
       // NOTE: Make a deep copy of PinotQuery for OFFLINE request.
       return List.of(
@@ -181,24 +185,36 @@ public class ServerPlanRequestUtils {
   /// only when the worker has a segment the server must have. Otherwise the request is built without the schema of
   /// the table, and the leaf query executor answers it with an empty result.
   private static InstanceRequest compileInstanceRequest(OpChainExecutionContext executionContext, PinotQuery pinotQuery,
-      @Nullable TimeBoundaryInfo timeBoundaryInfo, TableType tableType, String rawTableName, List<String> segments,
-      InstanceDataManager instanceDataManager) {
+      @Nullable TimeBoundaryInfo timeBoundaryInfo, TableType tableType, String rawTableName,
+      SegmentsToQuery segmentsToQuery, InstanceDataManager instanceDataManager) {
     String tableNameWithType = TableNameBuilder.forType(tableType).tableNameWithType(rawTableName);
     TableDataManager tableDataManager = instanceDataManager.getTableDataManager(tableNameWithType);
-    Preconditions.checkState(tableDataManager != null || segments.isEmpty(),
+    Preconditions.checkState(tableDataManager != null || segmentsToQuery.getSegments().isEmpty(),
         "Failed to find data manager for table: %s", tableNameWithType);
     Schema schema = tableDataManager != null ? tableDataManager.getCachedTableConfigAndSchema().getRight() : null;
     return compileInstanceRequest(executionContext, pinotQuery, timeBoundaryInfo, tableType, tableNameWithType, schema,
-        segments, null);
+        segmentsToQuery, null);
+  }
+
+  @VisibleForTesting
+  static long localLeafRequestId(long base, int workerId, List<WorkerMetadata> localWorkers) {
+    if (localWorkers.size() > 1 && localWorkers.size() <= 16) {
+      for (int ordinal = 0; ordinal < localWorkers.size(); ordinal++) {
+        if (localWorkers.get(ordinal).getWorkerId() == workerId) {
+          return base + ((long) ordinal << 1);
+        }
+      }
+    }
+    return base;
   }
 
   /// Converts [PinotQuery] into an [InstanceRequest]. The schema is `null` when the table is not set up on the server.
   private static InstanceRequest compileInstanceRequest(OpChainExecutionContext executionContext, PinotQuery pinotQuery,
       @Nullable TimeBoundaryInfo timeBoundaryInfo, TableType tableType, String tableNameWithType,
-      @Nullable Schema schema, @Nullable List<String> segmentList,
+      @Nullable Schema schema, @Nullable SegmentsToQuery segmentsToQuery,
       @Nullable List<TableSegmentsInfo> tableRouteInfoList) {
-    Preconditions.checkArgument(segmentList == null || tableRouteInfoList == null,
-        "Either segmentList OR tableRouteInfoList should be set");
+    Preconditions.checkArgument(segmentsToQuery == null || tableRouteInfoList == null,
+        "Either segmentsToQuery OR tableRouteInfoList should be set");
 
     // 1. Modify the PinotQuery
     pinotQuery.getDataSource().setTableName(tableNameWithType);
@@ -226,24 +242,47 @@ public class ServerPlanRequestUtils {
     // TODO: Revisit if this is still necessary
     long requestId = (executionContext.getRequestId() << 16) + ((long) executionContext.getStageId() << 8) + (
         tableType == TableType.REALTIME ? 1 : 0);
+    // The dispatcher sends only this server's workers. Give concurrently assigned local leaves
+    // separate SSE request IDs for tracing/accounting; bit zero still identifies the table type.
+    String workers = executionContext.getOpChainMetadata().get(QueryOptionKey.LEAF_STAGE_WORKERS_PER_SERVER);
+    if (workers != null && !workers.equals("1")) {
+      requestId = localLeafRequestId(requestId, executionContext.getWorkerId(),
+          executionContext.getStageMetadata().getWorkerMetadataList());
+    }
     instanceRequest.setRequestId(requestId);
     instanceRequest.setCid(executionContext.getCid());
     instanceRequest.setBrokerId(executionContext.getBrokerId());
     instanceRequest.setEnableTrace(executionContext.isTraceEnabled());
     /*
-     * If segmentList is not null, it means that the query is for a single table and we can directly set the segments.
-     * If segmentList is null, it means that the query is for a logical table and we need to set TableSegmentInfoList
+     * If segmentsToQuery is not null, it means that the query is for a single table and we can directly set the
+     * segments. If segmentsToQuery is null, it means that the query is for a logical table and we need to set
+     * TableSegmentInfoList
      *
-     * Either one of segmentList or tableRouteInfoList has to be set, but not both.
+     * Either one of segmentsToQuery or tableRouteInfoList has to be set, but not both.
      */
-    if (segmentList != null) {
-      instanceRequest.setSearchSegments(segmentList);
+    if (segmentsToQuery != null) {
+      instanceRequest.setSearchSegments(segmentsToQuery.getSegments());
+      List<String> optionalSegments = copyOptionalSegments(segmentsToQuery);
+      if (optionalSegments != null) {
+        instanceRequest.setOptionalSegments(optionalSegments);
+      }
     } else {
       instanceRequest.setTableSegmentsInfoList(tableRouteInfoList);
     }
     instanceRequest.setQuery(brokerRequest);
 
     return instanceRequest;
+  }
+
+  /// Returns a copy of the optional segments to set on a request, or `null` when there is none, in which case the
+  /// request leaves them unset, the same as on the single-stage engine.
+  ///
+  /// A copy because the query executor appends to the list of the request (the newly added segments of an upsert
+  /// table), while the given one belongs to the worker metadata, which more than one request can be built from.
+  @Nullable
+  private static List<String> copyOptionalSegments(SegmentsToQuery segmentsToQuery) {
+    List<String> optionalSegments = segmentsToQuery.getOptionalSegments();
+    return !optionalSegments.isEmpty() ? new ArrayList<>(optionalSegments) : null;
   }
 
   /// Helper method to update query options.
@@ -286,14 +325,14 @@ public class ServerPlanRequestUtils {
     List<Expression> expressions = new ArrayList<>();
     for (int i = 0; i < leftKeys.size(); i++) {
       Expression leftExpr = pinotQuery.getSelectList().get(leftKeys.get(i));
-      if (dataContainer.isEmpty()) {
+      List<Expression> inOperands = computeInOperands(dataContainer, dataSchema, rightKeys.get(i));
+      if (inOperands.isEmpty()) {
         // put a constant false expression
         expressions.add(RequestUtils.getLiteralExpression(false));
       } else {
-        int rightIdx = rightKeys.get(i);
-        List<Expression> operands = new ArrayList<>(dataContainer.size() + 1);
+        List<Expression> operands = new ArrayList<>(inOperands.size() + 1);
         operands.add(leftExpr);
-        operands.addAll(computeInOperands(dataContainer, dataSchema, rightIdx));
+        operands.addAll(inOperands);
         expressions.add(RequestUtils.getFunctionExpression(FilterKind.IN.name(), operands));
       }
     }
@@ -309,15 +348,26 @@ public class ServerPlanRequestUtils {
   }
 
   private static List<Expression> computeInOperands(List<Object[]> dataContainer, DataSchema dataSchema, int colIdx) {
-    final DataSchema.ColumnDataType columnDataType = dataSchema.getColumnDataType(colIdx);
-    final FieldSpec.DataType storedType = columnDataType.getStoredType().toDataType();
-    final int numRows = dataContainer.size();
-    List<Expression> expressions = new ArrayList<>();
+    // A null key never matches in the semi join, so it is left out of the IN list
+    List<Object> values = new ArrayList<>(dataContainer.size());
+    for (Object[] row : dataContainer) {
+      Object value = row[colIdx];
+      if (value != null) {
+        values.add(value);
+      }
+    }
+    int numRows = values.size();
+    if (numRows == 0) {
+      return List.of();
+    }
+    DataSchema.ColumnDataType columnDataType = dataSchema.getColumnDataType(colIdx);
+    FieldSpec.DataType storedType = columnDataType.getStoredType().toDataType();
+    List<Expression> expressions = new ArrayList<>(numRows);
     switch (storedType) {
       case INT:
         int[] arrInt = new int[numRows];
         for (int rowIdx = 0; rowIdx < numRows; rowIdx++) {
-          arrInt[rowIdx] = (int) dataContainer.get(rowIdx)[colIdx];
+          arrInt[rowIdx] = (int) values.get(rowIdx);
         }
         Arrays.sort(arrInt);
         for (int rowIdx = 0; rowIdx < numRows; rowIdx++) {
@@ -327,7 +377,7 @@ public class ServerPlanRequestUtils {
       case LONG:
         long[] arrLong = new long[numRows];
         for (int rowIdx = 0; rowIdx < numRows; rowIdx++) {
-          arrLong[rowIdx] = (long) dataContainer.get(rowIdx)[colIdx];
+          arrLong[rowIdx] = (long) values.get(rowIdx);
         }
         Arrays.sort(arrLong);
         for (int rowIdx = 0; rowIdx < numRows; rowIdx++) {
@@ -337,7 +387,7 @@ public class ServerPlanRequestUtils {
       case FLOAT:
         float[] arrFloat = new float[numRows];
         for (int rowIdx = 0; rowIdx < numRows; rowIdx++) {
-          arrFloat[rowIdx] = (float) dataContainer.get(rowIdx)[colIdx];
+          arrFloat[rowIdx] = (float) values.get(rowIdx);
         }
         Arrays.sort(arrFloat);
         for (int rowIdx = 0; rowIdx < numRows; rowIdx++) {
@@ -347,7 +397,7 @@ public class ServerPlanRequestUtils {
       case DOUBLE:
         double[] arrDouble = new double[numRows];
         for (int rowIdx = 0; rowIdx < numRows; rowIdx++) {
-          arrDouble[rowIdx] = (double) dataContainer.get(rowIdx)[colIdx];
+          arrDouble[rowIdx] = (double) values.get(rowIdx);
         }
         Arrays.sort(arrDouble);
         for (int rowIdx = 0; rowIdx < numRows; rowIdx++) {
@@ -357,7 +407,7 @@ public class ServerPlanRequestUtils {
       case STRING:
         String[] arrString = new String[numRows];
         for (int rowIdx = 0; rowIdx < numRows; rowIdx++) {
-          arrString[rowIdx] = (String) dataContainer.get(rowIdx)[colIdx];
+          arrString[rowIdx] = (String) values.get(rowIdx);
         }
         Arrays.sort(arrString);
         for (int rowIdx = 0; rowIdx < numRows; rowIdx++) {
@@ -367,7 +417,7 @@ public class ServerPlanRequestUtils {
       case BIG_DECIMAL:
         BigDecimal[] arrBigDecimal = new BigDecimal[numRows];
         for (int rowIdx = 0; rowIdx < numRows; rowIdx++) {
-          arrBigDecimal[rowIdx] = (BigDecimal) dataContainer.get(rowIdx)[colIdx];
+          arrBigDecimal[rowIdx] = (BigDecimal) values.get(rowIdx);
         }
         Arrays.sort(arrBigDecimal);
         for (int rowIdx = 0; rowIdx < numRows; rowIdx++) {
@@ -377,7 +427,7 @@ public class ServerPlanRequestUtils {
       case BYTES:
         ByteArray[] arrBytes = new ByteArray[numRows];
         for (int rowIdx = 0; rowIdx < numRows; rowIdx++) {
-          arrBytes[rowIdx] = (ByteArray) dataContainer.get(rowIdx)[colIdx];
+          arrBytes[rowIdx] = (ByteArray) values.get(rowIdx);
         }
         Arrays.sort(arrBytes);
         for (int rowIdx = 0; rowIdx < numRows; rowIdx++) {
@@ -399,18 +449,23 @@ public class ServerPlanRequestUtils {
         String.format("LogicalTableContext not found for logical table name: %s, query context id: %s",
             logicalTableName, executionContext.getCid()));
 
-    Map<String, List<String>> logicalTableSegmentsMap =
+    Map<String, SegmentsToQuery> logicalTableSegmentsMap =
         executionContext.getWorkerMetadata().getLogicalTableSegmentsMap();
     List<TableSegmentsInfo> offlineTableRouteInfoList = new ArrayList<>();
     List<TableSegmentsInfo> realtimeTableRouteInfoList = new ArrayList<>();
 
     Preconditions.checkNotNull(logicalTableSegmentsMap);
-    for (Map.Entry<String, List<String>> entry : logicalTableSegmentsMap.entrySet()) {
+    for (Map.Entry<String, SegmentsToQuery> entry : logicalTableSegmentsMap.entrySet()) {
       String physicalTableName = entry.getKey();
+      SegmentsToQuery segmentsToQuery = entry.getValue();
       TableType tableType = TableNameBuilder.getTableTypeFromTableName(physicalTableName);
       TableSegmentsInfo tableSegmentsInfo = new TableSegmentsInfo();
       tableSegmentsInfo.setTableName(physicalTableName);
-      tableSegmentsInfo.setSegments(entry.getValue());
+      tableSegmentsInfo.setSegments(segmentsToQuery.getSegments());
+      List<String> optionalSegments = copyOptionalSegments(segmentsToQuery);
+      if (optionalSegments != null) {
+        tableSegmentsInfo.setOptionalSegments(optionalSegments);
+      }
       if (tableType == TableType.REALTIME) {
         realtimeTableRouteInfoList.add(tableSegmentsInfo);
       } else {

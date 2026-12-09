@@ -24,6 +24,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import javax.ws.rs.WebApplicationException;
@@ -116,14 +117,19 @@ public class MultiStageIdSetSubqueryTest {
   @Test
   public void testSubqueryInheritsTheOptionsAndTheTimeLeft()
       throws Exception {
-    String subquery = "SET numGroupsLimit = 8; " + SUBQUERY;
-    _subqueryResponses.put(subquery, idSetResponse(ID_SET));
+    String subquery = "SET numGroupsLimit = 8; SET getCursor = false; " + SUBQUERY;
+    BrokerResponse subqueryResponse = idSetResponse(ID_SET);
+    subqueryResponse.setTablesQueried(Set.of("b"));
+    _subqueryResponses.put(subquery, subqueryResponse);
     String sql = "SET timeoutMs = 60000; SET clientQueryId = 'myQuery'; SET dropResults = true; "
-        + "SET numGroupsLimit = 7; SET maxRowsInJoin = 9; "
+        + "SET numGroupsLimit = 7; SET maxRowsInJoin = 9; SET getCursor = true; "
         + "SELECT COUNT(*) FROM a WHERE IN_SUBQUERY(col1, '" + subquery + "') = 1";
     SqlNodeAndOptions sqlNodeAndOptions = RequestUtils.parseQuery(sql);
     long startTimeMs = System.currentTimeMillis();
-    handleRequest(newHandler(new AllowAllAccessControlFactory()), sql, sqlNodeAndOptions);
+    handleRequest(newHandler(new AllowAllAccessControlFactory(), subqueryContext -> {
+      subqueryContext.addCursorSubqueryTables(Set.of("nested"));
+      subqueryContext.addAuthorizedLookupTables(Set.of("dimension_OFFLINE"));
+    }), sql, sqlNodeAndOptions);
 
     Request request = getSubqueryRequest();
     assertNotEquals(request._requestId, REQUEST_ID);
@@ -137,6 +143,7 @@ public class MultiStageIdSetSubqueryTest {
     // The options set in the subquery override those of the query
     assertEquals(options.get(QueryOptionKey.NUM_GROUPS_LIMIT), "8");
     assertEquals(options.get(QueryOptionKey.MAX_ROWS_IN_JOIN), "9");
+    assertEquals(options.get(QueryOptionKey.GET_CURSOR), "true");
     // The client query id lets the client cancel the subquery, which fails the query
     assertEquals(options.get(QueryOptionKey.CLIENT_QUERY_ID), "myQuery");
     assertFalse(options.containsKey(QueryOptionKey.DROP_RESULTS));
@@ -153,6 +160,10 @@ public class MultiStageIdSetSubqueryTest {
     // The subquery is reported to the query event listener like any other query
     assertEquals(_completedRequests.size(), 1);
     assertSame(_completedRequests.get(0), request._requestContext);
+
+    RequestContext outerContext = _requests.get(0)._requestContext;
+    assertEquals(outerContext.getCursorSubqueryTables(), Set.of("b", "nested"));
+    assertEquals(outerContext.getAuthorizedLookupTables(), Set.of("dimension_OFFLINE"));
   }
 
   @Test
@@ -409,6 +420,13 @@ public class MultiStageIdSetSubqueryTest {
 
   private MultiStageBrokerRequestHandler newHandler(AccessControlFactory accessControlFactory)
       throws IOException {
+    return newHandler(accessControlFactory, context -> {
+    });
+  }
+
+  private MultiStageBrokerRequestHandler newHandler(AccessControlFactory accessControlFactory,
+      Consumer<RequestContext> populateSubqueryContext)
+      throws IOException {
     int port1 = NetUtils.findOpenPort();
     int port2 = NetUtils.findOpenPort();
     MockRoutingManagerFactory factory = new MockRoutingManagerFactory(port1, port2);
@@ -452,10 +470,12 @@ public class MultiStageIdSetSubqueryTest {
           throw error;
         }
         BrokerResponse response = _subqueryResponses.get(query);
-        return response != null
-            ? response
-            : super.handleRequestThrowing(requestId, query, sqlNodeAndOptions, requesterIdentity, requestContext,
-                httpHeaders);
+        if (response != null) {
+          populateSubqueryContext.accept(requestContext);
+          return response;
+        }
+        return super.handleRequestThrowing(requestId, query, sqlNodeAndOptions, requesterIdentity, requestContext,
+            httpHeaders);
       }
 
       @Override
