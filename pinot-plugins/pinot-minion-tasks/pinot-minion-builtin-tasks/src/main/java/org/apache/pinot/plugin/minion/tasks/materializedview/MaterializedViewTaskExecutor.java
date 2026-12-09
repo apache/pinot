@@ -230,7 +230,7 @@ public class MaterializedViewTaskExecutor extends BaseTaskExecutor {
       int segIdx = 0;
 
       try (MaterializedViewQueryExecutor.QueryHandle queryHandle =
-          _queryExecutor.executeQuery(definedSQL, authHeaders)) {
+          _queryExecutor.executeQuery(definedSQL, authHeaders, tableName)) {
         DataSchema dataSchema = queryHandle.getDataSchema();
         FieldSpec[] fieldSpecs = resolveOutputFieldSpecs(dataSchema, schema);
         Iterator<Object[]> rowIterator = queryHandle.rows();

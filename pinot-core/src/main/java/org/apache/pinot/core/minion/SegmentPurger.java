@@ -23,6 +23,7 @@ import com.google.common.base.Preconditions;
 import java.io.File;
 import java.io.IOException;
 import java.util.Set;
+import java.util.function.Supplier;
 import javax.annotation.Nullable;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
@@ -30,7 +31,9 @@ import org.apache.pinot.segment.local.segment.readers.PinotSegmentRecordReader;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorCustomConfigs;
 import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
+import org.apache.pinot.segment.spi.utils.SegmentMetadataUtils;
 import org.apache.pinot.spi.config.instance.InstanceType;
+import org.apache.pinot.spi.config.table.SegmentZKPropsConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.GenericRow;
@@ -53,6 +56,7 @@ public class SegmentPurger {
   private final RecordPurger _recordPurger;
   private final RecordModifier _recordModifier;
   private final SegmentGeneratorCustomConfigs _segmentGeneratorCustomConfigs;
+  private final Supplier<SegmentZKPropsConfig> _streamOffsetsSupplier;
   private SegmentGeneratorConfig _segmentGeneratorConfig;
   private int _numRecordsPurged;
   private int _numRecordsModified;
@@ -60,6 +64,21 @@ public class SegmentPurger {
   public SegmentPurger(File indexDir, File workingDir, TableConfig tableConfig, Schema schema,
       @Nullable RecordPurger recordPurger, @Nullable RecordModifier recordModifier,
       @Nullable SegmentGeneratorCustomConfigs segmentGeneratorCustomConfigs) {
+    this(indexDir, workingDir, tableConfig, schema, recordPurger, recordModifier, segmentGeneratorCustomConfigs, null);
+  }
+
+  /// Creates a purger that can be given the stream offsets to keep in the purged segment.
+  ///
+  /// @param streamOffsetsSupplier Supplies the stream start/end offsets to keep in the purged segment, which are
+  ///                              preferred over the ones recorded in the original segment. `null` if there are
+  ///                              none, in which case the ones recorded in the original segment are kept, same as
+  ///                              when it supplies `null` or only one of the offsets. It is only asked when a
+  ///                              segment is rebuilt under the same name, so that an expensive lookup is not paid
+  ///                              for a segment that is left as is.
+  public SegmentPurger(File indexDir, File workingDir, TableConfig tableConfig, Schema schema,
+      @Nullable RecordPurger recordPurger, @Nullable RecordModifier recordModifier,
+      @Nullable SegmentGeneratorCustomConfigs segmentGeneratorCustomConfigs,
+      @Nullable Supplier<SegmentZKPropsConfig> streamOffsetsSupplier) {
     Preconditions.checkArgument(recordPurger != null || recordModifier != null,
         "At least one of record purger and modifier should be non-null");
     _indexDir = indexDir;
@@ -69,6 +88,7 @@ public class SegmentPurger {
     _recordPurger = recordPurger;
     _recordModifier = recordModifier;
     _segmentGeneratorCustomConfigs = segmentGeneratorCustomConfigs;
+    _streamOffsetsSupplier = streamOffsetsSupplier;
   }
 
   public File purgeSegment()
@@ -103,6 +123,22 @@ public class SegmentPurger {
         _segmentGeneratorConfig.setStartTime(Long.toString(segmentMetadata.getStartTime()));
         _segmentGeneratorConfig.setEndTime(Long.toString(segmentMetadata.getEndTime()));
         _segmentGeneratorConfig.setSegmentTimeUnit(segmentMetadata.getTimeUnit());
+      }
+
+      // The stream start/end offsets are not derived from the data, so they are lost unless carried over to the
+      // rebuilt segment. Keep them when the segment name is kept, so that the rebuilt segment still describes the
+      // stream range it was consumed from, which a segment with LLC segment name needs in order to be uploaded as a
+      // new segment (e.g. to another table). A renamed segment is a different segment, so it does not inherit them.
+      // The offsets supplied by the caller are preferred over the ones recorded in the original segment, and the
+      // purge fails before the purged segment is uploaded if it would change them, see
+      // SegmentMetadataUtils.resolveStreamOffsetsForRewrite().
+      if (segmentName.equals(_segmentGeneratorConfig.getSegmentName())) {
+        SegmentZKPropsConfig preferredOffsets = _streamOffsetsSupplier != null ? _streamOffsetsSupplier.get() : null;
+        SegmentZKPropsConfig streamOffsets =
+            SegmentMetadataUtils.resolveStreamOffsetsForRewrite(segmentMetadata, preferredOffsets);
+        if (streamOffsets != null) {
+          _segmentGeneratorConfig.setSegmentZKPropsConfig(streamOffsets);
+        }
       }
 
       SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();

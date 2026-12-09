@@ -36,11 +36,13 @@ import org.apache.pinot.materializedview.metadata.MaterializedViewRuntimeMetadat
 import org.apache.pinot.materializedview.metadata.PartitionFingerprint;
 import org.apache.pinot.materializedview.metadata.PartitionInfo;
 import org.apache.pinot.materializedview.metadata.PartitionState;
+import org.apache.pinot.spi.config.table.QueryConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableTaskConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.utils.CommonConstants.MaterializedViewTask;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
+import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.zookeeper.data.Stat;
 import org.testng.annotations.Test;
 
@@ -64,28 +66,39 @@ public class MaterializedViewTaskSchedulerTest {
   public void testAppendTimeRangeNoWhereClause() {
     String sql = "SELECT col1, SUM(col2) FROM myTable GROUP BY col1";
     String result = MaterializedViewTaskScheduler.appendTimeRange(sql, "ts", "100", "200");
-    assertEquals(result, "SELECT col1, SUM(col2) FROM myTable WHERE ts >= 100 AND ts < 200 GROUP BY col1");
+    assertEquals(result, "SELECT col1, SUM(col2) FROM myTable WHERE \"ts\" >= 100 AND \"ts\" < 200 GROUP BY col1");
   }
 
   @Test
   public void testAppendTimeRangeWithExistingWhere() {
     String sql = "SELECT col1 FROM myTable WHERE col2 = 'foo' GROUP BY col1";
     String result = MaterializedViewTaskScheduler.appendTimeRange(sql, "ts", "100", "200");
-    assertEquals(result, "SELECT col1 FROM myTable WHERE col2 = 'foo' AND ts >= 100 AND ts < 200 GROUP BY col1");
+    assertEquals(result,
+        "SELECT col1 FROM myTable WHERE col2 = 'foo' AND \"ts\" >= 100 AND \"ts\" < 200 GROUP BY col1");
   }
 
   @Test
   public void testAppendTimeRangeWithLimit() {
     String sql = "SELECT col1 FROM myTable GROUP BY col1 LIMIT 50";
     String result = MaterializedViewTaskScheduler.appendTimeRange(sql, "ts", "100", "200");
-    assertEquals(result, "SELECT col1 FROM myTable WHERE ts >= 100 AND ts < 200 GROUP BY col1 LIMIT 50");
+    assertEquals(result, "SELECT col1 FROM myTable WHERE \"ts\" >= 100 AND \"ts\" < 200 GROUP BY col1 LIMIT 50");
   }
 
   @Test
   public void testAppendTimeRangeStripsTrailingSemicolon() {
     String sql = "SELECT col1 FROM myTable;";
     String result = MaterializedViewTaskScheduler.appendTimeRange(sql, "ts", "100", "200");
-    assertEquals(result, "SELECT col1 FROM myTable WHERE ts >= 100 AND ts < 200");
+    assertEquals(result, "SELECT col1 FROM myTable WHERE \"ts\" >= 100 AND \"ts\" < 200");
+  }
+
+  @Test
+  public void testAppendTimeRangeReservedWordTimeColumn() {
+    // `date` is a reserved word: unquoted, `date >= 20694` fails to parse.
+    String sql = "SELECT \"date\", SUM(col1) FROM myTable WHERE col2 IS NOT NULL GROUP BY \"date\"";
+    String result = MaterializedViewTaskScheduler.appendTimeRange(sql, "date", "20694", "20695");
+    assertEquals(result, "SELECT \"date\", SUM(col1) FROM myTable WHERE col2 IS NOT NULL "
+        + "AND \"date\" >= 20694 AND \"date\" < 20695 GROUP BY \"date\"");
+    assertEquals(MaterializedViewAnalyzer.tryExtractDeclaredLimit(result + " LIMIT 10"), Optional.of(10));
   }
 
   // ---------------------------------------------------------------------------
@@ -102,7 +115,7 @@ public class MaterializedViewTaskSchedulerTest {
     // filter must AND-append at the real end of the WHERE conditions.
     assertTrue(result.contains("'Acme WHERE Co'"), "literal text was modified: " + result);
     assertTrue(result.contains("'GROUP BY hack'"), "literal text was modified: " + result);
-    assertTrue(result.endsWith("AND ts >= 100 AND ts < 200"), "filter not appended at end: " + result);
+    assertTrue(result.endsWith("AND \"ts\" >= 100 AND \"ts\" < 200"), "filter not appended at end: " + result);
   }
 
   @Test
@@ -111,7 +124,7 @@ public class MaterializedViewTaskSchedulerTest {
     String sql = "SELECT col1 FROM myTable WHERE comment = 'It''s a WHERE test'";
     String result = MaterializedViewTaskScheduler.appendTimeRange(sql, "ts", "100", "200");
     assertTrue(result.contains("'It''s a WHERE test'"), "doubled-quote literal modified: " + result);
-    assertTrue(result.endsWith("AND ts >= 100 AND ts < 200"), "filter not appended at end: " + result);
+    assertTrue(result.endsWith("AND \"ts\" >= 100 AND \"ts\" < 200"), "filter not appended at end: " + result);
   }
 
   @Test
@@ -121,7 +134,7 @@ public class MaterializedViewTaskSchedulerTest {
     String result = MaterializedViewTaskScheduler.appendTimeRange(sql, "ts", "100", "200");
     assertTrue(result.startsWith("SELECT \"WHERE\" FROM myTable"),
         "quoted identifier was modified: " + result);
-    assertTrue(result.contains("WHERE ts >= 100"), "WHERE clause should be inserted: " + result);
+    assertTrue(result.contains("WHERE \"ts\" >= 100"), "WHERE clause should be inserted: " + result);
   }
 
   // Line-comment handling intentionally not exhaustively tested:
@@ -139,7 +152,7 @@ public class MaterializedViewTaskSchedulerTest {
     // boundary-aware scanner requires whitespace/punctuation on both sides.
     String sql = "SELECT WHERETO, GROUPING_SET FROM myTable";
     String result = MaterializedViewTaskScheduler.appendTimeRange(sql, "ts", "100", "200");
-    assertEquals(result, "SELECT WHERETO, GROUPING_SET FROM myTable WHERE ts >= 100 AND ts < 200");
+    assertEquals(result, "SELECT WHERETO, GROUPING_SET FROM myTable WHERE \"ts\" >= 100 AND \"ts\" < 200");
   }
 
   @Test
@@ -147,7 +160,7 @@ public class MaterializedViewTaskSchedulerTest {
     String sql = "SELECT col FROM myTable /* WHERE x AND GROUP BY y */ GROUP BY col";
     String result = MaterializedViewTaskScheduler.appendTimeRange(sql, "ts", "100", "200");
     assertTrue(result.contains("/* WHERE x AND GROUP BY y */"), "block comment modified: " + result);
-    assertTrue(result.contains("WHERE ts >= 100 AND ts < 200 GROUP BY col"),
+    assertTrue(result.contains("WHERE \"ts\" >= 100 AND \"ts\" < 200 GROUP BY col"),
         "filter not inserted before real GROUP BY: " + result);
   }
 
@@ -354,7 +367,7 @@ public class MaterializedViewTaskSchedulerTest {
   // ---------------------------------------------------------------------------
 
   @Test
-  public void testStaleDeletedSourceGeneratesDeleteTaskCarryingSourceTable() {
+  public void testSourcePolicySkipsAndResumesPendingRefresh() {
     String sourceTable = "orders";
     String sourceTableOffline = "orders_OFFLINE";
     String mvTableOffline = "mv_OFFLINE";
@@ -364,9 +377,9 @@ public class MaterializedViewTaskSchedulerTest {
     MaterializedViewTaskGeneratorContext context = mock(MaterializedViewTaskGeneratorContext.class);
     when(context.getPropertyStore()).thenReturn(store);
     when(context.getVipUrl()).thenReturn("http://controller:9000");
-    // Source table resolves as OFFLINE.
-    when(context.getTableConfig(sourceTableOffline)).thenReturn(
-        new TableConfigBuilder(TableType.OFFLINE).setTableName(sourceTable).build());
+    TableConfig sourceConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(sourceTable).build();
+    when(context.tableExists(sourceTableOffline)).thenReturn(true);
+    when(context.getTableConfig(sourceTableOffline)).thenReturn(sourceConfig);
     // Source has zero overlapping segments => scheduler picks DELETE for the STALE bucket.
     when(context.getSegmentsZKMetadata(sourceTableOffline)).thenReturn(List.of());
     // No in-flight tasks (forRunningTasks is a no-op mock, so all per-mode counts stay 0).
@@ -387,8 +400,19 @@ public class MaterializedViewTaskSchedulerTest {
     TableConfig mvConfig = new TableConfigBuilder(TableType.OFFLINE)
         .setTableName("mv").setIsMaterializedView(true).setTaskConfig(taskConfig).build();
 
-    List<PinotTaskConfig> tasks =
-        new MaterializedViewTaskScheduler(context).generateTasks(List.of(mvConfig));
+    MaterializedViewTaskScheduler scheduler = new MaterializedViewTaskScheduler(context);
+    String sourceRealtime = TableNameBuilder.REALTIME.tableNameWithType(sourceTable);
+    when(context.tableExists(sourceRealtime)).thenReturn(true);
+    assertTrue(scheduler.generateTasks(List.of(mvConfig)).isEmpty());
+
+    when(context.tableExists(sourceRealtime)).thenReturn(false);
+    sourceConfig.setQueryConfig(new QueryConfig(null, null, null,
+        Map.of("city", "lookup('dimensions', 'label', 'key', city)"), null, null));
+    assertTrue(scheduler.generateTasks(List.of(mvConfig)).isEmpty());
+    verify(context, never()).getSegmentsZKMetadata(anyString());
+
+    sourceConfig.setQueryConfig(null);
+    List<PinotTaskConfig> tasks = scheduler.generateTasks(List.of(mvConfig));
 
     assertEquals(tasks.size(), 1, "expected exactly one DELETE task");
     Map<String, String> configs = tasks.get(0).getConfigs();
@@ -420,6 +444,7 @@ public class MaterializedViewTaskSchedulerTest {
     MaterializedViewTaskGeneratorContext context = mock(MaterializedViewTaskGeneratorContext.class);
     when(context.getPropertyStore()).thenReturn(store);
     when(context.getVipUrl()).thenReturn("http://controller:9000");
+    when(context.tableExists(sourceTableOffline)).thenReturn(true);
     when(context.getTableConfig(sourceTableOffline)).thenReturn(
         new TableConfigBuilder(TableType.OFFLINE).setTableName(sourceTable).build());
     // Source data ends exactly at the STALE bucket's inclusive end, so the stage-2 cutoff

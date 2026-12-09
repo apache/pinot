@@ -75,6 +75,17 @@ public class BasicAuthPrincipal {
     return isTableIncluded(tableName) && isTableNotExcluded(tableName);
   }
 
+  /// Checks both grant names for the same physical OFFLINE table. A denial on either name takes precedence.
+  public boolean hasLookupTable(String offlineTableName) {
+    return hasPhysicalTable(offlineTableName);
+  }
+
+  /// A grant on the raw table covers either type. An exclusion on the physical or raw name takes precedence.
+  public boolean hasPhysicalTable(String tableName) {
+    return (isTableIncluded(tableName) || isTableIncluded(TableNameBuilder.extractRawTableName(tableName)))
+        && isTableNotExcluded(tableName);
+  }
+
   /// Returns whether this principal is scoped to every table, i.e. it carries neither an allow-list nor an
   /// exclude-list. Access control implementations use this to decide requests that name no table, so the return value
   /// must satisfy: `true` implies [#hasTable(String)] holds for every table name. A subclass that narrows table scope

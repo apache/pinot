@@ -161,7 +161,7 @@ $ git clone https://github.com/apache/pinot.git
 $ cd pinot
 
 # Pinot services require JDK 25+ to build and run
-# Java/JDBC clients and SPI artifacts continue to target Java 11 bytecode
+# Starting with Pinot 1.7.0, Java/JDBC clients, pinot-common, and standalone SPI artifacts require Java 17+
 
 # Build Pinot
 # -Pbin-dist is required to build the binary distribution
@@ -172,6 +172,8 @@ $ ./mvnw clean install -DskipTests -Pbin-dist -Pbuild-shaded-jar
 $ cd build/
 $ bin/quick-start-batch.sh
 ```
+
+For client JVM requirements and migration guidance, see [Runtime support](RELEASE_POLICY.md#runtime-support).
 
 For UI development setup refer this [doc](https://github.com/apache/pinot/blob/master/pinot-controller/src/main/resources/Readme.md).
 
@@ -225,6 +227,19 @@ indexes: dictionary/inverted-index reconstruction can lose multi-value ordering 
 values are unavailable, recovery fails before replacing the incompatible index; restore a compatible segment or
 refresh it from retained source data. Rebuilding adds CPU/I/O and segment-loading time. Existing preprocessing
 opt-outs remain in effect. Corruption and ordinary I/O errors fail loading instead of triggering format recovery.
+
+### Lucene 10 upgrade
+
+This version uses Lucene 10.6.0 and retains support for existing Lucene 8 text and Lucene 9 text/HNSW indexes.
+New text and HNSW indexes use the Lucene 10 format, which Pinot 1.5.x and earlier cannot read. Pinot 1.6.0 is the
+earliest supported rollback target: it rebuilds these indexes during segment loading, as described above, when the
+original forward indexes are retained. Upgrade to Pinot 1.6.0 before upgrading to this version. Before
+downgrading to a release without dictionary-based text indexing, disable `buildOnDictionary` and rebuild any
+dictionary-based text indexes.
+
+Lucene 10 removes complement syntax (`~`) from regular expressions in `TEXT_MATCH`; FST/IFST `REGEXP_LIKE` retains it.
+Pinot rejects regex repetitions that exceed its automaton construction budget before expanding them.
+See the [Lucene migration guide](https://lucene.apache.org/core/10_6_0/MIGRATE.html) for analyzer and query changes.
 
 ## Deploying Pinot to Kubernetes
 Please refer to [Running Pinot on Kubernetes](https://docs.pinot.apache.org/basics/getting-started/kubernetes-quickstart) in our project documentation. Pinot also provides Kubernetes integrations with the interactive query engine, [Trino](https://docs.pinot.apache.org/integrations/trino), and the data visualization tool, [Apache Superset](helm/superset.yaml).

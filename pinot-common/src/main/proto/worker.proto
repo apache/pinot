@@ -110,6 +110,10 @@ message SegmentsMap {
 
 message SegmentList {
   repeated string segment = 1;
+  // New segments the broker has not seen online yet: the server scans the ones it has loaded and skips the others
+  // without reporting them as missing. When the segments are sent as JSON custom properties instead, the optional
+  // segments of both segment maps are sent in the "optionalSegmentsMap" custom property, under the same keys.
+  repeated string optionalSegment = 2;
 }
 
 message MailboxInfos {
@@ -120,6 +124,10 @@ message MailboxInfo {
   string hostname = 1;
   int32 port = 2;
   repeated int32 workerId = 3;
+  // Hash of the instance id of the receiver at hostname:port (see QueryServerInstance#hashInstanceId), 0 if unknown.
+  // Only set in the lists of receivers. A sender passes it on with each stream, so that an instance that the stream
+  // reaches through a stale connection can reject it. A hash, not the id, to keep plans small.
+  fixed64 instanceIdHash = 4;
 }
 
 message Properties {
@@ -166,6 +174,9 @@ message OpChainComplete {
   bool success = 3;
   string error_msg = 4;            // populated when success = false
   MultiStageStatsTree stats = 5;   // structured, tree-shaped stats payload
+  // QueryErrorCode id of the failure, populated when success = false. 0 means unknown: servers older than this
+  // field do not set it.
+  int32 error_code = 6;
 }
 
 // Final marker on the server-to-broker stream.

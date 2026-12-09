@@ -101,12 +101,16 @@ jdk_version() {
 }
 JAVA_VER="$(jdk_version)"
 
-# Build
-echo "Building Pinot Using JDK ${JAVA_VER}"
+# Build. PINOT_DIST_LAYOUT=thin-plugins builds the distribution without plugin fat jars.
+PROFILES=bin-dist
+if [ "${PINOT_DIST_LAYOUT}" = "thin-plugins" ]; then
+  PROFILES=bin-dist,thin-plugins
+fi
+echo "Building Pinot Using JDK ${JAVA_VER} with profiles ${PROFILES}"
 PASS=0
 for i in $(seq 1 2)
 do
-  mvn clean install -B -ntp -T1C -DskipTests -Pbin-dist -Dmaven.javadoc.skip=true
+  mvn clean install -B -ntp -T1C -DskipTests -P${PROFILES} -Dmaven.javadoc.skip=true
   if [ $? -eq 0 ]; then
     PASS=1
     break;
@@ -114,6 +118,19 @@ do
 done
 if [ "${PASS}" != 1 ]; then
     exit 1;
+fi
+
+# Users also start the launchers with "sh bin/pinot-admin.sh", so they must parse as POSIX shell.
+# On Ubuntu, sh is dash.
+for SCRIPT in build/bin/*.sh; do
+  sh -n "${SCRIPT}" || { echo "${SCRIPT} does not parse with sh"; exit 1; }
+done
+
+# Check the layout and the class linkage of a thin distribution before starting it.
+if [ "${PINOT_DIST_LAYOUT}" = "thin-plugins" ]; then
+  java .github/workflows/scripts/thin-plugins/ThinDistributionCheck.java build \
+    --known .github/workflows/scripts/thin-plugins/known-linkage-problems.txt \
+    --descriptor pinot-distribution/pinot-assembly.xml || exit 1
 fi
 
 # Quickstart
@@ -264,7 +281,7 @@ wait_for_query 8000 \
   '.resultTable.rows[0][0] == 97889' \
   'multi-stage count(*) on baseballStats' || PASS=0
 
-# Ordered so the assertion does not depend on how segments are spread across the 3 servers. Every row must have
+# Ordered so the assertion does not depend on how segments are spread across the servers. Every row must have
 # resolved a team name, otherwise the join produced rows without matching the dimension table.
 wait_for_query 8000 \
   'SET useMultistageEngine=true; SELECT a.playerName, a.teamID, b.teamName FROM baseballStats_OFFLINE AS a JOIN dimBaseballTeams_OFFLINE AS b ON a.teamID = b.teamID ORDER BY a.playerName, a.teamID LIMIT 10' \

@@ -54,7 +54,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 
-/// The `GrpcBrokerRequestHandler` class communicates query request via GRPC.
+/// Sends single-stage queries to servers over gRPC, where Groovy transforms are disabled.
 @ThreadSafe
 public class GrpcBrokerRequestHandler extends BaseSingleStageBrokerRequestHandler {
   private static final Logger LOGGER = LoggerFactory.getLogger(GrpcBrokerRequestHandler.class);
@@ -92,6 +92,11 @@ public class GrpcBrokerRequestHandler extends BaseSingleStageBrokerRequestHandle
   @Override
   public void start() {
     super.start();
+  }
+
+  @Override
+  protected boolean isGroovySupportedByTransport() {
+    return false;
   }
 
   @Override

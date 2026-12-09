@@ -25,7 +25,7 @@ import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import io.grpc.ConnectivityState;
 import io.grpc.Deadline;
-import io.grpc.netty.shaded.io.netty.handler.ssl.SslContext;
+import io.netty.handler.ssl.SslContext;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -65,6 +65,7 @@ import org.apache.pinot.core.transport.server.routing.stats.ServerRoutingStatsMa
 import org.apache.pinot.core.util.DataBlockExtractUtils;
 import org.apache.pinot.core.util.trace.TracedThreadFactory;
 import org.apache.pinot.query.grpc.GrpcKeepAliveConfig;
+import org.apache.pinot.query.grpc.ReceiverIdentity;
 import org.apache.pinot.query.mailbox.MailboxService;
 import org.apache.pinot.query.planner.PlanFragment;
 import org.apache.pinot.query.planner.physical.DispatchablePlanFragment;
@@ -140,6 +141,9 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
   private final int _dispatchMaxInboundMessageSizeBytes;
   // maps broker-generated query id to the set of servers that the query was dispatched to
   private final Map<Long, Set<QueryServerInstance>> _serversByQuery;
+  /// Maps broker-generated query id to the session of a stream-mode query, so that [#cancel(long)] can mark it. Set
+  /// together with [#_serversByQuery].
+  private final Map<Long, StreamingQuerySession> _streamSessionsByQuery;
   private final FailureDetector _failureDetector;
   private final Duration _cancelTimeout;
   /// Cluster-level default for stream-stats mode. Used as the fallback in [#submitAndReduce] when the query
@@ -213,8 +217,10 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
 
     if (enableCancellation) {
       _serversByQuery = new ConcurrentHashMap<>();
+      _streamSessionsByQuery = new ConcurrentHashMap<>();
     } else {
       _serversByQuery = null;
+      _streamSessionsByQuery = null;
     }
   }
 
@@ -379,6 +385,7 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
       }
       if (isQueryCancellationEnabled()) {
         _serversByQuery.remove(requestId);
+        _streamSessionsByQuery.remove(requestId);
       }
     }
   }
@@ -441,6 +448,8 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
     }, deadline, ackQueue);
 
     if (isQueryCancellationEnabled()) {
+      // Session first: a cancel that finds the servers must also find the session
+      _streamSessionsByQuery.put(requestId, session);
       _serversByQuery.put(requestId, serversOut);
     }
   }
@@ -497,8 +506,32 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
       // Stage 0 is broker-local and not tracked by the session; leave its entry null.
       stageCoverage.add(expected == 0 ? null : new QueryResult.StageCoverage(responded, mergeFailed, missing));
     }
-    return new QueryResult(brokerResult.getResultTable(), brokerResult.getProcessingException(), merged,
+    QueryProcessingException processingException =
+        resolveStreamModeError(brokerResult.getProcessingException(), session.getFanOutCause());
+    return new QueryResult(brokerResult.getResultTable(), processingException, merged,
         brokerResult.getBrokerReduceTimeMs(), stageCoverage, accumulator);
+  }
+
+  /// Returns the error to report for a stream-mode query that failed with `error`.
+  ///
+  /// In stream mode the broker cancels every opchain as soon as one of them fails (see
+  /// [StreamingQuerySession#recordOpChainComplete]). The servers then end their opchains with `QUERY_CANCELLATION`
+  /// ("Cancelled on: <server>"), and these errors race the real error through the mailboxes. When the real error waits
+  /// behind a blocking operator, for example a hash join that still builds from its other input, a cancellation error
+  /// can reach stage 0 first. That cancellation only hides the failure that caused it, so this method returns that
+  /// failure instead, with the message of the server, which names where it occurred. It keeps `error` when the cause
+  /// is itself a cancellation, or when the server did not send an error code (servers older than
+  /// `OpChainComplete.error_code`).
+  @VisibleForTesting
+  @Nullable
+  static QueryProcessingException resolveStreamModeError(@Nullable QueryProcessingException error,
+      @Nullable StreamingQuerySession.OpChainFailure fanOutCause) {
+    int cancellation = QueryErrorCode.QUERY_CANCELLATION.getId();
+    if (error == null || error.getErrorCode() != cancellation || fanOutCause == null || fanOutCause.errorCode() <= 0
+        || fanOutCause.errorCode() == cancellation) {
+      return error;
+    }
+    return new QueryProcessingException(fanOutCause.errorCode(), fanOutCause.errorMessage());
   }
 
   /// Tries to recover from an exception thrown during legacy (non-streaming) query dispatching.
@@ -732,7 +765,8 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
     return dispatchCallbacks;
   }
 
-  private <E> void processResults(long requestId, int numServers, BiConsumer<E, QueryServerInstance> resultConsumer,
+  @VisibleForTesting
+  <E> void processResults(long requestId, int numServers, BiConsumer<E, QueryServerInstance> resultConsumer,
       Deadline deadline, BlockingQueue<AsyncResponse<E>> dispatchCallbacks)
       throws InterruptedException, TimeoutException {
     int numSuccessCalls = 0;
@@ -742,6 +776,16 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
           dispatchCallbacks.poll(Math.max(1, deadline.timeRemaining(TimeUnit.MILLISECONDS)), TimeUnit.MILLISECONDS);
       if (resp != null) {
         if (resp.getThrowable() != null) {
+          String misroutedTo = ReceiverIdentity.getMisroutedTo(resp.getThrowable());
+          if (misroutedTo != null) {
+            // The server is fine, but the connection of the broker to it leads to another instance. The dispatch
+            // client has already reset the connection, so the next query reaches the server. Do not mark the server
+            // unhealthy.
+            throw new QueryException(QueryErrorCode.SERVER_NOT_RESPONDING, String.format(
+                "Query: %d was sent to server: %s but reached %s, because the connection of the broker to that "
+                    + "server is stale. The broker reset the connection. Retry the query.", requestId,
+                resp.getServerInstance().getInstanceId(), misroutedTo));
+          }
           // If it's a connectivity issue between the broker and the server, mark the server as unhealthy to prevent
           // subsequent query failures
           if (getOrCreateDispatchClient(resp.getServerInstance()).getChannel().getState(false)
@@ -891,6 +935,12 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
 
   public boolean cancel(long requestId) {
     if (isQueryCancellationEnabled()) {
+      // Mark a stream-mode query before its opchains see this cancel, so that a failure the cancel causes does not
+      // replace the cancellation in the response (see #resolveStreamModeError)
+      StreamingQuerySession session = _streamSessionsByQuery.remove(requestId);
+      if (session != null) {
+        session.markCancelStarted();
+      }
       return cancel(requestId, _serversByQuery.remove(requestId));
     } else {
       return false;
@@ -904,7 +954,7 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
     }
     for (QueryServerInstance queryServerInstance : servers) {
       try {
-        getOrCreateDispatchClient(queryServerInstance).cancelAsync(requestId);
+        getOrCreateDispatchClient(queryServerInstance).cancelAsync(requestId, queryServerInstance);
       } catch (Throwable t) {
         LOGGER.warn("Caught exception while cancelling query: {} on server: {}", requestId, queryServerInstance, t);
       }
