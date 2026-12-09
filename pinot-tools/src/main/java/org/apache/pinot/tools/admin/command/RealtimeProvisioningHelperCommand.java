@@ -99,8 +99,9 @@ public class RealtimeProvisioningHelperCommand extends AbstractBaseAdminCommand 
   private int _ingestionRate;
 
   @CommandLine.Option(names = {"-maxUsableHostMemory"}, required = false,
-      description = "Maximum memory per host that can be used for pinot data (e.g. 250G, 100M). Default 48g")
-  private String _maxUsableHostMemory = "48G";
+      description = "Optional. Memory per host available for pinot data (e.g. 250G, 100M). The estimates do not depend"
+          + " on it. When set, combinations whose active memory exceeds it are marked * and a warning is printed")
+  private String _maxUsableHostMemory;
 
   public RealtimeProvisioningHelperCommand setTableConfigFile(String tableConfigFile) {
     _tableConfigFile = tableConfigFile;
@@ -163,10 +164,11 @@ public class RealtimeProvisioningHelperCommand extends AbstractBaseAdminCommand 
         _sampleCompletedSegmentDir != null
             ? " -schemaFile " + _schemaFile + " -sampleCompletedSegmentDir " + _sampleCompletedSegmentDir
             : " -schemaWithMetadataFile " + _schemaWithMetadataFile + " -numRows " + _numRows;
+    String maxUsableHostMemoryStr =
+        _maxUsableHostMemory != null ? " -maxUsableHostMemory " + _maxUsableHostMemory : "";
     return "RealtimeProvisioningHelper -tableConfigFile " + _tableConfigFile + " -numPartitions " + _numPartitions
         + " -pushFrequency " + _pushFrequency + " -numHosts " + _numHosts + " -numHours " + _numHours + segmentStr
-        + " -ingestionRate " + _ingestionRate + " -maxUsableHostMemory " + _maxUsableHostMemory + " -retentionHours "
-        + _retentionHours;
+        + " -ingestionRate " + _ingestionRate + maxUsableHostMemoryStr + " -retentionHours " + _retentionHours;
   }
 
   @Override
@@ -261,7 +263,9 @@ public class RealtimeProvisioningHelperCommand extends AbstractBaseAdminCommand 
     // numHoursConsumed) to calculate totalDocs for our numHours
     // Completed: Use multiple (completedSize,numHours) data points to calculate completed size for our numHours
 
-    long maxUsableHostMemBytes = DataSizeUtils.toBytes(_maxUsableHostMemory);
+    // Optional: only used to mark over-limit cells and warn; the estimates do not depend on it.
+    long maxUsableHostMemBytes = _maxUsableHostMemory != null ? DataSizeUtils.toBytes(_maxUsableHostMemory)
+        : MemoryEstimator.NO_HOST_MEMORY_LIMIT;
 
     File workingDir = Files.createTempDirectory("pinot-provisioning-").toFile();
     Schema schema = extractSchema();

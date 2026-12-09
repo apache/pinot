@@ -36,6 +36,7 @@ import org.apache.pinot.spi.utils.JsonUtils;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 
 
@@ -114,8 +115,13 @@ public class MemoryEstimatorTest {
       File sample = new MemoryEstimator.SegmentGenerator(schemaWithMetadata, schema, tableConfig, 1000, true,
           fixtureDir).generate();
 
-      MemoryEstimator baseline = estimateMemory(fixtureDir, sample, schema, tableConfig, Long.MAX_VALUE);
+      // No host memory limit set: every applicable cell has its estimate and none is marked.
+      MemoryEstimator baseline =
+          estimateMemory(fixtureDir, sample, schema, tableConfig, MemoryEstimator.NO_HOST_MEMORY_LIMIT);
       String[][] memory = baseline.getActiveMemoryPerHost();
+      for (String cell : memory[0]) {
+        assertFalse(cell.contains(MemoryEstimator.OVER_HOST_MEMORY_MARKER), cell);
+      }
       String[] activeAndMapped = memory[0][0].split("/");
       long active = DataSizeUtils.toBytes(activeAndMapped[0]);
       long mapped = DataSizeUtils.toBytes(activeAndMapped[1]);

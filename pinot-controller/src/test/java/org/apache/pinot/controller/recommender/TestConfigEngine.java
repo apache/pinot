@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.controller.recommender;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.File;
 import java.io.IOException;
 import java.net.URL;
@@ -487,6 +488,33 @@ public class TestConfigEngine {
     assertEquals(new ArrayList<>(warnings.keySet()), expectedKeys);
     assertTrue(warnings.values().stream().anyMatch(warning -> warning.contains("exceeds max usable host memory")),
         warnings.toString());
+  }
+
+  @Test
+  void testRealtimeProvisioningRuleWithoutMaxUsableHostMemory()
+      throws Exception {
+    // maxUsableHostMemory is optional: without it the rule still returns every estimate, but marks no cell and
+    // does not warn about host memory. Same input as the high ingestion rate test, minus that field.
+    ObjectNode input = (ObjectNode) JsonUtils.stringToJsonNode(
+        readInputToStr("recommenderInput/RealtimeProvisioningInput_highIngestionRate.json"));
+    ((ObjectNode) input.get("realtimeProvisioningRuleParams")).remove("maxUsableHostMemory");
+    ConfigManager output =
+        JsonUtils.stringToObject(RecommenderDriver.run(input.toString()), ConfigManager.class);
+    Map<String, Map<String, String>> recommendations = output.getRealtimeProvisioningRecommendations();
+    for (String matrixKey : List.of(OPTIMAL_SEGMENT_SIZE, NUM_ROWS_IN_SEGMENT, NUM_SEGMENTS_QUERIED_PER_HOST,
+        CONSUMING_MEMORY_PER_HOST, TOTAL_MEMORY_USED_PER_HOST)) {
+      Map<String, String> matrix = recommendations.get(matrixKey);
+      assertRealtimeProvisioningRecommendation(matrix);
+      for (String cell : getMatrixCells(matrix)) {
+        assertNotEquals(cell, MemoryEstimator.NOT_APPLICABLE, matrixKey);
+        assertFalse(cell.contains(MemoryEstimator.OVER_HOST_MEMORY_MARKER), matrixKey + ": " + cell);
+      }
+    }
+    Map<String, String> warnings = recommendations.get(WARNINGS);
+    if (warnings != null) {
+      assertTrue(warnings.values().stream().noneMatch(warning -> warning.contains("max usable host memory")),
+          warnings.toString());
+    }
   }
 
   @Test

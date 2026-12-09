@@ -82,7 +82,10 @@ public class RealtimeProvisioningRule extends AbstractRule {
     // prepare input to memory estimator
     TableConfig tableConfig =
         createTableConfig(_output.getIndexConfig(), _input.getSchema(), _output.isAggregateMetrics());
-    long maxUsableHostMemoryByte = DataSizeUtils.toBytes(_params.getMaxUsableHostMemory());
+    // Optional: only used to mark over-limit cells and warn; the estimates do not depend on it.
+    String maxUsableHostMemory = _params.getMaxUsableHostMemory();
+    long maxUsableHostMemoryByte = maxUsableHostMemory != null ? DataSizeUtils.toBytes(maxUsableHostMemory)
+        : MemoryEstimator.NO_HOST_MEMORY_LIMIT;
     int totalConsumingPartitions = _params.getNumPartitions() * _params.getNumReplicas();
     double ingestionRatePerPartition = (double) _input.getNumMessagesPerSecInKafkaTopic() / _params.getNumPartitions();
     int retentionHours = _params.getRealtimeTableRetentionHours();
