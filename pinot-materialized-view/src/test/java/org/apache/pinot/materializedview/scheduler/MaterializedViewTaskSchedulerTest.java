@@ -36,11 +36,13 @@ import org.apache.pinot.materializedview.metadata.MaterializedViewRuntimeMetadat
 import org.apache.pinot.materializedview.metadata.PartitionFingerprint;
 import org.apache.pinot.materializedview.metadata.PartitionInfo;
 import org.apache.pinot.materializedview.metadata.PartitionState;
+import org.apache.pinot.spi.config.table.QueryConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableTaskConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.utils.CommonConstants.MaterializedViewTask;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
+import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.zookeeper.data.Stat;
 import org.testng.annotations.Test;
 
@@ -354,7 +356,7 @@ public class MaterializedViewTaskSchedulerTest {
   // ---------------------------------------------------------------------------
 
   @Test
-  public void testStaleDeletedSourceGeneratesDeleteTaskCarryingSourceTable() {
+  public void testSourcePolicySkipsAndResumesPendingRefresh() {
     String sourceTable = "orders";
     String sourceTableOffline = "orders_OFFLINE";
     String mvTableOffline = "mv_OFFLINE";
@@ -364,9 +366,9 @@ public class MaterializedViewTaskSchedulerTest {
     MaterializedViewTaskGeneratorContext context = mock(MaterializedViewTaskGeneratorContext.class);
     when(context.getPropertyStore()).thenReturn(store);
     when(context.getVipUrl()).thenReturn("http://controller:9000");
-    // Source table resolves as OFFLINE.
-    when(context.getTableConfig(sourceTableOffline)).thenReturn(
-        new TableConfigBuilder(TableType.OFFLINE).setTableName(sourceTable).build());
+    TableConfig sourceConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(sourceTable).build();
+    when(context.tableExists(sourceTableOffline)).thenReturn(true);
+    when(context.getTableConfig(sourceTableOffline)).thenReturn(sourceConfig);
     // Source has zero overlapping segments => scheduler picks DELETE for the STALE bucket.
     when(context.getSegmentsZKMetadata(sourceTableOffline)).thenReturn(List.of());
     // No in-flight tasks (forRunningTasks is a no-op mock, so all per-mode counts stay 0).
@@ -387,8 +389,19 @@ public class MaterializedViewTaskSchedulerTest {
     TableConfig mvConfig = new TableConfigBuilder(TableType.OFFLINE)
         .setTableName("mv").setIsMaterializedView(true).setTaskConfig(taskConfig).build();
 
-    List<PinotTaskConfig> tasks =
-        new MaterializedViewTaskScheduler(context).generateTasks(List.of(mvConfig));
+    MaterializedViewTaskScheduler scheduler = new MaterializedViewTaskScheduler(context);
+    String sourceRealtime = TableNameBuilder.REALTIME.tableNameWithType(sourceTable);
+    when(context.tableExists(sourceRealtime)).thenReturn(true);
+    assertTrue(scheduler.generateTasks(List.of(mvConfig)).isEmpty());
+
+    when(context.tableExists(sourceRealtime)).thenReturn(false);
+    sourceConfig.setQueryConfig(new QueryConfig(null, null, null,
+        Map.of("city", "lookup('dimensions', 'label', 'key', city)"), null, null));
+    assertTrue(scheduler.generateTasks(List.of(mvConfig)).isEmpty());
+    verify(context, never()).getSegmentsZKMetadata(anyString());
+
+    sourceConfig.setQueryConfig(null);
+    List<PinotTaskConfig> tasks = scheduler.generateTasks(List.of(mvConfig));
 
     assertEquals(tasks.size(), 1, "expected exactly one DELETE task");
     Map<String, String> configs = tasks.get(0).getConfigs();
@@ -420,6 +433,7 @@ public class MaterializedViewTaskSchedulerTest {
     MaterializedViewTaskGeneratorContext context = mock(MaterializedViewTaskGeneratorContext.class);
     when(context.getPropertyStore()).thenReturn(store);
     when(context.getVipUrl()).thenReturn("http://controller:9000");
+    when(context.tableExists(sourceTableOffline)).thenReturn(true);
     when(context.getTableConfig(sourceTableOffline)).thenReturn(
         new TableConfigBuilder(TableType.OFFLINE).setTableName(sourceTable).build());
     // Source data ends exactly at the STALE bucket's inclusive end, so the stage-2 cutoff

@@ -29,9 +29,17 @@ import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
+import org.apache.helix.AccessOption;
 import org.apache.helix.store.HelixPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
+import org.apache.pinot.common.config.provider.TableCache;
+import org.apache.pinot.common.metadata.ZKMetadataProvider;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
+import org.apache.pinot.common.request.DataSource;
+import org.apache.pinot.common.request.Expression;
+import org.apache.pinot.common.request.PinotQuery;
+import org.apache.pinot.common.utils.config.QueryOptionsUtils;
+import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.core.common.MinionConstants;
 import org.apache.pinot.core.minion.PinotTaskConfig;
 import org.apache.pinot.materializedview.analysis.MaterializedViewAnalyzer;
@@ -51,9 +59,11 @@ import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.DateTimeFieldSpec;
 import org.apache.pinot.spi.data.DateTimeFormatSpec;
 import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.exception.QueryException;
 import org.apache.pinot.spi.utils.CommonConstants.MaterializedViewTask;
 import org.apache.pinot.spi.utils.TimeUtils;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
+import org.apache.pinot.sql.parsers.CalciteSqlParser;
 import org.apache.zookeeper.data.Stat;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -144,8 +154,16 @@ public class MaterializedViewTaskScheduler {
       Preconditions.checkState(definedSQL != null && !definedSQL.isEmpty(),
           "definedSQL must be specified for table: %s", offlineTableName);
 
-      String sourceTableName = MaterializedViewAnalyzer.extractSourceTableName(definedSQL);
-      String sourceTableWithType = resolveSourceTableNameWithType(sourceTableName);
+      HelixPropertyStore<ZNRecord> propertyStore = _context.getPropertyStore();
+      String sourceTableName;
+      String sourceTableWithType;
+      try {
+        sourceTableName = validateRefreshQuery(definedSQL);
+        sourceTableWithType = resolveRefreshSource(sourceTableName, propertyStore);
+      } catch (IllegalStateException e) {
+        LOGGER.warn("Skipping materialized-view refresh for {}: {}", offlineTableName, e.getMessage());
+        continue;
+      }
 
       // Bucket and buffer.  bucketTimePeriod is required (validated by MaterializedViewAnalyzer
       // at create time; re-checked here so a hand-edited table config does not silently fall
@@ -193,7 +211,6 @@ public class MaterializedViewTaskScheduler {
 
       // Load watermarkMs and partitionInfos from MaterializedViewRuntimeMetadata
       String viewTableWithType = TableNameBuilder.OFFLINE.tableNameWithType(offlineTableName);
-      HelixPropertyStore<ZNRecord> propertyStore = _context.getPropertyStore();
       long watermarkMs = getWatermarkMs(offlineTableName, sourceTableName, bucketMs, definedSQL, taskConfigs);
 
       Stat rtStat = new Stat();
@@ -939,6 +956,42 @@ public class MaterializedViewTaskScheduler {
     }
 
     return watermarkMs;
+  }
+
+  private static String validateRefreshQuery(String definedSQL) {
+    PinotQuery query;
+    try {
+      query = CalciteSqlParser.compileToPinotQuery(definedSQL);
+    } catch (QueryException e) {
+      throw new IllegalStateException("Cannot compile refresh definition", e);
+    }
+    Preconditions.checkState(!QueryOptionsUtils.isUseMultistageEngine(query.getQueryOptions()),
+        "Refresh requires the single-stage query engine");
+    DataSource source = query.getDataSource();
+    Preconditions.checkState(source != null && source.isSetTableName() && !source.isSetJoin()
+            && !source.isSetSubquery() && !RequestUtils.containsCrossTableFunctions(query),
+        "Refresh requires a single-table query");
+    return source.getTableName();
+  }
+
+  private String resolveRefreshSource(String sourceTableName, HelixPropertyStore<ZNRecord> propertyStore) {
+    TableType sourceType = TableNameBuilder.getTableTypeFromTableName(sourceTableName);
+    String rawTableName = TableNameBuilder.extractRawTableName(sourceTableName);
+    String offlineTableName = TableNameBuilder.OFFLINE.tableNameWithType(rawTableName);
+    Preconditions.checkState(sourceType != TableType.REALTIME && _context.tableExists(offlineTableName)
+            && !propertyStore.exists(ZKMetadataProvider.constructPropertyStorePathForLogical(rawTableName),
+                AccessOption.PERSISTENT),
+        "Refresh requires one physical OFFLINE source, got %s", sourceTableName);
+    Preconditions.checkState(sourceType != null
+            || !_context.tableExists(TableNameBuilder.REALTIME.tableNameWithType(rawTableName)),
+        "Refresh source %s has both OFFLINE and REALTIME variants", sourceTableName);
+    TableConfig sourceConfig = _context.getTableConfig(offlineTableName);
+    Map<Expression, Expression> overrides = TableCache.createExpressionOverrideMap(offlineTableName,
+        sourceConfig.getQueryConfig());
+    Preconditions.checkState(overrides == null || overrides.values().stream().noneMatch(
+            RequestUtils::containsCrossTableFunction),
+        "Refresh source %s has cross-table expression overrides", sourceTableName);
+    return offlineTableName;
   }
 
   /// Resolves the source table name with type suffix via the shared OFFLINE-first probe in
