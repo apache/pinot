@@ -790,7 +790,8 @@ public class SegmentMetadataImpl implements SegmentMetadata, Closeable {
   }
 
   /// Releases the metadata mapping. Managed serving directories close after readers retire; other callers must
-  /// keep the mapping open while it is in use. The mapped store synchronizes buffer-backed reads with close.
+  /// keep the mapping open while it is in use. Most buffer-backed reads synchronize with close and throw after it.
+  /// Min/max reads only check that the mapping is open, so they must not race with close.
   public synchronized void close()
       throws IOException {
     if (_mappedStore != null && !_mappedStoreClosed) {
