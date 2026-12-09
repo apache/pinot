@@ -462,14 +462,16 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     /// any `brokerRequest != serverBrokerRequest` path (current or future).  Runs unconditionally
     /// — the marker is defined globally and `BrokerReduceService` reads it regardless of whether
     /// this broker has an MV handler wired in.
-    if (sqlNodeAndOptions.getOptions() != null) {
-      sqlNodeAndOptions.getOptions().remove(QueryOptionKey.MATERIALIZED_VIEW_REWRITE);
+    Map<String, String> requestOptions = sqlNodeAndOptions.getOptions();
+    if (requestOptions != null) {
+      requestOptions.remove(QueryOptionKey.MATERIALIZED_VIEW_REWRITE);
     }
+    boolean getCursor = requestOptions != null && QueryOptionsUtils.isGetCursor(requestOptions);
     // Compile the request into PinotQuery
     long compilationStartTimeNs = System.nanoTime();
     CompileResult compileResult =
         compileRequest(requestId, query, sqlNodeAndOptions, request, requesterIdentity, requestContext, httpHeaders,
-            accessControl, materializedViewRefresh);
+            accessControl, materializedViewRefresh, getCursor);
 
     if (compileResult._errorOrLiteralOnlyBrokerResponse != null) {
       /*
@@ -516,7 +518,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     // BrokerRequest based check below covers it. Authorize it here, for both branches.
     Set<String> lookupTableNames = compileResult._lookupTableNames;
     authorizeLookupTables(lookupTableNames, requestId, query, requestContext, tableName, requesterIdentity, httpHeaders,
-        accessControl);
+        accessControl, getCursor);
 
     TableRouteProvider routeProvider;
 
@@ -840,7 +842,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     // These rewrites can introduce expressions that were absent from the user's compiled query.
     if (offlineOverrides != null || realtimeOverrides != null || materializedViewContext.isFullRewrite()) {
       authorizeRewrittenLookups(new BrokerRequest[]{offlineBrokerRequest, realtimeBrokerRequest}, lookupTableNames,
-          requestId, query, requestContext, userTableName, requesterIdentity, httpHeaders, accessControl);
+          requestId, query, requestContext, userTableName, requesterIdentity, httpHeaders, accessControl, getCursor);
     }
 
     // Validate the actual server requests, including expressions introduced by table rewrites.
@@ -1056,7 +1058,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
           routeInfo, remainingTimeMs, errorMsgs, numPrunedSegmentsTotal, database, tableName, userRawTableName,
           rlsFiltersApplied, serverStats, selectedRoutingManager, routeProvider, queryWasLogged,
           requests -> authorizeRewrittenLookups(requests, lookupTableNames, requestId, query,
-              requestContext, userTableName, requesterIdentity, httpHeaders, accessControl));
+              requestContext, userTableName, requesterIdentity, httpHeaders, accessControl, getCursor));
       if (viewSplitResponse != null) {
         return viewSplitResponse;
       }
@@ -1221,7 +1223,8 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
 
   private CompileResult compileRequest(long requestId, String query, SqlNodeAndOptions sqlNodeAndOptions,
       JsonNode request, @Nullable RequesterIdentity requesterIdentity, RequestContext requestContext,
-      @Nullable HttpHeaders httpHeaders, AccessControl accessControl, boolean materializedViewRefresh) {
+      @Nullable HttpHeaders httpHeaders, AccessControl accessControl, boolean materializedViewRefresh,
+      boolean getCursor) {
     PinotQuery pinotQuery;
     try {
       pinotQuery = CalciteSqlParser.compileToPinotQuery(sqlNodeAndOptions);
@@ -1314,7 +1317,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
 
     try {
       handleSubquery(serverPinotQuery, requestId, request, requesterIdentity, requestContext, httpHeaders,
-          accessControl);
+          accessControl, getCursor);
     } catch (Exception e) {
       LOGGER.info("Caught exception while handling the subquery in request {}: {}, {}", requestId,
           _queryLogger.redactQuery(query, requestContext.getQueryFingerprint()), e.getMessage());
@@ -1626,7 +1629,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
 
   private void authorizeLookupTables(Set<String> lookupTableNames, long requestId, String query,
       RequestContext requestContext, String tableName, @Nullable RequesterIdentity requesterIdentity,
-      @Nullable HttpHeaders httpHeaders, AccessControl accessControl) {
+      @Nullable HttpHeaders httpHeaders, AccessControl accessControl, boolean getCursor) {
     if (lookupTableNames.isEmpty()) {
       return;
     }
@@ -1643,11 +1646,15 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
         }
       }
     }
+    if (getCursor) {
+      requestContext.addAuthorizedLookupTables(lookupTableNames);
+    }
   }
 
   private void authorizeRewrittenLookups(BrokerRequest[] requests, Set<String> authorizedLookupTableNames,
       long requestId, String query, RequestContext requestContext, String tableName,
-      @Nullable RequesterIdentity requesterIdentity, @Nullable HttpHeaders httpHeaders, AccessControl accessControl) {
+      @Nullable RequesterIdentity requesterIdentity, @Nullable HttpHeaders httpHeaders, AccessControl accessControl,
+      boolean getCursor) {
     Set<String> lookupTableNames = new HashSet<>();
     for (BrokerRequest request : requests) {
       if (request == null) {
@@ -1658,7 +1665,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     }
     lookupTableNames.removeAll(authorizedLookupTableNames);
     authorizeLookupTables(lookupTableNames, requestId, query, requestContext, tableName, requesterIdentity, httpHeaders,
-        accessControl);
+        accessControl, getCursor);
   }
 
   private boolean isDefaultQueryResponseLimitEnabled() {
@@ -1816,12 +1823,12 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
   /// Currently only supports subquery within the filter.
   private void handleSubquery(PinotQuery pinotQuery, long requestId, JsonNode jsonRequest,
       @Nullable RequesterIdentity requesterIdentity, RequestContext requestContext, @Nullable HttpHeaders httpHeaders,
-      AccessControl accessControl)
+      AccessControl accessControl, boolean getCursor)
       throws Exception {
     Expression filterExpression = pinotQuery.getFilterExpression();
     if (filterExpression != null) {
       handleSubquery(filterExpression, requestId, jsonRequest, requesterIdentity, requestContext, httpHeaders,
-          accessControl);
+          accessControl, getCursor);
     }
   }
 
@@ -1834,7 +1841,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
   /// IN_ID_SET transform function.
   private void handleSubquery(Expression expression, long requestId, JsonNode jsonRequest,
       @Nullable RequesterIdentity requesterIdentity, RequestContext requestContext, @Nullable HttpHeaders httpHeaders,
-      AccessControl accessControl)
+      AccessControl accessControl, boolean getCursor)
       throws Exception {
     Function function = expression.getFunctionCall();
     if (function == null) {
@@ -1854,6 +1861,11 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
         // Do not log or emit metric here because it is pure user error
         QueryErrorCode errorCode = QueryErrorCode.fromThrowable(e, QueryErrorCode.SQL_PARSING);
         throw new QueryException(errorCode, "Failed to parse subquery: " + e.getMessage(), e);
+      }
+
+      // Only the outer request determines whether the subquery's dependencies are stored.
+      if (getCursor != QueryOptionsUtils.isGetCursor(sqlNodeAndOptions.getOptions())) {
+        sqlNodeAndOptions.getOptions().put(QueryOptionKey.GET_CURSOR, Boolean.toString(getCursor));
       }
 
       // Add null handling option from broker config only if there is no override in the query
@@ -1881,12 +1893,17 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
         throw new QueryException(QueryErrorCode.fromErrorCode(exception.getErrorCode()),
             "Caught exception while executing subquery: " + subquery + ": " + exception.getMessage());
       }
+      if (getCursor) {
+        // Recursive requests share the context, so nested scans and their lookups accumulate independently.
+        requestContext.addCursorSubqueryTables(response.getTablesQueried());
+      }
       String serializedIdSet = (String) response.getResultTable().getRows().get(0)[0];
       function.setOperator(IN_ID_SET);
       operands.set(1, RequestUtils.getLiteralExpression(serializedIdSet));
     } else {
       for (Expression operand : operands) {
-        handleSubquery(operand, requestId, jsonRequest, requesterIdentity, requestContext, httpHeaders, accessControl);
+        handleSubquery(operand, requestId, jsonRequest, requesterIdentity, requestContext, httpHeaders, accessControl,
+            getCursor);
       }
     }
   }
