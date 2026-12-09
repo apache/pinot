@@ -387,8 +387,9 @@ public class TableConfigsRestletResource {
           e.getMessage()), Response.Status.BAD_REQUEST, e);
     }
 
-    if (!_pinotHelixResourceManager.hasOfflineTable(tableName) && !_pinotHelixResourceManager.hasRealtimeTable(
-        tableName)) {
+    boolean hasOfflineTable = _pinotHelixResourceManager.hasOfflineTable(tableName);
+    boolean hasRealtimeTable = _pinotHelixResourceManager.hasRealtimeTable(tableName);
+    if (!hasOfflineTable && !hasRealtimeTable) {
       throw new ControllerApplicationException(LOGGER,
           String.format("TableConfigs: %s does not exist. Use POST to create it first.", tableName),
           Response.Status.BAD_REQUEST);
@@ -410,11 +411,18 @@ public class TableConfigsRestletResource {
       MaterializedViewSourceAuthorization.check(realtimeTableConfig, headers, _pinotHelixResourceManager,
           _accessControlFactory);
 
+      // Check for creation conflicts before writing the schema or either table config.
+      if (offlineTableConfig != null && !hasOfflineTable) {
+        _pinotHelixResourceManager.checkTableCreationConflicts(offlineTableConfig);
+      }
+      if (realtimeTableConfig != null && !hasRealtimeTable) {
+        _pinotHelixResourceManager.checkTableCreationConflicts(realtimeTableConfig);
+      }
       _pinotHelixResourceManager.updateSchema(schema, reload, forceTableSchemaUpdate);
       LOGGER.info("Updated schema: {}", tableName);
 
       if (offlineTableConfig != null) {
-        if (_pinotHelixResourceManager.hasOfflineTable(tableName)) {
+        if (hasOfflineTable) {
           _pinotHelixResourceManager.updateTableConfig(offlineTableConfig, forceTableSchemaUpdate);
           LOGGER.info("Updated offline table config: {}", tableName);
         } else {
@@ -423,7 +431,7 @@ public class TableConfigsRestletResource {
         }
       }
       if (realtimeTableConfig != null) {
-        if (_pinotHelixResourceManager.hasRealtimeTable(tableName)) {
+        if (hasRealtimeTable) {
           _pinotHelixResourceManager.updateTableConfig(realtimeTableConfig, forceTableSchemaUpdate);
           LOGGER.info("Updated realtime table config: {}", tableName);
         } else {
@@ -431,6 +439,9 @@ public class TableConfigsRestletResource {
           LOGGER.info("Created realtime table config: {}", tableName);
         }
       }
+    } catch (TableAlreadyExistsException e) {
+      _controllerMetrics.addMeteredGlobalValue(ControllerMeter.CONTROLLER_TABLE_UPDATE_ERROR, 1L);
+      throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.CONFLICT, e);
     } catch (TableConfigBackwardIncompatibleException e) {
       _controllerMetrics.addMeteredGlobalValue(ControllerMeter.CONTROLLER_TABLE_UPDATE_ERROR, 1L);
       throw new ControllerApplicationException(LOGGER,
