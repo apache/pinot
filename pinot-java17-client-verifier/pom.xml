@@ -46,10 +46,10 @@
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-compiler-plugin</artifactId>
         <configuration>
-          <!-- The harness runs standalone SPI checks on Java 11 and client checks on Java 17. -->
-          <release>11</release>
-          <source>11</source>
-          <target>11</target>
+          <!-- The compatibility workflow launches this harness on Java 17. -->
+          <release>17</release>
+          <source>17</source>
+          <target>17</target>
         </configuration>
       </plugin>
       <plugin>

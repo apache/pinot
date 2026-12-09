@@ -9,8 +9,8 @@ This document guides AI coding assistants (Copilot, Cursor, etc.) contributing t
 
 ## Libraries and Frameworks
 
-- Pinot services build and run on JDK 25+. `pinot-common`, `pinot-java-client`, and `pinot-jdbc-client` target Java 17 bytecode.
-  `pinot-spi`, `pinot-segment-spi`, and `pinot-timeseries-spi` target Java 11 bytecode.
+- Pinot services build and run on JDK 25+. `pinot-common`, `pinot-java-client`, `pinot-jdbc-client`, `pinot-spi`,
+  `pinot-segment-spi`, and `pinot-timeseries-spi` target Java 17 bytecode.
 - Pinot UI is a React.js frontend. It is stored in `pinot-controller/src/main/resources/`.
 - The code is compiled with Maven and follows a multimodule structure. Use each module's `pom.xml` to
   understand dependencies and configurations.

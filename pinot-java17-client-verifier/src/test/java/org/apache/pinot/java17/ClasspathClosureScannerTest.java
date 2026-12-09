@@ -50,6 +50,7 @@ import static org.testng.Assert.assertTrue;
 /// JVM, so they run in the normal unit test job.
 public class ClasspathClosureScannerTest {
   private static final int JAVA_11_FEATURE_VERSION = 11;
+  private static final int JAVA_17_FEATURE_VERSION = 17;
   private static final int JAVA_11_MAJOR_VERSION = 55;
   private static final int JAVA_17_MAJOR_VERSION = 61;
   private static final int JAVA_21_MAJOR_VERSION = 65;
@@ -85,7 +86,7 @@ public class ClasspathClosureScannerTest {
       throws IOException {
     Path jar = writeJar("too-new.jar", Map.of("com/example/Foo.class", classFile(JAVA_21_MAJOR_VERSION)));
 
-    ClasspathClosureScanner.Result result = ClasspathClosureScanner.scan(jar.toString(), JAVA_11_FEATURE_VERSION);
+    ClasspathClosureScanner.Result result = ClasspathClosureScanner.scan(jar.toString(), JAVA_17_FEATURE_VERSION);
 
     assertEquals(result.getTotalViolationCount(), 1);
     assertEquals(result.getClassFilesInArchives(), 1);
@@ -98,13 +99,13 @@ public class ClasspathClosureScannerTest {
   @Test
   public void testTargetBytecodeIsNotAViolation()
       throws IOException {
-    Path jar = writeJar("just-right.jar", Map.of("com/example/Foo.class", classFile(JAVA_11_MAJOR_VERSION)));
+    Path jar = writeJar("just-right.jar", Map.of("com/example/Foo.class", classFile(JAVA_17_MAJOR_VERSION)));
 
-    ClasspathClosureScanner.Result result = ClasspathClosureScanner.scan(jar.toString(), JAVA_11_FEATURE_VERSION);
+    ClasspathClosureScanner.Result result = ClasspathClosureScanner.scan(jar.toString(), JAVA_17_FEATURE_VERSION);
 
     assertEquals(result.getTotalViolationCount(), 0);
     assertEquals(result.getClassFilesInArchives(), 1);
-    assertEquals(result.getMajorVersionHistogram(), Map.of(JAVA_11_MAJOR_VERSION, 1));
+    assertEquals(result.getMajorVersionHistogram(), Map.of(JAVA_17_MAJOR_VERSION, 1));
   }
 
   /// A module descriptor is never loaded from the classpath, whatever version built it.
@@ -122,9 +123,8 @@ public class ClasspathClosureScannerTest {
     assertEquals(result.getClassFilesInArchives(), 0);
   }
 
-  /// Real multi-release jars on the client closure (jackson-core, jersey-common) ship Java 17 and 21 bytecode under
-  /// META-INF/versions. Flagging those would fail the job for classes a Java 11 JVM never loads, so this is the
-  /// false-positive guard.
+  /// Scan a multi-release jar with Java 17 and 21 entries against a Java 11 target to verify that both future
+  /// versioned entries are skipped.
   @Test
   public void testMultiReleaseEntriesAboveTargetAreIgnored()
       throws IOException {

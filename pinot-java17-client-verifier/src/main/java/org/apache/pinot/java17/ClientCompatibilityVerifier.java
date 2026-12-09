@@ -25,12 +25,14 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.sql.Driver;
 import java.sql.DriverManager;
 import java.sql.DriverPropertyInfo;
 import java.sql.ResultSetMetaData;
 import java.sql.Types;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -64,18 +66,29 @@ import org.apache.pinot.common.response.encoder.ResponseEncoderFactory;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.common.utils.grpc.BrokerGrpcQueryClient;
+import org.apache.pinot.segment.spi.memory.PinotDataBuffer;
+import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
+import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
 import org.apache.pinot.sql.parsers.SqlNodeAndOptions;
+import org.apache.pinot.tsdb.spi.AggInfo;
+import org.apache.pinot.tsdb.spi.TimeBuckets;
+import org.apache.pinot.tsdb.spi.plan.BaseTimeSeriesPlanNode;
+import org.apache.pinot.tsdb.spi.plan.LeafTimeSeriesPlanNode;
+import org.apache.pinot.tsdb.spi.plan.serde.TimeSeriesPlanSerde;
 
 
-/// Exercises the Java and JDBC clients on the minimum supported JVM and scans the runtime classpath
-/// for dependency bytecode that the JVM cannot load. The build itself requires JDK 25.
+/// Exercises the Java and JDBC clients and SPI artifacts on the minimum supported JVM.
+/// Scans their runtime classpath for dependency bytecode that the JVM cannot load.
+///
+/// The build requires JDK 25. The verifier runs on Java 17 by default and fails if the selected JVM does
+/// not match the target. The checks run sequentially on the calling thread without a test framework.
 ///
 /// Usage: `java -cp <runtime closure> org.apache.pinot.java17.ClientCompatibilityVerifier [targetJavaFeatureVersion]`.
-/// The target defaults to 17. Running on a different JVM fails, and the checks require no test framework on the
-/// runtime classpath. The checks run sequentially on the calling thread.
 public final class ClientCompatibilityVerifier {
   private static final int DEFAULT_TARGET_JAVA_FEATURE_VERSION = 17;
   private static final String SAMPLE_BROKER_RESPONSE_RESOURCE = "sample-broker-response.json";
@@ -83,7 +96,7 @@ public final class ClientCompatibilityVerifier {
   private static final String SAMPLE_TABLE_NAME = "baseballStats";
   private static final String JVM_VERSION_CHECK = "jvm-is-at-target-feature-version";
 
-  /// The client runtimes must include the client libraries, common code and the standalone SPI artifacts.
+  /// The client runtime classpath must include the client libraries, common code, and the SPI artifacts.
   private static final List<String> REQUIRED_MODULES = List.of(
       "pinot-spi", "pinot-segment-spi", "pinot-timeseries-spi", "pinot-common", "pinot-java-client",
       "pinot-jdbc-client");
@@ -137,10 +150,10 @@ public final class ClientCompatibilityVerifier {
     // aborts the run.
     checks.put(JVM_VERSION_CHECK, this::checkJvmIsAtTargetFeatureVersion);
     checks.put("classpath-closure-is-loadable", this::checkClasspathClosureIsLoadable);
-    checks.put("spi-schema-deserialization", SpiCompatibilityVerifier.Core::checkSpiSchemaDeserialization);
-    checks.put("spi-table-config-deserialization", SpiCompatibilityVerifier.Core::checkSpiTableConfigDeserialization);
-    checks.put("segment-spi-data-buffer", SpiCompatibilityVerifier.Segment::checkSegmentSpiDataBuffer);
-    checks.put("timeseries-spi-plan-serde", SpiCompatibilityVerifier.TimeSeries::checkTimeSeriesSpiPlanSerde);
+    checks.put("spi-schema-deserialization", this::checkSpiSchemaDeserialization);
+    checks.put("spi-table-config-deserialization", this::checkSpiTableConfigDeserialization);
+    checks.put("segment-spi-data-buffer", this::checkSegmentSpiDataBuffer);
+    checks.put("timeseries-spi-plan-serde", this::checkTimeSeriesSpiPlanSerde);
     checks.put("common-data-schema-round-trip", this::checkCommonDataSchemaRoundTrip);
     checks.put("common-broker-response-deserialization", this::checkCommonBrokerResponseDeserialization);
     checks.put("common-response-encoders", this::checkCommonResponseEncoders);
@@ -229,7 +242,30 @@ public final class ClientCompatibilityVerifier {
         result.getClassFilesInArchives(), MIN_EXPECTED_CLASS_FILES_IN_ARCHIVES);
     assertRequiredModulesArePresent(result.getArchiveNames());
 
-    ClasspathClosureScanner.assertLoadable(result, _targetJavaFeatureVersion, "client");
+    for (String skipped : result.getSkippedEntries()) {
+      // A `pom`-type dependency (groovy-all) legitimately lands on the classpath as a .pom. Anything
+      // else that carried no bytecode means the closure is not what we think it is.
+      require(skipped.endsWith("(not an archive)") && skipped.contains(".pom "),
+          "unexpected classpath entry that could not be scanned: %s", skipped);
+      System.out.printf("        skipped classpath entry: %s%n", skipped);
+    }
+
+    if (result.getTotalViolationCount() > 0) {
+      StringBuilder message = new StringBuilder(
+          String.format("%d class file(s) on the client runtime closure cannot be loaded by Java %d. A dependency was "
+                  + "bumped to a release that no longer supports Java %d; pin it back or drop it from the client "
+                  + "closure. Offenders:", result.getTotalViolationCount(), _targetJavaFeatureVersion,
+              _targetJavaFeatureVersion));
+      for (ClasspathClosureScanner.Violation violation : result.getReportedViolations()) {
+        message.append("\n          ").append(violation);
+      }
+      if (result.getTotalViolationCount() > result.getReportedViolations().size()) {
+        message.append("\n          ... and ")
+            .append(result.getTotalViolationCount() - result.getReportedViolations().size())
+            .append(" more");
+      }
+      throw new AssertionError(message.toString());
+    }
   }
 
   /// Ensures the resolved classpath covers every Pinot artifact exercised by this verifier.
@@ -252,6 +288,109 @@ public final class ClientCompatibilityVerifier {
     require(missing.isEmpty(),
         "these required modules are not on the verified closure, so this job is no longer checking them: %s. "
             + "Either restore the dependency or update REQUIRED_MODULES.", missing);
+  }
+
+  /// pinot-spi schema deserialization, which is Jackson plus the SPI's own field spec model.
+  private void checkSpiSchemaDeserialization()
+      throws IOException {
+    String schemaJson = "{"
+        + "\"schemaName\":\"" + SAMPLE_TABLE_NAME + "\","
+        + "\"dimensionFieldSpecs\":["
+        + "{\"name\":\"playerName\",\"dataType\":\"STRING\"},"
+        + "{\"name\":\"teams\",\"dataType\":\"STRING\",\"singleValueField\":false}],"
+        + "\"metricFieldSpecs\":[{\"name\":\"numGames\",\"dataType\":\"LONG\"}],"
+        + "\"dateTimeFieldSpecs\":[{\"name\":\"gameDate\",\"dataType\":\"LONG\","
+        + "\"format\":\"1:MILLISECONDS:EPOCH\",\"granularity\":\"1:DAYS\"}]}";
+
+    Schema schema = Schema.fromString(schemaJson);
+    require(SAMPLE_TABLE_NAME.equals(schema.getSchemaName()), "unexpected schema name: %s", schema.getSchemaName());
+    require(schema.getColumnNames().size() == 4, "expected 4 columns, got %s", schema.getColumnNames());
+    require(schema.getFieldSpecFor("playerName").getDataType() == DataType.STRING, "playerName should be STRING");
+    require(!schema.getFieldSpecFor("teams").isSingleValueField(), "teams should be multi-valued");
+    require(schema.getDateTimeSpec("gameDate") != null, "gameDate date-time spec missing");
+
+    Schema reparsed = Schema.fromString(schema.toSingleLineJsonString());
+    require(schema.equals(reparsed), "schema did not survive a JSON round trip");
+  }
+
+  /// pinot-spi table config deserialization, the other half of what a third-party plugin reads.
+  private void checkSpiTableConfigDeserialization()
+      throws IOException {
+    String tableConfigJson = "{"
+        + "\"tableName\":\"" + SAMPLE_TABLE_NAME + "\","
+        + "\"tableType\":\"OFFLINE\","
+        + "\"segmentsConfig\":{\"replication\":\"2\",\"timeColumnName\":\"gameDate\"},"
+        + "\"tenants\":{\"broker\":\"DefaultTenant\",\"server\":\"DefaultTenant\"},"
+        + "\"tableIndexConfig\":{\"invertedIndexColumns\":[\"playerName\"],\"loadMode\":\"MMAP\"},"
+        + "\"metadata\":{}}";
+
+    TableConfig tableConfig = JsonUtils.stringToObject(tableConfigJson, TableConfig.class);
+    require(tableConfig.getTableType() == TableType.OFFLINE, "unexpected table type: %s", tableConfig.getTableType());
+    require((SAMPLE_TABLE_NAME + "_OFFLINE").equals(tableConfig.getTableName()), "unexpected table name: %s",
+        tableConfig.getTableName());
+    require("2".equals(tableConfig.getValidationConfig().getReplication()), "unexpected replication: %s",
+        tableConfig.getValidationConfig().getReplication());
+    require(tableConfig.getIndexingConfig().getInvertedIndexColumns().contains("playerName"),
+        "inverted index column lost: %s", tableConfig.getIndexingConfig().getInvertedIndexColumns());
+
+    TableConfig reserialized = JsonUtils.stringToObject(JsonUtils.objectToString(tableConfig), TableConfig.class);
+    require(tableConfig.getTableName().equals(reserialized.getTableName()),
+        "table config did not survive a JSON round trip");
+  }
+
+  /// pinot-segment-spi's off-heap buffer, which is what a third-party index or reader plugin built against the SPI
+  /// actually uses. Worth exercising rather than merely scanning: the allocation path goes through `Unsafe` and
+  /// `sun.misc.Cleaner` reflection whose availability is exactly what shifts between JDK releases, and the
+  /// class-file scan cannot see that.
+  private void checkSegmentSpiDataBuffer()
+      throws IOException {
+    int size = 64;
+    try (PinotDataBuffer buffer = PinotDataBuffer.allocateDirect(size, ByteOrder.LITTLE_ENDIAN,
+        "java17-verifier")) {
+      require(buffer.size() == size, "unexpected buffer size: %d", buffer.size());
+      buffer.putInt(0, 0xCAFEBABE);
+      buffer.putLong(8, 1750000000000L);
+      buffer.putDouble(16, 0.305d);
+      require(buffer.getInt(0) == 0xCAFEBABE, "int lost in the off-heap buffer: %d", buffer.getInt(0));
+      require(buffer.getLong(8) == 1750000000000L, "long lost in the off-heap buffer: %d", buffer.getLong(8));
+      require(buffer.getDouble(16) == 0.305d, "double lost in the off-heap buffer: %s", buffer.getDouble(16));
+
+      byte[] bytes = "baseballStats".getBytes(StandardCharsets.UTF_8);
+      buffer.readFrom(24, bytes, 0, bytes.length);
+      byte[] readBack = new byte[bytes.length];
+      buffer.copyTo(24, readBack, 0, readBack.length);
+      require(Arrays.equals(bytes, readBack), "bytes lost in the off-heap buffer: %s",
+          new String(readBack, StandardCharsets.UTF_8));
+    }
+  }
+
+  /// pinot-timeseries-spi's plan model, which a time series language plugin serializes and ships.
+  private void checkTimeSeriesSpiPlanSerde() {
+    LeafTimeSeriesPlanNode leaf = new LeafTimeSeriesPlanNode("sfp#0", List.of(), SAMPLE_TABLE_NAME, "gameDate",
+        TimeUnit.MILLISECONDS, 0L, "battingAverage > 0.3", "numGames",
+        new AggInfo("SUM", false, Map.of("window", "60")), List.of("playerName"), 100, Map.of("timeoutMs", "20000"));
+
+    String serialized = TimeSeriesPlanSerde.serialize(leaf);
+    require(serialized.contains(SAMPLE_TABLE_NAME), "table name lost during plan serialization: %s", serialized);
+
+    BaseTimeSeriesPlanNode deserialized = TimeSeriesPlanSerde.deserialize(serialized);
+    require(deserialized instanceof LeafTimeSeriesPlanNode, "unexpected plan node type: %s",
+        deserialized.getClass().getName());
+    LeafTimeSeriesPlanNode roundTripped = (LeafTimeSeriesPlanNode) deserialized;
+    require(SAMPLE_TABLE_NAME.equals(roundTripped.getTableName()), "unexpected table name: %s",
+        roundTripped.getTableName());
+    require("numGames".equals(roundTripped.getValueExpression()), "unexpected value expression: %s",
+        roundTripped.getValueExpression());
+    require(roundTripped.getAggInfo() != null && "SUM".equals(roundTripped.getAggInfo().getAggFunction()),
+        "aggregation lost during the plan round trip: %s", roundTripped.getAggInfo());
+    require(List.of("playerName").equals(roundTripped.getGroupByExpressions()), "group by lost: %s",
+        roundTripped.getGroupByExpressions());
+    require(roundTripped.getLimit() == 100, "unexpected limit: %d", roundTripped.getLimit());
+
+    TimeBuckets timeBuckets = TimeBuckets.ofSeconds(1750000000L, Duration.ofSeconds(60), 10);
+    require(timeBuckets.getNumBuckets() == 10, "unexpected bucket count: %d", timeBuckets.getNumBuckets());
+    require(timeBuckets.getTimeBuckets().length == 10, "unexpected bucket array length: %d",
+        timeBuckets.getTimeBuckets().length);
   }
 
   /// pinot-common's wire-format schema, both its binary encoding and its JSON encoding.

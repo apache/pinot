@@ -113,15 +113,15 @@ jobs:
           import sys
           import zipfile
 
-          # Java 11 uses classfile major 55. Java 17 uses classfile major 61.
-          modules = {
-              "pinot-spi": 55,
-              "pinot-segment-spi": 55,
-              "pinot-timeseries/pinot-timeseries-spi": 55,
-              "pinot-common": 61,
-              "pinot-clients/pinot-java-client": 61,
-              "pinot-clients/pinot-jdbc-client": 61,
-          }
+          max_major = 61  # Java 17
+          modules = (
+              "pinot-spi",
+              "pinot-segment-spi",
+              "pinot-timeseries/pinot-timeseries-spi",
+              "pinot-common",
+              "pinot-clients/pinot-java-client",
+              "pinot-clients/pinot-jdbc-client",
+          )
           violations = []
 
           def main_artifact(module, artifact_id):
@@ -137,7 +137,7 @@ jobs:
                   raise RuntimeError(f"Expected one main artifact for {module}, found: {candidates}")
               return candidates[0]
 
-          for module, max_major in modules.items():
+          for module in modules:
               artifact_id = module.rsplit("/", 1)[-1]
               jar_path = main_artifact(module, artifact_id)
               print(f"Validating {jar_path}")

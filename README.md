@@ -161,8 +161,7 @@ $ git clone https://github.com/apache/pinot.git
 $ cd pinot
 
 # Pinot services require JDK 25+ to build and run
-# Java/JDBC clients and pinot-common require Java 17+ starting with Pinot 1.7.0
-# Standalone SPI artifacts target Java 11 bytecode
+# Starting with Pinot 1.7.0, Java/JDBC clients, pinot-common, and standalone SPI artifacts require Java 17+
 
 # Build Pinot
 # -Pbin-dist is required to build the binary distribution

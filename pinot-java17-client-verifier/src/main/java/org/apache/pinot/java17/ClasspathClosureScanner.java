@@ -43,7 +43,7 @@ import java.util.zip.ZipFile;
 /// feature release can load.
 ///
 /// Compiler release targets constrain Pinot's own bytecode. This scan independently checks the transitive runtime
-/// dependencies, which a version upgrade could otherwise raise above the supported Java release.
+/// dependencies for class versions above the supported Java release.
 ///
 /// Two categories of entry are skipped because the target JVM never loads them:
 ///   - `module-info.class` descriptors, which are compiled at the version of the JDK that built the jar and are
@@ -56,7 +56,7 @@ import java.util.zip.ZipFile;
 ///
 /// This class is not thread-safe; a [Result] is produced by a single [#scan] call.
 final class ClasspathClosureScanner {
-  /// Class file major version for Java 11 is 55; each later feature release adds one.
+  /// A Java release's class file major version is its feature version plus 44.
   private static final int CLASS_FILE_MAJOR_VERSION_OFFSET = 44;
   private static final int CLASS_FILE_MAGIC = 0xCAFEBABE;
   private static final String MULTI_RELEASE_PREFIX = "META-INF/versions/";
@@ -160,31 +160,6 @@ final class ClasspathClosureScanner {
           _reportedViolations.add(new Violation(classpathEntry, classFile, majorVersion));
         }
       }
-    }
-  }
-
-  static void assertLoadable(Result result, int javaVersion, String artifact) {
-    for (String skipped : result.getSkippedEntries()) {
-      // A POM-type dependency (for example, groovy-all) may be present on the resolved classpath.
-      if (!skipped.endsWith("(not an archive)") || !skipped.contains(".pom ")) {
-        throw new AssertionError("Unexpected classpath entry that could not be scanned: " + skipped);
-      }
-      System.out.printf("        skipped classpath entry: %s%n", skipped);
-    }
-
-    if (result.getTotalViolationCount() > 0) {
-      StringBuilder message = new StringBuilder(String.format(
-          "%d class file(s) on the %s runtime classpath cannot be loaded by Java %d:",
-          result.getTotalViolationCount(), artifact, javaVersion));
-      for (Violation violation : result.getReportedViolations()) {
-        message.append("\n          ").append(violation);
-      }
-      if (result.getTotalViolationCount() > result.getReportedViolations().size()) {
-        message.append("\n          ... and ")
-            .append(result.getTotalViolationCount() - result.getReportedViolations().size())
-            .append(" more");
-      }
-      throw new AssertionError(message.toString());
     }
   }
 

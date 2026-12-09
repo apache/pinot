@@ -96,13 +96,13 @@ plan downtime if required.
 | ----------- | ------ |
 | Pinot services (build and runtime) | JDK 25+ |
 | `pinot-java-client`, `pinot-jdbc-client`, and `pinot-common` starting with 1.7.0 | Java 17+ |
-| `pinot-spi`, `pinot-segment-spi`, and `pinot-timeseries-spi` | Java 11+ |
+| `pinot-spi`, `pinot-segment-spi`, and `pinot-timeseries-spi` starting with 1.7.0 | Java 17+ |
 | Last release with JDK 8 | 0.12.1 |
 
-Upgrade your application JVM before adopting the 1.7.0 Java/JDBC client or
-`pinot-common` artifacts. The 1.6.0 versions of those artifacts support Java 11.
-When using Arrow responses from a classpath-based application on Java 17 or later,
-start the JVM with `--add-opens=java.base/java.nio=ALL-UNNAMED`.
+Upgrade your application JVM before adopting 1.7.0 Java/JDBC client,
+`pinot-common`, or SPI artifacts. The 1.6.0 versions of those artifacts support Java 11.
+Classpath-based applications using Arrow responses or accessing Unsafe-backed
+segment buffers as `ByteBuffer` need `--add-opens=java.base/java.nio=ALL-UNNAMED`.
 
 See the [version reference](https://docs.pinot.apache.org/start-here/pinot-versions)
 for the live matrix. Client connectors that run inside Spark or Flink keep a

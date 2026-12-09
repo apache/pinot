@@ -119,9 +119,8 @@
     <build.profile.id>dev</build.profile.id>
     <!--
       Pinot services build against Java 25 by default. pinot-common, pinot-java-client,
-      and pinot-jdbc-client target Java 17. pinot-spi, pinot-segment-spi, and
-      pinot-timeseries-spi target Java 11. Each of these modules pins its target
-      in its own maven-compiler-plugin configuration.
+      pinot-jdbc-client, pinot-spi, pinot-segment-spi, and pinot-timeseries-spi
+      pin their Java 17 targets in their own maven-compiler-plugin configuration.
     -->
     <jdk.version>25</jdk.version>
     <!-- OS classifier for platform-specific protoc/grpc binaries, overridden by OS detection profiles -->
