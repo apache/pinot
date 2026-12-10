@@ -18,11 +18,14 @@
  */
 package org.apache.pinot.core.operator.filter;
 
+import java.util.List;
+import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.request.context.predicate.JsonMatchPredicate;
 import org.apache.pinot.segment.spi.index.reader.JsonIndexReader;
 import org.testng.annotations.Test;
 
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
@@ -35,16 +38,19 @@ public class JsonMatchFilterOperatorTest {
   public void testExplainShowsSubIndexesWhenReported() {
     String filter = "\"$.city\" = 'x'";
     JsonMatchPredicate predicate = new JsonMatchPredicate(ExpressionContext.forIdentifier("col"), filter, null);
-    JsonIndexReader jsonIndex = mock(JsonIndexReader.class);
+    // Calls the default explainSubIndexes(), which reports no sub-indexes
+    JsonIndexReader jsonIndex = mock(JsonIndexReader.class, CALLS_REAL_METHODS);
     JsonMatchFilterOperator operator = new JsonMatchFilterOperator(jsonIndex, predicate, 10);
     String operatorAndPredicate = "operator:JSON_MATCH,predicate:" + predicate + ")";
 
     assertEquals(operator.toExplainString(), "FILTER_JSON_INDEX(indexLookUp:json_index," + operatorAndPredicate);
     assertFalse(operator.getExplainInfo().getAttributes().containsKey("subIndexes"));
 
-    when(jsonIndex.explainSubIndexes(filter)).thenReturn("[$.city:inverted]");
+    when(jsonIndex.explainSubIndexes(filter)).thenReturn(
+        List.of(Pair.of("$.city", "inverted"), Pair.of("$.age", "range")));
+    String subIndexes = "[$.city:inverted, $.age:range]";
     assertEquals(operator.toExplainString(),
-        "FILTER_JSON_INDEX(indexLookUp:json_index,subIndexes:[$.city:inverted]," + operatorAndPredicate);
-    assertEquals(operator.getExplainInfo().getAttributes().get("subIndexes").getString(), "[$.city:inverted]");
+        "FILTER_JSON_INDEX(indexLookUp:json_index,subIndexes:" + subIndexes + "," + operatorAndPredicate);
+    assertEquals(operator.getExplainInfo().getAttributes().get("subIndexes").getString(), subIndexes);
   }
 }

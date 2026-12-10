@@ -20,6 +20,9 @@ package org.apache.pinot.core.operator.filter;
 
 import com.google.common.base.CaseFormat;
 import java.util.List;
+import java.util.stream.Collectors;
+import javax.annotation.Nullable;
+import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pinot.common.request.context.FilterContext;
 import org.apache.pinot.common.request.context.predicate.JsonMatchPredicate;
 import org.apache.pinot.core.common.BlockDocIdSet;
@@ -93,7 +96,7 @@ public class JsonMatchFilterOperator extends BaseFilterOperator {
   @Override
   public String toExplainString() {
     StringBuilder stringBuilder = new StringBuilder(EXPLAIN_NAME).append("(indexLookUp:json_index");
-    String subIndexes = _jsonIndex.explainSubIndexes(_predicate.getValue());
+    String subIndexes = getSubIndexes();
     if (subIndexes != null) {
       stringBuilder.append(",subIndexes:").append(subIndexes);
     }
@@ -111,12 +114,21 @@ public class JsonMatchFilterOperator extends BaseFilterOperator {
   protected void explainAttributes(ExplainAttributeBuilder attributeBuilder) {
     super.explainAttributes(attributeBuilder);
     attributeBuilder.putString("indexLookUp", "json_index");
-    String subIndexes = _jsonIndex.explainSubIndexes(_predicate.getValue());
+    String subIndexes = getSubIndexes();
     if (subIndexes != null) {
       attributeBuilder.putString("subIndexes", subIndexes);
     }
     attributeBuilder.putString("operator", _predicate.getType().name());
     attributeBuilder.putString("predicate", _predicate.toString());
+  }
+
+  /// Formats the sub-indexes the JSON index reports as `[<path>:<subIndex>, ...]`, or returns null if it reports none.
+  @Nullable
+  private String getSubIndexes() {
+    List<Pair<String, String>> subIndexes = _jsonIndex.explainSubIndexes(_predicate.getValue());
+    return subIndexes != null ? subIndexes.stream()
+        .map(subIndex -> subIndex.getLeft() + ":" + subIndex.getRight())
+        .collect(Collectors.joining(", ", "[", "]")) : null;
   }
 
   private void record(ImmutableRoaringBitmap bitmap) {

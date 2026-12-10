@@ -18,9 +18,11 @@
  */
 package org.apache.pinot.segment.spi.index.reader;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import javax.annotation.Nullable;
+import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pinot.segment.spi.index.IndexReader;
 import org.roaringbitmap.RoaringBitmap;
 import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
@@ -94,12 +96,11 @@ public interface JsonIndexReader extends IndexReader {
     return true;
   }
 
-  /// Returns the sub-indexes that answer each predicate of the given filter, for EXPLAIN output, or null when the
-  /// reader has no sub-indexes to report (the default). The result has one `<path>:<subIndex>` entry per predicate, in
-  /// filter order, formatted as `[<path>:<subIndex>, ...]`, e.g. `[$.city:fst, $.age:range]`. A path can repeat when
-  /// several predicates use it.
+  /// Returns the sub-index that answers each predicate of the given filter, as `(JSON path, sub-index)` pairs in filter
+  /// order, for EXPLAIN output, or null when the reader has no sub-indexes to report (the default). E.g. a composite
+  /// JSON index can report `($.city, fst)`. A path can repeat when several predicates use it.
   @Nullable
-  default String explainSubIndexes(String filterString) {
+  default List<Pair<String, String>> explainSubIndexes(String filterString) {
     return null;
   }
 }
