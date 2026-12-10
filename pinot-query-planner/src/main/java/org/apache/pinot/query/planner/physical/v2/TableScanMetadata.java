@@ -61,6 +61,7 @@ public class TableScanMetadata {
   @Nullable
   private final Map<Integer, Map<String, SegmentsToQuery>> _workerIdToLogicalTableSegmentsMap;
   private final Map<String, String> _tableOptions;
+  /// The unavailable segments of the scanned table, keyed by the table name as it is in the scanned tables.
   private final Map<String, Set<String>> _unavailableSegmentsMap;
   @Nullable
   private final TimeBoundaryInfo _timeBoundaryInfo;

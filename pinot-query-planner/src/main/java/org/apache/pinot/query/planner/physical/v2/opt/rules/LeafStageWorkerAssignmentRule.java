@@ -190,9 +190,9 @@ public class LeafStageWorkerAssignmentRule extends PRelOptRule {
         instanceIdToSegments._realtimeTableSegmentsMap = currentSegmentsMap;
       }
       if (!routingTable.getUnavailableSegments().isEmpty()) {
-        // Set unavailable segments in context, keyed by PRelNode ID.
-        segmentUnavailableMap.put(TableNameBuilder.forType(TableType.valueOf(tableType)).tableNameWithType(tableName),
-            new HashSet<>(routingTable.getUnavailableSegments()));
+        // Keyed by the scanned table, so the unavailable segments of both types of a hybrid table share one entry.
+        segmentUnavailableMap.computeIfAbsent(tableName, k -> new HashSet<>())
+            .addAll(routingTable.getUnavailableSegments());
       }
     }
     List<String> fieldNames = tableScan.getRowType().getFieldNames();
