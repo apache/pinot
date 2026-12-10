@@ -50,6 +50,7 @@ import org.apache.pinot.core.operator.filter.InvertedIndexFilterOperator;
 import org.apache.pinot.core.operator.filter.JsonMatchFilterOperator;
 import org.apache.pinot.core.operator.filter.MapFilterOperator;
 import org.apache.pinot.core.operator.filter.MatchAllFilterOperator;
+import org.apache.pinot.core.operator.filter.RangeIndexBasedFilterOperator;
 import org.apache.pinot.core.operator.filter.RowLevelSecurityFilterOperator;
 import org.apache.pinot.core.operator.filter.SortedIndexBasedFilterOperator;
 import org.apache.pinot.core.operator.filter.TextMatchFilterOperator;
@@ -299,7 +300,8 @@ public class FilterPlanNode implements PlanNode {
   /// [DictionaryExpressionPredicateEvaluatorFactory]). The evaluator then takes the path of a predicate on the column.
   ///
   /// Only immutable segments use it: the dictionary of a consuming segment grows while the query runs. A query with
-  /// row-level security keeps the per-row path, so that no user expression runs on the values of hidden rows.
+  /// row-level security, including the per-segment policies of a logical table, keeps the per-row path, so that no user
+  /// expression runs on the values of hidden rows.
   ///
   /// In [ExpressionDictFilterMode#AUTO], an index-based sibling in the parent AND that matches fewer than
   /// `MIN_CANDIDATE_DOCS_PER_DICT_ID` documents per dictionary value (`maxCandidateDocs`) also keeps the per-row path.
@@ -310,7 +312,7 @@ public class FilterPlanNode implements PlanNode {
       Schema schema, int maxCandidateDocs) {
     ExpressionDictFilterMode mode = _queryContext.getExpressionDictFilterMode();
     if (mode == ExpressionDictFilterMode.OFF || _queryContext.getExpressionDictSizeThreshold() <= 0
-        || _indexSegment.getSegmentMetadata().isMutableSegment() || _queryContext.getRowFilter() != null) {
+        || _indexSegment.getSegmentMetadata().isMutableSegment() || _queryContext.hasRowFilter()) {
       return null;
     }
     Set<String> columns = new HashSet<>();
@@ -344,16 +346,22 @@ public class FilterPlanNode implements PlanNode {
   }
 
   /// Returns whether the operator counts its matching documents from index metadata or the cardinalities of index
-  /// bitmaps, without evaluating the filter. An inverted index on a multi-value column is excluded: its per-value
-  /// bitmaps overlap, so the count materializes their union, and the execution builds the union again.
+  /// bitmaps, without evaluating the filter: a sorted index, a bitmap, an inverted index on a single-value column, and
+  /// an exact range index. An inverted index on a multi-value column is excluded: its per-value bitmaps overlap, so the
+  /// count materializes their union, and the execution builds the union again. A range index that is not exact must
+  /// scan its partial matches to count them. Other indexes, such as text and JSON indexes, run their whole query to
+  /// count.
   private boolean hasCheapCount(FilterContext filter, BaseFilterOperator filterOperator, Schema schema) {
     if (filterOperator instanceof InvertedIndexFilterOperator) {
       if (filter.getType() != FilterContext.Type.PREDICATE) {
         return false;
       }
       ExpressionContext lhs = filter.getPredicate().getLhs();
-      return lhs.getType() == ExpressionContext.Type.IDENTIFIER && _indexSegment.getDataSource(lhs.getIdentifier(), schema)
-          .getDataSourceMetadata().isSingleValue();
+      return lhs.getType() == ExpressionContext.Type.IDENTIFIER
+          && _indexSegment.getDataSource(lhs.getIdentifier(), schema).getDataSourceMetadata().isSingleValue();
+    }
+    if (filterOperator instanceof RangeIndexBasedFilterOperator) {
+      return filterOperator.canOptimizeCount();
     }
     return filterOperator instanceof SortedIndexBasedFilterOperator
         || filterOperator instanceof BitmapBasedFilterOperator;
@@ -379,7 +387,8 @@ public class FilterPlanNode implements PlanNode {
         // documents they can match, and so that an empty sibling skips their dictionary evaluation
         BaseFilterOperator[] childFilterOperatorArray = new BaseFilterOperator[numChildFilters];
         boolean boundCandidateDocs = false;
-        if (_queryContext.getExpressionDictFilterMode() == ExpressionDictFilterMode.AUTO) {
+        if (_queryContext.getExpressionDictFilterMode() == ExpressionDictFilterMode.AUTO
+            && _queryContext.getExpressionDictSizeThreshold() > 0) {
           for (FilterContext childFilter : childFilters) {
             boundCandidateDocs |= isPredicateOnFunction(childFilter);
           }

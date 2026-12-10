@@ -1170,8 +1170,10 @@ public class CommonConstants {
         /// [Server#DEFAULT_EXPRESSION_DICT_SIZE_THRESHOLD] and the server config
         /// [Server#CONFIG_OF_QUERY_EXECUTOR_EXPRESSION_DICT_SIZE_THRESHOLD].
         public static final String EXPRESSION_DICT_SIZE_THRESHOLD = "expressionDictSizeThreshold";
-        /// Forces how the server evaluates a filter predicate on a function of a single dictionary-encoded column. See
-        /// [Server.ExpressionDictFilterMode]. Intended for tests, benchmarks and on-call, not for regular queries.
+        /// How the server evaluates a filter predicate on a function of a single dictionary-encoded column. See
+        /// [Server.ExpressionDictFilterMode]. Overrides the server config
+        /// [Server#CONFIG_OF_QUERY_EXECUTOR_EXPRESSION_DICT_FILTER_MODE]: `auto` turns the dictionary evaluation on for
+        /// one query, and `off` turns it off. `inverted` and `scan` are for tests, benchmarks and on-call.
         public static final String EXPRESSION_DICT_FILTER_MODE = "expressionDictFilterMode";
 
         public static final String DROP_RESULTS = "dropResults";
@@ -1848,6 +1850,15 @@ public class CommonConstants {
     public static final String EXPRESSION_DICT_SIZE_THRESHOLD = "expression.dict.size.threshold";
     public static final String CONFIG_OF_QUERY_EXECUTOR_EXPRESSION_DICT_SIZE_THRESHOLD =
         QUERY_EXECUTOR_CONFIG_PREFIX + "." + EXPRESSION_DICT_SIZE_THRESHOLD;
+    /// Default for [Broker.Request.QueryOptionKey#EXPRESSION_DICT_FILTER_MODE]. The dictionary evaluation is off by
+    /// default: with a selective filter that has no cheap row count, such as a range index, it can be slower than the
+    /// evaluation per row.
+    public static final ExpressionDictFilterMode DEFAULT_EXPRESSION_DICT_FILTER_MODE = ExpressionDictFilterMode.OFF;
+    /// Server-wide override of [#DEFAULT_EXPRESSION_DICT_FILTER_MODE], applied to queries that do not set the query
+    /// option, for example `auto`.
+    public static final String EXPRESSION_DICT_FILTER_MODE = "expression.dict.filter.mode";
+    public static final String CONFIG_OF_QUERY_EXECUTOR_EXPRESSION_DICT_FILTER_MODE =
+        QUERY_EXECUTOR_CONFIG_PREFIX + "." + EXPRESSION_DICT_FILTER_MODE;
 
     /// How the server evaluates a filter predicate on a function of a single dictionary-encoded column
     /// ([Broker.Request.QueryOptionKey#EXPRESSION_DICT_FILTER_MODE]).
@@ -1859,10 +1870,10 @@ public class CommonConstants {
     /// [Broker.Request.QueryOptionKey#EXPRESSION_DICT_SIZE_THRESHOLD] values. In the other cases, the server
     /// evaluates the function once per row.
     public enum ExpressionDictFilterMode {
-      /// Always evaluate the function once per row.
+      /// Always evaluate the function once per row. This is the default.
       OFF,
       /// Use the dictionary evaluation when it applies, and choose the filter operator like for a predicate on the
-      /// column. This is the default.
+      /// column. An index-based filter in the same AND that matches few rows keeps the evaluation per row.
       AUTO,
       /// Like [#AUTO], but use the inverted index whenever the column has one. A sorted column keeps its sorted index.
       INVERTED,

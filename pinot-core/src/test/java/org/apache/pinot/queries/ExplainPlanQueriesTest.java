@@ -84,6 +84,8 @@ import static org.mockito.Mockito.when;
 
 
 public class ExplainPlanQueriesTest extends BaseQueriesTest {
+  /// Turns on the dictionary evaluation of filter expressions, which is off by default
+  private static final String DICT_MODE_AUTO = "SET expressionDictFilterMode='auto'; ";
   private static final File TEMP_DIR = new File(FileUtils.getTempDirectory(), "ExplainPlanQueriesTest");
   private static final String QUERY_EXECUTOR_CONFIG_PATH = "conf/query-executor.properties";
   private static final ExecutorService QUERY_RUNNERS =
@@ -712,8 +714,8 @@ public class ExplainPlanQueriesTest extends BaseQueriesTest {
     // invertedIndexCol1 * 5 < 1000 holds for every value of invertedIndexCol1, so the dictionary evaluation of the
     // expression removes it from the AND in every segment
     String query2 =
-        "EXPLAIN PLAN FOR SELECT noIndexCol1, noIndexCol2 FROM testTable WHERE DIV(noIndexCol1, noIndexCol2) BETWEEN "
-            + "10 AND 20 AND invertedIndexCol1 * 5 < 1000";
+        DICT_MODE_AUTO + "EXPLAIN PLAN FOR SELECT noIndexCol1, noIndexCol2 FROM testTable WHERE "
+            + "DIV(noIndexCol1, noIndexCol2) BETWEEN 10 AND 20 AND invertedIndexCol1 * 5 < 1000";
     List<Object[]> result2 = new ArrayList<>();
     result2.add(new Object[]{"BROKER_REDUCE(limit:10)", 1, 0});
     result2.add(new Object[]{"COMBINE_SELECT", 2, 1});
@@ -728,8 +730,8 @@ public class ExplainPlanQueriesTest extends BaseQueriesTest {
     });
     check(query2, new ResultTable(DATA_SCHEMA, result2));
 
-    // Evaluated per row, both predicates are expressions
-    String query2PerRow = "SET expressionDictFilterMode='off'; " + query2;
+    // Evaluated per row by default, both predicates are expressions
+    String query2PerRow = query2.substring(DICT_MODE_AUTO.length());
     List<Object[]> result2PerRow = new ArrayList<>(result2.subList(0, 6));
     result2PerRow.add(new Object[]{"FILTER_AND", 6, 5});
     result2PerRow.add(new Object[]{
@@ -766,8 +768,8 @@ public class ExplainPlanQueriesTest extends BaseQueriesTest {
     // one of the rows for noIndexCol1. Due to this the three segments for which noIndexCol1 > 1 is true for all rows,
     // a MatchAllFilterOperator plan is returned. For the other segment, the actual FILTER_OR query plan is returned.
     // Since verbose mode is turned off, the deepest plan is returned which is the FILTER_OR query plan in this case.
-    String query4 = "EXPLAIN PLAN FOR SELECT invertedIndexCol1, noIndexCol1 FROM testTable WHERE noIndexCol1 > 1 OR "
-        + "contains(textIndexCol1, 'daff') OR noIndexCol2 BETWEEN 2 AND 101 LIMIT 100";
+    String query4 = DICT_MODE_AUTO + "EXPLAIN PLAN FOR SELECT invertedIndexCol1, noIndexCol1 FROM testTable WHERE "
+        + "noIndexCol1 > 1 OR contains(textIndexCol1, 'daff') OR noIndexCol2 BETWEEN 2 AND 101 LIMIT 100";
     List<Object[]> result4 = new ArrayList<>();
     result4.add(new Object[]{"BROKER_REDUCE(limit:100)", 1, 0});
     result4.add(new Object[]{"COMBINE_SELECT", 2, 1});
@@ -802,8 +804,8 @@ public class ExplainPlanQueriesTest extends BaseQueriesTest {
 
     // startsWith is evaluated over the dictionary of textIndexCol1. Only 1 segment has a matching value: it uses the
     // sorted index, first in the FILTER_AND. The other segments have a FILTER_EMPTY.
-    String query6 = "EXPLAIN PLAN FOR SELECT invertedIndexCol1, noIndexCol1 FROM testTable WHERE startsWith "
-        + "(textIndexCol1, 'daff') AND noIndexCol4";
+    String query6 = DICT_MODE_AUTO + "EXPLAIN PLAN FOR SELECT invertedIndexCol1, noIndexCol1 FROM testTable WHERE "
+        + "startsWith (textIndexCol1, 'daff') AND noIndexCol4";
     List<Object[]> result6 = new ArrayList<>();
     result6.add(new Object[]{"BROKER_REDUCE(limit:10)", 1, 0});
     result6.add(new Object[]{"COMBINE_SELECT", 2, 1});
@@ -847,8 +849,8 @@ public class ExplainPlanQueriesTest extends BaseQueriesTest {
     // invertedIndexCol1 * 5 < 1000 holds for every value of invertedIndexCol1, so the dictionary evaluation of the
     // expression removes it from the AND in every segment
     String query2 =
-        "SET explainPlanVerbose=true; EXPLAIN PLAN FOR SELECT noIndexCol1, noIndexCol2 FROM testTable WHERE "
-            + "DIV(noIndexCol1, noIndexCol2) BETWEEN 10 AND 20 AND invertedIndexCol1 * 5 < 1000";
+        DICT_MODE_AUTO + "SET explainPlanVerbose=true; EXPLAIN PLAN FOR SELECT noIndexCol1, noIndexCol2 FROM "
+            + "testTable WHERE DIV(noIndexCol1, noIndexCol2) BETWEEN 10 AND 20 AND invertedIndexCol1 * 5 < 1000";
     List<Object[]> result2 = new ArrayList<>();
     result2.add(new Object[]{"BROKER_REDUCE(limit:10)", 1, 0});
     result2.add(new Object[]{"COMBINE_SELECT", 2, 1});
@@ -863,8 +865,8 @@ public class ExplainPlanQueriesTest extends BaseQueriesTest {
     });
     check(query2, new ResultTable(DATA_SCHEMA, result2));
 
-    // Evaluated per row, both predicates are expressions
-    String query2PerRow = "SET expressionDictFilterMode='off'; " + query2;
+    // Evaluated per row by default, both predicates are expressions
+    String query2PerRow = query2.substring(DICT_MODE_AUTO.length());
     List<Object[]> result2PerRow = new ArrayList<>(result2.subList(0, 6));
     result2PerRow.add(new Object[]{"FILTER_AND", 6, 5});
     result2PerRow.add(new Object[]{
@@ -906,8 +908,9 @@ public class ExplainPlanQueriesTest extends BaseQueriesTest {
     // Segments 2, 3, 4 don't have a single value of noIndexCol1 as less than 1, whereas segment 1 has a 0 as
     // one of the rows for noIndexCol1. Due to this the three segments for which noIndexCol1 > 1 is true for all rows,
     // a MatchAllFilterOperator plan is returned. For the other segment, the actual FILTER_OR query plan is returned.
-    String query4 = "SET explainPlanVerbose=true; EXPLAIN PLAN FOR SELECT invertedIndexCol1, noIndexCol1 FROM "
-        + "testTable WHERE noIndexCol1 > 1 OR contains(textIndexCol1, 'daff') OR noIndexCol2 BETWEEN 2 AND 101 "
+    String query4 = DICT_MODE_AUTO + "SET explainPlanVerbose=true; EXPLAIN PLAN FOR SELECT invertedIndexCol1, "
+        + "noIndexCol1 FROM testTable WHERE noIndexCol1 > 1 OR contains(textIndexCol1, 'daff') OR noIndexCol2 "
+        + "BETWEEN 2 AND 101 "
         + "LIMIT 100";
     List<Object[]> result4 = new ArrayList<>();
     result4.add(new Object[]{"BROKER_REDUCE(limit:100)", 1, 0});
@@ -951,8 +954,8 @@ public class ExplainPlanQueriesTest extends BaseQueriesTest {
 
     // startsWith is evaluated over the dictionary of textIndexCol1. Only 1 segment has a matching value: it uses the
     // sorted index, first in the FILTER_AND. The other segments have a FILTER_EMPTY.
-    String query6 = "SET explainPlanVerbose=true; EXPLAIN PLAN FOR SELECT invertedIndexCol1, noIndexCol1 FROM "
-        + "testTable WHERE startsWith (textIndexCol1, 'daff') AND noIndexCol4";
+    String query6 = DICT_MODE_AUTO + "SET explainPlanVerbose=true; EXPLAIN PLAN FOR SELECT invertedIndexCol1, "
+        + "noIndexCol1 FROM testTable WHERE startsWith (textIndexCol1, 'daff') AND noIndexCol4";
     List<Object[]> result6 = new ArrayList<>();
     result6.add(new Object[]{"BROKER_REDUCE(limit:10)", 1, 0});
     result6.add(new Object[]{"COMBINE_SELECT", 2, 1});
@@ -2098,8 +2101,8 @@ public class ExplainPlanQueriesTest extends BaseQueriesTest {
     // Use a Transform function in filter on an indexed column. The function is evaluated over the dictionary: the
     // predicate uses the sorted index in the segment where a value matches, and is removed from the FILTER_OR in the
     // others. The deepest tree plan is returned which happens to be the plan with FILTER_OR
-    String query4 = "EXPLAIN PLAN FOR SELECT invertedIndexCol3 FROM testTable WHERE concat (invertedIndexCol3, 'test',"
-        + "'-') = 'mickey-test' OR invertedIndexCol1 = 1.1";
+    String query4 = DICT_MODE_AUTO + "EXPLAIN PLAN FOR SELECT invertedIndexCol3 FROM testTable WHERE "
+        + "concat (invertedIndexCol3, 'test', '-') = 'mickey-test' OR invertedIndexCol1 = 1.1";
     List<Object[]> result4 = new ArrayList<>();
     result4.add(new Object[]{"BROKER_REDUCE(limit:10)", 1, 0});
     result4.add(new Object[]{"COMBINE_SELECT", 2, 1});
@@ -2293,8 +2296,8 @@ public class ExplainPlanQueriesTest extends BaseQueriesTest {
     // - In 2 segments no value matches the concat predicate, so only the predicate on invertedIndexCol1 is left
     // - In 1 segment both predicates match some values, so the plan has a FILTER_OR with the sorted index
     // - In 1 segment no value matches either predicate, so the plan has a FILTER_EMPTY
-    String query4 = "SET explainPlanVerbose=true; EXPLAIN PLAN FOR SELECT invertedIndexCol3 FROM testTable WHERE "
-        + "concat (invertedIndexCol3, 'test', '-') = 'mickey-test' OR invertedIndexCol1 = 1.1";
+    String query4 = DICT_MODE_AUTO + "SET explainPlanVerbose=true; EXPLAIN PLAN FOR SELECT invertedIndexCol3 FROM "
+        + "testTable WHERE concat (invertedIndexCol3, 'test', '-') = 'mickey-test' OR invertedIndexCol1 = 1.1";
     List<Object[]> result4 = new ArrayList<>();
     result4.add(new Object[]{"BROKER_REDUCE(limit:10)", 1, 0});
     result4.add(new Object[]{"COMBINE_SELECT", 2, 1});

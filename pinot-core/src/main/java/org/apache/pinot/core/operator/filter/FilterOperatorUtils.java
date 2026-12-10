@@ -299,6 +299,8 @@ public class FilterOperatorUtils {
   /// [#getLeafFilterOperator]. [ExpressionDictFilterMode#INVERTED] uses the inverted index whenever the column has one
   /// that the query can use, and [ExpressionDictFilterMode#SCAN] always scans the dictionary ids of the forward index.
   /// Both forced modes keep the handling of an always-true or always-false evaluator of [#getLeafFilterOperator].
+  /// They are switches to compare the operators, so they build the operator directly: a custom [Implementation] sees
+  /// these predicates only in [ExpressionDictFilterMode#AUTO].
   ///
   /// A [ScanBasedFilterOperator] on a column with null rows skips the null rows in the scan itself, so that a parent
   /// AND restricts the scan to its own candidates even without the AND restriction push-down.
