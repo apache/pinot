@@ -57,6 +57,7 @@ import org.apache.pinot.common.response.broker.ResultTable;
 import org.apache.pinot.common.response.mapper.TimeSeriesResponseMapper;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.common.utils.HumanReadableDuration;
+import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.core.routing.MultiClusterRoutingContext;
@@ -260,6 +261,9 @@ public class TimeSeriesRequestHandler extends BaseBrokerRequestHandler {
     Duration timeout = StringUtils.isNotBlank(mergedParams.get("timeout"))
         ? HumanReadableDuration.from(mergedParams.get("timeout")) : Duration.ofMillis(_brokerTimeoutMs);
     Map<String, String> queryOptions = parseQueryOptionsFromJson(mergedParams.get("queryOptions"));
+    if (queryOptions != null) {
+      RequestUtils.validateClientQueryOptions(queryOptions);
+    }
     Preconditions.checkNotNull(query, "Query cannot be null");
     Preconditions.checkNotNull(startTs, "Start time cannot be null");
     Preconditions.checkNotNull(endTs, "End time cannot be null");
