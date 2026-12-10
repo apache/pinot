@@ -21,6 +21,7 @@ package org.apache.pinot.query.planner.physical.v2;
 import java.util.Map;
 import java.util.Set;
 import javax.annotation.Nullable;
+import org.apache.pinot.core.routing.LogicalTableRouteInfo;
 import org.apache.pinot.core.routing.SegmentsToQuery;
 import org.apache.pinot.core.routing.timeboundary.TimeBoundaryInfo;
 
@@ -65,8 +66,9 @@ public class TableScanMetadata {
   private final Map<String, Set<String>> _unavailableSegmentsMap;
   @Nullable
   private final TimeBoundaryInfo _timeBoundaryInfo;
-  /// Indicates whether this is a logical table scan.
-  private final boolean _isLogicalTable;
+  /// The route info of the scanned logical table, `null` for the scan of a physical table.
+  @Nullable
+  private final LogicalTableRouteInfo _logicalTableRouteInfo;
 
   /// Constructor for physical table scan metadata.
   public TableScanMetadata(Set<String> scannedTables, Map<Integer, Map<String, SegmentsToQuery>> workedIdToSegmentsMap,
@@ -78,26 +80,21 @@ public class TableScanMetadata {
     _tableOptions = tableOptions;
     _unavailableSegmentsMap = unavailableSegmentsMap;
     _timeBoundaryInfo = timeBoundaryInfo;
-    _isLogicalTable = false;
+    _logicalTableRouteInfo = null;
   }
 
   /// Constructor for logical table scan metadata.
   public TableScanMetadata(Set<String> scannedTables,
       Map<Integer, Map<String, SegmentsToQuery>> workerIdToLogicalTableSegmentsMap,
       Map<String, String> tableOptions, Map<String, Set<String>> unavailableSegmentsMap,
-      @Nullable TimeBoundaryInfo timeBoundaryInfo, boolean isLogicalTable) {
+      @Nullable TimeBoundaryInfo timeBoundaryInfo, LogicalTableRouteInfo logicalTableRouteInfo) {
     _scannedTables = scannedTables;
-    if (isLogicalTable) {
-      _workedIdToSegmentsMap = null;
-      _workerIdToLogicalTableSegmentsMap = workerIdToLogicalTableSegmentsMap;
-    } else {
-      _workedIdToSegmentsMap = workerIdToLogicalTableSegmentsMap;
-      _workerIdToLogicalTableSegmentsMap = null;
-    }
+    _workedIdToSegmentsMap = null;
+    _workerIdToLogicalTableSegmentsMap = workerIdToLogicalTableSegmentsMap;
     _tableOptions = tableOptions;
     _unavailableSegmentsMap = unavailableSegmentsMap;
     _timeBoundaryInfo = timeBoundaryInfo;
-    _isLogicalTable = isLogicalTable;
+    _logicalTableRouteInfo = logicalTableRouteInfo;
   }
 
   public Set<String> getScannedTables() {
@@ -127,7 +124,12 @@ public class TableScanMetadata {
     return _timeBoundaryInfo;
   }
 
+  @Nullable
+  public LogicalTableRouteInfo getLogicalTableRouteInfo() {
+    return _logicalTableRouteInfo;
+  }
+
   public boolean isLogicalTable() {
-    return _isLogicalTable;
+    return _logicalTableRouteInfo != null;
   }
 }
