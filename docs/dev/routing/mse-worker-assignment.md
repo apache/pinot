@@ -91,6 +91,10 @@ flowchart TD
    The group agrees on the partition classes that get a worker, so that worker *k* means the same partition in every member.
 3. The first pass assigns leaf stages. The second pass assigns intermediate stages.
    Intermediate stages need the leaf results to know the candidate servers.
+   Two kinds of leaf stage are exceptions:
+   - A lookup join stage takes the workers of its input stage. If the input is an intermediate stage, the second pass
+     assigns the lookup join stage (`WorkerManager.isAssignedInLeafPass`).
+   - A replicated leaf stage gets its workers when its parent stage is assigned.
 4. Each pass visits the stages in post-order, children first.
    With spools, the plan is a DAG. Each pass visits a stage only once.
 
@@ -141,6 +145,8 @@ Each worker then scans the whole table locally.
 
 A lookup join reads a dimension table in memory on the server.
 The join stage takes the workers of its input stage.
+If the input stage is a leaf stage, the first pass assigns the join stage.
+If the input stage is an intermediate stage (for example, an aggregation below the join), the second pass assigns it.
 
 ### Logical tables
 
@@ -176,8 +182,19 @@ The **candidate servers** come from `getCandidateServers`:
 ## Worker ids and determinism
 
 Worker ids are significant.
-In a pre-partitioned exchange, worker *N* of one stage sends to worker *N* of the next stage in the same process.
-For this reason, the code sorts the servers by instance id before it gives out worker ids.
+In a direct exchange (a local exchange, or a pre-partitioned exchange), worker *k* of the sender stage sends to worker *k*
+of the receiver stage.
+With `partition_parallelism` greater than 1, sender worker *k* sends to a contiguous range of receiver workers.
+
+The requirement is partition alignment: worker *k* must stand for the same partition class in both stages.
+Before it uses a direct exchange, `MailboxAssignmentVisitor` checks that both stages agree on the partition classes.
+Process locality is not a requirement:
+
+- If the two workers are on the same server, they exchange the data in the process, with no network hop.
+- If they are on different servers, the exchange sends the data over the network.
+  This occurs, for example, when a rolling restart moves a partition of one table to another replica.
+
+The code sorts the servers by instance id before it gives out worker ids, so that worker ids are deterministic.
 
 | Decision | Source of the choice |
 |---|---|
@@ -194,7 +211,7 @@ For this reason, the code sorts the servers by instance id before it gives out w
 | `stageParallelism` | Query option | 1 | Workers on each candidate server for an intermediate stage. |
 | `useLeafServerForIntermediateStage` | Query option, or broker config `pinot.broker.multistage.use.leaf.server.for.intermediate.stage` | `false` | Intermediate stages run only on the leaf servers of the query. |
 | `inferPartitionHint` | Query option, or broker config `pinot.broker.multistage.infer.partition.hint` | `false` | Adds partition hints from the table config. |
-| `useBrokerPruning` | Query option, or broker config `pinot.broker.multistage.use.broker.pruning` | `true` | Sends the leaf filter to the pruners. |
+| `useBrokerPruning` | Query option, or broker config `pinot.broker.multistage.logical.planner.use.broker.pruning` | `true` | Sends the leaf filter to the pruners. The broker config `pinot.broker.multistage.use.broker.pruning` sets the default for the physical optimizer only. |
 | `pinot.broker.enable.partition.metadata.manager` | Broker config | `true` | Without it, partitioned leaf stages have no partition metadata. |
 | `tableOptions` hint | Query hint | none | `partition_key`, `partition_function`, `partition_size`, `partition_parallelism`, `is_replicated`. |
 
@@ -208,7 +225,8 @@ Lite mode (`useLiteMode`) and `runInBroker` exist only in this path.
 ## Invariants
 
 - Stage 0 has exactly one worker, on the broker.
-- All leaf stages are assigned before any intermediate stage.
+- The first pass assigns all leaf stages before any intermediate stage, except lookup join stages over an intermediate
+  input and replicated leaf stages.
 - In a colocated group, worker *k* means the same partition class in every member.
 - A stage gets workers only once, also when the plan is a DAG.
 

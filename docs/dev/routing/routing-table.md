@@ -145,11 +145,16 @@ They do not read ZooKeeper during a query.
 
 `BaseInstanceSelector` has the logic that all selectors share:
 
-- **Candidates.** The candidates of a segment are its replicas in the ExternalView that are `ONLINE` or `CONSUMING`,
-  and on an enabled, routable server.
+- **Candidates.** The candidates of an old segment are its replicas in the ExternalView that are `ONLINE` or
+  `CONSUMING`, and on an enabled, routable server.
 - **New segments.** A segment is new if it is younger than `pinot.broker.new.segment.expiration.seconds`
   (5 minutes by default), and the ExternalView did not converge for it.
-  The broker never reports a new segment as unavailable. It sends it as an optional segment.
+  If a replica of the segment is in `ERROR` in the ExternalView, the segment is old, also when it is young.
+  Then the broker can report it as unavailable.
+- **Optional segments.** The candidates of a new segment are its replicas in the IdealState, also the ones that are not
+  online yet. If the selected replica is online, the broker sends the segment as a required segment.
+  If the selected replica is not online yet, the broker sends it as an optional segment.
+  The server skips an optional segment that it cannot process. The broker never reports a new segment as unavailable.
 - **Unavailable segments.** An old segment is unavailable when it has no candidate.
   The broker reports it in the query response.
 - **Segment groups.** Segments with the same candidates share one `CandidateGroup`.
@@ -161,12 +166,20 @@ The selection mode depends on the broker config, the table config, and the query
 
 ```mermaid
 flowchart TD
-  S[select] --> A{AdaptiveServerSelector<br/>configured?}
-  A -->|yes| AD[Adaptive: rank servers by stats.<br/>orderedPreferredPools applies here.]
+  S[select] --> A{AdaptiveServerSelector<br/>active for this table?}
   A -->|no| F{useFixedReplica?}
+  A -->|yes| Q{replica group selector<br/>and query option<br/>useFixedReplica=true?}
+  Q -->|yes| FX
+  Q -->|no| AD[Adaptive: rank servers by stats.<br/>orderedPreferredPools applies here.]
   F -->|yes| FX[Fixed replica: index from<br/>a hash of the table name]
   F -->|no| RR[Round robin: index from requestId]
 ```
+
+1. `InstanceSelectorFactory` decides if the AdaptiveServerSelector is active for the table (see the rules below).
+2. If it is not active, the query option, the table config, or the broker config `useFixedReplica` selects fixed
+   replica. Otherwise, the selector uses round robin.
+3. If it is active, `ReplicaGroupInstanceSelector` and `StrictReplicaGroupInstanceSelector` first check the query option
+   `useFixedReplica`. If it is `true`, they use fixed replica. `BalancedInstanceSelector` always uses adaptive selection.
 
 - **Round robin** (default). The candidate index comes from the request id.
   Two calls with the same request id give the same servers.
@@ -175,7 +188,15 @@ flowchart TD
 - **Adaptive.** `PriorityPoolInstanceSelector` ranks servers with the stats of `ServerRoutingStatsManager`.
   `BalancedInstanceSelector` ranks again for each segment group.
   The replica group selectors take one ranking for the whole query.
-  Adaptive selection and fixed replica cannot be enabled together. The selector constructor fails.
+  These rules control how adaptive selection and fixed replica combine:
+  - `InstanceSelectorFactory` disables adaptive selection for a `strictReplicaGroup` table when fixed replica is enabled
+    in the broker or table config. It also disables it when `pinot.broker.adaptive.server.selector.strict.replica.group.enabled` is `false`.
+  - It disables adaptive selection for an upsert or dedup table that uses the legacy `replicaGroup` selector.
+  - For other selectors, fixed replica in the broker or table config and adaptive selection cannot be enabled
+    together. The selector constructor fails.
+  - The query option `useFixedReplica=true` takes precedence over adaptive selection in the replica group selectors.
+  - When the query sets `numReplicaGroupsToQuery`, `StrictReplicaGroupInstanceSelector` does not use adaptive
+    selection.
 
 The query option `numReplicaGroupsToQuery` spreads a query over more than one replica group.
 The replica group selectors use it.
