@@ -40,6 +40,7 @@ import org.apache.commons.io.FileUtils;
 import org.apache.helix.HelixManager;
 import org.apache.pinot.common.metrics.ServerMetrics;
 import org.apache.pinot.common.request.InstanceRequest;
+import org.apache.pinot.common.request.TableSegmentsInfo;
 import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.request.context.RequestContextUtils;
 import org.apache.pinot.core.data.manager.InstanceDataManager;
@@ -228,22 +229,25 @@ public class QueryExecutorTest {
     assertEquals(((AggregationResultsBlock) instanceResponse.getResultsBlock()).getResults().get(0), 0.0);
   }
 
-
   @Test
   public void testLogicalTableAggregationsApplyRowFilters() {
-    TableSegmentsInfo backingTable = newTableSegmentsInfo(OFFLINE_TABLE_NAME, _segmentNames, null);
+    TableSegmentsInfo backingTable = new TableSegmentsInfo();
+    backingTable.setTableName(OFFLINE_TABLE_NAME);
+    backingTable.setSegments(_segmentNames);
     Map<String, String> policies = Map.of(RlsUtils.LOGICAL_TABLE_RLS_FILTER_KEY, "orderAmount >= 100",
         RlsUtils.buildRlsFilterKey(OFFLINE_TABLE_NAME), "orderAmount < 900");
     // The fixture loads two copies of the same input data.
     Map<String, Number> expected = Map.of("COUNT(*)", 47430L, "MIN(orderAmount)", 100.0,
         "MAX(orderAmount)", 899.0, "COUNT(*) FILTER (WHERE orderAmount >= 700)", 11430L);
     for (Map.Entry<String, Number> aggregation : expected.entrySet()) {
-      InstanceRequest request = newLogicalTableRequest("SELECT " + aggregation.getKey() + " FROM logicalTable_OFFLINE",
-          backingTable);
+      String query = "SELECT " + aggregation.getKey() + " FROM logicalTable_OFFLINE";
+      InstanceRequest request = new InstanceRequest(0L, CalciteSqlCompiler.compileToBrokerRequest(query));
+      request.setTableSegmentsInfoList(List.of(backingTable));
       request.getQuery().getPinotQuery().setQueryOptions(new HashMap<>(policies));
       assertEquals(aggregate(request), aggregation.getValue(), aggregation.getKey());
     }
   }
+
   /// The broker rejects IN_PARTITIONED_SUBQUERY for a principal with row filters. A server behind an older broker,
   /// which stamps the row filters in the query options but lets the function through, fails the query instead: the
   /// subquery reaches it as a string literal the filters do not cover, so it would build its ID_SET from every row.
@@ -264,7 +268,11 @@ public class QueryExecutorTest {
   }
 
   private Object aggregate(String query, @Nullable Map<String, String> queryOptions) {
-    InstanceResponseBlock instanceResponse = execute(newInstanceRequest(query, queryOptions));
+    return aggregate(newInstanceRequest(query, queryOptions));
+  }
+
+  private Object aggregate(InstanceRequest instanceRequest) {
+    InstanceResponseBlock instanceResponse = execute(instanceRequest);
     assertTrue(instanceResponse.getExceptions().isEmpty(), instanceResponse.getExceptions().toString());
     assertTrue(instanceResponse.getResultsBlock() instanceof AggregationResultsBlock);
     return ((AggregationResultsBlock) instanceResponse.getResultsBlock()).getResults().get(0);

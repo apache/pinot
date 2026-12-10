@@ -93,7 +93,8 @@ public class LogicalTableExecutionInfo implements TableExecutionInfo {
       return;
     }
     String logicalPolicy = queryOptions.get(RlsUtils.LOGICAL_TABLE_RLS_FILTER_KEY);
-    boolean disableLogicalGroovy = queryOptions.containsKey(RlsUtils.LOGICAL_TABLE_RLS_DISABLE_GROOVY_KEY);
+    boolean disableLogicalGroovy = queryContext.isGroovyDisabled()
+        || queryOptions.containsKey(RlsUtils.LOGICAL_TABLE_RLS_DISABLE_GROOVY_KEY);
     Map<String, Expression> parsedPolicies = new HashMap<>();
     Map<IndexSegment, SegmentRowFilter> rowFilters = new IdentityHashMap<>();
     for (SingleTableExecutionInfo tableExecutionInfo : _tableExecutionInfos) {

@@ -245,7 +245,8 @@ public class BasicAuthAccessControlTest {
     String source = "lessImportantStuff_OFFLINE";
     headers.put(HEADER_AUTHORIZATION, TOKEN_TYPED_DELETER);
     Assert.assertTrue(_accessControl.authorizePhysicalTables(identity, Set.of(source)).hasAccess());
-    Assert.assertEquals(_accessControl.getRowFiltersForLogicalScan(identity, source), Optional.of(List.of("visible = true")));
+    Assert.assertEquals(_accessControl.getRowFiltersForLogicalScan(identity, source),
+        Optional.of(List.of("visible = true")));
     Assert.assertEquals(_accessControl.getRowFiltersForLogicalScan(identity, "lessImportantStuff"), Optional.empty());
     Assert.assertEquals(_accessControl.getRowFiltersForLogicalScan(identity, "logicalOrders"), Optional.empty());
     Assert.assertEquals(_accessControl.getRowFiltersForLogicalScan(identity, "unconfigured"), Optional.of(List.of()));

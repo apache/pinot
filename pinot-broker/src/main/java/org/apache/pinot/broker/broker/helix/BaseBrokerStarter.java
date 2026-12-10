@@ -809,7 +809,8 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
 
   protected void initSpectatorHelixManager() throws Exception {
     _spectatorHelixManager =
-      HelixManagerFactory.getZKHelixManager(_clusterName, _instanceId, InstanceType.SPECTATOR, _zkServers);
+      HelixManagerFactory.getZKHelixManager(_clusterName, _instanceId, org.apache.helix.InstanceType.SPECTATOR,
+          _zkServers);
     _spectatorHelixManager.connect();
     _helixAdmin = _spectatorHelixManager.getClusterManagmentTool();
     _propertyStore = _spectatorHelixManager.getHelixPropertyStore();

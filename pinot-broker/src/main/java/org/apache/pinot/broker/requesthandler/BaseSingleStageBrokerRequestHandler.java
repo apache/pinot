@@ -551,8 +551,8 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
 
       if (_enableRowColumnLevelAuth) {
         QueryConfig queryConfig = logicalTableConfig.getQueryConfig();
-        boolean disableGroovy =
-            _disableGroovy || (queryConfig != null && Boolean.TRUE.equals(queryConfig.getDisableGroovy()));
+        boolean disableGroovy = _disableGroovy || !isGroovySupportedByTransport()
+            || (queryConfig != null && Boolean.TRUE.equals(queryConfig.getDisableGroovy()));
         try {
           rlsFiltersApplied = applyLogicalTableRlsFilters(accessControl, requesterIdentity, rawTableName,
               physicalTableNames, serverPinotQuery, disableGroovy);
@@ -1597,7 +1597,8 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     // Equivalent policy text uses the same Groovy setting throughout the request. Validate it once, but keep
     // the key of every table that requires it.
     for (String policy : new HashSet<>(policies.values())) {
-      validateGroovyScript(RlsFiltersRewriter.compileRowFilter(policy), disableGroovy);
+      validateGroovyScript(RlsFiltersRewriter.compileRowFilter(policy),
+          disableGroovy ? GroovyPolicy.DISABLED : GroovyPolicy.ALLOWED);
     }
     if (disableGroovy) {
       policies.put(RlsUtils.LOGICAL_TABLE_RLS_DISABLE_GROOVY_KEY, "true");

@@ -20,14 +20,17 @@ package org.apache.pinot.common.utils.helix;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import org.apache.helix.model.InstanceConfig;
 import org.apache.pinot.common.version.PinotVersion;
 import org.apache.pinot.spi.config.instance.InstanceType;
+import org.apache.pinot.spi.utils.CommonConstants;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 
 
