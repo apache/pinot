@@ -124,6 +124,23 @@ public class BrokerRequestHandlerDelegateTest {
   }
 
   @Test
+  public void testNamedMaterializedViewRefreshReachesMultiStageValidation()
+      throws Exception {
+    MultiStageBrokerRequestHandler multiStageHandler = mock(MultiStageBrokerRequestHandler.class);
+    BaseSingleStageBrokerRequestHandler singleStageHandler = mock(BaseSingleStageBrokerRequestHandler.class);
+    BrokerRequestHandlerDelegate delegate = new BrokerRequestHandlerDelegate(singleStageHandler, multiStageHandler,
+        null, null);
+    GrpcRequesterIdentity identity = GrpcRequesterIdentity.fromRequest(Broker.BrokerRequest.newBuilder()
+        .putMetadata(Grpc.MATERIALIZED_VIEW_REFRESH, "true").putMetadata(Grpc.MATERIALIZED_VIEW_NAME, "mv_OFFLINE")
+        .build());
+    BrokerResponse denied = new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION, "Source policy rejected refresh");
+    when(multiStageHandler.handleRequest(any(), any(), any(), any(), any())).thenReturn(denied);
+    assertSame(delegate.handleRequest(JsonUtils.newObjectNode().put(Request.SQL,
+        "SET useMultistageEngine = true; SELECT COUNT(*) FROM testTable"), null, identity, new DefaultRequestContext(),
+        null), denied);
+  }
+
+  @Test
   public void testMaterializedViewRefreshDoesNotReachMultistageEngine()
       throws Exception {
     BaseSingleStageBrokerRequestHandler singleStageHandler = mock(BaseSingleStageBrokerRequestHandler.class);

@@ -26,9 +26,11 @@ import java.util.UUID;
 import org.apache.helix.HelixAdmin;
 import org.apache.helix.HelixDataAccessor;
 import org.apache.helix.PropertyKey;
+import org.apache.helix.model.IdealState;
 import org.apache.helix.model.InstanceConfig;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.helix.zookeeper.zkclient.DataUpdater;
+import org.apache.pinot.common.exception.TableConfigBackwardIncompatibleException;
 import org.apache.pinot.common.metadata.ZKMetadataProvider;
 import org.apache.pinot.common.utils.config.InstanceUtils;
 import org.apache.pinot.common.utils.helix.FakePropertyStore;
@@ -39,11 +41,16 @@ import org.apache.pinot.spi.config.instance.Instance;
 import org.apache.pinot.spi.config.instance.InstanceConfigValidatorRegistry;
 import org.apache.pinot.spi.config.instance.InstanceType;
 import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableTaskConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.exception.ConfigValidationException;
 import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.spi.utils.CommonConstants.MaterializedViewTask;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
+import org.apache.pinot.sql.ddl.compile.DdlCompiler;
+import org.apache.pinot.sql.ddl.compile.MaterializedViewDdlHandler;
 import org.mockito.ArgumentMatchers;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
@@ -80,6 +87,59 @@ public class PinotHelixResourceManagerConfigValidationTest {
   @AfterMethod
   public void tearDown() {
     InstanceConfigValidatorRegistry.reset();
+  }
+
+  @Test
+  public void testForcedUpdatePreservesCustomRefreshDefinition()
+      throws Exception {
+    FakePropertyStore store = new FakePropertyStore();
+    setField("_propertyStore", store);
+    String originalSql = "SELECT city FROM orders";
+    TableConfig view = new TableConfigBuilder(TableType.OFFLINE).setTableName("view").setIsMaterializedView(true)
+        .setTaskConfig(new TableTaskConfig(Map.of("CustomRefresh", Map.of(MaterializedViewTask.DEFINED_SQL_KEY,
+            originalSql)))).build();
+    ZKMetadataProvider.setTableConfig(store, view);
+    view.setTaskConfig(new TableTaskConfig(Map.of("CustomRefresh",
+        Map.of(MaterializedViewTask.DEFINED_SQL_KEY, "SELECT price FROM orders"))));
+    expectThrows(TableConfigBackwardIncompatibleException.class,
+        () -> _resourceManager.setExistingTableConfig(view, -1, true));
+    assertEquals(ZKMetadataProvider.getTableConfig(store, view.getTableName()).getTaskConfig()
+        .getConfigsForTaskType("CustomRefresh").get(MaterializedViewTask.DEFINED_SQL_KEY), originalSql);
+  }
+
+  @Test
+  public void testUpdateNormalizesLegacyRefreshTask()
+      throws Exception {
+    FakePropertyStore store = new FakePropertyStore();
+    setField("_propertyStore", store);
+    Map<String, String> definition = Map.of(MaterializedViewTask.DEFINED_SQL_KEY, "SELECT city FROM orders");
+    TableConfig legacy = new TableConfigBuilder(TableType.OFFLINE).setTableName("view").setIsMaterializedView(true)
+        .setTaskConfig(new TableTaskConfig(Map.of("LegacyRefresh", definition))).build();
+    String table = legacy.getTableName();
+    ZKMetadataProvider.setTableConfig(store, legacy);
+    TableConfig canonical = new TableConfig(legacy);
+    canonical.setTaskConfig(new TableTaskConfig(Map.of("CustomRefresh", definition)));
+    MaterializedViewDdlHandler handler = mock(MaterializedViewDdlHandler.class);
+    when(handler.normalizeRefreshTask(any())).thenAnswer(call -> {
+      TableConfig input = call.getArgument(0);
+      return input.getTaskConfig().getConfigsForTaskType("LegacyRefresh") != null ? canonical : input;
+    });
+    IdealState idealState = new IdealState(table);
+    idealState.setReplicas(Integer.toString(legacy.getReplication()));
+    when(_helixAdmin.getResourceIdealState("testCluster", table)).thenReturn(idealState);
+    PinotHelixResourceManager manager = spy(_resourceManager);
+    doReturn(List.of()).when(manager).getAllHelixInstanceConfigs();
+    doNothing().when(manager).sendTableConfigRefreshMessage(table);
+    doNothing().when(manager).sendTableConfigSchemaRefreshMessage(table);
+    try (MockedStatic<DdlCompiler> compiler = mockStatic(DdlCompiler.class)) {
+      compiler.when(DdlCompiler::getMaterializedViewDdlHandler).thenReturn(handler);
+      manager.setExistingTableConfig(legacy);
+      assertEquals(manager.getTableConfig(table).getTaskConfig().getTaskTypeConfigsMap(),
+          canonical.getTaskConfig().getTaskTypeConfigsMap());
+      assertEquals(legacy.getTaskConfig().getTaskTypeConfigsMap(), Map.of("LegacyRefresh", definition));
+      // REST callers supply the canonical form after checking source access.
+      manager.setExistingTableConfig(canonical);
+    }
   }
 
   @Test

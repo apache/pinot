@@ -26,6 +26,7 @@ import com.google.common.collect.Iterables;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -114,6 +115,7 @@ import org.apache.pinot.spi.recordtransformer.enricher.RecordEnricherValidationC
 import org.apache.pinot.spi.stream.StreamConfig;
 import org.apache.pinot.spi.stream.StreamConfigProperties;
 import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.spi.utils.CommonConstants.MaterializedViewTask;
 import org.apache.pinot.spi.utils.CommonConstants.Segment.AssignmentStrategy;
 import org.apache.pinot.spi.utils.ConsumingSegmentConsistencyModeListener;
 import org.apache.pinot.spi.utils.DataSizeUtils;
@@ -1991,6 +1993,11 @@ public final class TableConfigUtils {
       return;
     }
 
+    if (changesCustomMaterializedViewDefinition(newConfig, existingConfig)) {
+      violations.add("The materialized view task type and its definedSQL are immutable after creation");
+      return;
+    }
+
     String existingDefinedSql = getDefinedSqlFromMaterializedViewTask(existingConfig);
     String newDefinedSql = getDefinedSqlFromMaterializedViewTask(newConfig);
     if (existingDefinedSql != null && newDefinedSql != null && !existingDefinedSql.equals(newDefinedSql)) {
@@ -2002,13 +2009,40 @@ public final class TableConfigUtils {
     }
   }
 
+  /// A custom refresh task owns the lineage for the results it has already published. A config write cannot
+  /// change that task or its defining SQL while keeping those results, including a forced config update.
+  private static boolean changesCustomMaterializedViewDefinition(TableConfig newConfig, TableConfig existingConfig) {
+    Map<String, String> existing = getRefreshDefinitions(existingConfig);
+    Map<String, String> updated = getRefreshDefinitions(newConfig);
+    Set<String> builtIn = Set.of(MaterializedViewTask.TASK_TYPE);
+    if (builtIn.containsAll(existing.keySet()) && builtIn.containsAll(updated.keySet())) {
+      return false;
+    }
+    return existingConfig.isMaterializedView() != newConfig.isMaterializedView() || !existing.equals(updated);
+  }
+
+  private static Map<String, String> getRefreshDefinitions(TableConfig tableConfig) {
+    TableTaskConfig tasks = tableConfig.getTaskConfig();
+    if (tasks == null || tasks.getTaskTypeConfigsMap() == null) {
+      return Map.of();
+    }
+    Map<String, String> definitions = new HashMap<>();
+    tasks.getTaskTypeConfigsMap().forEach((taskType, config) -> {
+      String definedSql = config != null ? config.get(MaterializedViewTask.DEFINED_SQL_KEY) : null;
+      if (StringUtils.isNotBlank(definedSql)) {
+        definitions.put(taskType, definedSql);
+      }
+    });
+    return definitions;
+  }
+
   @Nullable
   private static String getDefinedSqlFromMaterializedViewTask(TableConfig tableConfig) {
     Map<String, String> configs = tableConfig.getMaterializedViewTaskConfigs();
     if (configs == null) {
       return null;
     }
-    return configs.get(org.apache.pinot.spi.utils.CommonConstants.MaterializedViewTask.DEFINED_SQL_KEY);
+    return configs.get(MaterializedViewTask.DEFINED_SQL_KEY);
   }
 
   /// Validates task configuration to ensure no conflicting task types are configured.

@@ -20,6 +20,7 @@ package org.apache.pinot.controller.api.resources;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import javax.annotation.Nullable;
 import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.Response;
@@ -42,12 +43,14 @@ import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.utils.CommonConstants.MaterializedViewTask;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
+import org.apache.pinot.sql.ddl.compile.DdlCompiler;
+import org.apache.pinot.sql.ddl.compile.MaterializedViewDdlHandler;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 
-/// Stateless authorization checks for source tables read by built-in materialized views.
+/// Stateless authorization checks for source tables read by materialized views.
 final class MaterializedViewSourceAuthorization {
   private static final Logger LOGGER = LoggerFactory.getLogger(MaterializedViewSourceAuthorization.class);
 
@@ -56,7 +59,33 @@ final class MaterializedViewSourceAuthorization {
 
   static void check(@Nullable TableConfig tableConfig, HttpHeaders headers,
       PinotHelixResourceManager resourceManager, AccessControlFactory accessControlFactory) {
-    Map<String, String> taskConfig = tableConfig != null ? tableConfig.getMaterializedViewTaskConfigs() : null;
+    if (tableConfig == null || tableConfig.getTaskConfig() == null) {
+      return;
+    }
+    MaterializedViewDdlHandler handler = DdlCompiler.getMaterializedViewDdlHandler();
+    Set<String> sources;
+    try {
+      sources = handler.getCustomRefreshSources(tableConfig);
+    } catch (IllegalArgumentException e) {
+      throw new ControllerApplicationException(LOGGER, "Invalid materialized view definition: " + e.getMessage(),
+          Response.Status.BAD_REQUEST);
+    }
+    if (sources != null) {
+      if (sources.isEmpty()) {
+        throw new ControllerApplicationException(LOGGER, "Materialized view must identify its source tables",
+            Response.Status.BAD_REQUEST);
+      }
+      AccessControl accessControl = accessControlFactory.create();
+      for (String source : sources) {
+        if (authorizeSource(source, headers, resourceManager, accessControl) == null) {
+          throw new ControllerApplicationException(LOGGER, "Materialized view source OFFLINE table does not exist",
+              Response.Status.BAD_REQUEST);
+        }
+      }
+      tableConfig.setTaskConfig(handler.normalizeRefreshTask(tableConfig).getTaskConfig());
+      return;
+    }
+    Map<String, String> taskConfig = tableConfig.getMaterializedViewTaskConfigs();
     if (taskConfig != null) {
       check(taskConfig.get(MaterializedViewTask.DEFINED_SQL_KEY), null, headers, resourceManager, accessControlFactory);
     }
@@ -77,8 +106,9 @@ final class MaterializedViewSourceAuthorization {
     }
   }
 
-  private static void authorizeSource(String source, HttpHeaders headers, PinotHelixResourceManager resourceManager,
-      AccessControl accessControl) {
+  @Nullable
+  private static TableConfig authorizeSource(String source, HttpHeaders headers,
+      PinotHelixResourceManager resourceManager, AccessControl accessControl) {
     String sourceTable;
     try {
       sourceTable = resourceManager.getActualTableName(source, null);
@@ -130,6 +160,7 @@ final class MaterializedViewSourceAuthorization {
             Response.Status.BAD_REQUEST);
       }
     }
+    return sourceConfig;
   }
 
   private static void authorizeTypedSource(String tableName, HttpHeaders headers, AccessControl accessControl) {

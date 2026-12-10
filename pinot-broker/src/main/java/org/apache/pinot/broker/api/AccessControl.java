@@ -175,6 +175,14 @@ public interface AccessControl extends FineGrainedAccessControl {
     return new BasicAuthorizationResultImpl(false, "The access control of the broker does not allow deleting rows");
   }
 
+  /// Whether every principal can read every row and column of all of these tables. A true result guarantees that
+  /// the provider cannot impose table, row, or column restrictions on these names. Providers with mutable policy
+  /// or unknown status must return false. A raw name includes all physical tables it can resolve to.
+  /// The current refresh principal's grants cannot establish this guarantee for future readers of a materialized view.
+  default boolean allowsUnrestrictedTableReads(Set<String> tableNames) {
+    return false;
+  }
+
   /// Returns RLS/CLS filters for a particular table. By default, there are no RLS/CLS filters on any table.
   /// @param requesterIdentity requested identity
   /// @param table Table used in the query. Table name can be with or without tableType.

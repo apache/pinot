@@ -24,32 +24,60 @@ import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
 import org.apache.hc.core5.http.Header;
 import org.apache.helix.store.HelixPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
+import org.apache.pinot.broker.api.AccessControl;
+import org.apache.pinot.broker.broker.AccessControlFactory;
+import org.apache.pinot.broker.broker.helix.BaseBrokerStarter;
+import org.apache.pinot.broker.broker.helix.HelixBrokerStarter;
+import org.apache.pinot.broker.queryquota.QueryQuotaManager;
+import org.apache.pinot.broker.requesthandler.BrokerRequestIdGenerator;
+import org.apache.pinot.broker.requesthandler.MultiStageBrokerRequestHandler;
+import org.apache.pinot.broker.requesthandler.MultiStageQueryThrottler;
+import org.apache.pinot.common.config.GrpcConfig;
+import org.apache.pinot.common.config.provider.TableCache;
 import org.apache.pinot.common.exception.HttpErrorStatusException;
+import org.apache.pinot.common.failuredetector.FailureDetector;
 import org.apache.pinot.common.utils.TarCompressionUtils;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
+import org.apache.pinot.core.routing.MultiClusterRoutingContext;
+import org.apache.pinot.core.routing.RoutingManager;
+import org.apache.pinot.core.transport.server.routing.stats.ServerRoutingStatsManager;
+import org.apache.pinot.materializedview.executor.GrpcMaterializedViewQueryExecutor;
+import org.apache.pinot.materializedview.executor.MaterializedViewQueryExecutor.QueryHandle;
 import org.apache.pinot.materializedview.metadata.MaterializedViewDefinitionMetadata;
 import org.apache.pinot.materializedview.metadata.MaterializedViewDefinitionMetadata.MaterializedViewSplitSpec;
 import org.apache.pinot.materializedview.metadata.MaterializedViewDefinitionMetadataUtils;
 import org.apache.pinot.materializedview.metadata.MaterializedViewRuntimeMetadata;
 import org.apache.pinot.materializedview.metadata.MaterializedViewRuntimeMetadataUtils;
+import org.apache.pinot.query.routing.WorkerManager;
 import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
+import org.apache.pinot.spi.accounting.ThreadAccountant;
 import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableTaskConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants.Broker;
+import org.apache.pinot.spi.utils.CommonConstants.MaterializedViewTask;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
+import org.apache.pinot.sql.ddl.compile.DdlCompiler;
+import org.apache.pinot.sql.ddl.compile.DefaultMaterializedViewDdlHandler;
+import org.apache.pinot.sql.ddl.compile.MaterializedViewDdlHandler;
+import org.apache.pinot.sql.parsers.SqlNodeAndOptions;
+import org.apache.pinot.sql.parsers.parser.TableNameExtractor;
 import org.apache.pinot.util.TestUtils;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
@@ -141,6 +169,14 @@ public class MaterializedViewClusterIntegrationTest extends BaseClusterIntegrati
   /// dataset that outgrows it fails loudly instead of silently materializing a prefix.
   private static final int MATERIALIZED_VIEW_SOURCE_ROW_LIMIT = 10000;
 
+  private static final String REFRESH_VIEW = "customRefreshView";
+  private static final String REFRESH_TASK = SimpleMinionClusterIntegrationTest.TASK_TYPE;
+  private static final String MSE = "SET useMultistageEngine=true; ";
+  private static final String REFRESH_SQL = "SELECT COUNT(*) AS n FROM " + MATERIALIZED_VIEW_FULL_TABLE_NAME
+      + " f JOIN " + MATERIALIZED_VIEW_COST_TABLE_NAME + " c ON f.Carrier = c.Carrier WHERE c.DaysSinceEpoch = 16071";
+
+  private final AtomicBoolean _refreshPlanValidated = new AtomicBoolean();
+  private TableCache _brokerTableCache;
   private PinotHelixResourceManager _helixResourceManager;
   private HelixPropertyStore<ZNRecord> _propertyStore;
 
@@ -206,6 +242,39 @@ public class MaterializedViewClusterIntegrationTest extends BaseClusterIntegrati
   @Override
   protected void overrideBrokerConf(PinotConfiguration brokerConf) {
     brokerConf.setProperty(Broker.CONFIG_OF_BROKER_QUERY_ENABLE_MATERIALIZED_VIEW_REWRITE, true);
+  }
+
+  @Override
+  protected BaseBrokerStarter createBrokerStarter() {
+    return new HelixBrokerStarter() {
+      @Override
+      protected MultiStageBrokerRequestHandler createMultiStageBrokerRequestHandler(PinotConfiguration config,
+          String brokerId, BrokerRequestIdGenerator idGenerator, RoutingManager routing, AccessControlFactory access,
+          QueryQuotaManager quota, TableCache tables, MultiStageQueryThrottler throttler, FailureDetector detector,
+          ThreadAccountant accountant, MultiClusterRoutingContext routingContext, WorkerManager workers,
+          WorkerManager multiClusterWorkers, ServerRoutingStatsManager stats) {
+        _brokerTableCache = tables;
+        return new MultiStageBrokerRequestHandler(config, brokerId, idGenerator, routing, access, quota, tables,
+            throttler, detector, accountant, routingContext, workers, multiClusterWorkers, stats) {
+          @Override
+          protected MaterializedViewRefreshValidator prepareMaterializedViewRefresh(String view, String query,
+              SqlNodeAndOptions options, AccessControl accessControl) {
+            if (!(REFRESH_VIEW + "_OFFLINE").equals(view)) {
+              return super.prepareMaterializedViewRefresh(view, query, options, accessControl);
+            }
+            String definition = refreshDefinition(tables.getTableConfig(view));
+            assertEquals(query, MSE + definition);
+            Set<String> sources = Set.of(MATERIALIZED_VIEW_FULL_TABLE_NAME, MATERIALIZED_VIEW_COST_TABLE_NAME);
+            assertTrue(accessControl.allowsUnrestrictedTableReads(sources));
+            return (compiled, plan) -> {
+              assertEquals(compiled, sources);
+              assertEquals(plan.getTableNames(), sources);
+              _refreshPlanValidated.set(true);
+            };
+          }
+        };
+      }
+    };
   }
 
   @BeforeClass
@@ -274,6 +343,75 @@ public class MaterializedViewClusterIntegrationTest extends BaseClusterIntegrati
     }, 100L, 30_000L,
         "MV " + expectedMaterializedViewOfflineTable + " not registered with the broker cache",
         Duration.ofSeconds(6));
+  }
+
+  @Test
+  public void testNamedMultiStageRefresh()
+      throws Exception {
+    MaterializedViewDdlHandler previous = DdlCompiler.getMaterializedViewDdlHandler();
+    DdlCompiler.setMaterializedViewDdlHandler(new DefaultMaterializedViewDdlHandler() {
+      @Override
+      public Set<String> getCustomRefreshSources(TableConfig config) {
+        String sql = refreshDefinition(config);
+        return sql == null ? null : Set.of(TableNameExtractor.resolveTableName(sql));
+      }
+
+      @Override
+      public TableConfig normalizeRefreshTask(TableConfig config) {
+        String sql = refreshDefinition(config);
+        if (sql == null) {
+          return config;
+        }
+        TableConfig normalized = new TableConfig(config);
+        normalized.setTaskConfig(refreshTask(sql.trim()));
+        return normalized;
+      }
+    });
+    try {
+      addSchema(new Schema.SchemaBuilder().setSchemaName(REFRESH_VIEW).addMetric("n", FieldSpec.DataType.LONG).build());
+      TableConfig view = new TableConfigBuilder(TableType.OFFLINE).setTableName(REFRESH_VIEW)
+          .setIsMaterializedView(true).setTaskConfig(refreshTask(REFRESH_SQL.replace(MATERIALIZED_VIEW_COST_TABLE_NAME,
+              "missingRefreshSource"))).build();
+      IOException rejected = expectThrows(IOException.class,
+          () -> sendPostRequest(getControllerBaseApiUrl() + "/tables", view.toJsonString(), getAdminClientHeaders()));
+      HttpErrorStatusException status = (HttpErrorStatusException) rejected.getCause();
+      assertEquals(status.getStatusCode(), 400);
+      assertTrue(status.getMessage().contains("source OFFLINE table does not exist"), status.getMessage());
+
+      view.setTaskConfig(refreshTask(" " + REFRESH_SQL + " "));
+      addTableConfig(view);
+      assertEquals(_helixResourceManager.getTableConfig(view.getTableName()).getTaskConfig()
+          .getConfigsForTaskType(REFRESH_TASK).get(MaterializedViewTask.DEFINED_SQL_KEY), REFRESH_SQL);
+      TestUtils.waitForCondition(ignored -> _brokerTableCache.getTableConfig(view.getTableName()) != null, 30_000L,
+          "Broker did not receive the custom view definition");
+      try (GrpcMaterializedViewQueryExecutor executor = new GrpcMaterializedViewQueryExecutor(
+          _helixResourceManager.getHelixZkManager(), new GrpcConfig(Map.of()));
+          QueryHandle handle = executor.executeQuery(MSE + REFRESH_SQL, Map.of(), view.getTableName())) {
+        Iterator<Object[]> rows = handle.rows();
+        assertEquals(((Number) rows.next()[0]).longValue(), CARRIERS.length);
+        assertFalse(rows.hasNext());
+        assertTrue(_refreshPlanValidated.get());
+      }
+    } finally {
+      DdlCompiler.setMaterializedViewDdlHandler(previous);
+      if (_helixResourceManager.getTableConfig(REFRESH_VIEW + "_OFFLINE") != null) {
+        dropOfflineTable(REFRESH_VIEW);
+      }
+    }
+  }
+
+  @Nullable
+  private static String refreshDefinition(@Nullable TableConfig config) {
+    if (config == null || !(REFRESH_VIEW + "_OFFLINE").equals(config.getTableName())
+        || config.getTaskConfig() == null) {
+      return null;
+    }
+    Map<String, String> task = config.getTaskConfig().getConfigsForTaskType(REFRESH_TASK);
+    return task == null ? null : task.get(MaterializedViewTask.DEFINED_SQL_KEY);
+  }
+
+  private static TableTaskConfig refreshTask(String sql) {
+    return new TableTaskConfig(Map.of(REFRESH_TASK, Map.of(MaterializedViewTask.DEFINED_SQL_KEY, sql)));
   }
 
   @Test
