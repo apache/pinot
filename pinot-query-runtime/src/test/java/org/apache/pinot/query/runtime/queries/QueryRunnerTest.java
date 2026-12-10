@@ -753,6 +753,14 @@ public class QueryRunnerTest extends QueryRunnerTestBase {
     List<Object[]> testCases = new ArrayList<>();
     // Missing index
     testCases.add(new Object[]{"SELECT col1 FROM a WHERE textMatch(col1, 'f') LIMIT 10", "without text index"});
+
+    // The leaf stops at numGroupsLimit = 1 while the hint keeps the intermediate stage under its own limit, so only
+    // the leaf can detect that groups were dropped
+    testCases.add(new Object[]{
+        "SET numGroupsLimit = 1; SET errorOnNumGroupsLimit = true; "
+            + "SELECT /*+ aggOptions(num_groups_limit='100') */ col1, COUNT(*) FROM a GROUP BY col1",
+        "NUM_GROUPS_LIMIT has been reached at: LeafOperator"
+    });
     testCases.add(new Object[]{"SELECT col1, textMatch(col1, 'f') FROM a LIMIT 10", "without text index"});
 
     // Query hint with dynamic broadcast pipeline breaker should return error upstream
