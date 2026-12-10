@@ -40,6 +40,7 @@ import org.apache.pinot.spi.config.table.UpsertConfig;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.spi.utils.Enablement;
 import org.apache.pinot.util.TestUtils;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
@@ -100,7 +101,11 @@ public class UpsertCompactMergeTaskIntegrationTest extends BaseClusterIntegratio
     // Push data to Kafka and set up table
     String kafkaTopicName = getKafkaTopic();
     setUpKafka(kafkaTopicName, INPUT_DATA_SMALL_TAR_FILE);
-    setUpTable(getTableName(), kafkaTopicName, null);
+    // Keep query results consistent while records move into the merged segments.
+    UpsertConfig upsertConfig = new UpsertConfig(UpsertConfig.Mode.FULL);
+    upsertConfig.setSnapshot(Enablement.ENABLE);
+    upsertConfig.setConsistencyMode(UpsertConfig.ConsistencyMode.SYNC);
+    setUpTable(getTableName(), kafkaTopicName, upsertConfig);
 
     // Wait for all documents loaded
     TestUtils.waitForCondition(() -> getCurrentRawCountStarResult(getTableName()) == 10, 100L, 600_000L,
