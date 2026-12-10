@@ -18,7 +18,11 @@
  */
 package org.apache.pinot.broker.requesthandler;
 
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -26,6 +30,7 @@ import java.util.function.Consumer;
 import javax.ws.rs.core.HttpHeaders;
 import org.apache.pinot.broker.api.AccessControl;
 import org.apache.pinot.broker.broker.AccessControlFactory;
+import org.apache.pinot.broker.broker.AllowAllAccessControlFactory;
 import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.spi.auth.BasicAuthorizationResultImpl;
@@ -41,11 +46,13 @@ import org.apache.pinot.spi.trace.RequestContext;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.tsdb.planner.TimeSeriesQueryEnvironment;
 import org.apache.pinot.tsdb.spi.PinotTimeSeriesConfiguration;
+import org.apache.pinot.tsdb.spi.RangeTimeSeriesRequest;
 import org.apache.pinot.tsdb.spi.TimeBuckets;
 import org.apache.pinot.tsdb.spi.TimeSeriesLogicalPlanResult;
 import org.apache.pinot.tsdb.spi.plan.BaseTimeSeriesPlanNode;
 import org.apache.pinot.tsdb.spi.plan.LeafTimeSeriesPlanNode;
 import org.apache.pinot.tsdb.spi.series.SimpleTimeSeriesBuilderFactory;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.MockedConstruction;
 import org.mockito.MockitoAnnotations;
@@ -56,9 +63,12 @@ import org.testng.annotations.Test;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.*;
 
@@ -82,6 +92,77 @@ public class TimeSeriesRequestHandlerTest {
     lenient().when(_tableSchema.hasColumn("colA")).thenReturn(true);
     lenient().when(_tableSchema.hasColumn("colB")).thenReturn(true);
     lenient().when(_tableSchema.hasColumn("colC")).thenReturn(true);
+  }
+
+  @DataProvider
+  public Object[][] clientOptionRequests() {
+    List<Object[]> requests = new ArrayList<>();
+    for (boolean rawParameters : List.of(false, true)) {
+      for (boolean explain : List.of(false, true)) {
+        for (boolean rowAuthorization : List.of(false, true)) {
+          requests.add(new Object[]{rawParameters, explain, rowAuthorization,
+              "{\"rlsFilters-fixture\":\"placeholder\"}", true});
+          requests.add(new Object[]{rawParameters, explain, rowAuthorization,
+              "{\"rLsFiLtErS-fixture\":\"placeholder\"}", true});
+          requests.add(new Object[]{rawParameters, explain, rowAuthorization,
+              "{\"customOption\":\"example\"}", false});
+          requests.add(new Object[]{rawParameters, explain, rowAuthorization, null, false});
+          requests.add(new Object[]{rawParameters, explain, rowAuthorization, "null", false});
+        }
+      }
+    }
+    return requests.toArray(new Object[0][]);
+  }
+
+  @Test(dataProvider = "clientOptionRequests")
+  public void testClientOptionsBeforePlanning(boolean rawParameters, boolean explain, boolean rowAuthorization,
+      String options, boolean rejected) {
+    PinotConfiguration config = new PinotConfiguration(Map.of(
+        CommonConstants.Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH, rowAuthorization,
+        PinotTimeSeriesConfiguration.getEnabledLanguagesConfigKey(), "test",
+        PinotTimeSeriesConfiguration.getSeriesBuilderFactoryConfigKey("test"),
+        SimpleTimeSeriesBuilderFactory.class.getName()));
+    BrokerQueryEventListenerFactory.init(config);
+    Map<String, String> params = new HashMap<>(Map.of("query", "metric", "start", "0", "end", "2"));
+    if (options != null) {
+      params.put("queryOptions", options);
+    }
+    String queryString = rawParameters ? "query=metric&start=0&end=2"
+        + (options != null ? "&queryOptions=" + URLEncoder.encode(options, StandardCharsets.UTF_8) : "") : "";
+    Map<String, String> requestParams = rawParameters ? Map.of() : params;
+
+    try (MockedConstruction<TimeSeriesQueryEnvironment> environments =
+        mockConstruction(TimeSeriesQueryEnvironment.class)) {
+      TimeSeriesRequestHandler handler = new TimeSeriesRequestHandler(config, "broker", new BrokerRequestIdGenerator(),
+          null, new AllowAllAccessControlFactory(), null, null, null, null);
+      TimeSeriesQueryEnvironment planner = environments.constructed().get(0);
+      QueryException planningReached = QueryErrorCode.QUERY_PLANNING.asException("Synthetic planning boundary");
+      when(planner.buildLogicalPlan(any())).thenThrow(planningReached);
+      clearInvocations(planner);
+
+      QueryException error = expectThrows(QueryException.class, () -> {
+        if (explain) {
+          handler.handleExplainTimeSeriesRequest("test", queryString, requestParams, null, null);
+        } else {
+          handler.handleTimeSeriesRequest("test", queryString, requestParams, mock(RequestContext.class), null, null);
+        }
+      });
+      if (rejected) {
+        assertEquals(error.getErrorCode(), QueryErrorCode.QUERY_VALIDATION);
+        assertEquals(error.getMessage(), "Row-filter options are reserved for the broker");
+        verifyNoInteractions(planner);
+      } else {
+        assertSame(error, planningReached);
+        ArgumentCaptor<RangeTimeSeriesRequest> request = ArgumentCaptor.forClass(RangeTimeSeriesRequest.class);
+        verify(planner).buildLogicalPlan(request.capture());
+        if ("null".equals(options)) {
+          assertNull(request.getValue().getQueryOptions());
+        } else {
+          assertEquals(request.getValue().getQueryOptions(),
+              options != null ? Map.of("customOption", "example") : Map.of());
+        }
+      }
+    }
   }
 
   @DataProvider
