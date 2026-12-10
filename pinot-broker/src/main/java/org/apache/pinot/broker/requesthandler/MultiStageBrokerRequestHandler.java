@@ -521,6 +521,10 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
     }
     AccessControl accessControl = _accessControlFactory.create();
     requireUnrestrictedRefreshTables(accessControl, Set.of(view));
+    if (IdSetSubqueryRewriter.containsInSubquery(sqlNodeAndOptions.getSqlNode())) {
+      throw QueryErrorCode.QUERY_VALIDATION.asException("Materialized-view refresh does not support IN_SUBQUERY. "
+          + "Include the source table in a JOIN supported by the refresh handler.");
+    }
     MaterializedViewRefreshValidator validator = prepareMaterializedViewRefresh(view, query, sqlNodeAndOptions,
         accessControl);
     if (validator == null) {

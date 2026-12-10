@@ -216,6 +216,7 @@ import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.spi.utils.retry.RetryPolicies;
 import org.apache.pinot.spi.utils.retry.RetryPolicy;
 import org.apache.pinot.sql.ddl.compile.DdlCompiler;
+import org.apache.pinot.sql.ddl.compile.MaterializedViewDdlHandler;
 import org.apache.zookeeper.KeeperException;
 import org.apache.zookeeper.Op;
 import org.apache.zookeeper.data.Stat;
@@ -2645,8 +2646,10 @@ public class PinotHelixResourceManager {
     String tableNameWithType = tableConfig.getTableName();
     TableConfig existingTableConfig = getTableConfig(tableNameWithType);
     if (existingTableConfig != null) {
-      if (existingTableConfig.isMaterializedView()) {
-        existingTableConfig = DdlCompiler.getMaterializedViewDdlHandler().normalizeRefreshTask(existingTableConfig);
+      if (existingTableConfig.isMaterializedView() && tableConfig.isMaterializedView()) {
+        MaterializedViewDdlHandler handler = DdlCompiler.getMaterializedViewDdlHandler();
+        existingTableConfig = handler.normalizeRefreshTask(existingTableConfig);
+        tableConfig = handler.normalizeRefreshTask(tableConfig);
       }
       List<String> violations = TableConfigUtils.validateBackwardCompatibility(tableConfig, existingTableConfig);
       if (!violations.isEmpty()) {

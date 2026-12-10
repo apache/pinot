@@ -100,8 +100,9 @@ public interface MaterializedViewDdlHandler {
     return null;
   }
 
-  /// Returns the canonical form of a custom refresh task after source authorization and when comparing a stored
-  /// definition on update. Only the task config may differ. Leave the input untouched.
+  /// Returns the canonical form of a custom refresh task for provisioning and for comparing table configs on update.
+  /// An already canonical task must keep its configuration when normalized again. Leave the input untouched and
+  /// preserve all fields outside the task config in the returned table config.
   default TableConfig normalizeRefreshTask(TableConfig tableConfig) {
     return tableConfig;
   }
