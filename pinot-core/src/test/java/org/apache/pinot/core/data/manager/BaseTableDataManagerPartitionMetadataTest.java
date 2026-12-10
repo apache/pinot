@@ -23,12 +23,14 @@ import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.core.data.manager.offline.ImmutableSegmentDataManager;
 import org.apache.pinot.core.data.manager.offline.OfflineTableDataManager;
 import org.apache.pinot.core.data.manager.realtime.RealtimeTableDataManager;
+import org.apache.pinot.segment.local.data.manager.SegmentDataManager;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.upsert.PartitionUpsertMetadataManager;
 import org.apache.pinot.segment.local.upsert.TableUpsertMetadataManager;
 import org.apache.pinot.segment.local.upsert.UpsertContext;
 import org.apache.pinot.segment.local.utils.SegmentLocks;
 import org.apache.pinot.segment.spi.ImmutableSegment;
+import org.apache.pinot.segment.spi.MutableSegment;
 import org.apache.pinot.segment.spi.SegmentMetadata;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.config.table.UpsertConfig.ConsistencyMode;
@@ -303,7 +305,7 @@ public class BaseTableDataManagerPartitionMetadataTest {
       assertSame(expectThrows(IllegalStateException.class,
           () -> table.replaceUpsertSegment(SEGMENT_NAME, oldManager, newManager, partition)), failure);
       assertFalse(newManager.isPartitionMetadataInitialized());
-      // Only a failed rebuild of uninitialized upsert metadata puts the old segment back on its own
+      // A failed replacement of an immutable segment with initialized upsert metadata keeps both segments registered
       if (consistencyMode == ConsistencyMode.NONE) {
         assertSame(table.getSegmentDataManager(SEGMENT_NAME), oldManager);
       } else {
@@ -316,6 +318,45 @@ public class BaseTableDataManagerPartitionMetadataTest {
       verify(oldSegment).offload();
     }
     verify(partition).replaceSegment(replacement, oldSegment);
+  }
+
+  @Test(dataProvider = "consistencyModes")
+  public void testFailedCommitPutsConsumingSegmentBack(ConsistencyMode consistencyMode) {
+    PartitionUpsertMetadataManager partition = mock(PartitionUpsertMetadataManager.class);
+    BaseTableDataManager table = createTableManager(TableType.REALTIME, partition);
+    UpsertContext context = mock(UpsertContext.class);
+    when(context.getConsistencyMode()).thenReturn(consistencyMode);
+    when(table._tableUpsertMetadataManager.getContext()).thenReturn(context);
+    MutableSegment consumingSegment = mock(MutableSegment.class);
+    when(consumingSegment.getSegmentName()).thenReturn(SEGMENT_NAME);
+    ConsumingSegmentDataManager consumingManager = new ConsumingSegmentDataManager(consumingSegment);
+    table.registerSegment(SEGMENT_NAME, consumingManager);
+    ImmutableSegment committedSegment = createSegment();
+    ImmutableSegmentDataManager committedManager = new ImmutableSegmentDataManager(committedSegment);
+    IllegalStateException failure = new IllegalStateException("Metadata replacement failed");
+    doThrow(failure).when(partition).replaceSegment(committedSegment, consumingSegment);
+    // The consuming segment is registered again before the upsert view is refreshed and the committed one untracked
+    doAnswer(invocation -> {
+      assertSame(table.getSegmentDataManager(SEGMENT_NAME), consumingManager);
+      return null;
+    }).when(partition).trackSegmentForUpsertView(consumingSegment);
+    doAnswer(invocation -> {
+      assertSame(table.getSegmentDataManager(SEGMENT_NAME), consumingManager);
+      return null;
+    }).when(partition).untrackSegmentForUpsertView(committedSegment);
+
+    assertSame(expectThrows(IllegalStateException.class,
+        () -> table.replaceUpsertSegment(SEGMENT_NAME, consumingManager, committedManager, partition)), failure);
+    assertSame(table.getSegmentDataManager(SEGMENT_NAME), consumingManager);
+    assertEquals(consumingManager.getReferenceCount(), 1);
+    verify(consumingSegment, never()).offload();
+    if (consistencyMode != ConsistencyMode.NONE) {
+      InOrder inOrder = inOrder(partition);
+      inOrder.verify(partition).trackSegmentForUpsertView(consumingSegment);
+      inOrder.verify(partition).untrackSegmentForUpsertView(committedSegment);
+    }
+    // The upsert metadata can still point at the committed segment
+    verify(committedSegment, never()).destroy();
   }
 
   private static BaseTableDataManager createTableManager(PartitionUpsertMetadataManager partition) {
@@ -362,5 +403,34 @@ public class BaseTableDataManagerPartitionMetadataTest {
 
   private static ImmutableSegmentDataManager getImmutableManager(BaseTableDataManager table) {
     return (ImmutableSegmentDataManager) table.getSegmentDataManager(SEGMENT_NAME);
+  }
+
+  /// Manages a consuming segment without consuming, and forwards offload and destroy to the segment.
+  private static class ConsumingSegmentDataManager extends SegmentDataManager {
+    private final MutableSegment _segment;
+
+    ConsumingSegmentDataManager(MutableSegment segment) {
+      _segment = segment;
+    }
+
+    @Override
+    public String getSegmentName() {
+      return SEGMENT_NAME;
+    }
+
+    @Override
+    public MutableSegment getSegment() {
+      return _segment;
+    }
+
+    @Override
+    public void doOffload() {
+      _segment.offload();
+    }
+
+    @Override
+    protected void doDestroy() {
+      _segment.destroy();
+    }
   }
 }
