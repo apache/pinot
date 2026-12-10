@@ -220,7 +220,11 @@
     <hk2.version>2.6.1</hk2.version>
     <swagger.version>1.6.17</swagger.version>
     <swagger-ui.version>5.36.0</swagger-ui.version>
-    <hadoop.version>3.4.3</hadoop.version>
+    <!-- When upgrading Hadoop, align both shaded library versions with its hadoop-project POM.
+         pinot-patched-hadoop-shaded-guava rebuilds Guava with Pinot's managed version. -->
+    <hadoop.version>3.5.0</hadoop.version>
+    <hadoop-shaded-protobuf_3_25.version>1.5.0</hadoop-shaded-protobuf_3_25.version>
+    <hadoop-shaded-guava.version>1.5.0</hadoop-shaded-guava.version>
     <jsonpath.version>2.10.0</jsonpath.version>
     <jsonsmart.version>2.6.1</jsonsmart.version>
     <json-java.version>20260814</json-java.version>
@@ -274,9 +278,6 @@
     <fastutil.version>8.5.19</fastutil.version>
     <disruptor.version>4.0.0</disruptor.version>
     <snakeyaml.version>2.7</snakeyaml.version>
-    <hadoop-shaded-protobuf_3_25.version>1.6.0</hadoop-shaded-protobuf_3_25.version>
-    <!-- Keep at the version hadoop-common declares; pinot-patched-hadoop-shaded-guava rebuilds it. -->
-    <hadoop-shaded-guava.version>1.5.0</hadoop-shaded-guava.version>
     <!-- Managed only in the thin-plugins profile, see there. -->
     <threeten-extra.version>1.11.0</threeten-extra.version>
     <clearspring-stream-lib.version>2.9.8</clearspring-stream-lib.version>
@@ -2468,8 +2469,9 @@
                       <exclude>org.codehaus.jackson</exclude>
                       <!-- Use org.glassfish.jersey -->
                       <exclude>com.sun.jersey</exclude>
-                      <!-- Use hadoop-shaded-protobuf_3_21 -->
+                      <!-- Use hadoop-shaded-protobuf_3_25 -->
                       <exclude>org.apache.hadoop.thirdparty:hadoop-shaded-protobuf_3_7</exclude>
+                      <exclude>org.apache.hadoop.thirdparty:hadoop-shaded-protobuf_3_21</exclude>
                       <!-- Use org.bouncycastle:bcprov-jdk18on -->
                       <exclude>org.bouncycastle:bcprov-jdk15on</exclude>
                       <!-- Use at.yawk.lz4:lz4-java -->
