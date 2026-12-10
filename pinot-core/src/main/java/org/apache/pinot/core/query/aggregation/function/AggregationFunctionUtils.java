@@ -862,15 +862,25 @@ public class AggregationFunctionUtils {
     if (metadata.getDataType() == DataType.BYTES && metadata.isSingleValue()) {
       // Logical single-value BYTES dictionary entries are serialized RoaringBitmap objects.
       RoaringBitmapUnion union = new RoaringBitmapUnion();
-      int length = dictionary.length();
-      for (int i = 0; i < length; i++) {
+      int numBitmaps = dictionary.length();
+      for (int i = 0; i < numBitmaps; i++) {
         QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
         union.add(RoaringBitmapUtils.deserialize(dictionary.getBytesValue(i)));
       }
       return union.take();
     }
-    QueryThreadContext.checkTerminationAndSampleUsage(explainPlanName);
-    return DistinctCountBitmapAggregationFunction.toValueBitmap(dictionary);
+    // Convert the dictionary in ranges, to check for termination as often as the other dictionary loops do
+    int length = dictionary.length();
+    int rangeSize = QueryThreadContext.CHECK_TERMINATION_AND_SAMPLE_USAGE_RECORD_MASK + 1;
+    RoaringBitmap valueBitmap = new RoaringBitmap();
+    int fromDictId = 0;
+    while (fromDictId < length) {
+      QueryThreadContext.checkTerminationAndSampleUsage(explainPlanName);
+      int toDictId = (int) Math.min((long) fromDictId + rangeSize, length);
+      DistinctCountBitmapAggregationFunction.addDictionaryValues(dictionary, fromDictId, toDictId, valueBitmap);
+      fromDictId = toDictId;
+    }
+    return valueBitmap;
   }
 
   private static HyperLogLog getDistinctValueHLL(Dictionary dictionary, int log2m, String explainPlanName) {

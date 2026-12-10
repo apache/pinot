@@ -49,6 +49,7 @@ import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.GenericRow;
+import org.apache.pinot.spi.query.QueryThreadContext;
 import org.apache.pinot.spi.utils.ReadMode;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.roaringbitmap.RoaringBitmap;
@@ -69,8 +70,10 @@ public class DistinctCountBitmapQueriesTest extends BaseQueriesTest {
   private static final String SEGMENT_NAME = "testSegment";
   private static final Random RANDOM = new Random();
 
-  private static final int NUM_RECORDS = 2000;
-  private static final int MAX_VALUE = 1000;
+  // The dictionary based path converts a dictionary in ranges of 8192 ids. Keep more distinct values than that, so
+  // that it takes several ranges.
+  private static final int NUM_RECORDS = 40_000;
+  private static final int MAX_VALUE = 20_000;
 
   private static final String INT_COLUMN = "intColumn";
   private static final String LONG_COLUMN = "longColumn";
@@ -165,6 +168,8 @@ public class DistinctCountBitmapQueriesTest extends BaseQueriesTest {
             + " FROM testTable";
 
     // Dictionary based: every row is selected, so the values are read from the dictionaries instead of the rows
+    int rangeSize = QueryThreadContext.CHECK_TERMINATION_AND_SAMPLE_USAGE_RECORD_MASK + 1;
+    assertTrue(_indexSegment.getDataSource(INT_COLUMN).getDictionary().length() > rangeSize);
 
     // Inner segment
     NonScanBasedAggregationOperator nonScanOperator = getOperator(query);

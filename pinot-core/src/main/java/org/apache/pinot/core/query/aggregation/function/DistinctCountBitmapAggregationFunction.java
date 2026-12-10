@@ -799,21 +799,26 @@ public class DistinctCountBitmapAggregationFunction extends BaseSingleInputAggre
     }
   }
 
-  /// Returns the bitmap of the hash codes of all the values in the dictionary: the result of the aggregation over
-  /// every row of a dictionary-encoded column, built without reading the rows.
-  public static RoaringBitmap toValueBitmap(Dictionary dictionary) {
-    DictIdsWrapper dictIdsWrapper = new DictIdsWrapper(dictionary);
-    dictIdsWrapper._dictIdBitmap.add(0L, dictionary.length());
-    return convertToValueBitmap(dictIdsWrapper);
+  /// Adds the hash codes of the dictionary values with ids in `[fromDictId, toDictId)` to the value bitmap.
+  ///
+  /// A caller that knows the rows hold every value of the dictionary uses this to build the result of the aggregation
+  /// without reading the rows. It converts the dictionary one range at a time, so that it can check for termination
+  /// in between.
+  public static void addDictionaryValues(Dictionary dictionary, int fromDictId, int toDictId,
+      RoaringBitmap valueBitmap) {
+    addValues(dictionary, RoaringBitmap.bitmapOfRange(fromDictId, toDictId).getIntIterator(), valueBitmap);
   }
 
   /// Helper method to read dictionary and convert dictionary ids to hash code of the values for dictionary-encoded
   /// expression.
   private static RoaringBitmap convertToValueBitmap(DictIdsWrapper dictIdsWrapper) {
-    Dictionary dictionary = dictIdsWrapper._dictionary;
-    RoaringBitmap dictIdBitmap = dictIdsWrapper._dictIdBitmap;
     RoaringBitmap valueBitmap = new RoaringBitmap();
-    PeekableIntIterator iterator = dictIdBitmap.getIntIterator();
+    addValues(dictIdsWrapper._dictionary, dictIdsWrapper._dictIdBitmap.getIntIterator(), valueBitmap);
+    return valueBitmap;
+  }
+
+  /// Adds the hash codes of the dictionary values with the given ids to the value bitmap.
+  private static void addValues(Dictionary dictionary, PeekableIntIterator iterator, RoaringBitmap valueBitmap) {
     DataType storedType = dictionary.getValueType();
     switch (storedType) {
       case INT:
@@ -850,7 +855,6 @@ public class DistinctCountBitmapAggregationFunction extends BaseSingleInputAggre
         throw new IllegalStateException(
             "Illegal data type for DISTINCT_COUNT_BITMAP aggregation function: " + storedType);
     }
-    return valueBitmap;
   }
 
   private static final class DictIdsWrapper {
