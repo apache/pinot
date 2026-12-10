@@ -142,6 +142,41 @@ public class WorkerManagerTest {
     return new Object[][]{{false}, {true}};
   }
 
+  /// The plan reports the unavailable segments of both types of a hybrid table under the name of the scanned table.
+  @Test(dataProvider = "physicalOptimizer")
+  public void testUnavailableSegmentsOfHybridTableAreReportedUnderScannedTable(boolean usePhysicalOptimizer) {
+    Schema schema = getSchemaBuilder("testTable").build();
+    ServerInstance server = getServerInstance("localhost", 1);
+    RoutingTable offlineRoutingTable = new RoutingTable(
+        Map.of(server, new SegmentsToQuery(List.of("offlineSegment1"), List.of())), List.of("offlineSegment2"), 0);
+    RoutingTable realtimeRoutingTable = new RoutingTable(
+        Map.of(server, new SegmentsToQuery(List.of("realtimeSegment1"), List.of())), List.of("realtimeSegment2"), 0);
+    CapturingRoutingManager routingManager = new CapturingRoutingManager(Map.of(server.getInstanceId(), server),
+        Map.of("testTable_OFFLINE", offlineRoutingTable, "testTable_REALTIME", realtimeRoutingTable));
+    routingManager.setTimeBoundaryInfo(new TimeBoundaryInfo("col3", "100"));
+
+    Map<String, String> tableNameMap = new HashMap<>();
+    tableNameMap.put("testTable_OFFLINE", "testTable_OFFLINE");
+    tableNameMap.put("testTable_REALTIME", "testTable_REALTIME");
+    tableNameMap.put("testTable", "testTable");
+    TableCache tableCache = mock(TableCache.class);
+    when(tableCache.getTableNameMap()).thenReturn(tableNameMap);
+    when(tableCache.getActualTableName(anyString())).thenAnswer(inv -> tableNameMap.get(inv.getArgument(0)));
+    when(tableCache.getSchema(anyString())).thenReturn(schema);
+    when(tableCache.getTableConfig("testTable_OFFLINE")).thenReturn(mock(TableConfig.class));
+    when(tableCache.getTableConfig("testTable_REALTIME")).thenReturn(mock(TableConfig.class));
+    WorkerManager workerManager = new WorkerManager("Broker_localhost", "localhost", 3, routingManager);
+    QueryEnvironment queryEnvironment =
+        new QueryEnvironment(CommonConstants.DEFAULT_DATABASE, tableCache, workerManager);
+
+    try (QueryEnvironment.CompiledQuery compiledQuery = queryEnvironment.compile(
+        "SET usePhysicalOptimizer=" + usePhysicalOptimizer + "; SELECT col1 FROM testTable")) {
+      DispatchableSubPlan dispatchableSubPlan = compiledQuery.planQuery(0).getQueryPlan();
+      assertEquals(dispatchableSubPlan.getTableToUnavailableSegmentsMap(),
+          Map.of("testTable", Set.of("offlineSegment2", "realtimeSegment2")));
+    }
+  }
+
   /// Tests that when useLeafServerForIntermediateStage is enabled and querying an empty table
   /// (which results in no leaf servers), the query planner falls back to using all enabled servers
   /// instead of failing.
@@ -1335,7 +1370,7 @@ public class WorkerManagerTest {
   @Test
   public void testPartitionedLeafPublishesACopyOfTheBrokerSegmentList() {
     // The lists of a one-partition-per-worker assignment come from the broker's published metadata and are handed to
-    // filterLeafStageSegments, which may edit them in place, so they must be copied first.
+    // filterLeafStageSegments (V1), which may edit them in place, so they must be copied first.
     QueryEnvironment queryEnvironment = newPartitionedQueryEnvironment(new int[]{0, 1, 2, 3}, 4, List.of(), 0);
     try (QueryEnvironment.CompiledQuery compiledQuery = queryEnvironment.compile(
         "SET useBrokerPruning=false; SELECT col2 FROM testTable "
@@ -3267,6 +3302,8 @@ public class WorkerManagerTest {
     private final Map<String, RoutingTable> _routingTableByName;
     private final boolean _throwOnFilteredRouting;
     private boolean _emptyOnFilteredRouting;
+    @Nullable
+    private TimeBoundaryInfo _timeBoundaryInfo;
     private final Map<String, BrokerRequest> _capturedRoutingRequests = new LinkedHashMap<>();
 
     CapturingRoutingManager(Map<String, ServerInstance> serverInstanceMap,
@@ -3284,6 +3321,11 @@ public class WorkerManagerTest {
     /// When set, filter-bearing routing requests return an all-pruned (empty) routing table.
     void setEmptyOnFilteredRouting(boolean emptyOnFilteredRouting) {
       _emptyOnFilteredRouting = emptyOnFilteredRouting;
+    }
+
+    /// Sets the time boundary of a hybrid table. Without one, the planner drops the offline part of the table.
+    void setTimeBoundaryInfo(TimeBoundaryInfo timeBoundaryInfo) {
+      _timeBoundaryInfo = timeBoundaryInfo;
     }
 
     @Nullable
@@ -3330,7 +3372,7 @@ public class WorkerManagerTest {
     @Nullable
     @Override
     public TimeBoundaryInfo getTimeBoundaryInfo(String offlineTableName) {
-      return null;
+      return _timeBoundaryInfo;
     }
 
     @Nullable

@@ -22,6 +22,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableSet;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
@@ -34,6 +35,7 @@ import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import org.apache.calcite.plan.RelOptTable;
 import org.apache.calcite.rel.RelDistribution;
+import org.apache.calcite.rel.core.Join;
 import org.apache.calcite.rel.core.TableScan;
 import org.apache.calcite.rel.hint.RelHint;
 import org.apache.commons.collections4.CollectionUtils;
@@ -62,6 +64,7 @@ import org.apache.pinot.query.context.PhysicalPlannerContext;
 import org.apache.pinot.query.planner.logical.LeafStageToPinotQuery;
 import org.apache.pinot.query.planner.physical.v2.DistHashFunction;
 import org.apache.pinot.query.planner.physical.v2.HashDistributionDesc;
+import org.apache.pinot.query.planner.physical.v2.LeafStageSegmentFilter;
 import org.apache.pinot.query.planner.physical.v2.PRelNode;
 import org.apache.pinot.query.planner.physical.v2.PinotDataDistribution;
 import org.apache.pinot.query.planner.physical.v2.TableScanMetadata;
@@ -136,7 +139,7 @@ public class LeafStageWorkerAssignmentRule extends PRelOptRule {
       PinotQuery pinotQuery = LeafStageToPinotQuery.createPinotQueryForRouting(tableName, leafStageRoot.unwrap(),
           !_physicalPlannerContext.isUseBrokerPruning());
       return assignTableScan((PhysicalTableScan) call._currentNode, _physicalPlannerContext.getRequestId(),
-          pinotQuery);
+          pinotQuery, call._parents);
     }
     PRelNode currentNode = call._currentNode;
     Preconditions.checkState(currentNode.isLeafStage(), "Leaf stage worker assignment called for non-leaf stage node:"
@@ -148,7 +151,8 @@ public class LeafStageWorkerAssignmentRule extends PRelOptRule {
     return currentNode.with(currentNode.getPRelInputs(), derivedDistribution);
   }
 
-  private PhysicalTableScan assignTableScan(PhysicalTableScan tableScan, long requestId, PinotQuery pinotQuery) {
+  private PhysicalTableScan assignTableScan(PhysicalTableScan tableScan, long requestId, PinotQuery pinotQuery,
+      Deque<PRelNode> parents) {
     // Step-1: Init tableName, table options, routing table and time boundary info.
     String tableName = Objects.requireNonNull(getActualTableName(tableScan), "Table not found");
     Map<String, String> tableOptions = getTableOptions(tableScan.getHints());
@@ -186,9 +190,9 @@ public class LeafStageWorkerAssignmentRule extends PRelOptRule {
         instanceIdToSegments._realtimeTableSegmentsMap = currentSegmentsMap;
       }
       if (!routingTable.getUnavailableSegments().isEmpty()) {
-        // Set unavailable segments in context, keyed by PRelNode ID.
-        segmentUnavailableMap.put(TableNameBuilder.forType(TableType.valueOf(tableType)).tableNameWithType(tableName),
-            new HashSet<>(routingTable.getUnavailableSegments()));
+        // Keyed by the scanned table, so the unavailable segments of both types of a hybrid table share one entry.
+        segmentUnavailableMap.computeIfAbsent(tableName, k -> new HashSet<>())
+            .addAll(routingTable.getUnavailableSegments());
       }
     }
     List<String> fieldNames = tableScan.getRowType().getFieldNames();
@@ -200,9 +204,49 @@ public class LeafStageWorkerAssignmentRule extends PRelOptRule {
         _physicalPlannerContext.getQueryOptions());
     TableScanWorkerAssignmentResult workerAssignmentResult = assignTableScan(tableName, fieldNames,
         instanceIdToSegments, tablePartitionInfoMap, inferInvalidPartitionSegment, inferRealtimeSegmentPartition);
-    TableScanMetadata metadata = new TableScanMetadata(Set.of(tableName), workerAssignmentResult._workerIdToSegmentsMap,
-        tableOptions, segmentUnavailableMap, timeBoundaryInfo);
+    TableScanMetadata metadata = new TableScanMetadata(Set.of(tableName),
+        Collections.unmodifiableMap(workerAssignmentResult._workerIdToSegmentsMap), tableOptions, segmentUnavailableMap,
+        timeBoundaryInfo);
+    LeafStageSegmentFilter segmentFilter = _physicalPlannerContext.getLeafStageSegmentFilter();
+    if (segmentFilter != null) {
+      long lookupSegmentCount = isLookupJoinDimension(tableScan, parents)
+          ? countSegments(workerAssignmentResult._workerIdToSegmentsMap)
+          : -1;
+      TableScanMetadata filteredMetadata =
+          segmentFilter.filterTableScanSegments(metadata, _physicalPlannerContext.getQueryOptions());
+      Set<Integer> workerIds = metadata.getWorkedIdToSegmentsMap().keySet();
+      Map<Integer, Map<String, SegmentsToQuery>> filteredWorkerMap =
+          filteredMetadata != null ? filteredMetadata.getWorkedIdToSegmentsMap() : null;
+      Preconditions.checkState(filteredWorkerMap != null && filteredWorkerMap.keySet().equals(workerIds),
+          "Leaf stage segment filter must keep the workers of the table scan %s: expected workers %s but got %s",
+          tableName, workerIds, filteredWorkerMap != null ? filteredWorkerMap.keySet() : null);
+      // LookupJoinOperator reads the full local dimension index, bypassing the assigned segments.
+      Preconditions.checkState(lookupSegmentCount < 0 || countSegments(filteredWorkerMap) == lookupSegmentCount,
+          "Cannot filter segments of lookup join dimension table %s. Remove the lookup join hint.", tableName);
+      metadata = filteredMetadata;
+    }
     return tableScan.with(workerAssignmentResult._pinotDataDistribution, metadata);
+  }
+
+  private static boolean isLookupJoinDimension(PRelNode child, Deque<PRelNode> parents) {
+    for (PRelNode parent : parents.reversed()) {
+      if (parent.unwrap() instanceof Join join) {
+        return parent.getPRelInput(1) == child && PinotHintOptions.JoinHintOptions.useLookupJoinStrategy(join);
+      }
+      child = parent;
+    }
+    return false;
+  }
+
+  private static long countSegments(Map<Integer, Map<String, SegmentsToQuery>> assignment) {
+    long count = 0;
+    for (Map<String, SegmentsToQuery> byType : assignment.values()) {
+      for (SegmentsToQuery segments : byType.values()) {
+        count += segments.getSegments().size();
+        count += segments.getOptionalSegments().size();
+      }
+    }
+    return count;
   }
 
   /// Assigns workers for the table-scan node, automatically detecting table partitioning whenever possible. The

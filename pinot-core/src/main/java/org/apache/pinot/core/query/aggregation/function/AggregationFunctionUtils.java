@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.core.query.aggregation.function;
 
+import com.clearspring.analytics.hash.MurmurHash;
 import com.clearspring.analytics.stream.cardinality.HyperLogLog;
 import com.clearspring.analytics.stream.cardinality.HyperLogLogPlus;
 import com.dynatrace.hash4j.distinctcount.UltraLogLog;
@@ -849,9 +850,39 @@ public class AggregationFunctionUtils {
   private static HyperLogLog getDistinctValueHLL(Dictionary dictionary, int log2m, String explainPlanName) {
     HyperLogLog hll = new HyperLogLog(log2m);
     int length = dictionary.length();
-    for (int i = 0; i < length; i++) {
-      QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
-      hll.offer(dictionary.get(i));
+    // HyperLogLog.offer(Object) hashes a boxed number with MurmurHash.hashLong(). Offering that hash for the primitive
+    // value gives the same sketch without allocating an object per dictionary entry.
+    switch (dictionary.getValueType()) {
+      case INT:
+        for (int i = 0; i < length; i++) {
+          QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
+          hll.offerHashed(MurmurHash.hashLong(dictionary.getIntValue(i)));
+        }
+        break;
+      case LONG:
+        for (int i = 0; i < length; i++) {
+          QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
+          hll.offerHashed(MurmurHash.hashLong(dictionary.getLongValue(i)));
+        }
+        break;
+      case FLOAT:
+        for (int i = 0; i < length; i++) {
+          QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
+          hll.offerHashed(MurmurHash.hashLong(Float.floatToRawIntBits(dictionary.getFloatValue(i))));
+        }
+        break;
+      case DOUBLE:
+        for (int i = 0; i < length; i++) {
+          QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
+          hll.offerHashed(MurmurHash.hashLong(Double.doubleToRawLongBits(dictionary.getDoubleValue(i))));
+        }
+        break;
+      default:
+        for (int i = 0; i < length; i++) {
+          QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
+          hll.offer(dictionary.get(i));
+        }
+        break;
     }
     return hll;
   }

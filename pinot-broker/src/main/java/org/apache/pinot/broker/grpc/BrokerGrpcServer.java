@@ -59,7 +59,6 @@ import org.apache.pinot.common.response.encoder.ResponseEncoderFactory;
 import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.common.utils.tls.RenewableTlsUtils;
 import org.apache.pinot.common.utils.tls.TlsUtils;
-import org.apache.pinot.spi.auth.broker.RequesterIdentity;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.trace.DefaultRequestContext;
@@ -257,12 +256,12 @@ public class BrokerGrpcServer extends PinotQueryBrokerGrpc.PinotQueryBrokerImplB
           .put(CommonConstants.Broker.Request.QueryOptionKey.ENABLE_MATERIALIZED_VIEW_REWRITE, mvRewriteOverride);
     }
 
-    RequesterIdentity requesterIdentify = GrpcRequesterIdentity.fromRequest(request);
+    GrpcRequesterIdentity requesterIdentity = GrpcRequesterIdentity.fromRequest(request);
     RequestContext requestContext = new DefaultRequestContext();
     BrokerResponse brokerResponse;
     try {
       brokerResponse =
-          _brokerRequestHandler.handleRequest(requestJsonNode, sqlNodeAndOptions, requesterIdentify, requestContext,
+          _brokerRequestHandler.handleRequest(requestJsonNode, sqlNodeAndOptions, requesterIdentity, requestContext,
               null);
     } catch (Exception e) {
       _brokerMetrics.addMeteredGlobalValue(BrokerMeter.GRPC_QUERY_EXCEPTIONS, 1);
@@ -299,10 +298,13 @@ public class BrokerGrpcServer extends PinotQueryBrokerGrpc.PinotQueryBrokerImplB
 
     // First block is metadata
     try {
-      Broker.BrokerResponse metadataBlock =
-          Broker.BrokerResponse.newBuilder()
-              .setPayload(ByteString.copyFrom(brokerResponse.toMetadataJsonString().getBytes()))
-              .build();
+      Broker.BrokerResponse.Builder metadataBlockBuilder = Broker.BrokerResponse.newBuilder()
+          .setPayload(ByteString.copyFrom(brokerResponse.toMetadataJsonString().getBytes()));
+      if (requesterIdentity.hasValidatedMaterializedViewRefresh()) {
+        metadataBlockBuilder.putMetadata(CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_REFRESH_POLICY_VERSION,
+            CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_REFRESH_POLICY_VERSION_1);
+      }
+      Broker.BrokerResponse metadataBlock = metadataBlockBuilder.build();
       responseObserver.onNext(metadataBlock);
       totalBytesSent += metadataBlock.getSerializedSize();
     } catch (IOException e) {

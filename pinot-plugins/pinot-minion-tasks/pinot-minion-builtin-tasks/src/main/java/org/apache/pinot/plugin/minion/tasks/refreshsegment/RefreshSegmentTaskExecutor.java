@@ -148,6 +148,8 @@ public class RefreshSegmentTaskExecutor extends BaseSingleSegmentConversionExecu
       recordReader.init(segment);
       SegmentGeneratorConfig config = getSegmentGeneratorConfig(workingDir, tableConfig, segmentMetadata, segmentName,
           getSchema(tableNameWithType));
+      // Keep the stream start/end offsets, which are lost unless carried over to the refreshed segment
+      config.setSegmentZKPropsConfig(getStreamOffsets(tableNameWithType, segmentName, segmentMetadata));
       SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
       driver.init(config, recordReader);
       driver.build();

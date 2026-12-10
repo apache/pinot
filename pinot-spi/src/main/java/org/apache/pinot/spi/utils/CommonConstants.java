@@ -1629,6 +1629,13 @@ public class CommonConstants {
       public static final String DEFAULT_COMPRESSION = "ZSTD";
       public static final String ENCODING = "encoding";
       public static final String DEFAULT_ENCODING = "JSON";
+      /// Request metadata that restricts the query to a supported materialized-view source.
+      public static final String MATERIALIZED_VIEW_REFRESH = "materializedViewRefresh";
+      /// Request metadata identifying the destination for refresh diagnostics.
+      public static final String MATERIALIZED_VIEW_NAME = "materializedViewName";
+      /// Response metadata confirming that refresh source restrictions were validated.
+      public static final String MATERIALIZED_VIEW_REFRESH_POLICY_VERSION = "materializedViewRefreshPolicyVersion";
+      public static final String MATERIALIZED_VIEW_REFRESH_POLICY_VERSION_1 = "1";
     }
 
     public static final String PREFIX_OF_CONFIG_OF_PINOT_FS_FACTORY = "pinot.broker.storage.factory";

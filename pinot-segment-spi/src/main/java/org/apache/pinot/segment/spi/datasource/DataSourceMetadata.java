@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.segment.spi.datasource;
 
+import java.util.List;
 import java.util.Set;
 import javax.annotation.Nullable;
 import org.apache.pinot.segment.spi.partition.PartitionFunction;
@@ -63,6 +64,51 @@ public interface DataSourceMetadata {
   /// Returns the maximum value of the column, or `null` if it is not available.
   @Nullable
   Comparable getMaxValue();
+
+  /// Returns whether the available column bounds rule out the given predicate range.
+  /// A null predicate endpoint or missing column bound leaves that side unbounded.
+  ///
+  /// Endpoints must use the column's stored-type internal representation, the type [#getMinValue()] returns:
+  /// `Integer` for INT and BOOLEAN, `Long` for LONG and TIMESTAMP, `Float`, `Double`, `BigDecimal`, `String`, and
+  /// `ByteArray` for BYTES-backed types such as UUID. Implementations may throw [ClassCastException] for other types.
+  @SuppressWarnings({"rawtypes", "unchecked"})
+  default boolean isOutsideMinMaxRange(@Nullable Comparable lowerBound, boolean lowerInclusive,
+      @Nullable Comparable upperBound, boolean upperInclusive) {
+    if (upperBound != null) {
+      Comparable min = getMinValue();
+      if (min != null) {
+        int comparison = upperBound.compareTo(min);
+        if (comparison < 0 || (comparison == 0 && !upperInclusive)) {
+          return true;
+        }
+      }
+    }
+    if (lowerBound != null) {
+      Comparable max = getMaxValue();
+      if (max != null) {
+        int comparison = lowerBound.compareTo(max);
+        return comparison > 0 || (comparison == 0 && !lowerInclusive);
+      }
+    }
+    return false;
+  }
+
+  /// Returns whether all values in an IN predicate fall outside the available column bounds. An empty list returns
+  /// `true`. Values must use the stored-type internal representation described for the range variant above.
+  @SuppressWarnings({"rawtypes", "unchecked"})
+  default boolean isOutsideMinMaxRange(List<? extends Comparable<?>> values) {
+    if (values.isEmpty()) {
+      return true;
+    }
+    Comparable min = getMinValue();
+    Comparable max = getMaxValue();
+    for (Comparable value : values) {
+      if ((min == null || value.compareTo(min) >= 0) && (max == null || value.compareTo(max) <= 0)) {
+        return false;
+      }
+    }
+    return true;
+  }
 
   /// Returns the partition function of the column, or `null` if the column is not partitioned.
   @Nullable

@@ -46,6 +46,8 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 /// Setting `tables` or `excludeTables` scopes a principal to those tables and withholds every endpoint that names no
 /// table, because such a request is cluster-wide. `*` means unrestricted, as does omitting the key. A principal used
 /// as a service identity — realtime segment completion, minion task callbacks — must therefore be left unrestricted.
+/// Set `controller.admin.access.control.materializedViewWriterPrincipals` to the comma-separated names of
+/// authenticated principals trusted to publish managed materialized views.
 public class BasicAuthAccessControlFactory implements AccessControlFactory {
   private static final String PREFIX = "controller.admin.access.control.principals";
 
@@ -55,7 +57,7 @@ public class BasicAuthAccessControlFactory implements AccessControlFactory {
 
   @Override
   public void init(PinotConfiguration configuration) {
-    _accessControl = new BasicAuthAccessControl(
+    _accessControl = new BasicAuthAccessControl(configuration,
         BasicAuthPrincipalUtils.extractBasicAuthPrincipals(configuration, PREFIX));
   }
 
@@ -68,7 +70,8 @@ public class BasicAuthAccessControlFactory implements AccessControlFactory {
   private static class BasicAuthAccessControl extends BaseBasicAuthAccessControl<BasicAuthPrincipal> {
     private final Map<String, BasicAuthPrincipal> _token2principal;
 
-    public BasicAuthAccessControl(Collection<BasicAuthPrincipal> principals) {
+    public BasicAuthAccessControl(PinotConfiguration configuration, Collection<BasicAuthPrincipal> principals) {
+      super(configuration);
       _token2principal = principals.stream().collect(Collectors.toMap(BasicAuthPrincipal::getToken, p -> p));
     }
 
