@@ -350,14 +350,12 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
     }
   }
 
-  protected double getMaxComparisonValue(IndexSegment segment) {
-    if (segment instanceof ImmutableSegmentImpl immutableSegment) {
-      return _segmentMaxComparisonValues.computeIfAbsent(immutableSegment,
-          key -> ((Number) key.getSegmentMetadata().getColumnMetadataFor(_comparisonColumns.get(0))
-              .getMaxValue()).doubleValue());
-    }
-    return ((Number) segment.getSegmentMetadata().getColumnMetadataFor(_comparisonColumns.get(0))
-        .getMaxValue()).doubleValue();
+  /// Only an [ImmutableSegmentImpl] has a max comparison value to read. A consuming segment has no column metadata, and
+  /// the column metadata of an [EmptyIndexSegment] returns null for the max value.
+  protected double getMaxComparisonValue(ImmutableSegmentImpl segment) {
+    return _segmentMaxComparisonValues.computeIfAbsent(segment,
+        key -> ((Number) key.getSegmentMetadata().getColumnMetadataFor(_comparisonColumns.get(0))
+            .getMaxValue()).doubleValue());
   }
 
   protected boolean isOutOfMetadataTTL(double maxComparisonValue) {
@@ -374,9 +372,10 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
   }
 
   protected boolean isOutOfMetadataTTL(IndexSegment segment) {
-    if (_metadataTTL > 0) {
-      double maxComparisonValue = getMaxComparisonValue(segment);
-      return isOutOfMetadataTTL(maxComparisonValue);
+    // Only an ImmutableSegmentImpl has a max comparison value to check. A consuming segment holds the latest records of
+    // the partition, and an empty segment holds no records, so both are within TTL.
+    if (_metadataTTL > 0 && segment instanceof ImmutableSegmentImpl immutableSegment) {
+      return isOutOfMetadataTTL(getMaxComparisonValue(immutableSegment));
     }
     return false;
   }
@@ -663,10 +662,14 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
       replaceSegment(segment, null, null, null, oldSegment);
       return;
     }
+    Preconditions.checkArgument(segment instanceof ImmutableSegmentImpl,
+        "Got unsupported segment implementation: %s for segment: %s, table: %s", segment.getClass(), segmentName,
+        _tableNameWithType);
+    ImmutableSegmentImpl immutableSegment = (ImmutableSegmentImpl) segment;
     // Bump watermark after replaceSegment; see doAddSegment. A segment may be uploaded directly to the table to
     // replace an old one; the incoming validDocIds bitmap is not populated yet, so we cannot skip even if the
     // segment is out of TTL.
-    double maxComparisonValue = isTTLEnabled() ? getMaxComparisonValue(segment) : TTL_WATERMARK_NOT_SET;
+    double maxComparisonValue = isTTLEnabled() ? getMaxComparisonValue(immutableSegment) : TTL_WATERMARK_NOT_SET;
     try (UpsertUtils.RecordInfoReader recordInfoReader = new UpsertUtils.RecordInfoReader(segment, _primaryKeyColumns,
         _comparisonColumns, _deleteRecordColumn)) {
       // Reload-only fast path for an upsert + TTL table. The incoming segment carries a validDocIds snapshot ONLY when
@@ -674,7 +677,7 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
       // build a fresh segment without one and fall through to the full scan below, unaffected. Rebuilding from just the
       // snapshot's valid docs avoids resurrecting primary keys already expired/deleted by TTL.
       MutableRoaringBitmap validDocIdsOnDiskBitmap = null;
-      if (isTTLEnabled() && segment instanceof ImmutableSegmentImpl immutableSegment) {
+      if (isTTLEnabled()) {
         validDocIdsOnDiskBitmap = immutableSegment.loadDocIdsFromSnapshot(
             V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME);
       }
