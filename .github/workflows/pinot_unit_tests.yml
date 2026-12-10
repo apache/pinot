@@ -20,20 +20,37 @@
 name: Pinot Unit Tests
 
 on:
+  workflow_call:
+    inputs:
+      run_pr_shards:
+        type: boolean
+        required: true
+    secrets:
+      CODECOV_TOKEN:
+        required: false
+      DEVELOCITY_ACCESS_KEY:
+        required: false
+    outputs:
+      all_shards_passed:
+        value: >-
+          ${{ jobs.unit-test-shards.outputs.testset_1 == 'passed' &&
+              jobs.unit-test-shards.outputs.testset_2 == 'passed' &&
+              jobs.unit-test-shards.outputs.testset_3 == 'passed' }}
   push:
     branches:
       - master
-    paths-ignore:
+    paths-ignore: &unit_exclusions
       - "contrib/**"
       - "docs/**"
       - "docker/**"
       - "kubernetes/**"
       - "licenses/**"
       - "licenses-binary/**"
-      - "**.md"
+      - "**/*.md"
   pull_request:
     branches:
       - master
+    paths-ignore: *unit_exclusions
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -41,33 +58,18 @@ concurrency:
 
 jobs:
   linter-test:
-    if: github.repository == 'apache/pinot'
+    if: github.repository == 'apache/pinot' && !inputs.run_pr_shards
     runs-on: ubuntu-latest
     name: Pinot Linter Test Set
     steps:
-      - &checkout
-        uses: actions/checkout@v7.0.1
-        with:
-          fetch-depth: 2
-      # Required checks must report even on excluded paths. Compare the tested PR merge to its base parent.
-      - &check_paths
-        name: Check paths for unit CI
-        id: changes
-        if: github.event_name == 'pull_request'
-        run: |
-          if git diff --quiet --no-renames HEAD^1 HEAD -- . \
-              ':!contrib/**' ':!docs/**' ':!docker/**' ':!kubernetes/**' ':!licenses/**' ':!licenses-binary/**' ':!*.md'; then
-            echo 'skip_maven=true' >> "$GITHUB_OUTPUT"
-          fi
+      - uses: actions/checkout@v7.0.1
       - name: Set up JDK 25
-        if: &run_maven steps.changes.outputs.skip_maven != 'true'
         uses: actions/setup-java@v6
         with:
           java-version: 25
           distribution: 'temurin'
           cache: 'maven'
       - name: Install pinot-dependency-verifier into repo
-        if: *run_maven
         timeout-minutes: 120
         run: |
           mvn clean install \
@@ -75,7 +77,6 @@ jobs:
           -am \
           -DskipTests
       - name: Linter Test
-        if: *run_maven
         env:
           DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
           MAVEN_OPTS: >
@@ -92,7 +93,8 @@ jobs:
         run: |
           .github/workflows/scripts/.pinot_linter.sh
   unit-test-shards:
-    if: github.repository == 'apache/pinot'
+    # The PR check invokes these shards after classifying the full diff. The filtered PR trigger runs the linter.
+    if: github.repository == 'apache/pinot' && (github.event_name == 'push' || inputs.run_pr_shards)
     runs-on: ubuntu-latest
     strategy:
       # Changed to false in order to improve coverage using unsafe buffers
@@ -109,11 +111,13 @@ jobs:
           - testset: 3
             legacy_testset: 1
     name: Pinot Unit Shard ${{ matrix.testset }} (${{matrix.distribution}}-${{matrix.java}})
+    outputs:
+      testset_1: ${{ steps.completed.outputs.testset_1 }}
+      testset_2: ${{ steps.completed.outputs.testset_2 }}
+      testset_3: ${{ steps.completed.outputs.testset_3 }}
     steps:
-      - *checkout
-      - *check_paths
+      - uses: actions/checkout@v7.0.1
       - name: Set up JDK ${{ matrix.java }}-${{ matrix.distribution }}
-        if: *run_maven
         uses: actions/setup-java@v6
         with:
           java-version: ${{ matrix.java }}
@@ -121,7 +125,6 @@ jobs:
           cache: 'maven'
       # Step that does that actual cache save and restore
       - uses: actions/cache@v6
-        if: *run_maven
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 10
         with:
@@ -130,7 +133,6 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-maven-
       - name: Build Project
-        if: *run_maven
         env:
           RUN_INTEGRATION_TESTS: false
           RUN_TEST_SET: ${{ matrix.testset }}
@@ -156,7 +158,7 @@ jobs:
         run: |
           .github/workflows/scripts/pr-tests/.pinot_tests_build.sh
       - name: Unit Test
-        if: *run_maven
+        id: run-tests
         env:
           RUN_INTEGRATION_TESTS: false
           RUN_TEST_SET: ${{ matrix.testset }}
@@ -181,8 +183,14 @@ jobs:
         timeout-minutes: 120
         run: |
           .github/workflows/scripts/pr-tests/.pinot_tests_unit.sh
+      - name: Record shard completion
+        id: completed
+        if: ${{ success() && steps.run-tests.outcome == 'success' }}
+        env:
+          TEST_SET: ${{ matrix.testset }}
+        run: |
+          echo "testset_${TEST_SET}=passed" >> "$GITHUB_OUTPUT"
       - name: Upload coverage to Codecov
-        if: *run_maven
         uses: codecov/codecov-action@v7
         continue-on-error: true
         timeout-minutes: 5

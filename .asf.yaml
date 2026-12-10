@@ -63,7 +63,7 @@ github:
         - root
       restrict_deletion: true
       restrict_force_push: true
-    - name: "Required Unit Shards"
+    - name: "Required Unit Check"
       type: branch
       branches:
         includes:
@@ -73,9 +73,5 @@ github:
       restrict_deletion: false
       restrict_force_push: false
       required_status_checks:
-        - name: "Pinot Unit Shard 1 (temurin-25)"
-          app_slug: github-actions
-        - name: "Pinot Unit Shard 2 (temurin-25)"
-          app_slug: github-actions
-        - name: "Pinot Unit Shard 3 (temurin-25)"
+        - name: "Pinot Unit Check"
           app_slug: github-actions
