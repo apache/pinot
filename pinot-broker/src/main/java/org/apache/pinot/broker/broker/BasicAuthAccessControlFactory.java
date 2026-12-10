@@ -142,6 +142,12 @@ public class BasicAuthAccessControlFactory extends AccessControlFactory {
       return authorizeTables(requesterIdentity, tables, BasicAuthPrincipal::hasPhysicalTable);
     }
 
+    @Override
+    public boolean hasAccessToSqlRouting(RequesterIdentity requesterIdentity, HttpHeaders httpHeaders,
+        String tableName) {
+      return authorizePhysicalTables(requesterIdentity, Set.of(tableName)).hasAccess();
+    }
+
     private TableAuthorizationResult authorizeTables(RequesterIdentity requesterIdentity, Set<String> tables,
         BiPredicate<BasicAuthPrincipal, String> hasTableAccess) {
       Optional<BasicAuthPrincipal> principalOpt = getPrincipalOpt(requesterIdentity);
