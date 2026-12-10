@@ -1,0 +1,83 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+
+name: Pinot Unit PR Check
+
+on:
+  pull_request:
+    branches: [master]
+
+concurrency:
+  group: pinot-unit-pr-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    if: github.repository == 'apache/pinot'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the PR diff against the unit workflow's excluded paths
+        id: paths
+        shell: bash
+        run: |
+          # Fetch commit history without working trees or blobs. The PR merge commit pins both parents for reruns.
+          git init --bare --quiet
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git fetch --quiet --no-tags --filter=tree:0 origin "$GITHUB_SHA"
+          git show "$GITHUB_SHA:.github/workflows/pinot_unit_tests.yml" |
+            yq -r '.on.pull_request.paths-ignore[] | ":(top,exclude,glob)" + .' > "$RUNNER_TEMP/unit-exclusions"
+          mapfile -t exclusions < "$RUNNER_TEMP/unit-exclusions"
+
+          # Check both sides of renames and the full three-dot diff, including changes beyond GitHub's file limit.
+          if git diff --quiet --no-renames "$GITHUB_SHA^1...$GITHUB_SHA^2" -- . "${exclusions[@]}"; then
+            echo 'run_shards=false' >> "$GITHUB_OUTPUT"
+          elif [[ $? == 1 ]]; then
+            echo 'run_shards=true' >> "$GITHUB_OUTPUT"
+          else
+            exit 1
+          fi
+    outputs:
+      run_shards: ${{ steps.paths.outputs.run_shards }}
+
+  shards:
+    needs: changes
+    if: needs.changes.outputs.run_shards == 'true'
+    uses: ./.github/workflows/pinot_unit_tests.yml
+    with:
+      run_pr_shards: true
+    secrets:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+      DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
+
+  unit-check:
+    name: Pinot Unit Check
+    needs: [changes, shards]
+    # A confirmed excluded-only PR satisfies the required check with a skipped job and no second runner.
+    if: >-
+      always() && github.repository == 'apache/pinot' &&
+      !(needs.changes.result == 'success' && needs.changes.outputs.run_shards == 'false' &&
+        needs.shards.result == 'skipped')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all three shards
+        env:
+          PASSED: >-
+            ${{ needs.changes.result == 'success' && needs.changes.outputs.run_shards == 'true' &&
+                needs.shards.result == 'success' && needs.shards.outputs.all_shards_passed == 'true' }}
+        run: test "$PASSED" = true

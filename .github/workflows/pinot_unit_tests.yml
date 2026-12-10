@@ -20,28 +20,37 @@
 name: Pinot Unit Tests
 
 on:
+  workflow_call:
+    inputs:
+      run_pr_shards:
+        type: boolean
+        required: true
+    secrets:
+      CODECOV_TOKEN:
+        required: false
+      DEVELOCITY_ACCESS_KEY:
+        required: false
+    outputs:
+      all_shards_passed:
+        value: >-
+          ${{ jobs.unit-test-shards.outputs.testset_1 == 'passed' &&
+              jobs.unit-test-shards.outputs.testset_2 == 'passed' &&
+              jobs.unit-test-shards.outputs.testset_3 == 'passed' }}
   push:
     branches:
       - master
-    paths-ignore:
+    paths-ignore: &unit_exclusions
       - "contrib/**"
       - "docs/**"
       - "docker/**"
       - "kubernetes/**"
       - "licenses/**"
       - "licenses-binary/**"
-      - "**.md"
+      - "**/*.md"
   pull_request:
     branches:
       - master
-    paths-ignore:
-      - "contrib/**"
-      - "docs/**"
-      - "docker/**"
-      - "kubernetes/**"
-      - "licenses/**"
-      - "licenses-binary/**"
-      - "**.md"
+    paths-ignore: *unit_exclusions
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -49,7 +58,7 @@ concurrency:
 
 jobs:
   linter-test:
-    if: github.repository == 'apache/pinot'
+    if: github.repository == 'apache/pinot' && !inputs.run_pr_shards
     runs-on: ubuntu-latest
     name: Pinot Linter Test Set
     steps:
@@ -84,7 +93,8 @@ jobs:
         run: |
           .github/workflows/scripts/.pinot_linter.sh
   unit-test-shards:
-    if: github.repository == 'apache/pinot'
+    # The PR check invokes these shards after classifying the full diff. The filtered PR trigger runs the linter.
+    if: github.repository == 'apache/pinot' && (github.event_name == 'push' || inputs.run_pr_shards)
     runs-on: ubuntu-latest
     strategy:
       # Changed to false in order to improve coverage using unsafe buffers
@@ -179,7 +189,7 @@ jobs:
         env:
           TEST_SET: ${{ matrix.testset }}
         run: |
-          echo "testset_${TEST_SET}=${GITHUB_SHA}:${GITHUB_RUN_ID}:${GITHUB_RUN_ATTEMPT}:${TEST_SET}" >> "$GITHUB_OUTPUT"
+          echo "testset_${TEST_SET}=passed" >> "$GITHUB_OUTPUT"
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7
         continue-on-error: true
@@ -205,47 +215,3 @@ jobs:
             **/target/surefire-reports/
             **/target/site/surefire-report.html
           retention-days: 30
-
-  unit-test:
-    # Retain both legacy required check names; each requires every actual unit worker.
-    if: ${{ always() && github.repository == 'apache/pinot' }}
-    needs: unit-test-shards
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        testset: [ 1, 2 ]
-        java: [ 25 ]
-        distribution: [ "temurin" ]
-    name: Pinot Unit Test Set ${{ matrix.testset }} (${{matrix.distribution}}-${{matrix.java}})
-    steps:
-      - name: Require all unit workers
-        env:
-          SHARD_RESULT: ${{ needs.unit-test-shards.result }}
-          SET_1: ${{ needs.unit-test-shards.outputs.testset_1 }}
-          SET_2: ${{ needs.unit-test-shards.outputs.testset_2 }}
-          SET_3: ${{ needs.unit-test-shards.outputs.testset_3 }}
-        run: |
-          if [ "$SHARD_RESULT" != success ]; then
-            echo "Required unit worker result: $SHARD_RESULT"
-            exit 1
-          fi
-          for shard in 1 2 3; do
-            output="SET_${shard}"
-            IFS=: read -r sha run attempt recorded_shard extra <<< "${!output}"
-            if [ "$sha" != "$GITHUB_SHA" ] || [ "$run" != "$GITHUB_RUN_ID" ] \
-                || [ "$recorded_shard" != "$shard" ] || [ -n "$extra" ] \
-                || [ "${!output}" != "${sha}:${run}:${attempt}:${recorded_shard}" ]; then
-              echo "Unit worker $shard did not record successful completion for this run"
-              exit 1
-            fi
-            case "$attempt" in
-              ''|0*|*[!0-9]*) echo "Invalid completion attempt for unit worker $shard"; exit 1 ;;
-            esac
-            # A failed-jobs rerun retains successful workers from earlier attempts of this same run.
-            if [ "${#attempt}" -gt "${#GITHUB_RUN_ATTEMPT}" ] \
-                || [ "$attempt" -gt "$GITHUB_RUN_ATTEMPT" ]; then
-              echo "Invalid completion attempt for unit worker $shard"
-              exit 1
-            fi
-          done
