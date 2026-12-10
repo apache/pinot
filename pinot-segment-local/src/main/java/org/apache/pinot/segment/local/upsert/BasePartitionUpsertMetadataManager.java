@@ -380,11 +380,21 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
     return false;
   }
 
+  /// Adds the segment out of TTL with its validDocIds snapshot, without adding its primary keys to the metadata, and
+  /// returns true if skipped. A segment without snapshot has all its docs treated as valid, except on OFFLINE tables,
+  /// where it's added through the regular flow instead: an OFFLINE segment without snapshot is usually just uploaded,
+  /// e.g. a backfill, whose rows older than TTL would otherwise not be compared to the newer rows of the same keys
+  /// still within TTL, and both would be queryable. Its keys out of TTL are removed again by the next TTL cleanup.
   protected boolean skipAddSegmentOutOfTTL(ImmutableSegmentImpl segment) {
     String segmentName = segment.getSegmentName();
-    _logger.info("Skip adding segment: {} because it's out of TTL", segmentName);
     MutableRoaringBitmap validDocIdsOnDiskBitmap =
         segment.loadDocIdsFromSnapshot(V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME);
+    if (validDocIdsOnDiskBitmap == null && _tableType == TableType.OFFLINE) {
+      _logger.info("Adding segment: {} out of TTL through the regular flow as it has no validDocIds snapshot",
+          segmentName);
+      return false;
+    }
+    _logger.info("Skip adding segment: {} because it's out of TTL", segmentName);
     if (validDocIdsOnDiskBitmap != null) {
       MutableRoaringBitmap queryableDocIds = getQueryableDocIds(segment, validDocIdsOnDiskBitmap);
       segment.enableUpsert(this, new ThreadSafeMutableRoaringBitmap(validDocIdsOnDiskBitmap),
@@ -412,8 +422,8 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
     String segmentName = segment.getSegmentName();
     _logger.info("Adding segment: {}, current primary key count: {}", segmentName, getNumPrimaryKeys());
     // Bump watermark after rows are added, otherwise a concurrent removeExpiredPrimaryKeys can expire keys we are
-    // about to insert. Per-partition state transitions are serialized by Helix, so concurrent doAddSegment on the
-    // same partition is not possible; the only concurrency here is with the sweep. If addSegment throws, the
+    // about to insert. Segments of the same partition can be added concurrently, e.g. on OFFLINE tables or during a
+    // reload, so this must not assume it is the only add in flight. If addSegment throws, the
     // watermark stays unchanged - the segment's rows are not in the map, so recording their max would misrepresent
     // what we have observed and let the sweep expire other keys against a phantom watermark.
     double maxComparisonValue = isTTLEnabled() ? getMaxComparisonValue(segment) : TTL_WATERMARK_NOT_SET;
@@ -970,9 +980,11 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
     if (!_enableSnapshot) {
       return;
     }
-    if (_partialUpsertHandler == null && !_gotFirstConsumingSegment) {
+    // REALTIME full upsert: wait for the first consuming segment. It starts after all segments are loaded.
+    // OFFLINE: OfflineTableDataManager calls this only after all segments are loaded.
+    if (_tableType == TableType.REALTIME && _partialUpsertHandler == null && !_gotFirstConsumingSegment) {
       // We only skip for full-Upsert tables, for partial-upsert tables, we have a check allSegmentsLoaded in
-      // RealtimeTableDataManager
+      // RealtimeTableDataManager.
       _logger.info("Skip taking snapshot before getting the first consuming segment for full-upsert table");
       return;
     }

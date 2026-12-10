@@ -22,25 +22,47 @@ import com.google.common.base.Joiner;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.locks.Lock;
+import java.util.function.Predicate;
+import java.util.stream.Stream;
 import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
 import org.apache.helix.model.IdealState;
 import org.apache.pinot.client.ResultSetGroup;
+import org.apache.pinot.common.metrics.MetricValueUtils;
+import org.apache.pinot.common.metrics.ServerGauge;
+import org.apache.pinot.common.metrics.ServerMetrics;
+import org.apache.pinot.common.restlet.resources.RebalanceConfig;
+import org.apache.pinot.common.restlet.resources.RebalanceResult;
 import org.apache.pinot.common.utils.LLCSegmentName;
-import org.apache.pinot.core.data.manager.realtime.RealtimeTableDataManager;
+import org.apache.pinot.common.utils.config.TagNameUtils;
+import org.apache.pinot.core.data.manager.BaseTableDataManager;
 import org.apache.pinot.segment.local.data.manager.SegmentDataManager;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentImpl;
 import org.apache.pinot.segment.local.upsert.PartitionUpsertMetadataManager.SnapshotPass;
+import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.V1Constants;
+import org.apache.pinot.spi.config.table.ColumnPartitionConfig;
+import org.apache.pinot.spi.config.table.RoutingConfig;
+import org.apache.pinot.spi.config.table.SegmentPartitionConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.config.table.UpsertConfig;
+import org.apache.pinot.spi.config.table.assignment.InstanceAssignmentConfig;
+import org.apache.pinot.spi.config.table.assignment.InstancePartitionsType;
+import org.apache.pinot.spi.config.table.assignment.InstanceReplicaGroupPartitionConfig;
+import org.apache.pinot.spi.config.table.assignment.InstanceTagPoolConfig;
+import org.apache.pinot.spi.config.table.assignment.SegmentAssignmentConfig;
 import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.data.readers.FileFormat;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants.Server;
 import org.apache.pinot.spi.utils.Enablement;
+import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.util.TestUtils;
 import org.roaringbitmap.buffer.MutableRoaringBitmap;
@@ -53,6 +75,7 @@ import static org.testng.Assert.assertNotNull;
 
 
 /// Restarts the server of a full upsert table with metadata TTL, snapshot and preload enabled, consuming from Kafka.
+/// The OFFLINE tests upload segments instead, and cover a restart, a table reload and a rebalance.
 /// Holding the segmentLock of the first segment while the next segment is committed makes the snapshot pass skip it,
 /// like a segment reload holding the lock does, so its snapshot on disk is stale or missing while it is out of TTL.
 /// The restarted server must still return exactly one row per primary key, i.e. the segment must not be added as out
@@ -65,6 +88,9 @@ public class UpsertSnapshotRestartIntegrationTest extends BaseClusterIntegration
   private static final double TTL_MS = 100_000d;
   private static final long PHASE1_BASE_TS = 1_000L;
   private static final long PHASE2_BASE_TS = 200_000L;
+  private static final long OFFLINE_BASE_TS = 1_700_000_000_000L;
+  /// segB is newer than segA by less than the gap to phase 2, so the key in both is out of TTL after segC.
+  private static final long SEG_B_OFFSET = 500L;
   private static final long WAIT_MS = 300_000L;
 
   @BeforeClass
@@ -149,9 +175,253 @@ public class UpsertSnapshotRestartIntegrationTest extends BaseClusterIntegration
     runScenario("reload", true, false, true);
   }
 
+  /// An OFFLINE table has no consuming segment, so it takes the snapshot after each upload. Once seg1 replaces every
+  /// row of seg0 but one, seg0 is out of TTL and the key only in seg0 is removed by the TTL cleanup, while its row
+  /// stays valid. The restarted server adds seg0 as out of TTL with its snapshot, and must still return one row per
+  /// primary key. An upload after the restart takes the snapshot again.
+  /// This cluster has no segment preload threads, so segments are added through the regular flow after the restart.
+  // Runs last: ControllerLeaderLocator keeps the HelixManager of the first server in the JVM, so after this restart
+  // the REALTIME tests could not find the controller leader to commit their segments once its cache expires
+  @Test(priority = 1)
+  public void testOfflineRestart()
+      throws Exception {
+    String table = "upsertSnapshotRestart_offline";
+    String offlineTable = TableNameBuilder.OFFLINE.tableNameWithType(table);
+    Schema schema = createSchema();
+    schema.setSchemaName(table);
+    addSchema(schema);
+    TableConfig tableConfig = createOfflineUpsertTableConfig(table);
+    addTableConfig(tableConfig);
+
+    // Key NUM_KEYS + 1 is only in seg0
+    uploadOfflineSegment(tableConfig, schema, PHASE1_BASE_TS, NUM_KEYS + 1, "0");
+    uploadOfflineSegment(tableConfig, schema, PHASE2_BASE_TS, NUM_KEYS, "1");
+    waitForRawRowCount(table, 2 * NUM_KEYS + 1);
+    waitForSnapshotPass(offlineTable, pass -> pass.numSegments() == 2);
+    TestUtils.waitForCondition(aVoid -> MetricValueUtils.getPartitionGaugeValue(ServerMetrics.get(), offlineTable, 0,
+        ServerGauge.UPSERT_PRIMARY_KEYS_COUNT) == NUM_KEYS, 500L, WAIT_MS,
+        "expected the key only in seg0 to be removed as out of TTL");
+    // seg0 keeps the row of the key only in seg0, and seg1 has every other key
+    assertEquals(numSnapshotValidDocs(offlineTable), Map.of("0", 1, "1", NUM_KEYS));
+    assertRows(rowsQuery(table), expectedOfflineRows(PHASE2_BASE_TS));
+
+    _serverStarters.set(0, restartServer(_serverStarters.get(0)));
+    waitForRawRowCount(table, 2 * NUM_KEYS + 1);
+    assertRows(rowsQuery(table), expectedOfflineRows(PHASE2_BASE_TS));
+
+    long phase3BaseTs = PHASE2_BASE_TS + (long) TTL_MS;
+    uploadOfflineSegment(tableConfig, schema, phase3BaseTs, NUM_KEYS, "2");
+    waitForRawRowCount(table, 3 * NUM_KEYS + 1);
+    // seg2 replaces every row of seg1
+    Map<String, Integer> expectedSnapshotValidDocs = Map.of("0", 1, "1", 0, "2", NUM_KEYS);
+    TestUtils.waitForCondition(aVoid -> numSnapshotValidDocs(offlineTable).equals(expectedSnapshotValidDocs), 500L,
+        WAIT_MS, "expected the snapshots to be taken after the upload");
+    assertRows(rowsQuery(table), expectedOfflineRows(phase3BaseTs));
+    dropOfflineTable(table);
+  }
+
+  /// A table reload replaces every segment, and rebuilds the upsert metadata from the validDocIds snapshots when TTL is
+  /// enabled, so the rows hidden before the reload stay hidden: the key expired by the TTL cleanup still returns its
+  /// row from segB only, and not again from segA.
+  @Test
+  public void testOfflineReload()
+      throws Exception {
+    String table = "upsertSnapshotRestart_offlineReload";
+    String offlineTable = TableNameBuilder.OFFLINE.tableNameWithType(table);
+    createOfflineTableWithExpiredKey(table, "reload");
+    Map<String, IndexSegment> segmentsBeforeReload = new HashMap<>();
+    for (String segmentName : _helixResourceManager.getSegmentsFor(offlineTable, false)) {
+      segmentsBeforeReload.put(segmentName, segment(0, offlineTable, segmentName));
+    }
+    SnapshotPass passBeforeReload = lastSnapshotPass(offlineTable);
+
+    reloadOfflineTable(table);
+    TestUtils.waitForCondition(aVoid -> segmentsBeforeReload.entrySet().stream()
+            .allMatch(entry -> segment(0, offlineTable, entry.getKey()) != entry.getValue()), 500L, WAIT_MS,
+        "expected all the segments to be reloaded");
+    // The key is already removed before the reload, so wait for the snapshot pass taken after it
+    waitForSnapshotPass(offlineTable, pass -> pass != passBeforeReload && pass.numSegments() == 3);
+    TestUtils.waitForCondition(aVoid -> MetricValueUtils.getPartitionGaugeValue(ServerMetrics.get(), offlineTable, 0,
+        ServerGauge.UPSERT_PRIMARY_KEYS_COUNT) == NUM_KEYS, 500L, WAIT_MS,
+        "expected the key only in segA and segB to be removed again as out of TTL");
+    assertValidDocsWithExpiredKey(0, offlineTable);
+    assertRows(rowsQuery(table), expectedRowsWithExpiredKey());
+    dropOfflineTable(table);
+  }
+
+  /// A rebalance that adds a replica-group moves every segment to a new server that is already running. It takes the
+  /// snapshot and removes the expired keys once all of them are loaded, and ends up with the same valid docs as the
+  /// first server, so both replica-groups return the same rows. The segments usually load in name order here, so this
+  /// checks the end state; UpsertSnapshotRestartTest#testRemovingExpiredKeysBeforeOlderSegmentLoads covers the order.
+  // Runs after testOfflineRestart, as it adds a server for the rest of the class
+  @Test(priority = 2)
+  public void testOfflineRebalance()
+      throws Exception {
+    String table = "upsertSnapshotRestart_offlineRebalance";
+    String offlineTable = TableNameBuilder.OFFLINE.tableNameWithType(table);
+    createOfflineTableWithExpiredKey(table, "rebalance");
+
+    _serverStarters.add(startOneServer(1));
+    TableConfig tableConfig = createOfflineUpsertTableConfig(table, 2);
+    tableConfig.getValidationConfig().setReplication("2");
+    updateTableConfig(tableConfig);
+    RebalanceConfig rebalanceConfig = new RebalanceConfig();
+    rebalanceConfig.setReassignInstances(true);
+    RebalanceResult rebalanceResult =
+        _tableRebalanceManager.rebalanceTable(offlineTable, rebalanceConfig, UUID.randomUUID().toString(), false);
+    assertEquals(rebalanceResult.getStatus(), RebalanceResult.Status.DONE, rebalanceResult.getDescription());
+
+    TestUtils.waitForCondition(aVoid -> {
+      SnapshotPass pass = tdm(1, offlineTable).getTableUpsertMetadataManager().getOrCreatePartitionManager(0)
+          .getLastSnapshotPass();
+      return pass != null && pass.consistent() && pass.numSegments() == 3;
+    }, 500L, WAIT_MS, "expected the new server to take the snapshot once all the segments are loaded");
+    assertValidDocsWithExpiredKey(1, offlineTable);
+    assertValidDocsWithExpiredKey(0, offlineTable);
+    // Each query is served by either replica-group
+    for (int i = 0; i < 10; i++) {
+      assertRows(rowsQuery(table), expectedRowsWithExpiredKey());
+    }
+    dropOfflineTable(table);
+  }
+
+  /// Creates an OFFLINE upsert table and uploads segA and segB with keys 1 to NUM_KEYS + 1, segB being newer, then segC
+  /// with keys 1 to NUM_KEYS, so that key NUM_KEYS + 1 is out of TTL with its latest row in segB and an older one in
+  /// segA. Waits until the TTL cleanup removed it.
+  private void createOfflineTableWithExpiredKey(String table, String segmentPrefix)
+      throws Exception {
+    String offlineTable = TableNameBuilder.OFFLINE.tableNameWithType(table);
+    Schema schema = createSchema();
+    schema.setSchemaName(table);
+    addSchema(schema);
+    TableConfig tableConfig = createOfflineUpsertTableConfig(table);
+    addTableConfig(tableConfig);
+    uploadOfflineSegment(tableConfig, schema, PHASE1_BASE_TS, NUM_KEYS + 1, segmentPrefix + "A");
+    uploadOfflineSegment(tableConfig, schema, PHASE1_BASE_TS + SEG_B_OFFSET, NUM_KEYS + 1, segmentPrefix + "B");
+    uploadOfflineSegment(tableConfig, schema, PHASE2_BASE_TS, NUM_KEYS, segmentPrefix + "C");
+    waitForRawRowCount(table, 3 * NUM_KEYS + 2);
+    TestUtils.waitForCondition(aVoid -> MetricValueUtils.getPartitionGaugeValue(ServerMetrics.get(), offlineTable, 0,
+        ServerGauge.UPSERT_PRIMARY_KEYS_COUNT) == NUM_KEYS, 500L, WAIT_MS,
+        "expected the key only in segA and segB to be removed as out of TTL");
+    assertRows(rowsQuery(table), expectedRowsWithExpiredKey());
+  }
+
+  /// segA has no valid doc, segB only the expired key, and segC every other key.
+  private void assertValidDocsWithExpiredKey(int serverIndex, String offlineTable) {
+    Map<String, Integer> numValidDocs = new HashMap<>();
+    for (String segmentName : _helixResourceManager.getSegmentsFor(offlineTable, false)) {
+      int numValid = ((ImmutableSegmentImpl) segment(serverIndex, offlineTable, segmentName)).getValidDocIds()
+          .getMutableRoaringBitmap().getCardinality();
+      numValidDocs.put(segmentName.substring(segmentName.length() - 1), numValid);
+    }
+    assertEquals(numValidDocs, Map.of("A", 0, "B", 1, "C", NUM_KEYS), "server " + serverIndex);
+  }
+
+  /// Returns the number of valid docs in the validDocIds snapshot on disk of each segment, by the last character of its
+  /// name, or -1 when it has no snapshot.
+  private Map<String, Integer> numSnapshotValidDocs(String offlineTable) {
+    Map<String, Integer> numValidDocs = new HashMap<>();
+    for (String segmentName : _helixResourceManager.getSegmentsFor(offlineTable, false)) {
+      MutableRoaringBitmap snapshot = ((ImmutableSegmentImpl) segment(0, offlineTable, segmentName))
+          .loadDocIdsFromSnapshot(V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME);
+      numValidDocs.put(segmentName.substring(segmentName.length() - 1),
+          snapshot != null ? snapshot.getCardinality() : -1);
+    }
+    return numValidDocs;
+  }
+
+  /// Rows of the table with an expired key: keys 1 to NUM_KEYS from segC, and key NUM_KEYS + 1 from segB.
+  private static List<List<Object>> expectedRowsWithExpiredKey() {
+    List<List<Object>> rows = new ArrayList<>(expectedRows(OFFLINE_BASE_TS + PHASE2_BASE_TS));
+    int pk = NUM_KEYS + 1;
+    rows.add(List.of(pk, "name" + pk, "game", (double) pk, OFFLINE_BASE_TS + PHASE1_BASE_TS + SEG_B_OFFSET + pk,
+        false));
+    return rows;
+  }
+
+  private IndexSegment segment(int serverIndex, String tableNameWithType, String segmentName) {
+    BaseTableDataManager tableDataManager = tdm(serverIndex, tableNameWithType);
+    SegmentDataManager segmentDataManager = tableDataManager.acquireSegment(segmentName);
+    assertNotNull(segmentDataManager, "segment " + segmentName + " not found on server " + serverIndex);
+    try {
+      return segmentDataManager.getSegment();
+    } finally {
+      tableDataManager.releaseSegment(segmentDataManager);
+    }
+  }
+
+  private TableConfig createOfflineUpsertTableConfig(String table) {
+    return createOfflineUpsertTableConfig(table, 1);
+  }
+
+  private TableConfig createOfflineUpsertTableConfig(String table, int numReplicaGroups) {
+    UpsertConfig upsertConfig = new UpsertConfig(UpsertConfig.Mode.FULL);
+    upsertConfig.setSnapshot(Enablement.ENABLE);
+    upsertConfig.setEnablePreload(true);
+    upsertConfig.setMetadataTTL(TTL_MS);
+    // OFFLINE upsert keeps each partition on one instance per replica-group
+    InstanceAssignmentConfig instanceAssignmentConfig = new InstanceAssignmentConfig(
+        new InstanceTagPoolConfig(TagNameUtils.getOfflineTagForTenant(TagNameUtils.DEFAULT_TENANT_NAME), false, 0,
+            null), null, new InstanceReplicaGroupPartitionConfig(true, 0, numReplicaGroups, 0, 1, 1, false, null), null,
+        false);
+    return new TableConfigBuilder(TableType.OFFLINE).setTableName(table)
+        .setTimeColumnName(getTimeColumnName())
+        .setUpsertConfig(upsertConfig)
+        .setRoutingConfig(
+            new RoutingConfig(null, null, RoutingConfig.STRICT_REPLICA_GROUP_INSTANCE_SELECTOR_TYPE, false))
+        .setSegmentPartitionConfig(
+            new SegmentPartitionConfig(Map.of(getPartitionColumn(), new ColumnPartitionConfig("Murmur", 1))))
+        .setInstanceAssignmentConfigMap(Map.of(InstancePartitionsType.OFFLINE.name(), instanceAssignmentConfig))
+        .setSegmentAssignmentConfigMap(Map.of(InstancePartitionsType.OFFLINE.name(),
+            new SegmentAssignmentConfig(null, getPartitionColumn())))
+        .build();
+  }
+
+  /// Builds a segment with one row for each of the first `numKeys` primary keys at the given base timestamp, and
+  /// uploads it.
+  private void uploadOfflineSegment(TableConfig tableConfig, Schema schema, long baseTs, int numKeys, String postfix)
+      throws Exception {
+    File csvFile = new File(_tempDir, tableConfig.getTableName() + "_" + postfix + ".csv");
+    // OFFLINE segments must have their time range between 1971 and 2071
+    FileUtils.writeLines(csvFile,
+        Stream.concat(Stream.of(CSV_HEADER), rows(OFFLINE_BASE_TS + baseTs, numKeys).stream()).toList());
+    // Keep each segment in its own tar directory: a metadata-only upload makes the server download the segment from it
+    File segmentDir = new File(_segmentDir, postfix);
+    File tarDir = new File(_tarDir, postfix);
+    TestUtils.ensureDirectoriesExistAndEmpty(segmentDir, tarDir);
+    ClusterIntegrationTestUtils.buildSegmentFromFile(csvFile, tableConfig, schema, postfix, segmentDir, tarDir,
+        FileFormat.CSV);
+    uploadSegments(tableConfig.getTableName(), TableType.OFFLINE, tarDir);
+  }
+
+  /// Waits until the server serves the given number of rows with upsert skipped, i.e. all the segments are loaded.
+  private void waitForRawRowCount(String table, long expected) {
+    TestUtils.waitForCondition(aVoid -> {
+      try {
+        ResultSetGroup resultSetGroup =
+            getPinotConnection().execute("SELECT COUNT(*) FROM " + table + " OPTION(skipUpsert=true)");
+        return resultSetGroup.getExceptions().isEmpty() && resultSetGroup.getResultSet(0).getLong(0) == expected;
+      } catch (Exception e) {
+        return false;
+      }
+    }, 500L, WAIT_MS, "expected " + expected + " rows in " + table + " with upsert skipped");
+  }
+
+  /// Waits for the last snapshot pass to be consistent and to match the given condition.
+  private void waitForSnapshotPass(String tableNameWithType, Predicate<SnapshotPass> condition) {
+    TestUtils.waitForCondition(aVoid -> {
+      SnapshotPass pass = lastSnapshotPass(tableNameWithType);
+      return pass != null && pass.consistent() && condition.test(pass);
+    }, 500L, WAIT_MS, "expected a consistent snapshot pass of " + tableNameWithType);
+  }
+
   private List<String> rows(long baseTs) {
+    return rows(baseTs, NUM_KEYS);
+  }
+
+  private List<String> rows(long baseTs, int numKeys) {
     List<String> rows = new ArrayList<>();
-    for (int pk = 1; pk <= NUM_KEYS; pk++) {
+    for (int pk = 1; pk <= numKeys; pk++) {
       rows.add(pk + ",name" + pk + ",game," + pk + "," + (baseTs + pk) + ",false");
     }
     return rows;
@@ -166,14 +436,26 @@ public class UpsertSnapshotRestartIntegrationTest extends BaseClusterIntegration
     return rows;
   }
 
+  /// Rows the OFFLINE table serves: one row per primary key from the latest segment, plus the key only in seg0.
+  private static List<List<Object>> expectedOfflineRows(long baseTs) {
+    List<List<Object>> rows = new ArrayList<>(expectedRows(OFFLINE_BASE_TS + baseTs));
+    int pk = NUM_KEYS + 1;
+    rows.add(List.of(pk, "name" + pk, "game", (double) pk, OFFLINE_BASE_TS + PHASE1_BASE_TS + pk, false));
+    return rows;
+  }
+
   private static String rowsQuery(String table) {
     return "SELECT playerId, name, game, score, timestampInEpoch, deleted FROM " + table
         + " ORDER BY playerId LIMIT 100";
   }
 
-  private RealtimeTableDataManager tdm(String realtimeTable) {
-    return (RealtimeTableDataManager) _serverStarters.get(0).getServerInstance().getInstanceDataManager()
-        .getTableDataManager(realtimeTable);
+  private BaseTableDataManager tdm(String tableNameWithType) {
+    return tdm(0, tableNameWithType);
+  }
+
+  private BaseTableDataManager tdm(int serverIndex, String tableNameWithType) {
+    return (BaseTableDataManager) _serverStarters.get(serverIndex).getServerInstance().getInstanceDataManager()
+        .getTableDataManager(tableNameWithType);
   }
 
   private List<String> sortedLlcSegmentNames(String realtimeTable) {
@@ -228,7 +510,7 @@ public class UpsertSnapshotRestartIntegrationTest extends BaseClusterIntegration
 
   /// Returns whether the validDocIds snapshot of the segment on disk matches its validDocIds in memory.
   private boolean isSnapshotUpToDate(String realtimeTable, String segmentName) {
-    RealtimeTableDataManager tableDataManager = tdm(realtimeTable);
+    BaseTableDataManager tableDataManager = tdm(realtimeTable);
     SegmentDataManager segmentDataManager = tableDataManager.acquireSegment(segmentName);
     assertNotNull(segmentDataManager, "segment " + segmentName + " not found");
     try {

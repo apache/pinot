@@ -111,6 +111,33 @@ public interface PartitionUpsertMetadataManager extends Closeable {
   /// Remove the expired primary keys from the metadata when TTL is enabled.
   void removeExpiredPrimaryKeys();
 
+  /// Takes the snapshot and removes expired primary keys, in the order the TTL configs need. The consuming segment
+  /// and its offset are null when no consuming segment asked for the snapshot.
+  default void takeSnapshotAndRemoveExpiredPrimaryKeys(@Nullable String consumingSegmentName,
+      @Nullable String consumedUpToOffset) {
+    boolean metadataTTLEnabled = getContext().getMetadataTTL() > 0;
+    if (!metadataTTLEnabled) {
+      // deletedKeysTTL removal changes valid doc ids, so take the snapshot after it
+      removeExpiredPrimaryKeys();
+    }
+    if (consumingSegmentName != null) {
+      takeSnapshot(consumingSegmentName, consumedUpToOffset);
+    } else {
+      takeSnapshot();
+    }
+    if (metadataTTLEnabled) {
+      // metadataTTL removal forgets keys, so persist their valid doc ids in the snapshot first. Out-of-TTL segments
+      // restore their valid doc ids from the snapshot on load.
+      removeExpiredPrimaryKeys();
+    }
+  }
+
+  /// Takes the snapshot and removes expired primary keys when no consuming segment asked for the snapshot, e.g. on
+  /// OFFLINE tables.
+  default void takeSnapshotAndRemoveExpiredPrimaryKeys() {
+    takeSnapshotAndRemoveExpiredPrimaryKeys(null, null);
+  }
+
   /// Stops the metadata manager. After invoking this method, no access to the metadata will be accepted.
   void stop();
 
