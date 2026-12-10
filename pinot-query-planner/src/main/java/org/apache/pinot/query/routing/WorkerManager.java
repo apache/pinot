@@ -652,7 +652,9 @@ public class WorkerManager {
               getCandidateServersForReplicatedLeaf(context, List.of(singletonServer));
           Preconditions.checkState(!replicatedLeafServers.isEmpty(),
               "Failed to find any server for replicated leaf stage: %s", child.getFragmentId());
-          childMetadata.setWorkerIdToServerInstanceMap(Map.of(0, replicatedLeafServers.get(0)));
+          // Pick a random one, so that when several servers can scan the table the scans are spread over them.
+          childMetadata.setWorkerIdToServerInstanceMap(
+              Map.of(0, replicatedLeafServers.get(RANDOM.nextInt(replicatedLeafServers.size()))));
           childMetadata.setWorkerIdToSegmentsMap(Map.of(0, replicatedSegments));
         }
       }
