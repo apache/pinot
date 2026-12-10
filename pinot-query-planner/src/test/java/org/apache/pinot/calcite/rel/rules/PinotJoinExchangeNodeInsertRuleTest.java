@@ -51,9 +51,14 @@ public class PinotJoinExchangeNodeInsertRuleTest {
         {JoinRelType.LEFT_ASOF, EQUI, LOCAL, BROADCAST, false, false},
         {JoinRelType.LEFT_MARK, EQUI, LOCAL, BROADCAST, false, false},
         {JoinRelType.RIGHT, EQUI, BROADCAST, LOCAL, false, false},
-        // A SEMI join emits a left row only on the worker its key hashes to, which holds every right row with that key.
+        // A SEMI join emits a left row only on a worker that holds a right row with its key. Hashing the right side
+        // puts those right rows on one worker, and LOCAL and RANDOM are trusted to keep them together.
         {JoinRelType.SEMI, EQUI, BROADCAST, HASH, false, false},
         {JoinRelType.SEMI, EQUI, LOCAL, HASH, true, false},
+        {JoinRelType.SEMI, EQUI, BROADCAST, LOCAL, false, false},
+        {JoinRelType.SEMI, EQUI, LOCAL, LOCAL, true, false},
+        {JoinRelType.SEMI, EQUI, BROADCAST, RANDOM, false, false},
+        {JoinRelType.SEMI, EQUI, LOCAL, RANDOM, true, false},
         // A LOCAL scan of a replicated table gives every worker the whole table, like a broadcast.
         {JoinRelType.INNER, NON_EQUI, LOCAL, LOCAL, false, true},
         {JoinRelType.LEFT, NON_EQUI, LOCAL, LOCAL, false, true},
@@ -79,10 +84,8 @@ public class PinotJoinExchangeNodeInsertRuleTest {
     return new Object[][]{
         // Each of these decides a left row from the right rows a worker holds, so the left cannot be the whole side.
         {JoinRelType.LEFT, EQUI, BROADCAST, LOCAL, false, false},
-        {JoinRelType.SEMI, EQUI, BROADCAST, LOCAL, false, false},
-        {JoinRelType.SEMI, EQUI, BROADCAST, RANDOM, false, false},
         {JoinRelType.SEMI, NON_EQUI, BROADCAST, HASH, false, false},
-        {JoinRelType.SEMI, EQUI, LOCAL, LOCAL, true, false},
+        {JoinRelType.SEMI, NON_EQUI, BROADCAST, LOCAL, false, false},
         {JoinRelType.ANTI, EQUI, BROADCAST, HASH, false, false},
         {JoinRelType.ANTI, EQUI, LOCAL, HASH, true, false},
         {JoinRelType.LEFT, EQUI, BROADCAST, HASH, false, false},
@@ -139,5 +142,39 @@ public class PinotJoinExchangeNodeInsertRuleTest {
     assertThrows(IllegalArgumentException.class,
         () -> PinotJoinExchangeNodeInsertRule.validateDistributionTypes(left, right, leftReplicated, rightReplicated,
             joinInfo, joinType));
+  }
+
+  /// {right, left replicated}
+  @DataProvider
+  public static Object[][] dynamicBroadcastAccepted() {
+    return new Object[][]{
+        {LOCAL, false},
+        {BROADCAST, false},
+        // Every worker holds every left row, so a right row matches the same left rows on any worker.
+        {LOCAL, true},
+        {HASH, true},
+        {BROADCAST, true},
+        {RANDOM, true},
+    };
+  }
+
+  @Test(dataProvider = "dynamicBroadcastAccepted")
+  public void testDynamicBroadcastAccepted(DistributionType right, boolean leftReplicated) {
+    PinotJoinExchangeNodeInsertRule.validateDynamicBroadcastDistributionType(right, leftReplicated);
+  }
+
+  /// {right, left replicated}
+  @DataProvider
+  public static Object[][] dynamicBroadcastRejected() {
+    return new Object[][]{
+        {HASH, false},
+        {RANDOM, false},
+    };
+  }
+
+  @Test(dataProvider = "dynamicBroadcastRejected")
+  public void testDynamicBroadcastRejected(DistributionType right, boolean leftReplicated) {
+    assertThrows(IllegalArgumentException.class,
+        () -> PinotJoinExchangeNodeInsertRule.validateDynamicBroadcastDistributionType(right, leftReplicated));
   }
 }
