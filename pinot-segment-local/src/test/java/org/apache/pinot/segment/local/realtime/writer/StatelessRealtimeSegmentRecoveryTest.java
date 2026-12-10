@@ -82,8 +82,10 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 
 /// Tests native re-ingestion semantics and multi-stream partition translation using isolated mocked streams.
@@ -177,7 +179,7 @@ public class StatelessRealtimeSegmentRecoveryTest {
   }
 
   @Test
-  public void testReplaySkipsOversizedMultiValueRecordAndRestoresFollowingRecord()
+  public void testReplayAbortsOnIndexException()
       throws Exception {
     Schema schema = new Schema.SchemaBuilder().setSchemaName("replay")
         .addSingleValueDimension("key", DataType.STRING)
@@ -190,27 +192,12 @@ public class StatelessRealtimeSegmentRecoveryTest {
     fixture._metadata.setEndOffset("13");
     MessageBatch<byte[]> messages = batch(false, 13, 10, 11, 12);
     when(fixture._consumer.fetchMessages(any(), anyInt())).thenReturn(messages);
-    File extracted = Files.createTempDirectory("replayed-multi-values").toFile();
     try (MockedStatic<StreamConsumerFactoryProvider> ignored = fixture.mockFactory();
         StatelessRealtimeSegmentWriter writer = fixture.writer()) {
       consume(writer);
-      assertTrue(writer.isSuccess(), String.valueOf(writer.getConsumptionException()));
-      assertNull(writer.getConsumptionException());
+      assertFailedReplay(writer, "index", 11);
       assertEquals(writer.getIngestionStats(),
-          new StatelessRealtimeSegmentWriter.IngestionStats(2, 0, 0, 1, 0, 0, 0));
-      TarCompressionUtils.untar(writer.buildSegment(), extracted);
-      File indexDirectory = new File(extracted, fixture._metadata.getSegmentName());
-      SegmentMetadataImpl rebuilt = new SegmentMetadataImpl(indexDirectory);
-      assertEquals(rebuilt.getStartOffset(), "10");
-      assertEquals(rebuilt.getEndOffset(), "13");
-      List<GenericRow> rows = readRows(indexDirectory);
-      assertEquals(rows.size(), 2);
-      assertEquals(rows.get(0).getValue("amount"), 10L);
-      assertEquals(rows.get(1).getValue("amount"), 30L);
-      assertEquals(rows.get(0).getValue("tags"), new Object[]{10, 10});
-      assertEquals(rows.get(1).getValue("tags"), new Object[]{12, 12});
-    } finally {
-      FileUtils.deleteDirectory(extracted);
+          new StatelessRealtimeSegmentWriter.IngestionStats(1, 0, 0, 1, 0, 0, 0));
     }
   }
 
@@ -220,7 +207,7 @@ public class StatelessRealtimeSegmentRecoveryTest {
   }
 
   @Test(dataProvider = "transformErrorModes")
-  public void testReplayTracksTransformErrorsAndContinues(boolean continueOnError)
+  public void testReplayAbortsOnUnhandledTransformException(boolean continueOnError)
       throws Exception {
     Map<String, String> stream = new HashMap<>(stream("first"));
     stream.put("stream.kafka.decoder.class.name", InvalidTransformDecoder.class.getName());
@@ -235,19 +222,35 @@ public class StatelessRealtimeSegmentRecoveryTest {
     try (MockedStatic<StreamConsumerFactoryProvider> ignored = fixture.mockFactory();
         StatelessRealtimeSegmentWriter writer = fixture.writer()) {
       consume(writer);
+      if (!continueOnError) {
+        assertFailedReplay(writer, "transform", 11);
+        assertEquals(writer.getIngestionStats(),
+            new StatelessRealtimeSegmentWriter.IngestionStats(1, 0, 1, 0, 0, 0, 0));
+        return;
+      }
+
+      // The transform pipeline handles the error internally when continueOnError is enabled.
       assertTrue(writer.isSuccess(), String.valueOf(writer.getConsumptionException()));
       assertNull(writer.getConsumptionException());
       assertEquals(writer.getIngestionStats(),
-          new StatelessRealtimeSegmentWriter.IngestionStats(continueOnError ? 3 : 2, 0,
-              continueOnError ? 0 : 1, 0, 0, continueOnError ? 1 : 0, 0));
+          new StatelessRealtimeSegmentWriter.IngestionStats(3, 0, 0, 0, 0, 1, 0));
       TarCompressionUtils.untar(writer.buildSegment(), extracted);
       List<GenericRow> rows = readRows(new File(extracted, fixture._metadata.getSegmentName()));
-      assertEquals(rows.size(), continueOnError ? 3 : 2);
+      assertEquals(rows.size(), 3);
       assertEquals(rows.get(0).getValue("col"), "10");
       assertEquals(rows.get(rows.size() - 1).getValue("col"), "12");
     } finally {
       FileUtils.deleteDirectory(extracted);
     }
+  }
+
+  private static void assertFailedReplay(StatelessRealtimeSegmentWriter writer, String stage, int offset) {
+    assertFalse(writer.isSuccess());
+    Throwable failure = writer.getConsumptionException();
+    assertNotNull(failure);
+    assertEquals(failure.getMessage(), "Stopping consumption due to " + stage + " error at offset: " + offset);
+    assertNotNull(failure.getCause());
+    expectThrows(IllegalStateException.class, writer::buildSegment);
   }
 
   @Test

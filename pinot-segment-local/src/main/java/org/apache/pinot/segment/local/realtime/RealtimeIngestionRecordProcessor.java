@@ -27,7 +27,7 @@ import org.apache.pinot.spi.stream.StreamMessageMetadata;
 import org.slf4j.Logger;
 
 
-/// Applies the same record transformation, indexing and error policy to live consumption and fixed-range replay.
+/// Shares record transformation and indexing between live consumption and fixed-range replay.
 /// Stream fetching, decode retries, offsets and segment completion belong to the caller. Instances and their
 /// listeners are thread-confined; callers must serialize processing, including a catch-up after live consumption.
 public final class RealtimeIngestionRecordProcessor {
@@ -36,19 +36,21 @@ public final class RealtimeIngestionRecordProcessor {
   private final TransformPipeline _transformPipeline;
   private final MutableSegment _segment;
   private final boolean _stopOnDecodeError;
+  private final RowErrorPolicy _rowErrorPolicy;
   private final Listener _listener;
   private int _numRowsIndexed;
 
   public RealtimeIngestionRecordProcessor(TransformPipeline transformPipeline, MutableSegment segment,
-      boolean stopOnDecodeError, Listener listener) {
+      boolean stopOnDecodeError, RowErrorPolicy rowErrorPolicy, Listener listener) {
     _transformPipeline = transformPipeline;
     _segment = segment;
     _stopOnDecodeError = stopOnDecodeError;
+    _rowErrorPolicy = rowErrorPolicy;
     _listener = listener;
   }
 
   /// Processes a decoded message after the caller has exhausted or completed any decode retries. Transform and
-  /// indexing failures skip the affected row; a terminal decode failure stops only when configured to do so.
+  /// indexing exceptions follow the driver's row error policy. Terminal decode failures follow stopOnDecodeError.
   /// Returns the last successful index operation's capacity signal, or true if no row was successfully indexed.
   public boolean process(StreamDataDecoderResult decodedRow, StreamMessageMetadata metadata) {
     _numRowsIndexed = 0;
@@ -68,6 +70,7 @@ public final class RealtimeIngestionRecordProcessor {
       result = _transformPipeline.processRow(row);
     } catch (Exception e) {
       _listener.onTransformError(row, metadata, e);
+      failOnRowError("transform", metadata, e);
       return true;
     }
     _listener.onTransformResult(result, metadata);
@@ -79,9 +82,17 @@ public final class RealtimeIngestionRecordProcessor {
         _listener.onRowIndexed(transformedRow, metadata);
       } catch (Exception e) {
         _listener.onIndexError(transformedRow, metadata, e);
+        failOnRowError("index", metadata, e);
       }
     }
     return canTakeMore;
+  }
+
+  private void failOnRowError(String stage, StreamMessageMetadata metadata, Exception cause) {
+    if (_rowErrorPolicy == RowErrorPolicy.FAIL) {
+      throw new RuntimeException("Stopping consumption due to " + stage + " error at offset: " + metadata.getOffset(),
+          cause);
+    }
   }
 
   /// Number of successful index calls in the most recently processed message, without allocating a per-record result.
@@ -101,6 +112,11 @@ public final class RealtimeIngestionRecordProcessor {
     logger.warn("Invalid value '{}' for configuration '{}'; "
         + "expected 'true' or 'false'. Defaulting to 'false'.", configured, STOP_ON_DECODE_ERROR_CONFIG);
     return false;
+  }
+
+  /// Controls whether a transform or index exception skips the affected row or fails consumption.
+  public enum RowErrorPolicy {
+    SKIP, FAIL
   }
 
   /// Reports processing outcomes to a driver's metrics and error reporting without depending on its lifecycle.

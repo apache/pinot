@@ -21,6 +21,7 @@ package org.apache.pinot.segment.local.realtime;
 import java.util.List;
 import java.util.Map;
 import org.apache.pinot.segment.local.realtime.RealtimeIngestionRecordProcessor.Listener;
+import org.apache.pinot.segment.local.realtime.RealtimeIngestionRecordProcessor.RowErrorPolicy;
 import org.apache.pinot.segment.local.segment.creator.TransformPipeline;
 import org.apache.pinot.segment.local.segment.creator.TransformPipeline.Result;
 import org.apache.pinot.segment.spi.MutableSegment;
@@ -112,7 +113,7 @@ public class RealtimeIngestionRecordProcessorTest {
     Listener listener = mock(Listener.class);
     TransformPipeline pipeline = spy(TransformPipeline.getPassThroughPipeline("test_REALTIME"));
     RealtimeIngestionRecordProcessor processor =
-        new RealtimeIngestionRecordProcessor(pipeline, segment, false, listener);
+        new RealtimeIngestionRecordProcessor(pipeline, segment, false, RowErrorPolicy.SKIP, listener);
     GenericRow invalid = row(1);
     GenericRow valid = row(2);
     RuntimeException failure = new IllegalArgumentException("Invalid transform input");
@@ -200,7 +201,7 @@ public class RealtimeIngestionRecordProcessorTest {
   private static RealtimeIngestionRecordProcessor createProcessor(MutableSegment segment, Listener listener,
       boolean stopOnDecodeError) {
     return new RealtimeIngestionRecordProcessor(TransformPipeline.getPassThroughPipeline("test_REALTIME"), segment,
-        stopOnDecodeError, listener);
+        stopOnDecodeError, RowErrorPolicy.SKIP, listener);
   }
 
   private static GenericRow row(int value) {

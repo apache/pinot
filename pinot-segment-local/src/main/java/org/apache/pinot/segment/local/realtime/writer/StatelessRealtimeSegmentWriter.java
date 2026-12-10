@@ -38,6 +38,7 @@ import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl;
 import org.apache.pinot.segment.local.io.writer.impl.MmapMemoryManager;
 import org.apache.pinot.segment.local.realtime.DecodeRetryTracker;
 import org.apache.pinot.segment.local.realtime.RealtimeIngestionRecordProcessor;
+import org.apache.pinot.segment.local.realtime.RealtimeIngestionRecordProcessor.RowErrorPolicy;
 import org.apache.pinot.segment.local.realtime.converter.RealtimeSegmentConverter;
 import org.apache.pinot.segment.local.realtime.impl.RealtimeSegmentConfig;
 import org.apache.pinot.segment.local.realtime.impl.RealtimeSegmentStatsHistory;
@@ -74,8 +75,8 @@ import org.slf4j.LoggerFactory;
 
 /// Segment writer to ingest streaming data from a start offset to an end offset.
 ///
-/// Record transformation, indexing, NULL handling and aggregation follow normal realtime consumption. Transform
-/// and indexing errors skip affected rows; terminal decode errors stop only when stopOnDecodeError is enabled.
+/// Record transformation, indexing, NULL handling and aggregation follow normal realtime consumption. A transform
+/// or index exception aborts reconstruction. Terminal decode errors follow stopOnDecodeError.
 /// Processing outcomes are counted per reconstruction and logged when consumption finishes. The consumer thread
 /// owns record processing; callers must stop it before building or closing the writer.
 ///
@@ -225,7 +226,7 @@ public class StatelessRealtimeSegmentWriter implements Closeable {
 
     _recordProcessor = new RealtimeIngestionRecordProcessor(new TransformPipeline(_tableConfig, _schema),
         _realtimeSegment, RealtimeIngestionRecordProcessor.parseStopOnDecodeErrorConfig(_streamConfig, _logger),
-        _ingestionRecordListener);
+        RowErrorPolicy.FAIL, _ingestionRecordListener);
 
     // Initialize fetch timeout
     _fetchTimeoutMs =
@@ -251,13 +252,11 @@ public class StatelessRealtimeSegmentWriter implements Closeable {
     @Override
     public void onTransformError(GenericRow row, StreamMessageMetadata metadata, Exception exception) {
       _numTransformErrors++;
-      _logger.warn("Failed to transform record at offset {}", metadata.getOffset(), exception);
     }
 
     @Override
     public void onIndexError(GenericRow row, StreamMessageMetadata metadata, Exception exception) {
       _numIndexErrors++;
-      _logger.warn("Failed to index record at offset {}", metadata.getOffset(), exception);
     }
 
     @Override
@@ -430,6 +429,7 @@ public class StatelessRealtimeSegmentWriter implements Closeable {
   }
 
   public File buildSegment() {
+    Preconditions.checkState(_isSuccess, "Cannot build segment before successful replay: %s", _segmentName);
     _logger.info("Building segment from {} to {}", _startOffset, _endOffset);
     long startTimeMs = now();
     try {

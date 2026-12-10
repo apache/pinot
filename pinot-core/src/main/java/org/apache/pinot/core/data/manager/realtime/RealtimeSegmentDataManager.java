@@ -65,6 +65,7 @@ import org.apache.pinot.segment.local.io.writer.impl.DirectMemoryManager;
 import org.apache.pinot.segment.local.io.writer.impl.MmapMemoryManager;
 import org.apache.pinot.segment.local.realtime.DecodeRetryTracker;
 import org.apache.pinot.segment.local.realtime.RealtimeIngestionRecordProcessor;
+import org.apache.pinot.segment.local.realtime.RealtimeIngestionRecordProcessor.RowErrorPolicy;
 import org.apache.pinot.segment.local.realtime.converter.RealtimeSegmentConverter;
 import org.apache.pinot.segment.local.realtime.impl.RealtimeSegmentConfig;
 import org.apache.pinot.segment.local.segment.creator.TransformPipeline;
@@ -2384,7 +2385,7 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
       setPartitionParameters(realtimeSegmentConfigBuilder, indexingConfig.getSegmentPartitionConfig());
       _realtimeSegment = new MutableSegmentImpl(realtimeSegmentConfigBuilder.build(), serverMetrics);
       _recordProcessor = new RealtimeIngestionRecordProcessor(_transformPipeline, _realtimeSegment, stopOnDecodeError,
-          _ingestionRecordListener);
+          RowErrorPolicy.SKIP, _ingestionRecordListener);
       _resourceTmpDir = new File(resourceDataDir, RESOURCE_TEMP_DIR_NAME);
       if (!_resourceTmpDir.exists()) {
         _resourceTmpDir.mkdirs();
