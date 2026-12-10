@@ -68,9 +68,7 @@ public final class NotDocIdSet implements BlockDocIdSet {
       _childDocIdSet.release();
       return new MutableRoaringBitmap();
     }
-    // NOTE: The candidate set can carry document ids beyond numDocs, because BitmapDocIdIterator#getDocIds() hands out
-    //       the raw bitmap while its next() stops at numDocs. An intersection cannot introduce such ids, but a
-    //       complement can, so the bound NotDocIdIterator applies has to be applied here too.
+    // The caller can supply candidates beyond numDocs. Apply the same bound as NotDocIdIterator.
     ImmutableRoaringBitmap boundedDocIds = bound(docIds, _numDocs);
     if (boundedDocIds.isEmpty()) {
       _childDocIdSet.release();

@@ -124,6 +124,25 @@ public class AndDocIdSetPushdownTest {
     assertEquals(collectDocIds(docIdSet), expected.toArray());
   }
 
+  @Test
+  public void testStreamingOrExcludesDocumentsBeyondNumDocs() {
+    ImmutableRoaringBitmap left = MutableRoaringBitmap.bitmapOf(NUM_DOCS - 1, NUM_DOCS);
+    ImmutableRoaringBitmap right = MutableRoaringBitmap.bitmapOf(NUM_DOCS - 1, NUM_DOCS, NUM_DOCS + 1);
+    ImmutableRoaringBitmap scanMatches = MutableRoaringBitmap.bitmapOf(1);
+
+    for (AndRestrictionPushdown pushdown : List.of(AndRestrictionPushdown.OFF, AndRestrictionPushdown.EAGER,
+        AndRestrictionPushdown.streaming(0))) {
+      BlockDocIdSet indexBranch = new AndDocIdSet(
+          List.of(BitmapDocIdSet.create(left, NUM_DOCS), BitmapDocIdSet.create(right, NUM_DOCS)), null, pushdown);
+      BlockDocIdSet scanBranch = new AndDocIdSet(
+          List.of(BitmapDocIdSet.create(scanMatches, NUM_DOCS), new CountingScanDocIdSet(scanMatches)), null, pushdown);
+      // A streaming scan branch prevents the OR from merging the two branches into a bounded bitmap.
+      BlockDocIdSet or = new OrDocIdSet(List.of(indexBranch, scanBranch), NUM_DOCS);
+      assertEquals(collectDocIds(or), new int[]{1, NUM_DOCS - 1}, pushdown.toString());
+    }
+    assertTrue(left.contains(NUM_DOCS) && right.contains(NUM_DOCS), "Filtering must preserve the input bitmaps");
+  }
+
   /// The push-down must never change the matching documents, whatever the shape of the filter tree and the strategy.
   /// `streaming(0)` makes every AND with candidates stream, which is the hardest case for the lazy path.
   @Test
@@ -167,9 +186,7 @@ public class AndDocIdSetPushdownTest {
     return docIds.stream().mapToInt(Integer::intValue).toArray();
   }
 
-  /// The candidate set can carry document ids beyond numDocs, because `BitmapDocIdIterator#getDocIds()` hands out the
-  /// raw bitmap while its `next()` stops at numDocs. An AND cannot introduce such ids, but a NOT can, so the bound has
-  /// to survive the push-down.
+  /// The restriction can contain candidates beyond numDocs, so the NOT must still apply its own document bound.
   @Test
   public void testNotDoesNotEmitDocumentIdsBeyondNumDocs() {
     int numDocs = 100;
@@ -216,23 +233,23 @@ public class AndDocIdSetPushdownTest {
     assertTrue(skipped.isReleased(), "A branch skipped by the short-circuit must still be released");
   }
 
-  /// A bitmap branch under an OR is intersected through its raw bitmap, which can reach past numDocs just like the
-  /// candidate set can. The iterator path drops those ids, so the push-down has to drop them too.
+  /// An unbounded bitmap branch and the candidate set can both contain ids beyond the OR's document bound.
   @Test
   public void testOrDoesNotEmitDocumentIdsBeyondNumDocs() {
     int numDocs = 100;
     MutableRoaringBitmap candidates = new MutableRoaringBitmap();
     candidates.add(0L, 150L);
+    ImmutableRoaringBitmap branch = range(90, 150);
 
     ImmutableRoaringBitmap docIds = new OrDocIdSet(
-        List.of(BitmapDocIdSet.create(range(90, 150), numDocs), new CountingScanDocIdSet(range(0, 10))), numDocs)
+        List.of(RangelessBitmapDocIdSet.create(branch), new CountingScanDocIdSet(range(0, 10))), numDocs)
         .applyAnd(candidates);
 
     assertTrue(docIds.last() < numDocs, "OR must not emit document ids at or beyond numDocs, but emitted "
         + docIds.last());
-    // The iterator path is the reference implementation: both must agree
+    // In the unrestricted path, the enclosing AND's bounded iterator supplies the document bound.
     assertEquals(docIds.toArray(), collectDocIds(new AndDocIdSet(List.of(BitmapDocIdSet.create(candidates, numDocs),
-        new OrDocIdSet(List.of(BitmapDocIdSet.create(range(90, 150), numDocs), new CountingScanDocIdSet(range(0, 10))),
+        new OrDocIdSet(List.of(RangelessBitmapDocIdSet.create(branch), new CountingScanDocIdSet(range(0, 10))),
             numDocs)), null, false)));
   }
 
@@ -355,7 +372,7 @@ public class AndDocIdSetPushdownTest {
       case 0:
         return new MatchAllDocIdSet(NUM_DOCS);
       case 8: {
-        // A mutable index can hold document ids at or above numDocs: the iterator hides them, the raw bitmap does not
+        // A realtime index snapshot can contain document ids at or above numDocs.
         MutableRoaringBitmap bitmap = randomBitmap(random);
         bitmap.add((long) NUM_DOCS, NUM_DOCS + 1 + random.nextInt(500));
         return BitmapDocIdSet.create(bitmap, NUM_DOCS);

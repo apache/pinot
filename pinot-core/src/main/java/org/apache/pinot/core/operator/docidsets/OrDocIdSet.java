@@ -178,8 +178,7 @@ public final class OrDocIdSet implements BlockDocIdSet {
     _scanBasedDocIdSets.set(docIdSets);
     _docIdSets = null;
     MutableRoaringBitmap docIdsToReturn = new MutableRoaringBitmap();
-    // NOTE: Bound the candidates like NotDocIdSet does. A bitmap branch is intersected through its raw bitmap, which
-    //       on a realtime segment can carry document ids beyond numDocs that the iterator() path would have dropped.
+    // Keep the union within this OR's document range when the caller supplies candidates beyond numDocs.
     ImmutableRoaringBitmap boundedDocIds = NotDocIdSet.bound(docIds, _numDocs);
     if (boundedDocIds.isEmpty()) {
       // No branch is evaluated, so none of them will close its own iterator
