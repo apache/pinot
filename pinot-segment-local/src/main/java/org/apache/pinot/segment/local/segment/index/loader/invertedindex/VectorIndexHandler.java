@@ -88,7 +88,7 @@ public class VectorIndexHandler extends BaseIndexHandler {
             column);
         return true;
       }
-      VectorBackendType existingBackend = VectorIndexUtils.detectVectorIndexBackend(indexDir, column);
+      VectorBackendType existingBackend = detectSidecarBackend(indexDir, column);
       // Both detectVectorIndexBackend and the consolidated sniff report the STORAGE format
       // (IVF_ON_DISK payloads/files register as IVF_FLAT), so compare against the desired
       // backend's storage format — a raw enum comparison would flag a valid IVF_ON_DISK column
@@ -125,6 +125,8 @@ public class VectorIndexHandler extends BaseIndexHandler {
       // {@code SingleFileIndexDirectory._columnEntries}) but no sidecar file is on disk.
       if (!desiredConfig.isStoreInSegmentFile()
           && _segmentDirectory.getSegmentMetadata().getVersion() == SegmentVersion.v3
+          // The sidecar is written into the local directory: a segment without one keeps its consolidated entry.
+          && indexDir != null
           && existingBackend == null
           && !hasCombinedFile(indexDir, column, desiredBackend)) {
         LOGGER.info("Need to extract Vector consolidated entry to sidecar file for segment: {}, column: {}",
@@ -158,8 +160,21 @@ public class VectorIndexHandler extends BaseIndexHandler {
 
   private boolean needsHnswRecovery(SegmentDirectory.Reader segmentReader, String column)
       throws IOException {
+    // Both checks read the Lucene files and build markers in the segment's local directory. A SegmentDirectory not
+    // backed by one (e.g. a segment on a remote tier) reports a null index dir and holds neither, so it cannot need
+    // recovery.
+    if (_segmentDirectory.getSegmentMetadata().getIndexDir() == null) {
+      return false;
+    }
     // An interrupted creator can leave a readable but incomplete Lucene commit, or no commit at all.
     return hasHnswRecoveryMarker(column) || isIncompatibleHnswIndex(segmentReader, column);
+  }
+
+  /// The backend of the column's on-disk sidecar file, or `null` when it has none. A SegmentDirectory without a local
+  /// index dir has no sidecar files: its vector payload, if any, is the consolidated entry in `columns.psf`.
+  @Nullable
+  private static VectorBackendType detectSidecarBackend(@Nullable File indexDir, String column) {
+    return indexDir == null ? null : VectorIndexUtils.detectVectorIndexBackend(indexDir, column);
   }
 
   private boolean hasHnswRecoveryMarker(String column) {
@@ -546,7 +561,10 @@ public class VectorIndexHandler extends BaseIndexHandler {
   /// For HNSW, the "sidecar" is either a Lucene directory (`.vector.v912.hnsw.index/`)
   /// or the combined packed file (`.vector.hnsw.combined.index`). Either form is absorb-able.
   /// For IVF, the legacy or combined-extension single files are checked.
-  private boolean hasCombinedFile(File indexDir, String column, VectorBackendType backendType) {
+  private boolean hasCombinedFile(@Nullable File indexDir, String column, VectorBackendType backendType) {
+    if (indexDir == null) {
+      return false;
+    }
     File v3Dir = SegmentDirectoryPaths.segmentDirectoryFor(indexDir,
         _segmentDirectory.getSegmentMetadata().getVersion());
     if (backendType == VectorBackendType.HNSW) {
@@ -586,7 +604,7 @@ public class VectorIndexHandler extends BaseIndexHandler {
         columnsToAddIdx.add(column);
         continue;
       }
-      VectorBackendType existingBackend = VectorIndexUtils.detectVectorIndexBackend(indexDir, column);
+      VectorBackendType existingBackend = detectSidecarBackend(indexDir, column);
       // Storage-format comparison — see the twin check in needUpdateIndices.
       if (existingBackend != null && existingBackend != VectorIndexUtils.storageFormatOf(desiredBackend)) {
         LOGGER.info("Rebuilding Vector index for segment: {}, column: {} (backend changed from {} to {})",
@@ -624,6 +642,8 @@ public class VectorIndexHandler extends BaseIndexHandler {
       // into a sidecar file, then drop the consolidated entry. Preserves the bytes (no rebuild).
       if (!desiredConfig.isStoreInSegmentFile()
           && _segmentDirectory.getSegmentMetadata().getVersion() == SegmentVersion.v3
+          // The sidecar is written into the local directory: a segment without one keeps its consolidated entry.
+          && indexDir != null
           && existingBackend == null
           && !hasCombinedFile(indexDir, column, desiredBackend)) {
         extractConsolidatedToLegacyFile(segmentWriter, column, desiredBackend, indexDir);
