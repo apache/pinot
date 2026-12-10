@@ -524,8 +524,7 @@ public final class GroupByUtils {
   /// `limit` itself when the query is ordered only by its group keys with no HAVING (a safe trim). Then the query's
   /// `limit` smallest keys are among the `limit` smallest of every table that has them, so keeping more changes
   /// nothing. A non-positive `minTrimSize` disables the trim.
-  @VisibleForTesting
-  static int getTrimSize(QueryContext queryContext, int limit, int minTrimSize) {
+  public static int getTrimSize(QueryContext queryContext, int limit, int minTrimSize) {
     if (minTrimSize <= 0) {
       return Integer.MAX_VALUE;
     }
@@ -548,8 +547,7 @@ public final class GroupByUtils {
   /// its `limit` smallest keys, so it trims once it holds twice as many instead of growing to the configured threshold
   /// first. A threshold that disables the trim still disables it, and a `trimSize` of 0 keeps that rule, since a
   /// threshold of 0 would trim on every insert.
-  @VisibleForTesting
-  static int getTrimThreshold(QueryContext queryContext, int trimSize, int trimThreshold) {
+  public static int getTrimThreshold(QueryContext queryContext, int trimSize, int trimThreshold) {
     int indexedTableTrimThreshold = getIndexedTableTrimThreshold(trimSize, trimThreshold);
     if (indexedTableTrimThreshold == Integer.MAX_VALUE || trimSize == 0 || queryContext.isUnsafeTrim()) {
       return indexedTableTrimThreshold;
