@@ -29,7 +29,9 @@ import java.util.Random;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import org.apache.commons.io.FileUtils;
+import org.apache.pinot.common.datatable.DataTable.MetadataKey;
 import org.apache.pinot.core.common.Operator;
+import org.apache.pinot.core.operator.blocks.InstanceResponseBlock;
 import org.apache.pinot.core.operator.blocks.results.BaseResultsBlock;
 import org.apache.pinot.core.operator.blocks.results.GroupByResultsBlock;
 import org.apache.pinot.core.operator.blocks.results.MetadataResultsBlock;
@@ -382,6 +384,8 @@ public class StreamingGroupByCombineOperatorTest {
         }
         block = combineOperator.nextBlock();
       }
+      assertEquals(block.getResultsMetadata().get(MetadataKey.GROUPS_TRIMMED.getName()), "true",
+          "Groups-trimmed flag should be reported in the final metadata block");
     } finally {
       combineOperator.stop();
     }
@@ -468,6 +472,50 @@ public class StreamingGroupByCombineOperatorTest {
   private void assertFallsBackToNonStreamingCombine(String query) {
     assertEquals(route(query, 10).getClass(), route(query, 0).getClass(),
         "A leaf asked to return FINAL results must be combined as if no flush threshold were set");
+  }
+
+  /// The final metadata block must report the group limits that a segment reached. The MSE leaf reads its stats
+  /// only from that block: [StreamingInstanceResponseOperator] streams the data blocks and drops their metadata.
+  /// Without the flags, a leaf truncated at `numGroupsLimit` returns a partial result and reports nothing. The test
+  /// reads the metadata from the instance response, which is what the leaf receives.
+  @Test
+  public void testFinalMetadataBlockReportsNumGroupsLimits() {
+    QueryContext queryContext = QueryContextConverterUtils.getQueryContext(GROUP_BY_SUM);
+    queryContext.setEndTimeMs(System.currentTimeMillis() + Server.DEFAULT_QUERY_EXECUTOR_TIMEOUT_MS);
+    // Each segment has 50 groups, so every segment stops at 10 groups and warns at 5
+    queryContext.setNumGroupsLimit(10);
+    queryContext.setNumGroupsWarningLimit(5);
+
+    Map<String, String> metadata = drainFinalMetadata(queryContext);
+
+    assertEquals(metadata.get(MetadataKey.NUM_GROUPS_LIMIT_REACHED.getName()), "true");
+    assertEquals(metadata.get(MetadataKey.NUM_GROUPS_WARNING_LIMIT_REACHED.getName()), "true");
+  }
+
+  @Test
+  public void testFinalMetadataBlockOmitsNumGroupsLimitsWhenNotReached() {
+    QueryContext queryContext = QueryContextConverterUtils.getQueryContext(GROUP_BY_SUM);
+    queryContext.setEndTimeMs(System.currentTimeMillis() + Server.DEFAULT_QUERY_EXECUTOR_TIMEOUT_MS);
+
+    Map<String, String> metadata = drainFinalMetadata(queryContext);
+
+    assertNull(metadata.get(MetadataKey.NUM_GROUPS_LIMIT_REACHED.getName()));
+    assertNull(metadata.get(MetadataKey.NUM_GROUPS_WARNING_LIMIT_REACHED.getName()));
+    assertNull(metadata.get(MetadataKey.GROUPS_TRIMMED.getName()));
+  }
+
+  /// Runs a streaming combine with a low flush threshold under a [StreamingInstanceResponseOperator], as an MSE
+  /// leaf does, and returns the metadata of the instance response.
+  private Map<String, String> drainFinalMetadata(QueryContext queryContext) {
+    StreamingGroupByCombineOperator combineOperator =
+        new StreamingGroupByCombineOperator(buildOperators(queryContext), queryContext, EXECUTOR, 10);
+    List<BaseResultsBlock> streamed = new ArrayList<>();
+    StreamingInstanceResponseOperator responseOperator =
+        new StreamingInstanceResponseOperator(combineOperator, List.of(), List.of(), streamed::add, queryContext);
+    InstanceResponseBlock response = responseOperator.nextBlock();
+    assertTrue(response.getExceptions().isEmpty(), "Expected no errors but got: " + response.getExceptions());
+    assertFalse(streamed.isEmpty(), "Expected the combine to stream data blocks");
+    return response.getResponseMetadata();
   }
 
   /// Runs [CombinePlanNode] with a streamer attached, as an MSE leaf stage does.
