@@ -214,6 +214,14 @@
       {
         "description": "Window partitioned by the key of the right side of a LEFT JOIN, which is null for every unmatched left row",
         "sql": "SELECT l.key_col, COUNT(*) OVER (PARTITION BY l.key_col) FROM {right_tbl} r LEFT JOIN {left_tbl} l ON r.key_col = l.key_col"
+      },
+      {
+        "description": "Window partitioned by the key of the left side of a RIGHT JOIN, which is null for every unmatched right row",
+        "sql": "SELECT l.key_col, COUNT(*) OVER (PARTITION BY l.key_col) FROM {left_tbl} l RIGHT JOIN {right_tbl} r ON l.key_col = r.key_col"
+      },
+      {
+        "description": "Window partitioned by the key of the right side of a RIGHT JOIN, which keeps every right row",
+        "sql": "SELECT r.key_col, COUNT(*) OVER (PARTITION BY r.key_col), SUM(l.value_col) OVER (PARTITION BY r.key_col) FROM {left_tbl} l RIGHT JOIN {right_tbl} r ON l.key_col = r.key_col"
       }
     ]
   }

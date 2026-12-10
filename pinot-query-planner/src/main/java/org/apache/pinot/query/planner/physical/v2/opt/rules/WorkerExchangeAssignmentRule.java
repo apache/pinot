@@ -35,6 +35,7 @@ import org.apache.calcite.rel.RelDistributions;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.Aggregate;
 import org.apache.calcite.rel.core.Join;
+import org.apache.calcite.rel.core.JoinRelType;
 import org.apache.calcite.rel.core.SetOp;
 import org.apache.calcite.rel.core.Sort;
 import org.apache.calcite.rel.core.Values;
@@ -168,13 +169,19 @@ public class WorkerExchangeAssignmentRule implements PRelNodeTransformer {
   /// input. This is because SetOp nodes all fold into the same schema, and if any of the inputs is not distributed
   /// by a column, the entire SetOp is not distributed by that column.
   PRelNode inheritDistDescFromInputs(PRelNode currentNode) {
-    if (currentNode.getPRelInputs().size() <= 1
-        || currentNode.getPinotDataDistributionOrThrow().getType() != RelDistribution.Type.HASH_DISTRIBUTED) {
+    if (currentNode.getPRelInputs().size() <= 1) {
       return currentNode;
     }
+    RelDistribution.Type distributionType = currentNode.getPinotDataDistributionOrThrow().getType();
     if (currentNode instanceof Join) {
-      return inheritDistDescFromInputsForJoin(currentNode);
-    } else if (currentNode instanceof SetOp) {
+      // The distribution of a RIGHT join is not taken from its left input, see computeCurrentNodeDistribution, but its
+      // right input is preserved, so the right input distribution can still be inherited.
+      if (distributionType == RelDistribution.Type.HASH_DISTRIBUTED
+          || (distributionType == RelDistribution.Type.RANDOM_DISTRIBUTED
+          && ((Join) currentNode.unwrap()).getJoinType() == JoinRelType.RIGHT)) {
+        return inheritDistDescFromInputsForJoin(currentNode);
+      }
+    } else if (currentNode instanceof SetOp && distributionType == RelDistribution.Type.HASH_DISTRIBUTED) {
       return inheritDistDescFromInputsForSetOp(currentNode);
     }
     return currentNode;
@@ -186,10 +193,12 @@ public class WorkerExchangeAssignmentRule implements PRelNodeTransformer {
       // the output is not distributed like the right input.
       return currentNode;
     }
-    // Inherit distribution trait from inputs (except left-most input, which is already inherited).
+    // Inherit distribution trait from inputs (except left-most input, which is already inherited). A RIGHT join has no
+    // distribution from its left input, so it starts without hash descriptors.
     PinotDataDistribution currentDistribution = currentNode.getPinotDataDistributionOrThrow();
     Set<HashDistributionDesc> newDistributionSet =
-        new HashSet<>(currentNode.getPinotDataDistributionOrThrow().getHashDistributionDesc());
+        currentDistribution.getType() == RelDistribution.Type.HASH_DISTRIBUTED
+            ? new HashSet<>(currentDistribution.getHashDistributionDesc()) : new HashSet<>();
     List<RelNode> leadingSiblings = new ArrayList<>();
     for (int inputIndex = 1; inputIndex < currentNode.getPRelInputs().size(); inputIndex++) {
       leadingSiblings.add(currentNode.unwrap().getInput(inputIndex - 1));
@@ -201,6 +210,9 @@ public class WorkerExchangeAssignmentRule implements PRelNodeTransformer {
           newDistributionSet.addAll(inheritedDist.getHashDistributionDesc());
         }
       }
+    }
+    if (newDistributionSet.isEmpty()) {
+      return currentNode;
     }
     PinotDataDistribution finalDist = new PinotDataDistribution(RelDistribution.Type.HASH_DISTRIBUTED,
         currentDistribution.getWorkers(), currentDistribution.getWorkerHash(), newDistributionSet,
