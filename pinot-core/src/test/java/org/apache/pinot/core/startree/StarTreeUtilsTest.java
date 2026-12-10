@@ -21,17 +21,25 @@ package org.apache.pinot.core.startree;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.File;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.request.context.predicate.EqPredicate;
 import org.apache.pinot.core.operator.blocks.ValueBlock;
+import org.apache.pinot.core.operator.blocks.results.GroupByResultsBlock;
 import org.apache.pinot.core.operator.filter.FilterOperatorUtils;
 import org.apache.pinot.core.operator.filter.predicate.BaseRawValueBasedPredicateEvaluator;
 import org.apache.pinot.core.operator.filter.predicate.EqualsPredicateEvaluatorFactory;
 import org.apache.pinot.core.operator.filter.predicate.PredicateEvaluator;
+import org.apache.pinot.core.operator.query.GroupByOperator;
 import org.apache.pinot.core.plan.FilterPlanNode;
+import org.apache.pinot.core.plan.maker.InstancePlanMakerImplV2;
 import org.apache.pinot.core.query.aggregation.function.AggregationFunctionUtils.AggregationInfo;
+import org.apache.pinot.core.query.aggregation.groupby.AggregationGroupByResult;
+import org.apache.pinot.core.query.aggregation.groupby.GroupKeyGenerator;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
@@ -307,6 +315,49 @@ public class StarTreeUtilsTest {
         createStarTreeAggregationInfo(COLUMN + " = 'v3' AND " + NO_DICT_COLUMN + " IS NOT NULL");
     assertNotNull(aggregationInfo);
     assertEquals(aggregationInfo.getProjectOperator().nextBlock().getNumDocs(), 1);
+  }
+
+  /// A group-by query takes the same predicate extraction. With the null check dropped, the star-tree serves it: the
+  /// operator reads one pre-aggregated document per group in place of the rows, and returns the counts a scan returns.
+  @Test
+  public void testStarTreeServesGroupByNextToAConstantNullCheck() {
+    String query = String.format("SELECT %1$s, COUNT(*) FROM %2$s WHERE %3$s IS NOT NULL GROUP BY %1$s", COLUMN,
+        TABLE_NAME, NO_DICT_COLUMN);
+
+    GroupByOperator starTreeOperator = planGroupBy(query, false);
+    Map<String, Long> starTreeCounts = getGroupCounts(starTreeOperator);
+    assertEquals(starTreeOperator.getExecutionStatistics().getNumDocsScanned(), CARDINALITY);
+
+    GroupByOperator scanOperator = planGroupBy(query, true);
+    Map<String, Long> scanCounts = getGroupCounts(scanOperator);
+    assertEquals(scanOperator.getExecutionStatistics().getNumDocsScanned(), NUM_ROWS);
+
+    assertEquals(starTreeCounts.size(), CARDINALITY);
+    for (int i = 0; i < CARDINALITY; i++) {
+      assertEquals(starTreeCounts.get("v" + i), Long.valueOf(NUM_ROWS / CARDINALITY));
+    }
+    assertEquals(starTreeCounts, scanCounts);
+  }
+
+  private GroupByOperator planGroupBy(String query, boolean skipStarTree) {
+    QueryContext queryContext = QueryContextConverterUtils.getQueryContext(query);
+    queryContext.setSkipStarTree(skipStarTree);
+    return (GroupByOperator) new InstancePlanMakerImplV2().makeSegmentPlanNode(new SegmentContext(_segment),
+        queryContext).run();
+  }
+
+  /// Runs the operator and returns the `COUNT(*)` of each group, keyed by the value of the group-by column.
+  private static Map<String, Long> getGroupCounts(GroupByOperator groupByOperator) {
+    GroupByResultsBlock resultsBlock = groupByOperator.nextBlock();
+    AggregationGroupByResult groupByResult = resultsBlock.getAggregationGroupByResult();
+    assertNotNull(groupByResult);
+    Map<String, Long> counts = new HashMap<>();
+    Iterator<GroupKeyGenerator.GroupKey> groupKeyIterator = groupByResult.getGroupKeyIterator();
+    while (groupKeyIterator.hasNext()) {
+      GroupKeyGenerator.GroupKey groupKey = groupKeyIterator.next();
+      counts.put((String) groupKey._keys[0], (Long) groupByResult.getResultForGroupId(0, groupKey._groupId));
+    }
+    return counts;
   }
 
   private AggregationInfo createStarTreeAggregationInfo(String filter) {
