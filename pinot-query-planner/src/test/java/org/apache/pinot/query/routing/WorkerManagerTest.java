@@ -45,11 +45,13 @@ import org.apache.pinot.core.transport.ServerInstance;
 import org.apache.pinot.query.QueryEnvironment;
 import org.apache.pinot.query.planner.physical.DispatchablePlanContext;
 import org.apache.pinot.query.planner.physical.DispatchablePlanFragment;
+import org.apache.pinot.query.planner.physical.DispatchablePlanMetadata;
 import org.apache.pinot.query.planner.physical.DispatchableSubPlan;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.LogicalTableConfig;
+import org.apache.pinot.spi.data.PhysicalTableConfig;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.exception.QueryException;
@@ -656,6 +658,11 @@ public class WorkerManagerTest {
 
   /// Builds a QueryEnvironment over a single offline table "testTable" backed by the given routing manager.
   private static QueryEnvironment newQueryEnvironment(Schema schema, RoutingManager routingManager) {
+    return newQueryEnvironment(schema, new WorkerManager("Broker_localhost", "localhost", 3, routingManager));
+  }
+
+  /// Builds a QueryEnvironment over a single offline table "testTable" that plans with the given worker manager.
+  private static QueryEnvironment newQueryEnvironment(Schema schema, WorkerManager workerManager) {
     Map<String, String> tableNameMap = new HashMap<>();
     tableNameMap.put("testTable_OFFLINE", "testTable_OFFLINE");
     tableNameMap.put("testTable", "testTable");
@@ -664,7 +671,6 @@ public class WorkerManagerTest {
     when(tableCache.getActualTableName(anyString())).thenAnswer(inv -> tableNameMap.get(inv.getArgument(0)));
     when(tableCache.getSchema(anyString())).thenReturn(schema);
     when(tableCache.getTableConfig("testTable_OFFLINE")).thenReturn(mock(TableConfig.class));
-    WorkerManager workerManager = new WorkerManager("Broker_localhost", "localhost", 3, routingManager);
     return new QueryEnvironment(CommonConstants.DEFAULT_DATABASE, tableCache, workerManager);
   }
 
@@ -692,12 +698,42 @@ public class WorkerManagerTest {
         "SET usePhysicalOptimizer=" + usePhysicalOptimizer + "; SELECT col1 FROM testTable")) {
       DispatchablePlanFragment leaf = leafFragment(compiledQuery.planQuery(0).getQueryPlan());
       assertNotNull(leaf);
-      Map<String, Map<String, SegmentsToQuery>> serverToSegmentsMap = new HashMap<>();
-      workerIdToServer(leaf).forEach((workerId, server) -> serverToSegmentsMap.put(server,
-          leaf.getWorkerMetadataList().get(workerId).getTableSegmentsMap()));
-      assertEquals(serverToSegmentsMap, Map.of(
+      assertEquals(serverToSegmentsMap(leaf), Map.of(
           server1.getInstanceId(), Map.of("OFFLINE", new SegmentsToQuery(List.of("segment1"), List.of("newSegment1"))),
           server2.getInstanceId(), Map.of("OFFLINE", new SegmentsToQuery(List.of("segment2")))
+      ));
+    }
+  }
+
+  @Test(dataProvider = "usePhysicalOptimizer")
+  public void testLeafStageSegmentFilterAppliesToLeafWorkers(boolean usePhysicalOptimizer) {
+    ServerInstance server1 = getServerInstance("localhost", 1);
+    ServerInstance server2 = getServerInstance("localhost", 2);
+    Map<String, ServerInstance> serverInstanceMap =
+        Map.of(server1.getInstanceId(), server1, server2.getInstanceId(), server2);
+    RoutingTable routingTable = new RoutingTable(Map.of(
+        server1, new SegmentsToQuery(List.of("segment1", "otherSegment1"), List.of("newSegment1", "otherNewSegment1")),
+        server2, new SegmentsToQuery(List.of("otherSegment2"), List.of())
+    ), List.of(), 0);
+    CapturingRoutingManager routingManager =
+        new CapturingRoutingManager(serverInstanceMap, Map.of("testTable_OFFLINE", routingTable));
+    WorkerManager workerManager = new WorkerManager("Broker_localhost", "localhost", 3, routingManager) {
+      @Override
+      protected void filterLeafStageSegments(DispatchablePlanContext context, DispatchablePlanMetadata metadata) {
+        metadata.setWorkerIdToSegmentsMap(
+            keepSegments(metadata.getWorkerIdToSegmentsMap(), Set.of("segment1", "newSegment1")));
+      }
+    };
+    QueryEnvironment queryEnvironment = newQueryEnvironment(getSchemaBuilder("testTable").build(), workerManager);
+
+    try (QueryEnvironment.CompiledQuery compiledQuery = queryEnvironment.compile(
+        "SET usePhysicalOptimizer=" + usePhysicalOptimizer + "; SELECT col1 FROM testTable")) {
+      DispatchablePlanFragment leaf = leafFragment(compiledQuery.planQuery(0).getQueryPlan());
+      assertNotNull(leaf);
+      // The worker on server 2 stays, with no segment left to scan
+      assertEquals(serverToSegmentsMap(leaf), Map.of(
+          server1.getInstanceId(), Map.of("OFFLINE", new SegmentsToQuery(List.of("segment1"), List.of("newSegment1"))),
+          server2.getInstanceId(), Map.of("OFFLINE", new SegmentsToQuery(List.of()))
       ));
     }
   }
@@ -1309,7 +1345,13 @@ public class WorkerManagerTest {
     LogicalTableConfig logicalTableConfig = new LogicalTableConfig();
     logicalTableConfig.setTableName(LOGICAL_TABLE);
     logicalTableConfig.setPhysicalTableConfigMap(Map.of());
+    return newLogicalTableQueryEnvironment(logicalTableConfig,
+        new WorkerManager("Broker_localhost", "localhost", 3, routingManager));
+  }
 
+  /// As above, for the given logical table and planning with the given worker manager.
+  private static QueryEnvironment newLogicalTableQueryEnvironment(LogicalTableConfig logicalTableConfig,
+      WorkerManager workerManager) {
     TableCache tableCache = mock(TableCache.class);
     when(tableCache.getTableNameMap()).thenReturn(Map.of());
     when(tableCache.getActualTableName(anyString())).thenReturn(null);
@@ -1317,9 +1359,50 @@ public class WorkerManagerTest {
     when(tableCache.getActualLogicalTableName(LOGICAL_TABLE)).thenReturn(LOGICAL_TABLE);
     when(tableCache.getLogicalTableConfig(LOGICAL_TABLE)).thenReturn(logicalTableConfig);
     when(tableCache.getSchema(LOGICAL_TABLE)).thenReturn(getSchemaBuilder(LOGICAL_TABLE).build());
+    for (String physicalTableName : logicalTableConfig.getPhysicalTableConfigMap().keySet()) {
+      when(tableCache.getTableConfig(physicalTableName)).thenReturn(mock(TableConfig.class));
+    }
 
-    WorkerManager workerManager = new WorkerManager("Broker_localhost", "localhost", 3, routingManager);
     return new QueryEnvironment(CommonConstants.DEFAULT_DATABASE, tableCache, workerManager);
+  }
+
+  /// A leaf-stage segment filter recognizes the scan of a logical table by its route info on both planners, and
+  /// filters the segments of its physical tables.
+  @Test(dataProvider = "usePhysicalOptimizer")
+  public void testLeafStageSegmentFilterAppliesToLogicalTable(boolean usePhysicalOptimizer) {
+    String physicalTableName = "physicalTable_OFFLINE";
+    LogicalTableConfig logicalTableConfig = new LogicalTableConfig();
+    logicalTableConfig.setTableName(LOGICAL_TABLE);
+    logicalTableConfig.setPhysicalTableConfigMap(Map.of(physicalTableName, new PhysicalTableConfig()));
+    logicalTableConfig.setRefOfflineTableName(physicalTableName);
+    ServerInstance server = getServerInstance("localhost", 1);
+    RoutingTable routingTable = new RoutingTable(
+        Map.of(server, new SegmentsToQuery(List.of("segment1", "otherSegment1"), List.of())), List.of(), 0);
+    CapturingRoutingManager routingManager = new CapturingRoutingManager(Map.of(server.getInstanceId(), server),
+        Map.of(physicalTableName, routingTable));
+    WorkerManager workerManager = new WorkerManager("Broker_localhost", "localhost", 3, routingManager) {
+      @Override
+      protected void filterLeafStageSegments(DispatchablePlanContext context, DispatchablePlanMetadata metadata) {
+        if (metadata.getLogicalTableRouteInfo() != null) {
+          metadata.setWorkerIdToTableSegmentsMap(
+              keepSegments(metadata.getWorkerIdToTableSegmentsMap(), Set.of("segment1")));
+        }
+      }
+    };
+    QueryEnvironment queryEnvironment = newLogicalTableQueryEnvironment(logicalTableConfig, workerManager);
+
+    try (QueryEnvironment.CompiledQuery compiledQuery = queryEnvironment.compile(
+        "SET usePhysicalOptimizer=" + usePhysicalOptimizer + "; SELECT col1 FROM " + LOGICAL_TABLE)) {
+      List<Map<String, SegmentsToQuery>> logicalTableSegments = new ArrayList<>();
+      for (DispatchablePlanFragment fragment : compiledQuery.planQuery(0).getQueryPlan().getQueryStageMap().values()) {
+        for (WorkerMetadata workerMetadata : fragment.getWorkerMetadataList()) {
+          if (workerMetadata.getLogicalTableSegmentsMap() != null) {
+            logicalTableSegments.add(workerMetadata.getLogicalTableSegmentsMap());
+          }
+        }
+      }
+      assertEquals(logicalTableSegments, List.of(Map.of(physicalTableName, new SegmentsToQuery(List.of("segment1")))));
+    }
   }
 
   /// The implicit table-hint path must keep degrading quietly, not fail the query with a different
@@ -1370,7 +1453,7 @@ public class WorkerManagerTest {
   @Test
   public void testPartitionedLeafPublishesACopyOfTheBrokerSegmentList() {
     // The lists of a one-partition-per-worker assignment come from the broker's published metadata and are handed to
-    // filterLeafStageSegments (V1), which may edit them in place, so they must be copied first.
+    // filterLeafStageSegments, which may edit them in place, so they must be copied first.
     QueryEnvironment queryEnvironment = newPartitionedQueryEnvironment(new int[]{0, 1, 2, 3}, 4, List.of(), 0);
     try (QueryEnvironment.CompiledQuery compiledQuery = queryEnvironment.compile(
         "SET useBrokerPruning=false; SELECT col2 FROM testTable "
@@ -2825,6 +2908,34 @@ public class WorkerManagerTest {
     return workerIdToServer;
   }
 
+  /// Returns the segments that the worker on each server scans, by server instance id, for a leaf fragment with one
+  /// worker per server.
+  private static Map<String, Map<String, SegmentsToQuery>> serverToSegmentsMap(DispatchablePlanFragment leafFragment) {
+    Map<String, Map<String, SegmentsToQuery>> serverToSegmentsMap = new HashMap<>();
+    workerIdToServer(leafFragment).forEach((workerId, server) -> serverToSegmentsMap.put(server,
+        leafFragment.getWorkerMetadataList().get(workerId).getTableSegmentsMap()));
+    return serverToSegmentsMap;
+  }
+
+  /// Returns a copy of the given per-worker segments that keeps only the segments and the optional segments in
+  /// `segmentsToKeep`.
+  private static Map<Integer, Map<String, SegmentsToQuery>> keepSegments(
+      Map<Integer, Map<String, SegmentsToQuery>> workerIdToSegmentsMap, Set<String> segmentsToKeep) {
+    Map<Integer, Map<String, SegmentsToQuery>> keptWorkerIdToSegmentsMap = new HashMap<>();
+    workerIdToSegmentsMap.forEach((workerId, segmentsMap) -> {
+      Map<String, SegmentsToQuery> keptSegmentsMap = new HashMap<>();
+      segmentsMap.forEach((key, segmentsToQuery) -> {
+        List<String> segments = new ArrayList<>(segmentsToQuery.getSegments());
+        segments.retainAll(segmentsToKeep);
+        List<String> optionalSegments = new ArrayList<>(segmentsToQuery.getOptionalSegments());
+        optionalSegments.retainAll(segmentsToKeep);
+        keptSegmentsMap.put(key, new SegmentsToQuery(segments, optionalSegments));
+      });
+      keptWorkerIdToSegmentsMap.put(workerId, keptSegmentsMap);
+    });
+    return keptWorkerIdToSegmentsMap;
+  }
+
   private static List<String> assignedSegments(DispatchablePlanFragment leafFragment, int workerId) {
     List<String> segments = new ArrayList<>();
     leafFragment.getWorkerIdToSegmentsMap().get(workerId).values()
@@ -3341,22 +3452,21 @@ public class WorkerManagerTest {
     @Nullable
     @Override
     public RoutingTable getRoutingTable(BrokerRequest brokerRequest, long requestId) {
-      if (_throwOnFilteredRouting && brokerRequest.getPinotQuery().getFilterExpression() != null) {
-        throw new RuntimeException("Simulated routing failure for filtered request");
-      }
-      validatePrunableFilter(brokerRequest.getPinotQuery().getFilterExpression());
-      String tableNameWithType = brokerRequest.getQuerySource().getTableName();
-      _capturedRoutingRequests.put(tableNameWithType, brokerRequest);
-      if (_emptyOnFilteredRouting && brokerRequest.getPinotQuery().getFilterExpression() != null) {
-        return new RoutingTable(Map.of(), List.of(), 1);
-      }
-      return _routingTableByName.get(tableNameWithType);
+      return getRoutingTable(brokerRequest, brokerRequest.getQuerySource().getTableName(), requestId);
     }
 
     @Nullable
     @Override
     public RoutingTable getRoutingTable(BrokerRequest brokerRequest, String tableNameWithType, long requestId) {
-      return getRoutingTable(brokerRequest, requestId);
+      if (_throwOnFilteredRouting && brokerRequest.getPinotQuery().getFilterExpression() != null) {
+        throw new RuntimeException("Simulated routing failure for filtered request");
+      }
+      validatePrunableFilter(brokerRequest.getPinotQuery().getFilterExpression());
+      _capturedRoutingRequests.put(tableNameWithType, brokerRequest);
+      if (_emptyOnFilteredRouting && brokerRequest.getPinotQuery().getFilterExpression() != null) {
+        return new RoutingTable(Map.of(), List.of(), 1);
+      }
+      return _routingTableByName.get(tableNameWithType);
     }
 
     @Override
