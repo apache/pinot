@@ -74,8 +74,8 @@ import static org.apache.pinot.common.metadata.ZKMetadataProvider.constructPrope
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -83,6 +83,7 @@ import static org.mockito.Mockito.when;
 public class SegmentDeletionManagerTest {
   private static final String TABLE_NAME = "table";
   private static final String CLUSTER_NAME = "mock";
+  private static final String TABLE_CONFIG_PATH_PREFIX = "/CONFIGS/TABLE/";
   // these prefix must be the same as those in SegmentDeletionManager.
   private static final String RETENTION_UNTIL_SEPARATOR = "__RETENTION_UNTIL__";
   private static final String RETENTION_DATE_FORMAT_STR = "yyyyMMddHHmm";
@@ -180,6 +181,9 @@ public class SegmentDeletionManagerTest {
     });
 
     when(store.exists(anyString(), anyInt())).thenReturn(true);
+    // Table config nodes do not exist unless a test stubs them, so no raw table name collides with an archive root.
+    when(store.exists(argThat((String path) -> path != null && path.startsWith(TABLE_CONFIG_PATH_PREFIX)),
+        anyInt())).thenReturn(false);
     return store;
   }
 
@@ -906,19 +910,29 @@ public class SegmentDeletionManagerTest {
   private ZkHelixPropertyStore<ZNRecord> makePropertyStoreWithLiveTable(String rawTableName) {
     ZkHelixPropertyStore<ZNRecord> propertyStore = makePropertyStore();
     String offlineTableName = rawTableName + "_OFFLINE";
-    when(propertyStore.get(eq(constructPropertyStorePathForResourceConfig(offlineTableName)), isNull(),
-        eq(AccessOption.PERSISTENT))).thenReturn(new ZNRecord(offlineTableName));
+    when(propertyStore.exists(eq(constructPropertyStorePathForResourceConfig(offlineTableName)),
+        eq(AccessOption.PERSISTENT))).thenReturn(true);
     return propertyStore;
   }
 
-  private FakeDeletionManager newSweeperWithObjectStoreFs(File dataDir,
-      ZkHelixPropertyStore<ZNRecord> propertyStore) {
-    PinotFSFactory.register(PinotFSFactory.LOCAL_PINOT_FS_SCHEME, ObjectStoreLikeFs.class.getName(), null);
-    return new FakeDeletionManager(dataDir.getAbsolutePath(), makeHelixAdmin(), propertyStore, 7);
+  private ZkHelixPropertyStore<ZNRecord> makePropertyStoreWithFailingTableLookup() {
+    ZkHelixPropertyStore<ZNRecord> propertyStore = makePropertyStore();
+    when(propertyStore.exists(argThat((String path) -> path != null && path.startsWith(TABLE_CONFIG_PATH_PREFIX)),
+        anyInt())).thenThrow(new RuntimeException("ZK unavailable"));
+    return propertyStore;
   }
 
-  private static void restoreLocalFs() {
-    PinotFSFactory.register(PinotFSFactory.LOCAL_PINOT_FS_SCHEME, LocalPinotFS.class.getName(), null);
+  private void sweepWithObjectStoreFs(File dataDir, ZkHelixPropertyStore<ZNRecord> propertyStore) {
+    LeadControllerManager leadControllerManager = mock(LeadControllerManager.class);
+    when(leadControllerManager.isLeaderForTable(anyString())).thenReturn(true);
+    ObjectStoreLikeFs.LISTED.clear();
+    PinotFSFactory.register(PinotFSFactory.LOCAL_PINOT_FS_SCHEME, ObjectStoreLikeFs.class.getName(), null);
+    try {
+      new FakeDeletionManager(dataDir.getAbsolutePath(), makeHelixAdmin(), propertyStore, 7).removeAgedDeletedSegments(
+          leadControllerManager);
+    } finally {
+      PinotFSFactory.register(PinotFSFactory.LOCAL_PINOT_FS_SCHEME, LocalPinotFS.class.getName(), null);
+    }
   }
 
   // A raw table named like an archive root has that root as its own live deep-store directory, so the sweep must not
@@ -927,26 +941,38 @@ public class SegmentDeletionManagerTest {
   public void testSweeperDoesNotDeleteSegmentsOfLiveTableNamedAsArchiveRoot(String root)
       throws Exception {
     File dataDir = Files.createTempDirectory("pinot-test-").toFile();
-    dataDir.deleteOnExit();
-    File liveTableDir = new File(dataDir, root);
-    liveTableDir.mkdirs();
-    File seg1 = new File(liveTableDir, "seg1");
-    File seg2 = new File(liveTableDir, "seg2");
-    // Old enough to be expired under the 7 day default retention if they were mistaken for archived files.
-    createTestFileWithAge(seg1.getAbsolutePath(), 30);
-    createTestFileWithAge(seg2.getAbsolutePath(), 30);
-    LeadControllerManager leadControllerManager = mock(LeadControllerManager.class);
-    when(leadControllerManager.isLeaderForTable(anyString())).thenReturn(true);
-
     try {
-      newSweeperWithObjectStoreFs(dataDir, makePropertyStoreWithLiveTable(root)).removeAgedDeletedSegments(
-          leadControllerManager);
-    } finally {
-      restoreLocalFs();
-    }
+      File liveTableDir = new File(dataDir, root);
+      liveTableDir.mkdirs();
+      // Old enough to be expired under the 7 day default retention if they were mistaken for archived files.
+      createTestFileWithAge(new File(liveTableDir, "seg1").getAbsolutePath(), 30);
+      createTestFileWithAge(new File(liveTableDir, "seg2").getAbsolutePath(), 30);
 
-    Assert.assertTrue(seg1.exists());
-    Assert.assertTrue(seg2.exists());
+      sweepWithObjectStoreFs(dataDir, makePropertyStoreWithLiveTable(root));
+
+      // Deletions run asynchronously, so assert on the sweep itself: the occupied root is never even listed.
+      Assert.assertFalse(ObjectStoreLikeFs.wasListed(root));
+    } finally {
+      FileUtils.deleteQuietly(dataDir);
+    }
+  }
+
+  // A failed ownership lookup is treated as a collision: nothing under the root is swept.
+  @Test(dataProvider = "archiveRoots")
+  public void testSweeperSkipsArchiveRootWhenTableLookupFails(String root)
+      throws Exception {
+    File dataDir = Files.createTempDirectory("pinot-test-").toFile();
+    try {
+      File tableDir = new File(dataDir, root + File.separator + "table");
+      tableDir.mkdirs();
+      createTestFileWithAge(new File(tableDir, "data").getAbsolutePath(), 30);
+
+      sweepWithObjectStoreFs(dataDir, makePropertyStoreWithFailingTableLookup());
+
+      Assert.assertFalse(ObjectStoreLikeFs.wasListed(root));
+    } finally {
+      FileUtils.deleteQuietly(dataDir);
+    }
   }
 
   // Even with no live table of that name, a plain file directly under an archive root is not a table directory. On an
@@ -955,45 +981,56 @@ public class SegmentDeletionManagerTest {
   public void testSweeperSkipsNonDirectoryEntriesUnderArchiveRoot(String root)
       throws Exception {
     File dataDir = Files.createTempDirectory("pinot-test-").toFile();
-    dataDir.deleteOnExit();
-    File rootDir = new File(dataDir, root);
-    rootDir.mkdirs();
-    File strayFile = new File(rootDir, "stray");
-    createTestFileWithAge(strayFile.getAbsolutePath(), 30);
-    LeadControllerManager leadControllerManager = mock(LeadControllerManager.class);
-    when(leadControllerManager.isLeaderForTable(anyString())).thenReturn(true);
-
     try {
-      newSweeperWithObjectStoreFs(dataDir, makePropertyStore()).removeAgedDeletedSegments(leadControllerManager);
-    } finally {
-      restoreLocalFs();
-    }
+      File rootDir = new File(dataDir, root);
+      rootDir.mkdirs();
+      File strayFile = new File(rootDir, "stray");
+      createTestFileWithAge(strayFile.getAbsolutePath(), 30);
 
-    Assert.assertTrue(strayFile.exists());
+      sweepWithObjectStoreFs(dataDir, makePropertyStore());
+
+      Assert.assertTrue(strayFile.exists());
+    } finally {
+      FileUtils.deleteQuietly(dataDir);
+    }
   }
 
   @Test
   public void testPreservationDoesNotArchiveSidecarIntoLiveTableNamedAsMetadataRoot()
       throws Exception {
+    assertPreservationFallsBackToDeletingSidecar(makePropertyStoreWithLiveTable(METADATA_ROOT));
+  }
+
+  @Test
+  public void testPreservationFallsBackToDeletingSidecarWhenTableLookupFails()
+      throws Exception {
+    assertPreservationFallsBackToDeletingSidecar(makePropertyStoreWithFailingTableLookup());
+  }
+
+  private void assertPreservationFallsBackToDeletingSidecar(ZkHelixPropertyStore<ZNRecord> propertyStore)
+      throws Exception {
     File dataDir = Files.createTempDirectory("pinot-test-").toFile();
-    dataDir.deleteOnExit();
-    Map<String, Object> properties = new HashMap<>();
-    properties.put(CommonConstants.Controller.PREFIX_OF_CONFIG_OF_PINOT_FS_FACTORY + ".class",
-        LocalPinotFS.class.getName());
-    PinotFSFactory.init(new PinotConfiguration(properties));
-    SegmentDeletionManager manager =
-        new SegmentDeletionManager(dataDir.getAbsolutePath(), makeHelixAdmin(), CLUSTER_NAME,
-            makePropertyStoreWithLiveTable(METADATA_ROOT), 7, true);
-    createLiveSegment(dataDir, "seg1", true, true);
+    try {
+      Map<String, Object> properties = new HashMap<>();
+      properties.put(CommonConstants.Controller.PREFIX_OF_CONFIG_OF_PINOT_FS_FACTORY + ".class",
+          LocalPinotFS.class.getName());
+      PinotFSFactory.init(new PinotConfiguration(properties));
+      SegmentDeletionManager manager =
+          new SegmentDeletionManager(dataDir.getAbsolutePath(), makeHelixAdmin(), CLUSTER_NAME, propertyStore, 7, true);
+      createLiveSegment(dataDir, "seg1", true, true);
 
-    manager.removeSegmentsFromStoreInBatch(TABLE_NAME, Collections.singletonList("seg1"), TimeUnit.DAYS.toMillis(1));
+      manager.removeSegmentsFromStoreInBatch(TABLE_NAME, Collections.singletonList("seg1"),
+          TimeUnit.DAYS.toMillis(1));
 
-    // The segment is archived as usual.
-    File deletedTableDir = new File(dataDir, SegmentDeletionManager.DELETED_SEGMENTS + File.separator + TABLE_NAME);
-    Assert.assertEquals(sortedNames(deletedTableDir).size(), 1);
-    // The sidecar is neither archived into the live table's directory nor left orphaned in the table's live directory.
-    Assert.assertFalse(new File(dataDir, METADATA_ROOT + File.separator + TABLE_NAME).exists());
-    Assert.assertFalse(new File(dataDir, TABLE_NAME + File.separator + "seg1" + METADATA_TAR_GZ_EXT).exists());
+      // The segment is archived as usual.
+      File deletedTableDir = new File(dataDir, SegmentDeletionManager.DELETED_SEGMENTS + File.separator + TABLE_NAME);
+      Assert.assertEquals(sortedNames(deletedTableDir).size(), 1);
+      // The sidecar is neither archived into the metadata root nor left orphaned in the table's live directory.
+      Assert.assertFalse(new File(dataDir, METADATA_ROOT + File.separator + TABLE_NAME).exists());
+      Assert.assertFalse(new File(dataDir, TABLE_NAME + File.separator + "seg1" + METADATA_TAR_GZ_EXT).exists());
+    } finally {
+      FileUtils.deleteQuietly(dataDir);
+    }
   }
 
   public void createTableAndSegmentFiles(File tempDir, List<String> segmentIds)
@@ -1070,16 +1107,24 @@ public class SegmentDeletionManagerTest {
 
   /// Like S3 and GCS, listing a plain file as a directory returns an empty listing instead of failing.
   public static class ObjectStoreLikeFs extends LocalPinotFS {
+    // Every URI listed, so tests can assert that a directory was never listed.
+    static final Set<String> LISTED = ConcurrentHashMap.newKeySet();
+
+    static boolean wasListed(String dirName) {
+      return LISTED.stream().anyMatch(uri -> uri.endsWith("/" + dirName) || uri.endsWith("/" + dirName + "/"));
+    }
 
     @Override
     public String[] listFiles(URI fileUri, boolean recursive)
         throws IOException {
+      LISTED.add(fileUri.toString());
       return isDirectory(fileUri) ? super.listFiles(fileUri, recursive) : new String[0];
     }
 
     @Override
     public List<FileMetadata> listFilesWithMetadata(URI fileUri, boolean recursive)
         throws IOException {
+      LISTED.add(fileUri.toString());
       return isDirectory(fileUri) ? super.listFilesWithMetadata(fileUri, recursive) : List.of();
     }
   }

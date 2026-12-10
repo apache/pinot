@@ -547,8 +547,8 @@ public class SegmentDeletionManager {
     try {
       for (TableType tableType : TableType.values()) {
         String tableNameWithType = TableNameBuilder.forType(tableType).tableNameWithType(rootName);
-        if (_propertyStore.get(ZKMetadataProvider.constructPropertyStorePathForResourceConfig(tableNameWithType), null,
-            AccessOption.PERSISTENT) != null) {
+        if (_propertyStore.exists(ZKMetadataProvider.constructPropertyStorePathForResourceConfig(tableNameWithType),
+            AccessOption.PERSISTENT)) {
           return true;
         }
       }
