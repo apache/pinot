@@ -22,10 +22,8 @@ import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.annotations.VisibleForTesting;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
-import java.util.List;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
@@ -227,8 +225,9 @@ public class QueryThreadContext implements AutoCloseable {
     if (_resources == null || _resources.isEmpty()) {
       return;
     }
-    // Copy first so that a resource that unregisters itself in close() does not modify the set while it is iterated
-    List<AutoCloseable> resources = new ArrayList<>(_resources);
+    // Detach the set first. A resource that unregisters itself in close() then finds no registry, and cannot modify
+    // the set while it is iterated.
+    Set<AutoCloseable> resources = _resources;
     _resources = null;
     LOGGER.debug("Closing {} query resources that their owners did not close", resources.size());
     Error error = null;
@@ -302,8 +301,14 @@ public class QueryThreadContext implements AutoCloseable {
   /// Only the current thread may use the resource, or threads that finish before the current thread closes its
   /// [QueryThreadContext]: [#close] can free off-heap memory that another thread is still reading.
   ///
-  /// The `close()` method of the resource must be idempotent. An owner that closes the resource on another thread
-  /// cannot unregister it, so the resource can be closed a second time when the task ends.
+  /// Rules for the resource and its owner:
+  ///
+  /// - The `close()` method of the resource must be idempotent. An owner that closes the resource on another thread
+  ///   cannot unregister it, so the resource can be closed a second time when the task ends.
+  /// - The owner unregisters the resource in the same [QueryThreadContext] that registered it.
+  /// - [#close] closes the resources in an unspecified order.
+  /// - The `close()` method of the resource must not register new resources. [#close] detaches the registry before
+  ///   it closes the resources, so it does not close a resource registered at that time.
   ///
   /// The registry keeps a strong reference to the resource. A resource that its owner abandons stays allocated until
   /// the task ends, not until the garbage collector runs. So a task that abandons the reads of many segments holds
