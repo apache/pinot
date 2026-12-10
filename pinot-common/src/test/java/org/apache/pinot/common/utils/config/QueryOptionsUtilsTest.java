@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.apache.pinot.spi.config.table.FieldConfig;
+import org.apache.pinot.spi.utils.CommonConstants.Broker.OrderByGroupKeysRewriteMode;
 import org.apache.pinot.spi.utils.CommonConstants.Server.SortedSelectionMergeMode;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -141,13 +142,21 @@ public class QueryOptionsUtilsTest {
         Map.of(ENABLE_MATERIALIZED_VIEW_REWRITE, "1")));
   }
 
+  /// Absent, the broker's default applies; a mode in any case is accepted, and anything else is rejected.
   @Test
-  public void orderByGroupKeysRewriteDefaultsToEnabled() {
-    assertTrue(QueryOptionsUtils.isOrderByGroupKeysRewriteEnabled(null));
-    assertTrue(QueryOptionsUtils.isOrderByGroupKeysRewriteEnabled(new HashMap<>()));
-    assertTrue(QueryOptionsUtils.isOrderByGroupKeysRewriteEnabled(Map.of(ENABLE_ORDER_BY_GROUP_KEYS_REWRITE, "true")));
-    assertFalse(
-        QueryOptionsUtils.isOrderByGroupKeysRewriteEnabled(Map.of(ENABLE_ORDER_BY_GROUP_KEYS_REWRITE, "false")));
+  public void testOrderByGroupKeysRewriteMode() {
+    assertNull(QueryOptionsUtils.getOrderByGroupKeysRewriteMode(null));
+    assertNull(QueryOptionsUtils.getOrderByGroupKeysRewriteMode(new HashMap<>()));
+    assertEquals(QueryOptionsUtils.getOrderByGroupKeysRewriteMode(Map.of(ORDER_BY_GROUP_KEYS_REWRITE_MODE, "ON")),
+        OrderByGroupKeysRewriteMode.ON);
+    assertEquals(QueryOptionsUtils.getOrderByGroupKeysRewriteMode(Map.of(ORDER_BY_GROUP_KEYS_REWRITE_MODE, "off")),
+        OrderByGroupKeysRewriteMode.OFF);
+    assertEquals(QueryOptionsUtils.getOrderByGroupKeysRewriteMode(Map.of(ORDER_BY_GROUP_KEYS_REWRITE_MODE, "Auto")),
+        OrderByGroupKeysRewriteMode.AUTO);
+    IllegalArgumentException e = expectThrows(IllegalArgumentException.class,
+        () -> QueryOptionsUtils.getOrderByGroupKeysRewriteMode(Map.of(ORDER_BY_GROUP_KEYS_REWRITE_MODE, "true")));
+    assertEquals(e.getMessage(),
+        "Invalid value for orderByGroupKeysRewriteMode: 'true'. Expected one of: [ON, OFF, AUTO]");
   }
 
   @Test

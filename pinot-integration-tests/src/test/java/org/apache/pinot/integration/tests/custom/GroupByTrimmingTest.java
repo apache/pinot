@@ -364,8 +364,7 @@ public class GroupByTrimmingTest extends CustomDataQueryClusterIntegrationTest {
             + "95,\t995,\t380.0");
 
     assertEquals(toExplainStr(postQuery("EXPLAIN PLAN FOR " + query), false),
-        "BROKER_REDUCE(sort:[plus(i,j) DESC, i ASC, j ASC],limit:5,"
-            + "postAggregations:filter(sum(i),greater_than(i,'0'))),\t1,\t0\n"
+        "BROKER_REDUCE(sort:[plus(i,j) DESC],limit:5,postAggregations:filter(sum(i),greater_than(i,'0'))),\t1,\t0\n"
             + "COMBINE_GROUP_BY,\t2,\t1\n"
             + "PLAN_START(numSegmentsForThisPlan:4),\t-1,\t-1\n"
             + "GROUP_BY_FILTERED(groupKeys:i, j, aggregations:sum(i)),\t3,\t2\n" // <-- trimming happens here
@@ -399,7 +398,7 @@ public class GroupByTrimmingTest extends CustomDataQueryClusterIntegrationTest {
             + "95,\t995,\t4");
 
     assertEquals(toExplainStr(postQuery("EXPLAIN PLAN FOR " + query), false),
-        "BROKER_REDUCE(sort:[plus(i,j) DESC, i ASC, j ASC],limit:5),\t1,\t0\n"
+        "BROKER_REDUCE(sort:[plus(i,j) DESC],limit:5),\t1,\t0\n"
             + "COMBINE_GROUP_BY,\t2,\t1\n"
             + "PLAN_START(numSegmentsForThisPlan:4),\t-1,\t-1\n"
             + "GROUP_BY(groupKeys:i, j, aggregations:count(*)),\t3,\t2\n" //<-- trimming happens here
@@ -445,7 +444,7 @@ public class GroupByTrimmingTest extends CustomDataQueryClusterIntegrationTest {
       throws Exception {
     setUseMultiStageQueryEngine(false);
     // With the rewrite off, the broker sends the query as written, ordered by j alone, so trimming it is not safe
-    String asWritten = "SET enableOrderByGroupKeysRewrite = false; ";
+    String asWritten = "SET orderByGroupKeysRewriteMode = 'OFF'; ";
     String query = "SELECT i, j, COUNT(*) FROM " + getTableName() + " GROUP BY i, j ORDER BY j DESC LIMIT 5";
 
     Connection conn = getPinotConnection();
@@ -594,7 +593,7 @@ public class GroupByTrimmingTest extends CustomDataQueryClusterIntegrationTest {
             + "4,\t4,\t4");
 
     assertEquals(toExplainStr(postQuery("EXPLAIN PLAN FOR " + query), false),
-        "BROKER_REDUCE(sort:[times(count(*),j) ASC, i ASC, j ASC],limit:5,postAggregations:times(count(*),j)),\t1,\t0\n"
+        "BROKER_REDUCE(sort:[times(count(*),j) ASC],limit:5,postAggregations:times(count(*),j)),\t1,\t0\n"
             + "COMBINE_GROUP_BY,\t2,\t1\n"
             + "PLAN_START(numSegmentsForThisPlan:4),\t-1,\t-1\n"
             + "GROUP_BY(groupKeys:i, j, aggregations:count(*)),\t3,\t2\n"
@@ -686,8 +685,7 @@ public class GroupByTrimmingTest extends CustomDataQueryClusterIntegrationTest {
     assertTrimFlagSet(result);
 
     assertEquals(toExplainStr(postQuery("EXPLAIN PLAN FOR " + query), false),
-        "BROKER_REDUCE(sort:[times(count(*),j) DESC, i ASC, j ASC],limit:5,"
-            + "postAggregations:times(count(*),j)),\t1,\t0\n"
+        "BROKER_REDUCE(sort:[times(count(*),j) DESC],limit:5,postAggregations:times(count(*),j)),\t1,\t0\n"
             + "COMBINE_GROUP_BY,\t2,\t1\n" //<-- trimming happens here
             + "PLAN_START(numSegmentsForThisPlan:4),\t-1,\t-1\n"
             + "GROUP_BY(groupKeys:i, j, aggregations:count(*)),\t3,\t2\n"
@@ -837,7 +835,7 @@ public class GroupByTrimmingTest extends CustomDataQueryClusterIntegrationTest {
     assertTrimFlagSet(result);
 
     assertEquals(toExplainStr(postQuery("EXPLAIN PLAN FOR " + query), false),
-        "BROKER_REDUCE(sort:[times(count(*),j) DESC, i ASC, j ASC],limit:5," //<-- trimming happens here
+        "BROKER_REDUCE(sort:[times(count(*),j) DESC],limit:5," //<-- trimming happens here
             + "postAggregations:times(count(*),j)),\t1,\t0\n"
             + "COMBINE_GROUP_BY,\t2,\t1\n"
             + "PLAN_START(numSegmentsForThisPlan:4),\t-1,\t-1\n"

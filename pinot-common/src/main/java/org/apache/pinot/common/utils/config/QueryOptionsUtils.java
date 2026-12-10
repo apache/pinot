@@ -36,6 +36,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.spi.utils.CommonConstants.Broker.OrderByGroupKeysRewriteMode;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 import org.apache.pinot.spi.utils.CommonConstants.MultiStageQueryRunner.JoinOverFlowMode;
 import org.apache.pinot.spi.utils.CommonConstants.MultiStageQueryRunner.WindowOverFlowMode;
@@ -395,14 +396,27 @@ public class QueryOptionsUtils {
     return value == null || Boolean.parseBoolean(value);
   }
 
-  /// Returns whether the single-stage broker orders a GROUP BY query on all its group-by expressions, see
-  /// [QueryOptionKey#ENABLE_ORDER_BY_GROUP_KEYS_REWRITE]. Defaults to `true` when the option is absent.
-  public static boolean isOrderByGroupKeysRewriteEnabled(Map<String, String> queryOptions) {
-    if (queryOptions == null) {
-      return true;
+  /// Returns the query's [QueryOptionKey#ORDER_BY_GROUP_KEYS_REWRITE_MODE], or `null` when the query does not set it,
+  /// in which case the broker's default applies.
+  @Nullable
+  public static OrderByGroupKeysRewriteMode getOrderByGroupKeysRewriteMode(
+      @Nullable Map<String, String> queryOptions) {
+    String mode = queryOptions != null ? queryOptions.get(QueryOptionKey.ORDER_BY_GROUP_KEYS_REWRITE_MODE) : null;
+    if (mode == null) {
+      return null;
     }
-    String value = queryOptions.get(QueryOptionKey.ENABLE_ORDER_BY_GROUP_KEYS_REWRITE);
-    return value == null || Boolean.parseBoolean(value);
+    return parseOrderByGroupKeysRewriteMode(QueryOptionKey.ORDER_BY_GROUP_KEYS_REWRITE_MODE, mode);
+  }
+
+  /// Parses an [OrderByGroupKeysRewriteMode], case-insensitively, naming the query option or broker config `key` and
+  /// the legal values on failure.
+  public static OrderByGroupKeysRewriteMode parseOrderByGroupKeysRewriteMode(String key, String value) {
+    try {
+      return OrderByGroupKeysRewriteMode.valueOf(value.toUpperCase(Locale.ROOT));
+    } catch (IllegalArgumentException e) {
+      throw new IllegalArgumentException(String.format("Invalid value for %s: '%s'. Expected one of: %s", key, value,
+          Arrays.toString(OrderByGroupKeysRewriteMode.values())));
+    }
   }
 
   /// Returns whether ANY_VALUE(expr) is rewritten to take the data type of `expr`. Defaults to `false`.

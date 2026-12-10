@@ -97,8 +97,6 @@ public abstract class BaseBrokerRequestHandler implements BrokerRequestHandler, 
   @Nullable
   protected final String _enableNullHandling;
   @Nullable
-  protected final String _enableOrderByGroupKeysRewrite;
-  @Nullable
   protected final String _regexDictSizeThreshold;
   protected final boolean _enableQueryCancellation;
   @Nullable
@@ -143,8 +141,6 @@ public abstract class BaseBrokerRequestHandler implements BrokerRequestHandler, 
         Broker.DEFAULT_BROKER_ENABLE_QUERY_FINGERPRINTING);
     updateQueryFingerprinting(_queryFingerprintingBrokerDefault);
     _enableNullHandling = config.getProperty(Broker.CONFIG_OF_BROKER_QUERY_ENABLE_NULL_HANDLING);
-    _enableOrderByGroupKeysRewrite =
-        config.getProperty(Broker.CONFIG_OF_BROKER_QUERY_ENABLE_ORDER_BY_GROUP_KEYS_REWRITE);
     _regexDictSizeThreshold = config.getProperty(Broker.CONFIG_OF_BROKER_QUERY_REGEX_DICT_SIZE_THRESHOLD);
     _enableQueryCancellation = config.getProperty(Broker.CONFIG_OF_BROKER_ENABLE_QUERY_CANCELLATION,
         Broker.DEFAULT_BROKER_ENABLE_QUERY_CANCELLATION);
@@ -261,12 +257,6 @@ public abstract class BaseBrokerRequestHandler implements BrokerRequestHandler, 
     // Add null handling option from broker config only if there is no override in the query
     if (_enableNullHandling != null) {
       sqlNodeAndOptions.getOptions().putIfAbsent(QueryOptionKey.ENABLE_NULL_HANDLING, _enableNullHandling);
-    }
-
-    // Add order-by-group-keys rewrite option from broker config only if there is no override in the query
-    if (_enableOrderByGroupKeysRewrite != null) {
-      sqlNodeAndOptions.getOptions()
-          .putIfAbsent(QueryOptionKey.ENABLE_ORDER_BY_GROUP_KEYS_REWRITE, _enableOrderByGroupKeysRewrite);
     }
 
     // Add auto rewrite aggregation type option from broker config only if there is no override in the query

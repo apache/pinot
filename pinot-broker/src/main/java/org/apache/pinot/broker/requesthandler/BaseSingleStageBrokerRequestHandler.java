@@ -141,6 +141,7 @@ import org.apache.pinot.spi.trace.QueryFingerprint;
 import org.apache.pinot.spi.trace.RequestContext;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.CommonConstants.Broker;
+import org.apache.pinot.spi.utils.CommonConstants.Broker.OrderByGroupKeysRewriteMode;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 import org.apache.pinot.spi.utils.DataSizeUtils;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
@@ -184,6 +185,8 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
   protected final int _defaultHllLog2m;
   protected final boolean _enableQueryLimitOverride;
   protected final boolean _enableDistinctCountBitmapOverride;
+  /// The mode of a query that does not set [QueryOptionKey#ORDER_BY_GROUP_KEYS_REWRITE_MODE].
+  protected final OrderByGroupKeysRewriteMode _orderByGroupKeysRewriteMode;
   protected final int _queryResponseLimit;
   // maps broker-generated query id with the servers that are running the query
   protected final Map<Long, QueryServers> _serversById;
@@ -224,6 +227,10 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     _enableQueryLimitOverride = _config.getProperty(Broker.CONFIG_OF_ENABLE_QUERY_LIMIT_OVERRIDE, false);
     _enableDistinctCountBitmapOverride =
         _config.getProperty(CommonConstants.Helix.ENABLE_DISTINCT_COUNT_BITMAP_OVERRIDE_KEY, false);
+    _orderByGroupKeysRewriteMode = QueryOptionsUtils.parseOrderByGroupKeysRewriteMode(
+        Broker.CONFIG_OF_BROKER_QUERY_ORDER_BY_GROUP_KEYS_REWRITE_MODE,
+        _config.getProperty(Broker.CONFIG_OF_BROKER_QUERY_ORDER_BY_GROUP_KEYS_REWRITE_MODE,
+            Broker.DEFAULT_BROKER_QUERY_ORDER_BY_GROUP_KEYS_REWRITE_MODE.name()));
     _queryResponseLimit =
         config.getProperty(Broker.CONFIG_OF_BROKER_QUERY_RESPONSE_LIMIT, Broker.DEFAULT_BROKER_QUERY_RESPONSE_LIMIT);
     if (isQueryCancellationEnabled()) {
@@ -1401,12 +1408,20 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     if (_enableDistinctCountBitmapOverride) {
       handleDistinctCountBitmapOverride(serverPinotQuery);
     }
-    // Order a GROUP BY on all its group keys, unless the query option turns it off, so that every server and the
-    // reduce, which reads this query, keep the same groups. The materialized view rewrite runs later and sees the
-    // ordering as if the user wrote it.
-    if (QueryOptionsUtils.isOrderByGroupKeysRewriteEnabled(serverPinotQuery.getQueryOptions())) {
-      ORDER_BY_GROUP_KEYS_REWRITER.rewrite(serverPinotQuery);
+    // Order a GROUP BY on all its group keys as its mode allows, the query's or else the broker's, so that every
+    // server and the reduce, which reads this query, keep the same groups. Only this rewrite reads the mode, and
+    // both a query and its IN_SUBQUERY subqueries come through here. The materialized view rewrite runs later and
+    // sees the ordering as if the user wrote it.
+    OrderByGroupKeysRewriteMode orderByGroupKeysRewriteMode;
+    try {
+      orderByGroupKeysRewriteMode =
+          QueryOptionsUtils.getOrderByGroupKeysRewriteMode(serverPinotQuery.getQueryOptions());
+    } catch (IllegalArgumentException e) {
+      requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
+      return new CompileResult(new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION, e.getMessage()));
     }
+    ORDER_BY_GROUP_KEYS_REWRITER.rewrite(serverPinotQuery,
+        orderByGroupKeysRewriteMode != null ? orderByGroupKeysRewriteMode : _orderByGroupKeysRewriteMode);
 
     Schema schema = _tableCache.getSchema(rawTableName);
     _queryOptimizer.optimize(serverPinotQuery, schema);
@@ -1884,12 +1899,6 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       if (_enableNullHandling != null) {
         sqlNodeAndOptions.getOptions()
             .putIfAbsent(Broker.Request.QueryOptionKey.ENABLE_NULL_HANDLING, _enableNullHandling);
-      }
-
-      // Add order-by-group-keys rewrite option from broker config only if there is no override in the query
-      if (_enableOrderByGroupKeysRewrite != null) {
-        sqlNodeAndOptions.getOptions()
-            .putIfAbsent(QueryOptionKey.ENABLE_ORDER_BY_GROUP_KEYS_REWRITE, _enableOrderByGroupKeysRewrite);
       }
 
       // Add auto rewrite aggregation type option from broker config only if there is no override in the query

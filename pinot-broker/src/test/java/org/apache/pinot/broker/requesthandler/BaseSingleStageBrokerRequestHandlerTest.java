@@ -1151,8 +1151,9 @@ public class BaseSingleStageBrokerRequestHandlerTest {
 
   /// A GROUP BY without ORDER BY is ordered on its group keys before the materialized view rewrite, which sees the
   /// ordering as if the user had written it, and goes to the servers that way; the reduce reads the same query. The
-  /// rewrite reads the options of the query. A written ORDER BY gets the group keys it does not order on appended, and
-  /// the servers keep only `LIMIT` groups of it only when it then orders on the group keys alone, without HAVING.
+  /// rewrite reads the options of the query. By default (`AUTO`) a written ORDER BY on some of the group keys gets the
+  /// others appended, and the servers then keep only `LIMIT` groups; one on an aggregate, or with HAVING, goes as
+  /// written. `ON` completes those too, and the servers still keep more than `LIMIT` groups of them.
   @Test
   public void testGroupByIsOrderedOnItsGroupKeys()
       throws Exception {
@@ -1223,21 +1224,31 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     assertEquals(querySeenByMaterializedViewRewrite.get().getOrderByList(), orderByKeys);
     assertEquals(serverRequest.get().getPinotQuery().getOrderByList(), orderByKeys);
 
-    // A written ORDER BY keeps its terms, and the group key it does not order on follows them
-    response = (BrokerResponseNative) handler.handleRequest(
-        "SELECT ts, SUM(revenue) FROM baseTable GROUP BY ts ORDER BY SUM(revenue) DESC LIMIT 100");
+    // Ordered on an aggregate, the query goes as written by default
+    String onAggregate = "SELECT ts, SUM(revenue) FROM baseTable GROUP BY ts ORDER BY SUM(revenue) DESC LIMIT 100";
+    response = (BrokerResponseNative) handler.handleRequest(onAggregate);
+    assertTrue(response.getExceptions().isEmpty(), response.getExceptions().toString());
+    assertEquals(serverRequest.get().getPinotQuery().getOrderByList(),
+        CalciteSqlParser.compileToPinotQuery(onAggregate).getOrderByList());
+    // ON keeps its terms, and the group key it does not order on follows them; ordered on an aggregate, the servers
+    // still keep more than LIMIT groups
+    response = (BrokerResponseNative) handler.handleRequest("SET orderByGroupKeysRewriteMode = 'ON'; " + onAggregate);
     assertTrue(response.getExceptions().isEmpty(), response.getExceptions().toString());
     List<Expression> completedOrderBy = CalciteSqlParser.compileToPinotQuery(
         "SELECT ts, SUM(revenue) FROM baseTable GROUP BY ts ORDER BY SUM(revenue) DESC, ts LIMIT 100").getOrderByList();
     assertEquals(querySeenByMaterializedViewRewrite.get().getOrderByList(), completedOrderBy);
     assertEquals(serverRequest.get().getPinotQuery().getOrderByList(), completedOrderBy);
-    // Ordered on an aggregate, the servers still keep more than LIMIT groups
     assertTrue(QueryContextConverterUtils.getQueryContext(serverRequest.get().getPinotQuery()).isUnsafeTrim());
 
-    // With HAVING too, though the completed order is on the group keys alone
-    response = (BrokerResponseNative) handler.handleRequest(
-        "SELECT ts, revenue, COUNT(*) FROM baseTable GROUP BY ts, revenue HAVING COUNT(*) > 1 ORDER BY revenue DESC "
-            + "LIMIT 100");
+    // With HAVING, ordered on some of the group keys: as written by default; ON completes the order on the group keys
+    // alone, and with HAVING the servers still keep more than LIMIT groups
+    String withHaving = "SELECT ts, revenue, COUNT(*) FROM baseTable GROUP BY ts, revenue HAVING COUNT(*) > 1 "
+        + "ORDER BY revenue DESC LIMIT 100";
+    response = (BrokerResponseNative) handler.handleRequest(withHaving);
+    assertTrue(response.getExceptions().isEmpty(), response.getExceptions().toString());
+    assertEquals(serverRequest.get().getPinotQuery().getOrderByList(),
+        CalciteSqlParser.compileToPinotQuery(withHaving).getOrderByList());
+    response = (BrokerResponseNative) handler.handleRequest("SET orderByGroupKeysRewriteMode = 'ON'; " + withHaving);
     assertTrue(response.getExceptions().isEmpty(), response.getExceptions().toString());
     assertEquals(serverRequest.get().getPinotQuery().getOrderByList(), CalciteSqlParser.compileToPinotQuery(
         "SELECT ts, revenue, COUNT(*) FROM baseTable GROUP BY ts, revenue ORDER BY revenue DESC, ts LIMIT 100")
@@ -1257,10 +1268,11 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     assertEquals(serverRequest.get().getPinotQuery().getOrderByListSize(), 0);
   }
 
-  /// The query option turns the whole rewrite off, completing a written ORDER BY included, and the broker config sets
-  /// its default, for a subquery too; the query option overrides the broker config.
+  /// The query option picks the mode, in any case, and the broker config sets its default, for a subquery too; the
+  /// query option overrides the broker config. A value that is not a mode is rejected: with the query in the query
+  /// option, and when the broker starts in the broker config.
   @Test
-  public void testOrderByGroupKeysRewriteSwitch()
+  public void testOrderByGroupKeysRewriteMode()
       throws Exception {
     String tableName = "baseTable_OFFLINE";
     TableCache tableCache = mock(TableCache.class);
@@ -1294,20 +1306,26 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     String withSubquery =
         "SELECT COUNT(*) FROM baseTable WHERE IN_SUBQUERY(ts, 'SELECT ID_SET(ts) FROM baseTable GROUP BY revenue') = 1";
 
-    // Off in the query: no ORDER BY is added, and a written one is not completed
+    // OFF in the query: no ORDER BY is added, and a written one is not completed
     assertEquals(firstServerQuery(handler, serverRequests,
-        "SET enableOrderByGroupKeysRewrite = false; " + noOrderBy).getOrderByListSize(), 0);
+        "SET orderByGroupKeysRewriteMode = 'OFF'; " + noOrderBy).getOrderByListSize(), 0);
     PinotQuery asWritten =
-        firstServerQuery(handler, serverRequests, "SET enableOrderByGroupKeysRewrite = false; " + someKeys);
+        firstServerQuery(handler, serverRequests, "SET orderByGroupKeysRewriteMode = 'off'; " + someKeys);
     assertEquals(asWritten.getOrderByList(), CalciteSqlParser.compileToPinotQuery(someKeys).getOrderByList());
     assertTrue(QueryContextConverterUtils.getQueryContext(asWritten).isUnsafeTrim());
-    // On by default, for a subquery too
+    // AUTO by default, for a subquery too
     assertEquals(firstServerQuery(handler, serverRequests, withSubquery).getOrderByList(),
         CalciteSqlParser.compileToPinotQuery("SELECT ID_SET(ts) FROM baseTable GROUP BY revenue ORDER BY revenue")
             .getOrderByList());
+    // A value that is not a mode fails the query before it reaches a server
+    serverRequests.clear();
+    assertSingleException(
+        (BrokerResponseNative) handler.handleRequest("SET orderByGroupKeysRewriteMode = 'true'; " + noOrderBy),
+        QueryErrorCode.QUERY_VALIDATION, "Invalid value for orderByGroupKeysRewriteMode: 'true'");
+    assertTrue(serverRequests.isEmpty());
 
-    // Off in the broker config, for a subquery too, and back on in the query
-    config = new PinotConfiguration(Map.of(Broker.CONFIG_OF_BROKER_QUERY_ENABLE_ORDER_BY_GROUP_KEYS_REWRITE, "false"));
+    // OFF in the broker config, for a subquery too, and back to AUTO in the query
+    config = new PinotConfiguration(Map.of(Broker.CONFIG_OF_BROKER_QUERY_ORDER_BY_GROUP_KEYS_REWRITE_MODE, "off"));
     handler = newServerRequestCapturingHandler(config, routingManager, new AllowAllAccessControlFactory(),
         queryQuotaManager, tableCache, serverRequests::add);
     assertEquals(firstServerQuery(handler, serverRequests, noOrderBy).getOrderByListSize(), 0);
@@ -1315,7 +1333,16 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     List<Expression> orderedOnTs = CalciteSqlParser.compileToPinotQuery(
         "SELECT ts, SUM(revenue) FROM baseTable GROUP BY ts ORDER BY ts LIMIT 100").getOrderByList();
     assertEquals(firstServerQuery(handler, serverRequests,
-        "SET enableOrderByGroupKeysRewrite = true; " + noOrderBy).getOrderByList(), orderedOnTs);
+        "SET orderByGroupKeysRewriteMode = 'AUTO'; " + noOrderBy).getOrderByList(), orderedOnTs);
+
+    // A broker config that is not a mode stops the broker from starting
+    PinotConfiguration notAMode =
+        new PinotConfiguration(Map.of(Broker.CONFIG_OF_BROKER_QUERY_ORDER_BY_GROUP_KEYS_REWRITE_MODE, "true"));
+    IllegalArgumentException e = Assert.expectThrows(IllegalArgumentException.class,
+        () -> newServerRequestCapturingHandler(notAMode, routingManager, new AllowAllAccessControlFactory(),
+            queryQuotaManager, tableCache, serverRequests::add));
+    assertEquals(e.getMessage(), "Invalid value for pinot.broker.query.order.by.group.keys.rewrite.mode: 'true'. "
+        + "Expected one of: [ON, OFF, AUTO]");
   }
 
   /// Sends the query and returns the first query the broker sent to the servers for it, its subquery if it has one.
