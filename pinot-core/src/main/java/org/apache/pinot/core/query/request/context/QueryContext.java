@@ -180,7 +180,7 @@ public class QueryContext implements QueryScopedCache {
   /// Largest dictionary on which a filter expression is evaluated once per dictionary value; 0 turns it off
   private int _expressionDictSizeThreshold = Server.DEFAULT_EXPRESSION_DICT_SIZE_THRESHOLD;
   /// How a filter expression on one dictionary-encoded column is evaluated
-  private ExpressionDictFilterMode _expressionDictFilterMode = ExpressionDictFilterMode.AUTO;
+  private ExpressionDictFilterMode _expressionDictFilterMode = Server.DEFAULT_EXPRESSION_DICT_FILTER_MODE;
   // Guards the one-time warning in isSortedSelectionMergeEnabled() so that an unresolved AUTO does not log once per
   // segment/combine call for the same query.
   private volatile boolean _unresolvedSortedSelectionMergeModeWarned;

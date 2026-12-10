@@ -29,6 +29,7 @@ import java.util.function.LongPredicate;
 import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.tuple.Pair;
+import org.apache.pinot.common.request.context.FilterContext;
 import org.apache.pinot.common.request.context.predicate.Predicate;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
 import org.apache.pinot.core.operator.dociditerators.ScanBasedDocIdIterator;
@@ -45,6 +46,7 @@ import org.apache.pinot.core.operator.filter.predicate.DictionaryExpressionPredi
 import org.apache.pinot.core.operator.filter.predicate.PredicateEvaluator;
 import org.apache.pinot.core.plan.FilterPlanNode;
 import org.apache.pinot.core.query.request.context.QueryContext;
+import org.apache.pinot.core.query.request.context.QueryContext.SegmentRowFilter;
 import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
@@ -130,7 +132,7 @@ public class DictionaryExpressionFilterQueriesTest extends BaseQueriesTest {
   private static final TableConfig TABLE_CONFIG = new TableConfigBuilder(TableType.OFFLINE)
       .setTableName(RAW_TABLE_NAME)
       .setInvertedIndexColumns(List.of(BITSET, CODE, TS, MV_ID))
-      .setRangeIndexColumns(List.of(BITSET_RANGE))
+      .setRangeIndexColumns(List.of(BITSET_RANGE, RAW_LONG))
       .setSortedColumn(SORTED_INT)
       .setNoDictionaryColumns(List.of(RAW_LONG))
       .build();
@@ -452,7 +454,11 @@ public class DictionaryExpressionFilterQueriesTest extends BaseQueriesTest {
         // A scan gives no cheap count, so it does not bound the candidates
         {"OTHER = 3", ExpressionDictFilterMode.AUTO, true},
         // 4 rows on the inverted index of a multi-value column: the count needs the union, so it does not bound
-        {"MV_ID IN (5, 6, 7)", ExpressionDictFilterMode.AUTO, true}
+        {"MV_ID IN (5, 6, 7)", ExpressionDictFilterMode.AUTO, true},
+        // 10 and 10,000 rows on the exact range index of a raw column
+        {"RAW_LONG BETWEEN 100 AND 109", ExpressionDictFilterMode.AUTO, false},
+        {"RAW_LONG BETWEEN 100 AND 109", ExpressionDictFilterMode.INVERTED, true},
+        {"RAW_LONG BETWEEN 0 AND 9999", ExpressionDictFilterMode.AUTO, true}
     };
   }
 
@@ -475,6 +481,21 @@ public class DictionaryExpressionFilterQueriesTest extends BaseQueriesTest {
     QueryContext queryContext = newQueryContext("BITAND(BITSET, 33) = 0");
     queryContext.setRowFilter(
         QueryContextConverterUtils.getQueryContext("SELECT * FROM testTable WHERE SORTED_INT >= 100").getFilter());
+    FilterPlanNode filterPlanNode = new FilterPlanNode(new SegmentContext(_segment), queryContext);
+    filterPlanNode.run();
+    for (Pair<Predicate, PredicateEvaluator> pair : filterPlanNode.getPredicateEvaluators()) {
+      assertFalse(pair.getRight() instanceof DictIdSetPredicateEvaluator, "Predicate: " + pair.getLeft());
+    }
+  }
+
+  /// The per-segment policy of a logical table also keeps the per-row path, although the query has no shared policy.
+  @Test
+  public void testLogicalTableRowLevelSecurityKeepsPerRowPath() {
+    QueryContext queryContext = newQueryContext("BITAND(BITSET, 33) = 0");
+    FilterContext rowFilter =
+        QueryContextConverterUtils.getQueryContext("SELECT * FROM testTable WHERE SORTED_INT >= 100").getFilter();
+    queryContext.setSegmentRowFilters(Map.of(_segment, new SegmentRowFilter(rowFilter, SCHEMA)));
+    assertNull(queryContext.getRowFilter());
     FilterPlanNode filterPlanNode = new FilterPlanNode(new SegmentContext(_segment), queryContext);
     filterPlanNode.run();
     for (Pair<Predicate, PredicateEvaluator> pair : filterPlanNode.getPredicateEvaluators()) {

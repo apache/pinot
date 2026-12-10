@@ -60,6 +60,7 @@ import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.exception.EarlyTerminationException;
 import org.apache.pinot.spi.exception.QueryCancelledException;
 import org.apache.pinot.spi.exception.TerminationException;
+import org.apache.pinot.spi.query.QueryThreadContext;
 import org.roaringbitmap.RoaringBitmap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -241,6 +242,7 @@ public class DictionaryExpressionPredicateEvaluatorFactory {
     BitSet matchingDictIds = new BitSet(numDictIds);
     DataType storedType = transformFunction.getResultMetadata().getDataType().getStoredType();
     for (int startDictId = 0; startDictId < numDictIds; startDictId += BLOCK_SIZE) {
+      QueryThreadContext.checkTerminationAndSampleUsage("DictionaryExpressionPredicateEvaluatorFactory");
       int length = Math.min(BLOCK_SIZE, numDictIds - startDictId);
       // A new block per range: transform functions can cache their result per block instance
       DictionaryValueBlock valueBlock =
