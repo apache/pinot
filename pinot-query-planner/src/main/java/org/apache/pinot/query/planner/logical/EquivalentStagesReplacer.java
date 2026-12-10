@@ -22,11 +22,14 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import org.apache.pinot.calcite.rel.hint.PinotHintOptions;
 import org.apache.pinot.query.planner.plannode.MailboxReceiveNode;
 import org.apache.pinot.query.planner.plannode.MailboxSendNode;
 import org.apache.pinot.query.planner.plannode.PlanNode;
 import org.apache.pinot.query.planner.plannode.PlanNodeVisitor;
+import org.apache.pinot.query.planner.plannode.TableScanNode;
 
 
 /// EquivalentStageReplacer is used to replace equivalent stages in the query plan.
@@ -37,6 +40,11 @@ import org.apache.pinot.query.planner.plannode.PlanNodeVisitor;
 /// For each [MailboxReceiveNode] in the plan, if the sender is not the leader of the group,
 /// replaces the sender with the leader.
 /// The leader is also updated to include the receiver in its list of receivers.
+///
+/// A leader that scans a replicated table is never given a second receiver. Such a stage has no worker assignment of
+/// its own: the worker manager copies it from the stage that receives its rows and pairs the workers one to one. With
+/// two receivers, the last one decides the workers, and the other one gets duplicate or missing rows when its workers
+/// differ. The stages above it can still be shared, because the replicated stage then keeps a single receiver.
 ///
 /// When the replacement is guarded, each substitution is kept only if [SpoolDeadlockGuard] finds no risk in the
 /// resulting plan. Otherwise the substitution is undone and the original sender stays.
@@ -110,6 +118,12 @@ public class EquivalentStagesReplacer {
         visitMailboxSend(sender, equivalenceGroups);
         return null;
       }
+      if (scansReplicatedTable(leader)) {
+        _substitutions.add(new SpoolSubstitution(node.getStageId(), sender.getStageId(), leader.getStageId(),
+            SpoolSubstitution.Outcome.REJECTED_REPLICATED_LEAF, null));
+        visitMailboxSend(sender, equivalenceGroups);
+        return null;
+      }
       node.setSender(leader);
       leader.addReceiver(node);
       if (_guarded) {
@@ -129,6 +143,35 @@ public class EquivalentStagesReplacer {
       _substitutions.add(new SpoolSubstitution(node.getStageId(), sender.getStageId(), leader.getStageId(),
           SpoolSubstitution.Outcome.APPLIED, null));
       return null;
+    }
+
+    /// Returns true if the stage whose root is `stageRoot` scans a table hinted with
+    /// `tableOptions(is_replicated='true')`. The walk stops at the receives of the stage.
+    private static boolean scansReplicatedTable(PlanNode stageRoot) {
+      for (PlanNode input : stageRoot.getInputs()) {
+        if (subtreeScansReplicatedTable(input)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    /// Returns true if `node` or one of its inputs in the same stage scans a replicated table.
+    private static boolean subtreeScansReplicatedTable(PlanNode node) {
+      if (node instanceof MailboxReceiveNode) {
+        return false;
+      }
+      if (node instanceof TableScanNode) {
+        Map<String, String> tableOptions =
+            node.getNodeHint().getHintOptions().get(PinotHintOptions.TABLE_HINT_OPTIONS);
+        return tableOptions != null && PinotHintOptions.TableHintOptions.isReplicated(tableOptions);
+      }
+      for (PlanNode input : node.getInputs()) {
+        if (subtreeScansReplicatedTable(input)) {
+          return true;
+        }
+      }
+      return false;
     }
   }
 }
