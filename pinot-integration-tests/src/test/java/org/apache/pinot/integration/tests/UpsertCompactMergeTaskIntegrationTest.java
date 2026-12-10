@@ -381,9 +381,8 @@ public class UpsertCompactMergeTaskIntegrationTest extends BaseClusterIntegratio
   /// Verifies that the merge kept exactly the latest row per player, with every column.
   private void verifyDataIntegrityAfterMerge()
       throws Exception {
-    // Queries see the table while the merged segments replace the originals: check right after the task, and again
-    // once every server serves the new assignment
-    assertRows(UpsertDedupTestFixtures.gameScoresRowsQuery(SCHEMA_NAME), UpsertDedupTestFixtures.GAME_SCORES_WINNERS);
+    // Task completion does not wait for servers to load the merged segments. With consistencyMode=NONE, queries
+    // can miss rows while their valid doc IDs move between segments, so verify the rows after loading has settled.
     waitForClusterStateSettled(REALTIME_TABLE_NAME, 600_000L);
     assertRows(UpsertDedupTestFixtures.gameScoresRowsQuery(SCHEMA_NAME), UpsertDedupTestFixtures.GAME_SCORES_WINNERS);
   }
