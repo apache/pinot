@@ -34,14 +34,6 @@ on:
   pull_request:
     branches:
       - master
-    paths-ignore:
-      - "contrib/**"
-      - "docs/**"
-      - "docker/**"
-      - "kubernetes/**"
-      - "licenses/**"
-      - "licenses-binary/**"
-      - "**.md"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -53,14 +45,29 @@ jobs:
     runs-on: ubuntu-latest
     name: Pinot Linter Test Set
     steps:
-      - uses: actions/checkout@v7.0.1
+      - &checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 2
+      # Required checks must report even on excluded paths. Compare the tested PR merge to its base parent.
+      - &check_paths
+        name: Check paths for unit CI
+        id: changes
+        if: github.event_name == 'pull_request'
+        run: |
+          if git diff --quiet --no-renames HEAD^1 HEAD -- . \
+              ':!contrib/**' ':!docs/**' ':!docker/**' ':!kubernetes/**' ':!licenses/**' ':!licenses-binary/**' ':!*.md'; then
+            echo 'skip_maven=true' >> "$GITHUB_OUTPUT"
+          fi
       - name: Set up JDK 25
+        if: &run_maven steps.changes.outputs.skip_maven != 'true'
         uses: actions/setup-java@v6
         with:
           java-version: 25
           distribution: 'temurin'
           cache: 'maven'
       - name: Install pinot-dependency-verifier into repo
+        if: *run_maven
         timeout-minutes: 120
         run: |
           mvn clean install \
@@ -68,6 +75,7 @@ jobs:
           -am \
           -DskipTests
       - name: Linter Test
+        if: *run_maven
         env:
           DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
           MAVEN_OPTS: >
@@ -101,13 +109,11 @@ jobs:
           - testset: 3
             legacy_testset: 1
     name: Pinot Unit Shard ${{ matrix.testset }} (${{matrix.distribution}}-${{matrix.java}})
-    outputs:
-      testset_1: ${{ steps.completed.outputs.testset_1 }}
-      testset_2: ${{ steps.completed.outputs.testset_2 }}
-      testset_3: ${{ steps.completed.outputs.testset_3 }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - *checkout
+      - *check_paths
       - name: Set up JDK ${{ matrix.java }}-${{ matrix.distribution }}
+        if: *run_maven
         uses: actions/setup-java@v6
         with:
           java-version: ${{ matrix.java }}
@@ -115,6 +121,7 @@ jobs:
           cache: 'maven'
       # Step that does that actual cache save and restore
       - uses: actions/cache@v6
+        if: *run_maven
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 10
         with:
@@ -123,6 +130,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-maven-
       - name: Build Project
+        if: *run_maven
         env:
           RUN_INTEGRATION_TESTS: false
           RUN_TEST_SET: ${{ matrix.testset }}
@@ -148,7 +156,7 @@ jobs:
         run: |
           .github/workflows/scripts/pr-tests/.pinot_tests_build.sh
       - name: Unit Test
-        id: run-tests
+        if: *run_maven
         env:
           RUN_INTEGRATION_TESTS: false
           RUN_TEST_SET: ${{ matrix.testset }}
@@ -173,14 +181,8 @@ jobs:
         timeout-minutes: 120
         run: |
           .github/workflows/scripts/pr-tests/.pinot_tests_unit.sh
-      - name: Record shard completion
-        id: completed
-        if: ${{ success() && steps.run-tests.outcome == 'success' }}
-        env:
-          TEST_SET: ${{ matrix.testset }}
-        run: |
-          echo "testset_${TEST_SET}=${GITHUB_SHA}:${GITHUB_RUN_ID}:${GITHUB_RUN_ATTEMPT}:${TEST_SET}" >> "$GITHUB_OUTPUT"
       - name: Upload coverage to Codecov
+        if: *run_maven
         uses: codecov/codecov-action@v7
         continue-on-error: true
         timeout-minutes: 5
@@ -205,47 +207,3 @@ jobs:
             **/target/surefire-reports/
             **/target/site/surefire-report.html
           retention-days: 30
-
-  unit-test:
-    # Retain both legacy required check names; each requires every actual unit worker.
-    if: ${{ always() && github.repository == 'apache/pinot' }}
-    needs: unit-test-shards
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        testset: [ 1, 2 ]
-        java: [ 25 ]
-        distribution: [ "temurin" ]
-    name: Pinot Unit Test Set ${{ matrix.testset }} (${{matrix.distribution}}-${{matrix.java}})
-    steps:
-      - name: Require all unit workers
-        env:
-          SHARD_RESULT: ${{ needs.unit-test-shards.result }}
-          SET_1: ${{ needs.unit-test-shards.outputs.testset_1 }}
-          SET_2: ${{ needs.unit-test-shards.outputs.testset_2 }}
-          SET_3: ${{ needs.unit-test-shards.outputs.testset_3 }}
-        run: |
-          if [ "$SHARD_RESULT" != success ]; then
-            echo "Required unit worker result: $SHARD_RESULT"
-            exit 1
-          fi
-          for shard in 1 2 3; do
-            output="SET_${shard}"
-            IFS=: read -r sha run attempt recorded_shard extra <<< "${!output}"
-            if [ "$sha" != "$GITHUB_SHA" ] || [ "$run" != "$GITHUB_RUN_ID" ] \
-                || [ "$recorded_shard" != "$shard" ] || [ -n "$extra" ] \
-                || [ "${!output}" != "${sha}:${run}:${attempt}:${recorded_shard}" ]; then
-              echo "Unit worker $shard did not record successful completion for this run"
-              exit 1
-            fi
-            case "$attempt" in
-              ''|0*|*[!0-9]*) echo "Invalid completion attempt for unit worker $shard"; exit 1 ;;
-            esac
-            # A failed-jobs rerun retains successful workers from earlier attempts of this same run.
-            if [ "${#attempt}" -gt "${#GITHUB_RUN_ATTEMPT}" ] \
-                || [ "$attempt" -gt "$GITHUB_RUN_ATTEMPT" ]; then
-              echo "Invalid completion attempt for unit worker $shard"
-              exit 1
-            fi
-          done
