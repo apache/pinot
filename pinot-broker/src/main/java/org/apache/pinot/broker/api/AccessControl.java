@@ -21,8 +21,11 @@ package org.apache.pinot.broker.api;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import javax.ws.rs.core.HttpHeaders;
 import org.apache.pinot.common.request.BrokerRequest;
+import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.FineGrainedAccessControl;
+import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.spi.annotations.InterfaceAudience;
 import org.apache.pinot.spi.annotations.InterfaceStability;
 import org.apache.pinot.spi.auth.AuthorizationResult;
@@ -124,6 +127,13 @@ public interface AccessControl extends FineGrainedAccessControl {
   /// Authorizes the exact physical sources selected by a broker on behalf of the caller.
   default TableAuthorizationResult authorizePhysicalTables(RequesterIdentity requesterIdentity, Set<String> tables) {
     return authorize(requesterIdentity, tables);
+  }
+
+  /// Authorizes access to the routing information for the table selected by a SQL debug request.
+  /// Existing providers can continue to handle this action through the fine-grained check.
+  default boolean hasAccessToSqlRouting(RequesterIdentity requesterIdentity, HttpHeaders httpHeaders,
+      String tableName) {
+    return hasAccess(httpHeaders, TargetType.TABLE, tableName, Actions.Table.GET_ROUTING_TABLE);
   }
 
   /// Returns whether a row-level filter applies to the physical OFFLINE target of an authorized `LOOKUP`.

@@ -30,6 +30,7 @@ import java.util.Set;
 import java.util.function.BiPredicate;
 import java.util.stream.Collectors;
 import javax.ws.rs.NotAuthorizedException;
+import javax.ws.rs.core.HttpHeaders;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pinot.broker.api.AccessControl;
 import org.apache.pinot.common.auth.BasicAuthTokenUtils;
@@ -132,6 +133,12 @@ public class BasicAuthAccessControlFactory extends AccessControlFactory {
     @Override
     public TableAuthorizationResult authorizePhysicalTables(RequesterIdentity requesterIdentity, Set<String> tables) {
       return authorizeTables(requesterIdentity, tables, BasicAuthPrincipal::hasPhysicalTable);
+    }
+
+    @Override
+    public boolean hasAccessToSqlRouting(RequesterIdentity requesterIdentity, HttpHeaders httpHeaders,
+        String tableName) {
+      return authorizePhysicalTables(requesterIdentity, Set.of(tableName)).hasAccess();
     }
 
     private TableAuthorizationResult authorizeTables(RequesterIdentity requesterIdentity, Set<String> tables,

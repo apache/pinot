@@ -24,6 +24,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.BiPredicate;
 import javax.ws.rs.NotAuthorizedException;
+import javax.ws.rs.core.HttpHeaders;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.helix.store.zk.ZkHelixPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
@@ -99,6 +100,12 @@ public class ZkBasicAuthAccessControlFactory extends AccessControlFactory {
     @Override
     public TableAuthorizationResult authorizePhysicalTables(RequesterIdentity requesterIdentity, Set<String> tables) {
       return authorizeTables(requesterIdentity, tables, BasicAuthPrincipal::hasPhysicalTable);
+    }
+
+    @Override
+    public boolean hasAccessToSqlRouting(RequesterIdentity requesterIdentity, HttpHeaders httpHeaders,
+        String tableName) {
+      return authorizePhysicalTables(requesterIdentity, Set.of(tableName)).hasAccess();
     }
 
     private TableAuthorizationResult authorizeTables(RequesterIdentity requesterIdentity, Set<String> tables,
