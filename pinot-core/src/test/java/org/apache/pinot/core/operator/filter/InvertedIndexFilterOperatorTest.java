@@ -19,8 +19,10 @@
 package org.apache.pinot.core.operator.filter;
 
 import javax.annotation.Nullable;
+import org.apache.pinot.core.operator.dociditerators.BitmapBasedDocIdIterator;
 import org.apache.pinot.core.operator.filter.predicate.PredicateEvaluator;
 import org.apache.pinot.core.query.request.context.QueryContext;
+import org.apache.pinot.segment.local.realtime.impl.invertedindex.RealtimeInvertedIndex;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.datasource.DataSourceMetadata;
 import org.apache.pinot.segment.spi.index.reader.InvertedIndexReader;
@@ -29,18 +31,41 @@ import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 import org.roaringbitmap.buffer.MutableRoaringBitmap;
 import org.testng.annotations.Test;
 
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 
 
-/// Targeted tests for [InvertedIndexFilterOperator#getNumMatchingDocs()]. The two-valued tests cover every
-/// distinct code branch (SV loop, MV switch arms {0, 2, default}, and exclusive arithmetic); the null handling ones
-/// check that null rows are left out of the count and the bitmaps.
+/// Tests for realtime bitmap snapshots, matching-document counts, and null handling in
+/// [InvertedIndexFilterOperator].
 public class InvertedIndexFilterOperatorTest {
   private static final int NUM_DOCS = 1000;
+
+  @Test
+  public void testRealtimeFilterTrimsOwnedSnapshotInPlace() {
+    MutableRoaringBitmap[] snapshot = new MutableRoaringBitmap[1];
+    try (RealtimeInvertedIndex reader = new RealtimeInvertedIndex() {
+      @Override
+      public MutableRoaringBitmap getDocIds(int dictId) {
+        MutableRoaringBitmap docIds = super.getDocIds(dictId);
+        snapshot[0] = docIds;
+        return docIds;
+      }
+    }) {
+      reader.add(0, 1);
+      reader.add(0, NUM_DOCS);
+      InvertedIndexFilterOperator operator = newOperator(true, false, new int[]{0}, reader, null);
+      BitmapBasedDocIdIterator iterator = (BitmapBasedDocIdIterator) operator.getNextBlockWithoutNullHandling()
+          .iterator();
+      assertSame(iterator.getDocIds(), snapshot[0]);
+      assertEquals(iterator.getDocIds().toArray(), new int[]{1});
+      assertEquals(reader.getDocIds(0).toArray(), new int[]{1, NUM_DOCS});
+    }
+  }
 
   // SV path: union cardinality equals sum of per-bitmap cardinalities under the disjoint invariant
   @Test
@@ -153,20 +178,24 @@ public class InvertedIndexFilterOperatorTest {
   @SuppressWarnings({"unchecked", "rawtypes"})
   private static InvertedIndexFilterOperator newOperator(boolean singleValue, boolean exclusive, int[] dictIds,
       ImmutableRoaringBitmap[] perDictIdBitmaps, @Nullable ImmutableRoaringBitmap nullBitmap) {
+    InvertedIndexReader reader = mock(InvertedIndexReader.class);
+    for (int i = 0; i < dictIds.length; i++) {
+      when(reader.getDocIds(dictIds[i])).thenReturn(perDictIdBitmaps[i]);
+    }
+    return newOperator(singleValue, exclusive, dictIds, reader, nullBitmap);
+  }
+
+  private static InvertedIndexFilterOperator newOperator(boolean singleValue, boolean exclusive, int[] dictIds,
+      InvertedIndexReader<?> reader, @Nullable ImmutableRoaringBitmap nullBitmap) {
     QueryContext queryContext = mock(QueryContext.class);
     when(queryContext.isNullHandlingEnabled()).thenReturn(nullBitmap != null);
 
     DataSourceMetadata metadata = mock(DataSourceMetadata.class);
     when(metadata.isSingleValue()).thenReturn(singleValue);
 
-    InvertedIndexReader reader = mock(InvertedIndexReader.class);
-    for (int i = 0; i < dictIds.length; i++) {
-      when(reader.getDocIds(dictIds[i])).thenReturn(perDictIdBitmaps[i]);
-    }
-
     DataSource dataSource = mock(DataSource.class);
     when(dataSource.getDataSourceMetadata()).thenReturn(metadata);
-    when(dataSource.getInvertedIndex()).thenReturn(reader);
+    doReturn(reader).when(dataSource).getInvertedIndex();
     if (nullBitmap != null) {
       NullValueVectorReader nullValueVector = mock(NullValueVectorReader.class);
       when(nullValueVector.getNullBitmap()).thenReturn(nullBitmap);

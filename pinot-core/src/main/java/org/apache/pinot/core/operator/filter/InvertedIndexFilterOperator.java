@@ -27,8 +27,10 @@ import org.apache.pinot.core.common.Operator;
 import org.apache.pinot.core.operator.ExplainAttributeBuilder;
 import org.apache.pinot.core.operator.docidsets.BitmapDocIdSet;
 import org.apache.pinot.core.operator.docidsets.EmptyDocIdSet;
+import org.apache.pinot.core.operator.docidsets.RangelessBitmapDocIdSet;
 import org.apache.pinot.core.operator.filter.predicate.PredicateEvaluator;
 import org.apache.pinot.core.query.request.context.QueryContext;
+import org.apache.pinot.segment.local.realtime.impl.invertedindex.RealtimeInvertedIndex;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.index.reader.InvertedIndexReader;
 import org.apache.pinot.spi.trace.FilterType;
@@ -42,7 +44,7 @@ public class InvertedIndexFilterOperator extends BaseColumnFilterOperator {
   private static final String EXPLAIN_NAME = "FILTER_INVERTED_INDEX";
 
   private final PredicateEvaluator _predicateEvaluator;
-  private final InvertedIndexReader<ImmutableRoaringBitmap> _invertedIndexReader;
+  private final InvertedIndexReader<? extends ImmutableRoaringBitmap> _invertedIndexReader;
   private final boolean _exclusive;
   private final boolean _isSingleValue;
 
@@ -51,8 +53,8 @@ public class InvertedIndexFilterOperator extends BaseColumnFilterOperator {
     super(queryContext, dataSource, numDocs);
     _predicateEvaluator = predicateEvaluator;
     @SuppressWarnings("unchecked")
-    InvertedIndexReader<ImmutableRoaringBitmap> invertedIndexReader =
-        (InvertedIndexReader<ImmutableRoaringBitmap>) dataSource.getInvertedIndex();
+    InvertedIndexReader<? extends ImmutableRoaringBitmap> invertedIndexReader =
+        (InvertedIndexReader<? extends ImmutableRoaringBitmap>) dataSource.getInvertedIndex();
     _invertedIndexReader = invertedIndexReader;
     _exclusive = predicateEvaluator.isExclusive();
     _isSingleValue = dataSource.getDataSourceMetadata().isSingleValue();
@@ -66,6 +68,14 @@ public class InvertedIndexFilterOperator extends BaseColumnFilterOperator {
       return EmptyDocIdSet.unscanned();
     }
     if (numDictIds == 1) {
+      if (_invertedIndexReader instanceof RealtimeInvertedIndex realtimeIndex) {
+        // The realtime index returns a detached snapshot that this filter can modify.
+        MutableRoaringBitmap docIds = realtimeIndex.getDocIds(dictIds[0]);
+        if (_exclusive) {
+          docIds.flip(0L, _numDocs);
+        }
+        return createFromOwnedBitmap(docIds);
+      }
       ImmutableRoaringBitmap docIds = _invertedIndexReader.getDocIds(dictIds[0]);
       if (_exclusive) {
         if (docIds instanceof MutableRoaringBitmap) {
@@ -93,8 +103,15 @@ public class InvertedIndexFilterOperator extends BaseColumnFilterOperator {
         recording.setNumDocsMatchingAfterFilter(docIds.getCardinality());
         recording.setFilter(FilterType.INDEX, String.valueOf(_predicateEvaluator.getPredicateType()));
       }
-      return BitmapDocIdSet.create(docIds, _numDocs);
+      return createFromOwnedBitmap(docIds);
     }
+  }
+
+  private BlockDocIdSet createFromOwnedBitmap(MutableRoaringBitmap docIds) {
+    if (!docIds.isEmpty() && Integer.compareUnsigned(docIds.last(), _numDocs) >= 0) {
+      docIds.remove(_numDocs, 0x1_0000_0000L);
+    }
+    return RangelessBitmapDocIdSet.create(docIds);
   }
 
   @Override
