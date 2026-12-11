@@ -70,6 +70,8 @@ public final class ColumnNameResolver {
   private final Map<String, String> _displayNameMap;
   // ALIASES_ONLY only: physical names of the columns no query name resolves to
   private final Set<String> _hiddenColumns;
+  // Alias modes only, when ignoring case: the query name as written in the schema keyed by the lower-cased query name
+  private final Map<String, String> _lowerCaseQueryNameSpellings;
 
   private ColumnNameResolver(Schema schema, boolean ignoreCase) {
     _columnNameMode = schema.getColumnNameMode();
@@ -83,6 +85,7 @@ public final class ColumnNameResolver {
       _ambiguousLowerCaseQueryNames = Map.of();
       _displayNameMap = Map.of();
       _hiddenColumns = Set.of();
+      _lowerCaseQueryNameSpellings = Map.of();
       return;
     }
 
@@ -92,6 +95,7 @@ public final class ColumnNameResolver {
     Map<String, Set<String>> ambiguousLowerCaseQueryNames = new HashMap<>();
     Map<String, String> displayNameMap = new HashMap<>();
     Set<String> hiddenColumns = new HashSet<>();
+    Map<String, String> lowerCaseQueryNameSpellings = new HashMap<>();
     for (FieldSpec fieldSpec : schema.getAllFieldSpecs()) {
       String columnName = fieldSpec.getName();
       List<String> aliases = fieldSpec.getAliases();
@@ -99,6 +103,7 @@ public final class ColumnNameResolver {
       if (_columnNameMode == ColumnNameMode.NAME_AND_ALIASES || isVirtualColumn(fieldSpec)) {
         addQueryName(columnName, columnName, queryNameMap, ambiguousQueryNames, lowerCaseQueryNameMap,
             ambiguousLowerCaseQueryNames, ignoreCase);
+        lowerCaseQueryNameSpellings.putIfAbsent(columnName.toLowerCase(Locale.ROOT), columnName);
       } else if (!hasAliases) {
         hiddenColumns.add(columnName);
       }
@@ -106,6 +111,7 @@ public final class ColumnNameResolver {
         for (String alias : aliases) {
           addQueryName(alias, columnName, queryNameMap, ambiguousQueryNames, lowerCaseQueryNameMap,
               ambiguousLowerCaseQueryNames, ignoreCase);
+          lowerCaseQueryNameSpellings.putIfAbsent(alias.toLowerCase(Locale.ROOT), alias);
         }
         if (_columnNameMode == ColumnNameMode.ALIASES_ONLY) {
           displayNameMap.put(columnName, aliases.get(0));
@@ -118,6 +124,7 @@ public final class ColumnNameResolver {
     _ambiguousLowerCaseQueryNames = Collections.unmodifiableMap(ambiguousLowerCaseQueryNames);
     _displayNameMap = Collections.unmodifiableMap(displayNameMap);
     _hiddenColumns = Collections.unmodifiableSet(hiddenColumns);
+    _lowerCaseQueryNameSpellings = ignoreCase ? Collections.unmodifiableMap(lowerCaseQueryNameSpellings) : Map.of();
   }
 
   /// Built-in virtual columns are added to the cached schema without a virtual column provider, so they are also
@@ -210,6 +217,23 @@ public final class ColumnNameResolver {
       throw ambiguousColumnNameException(queryName, ambiguousColumns);
     }
     return _lowerCaseQueryNameMap.get(lowerCaseQueryName);
+  }
+
+  /// Returns the query name the given name matches, spelled as in the schema, or `null` if no column has that query
+  /// name. A name matched exactly is returned as is; a name matched ignoring case is returned in the schema's case. In
+  /// [ColumnNameMode#NAME] this is the physical column name.
+  ///
+  /// @throws BadQueryRequestException if the name matches more than one column
+  @Nullable
+  public String getQueryNameSpelling(String queryName) {
+    String physicalColumnName = resolve(queryName);
+    if (physicalColumnName == null || !_columnNameMode.usesAliases()) {
+      return physicalColumnName;
+    }
+    if (_queryNameMap.containsKey(queryName)) {
+      return queryName;
+    }
+    return _lowerCaseQueryNameSpellings.get(queryName.toLowerCase(Locale.ROOT));
   }
 
   private BadQueryRequestException ambiguousColumnNameException(String queryName, Set<String> columnNames) {

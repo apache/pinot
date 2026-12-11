@@ -58,6 +58,7 @@ import org.apache.pinot.broker.broker.AccessControlFactory;
 import org.apache.pinot.broker.querylog.QueryLogger;
 import org.apache.pinot.broker.queryquota.QueryQuotaManager;
 import org.apache.pinot.common.config.TlsConfig;
+import org.apache.pinot.common.config.provider.ColumnNameResolver;
 import org.apache.pinot.common.config.provider.TableCache;
 import org.apache.pinot.common.datatable.StatMap;
 import org.apache.pinot.common.failuredetector.FailureDetector;
@@ -482,6 +483,7 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
         QueryEnvironment.CompiledQuery compiledQuery = compileQuery(requestId, query, sqlNodeAndOptions, requestContext,
             httpHeaders, queryTimer)) {
       validatePhysicalTablesWithMultiClusterRouting(compiledQuery.getTableNames(), compiledQuery.getOptions());
+      rejectTablesResolvingAliases(compiledQuery.getTableNames());
       boolean rlsFiltersApplied = checkAuthorization(requesterIdentity, requestContext, httpHeaders, compiledQuery);
       Predicate<String> lookupRowFilterCheck = _enableRowColumnLevelAuth
           ? tableName -> _accessControlFactory.create().hasLookupTableRowFilters(requesterIdentity, tableName)
@@ -530,6 +532,26 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
     } catch (Throwable t) {
       _brokerMetrics.addMeteredGlobalValue(BrokerMeter.REQUEST_COMPILATION_EXCEPTIONS, 1);
       throw t;
+    }
+  }
+
+  /// Rejects queries on tables whose schema resolves aliases (see [org.apache.pinot.spi.data.ColumnNameMode]). The
+  /// multi-stage engine still plans against physical column names, so it would expose hidden columns and fail on
+  /// alias names.
+  // TODO: remove once the multi-stage planner resolves query names
+  @VisibleForTesting
+  void rejectTablesResolvingAliases(@Nullable Set<String> tableNames) {
+    if (tableNames == null) {
+      return;
+    }
+    for (String tableName : tableNames) {
+      ColumnNameResolver resolver =
+          _tableCache.getColumnNameResolver(TableNameBuilder.extractRawTableName(tableName));
+      if (resolver != null && resolver.getColumnNameMode().usesAliases()) {
+        throw new QueryException(QueryErrorCode.QUERY_VALIDATION,
+            "The multi-stage engine does not support table: " + tableName + " with column name mode: "
+                + resolver.getColumnNameMode() + " yet, use the single-stage engine");
+      }
     }
   }
 

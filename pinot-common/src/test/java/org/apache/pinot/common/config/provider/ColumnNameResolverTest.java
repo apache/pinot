@@ -167,6 +167,21 @@ public class ColumnNameResolverTest {
   }
 
   @Test
+  public void testQueryNameSpelling() {
+    ColumnNameResolver resolver =
+        ColumnNameResolver.create(schema(ColumnNameMode.ALIASES_ONLY, column("a", "User.Id"), column("c")), true);
+    assertEquals(resolver.getQueryNameSpelling("User.Id"), "User.Id");
+    assertEquals(resolver.getQueryNameSpelling("USER.ID"), "User.Id");
+    assertEquals(resolver.getQueryNameSpelling("$DOCID"), "$docId");
+    assertNull(resolver.getQueryNameSpelling("c"));
+    assertNull(resolver.getQueryNameSpelling("a"));
+
+    // NAME mode: the physical name
+    ColumnNameResolver nameMode = ColumnNameResolver.create(schema(ColumnNameMode.NAME, column("Foo")), true);
+    assertEquals(nameMode.getQueryNameSpelling("FOO"), "Foo");
+  }
+
+  @Test
   public void testCaseSensitiveHasNoFallback() {
     Schema schema = schema(ColumnNameMode.NAME_AND_ALIASES, column("a", "Foo"), column("b", "foo"));
     ColumnNameResolver resolver = ColumnNameResolver.create(schema, false);
