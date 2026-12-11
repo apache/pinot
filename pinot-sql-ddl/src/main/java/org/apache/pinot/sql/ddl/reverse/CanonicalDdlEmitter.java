@@ -28,6 +28,7 @@ import javax.annotation.Nullable;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableTaskConfig;
 import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.data.ColumnNameMode;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.utils.CommonConstants.MaterializedViewTask;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
@@ -343,6 +344,9 @@ public final class CanonicalDdlEmitter {
     }
     if (schema.isEnableColumnBasedNullHandling()) {
       rejectUnsupportedSchemaField("enableColumnBasedNullHandling");
+    }
+    if (schema.getColumnNameMode() != ColumnNameMode.DEFAULT) {
+      rejectUnsupportedSchemaField("columnNameMode");
     }
   }
 

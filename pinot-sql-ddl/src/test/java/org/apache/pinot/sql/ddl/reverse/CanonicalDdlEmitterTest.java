@@ -25,6 +25,7 @@ import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableCustomConfig;
 import org.apache.pinot.spi.config.table.TableTaskConfig;
 import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.data.ColumnNameMode;
 import org.apache.pinot.spi.data.DateTimeFieldSpec;
 import org.apache.pinot.spi.data.DimensionFieldSpec;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
@@ -36,6 +37,7 @@ import org.testng.annotations.Test;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 
 /// Golden-output unit tests for [CanonicalDdlEmitter]. Every test asserts the exact emitted
@@ -168,6 +170,20 @@ public class CanonicalDdlEmitterTest {
     assertTrue(emitted.contains("blob BYTES DIMENSION"), emitted);
     assertFalse(emitted.contains("DEFAULT"),
         "BYTES column at natural default must not emit a DEFAULT clause; got:\n" + emitted);
+  }
+
+  /// The DDL grammar cannot express a column name mode, so replaying the emitted DDL would silently drop it.
+  @Test
+  public void rejectsNonDefaultColumnNameMode() {
+    Schema schema = new Schema();
+    schema.setSchemaName("t");
+    schema.addField(new DimensionFieldSpec("a", DataType.INT, true));
+    schema.setColumnNameMode(ColumnNameMode.NAME_AND_ALIASES);
+
+    TableConfig config = new TableConfigBuilder(TableType.OFFLINE).setTableName("t").build();
+    IllegalArgumentException e =
+        expectThrows(IllegalArgumentException.class, () -> CanonicalDdlEmitter.emit(schema, config));
+    assertTrue(e.getMessage().contains("columnNameMode"), e.getMessage());
   }
 
   /// Regression: BigDecimal.toString() can emit scientific notation (1E+30) which Calcite's

@@ -27,6 +27,8 @@ import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.helix.zookeeper.zkclient.IZkChildListener;
 import org.apache.helix.zookeeper.zkclient.IZkDataListener;
 import org.apache.pinot.common.utils.config.SchemaSerDeUtils;
+import org.apache.pinot.spi.data.ColumnNameMode;
+import org.apache.pinot.spi.data.DimensionFieldSpec;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
 import org.mockito.ArgumentCaptor;
@@ -87,5 +89,48 @@ public class ZkTableCacheTest {
     // The child-list event can also arrive after deletion without sending a duplicate notification.
     schemaChildListener.handleChildChange("/SCHEMAS", List.of());
     assertEquals(notifications, List.of(List.of(schemaName), List.of()));
+  }
+
+  @Test
+  @SuppressWarnings("deprecation") // The cache currently calls the deprecated bulk-get overload.
+  public void testColumnNameResolverRefreshesOnSchemaChange()
+      throws Exception {
+    String schemaName = "testSchema";
+    String schemaPath = "/SCHEMAS/" + schemaName;
+    Schema schema = aliasedSchema(schemaName, "user.id");
+
+    @SuppressWarnings("unchecked")
+    ZkHelixPropertyStore<ZNRecord> propertyStore = mock(ZkHelixPropertyStore.class);
+    when(propertyStore.getChildNames("/SCHEMAS", AccessOption.PERSISTENT)).thenReturn(List.of(schemaName));
+    when(propertyStore.get(eq(List.of(schemaPath)), isNull(), eq(AccessOption.PERSISTENT)))
+        .thenReturn(List.of(SchemaSerDeUtils.toZNRecord(schema)));
+
+    ZkTableCache tableCache = new ZkTableCache(propertyStore, true);
+    ColumnNameResolver resolver = tableCache.getColumnNameResolver(schemaName);
+    assertNotNull(resolver);
+    assertEquals(resolver.resolve("USER.ID"), "user_id");
+    assertEquals(resolver.resolve("$docId"), "$docId");
+    assertEquals(resolver.getDisplayName("user_id"), "user.id");
+    // The legacy map is unchanged by the mode
+    assertEquals(tableCache.getColumnNameMap(schemaName).get("user_id"), "user_id");
+    assertNull(tableCache.getColumnNameMap(schemaName).get("user.id"));
+
+    // Renaming through the alias takes effect on the next schema change notification
+    ArgumentCaptor<IZkDataListener> dataListener = ArgumentCaptor.forClass(IZkDataListener.class);
+    verify(propertyStore).subscribeDataChanges(eq(schemaPath), dataListener.capture());
+    dataListener.getValue().handleDataChange(schemaPath,
+        SchemaSerDeUtils.toZNRecord(aliasedSchema(schemaName, "customer.id")));
+    resolver = tableCache.getColumnNameResolver(schemaName);
+    assertEquals(resolver.resolve("customer.id"), "user_id");
+    assertNull(resolver.resolve("user.id"));
+    assertEquals(resolver.getDisplayName("user_id"), "customer.id");
+    assertNull(tableCache.getColumnNameResolver("unknown"));
+  }
+
+  private static Schema aliasedSchema(String schemaName, String alias) {
+    DimensionFieldSpec fieldSpec = new DimensionFieldSpec("user_id", DataType.INT, true);
+    fieldSpec.setAliases(List.of(alias));
+    return new Schema.SchemaBuilder().setSchemaName(schemaName).setColumnNameMode(ColumnNameMode.ALIASES_ONLY)
+        .addField(fieldSpec).build();
   }
 }
