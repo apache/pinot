@@ -1163,6 +1163,18 @@ public class CommonConstants {
         // - Otherwise, read dictionary while scanning the forward index, cache the matching/unmatching dictionary ids
         //   during the scan
         public static final String REGEX_DICT_SIZE_THRESHOLD = "regexDictSizeThreshold";
+        /// When a filter predicate applies a function to a single dictionary-encoded column (for example
+        /// `BITAND(col, 33) = 0`), the server can evaluate the function once per dictionary value instead of once per
+        /// row, and then filter on the matching dictionary ids like a predicate on the column. It does so only when the
+        /// dictionary of the segment has at most this many values. 0 turns the dictionary evaluation off. Overrides
+        /// [Server#DEFAULT_EXPRESSION_DICT_SIZE_THRESHOLD] and the server config
+        /// [Server#CONFIG_OF_QUERY_EXECUTOR_EXPRESSION_DICT_SIZE_THRESHOLD].
+        public static final String EXPRESSION_DICT_SIZE_THRESHOLD = "expressionDictSizeThreshold";
+        /// How the server evaluates a filter predicate on a function of a single dictionary-encoded column. See
+        /// [Server.ExpressionDictFilterMode]. Overrides the server config
+        /// [Server#CONFIG_OF_QUERY_EXECUTOR_EXPRESSION_DICT_FILTER_MODE]: `auto` turns the dictionary evaluation on for
+        /// one query, and `off` turns it off. `inverted` and `scan` are for tests, benchmarks and on-call.
+        public static final String EXPRESSION_DICT_FILTER_MODE = "expressionDictFilterMode";
 
         public static final String DROP_RESULTS = "dropResults";
 
@@ -1831,6 +1843,43 @@ public class CommonConstants {
     public static final String CONFIG_OF_QUERY_EXECUTOR_GROUPBY_TRIM_THRESHOLD =
         QUERY_EXECUTOR_CONFIG_PREFIX + "." + GROUPBY_TRIM_THRESHOLD;
     public static final int DEFAULT_QUERY_EXECUTOR_GROUPBY_TRIM_THRESHOLD = 1_000_000;
+    /// Default for [Broker.Request.QueryOptionKey#EXPRESSION_DICT_SIZE_THRESHOLD].
+    public static final int DEFAULT_EXPRESSION_DICT_SIZE_THRESHOLD = 10_000;
+    /// Server-wide override of [#DEFAULT_EXPRESSION_DICT_SIZE_THRESHOLD], applied to queries that do not set the
+    /// query option. 0 turns the dictionary evaluation of filter expressions off on the server.
+    public static final String EXPRESSION_DICT_SIZE_THRESHOLD = "expression.dict.size.threshold";
+    public static final String CONFIG_OF_QUERY_EXECUTOR_EXPRESSION_DICT_SIZE_THRESHOLD =
+        QUERY_EXECUTOR_CONFIG_PREFIX + "." + EXPRESSION_DICT_SIZE_THRESHOLD;
+    /// Default for [Broker.Request.QueryOptionKey#EXPRESSION_DICT_FILTER_MODE]. The dictionary evaluation is off by
+    /// default: with a selective filter that has no cheap row count, such as a range index, it can be slower than the
+    /// evaluation per row.
+    public static final ExpressionDictFilterMode DEFAULT_EXPRESSION_DICT_FILTER_MODE = ExpressionDictFilterMode.OFF;
+    /// Server-wide override of [#DEFAULT_EXPRESSION_DICT_FILTER_MODE], applied to queries that do not set the query
+    /// option, for example `auto`.
+    public static final String EXPRESSION_DICT_FILTER_MODE = "expression.dict.filter.mode";
+    public static final String CONFIG_OF_QUERY_EXECUTOR_EXPRESSION_DICT_FILTER_MODE =
+        QUERY_EXECUTOR_CONFIG_PREFIX + "." + EXPRESSION_DICT_FILTER_MODE;
+
+    /// How the server evaluates a filter predicate on a function of a single dictionary-encoded column
+    /// ([Broker.Request.QueryOptionKey#EXPRESSION_DICT_FILTER_MODE]).
+    ///
+    /// With the dictionary evaluation, the server runs the function once per dictionary value of the segment, keeps
+    /// the matching dictionary ids, and filters on them like a predicate on the column: with the sorted index, the
+    /// inverted index or a scan of the dictionary ids. It applies only when the function is deterministic and
+    /// returns null for a null argument, and when the dictionary has at most
+    /// [Broker.Request.QueryOptionKey#EXPRESSION_DICT_SIZE_THRESHOLD] values. In the other cases, the server
+    /// evaluates the function once per row.
+    public enum ExpressionDictFilterMode {
+      /// Always evaluate the function once per row. This is the default.
+      OFF,
+      /// Use the dictionary evaluation when it applies, and choose the filter operator like for a predicate on the
+      /// column. An index-based filter in the same AND that matches few rows keeps the evaluation per row.
+      AUTO,
+      /// Like [#AUTO], but use the inverted index whenever the column has one. A sorted column keeps its sorted index.
+      INVERTED,
+      /// Like [#AUTO], but always scan the dictionary ids of the forward index, also when the column has an index.
+      SCAN
+    }
     // Do sort-aggregation when LIMIT is below this threshold
     public static final int DEFAULT_SORT_AGGREGATE_LIMIT_THRESHOLD = 10_000;
     // Use sequential instead of pair-wise combine for sort-aggr when numSegments is below this threshold

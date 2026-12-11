@@ -20,6 +20,7 @@ package org.apache.pinot.core.operator.dociditerators;
 
 import java.util.Map;
 import java.util.OptionalInt;
+import javax.annotation.Nullable;
 import org.apache.pinot.core.common.BlockDocIdIterator;
 import org.apache.pinot.core.operator.filter.predicate.PredicateEvaluator;
 import org.apache.pinot.segment.spi.Constants;
@@ -29,11 +30,13 @@ import org.apache.pinot.segment.spi.index.reader.ForwardIndexReaderContext;
 import org.apache.pinot.spi.query.QueryThreadContext;
 import org.roaringbitmap.BatchIterator;
 import org.roaringbitmap.RoaringBitmapWriter;
+import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 import org.roaringbitmap.buffer.MutableRoaringBitmap;
 
 
 /// The `SVScanDocIdIterator` is the scan-based iterator for SVScanDocIdSet to scan a single-value column for the
-/// matching document ids.
+/// matching document ids. With a null bitmap, it skips the null documents before it reads their values, so that it
+/// returns only the non-null documents that match.
 @SuppressWarnings({"rawtypes", "unchecked"})
 public final class SVScanDocIdIterator implements ScanBasedDocIdIterator {
   private final PredicateEvaluator _predicateEvaluator;
@@ -53,6 +56,12 @@ public final class SVScanDocIdIterator implements ScanBasedDocIdIterator {
 
   public SVScanDocIdIterator(PredicateEvaluator predicateEvaluator, DataSource dataSource, int numDocs, int batchSize,
       Map<String, String> queryOptions) {
+    this(predicateEvaluator, dataSource, numDocs, batchSize, queryOptions, null);
+  }
+
+  /// @param nullBitmap the null documents to skip, or `null` to match every document on its stored value
+  public SVScanDocIdIterator(PredicateEvaluator predicateEvaluator, DataSource dataSource, int numDocs, int batchSize,
+      Map<String, String> queryOptions, @Nullable ImmutableRoaringBitmap nullBitmap) {
     _batch = new int[batchSize];
     _predicateEvaluator = predicateEvaluator;
     _reader = dataSource.getForwardIndex();
@@ -60,7 +69,8 @@ public final class SVScanDocIdIterator implements ScanBasedDocIdIterator {
     // Released by close() at the end of the scan, or by the QueryThreadContext when the query task ends before that
     QueryThreadContext.registerResource(_readerContext);
     _numDocs = numDocs;
-    _valueMatcher = getValueMatcher();
+    ValueMatcher valueMatcher = getValueMatcher();
+    _valueMatcher = nullBitmap != null ? new NullSkippingMatcher(valueMatcher, nullBitmap) : valueMatcher;
     _cardinality = dataSource.getDataSourceMetadata().getCardinality();
   }
 
@@ -235,6 +245,34 @@ public final class SVScanDocIdIterator implements ScanBasedDocIdIterator {
         }
       }
       return matchCount;
+    }
+  }
+
+  /// Removes the null documents from the input before the delegate reads the values of the others.
+  private static final class NullSkippingMatcher implements ValueMatcher {
+    private final ValueMatcher _delegate;
+    private final ImmutableRoaringBitmap _nullBitmap;
+
+    NullSkippingMatcher(ValueMatcher delegate, ImmutableRoaringBitmap nullBitmap) {
+      _delegate = delegate;
+      _nullBitmap = nullBitmap;
+    }
+
+    @Override
+    public boolean doesValueMatch(int docId) {
+      return !_nullBitmap.contains(docId) && _delegate.doesValueMatch(docId);
+    }
+
+    @Override
+    public int matchValues(int limit, int[] docIds) {
+      int numNonNullDocIds = 0;
+      for (int i = 0; i < limit; i++) {
+        int docId = docIds[i];
+        if (!_nullBitmap.contains(docId)) {
+          docIds[numNonNullDocIds++] = docId;
+        }
+      }
+      return numNonNullDocIds > 0 ? _delegate.matchValues(numNonNullDocIds, docIds) : 0;
     }
   }
 
