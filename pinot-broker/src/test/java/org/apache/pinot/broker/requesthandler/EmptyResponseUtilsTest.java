@@ -19,15 +19,20 @@
 package org.apache.pinot.broker.requesthandler;
 
 import java.util.List;
+import org.apache.pinot.common.config.provider.StaticTableCache;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
 import org.apache.pinot.common.response.broker.ResultTable;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
+import org.apache.pinot.spi.data.ColumnNameMode;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
+import org.apache.pinot.spi.data.Schema;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
@@ -263,6 +268,21 @@ public class EmptyResponseUtilsTest {
       assertNotNull(jsonString, "Should be able to serialize to JSON");
     } catch (Exception e) {
       throw new AssertionError("Failed to serialize BrokerResponseNative to JSON: " + e.getMessage(), e);
+    }
+  }
+
+  /// The multi-stage fill is skipped for tables whose schema resolves aliases until the multi-stage catalog resolves
+  /// query names and its `SELECT *` columns match the single-stage engine (see the TODO on
+  /// `EmptyResponseUtils.useMseToFillSchema`).
+  @Test
+  public void testMseFillSkippedForAliasModes() {
+    for (ColumnNameMode mode : ColumnNameMode.values()) {
+      Schema schema = new Schema.SchemaBuilder().setSchemaName("t_" + mode).setColumnNameMode(mode)
+          .addSingleValueDimension("a", DataType.INT).build();
+      StaticTableCache tableCache = new StaticTableCache(List.of(), List.of(schema), null, true);
+      assertEquals(EmptyResponseUtils.useMseToFillSchema(true, tableCache, schema), !mode.usesAliases(),
+          mode.name());
+      assertFalse(EmptyResponseUtils.useMseToFillSchema(false, tableCache, schema), mode.name());
     }
   }
 }

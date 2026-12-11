@@ -1,0 +1,299 @@
+/**
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package org.apache.pinot.broker.requesthandler;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.function.UnaryOperator;
+import javax.annotation.Nullable;
+import org.apache.commons.lang3.StringUtils;
+import org.apache.pinot.common.config.provider.ColumnNameResolver;
+import org.apache.pinot.common.request.Expression;
+import org.apache.pinot.common.request.ExpressionType;
+import org.apache.pinot.common.request.Function;
+import org.apache.pinot.common.request.PinotQuery;
+import org.apache.pinot.common.request.context.RequestContextUtils;
+import org.apache.pinot.common.utils.request.RequestUtils;
+import org.apache.pinot.spi.exception.BadQueryRequestException;
+import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
+
+
+/// Rewrites the column names of a single-stage query on a table whose schema resolves aliases (see
+/// [org.apache.pinot.spi.data.ColumnNameMode]) from the names the query uses to the physical column names servers
+/// read, and keeps the result headers in query names.
+///
+/// - Every identifier in the select list, filter, group-by, order-by and having clauses, and the fact-side join keys of
+///   `lookup()`, is matched as a whole against the query names first, then with the table name prefix removed.
+/// - Result headers are what servers would print if every column reference were its query name as spelled in the
+///   schema, without a table name prefix. A select item whose header differs from what servers print for the rewritten
+///   item, and that has no alias, gets that header as its alias. So `SELECT "user.id", sum("A.B")` keeps the headers
+///   `user.id` and `sum(a.b)`, while a query that references columns only by their physical names, as in
+///   [org.apache.pinot.spi.data.ColumnNameMode#NAME_AND_ALIASES], gets the same headers as in the default mode.
+/// - `*` expands to every visible column, sorted and aliased by display name. Hidden and virtual columns are left out.
+/// - The column names in the `skipIndexes` query option, which servers parse, are rewritten too.
+///
+/// Tables in [org.apache.pinot.spi.data.ColumnNameMode#NAME] keep using
+/// [BaseSingleStageBrokerRequestHandler#updateColumnNames], so their queries are unchanged.
+///
+/// Stateless and thread-safe.
+final class QueryNameRewriter {
+  private static final String AS = "as";
+  private static final String DISTINCT = "distinct";
+  private static final String LOOKUP = "lookup";
+  // lookup('dimTable', 'dimColumn', 'dimJoinKey1', factJoinKey1, 'dimJoinKey2', factJoinKey2, ...)
+  private static final int LOOKUP_FIRST_FACT_JOIN_KEY_INDEX = 3;
+  private static final String STAR = "*";
+
+  private QueryNameRewriter() {
+  }
+
+  /// Rewrites the given query in place.
+  ///
+  /// @throws BadQueryRequestException if the query references a column that does not exist, is hidden, or whose name
+  ///                                  matches more than one column
+  static void rewrite(String rawTableName, PinotQuery pinotQuery, ColumnNameResolver resolver) {
+    UnaryOperator<String> toPhysicalName = name -> resolveColumnName(rawTableName, name, resolver);
+    UnaryOperator<String> toQueryName = name -> queryName(rawTableName, name, resolver);
+
+    List<Expression> selectList = pinotQuery.getSelectList();
+    List<Expression> newSelectList = new ArrayList<>(selectList.size());
+    for (Expression expression : selectList) {
+      if (isStar(expression)) {
+        newSelectList.addAll(expandStar(resolver));
+        continue;
+      }
+      Function function = expression.getFunctionCall();
+      if (function != null && function.getOperator().equals(DISTINCT)) {
+        List<Expression> operands = function.getOperands();
+        List<Expression> newOperands = new ArrayList<>(operands.size());
+        for (Expression operand : operands) {
+          newOperands.add(rewriteSelectItem(operand, toPhysicalName, toQueryName));
+        }
+        function.setOperands(newOperands);
+        newSelectList.add(expression);
+      } else {
+        newSelectList.add(rewriteSelectItem(expression, toPhysicalName, toQueryName));
+      }
+    }
+    pinotQuery.setSelectList(newSelectList);
+
+    renameColumns(pinotQuery.getFilterExpression(), toPhysicalName);
+    List<Expression> groupByList = pinotQuery.getGroupByList();
+    if (groupByList != null) {
+      for (Expression expression : groupByList) {
+        renameColumns(expression, toPhysicalName);
+      }
+    }
+    List<Expression> orderByList = pinotQuery.getOrderByList();
+    if (orderByList != null) {
+      for (Expression expression : orderByList) {
+        // NOTE: Order-by is always a Function with the ordering of the Expression
+        renameColumns(expression.getFunctionCall().getOperands().get(0), toPhysicalName);
+      }
+    }
+    renameColumns(pinotQuery.getHavingExpression(), toPhysicalName);
+    rewriteSkipIndexes(pinotQuery.getQueryOptions(), toPhysicalName);
+  }
+
+  /// Returns whether the query calls `IN_PARTITIONED_SUBQUERY`. Its subquery is SQL text that servers compile against
+  /// physical column names, out of reach of this rewrite, so tables whose schema resolves aliases reject it: it would
+  /// read hidden columns and fail on alias names.
+  // TODO: support it by rewriting the subquery as well
+  static boolean containsPartitionedSubquery(PinotQuery pinotQuery) {
+    List<Expression> expressions = new ArrayList<>(pinotQuery.getSelectList());
+    expressions.add(pinotQuery.getFilterExpression());
+    expressions.add(pinotQuery.getHavingExpression());
+    if (pinotQuery.getGroupByList() != null) {
+      expressions.addAll(pinotQuery.getGroupByList());
+    }
+    if (pinotQuery.getOrderByList() != null) {
+      expressions.addAll(pinotQuery.getOrderByList());
+    }
+    for (Expression expression : expressions) {
+      if (containsPartitionedSubquery(expression)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean containsPartitionedSubquery(@Nullable Expression expression) {
+    Function function = expression != null ? expression.getFunctionCall() : null;
+    if (function == null) {
+      return false;
+    }
+    if (RequestUtils.classifyCrossTableFunction(function.getOperator())
+        == RequestUtils.CrossTableFunction.IN_PARTITIONED_SUBQUERY) {
+      return true;
+    }
+    for (Expression operand : function.getOperands()) {
+      if (containsPartitionedSubquery(operand)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean isStar(Expression expression) {
+    return expression.getType() == ExpressionType.IDENTIFIER && STAR.equals(expression.getIdentifier().getName());
+  }
+
+  /// Rewrites one select item, and aliases it with its query-name header when that differs from what servers would
+  /// print for the rewritten item.
+  private static Expression rewriteSelectItem(Expression expression, UnaryOperator<String> toPhysicalName,
+      UnaryOperator<String> toQueryName) {
+    Function function = expression.getFunctionCall();
+    if (function != null && function.getOperator().equals(AS)) {
+      renameColumns(function.getOperands().get(0), toPhysicalName);
+      return expression;
+    }
+    Expression withQueryNames = expression.deepCopy();
+    renameColumns(withQueryNames, toQueryName);
+    String header = header(withQueryNames);
+    renameColumns(expression, toPhysicalName);
+    if (header == null || header.equals(header(expression))) {
+      return expression;
+    }
+    return RequestUtils.getFunctionExpression(AS, expression, RequestUtils.getIdentifierExpression(header));
+  }
+
+  /// Returns the column name servers give the expression in their results when it has no alias, or `null` if the
+  /// expression cannot be converted.
+  @Nullable
+  private static String header(Expression expression) {
+    try {
+      return RequestContextUtils.getExpression(expression).toString();
+    } catch (RuntimeException e) {
+      return null;
+    }
+  }
+
+  private static List<Expression> expandStar(ColumnNameResolver resolver) {
+    List<String> physicalColumnNames = new ArrayList<>();
+    for (String physicalColumnName : resolver.getColumnNameMap().values()) {
+      if (physicalColumnName.charAt(0) != '$' && !resolver.isHidden(physicalColumnName)) {
+        physicalColumnNames.add(physicalColumnName);
+      }
+    }
+    physicalColumnNames.sort((a, b) -> resolver.getDisplayName(a).compareTo(resolver.getDisplayName(b)));
+    List<Expression> expressions = new ArrayList<>(physicalColumnNames.size());
+    for (String physicalColumnName : physicalColumnNames) {
+      Expression identifier = RequestUtils.getIdentifierExpression(physicalColumnName);
+      String displayName = resolver.getDisplayName(physicalColumnName);
+      expressions.add(displayName.equals(physicalColumnName) ? identifier
+          : RequestUtils.getFunctionExpression(AS, identifier, RequestUtils.getIdentifierExpression(displayName)));
+    }
+    return expressions;
+  }
+
+  /// Renames every column reference in the expression in place.
+  private static void renameColumns(@Nullable Expression expression, UnaryOperator<String> rename) {
+    if (expression == null) {
+      return;
+    }
+    if (expression.getType() == ExpressionType.IDENTIFIER) {
+      expression.getIdentifier().setName(rename.apply(expression.getIdentifier().getName()));
+      return;
+    }
+    Function function = expression.getFunctionCall();
+    if (function == null) {
+      return;
+    }
+    List<Expression> operands = function.getOperands();
+    switch (function.getOperator()) {
+      case AS:
+        renameColumns(operands.get(0), rename);
+        break;
+      case LOOKUP:
+        // The other operands name the dimension table and its columns
+        for (int i = LOOKUP_FIRST_FACT_JOIN_KEY_INDEX; i < operands.size(); i += 2) {
+          renameColumns(operands.get(i), rename);
+        }
+        break;
+      default:
+        for (Expression operand : operands) {
+          renameColumns(operand, rename);
+        }
+        break;
+    }
+  }
+
+  /// Returns the physical column name for a name used in a query. The whole name is tried first, so a query name that
+  /// contains a `.` is not mistaken for a table name prefix.
+  static String resolveColumnName(String rawTableName, String columnName, ColumnNameResolver resolver) {
+    if (STAR.equals(columnName)) {
+      return columnName;
+    }
+    String physicalColumnName = resolver.resolve(columnName);
+    if (physicalColumnName == null) {
+      String withoutTableName =
+          BaseSingleStageBrokerRequestHandler.trimTableName(rawTableName, columnName, resolver.isIgnoreCase());
+      if (!withoutTableName.equals(columnName)) {
+        physicalColumnName = resolver.resolve(withoutTableName);
+      }
+    }
+    if (physicalColumnName != null) {
+      return physicalColumnName;
+    }
+    // As in the default mode, other `$` names are left for the server, which knows virtual columns this schema does
+    // not list; a hidden column is never reachable this way
+    if (!columnName.isEmpty() && columnName.charAt(0) == '$' && !resolver.isHidden(columnName)) {
+      return columnName;
+    }
+    throw new BadQueryRequestException("Unknown columnName '" + columnName + "' found in the query");
+  }
+
+  /// Returns the query name, spelled as in the schema and without a table name prefix, that a column reference
+  /// resolves from. Names that do not resolve are returned as they are; [#resolveColumnName] rejects them.
+  private static String queryName(String rawTableName, String columnName, ColumnNameResolver resolver) {
+    if (STAR.equals(columnName)) {
+      return columnName;
+    }
+    String queryName = resolver.getQueryNameSpelling(columnName);
+    if (queryName == null) {
+      String withoutTableName =
+          BaseSingleStageBrokerRequestHandler.trimTableName(rawTableName, columnName, resolver.isIgnoreCase());
+      if (!withoutTableName.equals(columnName)) {
+        queryName = resolver.getQueryNameSpelling(withoutTableName);
+      }
+    }
+    return queryName != null ? queryName : columnName;
+  }
+
+  /// Rewrites the column names of `skipIndexes='col1=inverted,range&col2=inverted'`.
+  private static void rewriteSkipIndexes(@Nullable Map<String, String> queryOptions,
+      UnaryOperator<String> toPhysicalName) {
+    String skipIndexes = queryOptions != null ? queryOptions.get(QueryOptionKey.SKIP_INDEXES) : null;
+    if (skipIndexes == null) {
+      return;
+    }
+    String[] columnConfigs = StringUtils.split(skipIndexes, '&');
+    for (int i = 0; i < columnConfigs.length; i++) {
+      int separatorIndex = columnConfigs[i].indexOf('=');
+      if (separatorIndex < 0) {
+        // Left for the server to reject with its usual message
+        continue;
+      }
+      String columnName = columnConfigs[i].substring(0, separatorIndex).trim();
+      columnConfigs[i] = toPhysicalName.apply(columnName) + columnConfigs[i].substring(separatorIndex);
+    }
+    queryOptions.put(QueryOptionKey.SKIP_INDEXES, String.join("&", columnConfigs));
+  }
+}
