@@ -22,6 +22,7 @@ import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
@@ -118,12 +119,7 @@ public class FileUtils {
     close(Arrays.asList(closeables));
   }
 
-  /// Forces a regular file's contents and metadata to durable storage.
-  ///
-  /// This flushes the file's dirty pages in the OS page cache rather than a particular buffer, so on platforms with a
-  /// unified page cache (Linux, macOS, Windows) it also covers changes made through memory mappings of the file,
-  /// including mappings that have already been unmapped. Java's [FileChannel#force] contract does not guarantee this
-  /// on every platform.
+  /// Forces a regular file's contents and metadata to durable storage, including changes made through memory mappings.
   /// @param file the regular file to sync
   /// @throws IOException if the file cannot be opened or synced
   public static void syncFile(File file)
@@ -133,32 +129,34 @@ public class FileUtils {
     }
   }
 
-  /// Forces a directory's entries to durable storage, so that files and sub-directories created, renamed or deleted in
-  /// it survive a crash.
-  ///
-  /// Syncing a file makes its contents durable but not its name; the name lives in the parent directory. Java has no
-  /// dedicated API for this, so the directory is opened read-only and forced.
-  ///
-  /// A failure is logged and otherwise ignored, as Lucene and PostgreSQL do: some filesystems (e.g. network and FUSE
-  /// mounts) don't support fsync on a directory, and a failed directory sync only risks an entry not surviving a crash,
-  /// not the contents of the files, which [#syncFile] makes durable and still fails on. Windows does not allow opening
-  /// a directory this way at all, and NTFS journals directory changes, so failures there are not logged.
+  /// Forces a directory's entries to durable storage. A failure is logged and ignored, because some filesystems (for
+  /// example network and FUSE mounts) do not support fsync on a directory.
   /// @param dir the directory to sync
   public static void syncDirectory(File dir) {
     try (FileChannel channel = FileChannel.open(dir.toPath(), StandardOpenOption.READ)) {
       channel.force(true);
     } catch (IOException e) {
-      if (!IS_WINDOWS) {
-        LOGGER.warn("Failed to fsync directory: {}, continuing", dir, e);
+      if (isDirectorySyncUnsupported(e)) {
+        if (!IS_WINDOWS) {
+          LOGGER.warn("Filesystem does not support fsync on directory: {}, continuing", dir, e);
+        }
+      } else {
+        LOGGER.error("Failed to fsync directory: {}, its entries may not be durable, continuing", dir, e);
       }
     }
   }
 
-  /// Makes a whole directory tree durable: syncs every file, then every directory bottom-up, so each directory is
-  /// synced after the entries it contains.
-  ///
-  /// An entry that disappears after its directory was listed (e.g. a file renamed or deleted by a concurrent writer,
-  /// such as an upsert validDocIds snapshot) has nothing left to sync and is skipped. A missing root still fails.
+  private static boolean isDirectorySyncUnsupported(IOException e) {
+    if (e instanceof AccessDeniedException) {
+      return true;
+    }
+    String message = e.getMessage();
+    return message != null && (message.contains("Invalid argument") || message.contains("Operation not supported")
+        || message.contains("Not supported") || message.contains("Bad file descriptor"));
+  }
+
+  /// Syncs every file, then every directory bottom-up. An entry removed during the walk is skipped. A missing root
+  /// fails.
   /// @param dir the root of the tree to sync
   /// @throws IOException if any file cannot be synced or the tree cannot be walked; the walk stops at the first failure
   public static void syncDirectoryRecursively(File dir)

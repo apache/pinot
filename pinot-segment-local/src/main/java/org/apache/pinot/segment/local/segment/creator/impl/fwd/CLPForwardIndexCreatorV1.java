@@ -41,6 +41,8 @@ import org.apache.pinot.segment.spi.V1Constants;
 import org.apache.pinot.segment.spi.compression.ChunkCompressionType;
 import org.apache.pinot.segment.spi.creator.ColumnStatistics;
 import org.apache.pinot.spi.data.FieldSpec;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 
 /// Writer for CLP forward index.
@@ -55,6 +57,7 @@ import org.apache.pinot.spi.data.FieldSpec;
 /// - EncodedVars fwd index: raw fwd index for encodedVars column
 
 public class CLPForwardIndexCreatorV1 implements CompressionStatsTrackingForwardIndexCreator {
+  private static final Logger LOGGER = LoggerFactory.getLogger(CLPForwardIndexCreatorV1.class);
   public static final byte[] MAGIC_BYTES = "CLP.v1".getBytes(StandardCharsets.UTF_8);
   private final String _column;
   private final int _numDocs;
@@ -287,6 +290,9 @@ public class CLPForwardIndexCreatorV1 implements CompressionStatsTrackingForward
     } finally {
       // Delete all temp files, even if closing the data file failed
       FileUtils.deleteQuietly(_intermediateFilesDir);
+      if (_intermediateFilesDir.exists()) {
+        LOGGER.warn("Failed to delete the temporary directory: {}", _intermediateFilesDir);
+      }
     }
   }
 }

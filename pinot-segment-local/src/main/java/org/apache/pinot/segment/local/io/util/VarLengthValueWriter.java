@@ -110,8 +110,7 @@ public class VarLengthValueWriter implements Closeable {
     try {
       _fileChannel.truncate(fileLength);
     } finally {
-      // Always release the channel and the mapping, even if truncate failed. Durability of the final segment output is
-      // handled once at the end of the segment build, not per writer.
+      // Always release the channel and the mapping, even if truncate failed.
       try {
         _fileChannel.close();
       } finally {

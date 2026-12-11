@@ -457,6 +457,9 @@ public class CLPForwardIndexCreatorV2 implements CompressionStatsTrackingForward
     } finally {
       // Delete all temp files, even if closing the data file failed
       FileUtils.deleteQuietly(_intermediateFilesDir);
+      if (_intermediateFilesDir.exists()) {
+        LOGGER.warn("Failed to delete the temporary directory: {}", _intermediateFilesDir);
+      }
     }
   }
 

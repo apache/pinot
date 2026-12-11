@@ -107,8 +107,7 @@ public final class IngestionUtils {
         new BatchConfig(tableConfig.getTableName(), batchIngestionConfig.getBatchConfigMaps().get(0));
 
     SegmentGeneratorConfig segmentGeneratorConfig = new SegmentGeneratorConfig(tableConfig, schema);
-    // Segments built from batch configs are uploaded from the output directory and the build is re-run after a crash,
-    // so skip the fsync.
+    // Disposable output, so skip the fsync.
     segmentGeneratorConfig.setDurableOutput(false);
 
     // Input/output configs

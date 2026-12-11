@@ -105,7 +105,7 @@ public abstract class BaseChunkForwardIndexWriter implements Closeable {
         writeChunk();
       }
 
-      // Write the header. Durability of the final segment output is handled once at the end of the segment build.
+      // Write the header.
       _header.flip();
       _dataFile.write(_header, 0);
     } finally {
