@@ -345,7 +345,7 @@ public final class CanonicalDdlEmitter {
     if (schema.isEnableColumnBasedNullHandling()) {
       rejectUnsupportedSchemaField("enableColumnBasedNullHandling");
     }
-    if (schema.getColumnNameMode() != ColumnNameMode.DEFAULT) {
+    if (schema.getColumnNameMode() != ColumnNameMode.DEFAULT || schema.getUnrecognizedColumnNameMode() != null) {
       rejectUnsupportedSchemaField("columnNameMode");
     }
   }
