@@ -321,7 +321,7 @@ public class PinotOperatorTable implements SqlOperatorTable {
       Pair.of(PINOT_PLUS, List.of("ADD", "PLUS")),
       Pair.of(SqlStdOperatorTable.MULTIPLY, List.of("MULT", "TIMES")),
       // Standard SQL names for the sample variants, as in PostgreSQL, Trino and Calcite. Keep in sync with
-      // AggregationFunctionType#fromStandardSqlAlias, which handles them for the single-stage engine.
+      // CalciteSqlParser#FUNCTION_NAME_ALIASES, which handles them for the single-stage engine.
       Pair.of(SqlStdOperatorTable.STDDEV_SAMP, List.of("STDDEV")),
       Pair.of(SqlStdOperatorTable.VAR_SAMP, List.of("VARIANCE"))
   );

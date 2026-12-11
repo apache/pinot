@@ -109,6 +109,14 @@ public class CalciteSqlParser {
   public static final int MAX_GROUPING_SETS = GroupingSets.MAX_GROUPING_SETS;
   private static final Logger LOGGER = LoggerFactory.getLogger(CalciteSqlParser.class);
 
+  /// Function name aliases resolved when a query is compiled, keyed and valued by canonical function name (lower case,
+  /// no underscores). Servers only ever receive the target name, so they can run the query even if they predate the
+  /// alias. PostgreSQL, Trino and Calcite all define STDDEV and VARIANCE as the sample variants. The multi-stage engine
+  /// resolves the same aliases in PinotOperatorTable.
+  private static final Map<String, String> FUNCTION_NAME_ALIASES = Map.of(
+      "stddev", "stddevsamp",
+      "variance", "varsamp");
+
   // To Keep the backward compatibility with 'OPTION' Functionality in PQL, which is used to
   // provide more hints for query processing.
   //
@@ -1386,12 +1394,7 @@ public class CalciteSqlParser {
           return RequestUtils.getIdentifierExpression(pathBuilder.toString());
         }
         canonicalName = RequestUtils.canonicalizeFunctionNamePreservingSpecialKey(functionName);
-        AggregationFunctionType aliasedFunction = AggregationFunctionType.fromStandardSqlAlias(canonicalName);
-        if (aliasedFunction != null) {
-          // A standard SQL alias such as STDDEV is rewritten to Pinot's own name here, so that servers which do not
-          // know the alias can still execute the query.
-          canonicalName = RequestUtils.canonicalizeFunctionNamePreservingSpecialKey(aliasedFunction.getName());
-        }
+        canonicalName = FUNCTION_NAME_ALIASES.getOrDefault(canonicalName, canonicalName);
         if ((functionNode.getFunctionQuantifier() != null) && ("DISTINCT".equals(
             functionNode.getFunctionQuantifier().toString()))) {
           if (canonicalName.equals("count")) {
