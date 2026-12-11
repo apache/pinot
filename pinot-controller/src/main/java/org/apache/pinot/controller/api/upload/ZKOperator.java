@@ -347,7 +347,7 @@ public class ZKOperator {
             "New segment crc {} is different than the existing segment crc {}. Updating ZK metadata and refreshing "
                 + "segment {}", newCrc, existingCrc, segmentName);
         if (finalSegmentLocationURI != null) {
-          invalidateStaleMetadataTar(segmentName, finalSegmentLocationURI);
+          invalidateExistingMetadataTar(segmentName, finalSegmentLocationURI);
           copySegmentToDeepStore(tableNameWithType, segmentName, uploadType, segmentFile, sourceDownloadURIStr,
               finalSegmentLocationURI);
         }
@@ -684,18 +684,19 @@ public class ZKOperator {
   }
 
   /// A refresh replaces the full segment, so a sidecar left by the previous build would describe the wrong bytes (a
-  /// metadata push trusts an existing sidecar). It is deleted even when the push staged its own sidecar next to the
-  /// source tar: matching paths do not show that the sidecar describes the incoming build, because the request
-  /// metadata may have been extracted from the tar instead. This runs for every refresh regardless of the preserve
-  /// flags because batch jobs write sidecars independent of them. Failing to invalidate fails the refresh.
-  private void invalidateStaleMetadataTar(String segmentName, URI finalSegmentLocationURI)
+  /// metadata push trusts an existing sidecar). The existing sidecar is deleted even when the push staged its own
+  /// sidecar next to the source tar: matching paths do not show that the sidecar describes the incoming build, because
+  /// the request metadata may have been extracted from the tar instead. This runs for a refresh with a changed CRC and
+  /// a final segment location, regardless of the preserve flags because batch jobs write sidecars independent of them.
+  /// Failing to invalidate fails the refresh.
+  private void invalidateExistingMetadataTar(String segmentName, URI finalSegmentLocationURI)
       throws Exception {
     URI metadataTarURI = URIUtils.getUri(finalSegmentLocationURI + Constants.METADATA_TAR_GZ_FILE_EXT);
     PinotFS pinotFS = PinotFSFactory.create(finalSegmentLocationURI.getScheme());
     if (pinotFS.exists(metadataTarURI)) {
-      Preconditions.checkState(pinotFS.delete(metadataTarURI, true), "Failed to delete stale metadata tar: %s",
+      Preconditions.checkState(pinotFS.delete(metadataTarURI, true), "Failed to delete existing metadata tar: %s",
           metadataTarURI);
-      LOGGER.info("Deleted stale metadata tar of refreshed segment: {} at: {}", segmentName, metadataTarURI);
+      LOGGER.info("Deleted existing metadata tar of refreshed segment: {} at: {}", segmentName, metadataTarURI);
     }
   }
 }
