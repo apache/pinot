@@ -1451,3 +1451,18 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 This software includes projects with other licenses -- see `doc/LICENSE.md`.
+
+This product contains a modified portion of Nitsan Wakart's 'JCTools', Java Concurrency Tools for the JVM,
+ which can be obtained at:
+
+  * LICENSE:
+    * META-INF/license/LICENSE.jctools.txt in the bundled Netty JARs (ASL2 License)
+  * HOMEPAGE:
+    * https://github.com/JCTools/JCTools
+
+The Netty native QUIC libraries in this distribution are statically linked against Quiche.
+
+ * LICENSE:
+    * licenses/LICENSE-cloudflare-quiche.txt (BSD2)
+  * HOMEPAGE:
+    * https://github.com/cloudflare/quiche
