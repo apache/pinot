@@ -223,7 +223,7 @@
     <!-- When upgrading Hadoop, align both shaded library versions with its hadoop-project POM.
          pinot-patched-hadoop-shaded-guava rebuilds Guava with Pinot's managed version. -->
     <hadoop.version>3.5.0</hadoop.version>
-    <hadoop-shaded-protobuf_3_25.version>1.5.0</hadoop-shaded-protobuf_3_25.version>
+    <hadoop-shaded-protobuf_3_25.version>1.6.0</hadoop-shaded-protobuf_3_25.version>
     <hadoop-shaded-guava.version>1.5.0</hadoop-shaded-guava.version>
     <jsonpath.version>2.10.0</jsonpath.version>
     <jsonsmart.version>2.6.1</jsonsmart.version>
