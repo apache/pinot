@@ -32,8 +32,7 @@ public class BitmapDocIdIteratorTest {
     int[] docIds = new int[]{1, 2, 4, 5, 6, 8, 12, 15, 16, 18, 20, 21};
     MutableRoaringBitmap bitmap = new MutableRoaringBitmap();
     bitmap.add(docIds);
-    int numDocs = 25;
-    BitmapDocIdIterator docIdIterator = new BitmapDocIdIterator(bitmap, numDocs);
+    BitmapDocIdIterator docIdIterator = new BitmapDocIdIterator(bitmap);
     assertEquals(docIdIterator.advance(2), 2);
     assertEquals(docIdIterator.advance(3), 4);
     assertEquals(docIdIterator.next(), 5);

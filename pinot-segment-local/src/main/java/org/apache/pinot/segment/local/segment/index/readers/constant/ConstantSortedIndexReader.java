@@ -25,12 +25,6 @@ import org.apache.pinot.spi.utils.Pairs;
 
 /// Sorted index reader for single-value column with constant values.
 public final class ConstantSortedIndexReader implements SortedIndexReader<ForwardIndexReaderContext> {
-  private final int _numDocs;
-
-  public ConstantSortedIndexReader(int numDocs) {
-    _numDocs = numDocs;
-  }
-
   @Override
   public int getDictId(int docId, ForwardIndexReaderContext context) {
     return 0;
@@ -44,8 +38,8 @@ public final class ConstantSortedIndexReader implements SortedIndexReader<Forwar
   }
 
   @Override
-  public Pairs.IntPair getDocIds(int dictId) {
-    return new Pairs.IntPair(0, _numDocs - 1);
+  public Pairs.IntPair getDocIds(int dictId, int numDocs) {
+    return new Pairs.IntPair(0, numDocs - 1);
   }
 
   @Override

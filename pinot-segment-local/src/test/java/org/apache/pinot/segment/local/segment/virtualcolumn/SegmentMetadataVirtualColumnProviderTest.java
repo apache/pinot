@@ -107,7 +107,7 @@ public class SegmentMetadataVirtualColumnProviderTest {
   private static void assertColumnIsNull(Schema schema, String column, SegmentMetadata segmentMetadata) {
     NullValueVectorReader nullValueVector = buildNullValueVector(schema, column, segmentMetadata);
     assertNotNull(nullValueVector, column + " should report a null value vector when its metadata is unavailable");
-    assertEquals(nullValueVector.getNullBitmap().getCardinality(), NUM_DOCS);
+    assertEquals(nullValueVector.getNullBitmap(NUM_DOCS).getCardinality(), NUM_DOCS);
     for (int docId = 0; docId < NUM_DOCS; docId++) {
       assertTrue(nullValueVector.isNull(docId));
     }
@@ -272,7 +272,7 @@ public class SegmentMetadataVirtualColumnProviderTest {
     NullValueVectorReader nullValueVector =
         VirtualColumnProviderFactory.buildProvider(context).buildNullValueVector(context);
     assertNotNull(nullValueVector);
-    assertTrue(nullValueVector.getNullBitmap().isEmpty());
+    assertTrue(nullValueVector.getNullBitmap(0).isEmpty());
   }
 
   /// The null value vector is built on every data source access for a mutable segment, so the bitmap is materialized
@@ -285,8 +285,8 @@ public class SegmentMetadataVirtualColumnProviderTest {
     NullValueVectorReader nullValueVector =
         VirtualColumnProviderFactory.buildProvider(context).buildNullValueVector(context);
     assertNotNull(nullValueVector);
-    assertEquals(nullValueVector.getNullBitmap(), nullValueVector.getNullBitmap());
-    assertEquals(nullValueVector.getNullBitmap().getCardinality(), NUM_DOCS);
+    assertEquals(nullValueVector.getNullBitmap(NUM_DOCS), nullValueVector.getNullBitmap(NUM_DOCS));
+    assertEquals(nullValueVector.getNullBitmap(NUM_DOCS).getCardinality(), NUM_DOCS);
   }
 
   /// The index container must hand the null value vector to the engine, and must not hand one back for an index type

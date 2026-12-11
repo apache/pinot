@@ -50,7 +50,7 @@ public class FakeStringForwardIndex implements ForwardIndexReader<ForwardIndexRe
       }
 
       @Override
-      public ImmutableRoaringBitmap getNullBitmap() {
+      public ImmutableRoaringBitmap getNullBitmap(int numDocs) {
         return frozen;
       }
     };

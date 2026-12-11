@@ -111,12 +111,13 @@ public class InvertedIndexDistinctOperator extends BaseOperator<DistinctResultsB
   private long _numEntriesScannedInFilter = 0;
   private int _numEntriesExaminedPostFilter = 0;
 
-  /// Creates an InvertedIndexDistinctOperator. The caller (DistinctPlanNode) must verify that the column has both a
-  /// dictionary and an inverted index before constructing this operator.
+  /// Creates an InvertedIndexDistinctOperator over the first `numDocs` documents of the segment, which are the
+  /// documents `filterOperator` covers. The caller must verify that the column has both a dictionary and an inverted
+  /// index before constructing this operator.
   public InvertedIndexDistinctOperator(IndexSegment indexSegment, SegmentContext segmentContext,
-      QueryContext queryContext, BaseFilterOperator filterOperator, DataSource dataSource) {
+      QueryContext queryContext, BaseFilterOperator filterOperator, int numDocs, DataSource dataSource) {
     _indexSegment = indexSegment;
-    _totalDocs = indexSegment.getSegmentMetadata().getTotalDocs();
+    _totalDocs = numDocs;
     _segmentContext = segmentContext;
     _queryContext = queryContext;
     _filterOperator = filterOperator;
@@ -137,7 +138,7 @@ public class InvertedIndexDistinctOperator extends BaseOperator<DistinctResultsB
       ImmutableRoaringBitmap docIds = filteredDocIds.getDocIds();
       _numDocsScanned = docIds != null ? docIds.getCardinality() : _totalDocs;
       _numEntriesScannedInFilter = filteredDocIds.getNumEntriesScannedInFilter();
-      return executeSortedIndexPath((SortedIndexReader<?>) _invertedIndexReader, docIds);
+      return executeSortedIndexPath((SortedIndexReader<?>) _invertedIndexReader, getDocIdsToLookUp(docIds));
     }
 
     // Pre-compute the inverted-index-vs-scan threshold so it can also gate the third materialization branch below.
@@ -173,14 +174,20 @@ public class InvertedIndexDistinctOperator extends BaseOperator<DistinctResultsB
     // is selected. For the explicit-force case (threshold == 0), the comparison is always true once the count is known.
     if (numMatchingDocs >= matchingDocsThreshold) {
       _numDocsScanned = numMatchingDocs;
-      // Match-all means that every dictionary value is present, except on a consuming segment, where the dictionary can
-      // hold values of docs indexed after the filter was planned.
-      if (matchingDocIds == null && _indexSegment.getSegmentMetadata().isMutableSegment()) {
-        matchingDocIds = MutableRoaringBitmap.bitmapOfRange(0, numMatchingDocs);
-      }
-      return executeInvertedIndexPath(matchingDocIds);
+      return executeInvertedIndexPath(getDocIdsToLookUp(matchingDocIds));
     }
     return executeScanPath(matchingDocIds);
+  }
+
+  /// Returns the docs to look the dictionary values up in, or `null` when every dictionary value is present, which is
+  /// when the filter matches all docs. On a consuming segment the dictionary can also hold values of docs indexed after
+  /// the filter was planned, so the values are looked up in the docs the filter covers.
+  @Nullable
+  private ImmutableRoaringBitmap getDocIdsToLookUp(@Nullable ImmutableRoaringBitmap matchingDocIds) {
+    if (matchingDocIds == null && _indexSegment.getSegmentMetadata().isMutableSegment()) {
+      return MutableRoaringBitmap.bitmapOfRange(0, _totalDocs);
+    }
+    return matchingDocIds;
   }
 
   // ==================== Cost Heuristic ====================
@@ -286,7 +293,7 @@ public class InvertedIndexDistinctOperator extends BaseOperator<DistinctResultsB
         for (int dictId = dictLength - 1; dictId >= 0; dictId--) {
           QueryThreadContext.checkTerminationAndSampleUsagePeriodically(_numEntriesExaminedPostFilter++,
               EXPLAIN_NAME_SORTED_INDEX);
-          Pairs.IntPair range = sortedReader.getDocIds(dictId);
+          Pairs.IntPair range = sortedReader.getDocIds(dictId, _totalDocs);
           int startDocId = range.getLeft();
           int endDocId = range.getRight(); // inclusive
           if (nonNullFilteredDocIds.intersects(startDocId, endDocId + 1L)) {
@@ -303,7 +310,7 @@ public class InvertedIndexDistinctOperator extends BaseOperator<DistinctResultsB
         for (int dictId = 0; dictId < dictLength && filterIter.hasNext(); dictId++) {
           QueryThreadContext.checkTerminationAndSampleUsagePeriodically(_numEntriesExaminedPostFilter++,
               EXPLAIN_NAME_SORTED_INDEX);
-          int endDocId = sortedReader.getDocIds(dictId).getRight(); // inclusive
+          int endDocId = sortedReader.getDocIds(dictId, _totalDocs).getRight(); // inclusive
           if (filterIter.peekNext() <= endDocId) {
             boolean done = addDistinctValue(distinctTable, dictId, orderByExpression, orderedEarlyTermination);
             if (done) {
@@ -354,7 +361,7 @@ public class InvertedIndexDistinctOperator extends BaseOperator<DistinctResultsB
       } else {
         // SortedIndexReader is handled separately in getNextBlock(), so this path only sees bitmap inverted indexes
         // whose getDocIds() returns ImmutableRoaringBitmap.
-        ImmutableRoaringBitmap docIds = (ImmutableRoaringBitmap) _invertedIndexReader.getDocIds(dictId);
+        ImmutableRoaringBitmap docIds = (ImmutableRoaringBitmap) _invertedIndexReader.getDocIds(dictId, _totalDocs);
 
         // Use intersects() for early termination instead of computing full intersection.
         // intersects() short-circuits on the first common element, which is orders of magnitude
@@ -565,7 +572,7 @@ public class InvertedIndexDistinctOperator extends BaseOperator<DistinctResultsB
     if (nullReader == null) {
       return new NullFilterResult(filteredDocIds, false, Dictionary.NULL_VALUE_INDEX);
     }
-    ImmutableRoaringBitmap nullBitmap = nullReader.getNullBitmap();
+    ImmutableRoaringBitmap nullBitmap = nullReader.getNullBitmap(_totalDocs);
     if (nullBitmap == null || nullBitmap.isEmpty()) {
       return new NullFilterResult(filteredDocIds, false, Dictionary.NULL_VALUE_INDEX);
     }
@@ -588,10 +595,10 @@ public class InvertedIndexDistinctOperator extends BaseOperator<DistinctResultsB
 
   private ImmutableRoaringBitmap getDocIds(int dictId) {
     if (_invertedIndexReader instanceof SortedIndexReader) {
-      Pairs.IntPair range = ((SortedIndexReader<?>) _invertedIndexReader).getDocIds(dictId);
+      Pairs.IntPair range = ((SortedIndexReader<?>) _invertedIndexReader).getDocIds(dictId, _totalDocs);
       return MutableRoaringBitmap.bitmapOfRange(range.getLeft(), range.getRight() + 1L);
     }
-    return (ImmutableRoaringBitmap) _invertedIndexReader.getDocIds(dictId);
+    return (ImmutableRoaringBitmap) _invertedIndexReader.getDocIds(dictId, _totalDocs);
   }
 
   private int getNullPlaceholderDictId() {

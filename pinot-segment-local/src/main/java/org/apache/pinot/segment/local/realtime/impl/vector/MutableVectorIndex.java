@@ -78,8 +78,8 @@ import org.slf4j.LoggerFactory;
 /// to the given Pinot doc ids (used to enforce the upsert doc-ids snapshot). It searches a near-real-time
 /// reader obtained from the writer, so uncommitted rows are visible -- required for upsert correctness,
 /// where the newest version of a record is the most recently added and may not be committed yet. The
-/// unfiltered path keeps searching the last committed generation (cheaper; commit cadence is controlled by
-/// `commitIntervalMs` / `commitDocs`).
+/// unfiltered path, including its search again among the first `numDocs` documents, keeps searching the last
+/// committed generation (cheaper; commit cadence is controlled by `commitIntervalMs` / `commitDocs`).
 ///
 /// **Cost of that freshness.** A reopen flushes the writer's RAM buffer, which writes a new Lucene segment and
 /// builds an HNSW graph over the rows it contains. Query threads never pay that cost directly: a filtered query
@@ -313,23 +313,33 @@ public class MutableVectorIndex
   }
 
   @Override
-  public MutableRoaringBitmap getDocIds(float[] vector, int topK) {
-    return submitSearch(vector, topK, null);
+  public MutableRoaringBitmap getDocIds(float[] vector, int topK, int numDocs) {
+    MutableRoaringBitmap docIds = submitSearch(vector, topK, null, false);
+    // The documents added past numDocs can take top-K slots, so search the last commit again among the first numDocs
+    // documents only. An unfiltered search is faster, and finds documents past numDocs only while the query races
+    // ingestion.
+    if (!docIds.isEmpty() && docIds.last() >= numDocs) {
+      return submitSearch(vector, topK,
+          NumericDocValuesField.newSlowRangeQuery(VECTOR_INDEX_DOC_ID_COLUMN_NAME, 0, numDocs - 1L), false);
+    }
+    return docIds;
   }
 
   @Override
-  public ImmutableRoaringBitmap getDocIds(float[] vector, int topK, ImmutableRoaringBitmap preFilterBitmap) {
+  public MutableRoaringBitmap getDocIds(float[] vector, int topK, ImmutableRoaringBitmap preFilterBitmap) {
     // A null bitmap would fall through to an unfiltered search, returning doc ids outside any filter -- the
     // silent degradation this reader's contract forbids, so fail loudly instead of deep inside Lucene.
     Preconditions.checkNotNull(preFilterBitmap, "Pre-filter bitmap must not be null for filtered vector search");
     if (preFilterBitmap.isEmpty()) {
       return new MutableRoaringBitmap();
     }
-    return submitSearch(vector, topK, preFilterBitmap);
+    return submitSearch(vector, topK, new NumericDocValuesBitmapFilterQuery(preFilterBitmap), true);
   }
 
-  private MutableRoaringBitmap submitSearch(float[] vector, int topK,
-      @Nullable ImmutableRoaringBitmap preFilterBitmap) {
+  /// Searches among the documents `filterQuery` accepts, or among all documents when it is `null`. A near-real-time
+  /// search sees every row added so far, otherwise the search sees the rows of the last commit.
+  private MutableRoaringBitmap submitSearch(float[] vector, int topK, @Nullable Query filterQuery,
+      boolean nearRealTime) {
     int effectiveEfSearch = getEffectiveEfSearch();
     boolean effectiveUseRelativeDistance = getEffectiveUseRelativeDistance();
     boolean effectiveUseBoundedQueue = getEffectiveUseBoundedQueue();
@@ -337,12 +347,12 @@ public class MutableVectorIndex
     // This propagates QueryThreadContext for CPU/memory tracking without registering the task for cancellation,
     // preventing Thread.interrupt() during Lucene search which could corrupt FSDirectory.
     // See https://github.com/apache/lucene/issues/3315 and https://github.com/apache/lucene/issues/9309
-    // The pre-filter bitmap is captured by the lambda; callers hand this reader a bitmap that is never
+    // The filter query is captured by the lambda; callers hand this reader a pre-filter bitmap that is never
     // mutated after submission (the planner passes a query-scoped defensive copy), so the transfer into the
     // executor thread is safe.
     Future<MutableRoaringBitmap> searchFuture = SEARCHER_POOL.getExecutorService().submit(
         () -> executeVectorSearch(vector, topK, effectiveEfSearch, effectiveUseRelativeDistance,
-            effectiveUseBoundedQueue, preFilterBitmap));
+            effectiveUseBoundedQueue, filterQuery, nearRealTime));
     try {
       return searchFuture.get();
     } catch (InterruptedException e) {
@@ -432,17 +442,16 @@ public class MutableVectorIndex
   }
 
   private MutableRoaringBitmap executeVectorSearch(float[] vector, int topK, int efSearch,
-      boolean useRelativeDistance, boolean useBoundedQueue, @Nullable ImmutableRoaringBitmap preFilterBitmap)
+      boolean useRelativeDistance, boolean useBoundedQueue, @Nullable Query filterQuery, boolean nearRealTime)
       throws IOException {
-    if (preFilterBitmap != null) {
+    if (nearRealTime) {
       // Filtered search enforces the query's visible-document set, so it must see every row that set names --
       // including rows still in the writer's RAM buffer. The watermark is read BEFORE waiting, so rows arriving
       // during the reopen are not wrongly claimed as visible.
       awaitSearcherGeneration(_lastAddedSequenceNumber);
       IndexSearcher indexSearcher = _searcherManager.acquire();
       try {
-        return search(indexSearcher, vector, topK, efSearch, useRelativeDistance, useBoundedQueue,
-            new NumericDocValuesBitmapFilterQuery(preFilterBitmap));
+        return search(indexSearcher, vector, topK, efSearch, useRelativeDistance, useBoundedQueue, filterQuery);
       } finally {
         _searcherManager.release(indexSearcher);
       }
@@ -453,7 +462,7 @@ public class MutableVectorIndex
     }
     IndexSearcher indexSearcher = _committedSearcherManager.acquire();
     try {
-      return search(indexSearcher, vector, topK, efSearch, useRelativeDistance, useBoundedQueue, null);
+      return search(indexSearcher, vector, topK, efSearch, useRelativeDistance, useBoundedQueue, filterQuery);
     } finally {
       _committedSearcherManager.release(indexSearcher);
     }

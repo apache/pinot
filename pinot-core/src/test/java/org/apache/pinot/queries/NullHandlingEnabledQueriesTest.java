@@ -30,6 +30,7 @@ import org.apache.pinot.common.response.broker.ResultTable;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.core.operator.BaseOperator;
 import org.apache.pinot.core.operator.blocks.results.SelectionResultsBlock;
+import org.apache.pinot.core.operator.query.FastFilteredCountOperator;
 import org.apache.pinot.core.operator.query.NonScanBasedAggregationOperator;
 import org.apache.pinot.core.operator.query.SelectionPartiallyOrderedByDescOperation;
 import org.apache.pinot.core.plan.DocIdSetPlanNode;
@@ -41,6 +42,7 @@ import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
+import org.apache.pinot.segment.spi.index.mutable.MutableDictionary;
 import org.apache.pinot.segment.spi.index.reader.NullValueVectorReader;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
@@ -498,7 +500,7 @@ public class NullHandlingEnabledQueriesTest extends BaseQueriesTest {
     _indexSegments = List.of(mutableSegment, mutableSegment);
     NullValueVectorReader nullValueVector = mutableSegment.getDataSource(COLUMN1).getNullValueVector();
     assertNotNull(nullValueVector);
-    assertTrue(nullValueVector.getNullBitmap().isEmpty());
+    assertTrue(nullValueVector.getNullBitmap(3).isEmpty());
 
     for (String options : new String[]{"", "SET enableNullHandling = true; "}) {
       String query = String.format("%sSELECT COUNT(*) FROM testTable WHERE %s IS NOT NULL", options, COLUMN1);
@@ -508,10 +510,49 @@ public class NullHandlingEnabledQueriesTest extends BaseQueriesTest {
       assertEquals(operator.getExecutionStatistics().getNumDocsScanned(), 3L);
       assertEquals(operator.getExecutionStatistics().getNumEntriesScannedPostFilter(), 0L);
     }
+    // COUNT of the column needs no more than the number of rows either, as no counted row is null
+    String countQuery = String.format("SET enableNullHandling = true; SELECT COUNT(%s) FROM testTable", COLUMN1);
+    BaseOperator<?> countOperator = getOperator(countQuery);
+    assertTrue(countOperator instanceof NonScanBasedAggregationOperator,
+        "Got: " + countOperator.getClass().getSimpleName());
+    countOperator = getOperator(String.format("%s WHERE %s = 2", countQuery, COLUMN1));
+    assertTrue(countOperator instanceof FastFilteredCountOperator, "Got: " + countOperator.getClass().getSimpleName());
 
     assertEquals(getRows(String.format("SELECT DISTINCTCOUNT(%1$s), COUNT(*) FROM testTable WHERE %1$s IS NOT NULL",
         COLUMN1)).get(0), new Object[]{2, 3L * NUM_OF_SEGMENT_COPIES});
     assertEquals(getRows(String.format("SELECT COUNT(*) FROM testTable WHERE %s IS NULL", COLUMN1)).get(0)[0], 0L);
+    assertEquals(getRows(String.format("SELECT COUNT(%s) FROM testTable", COLUMN1)).get(0)[0],
+        3L * NUM_OF_SEGMENT_COPIES);
+    assertEquals(getRows(String.format("SELECT COUNT(%1$s) FROM testTable WHERE %1$s = 2", COLUMN1)).get(0)[0],
+        2L * NUM_OF_SEGMENT_COPIES);
+  }
+
+  /// A consuming segment adds a row's values to the dictionary before it records the row's nulls and counts the row,
+  /// so its dictionary can already hold the default null value of a null row being ingested. Queries with null handling
+  /// read the counted rows of the segment, which leave that value out.
+  @Test
+  public void testDictionaryValueOfUncountedNullRowOnMutableSegment()
+      throws Exception {
+    Schema schema = schemaBuilder().addSingleValueDimension(COLUMN1, DataType.INT).build();
+    MutableSegmentImpl mutableSegment =
+        MutableSegmentImplTestUtils.createMutableSegmentImpl(schema, Set.of(), Set.of(), Set.of(), false, true);
+    for (int value : new int[]{1, 2}) {
+      GenericRow row = new GenericRow();
+      row.putValue(COLUMN1, value);
+      mutableSegment.index(row, null);
+    }
+    // The null row being ingested, past adding its value to the dictionary
+    ((MutableDictionary) mutableSegment.getDataSource(COLUMN1).getDictionary()).index(
+        FieldSpec.DEFAULT_DIMENSION_NULL_VALUE_OF_INT);
+    _indexSegment = mutableSegment;
+    _indexSegments = List.of(mutableSegment, mutableSegment);
+
+    List<Object[]> rows = getRows(String.format("SELECT DISTINCT %s FROM testTable ORDER BY %s", COLUMN1, COLUMN1));
+    assertEquals(rows.size(), 2);
+    assertEquals(rows.get(0)[0], 1);
+    assertEquals(rows.get(1)[0], 2);
+    assertEquals(getRows(String.format("SELECT MIN(%s), DISTINCTCOUNT(%s) FROM testTable", COLUMN1, COLUMN1)).get(0),
+        new Object[]{1.0, 2});
   }
 
   /// The index-based distinct takes the filter's bitmap as its set of rows, so the null row has to be gone from the
