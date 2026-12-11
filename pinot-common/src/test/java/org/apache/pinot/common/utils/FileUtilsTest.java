@@ -18,83 +18,102 @@
  */
 package org.apache.pinot.common.utils;
 
+import java.io.File;
 import java.io.IOException;
-import java.nio.MappedByteBuffer;
-import java.nio.channels.FileChannel;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
-import org.mockito.InOrder;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 import org.testng.annotations.Test;
 
-import static java.nio.file.StandardOpenOption.READ;
-import static java.nio.file.StandardOpenOption.WRITE;
-import static org.mockito.Mockito.doThrow;
-import static org.mockito.Mockito.inOrder;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 
 
 public class FileUtilsTest {
-
   @Test
-  public void testSyncAndCloseAggregatesFailures()
-      throws IOException {
-    FileChannel channel1 = mock(FileChannel.class);
-    FileChannel channel2 = mock(FileChannel.class);
-    when(channel1.isOpen()).thenReturn(true);
-    when(channel2.isOpen()).thenReturn(true);
-    doThrow(new IOException("force failed")).when(channel1).force(true);
-    doThrow(new IOException("close failed")).when(channel2).close();
-
-    try {
-      FileUtils.syncAndClose(channel1, channel2);
-      fail("Expected IOException");
-    } catch (IOException e) {
-      assertEquals(e.getMessage(), "force failed");
-      assertEquals(e.getSuppressed().length, 1);
-      assertEquals(e.getSuppressed()[0].getMessage(), "close failed");
-    }
-
-    // channel1's force() failed, but its close() must still be attempted (unlike a flush-then-close
-    // buffer, a channel is always closed even if the force fails, to avoid leaking it); channel2 must
-    // also be attempted despite channel1's failure, so a single bad channel doesn't leak the rest.
-    InOrder order = inOrder(channel1, channel2);
-    order.verify(channel1).isOpen();
-    order.verify(channel1).force(true);
-    order.verify(channel1).close();
-    order.verify(channel2).isOpen();
-    order.verify(channel2).force(true);
-    order.verify(channel2).close();
-  }
-
-  @Test
-  public void testSyncAndCloseSkipsForceOnClosedChannel()
-      throws IOException {
-    FileChannel channel = mock(FileChannel.class);
-    when(channel.isOpen()).thenReturn(false);
-
-    FileUtils.syncAndClose(channel);
-
-    verify(channel, never()).force(true);
-    verify(channel).close();
-  }
-
-  @Test
-  public void testForceMappedBuffers()
+  public void testSyncFile()
       throws IOException {
     Path path = Files.createTempFile("FileUtilsTest", null);
-    try (FileChannel channel = FileChannel.open(path, READ, WRITE)) {
-      channel.truncate(1024);
-      MappedByteBuffer buffer = channel.map(FileChannel.MapMode.READ_WRITE, 0, 1024);
-      buffer.put(0, (byte) 1);
-
-      FileUtils.forceMappedBuffers(buffer);
+    try {
+      Files.writeString(path, "content");
+      FileUtils.syncFile(path.toFile());
+      assertEquals(Files.readString(path), "content");
     } finally {
       Files.deleteIfExists(path);
+    }
+  }
+
+  @Test
+  public void testSyncDirectory()
+      throws IOException {
+    Path dir = Files.createTempDirectory("FileUtilsTest");
+    try {
+      Files.createFile(dir.resolve("child"));
+      FileUtils.syncDirectory(dir.toFile());
+    } finally {
+      org.apache.commons.io.FileUtils.deleteQuietly(dir.toFile());
+    }
+  }
+
+  @Test
+  public void testSyncDirectoryFailureIsNotFatal() {
+    // A directory that can't be synced (here, because it doesn't exist) is logged and skipped, not thrown.
+    File missing = new File(System.getProperty("java.io.tmpdir"), "FileUtilsTest-missing-" + System.nanoTime());
+    FileUtils.syncDirectory(missing);
+  }
+
+  @Test
+  public void testSyncDirectoryRecursively()
+      throws IOException {
+    Path root = Files.createTempDirectory("FileUtilsTest");
+    try {
+      Files.writeString(root.resolve("top"), "top");
+      Path nested = Files.createDirectories(root.resolve("a").resolve("b"));
+      Files.writeString(nested.resolve("leaf"), "leaf");
+      Files.createDirectories(root.resolve("empty"));
+
+      FileUtils.syncDirectoryRecursively(root.toFile());
+
+      // Syncing must not change contents or structure.
+      assertEquals(Files.readString(root.resolve("top")), "top");
+      assertEquals(Files.readString(nested.resolve("leaf")), "leaf");
+      assertTrue(Files.isDirectory(root.resolve("empty")));
+    } finally {
+      org.apache.commons.io.FileUtils.deleteQuietly(root.toFile());
+    }
+  }
+
+  @Test
+  public void testSyncDirectoryRecursivelySkipsVanishedFile()
+      throws IOException {
+    Path root = Files.createTempDirectory("FileUtilsTest");
+    try {
+      File kept = Files.writeString(root.resolve("kept"), "kept").toFile();
+      File vanished = Files.writeString(root.resolve("vanished"), "vanished").toFile();
+
+      try (MockedStatic<FileUtils> fileUtils = Mockito.mockStatic(FileUtils.class, Mockito.CALLS_REAL_METHODS)) {
+        // A file renamed or deleted by a concurrent writer after its directory was listed is skipped.
+        fileUtils.when(() -> FileUtils.syncFile(vanished)).thenThrow(new NoSuchFileException(vanished.getPath()));
+        FileUtils.syncDirectoryRecursively(root.toFile());
+        fileUtils.verify(() -> FileUtils.syncFile(kept));
+        fileUtils.verify(() -> FileUtils.syncDirectory(root.toFile()));
+      }
+    } finally {
+      org.apache.commons.io.FileUtils.deleteQuietly(root.toFile());
+    }
+  }
+
+  @Test
+  public void testSyncDirectoryRecursivelyMissing() {
+    File missing = new File(System.getProperty("java.io.tmpdir"), "FileUtilsTest-missing-" + System.nanoTime());
+    try {
+      FileUtils.syncDirectoryRecursively(missing);
+      fail("Expected IOException for a missing directory");
+    } catch (IOException e) {
+      // Expected
     }
   }
 }

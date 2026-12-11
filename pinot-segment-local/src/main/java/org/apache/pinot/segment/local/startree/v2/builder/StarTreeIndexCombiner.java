@@ -105,6 +105,6 @@ public class StarTreeIndexCombiner implements Closeable {
   @Override
   public void close()
       throws IOException {
-    org.apache.pinot.common.utils.FileUtils.syncAndClose(_fileChannel);
+    _fileChannel.close();
   }
 }

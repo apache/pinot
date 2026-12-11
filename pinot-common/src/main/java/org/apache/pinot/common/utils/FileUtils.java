@@ -21,14 +21,26 @@ package org.apache.pinot.common.utils;
 import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
-import java.nio.MappedByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Arrays;
+import java.util.Locale;
+import javax.annotation.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 
 public class FileUtils {
+  private static final Logger LOGGER = LoggerFactory.getLogger(FileUtils.class);
+  private static final boolean IS_WINDOWS =
+      System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows");
+
   private FileUtils() {
   }
 
@@ -106,77 +118,88 @@ public class FileUtils {
     close(Arrays.asList(closeables));
   }
 
-  /// Forces each channel's dirty pages to durable storage before closing it. Without this, a write can sit
-  /// unconfirmed in the page cache, and a fault before the OS's own lazy writeback runs can leave bad bytes on
-  /// disk with no error. Every channel is attempted even if an earlier one fails to sync or close, mirroring
-  /// the leak-avoidance behavior of [FileUtils#close].
+  /// Forces a regular file's contents and metadata to durable storage.
   ///
-  /// @param channels one or more writable file channels to sync and close
-  /// @throws IOException the first exception encountered while syncing or closing, with the rest suppressed
-  public static void syncAndClose(FileChannel... channels)
+  /// This flushes the file's dirty pages in the OS page cache rather than a particular buffer, so on platforms with a
+  /// unified page cache (Linux, macOS, Windows) it also covers changes made through memory mappings of the file,
+  /// including mappings that have already been unmapped. Java's [FileChannel#force] contract does not guarantee this
+  /// on every platform.
+  /// @param file the regular file to sync
+  /// @throws IOException if the file cannot be opened or synced
+  public static void syncFile(File file)
       throws IOException {
-    IOException topLevelException = null;
-
-    for (FileChannel channel : channels) {
-      if (channel == null) {
-        continue;
-      }
-      try {
-        if (channel.isOpen()) {
-          channel.force(true);
-        }
-      } catch (IOException e) {
-        if (topLevelException == null) {
-          topLevelException = e;
-        } else {
-          topLevelException.addSuppressed(e);
-        }
-      }
-      try {
-        channel.close();
-      } catch (IOException e) {
-        if (topLevelException == null) {
-          topLevelException = e;
-        } else {
-          topLevelException.addSuppressed(e);
-        }
-      }
-    }
-
-    if (topLevelException != null) {
-      throw topLevelException;
+    try (FileChannel channel = FileChannel.open(file.toPath(), StandardOpenOption.WRITE)) {
+      channel.force(true);
     }
   }
 
-  /// Forces dirty pages in each writable memory-mapped buffer to durable storage.
+  /// Forces a directory's entries to durable storage, so that files and sub-directories created, renamed or deleted in
+  /// it survive a crash.
   ///
-  /// FileChannel.force() does not guarantee that changes made through a memory-mapped buffer are persisted, so callers
-  /// that write through mappings must force the mappings separately before closing the channel.
-  /// @param buffers one or more writable memory-mapped buffers to force
-  /// @throws IOException if forcing any buffer fails
-  public static void forceMappedBuffers(MappedByteBuffer... buffers)
+  /// Syncing a file makes its contents durable but not its name; the name lives in the parent directory. Java has no
+  /// dedicated API for this, so the directory is opened read-only and forced.
+  ///
+  /// A failure is logged and otherwise ignored, as Lucene and PostgreSQL do: some filesystems (e.g. network and FUSE
+  /// mounts) don't support fsync on a directory, and a failed directory sync only risks an entry not surviving a crash,
+  /// not the contents of the files, which [#syncFile] makes durable and still fails on. Windows does not allow opening
+  /// a directory this way at all, and NTFS journals directory changes, so failures there are not logged.
+  /// @param dir the directory to sync
+  public static void syncDirectory(File dir) {
+    try (FileChannel channel = FileChannel.open(dir.toPath(), StandardOpenOption.READ)) {
+      channel.force(true);
+    } catch (IOException e) {
+      if (!IS_WINDOWS) {
+        LOGGER.warn("Failed to fsync directory: {}, continuing", dir, e);
+      }
+    }
+  }
+
+  /// Makes a whole directory tree durable: syncs every file, then every directory bottom-up, so each directory is
+  /// synced after the entries it contains.
+  ///
+  /// An entry that disappears after its directory was listed (e.g. a file renamed or deleted by a concurrent writer,
+  /// such as an upsert validDocIds snapshot) has nothing left to sync and is skipped. A missing root still fails.
+  /// @param dir the root of the tree to sync
+  /// @throws IOException if any file cannot be synced or the tree cannot be walked; the walk stops at the first failure
+  public static void syncDirectoryRecursively(File dir)
       throws IOException {
-    IOException topLevelException = null;
-
-    for (MappedByteBuffer buffer : buffers) {
-      if (buffer == null) {
-        continue;
-      }
-      try {
-        buffer.force();
-      } catch (RuntimeException e) {
-        IOException exception = new IOException("Failed to force memory-mapped buffer", e);
-        if (topLevelException == null) {
-          topLevelException = exception;
-        } else {
-          topLevelException.addSuppressed(exception);
+    Path root = dir.toPath();
+    Files.walkFileTree(root, new SimpleFileVisitor<>() {
+      @Override
+      public FileVisitResult visitFile(Path file, BasicFileAttributes attrs)
+          throws IOException {
+        try {
+          syncFile(file.toFile());
+        } catch (NoSuchFileException e) {
+          // Removed after its directory was listed: nothing to sync
         }
+        return FileVisitResult.CONTINUE;
       }
-    }
 
-    if (topLevelException != null) {
-      throw topLevelException;
-    }
+      @Override
+      public FileVisitResult visitFileFailed(Path file, IOException exc)
+          throws IOException {
+        if (exc instanceof NoSuchFileException && !file.equals(root)) {
+          // Removed after its directory was listed: nothing to sync
+          return FileVisitResult.CONTINUE;
+        }
+        throw exc;
+      }
+
+      @Override
+      public FileVisitResult postVisitDirectory(Path directory, @Nullable IOException exc)
+          throws IOException {
+        if (exc != null) {
+          if (exc instanceof NoSuchFileException && !directory.equals(root)) {
+            // Removed while it was being walked: nothing to sync
+            return FileVisitResult.CONTINUE;
+          }
+          throw exc;
+        }
+        syncDirectory(directory.toFile());
+        return FileVisitResult.CONTINUE;
+      }
+    });
   }
 
   /// Concatenates the folderDir and filename and validates that the resulting file path is still within the folderDir.

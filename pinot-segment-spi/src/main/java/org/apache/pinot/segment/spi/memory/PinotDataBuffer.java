@@ -318,14 +318,13 @@ public abstract class PinotDataBuffer implements DataBuffer {
     return bufferInfo;
   }
 
-  /// Flushes each buffer's dirty pages to durable storage before closing it. Without this, a write can sit
-  /// unconfirmed in the page cache, and a fault before the OS's own lazy writeback runs can leave bad bytes on
-  /// disk with no error. Every buffer is attempted even if an earlier one fails to flush or close. A buffer
-  /// always attempts release after a flush failure, and later buffers are still attempted.
+  /// Closes each buffer with [#close()], attempting every buffer even if an earlier one fails, so one bad buffer does
+  /// not leave the rest mapped or allocated. This helper adds no flushing of its own: whatever [#close()] does
+  /// (including the flush it performs before releasing a writable buffer) is what happens to each buffer.
   ///
-  /// @param buffers one or more writable buffers to flush and close
-  /// @throws IOException the first exception encountered while flushing or closing, with the rest suppressed
-  public static void flushAndClose(PinotDataBuffer... buffers)
+  /// @param buffers buffers to close; `null` entries are skipped
+  /// @throws IOException wrapping or rethrowing the first failure, with later failures added as suppressed
+  public static void closeAll(PinotDataBuffer... buffers)
       throws IOException {
     Exception topLevelException = null;
 
@@ -348,7 +347,7 @@ public abstract class PinotDataBuffer implements DataBuffer {
       if (topLevelException instanceof IOException) {
         throw (IOException) topLevelException;
       }
-      throw new IOException("Caught exception while flushing/closing data buffers", topLevelException);
+      throw new IOException("Caught exception while closing data buffers", topLevelException);
     }
   }
 

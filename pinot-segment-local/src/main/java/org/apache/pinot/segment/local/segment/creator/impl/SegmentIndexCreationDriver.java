@@ -402,6 +402,18 @@ public class SegmentIndexCreationDriver {
     FileUtils.moveDirectory(_tempIndexDir, segmentOutputDir);
     FileUtils.deleteQuietly(_tempIndexDir);
 
+    // Make the finished segment durable in one pass, instead of syncing each index file as it is written: with the
+    // default v3 format those per-index files are copied into columns.psf and deleted, so syncing them is wasted work.
+    // Syncing here covers whatever the final layout is (v1 per-index files, or v3 columns.psf, index_map and metadata),
+    // then the directory entries, including the segment directory's own entry in the output directory.
+    if (_config.isDurableOutput()) {
+      long syncStartNs = System.nanoTime();
+      org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(segmentOutputDir);
+      org.apache.pinot.common.utils.FileUtils.syncDirectory(outputDir);
+      LOGGER.info("Synced segment: {} to durable storage in {} ms", _segmentName,
+          TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - syncStartNs));
+    }
+
     LOGGER.info("Driver, record read time (in ms) : {}", TimeUnit.NANOSECONDS.toMillis(_totalRecordReadTimeNs));
     LOGGER.info("Driver, stats collector time (in ms) : {}", TimeUnit.NANOSECONDS.toMillis(_totalStatsCollectorTimeNs));
     LOGGER.info("Driver, indexing time (in ms) : {}", TimeUnit.NANOSECONDS.toMillis(_totalIndexTimeNs));
