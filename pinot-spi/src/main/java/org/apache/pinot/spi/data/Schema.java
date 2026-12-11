@@ -20,6 +20,7 @@ package org.apache.pinot.spi.data;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.annotation.JsonValue;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -31,7 +32,10 @@ import java.io.InputStream;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.NavigableSet;
 import java.util.Objects;
@@ -77,6 +81,10 @@ public final class Schema implements Serializable {
   @Nullable
   private List<String> _tags;
   private boolean _enableColumnBasedNullHandling;
+  // Column name mode as written in the schema JSON: a known mode's canonical name, an unrecognized value kept verbatim
+  // so it survives a read-modify-write by this version, or null for the default mode.
+  @Nullable
+  private String _columnNameMode;
   private final List<DimensionFieldSpec> _dimensionFieldSpecs = new ArrayList<>();
   private final List<MetricFieldSpec> _metricFieldSpecs = new ArrayList<>();
   @SuppressWarnings("deprecation")
@@ -206,6 +214,37 @@ public final class Schema implements Serializable {
 
   public void setEnableColumnBasedNullHandling(boolean enableColumnBasedNullHandling) {
     _enableColumnBasedNullHandling = enableColumnBasedNullHandling;
+  }
+
+  /// Returns the [ColumnNameMode] of this schema. Returns [ColumnNameMode#DEFAULT] when the schema does not set a mode,
+  /// or sets a value this version does not recognize.
+  @JsonIgnore
+  public ColumnNameMode getColumnNameMode() {
+    ColumnNameMode mode = ColumnNameMode.fromString(_columnNameMode);
+    return mode != null ? mode : ColumnNameMode.DEFAULT;
+  }
+
+  /// Sets the [ColumnNameMode] of this schema. Setting [ColumnNameMode#DEFAULT] clears the mode, so the schema JSON
+  /// stays the same as for a schema that never set it.
+  @JsonIgnore
+  public void setColumnNameMode(ColumnNameMode columnNameMode) {
+    _columnNameMode = columnNameMode == ColumnNameMode.DEFAULT ? null : columnNameMode.name();
+  }
+
+  /// JSON setter for `columnNameMode`. A recognized value is stored by its canonical name; an unrecognized one is kept
+  /// verbatim, so this version reads it as [ColumnNameMode#DEFAULT] but writes it back unchanged.
+  @JsonProperty("columnNameMode")
+  private void setColumnNameModeFromJson(@Nullable String columnNameMode) {
+    if (StringUtils.isBlank(columnNameMode)) {
+      _columnNameMode = null;
+      return;
+    }
+    ColumnNameMode mode = ColumnNameMode.fromString(columnNameMode);
+    if (mode == null) {
+      _columnNameMode = columnNameMode;
+    } else {
+      setColumnNameMode(mode);
+    }
   }
 
   @Nullable
@@ -407,6 +446,7 @@ public final class Schema implements Serializable {
     newSchema.setDescription(_description);
     newSchema.setTags(_tags);
     newSchema.setEnableColumnBasedNullHandling(isEnableColumnBasedNullHandling());
+    newSchema._columnNameMode = _columnNameMode;
     List<String> primaryKeyColumns = getPrimaryKeyColumns();
     if (primaryKeyColumns != null) {
       newSchema.setPrimaryKeyColumns(primaryKeyColumns.stream()
@@ -531,6 +571,9 @@ public final class Schema implements Serializable {
       jsonObject.set("tags", tagsArray);
     }
     jsonObject.set("enableColumnBasedNullHandling", JsonUtils.objectToJsonNode(_enableColumnBasedNullHandling));
+    if (_columnNameMode != null) {
+      jsonObject.put("columnNameMode", _columnNameMode);
+    }
     if (!_dimensionFieldSpecs.isEmpty()) {
       ArrayNode jsonArray = JsonUtils.newArrayNode();
       for (DimensionFieldSpec dimensionFieldSpec : _dimensionFieldSpecs) {
@@ -598,6 +641,9 @@ public final class Schema implements Serializable {
   /// `SchemaUtils.validateMultiValueCompatibility` so that schema construction via
   /// [SchemaBuilder#build()] stays a pure DTO operation; controller-side ingest validation continues
   /// to call `SchemaUtils.validate(Schema)` which enforces those constraints.
+  ///
+  /// In a [ColumnNameMode] that resolves aliases, also validates the names queries can use, see
+  /// [#validateQueryNames(ColumnNameMode)].
   public void validate() {
     for (FieldSpec fieldSpec : _fieldSpecMap.values()) {
       FieldType fieldType = fieldSpec.getFieldType();
@@ -607,6 +653,60 @@ public final class Schema implements Serializable {
         validate(fieldType, dataType);
       } catch (IllegalStateException e) {
         throw new IllegalStateException(e.getMessage() + ": " + fieldName);
+      }
+    }
+    ColumnNameMode columnNameMode = getColumnNameMode();
+    if (columnNameMode.usesAliases()) {
+      validateQueryNames(columnNameMode);
+    }
+  }
+
+  /// Validates the names a query can use in the given alias-resolving mode:
+  ///
+  /// - Every alias is non-blank and does not equal, ignoring case, a virtual column name such as `$docId`.
+  /// - Every name a query can use refers to exactly one column, also ignoring case. In
+  ///   [ColumnNameMode#NAME_AND_ALIASES] those are every `name` and every alias, so a `name` equal to another column's
+  ///   alias is rejected. In [ColumnNameMode#ALIASES_ONLY] those are every alias and the `name` of each virtual
+  ///   column; a column without aliases is hidden and claims no name.
+  ///
+  /// A name that repeats within one column (for example an alias equal to the column's own `name`) is allowed, since
+  /// it still refers to a single column.
+  private void validateQueryNames(ColumnNameMode columnNameMode) {
+    Set<String> lowerCaseVirtualColumnNames = new HashSet<>();
+    for (String virtualColumnName : BuiltInVirtualColumnDefinitions.NAMES) {
+      lowerCaseVirtualColumnNames.add(virtualColumnName.toLowerCase(Locale.ROOT));
+    }
+    for (FieldSpec fieldSpec : _fieldSpecMap.values()) {
+      if (fieldSpec.isVirtualColumn()) {
+        lowerCaseVirtualColumnNames.add(fieldSpec.getName().toLowerCase(Locale.ROOT));
+      }
+    }
+
+    // Lower-case query name -> name of the column it refers to
+    Map<String, String> columnByLowerCaseQueryName = new HashMap<>();
+    for (FieldSpec fieldSpec : _fieldSpecMap.values()) {
+      String columnName = fieldSpec.getName();
+      List<String> aliases = fieldSpec.getAliases();
+      List<String> queryNames = new ArrayList<>();
+      if (columnNameMode == ColumnNameMode.NAME_AND_ALIASES
+          || lowerCaseVirtualColumnNames.contains(columnName.toLowerCase(Locale.ROOT))) {
+        queryNames.add(columnName);
+      }
+      if (aliases != null) {
+        for (String alias : aliases) {
+          Preconditions.checkState(StringUtils.isNotBlank(alias), "Column: %s has a blank alias", columnName);
+          Preconditions.checkState(!lowerCaseVirtualColumnNames.contains(alias.toLowerCase(Locale.ROOT)),
+              "Alias: %s of column: %s collides with a virtual column", alias, columnName);
+          queryNames.add(alias);
+        }
+      }
+      for (String queryName : queryNames) {
+        String existingColumnName =
+            columnByLowerCaseQueryName.putIfAbsent(queryName.toLowerCase(Locale.ROOT), columnName);
+        Preconditions.checkState(existingColumnName == null || existingColumnName.equals(columnName),
+            "Query name: %s of column: %s collides with a query name of column: %s (query names must be unique, "
+                + "ignoring case, with column name mode: %s)", queryName, columnName, existingColumnName,
+            columnNameMode);
       }
     }
   }
@@ -635,6 +735,11 @@ public final class Schema implements Serializable {
 
     public SchemaBuilder setEnableColumnBasedNullHandling(boolean enableColumnBasedNullHandling) {
       _schema.setEnableColumnBasedNullHandling(enableColumnBasedNullHandling);
+      return this;
+    }
+
+    public SchemaBuilder setColumnNameMode(ColumnNameMode columnNameMode) {
+      _schema.setColumnNameMode(columnNameMode);
       return this;
     }
 
@@ -828,7 +933,8 @@ public final class Schema implements Serializable {
         && EqualityUtils.isEqualIgnoreOrder(_dateTimeFieldSpecs, that._dateTimeFieldSpecs)
         && EqualityUtils.isEqualIgnoreOrder(_complexFieldSpecs, that._complexFieldSpecs)
         && EqualityUtils.isEqual(_primaryKeyColumns, that._primaryKeyColumns)
-        && EqualityUtils.isEqual(_enableColumnBasedNullHandling, that._enableColumnBasedNullHandling);
+        && EqualityUtils.isEqual(_enableColumnBasedNullHandling, that._enableColumnBasedNullHandling)
+        && EqualityUtils.isEqual(_columnNameMode, that._columnNameMode);
     //@formatter:on
   }
 
@@ -896,6 +1002,7 @@ public final class Schema implements Serializable {
     result = EqualityUtils.hashCodeOf(result, _complexFieldSpecs);
     result = EqualityUtils.hashCodeOf(result, _primaryKeyColumns);
     result = EqualityUtils.hashCodeOf(result, _enableColumnBasedNullHandling);
+    result = EqualityUtils.hashCodeOf(result, _columnNameMode);
     return result;
   }
 
