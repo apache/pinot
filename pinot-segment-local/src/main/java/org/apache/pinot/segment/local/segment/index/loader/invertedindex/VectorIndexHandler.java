@@ -125,8 +125,9 @@ public class VectorIndexHandler extends BaseIndexHandler {
       // {@code SingleFileIndexDirectory._columnEntries}) but no sidecar file is on disk.
       if (!desiredConfig.isStoreInSegmentFile()
           && _segmentDirectory.getSegmentMetadata().getVersion() == SegmentVersion.v3
-          // The sidecar is written into the local directory: a segment without one keeps its consolidated entry.
-          && indexDir != null
+          // A segment without a local index dir (e.g. on a remote tier) has no sidecar either, so its payload is the
+          // consolidated entry, which the reader only opens while storeInSegmentFile is true. Report the migration so
+          // the caller stages the segment locally, where it can be extracted.
           && existingBackend == null
           && !hasCombinedFile(indexDir, column, desiredBackend)) {
         LOGGER.info("Need to extract Vector consolidated entry to sidecar file for segment: {}, column: {}",
@@ -160,14 +161,11 @@ public class VectorIndexHandler extends BaseIndexHandler {
 
   private boolean needsHnswRecovery(SegmentDirectory.Reader segmentReader, String column)
       throws IOException {
-    // Both checks read the Lucene files and build markers in the segment's local directory. A SegmentDirectory not
-    // backed by one (e.g. a segment on a remote tier) reports a null index dir and holds neither, so it cannot need
-    // recovery.
-    if (_segmentDirectory.getSegmentMetadata().getIndexDir() == null) {
-      return false;
-    }
-    // An interrupted creator can leave a readable but incomplete Lucene commit, or no commit at all.
-    return hasHnswRecoveryMarker(column) || isIncompatibleHnswIndex(segmentReader, column);
+    // An interrupted creator can leave a readable but incomplete Lucene commit, or no commit at all. Its build markers
+    // are in the segment's local directory: a SegmentDirectory not backed by one (e.g. a segment on a remote tier)
+    // reports a null index dir and has none.
+    return (_segmentDirectory.getSegmentMetadata().getIndexDir() != null && hasHnswRecoveryMarker(column))
+        || isIncompatibleHnswIndex(segmentReader, column);
   }
 
   /// The backend of the column's on-disk sidecar file, or `null` when it has none. A SegmentDirectory without a local
@@ -198,11 +196,15 @@ public class VectorIndexHandler extends BaseIndexHandler {
   private boolean isIncompatibleHnswIndex(SegmentDirectory.Reader segmentReader, String column)
       throws IOException {
     File indexDir = _segmentDirectory.getSegmentMetadata().getIndexDir();
-    VectorBackendType existingBackend = VectorIndexUtils.detectVectorIndexBackend(indexDir, column);
+    VectorBackendType existingBackend = detectSidecarBackend(indexDir, column);
     if (existingBackend != null && existingBackend != VectorBackendType.HNSW) {
       return false;
     }
-    File indexFile = SegmentDirectoryPaths.findVectorIndexIndexFile(indexDir, column, VectorBackendType.HNSW);
+    // Lucene files exist only in a local index dir. Without one, the consolidated entry checked below is read through
+    // the SegmentDirectory.Reader.
+    File indexFile =
+        indexDir != null ? SegmentDirectoryPaths.findVectorIndexIndexFile(indexDir, column, VectorBackendType.HNSW)
+            : null;
     if (indexFile != null) {
       if (indexFile.isDirectory()) {
         if (LuceneIndexCompatibilityUtils.isIncompatible(indexFile)) {
@@ -642,7 +644,7 @@ public class VectorIndexHandler extends BaseIndexHandler {
       // into a sidecar file, then drop the consolidated entry. Preserves the bytes (no rebuild).
       if (!desiredConfig.isStoreInSegmentFile()
           && _segmentDirectory.getSegmentMetadata().getVersion() == SegmentVersion.v3
-          // The sidecar is written into the local directory: a segment without one keeps its consolidated entry.
+          // The sidecar is written into the local directory, so only a staged local copy can be migrated.
           && indexDir != null
           && existingBackend == null
           && !hasCombinedFile(indexDir, column, desiredBackend)) {

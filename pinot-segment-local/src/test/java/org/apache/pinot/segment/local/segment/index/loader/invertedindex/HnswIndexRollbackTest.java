@@ -43,9 +43,11 @@ import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.V1Constants;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.segment.spi.creator.SegmentVersion;
+import org.apache.pinot.segment.spi.index.FieldIndexConfigs;
 import org.apache.pinot.segment.spi.index.StandardIndexes;
 import org.apache.pinot.segment.spi.index.creator.VectorBackendType;
 import org.apache.pinot.segment.spi.index.creator.VectorIndexConfig;
+import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
 import org.apache.pinot.segment.spi.index.reader.VectorIndexReader;
 import org.apache.pinot.segment.spi.store.SegmentDirectory;
 import org.apache.pinot.segment.spi.store.SegmentDirectoryPaths;
@@ -62,6 +64,8 @@ import org.testng.SkipException;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.spy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
@@ -144,6 +148,70 @@ public class HnswIndexRollbackTest implements PinotBuffersAfterClassCheckRule {
       assertLoadsAndQueries(segmentDir, loadingConfig);
     } finally {
       FileUtils.deleteDirectory(tempDir);
+    }
+  }
+
+  /// A segment on a remote tier is served by a [SegmentDirectory] with no local index dir: its HNSW index is the
+  /// consolidated `columns.psf` entry, read through the [SegmentDirectory.Reader]. The compatibility check still
+  /// applies to it, so a payload written by a newer Lucene is reported for rebuild instead of failing in the reader.
+  @Test
+  public void testSegmentWithoutLocalIndexDirRebuildsNewerConsolidatedHnswIndex()
+      throws Exception {
+    File tempDir = Files.createTempDirectory("hnsw-remote-rollback").toFile();
+    try {
+      File segmentDir = buildSegment(tempDir, tableConfig(true, false), SegmentVersion.v3);
+      installNewerIndex(tempDir, segmentDir, SegmentVersion.v3, "consolidated");
+      assertTrue(needUpdateIndicesWithoutLocalIndexDir(segmentDir, true),
+          "the newer consolidated HNSW format must trigger preprocessing");
+    } finally {
+      FileUtils.deleteDirectory(tempDir);
+    }
+  }
+
+  @Test
+  public void testSegmentWithoutLocalIndexDirRetainsConsolidatedHnswIndex()
+      throws Exception {
+    File tempDir = Files.createTempDirectory("hnsw-remote").toFile();
+    try {
+      File segmentDir = buildSegment(tempDir, tableConfig(true, false), SegmentVersion.v3);
+      assertFalse(needUpdateIndicesWithoutLocalIndexDir(segmentDir, true),
+          "a readable consolidated HNSW index must be retained");
+    } finally {
+      FileUtils.deleteDirectory(tempDir);
+    }
+  }
+
+  /// The reader opens the consolidated entry only while `storeInSegmentFile` is true. Once it is turned off, the
+  /// migration to a sidecar is still reported, so the caller stages the segment locally where it can be extracted.
+  @Test
+  public void testSegmentWithoutLocalIndexDirReportsSidecarExtraction()
+      throws Exception {
+    File tempDir = Files.createTempDirectory("hnsw-remote-extract").toFile();
+    try {
+      File segmentDir = buildSegment(tempDir, tableConfig(true, false), SegmentVersion.v3);
+      assertTrue(needUpdateIndicesWithoutLocalIndexDir(segmentDir, false),
+          "turning storeInSegmentFile off must trigger preprocessing");
+    } finally {
+      FileUtils.deleteDirectory(tempDir);
+    }
+  }
+
+  /// Runs the vector handler's checks on `segmentDir` as served by a [SegmentDirectory] that reports no local index
+  /// dir, like one on a remote tier.
+  private static boolean needUpdateIndicesWithoutLocalIndexDir(File segmentDir, boolean storeInSegmentFile)
+      throws Exception {
+    try (SegmentLocalFSDirectory directory = new SegmentLocalFSDirectory(segmentDir, ReadMode.mmap);
+        SegmentDirectory.Reader reader = directory.createReader()) {
+      SegmentMetadataImpl metadata = spy(directory.getSegmentMetadata());
+      doReturn(null).when(metadata).getIndexDir();
+      SegmentDirectory remoteDirectory = spy(directory);
+      doReturn(metadata).when(remoteDirectory).getSegmentMetadata();
+      FieldIndexConfigs fieldIndexConfigs =
+          new FieldIndexConfigs.Builder().add(StandardIndexes.vector(), vectorConfig(storeInSegmentFile)).build();
+      VectorIndexHandler handler = new VectorIndexHandler(remoteDirectory, Map.of(COLUMN, fieldIndexConfigs),
+          tableConfig(storeInSegmentFile, false), SCHEMA);
+      handler.validateRecoverySources(reader);
+      return handler.needUpdateIndices(reader);
     }
   }
 
@@ -256,10 +324,13 @@ public class HnswIndexRollbackTest implements PinotBuffersAfterClassCheckRule {
     }
   }
 
-  private static TableConfig tableConfig(boolean storeInSegmentFile, boolean dictionary) {
-    VectorIndexConfig vectorConfig = new VectorIndexConfig(false, "HNSW", DIMENSIONS, 1,
-        VectorIndexConfig.VectorDistanceFunction.EUCLIDEAN,
+  private static VectorIndexConfig vectorConfig(boolean storeInSegmentFile) {
+    return new VectorIndexConfig(false, "HNSW", DIMENSIONS, 1, VectorIndexConfig.VectorDistanceFunction.EUCLIDEAN,
         Map.of(VectorIndexConfig.STORE_IN_SEGMENT_FILE, Boolean.toString(storeInSegmentFile)));
+  }
+
+  private static TableConfig tableConfig(boolean storeInSegmentFile, boolean dictionary) {
+    VectorIndexConfig vectorConfig = vectorConfig(storeInSegmentFile);
     TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName("hnswRollback").build();
     tableConfig.setFieldConfigList(List.of(new FieldConfig.Builder(COLUMN)
         .withEncodingType(dictionary ? FieldConfig.EncodingType.DICTIONARY : FieldConfig.EncodingType.RAW)
