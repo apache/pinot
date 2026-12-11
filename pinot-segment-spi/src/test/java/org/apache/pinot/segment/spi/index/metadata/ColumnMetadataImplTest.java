@@ -32,6 +32,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
 import org.apache.commons.configuration2.PropertiesConfiguration;
+import org.apache.commons.configuration2.convert.LegacyListDelimiterHandler;
 import org.apache.pinot.segment.spi.ColumnMetadata;
 import org.apache.pinot.segment.spi.V1Constants.MetadataKeys.Column;
 import org.apache.pinot.segment.spi.V1Constants.MetadataKeys.Segment;
@@ -680,6 +681,54 @@ public class ColumnMetadataImplTest {
     assertSame(narrower.getChildFieldSpec("cpu"), first.getChildFieldSpec("cpu"));
     assertEquals(first.getChildFieldSpec("cpu"),
         new DimensionFieldSpec(ComplexFieldSpec.getFullChildName("metrics", "cpu"), DataType.DOUBLE, true));
+  }
+
+  /// The default of a COMPLEX column must come back from the metadata, or a column added with a custom default never
+  /// matches the schema and is rebuilt on every load. The segment creator writes it as JSON escaped like a STRING
+  /// default; older segments hold it unescaped, split on its commas by the legacy list delimiter. The type default
+  /// keeps the shared constant.
+  @Test
+  public void complexDefaultRoundTrips() {
+    String mapDefault = "{\"k1\":\"a,b\",\"k2\":\"back\\\\slash x\\\\,y\"}";
+    Map<String, Object> expected = Map.of("k1", "a,b", "k2", "back\\slash x\\,y");
+    FieldSpec escaped = ColumnMetadataImpl.extractFieldSpec("col",
+        mapConfig(CommonsConfigurationUtils.replaceSpecialCharacterInPropertyValue(mapDefault)));
+    assertEquals(escaped.getDefaultNullValue(), expected);
+    assertEquals(escaped.getDefaultNullValueString(), mapDefault);
+
+    String unescapedDefault = "{\"k1\":\"a,b\",\"k2\":\"c\"}";
+    FieldSpec unescaped = ColumnMetadataImpl.extractFieldSpec("col", mapConfig(unescapedDefault));
+    assertEquals(unescaped.getDefaultNullValue(), Map.of("k1", "a,b", "k2", "c"));
+    assertEquals(unescaped.getDefaultNullValueString(), unescapedDefault);
+
+    // Unescaped, the list delimiter drops the backslash before a comma, which leaves invalid JSON: the column still
+    // loads, with the type default.
+    FieldSpec damaged = ColumnMetadataImpl.extractFieldSpec("col", mapConfig("{\"k\":\"x\\\\,y\"}"));
+    assertSame(damaged.getDefaultNullValue(), FieldSpec.DEFAULT_COMPLEX_NULL_VALUE_OF_MAP);
+    assertSame(ColumnMetadataImpl.extractFieldSpec("col", mapConfig("{}")).getDefaultNullValue(),
+        FieldSpec.DEFAULT_COMPLEX_NULL_VALUE_OF_MAP);
+    assertSame(ColumnMetadataImpl.extractFieldSpec("col", mapConfig(null)).getDefaultNullValue(),
+        FieldSpec.DEFAULT_COMPLEX_NULL_VALUE_OF_MAP);
+  }
+
+  /// A MAP column of STRING keys and values with the given default, in a configuration that splits values on commas
+  /// as the segment metadata does.
+  private static PropertiesConfiguration mapConfig(@Nullable String defaultNullValue) {
+    PropertiesConfiguration config = new PropertiesConfiguration();
+    config.setListDelimiterHandler(new LegacyListDelimiterHandler(','));
+    config.setProperty(Column.getKeyFor("col", Column.COLUMN_TYPE), FieldType.COMPLEX.name());
+    config.setProperty(Column.getKeyFor("col", Column.DATA_TYPE), DataType.MAP.name());
+    if (defaultNullValue != null) {
+      config.setProperty(Column.getKeyFor("col", Column.DEFAULT_NULL_VALUE), defaultNullValue);
+    }
+    config.setProperty(Column.getKeyFor("col", Column.COMPLEX_CHILD_FIELD_NAMES),
+        List.of(ComplexFieldSpec.KEY_FIELD, ComplexFieldSpec.VALUE_FIELD));
+    for (String child : List.of(ComplexFieldSpec.KEY_FIELD, ComplexFieldSpec.VALUE_FIELD)) {
+      String column = ComplexFieldSpec.getFullChildName("col", child);
+      config.setProperty(Column.getKeyFor(column, Column.COLUMN_TYPE), FieldType.DIMENSION.name());
+      config.setProperty(Column.getKeyFor(column, Column.DATA_TYPE), DataType.STRING.name());
+    }
+    return config;
   }
 
   /// A COMPLEX parent with DOUBLE children, written the way the segment creator writes it.

@@ -731,9 +731,11 @@ public abstract class BaseSegmentCreator implements SegmentCreator {
     properties.setProperty(getKeyFor(column, IS_SINGLE_VALUED), String.valueOf(fieldSpec.isSingleValueField()));
     DataType storedType = dataType.getStoredType();
     String defaultNullValueStr = fieldSpec.getDefaultNullValueString();
-    if (storedType == DataType.STRING) {
+    if (storedType == DataType.STRING || fieldType == FieldType.COMPLEX) {
       // NOTE: Do not limit length of default null value because we need exact value to determine whether the default
       //       null value changes
+      // A COMPLEX default is JSON: escaped like a STRING one, so the list delimiter neither splits it on its commas nor
+      // drops a backslash before one.
       defaultNullValueStr = CommonsConfigurationUtils.replaceSpecialCharacterInPropertyValue(defaultNullValueStr);
     }
     if (defaultNullValueStr != null) {
