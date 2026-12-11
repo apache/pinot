@@ -29,7 +29,7 @@ import org.apache.commons.io.FileUtils;
 import org.apache.lucene.util.Version;
 import org.apache.pinot.segment.local.PinotBuffersAfterClassCheckRule;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.creator.impl.vector.HnswVectorIndexCreator;
 import org.apache.pinot.segment.local.segment.creator.impl.vector.lucene99.HnswVectorIndexCombined;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
@@ -285,8 +285,7 @@ public class HnswIndexRollbackTest implements PinotBuffersAfterClassCheckRule {
       row.putValue(COLUMN, vector);
       rows.add(row);
     }
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(rows));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, new GenericRowRecordReader(rows));
     driver.build();
     return new File(tempDir, "segment");
   }

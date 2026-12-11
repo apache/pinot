@@ -37,7 +37,7 @@ import org.apache.pinot.core.common.MinionConstants;
 import org.apache.pinot.core.minion.PinotTaskConfig;
 import org.apache.pinot.minion.MinionContext;
 import org.apache.pinot.plugin.minion.tasks.MinionTaskTestUtils;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.V1Constants.MetadataKeys.Segment.Realtime;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
@@ -280,8 +280,7 @@ public class RefreshSegmentTaskExecutorTest {
       segmentZKPropsConfig.setEndOffset(endOffset);
       config.setSegmentZKPropsConfig(segmentZKPropsConfig);
     }
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(rows));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, new GenericRowRecordReader(rows));
     driver.build();
     return new File(outputDir, SEGMENT_NAME);
   }

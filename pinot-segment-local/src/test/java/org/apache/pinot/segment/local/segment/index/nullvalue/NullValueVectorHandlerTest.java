@@ -27,7 +27,7 @@ import java.util.Map;
 import java.util.Set;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.segment.readers.PinotSegmentColumnReader;
@@ -111,8 +111,7 @@ public class NullValueVectorHandlerTest {
     SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, SCHEMA);
     config.setOutDir(TEMP_DIR.getAbsolutePath());
     config.setSegmentName(SEGMENT_NAME);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(ROWS));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, new GenericRowRecordReader(ROWS));
     driver.build();
   }
 
@@ -265,8 +264,8 @@ public class NullValueVectorHandlerTest {
         new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME).build(), schema);
     config.setOutDir(TEMP_DIR.getAbsolutePath());
     config.setSegmentName(segmentName);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(List.of(nonNullRow, nullRow)));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config,
+        new GenericRowRecordReader(List.of(nonNullRow, nullRow)));
     driver.build();
 
     TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME)
@@ -330,8 +329,8 @@ public class NullValueVectorHandlerTest {
         new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME).build(), schema);
     config.setOutDir(TEMP_DIR.getAbsolutePath());
     config.setSegmentName(segmentName);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(List.of(nonNullRow, nullRow)));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config,
+        new GenericRowRecordReader(List.of(nonNullRow, nullRow)));
     driver.build();
 
     List<FieldConfig> fieldConfigs = new ArrayList<>();
@@ -379,8 +378,8 @@ public class NullValueVectorHandlerTest {
             .build(), schema);
     config.setOutDir(TEMP_DIR.getAbsolutePath());
     config.setSegmentName(segmentName);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(List.of(nonNullRow, nullRow)));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config,
+        new GenericRowRecordReader(List.of(nonNullRow, nullRow)));
     driver.build();
 
     TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME)
@@ -408,8 +407,7 @@ public class NullValueVectorHandlerTest {
     SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, SCHEMA);
     config.setOutDir(TEMP_DIR.getAbsolutePath());
     config.setSegmentName(segmentName);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(rows));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, new GenericRowRecordReader(rows));
     driver.build();
 
     ImmutableSegment segment =

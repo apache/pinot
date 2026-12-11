@@ -22,7 +22,7 @@ import org.apache.commons.io.FileUtils
 import org.apache.pinot.common.utils.TarCompressionUtils
 import org.apache.pinot.connector.spark.common.PinotDataSourceWriteOptions
 import org.apache.spark.sql.connector.write.{DataWriter, WriterCommitMessage}
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig
 import org.apache.pinot.spi.config.table.{IndexingConfig, SegmentsValidationAndRetentionConfig, TableConfig, TableCustomConfig, TenantConfig}
 import org.apache.pinot.spi.data.readers.GenericRow
@@ -41,7 +41,7 @@ import java.util.regex.Pattern
  *  It takes in Spark records through the `write` method and creates and pushes a segment to the destination on `commit`.
  *
  *  In current design, records are written to a buffered record reader, which adheres to the Pinot RecordReader interface.
- *  The reason for this is the Pinot SegmentIndexCreationDriverImpl expects a RecordReader and does two passes over the data:
+ *  The reason for this is the Pinot SegmentIndexCreationDriver expects a RecordReader and does two passes over the data:
  *  one for statistics generation and one for actual segment creation.
  *
  *  Segment name generation is also executed here in order to make it possible for segment names which derive some
@@ -153,8 +153,7 @@ class PinotDataWriter[InternalRow](
       (indexingConfig, segmentGeneratorConfig))
 
     // create segment and return output directory
-    val driver = new SegmentIndexCreationDriverImpl()
-    driver.init(segmentGeneratorConfig, bufferedRecordReader)
+    val driver = new SegmentIndexCreationDriver(segmentGeneratorConfig, bufferedRecordReader)
     driver.build()
     outputDir
   }

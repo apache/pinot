@@ -33,27 +33,24 @@ import org.apache.pinot.common.metrics.MinionMetrics;
 import org.apache.pinot.common.metrics.ServerMeter;
 import org.apache.pinot.common.metrics.ServerMetrics;
 import org.apache.pinot.common.utils.ExceptionUtils;
+import org.apache.pinot.segment.local.realtime.converter.stats.MutableSegmentCreationDataSource;
 import org.apache.pinot.segment.local.segment.creator.ColumnarSegmentCreationDataSource;
 import org.apache.pinot.segment.local.segment.creator.RecordProcessingException;
 import org.apache.pinot.segment.local.segment.creator.RecordReaderSegmentCreationDataSource;
 import org.apache.pinot.segment.local.segment.creator.TransformPipeline;
-import org.apache.pinot.segment.local.segment.readers.CompactedPinotSegmentRecordReader;
 import org.apache.pinot.segment.local.segment.readers.PinotSegmentRecordReader;
 import org.apache.pinot.segment.local.utils.IngestionUtils;
-import org.apache.pinot.segment.spi.IndexSegment;
+import org.apache.pinot.segment.spi.MutableSegment;
 import org.apache.pinot.segment.spi.creator.ColumnStatistics;
 import org.apache.pinot.segment.spi.creator.SegmentCreationDataSource;
 import org.apache.pinot.segment.spi.creator.SegmentCreator;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
-import org.apache.pinot.segment.spi.creator.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.spi.creator.SegmentPreIndexStatsContainer;
 import org.apache.pinot.segment.spi.creator.StatsCollectorConfig;
 import org.apache.pinot.spi.config.instance.InstanceType;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.data.FieldSpec;
-import org.apache.pinot.spi.data.IngestionSchemaValidator;
 import org.apache.pinot.spi.data.Schema;
-import org.apache.pinot.spi.data.SchemaValidatorFactory;
 import org.apache.pinot.spi.data.readers.ColumnReader;
 import org.apache.pinot.spi.data.readers.ColumnReaderFactory;
 import org.apache.pinot.spi.data.readers.FileFormat;
@@ -63,31 +60,42 @@ import org.apache.pinot.spi.data.readers.RecordReaderFactory;
 import org.roaringbitmap.RoaringBitmap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-/// Implementation of an index segment creator.
-// TODO: Check resource leaks
-public class SegmentIndexCreationDriverImpl implements SegmentIndexCreationDriver {
-  private static final Logger LOGGER = LoggerFactory.getLogger(SegmentIndexCreationDriverImpl.class);
 
-  private SegmentGeneratorConfig _config;
-  private Schema _schema;
-  private boolean _continueOnError;
+
+/// Builds one segment on disk, in one of three ways depending on the input the driver is created with:
+/// - Row by row from a [RecordReader]
+/// - Column by column from the mutable segment of a [MutableSegmentCreationDataSource]
+/// - Column by column from the [ColumnReader]s of a columnar data source
+///
+/// A driver builds a single segment: create it with the input, then call [#build()] once. The segment is created in a
+/// temporary directory under the output directory of the config, and moved to `<outDir>/<segmentName>` when the build
+/// succeeds, replacing a segment of the same name.
+///
+/// Not thread-safe.
+// TODO: Check resource leaks
+public class SegmentIndexCreationDriver {
+  private static final Logger LOGGER = LoggerFactory.getLogger(SegmentIndexCreationDriver.class);
+
+  private final SegmentGeneratorConfig _config;
+  private final Schema _schema;
+  private final boolean _continueOnError;
   @Nullable
-  private InstanceType _instanceType;
+  private final InstanceType _instanceType;
+  private final SegmentCreationDataSource _dataSource;
 
   // For row major segment creation
   @Nullable
-  private RecordReader _recordReader;
+  private final RecordReader _recordReader;
   @Nullable
-  private TransformPipeline _transformPipeline;
+  private final TransformPipeline _transformPipeline;
+
+  // NOTE: Use TreeMap so that the columns are ordered alphabetically
+  private final TreeMap<String, ColumnStatistics> _columnStatisticsMap = new TreeMap<>();
+  private final SegmentCreator _indexCreator = new SegmentColumnarIndexCreator();
+  private final File _tempIndexDir;
 
   private SegmentPreIndexStatsContainer _segmentStats;
-  // NOTE: Use TreeMap so that the columns are ordered alphabetically
-  private TreeMap<String, ColumnStatistics> _columnStatisticsMap;
-  private SegmentCreator _indexCreator;
-  private SegmentCreationDataSource _dataSource;
-  private IngestionSchemaValidator _ingestionSchemaValidator;
   private int _totalDocs = 0;
-  private File _tempIndexDir;
   private String _segmentName;
   private long _totalRecordReadTimeNs = 0;
   private long _totalIndexTimeNs = 0;
@@ -96,13 +104,15 @@ public class SegmentIndexCreationDriverImpl implements SegmentIndexCreationDrive
   private int _skippedRowsFound = 0;
   private int _sanitizedRowsFound = 0;
 
-  @Override
-  public void init(SegmentGeneratorConfig config)
+  /// Creates a driver that builds the segment row by row from the input file of the config. The file is read with the
+  /// record reader class of the config when one is set, otherwise with the record reader of the configured file
+  /// format.
+  public SegmentIndexCreationDriver(SegmentGeneratorConfig config)
       throws Exception {
-    init(config, getRecordReader(config));
+    this(config, getRecordReader(config));
   }
 
-  private RecordReader getRecordReader(SegmentGeneratorConfig segmentGeneratorConfig)
+  private static RecordReader getRecordReader(SegmentGeneratorConfig segmentGeneratorConfig)
       throws Exception {
     File dataFile = new File(segmentGeneratorConfig.getInputFilePath());
     Preconditions.checkState(dataFile.exists(), "Input file: " + dataFile.getAbsolutePath() + " does not exist");
@@ -136,62 +146,57 @@ public class SegmentIndexCreationDriverImpl implements SegmentIndexCreationDrive
     }
   }
 
-  public RecordReader getRecordReader() {
-    return _recordReader;
-  }
-
-  public void init(SegmentGeneratorConfig config, RecordReader recordReader)
+  /// Creates a driver that builds the segment row by row from the given record reader, applying the default
+  /// [TransformPipeline] of the table config and schema to each row.
+  public SegmentIndexCreationDriver(SegmentGeneratorConfig config, RecordReader recordReader)
       throws Exception {
-    init(config, new RecordReaderSegmentCreationDataSource(recordReader),
+    this(config, new RecordReaderSegmentCreationDataSource(recordReader),
         new TransformPipeline(config.getTableConfig(), config.getSchema()));
   }
 
-  /// Initialize the driver for columnar segment building using a ColumnReaderFactory.
-  /// This method sets up the driver to use column-wise input data access instead of row-wise.
+  /// Creates a driver that builds the segment column by column from the column readers of the given factory, without
+  /// record transformation.
   ///
-  /// The column-major build this driver currently performs is two-pass — a statistics pass (which
-  /// seals the dictionary) followed by an index pass — so each column's [ColumnReader] is read
-  /// sequentially, `rewind()`ed, and read again. A factory supplied here must therefore return
-  /// readers that support repeated `rewind()` and a full re-read; how it meets that (buffering all
-  /// values, or re-reading a seekable/batch-bounded backing store) is the factory's own choice and sets
-  /// the build's peak memory — this driver does not constrain it.
-  ///
-  /// @param config Segment generator configuration
-  /// @param columnReaderFactory Factory for creating column readers
-  /// @throws Exception if initialization fails
-  public void init(SegmentGeneratorConfig config, ColumnReaderFactory columnReaderFactory)
+  /// The build is two-pass — a statistics pass (which seals the dictionary) followed by an index pass — so each
+  /// column's [ColumnReader] is read sequentially, `rewind()`ed, and read again. The factory must therefore return
+  /// readers that support repeated `rewind()` and a full re-read; how it meets that (buffering all values, or
+  /// re-reading a seekable/batch-bounded backing store) is the factory's own choice and sets the build's peak memory.
+  public SegmentIndexCreationDriver(SegmentGeneratorConfig config, ColumnReaderFactory columnReaderFactory)
+      throws Exception {
+    this(config, getColumnarDataSource(config, columnReaderFactory), null);
+  }
+
+  private static ColumnarSegmentCreationDataSource getColumnarDataSource(SegmentGeneratorConfig config,
+      ColumnReaderFactory columnReaderFactory)
       throws Exception {
     // Initialize the column reader factory with target schema
     columnReaderFactory.init(config.getSchema());
 
     // Get all column readers for the target schema
     Map<String, ColumnReader> columnReaders = columnReaderFactory.getAllColumnReaders();
-
-    // Create columnar data source
-    ColumnarSegmentCreationDataSource columnarDataSource = new ColumnarSegmentCreationDataSource(columnReaders);
-
-    // Use the existing init method with columnar data source and no transform pipeline
-    init(config, columnarDataSource, null);
-
-    LOGGER.info("Initialized SegmentIndexCreationDriverImpl for columnar data source building with {} columns",
+    LOGGER.info("Creating SegmentIndexCreationDriver for columnar data source building with {} columns",
         columnReaders.size());
+
+    return new ColumnarSegmentCreationDataSource(columnReaders);
   }
 
-  public void init(SegmentGeneratorConfig config, SegmentCreationDataSource dataSource,
+  /// Creates a driver that builds the segment from the given data source. A data source backed by a record reader
+  /// needs the transform pipeline, which is applied to each row; a columnar or mutable segment data source takes none.
+  public SegmentIndexCreationDriver(SegmentGeneratorConfig config, SegmentCreationDataSource dataSource,
       @Nullable TransformPipeline transformPipeline)
       throws Exception {
     _config = config;
     _schema = config.getSchema();
     _continueOnError = config.isContinueOnError();
     _instanceType = config.getInstanceType();
+    _dataSource = dataSource;
 
-    // Handle columnar data sources differently
-    String readerClassName = null;
-    if (dataSource instanceof ColumnarSegmentCreationDataSource) {
-      // For columnar data sources, we don't have a record reader
+    // Handle columnar and mutable segment data sources differently
+    if (dataSource instanceof ColumnarSegmentCreationDataSource
+        || dataSource instanceof MutableSegmentCreationDataSource) {
+      // These data sources are read column by column, we don't have a record reader
       _recordReader = null;
-      _transformPipeline = null; // No transform pipeline for columnar mode
-      _dataSource = dataSource;
+      _transformPipeline = null; // No transform pipeline for column major mode
     } else {
       // For record reader-based data sources
       _recordReader = dataSource.getRecordReader();
@@ -204,17 +209,7 @@ public class SegmentIndexCreationDriverImpl implements SegmentIndexCreationDrive
       if (dataSource instanceof RecordReaderSegmentCreationDataSource) {
         ((RecordReaderSegmentCreationDataSource) dataSource).setTransformPipeline(transformPipeline);
       }
-
-      // For stats collection
-      _dataSource = dataSource;
-
-      // Initialize common components
-      readerClassName = _recordReader.getClass().getName();
     }
-
-    // Initialize index creation
-    _columnStatisticsMap = new TreeMap<>();
-    _indexCreator = new SegmentColumnarIndexCreator();
 
     // Ensure that the output directory exists
     final File indexDir = new File(config.getOutDir());
@@ -222,36 +217,24 @@ public class SegmentIndexCreationDriverImpl implements SegmentIndexCreationDrive
       indexDir.mkdirs();
     }
 
-    _ingestionSchemaValidator =
-        SchemaValidatorFactory.getSchemaValidator(_schema, readerClassName, config.getInputFilePath());
-
     // Create a temporary directory used in segment creation
     _tempIndexDir = new File(indexDir, "tmp-" + UUID.randomUUID());
-    LOGGER.debug("tempIndexDir:{}", _tempIndexDir);
+    LOGGER.debug("tempIndexDir: {}", _tempIndexDir);
   }
 
-  /// Get sorted document IDs from the record reader if it supports this functionality.
-  /// This method handles the fact that getSortedDocIds() was removed from the RecordReader interface
-  /// but is still available on specific implementations.
-  ///
-  /// @return sorted document IDs array, or null if not available
-  @Nullable
-  private int[] getSortedDocIdsFromRecordReader() {
-    if (_recordReader instanceof PinotSegmentRecordReader) {
-      return ((PinotSegmentRecordReader) _recordReader).getSortedDocIds();
-    } else if (_recordReader instanceof CompactedPinotSegmentRecordReader) {
-      return ((CompactedPinotSegmentRecordReader) _recordReader).getSortedDocIds();
-    }
-    return null;
-  }
-
-  @Override
+  /// Builds the segment and moves it to the output directory: gathers the per-column statistics from the data source,
+  /// then creates the indexes from the rows of the record reader, the values of the mutable segment, or the column
+  /// readers of a columnar data source.
   public void build()
       throws Exception {
     // Check if we're using a columnar data source and switch to columnar mode
     if (_dataSource instanceof ColumnarSegmentCreationDataSource) {
       LOGGER.info("Detected columnar data source, using columnar building approach");
       buildColumnar();
+      return;
+    }
+    if (_dataSource instanceof MutableSegmentCreationDataSource) {
+      buildByColumn();
       return;
     }
 
@@ -359,8 +342,13 @@ public class SegmentIndexCreationDriverImpl implements SegmentIndexCreationDrive
     }
   }
 
-  public void buildByColumn(IndexSegment indexSegment, RoaringBitmap validDocIds)
+  /// Builds the segment by gathering the statistics from the mutable segment data source, then creating the indexes
+  /// one column at a time from the values of its mutable segment, keeping only the valid documents when they are
+  /// provided.
+  private void buildByColumn()
       throws Exception {
+    MutableSegmentCreationDataSource dataSource = (MutableSegmentCreationDataSource) _dataSource;
+
     // Count the number of documents and gather per-column statistics
     LOGGER.debug("Start building StatsCollector!");
     collectStatsAndIndexCreationInfo();
@@ -376,18 +364,16 @@ public class SegmentIndexCreationDriverImpl implements SegmentIndexCreationDrive
       // Build the indexes
       LOGGER.info("Start building Index by column");
 
-      int[] sortedDocIds = getSortedDocIdsFromRecordReader();
+      MutableSegment mutableSegment = dataSource.getMutableSegment();
+      int[] sortedDocIds = dataSource.getSortedDocIds();
+      RoaringBitmap validDocIds = dataSource.getValidDocIds();
       TreeSet<String> columns = _schema.getPhysicalColumnNames();
       for (String col : columns) {
-        _indexCreator.indexColumn(col, sortedDocIds, indexSegment, validDocIds);
+        _indexCreator.indexColumn(col, sortedDocIds, mutableSegment, validDocIds);
       }
     } catch (Exception e) {
       _indexCreator.close();
       throw e;
-    } finally {
-      // The record reader is created by the `init` method and needs to be closed and
-      // cleaned up even by the Column Mode builder.
-      _recordReader.close();
     }
 
     // TODO: Using column oriented, we can't catch incomplete records.  Does that matter?
@@ -421,14 +407,9 @@ public class SegmentIndexCreationDriverImpl implements SegmentIndexCreationDrive
     LOGGER.info("Driver, indexing time (in ms) : {}", TimeUnit.NANOSECONDS.toMillis(_totalIndexTimeNs));
   }
 
-  @Override
-  public ColumnStatistics getColumnStatisticsCollector(final String columnName)
-      throws Exception {
-    return _segmentStats.getColumnProfileFor(columnName);
-  }
-
-  /// Complete the stats gathering process and store the stats information in indexCreationInfoMap.
-  void collectStatsAndIndexCreationInfo()
+  /// Gathers the statistics from the data source and stores the statistics of each non-virtual column in
+  /// `_columnStatisticsMap`.
+  private void collectStatsAndIndexCreationInfo()
       throws Exception {
     long statsCollectorStartTime = System.nanoTime();
 
@@ -450,36 +431,32 @@ public class SegmentIndexCreationDriverImpl implements SegmentIndexCreationDrive
     _totalStatsCollectorTimeNs = System.nanoTime() - statsCollectorStartTime;
   }
 
-  /// Returns the name of the segment associated with this index creation driver.
-  @Override
+  /// Returns the name of the built segment. Only available after the build finishes.
   public String getSegmentName() {
     return _segmentName;
   }
 
-  /// Returns the path of the output directory
-  @Override
+  /// Returns the directory of the built segment. Only available after the build finishes.
   public File getOutputDirectory() {
     return new File(new File(_config.getOutDir()), _segmentName);
   }
 
-  /// Returns the schema validator.
-  @Override
-  public IngestionSchemaValidator getIngestionSchemaValidator() {
-    return _ingestionSchemaValidator;
-  }
-
+  /// Returns the statistics gathered from the data source. Only available after the build gathers them.
   public SegmentPreIndexStatsContainer getSegmentStats() {
     return _segmentStats;
   }
 
+  /// Returns the number of rows built with incomplete data, caused by an error while reading or transforming the row.
   public int getIncompleteRowsFound() {
     return _incompleteRowsFound;
   }
 
+  /// Returns the number of rows skipped by the transform pipeline.
   public int getSkippedRowsFound() {
     return _skippedRowsFound;
   }
 
+  /// Returns the number of rows sanitized by the transform pipeline.
   public int getSanitizedRowsFound() {
     return _sanitizedRowsFound;
   }
@@ -494,10 +471,6 @@ public class SegmentIndexCreationDriverImpl implements SegmentIndexCreationDrive
   ///   @throws Exception if segment building fails
   private void buildColumnar()
       throws Exception {
-    if (!(_dataSource instanceof ColumnarSegmentCreationDataSource)) {
-      throw new IllegalStateException("buildColumnar() can only be called after initColumnar()");
-    }
-
     ColumnarSegmentCreationDataSource columnarDataSource = (ColumnarSegmentCreationDataSource) _dataSource;
 
     try {

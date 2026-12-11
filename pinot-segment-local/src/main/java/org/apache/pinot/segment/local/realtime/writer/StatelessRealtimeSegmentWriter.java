@@ -447,8 +447,7 @@ public class StatelessRealtimeSegmentWriter implements Closeable {
       } catch (Exception e) {
         throw new RuntimeException("Failed to build segment", e);
       }
-      _logger.info("Successfully built segment (Column Mode: {}) in {} ms", converter.isColumnMajorEnabled(),
-          now() - lockAcquireTimeMs);
+      _logger.info("Successfully built segment in {} ms", now() - lockAcquireTimeMs);
 
       File indexDir = new File(_resourceTmpDir, _segmentName);
       File segmentTarFile = new File(_resourceTmpDir, _segmentName + TarCompressionUtils.TAR_GZ_FILE_EXTENSION);

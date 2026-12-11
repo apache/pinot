@@ -32,12 +32,11 @@ import org.apache.commons.io.FileUtils;
 import org.apache.pinot.common.partition.function.BoundedColumnValuePartitionFunction;
 import org.apache.pinot.segment.local.segment.creator.SegmentTestUtils;
 import org.apache.pinot.segment.local.segment.creator.impl.BaseSegmentCreator;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.spi.ColumnMetadata;
 import org.apache.pinot.segment.spi.SegmentMetadata;
 import org.apache.pinot.segment.spi.creator.ColumnStatistics;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
-import org.apache.pinot.segment.spi.creator.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.spi.index.IndexService;
 import org.apache.pinot.segment.spi.index.StandardIndexes;
 import org.apache.pinot.segment.spi.index.metadata.ColumnMetadataImpl;
@@ -214,8 +213,7 @@ public class ColumnMetadataTest {
       throws Exception {
     // Build the Segment metadata.
     SegmentGeneratorConfig config = createSegmentConfigWithCreator();
-    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config);
     driver.build();
 
     // Load segment metadata.
@@ -232,8 +230,7 @@ public class ColumnMetadataTest {
       throws Exception {
     // Build the Segment metadata.
     SegmentGeneratorConfig config = createSegmentConfigWithoutCreator();
-    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config);
     driver.build();
 
     // Load segment metadata.
@@ -249,8 +246,7 @@ public class ColumnMetadataTest {
       throws Exception {
     // Build the Segment metadata.
     SegmentGeneratorConfig config = createSegmentConfigWithoutCreator();
-    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config);
     driver.build();
 
     // Load segment metadata.
@@ -269,8 +265,7 @@ public class ColumnMetadataTest {
     SegmentPartitionConfig segmentPartitionConfig = new SegmentPartitionConfig(
         Map.of("column3", new ColumnPartitionConfig("BoundedColumnValue", 4, functionConfig)));
     config.setSegmentPartitionConfig(segmentPartitionConfig);
-    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config);
     driver.build();
 
     // Load segment metadata.
@@ -435,8 +430,7 @@ public class ColumnMetadataTest {
     // column4 is not a time column and should cause an exception to be thrown when the segment is sealed and time
     // metadata is being parsed and written
     config.setTimeColumnName("column4");
-    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config);
     assertThrows(NumberFormatException.class, driver::build);
   }
 
@@ -449,8 +443,7 @@ public class ColumnMetadataTest {
     // metadata is being parsed and written
     config.setTimeColumnName("column4");
     config.setContinueOnError(true);
-    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config);
     driver.build();
 
     SegmentMetadata segmentMetadata = new SegmentMetadataImpl(INDEX_DIR.listFiles()[0]);

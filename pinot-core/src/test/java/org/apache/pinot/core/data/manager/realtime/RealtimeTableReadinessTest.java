@@ -52,7 +52,7 @@ import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl;
 import org.apache.pinot.segment.local.io.writer.impl.DirectMemoryManager;
 import org.apache.pinot.segment.local.realtime.impl.RealtimeSegmentConfig;
 import org.apache.pinot.segment.local.realtime.impl.RealtimeSegmentStatsHistory;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.segment.readers.PinotSegmentColumnReader;
 import org.apache.pinot.segment.spi.ImmutableSegment;
@@ -626,8 +626,8 @@ public class RealtimeTableReadinessTest {
       config.setOutDir(output.getAbsolutePath());
       config.setSegmentName(name.getSegmentName());
       config.setSegmentTimeValueCheck(false);
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(config, new GenericRowRecordReader(List.of(row)));
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config,
+          new GenericRowRecordReader(List.of(row)));
       driver.build();
       ImmutableSegmentImpl segment = (ImmutableSegmentImpl) ImmutableSegmentLoader.load(
           new File(output, name.getSegmentName()), ReadMode.mmap);

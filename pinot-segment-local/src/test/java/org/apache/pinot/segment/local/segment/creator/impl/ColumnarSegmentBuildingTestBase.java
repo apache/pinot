@@ -177,9 +177,8 @@ public abstract class ColumnarSegmentBuildingTestBase {
     config.setOutDir(outputDir.getAbsolutePath());
     config.setSegmentName(SEGMENT_NAME + "_" + dirName);
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
     TestRecordReader recordReader = new TestRecordReader(_testData);
-    driver.init(config, recordReader);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, recordReader);
     driver.build();
 
     return new File(outputDir, SEGMENT_NAME + "_" + dirName);
@@ -269,11 +268,9 @@ public abstract class ColumnarSegmentBuildingTestBase {
       config.setOutDir(outputDir.getAbsolutePath());
       config.setSegmentName(SEGMENT_NAME + "_columnar");
 
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-
       // Use the new columnar building approach with config
       try (PinotSegmentColumnReaderFactory factory = new PinotSegmentColumnReaderFactory(sourceSegment)) {
-        driver.init(config, factory);
+        SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, factory);
         driver.build();
       }
 
@@ -298,11 +295,9 @@ public abstract class ColumnarSegmentBuildingTestBase {
       config.setOutDir(outputDir.getAbsolutePath());
       config.setSegmentName(SEGMENT_NAME + "_withNewColumns");
 
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-
       // Use columnar building with extended schema
       try (PinotSegmentColumnReaderFactory factory = new PinotSegmentColumnReaderFactory(sourceSegment)) {
-        driver.init(config, factory);
+        SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, factory);
         driver.build();
       }
 
@@ -322,12 +317,10 @@ public abstract class ColumnarSegmentBuildingTestBase {
     config.setOutDir(outputDir.getAbsolutePath());
     config.setSegmentName(SEGMENT_NAME + "_rowMajorExtended");
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-
     // Use PinotSegmentRecordReader to read from the original segment, similar to RefreshSegmentTaskExecutor
     try (PinotSegmentRecordReader recordReader = new PinotSegmentRecordReader()) {
       recordReader.init(originalSegmentDir, null, null);
-      driver.init(config, recordReader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, recordReader);
       driver.build();
     }
 
