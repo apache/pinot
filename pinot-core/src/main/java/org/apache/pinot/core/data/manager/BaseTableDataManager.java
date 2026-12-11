@@ -1500,8 +1500,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
             TierConfigUtils.normalizeTierName(zkMetadata.getTier()));
         ImmutableSegment segment = ImmutableSegmentLoader.load(indexDir, indexLoadingConfig,
             _segmentOperationsThrottlerSet, zkMetadata);
-        // removeBackup() below deletes the only other copy, so make the reloaded (copied or downloaded, possibly
-        // reprocessed or moved to another tier) segment durable first.
+        // removeBackup() below deletes the only other copy, so sync the reloaded segment first.
         if (_syncSegmentOnLoad) {
           try {
             syncLoadedSegmentDirectory(segment);
@@ -1873,16 +1872,13 @@ public abstract class BaseTableDataManager implements TableDataManager {
       _serverMetrics.addMeteredTableValue(_tableNameWithType, ServerMeter.SEGMENT_DIR_MOVEMENT_FAILURES, 1);
       throw e;
     }
-    // Every download ends here. The untar wrote the files without syncing them, and the move only renamed them (the
-    // temp dir is under the table data dir), so make the downloaded segment durable before it is loaded: every file,
-    // every directory the untar created, and the segment's entry in the data dir.
+    // Every download ends here, so sync the downloaded segment and its entry in the data dir before it is loaded.
     if (_syncSegmentOnLoad) {
       try {
         org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(indexDir);
         org.apache.pinot.common.utils.FileUtils.syncDirectory(indexDir.getParentFile());
       } catch (IOException e) {
-        // The just-downloaded copy failed to sync, so it can't be trusted, but its CRC still matches ZK and a later
-        // load would use it as an existing copy without syncing it. Delete it; it can be downloaded again.
+        // A copy that failed to sync is not trusted. Delete it so the next attempt downloads it again.
         FileUtils.deleteQuietly(indexDir);
         throw e;
       }
@@ -1951,10 +1947,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
         "Failed to rename index directory: %s to segment backup directory: %s", indexDir, segmentBackupDir);
   }
 
-  /// Syncs the directory a reloaded segment was loaded from to durable storage before its backup is removed: every
-  /// file, every directory bottom-up, and the segment directory's own entry in its parent. The reload may have copied,
-  /// downloaded or rewritten it. The loaded directory is used rather than the original path because a tier-aware
-  /// loader may have moved the segment. Segments without a local directory are skipped.
+  /// Syncs the directory the segment was loaded from, and its entry in the parent, before the backup is removed.
   private static void syncLoadedSegmentDirectory(ImmutableSegment segment)
       throws IOException {
     File loadedDir = segment.getSegmentMetadata().getIndexDir();

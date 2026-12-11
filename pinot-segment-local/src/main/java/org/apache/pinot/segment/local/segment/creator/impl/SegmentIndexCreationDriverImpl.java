@@ -416,10 +416,7 @@ public class SegmentIndexCreationDriverImpl implements SegmentIndexCreationDrive
     FileUtils.moveDirectory(_tempIndexDir, segmentOutputDir);
     FileUtils.deleteQuietly(_tempIndexDir);
 
-    // Make the finished segment durable in one pass, instead of syncing each index file as it is written: with the
-    // default v3 format those per-index files are copied into columns.psf and deleted, so syncing them is wasted work.
-    // Syncing here covers whatever the final layout is (v1 per-index files, or v3 columns.psf, index_map and metadata),
-    // then the directory entries, including the segment directory's own entry in the output directory.
+    // Sync the finished segment once here, not per index writer, because v3 copies per-index files into columns.psf.
     if (_config.isDurableOutput()) {
       long syncStartNs = System.nanoTime();
       org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(segmentOutputDir);

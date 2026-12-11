@@ -503,10 +503,8 @@ public class PredownloadScheduler {
     }
   }
 
-  /// The untar wrote the segment's files without syncing them, and the move only renamed them. When the server starts,
-  /// it loads a predownloaded segment as an existing local copy without syncing it, so make it durable here: every
-  /// file, every directory, and the segment's entry in the data dir. Skipped when the server config turns off syncing
-  /// segments on load.
+  /// Syncs the moved segment and its entry in the data dir, because startup loads it without syncing. Skipped when
+  /// sync on load is off.
   private void syncMovedSegment(File indexDir)
       throws IOException {
     if (!_instanceDataManagerConfig.shouldSyncSegmentOnLoad()) {
@@ -516,8 +514,7 @@ public class PredownloadScheduler {
       org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(indexDir);
       org.apache.pinot.common.utils.FileUtils.syncDirectory(indexDir.getParentFile());
     } catch (IOException e) {
-      // The copy failed to sync, so it can't be trusted, but the server would load it at startup as an existing copy
-      // whose CRC matches ZK. Delete it so the server downloads the segment again.
+      // A copy that failed to sync is not trusted. Delete it so the next start downloads it again.
       FileUtils.deleteQuietly(indexDir);
       throw e;
     }

@@ -735,7 +735,7 @@ public class MaterializedViewTaskExecutor extends BaseTaskExecutor {
     FileUtils.forceMkdir(segmentOutputDir);
 
     SegmentGeneratorConfig segmentGeneratorConfig = new SegmentGeneratorConfig(tableConfig, schema);
-    // The local output is tarred and uploaded (or discarded) and the job is re-run after a crash, so skip the fsync.
+    // Disposable output, so skip the fsync.
     segmentGeneratorConfig.setDurableOutput(false);
     segmentGeneratorConfig.setTableName(tableName);
     segmentGeneratorConfig.setOutDir(segmentOutputDir.getAbsolutePath());

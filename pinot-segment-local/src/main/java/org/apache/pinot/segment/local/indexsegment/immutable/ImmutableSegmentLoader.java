@@ -195,15 +195,14 @@ public class ImmutableSegmentLoader {
           preprocessSegment(indexDir, segmentMetadata.getName(), segmentMetadata.getCrc(), indexLoadingConfig,
               segmentOperationsThrottlerSet, zkMetadata);
         }
-        // The segment was rewritten in place, and it is the only local copy. Make it durable before it is loaded and
-        // served. Its entry in the parent directory is unchanged, so only the segment's own tree needs syncing.
-        if (indexLoadingConfig.isSyncSegmentOnLoad()) {
-          FileUtils.syncDirectoryRecursively(indexDir);
-        }
       } finally {
         if (segmentOperationsThrottlerSet != null) {
           segmentOperationsThrottlerSet.getSegmentAllIndexPreprocessThrottler().release();
         }
+      }
+      // The segment was rewritten in place, so sync it before it is served. The sync runs after the permit is released.
+      if (indexLoadingConfig.isSyncSegmentOnLoad()) {
+        FileUtils.syncDirectoryRecursively(indexDir);
       }
     }
   }

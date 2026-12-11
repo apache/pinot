@@ -1596,9 +1596,7 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
       } finally {
         FileUtils.deleteQuietly(tempSegmentFolder);
       }
-      // The segment's files were synced at the end of the build, and the temp folder sits under the table data dir on
-      // the same filesystem, so the move is a rename that keeps them durable. Only the new directory entry in the data
-      // dir still needs syncing, so the segment cannot disappear on a crash after it is committed.
+      // The move is a rename that keeps the synced files durable, so only the data dir entry needs a sync.
       org.apache.pinot.common.utils.FileUtils.syncDirectory(dataDir);
 
       long segmentSizeBytes = FileUtils.sizeOfDirectory(indexDir);
