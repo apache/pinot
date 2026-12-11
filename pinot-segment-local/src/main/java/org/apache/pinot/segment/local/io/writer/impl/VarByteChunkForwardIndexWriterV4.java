@@ -303,6 +303,7 @@ public class VarByteChunkForwardIndexWriterV4 implements VarByteChunkWriter {
   @Override
   public void close()
       throws IOException {
+    Throwable writeFailure = null;
     try {
       flushChunk();
       // write out where the chunks start into slot reserved at offset 12
@@ -318,11 +319,18 @@ public class VarByteChunkForwardIndexWriterV4 implements VarByteChunkWriter {
         total -= transferred;
         position += transferred;
       }
+    } catch (Throwable t) {
+      writeFailure = t;
+      throw t;
     } finally {
-      // Always release resources, even if a write failed: close the scratch channel before deleting its file,
-      // and close the compressor (gzip holds native memory).
+      // Always release resources, keeping the write error: close the scratch channel before deleting its file.
       try {
         org.apache.pinot.common.utils.FileUtils.close(_dataChannel, _output, _chunkCompressor);
+      } catch (Throwable closeFailure) {
+        if (writeFailure == null) {
+          throw closeFailure;
+        }
+        writeFailure.addSuppressed(closeFailure);
       } finally {
         CleanerUtil.cleanQuietly(_compressionBuffer);
         CleanerUtil.cleanQuietly(_chunkBuffer);

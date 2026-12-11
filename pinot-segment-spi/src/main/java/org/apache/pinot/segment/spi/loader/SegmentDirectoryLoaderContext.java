@@ -103,7 +103,7 @@ public class SegmentDirectoryLoaderContext {
   }
 
   /// Whether a loader that writes the segment to a new local location (e.g. a move to another tier) should sync it to
-  /// durable storage. Defaults to true.
+  /// durable storage. Defaults to false: only a caller that sets it, such as the server, turns it on.
   public boolean isSyncSegmentOnLoad() {
     return _syncSegmentOnLoad;
   }
@@ -125,7 +125,7 @@ public class SegmentDirectoryLoaderContext {
     private String _segmentTier;
     private Map<String, Map<String, String>> _instanceTierConfigs;
     private Map<String, String> _segmentCustomConfigs;
-    private boolean _syncSegmentOnLoad = true;
+    private boolean _syncSegmentOnLoad = false;
 
     public Builder setReadMode(ReadMode readMode) {
       _readMode = readMode;

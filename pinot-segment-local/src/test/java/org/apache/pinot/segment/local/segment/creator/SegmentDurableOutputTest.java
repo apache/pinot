@@ -41,12 +41,13 @@ import org.testng.annotations.Test;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 
 
 /// Verifies that the segment build syncs the finished segment directory once when [SegmentGeneratorConfig]'s durable
-/// output is enabled (the default), and skips it when a caller turns it off.
+/// output is enabled, and skips it by default.
 public class SegmentDurableOutputTest {
   private static final String TABLE_NAME = "durableOutputTable";
   private static final String SEGMENT_NAME = "durableOutputSegment";
@@ -66,14 +67,15 @@ public class SegmentDurableOutputTest {
   }
 
   @Test
-  public void testDurableOutputIsOnByDefault() {
-    assertTrue(newConfig().isDurableOutput());
+  public void testDurableOutputIsOffByDefault() {
+    assertFalse(newConfig().isDurableOutput());
   }
 
   @Test
   public void testBuildSyncsFinalSegmentDirectory()
       throws Exception {
     SegmentGeneratorConfig config = newConfig();
+    config.setDurableOutput(true);
     File segmentDir = new File(TEMP_DIR, SEGMENT_NAME);
 
     try (MockedStatic<FileUtils> fileUtils = Mockito.mockStatic(FileUtils.class, Mockito.CALLS_REAL_METHODS)) {
@@ -89,6 +91,7 @@ public class SegmentDurableOutputTest {
   @Test
   public void testBuildFailsWhenSyncFails() {
     SegmentGeneratorConfig config = newConfig();
+    config.setDurableOutput(true);
     File segmentDir = new File(TEMP_DIR, SEGMENT_NAME);
 
     try (MockedStatic<FileUtils> fileUtils = Mockito.mockStatic(FileUtils.class, Mockito.CALLS_REAL_METHODS)) {
@@ -100,10 +103,9 @@ public class SegmentDurableOutputTest {
   }
 
   @Test
-  public void testBuildSkipsSyncWhenDurableOutputDisabled()
+  public void testBuildSkipsSyncByDefault()
       throws Exception {
     SegmentGeneratorConfig config = newConfig();
-    config.setDurableOutput(false);
 
     try (MockedStatic<FileUtils> fileUtils = Mockito.mockStatic(FileUtils.class, Mockito.CALLS_REAL_METHODS)) {
       build(config);

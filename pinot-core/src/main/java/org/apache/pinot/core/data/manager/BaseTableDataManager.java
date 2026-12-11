@@ -1503,9 +1503,13 @@ public abstract class BaseTableDataManager implements TableDataManager {
         // removeBackup() below deletes the only other copy, so sync the reloaded segment first.
         if (_syncSegmentOnLoad) {
           try {
-            syncLoadedSegmentDirectory(segment);
+            syncLoadedSegmentDirectory(segment, indexDir);
           } catch (Exception e) {
-            segment.destroy();
+            try {
+              segment.destroy();
+            } catch (Exception destroyFailure) {
+              e.addSuppressed(destroyFailure);
+            }
             throw e;
           }
         }
@@ -1879,6 +1883,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
         org.apache.pinot.common.utils.FileUtils.syncDirectory(indexDir.getParentFile());
       } catch (IOException e) {
         // A copy that failed to sync is not trusted. Delete it so the next attempt downloads it again.
+        _serverMetrics.addMeteredTableValue(_tableNameWithType, ServerMeter.SEGMENT_DIR_MOVEMENT_FAILURES, 1);
         FileUtils.deleteQuietly(indexDir);
         throw e;
       }
@@ -1948,11 +1953,14 @@ public abstract class BaseTableDataManager implements TableDataManager {
   }
 
   /// Syncs the directory the segment was loaded from, and its entry in the parent, before the backup is removed.
-  private static void syncLoadedSegmentDirectory(ImmutableSegment segment)
+  /// The loader may have moved the segment (for example to another tier), so its reported directory is preferred.
+  /// If it reports none, the directory that was loaded from is synced.
+  @VisibleForTesting
+  static void syncLoadedSegmentDirectory(ImmutableSegment segment, File indexDir)
       throws IOException {
     File loadedDir = segment.getSegmentMetadata().getIndexDir();
     if (loadedDir == null) {
-      return;
+      loadedDir = indexDir;
     }
     org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(loadedDir);
     org.apache.pinot.common.utils.FileUtils.syncDirectory(loadedDir.getParentFile());

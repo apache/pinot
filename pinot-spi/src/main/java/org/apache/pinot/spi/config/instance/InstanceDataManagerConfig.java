@@ -98,6 +98,12 @@ public interface InstanceDataManagerConfig {
     return true;
   }
 
+  /// Whether a realtime segment built on this server is synced to durable storage when it is committed. Turning this
+  /// off speeds up segment commit on slow disks or on filesystems that don't support fsync.
+  default boolean shouldSyncSegmentOnCommit() {
+    return true;
+  }
+
   boolean isDimensionTablePreloadDisabled();
 
   /// Whether to upload a metadata tar sidecar with each committed REALTIME segment. Needs the direct server-to-store

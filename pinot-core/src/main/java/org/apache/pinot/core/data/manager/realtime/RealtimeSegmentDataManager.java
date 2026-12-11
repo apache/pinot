@@ -304,6 +304,7 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
   private final IdleTimer _idleTimer = new IdleTimer();
   private final String _segmentNameStr;
   private final SegmentVersion _segmentVersion;
+  private final boolean _syncSegmentOnCommit;
   private final SegmentBuildTimeLeaseExtender _leaseExtender;
   private SegmentBuildDescriptor _segmentBuildDescriptor;
   private boolean _segmentBuildFailedWithDeterministicError = false;
@@ -1557,6 +1558,7 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
           new RealtimeSegmentConverter(_realtimeSegment, segmentZKPropsConfig, tempSegmentFolder.getAbsolutePath(),
               _schema, _tableNameWithType, _tableConfig, _segmentZKMetadata.getSegmentName(),
               _defaultNullHandlingEnabled);
+      converter.setDurableOutput(_syncSegmentOnCommit);
       _segmentLogger.info("Trying to build segment");
       try {
         converter.build(_segmentVersion);
@@ -1597,7 +1599,9 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
         FileUtils.deleteQuietly(tempSegmentFolder);
       }
       // The move is a rename that keeps the synced files durable, so only the data dir entry needs a sync.
-      org.apache.pinot.common.utils.FileUtils.syncDirectory(dataDir);
+      if (_syncSegmentOnCommit) {
+        org.apache.pinot.common.utils.FileUtils.syncDirectory(dataDir);
+      }
 
       long segmentSizeBytes = FileUtils.sizeOfDirectory(indexDir);
       _serverMetrics.setValueOfTableGauge(_clientId, ServerGauge.LAST_REALTIME_SEGMENT_CREATION_DURATION_SECONDS,
@@ -2254,6 +2258,7 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
     _isReadyToConsumeData = isReadyToConsumeData;
     _serverIngestionOomProtectionManager = realtimeTableDataManager.getServerIngestionOomProtectionManager();
     _segmentVersion = indexLoadingConfig.getSegmentVersion();
+    _syncSegmentOnCommit = indexLoadingConfig.isSyncSegmentOnCommit();
     _instanceId = _realtimeTableDataManager.getInstanceId();
     _leaseExtender = SegmentBuildTimeLeaseExtender.getLeaseExtender(_instanceId, _tableNameWithType);
     _protocolHandler = new ServerSegmentCompletionProtocolHandler(_serverMetrics, _tableNameWithType);

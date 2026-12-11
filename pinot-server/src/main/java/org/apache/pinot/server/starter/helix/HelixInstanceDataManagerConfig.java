@@ -146,6 +146,10 @@ public class HelixInstanceDataManagerConfig implements InstanceDataManagerConfig
   private static final String SYNC_SEGMENT_ON_LOAD = "sync.segment.on.load";
   private static final boolean DEFAULT_SYNC_SEGMENT_ON_LOAD = true;
 
+  // Whether to sync a realtime segment to disk when it is built and committed
+  private static final String SYNC_SEGMENT_ON_COMMIT = "sync.segment.on.commit";
+  private static final boolean DEFAULT_SYNC_SEGMENT_ON_COMMIT = true;
+
   private final PinotConfiguration _serverConfig;
   private final PinotConfiguration _upsertConfig;
   private final PinotConfiguration _dedupConfig;
@@ -375,6 +379,11 @@ public class HelixInstanceDataManagerConfig implements InstanceDataManagerConfig
   @Override
   public boolean shouldSyncSegmentOnLoad() {
     return _serverConfig.getProperty(SYNC_SEGMENT_ON_LOAD, DEFAULT_SYNC_SEGMENT_ON_LOAD);
+  }
+
+  @Override
+  public boolean shouldSyncSegmentOnCommit() {
+    return _serverConfig.getProperty(SYNC_SEGMENT_ON_COMMIT, DEFAULT_SYNC_SEGMENT_ON_COMMIT);
   }
 
   @Override

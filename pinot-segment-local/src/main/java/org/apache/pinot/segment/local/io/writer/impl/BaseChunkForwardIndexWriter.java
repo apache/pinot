@@ -108,10 +108,16 @@ public abstract class BaseChunkForwardIndexWriter implements Closeable {
       // Write the header.
       _header.flip();
       _dataFile.write(_header, 0);
-    } finally {
-      // Always release the file handle and the compressor (gzip holds native memory), even if a write failed.
-      FileUtils.close(_dataFile, _chunkCompressor);
+    } catch (Throwable t) {
+      // Always release the file handle and the compressor (gzip holds native memory), keeping the write error.
+      try {
+        FileUtils.close(_dataFile, _chunkCompressor);
+      } catch (Throwable closeFailure) {
+        t.addSuppressed(closeFailure);
+      }
+      throw t;
     }
+    FileUtils.close(_dataFile, _chunkCompressor);
   }
 
   /// Helper method to write header information.

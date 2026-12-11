@@ -142,8 +142,6 @@ public class UpsertCompactionTaskExecutor extends BaseSingleSegmentConversionExe
       SegmentMetadataImpl segmentMetadata, String segmentName, Schema schema) {
     SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
     config.setInstanceType(InstanceType.MINION);
-    // Disposable output, so skip the fsync.
-    config.setDurableOutput(false);
     config.setOutDir(workingDir.getPath());
     config.setSegmentName(segmentName);
 

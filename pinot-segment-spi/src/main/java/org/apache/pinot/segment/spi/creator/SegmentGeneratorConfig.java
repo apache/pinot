@@ -113,9 +113,9 @@ public class SegmentGeneratorConfig implements Serializable {
   private double _noDictionarySizeRatioThreshold = IndexingConfig.DEFAULT_NO_DICTIONARY_SIZE_RATIO_THRESHOLD;
   private Double _noDictionaryCardinalityRatioThreshold;
   private boolean _realtimeConversion = false;
-  /// Whether to fsync the finished segment directory at the end of the build. Callers with disposable output turn this
-  /// off.
-  private boolean _durableOutput = true;
+  /// Whether to fsync the finished segment directory at the end of the build. Off by default. The server turns it on
+  /// for realtime segments, which it keeps as its own copy.
+  private boolean _durableOutput = false;
   // consumerDir contains data from the consuming segment, and is used during _realtimeConversion optimization
   private File _consumerDir;
   private SegmentZKPropsConfig _segmentZKPropsConfig;

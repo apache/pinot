@@ -775,6 +775,35 @@ public class BaseTableDataManagerTest {
   }
 
   @Test
+  public void testSyncLoadedSegmentDirectoryFallsBackToIndexDir()
+      throws Exception {
+    File indexDir = createSegment(SegmentVersion.v3, 5);
+    File reportedDir = new File(TEMP_DIR, "reportedDir");
+    FileUtils.forceMkdir(reportedDir);
+
+    // The segment reports no directory, so the directory it was loaded from is synced.
+    ImmutableSegment noDirSegment = mock(ImmutableSegment.class);
+    SegmentMetadata noDirMetadata = mock(SegmentMetadata.class);
+    when(noDirSegment.getSegmentMetadata()).thenReturn(noDirMetadata);
+    when(noDirMetadata.getIndexDir()).thenReturn(null);
+    // The segment reports a directory (for example after a tier move), so that directory is synced instead.
+    ImmutableSegment movedSegment = mock(ImmutableSegment.class);
+    SegmentMetadata movedMetadata = mock(SegmentMetadata.class);
+    when(movedSegment.getSegmentMetadata()).thenReturn(movedMetadata);
+    when(movedMetadata.getIndexDir()).thenReturn(reportedDir);
+
+    try (MockedStatic<org.apache.pinot.common.utils.FileUtils> fileUtils =
+        mockStatic(org.apache.pinot.common.utils.FileUtils.class, CALLS_REAL_METHODS)) {
+      BaseTableDataManager.syncLoadedSegmentDirectory(noDirSegment, indexDir);
+      fileUtils.verify(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(indexDir));
+
+      BaseTableDataManager.syncLoadedSegmentDirectory(movedSegment, indexDir);
+      fileUtils.verify(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(reportedDir));
+      fileUtils.verify(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(indexDir));
+    }
+  }
+
+  @Test
   public void testReloadSegmentSkipsSyncWhenDisabled()
       throws Exception {
     File indexDir = createSegment(SegmentVersion.v3, 5);
@@ -1695,7 +1724,8 @@ public class BaseTableDataManagerTest {
 
     TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME)
         .setInvertedIndexColumns(List.of(STRING_COLUMN, LONG_COLUMN)).build();
-    IndexLoadingConfig indexLoadingConfig = new IndexLoadingConfig(tableConfig, SCHEMA);
+    IndexLoadingConfig indexLoadingConfig =
+        new IndexLoadingConfig(createDefaultInstanceDataManagerConfig(), tableConfig, SCHEMA);
     indexLoadingConfig.setSegmentVersion(SegmentVersion.v3);
 
     BaseTableDataManager tableDataManager = createTableManager();
@@ -1747,7 +1777,8 @@ public class BaseTableDataManagerTest {
 
     TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME)
         .setInvertedIndexColumns(List.of(STRING_COLUMN, LONG_COLUMN)).build();
-    IndexLoadingConfig indexLoadingConfig = new IndexLoadingConfig(tableConfig, SCHEMA);
+    IndexLoadingConfig indexLoadingConfig =
+        new IndexLoadingConfig(createDefaultInstanceDataManagerConfig(), tableConfig, SCHEMA);
     indexLoadingConfig.setSegmentVersion(SegmentVersion.v3);
 
     BaseTableDataManager tableDataManager = createTableManager();

@@ -28,6 +28,7 @@ import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertTrue;
 
 
 public class TierBasedSegmentDirectoryLoaderTest {
@@ -45,6 +46,12 @@ public class TierBasedSegmentDirectoryLoaderTest {
   public void tearDown()
       throws Exception {
     FileUtils.deleteDirectory(TEMP_DIR);
+  }
+
+  @Test
+  public void testLoaderContextSyncsOnLoadOnlyWhenAskedTo() {
+    assertFalse(new SegmentDirectoryLoaderContext.Builder().build().isSyncSegmentOnLoad());
+    assertTrue(new SegmentDirectoryLoaderContext.Builder().setSyncSegmentOnLoad(true).build().isSyncSegmentOnLoad());
   }
 
   @Test
