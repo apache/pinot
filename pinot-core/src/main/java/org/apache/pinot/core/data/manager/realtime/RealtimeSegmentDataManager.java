@@ -1596,6 +1596,8 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
       } finally {
         FileUtils.deleteQuietly(tempSegmentFolder);
       }
+      // The move is a rename that keeps the synced files durable, so only the data dir entry needs a sync.
+      org.apache.pinot.common.utils.FileUtils.syncDirectory(dataDir);
 
       long segmentSizeBytes = FileUtils.sizeOfDirectory(indexDir);
       _serverMetrics.setValueOfTableGauge(_clientId, ServerGauge.LAST_REALTIME_SEGMENT_CREATION_DURATION_SECONDS,

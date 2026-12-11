@@ -494,10 +494,28 @@ public class PredownloadScheduler {
           predownloadSegmentInfo.getSegmentDataDir(_tableInfoMap.get(predownloadSegmentInfo.getTableNameWithType()));
       FileUtils.deleteDirectory(indexDir);
       FileUtils.moveDirectory(untaredSegDir, indexDir);
+      syncMovedSegment(indexDir);
       return indexDir;
     } catch (Exception e) {
       LOGGER.error("Failed to move segment: {} of table: {}", predownloadSegmentInfo.getSegmentName(),
           predownloadSegmentInfo.getTableNameWithType());
+      throw e;
+    }
+  }
+
+  /// Syncs the moved segment and its entry in the data dir, because startup loads it without syncing. Skipped when
+  /// sync on load is off.
+  private void syncMovedSegment(File indexDir)
+      throws IOException {
+    if (!_instanceDataManagerConfig.shouldSyncSegmentOnLoad()) {
+      return;
+    }
+    try {
+      org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(indexDir);
+      org.apache.pinot.common.utils.FileUtils.syncDirectory(indexDir.getParentFile());
+    } catch (IOException e) {
+      // A copy that failed to sync is not trusted. Delete it so the next start downloads it again.
+      FileUtils.deleteQuietly(indexDir);
       throw e;
     }
   }
@@ -517,6 +535,7 @@ public class PredownloadScheduler {
           predownloadSegmentInfo.getSegmentDataDir(_tableInfoMap.get(predownloadSegmentInfo.getTableNameWithType()));
       FileUtils.deleteDirectory(indexDir);
       FileUtils.moveDirectory(untaredSegDir, indexDir);
+      syncMovedSegment(indexDir);
       LOGGER.info("Successfully downloaded segment: {} of table: {} to index dir: {}", segmentName, tableNameWithType,
           indexDir);
       return indexDir;

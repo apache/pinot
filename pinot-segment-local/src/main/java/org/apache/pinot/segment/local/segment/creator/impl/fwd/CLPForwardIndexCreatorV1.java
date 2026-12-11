@@ -282,8 +282,11 @@ public class CLPForwardIndexCreatorV1 implements CompressionStatsTrackingForward
   @Override
   public void close()
       throws IOException {
-    // Delete all temp files
-    _dataFile.close();
-    FileUtils.deleteDirectory(_intermediateFilesDir);
+    try {
+      _dataFile.close();
+    } finally {
+      // Delete all temp files, even if closing the data file failed
+      FileUtils.deleteQuietly(_intermediateFilesDir);
+    }
   }
 }

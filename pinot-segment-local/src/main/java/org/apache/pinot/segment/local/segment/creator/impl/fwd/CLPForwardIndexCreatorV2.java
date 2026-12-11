@@ -452,9 +452,12 @@ public class CLPForwardIndexCreatorV2 implements CompressionStatsTrackingForward
   @Override
   public void close()
       throws IOException {
-    // Delete all temp files
-    FileUtils.deleteDirectory(_intermediateFilesDir);
-    _dataFile.close();
+    try {
+      _dataFile.close();
+    } finally {
+      // Delete all temp files, even if closing the data file failed
+      FileUtils.deleteQuietly(_intermediateFilesDir);
+    }
   }
 
   /// Returns the original UTF-8 message bytes written to this CLP index, or `-1` when tracking is disabled.

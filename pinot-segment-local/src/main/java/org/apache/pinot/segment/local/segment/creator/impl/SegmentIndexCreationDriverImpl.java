@@ -416,6 +416,15 @@ public class SegmentIndexCreationDriverImpl implements SegmentIndexCreationDrive
     FileUtils.moveDirectory(_tempIndexDir, segmentOutputDir);
     FileUtils.deleteQuietly(_tempIndexDir);
 
+    // Sync the finished segment once here, not per index writer, because v3 copies per-index files into columns.psf.
+    if (_config.isDurableOutput()) {
+      long syncStartNs = System.nanoTime();
+      org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(segmentOutputDir);
+      org.apache.pinot.common.utils.FileUtils.syncDirectory(outputDir);
+      LOGGER.info("Synced segment: {} to durable storage in {} ms", _segmentName,
+          TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - syncStartNs));
+    }
+
     LOGGER.info("Driver, record read time (in ms) : {}", TimeUnit.NANOSECONDS.toMillis(_totalRecordReadTimeNs));
     LOGGER.info("Driver, stats collector time (in ms) : {}", TimeUnit.NANOSECONDS.toMillis(_totalStatsCollectorTimeNs));
     LOGGER.info("Driver, indexing time (in ms) : {}", TimeUnit.NANOSECONDS.toMillis(_totalIndexTimeNs));

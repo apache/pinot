@@ -91,6 +91,13 @@ public interface InstanceDataManagerConfig {
 
   boolean shouldCheckCRCOnSegmentLoad();
 
+  /// Whether a segment written to local disk on the load path (downloaded, reloaded, reprocessed in place, moved to
+  /// another tier or predownloaded) is synced to durable storage before it is served. Turning this off trades crash
+  /// durability of those local copies for speed, e.g. on slow disks or filesystems that don't support fsync.
+  default boolean shouldSyncSegmentOnLoad() {
+    return true;
+  }
+
   boolean isDimensionTablePreloadDisabled();
 
   /// Whether to upload a metadata tar sidecar with each committed REALTIME segment. Needs the direct server-to-store

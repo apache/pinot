@@ -157,6 +157,8 @@ public class SegmentPurger {
   void initSegmentGeneratorConfig(String segmentName) {
     _segmentGeneratorConfig = new SegmentGeneratorConfig(_tableConfig, _schema);
     _segmentGeneratorConfig.setInstanceType(InstanceType.MINION);
+    // Disposable output, so skip the fsync.
+    _segmentGeneratorConfig.setDurableOutput(false);
     _segmentGeneratorConfig.setOutDir(_workingDir.getPath());
 
     if (_segmentGeneratorCustomConfigs != null && StringUtils.isNotEmpty(

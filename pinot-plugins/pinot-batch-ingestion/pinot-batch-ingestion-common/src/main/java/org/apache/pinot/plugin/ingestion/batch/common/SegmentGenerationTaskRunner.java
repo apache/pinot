@@ -99,6 +99,8 @@ public class SegmentGenerationTaskRunner implements Serializable {
     //init segment generation config
     SegmentGeneratorConfig segmentGeneratorConfig = new SegmentGeneratorConfig(tableConfig, schema);
     segmentGeneratorConfig.setInstanceType(InstanceType.MINION);
+    // Disposable output, so skip the fsync.
+    segmentGeneratorConfig.setDurableOutput(false);
     segmentGeneratorConfig.setTableName(tableName);
     segmentGeneratorConfig.setOutDir(_taskSpec.getOutputDirectoryPath());
     segmentGeneratorConfig.setSequenceId(_taskSpec.getSequenceId());
