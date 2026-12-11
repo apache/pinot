@@ -33,6 +33,7 @@ import org.apache.pinot.spi.config.table.QueryConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.query.QueryThreadContext;
 import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 
 
 /// Routing information for a table required to route plan fragments to servers.
@@ -213,6 +214,14 @@ public interface TableRouteInfo {
     PinotQuery serverQuery = serverRequest.getPinotQuery();
     serverQuery.setLimit(GroupByUtils.getGroupByCandidateLimit(limit, offset));
     serverQuery.setOffset(0);
+    if (query.getHavingExpression() != null) {
+      // The broker can only evaluate HAVING after merging the server results.
+      serverQuery.putToQueryOptions(QueryOptionKey.MIN_SEGMENT_GROUP_TRIM_SIZE, "0");
+      serverQuery.putToQueryOptions(QueryOptionKey.MIN_SERVER_GROUP_TRIM_SIZE, "0");
+      if (query.getGroupingSets() != null) {
+        serverQuery.putToQueryOptions(QueryOptionKey.GROUPING_SETS_MIN_SERVER_TRIM_SIZE, "0");
+      }
+    }
     return serverRequest;
   }
 

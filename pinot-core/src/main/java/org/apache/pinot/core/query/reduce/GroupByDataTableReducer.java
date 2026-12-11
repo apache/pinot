@@ -98,8 +98,7 @@ public class GroupByDataTableReducer implements DataTableReducer {
       PostAggregationHandler postAggregationHandler =
           new PostAggregationHandler(_queryContext, getPrePostAggregationDataSchema(dataSchema));
       DataSchema resultDataSchema = postAggregationHandler.getResultDataSchema();
-      RewriterResult rewriterResult = ResultRewriteUtils.rewriteResult(resultDataSchema, List.of());
-      brokerResponse.setResultTable(new ResultTable(rewriterResult.getDataSchema(), rewriterResult.getRows()));
+      setRewrittenResultTable(brokerResponse, resultDataSchema, List.of());
       return;
     }
 
@@ -193,7 +192,7 @@ public class GroupByDataTableReducer implements DataTableReducer {
     int limit = _queryContext.getLimit();
     int offset = Math.max(_queryContext.getOffset(), 0);
     if (numRecords <= offset) {
-      brokerResponseNative.setResultTable(new ResultTable(resultDataSchema, List.of()));
+      setRewrittenResultTable(brokerResponseNative, resultDataSchema, List.of());
       return;
     }
 
@@ -247,9 +246,7 @@ public class GroupByDataTableReducer implements DataTableReducer {
     // Calculate final result rows after post aggregation
     List<Object[]> resultRows = calculateFinalResultRows(postAggregationHandler, rows);
 
-    // Rewrite and set result table
-    RewriterResult rewriterResult = ResultRewriteUtils.rewriteResult(resultDataSchema, resultRows);
-    brokerResponseNative.setResultTable(new ResultTable(rewriterResult.getDataSchema(), rewriterResult.getRows()));
+    setRewrittenResultTable(brokerResponseNative, resultDataSchema, resultRows);
   }
 
   /// Constructs the DataSchema for the rows before the post-aggregation (SQL mode).
@@ -451,7 +448,7 @@ public class GroupByDataTableReducer implements DataTableReducer {
     int limit = _queryContext.getLimit();
     int offset = Math.max(_queryContext.getOffset(), 0);
     if (numRows <= offset) {
-      brokerResponseNative.setResultTable(new ResultTable(resultDataSchema, List.of()));
+      setRewrittenResultTable(brokerResponseNative, resultDataSchema, List.of());
       return;
     }
 
@@ -484,9 +481,13 @@ public class GroupByDataTableReducer implements DataTableReducer {
     // Calculate final result rows after post aggregation
     List<Object[]> resultRows = calculateFinalResultRows(postAggregationHandler, rows);
 
-    // Rewrite and set result table
-    RewriterResult rewriterResult = ResultRewriteUtils.rewriteResult(resultDataSchema, resultRows);
-    brokerResponseNative.setResultTable(new ResultTable(rewriterResult.getDataSchema(), rewriterResult.getRows()));
+    setRewrittenResultTable(brokerResponseNative, resultDataSchema, resultRows);
+  }
+
+  private static void setRewrittenResultTable(BrokerResponseNative brokerResponse, DataSchema dataSchema,
+      List<Object[]> rows) {
+    RewriterResult rewriterResult = ResultRewriteUtils.rewriteResult(dataSchema, rows);
+    brokerResponse.setResultTable(new ResultTable(rewriterResult.getDataSchema(), rewriterResult.getRows()));
   }
 
   private List<Object[]> calculateFinalResultRows(PostAggregationHandler postAggregationHandler, List<Object[]> rows) {

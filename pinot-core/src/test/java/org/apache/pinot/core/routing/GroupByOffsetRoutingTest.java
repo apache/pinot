@@ -27,6 +27,7 @@ import org.apache.pinot.common.request.PinotQuery;
 import org.apache.pinot.core.transport.ServerInstance;
 import org.apache.pinot.core.transport.ServerRoutingInstance;
 import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 import org.apache.pinot.sql.parsers.CalciteSqlCompiler;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
 import org.testng.annotations.Test;
@@ -71,6 +72,28 @@ public class GroupByOffsetRoutingTest {
     assertRequests(logicalRoute, 2);
     assertOriginalRequest(offline);
     assertOriginalRequest(realtime);
+  }
+
+  @Test
+  public void testHavingPaginationOverridesTrimOptionsOnServerCopy() {
+    PinotQuery query = CalciteSqlParser.compileToPinotQuery(
+        "SELECT k, COUNT(*) FROM test GROUP BY ROLLUP(k) HAVING COUNT(*) = 1 ORDER BY k LIMIT 1 OFFSET 1");
+    Map<String, String> originalOptions = Map.of(QueryOptionKey.MIN_SEGMENT_GROUP_TRIM_SIZE, "20",
+        QueryOptionKey.MIN_SERVER_GROUP_TRIM_SIZE, "30", QueryOptionKey.GROUPING_SETS_MIN_SERVER_TRIM_SIZE, "40",
+        QueryOptionKey.MIN_BROKER_GROUP_TRIM_SIZE, "50");
+    query.setQueryOptions(originalOptions);
+
+    PinotQuery serverQuery =
+        TableRouteInfo.prepareServerRequest(CalciteSqlCompiler.convertToBrokerRequest(query)).getPinotQuery();
+
+    assertEquals(serverQuery.getQueryOptions(), Map.of(QueryOptionKey.MIN_SEGMENT_GROUP_TRIM_SIZE, "0",
+        QueryOptionKey.MIN_SERVER_GROUP_TRIM_SIZE, "0", QueryOptionKey.GROUPING_SETS_MIN_SERVER_TRIM_SIZE, "0",
+        QueryOptionKey.MIN_BROKER_GROUP_TRIM_SIZE, "50"));
+    assertEquals(serverQuery.getLimit(), 2);
+    assertEquals(serverQuery.getOffset(), 0);
+    assertEquals(query.getQueryOptions(), originalOptions);
+    assertEquals(query.getLimit(), 1);
+    assertEquals(query.getOffset(), 1);
   }
 
   private static BrokerRequest groupByRequest(String tableName) {
