@@ -647,4 +647,21 @@ public class SchemaUtilsTest {
   private void checkValidationFails(Schema pinotSchema) {
     checkValidationFails(pinotSchema, false);
   }
+
+  @Test
+  public void testUnrecognizedColumnNameModeRejectedOnSubmit()
+      throws IOException {
+    Schema schema = Schema.fromString("{\"schemaName\":\"t\",\"columnNameMode\":\"ALIAS_ONLY\","
+        + "\"dimensionFieldSpecs\":[{\"name\":\"a\",\"dataType\":\"INT\"}]}");
+    // Submitted schemas are rejected, so a typo does not silently act as the default mode
+    IllegalStateException e = Assert.expectThrows(IllegalStateException.class,
+        () -> SchemaUtils.validate(schema, List.of(), false, null));
+    Assert.assertTrue(e.getMessage().contains("Unrecognized columnNameMode: 'ALIAS_ONLY'"), e.getMessage());
+    // Loading a stored schema, possibly written by a newer version, still works
+    SchemaUtils.validate(schema);
+
+    SchemaUtils.validate(Schema.fromString("{\"schemaName\":\"t\",\"columnNameMode\":\"aliases_only\","
+        + "\"dimensionFieldSpecs\":[{\"name\":\"a\",\"dataType\":\"INT\",\"aliases\":[\"x\"]}]}"), List.of(), false,
+        null);
+  }
 }

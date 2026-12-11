@@ -19,6 +19,7 @@
 package org.apache.pinot.segment.local.utils;
 
 import com.google.common.base.Preconditions;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -31,6 +32,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.pinot.common.evaluator.FunctionEvaluatorFactory;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.data.BuiltInVirtualColumnDefinitions;
+import org.apache.pinot.spi.data.ColumnNameMode;
 import org.apache.pinot.spi.data.DateTimeFieldSpec;
 import org.apache.pinot.spi.data.DateTimeFormatSpec;
 import org.apache.pinot.spi.data.DateTimeGranularitySpec;
@@ -82,6 +84,7 @@ public class SchemaUtils {
     // loading. New / updated schemas submitted via the controller REST API are blocked.
     // See https://github.com/apache/pinot/issues/2756 for the TimeFieldSpec deprecation plan.
     rejectDeprecatedTimeFieldSpec(schema);
+    rejectUnrecognizedColumnNameMode(schema);
     validateIngestionTransformVolatility(schema, existingSchema);
     for (TableConfig tableConfig : tableConfigs) {
       validateCompatibilityWithTableConfig(schema, tableConfig);
@@ -116,6 +119,17 @@ public class SchemaUtils {
   }
 
   @SuppressWarnings("deprecation")
+  /// Rejects a `columnNameMode` this version does not recognize, such as a typo, which would otherwise silently act as
+  /// the default mode. Like the TimeFieldSpec reject, this belongs only on paths that accept new or updated schemas
+  /// (not on server-side table loading), so a schema written by a newer version still loads everywhere.
+  public static void rejectUnrecognizedColumnNameMode(Schema schema) {
+    String columnNameMode = schema.getUnrecognizedColumnNameMode();
+    if (columnNameMode != null) {
+      throw new IllegalStateException("Unrecognized columnNameMode: '" + columnNameMode + "', supported values: "
+          + Arrays.toString(ColumnNameMode.values()));
+    }
+  }
+
   private static void rejectDeprecatedTimeFieldSpec(Schema schema) {
     if (schema.getTimeFieldSpec() != null) {
       throw new IllegalStateException(

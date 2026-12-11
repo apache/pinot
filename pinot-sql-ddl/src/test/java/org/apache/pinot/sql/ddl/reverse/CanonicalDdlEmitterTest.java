@@ -186,6 +186,18 @@ public class CanonicalDdlEmitterTest {
     assertTrue(e.getMessage().contains("columnNameMode"), e.getMessage());
   }
 
+  @Test
+  public void rejectsUnrecognizedColumnNameMode()
+      throws Exception {
+    // Acts as the default mode, but replaying the DDL would drop the value
+    Schema schema = Schema.fromString("{\"schemaName\":\"t\",\"columnNameMode\":\"SOME_FUTURE_MODE\","
+        + "\"dimensionFieldSpecs\":[{\"name\":\"a\",\"dataType\":\"INT\"}]}");
+    TableConfig config = new TableConfigBuilder(TableType.OFFLINE).setTableName("t").build();
+    IllegalArgumentException e =
+        expectThrows(IllegalArgumentException.class, () -> CanonicalDdlEmitter.emit(schema, config));
+    assertTrue(e.getMessage().contains("columnNameMode"), e.getMessage());
+  }
+
   /// Regression: BigDecimal.toString() can emit scientific notation (1E+30) which Calcite's
   /// Literal() rule does not accept. The fix routes BIG_DECIMAL defaults through toPlainString().
   @Test

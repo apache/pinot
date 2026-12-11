@@ -85,6 +85,10 @@ public class SchemaColumnNameModeTest {
     assertNotEquals(schema, Schema.fromString(SCHEMA_JSON_WITHOUT_MODE));
     // Not validated as an alias mode
     schema.validate();
+    // Reported, so the controller can reject it on submit
+    assertEquals(schema.getUnrecognizedColumnNameMode(), "SOME_FUTURE_MODE");
+    assertNull(Schema.fromString(withMode("aliases_only")).getUnrecognizedColumnNameMode());
+    assertNull(Schema.fromString(SCHEMA_JSON_WITHOUT_MODE).getUnrecognizedColumnNameMode());
   }
 
   @Test

@@ -224,6 +224,15 @@ public final class Schema implements Serializable {
     return mode != null ? mode : ColumnNameMode.DEFAULT;
   }
 
+  /// Returns the `columnNameMode` value as written if this version does not recognize it, or `null` if the schema sets
+  /// no mode or a recognized one. Such a schema behaves as [ColumnNameMode#DEFAULT]; this lets new schemas submitted
+  /// to the controller be rejected instead of silently taking that default.
+  @JsonIgnore
+  @Nullable
+  public String getUnrecognizedColumnNameMode() {
+    return _columnNameMode != null && ColumnNameMode.fromString(_columnNameMode) == null ? _columnNameMode : null;
+  }
+
   /// Sets the [ColumnNameMode] of this schema. Setting [ColumnNameMode#DEFAULT] clears the mode, so the schema JSON
   /// stays the same as for a schema that never set it.
   @JsonIgnore
