@@ -24,14 +24,25 @@ import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.apache.commons.io.FileUtils;
+import org.apache.pinot.common.datatable.DataTable;
+import org.apache.pinot.common.datatable.DataTableFactory;
+import org.apache.pinot.common.request.BrokerRequest;
+import org.apache.pinot.common.request.PinotQuery;
 import org.apache.pinot.common.response.BrokerResponse;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
 import org.apache.pinot.common.response.broker.ResultTable;
 import org.apache.pinot.common.utils.DataSchema;
+import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
+import org.apache.pinot.core.common.datatable.DataTableBuilder;
+import org.apache.pinot.core.common.datatable.DataTableBuilderFactory;
+import org.apache.pinot.core.query.request.context.QueryContext;
+import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
 import org.apache.pinot.core.query.utils.rewriter.ResultRewriterFactory;
+import org.apache.pinot.core.transport.ServerRoutingInstance;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
@@ -47,6 +58,8 @@ import org.apache.pinot.spi.exception.BadQueryRequestException;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 import org.apache.pinot.spi.utils.ReadMode;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
+import org.apache.pinot.sql.parsers.CalciteSqlCompiler;
+import org.apache.pinot.sql.parsers.CalciteSqlParser;
 import org.apache.pinot.sql.parsers.rewriter.QueryRewriterFactory;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
@@ -558,6 +571,41 @@ public class ExprMinMaxTest extends BaseQueriesTest {
         explainPlan.contains(PARENT_AGGREGATION_NAME_PREFIX + "_exprMin('0', '1', intColumn, mvIntColumn)"));
     Assert.assertTrue(explainPlan.contains(
         PARENT_AGGREGATION_NAME_PREFIX + "_exprMin('1', '2', intColumn, doubleColumn, mvStringColumn)"));
+  }
+
+  @Test
+  public void testEmptyGroupByOffsetSchema()
+      throws Exception {
+    String query = "SELECT groupByIntColumn, expr_max(longColumn, intColumn) FROM testTable "
+        + "GROUP BY groupByIntColumn ORDER BY groupByIntColumn LIMIT 1 OFFSET 5";
+    DataSchema expectedSchema = new DataSchema(new String[]{"groupByIntColumn", "exprmax(longColumn,intColumn)"},
+        new ColumnDataType[]{ColumnDataType.INT, ColumnDataType.STRING});
+
+    ResultTable mergedResult = getBrokerResponse(query).getResultTable();
+    assertEquals(mergedResult.getDataSchema(), expectedSchema);
+    assertEquals(mergedResult.getRows().size(), 0);
+
+    PinotQuery pinotQuery = CalciteSqlParser.compileToPinotQuery(query);
+    pinotQuery.putToQueryOptions(QueryOptionKey.SERVER_RETURN_FINAL_RESULT, "true");
+    BrokerRequest brokerRequest = CalciteSqlCompiler.convertToBrokerRequest(pinotQuery);
+    QueryContext queryContext = QueryContextConverterUtils.getQueryContext(pinotQuery);
+    DataSchema serverSchema = new DataSchema(new String[]{"groupByIntColumn",
+        queryContext.getAggregationFunctions()[0].getResultColumnName(),
+        queryContext.getAggregationFunctions()[1].getResultColumnName()},
+        new ColumnDataType[]{ColumnDataType.INT, ColumnDataType.UNKNOWN, ColumnDataType.OBJECT});
+    // Supply one final-typed row to exercise the fast path. The offset skips the row, so its aggregates are unread.
+    DataTableBuilder builder = DataTableBuilderFactory.getDataTableBuilder(serverSchema);
+    builder.startRow();
+    builder.setColumn(0, 0);
+    builder.setNull(1);
+    builder.setNull(2);
+    builder.finishRow();
+    DataTable serverResult = DataTableFactory.getDataTable(builder.build().toBytes());
+    Map<ServerRoutingInstance, DataTable> serverResults = new HashMap<>(Map.of(
+        new ServerRoutingInstance("localhost", 1234, TableType.OFFLINE), serverResult));
+    ResultTable finalResult = reduceOnDataTable(brokerRequest, brokerRequest, serverResults).getResultTable();
+    assertEquals(finalResult.getDataSchema(), expectedSchema);
+    assertEquals(finalResult.getRows().size(), 0);
   }
 
   @Test
