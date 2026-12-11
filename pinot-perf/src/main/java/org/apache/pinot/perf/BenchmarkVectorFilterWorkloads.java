@@ -473,8 +473,9 @@ public final class BenchmarkVectorFilterWorkloads {
             IvfCombinedBuffers.mapCombined(indexDir, COLUMN_NAME, creatorConfig, "bench-vector"), creatorConfig)) {
           reader.setNprobe(NPROBE);
           printRadiusResults(out, backend, distanceFunction, corpus, queries,
-              (query, ignoredThreshold) -> reader.getDocIds(query, RADIUS_MAX_CANDIDATES),
-              (query, threshold) -> reader.getDocIdsWithinApproximateRadius(query, threshold, RADIUS_MAX_CANDIDATES));
+              (query, ignoredThreshold) -> reader.getDocIds(query, RADIUS_MAX_CANDIDATES, corpus.length),
+              (query, threshold) -> reader.getDocIdsWithinApproximateRadius(query, threshold, RADIUS_MAX_CANDIDATES,
+                  corpus.length));
         }
       } else {
         VectorIndexConfig readerConfig =
@@ -483,8 +484,9 @@ public final class BenchmarkVectorFilterWorkloads {
             IvfCombinedBuffers.mapCombined(indexDir, COLUMN_NAME, readerConfig, "bench-vector"), readerConfig)) {
           reader.setNprobe(NPROBE);
           printRadiusResults(out, backend, distanceFunction, corpus, queries,
-              (query, ignoredThreshold) -> reader.getDocIds(query, RADIUS_MAX_CANDIDATES),
-              (query, threshold) -> reader.getDocIdsWithinApproximateRadius(query, threshold, RADIUS_MAX_CANDIDATES));
+              (query, ignoredThreshold) -> reader.getDocIds(query, RADIUS_MAX_CANDIDATES, corpus.length),
+              (query, threshold) -> reader.getDocIdsWithinApproximateRadius(query, threshold, RADIUS_MAX_CANDIDATES,
+                  corpus.length));
         }
       }
     } finally {

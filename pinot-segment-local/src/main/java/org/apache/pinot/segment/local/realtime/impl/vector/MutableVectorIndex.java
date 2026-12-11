@@ -313,12 +313,18 @@ public class MutableVectorIndex
   }
 
   @Override
-  public MutableRoaringBitmap getDocIds(float[] vector, int topK) {
-    return submitSearch(vector, topK, null);
+  public MutableRoaringBitmap getDocIds(float[] vector, int topK, int numDocs) {
+    MutableRoaringBitmap docIds = submitSearch(vector, topK, null);
+    // The documents added past numDocs can take top-K slots, so search again among the first numDocs documents only.
+    // An unfiltered search is faster, and finds documents past numDocs only while the query races ingestion.
+    if (!docIds.isEmpty() && docIds.last() >= numDocs) {
+      return getDocIds(vector, topK, MutableRoaringBitmap.bitmapOfRange(0, numDocs));
+    }
+    return docIds;
   }
 
   @Override
-  public ImmutableRoaringBitmap getDocIds(float[] vector, int topK, ImmutableRoaringBitmap preFilterBitmap) {
+  public MutableRoaringBitmap getDocIds(float[] vector, int topK, ImmutableRoaringBitmap preFilterBitmap) {
     // A null bitmap would fall through to an unfiltered search, returning doc ids outside any filter -- the
     // silent degradation this reader's contract forbids, so fail loudly instead of deep inside Lucene.
     Preconditions.checkNotNull(preFilterBitmap, "Pre-filter bitmap must not be null for filtered vector search");

@@ -93,18 +93,18 @@ public class H3IndexTest implements PinotBuffersAfterMethodCheckRule {
     H3IndexResolution h3IndexResolution = new H3IndexResolution(List.of(resolution));
 
     try (MutableH3Index mutableH3Index = new MutableH3Index(h3IndexResolution)) {
+      int numDocs = 0;
       try (GeoSpatialIndexCreator onHeapCreator = new OnHeapH3IndexCreator(TEMP_DIR, onHeapColumnName,
           "myTable_OFFLINE", false, h3IndexResolution);
           GeoSpatialIndexCreator offHeapCreator = new OffHeapH3IndexCreator(TEMP_DIR, offHeapColumnName,
               "myTable_OFFLINE", false, h3IndexResolution)) {
-        int docId = 0;
         while (expectedCardinalities.size() < numUniqueH3Ids) {
           double longitude = RANDOM.nextDouble() * 360 - 180;
           double latitude = RANDOM.nextDouble() * 180 - 90;
           Point point = GeometryUtils.GEOMETRY_FACTORY.createPoint(new Coordinate(longitude, latitude));
           onHeapCreator.add(point);
           offHeapCreator.add(point);
-          mutableH3Index.add(GeometrySerializer.serialize(point), -1, docId++);
+          mutableH3Index.add(GeometrySerializer.serialize(point), -1, numDocs++);
           long h3Id = H3Utils.H3_CORE.latLngToCell(latitude, longitude, resolution);
           expectedCardinalities.merge(h3Id, 1, Integer::sum);
         }
@@ -122,10 +122,26 @@ public class H3IndexTest implements PinotBuffersAfterMethodCheckRule {
         for (H3IndexReader indexReader : indexReaders) {
           Assert.assertEquals(indexReader.getH3IndexResolution().getLowestResolution(), resolution);
           for (Map.Entry<Long, Integer> entry : expectedCardinalities.entrySet()) {
-            Assert.assertEquals(indexReader.getDocIds(entry.getKey()).getCardinality(), (int) entry.getValue());
+            Assert.assertEquals(indexReader.getDocIds(entry.getKey(), numDocs).getCardinality(),
+                (int) entry.getValue());
           }
         }
       }
+    }
+  }
+
+  @Test
+  public void testMutableIndexLeavesOutDocsPastNumDocs()
+      throws IOException {
+    int resolution = 5;
+    try (MutableH3Index mutableH3Index = new MutableH3Index(new H3IndexResolution(List.of(resolution)))) {
+      byte[] point = GeometrySerializer.serialize(GeometryUtils.GEOMETRY_FACTORY.createPoint(new Coordinate(10, 20)));
+      for (int docId = 0; docId < 3; docId++) {
+        mutableH3Index.add(point, -1, docId);
+      }
+      long h3Id = H3Utils.H3_CORE.latLngToCell(20, 10, resolution);
+      Assert.assertEquals(mutableH3Index.getDocIds(h3Id, 3), ImmutableRoaringBitmap.bitmapOf(0, 1, 2));
+      Assert.assertEquals(mutableH3Index.getDocIds(h3Id, 2), ImmutableRoaringBitmap.bitmapOf(0, 1));
     }
   }
 
@@ -151,7 +167,7 @@ public class H3IndexTest implements PinotBuffersAfterMethodCheckRule {
     try (PinotDataBuffer buffer = PinotDataBuffer.mapReadOnlyBigEndianFile(indexFile);
         H3IndexReader reader = new ImmutableH3IndexReader(buffer)) {
       long h3Id = H3Utils.H3_CORE.latLngToCell(20, 10, res);
-      Assert.assertEquals(reader.getDocIds(h3Id).getCardinality(), 1);
+      Assert.assertEquals(reader.getDocIds(h3Id, 2).getCardinality(), 1);
     }
   }
 
@@ -177,7 +193,7 @@ public class H3IndexTest implements PinotBuffersAfterMethodCheckRule {
     try (PinotDataBuffer buffer = PinotDataBuffer.mapReadOnlyBigEndianFile(indexFile);
         H3IndexReader reader = new ImmutableH3IndexReader(buffer)) {
       long h3Id = H3Utils.H3_CORE.latLngToCell(20, 10, res);
-      Assert.assertEquals(reader.getDocIds(h3Id).getCardinality(), 1);
+      Assert.assertEquals(reader.getDocIds(h3Id, 2).getCardinality(), 1);
     }
   }
 
@@ -206,7 +222,7 @@ public class H3IndexTest implements PinotBuffersAfterMethodCheckRule {
     try (PinotDataBuffer buffer = PinotDataBuffer.mapReadOnlyBigEndianFile(indexFile);
         H3IndexReader reader = new ImmutableH3IndexReader(buffer)) {
       long h3Id = H3Utils.H3_CORE.latLngToCell(42, 10, res);
-      Assert.assertEquals(reader.getDocIds(h3Id).getCardinality(), 1);
+      Assert.assertEquals(reader.getDocIds(h3Id, 2).getCardinality(), 1);
     }
   }
 
@@ -232,7 +248,7 @@ public class H3IndexTest implements PinotBuffersAfterMethodCheckRule {
     try (PinotDataBuffer buffer = PinotDataBuffer.mapReadOnlyBigEndianFile(indexFile);
         H3IndexReader reader = new ImmutableH3IndexReader(buffer)) {
       long h3Id = H3Utils.H3_CORE.latLngToCell(20, 10, res);
-      Assert.assertEquals(reader.getDocIds(h3Id), ImmutableRoaringBitmap.bitmapOf(0, 2));
+      Assert.assertEquals(reader.getDocIds(h3Id, 3), ImmutableRoaringBitmap.bitmapOf(0, 2));
     }
   }
 
@@ -258,7 +274,7 @@ public class H3IndexTest implements PinotBuffersAfterMethodCheckRule {
     try (PinotDataBuffer buffer = PinotDataBuffer.mapReadOnlyBigEndianFile(indexFile);
         H3IndexReader reader = new ImmutableH3IndexReader(buffer)) {
       long h3Id = H3Utils.H3_CORE.latLngToCell(20, 10, res);
-      Assert.assertEquals(reader.getDocIds(h3Id), ImmutableRoaringBitmap.bitmapOf(0, 2));
+      Assert.assertEquals(reader.getDocIds(h3Id, 3), ImmutableRoaringBitmap.bitmapOf(0, 2));
     }
   }
 
@@ -290,9 +306,9 @@ public class H3IndexTest implements PinotBuffersAfterMethodCheckRule {
     try (PinotDataBuffer buffer = PinotDataBuffer.mapReadOnlyBigEndianFile(indexFile);
         H3IndexReader reader = new ImmutableH3IndexReader(buffer)) {
       // docId 0 was the skipped record; the two valid points are docIds 1 and 2.
-      Assert.assertEquals(reader.getDocIds(H3Utils.H3_CORE.latLngToCell(20, 10, res)),
+      Assert.assertEquals(reader.getDocIds(H3Utils.H3_CORE.latLngToCell(20, 10, res), 3),
           ImmutableRoaringBitmap.bitmapOf(1));
-      Assert.assertEquals(reader.getDocIds(H3Utils.H3_CORE.latLngToCell(40, 30, res)),
+      Assert.assertEquals(reader.getDocIds(H3Utils.H3_CORE.latLngToCell(40, 30, res), 3),
           ImmutableRoaringBitmap.bitmapOf(2));
     }
   }

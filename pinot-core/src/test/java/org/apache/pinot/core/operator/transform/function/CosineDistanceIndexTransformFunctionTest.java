@@ -89,8 +89,8 @@ public class CosineDistanceIndexTransformFunctionTest extends BaseTransformFunct
       for (int i = 0; i < NUM_ROWS; i++) {
         assertEquals(actual[i], -i, 0.0, expression);
       }
-      verify(reader, never()).getCosineDistances(any(float[].class), anyInt());
-      verify(reader, never()).getDocIds(any(float[].class), anyInt());
+      verify(reader, never()).getCosineDistances(any(float[].class), anyInt(), anyInt());
+      verify(reader, never()).getDocIds(any(float[].class), anyInt(), anyInt());
     }
   }
 
@@ -123,7 +123,7 @@ public class CosineDistanceIndexTransformFunctionTest extends BaseTransformFunct
     for (int i = 0; i < NUM_ROWS; i++) {
       assertEquals(actual[i], VectorFunctions.cosineDistance(_vector1Values[i], query), 1e-9);
     }
-    verify(reader, never()).getCosineDistances(any(float[].class), anyInt());
+    verify(reader, never()).getCosineDistances(any(float[].class), anyInt(), anyInt());
   }
 
   @Test

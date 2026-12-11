@@ -339,7 +339,7 @@ public class BenchmarkVectorIndex {
             VectorIndexConfig.class);
         reader = constructor.newInstance(COLUMN_NAME, indexDir, numDocs, config);
       }
-      return new ReflectiveVectorReader(reader);
+      return new ReflectiveVectorReader(reader, numDocs);
     } catch (ReflectiveOperationException e) {
       throw new IOException("Failed to open vector reader with " + readerClassName, e);
     }
@@ -357,15 +357,17 @@ public class BenchmarkVectorIndex {
   /// Simple reflective wrapper for IVF readers.
   static final class ReflectiveVectorReader implements AutoCloseable {
     private final Object _delegate;
+    private final int _numDocs;
     private final Method _getDocIdsMethod;
     private final Method _setNprobeMethod;
     private final Method _closeMethod;
 
-    ReflectiveVectorReader(Object delegate)
+    ReflectiveVectorReader(Object delegate, int numDocs)
         throws ReflectiveOperationException {
       _delegate = delegate;
+      _numDocs = numDocs;
       Class<?> type = delegate.getClass();
-      _getDocIdsMethod = type.getMethod("getDocIds", float[].class, int.class);
+      _getDocIdsMethod = type.getMethod("getDocIds", float[].class, int.class, int.class);
       _setNprobeMethod = type.getMethod("setNprobe", int.class);
       _closeMethod = findCloseMethod(type);
     }
@@ -382,7 +384,8 @@ public class BenchmarkVectorIndex {
     org.roaringbitmap.buffer.ImmutableRoaringBitmap getDocIds(float[] query, int topK)
         throws IOException {
       try {
-        return (org.roaringbitmap.buffer.ImmutableRoaringBitmap) _getDocIdsMethod.invoke(_delegate, query, topK);
+        return (org.roaringbitmap.buffer.ImmutableRoaringBitmap) _getDocIdsMethod.invoke(_delegate, query, topK,
+            _numDocs);
       } catch (ReflectiveOperationException e) {
         throw new IOException("Failed to query reflected reader", e);
       }
@@ -445,17 +448,17 @@ public class BenchmarkVectorIndex {
   // ---------------------------------------------------------------------------
 
   /// Measures query latencies (in nanoseconds) over the query set. Runs warmup first.
-  static long[] measureIvfLatencies(IvfFlatVectorIndexReader reader, float[][] queries, int topK) {
+  static long[] measureIvfLatencies(IvfFlatVectorIndexReader reader, float[][] queries, int topK, int numDocs) {
     // Warmup
     int warmup = Math.min(WARMUP_QUERIES, queries.length);
     for (int i = 0; i < warmup; i++) {
-      reader.getDocIds(queries[i], topK);
+      reader.getDocIds(queries[i], topK, numDocs);
     }
     // Measure
     long[] latencies = new long[queries.length];
     for (int i = 0; i < queries.length; i++) {
       long start = System.nanoTime();
-      reader.getDocIds(queries[i], topK);
+      reader.getDocIds(queries[i], topK, numDocs);
       latencies[i] = System.nanoTime() - start;
     }
     return latencies;
@@ -478,15 +481,15 @@ public class BenchmarkVectorIndex {
   }
 
   /// Measures query latencies for HNSW.
-  static long[] measureHnswLatencies(HnswVectorIndexReader reader, float[][] queries, int topK) {
+  static long[] measureHnswLatencies(HnswVectorIndexReader reader, float[][] queries, int topK, int numDocs) {
     int warmup = Math.min(WARMUP_QUERIES, queries.length);
     for (int i = 0; i < warmup; i++) {
-      reader.getDocIds(queries[i], topK);
+      reader.getDocIds(queries[i], topK, numDocs);
     }
     long[] latencies = new long[queries.length];
     for (int i = 0; i < queries.length; i++) {
       long start = System.nanoTime();
-      reader.getDocIds(queries[i], topK);
+      reader.getDocIds(queries[i], topK, numDocs);
       latencies[i] = System.nanoTime() - start;
     }
     return latencies;
@@ -654,10 +657,10 @@ public class BenchmarkVectorIndex {
         double recall10 = 0;
         double recall100 = 0;
         for (int q = 0; q < queries.length; q++) {
-          Set<Integer> r10 = bitmapToSet(reader.getDocIds(queries[q], 10));
+          Set<Integer> r10 = bitmapToSet(reader.getDocIds(queries[q], 10, corpus.length));
           recall10 += computeRecall(gt10[q], r10);
           if (corpus.length >= 100) {
-            Set<Integer> r100 = bitmapToSet(reader.getDocIds(queries[q], 100));
+            Set<Integer> r100 = bitmapToSet(reader.getDocIds(queries[q], 100, corpus.length));
             recall100 += computeRecall(gt100[q], r100);
           } else {
             recall100 += 1.0;
@@ -666,7 +669,7 @@ public class BenchmarkVectorIndex {
         recall10 /= queries.length;
         recall100 /= queries.length;
 
-        long[] hnswLat = measureHnswLatencies(reader, queries, 10);
+        long[] hnswLat = measureHnswLatencies(reader, queries, 10, corpus.length);
         Arrays.sort(hnswLat);
 
         results.add(new BenchmarkResult("HNSW", "M=16,ef=100", hnswBuildMetrics._buildTimeNs,
@@ -717,10 +720,11 @@ public class BenchmarkVectorIndex {
               double recall10 = 0;
               double recall100 = 0;
               for (int q = 0; q < queries.length; q++) {
-                Set<Integer> r10 = bitmapToSet(reader.getDocIds(queries[q], 10));
+                Set<Integer> r10 = bitmapToSet(reader.getDocIds(queries[q], 10, corpus.length));
                 recall10 += computeRecall(gt10[q], r10);
                 if (corpus.length >= 100) {
-                  Set<Integer> r100 = bitmapToSet(reader.getDocIds(queries[q], Math.min(100, corpus.length)));
+                  Set<Integer> r100 =
+                      bitmapToSet(reader.getDocIds(queries[q], Math.min(100, corpus.length), corpus.length));
                   recall100 += computeRecall(gt100[q], r100);
                 } else {
                   recall100 += 1.0;
@@ -729,7 +733,7 @@ public class BenchmarkVectorIndex {
               recall10 /= queries.length;
               recall100 /= queries.length;
 
-              long[] ivfLat = measureIvfLatencies(reader, queries, 10);
+              long[] ivfLat = measureIvfLatencies(reader, queries, 10, corpus.length);
               Arrays.sort(ivfLat);
 
               String paramStr = String.format("q=%s,nlist=%d,nprobe=%d", quantizerType.name(), nlist, nprobe);

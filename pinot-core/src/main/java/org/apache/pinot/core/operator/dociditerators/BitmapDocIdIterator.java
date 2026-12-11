@@ -18,37 +18,31 @@
  */
 package org.apache.pinot.core.operator.dociditerators;
 
+import org.apache.pinot.core.common.BlockDocIdIterator;
 import org.apache.pinot.segment.spi.Constants;
 import org.roaringbitmap.PeekableIntIterator;
 import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 
 
-/// The `BitmapDocIdIterator` is the bitmap-based iterator to iterate on a bitmap of matching document ids.
-public final class BitmapDocIdIterator implements BitmapBasedDocIdIterator {
+/// The `BitmapDocIdIterator` iterates on a bitmap of matching document ids. The bitmap itself is exposed through
+/// [#getDocIds], so that bitmaps can be combined directly instead of being iterated.
+public final class BitmapDocIdIterator implements BlockDocIdIterator {
   private final ImmutableRoaringBitmap _docIds;
   private final PeekableIntIterator _docIdIterator;
-  private final int _numDocs;
 
-  public BitmapDocIdIterator(ImmutableRoaringBitmap docIds, int numDocs) {
+  public BitmapDocIdIterator(ImmutableRoaringBitmap docIds) {
     _docIds = docIds;
     _docIdIterator = docIds.getIntIterator();
-    _numDocs = numDocs;
   }
 
-  @Override
+  /// Returns a bitmap of the matching document ids.
   public ImmutableRoaringBitmap getDocIds() {
     return _docIds;
   }
 
   @Override
   public int next() {
-    if (_docIdIterator.hasNext()) {
-      int docId = _docIdIterator.next();
-      if (docId < _numDocs) {
-        return docId;
-      }
-    }
-    return Constants.EOF;
+    return _docIdIterator.hasNext() ? _docIdIterator.next() : Constants.EOF;
   }
 
   @Override

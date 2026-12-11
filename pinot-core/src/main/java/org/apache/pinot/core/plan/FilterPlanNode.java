@@ -33,6 +33,7 @@ import org.apache.pinot.common.request.context.predicate.Predicate;
 import org.apache.pinot.common.request.context.predicate.TextMatchPredicate;
 import org.apache.pinot.common.request.context.predicate.VectorSimilarityPredicate;
 import org.apache.pinot.common.request.context.predicate.VectorSimilarityRadiusPredicate;
+import org.apache.pinot.common.utils.RoaringBitmapUtils;
 import org.apache.pinot.core.geospatial.transform.function.StDistanceFunction;
 import org.apache.pinot.core.operator.docidsets.AndRestrictionPushdown.Strategy;
 import org.apache.pinot.core.operator.filter.BaseFilterOperator;
@@ -97,6 +98,8 @@ public class FilterPlanNode implements PlanNode {
   /// restriction. Held by reference; the snapshot is not modified while the plan executes.
   @Nullable
   private ImmutableRoaringBitmap _requiredVectorDocIds;
+  /// Number of documents the filter covers, or -1 until the plan runs and reads it from the segment.
+  private int _numDocs;
 
   // Cache the predicate evaluators
   private final List<Pair<Predicate, PredicateEvaluator>> _predicateEvaluators = new ArrayList<>(4);
@@ -106,11 +109,20 @@ public class FilterPlanNode implements PlanNode {
   }
 
   public FilterPlanNode(SegmentContext segmentContext, QueryContext queryContext, @Nullable FilterContext filter) {
+    this(segmentContext, queryContext, filter, -1);
+  }
+
+  /// Creates a plan whose filter covers the first `numDocs` documents of the segment, or, when `numDocs` is -1, the
+  /// documents the segment holds when the plan runs. Plans whose results are combined share the number of documents,
+  /// since a consuming segment keeps indexing between them.
+  public FilterPlanNode(SegmentContext segmentContext, QueryContext queryContext, @Nullable FilterContext filter,
+      int numDocs) {
     _indexSegment = segmentContext.getIndexSegment();
     _segmentContext = segmentContext;
     _queryContext = queryContext;
     _filter = filter != null ? filter : _queryContext.getFilter();
     _rowFilter = filter != null ? null : _queryContext.getRowFilter(_indexSegment);
+    _numDocs = numDocs;
   }
 
   @Override
@@ -120,11 +132,20 @@ public class FilterPlanNode implements PlanNode {
       // Top-K candidate generation must be restricted by the policy, not just its returned document IDs.
       throw new BadQueryRequestException("Vector top-K is not supported with logical-table row-level security");
     }
-    // Read the snapshot before the document count, never the other way round. A consuming segment publishes a row by
-    // adding it, then raising the count, then marking it valid, so reading the count last guarantees every document in
-    // the snapshot is below it. See FilterPlanNodeTest#testConsistentSnapshot.
+    // Read the snapshot before the document count, never the other way round. Under a consistent upsert view, a
+    // consuming segment publishes a row by adding it, then raising the count, then marking it valid, so reading the
+    // count last keeps every valid document of the snapshot below it. See FilterPlanNodeTest#testConsistentSnapshot.
     MutableRoaringBitmap docIdsSnapshot = _segmentContext.getDocIdsSnapshot();
-    int numDocs = _indexSegment.getSegmentMetadata().getTotalDocs();
+    if (_numDocs < 0) {
+      _numDocs = _indexSegment.getSegmentMetadata().getTotalDocs();
+    }
+    int numDocs = _numDocs;
+    // Without a consistent upsert view, the segment marks a row valid before adding it, so the snapshot can hold
+    // documents past the count. Such a snapshot is a copy made for this query. The snapshot of a consistent view is
+    // shared by the queries, but holds no such document, so truncating never modifies it.
+    if (docIdsSnapshot != null) {
+      RoaringBitmapUtils.truncate(docIdsSnapshot, numDocs);
+    }
     // Vector top-K is not monotonic, so a restricted visible-document set must reach candidate generation instead of
     // only being intersected with the result. Test the snapshot first so ordinary queries skip the filter tree walk.
     _requiredVectorDocIds = docIdsSnapshot != null && _filter != null && containsVectorPredicate(_filter)
@@ -194,6 +215,12 @@ public class FilterPlanNode implements PlanNode {
   /// Returns a mapping from predicates to their evaluators.
   public List<Pair<Predicate, PredicateEvaluator>> getPredicateEvaluators() {
     return _predicateEvaluators;
+  }
+
+  /// Returns the number of documents the filter covers, read from the segment when the plan runs unless given at
+  /// construction.
+  public int getNumDocs() {
+    return _numDocs;
   }
 
   /// H3 index can be applied on ST_Distance iff:
@@ -415,7 +442,7 @@ public class FilterPlanNode implements PlanNode {
             case IS_NULL: {
               NullValueVectorReader nullValueVector = dataSource.getNullValueVector();
               if (nullValueVector != null) {
-                return new BitmapBasedFilterOperator(nullValueVector.getNullBitmap(), false, numDocs);
+                return new BitmapBasedFilterOperator(nullValueVector.getNullBitmap(numDocs), false, numDocs);
               } else {
                 return EmptyFilterOperator.getInstance();
               }
@@ -423,7 +450,7 @@ public class FilterPlanNode implements PlanNode {
             case IS_NOT_NULL: {
               NullValueVectorReader nullValueVector = dataSource.getNullValueVector();
               if (nullValueVector != null) {
-                return new BitmapBasedFilterOperator(nullValueVector.getNullBitmap(), true, numDocs);
+                return new BitmapBasedFilterOperator(nullValueVector.getNullBitmap(numDocs), true, numDocs);
               } else {
                 return new MatchAllFilterOperator(numDocs);
               }

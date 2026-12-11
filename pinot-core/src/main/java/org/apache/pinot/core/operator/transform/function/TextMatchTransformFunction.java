@@ -46,6 +46,7 @@ public class TextMatchTransformFunction extends BaseTransformFunction {
   private String _predicate;
   private String _options;
   private TextIndexReader _textIndexReader;
+  private int _numDocs;
   private TransformFunction _columnArg;
   private Dictionary _dictionary;
   private Set<String> _matchingRawValues;
@@ -128,6 +129,7 @@ public class TextMatchTransformFunction extends BaseTransformFunction {
     }
 
     _textIndexReader = indexReader;
+    _numDocs = dataSource.getDataSourceMetadata().getNumDocs();
     _columnArg = columnArg;
     _dictionary = dataSource.getDictionary();
     _matchingRawValues = null;
@@ -170,8 +172,8 @@ public class TextMatchTransformFunction extends BaseTransformFunction {
     } else {
       ids = valueBlock.getDocIds();
       matchingIds = _textIndexReader.isMultiColumn()
-          ? ((MultiColumnTextIndexReader) _textIndexReader).getDocIds(_column, _predicate, _options)
-          : _textIndexReader.getDocIds(_predicate, _options);
+          ? ((MultiColumnTextIndexReader) _textIndexReader).getDocIds(_column, _predicate, _options, _numDocs)
+          : _textIndexReader.getDocIds(_predicate, _options, _numDocs);
     }
 
     for (int i = 0; i < length; i++) {

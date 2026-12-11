@@ -40,7 +40,7 @@ public abstract class BaseColumnFilterOperator extends BaseFilterOperator {
     super(numDocs, queryContext.isNullHandlingEnabled());
     _queryContext = queryContext;
     _dataSource = dataSource;
-    _nullBitmap = _nullHandlingEnabled ? FilterOperatorUtils.getNullBitmap(dataSource) : null;
+    _nullBitmap = _nullHandlingEnabled ? FilterOperatorUtils.getNullBitmap(dataSource, numDocs) : null;
   }
 
   protected abstract BlockDocIdSet getNextBlockWithoutNullHandling();
@@ -55,7 +55,7 @@ public abstract class BaseColumnFilterOperator extends BaseFilterOperator {
 
   @Override
   protected BlockDocIdSet getNulls() {
-    return _nullBitmap != null ? BitmapDocIdSet.create(_nullBitmap, _numDocs) : EmptyDocIdSet.unscanned();
+    return _nullBitmap != null ? BitmapDocIdSet.create(_nullBitmap) : EmptyDocIdSet.unscanned();
   }
 
   /// The not-false documents are the ones matching the predicate over the stored values together with the null ones.
@@ -67,9 +67,9 @@ public abstract class BaseColumnFilterOperator extends BaseFilterOperator {
       return matches;
     }
     if (matches instanceof EmptyDocIdSet) {
-      return BitmapDocIdSet.create(_nullBitmap, _numDocs, matches.getNumEntriesScannedInFilter());
+      return BitmapDocIdSet.create(_nullBitmap, matches.getNumEntriesScannedInFilter());
     }
-    return new OrDocIdSet(List.of(matches, BitmapDocIdSet.create(_nullBitmap, _numDocs)), _numDocs);
+    return new OrDocIdSet(List.of(matches, BitmapDocIdSet.create(_nullBitmap)));
   }
 
   @Override
@@ -78,10 +78,9 @@ public abstract class BaseColumnFilterOperator extends BaseFilterOperator {
   }
 
   /// Returns the documents the predicate is UNKNOWN for, or `null` when there is none: null handling is disabled, or
-  /// the column has no null row. The bitmap is read once, at construction, so that every view of the operator agrees
-  /// on the same documents even on a consuming segment, whose vector hands out a fresh copy on each read. An
-  /// implementation with a count or bitmap shortcut attaches it to its [BitmapCollection] so that those leave the null
-  /// documents out too.
+  /// the column has no null row among the documents the query counts. The bitmap is read once, at construction, since
+  /// reading it can copy the null value vector. An implementation with a count or bitmap shortcut attaches it to its
+  /// [BitmapCollection] so that those leave the null documents out too.
   @Nullable
   protected ImmutableRoaringBitmap getNullBitmap() {
     return _nullBitmap;
@@ -102,8 +101,7 @@ public abstract class BaseColumnFilterOperator extends BaseFilterOperator {
     if (blockDocIdSet instanceof EmptyDocIdSet) {
       return blockDocIdSet;
     }
-    BlockDocIdSet nonNulls = BitmapDocIdSet.create(ImmutableRoaringBitmap.flip(nullBitmap, 0, (long) _numDocs),
-        _numDocs);
+    BlockDocIdSet nonNulls = BitmapDocIdSet.create(ImmutableRoaringBitmap.flip(nullBitmap, 0, (long) _numDocs));
     if (nonNulls instanceof EmptyDocIdSet) {
       // The match is never evaluated, so a scan-based one will not close its own iterator
       blockDocIdSet.release();

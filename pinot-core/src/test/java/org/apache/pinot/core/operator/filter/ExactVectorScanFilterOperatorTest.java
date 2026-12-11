@@ -131,23 +131,6 @@ public class ExactVectorScanFilterOperatorTest {
     verifyNoInteractions(mockReader);
   }
 
-  @Test
-  public void testExactSearchIgnoresAllowedDocumentsBeyondNumDocs() {
-    ForwardIndexReader<?> mockReader = createMockForwardIndexReader(new float[][]{
-        {1.0f, 0.0f}, {0.5f, 0.5f}, {0.0f, 1.0f}
-    });
-    VectorSimilarityPredicate predicate = new VectorSimilarityPredicate(
-        ExpressionContext.forIdentifier("embedding"), new float[]{1.0f, 0.0f}, 2);
-    ExactVectorScanFilterOperator operator = new ExactVectorScanFilterOperator(mockReader, predicate,
-        "embedding", 3, null, "mandatory_scope", VectorSearchParams.DEFAULT,
-        bitmapOf(2, 99));
-
-    Assert.assertEquals(operator.getBitmaps().reduce(), bitmapOf(2));
-    ForwardIndexReader rawReader = mockReader;
-    verify(rawReader).getFloatMV(Mockito.eq(2), Mockito.any());
-    verify(rawReader, never()).getFloatMV(Mockito.eq(99), Mockito.any());
-  }
-
   /// topK comes straight from the query literal with no parse-time validation, so a segment falling back to this
   /// operator must reject non-positive values exactly like the IVF readers do. Otherwise the same query errors on an
   /// indexed segment and quietly returns nothing here.

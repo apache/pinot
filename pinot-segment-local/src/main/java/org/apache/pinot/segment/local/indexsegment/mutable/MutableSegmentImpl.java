@@ -1484,7 +1484,7 @@ public class MutableSegmentImpl implements MutableSegment {
     int[] batch = new int[256];
     int docIdIndex = 0;
     for (int dictId : dictIds) {
-      MutableRoaringBitmap bitmap = invertedIndex.getDocIds(dictId);
+      MutableRoaringBitmap bitmap = invertedIndex.getDocIds(dictId, numDocsIndexed);
       BatchIterator iterator = bitmap.getBatchIterator();
       while (iterator.hasNext()) {
         int limit = iterator.nextBatch(batch);

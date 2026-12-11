@@ -330,7 +330,7 @@ public class HnswIndexRollbackTest implements PinotBuffersAfterClassCheckRule {
       for (int docId = 0; docId < 3; docId++) {
         float[] query = new float[DIMENSIONS];
         query[docId] = 1;
-        assertEquals(reader.getDocIds(query, 1).toArray(), new int[]{docId});
+        assertEquals(reader.getDocIds(query, 1, 3).toArray(), new int[]{docId});
       }
     } finally {
       segment.destroy();

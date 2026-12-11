@@ -23,6 +23,7 @@ import org.apache.pinot.segment.spi.index.IndexReader;
 
 public interface InvertedIndexReader<T> extends IndexReader {
 
-  /// Returns the document ids for the given dictionary id.
-  T getDocIds(int dictId);
+  /// Returns the ids of the documents with the given dictionary id among the first `numDocs` documents, see
+  /// [IndexReader].
+  T getDocIds(int dictId, int numDocs);
 }

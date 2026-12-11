@@ -44,15 +44,6 @@ import static org.testng.Assert.assertFalse;
 public class RowLevelSecurityFilterOperatorTest {
   private static final int NUM_DOCS = 10;
 
-  /// A mutable index can hold documents added after the plan read the number of documents. The RLS bitmap must not
-  /// include them.
-  @Test
-  public void testBoundedByPlanNumDocs() {
-    // The RLS operator sees 20 documents, as a mutable index does after more rows arrive
-    BaseFilterOperator rowFilter = new BitmapBasedFilterOperator(bitmap(1, 3, 12, 15), false, 20);
-    assertEquals(trues(newOperator(rowFilter, new MatchAllFilterOperator(NUM_DOCS), null)), bitmap(1, 3));
-  }
-
   /// Under upsert, the RLS bitmap is ANDed with the valid-document snapshot.
   @Test
   public void testAndWithValidDocIds() {
@@ -111,7 +102,7 @@ public class RowLevelSecurityFilterOperatorTest {
       @Override
       protected BlockDocIdSet getTrues() {
         // A scan of every document
-        return BitmapDocIdSet.create(bitmap(1, 3), NUM_DOCS, NUM_DOCS);
+        return BitmapDocIdSet.create(bitmap(1, 3), NUM_DOCS);
       }
 
       @Override

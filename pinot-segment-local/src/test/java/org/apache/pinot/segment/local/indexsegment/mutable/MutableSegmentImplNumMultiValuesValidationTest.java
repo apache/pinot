@@ -199,7 +199,7 @@ public class MutableSegmentImplNumMultiValuesValidationTest implements PinotBuff
       float[] queryVector = toPrimitiveFloatArray(vector);
       assertEquals(forwardIndex.getFloatMV(0), queryVector);
       assertNotNull(dataSource.getVectorIndex());
-      assertEquals(dataSource.getVectorIndex().getDocIds(queryVector, 1).toArray(), new int[]{0});
+      assertEquals(dataSource.getVectorIndex().getDocIds(queryVector, 1, 1).toArray(), new int[]{0});
       assertEquals(mutableSegment.getNumDocsIndexed(), 1);
     } finally {
       mutableSegment.destroy();
@@ -224,7 +224,7 @@ public class MutableSegmentImplNumMultiValuesValidationTest implements PinotBuff
 
       DataSource dataSource = mutableSegment.getDataSource(MV_COLUMN);
       assertEquals(dataSource.getDataSourceMetadata().getNumValues(), 0);
-      assertTrue(dataSource.getVectorIndex().getDocIds(new float[SMALL_VECTOR_DIMENSION], 1).isEmpty());
+      assertTrue(dataSource.getVectorIndex().getDocIds(new float[SMALL_VECTOR_DIMENSION], 1, 0).isEmpty());
       assertEquals(mutableSegment.getNumDocsIndexed(), 0);
     } finally {
       mutableSegment.destroy();

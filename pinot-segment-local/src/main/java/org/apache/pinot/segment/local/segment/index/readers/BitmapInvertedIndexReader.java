@@ -48,7 +48,7 @@ public class BitmapInvertedIndexReader implements InvertedIndexReader<ImmutableR
   }
 
   @Override
-  public ImmutableRoaringBitmap getDocIds(int dictId) {
+  public ImmutableRoaringBitmap getDocIds(int dictId, int numDocs) {
     long offset = getOffset(dictId);
     long length = getOffset(dictId + 1) - offset;
     return new ImmutableRoaringBitmap(_bitmapBuffer.toDirectByteBuffer(offset - _firstOffset, (int) length));

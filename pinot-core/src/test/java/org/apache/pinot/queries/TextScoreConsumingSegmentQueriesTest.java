@@ -29,7 +29,11 @@ import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.metrics.ServerMetrics;
+import org.apache.pinot.common.request.context.ExpressionContext;
+import org.apache.pinot.common.request.context.predicate.TextMatchPredicate;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
+import org.apache.pinot.core.operator.filter.NotFilterOperator;
+import org.apache.pinot.core.operator.filter.TextMatchFilterOperator;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl;
 import org.apache.pinot.segment.local.io.writer.impl.DirectMemoryManager;
@@ -46,6 +50,7 @@ import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.segment.spi.datasource.DataSource;
+import org.apache.pinot.segment.spi.index.reader.TextIndexReader;
 import org.apache.pinot.segment.spi.index.reader.TextScoreStats;
 import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.config.table.MultiColumnTextIndexConfig;
@@ -232,6 +237,24 @@ public class TextScoreConsumingSegmentQueriesTest extends BaseQueriesTest {
         }
       }
       assertEquals(ids, List.of(2, 0, 3, 1), column);
+    }
+  }
+
+  /// A realtime text index searches the rows it held at its last refresh, so a row the query counts past them is
+  /// UNKNOWN to `TEXT_MATCH`: neither the predicate nor its negation matches it.
+  @Test
+  public void testRowsNotSearchedYetAreUnknown() {
+    // The query counts two rows the indexes have not searched yet
+    int numDocs = TITLES.length + 2;
+    for (String column : TEXT_COLUMNS) {
+      TextMatchPredicate predicate = new TextMatchPredicate(ExpressionContext.forIdentifier(column), "usb");
+      TextIndexReader textIndex = _mutableSegment.getDataSource(column, SCHEMA).getTextIndex();
+      TextMatchFilterOperator textMatch = textIndex != null
+          ? new TextMatchFilterOperator(textIndex, predicate, numDocs)
+          : new TextMatchFilterOperator(column, _mutableSegment.getMultiColumnTextIndex(), predicate, numDocs);
+      NotFilterOperator notTextMatch = new NotFilterOperator(textMatch, numDocs, false);
+      assertEquals(notTextMatch.getBitmaps().reduce().toArray(), new int[]{4, 5}, column);
+      assertEquals(notTextMatch.getNumMatchingDocs(), 2, column);
     }
   }
 

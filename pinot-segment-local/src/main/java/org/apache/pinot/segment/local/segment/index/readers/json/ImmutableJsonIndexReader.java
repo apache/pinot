@@ -120,7 +120,7 @@ public class ImmutableJsonIndexReader implements JsonIndexReader {
   }
 
   @Override
-  public MutableRoaringBitmap getMatchingDocIds(String filterString) {
+  public MutableRoaringBitmap getMatchingDocIds(String filterString, int numDocs) {
     FilterContext filter;
     try {
       filter = RequestContextUtils.getFilter(CalciteSqlParser.compileToExpression(filterString));
@@ -132,7 +132,7 @@ public class ImmutableJsonIndexReader implements JsonIndexReader {
   }
 
   @Override
-  public MutableRoaringBitmap getMatchingDocIds(Object filterObj) {
+  public MutableRoaringBitmap getMatchingDocIds(Object filterObj, int numDocs) {
     if (!(filterObj instanceof FilterContext)) {
       throw new BadQueryRequestException("Invalid json match filter: " + filterObj);
     }
@@ -328,7 +328,7 @@ public class ImmutableJsonIndexReader implements JsonIndexReader {
         String value = ((EqPredicate) predicate).getValue();
         int dictId = _dictionary.indexOf(key + JsonIndexCreator.KEY_VALUE_SEPARATOR + value);
         if (dictId >= 0) {
-          return _invertedIndex.getDocIds(dictId);
+          return getFlattenedDocIds(dictId);
         } else {
           return EMPTY_BITMAP;
         }
@@ -340,11 +340,11 @@ public class ImmutableJsonIndexReader implements JsonIndexReader {
         if (allValuesDictId < 0) {
           return EMPTY_BITMAP;
         }
-        ImmutableRoaringBitmap allValuesDocIds = _invertedIndex.getDocIds(allValuesDictId);
+        ImmutableRoaringBitmap allValuesDocIds = getFlattenedDocIds(allValuesDictId);
         String value = ((NotEqPredicate) predicate).getValue();
         int dictId = _dictionary.indexOf(key + JsonIndexCreator.KEY_VALUE_SEPARATOR + value);
         if (dictId >= 0) {
-          return andNot(allValuesDocIds, _invertedIndex.getDocIds(dictId));
+          return andNot(allValuesDocIds, getFlattenedDocIds(dictId));
         } else {
           // there's no value to remove, use found bitmap
           return allValuesDocIds;
@@ -362,7 +362,7 @@ public class ImmutableJsonIndexReader implements JsonIndexReader {
           buffer.append(value);
           int dictId = _dictionary.indexOf(buffer.toString());
           if (dictId >= 0) {
-            result.add(_invertedIndex.getDocIds(dictId));
+            result.add(getFlattenedDocIds(dictId));
           }
         }
         return result.get();
@@ -384,7 +384,7 @@ public class ImmutableJsonIndexReader implements JsonIndexReader {
           // read bitmap for all values and then remove values from bitmaps associated with notIn values
 
           int allValuesDictId = minDictId - 1;
-          ImmutableRoaringBitmap result = _invertedIndex.getDocIds(allValuesDictId);
+          ImmutableRoaringBitmap result = getFlattenedDocIds(allValuesDictId);
           for (String value : values) {
             if (result.isEmpty()) {
               return EMPTY_BITMAP;
@@ -394,7 +394,7 @@ public class ImmutableJsonIndexReader implements JsonIndexReader {
             int dictId = _dictionary.indexOf(buffer.toString());
             if (dictId >= 0) {
               // remove doc ids for unwanted value
-              result = andNot(result, _invertedIndex.getDocIds(dictId));
+              result = andNot(result, getFlattenedDocIds(dictId));
             }
           }
           return result;
@@ -414,7 +414,7 @@ public class ImmutableJsonIndexReader implements JsonIndexReader {
           UnionAccumulator result = new UnionAccumulator();
           for (int dictId = dictIdRange[0]; dictId < dictIdRange[1]; dictId++) {
             if (!notInDictIds.contains(dictId)) {
-              result.add(_invertedIndex.getDocIds(dictId));
+              result.add(getFlattenedDocIds(dictId));
             }
           }
           return result.get();
@@ -425,7 +425,7 @@ public class ImmutableJsonIndexReader implements JsonIndexReader {
       case IS_NULL: {
         int dictId = _dictionary.indexOf(key);
         if (dictId >= 0) {
-          return _invertedIndex.getDocIds(dictId);
+          return getFlattenedDocIds(dictId);
         } else {
           return EMPTY_BITMAP;
         }
@@ -448,7 +448,7 @@ public class ImmutableJsonIndexReader implements JsonIndexReader {
           value.setLength(0);
           value.append(keyValue, valueStart, keyValue.length());
           if (matcher.reset(value).matches()) {
-            result.add(_invertedIndex.getDocIds(dictId));
+            result.add(getFlattenedDocIds(dictId));
           }
         }
         return result.get();
@@ -487,7 +487,7 @@ public class ImmutableJsonIndexReader implements JsonIndexReader {
               upperUnbounded || (upperInclusive ? rangeDataType.compare(valueObj, upperBound) <= 0
                   : rangeDataType.compare(valueObj, upperBound) < 0);
           if (lowerCompareResult && upperCompareResult) {
-            result.add(_invertedIndex.getDocIds(dictId));
+            result.add(getFlattenedDocIds(dictId));
           }
         }
         return result.get();
@@ -500,6 +500,11 @@ public class ImmutableJsonIndexReader implements JsonIndexReader {
 
   private int getDocId(int flattenedDocId) {
     return _docIdMapping.getInt((long) flattenedDocId << 2);
+  }
+
+  /// Returns the ids of the flattened documents with the given dictionary id.
+  private ImmutableRoaringBitmap getFlattenedDocIds(int dictId) {
+    return _invertedIndex.getDocIds(dictId, (int) _numFlattenedDocs);
   }
 
   public void convertFlattenedDocIdsToDocIds(Map<String, RoaringBitmap> valueToFlattenedDocIds) {
@@ -561,7 +566,7 @@ public class ImmutableJsonIndexReader implements JsonIndexReader {
 
     for (int dictId = dictIds[0]; dictId < dictIds[1]; dictId++) {
       String key = _dictionary.getStringValue(dictId, dictBuffer);
-      RoaringBitmap docIds = _invertedIndex.getDocIds(dictId).toRoaringBitmap();
+      RoaringBitmap docIds = getFlattenedDocIds(dictId).toRoaringBitmap();
       if (filteredFlattenedDocIds != null) {
         docIds.and(filteredFlattenedDocIds);
       }
@@ -894,7 +899,7 @@ public class ImmutableJsonIndexReader implements JsonIndexReader {
               leftPart + JsonUtils.ARRAY_INDEX_KEY + BaseJsonIndexCreator.KEY_VALUE_SEPARATOR + arrayIndex;
           int dictId = _dictionary.indexOf(searchKey);
           if (dictId >= 0) {
-            ImmutableRoaringBitmap docIds = _invertedIndex.getDocIds(dictId);
+            ImmutableRoaringBitmap docIds = getFlattenedDocIds(dictId);
             if (matchingDocIds == null) {
               matchingDocIds = docIds;
             } else {
@@ -926,7 +931,7 @@ public class ImmutableJsonIndexReader implements JsonIndexReader {
               leftPart + JsonUtils.ARRAY_INDEX_KEY + BaseJsonIndexCreator.KEY_VALUE_SEPARATOR + arrayIndex;
           int dictId = _dictionary.indexOf(searchKey);
           if (dictId >= 0) {
-            ImmutableRoaringBitmap docIds = _invertedIndex.getDocIds(dictId);
+            ImmutableRoaringBitmap docIds = getFlattenedDocIds(dictId);
             if (matchingDocIds == null) {
               matchingDocIds = docIds;
             } else {

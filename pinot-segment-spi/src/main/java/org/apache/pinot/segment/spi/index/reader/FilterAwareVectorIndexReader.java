@@ -31,7 +31,7 @@ import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 /// to the default POST_FILTER_ANN approach (where ANN runs independently and results
 /// are intersected with the filter afterward).
 ///
-/// Implementations should ensure that the unfiltered [#getDocIds(float[], int)]
+/// Implementations should ensure that the unfiltered [#getDocIds(float[], int, int)]
 /// method continues to work unchanged for backward compatibility.
 public interface FilterAwareVectorIndexReader extends VectorIndexReader {
 
@@ -41,7 +41,7 @@ public interface FilterAwareVectorIndexReader extends VectorIndexReader {
   /// @param vector the query vector
   /// @param topK number of closest vectors to return
   /// @param preFilterBitmap bitmap of document IDs to restrict the search to;
-  ///                        must not be null (use [#getDocIds(float[], int)] for unfiltered search).
+  ///                        must not be null (use [#getDocIds(float[], int, int)] for unfiltered search).
   ///                        An empty bitmap admits no documents and yields an empty result.
   /// @return bitmap of top-K closest vectors from the filtered document set
   /// @throws NullPointerException if preFilterBitmap is null. Implementations must reject null rather than
@@ -49,7 +49,7 @@ public interface FilterAwareVectorIndexReader extends VectorIndexReader {
   ImmutableRoaringBitmap getDocIds(float[] vector, int topK, ImmutableRoaringBitmap preFilterBitmap);
 
   /// Searches like [#getDocIds(float[], int, ImmutableRoaringBitmap)] and returns the same top-K documents with their
-  /// approximate cosine distances, as described in [#getCosineDistances(float[], int)].
+  /// approximate cosine distances, as described in [#getCosineDistances(float[], int, int)].
   ///
   /// @return cosine distances keyed by Pinot doc id, or `null` if the reader does not support them
   /// @throws NullPointerException if preFilterBitmap is null

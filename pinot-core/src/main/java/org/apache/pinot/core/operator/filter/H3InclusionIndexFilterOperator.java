@@ -93,7 +93,7 @@ public class H3InclusionIndexFilterOperator extends BaseFilterOperator {
     ImmutableRoaringBitmap[] fullMatchDocIds = new ImmutableRoaringBitmap[numFullyCoveredCells];
     LongIterator fullyCoveredCellsIterator = fullyCoveredCells.iterator();
     for (int i = 0; i < numFullyCoveredCells; i++) {
-      fullMatchDocIds[i] = _h3IndexReader.getDocIds(fullyCoveredCellsIterator.nextLong());
+      fullMatchDocIds[i] = _h3IndexReader.getDocIds(fullyCoveredCellsIterator.nextLong(), _numDocs);
     }
     MutableRoaringBitmap fullMatch = BufferFastAggregation.or(fullMatchDocIds);
 
@@ -101,7 +101,7 @@ public class H3InclusionIndexFilterOperator extends BaseFilterOperator {
     ImmutableRoaringBitmap[] potentialMatchDocIds = new ImmutableRoaringBitmap[numPotentiallyCoveredCells];
     LongIterator potentiallyCoveredCellsIterator = potentiallyCoveredCells.iterator();
     for (int i = 0; i < numPotentiallyCoveredCells; i++) {
-      potentialMatchDocIds[i] = _h3IndexReader.getDocIds(potentiallyCoveredCellsIterator.nextLong());
+      potentialMatchDocIds[i] = _h3IndexReader.getDocIds(potentiallyCoveredCellsIterator.nextLong(), _numDocs);
     }
     MutableRoaringBitmap potentialMatch = BufferFastAggregation.or(potentialMatchDocIds);
 
@@ -141,7 +141,7 @@ public class H3InclusionIndexFilterOperator extends BaseFilterOperator {
     if (nullValueVector == null) {
       return null;
     }
-    ImmutableRoaringBitmap nullDocIds = nullValueVector.getNullBitmap();
+    ImmutableRoaringBitmap nullDocIds = nullValueVector.getNullBitmap(_numDocs);
     return nullDocIds != null && !nullDocIds.isEmpty() ? nullDocIds : null;
   }
 

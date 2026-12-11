@@ -120,7 +120,7 @@ public class ImmutableOpenStructDataSourceTest {
     assertEquals(scoreDs.getDataSourceMetadata().getDataType(), DataType.STRING);
     assertEquals(scoreDs.getDataSourceMetadata().getNumDocs(), 7);
     assertEquals(scoreDs.getDictionary().get(0), "N/A");
-    assertEquals(scoreDs.getNullValueVector().getNullBitmap().getCardinality(), 7);
+    assertEquals(scoreDs.getNullValueVector().getNullBitmap(7).getCardinality(), 7);
   }
 
   @Test

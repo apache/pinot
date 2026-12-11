@@ -247,7 +247,7 @@ public class IvfFlatVectorIndexTest {
         IvfCombinedBuffers.mapCombined(_tempDir, COLUMN_NAME, config, "test-vector"), config)) {
       Assert.assertEquals(reader.getQuantizerType(), quantizerType);
       reader.setNprobe(reader.getNlist());
-      ImmutableRoaringBitmap result = reader.getDocIds(vectors[0], 5);
+      ImmutableRoaringBitmap result = reader.getDocIds(vectors[0], 5, numVectors);
       Assert.assertTrue(result.contains(0), "Quantized IVF search should still retrieve the exact stored vector");
       Assert.assertEquals(reader.getIndexDebugInfo().get("quantizer"), quantizerType.name());
     }
@@ -283,7 +283,7 @@ public class IvfFlatVectorIndexTest {
     try (IvfFlatVectorIndexReader reader = new IvfFlatVectorIndexReader(COLUMN_NAME,
         IvfCombinedBuffers.mapCombined(_tempDir, COLUMN_NAME, config, "test-vector"), config)) {
       reader.setNprobe(nlist);
-      MutableRoaringBitmap result = (MutableRoaringBitmap) reader.getDocIds(query, topK);
+      MutableRoaringBitmap result = (MutableRoaringBitmap) reader.getDocIds(query, topK, numVectors);
       Assert.assertEquals(result.getCardinality(), topK, "Should return exactly topK results");
 
       // Compute brute-force top-K
@@ -325,11 +325,11 @@ public class IvfFlatVectorIndexTest {
     try (IvfFlatVectorIndexReader reader = new IvfFlatVectorIndexReader(COLUMN_NAME,
         IvfCombinedBuffers.mapCombined(_tempDir, COLUMN_NAME, config, "test-vector"), config)) {
       reader.setNprobe(nlist);
-      ImmutableRoaringBitmap onlyExactMatch = reader.getDocIdsWithinApproximateRadius(vectors[0], 0.0f, 10);
+      ImmutableRoaringBitmap onlyExactMatch = reader.getDocIdsWithinApproximateRadius(vectors[0], 0.0f, 10, numVectors);
       Assert.assertTrue(onlyExactMatch.contains(0), "radius 0 should include the exact vector itself");
 
       ImmutableRoaringBitmap capped =
-          reader.getDocIdsWithinApproximateRadius(vectors[0], Float.POSITIVE_INFINITY, 3);
+          reader.getDocIdsWithinApproximateRadius(vectors[0], Float.POSITIVE_INFINITY, 3, numVectors);
       Assert.assertTrue(capped.getCardinality() <= 3, "radius search should obey maxCandidates cap");
       Assert.assertTrue(capped.getCardinality() > 0, "radius search should return at least one candidate");
     }
@@ -371,7 +371,7 @@ public class IvfFlatVectorIndexTest {
         IvfCombinedBuffers.mapCombined(_tempDir, COLUMN_NAME, config, "test-vector"), config)) {
       // Use full scan for correctness
       reader.setNprobe(nlist);
-      MutableRoaringBitmap result = (MutableRoaringBitmap) reader.getDocIds(query, topK);
+      MutableRoaringBitmap result = (MutableRoaringBitmap) reader.getDocIds(query, topK, numVectors);
       Assert.assertEquals(result.getCardinality(), topK, "Should return topK results");
 
       // Verify against brute force
@@ -409,10 +409,10 @@ public class IvfFlatVectorIndexTest {
     try (IvfFlatVectorIndexReader reader = new IvfFlatVectorIndexReader(COLUMN_NAME,
         IvfCombinedBuffers.mapCombined(_tempDir, COLUMN_NAME, config, "test-vector"), config)) {
       reader.setNprobe(1);
-      MutableRoaringBitmap result1 = (MutableRoaringBitmap) reader.getDocIds(query, topK);
+      MutableRoaringBitmap result1 = (MutableRoaringBitmap) reader.getDocIds(query, topK, numVectors);
 
       reader.setNprobe(nlist);
-      MutableRoaringBitmap resultAll = (MutableRoaringBitmap) reader.getDocIds(query, topK);
+      MutableRoaringBitmap resultAll = (MutableRoaringBitmap) reader.getDocIds(query, topK, numVectors);
 
       // Both should return topK results
       Assert.assertTrue(result1.getCardinality() <= topK);
@@ -445,7 +445,7 @@ public class IvfFlatVectorIndexTest {
       Assert.assertEquals(reader.getNumVectors(), 1);
       Assert.assertEquals(reader.getNlist(), 1);
 
-      MutableRoaringBitmap result = (MutableRoaringBitmap) reader.getDocIds(new float[]{1.0f, 2.0f, 3.0f, 4.0f}, 1);
+      MutableRoaringBitmap result = (MutableRoaringBitmap) reader.getDocIds(new float[]{1.0f, 2.0f, 3.0f, 4.0f}, 1, 1);
       Assert.assertEquals(result.getCardinality(), 1);
       Assert.assertTrue(result.contains(0));
     }
@@ -473,7 +473,7 @@ public class IvfFlatVectorIndexTest {
     try (IvfFlatVectorIndexReader reader = new IvfFlatVectorIndexReader(COLUMN_NAME,
         IvfCombinedBuffers.mapCombined(_tempDir, COLUMN_NAME, config, "test-vector"), config)) {
       Assert.assertEquals(reader.getNlist(), 1);
-      MutableRoaringBitmap result = (MutableRoaringBitmap) reader.getDocIds(query, topK);
+      MutableRoaringBitmap result = (MutableRoaringBitmap) reader.getDocIds(query, topK, numVectors);
       Assert.assertEquals(result.getCardinality(), topK);
       // The query vector is the first vector, so docId 0 must be in results
       Assert.assertTrue(result.contains(0), "Query vector itself should be in top-K");
@@ -503,7 +503,7 @@ public class IvfFlatVectorIndexTest {
       reader.setNprobe(100);
       Assert.assertEquals(reader.getNprobe(), nlist, "nprobe should be clamped to nlist");
 
-      MutableRoaringBitmap result = (MutableRoaringBitmap) reader.getDocIds(vectors[0], 5);
+      MutableRoaringBitmap result = (MutableRoaringBitmap) reader.getDocIds(vectors[0], 5, numVectors);
       Assert.assertTrue(result.getCardinality() > 0);
     }
   }
@@ -591,7 +591,7 @@ public class IvfFlatVectorIndexTest {
 
       // Query for value 5.0, should find docId 5 in top-1
       reader.setNprobe(nlist);
-      MutableRoaringBitmap result = (MutableRoaringBitmap) reader.getDocIds(new float[]{5.0f}, 1);
+      MutableRoaringBitmap result = (MutableRoaringBitmap) reader.getDocIds(new float[]{5.0f}, 1, numVectors);
       Assert.assertEquals(result.getCardinality(), 1);
       Assert.assertTrue(result.contains(5), "Nearest to 5.0 should be docId 5");
     }
@@ -618,7 +618,7 @@ public class IvfFlatVectorIndexTest {
         IvfCombinedBuffers.mapCombined(_tempDir, COLUMN_NAME, config, "test-vector"), config)) {
       reader.setNprobe(nlist);
       // Ask for more results than we have vectors
-      MutableRoaringBitmap result = (MutableRoaringBitmap) reader.getDocIds(vectors[0], 100);
+      MutableRoaringBitmap result = (MutableRoaringBitmap) reader.getDocIds(vectors[0], 100, numVectors);
       Assert.assertEquals(result.getCardinality(), numVectors,
           "Should return all vectors when topK > numVectors");
     }
@@ -648,7 +648,7 @@ public class IvfFlatVectorIndexTest {
           "nlist should be clamped to numVectors when nlist > numVectors");
 
       reader.setNprobe(reader.getNlist());
-      MutableRoaringBitmap result = (MutableRoaringBitmap) reader.getDocIds(vectors[0], 3);
+      MutableRoaringBitmap result = (MutableRoaringBitmap) reader.getDocIds(vectors[0], 3, numVectors);
       Assert.assertTrue(result.getCardinality() > 0);
     }
   }
@@ -763,7 +763,7 @@ public class IvfFlatVectorIndexTest {
       double totalRecall = 0.0;
 
       for (float[] query : queries) {
-        MutableRoaringBitmap ivfResult = (MutableRoaringBitmap) reader.getDocIds(query, topK);
+        MutableRoaringBitmap ivfResult = (MutableRoaringBitmap) reader.getDocIds(query, topK, numVectors);
         Set<Integer> bruteForce = bruteForceTopK(vectors, query, topK,
             VectorIndexConfig.VectorDistanceFunction.EUCLIDEAN);
 
@@ -829,7 +829,7 @@ public class IvfFlatVectorIndexTest {
     try (IvfFlatVectorIndexReader reader = new IvfFlatVectorIndexReader(COLUMN_NAME,
         IvfCombinedBuffers.mapCombined(_tempDir, COLUMN_NAME, config, "test-vector"), config)) {
       Assert.assertEquals(reader.getNumVectors(), 0);
-      MutableRoaringBitmap result = (MutableRoaringBitmap) reader.getDocIds(new float[]{1, 2, 3, 4}, 5);
+      MutableRoaringBitmap result = (MutableRoaringBitmap) reader.getDocIds(new float[]{1, 2, 3, 4}, 5, 0);
       Assert.assertEquals(result.getCardinality(), 0);
     }
   }

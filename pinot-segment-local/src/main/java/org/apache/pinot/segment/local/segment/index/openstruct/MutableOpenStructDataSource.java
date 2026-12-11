@@ -79,9 +79,9 @@ public class MutableOpenStructDataSource extends BaseDataSource implements OpenS
     }
     return _perKeyDataSourceCache.computeIfAbsent(key, k -> {
       Map<IndexType, IndexReader> indexes = new HashMap<>(_index.getIndexes(k));
-      indexes.put(StandardIndexes.nullValueVector(),
-          new PresenceBasedNullValueVector(col.getPresenceBitmap(), _numDocs));
-      indexes.put(StandardIndexes.inverted(), new DefaultFoldingInvertedIndex(col, _numDocs));
+      PresenceBasedNullValueVector nullValueVector = new PresenceBasedNullValueVector(col.getPresenceBitmap());
+      indexes.put(StandardIndexes.nullValueVector(), nullValueVector);
+      indexes.put(StandardIndexes.inverted(), new DefaultFoldingInvertedIndex(col, nullValueVector));
       ColumnMetadata metadata = _index.getColumnMetadata(k);
       return new ImmutableDataSource(metadata,
           new ColumnIndexContainer.FromMap.Builder().withAll(indexes).build());
@@ -212,30 +212,21 @@ public class MutableOpenStructDataSource extends BaseDataSource implements OpenS
   /// match nothing on consuming, and NOT_EQ/NOT_IN (union of other dictIds) drop absent docs.
   private static final class DefaultFoldingInvertedIndex implements InvertedIndexReader<MutableRoaringBitmap> {
     private final MutableKeyColumn _col;
-    private final int _numDocs;
+    private final PresenceBasedNullValueVector _nullValueVector;
 
-    DefaultFoldingInvertedIndex(MutableKeyColumn col, int numDocs) {
+    DefaultFoldingInvertedIndex(MutableKeyColumn col, PresenceBasedNullValueVector nullValueVector) {
       _col = col;
-      _numDocs = numDocs;
+      _nullValueVector = nullValueVector;
     }
 
     @Override
-    public MutableRoaringBitmap getDocIds(int dictId) {
-      MutableRoaringBitmap docIds = _col.getInvertedIndex().getDocIds(dictId);
-      if (dictId != 0) {
-        return docIds;
+    public MutableRoaringBitmap getDocIds(int dictId, int numDocs) {
+      MutableRoaringBitmap docIds = _col.getInvertedIndex().getDocIds(dictId, numDocs);
+      if (dictId == 0) {
+        // RealtimeInvertedIndex#getDocIds hands back a fresh copy, so it takes the absent docs in place. They are the
+        // null docs of the key, whose bitmap the null value vector keeps for the count and shares, so it is only read.
+        docIds.or(_nullValueVector.getNullBitmap(numDocs));
       }
-      // RealtimeInvertedIndex#getDocIds already hands back a fresh copy (the underlying
-      // ThreadSafeMutableRoaringBitmap clones under its monitor), so mutating docIds in place is
-      // safe here. Compute the absent set the same way PresenceBasedNullValueVector does — an
-      // explicit [0, numDocs) range with presence subtracted — rather than a raw flip, so docIds
-      // the ingestion thread has added past this snapshot's numDocs never leak in.
-      MutableRoaringBitmap absent = new MutableRoaringBitmap();
-      if (_numDocs > 0) {
-        absent.add(0L, _numDocs);
-      }
-      absent.andNot(_col.getPresenceBitmap().getMutableRoaringBitmap());
-      docIds.or(absent);
       return docIds;
     }
 

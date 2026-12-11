@@ -28,11 +28,11 @@ import org.roaringbitmap.buffer.MutableRoaringBitmap;
 /// All scan-based filter iterators should implement this interface to allow intersection (AND operation) to be
 /// optimized.
 ///
-/// When there are at least one index-base BlockDocIdIterator (SortedDocIdIterator or BitmapBasedDocIdIterator) and at
-/// least one ScanBasedDocIdIterator, instead of iterating on each BlockDocIdIterator (we should avoid iterating on
+/// When there are at least one index-based BlockDocIdIterator (SortedDocIdIterator or BitmapDocIdIterator) and at least
+/// one ScanBasedDocIdIterator, instead of iterating on each BlockDocIdIterator (we should avoid iterating on
 /// ScanBasedDocIdIterator because that requires a lot of document scans), it can be optimized by first constructing a
 /// bitmap of matching document ids from the index-based BlockDocIdIterators, and let ScanBasedDocIdIterator only scan
-/// the matching document ids from the index-base BlockDocIdIterators.
+/// the matching document ids from the index-based BlockDocIdIterators.
 public interface ScanBasedDocIdIterator extends BlockDocIdIterator {
 
   MutableRoaringBitmap applyAnd(BatchIterator batchIterator, OptionalInt firstDoc, OptionalInt lastDoc);

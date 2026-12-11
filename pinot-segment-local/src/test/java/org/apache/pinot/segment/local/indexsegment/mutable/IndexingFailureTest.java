@@ -83,11 +83,11 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
     goodRow.putValue(JSON_COL, "{\"valid\": \"json\"}");
     _mutableSegment.index(goodRow, METADATA);
     assertEquals(_mutableSegment.getNumDocsIndexed(), 1);
-    assertEquals(_mutableSegment.getDataSource(INT_COL).getInvertedIndex().getDocIds(0),
+    assertEquals(_mutableSegment.getDataSource(INT_COL).getInvertedIndex().getDocIds(0, 1),
         ImmutableRoaringBitmap.bitmapOf(0));
-    assertEquals(_mutableSegment.getDataSource(STRING_COL).getInvertedIndex().getDocIds(0),
+    assertEquals(_mutableSegment.getDataSource(STRING_COL).getInvertedIndex().getDocIds(0, 1),
         ImmutableRoaringBitmap.bitmapOf(0));
-    assertEquals(_mutableSegment.getDataSource(JSON_COL).getJsonIndex().getMatchingDocIds("valid = 'json'"),
+    assertEquals(_mutableSegment.getDataSource(JSON_COL).getJsonIndex().getMatchingDocIds("valid = 'json'", 1),
         ImmutableRoaringBitmap.bitmapOf(0));
     verify(_serverMetrics, never()).addMeteredTableValue(matches("indexingError$"), eq(ServerMeter.INDEXING_FAILURES),
         anyLong());
@@ -99,9 +99,9 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
     badRow.putValue(JSON_COL, "{\"truncatedJson...");
     _mutableSegment.index(badRow, METADATA);
     assertEquals(_mutableSegment.getNumDocsIndexed(), 2);
-    assertEquals(_mutableSegment.getDataSource(INT_COL).getInvertedIndex().getDocIds(0),
+    assertEquals(_mutableSegment.getDataSource(INT_COL).getInvertedIndex().getDocIds(0, 2),
         ImmutableRoaringBitmap.bitmapOf(0, 1));
-    assertEquals(_mutableSegment.getDataSource(STRING_COL).getInvertedIndex().getDocIds(1),
+    assertEquals(_mutableSegment.getDataSource(STRING_COL).getInvertedIndex().getDocIds(1, 2),
         ImmutableRoaringBitmap.bitmapOf(1));
     verify(_serverMetrics, times(1)).addMeteredTableValue(matches("-JSON-indexingError"),
         eq(ServerMeter.INDEXING_FAILURES), eq(1L));
@@ -113,11 +113,11 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
     anotherGoodRow.putValue(JSON_COL, "{\"valid\": \"json\"}");
     _mutableSegment.index(anotherGoodRow, METADATA);
     assertEquals(_mutableSegment.getNumDocsIndexed(), 3);
-    assertEquals(_mutableSegment.getDataSource(INT_COL).getInvertedIndex().getDocIds(1),
+    assertEquals(_mutableSegment.getDataSource(INT_COL).getInvertedIndex().getDocIds(1, 3),
         ImmutableRoaringBitmap.bitmapOf(2));
-    assertEquals(_mutableSegment.getDataSource(STRING_COL).getInvertedIndex().getDocIds(2),
+    assertEquals(_mutableSegment.getDataSource(STRING_COL).getInvertedIndex().getDocIds(2, 3),
         ImmutableRoaringBitmap.bitmapOf(2));
-    assertEquals(_mutableSegment.getDataSource(JSON_COL).getJsonIndex().getMatchingDocIds("valid = 'json'"),
+    assertEquals(_mutableSegment.getDataSource(JSON_COL).getJsonIndex().getMatchingDocIds("valid = 'json'", 3),
         ImmutableRoaringBitmap.bitmapOf(0, 2));
     verify(_serverMetrics, never()).addMeteredTableValue(matches("indexingError$"), eq(ServerMeter.INDEXING_FAILURES),
         anyLong());
@@ -130,9 +130,9 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
     nullStringRow.putValue(JSON_COL, "{\"valid\": \"json\"}");
     _mutableSegment.index(nullStringRow, METADATA);
     assertEquals(_mutableSegment.getNumDocsIndexed(), 4);
-    assertEquals(_mutableSegment.getDataSource(INT_COL).getInvertedIndex().getDocIds(0),
+    assertEquals(_mutableSegment.getDataSource(INT_COL).getInvertedIndex().getDocIds(0, 4),
         ImmutableRoaringBitmap.bitmapOf(0, 1, 3));
-    assertEquals(_mutableSegment.getDataSource(JSON_COL).getJsonIndex().getMatchingDocIds("valid = 'json'"),
+    assertEquals(_mutableSegment.getDataSource(JSON_COL).getJsonIndex().getMatchingDocIds("valid = 'json'", 4),
         ImmutableRoaringBitmap.bitmapOf(0, 2, 3));
     assertTrue(_mutableSegment.getDataSource(STRING_COL).getNullValueVector().isNull(3));
     // null string value skipped
@@ -151,7 +151,7 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
 
     _mutableSegment.index(row, METADATA);
 
-    assertEquals(_mutableSegment.getDataSource(JSON_COL).getJsonIndex().getMatchingDocIds("cached = 'value'"),
+    assertEquals(_mutableSegment.getDataSource(JSON_COL).getJsonIndex().getMatchingDocIds("cached = 'value'", 1),
         ImmutableRoaringBitmap.bitmapOf(0));
     verify(_serverMetrics, never()).addMeteredTableValue(matches("indexingError$"), eq(ServerMeter.INDEXING_FAILURES),
         anyLong());
@@ -170,8 +170,8 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
     _mutableSegment.index(row, METADATA);
 
     JsonIndexReader jsonIndex = _mutableSegment.getDataSource(JSON_COL).getJsonIndex();
-    assertEquals(jsonIndex.getMatchingDocIds("forward = 'value'"), ImmutableRoaringBitmap.bitmapOf(0));
-    assertEquals(jsonIndex.getMatchingDocIds("cached = '0.5'"), ImmutableRoaringBitmap.bitmapOf());
+    assertEquals(jsonIndex.getMatchingDocIds("forward = 'value'", 1), ImmutableRoaringBitmap.bitmapOf(0));
+    assertEquals(jsonIndex.getMatchingDocIds("cached = '0.5'", 1), ImmutableRoaringBitmap.bitmapOf());
     verify(_serverMetrics, never()).addMeteredTableValue(matches("indexingError$"), eq(ServerMeter.INDEXING_FAILURES),
         anyLong());
   }

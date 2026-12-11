@@ -61,7 +61,7 @@ public class JsonMatchFilterOperator extends BaseFilterOperator {
   protected BlockDocIdSet getTrues() {
     ImmutableRoaringBitmap bitmap = getMatchingDocIdBitmap();
     record(bitmap);
-    return BitmapDocIdSet.create(bitmap, _numDocs);
+    return BitmapDocIdSet.create(bitmap);
   }
 
   @Override
@@ -125,9 +125,9 @@ public class JsonMatchFilterOperator extends BaseFilterOperator {
     // operator only iterates it (BitmapDocIdSet / BitmapCollection / getCardinality) within the segment's acquired
     // lifetime and never mutates it, so a borrowed posting list can be consumed directly without a copy.
     if (_predicate != null) {
-      return _jsonIndex.getMatchingDocIds(_predicate.getValue(), _predicate.getCountPredicate());
+      return _jsonIndex.getMatchingDocIds(_predicate.getValue(), _predicate.getCountPredicate(), _numDocs);
     } else {
-      return _jsonIndex.getMatchingDocIds(_filterContext);
+      return _jsonIndex.getMatchingDocIds(_filterContext, _numDocs);
     }
   }
 }

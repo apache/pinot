@@ -821,12 +821,13 @@ public class RealtimeSegmentConverterTest implements PinotBuffersAfterMethodChec
 
       // test docId conversion
       TextIndexReader textIndexReader = segmentFile.getIndex(STRING_COLUMN1, StandardIndexes.text());
+      int numDocs = segmentMetadata.getTotalDocs();
       if (sortedColumn == null) {
-        assertEquals(textIndexReader.getDocIds("str-8"), ImmutableRoaringBitmap.bitmapOf(0));
-        assertEquals(textIndexReader.getDocIds("str-4"), ImmutableRoaringBitmap.bitmapOf(4));
+        assertEquals(textIndexReader.getDocIds("str-8", numDocs), ImmutableRoaringBitmap.bitmapOf(0));
+        assertEquals(textIndexReader.getDocIds("str-4", numDocs), ImmutableRoaringBitmap.bitmapOf(4));
       } else {
-        assertEquals(textIndexReader.getDocIds("str-8"), ImmutableRoaringBitmap.bitmapOf(7));
-        assertEquals(textIndexReader.getDocIds("str-4"), ImmutableRoaringBitmap.bitmapOf(3));
+        assertEquals(textIndexReader.getDocIds("str-8", numDocs), ImmutableRoaringBitmap.bitmapOf(7));
+        assertEquals(textIndexReader.getDocIds("str-4", numDocs), ImmutableRoaringBitmap.bitmapOf(3));
       }
     } finally {
       mutableSegmentImpl.destroy();
@@ -909,7 +910,7 @@ public class RealtimeSegmentConverterTest implements PinotBuffersAfterMethodChec
           (RealtimeLuceneTextIndex) mutableSegment.getDataSource(STRING_COLUMN1).getTextIndex();
       consumingIndex.getSearcherManager().maybeRefreshBlocking();
       assertFalse(consumingIndex.isBuildOnDictionary());
-      assertEquals(consumingIndex.getDocIds("alpha").toArray(), new int[]{1, 2, 4});
+      assertEquals(consumingIndex.getDocIds("alpha", values.length).toArray(), new int[]{1, 2, 4});
 
       File outputDir = new File(new File(tmpDir, segmentName), "tmp-" + segmentName + "-0");
       new RealtimeSegmentConverter(mutableSegment, new SegmentZKPropsConfig(), outputDir.getAbsolutePath(), schema,
@@ -988,7 +989,8 @@ public class RealtimeSegmentConverterTest implements PinotBuffersAfterMethodChec
       assertEquals(dictionary.getStringValue(0), "n");
       TextIndexReader textIndex = segment.getIndex(STRING_COLUMN1, StandardIndexes.text());
       assertFalse(textIndex.isBuildOnDictionary());
-      assertEquals(textIndex.getDocIds("alpha").toArray(), new int[]{1, 2, 4});
+      assertEquals(textIndex.getDocIds("alpha", segment.getSegmentMetadata().getTotalDocs()).toArray(),
+          new int[]{1, 2, 4});
     } finally {
       segment.destroy();
     }

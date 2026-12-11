@@ -25,10 +25,21 @@ import java.util.List;
 import java.util.OptionalInt;
 import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.request.context.predicate.TextMatchPredicate;
+import org.apache.pinot.common.utils.RoaringBitmapUtils;
+import org.apache.pinot.core.common.BlockDocIdSet;
 import org.apache.pinot.core.common.Operator;
 import org.apache.pinot.core.operator.blocks.FilterBlock;
+import org.apache.pinot.core.operator.filter.predicate.PredicateEvaluator;
+import org.apache.pinot.core.operator.filter.predicate.PredicateEvaluatorProvider;
 import org.apache.pinot.core.query.request.context.QueryContext;
+import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
+import org.apache.pinot.segment.local.segment.virtualcolumn.VirtualColumnContext;
+import org.apache.pinot.segment.local.segment.virtualcolumn.VirtualColumnProviderFactory;
+import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.index.reader.TextIndexReader;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
+import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.utils.CommonConstants.Segment.BuiltInVirtualColumn;
 import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 import org.roaringbitmap.buffer.MutableRoaringBitmap;
 import org.testng.annotations.DataProvider;
@@ -188,6 +199,37 @@ public class FilterOperatorUtilsTest {
         + "more priority than filter " + second);
   }
 
+  /// A consuming segment builds the sorted index of `$docId` over the documents it holds when the column is looked
+  /// up, which can be more than the query counts.
+  @Test(dataProvider = "docIdPredicates")
+  public void testSortedIndexExcludesDocsBeyondNumDocs(String predicate, List<Integer> expectedDocIds) {
+    Schema schema = new Schema();
+    VirtualColumnProviderFactory.addBuiltInVirtualColumnsToSegmentSchema(schema, "testSegment");
+    VirtualColumnContext context =
+        new VirtualColumnContext(schema.getFieldSpecFor(BuiltInVirtualColumn.DOCID), 2 * NUM_DOCS);
+    DataSource dataSource = VirtualColumnProviderFactory.buildProvider(context).buildDataSource(context);
+    QueryContext queryContext =
+        QueryContextConverterUtils.getQueryContext("SELECT * FROM testTable WHERE " + predicate);
+    PredicateEvaluator predicateEvaluator = PredicateEvaluatorProvider.getPredicateEvaluator(
+        queryContext.getFilter().getPredicate(), dataSource.getDictionary(), DataType.INT, queryContext);
+    SortedIndexBasedFilterOperator operator =
+        new SortedIndexBasedFilterOperator(queryContext, predicateEvaluator, dataSource, NUM_DOCS);
+    assertEquals(TestUtils.getDocIds(operator.getTrues()), expectedDocIds);
+    assertEquals(operator.getNumMatchingDocs(), expectedDocIds.size());
+    assertEquals(toList(operator.getBitmaps().reduce()), expectedDocIds);
+  }
+
+  @DataProvider
+  public static Object[][] docIdPredicates() {
+    return new Object[][]{
+        {"$docId = 15", List.of()},
+        {"$docId >= 5", List.of(5, 6, 7, 8, 9)},
+        {"$docId IN (3, 12, 15)", List.of(3)},
+        {"$docId <> 15", List.of(0, 1, 2, 3, 4, 5, 6, 7, 8, 9)},
+        {"$docId NOT IN (3, 12, 15)", List.of(0, 1, 2, 4, 5, 6, 7, 8, 9)}
+    };
+  }
+
   // --- TextMatchFilterOperator searchable doc fence tests ---
 
   private static final int TOTAL_DOCS = 1000;
@@ -254,6 +296,51 @@ public class FilterOperatorUtilsTest {
   }
 
   @Test
+  public void testTextMatchNotFenceCountExcludesUnindexedDocs() {
+    NotFilterOperator notOp = new NotFilterOperator(textMatchOp(TOTAL_DOCS, SEARCHABLE_DOCS), TOTAL_DOCS, false);
+    assertTrue(notOp.canOptimizeCount());
+    assertEquals(notOp.getNumMatchingDocs(), SEARCHABLE_DOCS - LUCENE_MATCH_DOC_IDS.length);
+  }
+
+  @Test
+  public void testTextMatchNotFenceApplyAndExcludesUnindexedDocs() {
+    BlockDocIdSet notTrues =
+        new NotFilterOperator(textMatchOp(TOTAL_DOCS, SEARCHABLE_DOCS), TOTAL_DOCS, false).getTrues();
+    assertEquals(notTrues.applyAnd(MutableRoaringBitmap.bitmapOfRange(0, TOTAL_DOCS)),
+        notMatchingSearchableDocIds(LUCENE_MATCH_DOC_IDS));
+  }
+
+  /// A refreshed index can match documents past the searchable ones read when the filter is built: they stay UNKNOWN.
+  @Test
+  public void testTextMatchFenceExcludesDocsMatchedAfterRefresh() {
+    int[] matchDocIds = {10, 42, 300, 960};
+    int[] searchableMatchDocIds = {10, 42, 300};
+
+    assertEquals(TestUtils.getDocIds(textMatchOp(TOTAL_DOCS, SEARCHABLE_DOCS, matchDocIds).getTrues()),
+        List.of(10, 42, 300));
+    assertEquals(textMatchOp(TOTAL_DOCS, SEARCHABLE_DOCS, matchDocIds).getNumMatchingDocs(),
+        searchableMatchDocIds.length);
+    NotFilterOperator notOp =
+        new NotFilterOperator(textMatchOp(TOTAL_DOCS, SEARCHABLE_DOCS, matchDocIds), TOTAL_DOCS, false);
+    assertEquals(TestUtils.getDocIds(notOp.getTrues()), toList(notMatchingSearchableDocIds(searchableMatchDocIds)));
+  }
+
+  /// A negation above an OR leaves out the documents UNKNOWN to its text child, unless another child is true for them.
+  @Test
+  public void testTextMatchNotFenceAppliesThroughOr() {
+    // Document 960 is not searchable, but the other child is true for it
+    int[] otherMatchDocIds = {5, 960};
+    int[] orMatchDocIds = {5, 10, 42, 300};
+    ImmutableRoaringBitmap expected = notMatchingSearchableDocIds(orMatchDocIds);
+
+    assertEquals(TestUtils.getDocIds(notTextMatchOrOp(otherMatchDocIds).getTrues()), toList(expected));
+    assertEquals(notTextMatchOrOp(otherMatchDocIds).getBitmaps().reduce(), expected);
+    NotFilterOperator notOp = notTextMatchOrOp(otherMatchDocIds);
+    assertTrue(notOp.canOptimizeCount());
+    assertEquals(notOp.getNumMatchingDocs(), expected.getCardinality());
+  }
+
+  @Test
   public void testTextMatchNotFenceNoMatchesReturnsAllSearchable() {
     TextMatchPredicate predicate =
         new TextMatchPredicate(ExpressionContext.forIdentifier("__mergedTextIndex"), "nothing");
@@ -264,7 +351,7 @@ public class FilterOperatorUtilsTest {
       }
 
       @Override
-      public MutableRoaringBitmap getDocIds(String searchQuery) {
+      public MutableRoaringBitmap getDocIds(String searchQuery, int numDocs) {
         return new MutableRoaringBitmap();
       }
 
@@ -287,7 +374,7 @@ public class FilterOperatorUtilsTest {
     }
   }
 
-  private static TextIndexReader mockTextIndexReader(int searchableDocCount) {
+  private static TextIndexReader mockTextIndexReader(int searchableDocCount, int[] matchDocIds) {
     return new TextIndexReader() {
       @Override
       public ImmutableRoaringBitmap getDictIds(String searchQuery) {
@@ -295,12 +382,10 @@ public class FilterOperatorUtilsTest {
       }
 
       @Override
-      public MutableRoaringBitmap getDocIds(String searchQuery) {
-        MutableRoaringBitmap bitmap = new MutableRoaringBitmap();
-        for (int docId : LUCENE_MATCH_DOC_IDS) {
-          bitmap.add(docId);
-        }
-        return bitmap;
+      public MutableRoaringBitmap getDocIds(String searchQuery, int numDocs) {
+        MutableRoaringBitmap docIds = MutableRoaringBitmap.bitmapOf(matchDocIds);
+        RoaringBitmapUtils.truncate(docIds, numDocs);
+        return docIds;
       }
 
       @Override
@@ -315,9 +400,39 @@ public class FilterOperatorUtilsTest {
   }
 
   private static TextMatchFilterOperator textMatchOp(int numDocs, int searchableDocCount) {
+    return textMatchOp(numDocs, searchableDocCount, LUCENE_MATCH_DOC_IDS);
+  }
+
+  private static TextMatchFilterOperator textMatchOp(int numDocs, int searchableDocCount, int[] matchDocIds) {
     TextMatchPredicate predicate =
         new TextMatchPredicate(ExpressionContext.forIdentifier("__mergedTextIndex"), "error");
-    return new TextMatchFilterOperator(mockTextIndexReader(searchableDocCount), predicate, numDocs);
+    return new TextMatchFilterOperator(mockTextIndexReader(searchableDocCount, matchDocIds), predicate, numDocs);
+  }
+
+  /// Returns `NOT (TEXT_MATCH OR other)`, where the other child is true for the given documents.
+  private static NotFilterOperator notTextMatchOrOp(int[] otherMatchDocIds) {
+    BaseFilterOperator other =
+        new BitmapBasedFilterOperator(MutableRoaringBitmap.bitmapOf(otherMatchDocIds), false, TOTAL_DOCS);
+    OrFilterOperator or =
+        new OrFilterOperator(List.of(textMatchOp(TOTAL_DOCS, SEARCHABLE_DOCS), other), null, TOTAL_DOCS, false);
+    return new NotFilterOperator(or, TOTAL_DOCS, false);
+  }
+
+  /// Returns the searchable documents that none of the given documents is.
+  private static ImmutableRoaringBitmap notMatchingSearchableDocIds(int[] matchDocIds) {
+    MutableRoaringBitmap docIds = MutableRoaringBitmap.bitmapOfRange(0, SEARCHABLE_DOCS);
+    for (int docId : matchDocIds) {
+      docIds.remove(docId);
+    }
+    return docIds;
+  }
+
+  private static List<Integer> toList(ImmutableRoaringBitmap docIds) {
+    List<Integer> list = new ArrayList<>(docIds.getCardinality());
+    for (int docId : docIds) {
+      list.add(docId);
+    }
+    return list;
   }
 
   private static abstract class MockedPrioritizedFilterOperator extends BaseFilterOperator

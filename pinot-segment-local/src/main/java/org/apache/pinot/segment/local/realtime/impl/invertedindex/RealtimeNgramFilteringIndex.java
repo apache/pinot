@@ -103,12 +103,12 @@ public class RealtimeNgramFilteringIndex implements MutableTextIndex {
     throw new UnsupportedOperationException();
   }
 
-  /// Returns the matching document ids for the given search query.
+  /// Returns the matching document ids for the given search query among the first `numDocs` documents.
   /// Returns null if no n-grams are generated from the search query -- either because the search query is null or empty
   /// or shorter than the minimum n-gram length.
   /// @param searchQuery as a literal string
   @Override
-  public MutableRoaringBitmap getDocIds(String searchQuery) {
+  public MutableRoaringBitmap getDocIds(String searchQuery, int numDocs) {
     // Generated outside the read lock: it only reads the query string and the immutable n-gram length settings.
     Iterable<String> ngrams = generateNgrams(searchQuery);
     if (!ngrams.iterator().hasNext()) {
@@ -124,7 +124,7 @@ public class RealtimeNgramFilteringIndex implements MutableTextIndex {
           return new MutableRoaringBitmap();
         }
         // getDocIds returns a private copy, so it is safe to intersect into the first one.
-        MutableRoaringBitmap docIds = _invertedIndex.getDocIds(dictId);
+        MutableRoaringBitmap docIds = _invertedIndex.getDocIds(dictId, numDocs);
         if (resultBitmap == null) {
           resultBitmap = docIds;
         } else {

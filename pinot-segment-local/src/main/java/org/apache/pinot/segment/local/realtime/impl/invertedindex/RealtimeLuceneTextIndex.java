@@ -36,6 +36,7 @@ import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.SearcherManager;
 import org.apache.pinot.common.utils.LLCSegmentName;
+import org.apache.pinot.common.utils.RoaringBitmapUtils;
 import org.apache.pinot.segment.local.segment.creator.impl.text.LuceneTextIndexCreator;
 import org.apache.pinot.segment.local.segment.index.readers.text.LuceneDocScoreCollector;
 import org.apache.pinot.segment.local.segment.index.readers.text.LuceneTextScoreStatsUtils;
@@ -133,12 +134,20 @@ public class RealtimeLuceneTextIndex implements MutableTextIndex {
   }
 
   @Override
-  public MutableRoaringBitmap getDocIds(String searchQuery) {
-    return getDocIdsWithoutOptions(searchQuery);
+  public MutableRoaringBitmap getDocIds(String searchQuery, int numDocs) {
+    MutableRoaringBitmap docIds = getDocIdsWithoutOptions(searchQuery);
+    RoaringBitmapUtils.truncate(docIds, numDocs);
+    return docIds;
   }
 
   @Override
-  public MutableRoaringBitmap getDocIds(String searchQuery, @Nullable String optionsString) {
+  public MutableRoaringBitmap getDocIds(String searchQuery, @Nullable String optionsString, int numDocs) {
+    MutableRoaringBitmap docIds = searchDocIds(searchQuery, optionsString);
+    RoaringBitmapUtils.truncate(docIds, numDocs);
+    return docIds;
+  }
+
+  private MutableRoaringBitmap searchDocIds(String searchQuery, @Nullable String optionsString) {
     if (optionsString != null && !optionsString.trim().isEmpty()) {
       LuceneTextIndexUtils.LuceneTextIndexOptions options = LuceneTextIndexUtils.createOptions(optionsString);
       Map<String, String> optionsMap = options.getOptions();

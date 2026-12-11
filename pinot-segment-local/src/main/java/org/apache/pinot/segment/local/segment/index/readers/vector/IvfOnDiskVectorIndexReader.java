@@ -213,7 +213,7 @@ public class IvfOnDiskVectorIndexReader
   }
 
   @Override
-  public MutableRoaringBitmap getDocIds(float[] searchQuery, int topK) {
+  public MutableRoaringBitmap getDocIds(float[] searchQuery, int topK, int numDocs) {
     _unfilteredSearches.incrementAndGet();
     return searchInternal(searchQuery, topK, null);
   }
@@ -230,7 +230,7 @@ public class IvfOnDiskVectorIndexReader
 
   @Override
   public ImmutableRoaringBitmap getDocIdsWithinApproximateRadius(float[] searchQuery, float threshold,
-      int maxCandidates) {
+      int maxCandidates, int numDocs) {
     Preconditions.checkArgument(searchQuery.length == _dimension,
         "Query dimension mismatch: expected %s, got %s", _dimension, searchQuery.length);
     Preconditions.checkArgument(maxCandidates > 0, "maxCandidates must be positive, got: %s", maxCandidates);

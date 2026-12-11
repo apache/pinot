@@ -28,10 +28,11 @@ import org.roaringbitmap.buffer.MutableRoaringBitmap;
  */
 public interface MultiColumnTextIndexReader extends TextIndexReader {
 
-  /// Returns the matching document ids for the given search query against given column.
+  /// Returns the ids of the documents matching the given search query against given column among the first `numDocs`
+  /// documents, see [TextIndexReader#getDocIds(String, int)].
   /// This is the legacy method for backward compatibility.
-  default MutableRoaringBitmap getDocIds(String column, String searchQuery) {
-    return getDocIds(searchQuery);
+  default MutableRoaringBitmap getDocIds(String column, String searchQuery, int numDocs) {
+    return getDocIds(searchQuery, numDocs);
   }
 
   /// Returns the matching document ids for the given search query against given column with options string.
@@ -39,8 +40,9 @@ public interface MultiColumnTextIndexReader extends TextIndexReader {
   /// @param column The column name to search
   /// @param searchQuery The search query string
   /// @param optionsString Options string in format "key1=value1,key2=value2", can be null
+  /// @param numDocs Number of documents the caller counted
   /// @return Matching document ids
-  MutableRoaringBitmap getDocIds(String column, String searchQuery, @Nullable String optionsString);
+  MutableRoaringBitmap getDocIds(String column, String searchQuery, @Nullable String optionsString, int numDocs);
 
   /// Column-aware counterpart of [TextIndexReader#getNumMatchingDocs]: returns the number of documents of
   /// `column` matching the query without materializing their ids.
@@ -50,14 +52,15 @@ public interface MultiColumnTextIndexReader extends TextIndexReader {
   /// @param column The column to query
   /// @param searchQuery The search query string
   /// @param optionsString Options string in format "key1=value1,key2=value2", can be null
+  /// @param numDocs Number of documents the caller counted
   /// @return the number of matching documents
-  default int getNumMatchingDocs(String column, String searchQuery, @Nullable String optionsString) {
-    return getDocIds(column, searchQuery, optionsString).getCardinality();
+  default int getNumMatchingDocs(String column, String searchQuery, @Nullable String optionsString, int numDocs) {
+    return getDocIds(column, searchQuery, optionsString, numDocs).getCardinality();
   }
 
-  /// A multi-column index cannot answer without a column, matching [#getDocIds(String)].
+  /// A multi-column index cannot answer without a column, matching [#getDocIds(String, int)].
   @Override
-  default int getNumMatchingDocs(String searchQuery, @Nullable String optionsString) {
+  default int getNumMatchingDocs(String searchQuery, @Nullable String optionsString, int numDocs) {
     throw new UnsupportedOperationException("Multi-column text index requires column name to count!");
   }
 
@@ -90,7 +93,7 @@ public interface MultiColumnTextIndexReader extends TextIndexReader {
         "Text score statistics are not supported by text index reader: " + getClass().getSimpleName());
   }
 
-  /// A multi-column index cannot score without a column, matching [#getDocIds(String)].
+  /// A multi-column index cannot score without a column, matching [#getDocIds(String, int)].
   @Override
   default Int2FloatMap getDocScores(String searchQuery, @Nullable String optionsString) {
     throw new UnsupportedOperationException("Multi-column text index requires column name to score!");

@@ -58,6 +58,7 @@ public class RealtimeLuceneTextIndexResourceTrackingTest {
   private static final File INDEX_DIR =
       new File(FileUtils.getTempDirectory(), "RealtimeLuceneTextIndexResourceTrackingTest");
   private static final String TEXT_COLUMN_NAME = "textColumn";
+  private static final int NUM_DOCS = 100;
   private static final AtomicInteger SEGMENT_COUNTER = new AtomicInteger(0);
 
   private RealtimeLuceneTextIndex _textIndex;
@@ -90,7 +91,7 @@ public class RealtimeLuceneTextIndexResourceTrackingTest {
     String segmentName = "segment_" + SEGMENT_COUNTER.getAndIncrement() + "__0__1__20240101T0000Z";
     _textIndex = new RealtimeLuceneTextIndex(TEXT_COLUMN_NAME, INDEX_DIR, segmentName, config);
 
-    for (int i = 0; i < 100; i++) {
+    for (int i = 0; i < NUM_DOCS; i++) {
       _textIndex.add("document number " + i + " with searchable content");
     }
     _textIndex.commit();
@@ -119,7 +120,7 @@ public class RealtimeLuceneTextIndexResourceTrackingTest {
     QueryExecutionContext executionContext = QueryExecutionContext.forSseTest();
 
     try (QueryThreadContext ignored = QueryThreadContext.open(executionContext, accountant)) {
-      MutableRoaringBitmap result = _textIndex.getDocIds("searchable");
+      MutableRoaringBitmap result = _textIndex.getDocIds("searchable", NUM_DOCS);
 
       assertTrue(result.getCardinality() > 0, "Search should return results");
 
@@ -135,7 +136,7 @@ public class RealtimeLuceneTextIndexResourceTrackingTest {
 
     try (QueryThreadContext ignored = QueryThreadContext.open(executionContext, accountant)) {
       // Perform search with many matching docs to trigger periodic sampling
-      MutableRoaringBitmap result = _textIndex.getDocIds("document");
+      MutableRoaringBitmap result = _textIndex.getDocIds("document", NUM_DOCS);
 
       assertTrue(result.getCardinality() > 0, "Search should return results");
     }
@@ -175,7 +176,7 @@ public class RealtimeLuceneTextIndexResourceTrackingTest {
 
         // Start a search that will take some time
         Future<MutableRoaringBitmap> searchFuture = executor.submit(
-            () -> largeIndex.getDocIds("/.*searchable.*/"));
+            () -> largeIndex.getDocIds("/.*searchable.*/", 50000));
 
         // Give the search a moment to start
         Thread.sleep(50);
@@ -212,7 +213,7 @@ public class RealtimeLuceneTextIndexResourceTrackingTest {
     try (QueryThreadContext ignored = QueryThreadContext.open(executionContext, accountant)) {
       ExecutorService baseExecutor = Executors.newFixedThreadPool(1);
       ExecutorService executor = QueryThreadContext.contextAwareExecutorService(baseExecutor);
-      Future<MutableRoaringBitmap> future = executor.submit(() -> _textIndex.getDocIds("/.*content.*/"));
+      Future<MutableRoaringBitmap> future = executor.submit(() -> _textIndex.getDocIds("/.*content.*/", NUM_DOCS));
       baseExecutor.shutdownNow();
       future.get();
     }
@@ -227,9 +228,9 @@ public class RealtimeLuceneTextIndexResourceTrackingTest {
     ExecutorService executor = QueryThreadContext.contextAwareExecutorService(baseExecutor);
 
     try (QueryThreadContext ignored = QueryThreadContext.open(executionContext, accountant)) {
-      Future<MutableRoaringBitmap> future1 = executor.submit(() -> _textIndex.getDocIds("document"));
-      Future<MutableRoaringBitmap> future2 = executor.submit(() -> _textIndex.getDocIds("number"));
-      Future<MutableRoaringBitmap> future3 = executor.submit(() -> _textIndex.getDocIds("searchable"));
+      Future<MutableRoaringBitmap> future1 = executor.submit(() -> _textIndex.getDocIds("document", NUM_DOCS));
+      Future<MutableRoaringBitmap> future2 = executor.submit(() -> _textIndex.getDocIds("number", NUM_DOCS));
+      Future<MutableRoaringBitmap> future3 = executor.submit(() -> _textIndex.getDocIds("searchable", NUM_DOCS));
 
       MutableRoaringBitmap result1 = future1.get();
       MutableRoaringBitmap result2 = future2.get();
@@ -254,7 +255,7 @@ public class RealtimeLuceneTextIndexResourceTrackingTest {
     QueryExecutionContext executionContext = QueryExecutionContext.forSseTest();
 
     try (QueryThreadContext ignored = QueryThreadContext.open(executionContext, accountant)) {
-      _textIndex.getDocIds("document");
+      _textIndex.getDocIds("document", NUM_DOCS);
 
       // Verify all registered contexts share the same executionContext
       for (QueryThreadContext ctx : accountant.getRegisteredContexts()) {

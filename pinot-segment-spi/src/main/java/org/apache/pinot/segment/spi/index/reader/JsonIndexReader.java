@@ -29,25 +29,23 @@ import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 /// Reader for json index.
 public interface JsonIndexReader extends IndexReader {
 
-  /// Returns the matching document ids for the given filter string.
+  /// Returns the ids of the documents matching the given filter string among the first `numDocs` documents, see
+  /// [IndexReader].
   ///
-  /// The returned bitmap MUST be treated as read-only. It may be a borrowed view backed by the index's underlying
-  /// (possibly memory-mapped) storage, so it is valid only while the segment/index is held open and must not be
-  /// mutated. Callers that need to mutate the result should first copy it via
-  /// [ImmutableRoaringBitmap#toMutableRoaringBitmap()]. Stock readers still return a freshly-allocated bitmap; an
-  /// mmap-backed reader may return the posting list directly to avoid a per-call copy.
-  ImmutableRoaringBitmap getMatchingDocIds(String filterString);
+  /// The returned bitmap can be a posting list backed by the (possibly memory-mapped) storage of the index, so it is
+  /// valid only while the segment is held open.
+  ImmutableRoaringBitmap getMatchingDocIds(String filterString, int numDocs);
 
-  /// Returns the matching document ids for the given filter context. See [#getMatchingDocIds(String)] for the
-  /// read-only borrowed-bitmap contract.
-  ImmutableRoaringBitmap getMatchingDocIds(Object filterCtx);
+  /// Returns the ids of the documents matching the given filter context among the first `numDocs` documents, see
+  /// [#getMatchingDocIds(String, int)].
+  ImmutableRoaringBitmap getMatchingDocIds(Object filterCtx, int numDocs);
 
-  /// Returns the matching document ids for the given filter. See [#getMatchingDocIds(String)] for the read-only
-  /// borrowed-bitmap contract.
+  /// Returns the ids of the documents matching the given filter among the first `numDocs` documents, see
+  /// [#getMatchingDocIds(String, int)].
   ///
   /// @param flatDocCountFilter predicate used to filter results based on number of matched flattened document
-  default ImmutableRoaringBitmap getMatchingDocIds(String documentFilter, String flatDocCountFilter) {
-    return getMatchingDocIds(documentFilter);
+  default ImmutableRoaringBitmap getMatchingDocIds(String documentFilter, String flatDocCountFilter, int numDocs) {
+    return getMatchingDocIds(documentFilter, numDocs);
   }
 
   /// For an array of docIds and context specific to a JSON key, returns the corresponding sv value for each docId.

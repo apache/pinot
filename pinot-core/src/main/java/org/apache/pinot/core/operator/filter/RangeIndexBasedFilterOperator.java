@@ -86,7 +86,7 @@ public class RangeIndexBasedFilterOperator extends BaseColumnFilterOperator {
     if (_rangeIndexReader.isExact()) {
       ImmutableRoaringBitmap matches = getMatchingDocIds();
       recordFilter(matches);
-      return BitmapDocIdSet.create(matches, _numDocs);
+      return BitmapDocIdSet.create(matches);
     }
     return evaluateLegacyRangeFilter();
   }
@@ -99,7 +99,7 @@ public class RangeIndexBasedFilterOperator extends BaseColumnFilterOperator {
     ImmutableRoaringBitmap partialMatches = getPartiallyMatchingDocIds();
     // this branch is likely until RangeIndexReader reimplemented and enabled by default
     if (partialMatches == null) {
-      return matches != null ? BitmapDocIdSet.create(matches, _numDocs) : EmptyDocIdSet.unscanned();
+      return matches != null ? BitmapDocIdSet.create(matches) : EmptyDocIdSet.unscanned();
     }
     // Need to scan the first and last range as they might be partially matched. Scan without null handling because
     // BaseColumnFilterOperator applies the null semantics to the combined result, and doing it in the scan as well
@@ -112,7 +112,7 @@ public class RangeIndexBasedFilterOperator extends BaseColumnFilterOperator {
       docIds.or(matches);
     }
     recordFilter(matches);
-    return BitmapDocIdSet.create(docIds, _numDocs, scanBasedDocIdSet.getNumEntriesScannedInFilter());
+    return BitmapDocIdSet.create(docIds, scanBasedDocIdSet.getNumEntriesScannedInFilter());
   }
 
   ImmutableRoaringBitmap getMatchingDocIds() {
