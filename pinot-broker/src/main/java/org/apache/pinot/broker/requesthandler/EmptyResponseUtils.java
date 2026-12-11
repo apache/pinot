@@ -18,12 +18,15 @@
  */
 package org.apache.pinot.broker.requesthandler;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import java.util.Arrays;
 import java.util.List;
+import javax.annotation.Nullable;
 import org.apache.calcite.rel.RelRoot;
 import org.apache.calcite.rel.type.RelDataTypeField;
 import org.apache.commons.lang3.tuple.Pair;
+import org.apache.pinot.common.config.provider.ColumnNameResolver;
 import org.apache.pinot.common.config.provider.TableCache;
 import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.request.context.FilterContext;
@@ -39,6 +42,7 @@ import org.apache.pinot.query.QueryEnvironment;
 import org.apache.pinot.query.planner.logical.RelToPlanNodeConverter;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.exception.BadQueryRequestException;
 
 
 /// Similar to [org.apache.pinot.core.operator.blocks.results.ResultsBlockUtils] which handles empty results on the
@@ -172,6 +176,38 @@ public class EmptyResponseUtils {
   /// - Types from single-stage engine response (no action).
   ///
   /// Multi-stage engine schema will be available only if query compiles.
+  /// Returns the field spec of a result column. In a schema that resolves aliases the result columns carry the names
+  /// the query used, which can differ from, or even equal another column's, physical name.
+  @Nullable
+  private static FieldSpec getFieldSpec(Schema schema, String columnName,
+      @Nullable ColumnNameResolver columnNameResolver) {
+    if (columnNameResolver == null || !columnNameResolver.getColumnNameMode().usesAliases()) {
+      return schema.getFieldSpecFor(columnName);
+    }
+    String physicalColumnName;
+    try {
+      physicalColumnName = columnNameResolver.resolve(columnName);
+    } catch (BadQueryRequestException e) {
+      return null;
+    }
+    return physicalColumnName != null ? schema.getFieldSpecFor(physicalColumnName) : null;
+  }
+
+  /// Returns whether to compile the query with the multi-stage planner to fill the schema of an empty response. Never
+  /// for a table whose schema resolves aliases (see [org.apache.pinot.spi.data.ColumnNameMode]), even when enabled:
+  /// the multi-stage catalog lists physical columns, so `SELECT *` would come back with hidden columns and physical
+  /// names in schema order, unlike the single-stage response. The schema-based fill below handles those tables.
+  // TODO: once the multi-stage catalog resolves query names, allow it for those tables again, but only if its columns
+  //  for `SELECT *` match the single-stage engine: hidden columns left out, sorted and named by display name
+  @VisibleForTesting
+  static boolean useMseToFillSchema(boolean useMSE, TableCache tableCache, Schema schema) {
+    if (!useMSE) {
+      return false;
+    }
+    ColumnNameResolver columnNameResolver = tableCache.getColumnNameResolver(schema.getSchemaName());
+    return columnNameResolver == null || !columnNameResolver.getColumnNameMode().usesAliases();
+  }
+
   public static void fillEmptyResponseSchema(boolean useMSE, BrokerResponse response, TableCache tableCache,
       Schema schema, String database, String query) {
     Preconditions.checkState(response.getNumRowsResultSet() == 0, "Cannot fill schema for non-empty response");
@@ -182,7 +218,7 @@ public class EmptyResponseUtils {
     // Turn on (with pinot.broker.use.mse.to.fill.empty.response.schema=true or query option
     // useMSEToFillEmptyResponseSchema=true) only for clusters where no queries with huge IN clauses are expected
     // (see https://github.com/apache/pinot/issues/15064)
-    if (useMSE) {
+    if (useMseToFillSchema(useMSE, tableCache, schema)) {
       QueryEnvironment queryEnvironment = new QueryEnvironment(database, tableCache, null);
       RelRoot root;
       try (QueryEnvironment.CompiledQuery compiledQuery = queryEnvironment.compile(query)) {
@@ -236,8 +272,9 @@ public class EmptyResponseUtils {
     } else {
       // Fill data type with the schema when validated row type is not available.
       String[] columnNames = dataSchema.getColumnNames();
+      ColumnNameResolver columnNameResolver = tableCache.getColumnNameResolver(schema.getSchemaName());
       for (int i = 0; i < numColumns; i++) {
-        FieldSpec fieldSpec = schema.getFieldSpecFor(columnNames[i]);
+        FieldSpec fieldSpec = getFieldSpec(schema, columnNames[i], columnNameResolver);
         if (fieldSpec != null) {
           try {
             columnDataTypes[i] = ColumnDataType.fromDataType(fieldSpec.getDataType(), fieldSpec.isSingleValueField());
