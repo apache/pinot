@@ -620,12 +620,15 @@ public final class GroupByUtils {
       DataTableReducerContext reducerContext, int numThreads, ExecutorService executorService) {
     DataSchema dataSchema = dataTable.getDataSchema();
     int numGroups = dataTable.getNumberOfRows();
-    int candidateLimit = getGroupByCandidateLimit(queryContext.getLimit(), queryContext.getOffset());
+    int limit = queryContext.getLimit();
+    int offset = queryContext.getOffset();
+    int candidateLimit = getGroupByCandidateLimit(limit, offset);
     boolean hasOrderBy = queryContext.getOrderByExpressions() != null;
     boolean hasHaving = queryContext.getHavingFilter() != null;
     boolean hasFinalInput =
         queryContext.isServerReturnFinalResult() || queryContext.isServerReturnFinalResultKeyUnpartitioned();
-    int minTrimSize = reducerContext.getMinGroupTrimSize();
+    // For HAVING pagination, retain all merged groups until HAVING can be evaluated.
+    int minTrimSize = hasHaving && offset > 0 && limit > 0 ? 0 : reducerContext.getMinGroupTrimSize();
     int minInitialIndexedTableCapacity = reducerContext.getMinInitialIndexedTableCapacity();
 
     // Disable trim when min trim size is non-positive

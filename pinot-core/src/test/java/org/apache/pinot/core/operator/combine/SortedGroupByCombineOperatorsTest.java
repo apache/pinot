@@ -23,18 +23,30 @@ import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import org.apache.commons.io.FileUtils;
+import org.apache.pinot.common.datatable.DataTable;
+import org.apache.pinot.common.metrics.BrokerMetrics;
+import org.apache.pinot.common.metrics.ServerMetrics;
+import org.apache.pinot.common.request.BrokerRequest;
+import org.apache.pinot.common.request.InstanceRequest;
+import org.apache.pinot.common.response.broker.BrokerResponseNative;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.core.operator.blocks.results.GroupByResultsBlock;
 import org.apache.pinot.core.plan.CombinePlanNode;
 import org.apache.pinot.core.plan.PlanNode;
 import org.apache.pinot.core.plan.maker.InstancePlanMakerImplV2;
 import org.apache.pinot.core.plan.maker.PlanMaker;
+import org.apache.pinot.core.query.reduce.BrokerReduceService;
+import org.apache.pinot.core.query.request.ServerQueryRequest;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
+import org.apache.pinot.core.routing.TableRouteInfo;
+import org.apache.pinot.core.transport.ServerRoutingInstance;
 import org.apache.pinot.core.util.QueryMultiThreadingUtils;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
@@ -47,14 +59,19 @@ import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.GenericRow;
+import org.apache.pinot.spi.env.PinotConfiguration;
+import org.apache.pinot.spi.query.QueryThreadContext;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.ReadMode;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
+import org.apache.pinot.sql.parsers.CalciteSqlCompiler;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
+import static org.mockito.Mockito.mock;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertTrue;
 
 
 public class SortedGroupByCombineOperatorsTest {
@@ -88,6 +105,41 @@ public class SortedGroupByCombineOperatorsTest {
   private static final ExecutorService EXECUTOR = Executors.newFixedThreadPool(4);
 
   private List<IndexSegment> _indexSegments;
+
+  @Test
+  public void testHavingPaginationRetainsServerGroups()
+      throws Exception {
+    // The two segments cover keys 0 through 99 and 50 through 149. The first 10 ordered groups do not satisfy HAVING,
+    // and trimming both segments to 10 groups would lose the overlapping keys' complete counts.
+    BrokerRequest brokerRequest = CalciteSqlCompiler.compileToBrokerRequest(
+        "SET minSegmentGroupTrimSize=1; SET minServerGroupTrimSize=1; SET minBrokerGroupTrimSize=1; "
+            + "SELECT intColumn, COUNT(*) FROM testTable_OFFLINE GROUP BY intColumn HAVING COUNT(*) = 2 "
+            + "ORDER BY intColumn LIMIT 1 OFFSET 1");
+    BrokerReduceService reduceService = new BrokerReduceService(new PinotConfiguration(Map.of()));
+    try (QueryThreadContext ignored = QueryThreadContext.openForSseTest()) {
+      BrokerRequest serverRequest = TableRouteInfo.prepareServerRequest(brokerRequest);
+      InstanceRequest instanceRequest = TableRouteInfo.createInstanceRequest(serverRequest, "broker", 1);
+      ServerQueryRequest queryRequest =
+          new ServerQueryRequest(instanceRequest, mock(ServerMetrics.class), System.currentTimeMillis());
+      QueryContext queryContext = queryRequest.getQueryContext();
+      queryContext.setEndTimeMs(System.currentTimeMillis() + CommonConstants.Server.DEFAULT_QUERY_EXECUTOR_TIMEOUT_MS);
+      List<SegmentContext> segments =
+          List.of(new SegmentContext(_indexSegments.get(0)), new SegmentContext(_indexSegments.get(1)));
+      DataTable dataTable = PLAN_MAKER.makeInstancePlan(segments, queryContext, EXECUTOR).execute().toDataTable();
+      assertEquals(dataTable.getNumberOfRows(), 150);
+
+      Map<ServerRoutingInstance, DataTable> dataTables = new HashMap<>();
+      dataTables.put(new ServerRoutingInstance("localhost", 1234, TableType.OFFLINE), dataTable);
+      BrokerResponseNative response = reduceService.reduceOnDataTable(brokerRequest, brokerRequest, dataTables,
+          CommonConstants.Broker.DEFAULT_BROKER_TIMEOUT_MS, mock(BrokerMetrics.class));
+      assertTrue(response.getExceptions().isEmpty(), response.getExceptions().toString());
+      List<Object[]> rows = response.getResultTable().getRows();
+      assertEquals(rows.size(), 1);
+      assertEquals(rows.get(0), new Object[]{51, 2L});
+    } finally {
+      reduceService.shutDown();
+    }
+  }
 
   // ----
   // Pairwise combine

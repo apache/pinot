@@ -37,6 +37,7 @@ import org.apache.pinot.spi.query.QueryThreadContext;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import static org.apache.pinot.spi.utils.CommonConstants.Broker.DEFAULT_BROKER_MIN_GROUP_TRIM_SIZE;
 import static org.testng.Assert.assertEquals;
 
 
@@ -69,17 +70,42 @@ public class GroupByOffsetTest {
       Map<ServerRoutingInstance, DataTable> finalResults =
           Map.of(firstServer, table(schema, new int[][]{{1, 4}, {2, 3}, {3, 2}, {4, 1}}));
 
-      assertPage(query, schema, intermediateResults, executor, expected);
+      DataTableReducerContext reducerContext = new DataTableReducerContext(executor, 1, 10000, 0, 0, 16);
+      assertPage(query, schema, intermediateResults, reducerContext, expected);
       query.setServerReturnFinalResult(true);
-      assertPage(query, schema, finalResults, executor, expected);
+      assertPage(query, schema, finalResults, reducerContext, expected);
+    }
+  }
+
+  @Test
+  public void testHavingOffsetRetainsGroupsBeyondBrokerTrimSize()
+      throws Exception {
+    try (QueryThreadContext ignored = QueryThreadContext.openForSseTest();
+        ExecutorService executor = Executors.newSingleThreadExecutor()) {
+      QueryContext query = QueryContextConverterUtils.getQueryContext(
+          "SELECT k, COUNT(*) FROM test GROUP BY k HAVING COUNT(*) = 1 ORDER BY k LIMIT 1 OFFSET 1");
+      DataSchema schema = new DataSchema(new String[]{"k", query.getAggregationFunctions()[0].getResultColumnName()},
+          new ColumnDataType[]{ColumnDataType.INT, ColumnDataType.LONG});
+      int trimSize = DEFAULT_BROKER_MIN_GROUP_TRIM_SIZE;
+      int[][] firstServerRows = new int[trimSize + 1][];
+      for (int i = 0; i < firstServerRows.length; i++) {
+        firstServerRows[i] = new int[]{i + 1, 1};
+      }
+      // Only the last two keys qualify after both servers' counts are merged.
+      int[][] secondServerRows = new int[trimSize - 1][];
+      System.arraycopy(firstServerRows, 0, secondServerRows, 0, secondServerRows.length);
+      Map<ServerRoutingInstance, DataTable> results = Map.of(
+          new ServerRoutingInstance("localhost", 1, TableType.OFFLINE), table(schema, firstServerRows),
+          new ServerRoutingInstance("localhost", 2, TableType.OFFLINE), table(schema, secondServerRows));
+      DataTableReducerContext reducerContext = new DataTableReducerContext(executor, 1, 10000, 0, trimSize, 16);
+      assertPage(query, schema, results, reducerContext, new Object[][]{{trimSize + 1, 1L}});
     }
   }
 
   private static void assertPage(QueryContext query, DataSchema schema,
-      Map<ServerRoutingInstance, DataTable> results, ExecutorService executor, Object[][] expected) {
+      Map<ServerRoutingInstance, DataTable> results, DataTableReducerContext reducerContext, Object[][] expected) {
     BrokerResponseNative response = new BrokerResponseNative();
-    new GroupByDataTableReducer(query).reduceAndSetResults("test", schema, results, response,
-        new DataTableReducerContext(executor, 1, 10000, 0, 0, 16), null);
+    new GroupByDataTableReducer(query).reduceAndSetResults("test", schema, results, response, reducerContext, null);
     List<Object[]> rows = response.getResultTable().getRows();
     assertEquals(rows.size(), expected.length);
     for (int i = 0; i < expected.length; i++) {
