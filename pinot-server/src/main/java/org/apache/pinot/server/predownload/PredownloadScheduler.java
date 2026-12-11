@@ -494,10 +494,31 @@ public class PredownloadScheduler {
           predownloadSegmentInfo.getSegmentDataDir(_tableInfoMap.get(predownloadSegmentInfo.getTableNameWithType()));
       FileUtils.deleteDirectory(indexDir);
       FileUtils.moveDirectory(untaredSegDir, indexDir);
+      syncMovedSegment(indexDir);
       return indexDir;
     } catch (Exception e) {
       LOGGER.error("Failed to move segment: {} of table: {}", predownloadSegmentInfo.getSegmentName(),
           predownloadSegmentInfo.getTableNameWithType());
+      throw e;
+    }
+  }
+
+  /// The untar wrote the segment's files without syncing them, and the move only renamed them. When the server starts,
+  /// it loads a predownloaded segment as an existing local copy without syncing it, so make it durable here: every
+  /// file, every directory, and the segment's entry in the data dir. Skipped when the server config turns off syncing
+  /// segments on load.
+  private void syncMovedSegment(File indexDir)
+      throws IOException {
+    if (!_instanceDataManagerConfig.shouldSyncSegmentOnLoad()) {
+      return;
+    }
+    try {
+      org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(indexDir);
+      org.apache.pinot.common.utils.FileUtils.syncDirectory(indexDir.getParentFile());
+    } catch (IOException e) {
+      // The copy failed to sync, so it can't be trusted, but the server would load it at startup as an existing copy
+      // whose CRC matches ZK. Delete it so the server downloads the segment again.
+      FileUtils.deleteQuietly(indexDir);
       throw e;
     }
   }
@@ -510,13 +531,14 @@ public class PredownloadScheduler {
     try {
       // If an exception is thrown when untarring, it means the tar file is broken
       // or not found after the retry. Thus, there's no need to retry again.
-      File untaredSegDir = TarCompressionUtils.untarDurably(tarFile, untarDir).get(0);
+      File untaredSegDir = TarCompressionUtils.untar(tarFile, untarDir).get(0);
       LOGGER.info("Uncompressed tar file: {} into target dir: {}", tarFile, untarDir);
       // Replace the existing index directory.
       File indexDir =
           predownloadSegmentInfo.getSegmentDataDir(_tableInfoMap.get(predownloadSegmentInfo.getTableNameWithType()));
       FileUtils.deleteDirectory(indexDir);
       FileUtils.moveDirectory(untaredSegDir, indexDir);
+      syncMovedSegment(indexDir);
       LOGGER.info("Successfully downloaded segment: {} of table: {} to index dir: {}", segmentName, tableNameWithType,
           indexDir);
       return indexDir;

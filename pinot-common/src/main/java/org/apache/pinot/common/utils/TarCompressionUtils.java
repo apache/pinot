@@ -202,7 +202,7 @@ public class TarCompressionUtils {
   public static List<File> untar(File inputFile, File outputDir, @Nullable ArchivePathBudget pathBudget)
       throws IOException {
     try (InputStream fileIn = Files.newInputStream(inputFile.toPath())) {
-      return untar(fileIn, outputDir, NO_DISK_WRITE_RATE_LIMIT, -1, -1, pathBudget, false);
+      return untar(fileIn, outputDir, NO_DISK_WRITE_RATE_LIMIT, -1, -1, pathBudget);
     }
   }
 
@@ -220,29 +220,8 @@ public class TarCompressionUtils {
     Preconditions.checkArgument(maxExpandedBytes > 0, "Archive byte limit must be positive");
     Preconditions.checkArgument(maxEntries > 0, "Archive entry limit must be positive");
     try (InputStream fileIn = Files.newInputStream(inputFile.toPath())) {
-      return untar(fileIn, outputDir, NO_DISK_WRITE_RATE_LIMIT, maxExpandedBytes, maxEntries, pathBudget, false);
+      return untar(fileIn, outputDir, NO_DISK_WRITE_RATE_LIMIT, maxExpandedBytes, maxEntries, pathBudget);
     }
-  }
-
-  /// Un-tars a compressed segment file and synchronizes each extracted file before returning.
-  ///
-  /// Use this only when the extracted files will immediately be installed as a durable local segment. Ordinary
-  /// extraction should use [#untar(File, File)] to avoid a storage sync for every archive entry.
-  public static List<File> untarDurably(File inputFile, File outputDir)
-      throws IOException {
-    try (InputStream fileIn = Files.newInputStream(inputFile.toPath())) {
-      return untar(fileIn, outputDir, NO_DISK_WRITE_RATE_LIMIT, -1, -1, null, true);
-    }
-  }
-
-  /// Un-tars a compressed segment stream and synchronizes each extracted file before returning.
-  ///
-  /// Use this only when the extracted files will immediately be installed as a durable local segment. Ordinary
-  /// extraction should use [#untarWithRateLimiter(InputStream, File, long)] to avoid a storage sync for every archive
-  /// entry.
-  public static List<File> untarDurably(InputStream inputStream, File outputDir, long maxStreamRateInByte)
-      throws IOException {
-    return untar(inputStream, outputDir, maxStreamRateInByte, -1, -1, null, true);
   }
 
   /// Un-tars an inputstream of a compressed tar file into a directory, returns all the untarred files/directories.
@@ -259,11 +238,11 @@ public class TarCompressionUtils {
   /// For security reason, the untarred files must reside in the output directory.
   public static List<File> untarWithRateLimiter(InputStream inputStream, File outputDir, long maxStreamRateInByte)
       throws IOException {
-    return untar(inputStream, outputDir, maxStreamRateInByte, -1, -1, null, false);
+    return untar(inputStream, outputDir, maxStreamRateInByte, -1, -1, null);
   }
 
   private static List<File> untar(InputStream inputStream, File outputDir, long maxStreamRateInByte,
-      long maxExpandedBytes, int maxEntries, @Nullable ArchivePathBudget pathBudget, boolean syncExtractedFiles)
+      long maxExpandedBytes, int maxEntries, @Nullable ArchivePathBudget pathBudget)
       throws IOException {
     String outputDirCanonicalPath = outputDir.getCanonicalPath();
     // Prevent partial path traversal
@@ -329,15 +308,8 @@ public class TarCompressionUtils {
             if (maxStreamRateInByte != NO_DISK_WRITE_RATE_LIMIT) {
               copyWithRateLimiter(tarIn, out, maxStreamRateInByte);
             } else {
-              OutputStream bufferedOut = new BufferedOutputStream(out);
-              IOUtils.copy(tarIn, bufferedOut);
-              bufferedOut.flush();
-            }
-            if (syncExtractedFiles) {
-              try {
-                out.getFD().sync();
-              } catch (IOException e) {
-                throw new IOException("Failed to fsync extracted file: " + outputFile, e);
+              try (OutputStream bufferedOut = new BufferedOutputStream(out)) {
+                IOUtils.copy(tarIn, bufferedOut);
               }
             }
           }

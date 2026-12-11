@@ -33,7 +33,6 @@ import org.apache.pinot.segment.local.PinotBuffersAfterMethodCheckRule;
 import org.apache.pinot.segment.local.segment.creator.impl.inv.BitmapInvertedIndexWriter;
 import org.apache.pinot.segment.local.segment.index.readers.BitmapInvertedIndexReader;
 import org.apache.pinot.segment.spi.memory.PinotDataBuffer;
-import org.mockito.InOrder;
 import org.roaringbitmap.RoaringBitmap;
 import org.roaringbitmap.RoaringBitmapWriter;
 import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
@@ -46,7 +45,6 @@ import org.testng.annotations.Test;
 
 import static org.mockito.Mockito.anyLong;
 import static org.mockito.Mockito.doThrow;
-import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
@@ -125,7 +123,7 @@ public class BitmapInvertedIndexWriterTest implements PinotBuffersAfterMethodChe
   }
 
   @Test
-  public void testCloseForcesChannelBeforeClosing()
+  public void testCloseAlwaysClosesChannelEvenIfTruncateFails()
       throws Exception {
     BitmapInvertedIndexWriter writer = new BitmapInvertedIndexWriter(_file, 1);
     writer.add(small());
@@ -134,37 +132,17 @@ public class BitmapInvertedIndexWriterTest implements PinotBuffersAfterMethodChe
     channelField.setAccessible(true);
     FileChannel realChannel = (FileChannel) channelField.get(writer);
     FileChannel spyChannel = spy(realChannel);
-    channelField.set(writer, spyChannel);
-
-    writer.close();
-
-    InOrder order = inOrder(spyChannel);
-    order.verify(spyChannel).truncate(anyLong());
-    order.verify(spyChannel).force(true);
-    order.verify(spyChannel).close();
-  }
-
-  @Test
-  public void testCloseAlwaysClosesChannelEvenIfForceFails()
-      throws Exception {
-    BitmapInvertedIndexWriter writer = new BitmapInvertedIndexWriter(_file, 1);
-    writer.add(small());
-
-    Field channelField = BitmapInvertedIndexWriter.class.getDeclaredField("_fileChannel");
-    channelField.setAccessible(true);
-    FileChannel realChannel = (FileChannel) channelField.get(writer);
-    FileChannel spyChannel = spy(realChannel);
-    doThrow(new IOException("force failed")).when(spyChannel).force(true);
+    doThrow(new IOException("truncate failed")).when(spyChannel).truncate(anyLong());
     channelField.set(writer, spyChannel);
 
     try {
       writer.close();
       fail("Expected IOException");
     } catch (IOException e) {
-      assertEquals(e.getMessage(), "force failed");
+      assertEquals(e.getMessage(), "truncate failed");
     }
 
-    // The channel must still be closed even though force() failed, so the fd isn't leaked.
+    // The channel must still be closed even though truncate() failed, so the fd isn't leaked.
     verify(spyChannel).close();
   }
 
