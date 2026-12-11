@@ -31,6 +31,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.BigIntVector;
@@ -55,6 +56,7 @@ import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
+import org.apache.pinot.segment.local.segment.readers.DefaultValueColumnReader;
 import org.apache.pinot.segment.spi.ColumnMetadata;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.SegmentMetadata;
@@ -501,22 +503,12 @@ public class ArrowColumnarBuildIntegrationTest {
           .mapToLong(block -> block.getMetadataLength() + block.getBodyLength()).sum();
       initBytes = reader.bytesRead(); // footer and dictionary, no record batches
     }
-    List<Long> bytesAfterEachPass = new ArrayList<>();
-    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(arrowFile) {
-      @Override
-      public int scanBatches(Set<String> columnsToRead, ColumnBatchConsumer consumer)
-          throws IOException {
-        int rows = super.scanBatches(columnsToRead, consumer);
-        bytesAfterEachPass.add(bytesRead());
-        return rows;
-      }
-    }) {
+    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(arrowFile)) {
       driver = new SegmentIndexCreationDriver(config, factory);
       assertEquals(factory.bytesRead(), initBytes, "Initialization must not scan record batches");
       driver.build();
-      assertEquals(bytesAfterEachPass, List.of(initBytes + bytesPerPass, initBytes + 2 * bytesPerPass),
+      assertEquals(factory.bytesRead(), initBytes + 2 * bytesPerPass,
           "Stats and indexing must each load every record batch just once");
-      assertEquals(factory.bytesRead(), initBytes + 2 * bytesPerPass);
     }
     File columnarSeg = driver.getOutputDirectory();
 
@@ -536,6 +528,48 @@ public class ArrowColumnarBuildIntegrationTest {
           MutableRoaringBitmap.bitmapOf(1, 4, 7, 10, 13, 16, 19, 22, 25, 28));
     } finally {
       seg.destroy();
+    }
+  }
+
+  @Test
+  public void testFileFactorySubclassUsesItsWholeColumnReaders()
+      throws Exception {
+    File file = writeGuardrailArrowFile("custom-readers.arrow", 2, 3);
+    var schema = new org.apache.pinot.spi.data.Schema.SchemaBuilder().setSchemaName(TABLE_NAME)
+        .addSingleValueDimension("id", DataType.INT).addSingleValueDimension("category", DataType.INT).build();
+    SegmentGeneratorConfig config =
+        new SegmentGeneratorConfig(new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME).build(), schema);
+    config.setOutDir(_tempDir.toString());
+    config.setSegmentName("customReaders");
+
+    int replacement = 42;
+    SegmentIndexCreationDriver driver;
+    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(file) {
+      @Override
+      public Map<String, ColumnReader> getAllColumnReaders() {
+        Map<String, ColumnReader> readers = super.getAllColumnReaders();
+        ColumnReader category = new DefaultValueColumnReader("category", readers.get("category").getTotalDocs(),
+            new DimensionFieldSpec("category", DataType.INT, true, replacement));
+        return Map.of("id", readers.get("id"), "category", category);
+      }
+    }) {
+      driver = new SegmentIndexCreationDriver(config, factory);
+      driver.build();
+    }
+
+    IndexSegment segment = ImmutableSegmentLoader.load(driver.getOutputDirectory(), ReadMode.heap);
+    try {
+      ColumnMetadata category = segment.getSegmentMetadata().getColumnMetadataFor("category");
+      assertEquals(category.getMinValue(), replacement);
+      assertEquals(category.getMaxValue(), replacement);
+      assertEquals(segment.getSegmentMetadata().getTotalDocs(), 6);
+      for (int docId = 0; docId < 6; docId++) {
+        GenericRow row = segment.getRecord(docId, new GenericRow());
+        assertEquals(row.getValue("id"), docId);
+        assertEquals(row.getValue("category"), replacement);
+      }
+    } finally {
+      segment.destroy();
     }
   }
 

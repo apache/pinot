@@ -45,9 +45,7 @@ public class SegmentColumnarIndexCreator extends BaseSegmentCreator {
 
   private int _nextDocId;
 
-  // Column-major build-path accounting, populated only by indexColumn(String, ColumnReader) and summarized
-  // once via logColumnMajorBuildPathSummary(). A fresh creator is instantiated per segment build, so these
-  // reset naturally; the row-major path never touches them.
+  // Both columnar traversals count each column once, when writing its first document range.
   private int _columnMajorTypedFastPathColumns;
   private int _columnMajorObjectPathColumns;
 

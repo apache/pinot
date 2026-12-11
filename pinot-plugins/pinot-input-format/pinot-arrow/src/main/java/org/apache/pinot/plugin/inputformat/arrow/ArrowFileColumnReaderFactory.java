@@ -43,6 +43,8 @@ import org.apache.pinot.spi.data.readers.ColumnReader;
 /// the whole-column readers also share the same cursor. A pathological
 /// single oversized batch is bounded by [#CONFIG_ALLOCATOR_LIMIT], which throws a catchable
 /// Arrow `OutOfMemoryException` at the ceiling rather than exhausting the heap.
+/// Initialization reads the schema and footer, not the record batches. A malformed record batch
+/// can therefore fail on a later read or during segment building rather than during initialization.
 ///
 /// [#getAvailableColumns()] reports the columns actually present in the Arrow source. A
 /// target-schema column that is NOT present is absent from that set, and [#getColumnReader(String)] returns `null` for
@@ -168,6 +170,13 @@ public class ArrowFileColumnReaderFactory implements BatchColumnReaderFactory {
   public Map<String, ColumnReader> getAllColumnReaders() {
     requireInitialized();
     return Collections.unmodifiableMap(_columnReaders);
+  }
+
+  /// Batch scans read the file directly. Subclasses may customize the whole-column readers, so
+  /// they must explicitly opt in if their batch scans expose the same values.
+  @Override
+  public boolean supportsBatchScan() {
+    return getClass() == ArrowFileColumnReaderFactory.class;
   }
 
   @Override

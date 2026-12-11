@@ -26,8 +26,16 @@ import java.util.Set;
 /// overlap each other or reads through the factory's whole-column readers.
 public interface BatchColumnReaderFactory extends ColumnReaderFactory {
 
+  /// Whether a consumer can use [#scanBatches] instead of [#getAllColumnReaders()] for this factory.
+  /// Both traversals must expose the same logical column values at the same global document IDs.
+  default boolean supportsBatchScan() {
+    return true;
+  }
+
   /// For each nonempty batch in source order, visit every requested column before advancing.
-  /// Rows start at document zero on each scan. All columns of a batch cover the same rows.
+  /// Rows start at document zero on each scan. All columns of a batch cover the same rows. Repeated
+  /// scans (e.g. statistics then indexing) must yield the same values, row order and global document
+  /// IDs, but need not use the same batch boundaries.
   /// @param columns columns to visit, which must be among the factory's selected columns
   /// @return the total number of rows visited
   int scanBatches(Set<String> columns, ColumnBatchConsumer consumer)

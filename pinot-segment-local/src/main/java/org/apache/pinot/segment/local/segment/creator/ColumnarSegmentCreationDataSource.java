@@ -58,17 +58,20 @@ public class ColumnarSegmentCreationDataSource implements SegmentCreationDataSou
     _batchFactory = null;
   }
 
-  /// The initialized factory remains owned by its caller. Use batch scans only if it supports them.
+  /// The initialized factory remains owned by its caller. Choose one traversal for both build passes.
   public ColumnarSegmentCreationDataSource(ColumnReaderFactory factory)
       throws IOException {
     _columnReaders = factory.getAllColumnReaders();
-    _batchFactory = factory instanceof BatchColumnReaderFactory batchFactory ? batchFactory : null;
+    _batchFactory = !_columnReaders.isEmpty() && factory instanceof BatchColumnReaderFactory batchFactory
+        && batchFactory.supportsBatchScan()
+        ? batchFactory
+        : null;
   }
 
   @Override
   public SegmentPreIndexStatsContainer gatherStats(StatsCollectorConfig statsCollectorConfig) {
     LOGGER.info("Gathering stats using columnar approach for {} columns", _columnReaders.size());
-    if (_batchFactory != null && !_columnReaders.isEmpty()) {
+    if (_batchFactory != null) {
       return new ColumnarSegmentPreIndexStatsContainer(statsCollectorConfig, _batchFactory);
     }
     return new ColumnarSegmentPreIndexStatsContainer(statsCollectorConfig, _columnReaders);
