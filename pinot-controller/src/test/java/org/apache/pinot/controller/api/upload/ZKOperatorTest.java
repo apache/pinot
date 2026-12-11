@@ -19,6 +19,8 @@
 package org.apache.pinot.controller.api.upload;
 
 import java.io.File;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.URI;
 import java.util.HashMap;
 import java.util.List;
@@ -47,6 +49,7 @@ import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.env.PinotConfiguration;
+import org.apache.pinot.spi.filesystem.LocalPinotFS;
 import org.apache.pinot.spi.filesystem.PinotFSFactory;
 import org.apache.pinot.spi.ingestion.batch.spec.Constants;
 import org.apache.pinot.spi.utils.CommonConstants.Segment.Realtime.Status;
@@ -56,6 +59,7 @@ import org.apache.pinot.util.TestUtils;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.mockito.Mockito.mock;
@@ -417,6 +421,7 @@ public class ZKOperatorTest {
         newSegmentFile, "downloadUrl", "downloadUrl", "crypter", 10, true, true, httpHeaders);
     // A first push has no previous segment, so nothing is invalidated.
     assertTrue(sidecar.exists());
+    assertEquals(_resourceManager.getSegmentZKMetadata(OFFLINE_TABLE_NAME, segmentName).getCrc(), 1L);
 
     FileUtils.write(newSegmentFile, "different segment bytes", "UTF-8");
     SegmentMetadata refreshed = mockSegmentMetadata(segmentName, 2L);
@@ -425,32 +430,101 @@ public class ZKOperatorTest {
 
     assertFalse(sidecar.exists());
     assertEquals(FileUtils.readFileToString(finalSegmentFile, "UTF-8"), "different segment bytes");
+    assertEquals(_resourceManager.getSegmentZKMetadata(OFFLINE_TABLE_NAME, segmentName).getCrc(), 2L);
+  }
+
+  @DataProvider(name = "invalidationFailures")
+  public Object[][] invalidationFailures() {
+    return new Object[][]{{MetadataTarFailure.EXISTS_THROWS}, {MetadataTarFailure.DELETE_THROWS},
+        {MetadataTarFailure.DELETE_RETURNS_FALSE}};
+  }
+
+  // Invalidating the existing sidecar runs before anything is replaced, so a failure must leave the old segment, its ZK
+  // metadata and the upload lock untouched, and a retry must succeed.
+  @Test(dataProvider = "invalidationFailures")
+  public void testRefreshLeavesSegmentUntouchedWhenSidecarInvalidationFails(MetadataTarFailure failure)
+      throws Exception {
+    PinotFSFactory.register(PinotFSFactory.LOCAL_PINOT_FS_SCHEME, FailingMetadataTarFs.class.getName(), null);
+    try {
+      ZKOperator zkOperator =
+          new ZKOperator(_resourceManager, mock(ControllerConf.class), mock(ControllerMetrics.class));
+      HttpHeaders httpHeaders = mock(HttpHeaders.class);
+      File tableDir = new File(DATA_DIR, OFFLINE_TABLE_NAME);
+      String segmentName = "sidecarInvalidationFailure" + failure;
+      File finalSegmentFile = new File(tableDir, segmentName);
+      File sidecar = new File(tableDir, segmentName + Constants.METADATA_TAR_GZ_FILE_EXT);
+      File newSegmentFile = new File(TEMP_DIR, segmentName + "Tar");
+      URI finalLocation = finalSegmentFile.toURI();
+
+      FileUtils.write(newSegmentFile, "first segment bytes", "UTF-8");
+      zkOperator.completeSegmentOperations(OFFLINE_TABLE_CONFIG, mockSegmentMetadata(segmentName, 1L),
+          FileUploadType.SEGMENT, finalLocation, newSegmentFile, "downloadUrl", "downloadUrl", "crypter", 10, true,
+          true, httpHeaders);
+      FileUtils.write(sidecar, "existing metadata", "UTF-8");
+
+      FailingMetadataTarFs.setFailure(failure);
+      FileUtils.write(newSegmentFile, "refreshed segment bytes", "UTF-8");
+      try {
+        zkOperator.completeSegmentOperations(OFFLINE_TABLE_CONFIG, mockSegmentMetadata(segmentName, 2L),
+            FileUploadType.SEGMENT, finalLocation, newSegmentFile, "downloadUrl", "downloadUrl", "crypter", 10, true,
+            true, httpHeaders);
+        fail("Expected the refresh to fail when the existing metadata tar cannot be invalidated");
+      } catch (Exception e) {
+        // Expected
+      }
+
+      assertEquals(FileUtils.readFileToString(finalSegmentFile, "UTF-8"), "first segment bytes");
+      assertTrue(sidecar.exists());
+      SegmentZKMetadata segmentZKMetadata = _resourceManager.getSegmentZKMetadata(OFFLINE_TABLE_NAME, segmentName);
+      assertEquals(segmentZKMetadata.getCrc(), 1L);
+      assertEquals(segmentZKMetadata.getSegmentUploadStartTime(), -1L);
+
+      // With the lock released and the failure gone, the same refresh succeeds.
+      FailingMetadataTarFs.setFailure(MetadataTarFailure.NONE);
+      FileUtils.write(newSegmentFile, "refreshed segment bytes", "UTF-8");
+      zkOperator.completeSegmentOperations(OFFLINE_TABLE_CONFIG, mockSegmentMetadata(segmentName, 2L),
+          FileUploadType.SEGMENT, finalLocation, newSegmentFile, "downloadUrl", "downloadUrl", "crypter", 10, true,
+          true, httpHeaders);
+
+      assertFalse(sidecar.exists());
+      assertEquals(FileUtils.readFileToString(finalSegmentFile, "UTF-8"), "refreshed segment bytes");
+      assertEquals(_resourceManager.getSegmentZKMetadata(OFFLINE_TABLE_NAME, segmentName).getCrc(), 2L);
+    } finally {
+      FailingMetadataTarFs.setFailure(MetadataTarFailure.NONE);
+      PinotFSFactory.register(PinotFSFactory.LOCAL_PINOT_FS_SCHEME, LocalPinotFS.class.getName(), null);
+    }
   }
 
   @Test
-  public void testRefreshWithMetadataPushKeepsSidecarGeneratedByTheSameJob()
+  public void testRefreshWithMetadataPushDeletesSidecarOfPreviousBuildStagedInTheSameDirectory()
       throws Exception {
     PinotFSFactory.init(new PinotConfiguration());
     ZKOperator zkOperator = new ZKOperator(_resourceManager, mock(ControllerConf.class), mock(ControllerMetrics.class));
     HttpHeaders httpHeaders = mock(HttpHeaders.class);
     File tableDir = new File(DATA_DIR, OFFLINE_TABLE_NAME);
-    String segmentName = "sidecarMetadataPushSameJobSegment";
-    // The batch job staged the segment tar and its fresh sidecar next to each other in the table dir.
+    String segmentName = "sidecarMetadataPushSameDirSegment";
+    // The tar and the sidecar of the previous build are staged next to each other in the table dir.
     File sourceTar = new File(tableDir, segmentName + ".tar.gz");
     FileUtils.write(sourceTar, "segment bytes", "UTF-8");
     File sidecar = new File(tableDir, segmentName + Constants.METADATA_TAR_GZ_FILE_EXT);
-    FileUtils.write(sidecar, "current metadata", "UTF-8");
+    FileUtils.write(sidecar, "old metadata", "UTF-8");
     URI finalLocation = new File(tableDir, segmentName).toURI();
 
     zkOperator.completeSegmentOperations(OFFLINE_TABLE_CONFIG, mockSegmentMetadata(segmentName, 1L),
         FileUploadType.METADATA, finalLocation, null, sourceTar.toURI().toString(), finalLocation.toString(),
         "crypter", 10, true, true, httpHeaders);
+    // A first push has no previous segment, so nothing is invalidated.
+    assertTrue(sidecar.exists());
+
+    // The tar is replaced by a changed build while the sidecar is not, and the request carries fresh metadata
+    // (a push with preferMetadataTarGz=false extracts it from the tar rather than reading the sidecar).
+    FileUtils.write(sourceTar, "changed segment bytes", "UTF-8");
     zkOperator.completeSegmentOperations(OFFLINE_TABLE_CONFIG, mockSegmentMetadata(segmentName, 2L),
         FileUploadType.METADATA, finalLocation, null, sourceTar.toURI().toString(), finalLocation.toString(),
         "crypter", 10, true, true, httpHeaders);
 
-    assertEquals(FileUtils.readFileToString(sidecar, "UTF-8"), "current metadata");
-    assertEquals(FileUtils.readFileToString(new File(tableDir, segmentName), "UTF-8"), "segment bytes");
+    assertFalse(sidecar.exists());
+    assertEquals(FileUtils.readFileToString(new File(tableDir, segmentName), "UTF-8"), "changed segment bytes");
   }
 
   @Test
@@ -488,6 +562,45 @@ public class ZKOperatorTest {
     when(segmentMetadata.getDataCrc()).thenReturn(crc);
     when(segmentMetadata.getIndexCreationTime()).thenReturn(123L);
     return segmentMetadata;
+  }
+
+  private enum MetadataTarFailure {
+    NONE, EXISTS_THROWS, DELETE_THROWS, DELETE_RETURNS_FALSE
+  }
+
+  /// Fails operations on metadata tars only, so the segment itself is still copied normally.
+  public static class FailingMetadataTarFs extends LocalPinotFS {
+    private static volatile MetadataTarFailure _failure = MetadataTarFailure.NONE;
+
+    static void setFailure(MetadataTarFailure failure) {
+      _failure = failure;
+    }
+
+    private static boolean isMetadataTar(URI uri) {
+      return uri.toString().endsWith(Constants.METADATA_TAR_GZ_FILE_EXT);
+    }
+
+    @Override
+    public boolean exists(URI fileUri) {
+      if (_failure == MetadataTarFailure.EXISTS_THROWS && isMetadataTar(fileUri)) {
+        throw new UncheckedIOException(new IOException("exists failed"));
+      }
+      return super.exists(fileUri);
+    }
+
+    @Override
+    public boolean delete(URI segmentUri, boolean forceDelete)
+        throws IOException {
+      if (isMetadataTar(segmentUri)) {
+        if (_failure == MetadataTarFailure.DELETE_THROWS) {
+          throw new IOException("delete failed");
+        }
+        if (_failure == MetadataTarFailure.DELETE_RETURNS_FALSE) {
+          return false;
+        }
+      }
+      return super.delete(segmentUri, forceDelete);
+    }
   }
 
   @AfterClass
