@@ -108,33 +108,21 @@ public class VectorIndexHandlerTest {
   /// A segment served from a [SegmentDirectory] that is not backed by a local directory (e.g. one on a remote tier)
   /// reports a null index dir, and its vector index can only be the consolidated entry in `columns.psf`. The
   /// handler must not look for Lucene files, build markers or sidecars in that case: there are none, and resolving
-  /// them against a null dir used to throw a `NullPointerException` and fail every reload of the segment.
-  @Test
-  public void testNeedUpdateIndicesWithoutLocalIndexDirKeepsAConsolidatedIndex()
+  /// them against a null dir used to throw a `NullPointerException` and fail every reload of the segment. With
+  /// `storeInSegmentFile` false the index stays consolidated too: there is nowhere to extract a sidecar to, and the
+  /// reader opens the consolidated entry when no sidecar exists.
+  @Test(dataProvider = "storeInSegmentFile")
+  public void testNeedUpdateIndicesWithoutLocalIndexDir(boolean storeInSegmentFile)
       throws Exception {
     SegmentDirectory segmentDirectory = mockSegmentDirectory(null, SegmentVersion.v3);
     SegmentDirectory.Reader reader = mock(SegmentDirectory.Reader.class);
     when(reader.toSegmentDirectory()).thenReturn(segmentDirectory);
 
-    VectorIndexHandler handler = createHandler(segmentDirectory, vectorIndexConfigWithConsolidation("HNSW", true));
+    VectorIndexHandler handler =
+        createHandler(segmentDirectory, vectorIndexConfigWithConsolidation("HNSW", storeInSegmentFile));
 
     handler.validateRecoverySources(reader);
     assertFalse(handler.needUpdateIndices(reader));
-  }
-
-  /// With `storeInSegmentFile` false the reader opens only a sidecar, which a segment without a local index dir does
-  /// not have. The migration is still reported, so the caller stages the segment locally to extract it.
-  @Test
-  public void testNeedUpdateIndicesWithoutLocalIndexDirReportsSidecarExtraction()
-      throws Exception {
-    SegmentDirectory segmentDirectory = mockSegmentDirectory(null, SegmentVersion.v3);
-    SegmentDirectory.Reader reader = mock(SegmentDirectory.Reader.class);
-    when(reader.toSegmentDirectory()).thenReturn(segmentDirectory);
-
-    VectorIndexHandler handler = createHandler(segmentDirectory, vectorIndexConfigWithConsolidation("HNSW", false));
-
-    handler.validateRecoverySources(reader);
-    assertTrue(handler.needUpdateIndices(reader));
   }
 
   @Test(dataProvider = "storeInSegmentFile")

@@ -125,9 +125,10 @@ public class VectorIndexHandler extends BaseIndexHandler {
       // {@code SingleFileIndexDirectory._columnEntries}) but no sidecar file is on disk.
       if (!desiredConfig.isStoreInSegmentFile()
           && _segmentDirectory.getSegmentMetadata().getVersion() == SegmentVersion.v3
-          // A segment without a local index dir (e.g. on a remote tier) has no sidecar either, so its payload is the
-          // consolidated entry, which the reader only opens while storeInSegmentFile is true. Report the migration so
-          // the caller stages the segment locally, where it can be extracted.
+          // The sidecar is written into the local directory. A segment without one (e.g. on a remote tier) keeps the
+          // consolidated entry, which the reader opens whatever the flag when no sidecar exists. Reporting the
+          // migration would only have the staged copy's index extracted to a sidecar a remote tier cannot read.
+          && indexDir != null
           && existingBackend == null
           && !hasCombinedFile(indexDir, column, desiredBackend)) {
         LOGGER.info("Need to extract Vector consolidated entry to sidecar file for segment: {}, column: {}",
@@ -644,7 +645,7 @@ public class VectorIndexHandler extends BaseIndexHandler {
       // into a sidecar file, then drop the consolidated entry. Preserves the bytes (no rebuild).
       if (!desiredConfig.isStoreInSegmentFile()
           && _segmentDirectory.getSegmentMetadata().getVersion() == SegmentVersion.v3
-          // The sidecar is written into the local directory, so only a staged local copy can be migrated.
+          // The sidecar is written into the local directory: a segment without one keeps its consolidated entry.
           && indexDir != null
           && existingBackend == null
           && !hasCombinedFile(indexDir, column, desiredBackend)) {
