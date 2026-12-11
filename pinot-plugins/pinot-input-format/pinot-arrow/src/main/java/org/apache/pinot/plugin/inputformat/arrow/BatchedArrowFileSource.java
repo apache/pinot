@@ -101,7 +101,7 @@ final class BatchedArrowFileSource implements Closeable {
       for (int i = 0; i < _blocks.size(); i++) {
         _batchStartDoc[i] = total;
         _reader.loadRecordBatch(_blocks.get(i));
-        total += _root.getRowCount();
+        total = Math.addExact(total, _root.getRowCount());
       }
       _batchStartDoc[_blocks.size()] = total;
       _totalDocs = total;
@@ -118,10 +118,6 @@ final class BatchedArrowFileSource implements Closeable {
 
   int getTotalDocs() {
     return _totalDocs;
-  }
-
-  Set<String> getAvailableColumns() {
-    return _availableColumns;
   }
 
   boolean hasColumn(String columnName) {

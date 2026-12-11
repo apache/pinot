@@ -171,8 +171,7 @@ public class SegmentColumnarIndexCreator extends BaseSegmentCreator {
     }
   }
 
-  /// Index a column using a ColumnReader (column-major approach).
-  /// This method processes the column values by document ID using random access from ColumnReader.
+  /// Indexes a column from a [ColumnReader] (column-major approach), reading its values by ascending document id.
   ///
   /// @param columnName Name of the column to index
   /// @param columnReader ColumnReader for the column data
@@ -187,8 +186,6 @@ public class SegmentColumnarIndexCreator extends BaseSegmentCreator {
     FieldSpec fieldSpec = _schema.getFieldSpecFor(columnName);
     SegmentDictionaryCreator dictionaryCreator = _colIndexes.get(columnName).getDictionaryCreator();
 
-    PinotDataType destDataType = PinotDataType.getPinotDataTypeForIngestion(fieldSpec);
-
     int numDocs = columnReader.getTotalDocs();
 
     // Typed fast path: for a single-value INT/LONG/FLOAT/DOUBLE column the reader can serve a primitive
@@ -196,39 +193,28 @@ public class SegmentColumnarIndexCreator extends BaseSegmentCreator {
     // creator offers addInt/addLong/... (ForwardIndexCreator, CombinedInvertedIndexCreator and
     // DictionaryBasedInvertedIndexCreator de-box; any other creator falls back to the boxing default).
     // Driving the column through those eliminates the per-value Integer/Long/Float/Double box that
-    // getValue(docId) -> indexOfSV(Object) -> add(Object, ...) incurs. Null docs (rare) and everything else
-    // (multi-value, BIG_DECIMAL/STRING/BYTES, BOOLEAN/TIMESTAMP coercion) fall through to the Object
-    // path below, which stays the single source of truth for null and type handling.
-    if (fieldSpec.isSingleValueField()
-        && indexSingleValuePrimitive(columnName, fieldSpec, destDataType, columnReader, dictionaryCreator,
-            creatorsByIndex, nullVec, numDocs)) {
+    // getValue(docId) -> indexOfSV(Object) -> add(Object, ...) incurs. Every other column (multi-value,
+    // BIG_DECIMAL/STRING/BYTES, BOOLEAN/TIMESTAMP, or a column whose values the reader transforms) goes through the
+    // Object path below.
+    PinotDataType valueType = columnReader.getValueType();
+    if (valueType != null
+        && indexSingleValuePrimitive(valueType, columnReader, dictionaryCreator, creatorsByIndex, nullVec, numDocs)) {
       _columnMajorTypedFastPathColumns++;
       return;
     }
-    // Multi-value columns, non-primitive single-value types, and fast-path primitives whose reader serves a
-    // different physical type all fall through to the Object path below (the single source of truth for null
-    // and type handling).
     _columnMajorObjectPathColumns++;
 
-    Object reuseColumnValueToIndex;
+    boolean singleValue = fieldSpec.isSingleValueField();
     for (int docId = 0; docId < numDocs; docId++) {
-      Object rawValue = columnReader.getValue(docId);
-
-      // Record whole-value-null docs in the null-value vector BEFORE substituting the default (matching
-      // the row-major path, which marks null only for whole-value nulls). The column-major driver runs
-      // with no transform pipeline, so normalize the value the way the row-major NullValueTransformer +
-      // DataTypeTransformer would (null -> column default, coerce to the column's stored type), shared
-      // with the stats path via ColumnarValueNormalizer.
-      if (rawValue == null && nullVec != null) {
+      if (nullVec != null && columnReader.isNull(docId)) {
         nullVec.setNull(docId);
       }
-      reuseColumnValueToIndex = ColumnarValueNormalizer.normalize(columnName, fieldSpec, destDataType, rawValue);
-
+      Object value = columnReader.getValue(docId);
       try {
-        if (fieldSpec.isSingleValueField()) {
-          indexSingleValueRow(dictionaryCreator, reuseColumnValueToIndex, creatorsByIndex);
+        if (singleValue) {
+          indexSingleValueRow(dictionaryCreator, value, creatorsByIndex);
         } else {
-          indexMultiValueRow(dictionaryCreator, (Object[]) reuseColumnValueToIndex, creatorsByIndex);
+          indexMultiValueRow(dictionaryCreator, (Object[]) value, creatorsByIndex);
         }
       } catch (JsonParseException jpe) {
         throw new ColumnJsonParserException(columnName, jpe);
@@ -236,29 +222,20 @@ public class SegmentColumnarIndexCreator extends BaseSegmentCreator {
     }
   }
 
-  /// Typed, allocation-free index write for a single-value primitive column. Returns `true` if it consumed
-  /// the column (the reader served it as INT / LONG / FLOAT / DOUBLE directly). Otherwise it returns `false`
-  /// — without reading any value — either because the column is not a fast-path primitive, or because it is
-  /// one but the reader serves a different physical type, so the caller falls back to the Object path. Drives each
-  /// value through `ColumnReader.getInt(docId)` /... -> `indexOfSV(primitive)` ->
-  /// `IndexCreator.addInt(primitive, dictId)` , avoiding the box that
-  /// `getValue(docId) -> indexOfSV(Object) -> add(Object, ...)` incurs. Null docs (rare) are routed through the shared
-  /// Object handling for exact parity,
-  /// including whole-value-null marking in the null-value vector.
-  private boolean indexSingleValuePrimitive(String columnName, FieldSpec fieldSpec, PinotDataType destDataType,
-      ColumnReader columnReader, SegmentDictionaryCreator dictionaryCreator, List<IndexCreator> creatorsByIndex,
-      NullValueVectorCreator nullVec, int numDocs)
+  /// Typed, allocation-free index write for a single-value column whose reader serves the given value type through its
+  /// typed accessor: drives each value through `ColumnReader.getInt(docId)` /... -> `indexOfSV(primitive)` ->
+  /// `IndexCreator.addInt(primitive, dictId)`, avoiding the box that `getValue(docId) -> indexOfSV(Object) ->
+  /// add(Object, ...)` incurs. Returns `false`, without reading any value, when the type is not INT / LONG / FLOAT /
+  /// DOUBLE. Null documents (rare) go through [#indexNullRow].
+  private boolean indexSingleValuePrimitive(PinotDataType valueType, ColumnReader columnReader,
+      SegmentDictionaryCreator dictionaryCreator, List<IndexCreator> creatorsByIndex, NullValueVectorCreator nullVec,
+      int numDocs)
       throws IOException {
-    PinotDataType valueType = columnReader.getValueType();
-    switch (fieldSpec.getDataType()) {
-      case INT: {
-        if (valueType != PinotDataType.INT) {
-          return false;
-        }
+    switch (valueType) {
+      case INT:
         for (int docId = 0; docId < numDocs; docId++) {
           if (columnReader.isNull(docId)) {
-            indexSingleValueRow(dictionaryCreator,
-                normalizeNullRow(columnName, fieldSpec, destDataType, columnReader, nullVec, docId), creatorsByIndex);
+            indexNullRow(columnReader, docId, dictionaryCreator, creatorsByIndex, nullVec);
           } else {
             int value = columnReader.getInt(docId);
             int dictId = dictionaryCreator != null ? dictionaryCreator.indexOfSV(value) : -1;
@@ -268,15 +245,10 @@ public class SegmentColumnarIndexCreator extends BaseSegmentCreator {
           }
         }
         return true;
-      }
-      case LONG: {
-        if (valueType != PinotDataType.LONG) {
-          return false;
-        }
+      case LONG:
         for (int docId = 0; docId < numDocs; docId++) {
           if (columnReader.isNull(docId)) {
-            indexSingleValueRow(dictionaryCreator,
-                normalizeNullRow(columnName, fieldSpec, destDataType, columnReader, nullVec, docId), creatorsByIndex);
+            indexNullRow(columnReader, docId, dictionaryCreator, creatorsByIndex, nullVec);
           } else {
             long value = columnReader.getLong(docId);
             int dictId = dictionaryCreator != null ? dictionaryCreator.indexOfSV(value) : -1;
@@ -286,15 +258,10 @@ public class SegmentColumnarIndexCreator extends BaseSegmentCreator {
           }
         }
         return true;
-      }
-      case FLOAT: {
-        if (valueType != PinotDataType.FLOAT) {
-          return false;
-        }
+      case FLOAT:
         for (int docId = 0; docId < numDocs; docId++) {
           if (columnReader.isNull(docId)) {
-            indexSingleValueRow(dictionaryCreator,
-                normalizeNullRow(columnName, fieldSpec, destDataType, columnReader, nullVec, docId), creatorsByIndex);
+            indexNullRow(columnReader, docId, dictionaryCreator, creatorsByIndex, nullVec);
           } else {
             float value = columnReader.getFloat(docId);
             int dictId = dictionaryCreator != null ? dictionaryCreator.indexOfSV(value) : -1;
@@ -304,15 +271,10 @@ public class SegmentColumnarIndexCreator extends BaseSegmentCreator {
           }
         }
         return true;
-      }
-      case DOUBLE: {
-        if (valueType != PinotDataType.DOUBLE) {
-          return false;
-        }
+      case DOUBLE:
         for (int docId = 0; docId < numDocs; docId++) {
           if (columnReader.isNull(docId)) {
-            indexSingleValueRow(dictionaryCreator,
-                normalizeNullRow(columnName, fieldSpec, destDataType, columnReader, nullVec, docId), creatorsByIndex);
+            indexNullRow(columnReader, docId, dictionaryCreator, creatorsByIndex, nullVec);
           } else {
             double value = columnReader.getDouble(docId);
             int dictId = dictionaryCreator != null ? dictionaryCreator.indexOfSV(value) : -1;
@@ -322,24 +284,20 @@ public class SegmentColumnarIndexCreator extends BaseSegmentCreator {
           }
         }
         return true;
-      }
       default:
         return false;
     }
   }
 
-  /// Read a whole-value-null doc on the typed fast path and resolve it exactly as the Object path does:
-  /// read the raw value (an actual `null`, or a stored sentinel from a segment source), mark the
-  /// null-value vector only for an actual `null`, and return the normalized value (the column
-  /// default) for the shared single-value row helper to index.
-  private Object normalizeNullRow(String columnName, FieldSpec fieldSpec, PinotDataType destDataType,
-      ColumnReader columnReader, NullValueVectorCreator nullVec, int docId)
+  /// Indexes a null document of a single-value column on the typed fast path: marks it in the null value vector and
+  /// indexes the value [ColumnReader#getValue(int)] serves for it.
+  private void indexNullRow(ColumnReader columnReader, int docId, SegmentDictionaryCreator dictionaryCreator,
+      List<IndexCreator> creatorsByIndex, NullValueVectorCreator nullVec)
       throws IOException {
-    Object rawValue = columnReader.getValue(docId);
-    if (rawValue == null && nullVec != null) {
+    if (nullVec != null) {
       nullVec.setNull(docId);
     }
-    return ColumnarValueNormalizer.normalize(columnName, fieldSpec, destDataType, rawValue);
+    indexSingleValueRow(dictionaryCreator, columnReader.getValue(docId), creatorsByIndex);
   }
 
   /// Emit a single INFO line, once per column-major build after all columns are indexed, reporting how many

@@ -55,7 +55,7 @@ public class HashUtils {
   /// (and any other invalid value) still fall through to [PrimaryKey#asBytes()] via the outer
   /// `catch (RuntimeException)` below — matching master's behavior. Newly-declared
   /// `DataType.UUID` primary-key columns are independently constrained to canonical form at ingest
-  /// time by `DataTypeTransformer.validateCanonicalUuidPrimaryKey`.
+  /// time by [DataTypeTransformerUtils#validateCanonicalUuidPrimaryKey].
   public static byte[] hashUUID(PrimaryKey primaryKey) {
     Object[] values = primaryKey.getValues();
     byte[] result = new byte[values.length * 16];

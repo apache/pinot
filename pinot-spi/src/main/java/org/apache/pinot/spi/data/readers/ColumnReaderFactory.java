@@ -19,74 +19,32 @@
 package org.apache.pinot.spi.data.readers;
 
 import java.io.Closeable;
-import java.io.IOException;
-import java.io.Serializable;
-import java.util.Map;
-import java.util.Set;
 import javax.annotation.Nullable;
-import org.apache.pinot.spi.data.Schema;
 
 
-/// Factory interface for creating `ColumnReader` instances for different data sources.
+/// A column-wise scan over one input (a Pinot segment, an Arrow or Parquet file, ...), usually restricted to the
+/// columns chosen when the scan is opened.
 ///
-/// This factory provides a generic way to create column readers for various data sources
-/// such as Pinot segments, Parquet files, etc. The factory handles:
+/// A factory is ready to use once created, either through its implementation's constructor or through
+/// [ColumnarDataSource#createColumnReaderFactory(java.util.Set, boolean)]. It holds whatever the scan shares across
+/// columns (file handles, allocators, the currently loaded batch), and hands out one [ColumnReader] per column. The
+/// readers are owned by the factory: they stay valid until [#close()], which releases them together with the shared
+/// resources.
 ///
-/// - Creating column readers for existing columns
-/// - Creating default value readers for new columns
-/// - Data type conversions between source and target schemas
-/// - Resource management
-public interface ColumnReaderFactory extends Closeable, Serializable {
+/// Readers of one factory may share scan state such as the currently loaded batch. In a sequential scan they may share
+/// one forward position: they can be read together by ascending document id, but a reader that starts over, or starts
+/// after another reader of the factory has moved on, must first be reset with [ColumnReader#rewind()], which may
+/// restart every reader of the factory. Two independent traversals of the same input (e.g. from different processing
+/// stages or threads) need two factories. Implementations are not required to be thread-safe.
+public interface ColumnReaderFactory extends Closeable {
 
-  /// Configuration key to enable random access mode for column readers.
-  /// When set to `true`, implementations may cache data to support non-sequential access patterns.
-  String CONFIG_ENABLE_RANDOM_ACCESS = "enableRandomAccess";
+  /// Returns the number of documents in the input. Every reader of this factory reports the same value through
+  /// [ColumnReader#getTotalDocs()].
+  int getTotalDocs();
 
-  /// Initialize the factory with the data source and target schema.
-  ///
-  /// @param targetSchema Target schema for the output segment
-  /// @throws IOException If initialization fails
-  void init(Schema targetSchema)
-      throws IOException;
-
-  /// Initialize the factory with the data source, target schema, and specific target columns.
-  ///
-  /// @param targetSchema Target schema for the output segment
-  /// @param colsToRead Set of target columns to read
-  /// @throws IOException If initialization fails
-  void init(Schema targetSchema, Set<String> colsToRead)
-      throws IOException;
-
-  /// Initialize the factory with the data source, target schema, specific columns, and configuration.
-  ///
-  /// @param targetSchema Target schema for the output segment
-  /// @param colsToRead Set of target columns to read
-  /// @param configs Configuration map for implementation-specific settings
-  /// @throws IOException If initialization fails
-  default void init(Schema targetSchema, Set<String> colsToRead, Map<String, String> configs)
-      throws IOException {
-    init(targetSchema, colsToRead);
-  }
-
-  /// Get the set of column names available in the source data.
-  ///
-  /// @return Set of available column names in the source
-  Set<String> getAvailableColumns();
-
-  /// Get a column reader for the specified column.
-  /// Implementations may cache and reuse readers for efficiency.
-  ///
-  /// @param columnName Name of the column to read.
-  ///   Can return null if column doesn't exist in the source.
-  /// @return ColumnReader instance for the specified column (may be cached)
+  /// Returns the reader of the given column, or `null` when the column does not exist in the input. A factory opened
+  /// over a chosen set of columns may also return `null` for a column outside that set. Repeated calls return the same
+  /// reader.
   @Nullable
   ColumnReader getColumnReader(String columnName);
-
-  /// Get all column readers for the target schema.
-  /// Implementations may cache and reuse instances that were created during `init()`.
-  ///
-  /// @return Map of column name to ColumnReader (cached instances)
-  /// @throws IOException If any column reader cannot be obtained
-  Map<String, ColumnReader> getAllColumnReaders()
-      throws IOException;
 }

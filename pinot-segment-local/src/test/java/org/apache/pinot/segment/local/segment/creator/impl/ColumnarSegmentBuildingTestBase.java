@@ -39,6 +39,7 @@ import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.data.readers.ColumnReaderFactory;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.data.readers.RecordReader;
 import org.apache.pinot.spi.data.readers.RecordReaderConfig;
@@ -256,55 +257,40 @@ public abstract class ColumnarSegmentBuildingTestBase {
 
   protected File createColumnarSegment(File sourceSegmentDir)
       throws Exception {
-    File outputDir = new File(_tempDir, "columnarSegment");
-    FileUtils.deleteQuietly(outputDir);
-    outputDir.mkdirs();
+    return createColumnarSegment(sourceSegmentDir, _originalSchema, "columnarSegment", SEGMENT_NAME + "_columnar");
+  }
 
-    // Load the source segment
+  /// Builds with the extended schema, whose new columns do not exist in the source segment.
+  protected File createColumnarSegmentWithNewColumns(File sourceSegmentDir)
+      throws Exception {
+    return createColumnarSegment(sourceSegmentDir, _extendedSchema, "columnarSegmentWithNewColumns",
+        SEGMENT_NAME + "_withNewColumns");
+  }
+
+  private File createColumnarSegment(File sourceSegmentDir, Schema schema, String dirName, String segmentName)
+      throws Exception {
     ImmutableSegment sourceSegment = ImmutableSegmentLoader.load(sourceSegmentDir, ReadMode.mmap);
-
-    try {
-      SegmentGeneratorConfig config = new SegmentGeneratorConfig(_tableConfig, _originalSchema);
-      config.setOutDir(outputDir.getAbsolutePath());
-      config.setSegmentName(SEGMENT_NAME + "_columnar");
-
-      // Use the new columnar building approach with config
-      try (PinotSegmentColumnReaderFactory factory = new PinotSegmentColumnReaderFactory(sourceSegment)) {
-        SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, factory);
-        driver.build();
-      }
-
-      return new File(outputDir, SEGMENT_NAME + "_columnar");
+    try (PinotSegmentColumnReaderFactory factory =
+        new PinotSegmentColumnReaderFactory(sourceSegment, schema.getPhysicalColumnNames(), false)) {
+      return createColumnarSegment(factory, schema, dirName, segmentName);
     } finally {
       sourceSegment.destroy();
     }
   }
 
-  protected File createColumnarSegmentWithNewColumns(File sourceSegmentDir)
+  /// Builds a columnar segment from the column readers of the given factory, which stays owned by the caller. Returns
+  /// the segment directory.
+  protected File createColumnarSegment(ColumnReaderFactory factory, Schema schema, String dirName, String segmentName)
       throws Exception {
-    File outputDir = new File(_tempDir, "columnarSegmentWithNewColumns");
+    File outputDir = new File(_tempDir, dirName);
     FileUtils.deleteQuietly(outputDir);
     outputDir.mkdirs();
 
-    // Load the source segment
-    ImmutableSegment sourceSegment = ImmutableSegmentLoader.load(sourceSegmentDir, ReadMode.mmap);
-
-    try {
-      // Use extended schema with new columns
-      SegmentGeneratorConfig config = new SegmentGeneratorConfig(_tableConfig, _extendedSchema);
-      config.setOutDir(outputDir.getAbsolutePath());
-      config.setSegmentName(SEGMENT_NAME + "_withNewColumns");
-
-      // Use columnar building with extended schema
-      try (PinotSegmentColumnReaderFactory factory = new PinotSegmentColumnReaderFactory(sourceSegment)) {
-        SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, factory);
-        driver.build();
-      }
-
-      return new File(outputDir, SEGMENT_NAME + "_withNewColumns");
-    } finally {
-      sourceSegment.destroy();
-    }
+    SegmentGeneratorConfig config = new SegmentGeneratorConfig(_tableConfig, schema);
+    config.setOutDir(outputDir.getAbsolutePath());
+    config.setSegmentName(segmentName);
+    new SegmentIndexCreationDriver(config, factory).build();
+    return new File(outputDir, segmentName);
   }
 
   protected File createRowMajorSegmentWithExtendedSchema(File originalSegmentDir)

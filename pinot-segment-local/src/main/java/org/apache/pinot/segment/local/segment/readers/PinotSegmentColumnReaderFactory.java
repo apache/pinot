@@ -18,175 +18,77 @@
  */
 package org.apache.pinot.segment.local.segment.readers;
 
+import com.google.common.collect.Maps;
 import java.io.IOException;
-import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import javax.annotation.Nullable;
 import org.apache.pinot.segment.spi.IndexSegment;
-import org.apache.pinot.spi.data.FieldSpec;
-import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.ColumnReader;
 import org.apache.pinot.spi.data.readers.ColumnReaderFactory;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 
-/// ColumnReaderFactory implementation for immutable Pinot segments.
+/// [ColumnReaderFactory] over an immutable Pinot segment.
 ///
-/// This factory creates ColumnReader instances for reading data from Pinot segments
-/// in a columnar fashion. It handles:
+/// Creates one [PinotSegmentColumnReaderImpl] per requested column that the segment physically stores; a requested
+/// column the segment does not have gets no reader. The readers support random access. The segment stays owned by the
+/// caller: [#close()] releases the readers only.
 ///
-/// - Creating readers for existing columns in the segment
-/// - Creating default value readers for new columns
-/// - Resource management for all created readers
+/// This class is not thread-safe.
 public class PinotSegmentColumnReaderFactory implements ColumnReaderFactory {
   private static final Logger LOGGER = LoggerFactory.getLogger(PinotSegmentColumnReaderFactory.class);
 
-  private final IndexSegment _indexSegment;
-  private Schema _targetSchema;
-  private Set<String> _colsToRead;
-  private Map<String, ColumnReader> _columnReaders;
-  private final boolean _skipDefaultNullValues;
-  private final boolean _initializeDefaultValueReaders;
+  private final int _totalDocs;
+  private final Map<String, ColumnReader> _columnReaders;
 
-  /// Create a PinotSegmentColumnReaderFactory.
-  ///
-  /// @param indexSegment Source segment to read from
-  public PinotSegmentColumnReaderFactory(IndexSegment indexSegment) {
-    this(indexSegment, false, true);
-  }
-
-  /// Create a PinotSegmentColumnReaderFactory.
-  ///
-  /// @param indexSegment Source segment to read from
-  /// @param skipDefaultNullValues Whether to read null values as default values or as nulls
-  ///                              If true, nulls will be read as nulls.
-  ///                              If false, nulls will be read as default values.
-  /// @param initializeDefaultValueReaders Whether to initialize default value readers for missing columns
-  ///           TODO - Ideally this factory shouldn't initialize default value readers.
-  ///                  The clients of this factory should decide whether to create default value readers or not.
-  ///                  This parameter is kept for backward compatibility and will be removed in future.
-  public PinotSegmentColumnReaderFactory(IndexSegment indexSegment, boolean skipDefaultNullValues,
-      boolean initializeDefaultValueReaders) {
-    _indexSegment = indexSegment;
-    _columnReaders = new HashMap<>();
-    _skipDefaultNullValues = skipDefaultNullValues;
-    _initializeDefaultValueReaders = initializeDefaultValueReaders;
+  /// @param indexSegment the segment to read from
+  /// @param columns the columns to read
+  /// @param skipDefaultNullValues whether a null value is read as `null` (`true`) or as the default value stored in
+  ///                              the segment (`false`)
+  public PinotSegmentColumnReaderFactory(IndexSegment indexSegment, Set<String> columns,
+      boolean skipDefaultNullValues) {
+    _totalDocs = indexSegment.getSegmentMetadata().getTotalDocs();
+    Set<String> segmentColumns = indexSegment.getPhysicalColumnNames();
+    _columnReaders = Maps.newHashMapWithExpectedSize(columns.size());
+    try {
+      for (String column : columns) {
+        if (segmentColumns.contains(column)) {
+          _columnReaders.put(column, new PinotSegmentColumnReaderImpl(indexSegment, column, skipDefaultNullValues));
+        }
+      }
+    } catch (RuntimeException e) {
+      // The caller gets no factory to close, so release the readers created so far.
+      closeColumnReaders();
+      throw e;
+    }
   }
 
   @Override
-  public void init(Schema targetSchema)
-      throws IOException {
-    init(targetSchema, targetSchema.getPhysicalColumnNames());
+  public int getTotalDocs() {
+    return _totalDocs;
   }
 
-  @Override
-  public void init(Schema targetSchema, Set<String> colsToRead)
-      throws IOException {
-    _targetSchema = targetSchema;
-    _colsToRead = colsToRead;
-    _columnReaders = initializeAllColumnReaders();
-    LOGGER.info("Initialized PinotSegmentColumnReaderFactory with target schema containing {} columns",
-        targetSchema.getPhysicalColumnNames().size());
-  }
-
-  @Override
-  public Set<String> getAvailableColumns() {
-    return _indexSegment.getPhysicalColumnNames();
-  }
-
-  /// Get the total number of documents/rows in the data source.
-  ///
-  /// @return Total number of documents
-  public int getNumDocs() {
-    return _indexSegment.getSegmentMetadata().getTotalDocs();
-  }
-
+  @Nullable
   @Override
   public ColumnReader getColumnReader(String columnName) {
-    if (_targetSchema == null) {
-      throw new IllegalStateException("Factory not initialized. Call init() first.");
-    }
-
     return _columnReaders.get(columnName);
   }
 
-  /// Internal method to create a column reader for the specified column.
-  /// This method is called during initialization to create all readers.
-  @Nullable
-  private ColumnReader createColumnReader(String columnName, FieldSpec targetFieldSpec) {
-    if (targetFieldSpec.isVirtualColumn()) {
-      throw new IllegalStateException("Target field spec is a virtual column.");
-    }
-
-    ColumnReader columnReader = null;
-
-    if (hasColumn(columnName)) {
-      // Column exists in source segment - create a segment column reader
-      LOGGER.debug("Creating segment column reader for existing column: {}", columnName);
-      columnReader = new PinotSegmentColumnReaderImpl(_indexSegment, columnName, _skipDefaultNullValues);
-    } else {
-      if (_initializeDefaultValueReaders) {
-        // New column - create a default value reader
-        LOGGER.debug("Creating default value reader for new column: {}", columnName);
-        columnReader = new DefaultValueColumnReader(columnName, getNumDocs(), targetFieldSpec);
-      }
-    }
-
-    return columnReader;
-  }
-
   @Override
-  public Map<String, ColumnReader> getAllColumnReaders() {
-    return _columnReaders;
+  public void close() {
+    closeColumnReaders();
   }
 
-  /// Internal method to initialize all column readers during factory initialization.
-  private Map<String, ColumnReader> initializeAllColumnReaders() {
-    if (_targetSchema == null) {
-      throw new IllegalStateException("Factory not initialized. Call init() first.");
-    }
-
-    Map<String, ColumnReader> allReaders = new HashMap<>();
-
-    // Create readers for all columns in the target schema
-    for (String columnName : _colsToRead) {
-      FieldSpec fieldSpec = _targetSchema.getFieldSpecFor(columnName);
-      if (fieldSpec.isVirtualColumn()) {
-        continue;
-      }
-      ColumnReader reader = createColumnReader(columnName, fieldSpec);
-      if (reader != null) {
-        allReaders.put(columnName, reader);
-      }
-    }
-
-    return allReaders;
-  }
-
-  /// Check if the specified column exists in the source data.
-  ///
-  /// @param columnName Column name to check
-  /// @return true if the column exists in source, false otherwise
-  public boolean hasColumn(String columnName) {
-    return _indexSegment.getPhysicalColumnNames().contains(columnName);
-  }
-
-  @Override
-  public void close()
-      throws IOException {
-    LOGGER.debug("Closing PinotSegmentColumnReaderFactory and {} column readers", _columnReaders.size());
-
-    // Close all created column readers
-    for (ColumnReader reader : _columnReaders.values()) {
+  private void closeColumnReaders() {
+    for (ColumnReader columnReader : _columnReaders.values()) {
       try {
-        reader.close();
+        columnReader.close();
       } catch (IOException e) {
-        LOGGER.warn("Error closing column reader for column: {}", reader.getColumnName(), e);
+        LOGGER.warn("Error closing column reader for column: {}", columnReader.getColumnName(), e);
       }
     }
-
     _columnReaders.clear();
   }
 }

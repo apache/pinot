@@ -19,7 +19,6 @@
 package org.apache.pinot.segment.local.segment.creator.impl;
 
 import java.io.File;
-import java.util.Map;
 import java.util.Set;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.segment.readers.PinotSegmentColumnReaderFactory;
@@ -29,16 +28,11 @@ import org.apache.pinot.spi.utils.ReadMode;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertNull;
 
 
-/// Tests for core ColumnReader interface and implementations.
-///
-/// This test class validates:
-///
-/// - PinotSegmentColumnReaderFactory functionality
-/// - DefaultValueColumnReader for new columns
-/// - ColumnReader interface contract
+/// Tests for [PinotSegmentColumnReaderFactory] and the [ColumnReader]s it hands out.
 public class ColumnReaderInterfaceTest extends ColumnarSegmentBuildingTestBase {
 
   @Test
@@ -49,15 +43,12 @@ public class ColumnReaderInterfaceTest extends ColumnarSegmentBuildingTestBase {
     ImmutableSegment segment = ImmutableSegmentLoader.load(segmentDir, ReadMode.mmap);
 
     try {
-      // Test PinotSegmentColumnReaderFactory
-      try (PinotSegmentColumnReaderFactory factory = new PinotSegmentColumnReaderFactory(segment)) {
-        factory.init(_originalSchema);
-
-        // Test that all expected columns are available
-        Set<String> availableColumns = factory.getAvailableColumns();
-        assertTrue(availableColumns.contains(STRING_COL_1));
-        assertTrue(availableColumns.contains(INT_COL_1));
-        assertTrue(availableColumns.contains(MV_INT_COL));
+      Set<String> columns = _originalSchema.getPhysicalColumnNames();
+      try (PinotSegmentColumnReaderFactory factory = new PinotSegmentColumnReaderFactory(segment, columns, false)) {
+        assertEquals(factory.getTotalDocs(), _testData.size());
+        for (String column : columns) {
+          assertNotNull(factory.getColumnReader(column));
+        }
 
         // Test getting individual column readers
         ColumnReader stringReader = factory.getColumnReader(STRING_COL_1);
@@ -69,10 +60,6 @@ public class ColumnReaderInterfaceTest extends ColumnarSegmentBuildingTestBase {
         // Test reading values by document ID
         assertEquals(stringReader.getValue(0), "string1_0");
         assertEquals(stringReader.getValue(1), "string1_1");
-
-        // Test getting all column readers
-        Map<String, ColumnReader> allReaders = factory.getAllColumnReaders();
-        assertEquals(allReaders.size(), _originalSchema.getPhysicalColumnNames().size());
       }
     } finally {
       segment.destroy();
@@ -80,28 +67,19 @@ public class ColumnReaderInterfaceTest extends ColumnarSegmentBuildingTestBase {
   }
 
   @Test
-  public void testColumnReaderWithNewColumns()
+  public void testColumnReaderFactoryWithNewColumns()
       throws Exception {
     // Create a segment to test with
     File segmentDir = createRowMajorSegment();
     ImmutableSegment segment = ImmutableSegmentLoader.load(segmentDir, ReadMode.mmap);
 
     try {
-      // Test getting readers for new columns (should return default value readers)
-      try (PinotSegmentColumnReaderFactory factory = new PinotSegmentColumnReaderFactory(segment)) {
-        factory.init(_extendedSchema);
-
-        // Test getting reader for new column
-        ColumnReader newStringReader = factory.getColumnReader(NEW_STRING_COL);
-        assertEquals(newStringReader.getColumnName(), NEW_STRING_COL);
-
-        // Verify it returns default values by document ID
-        Object defaultValue = _extendedSchema.getFieldSpecFor(NEW_STRING_COL).getDefaultNullValue();
-        int numDocs = newStringReader.getTotalDocs();
-        assertEquals(numDocs, _testData.size());
-        for (int docId = 0; docId < numDocs; docId++) {
-          assertEquals(newStringReader.getValue(docId), defaultValue);
-        }
+      // A requested column that the segment does not have gets no reader
+      try (PinotSegmentColumnReaderFactory factory = new PinotSegmentColumnReaderFactory(segment,
+          _extendedSchema.getPhysicalColumnNames(), false)) {
+        assertNull(factory.getColumnReader(NEW_STRING_COL));
+        assertNotNull(factory.getColumnReader(STRING_COL_1));
+        assertEquals(factory.getTotalDocs(), _testData.size());
       }
     } finally {
       segment.destroy();
