@@ -57,7 +57,7 @@ public class TransformOperator extends BaseProjectOperator<TransformBlock> {
     }
   }
 
-  private TransformOperator(
+  TransformOperator(
       BaseProjectOperator<?> projectOperator,
       Map<ExpressionContext, TransformFunction> transformFunctionMap) {
     _projectOperator = projectOperator;

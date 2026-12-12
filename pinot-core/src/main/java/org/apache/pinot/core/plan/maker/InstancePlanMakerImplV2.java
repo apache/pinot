@@ -45,10 +45,13 @@ import org.apache.pinot.common.request.context.predicate.Predicate;
 import org.apache.pinot.common.utils.config.QueryOptionsUtils;
 import org.apache.pinot.core.operator.docidsets.AndRestrictionPushdown;
 import org.apache.pinot.core.operator.docidsets.AndRestrictionPushdown.Strategy;
+import org.apache.pinot.core.operator.transform.TextScoreCandidateAdmission;
+import org.apache.pinot.core.operator.transform.function.TextScoreTransformFunction;
 import org.apache.pinot.core.plan.AcquireReleaseColumnsSegmentPlanNode;
 import org.apache.pinot.core.plan.AggregationPlanNode;
 import org.apache.pinot.core.plan.CombinePlanNode;
 import org.apache.pinot.core.plan.DistinctPlanNode;
+import org.apache.pinot.core.plan.DocIdSetPlanNode;
 import org.apache.pinot.core.plan.GlobalPlanImplV0;
 import org.apache.pinot.core.plan.GroupByPlanNode;
 import org.apache.pinot.core.plan.InstanceResponsePlanNode;
@@ -261,12 +264,34 @@ public class InstancePlanMakerImplV2 implements PlanMaker {
     boolean enablePrefetch = queryContext.isEnablePrefetch();
     List<SegmentContext> fetchSegmentContexts = enablePrefetch ? new ArrayList<>(numSegments) : List.of();
     List<FetchContext> fetchContexts = enablePrefetch ? new ArrayList<>(numSegments) : List.of();
-    addSegmentPlanNodes(segmentContexts, queryContext, segmentContext -> makeSegmentPlanNode(segmentContext,
-        queryContext), planNodes, fetchSegmentContexts, fetchContexts);
+    TextScoreCandidateAdmission admission = createTextScoreAdmission(queryContext);
+    addSegmentPlanNodes(segmentContexts, queryContext, segmentContext -> {
+      PlanNode node = makeSegmentPlanNode(segmentContext, queryContext);
+      if (admission != null && node instanceof SelectionPlanNode selection) {
+        selection.setTextScoreAdmission(admission);
+      }
+      return node;
+    }, planNodes, fetchSegmentContexts, fetchContexts);
 
     CombinePlanNode combinePlanNode = createCombinePlanNode(planNodes, queryContext, executorService, null);
     return new GlobalPlanImplV0(
         new InstanceResponsePlanNode(combinePlanNode, fetchSegmentContexts, fetchContexts, queryContext));
+  }
+
+  /// An instance plan owns its admission state, even when callers execute two plans using the same query context.
+  /// Segment eligibility, including visibility and null handling, is still decided by the normal selection planner.
+  @Nullable
+  private static TextScoreCandidateAdmission createTextScoreAdmission(QueryContext context) {
+    List<OrderByExpressionContext> order = context.getOrderByExpressions();
+    long keep = (long) context.getLimit() + context.getOffset();
+    if (order == null || order.size() != 1 || order.getFirst().isAsc() || keep <= 0
+        || keep > DocIdSetPlanNode.MAX_DOC_PER_CALL) {
+      return null;
+    }
+    ExpressionContext expression = order.getFirst().getExpression();
+    return expression.getType() == ExpressionContext.Type.FUNCTION
+        && TextScoreTransformFunction.FUNCTION_NAME.equalsIgnoreCase(expression.getFunction().getFunctionName())
+        ? new TextScoreCandidateAdmission((int) keep) : null;
   }
 
   /// Resolves [AndRestrictionPushdownMode] for a query into an [AndRestrictionPushdown].

@@ -20,6 +20,7 @@ package org.apache.pinot.segment.local.segment.index.readers.text;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.Map;
 import java.util.UUID;
 import org.apache.commons.io.FileUtils;
@@ -32,9 +33,12 @@ import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.Term;
+import org.apache.lucene.search.BooleanClause;
+import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.Weight;
@@ -144,6 +148,30 @@ public class LuceneTextIndexCountTest {
 
   /// The count must equal what materializing the doc ids would produce, for every query shape -- both the
   /// shapes Lucene counts from metadata and the ones it has to iterate.
+  @Test
+  public void testMinCompetitiveScoreKeepsAllHigherScoresAcrossLeaves()
+      throws IOException {
+    try (Directory directory = FSDirectory.open(MULTI_LEAF_DIR.toPath());
+        DirectoryReader index = DirectoryReader.open(directory)) {
+      IndexSearcher searcher = new IndexSearcher(index);
+      Query query = new BooleanQuery.Builder()
+          .add(new TermQuery(new Term(COLUMN, "sentinelall")), BooleanClause.Occur.FILTER)
+          .add(new TermQuery(new Term(COLUMN, "order")), BooleanClause.Occur.SHOULD)
+          .add(new TermQuery(new Term(COLUMN, "failed")), BooleanClause.Occur.SHOULD).build();
+      ScoreDoc[] complete = LuceneTextIndexReader.searchTopDocs(searcher, query, DOCS.length, 0f);
+      assertEquals(complete.length, DOCS.length);
+      for (ScoreDoc boundary : complete) {
+        float floor = Math.nextUp(boundary.score);
+        ScoreDoc[] improved = LuceneTextIndexReader.searchTopDocs(searcher, query, DOCS.length, floor);
+        assertEquals(Arrays.stream(improved).filter(hit -> hit.score >= floor).map(hit -> hit.doc).toList(),
+            Arrays.stream(complete).filter(hit -> hit.score >= floor).map(hit -> hit.doc).toList());
+        for (ScoreDoc hit : improved) {
+          assertTrue(Arrays.stream(complete).anyMatch(orig -> orig.doc == hit.doc && orig.score == hit.score));
+        }
+      }
+    }
+  }
+
   @Test(dataProvider = "queries")
   public void testCountMatchesMaterializedDocIds(String query, String options)
       throws IOException {

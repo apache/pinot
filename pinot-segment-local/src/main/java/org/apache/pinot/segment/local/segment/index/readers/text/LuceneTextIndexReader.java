@@ -20,6 +20,7 @@ package org.apache.pinot.segment.local.segment.index.readers.text;
 
 import com.google.common.annotations.VisibleForTesting;
 import it.unimi.dsi.fastutil.ints.Int2FloatMap;
+import it.unimi.dsi.fastutil.ints.Int2FloatOpenHashMap;
 import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.Constructor;
@@ -33,13 +34,24 @@ import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexFormatTooOldException;
 import org.apache.lucene.index.IndexReader;
+import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.SegmentInfos;
 import org.apache.lucene.index.StandardDirectoryReader;
 import org.apache.lucene.queryparser.classic.QueryParser;
 import org.apache.lucene.queryparser.classic.QueryParserBase;
+import org.apache.lucene.search.BooleanClause;
+import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.Collector;
+import org.apache.lucene.search.FilterCollector;
+import org.apache.lucene.search.FilterLeafCollector;
+import org.apache.lucene.search.FilterScorable;
 import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.LeafCollector;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.Scorable;
+import org.apache.lucene.search.ScoreDoc;
+import org.apache.lucene.search.TopScoreDocCollector;
+import org.apache.lucene.search.TopScoreDocCollectorManager;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FSDirectory;
 import org.apache.pinot.segment.local.segment.index.text.TextIndexConfigBuilder;
@@ -55,6 +67,7 @@ import org.apache.pinot.segment.spi.memory.PinotDataBuffer;
 import org.apache.pinot.segment.spi.store.SegmentDirectoryPaths;
 import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.exception.QueryException;
+import org.apache.pinot.spi.query.QueryThreadContext;
 import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 import org.roaringbitmap.buffer.MutableRoaringBitmap;
 import org.slf4j.LoggerFactory;
@@ -331,6 +344,87 @@ public class LuceneTextIndexReader implements TextIndexReader {
       throw new RuntimeException(
           "Caught exception while scoring the text index for column:" + _column + " search query:" + searchQuery, e);
     }
+  }
+
+  /// Finds the exact highest scoring matching Pinot rows using Lucene's competitive score collector.
+  /// A separate filter is unscored. Its matching rows remain eligible, with score zero if the scoring query misses.
+  public Int2FloatMap getTopDocScores(String scoreText, @Nullable String scoreOptions,
+      @Nullable TextScoreStats globalStats, String filterText, @Nullable String filterOptions, int limit,
+      @Nullable QueryScopedCache queryCache, float minCompetitiveScore) {
+    requirePerRowIndex();
+    try {
+      validateDocCount();
+      Query score = buildQuery(scoreText, scoreOptions, queryCache);
+      Query filter = buildQuery(filterText, filterOptions, queryCache);
+      Query ranked = score.equals(filter) ? score : ThresholdRankQuery.fold(score, filter);
+      Query query = ranked != null ? ranked : new BooleanQuery.Builder()
+          .add(filter, BooleanClause.Occur.FILTER).add(score, BooleanClause.Occur.SHOULD).build();
+      IndexSearcher searcher = LuceneTextScoreStatsUtils.scoringSearcher(_indexSearcher, score, _column, globalStats);
+      if (searcher == _indexSearcher) {
+        // Cancellation belongs to the individual request. Never install it on the segment's shared searcher.
+        searcher = new IndexSearcher(_indexReader);
+        searcher.setSimilarity(_indexSearcher.getSimilarity());
+        searcher.setQueryCache(_indexSearcher.getQueryCache());
+        searcher.setQueryCachingPolicy(_indexSearcher.getQueryCachingPolicy());
+      }
+      searcher.setTimeout(() -> {
+        QueryThreadContext.checkTerminationAndSampleUsage("LuceneTextTopK");
+        return false;
+      });
+      // A separately filtered optional score can require visiting the full filter even when most scores lose.
+      ScoreDoc[] hits = searchTopDocs(searcher, query, limit, ranked != null ? minCompetitiveScore : 0f);
+      Int2FloatMap scores = new Int2FloatOpenHashMap(hits.length);
+      for (ScoreDoc hit : hits) {
+        scores.put(_docIdTranslator.getPinotDocId(hit.doc), hit.score);
+      }
+      return scores;
+    } catch (RuntimeException e) {
+      throw e;
+    } catch (Exception e) {
+      throw new RuntimeException("Unable to score top text matches for column: " + _column, e);
+    }
+  }
+
+  // The score floor must wrap the same single collector throughout this search. The manager overload
+  // creates its own collectors, which would bypass the floor applied by FilterCollector.
+  @SuppressWarnings("deprecation")
+  @VisibleForTesting
+  static ScoreDoc[] searchTopDocs(IndexSearcher searcher, Query query, int limit, float floor)
+      throws IOException {
+    TopScoreDocCollectorManager manager = new TopScoreDocCollectorManager(limit, 0);
+    if (floor == 0f) {
+      return searcher.search(query, manager).scoreDocs;
+    }
+    // The reader's request-scoped searcher uses a single collector. Clamp the collector's subsequent updates:
+    // its local heap can begin below the witnessed global score and Lucene requires a nondecreasing minimum.
+    TopScoreDocCollector collector = manager.newCollector();
+    searcher.search(query, new FilterCollector(collector) {
+      @Override
+      public LeafCollector getLeafCollector(LeafReaderContext context)
+          throws IOException {
+        return new FilterLeafCollector(super.getLeafCollector(context)) {
+          @Override
+          public void setScorer(Scorable scorer)
+              throws IOException {
+            scorer.setMinCompetitiveScore(floor);
+            super.setScorer(new FilterScorable(scorer) {
+              @Override
+              public void setMinCompetitiveScore(float minScore)
+                  throws IOException {
+                in.setMinCompetitiveScore(Math.max(floor, minScore));
+              }
+
+              @Override
+              public float smoothingScore(int docId)
+                  throws IOException {
+                return in.smoothingScore(docId);
+              }
+            });
+          }
+        };
+      }
+    });
+    return collector.topDocs().scoreDocs;
   }
 
   @Override
