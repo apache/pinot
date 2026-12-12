@@ -602,6 +602,13 @@ public class CommonConstants {
     public static final String USE_APPROXIMATE_FUNCTION = "pinot.broker.use.approximate.function";
     public static final boolean DEFAULT_USE_APPROXIMATE_FUNCTION = false;
 
+    /// Makes COUNT(DISTINCT) on single-valued STRING and BYTES columns count 16-byte XXH3-128 fingerprints.
+    /// Collisions can undercount. Fingerprinted queries bypass star-tree DISTINCTCOUNT cells that store the original
+    /// values, which can increase latency for queries that otherwise use those cells.
+    /// Disabled by default. Enable only after all brokers and servers support xxh3_128. Brokers apply changes to new
+    /// queries. Set useXXH3_128ForDistinctCount=false to disable fingerprinting for a query.
+    public static final String USE_XXH3_128_FOR_DISTINCT_COUNT = "pinot.broker.use.xxh3_128.for.distinct.count";
+
     /// Parameters passed verbatim as the trailing argument of the calls the rewrite produces, for example
     /// `threshold=10000;log2m=12;dictThreshold=10000` and `threshold=1000;compression=100`. Empty means no argument
     /// is added, so the aggregation function defaults apply. The two functions reject each other's parameter names,
@@ -918,6 +925,8 @@ public class CommonConstants {
         /// Per-query override of [CommonConstants.Broker#USE_APPROXIMATE_FUNCTION], outranking both the table config
         /// and the cluster or broker default. `false` forces exact results, `true` opts one expensive query in.
         public static final String USE_APPROXIMATE_FUNCTION = "useApproximateFunction";
+        /// Overrides the broker or cluster fingerprint setting for this query.
+        public static final String USE_XXH3_128_FOR_DISTINCT_COUNT = "useXXH3_128ForDistinctCount";
         /// Broker-internal marker set on the rewritten server-side PinotQuery after a FULL_REWRITE
         /// materialized-view rewrite. Read by BrokerReduceService to distinguish MV-rewritten
         /// queries from gapfill / future federated paths without relying on a brittle structural
