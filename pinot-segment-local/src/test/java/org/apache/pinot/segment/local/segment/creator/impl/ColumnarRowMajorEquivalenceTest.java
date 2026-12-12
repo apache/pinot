@@ -21,6 +21,7 @@ package org.apache.pinot.segment.local.segment.creator.impl;
 import java.io.File;
 import java.util.Set;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
+import org.apache.pinot.segment.local.segment.readers.PinotSegmentColumnReaderFactory;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.spi.utils.ReadMode;
 import org.testng.Assert;
@@ -46,6 +47,25 @@ public class ColumnarRowMajorEquivalenceTest extends ColumnarSegmentBuildingTest
     File columnarSegmentDir = createColumnarSegment(rowMajorSegmentDir);
 
     // Validate that both segments have identical data
+    validateSegmentsIdentical(rowMajorSegmentDir, columnarSegmentDir);
+  }
+
+  /// Builds through readers that share one forward-only cursor, as the readers of a sequential scan may. Each pass
+  /// reads one column at a time and rewinds its reader first, and the build leaves the readers open for their factory.
+  @Test
+  public void testSharedForwardCursor()
+      throws Exception {
+    File rowMajorSegmentDir = createRowMajorSegment();
+    File columnarSegmentDir;
+    ImmutableSegment sourceSegment = ImmutableSegmentLoader.load(rowMajorSegmentDir, ReadMode.mmap);
+    try (SharedCursorColumnReaderFactory factory = new SharedCursorColumnReaderFactory(
+        new PinotSegmentColumnReaderFactory(sourceSegment, _originalSchema.getPhysicalColumnNames(), false))) {
+      columnarSegmentDir =
+          createColumnarSegment(factory, _originalSchema, "sharedCursorSegment", SEGMENT_NAME + "_sharedCursor");
+      Assert.assertEquals(factory.getNumClosedReaders(), 0);
+    } finally {
+      sourceSegment.destroy();
+    }
     validateSegmentsIdentical(rowMajorSegmentDir, columnarSegmentDir);
   }
 

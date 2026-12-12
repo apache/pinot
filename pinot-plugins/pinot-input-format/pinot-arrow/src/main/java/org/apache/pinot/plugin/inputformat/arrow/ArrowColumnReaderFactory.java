@@ -19,132 +19,72 @@
 package org.apache.pinot.plugin.inputformat.arrow;
 
 import java.io.IOException;
-import java.util.Collections;
 import java.util.Map;
 import java.util.Set;
 import javax.annotation.Nullable;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.ipc.ArrowReader;
-import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.ColumnReader;
 import org.apache.pinot.spi.data.readers.ColumnReaderFactory;
 
 
 /// [ColumnReaderFactory] backed by a caller-managed [ArrowReader].
 ///
-/// The caller supplies an already-open [ArrowReader] (any subclass — `ArrowFileReader` , `ArrowStreamReader` , or a
-/// custom subclass that yields in-process record
-/// batches) plus the [BufferAllocator] the reader was opened against. Per-column accumulator
-/// vectors are allocated against that allocator and concatenated from the reader's batches via the
-/// shared [ArrowAccumulators] helper, then exposed as one [ArrowColumnReader] per
-/// accumulator.
+/// The caller supplies an already-open [ArrowReader] (any subclass — `ArrowFileReader`, `ArrowStreamReader`, or a
+/// custom subclass that yields in-process record batches) plus the [BufferAllocator] the reader was opened against.
+/// The constructor reads the reader to its end: per-column accumulator vectors are allocated against that allocator and
+/// concatenated from the reader's batches via [ArrowAccumulators], then exposed as one
+/// [ArrowColumnReader] per accumulator. The requested columns are therefore held in memory as a whole, and the readers
+/// support random access.
 ///
-/// **Ownership:** the supplied [ArrowReader] and [BufferAllocator] are owned by
-/// the caller and are NOT closed by this factory. Per-column accumulator vectors created during
-/// [#init] ARE owned by the factory and are released on [#close]. For the file-backed
-/// convenience that opens and owns its own reader and allocator, see [ArrowFileColumnReaderFactory].
+/// **Ownership:** the supplied [ArrowReader] and [BufferAllocator] are owned by the caller and are NOT closed by this
+/// factory. The per-column accumulator vectors ARE owned by the factory and are released on [#close]. For the
+/// file-backed convenience that opens and owns its own reader and allocator, see [ArrowFileColumnReaderFactory].
 ///
 /// This class is not thread-safe.
-///
-/// `@SuppressWarnings("serial")`: [ColumnReaderFactory] is [java.io.Serializable]
-/// by SPI contract, but this factory holds non-serializable Arrow handles and is never serialized.
-@SuppressWarnings("serial")
 public class ArrowColumnReaderFactory implements ColumnReaderFactory {
+  private final int _totalDocs;
+  private final Map<String, FieldVector> _accumulatorVectors;
+  private final Map<String, ColumnReader> _columnReaders;
 
-  /// Config key (mirrors [ArrowRecordExtractorConfig#EXTRACT_RAW_TIME_VALUES] on the row-major
-  /// path): when `true`, temporal columns surface raw epoch values rather than canonical JDK types.
-  public static final String CONFIG_EXTRACT_RAW_TIME_VALUES = ArrowRecordExtractorConfig.EXTRACT_RAW_TIME_VALUES;
-
-  private final ArrowReader _reader;
-  private final BufferAllocator _allocator;
-
-  private transient Map<String, FieldVector> _accumulatorVectors;
-  private transient Map<String, ColumnReader> _columnReaders;
-  private transient Set<String> _availableColumnNames;
-  private transient boolean _initialized;
-
-  /// Construct a factory reading from the given Arrow reader and allocator.
-  ///
-  /// @param reader Caller-managed Arrow reader (e.g. `ArrowStreamReader` over a byte buffer,
-  ///               or a custom reader yielding pre-populated record batches). Not closed by this
-  ///               factory.
-  /// @param allocator Caller-managed Arrow allocator used for per-column accumulator allocations.
-  ///                  Not closed by this factory.
-  public ArrowColumnReaderFactory(ArrowReader reader, BufferAllocator allocator) {
-    _reader = reader;
-    _allocator = allocator;
-  }
-
-  @Override
-  public void init(Schema targetSchema)
+  public ArrowColumnReaderFactory(ArrowReader reader, BufferAllocator allocator, Set<String> columns)
       throws IOException {
-    init(targetSchema, null, Map.of());
+    this(reader, allocator, columns, false);
   }
 
-  @Override
-  public void init(Schema targetSchema, Set<String> colsToRead)
+  /// @param reader caller-managed Arrow reader (e.g. `ArrowStreamReader` over a byte buffer, or a custom reader
+  ///               yielding pre-populated record batches); read to its end here and not closed by this factory
+  /// @param allocator caller-managed Arrow allocator used for the per-column accumulator allocations, whose sizing is
+  ///                  the caller's responsibility; not closed by this factory
+  /// @param columns the columns to read
+  /// @param extractRawTimeValues whether temporal columns surface raw epoch values rather than canonical JDK types,
+  ///                             mirroring [ArrowRecordExtractorConfig#EXTRACT_RAW_TIME_VALUES] on the row-major path
+  public ArrowColumnReaderFactory(ArrowReader reader, BufferAllocator allocator, Set<String> columns,
+      boolean extractRawTimeValues)
       throws IOException {
-    init(targetSchema, colsToRead, Map.of());
-  }
-
-  /// Initialise the factory. `colsToRead == null` or an empty set both mean "read all
-  /// non-virtual columns from `targetSchema` that the Arrow source actually contains"; pass a
-  /// non-empty set to restrict to a subset. Allocator sizing is the caller's responsibility for this
-  /// factory; the only honored `configs` key is [#CONFIG_EXTRACT_RAW_TIME_VALUES].
-  @Override
-  public void init(Schema targetSchema, @Nullable Set<String> colsToRead, Map<String, String> configs)
-      throws IOException {
-    if (_initialized) {
-      // Defensive: a second init() would otherwise overwrite _accumulatorVectors and leak the prior
-      // init's off-heap accumulator vectors (close() would only ever release the latest set). Release
-      // them first, mirroring ArrowFileColumnReaderFactory.init().
-      close();
-    }
-    boolean extractRawTimeValues =
-        configs != null && Boolean.parseBoolean(configs.get(CONFIG_EXTRACT_RAW_TIME_VALUES));
-    ArrowAccumulators.Result built =
-        ArrowAccumulators.populate(_reader, _allocator, targetSchema, colsToRead, extractRawTimeValues);
-    _accumulatorVectors = built.getAccumulators();
-    _columnReaders = built.getReaders();
-    _availableColumnNames = built.getAvailableColumns();
-    _initialized = true;
+    ArrowAccumulators.Result result = ArrowAccumulators.populate(reader, allocator, columns, extractRawTimeValues);
+    _totalDocs = result.totalDocs();
+    _accumulatorVectors = result.accumulators();
+    _columnReaders = result.readers();
   }
 
   @Override
-  public Set<String> getAvailableColumns() {
-    requireInitialized();
-    return _availableColumnNames;
+  public int getTotalDocs() {
+    return _totalDocs;
   }
 
-  @Override
   @Nullable
-  public ColumnReader getColumnReader(String columnName) {
-    requireInitialized();
-    return _columnReaders.get(columnName);
-  }
-
   @Override
-  public Map<String, ColumnReader> getAllColumnReaders() {
-    requireInitialized();
-    return Collections.unmodifiableMap(_columnReaders);
-  }
-
-  private void requireInitialized() {
-    if (!_initialized) {
-      throw new IllegalStateException("ArrowColumnReaderFactory must be initialized before use");
-    }
+  public ColumnReader getColumnReader(String columnName) {
+    return _columnReaders.get(columnName);
   }
 
   @Override
   public void close()
       throws IOException {
-    // _reader and _allocator are caller-owned; only release the accumulator vectors we created.
+    // The reader and the allocator are caller-owned; only release the accumulator vectors we created.
     IOException accumulatorCloseFailure = ArrowAccumulators.closeAll(_accumulatorVectors);
-    _accumulatorVectors = null;
-    _columnReaders = null;
-    _availableColumnNames = null;
-    _initialized = false;
     if (accumulatorCloseFailure != null) {
       throw accumulatorCloseFailure;
     }

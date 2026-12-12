@@ -23,14 +23,22 @@ import com.google.common.base.Preconditions;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 import javax.annotation.Nullable;
+import org.apache.commons.collections4.CollectionUtils;
+import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.data.FieldSpec;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
+import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.utils.PinotDataType;
 
 
-/// Utility class for data type transformation operations shared between
-/// DataTypeTransformer (record-level) and DataTypeColumnTransformer (column-level).
+/// Utility class for the data type transformation of a value, shared by the record-level and the column-level
+/// transformations.
 @SuppressWarnings("rawtypes")
 public class DataTypeTransformerUtils {
 
@@ -93,6 +101,63 @@ public class DataTypeTransformerUtils {
     value = destDataType.toInternal(value);
 
     return value;
+  }
+
+
+  /// Returns the UUID primary-key columns of a table that enables upsert or dedup, whose values must be UUIDs in
+  /// canonical form (see [#validateCanonicalUuidPrimaryKey]). Returns an empty set for a table without upsert or
+  /// dedup: a present but disabled config (e.g. an `UpsertConfig` with mode `NONE`) does not constrain the values.
+  public static Set<String> getUuidPrimaryKeyColumns(TableConfig tableConfig, Schema schema) {
+    if (!tableConfig.isUpsertEnabled() && !tableConfig.isDedupEnabled()) {
+      return Set.of();
+    }
+    List<String> primaryKeyColumns = schema.getPrimaryKeyColumns();
+    if (CollectionUtils.isEmpty(primaryKeyColumns)) {
+      return Set.of();
+    }
+    Set<String> uuidPrimaryKeyColumns = new HashSet<>();
+    for (String column : primaryKeyColumns) {
+      FieldSpec fieldSpec = schema.getFieldSpecFor(column);
+      if (fieldSpec != null && fieldSpec.getDataType() == DataType.UUID) {
+        uuidPrimaryKeyColumns.add(column);
+      }
+    }
+    return Set.copyOf(uuidPrimaryKeyColumns);
+  }
+
+  /// Validates that a UUID primary key string value is in canonical lowercase RFC 4122 form.
+  ///
+  /// UUID primary keys in upsert/dedup realtime tables must be canonical because Kafka partition routing
+  /// is determined by the raw string value that the producer sends. If the producer sends the same logical
+  /// UUID with different casing (e.g. uppercase vs lowercase), Kafka will hash the strings differently
+  /// and the messages may land on different partitions. Pinot then normalises them to the same bytes
+  /// inside each consuming segment, so within-segment dedup works, but cross-partition dedup never
+  /// fires - producing duplicate or stale rows silently.
+  ///
+  /// By rejecting any non-canonical UUID here (before bytes conversion loses the original string),
+  /// we ensure that a producer-side inconsistency surfaces as an ingestion error rather than a silent
+  /// correctness failure. This covers not only casing but also the dash-less 32-hex form and
+  /// whitespace-padded values: `UuidUtils.toBytes(String)` (used by the downstream conversion)
+  /// accepts those and would normalise them to the same bytes as the canonical string, so they must be
+  /// rejected here too. Producers must canonicalise UUID primary keys to lowercase RFC 4122 form before
+  /// publishing to Kafka.
+  public static void validateCanonicalUuidPrimaryKey(String column, String uuidStr) {
+    String canonical = null;
+    try {
+      canonical = UUID.fromString(uuidStr).toString();
+    } catch (IllegalArgumentException e) {
+      // Not parseable as a dashed RFC 4122 UUID (e.g. dash-less 32-hex or whitespace-padded). Reject below rather
+      // than defer to transformValue, whose UuidUtils.toBytes would accept it as a non-canonical value and defeat
+      // the Kafka partition-routing guarantee.
+    }
+    if (!uuidStr.equals(canonical)) {
+      throw new IllegalArgumentException(
+          "Non-canonical UUID primary key value '" + uuidStr + "' in upsert/dedup column '" + column + "'. "
+              + "Expected canonical lowercase RFC 4122 form"
+              + (canonical != null ? ": '" + canonical + "'" : " (8-4-4-4-12 dashed lowercase)") + ". "
+              + "UUID primary keys must be in canonical lowercase form to ensure consistent Kafka partition "
+              + "routing. Non-canonical values cause silent dedup failures in multi-partition realtime tables.");
+    }
   }
 
   /// Standardize the value into supported types.

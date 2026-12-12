@@ -20,7 +20,6 @@ package org.apache.pinot.spi.data.readers;
 
 import java.io.Closeable;
 import java.io.IOException;
-import java.io.Serializable;
 import java.math.BigDecimal;
 import java.sql.Timestamp;
 import javax.annotation.Nullable;
@@ -50,7 +49,8 @@ import org.apache.pinot.spi.utils.PinotDataType;
 ///    [#getValueType()] is [PinotDataType#INT] / [PinotDataType#INT_ARRAY], or [#getValue(int)] otherwise.
 ///
 /// Implementations perform any conversion between the source encoding and the returned Pinot type, are not required to
-/// be thread-safe, and must be released with [#close()] when no longer needed.
+/// be thread-safe, and must be released with [#close()] when no longer needed. A reader obtained from a
+/// [ColumnReaderFactory] is owned by that factory, which releases it when the factory is closed.
 ///
 /// ```
 /// PinotDataType valueType = columnReader.getValueType();
@@ -65,7 +65,7 @@ import org.apache.pinot.spi.utils.PinotDataType;
 ///   }
 /// }
 /// ```
-public interface ColumnReader extends Closeable, Serializable {
+public interface ColumnReader extends Closeable {
 
   /// Returns the name of the column read by this reader.
   String getColumnName();
@@ -159,9 +159,10 @@ public interface ColumnReader extends Closeable, Serializable {
   int getTotalDocs();
 
   /// Resets this reader to the beginning so the column can be traversed again from document 0. The segment build
-  /// traverses each column twice — a statistics pass, then an index-writing pass — and calls this before the second
-  /// traversal. A random-access reader may keep the default no-op; a streaming or batched reader overrides it to reset
-  /// its position (e.g. rewind the source or drop the current batch).
+  /// traverses each column twice — a statistics pass, then an index-writing pass — one column at a time, and calls
+  /// this before each traversal, because the readers of one [ColumnReaderFactory] may share a scan position. A
+  /// random-access reader may keep the default no-op; a streaming or batched reader overrides it to reset its position
+  /// (e.g. rewind the source or drop the current batch).
   ///
   /// @throws IOException if an I/O error occurs while resetting
   default void rewind()

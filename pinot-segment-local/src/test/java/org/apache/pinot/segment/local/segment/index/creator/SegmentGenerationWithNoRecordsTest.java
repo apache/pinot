@@ -22,6 +22,7 @@ import com.google.common.collect.Lists;
 import java.io.File;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.segment.local.PinotBuffersAfterMethodCheckRule;
 import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
@@ -33,10 +34,13 @@ import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.data.readers.ColumnReader;
+import org.apache.pinot.spi.data.readers.ColumnReaderFactory;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.testng.Assert;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 
@@ -85,10 +89,15 @@ public class SegmentGenerationWithNoRecordsTest implements PinotBuffersAfterMeth
     FileUtils.deleteQuietly(new File(SEGMENT_DIR_NAME));
   }
 
-  @Test
-  public void testNumDocs()
+  @DataProvider(name = "columnar")
+  public Object[][] columnar() {
+    return new Object[][]{{false}, {true}};
+  }
+
+  @Test(dataProvider = "columnar")
+  public void testNumDocs(boolean columnar)
       throws Exception {
-    File segmentDir = buildSegment(_tableConfig, _schema);
+    File segmentDir = buildSegment(columnar);
     SegmentMetadataImpl metadata = new SegmentMetadataImpl(segmentDir);
     Assert.assertEquals(metadata.getTotalDocs(), 0);
     Assert.assertEquals(metadata.getTimeColumn(), DATE_TIME_COLUMN);
@@ -100,15 +109,56 @@ public class SegmentGenerationWithNoRecordsTest implements PinotBuffersAfterMeth
     }
   }
 
-  private File buildSegment(final TableConfig tableConfig, final Schema schema)
+  /// An input without records fails the build when `failOnEmptySegment` is set, also for a table without a time column.
+  @Test(dataProvider = "columnar", expectedExceptions = IllegalStateException.class,
+      expectedExceptionsMessageRegExp = "No record in data source")
+  public void testFailOnEmptySegment(boolean columnar)
       throws Exception {
-    SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
-    config.setOutDir(SEGMENT_DIR_NAME);
-    config.setSegmentName(SEGMENT_NAME);
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName("testTable").build();
+    SegmentGeneratorConfig config = createSegmentGeneratorConfig(tableConfig);
+    config.setFailOnEmptySegment(true);
+    createDriver(config, columnar);
+  }
 
-    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, new GenericRowRecordReader(List.of()));
+  /// Builds a segment from a source without records, column by column from a [ColumnReaderFactory] when `columnar` is
+  /// set and row by row from a record reader otherwise. Returns the segment directory.
+  private File buildSegment(boolean columnar)
+      throws Exception {
+    SegmentIndexCreationDriver driver = createDriver(createSegmentGeneratorConfig(_tableConfig), columnar);
     driver.build();
     driver.getOutputDirectory().deleteOnExit();
     return driver.getOutputDirectory();
+  }
+
+  private SegmentGeneratorConfig createSegmentGeneratorConfig(TableConfig tableConfig) {
+    SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, _schema);
+    config.setOutDir(SEGMENT_DIR_NAME);
+    config.setSegmentName(SEGMENT_NAME);
+    return config;
+  }
+
+  private static SegmentIndexCreationDriver createDriver(SegmentGeneratorConfig config, boolean columnar)
+      throws Exception {
+    return columnar
+        ? new SegmentIndexCreationDriver(config, new EmptyColumnReaderFactory())
+        : new SegmentIndexCreationDriver(config, new GenericRowRecordReader(List.of()));
+  }
+
+  /// A [ColumnReaderFactory] without documents and without column readers.
+  private static class EmptyColumnReaderFactory implements ColumnReaderFactory {
+    @Override
+    public int getTotalDocs() {
+      return 0;
+    }
+
+    @Nullable
+    @Override
+    public ColumnReader getColumnReader(String columnName) {
+      return null;
+    }
+
+    @Override
+    public void close() {
+    }
   }
 }

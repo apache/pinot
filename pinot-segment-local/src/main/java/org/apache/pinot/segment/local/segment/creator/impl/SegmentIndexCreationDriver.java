@@ -154,30 +154,24 @@ public class SegmentIndexCreationDriver {
         new TransformPipeline(config.getTableConfig(), config.getSchema()));
   }
 
-  /// Creates a driver that builds the segment column by column from the column readers of the given factory, without
-  /// record transformation.
+  /// Creates a driver that builds the segment column by column from the column readers of the given factory. Each value
+  /// goes through the per-value transformers of the row-major build (data type, time validation, special value, null
+  /// value and sanitization, see `NormalizedColumnReader`), which count the incomplete and sanitized records as the
+  /// row-major build does. A table config that needs a record-level transformer (expression transforms, filter,
+  /// complex type, ...) is rejected with an [UnsupportedOperationException]. A physical column of the schema that the
+  /// factory has no reader for is `null` in every document, and a factory without documents yields an empty segment.
   ///
-  /// The build is two-pass — a statistics pass (which seals the dictionary) followed by an index pass — so each
-  /// column's [ColumnReader] is read sequentially, `rewind()`ed, and read again. The factory must therefore return
-  /// readers that support repeated `rewind()` and a full re-read; how it meets that (buffering all values, or
-  /// re-reading a seekable/batch-bounded backing store) is the factory's own choice and sets the build's peak memory.
+  /// The build is two-pass — a statistics pass (which seals the dictionary) followed by an index pass — and each pass
+  /// reads one column at a time: each column's [ColumnReader] is `rewind()`ed, then read by ascending document id. A
+  /// factory opened for sequential access is therefore enough; how it serves the repeated traversals (buffering all
+  /// values, or re-reading a seekable/batch-bounded backing store) is the factory's own choice and sets the build's
+  /// peak memory.
+  ///
+  /// The factory stays owned by the caller, who closes it once [#build()] has returned.
   public SegmentIndexCreationDriver(SegmentGeneratorConfig config, ColumnReaderFactory columnReaderFactory)
       throws Exception {
-    this(config, getColumnarDataSource(config, columnReaderFactory), null);
-  }
-
-  private static ColumnarSegmentCreationDataSource getColumnarDataSource(SegmentGeneratorConfig config,
-      ColumnReaderFactory columnReaderFactory)
-      throws Exception {
-    // Initialize the column reader factory with target schema
-    columnReaderFactory.init(config.getSchema());
-
-    // Get all column readers for the target schema
-    Map<String, ColumnReader> columnReaders = columnReaderFactory.getAllColumnReaders();
-    LOGGER.info("Creating SegmentIndexCreationDriver for columnar data source building with {} columns",
-        columnReaders.size());
-
-    return new ColumnarSegmentCreationDataSource(columnReaders);
+    this(config,
+        new ColumnarSegmentCreationDataSource(columnReaderFactory, config.getTableConfig(), config.getSchema()), null);
   }
 
   /// Creates a driver that builds the segment from the given data source. A data source backed by a record reader
@@ -197,6 +191,9 @@ public class SegmentIndexCreationDriver {
       // These data sources are read column by column, we don't have a record reader
       _recordReader = null;
       _transformPipeline = null; // No transform pipeline for column major mode
+      if (config.isFailOnEmptySegment() && dataSource instanceof ColumnarSegmentCreationDataSource columnarDataSource) {
+        Preconditions.checkState(columnarDataSource.getTotalDocs() > 0, "No record in data source");
+      }
     } else {
       // For record reader-based data sources
       _recordReader = dataSource.getRecordReader();
@@ -293,6 +290,15 @@ public class SegmentIndexCreationDriver {
       _recordReader.close();
     }
 
+    reportRowCounts();
+
+    LOGGER.info("Finished records indexing in IndexCreator!");
+
+    handlePostCreation();
+  }
+
+  /// Logs the numbers of incomplete, skipped and sanitized records, and adds them to the metrics of the instance.
+  private void reportRowCounts() {
     if (_incompleteRowsFound > 0) {
       LOGGER.warn("Incomplete data found for {} records. This can be due to error during reader or transformations",
           _incompleteRowsFound);
@@ -303,12 +309,7 @@ public class SegmentIndexCreationDriver {
     if (_sanitizedRowsFound > 0) {
       LOGGER.info("Sanitized {} records during transformation", _sanitizedRowsFound);
     }
-
     updateMetrics(_config.getTableConfig().getTableName());
-
-    LOGGER.info("Finished records indexing in IndexCreator!");
-
-    handlePostCreation();
   }
 
   private void updateMetrics(String tableNameWithType) {
@@ -465,7 +466,7 @@ public class SegmentIndexCreationDriver {
   /// This method builds the segment by processing data column-wise instead of row-wise.
   /// Following is not supported:
   ///
-  /// - recort transformation
+  /// - record-level transforms (expression transforms, filter, complex type, ...)
   /// - sorted column change wrt to input data
   ///
   ///   @throws Exception if segment building fails
@@ -484,12 +485,6 @@ public class SegmentIndexCreationDriver {
       LOGGER.info("Finished building StatsCollector!");
       LOGGER.info("Collected stats for {} documents", _totalDocs);
 
-      if (_totalDocs == 0) {
-        LOGGER.warn("No documents found in data source");
-        handlePostCreation();
-        return;
-      }
-
       // Initialize the index creation using the per-column statistics information
       _indexCreator.init(_config, _totalDocs, _columnStatisticsMap, _tempIndexDir);
 
@@ -500,17 +495,16 @@ public class SegmentIndexCreationDriver {
       TreeSet<String> columns = _schema.getPhysicalColumnNames();
       for (String columnName : columns) {
         LOGGER.debug("Indexing column: {}", columnName);
-        ColumnReader columnReader = columnReaders.get(columnName);
-        if (columnReader == null) {
-          throw new IllegalStateException("No column reader found for column: " + columnName);
-        }
-
         // Index each column independently using true column-major approach
         // This is similar to how buildByColumn works but uses ColumnReader instead of IndexSegment
-        _indexCreator.indexColumn(columnName, columnReader);
+        _indexCreator.indexColumn(columnName, columnReaders.get(columnName));
       }
 
       _totalIndexTimeNs = System.nanoTime() - indexStartTime;
+
+      _incompleteRowsFound = columnarDataSource.getNumIncompleteDocs();
+      _sanitizedRowsFound = columnarDataSource.getNumSanitizedDocs();
+      reportRowCounts();
 
       LOGGER.info("Finished indexing using columnar approach in IndexCreator!");
       handlePostCreation();
@@ -528,13 +522,6 @@ public class SegmentIndexCreationDriver {
         ExceptionUtils.suppress(closeException, e);
       }
       throw e;
-    } finally {
-      // Always close the columnar data source to prevent resource leaks
-      try {
-        columnarDataSource.close();
-      } catch (Exception closeException) {
-        LOGGER.error("Error closing columnar data source", closeException);
-      }
     }
   }
 }
