@@ -67,7 +67,7 @@ final class PostKillReclaimer {
       return;
     }
     if (!config.isOomKillQueryEnabled() || config.getPostKillReclaimIntervalMs() <= 0
-        || used <= config.getAlarmingLevel()) {
+        || _victimBytes < config.getPostKillReclaimMinAllocatedBytes() || used <= config.getAlarmingLevel()) {
       clear();
       return;
     }

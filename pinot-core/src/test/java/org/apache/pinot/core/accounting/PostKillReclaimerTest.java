@@ -123,6 +123,24 @@ public class PostKillReclaimerTest {
   }
 
   @Test
+  public void testPendingVictimUsesCurrentAllocationMinimum() {
+    var tasks = new ArrayList<Runnable>();
+    var reclaimer = new PostKillReclaimer(System::nanoTime, tasks::add, () -> { });
+    QueryMonitorConfig config = configuration(true);
+    reclaimer.onKill(config, "before-update", 150);
+    String key = QueryMonitorConfig.POST_KILL_RECLAIM_MIN_ALLOCATED_BYTES;
+    var raised = new QueryMonitorConfig(config, Set.of(key), Map.of(key, "200"));
+    reclaimer.onSample(raised, 750, List.of());
+    assertEquals(tasks.size(), 0);
+    reclaimer.onSample(config, 750, List.of());
+    assertEquals(tasks.size(), 0);
+
+    reclaimer.onKill(raised, "at-minimum", 200);
+    reclaimer.onSample(raised, 750, List.of());
+    assertEquals(tasks.size(), 1);
+  }
+
+  @Test
   public void testUnrecoveredPressureKillsNeighborsAndDispatchFailureCannotStopGuard() {
     var tasks = new AtomicInteger();
     var reclaimer = new PostKillReclaimer(System::nanoTime, task -> {
