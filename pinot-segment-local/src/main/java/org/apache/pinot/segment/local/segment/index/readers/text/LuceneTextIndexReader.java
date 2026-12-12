@@ -69,6 +69,8 @@ public class LuceneTextIndexReader implements TextIndexReader {
   private final IndexReader _indexReader;
   private final Directory _indexDirectory;
   private final IndexSearcher _indexSearcher;
+  @Nullable
+  private final ImmutableTermPostings _termPostings;
   /// Number of documents in the Pinot segment, or dictionary entries for a dictionary-based index.
   /// A per-row Lucene index holding more than this means a corrupted or partially converted segment.
   private final int _numDocs;
@@ -106,6 +108,8 @@ public class LuceneTextIndexReader implements TextIndexReader {
       _indexDirectory = FSDirectory.open(indexFile.toPath());
       _indexReader = openIndexReader(_indexDirectory);
       _indexSearcher = new IndexSearcher(_indexReader);
+      _termPostings = config.getTermPostingsCacheBytes() > 0 && !_indexReader.hasDeletions()
+          ? new ImmutableTermPostings(_indexReader, config.getTermPostingsCacheBytes()) : null;
       if (!config.isEnableQueryCache()) {
         // Disable Lucene query result cache. While it helps a lot with performance for
         // repeated queries, on the downside it can cause heap issues.
@@ -179,6 +183,8 @@ public class LuceneTextIndexReader implements TextIndexReader {
       _indexDirectory = indexDirectory;
       _indexReader = openIndexReader(_indexDirectory);
       _indexSearcher = new IndexSearcher(_indexReader);
+      _termPostings = config.getTermPostingsCacheBytes() > 0 && !_indexReader.hasDeletions()
+          ? new ImmutableTermPostings(_indexReader, config.getTermPostingsCacheBytes()) : null;
 
       if (!config.isEnableQueryCache()) {
         // Disable Lucene query result cache. While it helps a lot with performance for
@@ -281,13 +287,27 @@ public class LuceneTextIndexReader implements TextIndexReader {
     return getMatchingIds(searchQuery, optionsString, queryScopedCache);
   }
 
+  // The fallback uses a single LuceneDocIdCollector that writes directly to the caller-owned bitmap.
+  // A CollectorManager would need independent mutable bitmaps and a reduction across collector slices.
+  @SuppressWarnings("deprecation")
   private MutableRoaringBitmap getMatchingIds(String searchQuery, @Nullable String optionsString,
       @Nullable QueryScopedCache queryScopedCache) {
     MutableRoaringBitmap docIds = new MutableRoaringBitmap();
     Collector docIDCollector = new LuceneDocIdCollector(docIds, _docIdTranslator);
     try {
       validateDocCount();
-      _indexSearcher.search(buildQuery(searchQuery, optionsString, queryScopedCache), docIDCollector);
+      Query query = buildQuery(searchQuery, optionsString, queryScopedCache);
+      if (_termPostings != null && !_buildOnDictionary) {
+        ImmutableRoaringBitmap matches = _termPostings.match(query);
+        if (matches != null) {
+          if (_docIdTranslator == NoOpDocIdTranslator.INSTANCE) {
+            return matches.toMutableRoaringBitmap();
+          }
+          matches.forEach((int id) -> docIds.add(_docIdTranslator.getPinotDocId(id)));
+          return docIds;
+        }
+      }
+      _indexSearcher.search(query, docIDCollector);
       return docIds;
     } catch (QueryException e) {
       throw e;
@@ -420,8 +440,14 @@ public class LuceneTextIndexReader implements TextIndexReader {
     requirePerRowIndex();
     try {
       validateDocCount();
-      return LuceneTextIndexUtils.countWithoutMaterializing(_indexSearcher,
-          buildQuery(searchQuery, optionsString, queryScopedCache));
+      Query query = buildQuery(searchQuery, optionsString, queryScopedCache);
+      if (_termPostings != null) {
+        int count = _termPostings.count(query);
+        if (count >= 0) {
+          return count;
+        }
+      }
+      return LuceneTextIndexUtils.countWithoutMaterializing(_indexSearcher, query);
     } catch (QueryException e) {
       // A timeout or accountant kill arrives as a QueryException; wrapping it would erase its error code,
       // since only QueryException keeps its code through BaseSingleBlockCombineOperator.
