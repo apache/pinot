@@ -2096,6 +2096,62 @@ public class WorkerManagerTest {
     }
   }
 
+  @DataProvider
+  public Object[][] singletonJoinWithReplicatedLeaf() {
+    // replicatedA, replicatedB, useLeafServerForIntermediateStage
+    return new Object[][]{
+        {true, false, false}, {true, false, true},
+        {false, true, false}, {false, true, true},
+        {true, true, false}, {true, true, true}
+    };
+  }
+
+  @Test(dataProvider = "singletonJoinWithReplicatedLeaf")
+  public void testSingletonJoinWithReplicatedLeaf(boolean replicatedA, boolean replicatedB,
+      boolean useLeafServerForIntermediateStage) {
+    // A FULL join without equi keys runs on a single worker, which takes the branch of the intermediate assignment
+    // that used to return before the replicated leaf children got their workers.
+    // A table that is not hinted is routed through its routing table: one segment on each of the 4 servers.
+    QueryEnvironment queryEnvironment = newColocatedJoinQueryEnvironment(
+        replicatedA
+            ? new ColocatedTableSpec(4, true)
+            : new ColocatedTableSpec(4, false).survivingSegments(List.of("a_seg0", "a_seg1", "a_seg2", "a_seg3")),
+        replicatedB
+            ? new ColocatedTableSpec(4, true)
+            : new ColocatedTableSpec(4, false).survivingSegments(List.of("b_seg0", "b_seg1", "b_seg2", "b_seg3")));
+    String replicatedHint = " /*+ tableOptions(is_replicated='true') */";
+    try (QueryEnvironment.CompiledQuery compiledQuery = queryEnvironment.compile(
+        "SET useLeafServerForIntermediateStage=" + useLeafServerForIntermediateStage + "; SELECT "
+            + COLOCATED_TABLE_A + ".col1, " + COLOCATED_TABLE_B + ".col3 FROM " + COLOCATED_TABLE_A
+            + (replicatedA ? replicatedHint : "") + " FULL JOIN " + COLOCATED_TABLE_B
+            + (replicatedB ? replicatedHint : "") + " ON " + COLOCATED_TABLE_A + ".col3 > " + COLOCATED_TABLE_B
+            + ".col3")) {
+      DispatchableSubPlan dispatchableSubPlan = compiledQuery.planQuery(0).getQueryPlan();
+      DispatchablePlanFragment joinFragment = joinFragment(dispatchableSubPlan);
+      assertEquals(joinFragment.getWorkerMetadataList().size(), 1);
+      assertSingletonJoinLeaf(joinFragment, leafFragmentForTable(dispatchableSubPlan, COLOCATED_TABLE_A), replicatedA,
+          List.of("a_seg0", "a_seg1", "a_seg2", "a_seg3"));
+      assertSingletonJoinLeaf(joinFragment, leafFragmentForTable(dispatchableSubPlan, COLOCATED_TABLE_B), replicatedB,
+          List.of("b_seg0", "b_seg1", "b_seg2", "b_seg3"));
+    }
+  }
+
+  /// Asserts that a leaf child of a singleton join scans every segment of its table exactly once. A replicated one
+  /// does so with exactly one worker, on the same server as the join: more workers would each send the whole table to
+  /// the single join worker and duplicate its rows. One that is not replicated keeps its own assignment.
+  private static void assertSingletonJoinLeaf(DispatchablePlanFragment joinFragment, DispatchablePlanFragment leaf,
+      boolean replicated, List<String> expectedSegments) {
+    if (replicated) {
+      assertEquals(leaf.getWorkerIdToSegmentsMap().keySet(), Set.of(0));
+      assertEquals(workerIdToServer(leaf), workerIdToServer(joinFragment));
+    } else {
+      assertEquals(leaf.getWorkerIdToSegmentsMap().size(), 4);
+    }
+    List<String> segments = assignedSegments(leaf);
+    segments.sort(null);
+    assertEquals(segments, expectedSegments);
+  }
+
   @Test
   public void testReplicatedLeafWorkersCarryNewSegmentsAsSegmentsByDefault() {
     // The dimension table holds a new segment that is not online on all the servers yet
@@ -2756,6 +2812,32 @@ public class WorkerManagerTest {
     DispatchablePlanFragment factLeaf = inputFragment(plan, dim1Join);
     assertEquals(factLeaf, leafFragmentForTable(plan, "fact"));
     assertEquals(workerIdToServer(dim1Join), workerIdToServer(factLeaf));
+  }
+
+  /// When the singleton stage runs on an instance that cannot scan segments, like a broker, its replicated leaf child
+  /// still gets a single worker, on one of the servers from [WorkerManager#getCandidateServersForReplicatedLeaf]. That
+  /// server is picked at random, so that the scans are spread over the servers that host the table.
+  @Test
+  public void testSingletonJoinWithReplicatedLeafUsesReplicatedLeafServers() {
+    QueryServerInstance broker = new QueryServerInstance("Broker_localhost_9", "localhost", 9, 9);
+    QueryEnvironment queryEnvironment = newLookupJoinQueryEnvironment(broker);
+    Set<String> dim1Servers = new HashSet<>();
+    // Both servers host dim1, so 100 plans all on the same one have a chance of 2^-99
+    for (int i = 0; i < 100; i++) {
+      DispatchableSubPlan plan = queryEnvironment.planQuery(
+          "SELECT fact.col1, dim1.col3 FROM fact FULL JOIN dim1 /*+ tableOptions(is_replicated='true') */ "
+              + "ON fact.col3 > dim1.col3");
+      assertEquals(workerIdToServer(joinFragment(plan)), Map.of(0, broker.getInstanceId()));
+      DispatchablePlanFragment dim1Leaf = leafFragmentForTable(plan, "dim1");
+      assertEquals(dim1Leaf.getWorkerIdToSegmentsMap().keySet(), Set.of(0));
+      assertEquals(assignedSegments(dim1Leaf, 0), List.of("dim1_0"));
+      Set<String> factServers = new HashSet<>(workerIdToServer(leafFragmentForTable(plan, "fact")).values());
+      assertEquals(factServers.size(), 2);
+      String dim1Server = workerIdToServer(dim1Leaf).get(0);
+      assertTrue(factServers.contains(dim1Server));
+      dim1Servers.add(dim1Server);
+    }
+    assertEquals(dim1Servers.size(), 2, "The replicated leaf always runs on the same server: " + dim1Servers);
   }
 
   /// Builds a QueryEnvironment over the offline table "fact", with one segment on each of 2 servers, and the offline
