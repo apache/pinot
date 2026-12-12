@@ -43,6 +43,9 @@ import org.slf4j.LoggerFactory;
 /// data to a given [ResultsBlockStreamer].
 ///
 /// This is used in multi-stage to stream data to the receiving mailboxes.
+///
+/// With a [BaseStreamingCombineOperator], the response takes its metadata only from the final [MetadataResultsBlock];
+/// the metadata of the streamed data blocks is dropped. The combine must merge all of it into that final block.
 public class StreamingInstanceResponseOperator extends InstanceResponseOperator {
   private static final String EXPLAIN_NAME = "STREAMING_INSTANCE_RESPONSE";
   private static final Logger LOGGER = LoggerFactory.getLogger(StreamingInstanceResponseOperator.class);
