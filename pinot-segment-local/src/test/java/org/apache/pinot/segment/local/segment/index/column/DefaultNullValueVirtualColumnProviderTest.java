@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.segment.local.segment.index.column;
 
+import java.util.Map;
 import org.apache.pinot.segment.local.segment.index.readers.ConstantValueBytesDictionary;
 import org.apache.pinot.segment.local.segment.index.readers.ConstantValueDoubleDictionary;
 import org.apache.pinot.segment.local.segment.index.readers.ConstantValueFloatDictionary;
@@ -25,16 +26,25 @@ import org.apache.pinot.segment.local.segment.index.readers.ConstantValueIntDict
 import org.apache.pinot.segment.local.segment.index.readers.ConstantValueLongDictionary;
 import org.apache.pinot.segment.local.segment.index.readers.ConstantValueStringDictionary;
 import org.apache.pinot.segment.local.segment.virtualcolumn.VirtualColumnContext;
+import org.apache.pinot.segment.spi.datasource.DataSource;
+import org.apache.pinot.segment.spi.datasource.DataSourceMetadata;
+import org.apache.pinot.segment.spi.datasource.MapDataSource;
 import org.apache.pinot.segment.spi.index.metadata.ColumnMetadataImpl;
 import org.apache.pinot.segment.spi.index.reader.Dictionary;
+import org.apache.pinot.segment.spi.index.reader.ForwardIndexReader;
+import org.apache.pinot.spi.data.ComplexFieldSpec;
 import org.apache.pinot.spi.data.DimensionFieldSpec;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.utils.ByteArray;
 import org.apache.pinot.spi.utils.BytesUtils;
+import org.apache.pinot.spi.utils.MapUtils;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertTrue;
 
 
 public class DefaultNullValueVirtualColumnProviderTest {
@@ -52,6 +62,9 @@ public class DefaultNullValueVirtualColumnProviderTest {
   private static final FieldSpec MV_FLOAT = new DimensionFieldSpec("mvFloatColumn", DataType.FLOAT, false);
   private static final FieldSpec MV_DOUBLE = new DimensionFieldSpec("mvDoubleColumn", DataType.DOUBLE, false);
   private static final FieldSpec MV_STRING = new DimensionFieldSpec("mvStringColumn", DataType.STRING, false);
+  private static final FieldSpec SV_MAP = new ComplexFieldSpec("svMapColumn", DataType.MAP, true,
+      Map.of(ComplexFieldSpec.KEY_FIELD, new DimensionFieldSpec(ComplexFieldSpec.KEY_FIELD, DataType.STRING, true),
+          ComplexFieldSpec.VALUE_FIELD, new DimensionFieldSpec(ComplexFieldSpec.VALUE_FIELD, DataType.STRING, true)));
 
   @Test
   public void testBuildMetadata() {
@@ -258,5 +271,42 @@ public class DefaultNullValueVirtualColumnProviderTest {
     dictionary = new DefaultNullValueVirtualColumnProvider().buildDictionary(virtualColumnContext);
     assertEquals(dictionary.getClass(), ConstantValueStringDictionary.class);
     assertEquals(dictionary.getStringValue(0), "null");
+  }
+
+  /// A MAP column the segment does not hold yet: it was added to the schema and the segment has not been reloaded. A
+  /// query naming the column is served this data source, and building it failed with `Unsupported stored type: MAP for
+  /// virtual column`, since a MAP column has no dictionary to hold the constant. It must read like a stored MAP column
+  /// whose every row is the default (empty) map: a MAP data source, so that `col['key']` resolves, over a raw forward
+  /// index.
+  @Test
+  public void testBuildDataSourceForMapColumn() {
+    int numDocs = 3;
+    DataSource dataSource =
+        new DefaultNullValueVirtualColumnProvider().buildDataSource(new VirtualColumnContext(SV_MAP, numDocs));
+    assertTrue(dataSource instanceof MapDataSource, dataSource.getClass().getName());
+    assertNull(dataSource.getDictionary());
+    assertNull(dataSource.getInvertedIndex());
+    DataSourceMetadata metadata = dataSource.getDataSourceMetadata();
+    assertEquals(metadata.getDataType(), DataType.MAP);
+    assertEquals(metadata.getNumDocs(), numDocs);
+    assertFalse(metadata.isSorted());
+
+    ForwardIndexReader<?> forwardIndex = dataSource.getForwardIndex();
+    assertFalse(forwardIndex.isDictionaryEncoded());
+    assertTrue(forwardIndex.isSingleValue());
+    assertEquals(forwardIndex.getStoredType(), DataType.MAP);
+    for (int docId = 0; docId < numDocs; docId++) {
+      assertEquals(forwardIndex.getMap(docId, null), Map.of());
+      // Selecting the column reads the serialized frame, as from a stored raw MAP forward index
+      assertEquals(MapUtils.deserializeMap(forwardIndex.getBytes(docId, null)), Map.of());
+      assertEquals(forwardIndex.getMapAsJsonString(docId, null), "{}");
+    }
+
+    // A key is absent from every row, so it reads as an absent key of a stored MAP column does: the value's default
+    DataSource keyDataSource = ((MapDataSource) dataSource).getDataSource("someKey");
+    assertEquals(keyDataSource.getDataSourceMetadata().getDataType(), DataType.STRING);
+    for (int docId = 0; docId < numDocs; docId++) {
+      assertEquals(keyDataSource.getForwardIndex().getString(docId, null), "null");
+    }
   }
 }

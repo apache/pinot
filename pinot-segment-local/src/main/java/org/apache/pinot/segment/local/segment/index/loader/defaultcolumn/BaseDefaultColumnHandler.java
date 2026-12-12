@@ -90,6 +90,7 @@ import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
 import org.apache.pinot.spi.config.table.ingestion.TransformConfig;
+import org.apache.pinot.spi.data.ComplexFieldSpec;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
@@ -364,7 +365,8 @@ public abstract class BaseDefaultColumnHandler implements DefaultColumnHandler {
             defaultColumnActionMap.put(column, DefaultColumnAction.UPDATE_DATE_TIME_DEFAULT_VALUE);
           }
         } else if (fieldTypeInMetadata == COMPLEX) {
-          if (dataTypeInMetadata != dataTypeInSchema) {
+          if (dataTypeInMetadata != dataTypeInSchema
+              || mapKeyOrValueTypeDiffers(fieldSpecInMetadata, fieldSpecInSchema)) {
             defaultColumnActionMap.put(column, DefaultColumnAction.UPDATE_COMPLEX_DATA_TYPE);
           } else if (!defaultValueInSchema.equals(defaultValueInMetadata)) {
             defaultColumnActionMap.put(column, DefaultColumnAction.UPDATE_COMPLEX_DEFAULT_VALUE);
@@ -542,6 +544,10 @@ public abstract class BaseDefaultColumnHandler implements DefaultColumnHandler {
   private void createDefaultValueColumnV1Indices(String column)
       throws Exception {
     FieldSpec fieldSpec = _schema.getFieldSpecFor(column);
+    if (fieldSpec.getDataType().getStoredType() == DataType.MAP) {
+      createDefaultValueMapColumnV1Indices(column, fieldSpec);
+      return;
+    }
 
     // Generate column index creation information.
     int totalDocs = _segmentMetadata.getTotalDocs();
@@ -593,18 +599,7 @@ public abstract class BaseDefaultColumnHandler implements DefaultColumnHandler {
       }
     }
 
-    if (isNullable(fieldSpec)) {
-      if (!_segmentWriter.hasIndexFor(column, StandardIndexes.nullValueVector())) {
-        try (NullValueVectorCreator nullValueVectorCreator =
-            new NullValueVectorCreator(_indexDir, fieldSpec.getName())) {
-          for (int docId = 0; docId < totalDocs; docId++) {
-            nullValueVectorCreator.setNull(docId);
-          }
-
-          nullValueVectorCreator.seal();
-        }
-      }
-    }
+    createAllNullValueVector(column, fieldSpec, totalDocs);
 
     // Add the column metadata information to the metadata properties.
     BaseSegmentCreator.addColumnMetadataInfo(_segmentProperties, column, columnStatistics, totalDocs, fieldSpec, true,
@@ -613,6 +608,59 @@ public abstract class BaseDefaultColumnHandler implements DefaultColumnHandler {
     long uncompressedValueSizeInBytes = (long) columnStatistics.getTotalNumberOfEntries()
         * (storedType.isFixedWidth() ? storedType.size() : dictionaryElementSize);
     putDictionaryCompressionStats(column, uncompressedValueSizeInBytes);
+  }
+
+  /// Whether two specs of the same COMPLEX data type are MAP specs that differ in their key or value type, which decide
+  /// how the values are stored. The rest of each child spec is not compared.
+  private static boolean mapKeyOrValueTypeDiffers(FieldSpec fieldSpecInMetadata, FieldSpec fieldSpecInSchema) {
+    if (fieldSpecInSchema.getDataType() != DataType.MAP) {
+      return false;
+    }
+    for (String child : List.of(ComplexFieldSpec.KEY_FIELD, ComplexFieldSpec.VALUE_FIELD)) {
+      if (childDataType((ComplexFieldSpec) fieldSpecInMetadata, child)
+          != childDataType((ComplexFieldSpec) fieldSpecInSchema, child)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  @Nullable
+  private static DataType childDataType(ComplexFieldSpec complexFieldSpec, String child) {
+    FieldSpec childFieldSpec = complexFieldSpec.getChildFieldSpec(child);
+    return childFieldSpec != null ? childFieldSpec.getDataType() : null;
+  }
+
+  /// Helper method to create the V1 indices for a MAP column with default values. A MAP column is stored without a
+  /// dictionary, so it cannot take the dictionary-based path of [#createDefaultValueColumnV1Indices(String)]; it is
+  /// built the way [#createDerivedColumnV1Indices] builds a derived MAP column, with the default map on every document.
+  private void createDefaultValueMapColumnV1Indices(String column, FieldSpec fieldSpec)
+      throws Exception {
+    int totalDocs = _segmentMetadata.getTotalDocs();
+    Object[] values = new Object[totalDocs];
+    Arrays.fill(values, fieldSpec.getDefaultNullValue());
+    MapColumnPreIndexStatsCollector statsCollector =
+        new MapColumnPreIndexStatsCollector(column, new StatsCollectorConfig(_tableConfig, _schema, null));
+    for (Object value : values) {
+      statsCollector.collect(value);
+    }
+    statsCollector.seal();
+    createDerivedColumnForwardIndexWithoutDictionary(column, fieldSpec, values, statsCollector);
+    createAllNullValueVector(column, fieldSpec, totalDocs);
+  }
+
+  /// Marks every document null for a default-value column that is nullable and has no null value vector yet.
+  private void createAllNullValueVector(String column, FieldSpec fieldSpec, int totalDocs)
+      throws IOException {
+    if (!isNullable(fieldSpec) || _segmentWriter.hasIndexFor(column, StandardIndexes.nullValueVector())) {
+      return;
+    }
+    try (NullValueVectorCreator nullValueVectorCreator = new NullValueVectorCreator(_indexDir, fieldSpec.getName())) {
+      for (int docId = 0; docId < totalDocs; docId++) {
+        nullValueVectorCreator.setNull(docId);
+      }
+      nullValueVectorCreator.seal();
+    }
   }
 
   private boolean isNullable(FieldSpec fieldSpec) {
@@ -1324,6 +1372,11 @@ public abstract class BaseDefaultColumnHandler implements DefaultColumnHandler {
     if (forwardIndexConfig == null) {
       forwardIndexConfig = ForwardIndexConfig.getDefault(
           hasDictionary ? FieldConfig.EncodingType.DICTIONARY : FieldConfig.EncodingType.RAW);
+    } else if (!hasDictionary && forwardIndexConfig.getEncodingType() == FieldConfig.EncodingType.DICTIONARY) {
+      // A column built without a dictionary, such as a MAP column, which never has one, can still resolve to the
+      // default DICTIONARY encoding when the table config does not set one. Without a dictionary the forward index
+      // must be RAW, as segment creation reconciles in BaseSegmentCreator#adaptConfig.
+      forwardIndexConfig = new ForwardIndexConfig.Builder(forwardIndexConfig, FieldConfig.EncodingType.RAW).build();
     }
     return forwardIndexConfig;
   }
