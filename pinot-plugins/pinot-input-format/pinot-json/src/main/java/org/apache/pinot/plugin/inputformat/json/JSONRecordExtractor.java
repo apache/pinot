@@ -28,19 +28,30 @@ import org.apache.pinot.spi.data.readers.GenericRow;
 
 
 /// Extracts Pinot [GenericRow] from a parsed JSON `Map<String, Object>` (Jackson representation). JSON has
-/// no native bytes / float / big-decimal type.
+/// no native bytes / float type.
 ///
 /// **JSON source type → Java input → Java output type:**
 /// - `true` / `false` → `Boolean` → `Boolean`
 /// - int that fits in 32 bits → `Integer` → `Integer`
 /// - int that overflows 32 bits but fits in 64 → `Long` → `Long`
 /// - int that overflows 64 bits → `BigInteger` → `BigDecimal` (Pinot has no `BigInteger` data type)
-/// - decimal → `Double` → `Double` (never `Float` or `BigDecimal` with default Jackson config)
+/// - decimal → `BigDecimal` → `BigDecimal` from Pinot's text JSON / PostgreSQL jsonb parsers, or `Double` when
+///   the scale is beyond ±10,000 (see below)
+/// - decimal → `Double` → `Double` for callers that still provide default Jackson-decoded maps
 /// - string → `String` → `String`
 /// - `null` → `null` → `null`
 /// - array → `List` → `Object[]` (each element recursively converted)
 /// - object → `Map` → `Map<String, Object>` (each value recursively converted)
+///
+/// A literal such as `1e999999999` is short as text, but its plain form (`toPlainString()`, used for `STRING`
+/// columns) has about a billion characters. A `BigDecimal` whose scale is beyond ±`MAX_DECIMAL_SCALE`
+/// (10,000) therefore falls back to `doubleValue()`. Jackson limits a number to 1000 characters by default, so
+/// every text JSON literal past that bound is outside the `double` range and gets the value it had before
+/// floats were decoded as `BigDecimal`: an infinity or a zero.
 public class JSONRecordExtractor extends BaseRecordExtractor<Map<String, Object>> {
+
+  /// Largest absolute `BigDecimal` scale kept as `BigDecimal`; see the class Javadoc.
+  static final int MAX_DECIMAL_SCALE = 10_000;
 
   @Override
   public GenericRow extract(Map<String, Object> from, GenericRow to) {
@@ -59,9 +70,18 @@ public class JSONRecordExtractor extends BaseRecordExtractor<Map<String, Object>
   }
 
   /// Walks a non-null Jackson-parsed value and produces the contract shape: `BigDecimal` for `BigInteger`
-  /// (oversized ints), `Object[]` for JSON arrays, `Map<String, Object>` for JSON objects, pass-through for
-  /// the other Jackson scalar types (`Boolean`, `Integer`, `Long`, `Double`, `String`).
+  /// (oversized ints), `Double` for a `BigDecimal` whose scale is beyond ±`MAX_DECIMAL_SCALE`, `Object[]` for
+  /// JSON arrays, `Map<String, Object>` for JSON objects, pass-through for the other Jackson scalar types
+  /// (`Boolean`, `Integer`, `Long`, `Double`, `BigDecimal`, `String`).
   public static Object convert(Object value) {
+    if (value instanceof BigDecimal) {
+      BigDecimal decimal = (BigDecimal) value;
+      int scale = decimal.scale();
+      if (scale > MAX_DECIMAL_SCALE || scale < -MAX_DECIMAL_SCALE) {
+        return decimal.doubleValue();
+      }
+      return decimal;
+    }
     // BigInteger widens (Pinot has no BigInteger type)
     if (value instanceof BigInteger) {
       return new BigDecimal((BigInteger) value);
@@ -76,7 +96,7 @@ public class JSONRecordExtractor extends BaseRecordExtractor<Map<String, Object>
       //noinspection unchecked
       return convertMap((Map<String, Object>) value);
     }
-    // Single value pass-through (Boolean / Integer / Long / Double / String)
+    // Single value pass-through (Boolean / Integer / Long / Double / BigDecimal / String)
     return value;
   }
 
