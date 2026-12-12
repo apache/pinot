@@ -285,6 +285,11 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
     _brokerConf.setProperty(Broker.CONFIG_OF_BROKER_ID, _instanceId);
 
     NettyInspector.logAllChecks();
+
+    //if brokersystemevents is enabled; initialize the queue, consumer, event transformer and
+    //the system event publisher interface with whatever the chosen mode of publishing is.
+    //Basebrokerstarter handles the lifecycle of the system event publisher.
+
   }
 
   /// Can be overridden to apply custom configs to the broker conf.
@@ -1132,7 +1137,7 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
 
   /// Interrupts an in-flight warmup so a broker stopped mid-warmup does not keep issuing probe queries
   /// against a request handler being torn down, then joins briefly so an in-flight probe unwinds before the
-  /// handler is shut down (avoiding a probe racing a closing [QueryRouter]). Bounded: the thread is a daemon
+  /// handler is shut down (avoiding a probe racing a closing QueryRouter). Bounded: the thread is a daemon
   /// whose `finally` opens the gate regardless, so shutdown never waits on it beyond the short join.
   private void stopWarmup() {
     interruptAndJoin(_warmupThread, "broker warmup");
