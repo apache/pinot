@@ -60,6 +60,7 @@ import org.apache.pinot.broker.grpc.GrpcRequesterIdentity;
 import org.apache.pinot.broker.querylog.QueryLogger;
 import org.apache.pinot.broker.queryquota.QueryQuotaManager;
 import org.apache.pinot.common.auth.AuthProviderUtils;
+import org.apache.pinot.common.config.provider.ColumnNameResolver;
 import org.apache.pinot.common.config.provider.TableCache;
 import org.apache.pinot.common.evaluator.GroovyFunctionEvaluator;
 import org.apache.pinot.common.http.MultiHttpRequest;
@@ -1378,10 +1379,22 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       return new CompileResult(new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION, e.getMessage()));
     }
 
+    ColumnNameResolver columnNameResolver = _tableCache.getColumnNameResolver(rawTableName);
+    boolean resolvesAliases = columnNameResolver != null && columnNameResolver.getColumnNameMode().usesAliases();
+    if (resolvesAliases && QueryNameRewriter.containsPartitionedSubquery(serverPinotQuery)) {
+      requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
+      return new CompileResult(new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION,
+          "IN_PARTITIONED_SUBQUERY is not supported on table: " + rawTableName + " with column name mode: "
+              + columnNameResolver.getColumnNameMode()));
+    }
     try {
-      Map<String, String> columnNameMap = _tableCache.getColumnNameMap(rawTableName);
-      if (columnNameMap != null) {
-        updateColumnNames(rawTableName, serverPinotQuery, ignoreCase, columnNameMap);
+      if (resolvesAliases) {
+        QueryNameRewriter.rewrite(rawTableName, serverPinotQuery, columnNameResolver);
+      } else {
+        Map<String, String> columnNameMap = _tableCache.getColumnNameMap(rawTableName);
+        if (columnNameMap != null) {
+          updateColumnNames(rawTableName, serverPinotQuery, ignoreCase, columnNameMap);
+        }
       }
     } catch (Exception e) {
       // Throw exceptions with column in-existence error.
@@ -1392,6 +1405,15 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
         _brokerMetrics.addMeteredTableValue(rawTableName, BrokerMeter.UNKNOWN_COLUMN_EXCEPTIONS, 1);
         return new CompileResult(
             new BrokerResponseNative(QueryErrorCode.UNKNOWN_COLUMN, e.getMessage()));
+      }
+      if (resolvesAliases) {
+        // A partly rewritten query could carry names that were never checked, such as a hidden column's physical name,
+        // so it must not run
+        LOGGER.warn("Caught exception while resolving query names in request {}: {}", requestId,
+            _queryLogger.redactQuery(query, requestContext.getQueryFingerprint()), e);
+        requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
+        return new CompileResult(new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION,
+            "Failed to resolve the column names of the query: " + e.getMessage()));
       }
       LOGGER.warn("Caught exception while updating column names in request {}: {}, {}", requestId,
           _queryLogger.redactQuery(query, requestContext.getQueryFingerprint()), e.getMessage());
@@ -2687,7 +2709,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     throw new BadQueryRequestException("Unknown columnName '" + columnName + "' found in the query");
   }
 
-  private static String trimTableName(String rawTableName, String columnName, boolean ignoreCase) {
+  static String trimTableName(String rawTableName, String columnName, boolean ignoreCase) {
     int columnNameLength = columnName.length();
     int rawTableNameLength = rawTableName.length();
     if (columnNameLength > rawTableNameLength && columnName.charAt(rawTableNameLength) == '.'

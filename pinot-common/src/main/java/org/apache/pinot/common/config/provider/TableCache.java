@@ -78,6 +78,12 @@ public interface TableCache extends PinotConfigProvider {
   @Nullable
   Map<String, String> getColumnNameMap(String rawTableName);
 
+  /// Returns the resolver from query names to physical column names, and from physical column names to display
+  /// names, for the given table, or `null` if the table schema does not exist. It follows the schema's
+  /// [org.apache.pinot.spi.data.ColumnNameMode] and is rebuilt on every schema change.
+  @Nullable
+  ColumnNameResolver getColumnNameResolver(String rawTableName);
+
   /// Returns the expression override map for the given logical or physical table, or `null` if no override is
   /// configured.
   @Nullable
@@ -171,11 +177,14 @@ public interface TableCache extends PinotConfigProvider {
 
   class SchemaInfo {
     final Schema _schema;
+    final ColumnNameResolver _columnNameResolver;
     final Map<String, String> _columnNameMap;
 
-    SchemaInfo(Schema schema, Map<String, String> columnNameMap) {
+    /// The schema must already contain the built-in virtual columns.
+    SchemaInfo(Schema schema, boolean ignoreCase) {
       _schema = schema;
-      _columnNameMap = columnNameMap;
+      _columnNameResolver = ColumnNameResolver.create(schema, ignoreCase);
+      _columnNameMap = _columnNameResolver.getColumnNameMap();
     }
   }
 }
