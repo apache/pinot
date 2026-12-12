@@ -22,10 +22,12 @@ import java.util.concurrent.ScheduledExecutorService;
 import org.apache.helix.HelixManager;
 import org.apache.pinot.common.config.DefaultClusterConfigChangeHandler;
 import org.apache.pinot.common.evaluator.GroovyFunctionEvaluator;
+import org.apache.pinot.common.utils.ServiceStartableUtils;
 import org.apache.pinot.core.data.manager.InstanceDataManager;
 import org.apache.pinot.server.starter.ServerInstance;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants.Helix;
+import org.apache.pinot.spi.utils.CommonConstants.Server;
 import org.apache.pinot.spi.utils.NetUtils;
 import org.mockito.MockedStatic;
 import org.testng.annotations.Test;
@@ -36,9 +38,25 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.expectThrows;
 
 public class BaseServerStarterTest {
+  @Test
+  public void testInvalidStoredSegmentSourcesFailDuringInitialization() {
+    HelixServerStarter starter = new HelixServerStarter();
+    PinotConfiguration serverConf = new PinotConfiguration();
+    String property = Server.CONFIG_OF_SEGMENT_DOWNLOAD_ALLOWED_SOURCES;
+    serverConf.setProperty(property,
+        "https://staging.example.test/uploads/,https://user:example-password@staging.example.test/?token=example");
+    try (MockedStatic<ServiceStartableUtils> ignored = mockStatic(ServiceStartableUtils.class)) {
+      IllegalArgumentException error = expectThrows(IllegalArgumentException.class, () -> starter.init(serverConf));
+      assertEquals(error.getMessage(), "Invalid URI in " + property + " (entry 2)");
+      assertNull(error.getCause());
+      assertNull(starter._helixManager);
+    }
+  }
+
   @Test
   public void testMissingClusterConfigCallbackCleansUpStartedServerResources() {
     HelixServerStarter starter = new HelixServerStarter();

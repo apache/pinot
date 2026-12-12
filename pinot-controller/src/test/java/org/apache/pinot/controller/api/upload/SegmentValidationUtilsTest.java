@@ -165,12 +165,36 @@ public class SegmentValidationUtilsTest {
       URI source = URI.create(staging + "/part.tar.gz");
       assertEquals(policy.validate(source, RAW_TABLE_NAME, Mode.METADATA_REFERENCE), source);
       assertThrows(IllegalArgumentException.class, () -> policy.validate(source, RAW_TABLE_NAME, Mode.METADATA_COPY));
+      assertThrows(IllegalArgumentException.class, () -> policy.validate(source, RAW_TABLE_NAME, Mode.REALTIME_COMMIT));
+
+      URI hadoopDataDir = URI.create("hdfs://nn:8020/segments");
+      SegmentUploadSourcePolicy managed = new SegmentUploadSourcePolicy(hadoopDataDir, List.of());
+      assertEquals(managed.validate(reingestionSource, RAW_TABLE_NAME, Mode.REALTIME_COMMIT), reingestionSource);
+      for (String alias : List.of("hdfs:///segments/" + RAW_TABLE_NAME, "hdfs://nn/segments/" + RAW_TABLE_NAME)) {
+        URI aliasSource = URI.create(alias + "/part.tar.gz");
+        SegmentUploadSourcePolicy legacyCommit = new SegmentUploadSourcePolicy(hadoopDataDir, List.of(alias));
+        assertThrows(IllegalArgumentException.class,
+            () -> managed.validate(aliasSource, RAW_TABLE_NAME, Mode.REALTIME_COMMIT));
+        assertEquals(legacyCommit.validate(aliasSource, RAW_TABLE_NAME, Mode.REALTIME_COMMIT), aliasSource);
+        assertThrows(IllegalArgumentException.class,
+            () -> legacyCommit.validate(aliasSource, RAW_TABLE_NAME, Mode.METADATA_COPY));
+        URI differentDirectory = URI.create(alias + "-other/part.tar.gz");
+        assertThrows(IllegalArgumentException.class,
+            () -> legacyCommit.validate(differentDirectory, RAW_TABLE_NAME, Mode.REALTIME_COMMIT));
+        URI differentAuthority = URI.create("hdfs://other/segments/" + RAW_TABLE_NAME + "/part.tar.gz");
+        assertThrows(IllegalArgumentException.class,
+            () -> legacyCommit.validate(differentAuthority, RAW_TABLE_NAME, Mode.REALTIME_COMMIT));
+      }
 
       fileSystems.when(() -> PinotFSFactory.isSchemeRegisteredWith("hdfs", PinotFS.class)).thenReturn(false);
       SegmentUploadSourcePolicy customProvider =
           new SegmentUploadSourcePolicy(URI.create("hdfs://nn:8020/segments"), List.of());
       assertThrows(IllegalArgumentException.class,
           () -> customProvider.validate(reingestionSource, RAW_TABLE_NAME, Mode.METADATA_COPY));
+      String alias = "hdfs:///segments/" + RAW_TABLE_NAME;
+      SegmentUploadSourcePolicy customCommit = new SegmentUploadSourcePolicy(hadoopDataDir, List.of(alias));
+      assertThrows(IllegalArgumentException.class,
+          () -> customCommit.validate(URI.create(alias + "/part.tar.gz"), RAW_TABLE_NAME, Mode.REALTIME_COMMIT));
     }
   }
 
@@ -196,7 +220,7 @@ public class SegmentValidationUtilsTest {
         new SegmentUploadSourcePolicy(URI.create("file:///var/pinot/deep-store"), List.of(staging));
     assertEquals(policy.validate(source, RAW_TABLE_NAME, Mode.URI_COPY), source);
     for (Mode mode : List.of(Mode.URI_REFERENCE, Mode.SEGMENT_REFERENCE, Mode.METADATA_REFERENCE,
-        Mode.METADATA_COPY)) {
+        Mode.METADATA_COPY, Mode.REALTIME_COMMIT)) {
       assertThrows(IllegalArgumentException.class, () -> policy.validate(source, RAW_TABLE_NAME, mode));
     }
   }

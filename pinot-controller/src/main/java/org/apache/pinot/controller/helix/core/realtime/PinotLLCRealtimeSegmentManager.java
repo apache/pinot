@@ -44,6 +44,7 @@ import java.util.Queue;
 import java.util.Random;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -93,6 +94,8 @@ import org.apache.pinot.common.utils.http.HttpClient;
 import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.api.events.MetadataEventNotifierFactory;
 import org.apache.pinot.controller.api.resources.Constants;
+import org.apache.pinot.controller.api.upload.SegmentUploadSourcePolicy;
+import org.apache.pinot.controller.api.upload.SegmentUploadSourcePolicy.Mode;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
 import org.apache.pinot.controller.helix.core.PinotTableIdealStateBuilder;
 import org.apache.pinot.controller.helix.core.assignment.segment.SegmentAssignment;
@@ -594,15 +597,22 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
     String segmentLocation = committingSegmentDescriptor.getSegmentLocation();
     Preconditions.checkArgument(segmentLocation != null, "Segment location must be provided");
     if (isPeerUrl(segmentLocation)) {
+      Preconditions.checkArgument(
+          URI.create(CommonConstants.Segment.PEER_SEGMENT_DOWNLOAD_SCHEME + "/" + segmentName)
+              .equals(URI.create(segmentLocation)), "Invalid peer segment commit location");
       LOGGER.info("No moving needed for segment on peer servers: {}", segmentLocation);
       return;
     }
 
+    URI dataDirURI = URIUtils.getUri(_controllerConf.getDataDir());
+    SegmentUploadSourcePolicy sourcePolicy =
+        new SegmentUploadSourcePolicy(dataDirURI, _controllerConf.getSegmentUploadAllowedSources(rawTableName));
+    URI source = validateCommitSource(sourcePolicy, rawTableName, segmentName, segmentLocation);
     URI tableDirURI = URIUtils.getUri(_controllerConf.getDataDir(), rawTableName);
     PinotFS pinotFS = PinotFSFactory.create(tableDirURI.getScheme());
-    String uriToMoveTo = moveSegmentFile(rawTableName, segmentName, segmentLocation, pinotFS);
+    String uriToMoveTo = moveSegmentFile(rawTableName, segmentName, source.toString(), pinotFS);
     moveMetadataTarFile(realtimeTableName, rawTableName, segmentName,
-        committingSegmentDescriptor.getMetadataTarLocation(), pinotFS);
+        committingSegmentDescriptor.getMetadataTarLocation(), sourcePolicy, pinotFS);
 
     if (!isTmpSegmentAsyncDeletionEnabled()) {
       try {
@@ -625,26 +635,44 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
         CommonConstants.Segment.PEER_SEGMENT_DOWNLOAD_SCHEME.length());
   }
 
+  private static URI validateCommitSource(SegmentUploadSourcePolicy sourcePolicy, String rawTableName,
+      String segmentFileName, String location) {
+    try {
+      URI source = sourcePolicy.validate(URIUtils.getUri(location), rawTableName, Mode.REALTIME_COMMIT);
+      boolean local = CommonConstants.Segment.LOCAL_SEGMENT_SCHEME.equals(source.getScheme());
+      String path = local ? URIUtils.decode(source.getRawPath()) : source.getPath();
+      String sourceName = path.substring(path.lastIndexOf('/') + 1);
+      String prefix = SegmentCompletionUtils.getTmpSegmentNamePrefix(segmentFileName);
+      // LocalPinotFS decodes the raw '+' from direct server uploads as a space.
+      Preconditions.checkArgument(
+          sourceName.startsWith(prefix) || (local && sourceName.startsWith(prefix.replace('+', ' '))));
+      String suffix = sourceName.substring(prefix.length());
+      Preconditions.checkArgument(UUID.fromString(suffix).toString().equals(suffix));
+      return source;
+    } catch (IllegalArgumentException e) {
+      throw new IllegalArgumentException("Invalid staged segment commit location");
+    }
+  }
+
   /// Moves the metadata sidecar the server uploaded under a tmp name to `<segment>.metadata.tar.gz`, like
   /// [#moveSegmentFile] does for the segment file. Best effort: a failure is logged and counted, and never fails the
   /// commit.
   private void moveMetadataTarFile(String realtimeTableName, String rawTableName, String segmentName,
-      @Nullable String metadataTarLocation, PinotFS pinotFS) {
+      @Nullable String metadataTarLocation, SegmentUploadSourcePolicy sourcePolicy, PinotFS pinotFS) {
     if (metadataTarLocation == null) {
       return;
     }
-    URI uriToMoveTo = createSegmentPath(rawTableName, segmentName + METADATA_TAR_GZ_FILE_EXT);
+    String metadataTarName = segmentName + METADATA_TAR_GZ_FILE_EXT;
+    URI uriToMoveTo = createSegmentPath(rawTableName, metadataTarName);
     try {
-      if (pinotFS.move(URIUtils.getUri(metadataTarLocation), uriToMoveTo, true)) {
-        LOGGER.info("Moved metadata tar of segment: {} from: {} to: {}", segmentName, metadataTarLocation,
-            uriToMoveTo);
+      URI source = validateCommitSource(sourcePolicy, rawTableName, metadataTarName, metadataTarLocation);
+      if (pinotFS.move(source, uriToMoveTo, true)) {
+        LOGGER.info("Moved metadata tar of segment: {} from: {} to: {}", segmentName, source, uriToMoveTo);
         return;
       }
-      LOGGER.warn("Failed to move metadata tar of segment: {} from: {} to: {}", segmentName, metadataTarLocation,
-          uriToMoveTo);
+      LOGGER.warn("Failed to move metadata tar of segment: {} from: {} to: {}", segmentName, source, uriToMoveTo);
     } catch (Exception e) {
-      LOGGER.warn("Caught exception while moving metadata tar of segment: {} from: {} to: {}", segmentName,
-          metadataTarLocation, uriToMoveTo, e);
+      LOGGER.warn("Caught exception while moving metadata tar of segment: {} to: {}", segmentName, uriToMoveTo, e);
     }
     _controllerMetrics.addMeteredTableValue(realtimeTableName, ControllerMeter.REALTIME_METADATA_TAR_MOVE_FAILURE,
         1L);

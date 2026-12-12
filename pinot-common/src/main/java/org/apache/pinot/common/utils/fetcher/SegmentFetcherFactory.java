@@ -129,20 +129,53 @@ public class SegmentFetcherFactory {
   /// HTTP(S) uploads require a built-in fetcher so the transport can enforce destination checks and disable redirects.
   public static void fetchSegmentToLocalForUpload(URI uri, File dest)
       throws Exception {
-    String scheme = uri.getScheme();
-    if (CommonConstants.HTTP_PROTOCOL.equalsIgnoreCase(scheme)
-        || CommonConstants.HTTPS_PROTOCOL.equalsIgnoreCase(scheme)) {
-      if (uri.getHost() == null || uri.getRawUserInfo() != null) {
-        throw new IllegalArgumentException("Invalid HTTP upload source");
-      }
-      SegmentFetcher fetcher = getSegmentFetcher(scheme.toLowerCase(Locale.ROOT));
-      if (fetcher.getClass() != HttpSegmentFetcher.class && fetcher.getClass() != HttpsSegmentFetcher.class) {
-        throw new IllegalArgumentException("HTTP uploads require a built-in segment fetcher");
-      }
-      ((HttpSegmentFetcher) fetcher).fetchSegmentToLocalForUpload(uri, dest);
+    if (isHttpSource(uri)) {
+      getGuardedHttpFetcher(uri).fetchSegmentToLocalForUpload(uri, dest);
     } else {
       fetchSegmentToLocal(uri, dest);
     }
+  }
+
+  /// Downloads a previously approved stored segment URI and optionally decrypts the downloaded file.
+  public static void fetchAndDecryptStoredSegmentToLocal(URI uri, File dest, @Nullable String crypterName)
+      throws Exception {
+    File downloadTarget = crypterName == null ? dest : new File(dest.getPath() + ENCODED_SUFFIX);
+    if (isHttpSource(uri)) {
+      getGuardedHttpFetcher(uri).fetchStoredSegmentToLocal(uri, downloadTarget);
+    } else {
+      fetchSegmentToLocal(uri, downloadTarget);
+    }
+    if (crypterName != null) {
+      PinotCrypterFactory.create(crypterName).decrypt(downloadTarget, dest);
+    }
+  }
+
+  /// Streams a previously approved stored segment URI to the destination directory.
+  public static File fetchAndStreamUntarStoredSegmentToLocal(URI uri, File dest, long maxStreamRateInByte,
+      AtomicInteger attempts)
+      throws Exception {
+    if (isHttpSource(uri)) {
+      return getGuardedHttpFetcher(uri)
+          .fetchAndStreamUntarStoredSegmentToLocal(uri, dest, maxStreamRateInByte, attempts);
+    }
+    return fetchAndStreamUntarToLocal(uri, dest, maxStreamRateInByte, attempts);
+  }
+
+  private static boolean isHttpSource(URI uri) {
+    String scheme = uri.getScheme();
+    return CommonConstants.HTTP_PROTOCOL.equalsIgnoreCase(scheme)
+        || CommonConstants.HTTPS_PROTOCOL.equalsIgnoreCase(scheme);
+  }
+
+  private static HttpSegmentFetcher getGuardedHttpFetcher(URI uri) {
+    if (uri.getHost() == null || uri.getRawUserInfo() != null) {
+      throw new IllegalArgumentException("Invalid HTTP segment source");
+    }
+    SegmentFetcher fetcher = getSegmentFetcher(uri.getScheme().toLowerCase(Locale.ROOT));
+    if (fetcher.getClass() != HttpSegmentFetcher.class && fetcher.getClass() != HttpsSegmentFetcher.class) {
+      throw new IllegalArgumentException("Guarded HTTP downloads require a built-in segment fetcher");
+    }
+    return (HttpSegmentFetcher) fetcher;
   }
 
   /// Fetches a segment from URI location to local.
