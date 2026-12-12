@@ -47,6 +47,7 @@ import org.apache.lucene.search.FilterLeafCollector;
 import org.apache.lucene.search.FilterScorable;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.LeafCollector;
+import org.apache.lucene.search.NamedMatches;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.Scorable;
 import org.apache.lucene.search.ScoreDoc;
@@ -357,8 +358,12 @@ public class LuceneTextIndexReader implements TextIndexReader {
       Query score = buildQuery(scoreText, scoreOptions, queryCache);
       Query filter = buildQuery(filterText, filterOptions, queryCache);
       Query ranked = score.equals(filter) ? score : ThresholdRankQuery.fold(score, filter);
-      Query query = ranked != null ? ranked : new BooleanQuery.Builder()
-          .add(filter, BooleanClause.Occur.FILTER).add(score, BooleanClause.Occur.SHOULD).build();
+      // Keep the optional score as one clause. Flattening it into the filter can regroup floating-point
+      // additions around a shared term and turn distinct scores into a tie at the cutoff.
+      Query query = ranked != null
+          ? ranked
+          : new BooleanQuery.Builder().add(filter, BooleanClause.Occur.FILTER)
+              .add(NamedMatches.wrapQuery("TEXT_SCORE", score), BooleanClause.Occur.SHOULD).build();
       IndexSearcher searcher = LuceneTextScoreStatsUtils.scoringSearcher(_indexSearcher, score, _column, globalStats);
       if (searcher == _indexSearcher) {
         // Cancellation belongs to the individual request. Never install it on the segment's shared searcher.

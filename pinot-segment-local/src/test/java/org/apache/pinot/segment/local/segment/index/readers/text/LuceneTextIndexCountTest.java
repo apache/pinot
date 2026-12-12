@@ -146,8 +146,28 @@ public class LuceneTextIndexCountTest {
     };
   }
 
-  /// The count must equal what materializing the doc ids would produce, for every query shape -- both the
-  /// shapes Lucene counts from metadata and the ones it has to iterate.
+  @DataProvider
+  public Object[][] filteredDisjunctions() {
+    return new Object[][]{
+        {"failed OR place OR alice OR sentinelall", 0},
+        {"failed OR place^0.2 OR alice^2.2 OR sentinelall OR bob^2.4", 1}
+    };
+  }
+
+  @Test(dataProvider = "filteredDisjunctions")
+  public void testFilteredTopScoreMatchesStandaloneDisjunction(String scoring, int bestDoc)
+      throws IOException {
+    try (LuceneTextIndexReader reader = new LuceneTextIndexReader(COLUMN, INDEX_DIR, DOCS.length, Map.of())) {
+      // Regrouping a disjunction around a shared filter term can round distinct scores into a tie.
+      var exhaustive = reader.getDocScores(scoring, null);
+      assertTrue(exhaustive.get(bestDoc) > exhaustive.get(1 - bestDoc));
+      var top = reader.getTopDocScores(scoring, null, null, "sentinelall", null, 1, null, 0f);
+      assertEquals(top.size(), 1);
+      assertTrue(top.containsKey(bestDoc), top.toString());
+      assertEquals(top.get(bestDoc), exhaustive.get(bestDoc));
+    }
+  }
+
   @Test
   public void testMinCompetitiveScoreKeepsAllHigherScoresAcrossLeaves()
       throws IOException {
@@ -172,6 +192,8 @@ public class LuceneTextIndexCountTest {
     }
   }
 
+  /// The count must equal what materializing the doc ids would produce, for every query shape -- both the
+  /// shapes Lucene counts from metadata and the ones it has to iterate.
   @Test(dataProvider = "queries")
   public void testCountMatchesMaterializedDocIds(String query, String options)
       throws IOException {
