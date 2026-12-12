@@ -35,7 +35,7 @@ import org.apache.pinot.common.utils.TarCompressionUtils;
 import org.apache.pinot.common.utils.fetcher.SegmentFetcherFactory;
 import org.apache.pinot.core.data.manager.offline.OfflineTableDataManager;
 import org.apache.pinot.segment.local.data.manager.SegmentDataManager;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.utils.SegmentLocks;
 import org.apache.pinot.segment.local.utils.SegmentReloadSemaphore;
@@ -126,11 +126,9 @@ public class BenchmarkSegmentLoadSync {
     generatorConfig.setOutDir(buildDir.getPath());
     generatorConfig.setTableName(TABLE_NAME);
     generatorConfig.setSegmentName(SEGMENT_NAME);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
     try (BenchmarkSegmentCreation.GeneratedRowReader recordReader =
         new BenchmarkSegmentCreation.GeneratedRowReader(_numRows, _rawPayloadLength)) {
-      driver.init(generatorConfig, recordReader);
-      driver.build();
+      new SegmentIndexCreationDriver(generatorConfig, recordReader).build();
     }
     _sourceSegmentDir = new File(buildDir, SEGMENT_NAME);
 

@@ -27,7 +27,7 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
@@ -160,10 +160,8 @@ public class BenchmarkSegmentCreation {
     config.setTableName(TABLE_NAME);
     config.setSegmentName(TABLE_NAME + "_" + _numRows);
     config.setDurableOutput(_durableOutput);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
     try (GeneratedRowReader recordReader = new GeneratedRowReader(_numRows, _rawPayloadLength)) {
-      driver.init(config, recordReader);
-      driver.build();
+      new SegmentIndexCreationDriver(config, recordReader).build();
     }
     counter._bytes += FileUtils.sizeOfDirectory(_outDir);
     return _outDir;
