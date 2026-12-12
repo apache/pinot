@@ -75,10 +75,14 @@ public class FilteredGroupByOperator extends BaseOperator<GroupByResultsBlock> {
   private long _numEntriesScannedPostFilter;
 
   public FilteredGroupByOperator(QueryContext queryContext, List<AggregationInfo> aggregationInfos, long numTotalDocs) {
-    assert queryContext.getAggregationFunctions() != null && queryContext.getFilteredAggregationFunctions() != null
-        && queryContext.getGroupByExpressions() != null;
+    this(queryContext, queryContext.getAggregationFunctions(), aggregationInfos, numTotalDocs);
+  }
+
+  public FilteredGroupByOperator(QueryContext queryContext, AggregationFunction[] aggregationFunctions,
+      List<AggregationInfo> aggregationInfos, long numTotalDocs) {
+    assert queryContext.getFilteredAggregationFunctions() != null && queryContext.getGroupByExpressions() != null;
     _queryContext = queryContext;
-    _aggregationFunctions = queryContext.getAggregationFunctions();
+    _aggregationFunctions = aggregationFunctions;
     _groupByExpressions = queryContext.getGroupByExpressions().toArray(new ExpressionContext[0]);
     _aggregationInfos = aggregationInfos;
     _numTotalDocs = numTotalDocs;
@@ -112,7 +116,7 @@ public class FilteredGroupByOperator extends BaseOperator<GroupByResultsBlock> {
     for (int i = 0; i < numAggregationFunctions; i++) {
       int index = numKeyColumns + i;
       Pair<AggregationFunction, FilterContext> pair = queryContext.getFilteredAggregationFunctions().get(i);
-      AggregationFunction aggregationFunction = pair.getLeft();
+      AggregationFunction aggregationFunction = _aggregationFunctions[i];
       String columnName = AggregationFunctionUtils.getResultColumnName(aggregationFunction, pair.getRight());
       columnNames[index] = columnName;
       columnDataTypes[index] = aggregationFunction.getIntermediateResultColumnType();
@@ -219,13 +223,13 @@ public class FilteredGroupByOperator extends BaseOperator<GroupByResultsBlock> {
     /// the final ORDER BY + LIMIT across all sets.
     if (_queryContext.isGroupingSets()) {
       /// The $groupingId discriminator is the key column immediately after the union group-by columns.
-      return GroupByUtils.buildGroupingSetsResultsBlock(_queryContext, _dataSchema, groupKeyGenerator,
-          groupByResultHolders, groupKeyGenerator.getNumKeys(), _groupByExpressions.length, numGroupsLimitReached,
-          numGroupsWarningLimitReached);
+      return GroupByUtils.buildGroupingSetsResultsBlock(_queryContext, _dataSchema, _aggregationFunctions,
+          groupKeyGenerator, groupByResultHolders, groupKeyGenerator.getNumKeys(), _groupByExpressions.length,
+          numGroupsLimitReached, numGroupsWarningLimitReached);
     }
     // sort and trim segment results if needed
     if (trimSize > 0 && groupKeyGenerator.getNumKeys() > trimSize) {
-      TableResizer tableResizer = new TableResizer(_dataSchema, _queryContext);
+      TableResizer tableResizer = new TableResizer(_dataSchema, false, _queryContext, _aggregationFunctions);
       // get sorted output if sort-aggregate
       List<IntermediateRecord> intermediateRecords =
           tableResizer.trimInSegmentResults(groupKeyGenerator, groupByResultHolders, trimSize, !unsafeTrim);
@@ -245,7 +249,7 @@ public class FilteredGroupByOperator extends BaseOperator<GroupByResultsBlock> {
     if (trimSize > 0 && _queryContext.shouldSortAggregateUnderSafeTrim()) {
       // if orderBy groupBy key, sort the array even if it's smaller than trimSize
       // to benefit combining
-      TableResizer tableResizer = new TableResizer(_dataSchema, _queryContext);
+      TableResizer tableResizer = new TableResizer(_dataSchema, false, _queryContext, _aggregationFunctions);
       List<IntermediateRecord> intermediateRecords =
           tableResizer.sortInSegmentResults(groupKeyGenerator,
               groupByResultHolders, trimSize);

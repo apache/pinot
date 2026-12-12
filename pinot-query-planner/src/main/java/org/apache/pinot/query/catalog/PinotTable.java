@@ -38,6 +38,7 @@ import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.query.type.TypeFactory;
 import org.apache.pinot.query.validate.Validator;
 import org.apache.pinot.segment.spi.AggregationFunctionType;
+import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.exception.BadQueryRequestException;
 
@@ -163,6 +164,11 @@ public class PinotTable extends AbstractTable implements ScannableTable {
     } else {
       return typeFactory.createRelDataTypeFromSchema(_schema);
     }
+  }
+
+  @Nullable
+  public FieldSpec getFieldSpec(String column) {
+    return _schema.getFieldSpecFor(column);
   }
 
   @Override

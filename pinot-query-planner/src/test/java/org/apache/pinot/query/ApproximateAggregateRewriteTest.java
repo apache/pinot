@@ -23,6 +23,7 @@ import java.util.Map;
 import org.apache.pinot.core.routing.MockRoutingManagerFactory;
 import org.apache.pinot.core.routing.RoutingManager;
 import org.apache.pinot.query.routing.WorkerManager;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
@@ -193,6 +194,41 @@ public class ApproximateAggregateRewriteTest extends QueryEnvironmentTestBase {
     assertTrue(percentile.contains("threshold=23"), percentile);
   }
 
+  @Test
+  public void testXXH128DistinctCount() {
+    String sql = "SELECT col2, COUNT(DISTINCT valueAlias) FILTER (WHERE col3 > 0) AS dc, "
+        + "DISTINCTCOUNT(payloadBytes) AS db FROM (SELECT col1 AS valueAlias, col2, col3, payloadBytes FROM a) "
+        + "GROUP BY col2 ORDER BY dc";
+    for (boolean physical : List.of(false, true)) {
+      QueryEnvironment env = newQueryEnvironment(false, "", "", physical, true);
+      String plan = explain(env, sql);
+      // Only the string goes through UTF-8 encoding. The BYTES operand is hashed directly.
+      assertTrue(plan.contains("XXH3128(TOUTF8("), plan);
+      assertTrue(plan.contains("XXH3128($"), plan);
+      assertTrue(plan.contains(") FILTER $"), plan);
+      try (QueryEnvironment.CompiledQuery compiled = env.compile(sql)) {
+        assertEquals(compiled.planQuery(RANDOM_REQUEST_ID_GEN.nextLong()).getQueryPlan().getQueryResultFields()
+            .rightList(), List.of("col2", "dc", "db"));
+      }
+    }
+  }
+
+  @Test
+  public void testXXH128OnlyRewritesEligibleColumns() {
+    QueryEnvironment env = newQueryEnvironment(false, "", "", false, true);
+    for (String sql : List.of("SELECT COUNT(DISTINCT col3), DISTINCTCOUNT(payloadJson), COUNT(col1) FROM a",
+        "SELECT DISTINCTCOUNT(lower(col1)), COUNT(DISTINCT col1, col2) FROM a",
+        "SELECT DISTINCTCOUNTMV(mcol1) FROM e")) {
+      String plan = explain(env, sql);
+      assertFalse(plan.contains("XXH3128"), plan);
+    }
+    String query = "SELECT COUNT(DISTINCT col1) FROM a";
+    assertFalse(explain(newQueryEnvironment(false, "", ""), query).contains("XXH3128"));
+    String approximate = explain(newQueryEnvironment(true, "", "", false, true), query);
+    assertRewritten(approximate, "distinctcountsmarthll");
+    assertFalse(approximate.contains("XXH3128"), approximate);
+  }
+
   private static void assertRewritten(String plan, String expectedFunction) {
     assertTrue(plan.toLowerCase().contains(expectedFunction), "Expected " + expectedFunction + " in:\n" + plan);
   }
@@ -217,9 +253,20 @@ public class ApproximateAggregateRewriteTest extends QueryEnvironmentTestBase {
 
   private static QueryEnvironment newQueryEnvironment(boolean useApproximateFunction, String distinctCountParams,
       String percentileParams, boolean usePhysicalOptimizer) {
+    return newQueryEnvironment(useApproximateFunction, distinctCountParams, percentileParams, usePhysicalOptimizer,
+        false);
+  }
+
+  private static QueryEnvironment newQueryEnvironment(boolean useApproximateFunction, String distinctCountParams,
+      String percentileParams, boolean usePhysicalOptimizer, boolean useXXH128) {
     MockRoutingManagerFactory factory = new MockRoutingManagerFactory(1, 2);
     for (Map.Entry<String, Schema> entry : TABLE_SCHEMAS.entrySet()) {
-      factory.registerTable(entry.getValue(), entry.getKey());
+      Schema schema = entry.getValue();
+      if (useXXH128 && entry.getKey().equals("a_REALTIME")) {
+        schema = getSchemaBuilder("a").addSingleValueDimension("payloadBytes", DataType.BYTES)
+            .addSingleValueDimension("payloadJson", DataType.JSON).setEnableColumnBasedNullHandling(true).build();
+      }
+      factory.registerTable(schema, entry.getKey());
     }
     SERVER1_SEGMENTS.forEach((table, segments) -> segments.forEach(s -> factory.registerSegment(1, table, s)));
     SERVER2_SEGMENTS.forEach((table, segments) -> segments.forEach(s -> factory.registerSegment(2, table, s)));
@@ -230,6 +277,7 @@ public class ApproximateAggregateRewriteTest extends QueryEnvironmentTestBase {
         .tableCache(factory.buildTableCache())
         .workerManager(new WorkerManager("Broker_localhost", "localhost", 3, routingManager))
         .useApproximateFunction(useApproximateFunction)
+        .useXXH128ForDistinctCount(useXXH128)
         .approximateFunctionDistinctCountParams(distinctCountParams)
         .approximateFunctionPercentileParams(percentileParams)
         .defaultUsePhysicalOptimizer(usePhysicalOptimizer)

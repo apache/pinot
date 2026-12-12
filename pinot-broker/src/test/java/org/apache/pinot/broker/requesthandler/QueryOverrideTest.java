@@ -20,9 +20,16 @@ package org.apache.pinot.broker.requesthandler;
 
 import com.google.common.collect.ImmutableSet;
 import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import org.apache.pinot.common.request.Expression;
 import org.apache.pinot.common.request.Function;
 import org.apache.pinot.common.request.PinotQuery;
+import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.common.utils.request.RequestUtils;
+import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
+import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
 import org.testng.annotations.Test;
 
@@ -65,6 +72,94 @@ public class QueryOverrideTest {
     BaseSingleStageBrokerRequestHandler.handleSegmentPartitionedDistinctCountOverride(pinotQuery,
         ImmutableSet.of("col1", "col2", "col3"));
     assertEquals(pinotQuery.getSelectList().get(0).getFunctionCall().getOperator(), "segmentpartitioneddistinctcount");
+  }
+
+  @Test
+  public void testXXH128DistinctCountOverride() {
+    Schema schema = new Schema.SchemaBuilder().addSingleValueDimension("s", DataType.STRING)
+        .addSingleValueDimension("b", DataType.BYTES).addSingleValueDimension("n", DataType.INT)
+        .addSingleValueDimension("j", DataType.JSON).addMultiValueDimension("mv", DataType.STRING).build();
+    String select = "SELECT count(distinct s), count(distinct b) AS binaryCount, count(distinct n), "
+        + "count(distinct j), count(distinct mv), count(distinct lower(s)), distinctCountHLL(s) ";
+    String clauses = "FROM t GROUP BY n HAVING count(distinct s) > 1 ORDER BY count(distinct b) DESC";
+    PinotQuery query = CalciteSqlParser.compileToPinotQuery(select + clauses);
+    BaseSingleStageBrokerRequestHandler.handleXXH128DistinctCountOverride(query, schema, null, null);
+
+    String textHash = "count(distinct xxh3_128(toUtf8(s)))";
+    String binaryHash = "count(distinct xxh3_128(b))";
+    PinotQuery expected = CalciteSqlParser.compileToPinotQuery(
+        select.replace("count(distinct s)", textHash + " AS \"distinctcount(s)\"")
+            .replace("count(distinct b)", binaryHash)
+            + clauses.replace("count(distinct s)", textHash).replace("count(distinct b)", binaryHash));
+    assertEquals(query, expected);
+    // Reapplying the rewrite cannot hash a fingerprint twice.
+    BaseSingleStageBrokerRequestHandler.handleXXH128DistinctCountOverride(query, schema, null, null);
+    assertEquals(query, expected);
+  }
+
+  @Test
+  public void testXXH128DistinctCountResultLabels() {
+    Schema schema = new Schema.SchemaBuilder().addSingleValueDimension("s", DataType.STRING).build();
+    PinotQuery query = CalciteSqlParser.compileToPinotQuery(
+        "SELECT count(distinct s) FILTER (WHERE s <> 'x'), count(distinct s) + 1, count(distinct s) AS total FROM t");
+    DataSchema original = EmptyResponseUtils.buildEmptyResultTable(QueryContextConverterUtils.getQueryContext(query))
+        .getDataSchema();
+    BaseSingleStageBrokerRequestHandler.handleXXH128DistinctCountOverride(query, schema, null, null);
+    DataSchema rewritten = EmptyResponseUtils.buildEmptyResultTable(QueryContextConverterUtils.getQueryContext(query))
+        .getDataSchema();
+    assertEquals(rewritten.getColumnNames(), original.getColumnNames());
+    assertEquals(rewritten.getColumnDataTypes(), original.getColumnDataTypes());
+  }
+
+  @Test
+  public void testXXH128DistinctCountPreservesExistingOverrides() {
+    Schema schema = new Schema.SchemaBuilder().addSingleValueDimension("s", DataType.STRING).build();
+    String sql = "SELECT count(distinct s) FROM t";
+    for (Expression overridden : List.of(RequestUtils.getIdentifierExpression("s"),
+        CalciteSqlParser.compileToPinotQuery(sql).getSelectList().get(0))) {
+      PinotQuery query = CalciteSqlParser.compileToPinotQuery(sql);
+      BaseSingleStageBrokerRequestHandler.handleXXH128DistinctCountOverride(query, schema,
+          Map.of(overridden, RequestUtils.getLiteralExpression(0)), null);
+      assertEquals(query, CalciteSqlParser.compileToPinotQuery(sql));
+    }
+
+    PinotQuery smartHll = CalciteSqlParser.compileToPinotQuery(sql);
+    BaseSingleStageBrokerRequestHandler.handleApproximateFunctionOverride(smartHll, "", "");
+    PinotQuery copy = smartHll.deepCopy();
+    BaseSingleStageBrokerRequestHandler.handleXXH128DistinctCountOverride(smartHll, schema, null, null);
+    assertEquals(smartHll, copy);
+  }
+
+  @Test
+  public void testXXH128DistinctCountAvoidsIntroducingTableOverrides() {
+    Schema schema = new Schema.SchemaBuilder().addSingleValueDimension("s", DataType.STRING).build();
+    String aggregate = "count(distinct xxh3_128(toUtf8(s)))";
+    Map<Expression, Expression> unrelated = Map.of(RequestUtils.getIdentifierExpression("other"),
+        RequestUtils.getLiteralExpression("unused"));
+    for (String key : List.of("toUtf8(s)", "xxh3_128(toUtf8(s))", aggregate,
+        aggregate + " AS \"distinctcount(s)\"", "\"distinctcount(s)\"")) {
+      Expression overridden = CalciteSqlParser.compileToPinotQuery("SELECT " + key + " FROM t").getSelectList().get(0);
+      Map<Expression, Expression> conflict = Map.of(overridden, RequestUtils.getLiteralExpression(0));
+      for (boolean onOffline : List.of(true, false)) {
+        for (boolean hybrid : List.of(true, false)) {
+          Map<Expression, Expression> other = hybrid ? unrelated : null;
+          PinotQuery query = CalciteSqlParser.compileToPinotQuery("SELECT count(distinct s) FROM t");
+          PinotQuery original = query.deepCopy();
+          BaseSingleStageBrokerRequestHandler.handleXXH128DistinctCountOverride(query, schema,
+              onOffline ? conflict : other, onOffline ? other : conflict);
+          assertEquals(query, original, key + ", offline=" + onOffline + ", hybrid=" + hybrid);
+        }
+      }
+    }
+
+    // An existing post-aggregation expression can also become an override key after replacing its child.
+    String sql = "SELECT count(distinct s) + 1 FROM t";
+    Expression newSum = CalciteSqlParser.compileToPinotQuery("SELECT " + aggregate + " + 1 FROM t")
+        .getSelectList().get(0);
+    PinotQuery query = CalciteSqlParser.compileToPinotQuery(sql);
+    BaseSingleStageBrokerRequestHandler.handleXXH128DistinctCountOverride(query, schema, unrelated,
+        Map.of(newSum, RequestUtils.getLiteralExpression(0)));
+    assertEquals(query, CalciteSqlParser.compileToPinotQuery(sql));
   }
 
   @Test

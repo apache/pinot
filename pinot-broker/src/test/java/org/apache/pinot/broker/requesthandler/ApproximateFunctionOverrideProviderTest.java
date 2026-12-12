@@ -19,8 +19,10 @@
 package org.apache.pinot.broker.requesthandler;
 
 import java.util.Map;
+import java.util.Set;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants.Broker;
+import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
@@ -29,6 +31,26 @@ import static org.testng.Assert.assertTrue;
 
 
 public class ApproximateFunctionOverrideProviderTest {
+
+  @Test
+  public void testFingerprintDefaultAndLiveOverrides() {
+    ApproximateFunctionOverrideProvider provider = newProvider(Map.of());
+    assertFalse(provider.getSettings().useXXH128ForDistinctCount(null));
+    String key = Broker.USE_XXH3_128_FOR_DISTINCT_COUNT;
+    onChange(provider, key, "true");
+    ApproximateFunctionOverrideProvider.Settings snapshot = provider.getSettings();
+    assertTrue(snapshot.useXXH128ForDistinctCount(Map.of()));
+    assertFalse(snapshot.isEnabled(null, null));
+    assertFalse(snapshot.useXXH128ForDistinctCount(Map.of(QueryOptionKey.USE_XXH3_128_FOR_DISTINCT_COUNT, "false")));
+    assertFalse(snapshot.useXXH128ForDistinctCount(Map.of(QueryOptionKey.USE_APPROXIMATE_FUNCTION, "false")));
+    assertTrue(snapshot.useXXH128ForDistinctCount(Map.of(QueryOptionKey.USE_APPROXIMATE_FUNCTION, "false",
+        QueryOptionKey.USE_XXH3_128_FOR_DISTINCT_COUNT, "true")));
+    provider.onChange(Set.of(key), Map.of());
+    assertFalse(provider.getSettings().useXXH128ForDistinctCount(Map.of()));
+    assertTrue(snapshot.useXXH128ForDistinctCount(Map.of()));
+    assertTrue(provider.getSettings().useXXH128ForDistinctCount(Map.of(QueryOptionKey.USE_XXH3_128_FOR_DISTINCT_COUNT,
+        "true")));
+  }
 
   @Test
   public void testBrokerConfProvidesTheDefault() {
