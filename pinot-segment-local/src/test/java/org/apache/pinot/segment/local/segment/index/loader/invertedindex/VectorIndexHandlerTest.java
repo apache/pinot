@@ -45,6 +45,7 @@ import org.apache.pinot.segment.spi.store.SegmentDirectory;
 import org.apache.pinot.segment.spi.store.SegmentDirectoryPaths;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.data.Schema;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.mockito.ArgumentMatchers.any;
@@ -97,6 +98,45 @@ public class VectorIndexHandlerTest {
     } finally {
       FileUtils.deleteQuietly(indexDir);
     }
+  }
+
+  @DataProvider(name = "storeInSegmentFile")
+  public static Object[][] storeInSegmentFile() {
+    return new Object[][]{{true}, {false}};
+  }
+
+  /// A segment served from a [SegmentDirectory] that is not backed by a local directory (e.g. one on a remote tier)
+  /// reports a null index dir, and its vector index can only be the consolidated entry in `columns.psf`. The
+  /// handler must not look for Lucene files, build markers or sidecars in that case: there are none, and resolving
+  /// them against a null dir used to throw a `NullPointerException` and fail every reload of the segment. With
+  /// `storeInSegmentFile` false the index stays consolidated too: there is nowhere to extract a sidecar to, and the
+  /// reader opens the consolidated entry when no sidecar exists.
+  @Test(dataProvider = "storeInSegmentFile")
+  public void testNeedUpdateIndicesWithoutLocalIndexDir(boolean storeInSegmentFile)
+      throws Exception {
+    SegmentDirectory segmentDirectory = mockSegmentDirectory(null, SegmentVersion.v3);
+    SegmentDirectory.Reader reader = mock(SegmentDirectory.Reader.class);
+    when(reader.toSegmentDirectory()).thenReturn(segmentDirectory);
+
+    VectorIndexHandler handler =
+        createHandler(segmentDirectory, vectorIndexConfigWithConsolidation("HNSW", storeInSegmentFile));
+
+    handler.validateRecoverySources(reader);
+    assertFalse(handler.needUpdateIndices(reader));
+  }
+
+  @Test(dataProvider = "storeInSegmentFile")
+  public void testUpdateIndicesWithoutLocalIndexDirKeepsTheIndex(boolean storeInSegmentFile)
+      throws Exception {
+    SegmentDirectory segmentDirectory = mockSegmentDirectory(null, SegmentVersion.v3);
+    SegmentDirectory.Writer writer = mock(SegmentDirectory.Writer.class);
+    when(writer.toSegmentDirectory()).thenReturn(segmentDirectory);
+
+    VectorIndexHandler handler =
+        createHandler(segmentDirectory, vectorIndexConfigWithConsolidation("HNSW", storeInSegmentFile));
+    handler.updateIndices(writer);
+
+    verify(writer, never()).removeIndex(any(), any());
   }
 
   private static VectorIndexHandler createHandler(SegmentDirectory segmentDirectory,

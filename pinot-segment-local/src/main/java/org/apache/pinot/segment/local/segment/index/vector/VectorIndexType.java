@@ -225,24 +225,27 @@ public class VectorIndexType extends AbstractIndexType<VectorIndexConfig, Vector
         // Probe only when the segment directory is a local directory: under a remote segment
         // directory (e.g. tiered storage on S3) getPath() is not a local filesystem path, there
         // can be no legacy sidecar on disk, and findFormatFile would reject the path outright.
-        if (indexConfig.isStoreInSegmentFile()) {
-          File onDiskHnsw = segmentDir.isDirectory()
-              ? SegmentDirectoryPaths.findVectorIndexIndexFile(segmentDir, column, VectorBackendType.HNSW)
-              : null;
-          if (onDiskHnsw == null || !onDiskHnsw.isDirectory()) {
-            PinotDataBuffer buffer;
-            try {
-              buffer = VectorIndexUtils.getConsolidatedVectorEntry(segmentReader, column);
-            } catch (IOException e) {
-              throw new RuntimeException(
-                  "Failed to read consolidated HNSW vector index from columns.psf for column: " + column, e);
-            }
-            if (buffer != null) {
-              return new HnswVectorIndexReader(column, buffer, metadata.getTotalDocs(), indexConfig);
-            }
-            // This branch is only reachable when no legacy Lucene directory exists either (the
-            // gate above short-circuits to the directory when one is present), so the legacy read
-            // below is expected to fail — surface the real state to the operator.
+        // With storeInSegmentFile=false the consolidated entry is still read when the segment has no on-disk HNSW
+        // artifact at all: a segment directory without local files cannot hold a sidecar, so it keeps the packed
+        // index after the flag is turned off.
+        File onDiskHnsw = segmentDir.isDirectory()
+            ? SegmentDirectoryPaths.findVectorIndexIndexFile(segmentDir, column, VectorBackendType.HNSW)
+            : null;
+        if (onDiskHnsw == null || (indexConfig.isStoreInSegmentFile() && !onDiskHnsw.isDirectory())) {
+          PinotDataBuffer buffer;
+          try {
+            buffer = VectorIndexUtils.getConsolidatedVectorEntry(segmentReader, column);
+          } catch (IOException e) {
+            throw new RuntimeException(
+                "Failed to read consolidated HNSW vector index from columns.psf for column: " + column, e);
+          }
+          if (buffer != null) {
+            return new HnswVectorIndexReader(column, buffer, metadata.getTotalDocs(), indexConfig);
+          }
+          // This branch is only reachable when no legacy Lucene directory exists either (the
+          // gate above short-circuits to the directory when one is present), so the legacy read
+          // below is expected to fail — surface the real state to the operator.
+          if (indexConfig.isStoreInSegmentFile()) {
             LOGGER.warn("storeInSegmentFile=true but neither a consolidated HNSW entry in columns.psf nor a legacy "
                 + "Lucene directory was found for column: {} in segment: {} (on-disk artifact: {}); attempting the "
                 + "legacy directory read path", column, segmentDir, onDiskHnsw);
@@ -260,12 +263,7 @@ public class VectorIndexType extends AbstractIndexType<VectorIndexConfig, Vector
       // reader must NOT close it; a sidecar mmap buffer is owned by the reader.
       PinotDataBuffer buffer = null;
       if (indexConfig.isStoreInSegmentFile()) {
-        try {
-          buffer = VectorIndexUtils.getConsolidatedVectorEntry(segmentReader, column);
-        } catch (IOException e) {
-          throw new RuntimeException(
-              "Failed to read consolidated vector index from columns.psf for column: " + column, e);
-        }
+        buffer = readConsolidatedEntry(segmentReader, column);
       }
       boolean ownsBuffer;
       if (buffer != null) {
@@ -281,15 +279,25 @@ public class VectorIndexType extends AbstractIndexType<VectorIndexConfig, Vector
         File configuredIndexFile = segmentDir.isDirectory()
             ? SegmentDirectoryPaths.findVectorIndexIndexFile(segmentDir, column, indexConfig)
             : null;
-        if (configuredIndexFile == null || !configuredIndexFile.exists()) {
-          LOGGER.warn("Skipping vector index reader for column: {} because backend {} has neither a consolidated "
-              + "columns.psf entry nor a matching on-disk artifact in segment: {}", column, backendType, segmentDir);
-          return null;
+        if (configuredIndexFile != null && configuredIndexFile.exists()) {
+          buffer = IvfCombinedBuffers.mapCombinedFile(configuredIndexFile, column,
+              "vector-" + backendType.name().toLowerCase());
+          // Sidecar mmap buffer — owned by the reader.
+          ownsBuffer = true;
+        } else {
+          // With storeInSegmentFile=false and no sidecar, the consolidated entry is the only copy: a segment
+          // directory without local files cannot hold a sidecar, so it keeps the packed index after the flag is
+          // turned off.
+          if (!indexConfig.isStoreInSegmentFile()) {
+            buffer = readConsolidatedEntry(segmentReader, column);
+          }
+          if (buffer == null) {
+            LOGGER.warn("Skipping vector index reader for column: {} because backend {} has neither a consolidated "
+                + "columns.psf entry nor a matching on-disk artifact in segment: {}", column, backendType, segmentDir);
+            return null;
+          }
+          ownsBuffer = false;
         }
-        buffer = IvfCombinedBuffers.mapCombinedFile(configuredIndexFile, column,
-            "vector-" + backendType.name().toLowerCase());
-        // Sidecar mmap buffer — owned by the reader.
-        ownsBuffer = true;
       }
 
       switch (backendType) {
@@ -310,6 +318,18 @@ public class VectorIndexType extends AbstractIndexType<VectorIndexConfig, Vector
             }
           }
           throw new IllegalStateException("Unsupported vector backend type: " + backendType);
+      }
+    }
+
+    /// The column's consolidated vector entry in `columns.psf`, or `null` when there is none. The buffer is owned by
+    /// the segment directory.
+    @Nullable
+    private static PinotDataBuffer readConsolidatedEntry(SegmentDirectory.Reader segmentReader, String column) {
+      try {
+        return VectorIndexUtils.getConsolidatedVectorEntry(segmentReader, column);
+      } catch (IOException e) {
+        throw new RuntimeException(
+            "Failed to read consolidated vector index from columns.psf for column: " + column, e);
       }
     }
   }
