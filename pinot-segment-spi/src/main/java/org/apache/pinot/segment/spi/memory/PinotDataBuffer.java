@@ -318,6 +318,39 @@ public abstract class PinotDataBuffer implements DataBuffer {
     return bufferInfo;
   }
 
+  /// Closes each buffer with [#close()], attempting every buffer even if an earlier one fails, so one bad buffer does
+  /// not leave the rest mapped or allocated. This helper adds no flushing of its own: whatever [#close()] does
+  /// (including the flush it performs before releasing a writable buffer) is what happens to each buffer.
+  ///
+  /// @param buffers buffers to close; `null` entries are skipped
+  /// @throws IOException wrapping or rethrowing the first failure, with later failures added as suppressed
+  public static void closeAll(PinotDataBuffer... buffers)
+      throws IOException {
+    Exception topLevelException = null;
+
+    for (PinotDataBuffer buffer : buffers) {
+      if (buffer == null) {
+        continue;
+      }
+      try {
+        buffer.close();
+      } catch (Exception e) {
+        if (topLevelException == null) {
+          topLevelException = e;
+        } else {
+          topLevelException.addSuppressed(e);
+        }
+      }
+    }
+
+    if (topLevelException != null) {
+      if (topLevelException instanceof IOException) {
+        throw (IOException) topLevelException;
+      }
+      throw new IOException("Caught exception while closing data buffers", topLevelException);
+    }
+  }
+
   @VisibleForTesting
   public static void closeOpenBuffers() {
     for (PinotDataBuffer buffer : BUFFER_CONTEXT_MAP.keySet()) {
@@ -349,6 +382,21 @@ public abstract class PinotDataBuffer implements DataBuffer {
   public synchronized void close()
       throws IOException {
     if (_closeable) {
+      Exception topLevelException = null;
+      try {
+        flush();
+      } catch (Exception e) {
+        topLevelException = e;
+      }
+      try {
+        release();
+      } catch (Exception e) {
+        if (topLevelException == null) {
+          topLevelException = e;
+        } else {
+          topLevelException.addSuppressed(e);
+        }
+      }
       BufferContext bufferContext;
       bufferContext = BUFFER_CONTEXT_MAP.remove(this);
       if (bufferContext != null) {
@@ -360,9 +408,16 @@ public abstract class PinotDataBuffer implements DataBuffer {
           MMAP_BUFFER_USAGE.getAndAdd(-bufferContext._size);
         }
       }
-      flush();
-      release();
       _closeable = false;
+      if (topLevelException instanceof IOException) {
+        throw (IOException) topLevelException;
+      }
+      if (topLevelException instanceof RuntimeException) {
+        throw (RuntimeException) topLevelException;
+      }
+      if (topLevelException != null) {
+        throw new IOException("Caught exception while closing data buffer", topLevelException);
+      }
     }
   }
 
