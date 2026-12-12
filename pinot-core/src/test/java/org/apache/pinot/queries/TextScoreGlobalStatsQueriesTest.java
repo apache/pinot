@@ -29,12 +29,17 @@ import java.util.UUID;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
+import org.apache.pinot.core.operator.blocks.results.SelectionResultsBlock;
+import org.apache.pinot.core.operator.combine.SelectionOrderByCombineOperator;
+import org.apache.pinot.core.query.request.context.QueryContext;
+import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.IndexSegment;
+import org.apache.pinot.segment.spi.SegmentContext;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.index.reader.TextScoreStats;
@@ -46,6 +51,7 @@ import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.data.readers.RecordReader;
+import org.apache.pinot.spi.query.QueryThreadContext;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
@@ -339,6 +345,26 @@ public class TextScoreGlobalStatsQueriesTest extends BaseQueriesTest {
     assertFalse(response.getExceptions().isEmpty());
     assertTrue(response.getExceptions().get(0).getMessage().contains("without text index"),
         response.getExceptions().toString());
+  }
+
+  @Test
+  public void testLateProjectionUsesOriginatingSegment() {
+    // Both segments have the same title at doc ID 0. Only segment B's row has the higher score and product ID.
+    QueryContext context = QueryContextConverterUtils.getQueryContext(
+        "SET useLateTextScoreProjection=true; SELECT id, TEXT_SCORE(title, 'usb') AS s FROM products "
+            + "WHERE id IN (0, 100) ORDER BY s DESC LIMIT 2");
+    context.setEndTimeMs(System.currentTimeMillis() + 30_000);
+    try (QueryThreadContext ignored = QueryThreadContext.openForSseTest()) {
+      SelectionOrderByCombineOperator combine = new SelectionOrderByCombineOperator(List.of(
+          PLAN_MAKER.makeSegmentPlanNode(new SegmentContext(_segmentA), context).run(),
+          PLAN_MAKER.makeSegmentPlanNode(new SegmentContext(_segmentB), context).run()), context, EXECUTOR_SERVICE);
+      assertTrue(combine.toExplainString().contains("lateTextScoreProjection:true"));
+      List<Object[]> rows = ((SelectionResultsBlock) combine.nextBlock()).getRows();
+      assertEquals(rows.size(), 2);
+      // The server puts the ORDER BY expression first, ahead of the projected ID.
+      assertEquals(rows.get(0)[1], ID_OFFSET_B);
+      assertEquals(rows.get(1)[1], 0);
+    }
   }
 
   private String getStats(String column, String query, String options) {

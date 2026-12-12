@@ -211,8 +211,14 @@ public abstract class BaseCombineOperator<T extends BaseResultsBlock> extends Ba
   /// Start the combine operator process. This will spin up multiple threads to process data segments in parallel.
   protected void startProcess() {
     Tracing.activeRecording().setNumTasks(_numTasks);
-    for (int i = 0; i < _numTasks; i++) {
-      _futures[i] = _executorService.submit(new TraceRunnable() {
+    submitWorkers(_futures, this::processSegments);
+  }
+
+  /// Additional phases share the query's worker accounting, cancellation and segment lifetime fence.
+  /// The caller must cancel outstanding futures before stopProcess deregisters the main thread.
+  protected final void submitWorkers(Future<?>[] futures, Runnable work) {
+    for (int i = 0; i < futures.length; i++) {
+      futures[i] = _executorService.submit(new TraceRunnable() {
         @Override
         public void runJob() {
           ThreadResourceSnapshot resourceSnapshot = new ThreadResourceSnapshot();
@@ -225,7 +231,7 @@ public abstract class BaseCombineOperator<T extends BaseResultsBlock> extends Ba
             return;
           }
           try {
-            processSegments();
+            work.run();
           } catch (EarlyTerminationException e) {
             // Early-terminated by interruption (canceled by the main thread)
           } catch (Throwable t) {

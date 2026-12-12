@@ -18,15 +18,24 @@
  */
 package org.apache.pinot.queries;
 
+import com.google.common.util.concurrent.ForwardingExecutorService;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
+import org.apache.pinot.core.operator.blocks.results.BaseResultsBlock;
+import org.apache.pinot.core.operator.combine.SelectionOrderByCombineOperator;
+import org.apache.pinot.core.query.request.context.QueryContext;
+import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
@@ -43,6 +52,8 @@ import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.data.readers.RecordReader;
 import org.apache.pinot.spi.exception.BadQueryRequestException;
+import org.apache.pinot.spi.exception.QueryErrorCode;
+import org.apache.pinot.spi.query.QueryThreadContext;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
@@ -211,6 +222,91 @@ public class TextScoreQueriesTest extends BaseQueriesTest {
         "SELECT id, TEXT_SCORE(title, 'usb charger') AS s FROM products WHERE TEXT_MATCH(title, 'usb charger') "
             + "ORDER BY s DESC LIMIT 1");
     assertEquals(response.getResultTable().getRows().get(0)[0], 0);
+  }
+
+  @Test
+  public void testProjectTextScoreWinnersAfterServerMerge() {
+    String query = "SELECT title, id, TEXT_SCORE(title, 'usb') AS s FROM products "
+        + "WHERE id < 4 ORDER BY s DESC LIMIT 1";
+    BrokerResponseNative original = getBrokerResponse(query);
+    BrokerResponseNative deferred = getBrokerResponse(query, Map.of("useLateTextScoreProjection", "true"));
+    assertTrue(original.getExceptions().isEmpty(), original.getExceptions().toString());
+    assertTrue(deferred.getExceptions().isEmpty(), deferred.getExceptions().toString());
+    assertEquals(deferred.getResultTable().getDataSchema(), original.getResultTable().getDataSchema());
+    assertEquals(deferred.getResultTable().getRows().size(), 1);
+    assertEquals(deferred.getResultTable().getRows().get(0), original.getResultTable().getRows().get(0));
+    assertEquals(deferred.getResultTable().getRows().get(0)[0], TITLES[2]);
+    // Two segments per server, two server responses. Skip title and id for one losing row per server.
+    assertEquals(original.getNumEntriesScannedPostFilter() - deferred.getNumEntriesScannedPostFilter(), 4L);
+  }
+
+  @Test
+  public void testLateProjectionPreservesTiesOffsetAndEmptyResults() {
+    String sql = "SELECT title, id, TEXT_SCORE(title, 'usb') AS s FROM products ";
+    // Rows are returned in score order (2, 0, 3, 1), but the forward index is read in ascending doc-id order.
+    compareProjection(sql + "WHERE TEXT_MATCH(title, 'usb') ORDER BY s DESC LIMIT 3 OFFSET 2", false);
+    compareProjection(sql + "WHERE TEXT_MATCH(title, 'absent') ORDER BY s DESC LIMIT 3", false);
+    compareProjection("SELECT title FROM products ORDER BY TEXT_SCORE(title, 'usb') DESC LIMIT 9", false);
+  }
+
+  @Test
+  public void testLateProjectionFallbacks() {
+    String sql = "SELECT title, id, TEXT_SCORE(title, 'usb') AS s FROM products WHERE id < 4 ";
+    compareProjection(sql + "ORDER BY s DESC, id LIMIT 2", true);
+    compareProjection(sql + "ORDER BY s ASC LIMIT 2", true);
+    compareProjection(sql.replace("SELECT title", "SELECT upper(title)") + "ORDER BY s DESC LIMIT 2", true);
+  }
+
+  private void compareProjection(String query, boolean expectSameScanCount) {
+    BrokerResponseNative expected = getBrokerResponse(query);
+    BrokerResponseNative actual = getBrokerResponse(query, Map.of("useLateTextScoreProjection", "true"));
+    assertTrue(expected.getExceptions().isEmpty(), expected.getExceptions().toString());
+    assertTrue(actual.getExceptions().isEmpty(), actual.getExceptions().toString());
+    assertEquals(actual.getResultTable().getDataSchema(), expected.getResultTable().getDataSchema());
+    List<Object[]> rows = actual.getResultTable().getRows();
+    assertEquals(rows.size(), expected.getResultTable().getRows().size());
+    for (int i = 0; i < rows.size(); i++) {
+      assertEquals(rows.get(i), expected.getResultTable().getRows().get(i));
+    }
+    if (expectSameScanCount) {
+      assertEquals(actual.getNumEntriesScannedPostFilter(), expected.getNumEntriesScannedPostFilter());
+    }
+  }
+
+  @Test(timeOut = 10_000)
+  public void testCancelQueuedWinnerProjection() {
+    String sql = "SELECT id FROM products WHERE id < 4 ORDER BY TEXT_SCORE(title, 'usb') DESC LIMIT 1";
+    QueryContext context = QueryContextConverterUtils.getQueryContext("SET useLateTextScoreProjection=true; " + sql);
+    context.setMaxExecutionThreads(1);
+    context.setEndTimeMs(System.currentTimeMillis() + 30_000);
+    try (QueryThreadContext thread = QueryThreadContext.openForSseTest()) {
+      // Let the single ranking worker finish, then cancel while the projection worker is still queued.
+      AtomicReference<FutureTask<Void>> queued = new AtomicReference<>();
+      ExecutorService controlled = new ForwardingExecutorService() {
+        private int _submitted;
+
+        @Override
+        protected ExecutorService delegate() {
+          return EXECUTOR_SERVICE;
+        }
+
+        @Override
+        public Future<?> submit(Runnable task) {
+          if (++_submitted == 1) {
+            return super.submit(task);
+          }
+          FutureTask<Void> pending = new FutureTask<>(task, null);
+          queued.set(pending);
+          thread.getExecutionContext().terminate(QueryErrorCode.QUERY_CANCELLATION, "cancel queued projection");
+          return pending;
+        }
+      };
+      SelectionOrderByCombineOperator combine =
+          new SelectionOrderByCombineOperator(List.of(getOperator(sql), getOperator(sql)), context, controlled);
+      BaseResultsBlock result = combine.nextBlock();
+      assertTrue(queued.get().isCancelled());
+      assertEquals(result.getErrorMessages().get(0).getErrCode(), QueryErrorCode.QUERY_CANCELLATION);
+    }
   }
 
   @Test

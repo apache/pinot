@@ -19,6 +19,7 @@
 package org.apache.pinot.core.operator.query;
 
 import com.google.common.base.CaseFormat;
+import com.google.common.base.Preconditions;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -83,6 +84,7 @@ public class SelectionOrderByOperator extends BaseOperator<SelectionResultsBlock
   private final Comparator<Object[]> _comparator;
   private final PriorityQueue<Object[]> _rows;
 
+  private boolean _deferTextScoreProjection;
   private int _numDocsScanned = 0;
   private long _numEntriesScannedPostFilter = 0;
 
@@ -257,13 +259,36 @@ public class SelectionOrderByOperator extends BaseOperator<SelectionResultsBlock
     }
     _numEntriesScannedPostFilter = (long) _numDocsScanned * numColumnsProjected;
 
-    // Copy the rows (shallow copy so that any modification will also be reflected to the priority queue) into a list,
-    // and store the document ids into a bitmap
-    int numRows = _rows.size();
-    List<Object[]> rowList = new ArrayList<>(numRows);
+    if (_deferTextScoreProjection) {
+      // Build the usual schema even for losing or empty segments, without scanning any payload rows.
+      DataSchema schema = projectRows(new ArrayList<>());
+      List<Object[]> rows = getSortedRows();
+      for (Object[] row : rows) {
+        row[1] = new TextScoreProjection.Candidate(this, (int) row[1]);
+      }
+      return new SelectionResultsBlock(schema, rows, _comparator, _queryContext);
+    }
+    DataSchema schema = projectRows(new ArrayList<>(_rows));
+    return new SelectionResultsBlock(schema, getSortedRows(), _comparator, _queryContext);
+  }
+
+  boolean canDeferTextScoreProjection() {
+    return _orderByExpressions.size() == 1 && _expressions.size() > 1
+        && _expressions.subList(1, _expressions.size()).stream()
+            .allMatch(expression -> expression.getType() == ExpressionContext.Type.IDENTIFIER);
+  }
+
+  void deferTextScoreProjection() {
+    _deferTextScoreProjection = true;
+  }
+
+  /// Sort a shallow copy by document ID. Writes to the shared row arrays preserve their original rank order.
+  DataSchema projectRows(List<Object[]> rowList) {
+    int numExpressions = _expressions.size();
+    int numOrderByExpressions = _orderByExpressions.size();
+    int numRows = rowList.size();
     RoaringBitmap docIds = new RoaringBitmap();
-    for (Object[] row : _rows) {
-      rowList.add(row);
+    for (Object[] row : rowList) {
       int docId = (int) row[numOrderByExpressions];
       docIds.add(docId);
     }
@@ -291,7 +316,8 @@ public class SelectionOrderByOperator extends BaseOperator<SelectionResultsBlock
 
       // Fill the non-order-by expression values
       int numNonOrderByExpressions = nonOrderByExpressions.size();
-      blockValSets = new BlockValSet[numNonOrderByExpressions];
+      BlockValSet[] blockValSets = new BlockValSet[numNonOrderByExpressions];
+      ValueBlock valueBlock;
       int rowBaseId = 0;
       while ((valueBlock = transformOperator.nextBlock()) != null) {
         for (int i = 0; i < numNonOrderByExpressions; i++) {
@@ -319,8 +345,16 @@ public class SelectionOrderByOperator extends BaseOperator<SelectionResultsBlock
           }
         }
         _numEntriesScannedPostFilter += (long) numDocsFetched * numColumns;
+        if (_deferTextScoreProjection) {
+          // This fetch runs on a separate worker. Charge only the values it actually projected.
+          QueryScanCostContext scanCost = getScanCostContext();
+          if (scanCost != null) {
+            scanCost.addEntriesScannedPostFilter((long) numDocsFetched * numColumns);
+          }
+        }
         rowBaseId += numDocsFetched;
       }
+      Preconditions.checkState(rowBaseId == numRows, "Expected %s projected rows, got %s", numRows, rowBaseId);
 
       // Create the data schema
       String[] columnNames = new String[numExpressions];
@@ -337,9 +371,7 @@ public class SelectionOrderByOperator extends BaseOperator<SelectionResultsBlock
         columnDataTypes[numOrderByExpressions + i] =
             DataSchema.ColumnDataType.fromDataType(columnContext.getDataType(), columnContext.isSingleValue());
       }
-      DataSchema dataSchema = new DataSchema(columnNames, columnDataTypes);
-
-      return new SelectionResultsBlock(dataSchema, getSortedRows(), _comparator, _queryContext);
+      return new DataSchema(columnNames, columnDataTypes);
     }
   }
 
