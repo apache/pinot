@@ -26,10 +26,12 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.PriorityQueue;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
 import org.apache.pinot.common.datatable.DataTable;
@@ -54,12 +56,15 @@ import org.apache.pinot.core.query.request.ServerQueryRequest;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
 import org.apache.pinot.query.routing.VirtualServerAddress;
+import org.apache.pinot.query.runtime.blocks.ErrorMseBlock;
 import org.apache.pinot.query.runtime.blocks.MseBlock;
 import org.apache.pinot.query.runtime.blocks.SuccessMseBlock;
 import org.apache.pinot.query.runtime.plan.MultiStageQueryStats;
 import org.apache.pinot.query.runtime.plan.OpChainExecutionContext;
 import org.apache.pinot.query.runtime.plan.pipeline.PipelineBreakerOperator;
+import org.apache.pinot.spi.exception.EarlyTerminationException;
 import org.apache.pinot.spi.exception.QueryErrorCode;
+import org.apache.pinot.spi.exception.TerminationException;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
@@ -334,6 +339,127 @@ public class LeafOperatorTest {
     assertTrue(operator.nextBlock().isEos(), "Expected EOS after reading 5 blocks");
 
     operator.close();
+  }
+
+  /// A hybrid table runs one execution per table. When one of them throws, the query must fail instead of returning
+  /// the rows of the other table only.
+  @Test
+  public void shouldGetErrorBlockWhenOneHybridTableExecutionThrows() {
+    MseBlock lastBlock = runHybridTableWithOneFailingExecution(new RuntimeException("boom"));
+
+    assertTrue(lastBlock.isError(), "Expected an error block, got: " + lastBlock);
+    Map<QueryErrorCode, String> errorMessages = ((ErrorMseBlock) lastBlock).getErrorMessages();
+    assertEquals(errorMessages.keySet(), Set.of(QueryErrorCode.INTERNAL));
+    assertTrue(errorMessages.get(QueryErrorCode.INTERNAL).contains("boom"));
+  }
+
+  /// A terminated execution of one table of a hybrid table keeps the error code of the termination.
+  @Test
+  public void shouldKeepTerminationErrorCodeWhenOneHybridTableExecutionIsTerminated() {
+    MseBlock lastBlock = runHybridTableWithOneFailingExecution(
+        new TerminationException(QueryErrorCode.QUERY_CANCELLATION, "cancelled by test"));
+
+    assertTrue(lastBlock.isError(), "Expected an error block, got: " + lastBlock);
+    Map<QueryErrorCode, String> errorMessages = ((ErrorMseBlock) lastBlock).getErrorMessages();
+    assertEquals(errorMessages, Map.of(QueryErrorCode.QUERY_CANCELLATION, "cancelled by test"));
+  }
+
+  /// When one table of a hybrid table fails, the operator cancels the other one instead of waiting for it. Here the
+  /// other execution blocks until it is interrupted, so the query only fails before the timeout if it is cancelled.
+  @Test(timeOut = 10_000)
+  public void shouldCancelTheOtherHybridTableExecutionWhenOneThrows()
+      throws Exception {
+    DataSchema schema = new DataSchema(new String[]{"strCol", "intCol"},
+        new DataSchema.ColumnDataType[]{DataSchema.ColumnDataType.STRING, DataSchema.ColumnDataType.INT});
+    CountDownLatch blockingExecutionStarted = new CountDownLatch(1);
+    CountDownLatch blockingExecutionInterrupted = new CountDownLatch(1);
+    AtomicInteger numCalls = new AtomicInteger();
+    QueryExecutor queryExecutor = mock(QueryExecutor.class);
+    when(queryExecutor.execute(any(), any(), any())).thenAnswer(invocation -> {
+      if (numCalls.getAndIncrement() == 0) {
+        // Throw only once the other execution runs, so the operator must cancel a running execution
+        blockingExecutionStarted.await();
+        throw new RuntimeException("boom");
+      }
+      blockingExecutionStarted.countDown();
+      try {
+        new CountDownLatch(1).await();
+      } catch (InterruptedException e) {
+        blockingExecutionInterrupted.countDown();
+        throw new EarlyTerminationException("Interrupted");
+      }
+      throw new AssertionError("Unreachable");
+    });
+    LeafOperator operator =
+        new LeafOperator(OperatorTestUtil.getTracingContext(), mockQueryRequests(2), schema, queryExecutor,
+            _executorService);
+    _operatorRef.set(operator);
+    try {
+      MseBlock block = operator.nextBlock();
+
+      assertTrue(block.isError(), "Expected an error block, got: " + block);
+      assertEquals(((ErrorMseBlock) block).getErrorMessages().keySet(), Set.of(QueryErrorCode.INTERNAL));
+      assertTrue(blockingExecutionInterrupted.await(5, TimeUnit.SECONDS),
+          "The other execution of the hybrid table was not interrupted");
+    } finally {
+      operator.close();
+    }
+  }
+
+  /// An [Error] (e.g. [StackOverflowError]) thrown by the execution of a single table must fail the query instead of
+  /// ending the stream cleanly with no rows.
+  @Test
+  public void shouldGetErrorBlockWhenExecutionThrowsAnError() {
+    DataSchema schema = new DataSchema(new String[]{"strCol", "intCol"},
+        new DataSchema.ColumnDataType[]{DataSchema.ColumnDataType.STRING, DataSchema.ColumnDataType.INT});
+    QueryExecutor queryExecutor = mock(QueryExecutor.class);
+    when(queryExecutor.execute(any(), any(), any())).thenThrow(new StackOverflowError("deep filter"));
+    LeafOperator operator =
+        new LeafOperator(OperatorTestUtil.getTracingContext(), mockQueryRequests(1), schema, queryExecutor,
+            _executorService);
+    _operatorRef.set(operator);
+    try {
+      MseBlock block = operator.nextBlock();
+
+      assertTrue(block.isError(), "Expected an error block, got: " + block);
+      Map<QueryErrorCode, String> errorMessages = ((ErrorMseBlock) block).getErrorMessages();
+      assertEquals(errorMessages.keySet(), Set.of(QueryErrorCode.INTERNAL));
+      assertTrue(errorMessages.get(QueryErrorCode.INTERNAL).contains("deep filter"));
+    } finally {
+      operator.close();
+    }
+  }
+
+  /// Runs a hybrid table (2 requests) where the first execution throws `failure` and the second one returns a data
+  /// block, and returns the first block that is not a data block.
+  private MseBlock runHybridTableWithOneFailingExecution(RuntimeException failure) {
+    QueryContext queryContext = QueryContextConverterUtils.getQueryContext("SELECT strCol, intCol FROM tbl");
+    DataSchema schema = new DataSchema(new String[]{"strCol", "intCol"},
+        new DataSchema.ColumnDataType[]{DataSchema.ColumnDataType.STRING, DataSchema.ColumnDataType.INT});
+    BaseResultsBlock dataBlock =
+        new SelectionResultsBlock(schema, Arrays.asList(new Object[]{"foo", 1}, new Object[]{"bar", 2}), queryContext);
+    AtomicInteger numCalls = new AtomicInteger();
+    QueryExecutor queryExecutor = mock(QueryExecutor.class);
+    when(queryExecutor.execute(any(), any(), any())).thenAnswer(invocation -> {
+      if (numCalls.getAndIncrement() == 0) {
+        throw failure;
+      }
+      _operatorRef.get().addResultsBlock(dataBlock);
+      return new InstanceResponseBlock(new MetadataResultsBlock());
+    });
+    LeafOperator operator =
+        new LeafOperator(OperatorTestUtil.getTracingContext(), mockQueryRequests(2), schema, queryExecutor,
+            _executorService);
+    _operatorRef.set(operator);
+    try {
+      MseBlock block = operator.nextBlock();
+      while (block.isData()) {
+        block = operator.nextBlock();
+      }
+      return block;
+    } finally {
+      operator.close();
+    }
   }
 
   @Test
