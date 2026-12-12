@@ -23,7 +23,6 @@ import java.io.IOException;
 import java.util.Map;
 import java.util.UUID;
 import org.apache.commons.io.FileUtils;
-import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.standard.StandardAnalyzer;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
@@ -33,7 +32,6 @@ import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.Term;
-import org.apache.lucene.queryparser.classic.QueryParser;
 import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
@@ -152,32 +150,12 @@ public class LuceneTextIndexCountTest {
     }
   }
 
-  /// A configured parser can return a Lucene query subtype that rewrites its term against the searcher.
-  public static final class AliasParser extends QueryParser {
-    public AliasParser(String field, Analyzer analyzer) {
-      super(field, analyzer);
-    }
-
-    @Override
-    protected Query newTermQuery(Term term, float boost) {
-      if (!term.text().equals("alias")) {
-        return super.newTermQuery(term, boost);
-      }
-      return new TermQuery(term) {
-        @Override
-        public Query rewrite(IndexSearcher searcher) {
-          return new TermQuery(new Term(term.field(), "order"));
-        }
-      };
-    }
-  }
-
   @Test
   public void testCustomQueryRewritesSurvivePostingsCache()
       throws IOException {
     File path = new File(TEMP_DIR, "custom-parser");
     FileUtils.forceMkdir(path);
-    var stock = new TextIndexConfigBuilder().withLuceneQueryParserClass(AliasParser.class.getName()).build();
+    var stock = new TextIndexConfigBuilder().withLuceneQueryParserClass(AliasQueryParser.class.getName()).build();
     var accelerated = new TextIndexConfigBuilder(stock).withTermPostingsCacheBytes(131072).build();
     try (var creator = new LuceneTextIndexCreator(COLUMN, path, true, false, null, null, stock)) {
       creator.add("order shipped");
