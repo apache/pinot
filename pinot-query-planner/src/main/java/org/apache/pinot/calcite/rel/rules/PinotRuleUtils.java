@@ -90,19 +90,25 @@ public class PinotRuleUtils {
 
   /// Appends literal arguments to the immediate project, preserving existing column references.
   public static RelNode appendAggregateLiterals(RelNode input, List<RexNode> literals) {
+    return appendAggregateExpressions(input, literals);
+  }
+
+  /// Appends arguments to the immediate project, preserving existing indices and literal arguments. Expressions
+  /// reference fields of that project's input, or fields of the aggregate input when there is no project.
+  public static RelNode appendAggregateExpressions(RelNode input, List<RexNode> expressions) {
     RelNode rel = unboxRel(input);
     if (rel instanceof Project) {
       Project project = (Project) rel;
       List<RexNode> projects = new ArrayList<>(project.getProjects());
-      projects.addAll(literals);
+      projects.addAll(expressions);
       return LogicalProject.create(project.getInput(), project.getHints(), projects, (List<String>) null, Set.of());
     }
     RexBuilder rexBuilder = input.getCluster().getRexBuilder();
-    List<RexNode> projects = new ArrayList<>(input.getRowType().getFieldCount() + literals.size());
+    List<RexNode> projects = new ArrayList<>(input.getRowType().getFieldCount() + expressions.size());
     for (int i = 0; i < input.getRowType().getFieldCount(); i++) {
       projects.add(rexBuilder.makeInputRef(input, i));
     }
-    projects.addAll(literals);
+    projects.addAll(expressions);
     return LogicalProject.create(input, List.of(), projects, (List<String>) null, Set.of());
   }
 

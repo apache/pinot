@@ -31,6 +31,7 @@ import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Function;
 import javax.annotation.Nullable;
 import org.apache.commons.lang3.tuple.Pair;
+import org.apache.pinot.common.function.FunctionRegistry;
 import org.apache.pinot.common.request.Expression;
 import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.request.context.FilterContext;
@@ -42,11 +43,13 @@ import org.apache.pinot.core.operator.docidsets.AndRestrictionPushdown;
 import org.apache.pinot.core.plan.maker.InstancePlanMakerImplV2;
 import org.apache.pinot.core.query.aggregation.function.AggregationFunction;
 import org.apache.pinot.core.query.aggregation.function.AggregationFunctionFactory;
+import org.apache.pinot.core.query.aggregation.function.DistinctCountAggregationFunction;
 import org.apache.pinot.core.util.GroupByUtils;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.index.reader.QueryScopedCache;
 import org.apache.pinot.spi.config.table.FieldConfig;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.CommonConstants.Server;
@@ -105,6 +108,7 @@ public class QueryContext implements QueryScopedCache {
 
   // Pre-calculate the aggregation functions and columns for the query so that it can be shared across all the segments
   private AggregationFunction[] _aggregationFunctions;
+  private List<FingerprintedDistinctCount> _fingerprintedDistinctCounts = List.of();
   private List<Pair<AggregationFunction, FilterContext>> _filteredAggregationFunctions;
   private Map<Pair<FunctionContext, FilterContext>, Integer> _filteredAggregationsIndexMap;
   // Logical aggregation slots are fixed before expression rewrites to preserve the broker/server result layout.
@@ -505,6 +509,7 @@ public class QueryContext implements QueryScopedCache {
         // FILTER-only changes can mutate keys even when no aggregation function is recompiled.
         _filteredAggregationsIndexMap.clear();
       }
+      List<FingerprintedDistinctCount> fingerprints = null;
       for (int i = 0; i < numAggregations; i++) {
         Pair<FunctionContext, FilterContext> context = _aggregationFunctionContexts.get(i);
         if (initialPreparation || changedFunctions.contains(context.getLeft())) {
@@ -519,7 +524,17 @@ public class QueryContext implements QueryScopedCache {
           _aggregationFunctions[i] = function;
         }
         _filteredAggregationsIndexMap.put(context, i);
+        if (_aggregationFunctions[i].getClass() == DistinctCountAggregationFunction.class) {
+          FingerprintedDistinctCount fingerprint = FingerprintedDistinctCount.from(i, context.getLeft());
+          if (fingerprint != null) {
+            if (fingerprints == null) {
+              fingerprints = new ArrayList<>();
+            }
+            fingerprints.add(fingerprint);
+          }
+        }
       }
+      _fingerprintedDistinctCounts = fingerprints == null ? List.of() : List.copyOf(fingerprints);
     }
     Builder.extractColumns(this);
     if (_groupByExpressions != null) {
@@ -550,6 +565,37 @@ public class QueryContext implements QueryScopedCache {
   @Nullable
   public AggregationFunction[] getAggregationFunctions() {
     return _aggregationFunctions;
+  }
+
+  /// A DISTINCTCOUNT over a canonical XXH3-128 scalar projection that can consume a physical column's dictionary.
+  public record FingerprintedDistinctCount(int index, ExpressionContext column, DataType type) {
+    @Nullable
+    static FingerprintedDistinctCount from(int index, FunctionContext distinctCount) {
+      ExpressionContext bytes = unaryTransformInput(distinctCount.getArguments().get(0), "xxh3128");
+      if (bytes == null) {
+        return null;
+      }
+      ExpressionContext string = unaryTransformInput(bytes, "toutf8");
+      ExpressionContext column = string == null ? bytes : string;
+      return column.getType() == ExpressionContext.Type.IDENTIFIER
+          ? new FingerprintedDistinctCount(index, column, string == null ? DataType.BYTES : DataType.STRING)
+          : null;
+    }
+
+    @Nullable
+    private static ExpressionContext unaryTransformInput(ExpressionContext expression, String name) {
+      FunctionContext function = expression.getFunction();
+      if (function != null && function.getType() == FunctionContext.Type.TRANSFORM
+          && function.getArguments().size() == 1
+          && FunctionRegistry.canonicalize(function.getFunctionName()).equals(name)) {
+        return function.getArguments().get(0);
+      }
+      return null;
+    }
+  }
+
+  public List<FingerprintedDistinctCount> getFingerprintedDistinctCounts() {
+    return _fingerprintedDistinctCounts;
   }
 
   /// Returns the filtered aggregation functions for a query, or `null` if the query does not have any

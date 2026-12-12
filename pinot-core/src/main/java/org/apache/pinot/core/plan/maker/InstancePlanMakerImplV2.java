@@ -58,11 +58,14 @@ import org.apache.pinot.core.plan.SelectionPlanNode;
 import org.apache.pinot.core.plan.StreamingInstanceResponsePlanNode;
 import org.apache.pinot.core.plan.StreamingSelectionPlanNode;
 import org.apache.pinot.core.query.aggregation.function.AggregationFunction;
+import org.apache.pinot.core.query.aggregation.function.DictionaryXXH128DistinctCountAggregationFunction;
+import org.apache.pinot.core.query.aggregation.function.DistinctCountAggregationFunction;
 import org.apache.pinot.core.query.executor.ResultsBlockStreamer;
 import org.apache.pinot.core.query.optimizer.QueryOptimizer;
 import org.apache.pinot.core.query.prefetch.FetchPlanner;
 import org.apache.pinot.core.query.prefetch.FetchPlannerRegistry;
 import org.apache.pinot.core.query.request.context.QueryContext;
+import org.apache.pinot.core.query.request.context.QueryContext.FingerprintedDistinctCount;
 import org.apache.pinot.core.query.request.context.utils.QueryContextUtils;
 import org.apache.pinot.segment.spi.FetchContext;
 import org.apache.pinot.segment.spi.IndexSegment;
@@ -506,20 +509,52 @@ public class InstancePlanMakerImplV2 implements PlanMaker {
   @Override
   public PlanNode makeSegmentPlanNode(SegmentContext segmentContext, QueryContext queryContext) {
     if (QueryContextUtils.isAggregationQuery(queryContext)) {
-      List<ExpressionContext> groupByExpressions = queryContext.getGroupByExpressions();
-      if (groupByExpressions != null) {
-        // Group-by query
-        return new GroupByPlanNode(segmentContext, queryContext);
-      } else {
-        // Aggregation query
-        return new AggregationPlanNode(segmentContext, queryContext);
+      if (queryContext.getFingerprintedDistinctCounts().isEmpty()) {
+        return makeAggregationPlanNode(segmentContext, queryContext, queryContext.getAggregationFunctions());
       }
+      // Resolve physical encodings when the plan runs, after any prefetched segment buffers have been acquired.
+      return () -> makeAggregationPlanNode(segmentContext, queryContext,
+          specializeAggregations(segmentContext.getIndexSegment(), queryContext)).run();
     } else if (QueryContextUtils.isSelectionQuery(queryContext)) {
       return new SelectionPlanNode(segmentContext, queryContext);
     } else {
       assert QueryContextUtils.isDistinctQuery(queryContext);
       return new DistinctPlanNode(segmentContext, queryContext);
     }
+  }
+
+  private static PlanNode makeAggregationPlanNode(SegmentContext segmentContext, QueryContext queryContext,
+      AggregationFunction[] functions) {
+    return queryContext.getGroupByExpressions() != null
+        ? new GroupByPlanNode(segmentContext, queryContext, functions)
+        : new AggregationPlanNode(segmentContext, queryContext, functions);
+  }
+
+  /// Fuses a fingerprint into the segment's distinct count only when it can collect dictionary IDs.
+  /// The scalar implementation and the dictionary implementation both return sets of canonical 16-byte values.
+  @VisibleForTesting
+  static AggregationFunction[] specializeAggregations(IndexSegment segment, QueryContext queryContext) {
+    AggregationFunction[] functions = queryContext.getAggregationFunctions();
+    assert functions != null;
+    AggregationFunction[] replacements = null;
+    for (FingerprintedDistinctCount candidate : queryContext.getFingerprintedDistinctCounts()) {
+      DataSource source = segment.getDataSourceNullable(candidate.column().getIdentifier());
+      if (source == null || !source.getDataSourceMetadata().isSingleValue()
+          || source.getDataSourceMetadata().getDataType() != candidate.type()) {
+        continue;
+      }
+      ForwardIndexReader<?> forward = source.getForwardIndex();
+      if (forward == null || !forward.isDictionaryEncoded() || source.getDictionary() == null) {
+        continue;
+      }
+      if (replacements == null) {
+        replacements = functions.clone();
+      }
+      int index = candidate.index();
+      replacements[index] = new DictionaryXXH128DistinctCountAggregationFunction(candidate.column(),
+          (DistinctCountAggregationFunction) functions[index]);
+    }
+    return replacements == null ? functions : replacements;
   }
 
   @Override

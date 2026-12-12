@@ -27,6 +27,10 @@ import java.util.UUID;
 import org.apache.pinot.common.request.Expression;
 import org.apache.pinot.common.request.PinotQuery;
 import org.apache.pinot.common.request.context.RequestContextUtils;
+import org.apache.pinot.core.plan.AggregationPlanNode;
+import org.apache.pinot.core.plan.GroupByPlanNode;
+import org.apache.pinot.core.query.aggregation.function.AggregationFunction;
+import org.apache.pinot.core.query.aggregation.function.DictionaryXXH128DistinctCountAggregationFunction;
 import org.apache.pinot.core.query.executor.ResultsBlockStreamer;
 import org.apache.pinot.core.query.optimizer.QueryOptimizer;
 import org.apache.pinot.core.query.request.context.QueryContext;
@@ -64,6 +68,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 
@@ -82,6 +87,58 @@ public class InstancePlanMakerImplV2Test {
       queryOptions.put(QueryOptionKey.MAX_EXECUTION_THREADS, maxExecutionThreadsOption);
     }
     return queryContext;
+  }
+
+  @Test
+  public void testXxh128PhysicalAggregationsAreSegmentLocal() {
+    QueryContext query = QueryContextConverterUtils.getQueryContext("SELECT k, "
+        + "distinctCount(xxh3_128(toUtf8(s))) FILTER (WHERE k > 0) AS a, "
+        + "distinctCount(xxh3_128(b)) AS c, count(*) AS n FROM t GROUP BY k");
+    IndexSegment segment = mock(IndexSegment.class);
+    DataSource source = mock(DataSource.class);
+    when(segment.getDataSourceNullable("s")).thenReturn(source);
+    DataSourceMetadata metadata = mock(DataSourceMetadata.class);
+    when(source.getDataSourceMetadata()).thenReturn(metadata);
+    when(metadata.isSingleValue()).thenReturn(true);
+    when(metadata.getDataType()).thenReturn(DataType.STRING);
+    when(source.getDictionary()).thenReturn(mock(Dictionary.class));
+    ForwardIndexReader<?> forward = mock(ForwardIndexReader.class);
+    doReturn(forward).when(source).getForwardIndex();
+
+    AggregationFunction<?, ?>[] logical = query.getAggregationFunctions();
+    // A supplemental dictionary alongside a RAW forward index, or a missing column, keeps the scalar.
+    assertSame(InstancePlanMakerImplV2.specializeAggregations(segment, query), logical);
+    when(forward.isDictionaryEncoded()).thenReturn(true);
+    AggregationFunction<?, ?>[] specialized = InstancePlanMakerImplV2.specializeAggregations(segment, query);
+    assertTrue(specialized[0] instanceof DictionaryXXH128DistinctCountAggregationFunction);
+    assertEquals(specialized[0].getResultColumnName(), logical[0].getResultColumnName());
+    assertEquals(specialized[0].getInputExpressions().get(0).getIdentifier(), "s");
+    assertSame(specialized[1], logical[1]);
+    assertSame(specialized[2], logical[2]);
+    assertSame(query.getAggregationFunctions(), logical);
+    assertSame(query.getFilteredAggregationFunctions().get(0).getLeft(), logical[0]);
+    assertFalse(logical[0] instanceof DictionaryXXH128DistinctCountAggregationFunction);
+
+    when(metadata.getDataType()).thenReturn(DataType.JSON);
+    assertSame(InstancePlanMakerImplV2.specializeAggregations(segment, query), logical);
+    when(metadata.getDataType()).thenReturn(DataType.STRING);
+    when(metadata.isSingleValue()).thenReturn(false);
+    assertSame(InstancePlanMakerImplV2.specializeAggregations(segment, query), logical);
+    when(metadata.isSingleValue()).thenReturn(true);
+    doReturn(null).when(source).getForwardIndex();
+    assertSame(InstancePlanMakerImplV2.specializeAggregations(segment, query), logical);
+  }
+
+  @Test
+  public void testOrdinaryAggregatesKeepTheirPlanNodes() {
+    InstancePlanMakerImplV2 planner = new InstancePlanMakerImplV2();
+    SegmentContext segment = new SegmentContext(mock(IndexSegment.class));
+    QueryContext single = QueryContextConverterUtils.getQueryContext("SELECT distinctCount(s), sum(n) FROM t");
+    assertTrue(single.getFingerprintedDistinctCounts().isEmpty());
+    assertTrue(planner.makeSegmentPlanNode(segment, single) instanceof AggregationPlanNode);
+    QueryContext grouped = QueryContextConverterUtils.getQueryContext("SELECT k, count(*) FROM t GROUP BY k");
+    assertTrue(grouped.getFingerprintedDistinctCounts().isEmpty());
+    assertTrue(planner.makeStreamingSegmentPlanNode(segment, grouped) instanceof GroupByPlanNode);
   }
 
   @Test
