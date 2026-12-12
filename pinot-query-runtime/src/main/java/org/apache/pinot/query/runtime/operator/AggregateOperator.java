@@ -174,7 +174,14 @@ public class AggregateOperator extends MultiStageOperator {
     return minGroupTrimSize != null ? minGroupTrimSize : Server.DEFAULT_MSE_MIN_GROUP_TRIM_SIZE;
   }
 
-  private static boolean getErrorOnNumGroupsLimit(PlanNode.NodeHint nodeHint, Map<String, String> opChainMetadata) {
+  /// The error message when an operator reaches `numGroupsLimit` and `errorOnNumGroupsLimit` is set.
+  static String numGroupsLimitReachedMessage(String operatorId) {
+    return "NUM_GROUPS_LIMIT has been reached at: " + operatorId;
+  }
+
+  /// Resolves `errorOnNumGroupsLimit` for an aggregate: its `error_on_num_groups_limit` hint wins, else the query
+  /// option. [LeafOperator] uses it too, for the aggregate that the leaf runs in the single-stage engine.
+  static boolean getErrorOnNumGroupsLimit(PlanNode.NodeHint nodeHint, Map<String, String> opChainMetadata) {
     String option = getOption(nodeHint, PinotHintOptions.AggregateOptions.ERROR_ON_NUM_GROUPS_LIMIT);
     return option != null ? Boolean.parseBoolean(option) : QueryOptionsUtils.getErrorOnNumGroupsLimit(opChainMetadata);
   }
@@ -279,7 +286,7 @@ public class AggregateOperator extends MultiStageOperator {
         if (_groupByExecutor.isNumGroupsLimitReached()) {
           if (_errorOnNumGroupsLimit) {
             throw QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED.asException(
-                "NUM_GROUPS_LIMIT has been reached at: " + _operatorId);
+                numGroupsLimitReachedMessage(_operatorId));
           } else {
             _statMap.merge(StatKey.NUM_GROUPS_LIMIT_REACHED, true);
             _input.earlyTerminate();
