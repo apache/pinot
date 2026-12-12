@@ -76,6 +76,12 @@ public class QueryMonitorConfig {
   // whether to also apply the OOM pause before killing at panic level
   private final boolean _oomPanicPreQueryKillPauseEnabled;
 
+  static final String POST_KILL_RECLAIM_INTERVAL_MS = "oom.post.kill.reclaim.interval.ms";
+  static final String POST_KILL_RECLAIM_MIN_ALLOCATED_BYTES = "oom.post.kill.reclaim.min.allocated.bytes";
+  private static final long DEFAULT_RECLAIM_MIN_ALLOCATED_BYTES = 1L << 30;
+  private final long _postKillReclaimIntervalMs;
+  private final long _postKillReclaimMinAllocatedBytes;
+
   private final int _workloadSleepTimeMs;
 
   private final boolean _workloadCostEnforcementEnabled;
@@ -135,6 +141,13 @@ public class QueryMonitorConfig {
     _oomPanicPreQueryKillPauseEnabled = config.getProperty(Accounting.Keys.OOM_PANIC_ALLOW_PRE_QUERY_KILL_PAUSE,
         Accounting.DEFAULT_OOM_PANIC_PRE_QUERY_KILL_PAUSE_ENABLED);
 
+    _postKillReclaimIntervalMs = config.getProperty(POST_KILL_RECLAIM_INTERVAL_MS, 0L);
+    _postKillReclaimMinAllocatedBytes =
+        config.getProperty(POST_KILL_RECLAIM_MIN_ALLOCATED_BYTES, DEFAULT_RECLAIM_MIN_ALLOCATED_BYTES);
+
+    if (_postKillReclaimIntervalMs > 0) {
+      logPostKillReclaimConfig();
+    }
     _workloadSleepTimeMs =
         config.getProperty(Accounting.Keys.WORKLOAD_SLEEP_TIME_MS, Accounting.DEFAULT_WORKLOAD_SLEEP_TIME_MS);
 
@@ -263,6 +276,19 @@ public class QueryMonitorConfig {
           str != null ? Boolean.parseBoolean(str) : Accounting.DEFAULT_OOM_PANIC_PRE_QUERY_KILL_PAUSE_ENABLED;
     } else {
       _oomPanicPreQueryKillPauseEnabled = oldConfig._oomPanicPreQueryKillPauseEnabled;
+    }
+
+    _postKillReclaimIntervalMs = changedConfigs.contains(POST_KILL_RECLAIM_INTERVAL_MS)
+        ? parseLongOrDefault(clusterConfigs.get(POST_KILL_RECLAIM_INTERVAL_MS), POST_KILL_RECLAIM_INTERVAL_MS, 0L)
+        : oldConfig._postKillReclaimIntervalMs;
+    _postKillReclaimMinAllocatedBytes = changedConfigs.contains(POST_KILL_RECLAIM_MIN_ALLOCATED_BYTES)
+        ? parseLongOrDefault(clusterConfigs.get(POST_KILL_RECLAIM_MIN_ALLOCATED_BYTES),
+            POST_KILL_RECLAIM_MIN_ALLOCATED_BYTES, DEFAULT_RECLAIM_MIN_ALLOCATED_BYTES)
+        : oldConfig._postKillReclaimMinAllocatedBytes;
+
+    if (changedConfigs.contains(POST_KILL_RECLAIM_INTERVAL_MS)
+        || changedConfigs.contains(POST_KILL_RECLAIM_MIN_ALLOCATED_BYTES)) {
+      logPostKillReclaimConfig();
     }
 
     if (changedConfigs.contains(Accounting.Keys.WORKLOAD_SLEEP_TIME_MS)) {
@@ -417,6 +443,19 @@ public class QueryMonitorConfig {
 
   public boolean isOomPanicPreQueryKillPauseEnabled() {
     return _oomPanicPreQueryKillPauseEnabled;
+  }
+
+  private void logPostKillReclaimConfig() {
+    LOGGER.info("Post-kill heap reclamation interval: {} ms; minimum query allocation: {} bytes",
+        _postKillReclaimIntervalMs, _postKillReclaimMinAllocatedBytes);
+  }
+
+  long getPostKillReclaimIntervalMs() {
+    return _postKillReclaimIntervalMs;
+  }
+
+  long getPostKillReclaimMinAllocatedBytes() {
+    return _postKillReclaimMinAllocatedBytes;
   }
 
   public int getWorkloadSleepTimeMs() {
