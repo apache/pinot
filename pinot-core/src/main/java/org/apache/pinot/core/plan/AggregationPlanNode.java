@@ -33,6 +33,7 @@ import org.apache.pinot.core.operator.query.EmptyAggregationOperator;
 import org.apache.pinot.core.operator.query.FastFilteredCountOperator;
 import org.apache.pinot.core.operator.query.FilteredAggregationOperator;
 import org.apache.pinot.core.operator.query.NonScanBasedAggregationOperator;
+import org.apache.pinot.core.operator.query.SharedFilteredAggregationOperator;
 import org.apache.pinot.core.operator.transform.function.ItemTransformFunction;
 import org.apache.pinot.core.query.aggregation.function.AggregationFunction;
 import org.apache.pinot.core.query.aggregation.function.AggregationFunctionUtils;
@@ -136,7 +137,12 @@ public class AggregationPlanNode implements PlanNode {
   }
 
   /// Build the operator to be used for filtered aggregations
-  private FilteredAggregationOperator buildFilteredAggOperator() {
+  private Operator<AggregationResultsBlock> buildFilteredAggOperator() {
+    SharedFilteredAggregationOperator shared =
+        SharedFilteredAggregationOperator.tryCreate(_segmentContext, _queryContext);
+    if (shared != null) {
+      return shared;
+    }
     return new FilteredAggregationOperator(_queryContext,
         AggregationFunctionUtils.buildFilteredAggregationInfos(_segmentContext, _queryContext),
         _indexSegment.getSegmentMetadata().getTotalDocs());
