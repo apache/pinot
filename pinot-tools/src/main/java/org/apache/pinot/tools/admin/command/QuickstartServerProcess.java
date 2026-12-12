@@ -238,6 +238,7 @@ final class QuickstartServerProcess {
         }
       }
     } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
       _process.destroyForcibly();
       try {
         _process.waitFor(FORCED_SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS);

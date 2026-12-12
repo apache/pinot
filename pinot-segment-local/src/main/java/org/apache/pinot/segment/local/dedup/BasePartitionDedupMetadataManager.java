@@ -403,6 +403,7 @@ public abstract class BasePartitionDedupMetadataManager implements PartitionDedu
       try {
         wait();
       } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
         throw new RuntimeException(
             String.format("Interrupted while waiting for %d pending operations to finish", _numPendingOperations), e);
       }

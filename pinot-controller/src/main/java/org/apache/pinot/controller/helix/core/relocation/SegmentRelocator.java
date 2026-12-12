@@ -126,6 +126,7 @@ public class SegmentRelocator extends ControllerPeriodicTask<Void> {
             rebalanceWaitingTable(this::rebalanceTable);
           }
         } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
           LOGGER.warn("Got interrupted while rebalancing tables sequentially", e);
         }
       });

@@ -165,6 +165,7 @@ public class RealtimeLuceneTextIndex implements MutableTextIndex {
     try {
       return searchFuture.get();
     } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
       docIDCollector.markShouldCancel();
       throw new RuntimeException("TEXT_MATCH query interrupted while querying the consuming segment " + _segmentName
           + " for column " + _column + " with search query: " + actualQuery, e);
@@ -207,6 +208,7 @@ public class RealtimeLuceneTextIndex implements MutableTextIndex {
     try {
       return searchFuture.get();
     } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
       docIDCollector.markShouldCancel();
       throw new RuntimeException("TEXT_MATCH query interrupted while querying the consuming segment " + _segmentName
           + " for column " + _column + " with search query: " + searchQuery, e);
@@ -303,6 +305,7 @@ public class RealtimeLuceneTextIndex implements MutableTextIndex {
   private <T> T runOnSearcherPool(Callable<T> task, String action, String searchQuery, @Nullable Runnable onInterrupt) {
     Future<T> searchFuture = SEARCHER_POOL.getExecutorService().submit(task);
     try {
+      Thread.currentThread().interrupt();
       return searchFuture.get();
     } catch (InterruptedException e) {
       searchFuture.cancel(false);

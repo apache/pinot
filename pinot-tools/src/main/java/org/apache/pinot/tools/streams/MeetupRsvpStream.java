@@ -78,6 +78,7 @@ public class MeetupRsvpStream {
               try {
                 Thread.sleep(delay);
               } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
                 LOGGER.warn("Interrupted from sleep but will continue", ex);
               }
             })

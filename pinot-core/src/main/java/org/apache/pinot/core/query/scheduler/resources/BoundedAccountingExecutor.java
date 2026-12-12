@@ -71,6 +71,7 @@ public class BoundedAccountingExecutor extends QueryExecutorService {
     try {
       _semaphore.acquire(permits);
     } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
       LOGGER.error("Thread interrupted while waiting for semaphore", e);
       throw new RuntimeException(e);
     }

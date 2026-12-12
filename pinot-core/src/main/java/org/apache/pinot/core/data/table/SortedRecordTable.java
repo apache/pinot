@@ -118,6 +118,9 @@ public class SortedRecordTable extends BaseTable {
             future.get();
           }
         } catch (InterruptedException | ExecutionException e) {
+          if (e instanceof InterruptedException) {
+              Thread.currentThread().interrupt();
+          }
           // Cancel all running tasks
           for (Future<Void> future : futures) {
             future.cancel(true);

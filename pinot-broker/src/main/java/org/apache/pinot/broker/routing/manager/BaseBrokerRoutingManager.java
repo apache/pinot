@@ -1546,6 +1546,7 @@ public abstract class BaseBrokerRoutingManager
     try {
       _executorService.awaitTermination(10L, TimeUnit.SECONDS);
     } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
       LOGGER.warn("Interrupted while waiting termination for the BrokerRoutingManager executor service", e);
     }
   }

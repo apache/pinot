@@ -102,6 +102,7 @@ public class SecondaryWorkloadQueue {
           try {
             _queryReaderCondition.await(_wakeUpTimeMs, TimeUnit.MILLISECONDS);
           } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             return null;
           }
         }

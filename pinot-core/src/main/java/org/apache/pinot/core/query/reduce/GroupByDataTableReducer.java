@@ -398,6 +398,7 @@ public class GroupByDataTableReducer implements DataTableReducer {
         Utils.rethrowException(t);
       }
     } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
       throw new EarlyTerminationException("Interrupted while reducing group-by results");
     } finally {
       for (Future future : futures) {

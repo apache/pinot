@@ -425,6 +425,7 @@ public class StatelessRealtimeSegmentWriter implements Closeable {
         }
       }
     } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
       throw new RuntimeException("Interrupted while waiting for segment build semaphore", e);
     }
     try {

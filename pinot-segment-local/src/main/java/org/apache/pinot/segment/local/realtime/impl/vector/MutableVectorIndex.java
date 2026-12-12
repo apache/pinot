@@ -346,6 +346,7 @@ public class MutableVectorIndex
     try {
       return searchFuture.get();
     } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
       searchFuture.cancel(false);
       throw new RuntimeException("VECTOR_SIMILARITY query interrupted for segment " + _segmentName
           + " column " + _vectorColumn, e);
@@ -499,6 +500,7 @@ public class MutableVectorIndex
         try {
           _refreshMonitor.wait(remainingMs);
         } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
           // Not re-arming the interrupt flag: the cause is preserved on the IOException, and this runs on a pooled
           // Lucene searcher thread the pool deliberately keeps un-interrupted (see submitSearch).
           throw new IOException(describe("Interrupted while waiting for the vector searcher to reopen"), e);

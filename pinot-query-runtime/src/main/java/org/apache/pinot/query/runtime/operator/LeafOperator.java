@@ -201,6 +201,7 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
       resultsBlock =
           _blockingQueue.poll(_context.getPassiveDeadlineMs() - System.currentTimeMillis(), TimeUnit.MILLISECONDS);
     } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
       terminateAndClearResultsBlocks();
       return replaceWithTerminateExceptionIfAvailable(CANCELLED_BLOCK);
     }
@@ -562,6 +563,7 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
           setErrorBlock(TIMEOUT_BLOCK);
         }
       } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
         setErrorBlock(CANCELLED_BLOCK);
       } finally {
         for (Future<?> future : futures) {
@@ -596,6 +598,7 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
         try {
           addResultsBlock(resultsBlock);
         } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
           setErrorBlock(CANCELLED_BLOCK);
         } catch (TimeoutException e) {
           setErrorBlock(TIMEOUT_BLOCK);

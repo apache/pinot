@@ -108,6 +108,7 @@ public abstract class PriorityScheduler extends QueryScheduler {
           try {
             _runningQueriesSemaphore.acquire();
           } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             if (!_isRunning) {
               LOGGER.info("Shutting down scheduler");
             } else {

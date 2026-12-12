@@ -141,6 +141,7 @@ public class RealtimeLuceneIndexRefreshManager {
         LOGGER.warn("Realtime Lucene index refresh pool did not terminate in 45 seconds.");
       }
     } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
       LOGGER.warn("Interrupted while waiting for realtime Lucene index refresh to shutdown.");
     }
     return terminated;

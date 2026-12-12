@@ -112,6 +112,7 @@ public class MultiLevelPriorityQueue implements SchedulerPriorityQueue {
           try {
             _queryReaderCondition.await(_wakeUpTimeMicros, TimeUnit.MICROSECONDS);
           } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             return null;
           }
         }

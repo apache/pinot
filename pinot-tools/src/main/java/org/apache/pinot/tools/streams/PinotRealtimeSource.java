@@ -85,6 +85,7 @@ public class PinotRealtimeSource implements AutoCloseable {
           try {
             Thread.sleep(DEFAULT_EMPTY_SOURCE_SLEEP_MS);
           } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
             LOGGER.warn("Interrupted from sleep, will check shutdown flag later", ex);
           }
         } else {
