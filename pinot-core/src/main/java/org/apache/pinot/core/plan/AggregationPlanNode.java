@@ -75,16 +75,23 @@ public class AggregationPlanNode implements PlanNode {
   private final IndexSegment _indexSegment;
   private final SegmentContext _segmentContext;
   private final QueryContext _queryContext;
+  private final AggregationFunction[] _aggregationFunctions;
 
   public AggregationPlanNode(SegmentContext segmentContext, QueryContext queryContext) {
+    this(segmentContext, queryContext, queryContext.getAggregationFunctions());
+  }
+
+  public AggregationPlanNode(SegmentContext segmentContext, QueryContext queryContext,
+      AggregationFunction[] aggregationFunctions) {
     _indexSegment = segmentContext.getIndexSegment();
     _segmentContext = segmentContext;
     _queryContext = queryContext;
+    _aggregationFunctions = aggregationFunctions;
   }
 
   @Override
   public Operator<AggregationResultsBlock> run() {
-    assert _queryContext.getAggregationFunctions() != null;
+    assert _aggregationFunctions != null;
 
     if (_queryContext.getLimit() == 0) {
       return new EmptyAggregationOperator(_queryContext, _indexSegment.getSegmentMetadata().getTotalDocs());
@@ -107,7 +114,7 @@ public class AggregationPlanNode implements PlanNode {
   /// @throws IllegalArgumentException if `TEXT_SCORE_STATS` is mixed with other aggregation functions
   @Nullable
   private Operator<AggregationResultsBlock> buildTextScoreStatsOperator() {
-    AggregationFunction[] aggregationFunctions = _queryContext.getAggregationFunctions();
+    AggregationFunction[] aggregationFunctions = _aggregationFunctions;
     assert aggregationFunctions != null;
     int numTextScoreStats = 0;
     for (AggregationFunction<?, ?> aggregationFunction : aggregationFunctions) {
@@ -130,14 +137,14 @@ public class AggregationPlanNode implements PlanNode {
     for (int i = 0; i < aggregationFunctions.length; i++) {
       dataSources[i] = getDataSourceForAggregationFunction(aggregationFunctions[i]);
     }
-    return new NonScanBasedAggregationOperator(_queryContext, dataSources,
+    return new NonScanBasedAggregationOperator(_queryContext, aggregationFunctions, dataSources,
         _indexSegment.getSegmentMetadata().getTotalDocs());
   }
 
   /// Build the operator to be used for filtered aggregations
   private FilteredAggregationOperator buildFilteredAggOperator() {
-    return new FilteredAggregationOperator(_queryContext,
-        AggregationFunctionUtils.buildFilteredAggregationInfos(_segmentContext, _queryContext),
+    return new FilteredAggregationOperator(_queryContext, _aggregationFunctions,
+        AggregationFunctionUtils.buildFilteredAggregationInfos(_segmentContext, _queryContext, _aggregationFunctions),
         _indexSegment.getSegmentMetadata().getTotalDocs());
   }
 
@@ -145,7 +152,7 @@ public class AggregationPlanNode implements PlanNode {
   /// if the query has no filtered aggregates at all. If a query has mixed aggregates, filtered
   /// aggregates code will be invoked
   public Operator<AggregationResultsBlock> buildNonFilteredAggOperator() {
-    AggregationFunction[] aggregationFunctions = _queryContext.getAggregationFunctions();
+    AggregationFunction[] aggregationFunctions = _aggregationFunctions;
     assert aggregationFunctions != null;
 
     int numTotalDocs = _indexSegment.getSegmentMetadata().getTotalDocs();
@@ -181,7 +188,8 @@ public class AggregationPlanNode implements PlanNode {
 
         if (numResolved == aggregationFunctions.length) {
           // Priority 2: all functions can be resolved from dictionary/metadata -> fully non-scan based execution
-          return new NonScanBasedAggregationOperator(_queryContext, dataSources, numTotalDocs);
+          return new NonScanBasedAggregationOperator(_queryContext, aggregationFunctions, dataSources,
+              numTotalDocs);
         }
         if (numResolved > 0) {
           // Some functions are resolved from dictionary/metadata; the rest are scanned by the AggregationOperator.

@@ -890,6 +890,12 @@ public class QueryEnvironment {
       return CommonConstants.Broker.DEFAULT_USE_APPROXIMATE_FUNCTION;
     }
 
+    /// Whether distinct counts on single-value STRING and BYTES columns use 128-bit fingerprints.
+    @Value.Default
+    default boolean useXXH128ForDistinctCount() {
+      return false;
+    }
+
     /// Parameters appended to the rewritten calls, empty for the aggregation function defaults.
     /// See [CommonConstants.Broker#APPROXIMATE_FUNCTION_DISTINCT_COUNT_PARAMS].
     @Value.Default

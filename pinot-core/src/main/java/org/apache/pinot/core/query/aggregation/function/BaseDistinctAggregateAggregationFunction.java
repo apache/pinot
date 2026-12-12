@@ -98,9 +98,9 @@ public abstract class BaseDistinctAggregateAggregationFunction<T extends Compara
     if (result == null) {
       return null;
     }
-    if (result instanceof DictIdsWrapper) {
+    if (result instanceof DictIdsWrapper dictIds) {
       // For dictionary-encoded expression, convert dictionary ids to values
-      return convertToValueSet((DictIdsWrapper) result);
+      return convertToValueSet(dictIds._dictionary, dictIds._dictIdBitmap);
     } else {
       // For non-dictionary-encoded expression, directly return the value set
       return (Set) result;
@@ -114,9 +114,9 @@ public abstract class BaseDistinctAggregateAggregationFunction<T extends Compara
     if (result == null) {
       return null;
     }
-    if (result instanceof DictIdsWrapper) {
+    if (result instanceof DictIdsWrapper dictIds) {
       // For dictionary-encoded expression, convert dictionary ids to values
-      return convertToValueSet((DictIdsWrapper) result);
+      return convertToValueSet(dictIds._dictionary, dictIds._dictIdBitmap);
     } else {
       // For non-dictionary-encoded expression, directly return the value set
       return (Set) result;
@@ -946,9 +946,7 @@ public abstract class BaseDistinctAggregateAggregationFunction<T extends Compara
   }
 
   /// Helper method to read dictionary and convert dictionary ids to values for dictionary-encoded expression.
-  private static Set convertToValueSet(DictIdsWrapper dictIdsWrapper) {
-    Dictionary dictionary = dictIdsWrapper._dictionary;
-    RoaringBitmap dictIdBitmap = dictIdsWrapper._dictIdBitmap;
+  protected Set convertToValueSet(Dictionary dictionary, RoaringBitmap dictIdBitmap) {
     int numValues = dictIdBitmap.getCardinality();
     PeekableIntIterator iterator = dictIdBitmap.getIntIterator();
     DataType storedType = dictionary.getValueType();

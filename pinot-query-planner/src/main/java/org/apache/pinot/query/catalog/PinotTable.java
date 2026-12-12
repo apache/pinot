@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.query.catalog;
 
+import javax.annotation.Nullable;
 import org.apache.calcite.DataContext;
 import org.apache.calcite.linq4j.Enumerable;
 import org.apache.calcite.rel.type.RelDataType;
@@ -26,6 +27,7 @@ import org.apache.calcite.schema.ScannableTable;
 import org.apache.calcite.schema.impl.AbstractTable;
 import org.apache.pinot.query.type.TypeFactory;
 import org.apache.pinot.query.validate.Validator;
+import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
 
 
@@ -63,6 +65,11 @@ public class PinotTable extends AbstractTable implements ScannableTable {
     } else {
       return typeFactory.createRelDataTypeFromSchema(_schema);
     }
+  }
+
+  @Nullable
+  public FieldSpec getFieldSpec(String column) {
+    return _schema.getFieldSpecFor(column);
   }
 
   @Override

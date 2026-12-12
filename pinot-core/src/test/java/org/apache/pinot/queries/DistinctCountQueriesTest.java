@@ -32,12 +32,15 @@ import java.util.Random;
 import java.util.Set;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.pinot.common.function.scalar.HashFunctions;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
 import org.apache.pinot.common.utils.HashUtil;
 import org.apache.pinot.core.common.Operator;
 import org.apache.pinot.core.operator.blocks.results.AggregationResultsBlock;
 import org.apache.pinot.core.operator.blocks.results.GroupByResultsBlock;
 import org.apache.pinot.core.operator.query.AggregationOperator;
+import org.apache.pinot.core.operator.query.FilteredAggregationOperator;
+import org.apache.pinot.core.operator.query.FilteredGroupByOperator;
 import org.apache.pinot.core.operator.query.GroupByOperator;
 import org.apache.pinot.core.operator.query.NonScanBasedAggregationOperator;
 import org.apache.pinot.core.query.aggregation.function.DistinctCountSmartHLLAggregationFunction;
@@ -60,6 +63,7 @@ import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.GenericRow;
+import org.apache.pinot.spi.utils.ByteArray;
 import org.apache.pinot.spi.utils.ReadMode;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.testng.annotations.AfterClass;
@@ -237,6 +241,54 @@ public class DistinctCountQueriesTest extends BaseQueriesTest {
     // Inter segment
     expectedResults = Collections.nCopies(6, expectedResult).toArray();
     QueriesTestUtils.testInterSegmentsResult(getBrokerResponse(query), expectedResults);
+  }
+
+  @Test
+  public void testDictionaryFingerprintAggregation() {
+    String functions = "DISTINCTCOUNT(xxh3_128(toUtf8(stringColumn))), DISTINCTCOUNT(xxh3_128(bytesColumn))";
+    String query = "SELECT " + functions + " FROM testTable";
+    NonScanBasedAggregationOperator nonScan = getOperator(query);
+    List<Object> fingerprints = nonScan.nextBlock().getResults();
+    QueriesTestUtils.testInterSegmentsResult(getBrokerResponse(query), new Object[]{_values.size(), _values.size()});
+
+    // A scanned SUM leaves the dictionary counts in their original slots on the partial non-scan path.
+    AggregationOperator partial = getOperator("SELECT " + functions + ", SUM(intColumn) FROM testTable");
+    assertEquals(partial.nextBlock().getResults().subList(0, 2), fingerprints);
+    assertEquals(partial.getExecutionStatistics().getNumEntriesScannedPostFilter(), NUM_RECORDS);
+
+    String groupQuery = "SELECT intColumn, " + functions + " FROM testTable WHERE intColumn >= " + MAX_VALUE
+        + " GROUP BY intColumn ORDER BY intColumn";
+    GroupByOperator groups = getOperator(groupQuery);
+    assertTrue(groups.toExplainString().contains("distinctCountXXH128Dictionary("));
+    List<Object[]> rows = getBrokerResponse(groupQuery).getResultTable().getRows();
+    assertEquals(rows.size(), 2);
+    assertEquals(rows.get(0), new Object[]{MAX_VALUE, 1, 1});
+    assertEquals(rows.get(1), new Object[]{MAX_VALUE + 1, 1, 1});
+  }
+
+  @Test
+  public void testFilteredAndTrimmedDictionaryFingerprints() {
+    String count = "DISTINCTCOUNT(xxh3_128(toUtf8(stringColumn)))";
+    String filtered = count + " FILTER (WHERE intColumn = " + MAX_VALUE + ")";
+    Set<ByteArray> expectedString = Set.of(new ByteArray(HashFunctions.xxh3Hash128(" ".getBytes(UTF_8))));
+    Set<ByteArray> expectedBytes = Set.of(new ByteArray(HashFunctions.xxh3Hash128(new byte[]{0, 1, 1})));
+
+    // Reuse the same input in different FILTER slots to exercise result lookup by function identity.
+    FilteredAggregationOperator aggregate = getOperator("SELECT " + filtered + ", " + count + " FROM testTable");
+    List<Object> results = aggregate.nextBlock().getResults();
+    assertEquals(results.get(0), expectedString);
+    assertEquals(((Set<?>) results.get(1)).size(), _values.size());
+
+    // Check the actual intermediate keys. Original values and fingerprints have the same cardinality here.
+    String suffix = ", DISTINCTCOUNT(xxh3_128(bytesColumn)) FROM testTable WHERE intColumn >= " + MAX_VALUE
+        + " GROUP BY intColumn ORDER BY intColumn LIMIT 1";
+    GroupByOperator groups = getOperator("SELECT intColumn, " + count + suffix);
+    FilteredGroupByOperator filteredGroups = getOperator("SELECT intColumn, " + filtered + suffix);
+    for (GroupByResultsBlock block : List.of(groups.nextBlock(), filteredGroups.nextBlock())) {
+      assertEquals(block.getIntermediateRecords().size(), 1);
+      Object[] row = block.getIntermediateRecords().get(0)._record.getValues();
+      assertEquals(row, new Object[]{MAX_VALUE, expectedString, expectedBytes});
+    }
   }
 
   @Test
