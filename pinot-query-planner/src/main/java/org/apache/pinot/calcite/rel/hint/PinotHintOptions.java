@@ -135,8 +135,20 @@ public class PinotHintOptions {
     // "lookup" can be used when the right table is a dimension table replicated to all workers
     public static final String LOOKUP_JOIN_STRATEGY = "lookup";
 
+    /// How the rows of each side reach the workers of the join, see [DistributionType].
+    ///
+    /// A dynamic broadcast join runs in the leaf stage that scans its left rows, so its left type can only be `local`,
+    /// and its right type is the distribution of the pipeline breaker that brings the right rows to that stage. A SEMI
+    /// join hinted with another left type runs as a hash join instead.
     public static final String LEFT_DISTRIBUTION_TYPE = "left_distribution_type";
     public static final String RIGHT_DISTRIBUTION_TYPE = "right_distribution_type";
+
+    /// Skips the check that the distribution types of the join can produce its rows, so the join runs with the
+    /// exchanges as hinted. Like [#IS_COLOCATED_BY_JOIN_KEYS], this takes the user's word that the data is laid out in
+    /// a way that keeps the join right, e.g. a right side hashed onto the workers of a left table that is partitioned
+    /// the same way on the join keys. Nothing verifies the claim, and a join it does not hold for silently returns
+    /// missing or repeated rows.
+    public static final String SKIP_DISTRIBUTION_TYPE_VALIDATION = "skip_distribution_type_validation";
 
     /// Keep consecutive broadcast inner joins in the same stage when the probe rows are already distributed.
     public static final String FUSE_BROADCAST_JOINS = "fuse_broadcast_joins";
@@ -178,6 +190,10 @@ public class PinotHintOptions {
     @Nullable
     public static DistributionType getRightDistributionType(Map<String, String> joinHintOptions) {
       return DistributionType.fromHint(joinHintOptions.get(RIGHT_DISTRIBUTION_TYPE));
+    }
+
+    public static boolean isSkipDistributionTypeValidation(Map<String, String> joinHintOptions) {
+      return Boolean.parseBoolean(joinHintOptions.get(SKIP_DISTRIBUTION_TYPE_VALIDATION));
     }
 
     @Nullable

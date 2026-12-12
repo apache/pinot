@@ -1153,6 +1153,107 @@
       }
     ]
   },
+  "dynamic_broadcast_distribution_type_planning_tests": {
+    "queries": [
+      {
+        "description": "Dynamic broadcast join sending the right side locally",
+        "sql": "EXPLAIN PLAN FOR SELECT /*+ joinOptions(right_distribution_type = 'local') */ col1, col2 FROM a WHERE col3 IN (SELECT col3 FROM c)",
+        "output": [
+          "Execution Plan",
+          "\nLogicalProject(col1=[$0], col2=[$1])",
+          "\n  LogicalJoin(condition=[=($2, $3)], joinType=[semi])",
+          "\n    LogicalProject(col1=[$0], col2=[$1], col3=[$2])",
+          "\n      PinotLogicalTableScan(table=[[default, a]])",
+          "\n    PinotLogicalExchange(distribution=[single], relExchangeType=[PIPELINE_BREAKER])",
+          "\n      LogicalProject(col3=[$2])",
+          "\n        PinotLogicalTableScan(table=[[default, c]])",
+          "\n"
+        ]
+      },
+      {
+        "description": "Dynamic broadcast join broadcasting the right side",
+        "sql": "EXPLAIN PLAN FOR SELECT /*+ joinOptions(left_distribution_type = 'local', right_distribution_type = 'broadcast') */ col1, col2 FROM a WHERE col3 IN (SELECT col3 FROM b)",
+        "output": [
+          "Execution Plan",
+          "\nLogicalProject(col1=[$0], col2=[$1])",
+          "\n  LogicalJoin(condition=[=($2, $3)], joinType=[semi])",
+          "\n    LogicalProject(col1=[$0], col2=[$1], col3=[$2])",
+          "\n      PinotLogicalTableScan(table=[[default, a]])",
+          "\n    PinotLogicalExchange(distribution=[broadcast], relExchangeType=[PIPELINE_BREAKER])",
+          "\n      LogicalProject(col3=[$2])",
+          "\n        PinotLogicalTableScan(table=[[default, b]])",
+          "\n"
+        ]
+      },
+      {
+        "description": "Dynamic broadcast join hashing the right side over the workers of a replicated left table",
+        "sql": "EXPLAIN PLAN FOR SELECT /*+ joinOptions(right_distribution_type = 'hash') */ b.col2, SUM(b.col3) FROM b /*+ tableOptions(is_replicated = 'true') */ WHERE b.col2 IN (SELECT col1 FROM a WHERE a.col3 > 0) GROUP BY 1",
+        "output": [
+          "Execution Plan",
+          "\nPinotLogicalAggregate(group=[{0}], agg#0=[$SUM0($1)], aggType=[FINAL])",
+          "\n  PinotLogicalExchange(distribution=[hash[0]])",
+          "\n    PinotLogicalAggregate(group=[{0}], agg#0=[$SUM0($1)], aggType=[LEAF])",
+          "\n      LogicalJoin(condition=[=($0, $2)], joinType=[semi])",
+          "\n        LogicalProject(col2=[$1], col3=[$2])",
+          "\n          PinotLogicalTableScan(table=[[default, b]])",
+          "\n        PinotLogicalExchange(distribution=[hash[0]], relExchangeType=[PIPELINE_BREAKER])",
+          "\n          LogicalProject(col1=[$0])",
+          "\n            LogicalFilter(condition=[>($2, 0)])",
+          "\n              PinotLogicalTableScan(table=[[default, a]])",
+          "\n"
+        ]
+      },
+      {
+        "description": "Dynamic broadcast join distributing the right side randomly over the workers of a replicated left table",
+        "sql": "EXPLAIN PLAN FOR SELECT /*+ joinOptions(right_distribution_type = 'random') */ b.col2, SUM(b.col3) FROM b /*+ tableOptions(is_replicated = 'true') */ WHERE b.col2 IN (SELECT col1 FROM a WHERE a.col3 > 0) GROUP BY 1",
+        "output": [
+          "Execution Plan",
+          "\nPinotLogicalAggregate(group=[{0}], agg#0=[$SUM0($1)], aggType=[FINAL])",
+          "\n  PinotLogicalExchange(distribution=[hash[0]])",
+          "\n    PinotLogicalAggregate(group=[{0}], agg#0=[$SUM0($1)], aggType=[LEAF])",
+          "\n      LogicalJoin(condition=[=($0, $2)], joinType=[semi])",
+          "\n        LogicalProject(col2=[$1], col3=[$2])",
+          "\n          PinotLogicalTableScan(table=[[default, b]])",
+          "\n        PinotLogicalExchange(distribution=[random], relExchangeType=[PIPELINE_BREAKER])",
+          "\n          LogicalProject(col1=[$0])",
+          "\n            LogicalFilter(condition=[>($2, 0)])",
+          "\n              PinotLogicalTableScan(table=[[default, a]])",
+          "\n"
+        ]
+      },
+      {
+        "description": "Semi join with a left distribution type other than local runs as a hash join",
+        "sql": "EXPLAIN PLAN FOR SELECT /*+ joinOptions(left_distribution_type = 'random', right_distribution_type = 'broadcast') */ col1, col2 FROM a WHERE col3 IN (SELECT col3 FROM b)",
+        "output": [
+          "Execution Plan",
+          "\nLogicalProject(col1=[$0], col2=[$1])",
+          "\n  LogicalJoin(condition=[=($2, $3)], joinType=[semi])",
+          "\n    PinotLogicalExchange(distribution=[random])",
+          "\n      LogicalProject(col1=[$0], col2=[$1], col3=[$2])",
+          "\n        PinotLogicalTableScan(table=[[default, a]])",
+          "\n    PinotLogicalExchange(distribution=[broadcast])",
+          "\n      LogicalProject(col3=[$2])",
+          "\n        PinotLogicalTableScan(table=[[default, b]])",
+          "\n"
+        ]
+      },
+      {
+        "description": "Dynamic broadcast join hashing the right side over the workers of a partitioned left table with the validation skipped",
+        "sql": "EXPLAIN PLAN FOR SELECT /*+ joinOptions(right_distribution_type = 'hash', skip_distribution_type_validation = 'true') */ col1, col2 FROM a WHERE col3 IN (SELECT col3 FROM b)",
+        "output": [
+          "Execution Plan",
+          "\nLogicalProject(col1=[$0], col2=[$1])",
+          "\n  LogicalJoin(condition=[=($2, $3)], joinType=[semi])",
+          "\n    LogicalProject(col1=[$0], col2=[$1], col3=[$2])",
+          "\n      PinotLogicalTableScan(table=[[default, a]])",
+          "\n    PinotLogicalExchange(distribution=[hash[0]], relExchangeType=[PIPELINE_BREAKER])",
+          "\n      LogicalProject(col3=[$2])",
+          "\n        PinotLogicalTableScan(table=[[default, b]])",
+          "\n"
+        ]
+      }
+    ]
+  },
   "exception_throwing_join_planning_tests": {
     "queries": [
       {
@@ -1169,6 +1270,16 @@
         "description": "Lookup join selecting all columns leaves no Project over the right table scan",
         "sql": "EXPLAIN PLAN FOR SELECT /*+ joinOptions(join_strategy = 'lookup') */ * FROM a JOIN b ON a.col1 = b.col1 WHERE a.col1 = 1",
         "expectedException": "Right input for lookup join must be a Project.*"
+      },
+      {
+        "description": "Dynamic broadcast join hashing the right side over the workers of a partitioned left table",
+        "sql": "EXPLAIN PLAN FOR SELECT /*+ joinOptions(right_distribution_type = 'hash') */ col1, col2 FROM a WHERE col3 IN (SELECT col3 FROM b)",
+        "expectedException": "Dynamic broadcast join cannot distribute its right side by HASH.*"
+      },
+      {
+        "description": "Dynamic broadcast join strategy with a left distribution type other than local",
+        "sql": "EXPLAIN PLAN FOR SELECT /*+ joinOptions(join_strategy = 'dynamic_broadcast', left_distribution_type = 'hash') */ col1, col2 FROM a WHERE col3 IN (SELECT col3 FROM b)",
+        "expectedException": "Dynamic broadcast join keeps its left rows in the leaf stage that scans them.*"
       }
     ]
   }

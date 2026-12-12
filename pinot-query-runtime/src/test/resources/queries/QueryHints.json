@@ -154,6 +154,11 @@
         "ignoreV2Optimizer": true
       },
       {
+        "description": "skip_distribution_type_validation runs the join with both sides broadcast: every worker emits each joined row, and the GROUP BY collapses the repeats",
+        "sql": "SELECT /*+ joinOptions(left_distribution_type = 'broadcast', right_distribution_type = 'broadcast', skip_distribution_type_validation = 'true') */ {tbl1}.num, {tbl2}.val FROM {tbl1} JOIN {tbl2} ON {tbl1}.num = {tbl2}.num GROUP BY {tbl1}.num, {tbl2}.val",
+        "ignoreV2Optimizer": true
+      },
+      {
         "description": "Join without equi keys and no broadcast side cannot bring matching rows together",
         "sql": "SELECT /*+ joinOptions(left_distribution_type = 'local', right_distribution_type = 'local') */ {tbl1}.num, {tbl1}.name, {tbl2}.num, {tbl2}.val FROM {tbl1} JOIN {tbl2} ON {tbl1}.num > {tbl2}.num",
         "expectedException": ".*requires one side to be broadcast.*",
@@ -178,9 +183,24 @@
         "ignoreV2Optimizer": true
       },
       {
-        "description": "SEMI join broadcasting the left side emits a left row once per worker holding a match",
+        "description": "SEMI join broadcasting the left side and reading the right side locally: tbl2 is partitioned by num, so the right rows sharing a key are on one worker",
         "sql": "SELECT /*+ joinOptions(join_strategy = 'hash', left_distribution_type = 'broadcast', right_distribution_type = 'local') */ {tbl1}.num, {tbl1}.name FROM {tbl1} WHERE {tbl1}.num IN (SELECT {tbl2}.num FROM {tbl2})",
-        "expectedException": ".*SEMI join requires every right row on each worker.*",
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Dynamic broadcast SEMI join sending the right side locally: tbl1 and tbl2 are partitioned by num the same way",
+        "sql": "SELECT /*+ joinOptions(right_distribution_type = 'local') */ {tbl1}.num, {tbl1}.name FROM {tbl1} WHERE {tbl1}.num IN (SELECT {tbl2}.num FROM {tbl2})",
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Dynamic broadcast SEMI join cannot hash the right side over the workers of a partitioned left table",
+        "sql": "SELECT /*+ joinOptions(right_distribution_type = 'hash') */ {tbl1}.num, {tbl1}.name FROM {tbl1} WHERE {tbl1}.num IN (SELECT {tbl2}.num FROM {tbl2})",
+        "expectedException": ".*Dynamic broadcast join cannot distribute its right side by HASH.*",
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "SEMI join with a left distribution type other than local runs as a hash join",
+        "sql": "SELECT /*+ joinOptions(left_distribution_type = 'random', right_distribution_type = 'broadcast') */ {tbl1}.num, {tbl1}.name FROM {tbl1} WHERE {tbl1}.num IN (SELECT {tbl2}.num FROM {tbl2})",
         "ignoreV2Optimizer": true
       },
       {
@@ -808,6 +828,26 @@
       "description": "Local scan of a replicated left table and a broadcast right side repeats the join result once per worker",
       "sql": "SELECT /*+ joinOptions(left_distribution_type = 'local', right_distribution_type = 'broadcast') */ {tbl1}.num, {tbl1}.name, {tbl2}.num, {tbl2}.val FROM {tbl1} /*+ tableOptions(is_replicated='true') */ JOIN {tbl2} ON {tbl1}.num = {tbl2}.num",
       "expectedException": ".*Cannot give every worker the whole of both sides of the join.*",
+      "ignoreV2Optimizer": true
+    },
+    {
+      "description": "Local distribution types on a JOIN also apply to the dynamic broadcast SEMI join below it: each worker of the replicated table keeps the rows matched by the tbl1 rows of the same worker",
+      "sql": "SELECT /*+ joinOptions(left_distribution_type = 'local', right_distribution_type = 'local') */ {tbl1}.num, {tbl1}.name FROM {tbl1} JOIN (SELECT {tbl2}.num FROM {tbl2} /*+ tableOptions(is_replicated='true') */ WHERE {tbl2}.num IN (SELECT {tbl1}.num FROM {tbl1} WHERE {tbl1}.name <> 'z')) r ON {tbl1}.num = r.num",
+      "ignoreV2Optimizer": true
+    },
+    {
+      "description": "Local JOIN over a local dynamic broadcast SEMI join on distinct values: the aggregate hint keeps the distinct values on the worker that scans them",
+      "sql": "SELECT /*+ joinOptions(left_distribution_type = 'local', right_distribution_type = 'local') */ {tbl1}.num, {tbl1}.name FROM {tbl1} JOIN (SELECT /*+ aggOptions(is_partitioned_by_group_by_keys='true') */ {tbl2}.num FROM {tbl2} /*+ tableOptions(is_replicated='true') */ WHERE {tbl2}.num IN (SELECT DISTINCT {tbl1}.num FROM {tbl1} WHERE {tbl1}.name <> 'z')) r ON {tbl1}.num = r.num",
+      "ignoreV2Optimizer": true
+    },
+    {
+      "description": "Dynamic broadcast SEMI join hashing the right side over the workers of a replicated left table: each key reaches one worker",
+      "sql": "SELECT /*+ joinOptions(right_distribution_type = 'hash') */ {tbl2}.val, COUNT(*) FROM {tbl2} /*+ tableOptions(is_replicated='true') */ WHERE {tbl2}.num IN (SELECT {tbl1}.num FROM {tbl1}) GROUP BY {tbl2}.val",
+      "ignoreV2Optimizer": true
+    },
+    {
+      "description": "Dynamic broadcast SEMI join distributing distinct right values randomly over the workers of a replicated left table: each value reaches one worker",
+      "sql": "SELECT /*+ joinOptions(right_distribution_type = 'random') */ {tbl2}.val, COUNT(*) FROM {tbl2} /*+ tableOptions(is_replicated='true') */ WHERE {tbl2}.num IN (SELECT DISTINCT {tbl1}.num FROM {tbl1}) GROUP BY {tbl2}.val",
       "ignoreV2Optimizer": true
     },
     {
