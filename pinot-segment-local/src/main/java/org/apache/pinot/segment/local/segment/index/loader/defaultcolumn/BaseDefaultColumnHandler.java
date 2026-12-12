@@ -1500,6 +1500,9 @@ public abstract class BaseDefaultColumnHandler implements DefaultColumnHandler {
       return;
     }
     for (TransformConfig transformConfig : transformConfigs) {
+      if (transformConfig.isIngestionOnly()) {
+        continue;
+      }
       _transformConfigsByColumn.putIfAbsent(transformConfig.getColumnName(), transformConfig);
       try {
         _derivedColumnArgumentNames.addAll(

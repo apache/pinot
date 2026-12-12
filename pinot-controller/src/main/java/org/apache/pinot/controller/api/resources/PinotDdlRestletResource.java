@@ -28,8 +28,10 @@ import io.swagger.annotations.ApiResponses;
 import io.swagger.annotations.Authorization;
 import io.swagger.annotations.SecurityDefinition;
 import io.swagger.annotations.SwaggerDefinition;
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.ConcurrentModificationException;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -49,6 +51,7 @@ import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.MediaType;
 import javax.ws.rs.core.Response;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.tuple.Pair;
 import org.apache.helix.task.TaskState;
 import org.apache.pinot.common.exception.SchemaAlreadyExistsException;
 import org.apache.pinot.common.metadata.ZKMetadataProvider;
@@ -403,7 +406,7 @@ public class PinotDdlRestletResource {
       if (!schemaPreexisted) {
         _pinotHelixResourceManager.addSchema(create.getSchema(), false, false);
       }
-      _pinotHelixResourceManager.addTable(create.getTableConfig());
+      addValidatedTable(create.getTableConfig(), schemaForValidation);
       response.setMessage("Successfully created table " + tableNameWithType);
       LOGGER.info("DDL created table {}", tableNameWithType);
       return Response.status(Response.Status.CREATED).entity(response).build();
@@ -432,6 +435,8 @@ public class PinotDdlRestletResource {
       // verify the raced schema is compatible and continue with addTable(), matching the normal
       // pre-existing-schema hybrid path.
       return retryCreateAfterSchemaRace(create, response, schemaName, tableNameWithType, e);
+    } catch (ControllerApplicationException e) {
+      throw e;
     } catch (Exception e) {
       // Intentionally do NOT roll back the schema on a generic addTable() failure. The two
       // hasOfflineTable/hasRealtimeTable reads required to decide "is this schema orphaned?"
@@ -450,6 +455,20 @@ public class PinotDdlRestletResource {
       throw new ControllerApplicationException(LOGGER,
           "Failed to create table " + tableNameWithType + ": " + e.getMessage(),
           Response.Status.INTERNAL_SERVER_ERROR, e);
+    }
+  }
+
+  private void addValidatedTable(TableConfig tableConfig, Schema validatedSchema)
+      throws IOException {
+    try {
+      _pinotHelixResourceManager.prepareTableConfigUpdate(tableConfig.getTableName());
+      int generation = _pinotHelixResourceManager.getConfigMigrationGeneration(validatedSchema.getSchemaName());
+      int schemaVersion =
+          TableConfigValidationUtils.getValidatedSchemaVersion(_pinotHelixResourceManager, validatedSchema);
+      _pinotHelixResourceManager.addTable(tableConfig, List.of(), schemaVersion, generation);
+    } catch (ConcurrentModificationException e) {
+      throw new ControllerApplicationException(LOGGER, "Schema changed after validation; retry the request",
+          Response.Status.CONFLICT, e);
     }
   }
 
@@ -475,7 +494,7 @@ public class PinotDdlRestletResource {
     validateTableConfig(racedSchema, create.getTableConfig());
     PinotTableRestletResource.tableTasksValidation(create.getTableConfig(), _pinotHelixTaskResourceManager);
     try {
-      _pinotHelixResourceManager.addTable(create.getTableConfig());
+      addValidatedTable(create.getTableConfig(), racedSchema);
       response.setMessage("Successfully created table " + tableNameWithType);
       LOGGER.info("DDL created table {} after concurrent schema create", tableNameWithType);
       return Response.status(Response.Status.CREATED).entity(response).build();
@@ -486,6 +505,8 @@ public class PinotDdlRestletResource {
         return Response.ok(response).build();
       }
       throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.CONFLICT, e);
+    } catch (ControllerApplicationException e) {
+      throw e;
     } catch (Exception e) {
       throw new ControllerApplicationException(LOGGER,
           "Failed to create table " + tableNameWithType + " after concurrent schema create: " + e.getMessage(),
@@ -776,7 +797,7 @@ public class PinotDdlRestletResource {
       if (!schemaPreexisted) {
         _pinotHelixResourceManager.addSchema(create.getSchema(), false, false);
       }
-      _pinotHelixResourceManager.addTable(create.getTableConfig());
+      addValidatedTable(create.getTableConfig(), schemaForValidation);
     } catch (TableAlreadyExistsException e) {
       Response noOp = mvIfNotExistsNoOpResponse(create.isIfNotExists(), tableNameWithType, schemaName, response);
       if (noOp != null) {
@@ -789,6 +810,8 @@ public class PinotDdlRestletResource {
       // under concurrent provisioning.
       return retryCreateMaterializedViewAfterSchemaRace(create, response, schemaName,
           tableNameWithType, e);
+    } catch (ControllerApplicationException e) {
+      throw e;
     } catch (Exception e) {
       // Same intentional decision as CREATE TABLE: do not roll back the schema on a generic
       // addTable failure. A concurrent sibling CREATE may already be reusing the schema and
@@ -827,13 +850,15 @@ public class PinotDdlRestletResource {
     validateTableConfig(racedSchema, create.getTableConfig());
     PinotTableRestletResource.tableTasksValidation(create.getTableConfig(), _pinotHelixTaskResourceManager);
     try {
-      _pinotHelixResourceManager.addTable(create.getTableConfig());
+      addValidatedTable(create.getTableConfig(), racedSchema);
     } catch (TableAlreadyExistsException e) {
       Response noOp2 = mvIfNotExistsNoOpResponse(create.isIfNotExists(), tableNameWithType, schemaName, response);
       if (noOp2 != null) {
         return noOp2;
       }
       throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.CONFLICT, e);
+    } catch (ControllerApplicationException e) {
+      throw e;
     } catch (Exception e) {
       throw new ControllerApplicationException(LOGGER,
           "Failed to create materialized view " + tableNameWithType
@@ -1238,10 +1263,15 @@ public class PinotDdlRestletResource {
   @Nullable
   private TaskCleanupRestorer cleanupTableTasksBeforeDrop(String tableWithType)
       throws Exception {
-    TableConfig tableConfig = _pinotHelixResourceManager.getTableConfig(tableWithType);
-    if (tableConfig == null || tableConfig.getTaskConfig() == null) {
+    _pinotHelixResourceManager.prepareTableConfigUpdate(tableWithType);
+    int generation =
+        _pinotHelixResourceManager.getConfigMigrationGeneration(TableNameBuilder.extractRawTableName(tableWithType));
+    Pair<TableConfig, Integer> tableAndVersion = ZKMetadataProvider.getTableConfigWithVersion(
+        _pinotHelixResourceManager.getPropertyStore(), tableWithType);
+    if (tableAndVersion == null || tableAndVersion.getLeft().getTaskConfig() == null) {
       return null;
     }
+    TableConfig tableConfig = tableAndVersion.getLeft();
     Map<String, Map<String, String>> taskTypeConfigsMap = tableConfig.getTaskConfig().getTaskTypeConfigsMap();
     Set<String> taskTypes = new HashSet<>(taskTypeConfigsMap.keySet());
     TaskCleanupScan scan = scanTasksBeforeDrop(tableWithType, taskTypes);
@@ -1256,12 +1286,13 @@ public class PinotDdlRestletResource {
         removedSchedules.put(taskType, schedule);
       }
     }
-    boolean schedulesPersisted = persistTaskScheduleRemoval(tableConfig, removedSchedules);
+    boolean schedulesPersisted =
+        persistTaskScheduleRemoval(tableConfig, tableAndVersion.getRight(), generation, removedSchedules);
     try {
       scan = scanTasksBeforeDrop(tableWithType, taskTypes);
       if (!scan._pendingTasks.isEmpty()) {
         if (schedulesPersisted) {
-          restoreTaskSchedules(tableWithType, tableConfig, removedSchedules);
+          restoreTaskSchedules(tableWithType, removedSchedules, generation);
         }
         throw activeTasksBlocked(scan._pendingTasks,
             "Task schedules were restored because active tasks appeared during DROP TABLE preflight");
@@ -1274,26 +1305,26 @@ public class PinotDdlRestletResource {
     } catch (Exception e) {
       if (schedulesPersisted) {
         try {
-          restoreTaskSchedules(tableWithType, tableConfig, removedSchedules);
+          restoreTaskSchedules(tableWithType, removedSchedules, generation);
         } catch (ControllerApplicationException restoreFailure) {
           e.addSuppressed(restoreFailure);
         }
       }
       throw e;
     }
-    return schedulesPersisted ? new TaskCleanupRestorer(tableWithType, tableConfig, removedSchedules) : null;
+    return schedulesPersisted ? new TaskCleanupRestorer(tableWithType, removedSchedules, generation) : null;
   }
 
   /// Captures the state needed to undo `cleanupTableTasksBeforeDrop` if a downstream
   /// `deleteTable` rejects the drop (e.g. dependent MV blocks deletion).
   private final class TaskCleanupRestorer {
     private final String _tableWithType;
-    private final TableConfig _tableConfig;
     private final Map<String, String> _removedSchedules;
+    private final int _generation;
 
-    TaskCleanupRestorer(String tableWithType, TableConfig tableConfig, Map<String, String> removedSchedules) {
+    TaskCleanupRestorer(String tableWithType, Map<String, String> removedSchedules, int generation) {
+      _generation = generation;
       _tableWithType = tableWithType;
-      _tableConfig = tableConfig;
       _removedSchedules = removedSchedules;
     }
 
@@ -1301,7 +1332,7 @@ public class PinotDdlRestletResource {
     /// "schedules need manual restoration" hint should still appear in the error response.
     boolean restore() {
       try {
-        restoreTaskSchedules(_tableWithType, _tableConfig, _removedSchedules);
+        restoreTaskSchedules(_tableWithType, _removedSchedules, _generation);
         return true;
       } catch (ControllerApplicationException restoreFailure) {
         LOGGER.warn("DROP TABLE on {} could not restore task schedules after deleteTable rejected the drop: {}",
@@ -1311,12 +1342,13 @@ public class PinotDdlRestletResource {
     }
   }
 
-  private boolean persistTaskScheduleRemoval(TableConfig tableConfig, Map<String, String> removedSchedules) {
+  private boolean persistTaskScheduleRemoval(TableConfig tableConfig, int expectedVersion, int generation,
+      Map<String, String> removedSchedules) {
     if (removedSchedules.isEmpty()) {
       return false;
     }
     try {
-      _pinotHelixResourceManager.updateTableConfig(tableConfig);
+      _pinotHelixResourceManager.updateTableConfigAtVersion(tableConfig, false, expectedVersion, generation);
       return true;
     } catch (Exception e) {
       restoreTaskSchedulesInMemory(tableConfig, removedSchedules);
@@ -1327,11 +1359,20 @@ public class PinotDdlRestletResource {
     }
   }
 
-  private void restoreTaskSchedules(String tableWithType, TableConfig tableConfig,
-      Map<String, String> removedSchedules) {
-    restoreTaskSchedulesInMemory(tableConfig, removedSchedules);
+  private void restoreTaskSchedules(String tableWithType, Map<String, String> removedSchedules, int generation) {
     try {
-      _pinotHelixResourceManager.updateTableConfig(tableConfig);
+      _pinotHelixResourceManager.prepareTableConfigUpdate(tableWithType);
+      Pair<TableConfig, Integer> tableAndVersion = ZKMetadataProvider.getTableConfigWithVersion(
+          _pinotHelixResourceManager.getPropertyStore(), tableWithType);
+      if (tableAndVersion == null || tableAndVersion.getLeft().getTaskConfig() == null
+          || !tableAndVersion.getLeft().getTaskConfig().getTaskTypeConfigsMap().keySet()
+          .containsAll(removedSchedules.keySet())) {
+        throw new IllegalStateException("Table or task configuration changed while restoring schedules");
+      }
+      TableConfig currentTableConfig = tableAndVersion.getLeft();
+      restoreTaskSchedulesInMemory(currentTableConfig, removedSchedules);
+      _pinotHelixResourceManager.updateTableConfigAtVersion(currentTableConfig, false, tableAndVersion.getRight(),
+          generation);
     } catch (Exception e) {
       throw new ControllerApplicationException(LOGGER,
           "DROP TABLE detected active tasks after clearing task schedules for " + tableWithType
@@ -1345,7 +1386,7 @@ public class PinotDdlRestletResource {
     Map<String, Map<String, String>> taskTypeConfigsMap = tableConfig.getTaskConfig().getTaskTypeConfigsMap();
     for (Map.Entry<String, String> removedSchedule : removedSchedules.entrySet()) {
       taskTypeConfigsMap.get(removedSchedule.getKey())
-          .put(PinotTaskManager.SCHEDULE_KEY, removedSchedule.getValue());
+          .putIfAbsent(PinotTaskManager.SCHEDULE_KEY, removedSchedule.getValue());
     }
   }
 

@@ -20,21 +20,40 @@ package org.apache.pinot.controller.api.resources;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.ws.rs.container.AsyncResponse;
 import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.Response;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.helix.store.zk.ZkHelixPropertyStore;
+import org.apache.helix.zookeeper.datamodel.ZNRecord;
+import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.api.access.AccessControl;
 import org.apache.pinot.controller.api.access.AccessControlFactory;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
+import org.apache.pinot.controller.util.FileIngestionHelper;
+import org.apache.pinot.segment.local.recordtransformer.ExpressionTransformer;
 import org.apache.pinot.segment.local.segment.creator.RecordProcessingException;
 import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
+import org.apache.pinot.spi.config.table.ingestion.TransformConfig;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
+import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.data.readers.GenericRow;
+import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.glassfish.jersey.media.multipart.FormDataMultiPart;
 import org.mockito.ArgumentCaptor;
+import org.mockito.MockedConstruction;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -47,10 +66,70 @@ import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 
 
-/// Tests ingestion authorization and which file-ingestion failures expose their causes.
+/// Tests ingestion authorization, config reads, and which file-ingestion failures expose their causes.
 public class PinotIngestionRestletResourceTest {
   private static final String MESSAGE = "Caught exception when ingesting file into table: testTable_OFFLINE. ";
   private static final String ROOT_CAUSE = "Cannot read single-value from Object[]: [cooper, max] for column: name";
+
+  @DataProvider(name = "filePayload")
+  public Object[][] filePayload() {
+    return new Object[][]{{true}, {false}};
+  }
+
+  @Test(dataProvider = "filePayload")
+  @SuppressWarnings("deprecation") // Reproduce a stored transform moving from the schema to the table config.
+  public void testIngestionDuringSchemaTransformMigration(boolean filePayload)
+      throws Exception {
+    String tableName = "testTable_OFFLINE";
+    TableConfig table = new TableConfigBuilder(TableType.OFFLINE).setTableName("testTable").build();
+    Schema schema = new Schema.SchemaBuilder().setSchemaName("testTable")
+        .addSingleValueDimension("raw", DataType.STRING).addSingleValueDimension("derived", DataType.STRING).build();
+    schema.getFieldSpecFor("derived").setTransformFunction("lower(raw)");
+    TableConfig migratedTable = new TableConfig(table);
+    IngestionConfig ingestion = new IngestionConfig();
+    ingestion.setTransformConfigs(List.of(new TransformConfig("derived", "lower(raw)")));
+    migratedTable.setIngestionConfig(ingestion);
+    Schema migratedSchema = Schema.fromString(schema.toSingleLineJsonString());
+    migratedSchema.getFieldSpecFor("derived").setTransformFunction(null);
+
+    PinotIngestionRestletResource resource = new PinotIngestionRestletResource();
+    resource._pinotHelixResourceManager = mock(PinotHelixResourceManager.class);
+    ZkHelixPropertyStore<ZNRecord> propertyStore = mock();
+    when(resource._pinotHelixResourceManager.getPropertyStore()).thenReturn(propertyStore);
+    resource._controllerConf = new ControllerConf();
+    resource._controllerConf.setControllerVipHost("localhost");
+    resource._controllerConf.setControllerVipPort("9000");
+    resource._controllerConf.setControllerVipProtocol("http");
+    resource._controllerConf.setLocalTempDir(System.getProperty("java.io.tmpdir"));
+    AtomicBoolean migrated = new AtomicBoolean();
+    // Ignore the initial authorization read. Commit between the two ingestion definition reads.
+    when(resource._pinotHelixResourceManager.getTableConfig(tableName)).thenReturn(table)
+        .thenAnswer(invocation -> migrated.getAndSet(true) ? migratedTable : table);
+    when(resource._pinotHelixResourceManager.getTableSchema(tableName)).thenAnswer(
+        invocation -> migrated.getAndSet(true) ? migratedSchema : schema);
+    AtomicReference<TableConfig> readTable = new AtomicReference<>();
+    AtomicReference<Schema> readSchema = new AtomicReference<>();
+    SuccessResponse response = new SuccessResponse("ingested");
+    AsyncResponse asyncResponse = mock(AsyncResponse.class);
+    try (MockedConstruction<FileIngestionHelper> helpers = mockConstruction(FileIngestionHelper.class,
+        (helper, context) -> {
+          readTable.set((TableConfig) context.arguments().get(0));
+          readSchema.set((Schema) context.arguments().get(1));
+          when(helper.buildSegmentAndPush(any())).thenReturn(response);
+        })) {
+      if (filePayload) {
+        resource.ingestFromFile(tableName, "{}", mock(FormDataMultiPart.class), asyncResponse, null);
+      } else {
+        resource.ingestFromURI(tableName, "{}", "https://example.com/data.json", asyncResponse, null);
+      }
+      verify(asyncResponse).resume(response);
+      assertEquals(helpers.constructed().size(), 1);
+    }
+    GenericRow row = new GenericRow();
+    row.putValue("raw", "VALUE");
+    new ExpressionTransformer(readTable.get(), readSchema.get()).transform(row);
+    assertEquals(row.getValue("derived"), "value");
+  }
 
   @Test
   public void testManagedViewIngestionRequiresPublisherPermission() {
