@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.core.query.pruner;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
@@ -340,6 +341,9 @@ abstract public class ValueBasedSegmentPruner implements SegmentPruner {
       private boolean _hashed = false;
       private long _hash1;
       private long _hash2;
+      private boolean _hasNormalizedHash;
+      private long _normalizedHash1;
+      private long _normalizedHash2;
       private DataType _dt;
       private Comparable _comparableValue;
 
@@ -366,13 +370,42 @@ abstract public class ValueBasedSegmentPruner implements SegmentPruner {
 
       public boolean mightBeContained(BloomFilterReader bloomFilter) {
         if (!_hashed) {
-          GuavaBloomFilterReaderUtils.Hash128AsLongs hash128AsLongs =
-              GuavaBloomFilterReaderUtils.hashAsLongs(_comparableValue.toString());
-          _hash1 = hash128AsLongs.getHash1();
-          _hash2 = hash128AsLongs.getHash2();
-          _hashed = true;
+          hash();
         }
-        return bloomFilter.mightContain(_hash1, _hash2);
+        return bloomFilter.mightContain(_hash1, _hash2)
+            || (_hasNormalizedHash && bloomFilter.mightContain(_normalizedHash1, _normalizedHash2));
+      }
+
+      private void hash() {
+        String value = _comparableValue.toString();
+        GuavaBloomFilterReaderUtils.Hash128AsLongs hash128AsLongs = GuavaBloomFilterReaderUtils.hashAsLongs(value);
+        _hash1 = hash128AsLongs.getHash1();
+        _hash2 = hash128AsLongs.getHash2();
+        _hasNormalizedHash = false;
+        if (_comparableValue instanceof BigDecimal) {
+          // Ingestion strips trailing zeros by default, so the bloom filter holds e.g. 1E+2 for a stored 100. Also
+          // check that form, so that 100, 100.0 and 1e2 all match it.
+          String normalizedValue = normalizeBigDecimal((BigDecimal) _comparableValue);
+          if (normalizedValue != null && !normalizedValue.equals(value)) {
+            GuavaBloomFilterReaderUtils.Hash128AsLongs normalizedHash =
+                GuavaBloomFilterReaderUtils.hashAsLongs(normalizedValue);
+            _normalizedHash1 = normalizedHash.getHash1();
+            _normalizedHash2 = normalizedHash.getHash2();
+            _hasNormalizedHash = true;
+          }
+        }
+        _hashed = true;
+      }
+
+      /// Returns null when the value cannot be normalized (stripping the trailing zeros of e.g. 100e2147483647
+      /// overflows the scale), in which case only the original form is checked.
+      @Nullable
+      private static String normalizeBigDecimal(BigDecimal value) {
+        try {
+          return value.stripTrailingZeros().toString();
+        } catch (ArithmeticException e) {
+          return null;
+        }
       }
     }
   }
