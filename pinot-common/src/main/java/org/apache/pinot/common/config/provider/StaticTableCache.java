@@ -76,17 +76,7 @@ public class StaticTableCache implements TableCache {
       addBuiltInVirtualColumns(schema);
       String schemaName = schema.getSchemaName();
       _schemaMap.put(schemaName, schema);
-      Map<String, String> columnNameMap = new HashMap<>();
-      if (_ignoreCase) {
-        for (String columnName : schema.getColumnNames()) {
-          columnNameMap.put(columnName.toLowerCase(), columnName);
-        }
-      } else {
-        for (String columnName : schema.getColumnNames()) {
-          columnNameMap.put(columnName, columnName);
-        }
-      }
-      _schemaInfoMap.put(schemaName, new SchemaInfo(schema, columnNameMap));
+      _schemaInfoMap.put(schemaName, new SchemaInfo(schema, _ignoreCase));
     }
 
     if (logicalTableConfigs != null) {
@@ -154,6 +144,13 @@ public class StaticTableCache implements TableCache {
   public Map<String, String> getColumnNameMap(String rawTableName) {
     SchemaInfo schemaInfo = _schemaInfoMap.get(rawTableName);
     return schemaInfo != null ? schemaInfo._columnNameMap : Map.of();
+  }
+
+  @Nullable
+  @Override
+  public ColumnNameResolver getColumnNameResolver(String rawTableName) {
+    SchemaInfo schemaInfo = _schemaInfoMap.get(rawTableName);
+    return schemaInfo != null ? schemaInfo._columnNameResolver : null;
   }
 
   @Nullable

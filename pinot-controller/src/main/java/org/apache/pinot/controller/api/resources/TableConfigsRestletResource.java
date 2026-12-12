@@ -601,6 +601,7 @@ public class TableConfigsRestletResource {
           "'tableName': %s must be equal to 'schemaName' from 'schema': %s", rawTableName, schema.getSchemaName());
       TableConfigValidationUtils.validateSchemaGroovy(schema, _controllerConf);
       SchemaUtils.validateIngestionTransformVolatility(schema, _pinotHelixResourceManager.getSchema(schemaName));
+      SchemaUtils.rejectUnrecognizedColumnNameMode(schema);
       SchemaUtils.validate(schema);
       if (offlineTableConfig != null) {
         String offlineRawTableName = DatabaseUtils.translateTableName(
