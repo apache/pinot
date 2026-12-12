@@ -319,7 +319,11 @@ public class PinotOperatorTable implements SqlOperatorTable {
       Pair.of(SqlStdOperatorTable.LESS_THAN_OR_EQUAL, List.of("LESS_THAN_OR_EQUAL")),
       Pair.of(PINOT_MINUS, List.of("SUB", "MINUS")),
       Pair.of(PINOT_PLUS, List.of("ADD", "PLUS")),
-      Pair.of(SqlStdOperatorTable.MULTIPLY, List.of("MULT", "TIMES"))
+      Pair.of(SqlStdOperatorTable.MULTIPLY, List.of("MULT", "TIMES")),
+      // Standard SQL names for the sample variants, as in PostgreSQL, Trino and Calcite. Keep in sync with
+      // CalciteSqlParser#FUNCTION_NAME_ALIASES, which handles them for the single-stage engine.
+      Pair.of(SqlStdOperatorTable.STDDEV_SAMP, List.of("STDDEV")),
+      Pair.of(SqlStdOperatorTable.VAR_SAMP, List.of("VARIANCE"))
   );
 
   /// This list includes the customized [SqlOperator]s.
