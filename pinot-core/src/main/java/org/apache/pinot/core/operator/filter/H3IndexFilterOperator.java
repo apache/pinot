@@ -259,10 +259,10 @@ public class H3IndexFilterOperator extends BaseFilterOperator {
       int numDocs, MutableRoaringBitmap fullMatchDocIds, MutableRoaringBitmap partialMatchDocIds) {
     BlockDocIdSet expressionDocIdSet =
         new ExpressionFilterOperator(segment, queryContext, predicate, numDocs).getTrues();
-    if (queryContext.getRowFilter() != null) {
+    if (queryContext.hasRowFilter()) {
       BlockDocIdSet partialMatch =
           new AndDocIdSet(List.of(BitmapDocIdSet.create(partialMatchDocIds, numDocs), expressionDocIdSet),
-              queryContext.getQueryOptions(), queryContext.isAndRestrictionPushdownEnabled());
+              queryContext.getQueryOptions(), queryContext.getAndRestrictionPushdown());
       return new OrDocIdSet(List.of(BitmapDocIdSet.create(fullMatchDocIds, numDocs), partialMatch), numDocs);
     }
     ScanBasedDocIdIterator docIdIterator = (ScanBasedDocIdIterator) expressionDocIdSet.iterator();

@@ -26,6 +26,7 @@ import java.util.Map;
 import java.util.Set;
 import org.apache.pinot.common.request.BrokerRequest;
 import org.apache.pinot.common.request.QuerySource;
+import org.apache.pinot.common.utils.helix.InstanceCapability;
 import org.apache.pinot.core.routing.RoutingTable;
 import org.apache.pinot.core.routing.SegmentsToQuery;
 import org.apache.pinot.core.routing.TablePartitionReplicatedServersInfo;
@@ -73,6 +74,26 @@ public class MultiClusterRoutingManagerTest {
         _remoteClusterRoutingManager1, _remoteClusterRoutingManager2);
     _multiClusterRoutingManager = new MultiClusterRoutingManager(
         _localClusterRoutingManager, remoteClusterManagers);
+  }
+
+  @Test
+  public void testMinServerCapabilityRevisionAcrossClusters() {
+    InstanceCapability capability = InstanceCapability.SSE_LOGICAL_TABLE_RLS;
+    when(_localClusterRoutingManager.getMinServerCapabilityRevision(capability)).thenReturn(3);
+    when(_remoteClusterRoutingManager1.getMinServerCapabilityRevision(capability)).thenReturn(2);
+
+    // An unknown remote counts as 0, even before it supplies routing for a table.
+    assertEquals(_multiClusterRoutingManager.getMinServerCapabilityRevision(capability), 0);
+
+    when(_remoteClusterRoutingManager2.getMinServerCapabilityRevision(capability)).thenReturn(4);
+    assertEquals(_multiClusterRoutingManager.getMinServerCapabilityRevision(capability), 2);
+
+    when(_remoteClusterRoutingManager2.getMinServerCapabilityRevision(capability)).thenReturn(0);
+    assertEquals(_multiClusterRoutingManager.getMinServerCapabilityRevision(capability), 0);
+
+    when(_remoteClusterRoutingManager2.getMinServerCapabilityRevision(capability)).thenReturn(4);
+    when(_localClusterRoutingManager.getMinServerCapabilityRevision(capability)).thenReturn(0);
+    assertEquals(_multiClusterRoutingManager.getMinServerCapabilityRevision(capability), 0);
   }
 
   @Test
@@ -193,52 +214,51 @@ public class MultiClusterRoutingManagerTest {
   }
 
   @Test
-  public void testGetSegmentsHandlesNulls() {
+  public void testGetSegmentsToQueryCombinesClusters() {
     BrokerRequest brokerRequest = createMockBrokerRequest(TEST_TABLE);
-    List<String> remoteSegments = Arrays.asList("seg1");
+    when(_localClusterRoutingManager.getSegmentsToQuery(brokerRequest, null))
+        .thenReturn(new SegmentsToQuery(List.of("localSeg"), List.of("localNewSeg")));
+    when(_remoteClusterRoutingManager1.getSegmentsToQuery(brokerRequest, null))
+        .thenReturn(new SegmentsToQuery(List.of("remoteSeg"), List.of("remoteNewSeg")));
+    when(_remoteClusterRoutingManager2.getSegmentsToQuery(brokerRequest, null)).thenReturn(null);
 
-    when(_localClusterRoutingManager.getSegments(brokerRequest, null)).thenReturn(null);
-    when(_remoteClusterRoutingManager1.getSegments(brokerRequest, null)).thenReturn(remoteSegments);
-    when(_remoteClusterRoutingManager2.getSegments(brokerRequest, null)).thenReturn(null);
-
-    List<String> result = _multiClusterRoutingManager.getSegments(brokerRequest);
-
-    assertNotNull(result);
-    assertEquals(result.size(), 1);
-    assertTrue(result.contains("seg1"));
+    assertEquals(_multiClusterRoutingManager.getSegmentsToQuery(brokerRequest, null),
+        new SegmentsToQuery(List.of("localSeg", "remoteSeg"), List.of("localNewSeg", "remoteNewSeg")));
   }
 
   @Test
-  public void testGetSegmentsReturnsNullWhenAllNull() {
+  public void testGetSegmentsToQueryHandlesNulls() {
     BrokerRequest brokerRequest = createMockBrokerRequest(TEST_TABLE);
-    when(_localClusterRoutingManager.getSegments(brokerRequest, null)).thenReturn(null);
-    when(_remoteClusterRoutingManager1.getSegments(brokerRequest, null)).thenReturn(null);
-    when(_remoteClusterRoutingManager2.getSegments(brokerRequest, null)).thenReturn(null);
+    when(_localClusterRoutingManager.getSegmentsToQuery(brokerRequest, null)).thenReturn(null);
+    when(_remoteClusterRoutingManager1.getSegmentsToQuery(brokerRequest, null))
+        .thenReturn(new SegmentsToQuery(List.of("seg1")));
+    when(_remoteClusterRoutingManager2.getSegmentsToQuery(brokerRequest, null)).thenReturn(null);
 
-    List<String> result = _multiClusterRoutingManager.getSegments(brokerRequest);
-
-    assertNull(result);
+    assertEquals(_multiClusterRoutingManager.getSegmentsToQuery(brokerRequest, null),
+        new SegmentsToQuery(List.of("seg1")));
   }
 
   @Test
-  public void testGetSegmentsWithSamplerName() {
+  public void testGetSegmentsToQueryReturnsNullWhenAllNull() {
     BrokerRequest brokerRequest = createMockBrokerRequest(TEST_TABLE);
-    List<String> localSegments = Arrays.asList("localSeg");
-    List<String> remoteSegments = Arrays.asList("remoteSeg");
+    when(_localClusterRoutingManager.getSegmentsToQuery(brokerRequest, null)).thenReturn(null);
+    when(_remoteClusterRoutingManager1.getSegmentsToQuery(brokerRequest, null)).thenReturn(null);
+    when(_remoteClusterRoutingManager2.getSegmentsToQuery(brokerRequest, null)).thenReturn(null);
 
-    when(_localClusterRoutingManager.getSegments(brokerRequest, "firstOnly")).thenReturn(localSegments);
-    when(_remoteClusterRoutingManager1.getSegments(brokerRequest, "firstOnly")).thenReturn(remoteSegments);
-    when(_remoteClusterRoutingManager2.getSegments(brokerRequest, "firstOnly")).thenReturn(null);
+    assertNull(_multiClusterRoutingManager.getSegmentsToQuery(brokerRequest, null));
+  }
 
-    List<String> result = _multiClusterRoutingManager.getSegments(brokerRequest, "firstOnly");
+  @Test
+  public void testGetSegmentsToQueryWithSamplerName() {
+    BrokerRequest brokerRequest = createMockBrokerRequest(TEST_TABLE);
+    when(_localClusterRoutingManager.getSegmentsToQuery(brokerRequest, "firstOnly"))
+        .thenReturn(new SegmentsToQuery(List.of("localSeg")));
+    when(_remoteClusterRoutingManager1.getSegmentsToQuery(brokerRequest, "firstOnly"))
+        .thenReturn(new SegmentsToQuery(List.of("remoteSeg")));
+    when(_remoteClusterRoutingManager2.getSegmentsToQuery(brokerRequest, "firstOnly")).thenReturn(null);
 
-    assertNotNull(result);
-    assertEquals(result.size(), 2);
-    assertTrue(result.contains("localSeg"));
-    assertTrue(result.contains("remoteSeg"));
-    verify(_localClusterRoutingManager, never()).getSegments(brokerRequest);
-    verify(_remoteClusterRoutingManager1, never()).getSegments(brokerRequest);
-    verify(_remoteClusterRoutingManager2, never()).getSegments(brokerRequest);
+    assertEquals(_multiClusterRoutingManager.getSegmentsToQuery(brokerRequest, "firstOnly"),
+        new SegmentsToQuery(List.of("localSeg", "remoteSeg")));
   }
 
   @Test

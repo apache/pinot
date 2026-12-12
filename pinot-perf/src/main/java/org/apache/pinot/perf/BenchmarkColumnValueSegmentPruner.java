@@ -33,7 +33,7 @@ import org.apache.pinot.core.query.pruner.ColumnValueSegmentPruner;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.AggregationFunctionType;
@@ -184,9 +184,8 @@ public class BenchmarkColumnValueSegmentPruner {
     config.setTableName(TABLE_NAME);
     config.setSegmentName(segmentName);
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
     try (RecordReader recordReader = new GenericRowRecordReader(rows)) {
-      driver.init(config, recordReader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, recordReader);
       driver.build();
     }
   }

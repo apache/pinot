@@ -34,7 +34,7 @@ import org.apache.pinot.core.query.aggregation.function.AggregationFunctionUtils
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.startree.v2.builder.MultipleTreesBuilder;
 import org.apache.pinot.segment.spi.IndexSegment;
@@ -176,11 +176,10 @@ public class StarTreeUtilsTest {
       rows.add(row);
     }
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
     SegmentGeneratorConfig cfg = new SegmentGeneratorConfig(tableConfig, schema);
     cfg.setOutDir(TEMP_DIR.getPath());
     cfg.setSegmentName(SEGMENT_NAME);
-    driver.init(cfg, new GenericRowRecordReader(rows));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(cfg, new GenericRowRecordReader(rows));
     driver.build();
 
     StarTreeIndexConfig sti =

@@ -43,7 +43,7 @@ import org.apache.pinot.core.query.executor.ResultsBlockStreamer;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.SegmentContext;
@@ -134,8 +134,8 @@ public class StreamingDistinctCombineOperatorTest {
     segmentGeneratorConfig.setSegmentName(segmentName);
     segmentGeneratorConfig.setOutDir(TEMP_DIR.getPath());
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(segmentGeneratorConfig, new GenericRowRecordReader(records));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig,
+        new GenericRowRecordReader(records));
     driver.build();
 
     return ImmutableSegmentLoader.load(new File(TEMP_DIR, segmentName), ReadMode.mmap);
@@ -165,8 +165,8 @@ public class StreamingDistinctCombineOperatorTest {
         String segmentName = "disjointSegment_" + index;
         segmentGeneratorConfig.setSegmentName(segmentName);
         segmentGeneratorConfig.setOutDir(disjointDir.getPath());
-        SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-        driver.init(segmentGeneratorConfig, new GenericRowRecordReader(records));
+        SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig,
+            new GenericRowRecordReader(records));
         driver.build();
         segments.add(ImmutableSegmentLoader.load(new File(disjointDir, segmentName), ReadMode.mmap));
       }
@@ -490,8 +490,8 @@ public class StreamingDistinctCombineOperatorTest {
         String segmentName = "nullSegment_" + index;
         segmentGeneratorConfig.setSegmentName(segmentName);
         segmentGeneratorConfig.setOutDir(nullDir.getPath());
-        SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-        driver.init(segmentGeneratorConfig, new GenericRowRecordReader(records));
+        SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig,
+            new GenericRowRecordReader(records));
         driver.build();
         segments.add(ImmutableSegmentLoader.load(new File(nullDir, segmentName), ReadMode.mmap));
       }

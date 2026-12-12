@@ -34,6 +34,7 @@ import org.apache.pinot.common.request.context.predicate.TextMatchPredicate;
 import org.apache.pinot.common.request.context.predicate.VectorSimilarityPredicate;
 import org.apache.pinot.common.request.context.predicate.VectorSimilarityRadiusPredicate;
 import org.apache.pinot.core.geospatial.transform.function.StDistanceFunction;
+import org.apache.pinot.core.operator.docidsets.AndRestrictionPushdown.Strategy;
 import org.apache.pinot.core.operator.filter.BaseFilterOperator;
 import org.apache.pinot.core.operator.filter.BitmapBasedFilterOperator;
 import org.apache.pinot.core.operator.filter.BitmapCollection;
@@ -50,14 +51,18 @@ import org.apache.pinot.core.operator.filter.RowLevelSecurityFilterOperator;
 import org.apache.pinot.core.operator.filter.TextMatchFilterOperator;
 import org.apache.pinot.core.operator.filter.VectorDistanceUtils;
 import org.apache.pinot.core.operator.filter.VectorRadiusFilterOperator;
+import org.apache.pinot.core.operator.filter.VectorSearchDistances;
 import org.apache.pinot.core.operator.filter.VectorSearchMode;
 import org.apache.pinot.core.operator.filter.VectorSearchParams;
 import org.apache.pinot.core.operator.filter.VectorSearchStrategy;
 import org.apache.pinot.core.operator.filter.VectorSimilarityFilterOperator;
 import org.apache.pinot.core.operator.filter.predicate.PredicateEvaluator;
 import org.apache.pinot.core.operator.filter.predicate.PredicateEvaluatorProvider;
+import org.apache.pinot.core.operator.filter.predicate.TextMatchDictIdPredicateEvaluatorFactory;
 import org.apache.pinot.core.operator.transform.function.ItemTransformFunction;
 import org.apache.pinot.core.query.request.context.QueryContext;
+import org.apache.pinot.core.query.request.context.QueryContext.SegmentRowFilter;
+import org.apache.pinot.core.query.request.context.utils.QueryContextUtils;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.SegmentContext;
 import org.apache.pinot.segment.spi.datasource.DataSource;
@@ -73,6 +78,7 @@ import org.apache.pinot.segment.spi.index.reader.NullValueVectorReader;
 import org.apache.pinot.segment.spi.index.reader.TextIndexReader;
 import org.apache.pinot.segment.spi.index.reader.VectorIndexReader;
 import org.apache.pinot.spi.config.table.FieldConfig;
+import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.exception.BadQueryRequestException;
 import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 import org.roaringbitmap.buffer.MutableRoaringBitmap;
@@ -104,11 +110,16 @@ public class FilterPlanNode implements PlanNode {
     _segmentContext = segmentContext;
     _queryContext = queryContext;
     _filter = filter != null ? filter : _queryContext.getFilter();
-    _rowFilter = filter != null ? null : _queryContext.getRowFilter();
+    _rowFilter = filter != null ? null : _queryContext.getRowFilter(_indexSegment);
   }
 
   @Override
   public BaseFilterOperator run() {
+    if (_filter != null && _queryContext.getSegmentRowFilter(_indexSegment) != null
+        && containsVectorPredicate(_filter)) {
+      // Top-K candidate generation must be restricted by the policy, not just its returned document IDs.
+      throw new BadQueryRequestException("Vector top-K is not supported with logical-table row-level security");
+    }
     // Read the snapshot before the document count, never the other way round. A consuming segment publishes a row by
     // adding it, then raising the count, then marking it valid, so reading the count last guarantees every document in
     // the snapshot is below it. See FilterPlanNodeTest#testConsistentSnapshot.
@@ -121,6 +132,23 @@ public class FilterPlanNode implements PlanNode {
 
     // Candidate generation and the outer valid-document AND must observe the same document set for this query.
     ImmutableRoaringBitmap outerDocIdsSnapshot = docIdsSnapshot;
+
+    if (_rowFilter != null && _queryContext.getAndRestrictionPushdown().getStrategy() == Strategy.STREAMING) {
+      FilterContext streamingPredicate = QueryContextUtils.getRlsStreamingPredicate(_queryContext);
+      if (streamingPredicate != null) {
+        BaseFilterOperator rowFilterOperator = constructRowFilterOperator(numDocs);
+        if (rowFilterOperator.isResultEmpty()) {
+          return EmptyFilterOperator.getInstance();
+        }
+        BaseFilterOperator userFilterOperator = constructPhysicalOperator(streamingPredicate, numDocs);
+        if (userFilterOperator.isResultEmpty()) {
+          return userFilterOperator;
+        }
+        // Retain the same candidate boundary when the policy matches every document in this segment.
+        return new RowLevelSecurityFilterOperator(rowFilterOperator, userFilterOperator, outerDocIdsSnapshot,
+            _queryContext, numDocs);
+      }
+    }
 
     BaseFilterOperator filterOperator = _filter != null ? constructPhysicalOperator(_filter, numDocs) : null;
     if (_rowFilter != null && (filterOperator == null || !filterOperator.isResultEmpty())) {
@@ -153,10 +181,12 @@ public class FilterPlanNode implements PlanNode {
   }
 
   /// Builds the operator of the row-level security filter. Its predicate evaluators are not added to
-  /// [#getPredicateEvaluators()]: that list describes [#_filter], which already holds the RLS predicate.
+  /// [#getPredicateEvaluators()]: that list describes only [#_filter].
   private BaseFilterOperator constructRowFilterOperator(int numDocs) {
     int numPredicateEvaluators = _predicateEvaluators.size();
-    BaseFilterOperator rowFilterOperator = constructPhysicalOperator(_rowFilter, numDocs);
+    SegmentRowFilter segmentRowFilter = _queryContext.getSegmentRowFilter(_indexSegment);
+    Schema schema = segmentRowFilter != null ? segmentRowFilter.schema() : _queryContext.getSchema();
+    BaseFilterOperator rowFilterOperator = constructPhysicalOperator(_rowFilter, numDocs, schema);
     _predicateEvaluators.subList(numPredicateEvaluators, _predicateEvaluators.size()).clear();
     return rowFilterOperator;
   }
@@ -253,6 +283,10 @@ public class FilterPlanNode implements PlanNode {
 
   /// Helper method to build the operator tree from the filter.
   private BaseFilterOperator constructPhysicalOperator(FilterContext filter, int numDocs) {
+    return constructPhysicalOperator(filter, numDocs, _queryContext.getSchema());
+  }
+
+  private BaseFilterOperator constructPhysicalOperator(FilterContext filter, int numDocs, Schema schema) {
     List<FilterContext> childFilters;
     List<BaseFilterOperator> childFilterOperators;
     switch (filter.getType()) {
@@ -264,9 +298,9 @@ public class FilterPlanNode implements PlanNode {
           BaseFilterOperator childFilterOperator;
           if (isVectorSimilarityFilter(childFilter) && hasSafeMetadataSibling(childFilters)) {
             // Pass filtered context so vector operator reports correct execution mode
-            childFilterOperator = constructFilteredVectorOperator(childFilter, numDocs);
+            childFilterOperator = constructFilteredVectorOperator(childFilter, numDocs, schema);
           } else {
-            childFilterOperator = constructPhysicalOperator(childFilter, numDocs);
+            childFilterOperator = constructPhysicalOperator(childFilter, numDocs, schema);
           }
           if (childFilterOperator.isResultEmpty()) {
             // Return empty filter operator if any of the child filter operator's result is empty
@@ -287,7 +321,7 @@ public class FilterPlanNode implements PlanNode {
         childFilters = filter.getChildren();
         childFilterOperators = new ArrayList<>(childFilters.size());
         for (FilterContext childFilter : childFilters) {
-          BaseFilterOperator childFilterOperator = constructPhysicalOperator(childFilter, numDocs);
+          BaseFilterOperator childFilterOperator = constructPhysicalOperator(childFilter, numDocs, schema);
           if (childFilterOperator.isResultMatchingAll()) {
             // Return match all filter operator if any of the child filter operator matches all records
             return new MatchAllFilterOperator(numDocs);
@@ -300,7 +334,7 @@ public class FilterPlanNode implements PlanNode {
       case NOT:
         childFilters = filter.getChildren();
         assert childFilters.size() == 1;
-        BaseFilterOperator childFilterOperator = constructPhysicalOperator(childFilters.get(0), numDocs);
+        BaseFilterOperator childFilterOperator = constructPhysicalOperator(childFilters.get(0), numDocs, schema);
         return FilterOperatorUtils.getNotFilterOperator(_queryContext, childFilterOperator, numDocs);
       case PREDICATE:
         Predicate predicate = filter.getPredicate();
@@ -311,14 +345,14 @@ public class FilterPlanNode implements PlanNode {
           } else if (canApplyH3IndexForInclusionCheck(predicate, lhs.getFunction())) {
             return new H3InclusionIndexFilterOperator(_indexSegment, _queryContext, predicate, numDocs);
           } else if (canApplyMapFilter(predicate)) {
-            return new MapFilterOperator(_indexSegment, predicate, _queryContext, numDocs);
+            return new MapFilterOperator(_indexSegment, predicate, _queryContext, numDocs, schema);
           } else {
             // TODO: ExpressionFilterOperator does not support predicate types without PredicateEvaluator (TEXT_MATCH)
-            return new ExpressionFilterOperator(_indexSegment, _queryContext, predicate, numDocs);
+            return new ExpressionFilterOperator(_indexSegment, _queryContext, predicate, numDocs, schema);
           }
         } else {
           String column = lhs.getIdentifier();
-          DataSource dataSource = _indexSegment.getDataSource(column, _queryContext.getSchema());
+          DataSource dataSource = _indexSegment.getDataSource(column, schema);
           PredicateEvaluator predicateEvaluator;
           TextIndexReader textIndexReader;
           switch (predicate.getType()) {
@@ -333,6 +367,17 @@ public class FilterPlanNode implements PlanNode {
 
               Preconditions.checkState(textIndexReader != null,
                   "Cannot apply TEXT_MATCH on column: %s without text index", column);
+
+              if (textIndexReader.isBuildOnDictionary()) {
+                // Dictionary-based text index: search returns matching dictIds, resolved to docIds by the standard
+                // dictionary-based filter operators (inverted index / scan), exactly like FST/REGEXP_LIKE.
+                TextMatchPredicate textMatchPredicate = (TextMatchPredicate) predicate;
+                predicateEvaluator = TextMatchDictIdPredicateEvaluatorFactory.newPredicateEvaluator(
+                    textMatchPredicate, textIndexReader, dataSource, _queryContext);
+                _predicateEvaluators.add(Pair.of(predicate, predicateEvaluator));
+                return FilterOperatorUtils.getLeafFilterOperator(_queryContext, predicateEvaluator, dataSource,
+                    numDocs);
+              }
 
               if (textIndexReader.isMultiColumn()) {
                 return new TextMatchFilterOperator(column, textIndexReader, (TextMatchPredicate) predicate, numDocs,
@@ -463,8 +508,12 @@ public class FilterPlanNode implements PlanNode {
             "Cannot apply vectorDistanceThreshold on column: %s -- forward index required for threshold refinement",
             column);
       }
-      return new VectorSimilarityFilterOperator(vectorIndex, predicate, numDocs, searchParams, forwardIndexReader,
-          vectorIndexConfig, hasMetadataFilter, _requiredVectorDocIds);
+      VectorSimilarityFilterOperator operator = new VectorSimilarityFilterOperator(vectorIndex, predicate, numDocs,
+          searchParams, forwardIndexReader, vectorIndexConfig, hasMetadataFilter, _requiredVectorDocIds);
+      if (VectorSearchDistances.isEnabled(_queryContext)) {
+        operator.setSearchDistances(VectorSearchDistances.of(_queryContext));
+      }
+      return operator;
     }
 
     // Exact scan fallback: no vector index on this segment
@@ -478,10 +527,10 @@ public class FilterPlanNode implements PlanNode {
   /// Constructs a vector operator for a VECTOR_SIMILARITY predicate that is part of an AND
   /// with metadata filters. This sets the hasMetadataFilter flag so the operator reports
   /// the correct filtered ANN execution mode.
-  private BaseFilterOperator constructFilteredVectorOperator(FilterContext filter, int numDocs) {
+  private BaseFilterOperator constructFilteredVectorOperator(FilterContext filter, int numDocs, Schema schema) {
     Predicate predicate = filter.getPredicate();
     String column = predicate.getLhs().getIdentifier();
-    DataSource dataSource = _indexSegment.getDataSource(column, _queryContext.getSchema());
+    DataSource dataSource = _indexSegment.getDataSource(column, schema);
     return constructVectorSimilarityOperator(dataSource, (VectorSimilarityPredicate) predicate, column,
         numDocs, true);
   }

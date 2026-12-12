@@ -25,7 +25,7 @@ import java.util.List;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.segment.local.PinotBuffersAfterMethodCheckRule;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.ColumnMetadata;
 import org.apache.pinot.segment.spi.ImmutableSegment;
@@ -50,7 +50,7 @@ import static org.testng.Assert.assertTrue;
 
 
 /// Tests that the `isSorted` metadata flag is correctly set when creating an immutable segment directly via
-/// [SegmentIndexCreationDriverImpl], for both dictionary-encoded and no-dictionary sorted columns.
+/// [SegmentIndexCreationDriver], for both dictionary-encoded and no-dictionary sorted columns.
 public class SegmentGenerationWithSortedColumnTest implements PinotBuffersAfterMethodCheckRule {
 
   private static final String SORTED_COLUMN = "sorted_col";
@@ -115,8 +115,7 @@ public class SegmentGenerationWithSortedColumnTest implements PinotBuffersAfterM
       rows.add(row);
     }
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(rows));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, new GenericRowRecordReader(rows));
     driver.build();
 
     SegmentMetadataImpl segmentMetadata = new SegmentMetadataImpl(driver.getOutputDirectory());
@@ -167,8 +166,7 @@ public class SegmentGenerationWithSortedColumnTest implements PinotBuffersAfterM
       rows.add(row);
     }
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(rows));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, new GenericRowRecordReader(rows));
     driver.build();
 
     SegmentMetadataImpl segmentMetadata = new SegmentMetadataImpl(driver.getOutputDirectory());

@@ -37,7 +37,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import javax.annotation.Nullable;
 import org.apache.commons.configuration2.ex.ConfigurationException;
@@ -63,6 +65,7 @@ import org.apache.pinot.segment.local.dedup.PartitionDedupMetadataManager;
 import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl;
 import org.apache.pinot.segment.local.io.writer.impl.DirectMemoryManager;
 import org.apache.pinot.segment.local.io.writer.impl.MmapMemoryManager;
+import org.apache.pinot.segment.local.realtime.DecodeRetryTracker;
 import org.apache.pinot.segment.local.realtime.converter.RealtimeSegmentConverter;
 import org.apache.pinot.segment.local.realtime.impl.RealtimeSegmentConfig;
 import org.apache.pinot.segment.local.segment.creator.TransformPipeline;
@@ -268,6 +271,8 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
   // modify the permit. This boolean make sure the semaphore gets released only once when the partition group stops
   // consuming.
   private final AtomicBoolean _consumerSemaphoreAcquired = new AtomicBoolean(false);
+  // Published only when parallel consumption is allowed and the stopped consumer's rows remain in metadata.
+  private volatile boolean _hasReleasedConsumerSemaphore;
   private final ServerMetrics _serverMetrics;
   private final PartitionUpsertMetadataManager _partitionUpsertMetadataManager;
   private final PartitionDedupMetadataManager _partitionDedupMetadataManager;
@@ -286,6 +291,9 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
   private volatile long _numBytesDropped = 0;
   private volatile int _consecutiveErrorCount = 0;
   private volatile boolean _firstDecodeErrorLogged = false;
+  // Decode retry state, used by the consumer thread, or by the Helix thread catching up in CONSUMING_TO_ONLINE after
+  // the consumer thread has stopped
+  private final DecodeRetryTracker _decodeRetryTracker;
 
   // Configuration constants
   private static final String STOP_ON_DECODE_ERROR_CONFIG = "stopOnDecodeError";
@@ -307,6 +315,9 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
   private volatile boolean _hasMessagesFetched = false;
   private volatile boolean _endOfPartitionGroup = false;
   private volatile boolean _forceCommitMessageReceived = false;
+  // Signalled by forceCommit() to wake a decode retry backoff, so the segment ends without waiting it out
+  private final Lock _decodeRetryBackoffLock = new ReentrantLock();
+  private final Condition _forceCommitReceived = _decodeRetryBackoffLock.newCondition();
   private volatile StreamPartitionMsgOffset _finalOffset; // Exclusive, used when we want to catch up to this one
   private volatile boolean _shouldStop = false;
 
@@ -371,6 +382,54 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
   private final ParallelSegmentConsumptionPolicy _parallelSegmentConsumptionPolicy;
 
   private volatile boolean _stopReasonPrinted = false;
+
+  /// Outcome of [#processStreamEvents].
+  private enum BatchOutcome {
+    PROCESSED,
+    /// Stopped early because consumption is stopping or an end criterion was reached.
+    STOPPED_EARLY,
+    /// Stopped at a message to decode again, without moving [#_currentOffset] past it.
+    DECODE_RETRY_NEEDED
+  }
+
+  /// The first messages of a batch fetched again to retry a decode, to charge the rate limiters for those processed.
+  /// Sized like stream batches: by serialized record size when known, otherwise by value size.
+  private static final class ProcessedMessages<T> implements MessageBatch<T> {
+    private final MessageBatch<T> _messageBatch;
+    private final int _numMessages;
+
+    ProcessedMessages(MessageBatch<T> messageBatch, int numMessages) {
+      _messageBatch = messageBatch;
+      _numMessages = numMessages;
+    }
+
+    @Override
+    public int getMessageCount() {
+      return _numMessages;
+    }
+
+    @Override
+    public StreamMessage<T> getStreamMessage(int index) {
+      Preconditions.checkElementIndex(index, _numMessages);
+      return _messageBatch.getStreamMessage(index);
+    }
+
+    @Override
+    public StreamPartitionMsgOffset getOffsetOfNextBatch() {
+      return getStreamMessage(_numMessages - 1).getMetadata().getNextOffset();
+    }
+
+    @Override
+    public long getSizeInBytes() {
+      long sizeInBytes = 0;
+      for (int i = 0; i < _numMessages; i++) {
+        StreamMessage<T> streamMessage = _messageBatch.getStreamMessage(i);
+        int recordSerializedSize = streamMessage.getMetadata().getRecordSerializedSize();
+        sizeInBytes += recordSerializedSize > 0 ? recordSerializedSize : streamMessage.getLength();
+      }
+      return sizeInBytes;
+    }
+  }
 
   private boolean endCriteriaReached() {
     Preconditions.checkState(_state.shouldConsume(), "Incorrect state %s", _state);
@@ -539,11 +598,16 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
       // Consume for the next readTime ms, or we get to final offset, whichever happens earlier,
       // Update _currentOffset upon return from this method
       MessageBatch messageBatch;
+      // A batch fetched again to retry a decode is charged to the rate limiters and fetched rows meter after
+      // processing, for the processed messages only: the rest are fetched again later
+      boolean decodeRetryFetch = _decodeRetryTracker.isRetrying();
       try {
         messageBatch = _partitionGroupConsumer.fetchMessages(_currentOffset, _streamConfig.getFetchTimeoutMillis());
         //track realtime rows fetched on a table level. This included valid + invalid rows
-        _serverMetrics.addMeteredTableValue(_clientId, ServerMeter.REALTIME_ROWS_FETCHED,
-            messageBatch.getUnfilteredMessageCount());
+        if (!decodeRetryFetch) {
+          _serverMetrics.addMeteredTableValue(_clientId, ServerMeter.REALTIME_ROWS_FETCHED,
+              messageBatch.getUnfilteredMessageCount());
+        }
         if (_segmentLogger.isDebugEnabled()) {
           _segmentLogger.debug("message batch received. filtered={} unfiltered={} endOfPartitionGroup={}",
               messageBatch.getMessageCount(), messageBatch.getUnfilteredMessageCount(),
@@ -575,7 +639,9 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
 
       reportDataLoss(messageBatch);
 
-      boolean endCriteriaReached = processStreamEvents(messageBatch, idlePipeSleepTimeMillis);
+      BatchOutcome batchOutcome = processStreamEvents(messageBatch, idlePipeSleepTimeMillis, decodeRetryFetch);
+      boolean endCriteriaReached = batchOutcome == BatchOutcome.STOPPED_EARLY;
+      boolean decodeRetryNeeded = batchOutcome == BatchOutcome.DECODE_RETRY_NEEDED;
 
       if (_currentOffset.compareTo(lastUpdatedOffset) != 0) {
         _idleTimer.markEventConsumed();
@@ -590,6 +656,12 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
               _currentOffset);
         }
         // We check this flag again further down
+      } else if (decodeRetryNeeded) {
+        // Unlike an all-filtered batch, don't skip it: its first message is fetched again after the backoff below
+        if (_segmentLogger.isDebugEnabled()) {
+          _segmentLogger.debug("No messages processed before a retriable decode error. Staying at offset {}",
+              _currentOffset);
+        }
       } else if (messageBatch.getUnfilteredMessageCount() > 0) {
         _idleTimer.markEventConsumed();
         // we consumed something from the stream but filtered all the content out,
@@ -618,6 +690,10 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
       if (endCriteriaReached) {
         // check this flag to avoid calling endCriteriaReached() at the beginning of the loop
         break;
+      }
+      if (decodeRetryNeeded) {
+        // The loop condition checks stopping and end criteria again before the next fetch
+        backOffBeforeDecodeRetry();
       }
     }
 
@@ -675,17 +751,20 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
 
   /// @param messageBatch batch of messages to process
   /// @param idlePipeSleepTimeMillis wait time in case no messages were read
-  /// @return returns `true` if the process loop ended before processing the batch, `false`
-  /// otherwise
-  private boolean processStreamEvents(MessageBatch messageBatch, long idlePipeSleepTimeMillis) {
+  /// @param decodeRetryFetch whether the batch was fetched again to retry a decode; it is then charged after processing
+  /// @return how processing of the batch ended
+  private BatchOutcome processStreamEvents(MessageBatch<?> messageBatch, long idlePipeSleepTimeMillis,
+      boolean decodeRetryFetch) {
     int messageCount = messageBatch.getMessageCount();
-    _partitionRateLimiter.throttle(messageBatch);
-    _serverRateLimiter.throttle(messageBatch);
+    if (!decodeRetryFetch) {
+      throttle(messageBatch);
+    }
 
+    // One local per meter: addMeteredTableValue() marks the reused meter it is passed, whichever meter is named
     PinotMeter realtimeBytesIngestedMeter = null;
-    PinotMeter realtimeBytesDroppedMeter = null;
     PinotMeter realtimeRowsConsumedMeter = null;
     PinotMeter realtimeRowsDroppedMeter = null;
+    PinotMeter realtimeRowsFilteredMeter = null;
     PinotMeter realtimeIncompleteRowsConsumedMeter = null;
     PinotMeter realtimeRowsSanitizedMeter = null;
 
@@ -693,6 +772,8 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
     int streamMessageCount = 0;
     boolean canTakeMore = true;
     boolean prematureExit = false;
+    boolean decodeRetryNeeded = false;
+    StreamMessageMetadata lastProcessedMetadata = null;
 
     for (int index = 0; index < messageCount; index++) {
       prematureExit = _shouldStop || endCriteriaReached();
@@ -731,6 +812,16 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
       StreamPartitionMsgOffset offset = metadata.getOffset();
       StreamPartitionMsgOffset nextOffset = metadata.getNextOffset();
       int rowSizeInBytes = metadata.getRecordSerializedSize();
+      if (decodedRow.isRetriable() && shouldRetryDecode(offset, decodedRow.getException())) {
+        // Stop without moving _currentOffset past the message, so that consumeLoop() backs off and fetches it again
+        decodeRetryNeeded = true;
+        break;
+      }
+      int numDecodeRetries = _decodeRetryTracker.onMessageDone();
+      if (numDecodeRetries > 0) {
+        _segmentLogger.info("Resumed decoding at offset: {} after {} retriable decode failures", offset,
+            numDecodeRetries);
+      }
       if (decodedRow.getException() != null) {
         String errorMessage = "Stopping consumption due to decode error at offset: " + offset;
         if (_stopOnDecodeError) {
@@ -766,9 +857,9 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
         }
         if (result != null) {
           if (result.getSkippedRowCount() > 0) {
-            realtimeRowsDroppedMeter =
+            realtimeRowsFilteredMeter =
                 _serverMetrics.addMeteredTableValue(_clientId, ServerMeter.REALTIME_ROWS_FILTERED,
-                    result.getSkippedRowCount(), realtimeRowsDroppedMeter);
+                    result.getSkippedRowCount(), realtimeRowsFilteredMeter);
             if (_trackFilteredMessageOffsets) {
               _filteredMessageOffsets.add(offset.toString());
             }
@@ -817,11 +908,26 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
       _numRowsIndexed = _realtimeSegment.getNumDocsIndexed();
       _numRowsConsumed++;
       streamMessageCount++;
+      lastProcessedMetadata = metadata;
     }
 
+    if (decodeRetryFetch) {
+      if (decodeRetryNeeded || prematureExit) {
+        // The message to decode again counts as processed
+        chargeProcessedMessages(messageBatch, decodeRetryNeeded ? streamMessageCount + 1 : streamMessageCount);
+      } else {
+        throttle(messageBatch);
+        _serverMetrics.addMeteredTableValue(_clientId, ServerMeter.REALTIME_ROWS_FETCHED,
+            messageBatch.getUnfilteredMessageCount());
+      }
+    }
     updateCurrentDocumentCountMetrics();
-    if (messageBatch.getUnfilteredMessageCount() > 0) {
-      StreamMessageMetadata lastMetadata = messageBatch.getLastMessageMetadata();
+    // On a decode retry, the ingestion delay comes from the last consumed message, so it grows while retrying
+    boolean consumedFromStream =
+        decodeRetryNeeded ? streamMessageCount > 0 : messageBatch.getUnfilteredMessageCount() > 0;
+    if (consumedFromStream) {
+      StreamMessageMetadata lastMetadata =
+          decodeRetryNeeded ? lastProcessedMetadata : messageBatch.getLastMessageMetadata();
       updateIngestionMetrics(lastMetadata);
       _hasMessagesFetched = true;
       // When messages were consumed from the stream but all were filtered out, we update
@@ -835,7 +941,7 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
         _segmentLogger.debug("Indexed {} messages ({} messages read from stream) current offset {}",
             indexedMessageCount, streamMessageCount, _currentOffset);
       }
-    } else if (!prematureExit) {
+    } else if (!prematureExit && !decodeRetryNeeded) {
       // Record Pinot ingestion delay as zero since we are up-to-date and no new events
       setIngestionDelayToZero();
       if (_segmentLogger.isDebugEnabled()) {
@@ -844,7 +950,91 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
       // If there were no messages to be fetched from stream, wait for a little bit as to avoid hammering the stream
       Uninterruptibles.sleepUninterruptibly(idlePipeSleepTimeMillis, TimeUnit.MILLISECONDS);
     }
-    return prematureExit;
+    if (decodeRetryNeeded) {
+      return BatchOutcome.DECODE_RETRY_NEEDED;
+    }
+    return prematureExit ? BatchOutcome.STOPPED_EARLY : BatchOutcome.PROCESSED;
+  }
+
+  @VisibleForTesting
+  void throttle(MessageBatch<?> messageBatch) {
+    _partitionRateLimiter.throttle(messageBatch);
+    _serverRateLimiter.throttle(messageBatch);
+  }
+
+  /// Charges the rate limiters and fetched rows meter for the first `numMessages` messages of a batch fetched again to
+  /// retry a decode. Charging after processing still holds the rate: the rate limiters let a caller take permits ahead
+  /// of the rate and make the next caller wait. Filtered messages (e.g. tombstones) are not counted, as the batch does
+  /// not tell where they are.
+  private void chargeProcessedMessages(MessageBatch<?> messageBatch, int numMessages) {
+    if (numMessages > 0) {
+      throttle(new ProcessedMessages<>(messageBatch, numMessages));
+      _serverMetrics.addMeteredTableValue(_clientId, ServerMeter.REALTIME_ROWS_FETCHED, numMessages);
+    }
+  }
+
+  /// Returns whether to fetch and decode the message at `offset` again after a retriable decode failure (see
+  /// [DecodeRetryTracker]); if not, it is handled like any other decode failure.
+  private boolean shouldRetryDecode(StreamPartitionMsgOffset offset, Exception cause) {
+    long nowMs = now();
+    DecodeRetryTracker.Outcome outcome = _decodeRetryTracker.onRetriableFailure(nowMs);
+    if (!outcome.isRetry()) {
+      if (outcome == DecodeRetryTracker.Outcome.GIVE_UP_AND_REPORT) {
+        _segmentLogger.warn("Retriable decode errors have lasted {}ms, giving up retrying the message at offset: {}. "
+                + "Until none happens for {}ms, retriable decode errors are handled like any other decode error",
+            _decodeRetryTracker.getOutageDurationMs(nowMs), offset, _decodeRetryTracker.getMaxDurationMs());
+      }
+      return false;
+    }
+    _serverMetrics.addMeteredTableValue(_clientId, ServerMeter.REALTIME_DECODE_RETRIES, 1L);
+    if (outcome == DecodeRetryTracker.Outcome.RETRY_AND_REPORT) {
+      String message = "Retriable decode error at offset: " + offset + ". Fetching and decoding it again";
+      _segmentLogger.warn(message, cause);
+      _realtimeTableDataManager.addSegmentError(_segmentNameStr, new SegmentErrorInfo(nowMs, message, cause));
+    } else if (outcome == DecodeRetryTracker.Outcome.RETRY_AND_REMIND) {
+      _segmentLogger.warn("Still retrying: retriable decode error at offset: {}, {}ms into the outage", offset,
+          _decodeRetryTracker.getOutageDurationMs(nowMs), cause);
+    } else if (_segmentLogger.isDebugEnabled()) {
+      _segmentLogger.debug("Retriable decode error at offset: {} (failure {} of the message)", offset,
+          _decodeRetryTracker.getNumRetries(), cause);
+    }
+    return true;
+  }
+
+  /// Sleeps the decode retry backoff, then doubles it up to the cap. The sleep ends at the consumption deadline, if
+  /// any, so that [#endCriteriaReached()] ends the segment (or gives up catching up) on time, at the message being
+  /// retried. A force commit, also sent on pause, skips or wakes the sleep; [#stop()] interrupts it.
+  private void backOffBeforeDecodeRetry()
+      throws InterruptedException {
+    if (_shouldStop || forceCommitEndsSegment()) {
+      return;
+    }
+    long backoffMs = _decodeRetryTracker.nextBackoffMs();
+    if (_state == State.INITIAL_CONSUMING || _state == State.CONSUMING_TO_ONLINE) {
+      backoffMs = Math.min(backoffMs, Math.max(_consumeEndTime - now(), 0));
+    }
+    if (backoffMs > 0) {
+      sleepBeforeDecodeRetry(backoffMs);
+    }
+  }
+
+  @VisibleForTesting
+  void sleepBeforeDecodeRetry(long backoffMs)
+      throws InterruptedException {
+    long remainingNs = TimeUnit.MILLISECONDS.toNanos(backoffMs);
+    _decodeRetryBackoffLock.lock();
+    try {
+      while (remainingNs > 0 && !forceCommitEndsSegment()) {
+        remainingNs = _forceCommitReceived.awaitNanos(remainingNs);
+      }
+    } finally {
+      _decodeRetryBackoffLock.unlock();
+    }
+  }
+
+  /// Whether a force commit ends the segment at the next end criteria check (only in INITIAL_CONSUMING).
+  private boolean forceCommitEndsSegment() {
+    return _state == State.INITIAL_CONSUMING && _forceCommitMessageReceived;
   }
 
   @VisibleForTesting
@@ -865,16 +1055,11 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
       long catchUpTimeMillis = 0L;
       _startTimeMs = now();
       try {
-        if (!_isReadyToConsumeData.getAsBoolean()) {
-          do {
-            //noinspection BusyWait
-            Thread.sleep(RealtimeTableDataManager.READY_TO_CONSUME_DATA_CHECK_INTERVAL_MS);
-          } while (!_shouldStop && !_isReadyToConsumeData.getAsBoolean());
-        }
-
-        // Acquire semaphore before consuming data
+        // Check admission and acquire the partition permit before consuming data.
         try {
-          _consumerCoordinator.acquire(_llcSegmentName);
+          if (!_consumerCoordinator.acquire(_llcSegmentName, _isReadyToConsumeData, () -> _shouldStop)) {
+            return;
+          }
         } catch (ConsumerCoordinator.ShouldNotConsumeException e) {
           _segmentLogger.info("Skipping consumption because: {}", e.getMessage());
           return;
@@ -1387,8 +1572,8 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
       }
       final long buildTimeMillis = now() - lockAcquireTimeMillis;
       final long waitTimeMillis = lockAcquireTimeMillis - startTimeMillis;
-      _segmentLogger.info("Successfully built segment (Column Mode: {}) in {} ms, after lockWaitTime {} ms",
-          converter.isColumnMajorEnabled(), buildTimeMillis, waitTimeMillis);
+      _segmentLogger.info("Successfully built segment in {} ms, after lockWaitTime {} ms", buildTimeMillis,
+          waitTimeMillis);
 
       File dataDir = new File(_resourceDataDir);
       File indexDir = new File(dataDir, _segmentNameStr);
@@ -1605,8 +1790,14 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
     if (_consumerSemaphoreAcquired.compareAndSet(true, false)) {
       _segmentLogger.info("Releasing consumer semaphore before the segment is sealed, stopped at offset: {}",
           _currentOffset);
+      _hasReleasedConsumerSemaphore = true;
       _consumerCoordinator.releaseUnsealed(_segmentNameStr, _currentOffset);
     }
+  }
+
+  /// Whether this stopped consumer has allowed its successor to consume while its segment is still being sealed.
+  boolean hasReleasedConsumerSemaphore() {
+    return _hasReleasedConsumerSemaphore;
   }
 
   private void closePartitionGroupConsumer() {
@@ -2066,7 +2257,7 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
     _serverIngestionOomProtectionManager = realtimeTableDataManager.getServerIngestionOomProtectionManager();
     _segmentVersion = indexLoadingConfig.getSegmentVersion();
     _instanceId = _realtimeTableDataManager.getInstanceId();
-    _leaseExtender = SegmentBuildTimeLeaseExtender.getLeaseExtender(_tableNameWithType);
+    _leaseExtender = SegmentBuildTimeLeaseExtender.getLeaseExtender(_instanceId, _tableNameWithType);
     _protocolHandler = new ServerSegmentCompletionProtocolHandler(_serverMetrics, _tableNameWithType);
     CompletionConfig completionConfig = _tableConfig.getValidationConfig().getCompletionConfig();
     _segmentCompletionMode = completionConfig != null
@@ -2097,6 +2288,7 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
           _tableNameWithType);
       _streamConfig = new StreamConfig(_tableNameWithType, streamConfigMaps.get(index));
     }
+    _decodeRetryTracker = new DecodeRetryTracker(_streamConfig);
     _streamConsumerFactory = StreamConsumerFactoryProvider.create(_streamConfig);
     _streamPartitionMsgOffsetFactory = _streamConsumerFactory.createStreamMsgOffsetFactory();
     String streamTopic = _streamConfig.getTopicName();
@@ -2493,7 +2685,8 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
   private StreamMessageDecoder createMessageDecoder(Set<String> fieldsToRead) {
     String decoderClass = _streamConfig.getDecoderClass();
     try {
-      StreamMessageDecoder decoder = PluginManager.get().createInstance(decoderClass);
+      StreamMessageDecoder<?> decoder = PluginManager.get().createTypedInstance(decoderClass,
+          StreamMessageDecoder.class);
       decoder.init(fieldsToRead, _streamConfig, _tableConfig, _schema);
       return decoder;
     } catch (Exception e) {
@@ -2514,6 +2707,12 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
 
   public void forceCommit() {
     _forceCommitMessageReceived = true;
+    _decodeRetryBackoffLock.lock();
+    try {
+      _forceCommitReceived.signalAll();
+    } finally {
+      _decodeRetryBackoffLock.unlock();
+    }
   }
 
   @VisibleForTesting

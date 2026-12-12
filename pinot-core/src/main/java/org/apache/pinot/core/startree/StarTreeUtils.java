@@ -42,14 +42,17 @@ import org.apache.pinot.core.query.aggregation.function.AggregationFunctionUtils
 import org.apache.pinot.core.query.aggregation.function.AggregationFunctionUtils.AggregationInfo;
 import org.apache.pinot.core.query.aggregation.function.array.BaseArrayAggFunction;
 import org.apache.pinot.core.query.request.context.QueryContext;
+import org.apache.pinot.core.query.request.context.QueryContext.SegmentRowFilter;
 import org.apache.pinot.core.startree.plan.StarTreeProjectPlanNode;
 import org.apache.pinot.segment.spi.IndexSegment;
+import org.apache.pinot.segment.spi.SegmentContext;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.index.reader.Dictionary;
 import org.apache.pinot.segment.spi.index.startree.AggregationFunctionColumnPair;
 import org.apache.pinot.segment.spi.index.startree.AggregationSpec;
 import org.apache.pinot.segment.spi.index.startree.StarTreeV2;
 import org.apache.pinot.segment.spi.index.startree.StarTreeV2Metadata;
+import org.apache.pinot.spi.data.Schema;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -417,9 +420,38 @@ public class StarTreeUtils {
   public static AggregationInfo createStarTreeBasedAggregationInfo(IndexSegment indexSegment,
       QueryContext queryContext, AggregationFunction[] aggregationFunctions, @Nullable FilterContext filter,
       List<Pair<Predicate, PredicateEvaluator>> predicateEvaluators) {
+    return createStarTreeBasedAggregationInfo(indexSegment, queryContext, aggregationFunctions, filter,
+        predicateEvaluators, false);
+  }
+
+  /// Checks the segment's document-visibility snapshot before allowing star-tree under a per-segment policy.
+  @Nullable
+  public static AggregationInfo createStarTreeBasedAggregationInfo(SegmentContext segmentContext,
+      QueryContext queryContext, AggregationFunction[] aggregationFunctions, @Nullable FilterContext filter,
+      List<Pair<Predicate, PredicateEvaluator>> predicateEvaluators) {
+    return createStarTreeBasedAggregationInfo(segmentContext.getIndexSegment(), queryContext, aggregationFunctions,
+        filter, predicateEvaluators, segmentContext.getDocIdsSnapshot() == null);
+  }
+
+  @Nullable
+  private static AggregationInfo createStarTreeBasedAggregationInfo(IndexSegment indexSegment,
+      QueryContext queryContext, AggregationFunction[] aggregationFunctions, @Nullable FilterContext filter,
+      List<Pair<Predicate, PredicateEvaluator>> predicateEvaluators, boolean canApplySegmentPolicy) {
     List<StarTreeV2> starTrees = indexSegment.getStarTrees();
-    if (starTrees == null || queryContext.isSkipStarTree()) {
+    if (starTrees == null || queryContext.isStarTreeDisabledByQueryOption()) {
       return null;
+    }
+    String policyColumn = null;
+    if (queryContext.hasSegmentRowFilters()) {
+      SegmentRowFilter segmentPolicy = queryContext.getSegmentRowFilter(indexSegment);
+      // A pre-aggregated record cannot honor a snapshot of the visible physical document IDs.
+      if (!canApplySegmentPolicy || segmentPolicy == null) {
+        return null;
+      }
+      policyColumn = getMatchingPolicyColumn(indexSegment, queryContext, filter, segmentPolicy);
+      if (policyColumn == null) {
+        return null;
+      }
     }
 
     // Resolved here only for the checks below, which do not depend on which star-tree is picked. The pairs the
@@ -449,7 +481,8 @@ public class StarTreeUtils {
 
     Map<String, List<CompositePredicateEvaluator>> predicateEvaluatorsMap =
         extractPredicateEvaluatorsMap(indexSegment, filter, predicateEvaluators, queryContext.isNullHandlingEnabled());
-    if (predicateEvaluatorsMap == null) {
+    // Require a retained policy predicate so the fit check requires its dimension on the chosen tree.
+    if (predicateEvaluatorsMap == null || (policyColumn != null && !predicateEvaluatorsMap.containsKey(policyColumn))) {
       return null;
     }
 
@@ -467,6 +500,31 @@ public class StarTreeUtils {
     }
     return createAggregationInfo(indexSegment, queryContext, starTrees, false, aggregationFunctions,
         groupByExpressions, predicateEvaluatorsMap);
+  }
+
+  /// Reuses the WHERE evaluator only when it applies the same physical equality predicate as the policy.
+  @Nullable
+  private static String getMatchingPolicyColumn(IndexSegment indexSegment, QueryContext queryContext,
+      @Nullable FilterContext filter, SegmentRowFilter segmentPolicy) {
+    if (queryContext.hasFilteredAggregations() || filter == null || filter.getType() != FilterContext.Type.PREDICATE
+        || !filter.equals(segmentPolicy.filter())) {
+      return null;
+    }
+    Predicate predicate = filter.getPredicate();
+    ExpressionContext lhs = predicate.getLhs();
+    if (predicate.getType() != Predicate.Type.EQ || lhs.getType() != ExpressionContext.Type.IDENTIFIER) {
+      return null;
+    }
+    String column = lhs.getIdentifier();
+    DataSource dataSource = indexSegment.getDataSourceNullable(column);
+    Schema querySchema = queryContext.getSchema();
+    if (dataSource == null || !indexSegment.getPhysicalColumnNames().contains(column)
+        || !dataSource.getDataSourceMetadata().isSingleValue() || FilterOperatorUtils.hasNulls(dataSource)
+        || querySchema == null || indexSegment.getDataSource(column, querySchema) != dataSource
+        || indexSegment.getDataSource(column, segmentPolicy.schema()) != dataSource) {
+      return null;
+    }
+    return column;
   }
 
   /// Returns an [AggregationInfo] built on the first star-tree that both matches `nullAware` and fits the query, or

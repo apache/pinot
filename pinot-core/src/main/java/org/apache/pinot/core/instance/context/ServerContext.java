@@ -18,7 +18,7 @@
  */
 package org.apache.pinot.core.instance.context;
 
-import io.grpc.netty.shaded.io.netty.handler.ssl.SslContext;
+import io.netty.handler.ssl.SslContext;
 import java.util.Objects;
 import javax.annotation.Nullable;
 import javax.net.ssl.SSLContext;

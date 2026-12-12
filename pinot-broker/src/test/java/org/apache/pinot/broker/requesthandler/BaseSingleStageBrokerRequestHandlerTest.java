@@ -19,8 +19,11 @@
 package org.apache.pinot.broker.requesthandler;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.google.common.collect.ImmutableMultimap;
 import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -33,6 +36,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import javax.annotation.Nullable;
 import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.core.Response;
@@ -41,23 +46,32 @@ import org.apache.helix.model.InstanceConfig;
 import org.apache.pinot.broker.api.AccessControl;
 import org.apache.pinot.broker.broker.AccessControlFactory;
 import org.apache.pinot.broker.broker.AllowAllAccessControlFactory;
+import org.apache.pinot.broker.grpc.GrpcRequesterIdentity;
 import org.apache.pinot.broker.queryquota.QueryQuotaManager;
 import org.apache.pinot.broker.routing.manager.BrokerRoutingManager;
 import org.apache.pinot.common.config.provider.TableCache;
+import org.apache.pinot.common.failuredetector.FailureDetector;
 import org.apache.pinot.common.metrics.BrokerMeter;
 import org.apache.pinot.common.metrics.BrokerMetrics;
 import org.apache.pinot.common.request.BrokerRequest;
 import org.apache.pinot.common.request.Expression;
 import org.apache.pinot.common.request.Function;
+import org.apache.pinot.common.request.InstanceRequest;
 import org.apache.pinot.common.request.PinotQuery;
 import org.apache.pinot.common.response.BrokerResponse;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
 import org.apache.pinot.common.response.broker.QueryProcessingException;
+import org.apache.pinot.common.response.broker.ResultTable;
+import org.apache.pinot.common.utils.helix.InstanceCapability;
+import org.apache.pinot.common.utils.request.RequestUtils;
+import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
+import org.apache.pinot.core.query.utils.idset.IdSets;
 import org.apache.pinot.core.routing.RoutingTable;
 import org.apache.pinot.core.routing.SegmentsToQuery;
 import org.apache.pinot.core.routing.TableRouteInfo;
 import org.apache.pinot.core.routing.timeboundary.TimeBoundaryInfo;
 import org.apache.pinot.core.transport.ServerInstance;
+import org.apache.pinot.core.transport.ServerRoutingInstance;
 import org.apache.pinot.materializedview.context.MaterializedViewContext;
 import org.apache.pinot.materializedview.handler.DefaultMaterializedViewHandler;
 import org.apache.pinot.materializedview.handler.MaterializedViewCompileContext;
@@ -73,14 +87,20 @@ import org.apache.pinot.spi.auth.TableAuthorizationResult;
 import org.apache.pinot.spi.auth.TableRowColAccessResult;
 import org.apache.pinot.spi.auth.TableRowColAccessResultImpl;
 import org.apache.pinot.spi.auth.broker.RequesterIdentity;
+import org.apache.pinot.spi.config.table.QueryConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.config.table.TenantConfig;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
+import org.apache.pinot.spi.data.LogicalTableConfig;
+import org.apache.pinot.spi.data.PhysicalTableConfig;
 import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.data.TimeBoundaryConfig;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.eventlistener.query.BrokerQueryEventListenerFactory;
 import org.apache.pinot.spi.exception.BadQueryRequestException;
 import org.apache.pinot.spi.exception.QueryErrorCode;
+import org.apache.pinot.spi.trace.DefaultRequestContext;
 import org.apache.pinot.spi.trace.LoggerConstants;
 import org.apache.pinot.spi.trace.QueryFingerprint;
 import org.apache.pinot.spi.trace.RequestContext;
@@ -90,11 +110,15 @@ import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.CommonConstants.Broker;
 import org.apache.pinot.spi.utils.CommonConstants.Query.Range;
 import org.apache.pinot.spi.utils.JsonUtils;
+import org.apache.pinot.spi.utils.builder.LogicalTableConfigBuilder;
+import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.sql.FilterKind;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
+import org.apache.pinot.sql.parsers.rewriter.RlsFiltersRewriter;
 import org.apache.pinot.sql.parsers.rewriter.RlsUtils;
 import org.apache.pinot.util.TestUtils;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.slf4j.MDC;
 import org.testng.Assert;
@@ -104,8 +128,11 @@ import org.testng.annotations.Test;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
@@ -117,6 +144,7 @@ import static org.testng.Assert.expectThrows;
 
 
 public class BaseSingleStageBrokerRequestHandlerTest {
+  private static final String REFRESH_VIEW_TABLE = "testView_OFFLINE";
 
   @AfterMethod
   public void cleanupMdc() {
@@ -661,6 +689,45 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     assertSingleException(response, QueryErrorCode.SQL_PARSING, "Failed to parse subquery");
   }
 
+  @Test
+  public void testGrpcBrokerRejectsGroovyBeforeRouting()
+      throws Exception {
+    String tableName = "myTable_OFFLINE";
+    TableCache tableCache = mock(TableCache.class);
+    TableConfig tableConfig = mock(TableConfig.class);
+    when(tableCache.getActualTableName("myTable")).thenReturn(tableName);
+    when(tableCache.getTableConfig(tableName)).thenReturn(tableConfig);
+    when(tableCache.getSchema("myTable")).thenReturn(
+        new Schema.SchemaBuilder().setSchemaName("myTable").addSingleValueDimension("score", DataType.INT).build());
+    when(tableCache.getColumnNameMap("myTable")).thenReturn(Map.of("score", "score"));
+    when(tableConfig.getQueryConfig()).thenReturn(new QueryConfig(null, false, null, null, null, null));
+    when(tableConfig.getTenantConfig()).thenReturn(new TenantConfig("tier_BROKER", "tier_SERVER", null));
+    BrokerRoutingManager routingManager = mock(BrokerRoutingManager.class);
+    when(routingManager.routingExists(tableName)).thenReturn(true);
+    QueryQuotaManager queryQuotaManager = mock(QueryQuotaManager.class);
+    when(queryQuotaManager.acquire(anyString())).thenReturn(true);
+    when(queryQuotaManager.acquireDatabase(anyString())).thenReturn(true);
+    when(queryQuotaManager.acquireApplication(anyString())).thenReturn(true);
+
+    PinotConfiguration config = new PinotConfiguration();
+    config.setProperty(Broker.DISABLE_GROOVY, false);
+    BrokerMetrics.register(mock(BrokerMetrics.class));
+    BrokerQueryEventListenerFactory.init(config);
+    GrpcBrokerRequestHandler handler =
+        new GrpcBrokerRequestHandler(config, "testBrokerId", new BrokerRequestIdGenerator(), routingManager,
+            new AllowAllAccessControlFactory(), queryQuotaManager, tableCache, mock(FailureDetector.class),
+            ThreadAccountantUtils.getNoOpAccountant(), null);
+    try {
+      BrokerResponseNative response = handleRequest(handler,
+          "SELECT groovy('{\"returnType\":\"INT\",\"isSingleValue\":true}', 'arg0 + 1', score) FROM myTable", null);
+      assertSingleException(response, QueryErrorCode.QUERY_VALIDATION,
+          "Groovy transform functions are disabled for gRPC server queries");
+      verify(routingManager, never()).getRoutingTable(any(), anyLong());
+    } finally {
+      handler.shutDown();
+    }
+  }
+
   private static BrokerResponseNative handleRequest(BaseSingleStageBrokerRequestHandler handler, String sql,
       @Nullable String queryOptions)
       throws Exception {
@@ -951,6 +1018,7 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     when(queryQuotaManager.acquireApplication(anyString())).thenReturn(true);
 
     AtomicReference<List<String>> rowFilters = new AtomicReference<>(List.of("tenant = 'allowed'"));
+    AtomicReference<Set<String>> deniedTables = new AtomicReference<>(Set.of());
     AccessControl accessControl = new AccessControl() {
       @Override
       public AuthorizationResult authorize(RequesterIdentity identity, BrokerRequest request) {
@@ -959,7 +1027,9 @@ public class BaseSingleStageBrokerRequestHandlerTest {
 
       @Override
       public TableAuthorizationResult authorize(RequesterIdentity identity, Set<String> tables) {
-        return TableAuthorizationResult.success();
+        Set<String> denied = new HashSet<>(tables);
+        denied.retainAll(deniedTables.get());
+        return denied.isEmpty() ? TableAuthorizationResult.success() : new TableAuthorizationResult(denied);
       }
 
       @Override
@@ -977,7 +1047,7 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     AtomicReference<BrokerRequest> serverRequest = new AtomicReference<>();
     BaseSingleStageBrokerRequestHandler handler =
         newServerRequestCapturingHandler(config, routingManager, accessControlFactory, queryQuotaManager, tableCache,
-            serverRequest);
+            serverRequest::set);
 
     Map<String, String> queries = Map.of(
         "IN_PARTITIONED_SUBQUERY",
@@ -997,18 +1067,52 @@ public class BaseSingleStageBrokerRequestHandlerTest {
 
       // Allowed, and left for the server to resolve, when no row filter applies to the principal
       rowFilters.set(List.of());
-      BrokerResponseNative response = (BrokerResponseNative) handler.handleRequest(query);
+      BrokerResponseNative response;
+      try (RequestScope scope = Tracing.getTracer().createRequestScope()) {
+        scope.setRequestArrivalTimeMillis(System.currentTimeMillis());
+        response = (BrokerResponseNative) handler.handleRequest(
+            JsonUtils.newObjectNode().put(Broker.Request.SQL, query), null, null, scope, null);
+        assertEquals(scope.getAuthorizedLookupTables(), Set.of());
+      }
       assertFalse(response.getRLSFiltersApplied(), function);
       assertNotNull(serverRequest.get(), function);
       assertTrue(BaseSingleStageBrokerRequestHandler.hasCrossTableFunction(serverRequest.get().getPinotQuery()),
           function);
     }
+
+    for (boolean getCursor : List.of(false, true)) {
+      String subquery = "SET getCursor = " + !getCursor + "; SELECT ID_SET(col1) FROM myTable "
+          + "WHERE lookup('dimTable', 'dimValue', 'dimKey', col1) = 'synthetic'";
+      String sql = "SET getCursor = " + getCursor + "; SELECT col1 FROM myTable WHERE IN_SUBQUERY(col1, '"
+          + subquery.replace("'", "''") + "') = 1";
+      try (RequestScope scope = Tracing.getTracer().createRequestScope()) {
+        scope.setRequestArrivalTimeMillis(System.currentTimeMillis());
+        BrokerResponse response = handler.handleRequest(JsonUtils.newObjectNode().put(Broker.Request.SQL, sql),
+            null, null, scope, null);
+        assertEquals(response.getExceptionsSize(), 0, response.toString());
+        assertEquals(scope.getCursorSubqueryTables(), getCursor ? Set.of("myTable") : Set.of());
+        assertEquals(scope.getAuthorizedLookupTables(), getCursor ? Set.of("dimTable_OFFLINE") : Set.of());
+      }
+    }
+
+    // The broker must also check a dimension dependency introduced by a table's expression override.
+    when(tableCache.getExpressionOverrideMap(tableName)).thenReturn(Map.of(RequestUtils.getIdentifierExpression("col1"),
+        CalciteSqlParser.compileToExpression("lookup('dimTable', 'dimValue', 'dimKey', col1)")));
+    deniedTables.set(Set.of("dimTable_OFFLINE"));
+    serverRequest.set(null);
+    WebApplicationException error = expectThrows(WebApplicationException.class,
+        () -> handler.handleRequest("SELECT col1 FROM myTable"));
+    assertEquals(error.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
+    assertNull(serverRequest.get());
   }
 
-  /// A handler that records the request it would send to the servers instead of sending it.
+  /// A handler that passes each request it would send to the servers, a subquery's included, to `serverRequests`
+  /// instead of sending it.
   private static BaseSingleStageBrokerRequestHandler newServerRequestCapturingHandler(PinotConfiguration config,
       BrokerRoutingManager routingManager, AccessControlFactory accessControlFactory,
-      QueryQuotaManager queryQuotaManager, TableCache tableCache, AtomicReference<BrokerRequest> serverRequest) {
+      QueryQuotaManager queryQuotaManager, TableCache tableCache, Consumer<BrokerRequest> serverRequests)
+      throws IOException {
+    String emptyIdSet = IdSets.create(DataType.STRING).toBase64String();
     return new BaseSingleStageBrokerRequestHandler(config, "testBrokerId", new BrokerRequestIdGenerator(),
         routingManager, accessControlFactory, queryQuotaManager, tableCache, ThreadAccountantUtils.getNoOpAccountant(),
         null, null) {
@@ -1024,8 +1128,15 @@ public class BaseSingleStageBrokerRequestHandlerTest {
       protected BrokerResponseNative processBrokerRequest(long requestId, BrokerRequest originalBrokerRequest,
           BrokerRequest serverBrokerRequest, TableRouteInfo route, long timeoutMs, ServerStats serverStats,
           RequestContext requestContext) {
-        serverRequest.set(serverBrokerRequest);
-        return BrokerResponseNative.empty();
+        serverRequests.accept(serverBrokerRequest);
+        BrokerResponseNative response = BrokerResponseNative.empty();
+        Expression projection = serverBrokerRequest.getPinotQuery().getSelectList().get(0);
+        if (projection.isSetFunctionCall() && projection.getFunctionCall().getOperator().equalsIgnoreCase("idset")) {
+          ResultTable result = mock(ResultTable.class);
+          when(result.getRows()).thenReturn(List.<Object[]>of(new Object[]{emptyIdSet}));
+          response.setResultTable(result);
+        }
+        return response;
       }
 
       @Override
@@ -1036,6 +1147,212 @@ public class BaseSingleStageBrokerRequestHandlerTest {
         throw new UnsupportedOperationException("Not implemented in test");
       }
     };
+  }
+
+  /// A GROUP BY without ORDER BY is ordered on its group keys before the materialized view rewrite, which sees the
+  /// ordering as if the user had written it, and goes to the servers that way; the reduce reads the same query. The
+  /// rewrite reads the options of the query. By default (`AUTO`) a written ORDER BY on some of the group keys gets the
+  /// others appended, and the servers then keep only `LIMIT` groups; one on an aggregate, or with HAVING, goes as
+  /// written. `ON` completes those too, and the servers still keep more than `LIMIT` groups of them.
+  @Test
+  public void testGroupByIsOrderedOnItsGroupKeys()
+      throws Exception {
+    String tableName = "baseTable_OFFLINE";
+    TableCache tableCache = mock(TableCache.class);
+    TableConfig tableCfg = mock(TableConfig.class);
+    when(tableCache.getActualTableName(anyString())).thenReturn(tableName);
+    when(tableCache.getColumnNameMap(anyString())).thenReturn(Map.of("ts", "ts", "revenue", "revenue"));
+    when(tableCfg.getTenantConfig()).thenReturn(new TenantConfig("tier_BROKER", "tier_SERVER", null));
+    when(tableCache.getTableConfig(tableName)).thenReturn(tableCfg);
+    BrokerRoutingManager routingManager = mock(BrokerRoutingManager.class);
+    when(routingManager.routingExists(tableName)).thenReturn(true);
+    when(routingManager.getQueryTimeoutMs(tableName)).thenReturn(10000L);
+    RoutingTable rt = mock(RoutingTable.class);
+    when(rt.getServerInstanceToSegmentsMap()).thenReturn(
+        Map.of(new ServerInstance(new InstanceConfig("Server_localhost_9000")),
+            new SegmentsToQuery(List.of("segment01"), List.of())));
+    when(routingManager.getRoutingTable(any(), anyLong())).thenReturn(rt);
+    QueryQuotaManager queryQuotaManager = mock(QueryQuotaManager.class);
+    when(queryQuotaManager.acquire(anyString())).thenReturn(true);
+    when(queryQuotaManager.acquireDatabase(anyString())).thenReturn(true);
+    when(queryQuotaManager.acquireApplication(anyString())).thenReturn(true);
+    AtomicReference<PinotQuery> querySeenByMaterializedViewRewrite = new AtomicReference<>();
+    MaterializedViewQueryRewriteEngine materializedViewEngine = mock(MaterializedViewQueryRewriteEngine.class);
+    when(materializedViewEngine.tryRewrite(any(PinotQuery.class), anyString())).thenAnswer(invocation -> {
+      querySeenByMaterializedViewRewrite.set(((PinotQuery) invocation.getArgument(0)).deepCopy());
+      return null;
+    });
+    BrokerMetrics.register(mock(BrokerMetrics.class));
+    PinotConfiguration config = new PinotConfiguration();
+    BrokerQueryEventListenerFactory.init(config);
+    AtomicReference<BrokerRequest> serverRequest = new AtomicReference<>();
+    BaseSingleStageBrokerRequestHandler handler =
+        new BaseSingleStageBrokerRequestHandler(config, "testBrokerId", new BrokerRequestIdGenerator(), routingManager,
+            new AllowAllAccessControlFactory(), queryQuotaManager, tableCache,
+            ThreadAccountantUtils.getNoOpAccountant(), null,
+            new DefaultMaterializedViewHandler(materializedViewEngine)) {
+          @Override
+          public void start() {
+          }
+
+          @Override
+          public void shutDown() {
+          }
+
+          @Override
+          protected BrokerResponseNative processBrokerRequest(long requestId, BrokerRequest originalBrokerRequest,
+              BrokerRequest serverBrokerRequest, TableRouteInfo route, long timeoutMs, ServerStats serverStats,
+              RequestContext requestContext) {
+            serverRequest.set(serverBrokerRequest);
+            return BrokerResponseNative.empty();
+          }
+
+          @Override
+          protected BrokerResponseNative processMaterializedViewSplitBrokerRequest(long requestId,
+              long materializedViewRequestId, BrokerRequest originalBrokerRequest, TableRouteInfo baseRoute,
+              TableRouteInfo materializedViewRoute, long timeoutMs, ServerStats serverStats,
+              RequestContext requestContext) {
+            throw new UnsupportedOperationException("Not implemented in test");
+          }
+        };
+
+    BrokerResponseNative response =
+        (BrokerResponseNative) handler.handleRequest("SELECT ts, SUM(revenue) FROM baseTable GROUP BY ts LIMIT 100");
+    assertTrue(response.getExceptions().isEmpty(), response.getExceptions().toString());
+    List<Expression> orderByKeys = CalciteSqlParser.compileToPinotQuery(
+        "SELECT ts, SUM(revenue) FROM baseTable GROUP BY ts ORDER BY ts LIMIT 100").getOrderByList();
+    assertEquals(querySeenByMaterializedViewRewrite.get().getOrderByList(), orderByKeys);
+    assertEquals(serverRequest.get().getPinotQuery().getOrderByList(), orderByKeys);
+
+    // Ordered on an aggregate, the query goes as written by default
+    String onAggregate = "SELECT ts, SUM(revenue) FROM baseTable GROUP BY ts ORDER BY SUM(revenue) DESC LIMIT 100";
+    response = (BrokerResponseNative) handler.handleRequest(onAggregate);
+    assertTrue(response.getExceptions().isEmpty(), response.getExceptions().toString());
+    assertEquals(serverRequest.get().getPinotQuery().getOrderByList(),
+        CalciteSqlParser.compileToPinotQuery(onAggregate).getOrderByList());
+    // ON keeps its terms, and the group key it does not order on follows them; ordered on an aggregate, the servers
+    // still keep more than LIMIT groups
+    response = (BrokerResponseNative) handler.handleRequest("SET orderByGroupKeysRewriteMode = 'ON'; " + onAggregate);
+    assertTrue(response.getExceptions().isEmpty(), response.getExceptions().toString());
+    List<Expression> completedOrderBy = CalciteSqlParser.compileToPinotQuery(
+        "SELECT ts, SUM(revenue) FROM baseTable GROUP BY ts ORDER BY SUM(revenue) DESC, ts LIMIT 100").getOrderByList();
+    assertEquals(querySeenByMaterializedViewRewrite.get().getOrderByList(), completedOrderBy);
+    assertEquals(serverRequest.get().getPinotQuery().getOrderByList(), completedOrderBy);
+    assertTrue(QueryContextConverterUtils.getQueryContext(serverRequest.get().getPinotQuery()).isUnsafeTrim());
+
+    // With HAVING, ordered on some of the group keys: as written by default; ON completes the order on the group keys
+    // alone, and with HAVING the servers still keep more than LIMIT groups
+    String withHaving = "SELECT ts, revenue, COUNT(*) FROM baseTable GROUP BY ts, revenue HAVING COUNT(*) > 1 "
+        + "ORDER BY revenue DESC LIMIT 100";
+    response = (BrokerResponseNative) handler.handleRequest(withHaving);
+    assertTrue(response.getExceptions().isEmpty(), response.getExceptions().toString());
+    assertEquals(serverRequest.get().getPinotQuery().getOrderByList(),
+        CalciteSqlParser.compileToPinotQuery(withHaving).getOrderByList());
+    response = (BrokerResponseNative) handler.handleRequest("SET orderByGroupKeysRewriteMode = 'ON'; " + withHaving);
+    assertTrue(response.getExceptions().isEmpty(), response.getExceptions().toString());
+    assertEquals(serverRequest.get().getPinotQuery().getOrderByList(), CalciteSqlParser.compileToPinotQuery(
+        "SELECT ts, revenue, COUNT(*) FROM baseTable GROUP BY ts, revenue ORDER BY revenue DESC, ts LIMIT 100")
+        .getOrderByList());
+    assertTrue(QueryContextConverterUtils.getQueryContext(serverRequest.get().getPinotQuery()).isUnsafeTrim());
+
+    // Ordered on some of the group keys without HAVING, the completed order is on all of them: LIMIT groups suffice
+    response = (BrokerResponseNative) handler.handleRequest(
+        "SELECT ts, revenue, COUNT(*) FROM baseTable GROUP BY ts, revenue ORDER BY revenue DESC LIMIT 100");
+    assertTrue(response.getExceptions().isEmpty(), response.getExceptions().toString());
+    assertFalse(QueryContextConverterUtils.getQueryContext(serverRequest.get().getPinotQuery()).isUnsafeTrim());
+
+    // At this sortAggregateLimitThreshold the servers would not take the sorted combine, so the query goes as written
+    response = (BrokerResponseNative) handler.handleRequest(
+        "SET sortAggregateLimitThreshold = 100; SELECT ts, SUM(revenue) FROM baseTable GROUP BY ts LIMIT 100");
+    assertTrue(response.getExceptions().isEmpty(), response.getExceptions().toString());
+    assertEquals(serverRequest.get().getPinotQuery().getOrderByListSize(), 0);
+  }
+
+  /// The query option picks the mode, in any case, and the broker config sets its default, for a subquery too; the
+  /// query option overrides the broker config. A value that is not a mode is rejected: with the query in the query
+  /// option, and when the broker starts in the broker config.
+  @Test
+  public void testOrderByGroupKeysRewriteMode()
+      throws Exception {
+    String tableName = "baseTable_OFFLINE";
+    TableCache tableCache = mock(TableCache.class);
+    TableConfig tableCfg = mock(TableConfig.class);
+    when(tableCache.getActualTableName(anyString())).thenReturn(tableName);
+    when(tableCache.getColumnNameMap(anyString())).thenReturn(Map.of("ts", "ts", "revenue", "revenue"));
+    when(tableCfg.getTenantConfig()).thenReturn(new TenantConfig("tier_BROKER", "tier_SERVER", null));
+    when(tableCache.getTableConfig(tableName)).thenReturn(tableCfg);
+    BrokerRoutingManager routingManager = mock(BrokerRoutingManager.class);
+    when(routingManager.routingExists(tableName)).thenReturn(true);
+    when(routingManager.getQueryTimeoutMs(tableName)).thenReturn(10000L);
+    RoutingTable rt = mock(RoutingTable.class);
+    when(rt.getServerInstanceToSegmentsMap()).thenReturn(
+        Map.of(new ServerInstance(new InstanceConfig("Server_localhost_9000")),
+            new SegmentsToQuery(List.of("segment01"), List.of())));
+    when(routingManager.getRoutingTable(any(), anyLong())).thenReturn(rt);
+    QueryQuotaManager queryQuotaManager = mock(QueryQuotaManager.class);
+    when(queryQuotaManager.acquire(anyString())).thenReturn(true);
+    when(queryQuotaManager.acquireDatabase(anyString())).thenReturn(true);
+    when(queryQuotaManager.acquireApplication(anyString())).thenReturn(true);
+    BrokerMetrics.register(mock(BrokerMetrics.class));
+    PinotConfiguration config = new PinotConfiguration();
+    BrokerQueryEventListenerFactory.init(config);
+    List<BrokerRequest> serverRequests = new ArrayList<>();
+    BaseSingleStageBrokerRequestHandler handler =
+        newServerRequestCapturingHandler(config, routingManager, new AllowAllAccessControlFactory(), queryQuotaManager,
+            tableCache, serverRequests::add);
+    String noOrderBy = "SELECT ts, SUM(revenue) FROM baseTable GROUP BY ts LIMIT 100";
+    String someKeys =
+        "SELECT ts, revenue, COUNT(*) FROM baseTable GROUP BY ts, revenue ORDER BY revenue DESC LIMIT 100";
+    String withSubquery =
+        "SELECT COUNT(*) FROM baseTable WHERE IN_SUBQUERY(ts, 'SELECT ID_SET(ts) FROM baseTable GROUP BY revenue') = 1";
+
+    // OFF in the query: no ORDER BY is added, and a written one is not completed
+    assertEquals(firstServerQuery(handler, serverRequests,
+        "SET orderByGroupKeysRewriteMode = 'OFF'; " + noOrderBy).getOrderByListSize(), 0);
+    PinotQuery asWritten =
+        firstServerQuery(handler, serverRequests, "SET orderByGroupKeysRewriteMode = 'off'; " + someKeys);
+    assertEquals(asWritten.getOrderByList(), CalciteSqlParser.compileToPinotQuery(someKeys).getOrderByList());
+    assertTrue(QueryContextConverterUtils.getQueryContext(asWritten).isUnsafeTrim());
+    // AUTO by default, for a subquery too
+    assertEquals(firstServerQuery(handler, serverRequests, withSubquery).getOrderByList(),
+        CalciteSqlParser.compileToPinotQuery("SELECT ID_SET(ts) FROM baseTable GROUP BY revenue ORDER BY revenue")
+            .getOrderByList());
+    // A value that is not a mode fails the query before it reaches a server
+    serverRequests.clear();
+    assertSingleException(
+        (BrokerResponseNative) handler.handleRequest("SET orderByGroupKeysRewriteMode = 'true'; " + noOrderBy),
+        QueryErrorCode.QUERY_VALIDATION, "Invalid value for orderByGroupKeysRewriteMode: 'true'");
+    assertTrue(serverRequests.isEmpty());
+
+    // OFF in the broker config, for a subquery too, and back to AUTO in the query
+    config = new PinotConfiguration(Map.of(Broker.CONFIG_OF_BROKER_QUERY_ORDER_BY_GROUP_KEYS_REWRITE_MODE, "off"));
+    handler = newServerRequestCapturingHandler(config, routingManager, new AllowAllAccessControlFactory(),
+        queryQuotaManager, tableCache, serverRequests::add);
+    assertEquals(firstServerQuery(handler, serverRequests, noOrderBy).getOrderByListSize(), 0);
+    assertEquals(firstServerQuery(handler, serverRequests, withSubquery).getOrderByListSize(), 0);
+    List<Expression> orderedOnTs = CalciteSqlParser.compileToPinotQuery(
+        "SELECT ts, SUM(revenue) FROM baseTable GROUP BY ts ORDER BY ts LIMIT 100").getOrderByList();
+    assertEquals(firstServerQuery(handler, serverRequests,
+        "SET orderByGroupKeysRewriteMode = 'AUTO'; " + noOrderBy).getOrderByList(), orderedOnTs);
+
+    // A broker config that is not a mode stops the broker from starting
+    PinotConfiguration notAMode =
+        new PinotConfiguration(Map.of(Broker.CONFIG_OF_BROKER_QUERY_ORDER_BY_GROUP_KEYS_REWRITE_MODE, "true"));
+    IllegalArgumentException e = Assert.expectThrows(IllegalArgumentException.class,
+        () -> newServerRequestCapturingHandler(notAMode, routingManager, new AllowAllAccessControlFactory(),
+            queryQuotaManager, tableCache, serverRequests::add));
+    assertEquals(e.getMessage(), "Invalid value for pinot.broker.query.order.by.group.keys.rewrite.mode: 'true'. "
+        + "Expected one of: [ON, OFF, AUTO]");
+  }
+
+  /// Sends the query and returns the first query the broker sent to the servers for it, its subquery if it has one.
+  private static PinotQuery firstServerQuery(BaseSingleStageBrokerRequestHandler handler,
+      List<BrokerRequest> serverRequests, String query)
+      throws Exception {
+    serverRequests.clear();
+    BrokerResponseNative response = (BrokerResponseNative) handler.handleRequest(query);
+    assertTrue(response.getExceptions().isEmpty(), response.getExceptions().toString());
+    return serverRequests.get(0).getPinotQuery();
   }
 
   /// A query with an RLS filter skips the MV rewrite: the broker looks up the RLS filter of the base table
@@ -1353,6 +1670,26 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     verify(BrokerMetrics.get()).addMeteredTableValue("faroEvents", BrokerMeter.QUERY_VALIDATION_EXCEPTIONS, 1L);
   }
 
+  @Test
+  public void testMaterializedViewRefreshRejectedWithRowColumnAuthorization()
+      throws Exception {
+    AtomicReference<BrokerRequest> capturedServerRequest = new AtomicReference<>();
+    BaseSingleStageBrokerRequestHandler handler =
+        newRlsHandler(true, Map.of(), capturedServerRequest, BrokerResponseNative.empty(),
+            (tableCache, routingManager) -> when(tableCache.getTableConfig(REFRESH_VIEW_TABLE)).thenReturn(
+                new TableConfigBuilder(TableType.OFFLINE).setTableName(REFRESH_VIEW_TABLE)
+                    .setIsMaterializedView(true).build()));
+    String sql = "SELECT COUNT(*) FROM faroEvents";
+
+    BrokerResponse response = handleMaterializedViewRefresh(handler, sql);
+    assertEquals(response.getExceptions().get(0).getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
+    assertNull(capturedServerRequest.get());
+    verify(BrokerMetrics.get()).addMeteredTableValue("testView", BrokerMeter.QUERY_VALIDATION_EXCEPTIONS, 1L);
+
+    assertEquals(handler.handleRequest(sql).getExceptionsSize(), 0);
+    assertNotNull(capturedServerRequest.get());
+  }
+
   /// The broker optimizes the query again after it adds the RLS filter to the WHERE clause, as the server optimizes
   /// its copy of the RLS filter: `level = 2.0` on an INT column becomes `level = 2`.
   @Test
@@ -1406,11 +1743,253 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     Assert.assertEquals(response.getNumDocsScanned(), 42L);
   }
 
-  /// Builds a single-stage handler for the offline table `faroEvents` with row-level auth on. The access control
-  /// returns `rlsFilter` for the table. The servers are not called: the handler captures the server request and
-  /// returns `serverResponse`.
+  @Test
+  public void testLogicalTableRlsRequiresServerSupport()
+      throws Exception {
+    String logical = "events";
+    String raw = "faroEvents";
+    String physical = "faroEvents_OFFLINE";
+    Map<String, List<String>> policies = Map.of(
+        logical, List.of("level > 0"), physical, List.of("level < 4"), raw, List.of("ts = 'morning'"));
+    AtomicReference<BrokerRequest> dispatched = new AtomicReference<>();
+    BaseSingleStageBrokerRequestHandler handler = newRlsHandler(true, policies, dispatched,
+        BrokerResponseNative.empty(), (tableCache, routingManager) -> {
+          when(tableCache.getActualLogicalTableName(logical)).thenReturn(logical);
+          Schema schema = tableCache.getSchema(raw);
+          when(tableCache.getSchema(logical)).thenReturn(schema);
+          when(tableCache.getLogicalTableConfig(logical)).thenReturn(offlineLogicalTable(logical, physical));
+          InstanceCapability capability = InstanceCapability.SSE_LOGICAL_TABLE_RLS;
+          when(routingManager.getMinServerCapabilityRevision(capability)).thenReturn(0, capability.revision());
+        });
+
+    String sql = "SELECT COUNT(*) FROM events";
+    BrokerResponse rejected = handler.handleRequest(sql);
+    assertEquals(rejected.getExceptions().get(0).getErrorCode(), QueryErrorCode.BROKER_RESOURCE_MISSING.getId());
+    assertNull(dispatched.get());
+
+    BrokerResponse accepted = handler.handleRequest(sql);
+    assertTrue(accepted.getExceptions().isEmpty(), accepted.getExceptions().toString());
+    Map<String, String> options = dispatched.get().getPinotQuery().getQueryOptions();
+    assertEquals(options.get(RlsUtils.LOGICAL_TABLE_RLS_FILTER_KEY), "( level > 0 )");
+    assertEquals(options.get(RlsUtils.buildRlsFilterKey(physical)), "( level < 4 ) AND ( ts = 'morning' )");
+    assertFalse(options.containsKey(RlsUtils.buildRlsFilterKey(logical)));
+  }
+
+  @Test
+  public void testLogicalTableRlsHonorsGrpcGroovyPolicy()
+      throws Exception {
+    String logical = "events";
+    String backing = "faroEvents_OFFLINE";
+    Map<String, List<String>> policies = new HashMap<>();
+    policies.put(logical, List.of("level > 0"));
+    AtomicReference<BrokerRequest> dispatched = new AtomicReference<>();
+    PinotConfiguration config = new PinotConfiguration(Map.of(Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH,
+        true, Broker.DISABLE_GROOVY, false));
+    BaseSingleStageBrokerRequestHandler handler = spy(newRlsHandler(config, policies, dispatched,
+        BrokerResponseNative.empty(),
+        (tableCache, routingManager) -> configureOfflineLogicalTable(tableCache, routingManager, logical, backing),
+        (request, route) -> { }));
+    doReturn(false).when(handler).isGroovySupportedByTransport();
+
+    String sql = "SELECT COUNT(*) FROM events";
+    BrokerResponse accepted = handler.handleRequest(sql);
+    assertTrue(accepted.getExceptions().isEmpty(), accepted.getExceptions().toString());
+    assertEquals(dispatched.get().getPinotQuery().getQueryOptions().get(RlsUtils.LOGICAL_TABLE_RLS_DISABLE_GROOVY_KEY),
+        "true");
+
+    dispatched.set(null);
+    policies.put(backing, List.of("groovy('{\"returnType\":\"INT\",\"isSingleValue\":true}', 'arg0 + 1', level) > 0"));
+    BrokerResponseNative rejected = (BrokerResponseNative) handler.handleRequest(sql);
+    assertSingleException(rejected, QueryErrorCode.QUERY_VALIDATION, "Cannot apply row-level security");
+    assertNull(dispatched.get());
+  }
+
+  @Test
+  public void testLogicalTableRejectsChangedBackingTablesWithoutRls()
+      throws Exception {
+    String logical = "events";
+    String physical = "faroEvents_OFFLINE";
+    String replacement = "replacementEvents_OFFLINE";
+    AtomicReference<BrokerRequest> dispatched = new AtomicReference<>();
+    BaseSingleStageBrokerRequestHandler handler = newRlsHandler(false, Map.of(), dispatched,
+        BrokerResponseNative.empty(), (tableCache, routingManager) -> {
+          when(tableCache.getActualLogicalTableName(logical)).thenReturn(logical);
+          Schema schema = tableCache.getSchema("faroEvents");
+          when(tableCache.getSchema(logical)).thenReturn(schema);
+          // Authorization sees the original backing table. Routing sees the refreshed configuration.
+          when(tableCache.getLogicalTableConfig(logical)).thenReturn(offlineLogicalTable(logical, physical),
+              offlineLogicalTable(logical, replacement));
+          TableConfig tableConfig = tableCache.getTableConfig(physical);
+          when(tableCache.getTableConfig(replacement)).thenReturn(tableConfig);
+          when(routingManager.routingExists(replacement)).thenReturn(true);
+          RoutingTable routingTable = routingManager.getRoutingTable(new BrokerRequest(), 0L);
+          when(routingManager.getRoutingTable(any(), eq(replacement), anyLong())).thenReturn(routingTable);
+        });
+
+    BrokerResponse response = handler.handleRequest("SELECT COUNT(*) FROM events");
+    assertEquals(response.getExceptions().get(0).getErrorCode(), QueryErrorCode.BROKER_RESOURCE_MISSING.getId());
+    assertTrue(response.getExceptions().get(0).getMessage().contains("backing tables changed"));
+    assertNull(dispatched.get());
+  }
+
+  @Test
+  public void testLogicalTableRlsSurvivesHybridFanout()
+      throws Exception {
+    String logical = "events";
+    String raw = "faroEvents";
+    String offline = "faroEvents_OFFLINE";
+    String realtime = "faroEvents_REALTIME";
+    Map<String, List<String>> policies = Map.of(
+        logical, List.of("level > 0"), offline, List.of("level > 0"), realtime, List.of("level < 6"));
+    AtomicReference<Map<ServerRoutingInstance, InstanceRequest>> dispatched = new AtomicReference<>();
+    BaseSingleStageBrokerRequestHandler handler = newRlsHandler(true, policies, new AtomicReference<>(),
+        BrokerResponseNative.empty(), (tableCache, routingManager) -> {
+          Schema schema = new Schema.SchemaBuilder().setSchemaName(raw)
+              .addSingleValueDimension("level", DataType.INT)
+              .addDateTime("eventTime", DataType.LONG, "1:MILLISECONDS:EPOCH", "1:MILLISECONDS").build();
+          when(tableCache.getActualLogicalTableName(logical)).thenReturn(logical);
+          when(tableCache.getSchema(logical)).thenReturn(schema);
+          when(tableCache.getSchema(raw)).thenReturn(schema);
+          when(tableCache.getLogicalTableConfig(logical)).thenReturn(new LogicalTableConfigBuilder()
+              .setTableName(logical).setRefOfflineTableName(offline).setRefRealtimeTableName(realtime)
+              .setPhysicalTableConfigMap(
+                  Map.of(offline, new PhysicalTableConfig(), realtime, new PhysicalTableConfig()))
+              .setTimeBoundaryConfig(new TimeBoundaryConfig("min", Map.of("includedTables", List.of(offline))))
+              .build());
+          when(tableCache.getTableConfig(offline)).thenReturn(
+              new TableConfigBuilder(TableType.OFFLINE).setTableName(raw).setTimeColumnName("eventTime").build());
+          when(tableCache.getTableConfig(realtime)).thenReturn(
+              new TableConfigBuilder(TableType.REALTIME).setTableName(raw).setTimeColumnName("eventTime").build());
+          when(routingManager.routingExists(realtime)).thenReturn(true);
+          when(routingManager.getTimeBoundaryInfo(offline)).thenReturn(new TimeBoundaryInfo("eventTime", "100"));
+          RoutingTable routingTable = routingManager.getRoutingTable(new BrokerRequest(), 0L);
+          when(routingManager.getRoutingTable(any(), eq(realtime), anyLong())).thenReturn(routingTable);
+          allowLogicalTableRls(routingManager);
+        }, (original, route) -> dispatched.set(route.getRequestMap(1L, "broker1", false)));
+
+    try (MockedStatic<RlsFiltersRewriter> rewriter =
+        Mockito.mockStatic(RlsFiltersRewriter.class, Mockito.CALLS_REAL_METHODS)) {
+      BrokerResponse response = handler.handleRequest("SELECT COUNT(*) FROM events");
+      assertTrue(response.getExceptions().isEmpty(), response.getExceptions().toString());
+      rewriter.verify(() -> RlsFiltersRewriter.compileRowFilter("( level > 0 )"));
+      rewriter.verify(() -> RlsFiltersRewriter.compileRowFilter("( level < 6 )"));
+    }
+    Map<ServerRoutingInstance, InstanceRequest> requests = dispatched.get();
+    assertNotNull(requests);
+    assertEquals(requests.size(), 2);
+    Set<TableType> tableTypes = new HashSet<>();
+    for (Map.Entry<ServerRoutingInstance, InstanceRequest> entry : requests.entrySet()) {
+      TableType type = entry.getKey().getTableType();
+      tableTypes.add(type);
+      InstanceRequest request = entry.getValue();
+      assertEquals(request.getTableSegmentsInfoListSize(), 1);
+      assertEquals(request.getTableSegmentsInfoList().getFirst().getTableName(),
+          type == TableType.OFFLINE ? offline : realtime);
+      PinotQuery query = request.getQuery().getPinotQuery();
+      Map<String, String> options = query.getQueryOptions();
+      assertEquals(options.get(RlsUtils.LOGICAL_TABLE_RLS_FILTER_KEY), "( level > 0 )");
+      assertEquals(options.get(RlsUtils.buildRlsFilterKey(offline)), "( level > 0 )");
+      assertEquals(options.get(RlsUtils.buildRlsFilterKey(realtime)), "( level < 6 )");
+      Function timeFilter = query.getFilterExpression().getFunctionCall();
+      assertEquals(timeFilter.getOperands().getFirst().getIdentifier().getName(), "eventTime");
+      assertEquals(timeFilter.getOperator(),
+          (type == TableType.OFFLINE ? FilterKind.LESS_THAN_OR_EQUAL : FilterKind.GREATER_THAN).name());
+    }
+    assertEquals(tableTypes, Set.of(TableType.OFFLINE, TableType.REALTIME));
+  }
+
+  @Test
+  public void testLogicalTableRlsIsSentWithGapfillInnerQuery()
+      throws Exception {
+    String logical = "events";
+    String backing = "faroEvents_OFFLINE";
+    AtomicReference<BrokerRequest> dispatched = new AtomicReference<>();
+    AtomicReference<BrokerRequest> original = new AtomicReference<>();
+    BaseSingleStageBrokerRequestHandler handler = newRlsHandler(true,
+        Map.of(logical, List.of("level > 0"), backing, List.of("level < 4")), dispatched, BrokerResponseNative.empty(),
+        (tableCache, routingManager) -> configureOfflineLogicalTable(tableCache, routingManager, logical, backing),
+        (request, route) -> original.set(request));
+
+    BrokerResponse response = handler.handleRequest("SELECT timeBucket, level FROM (SELECT "
+        + "GAPFILL(ts, '1:MILLISECONDS:SIMPLE_DATE_FORMAT:yyyy-MM-dd HH:mm:ss.SSS', "
+        + "'2026-01-01 00:00:00.000', '2026-01-01 02:00:00.000', '1:HOURS', TIMESERIESON(level)) AS timeBucket, "
+        + "level FROM events) LIMIT 10");
+    assertTrue(response.getExceptions().isEmpty(), response.getExceptions().toString());
+    assertNotNull(original.get().getPinotQuery().getDataSource().getSubquery());
+    PinotQuery query = dispatched.get().getPinotQuery();
+    assertNull(query.getDataSource().getSubquery());
+    assertEquals(query.getSelectList(),
+        CalciteSqlParser.compileToPinotQuery("SELECT ts AS timeBucket, level FROM events").getSelectList());
+    Map<String, String> options = query.getQueryOptions();
+    assertEquals(options.get(RlsUtils.LOGICAL_TABLE_RLS_FILTER_KEY), "( level > 0 )");
+    assertEquals(options.get(RlsUtils.buildRlsFilterKey(backing)), "( level < 4 )");
+  }
+
+  @Test
+  public void testLogicalTableRlsRejectsLookupBeforeDispatch()
+      throws Exception {
+    String backing = "faroEvents_OFFLINE";
+    AtomicReference<BrokerRequest> dispatched = new AtomicReference<>();
+    BaseSingleStageBrokerRequestHandler handler = newRlsHandler(true, Map.of(backing, List.of("level < 4")),
+        dispatched, BrokerResponseNative.empty(),
+        (tableCache, routingManager) -> configureOfflineLogicalTable(tableCache, routingManager, "events", backing));
+    WebApplicationException error = expectThrows(WebApplicationException.class,
+        () -> handler.handleRequest("SELECT lookup('details', 'label', 'key', level) FROM events"));
+    assertEquals(error.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
+    assertTrue(error.getMessage().contains("Cross-table functions are not allowed on logical table"),
+        error.getMessage());
+    assertNull(dispatched.get());
+  }
+
+  private static void configureOfflineLogicalTable(TableCache tableCache, BrokerRoutingManager routingManager,
+      String logical, String backing) {
+    when(tableCache.getActualLogicalTableName(logical)).thenReturn(logical);
+    Schema schema = tableCache.getSchema("faroEvents");
+    when(tableCache.getSchema(logical)).thenReturn(schema);
+    when(tableCache.getLogicalTableConfig(logical)).thenReturn(offlineLogicalTable(logical, backing));
+    allowLogicalTableRls(routingManager);
+  }
+
+  private static void allowLogicalTableRls(BrokerRoutingManager routingManager) {
+    InstanceCapability capability = InstanceCapability.SSE_LOGICAL_TABLE_RLS;
+    when(routingManager.getMinServerCapabilityRevision(capability)).thenReturn(capability.revision());
+  }
+
+  private static LogicalTableConfig offlineLogicalTable(String logical, String physical) {
+    return new LogicalTableConfigBuilder().setTableName(logical)
+        .setPhysicalTableConfigMap(Map.of(physical, new PhysicalTableConfig())).setRefOfflineTableName(physical)
+        .build();
+  }
+
+  /// Builds a single-stage handler for the offline table `faroEvents`. The handler captures the server request
+  /// and returns `serverResponse` instead of calling the servers.
   private static BaseSingleStageBrokerRequestHandler newRlsHandler(String rlsFilter,
       AtomicReference<BrokerRequest> capturedServerRequest, BrokerResponseNative serverResponse) {
+    return newRlsHandler(true, Map.of("faroEvents", List.of(rlsFilter)), capturedServerRequest, serverResponse,
+        (tableCache, routingManager) -> { });
+  }
+
+  private static BaseSingleStageBrokerRequestHandler newRlsHandler(boolean enableRls,
+      Map<String, List<String>> policies, AtomicReference<BrokerRequest> capturedServerRequest,
+      BrokerResponseNative serverResponse,
+      BiConsumer<TableCache, BrokerRoutingManager> configureRouting) {
+    return newRlsHandler(enableRls, policies, capturedServerRequest, serverResponse, configureRouting,
+        (original, route) -> { });
+  }
+
+  private static BaseSingleStageBrokerRequestHandler newRlsHandler(boolean enableRls,
+      Map<String, List<String>> policies, AtomicReference<BrokerRequest> capturedServerRequest,
+      BrokerResponseNative serverResponse, BiConsumer<TableCache, BrokerRoutingManager> configureRouting,
+      BiConsumer<BrokerRequest, TableRouteInfo> onDispatch) {
+    PinotConfiguration config = new PinotConfiguration(
+        Map.of(Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH, Boolean.toString(enableRls)));
+    return newRlsHandler(config, policies, capturedServerRequest, serverResponse, configureRouting, onDispatch);
+  }
+
+  private static BaseSingleStageBrokerRequestHandler newRlsHandler(PinotConfiguration config,
+      Map<String, List<String>> policies, AtomicReference<BrokerRequest> capturedServerRequest,
+      BrokerResponseNative serverResponse, BiConsumer<TableCache, BrokerRoutingManager> configureRouting,
+      BiConsumer<BrokerRequest, TableRouteInfo> onDispatch) {
     String rawTable = "faroEvents";
     String offlineTable = "faroEvents_OFFLINE";
     Schema schema = new Schema.SchemaBuilder()
@@ -1439,7 +2018,11 @@ public class BaseSingleStageBrokerRequestHandlerTest {
             new SegmentsToQuery(List.of("seg01"), List.of())));
     when(routingManager.getRoutingTable(any(), Mockito.anyLong())).thenReturn(rt);
 
+    when(routingManager.getRoutingTable(any(), eq(offlineTable), anyLong())).thenReturn(rt);
+    configureRouting.accept(tableCache, routingManager);
+
     QueryQuotaManager quotaManager = mock(QueryQuotaManager.class);
+    when(quotaManager.acquireLogicalTable(anyString())).thenReturn(true);
     when(quotaManager.acquire(anyString())).thenReturn(true);
     when(quotaManager.acquireDatabase(anyString())).thenReturn(true);
     when(quotaManager.acquireApplication(anyString())).thenReturn(true);
@@ -1457,15 +2040,13 @@ public class BaseSingleStageBrokerRequestHandlerTest {
 
       @Override
       public TableRowColAccessResult getRowColFilters(RequesterIdentity identity, String tableWithType) {
-        return new TableRowColAccessResultImpl(List.of(rlsFilter));
+        return new TableRowColAccessResultImpl(policies.getOrDefault(tableWithType, List.of()));
       }
     };
     AccessControlFactory accessControlFactory = mock(AccessControlFactory.class);
     when(accessControlFactory.create()).thenReturn(accessControl);
 
     BrokerMetrics.register(mock(BrokerMetrics.class));
-    PinotConfiguration config = new PinotConfiguration(
-        Map.of(Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH, "true"));
     BrokerQueryEventListenerFactory.init(config);
 
     return new BaseSingleStageBrokerRequestHandler(config, "broker1", new BrokerRequestIdGenerator(),
@@ -1485,6 +2066,7 @@ public class BaseSingleStageBrokerRequestHandlerTest {
           TableRouteInfo route, long timeoutMs, ServerStats serverStats,
           RequestContext requestContext) {
         capturedServerRequest.set(serverBrokerRequest);
+        onDispatch.accept(originalBrokerRequest, route);
         return serverResponse;
       }
     };
@@ -1500,8 +2082,8 @@ public class BaseSingleStageBrokerRequestHandlerTest {
       throws Exception {
     for (String tableNameWithType : List.of("mytable_OFFLINE", "mytable_REALTIME")) {
       AtomicReference<BrokerRequest> capturedServerRequest = new AtomicReference<>();
-      handleRequestWithExpressionOverride(tableNameWithType, "TRUE",
-          "SELECT COUNT(*) FROM mytable WHERE ts >= 1000 AND REGEXP_LIKE(foo, '.*')", capturedServerRequest);
+      newExpressionOverrideHandler(List.of(tableNameWithType), "TRUE", capturedServerRequest)
+          .handleRequest("SELECT COUNT(*) FROM mytable WHERE ts >= 1000 AND REGEXP_LIKE(foo, '.*')");
       BrokerRequest serverRequest = capturedServerRequest.get();
       Assert.assertNotNull(serverRequest, tableNameWithType + ": server query should have been captured");
       Expression filter = serverRequest.getPinotQuery().getFilterExpression();
@@ -1523,8 +2105,8 @@ public class BaseSingleStageBrokerRequestHandlerTest {
       throws Exception {
     for (String tableNameWithType : List.of("mytable_OFFLINE", "mytable_REALTIME")) {
       AtomicReference<BrokerRequest> capturedServerRequest = new AtomicReference<>();
-      BrokerResponse response = handleRequestWithExpressionOverride(tableNameWithType, "FALSE",
-          "SELECT COUNT(*) FROM mytable WHERE ts >= 1000 AND REGEXP_LIKE(foo, '.*')", capturedServerRequest);
+      BrokerResponse response = newExpressionOverrideHandler(List.of(tableNameWithType), "FALSE", capturedServerRequest)
+          .handleRequest("SELECT COUNT(*) FROM mytable WHERE ts >= 1000 AND REGEXP_LIKE(foo, '.*')");
       Assert.assertNull(capturedServerRequest.get(),
           tableNameWithType + ": always-false filter must not be sent to servers");
       Assert.assertTrue(response.getExceptions().isEmpty(),
@@ -1539,8 +2121,8 @@ public class BaseSingleStageBrokerRequestHandlerTest {
       throws Exception {
     for (String tableNameWithType : List.of("mytable_OFFLINE", "mytable_REALTIME")) {
       AtomicReference<BrokerRequest> capturedServerRequest = new AtomicReference<>();
-      handleRequestWithExpressionOverride(tableNameWithType, "TRUE",
-          "SELECT COUNT(*) FROM mytable WHERE ts >= 1000 OR REGEXP_LIKE(foo, '.*')", capturedServerRequest);
+      newExpressionOverrideHandler(List.of(tableNameWithType), "TRUE", capturedServerRequest)
+          .handleRequest("SELECT COUNT(*) FROM mytable WHERE ts >= 1000 OR REGEXP_LIKE(foo, '.*')");
       BrokerRequest serverRequest = capturedServerRequest.get();
       Assert.assertNotNull(serverRequest, tableNameWithType + ": server query should have been captured");
       Assert.assertNull(serverRequest.getPinotQuery().getFilterExpression(),
@@ -1548,9 +2130,82 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     }
   }
 
-  private static BrokerResponse handleRequestWithExpressionOverride(String tableNameWithType, String overrideValue,
-      String sql, AtomicReference<BrokerRequest> capturedServerRequest)
+  @Test
+  public void testMaterializedViewRefreshValidatesLiveSource()
       throws Exception {
+    String offlineTable = "mytable_OFFLINE";
+    AtomicReference<BrokerRequest> capturedServerRequest = new AtomicReference<>();
+    BaseSingleStageBrokerRequestHandler hybridHandler = newExpressionOverrideHandler(
+        List.of(offlineTable, "mytable_REALTIME"), "TRUE", capturedServerRequest);
+    String sql = "SELECT COUNT(*) FROM mytable";
+
+    // With a time boundary the untyped source is hybrid.
+    BrokerResponse response = handleMaterializedViewRefresh(hybridHandler, sql);
+    assertEquals(response.getExceptions().get(0).getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
+    assertNull(capturedServerRequest.get());
+
+    // Without a time boundary the same untyped source would fall back to REALTIME only.
+    response = handleMaterializedViewRefresh(hybridHandler, sql);
+    assertEquals(response.getExceptions().get(0).getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
+    assertNull(capturedServerRequest.get());
+
+    BaseSingleStageBrokerRequestHandler overrideHandler = newExpressionOverrideHandler(List.of(offlineTable),
+        "lookup()", capturedServerRequest);
+    response = handleMaterializedViewRefresh(overrideHandler, sql);
+    assertEquals(response.getExceptions().get(0).getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
+    assertNull(capturedServerRequest.get());
+
+    assertEquals(handleMaterializedViewRefresh(hybridHandler, "SELECT COUNT(*) FROM " + offlineTable)
+        .getExceptionsSize(), 0);
+    assertEquals(capturedServerRequest.get().getPinotQuery().getDataSource().getTableName(), offlineTable);
+  }
+
+  @Test
+  public void testMaterializedViewRefreshRejectsLogicalSource()
+      throws Exception {
+    AtomicReference<BrokerRequest> dispatched = new AtomicReference<>();
+    BaseSingleStageBrokerRequestHandler handler = newRlsHandler(false, Map.of(), dispatched,
+        BrokerResponseNative.empty(), (tableCache, routingManager) ->
+            configureOfflineLogicalTable(tableCache, routingManager, "events", "faroEvents_OFFLINE"));
+
+    BrokerResponse response = handleMaterializedViewRefresh(handler, "SELECT COUNT(*) FROM events");
+    assertEquals(response.getExceptions().get(0).getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
+    assertTrue(response.getExceptions().get(0).getMessage().contains("requires one physical OFFLINE source"));
+    assertNull(dispatched.get());
+  }
+
+  @Test
+  public void testMaterializedViewRefreshRejectsUnsupportedQueryShapes()
+      throws Exception {
+    AtomicReference<BrokerRequest> dispatched = new AtomicReference<>();
+    BaseSingleStageBrokerRequestHandler handler = newRlsHandler(false, Map.of(), dispatched,
+        BrokerResponseNative.empty(), (tableCache, routingManager) -> { });
+
+    for (String sql : List.of("SELECT faroEvents.level FROM faroEvents JOIN events ON faroEvents.level = events.level",
+        "SELECT level FROM (SELECT level FROM faroEvents)",
+        "SELECT timeBucket, level FROM (SELECT "
+            + "GAPFILL(ts, '1:MILLISECONDS:SIMPLE_DATE_FORMAT:yyyy-MM-dd HH:mm:ss.SSS', "
+            + "'2026-01-01 00:00:00.000', '2026-01-01 02:00:00.000', '1:HOURS', TIMESERIESON(level)) AS timeBucket, "
+            + "level FROM faroEvents) LIMIT 10",
+        "SELECT LOOKUP() FROM faroEvents")) {
+      BrokerResponse response = handleMaterializedViewRefresh(handler, sql);
+      assertEquals(response.getExceptions().get(0).getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId(), sql);
+      assertTrue(response.getExceptions().get(0).getMessage().contains("requires a single-table query"), sql);
+    }
+    assertNull(dispatched.get());
+  }
+
+  private static BrokerResponse handleMaterializedViewRefresh(BaseSingleStageBrokerRequestHandler handler, String sql)
+      throws Exception {
+    GrpcRequesterIdentity identity = new GrpcRequesterIdentity();
+    identity.setMetadata(ImmutableMultimap.of(Broker.Grpc.MATERIALIZED_VIEW_REFRESH, "true",
+        Broker.Grpc.MATERIALIZED_VIEW_NAME, REFRESH_VIEW_TABLE));
+    return handler.handleRequest(JsonUtils.newObjectNode().put(Broker.Request.SQL, sql), null, identity,
+        new DefaultRequestContext(), null);
+  }
+
+  private static BaseSingleStageBrokerRequestHandler newExpressionOverrideHandler(List<String> tableNamesWithType,
+      String overrideValue, AtomicReference<BrokerRequest> capturedServerRequest) {
     String rawTable = "mytable";
     Schema schema = new Schema.SchemaBuilder()
         .setSchemaName(rawTable)
@@ -1564,13 +2219,16 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     when(tableCache.getColumnNameMap(anyString())).thenReturn(Map.of("foo", "foo", "ts", "ts"));
     TableConfig tableCfg = mock(TableConfig.class);
     when(tableCfg.getTenantConfig()).thenReturn(new TenantConfig("t_BROKER", "t_SERVER", null));
-    when(tableCache.getTableConfig(tableNameWithType)).thenReturn(tableCfg);
-    when(tableCache.getExpressionOverrideMap(tableNameWithType)).thenReturn(
-        Map.of(CalciteSqlParser.compileToExpression("REGEXP_LIKE(foo, '.*')"),
-            CalciteSqlParser.compileToExpression(overrideValue)));
-
     BrokerRoutingManager routingManager = mock(BrokerRoutingManager.class);
-    when(routingManager.routingExists(tableNameWithType)).thenReturn(true);
+    Map<Expression, Expression> overrides = Map.of(CalciteSqlParser.compileToExpression("REGEXP_LIKE(foo, '.*')"),
+        CalciteSqlParser.compileToExpression(overrideValue));
+    for (String tableNameWithType : tableNamesWithType) {
+      when(tableCache.getTableConfig(tableNameWithType)).thenReturn(tableCfg);
+      when(tableCache.getExpressionOverrideMap(tableNameWithType)).thenReturn(overrides);
+      when(routingManager.routingExists(tableNameWithType)).thenReturn(true);
+    }
+    when(routingManager.getTimeBoundaryInfo("mytable_OFFLINE"))
+        .thenReturn(new TimeBoundaryInfo("ts", "1000")).thenReturn(null);
     when(routingManager.getQueryTimeoutMs(anyString())).thenReturn(10000L);
     RoutingTable rt = mock(RoutingTable.class);
     when(rt.getServerInstanceToSegmentsMap()).thenReturn(
@@ -1587,29 +2245,24 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     PinotConfiguration config = new PinotConfiguration();
     BrokerQueryEventListenerFactory.init(config);
 
-    BaseSingleStageBrokerRequestHandler handler =
-        new BaseSingleStageBrokerRequestHandler(config, "broker1", new BrokerRequestIdGenerator(),
-            routingManager, new AllowAllAccessControlFactory(), quotaManager, tableCache,
-            ThreadAccountantUtils.getNoOpAccountant(), null) {
-          @Override
-          public void start() {
-          }
+    return new BaseSingleStageBrokerRequestHandler(config, "broker1", new BrokerRequestIdGenerator(), routingManager,
+        new AllowAllAccessControlFactory(), quotaManager, tableCache, ThreadAccountantUtils.getNoOpAccountant(), null) {
+      @Override
+      public void start() {
+      }
 
-          @Override
-          public void shutDown() {
-          }
+      @Override
+      public void shutDown() {
+      }
 
-          @Override
-          protected BrokerResponseNative processBrokerRequest(long requestId,
-              BrokerRequest originalBrokerRequest, BrokerRequest serverBrokerRequest,
-              TableRouteInfo route, long timeoutMs, ServerStats serverStats,
-              RequestContext requestContext) {
-            capturedServerRequest.set(serverBrokerRequest);
-            return BrokerResponseNative.empty();
-          }
-        };
-
-    return handler.handleRequest(sql);
+      @Override
+      protected BrokerResponseNative processBrokerRequest(long requestId, BrokerRequest originalBrokerRequest,
+          BrokerRequest serverBrokerRequest, TableRouteInfo route, long timeoutMs, ServerStats serverStats,
+          RequestContext requestContext) {
+        capturedServerRequest.set(serverBrokerRequest);
+        return BrokerResponseNative.empty();
+      }
+    };
   }
 
   /// Pins the security-style defense that a user-supplied `materializedViewRewrite=true` query
@@ -1965,8 +2618,8 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     String baseRawTable = "baseTable";
     String materializedViewRawTable = "mv_baseTable";
 
-    String userSql = "SET enableMaterializedViewRewrite='false';"
-        + "SELECT ts, SUM(revenue) FROM baseTable GROUP BY ts LIMIT 100";
+    String baseSql = "SELECT ts, SUM(revenue) FROM baseTable GROUP BY ts LIMIT 100";
+    String userSql = "SET enableMaterializedViewRewrite='false';" + baseSql;
     PinotQuery materializedViewQuery = CalciteSqlParser.compileToPinotQuery(
         "SELECT ts, SUM(revenue) FROM mv_baseTable_OFFLINE GROUP BY ts LIMIT 100");
 
@@ -2063,6 +2716,13 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     /// And the response must NOT report a materializedViewQueried.
     Assert.assertNull(response.getMaterializedViewQueried(),
         "Response must not report a materializedViewQueried when rewrite is disabled by the query option");
+
+    capturedServerBrokerRequest.set(null);
+    BrokerResponse refreshResponse = handleMaterializedViewRefresh(handler,
+        "SET enableMaterializedViewRewrite='true';" + baseSql);
+    assertEquals(refreshResponse.getExceptionsSize(), 0);
+    assertEquals(capturedServerBrokerRequest.get().getPinotQuery().getDataSource().getTableName(), baseOfflineTable);
+    verify(materializedViewEngine, never()).tryRewrite(any(PinotQuery.class), anyString());
   }
 
   /// Pins the cascade-prevention guard: when the user's query already targets an MV table
@@ -2289,31 +2949,53 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     Assert.assertEquals(extractLookupTableNames("SELECT col FROM tbl WHERE col > 1"), Set.of());
 
     // Select list, filter, group-by, order-by and having
-    Assert.assertEquals(extractLookupTableNames("SELECT lookup('dimA', 'c', 'pk', col) FROM tbl"), Set.of("dimA"));
+    Assert.assertEquals(extractLookupTableNames("SELECT lookup('dimA', 'c', 'pk', col) FROM tbl"),
+        Set.of("dimA_OFFLINE"));
     Assert.assertEquals(extractLookupTableNames("SELECT col FROM tbl WHERE lookup('dimA', 'c', 'pk', col) = 'x'"),
-        Set.of("dimA"));
+        Set.of("dimA_OFFLINE"));
     Assert.assertEquals(
-        extractLookupTableNames("SELECT COUNT(*) FROM tbl GROUP BY lookup('dimA', 'c', 'pk', col)"), Set.of("dimA"));
+        extractLookupTableNames("SELECT COUNT(*) FROM tbl GROUP BY lookup('dimA', 'c', 'pk', col)"),
+        Set.of("dimA_OFFLINE"));
     Assert.assertEquals(extractLookupTableNames("SELECT col FROM tbl ORDER BY lookup('dimA', 'c', 'pk', col)"),
-        Set.of("dimA"));
+        Set.of("dimA_OFFLINE"));
     Assert.assertEquals(
         extractLookupTableNames("SELECT COUNT(*) FROM tbl GROUP BY col HAVING COUNT(*) > 1 AND MAX(col) > 0"),
         Set.of());
 
     // Wrapped in another function, aliased, and nested inside another lookup's join value
     Assert.assertEquals(extractLookupTableNames("SELECT UPPER(lookup('dimA', 'c', 'pk', col)) AS a FROM tbl"),
-        Set.of("dimA"));
+        Set.of("dimA_OFFLINE"));
     Assert.assertEquals(
         extractLookupTableNames("SELECT lookup('dimA', 'c', 'pk', lookup('dimB', 'c', 'pk', col)) FROM tbl"),
-        Set.of("dimA", "dimB"));
+        Set.of("dimA_OFFLINE", "dimB_OFFLINE"));
 
     // The function name is canonicalized, so casing in the query must not hide the table
-    Assert.assertEquals(extractLookupTableNames("SELECT LOOKUP('dimA', 'c', 'pk', col) FROM tbl"), Set.of("dimA"));
+    Assert.assertEquals(extractLookupTableNames("SELECT LOOKUP('dimA', 'c', 'pk', col) FROM tbl"),
+        Set.of("dimA_OFFLINE"));
 
     // Multiple distinct dimension tables
     Assert.assertEquals(extractLookupTableNames(
             "SELECT lookup('dimA', 'c', 'pk', col) FROM tbl WHERE lookup('dimB', 'c', 'pk', col) = 'x'"),
-        Set.of("dimA", "dimB"));
+        Set.of("dimA_OFFLINE", "dimB_OFFLINE"));
+  }
+
+  @Test
+  public void testExtractLookupTableNamesFromPartitionedSubquery() {
+    // Use a synthetic expression tree to exercise dependency collection without executing a partitioned query.
+    PinotQuery query = new PinotQuery();
+    Expression column = RequestUtils.getIdentifierExpression("col");
+    Expression subquery = RequestUtils.getFunctionExpression("In_Partitioned_Subquery", column,
+        RequestUtils.getLiteralExpression("SELECT lookup('dimA_OFFLINE', 'c', 'pk', col) FROM tbl"));
+    query.setSelectList(List.of(subquery));
+    Assert.assertEquals(BaseSingleStageBrokerRequestHandler.extractLookupTableNames(query), Set.of("dimA_OFFLINE"));
+
+    subquery.getFunctionCall().setOperands(List.of(column,
+        RequestUtils.getLiteralExpression("SELECT ID_SET(col) FROM tbl")));
+    Assert.assertTrue(BaseSingleStageBrokerRequestHandler.extractLookupTableNames(query).isEmpty());
+
+    subquery.getFunctionCall().setOperands(List.of(column, column));
+    expectThrows(BadQueryRequestException.class,
+        () -> BaseSingleStageBrokerRequestHandler.extractLookupTableNames(query));
   }
 
   private static Set<String> extractLookupTableNames(String sql) {

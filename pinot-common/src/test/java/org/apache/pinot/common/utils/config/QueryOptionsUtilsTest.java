@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.apache.pinot.spi.config.table.FieldConfig;
+import org.apache.pinot.spi.utils.CommonConstants.Broker.OrderByGroupKeysRewriteMode;
 import org.apache.pinot.spi.utils.CommonConstants.Server.SortedSelectionMergeMode;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -139,6 +140,23 @@ public class QueryOptionsUtilsTest {
         Map.of(ENABLE_MATERIALIZED_VIEW_REWRITE, "FALSE")));
     assertFalse(QueryOptionsUtils.isMaterializedViewRewriteEnabled(
         Map.of(ENABLE_MATERIALIZED_VIEW_REWRITE, "1")));
+  }
+
+  /// Absent, the broker's default applies; a mode in any case is accepted, and anything else is rejected.
+  @Test
+  public void testOrderByGroupKeysRewriteMode() {
+    assertNull(QueryOptionsUtils.getOrderByGroupKeysRewriteMode(null));
+    assertNull(QueryOptionsUtils.getOrderByGroupKeysRewriteMode(new HashMap<>()));
+    assertEquals(QueryOptionsUtils.getOrderByGroupKeysRewriteMode(Map.of(ORDER_BY_GROUP_KEYS_REWRITE_MODE, "ON")),
+        OrderByGroupKeysRewriteMode.ON);
+    assertEquals(QueryOptionsUtils.getOrderByGroupKeysRewriteMode(Map.of(ORDER_BY_GROUP_KEYS_REWRITE_MODE, "off")),
+        OrderByGroupKeysRewriteMode.OFF);
+    assertEquals(QueryOptionsUtils.getOrderByGroupKeysRewriteMode(Map.of(ORDER_BY_GROUP_KEYS_REWRITE_MODE, "Auto")),
+        OrderByGroupKeysRewriteMode.AUTO);
+    IllegalArgumentException e = expectThrows(IllegalArgumentException.class,
+        () -> QueryOptionsUtils.getOrderByGroupKeysRewriteMode(Map.of(ORDER_BY_GROUP_KEYS_REWRITE_MODE, "true")));
+    assertEquals(e.getMessage(),
+        "Invalid value for orderByGroupKeysRewriteMode: 'true'. Expected one of: [ON, OFF, AUTO]");
   }
 
   @Test
@@ -328,6 +346,18 @@ public class QueryOptionsUtilsTest {
     assertEquals(QueryOptionsUtils.getVectorNprobe(Map.of(VECTOR_NPROBE, "8")), Integer.valueOf(8));
     assertEquals(QueryOptionsUtils.getVectorNprobe(Map.of(VECTOR_NPROBE, "1")), Integer.valueOf(1));
     assertEquals(QueryOptionsUtils.getVectorNprobe(Map.of(VECTOR_NPROBE, "128")), Integer.valueOf(128));
+  }
+
+  @Test
+  public void testSpoolsFeedback() {
+    assertFalse(QueryOptionsUtils.isSpoolsFeedback(Map.of()));
+    assertTrue(QueryOptionsUtils.isSpoolsFeedback(Map.of(SPOOLS_FEEDBACK, "true")));
+    assertTrue(QueryOptionsUtils.isSpoolsFeedback(Map.of(SPOOLS_FEEDBACK, " TRUE ")));
+    assertFalse(QueryOptionsUtils.isSpoolsFeedback(Map.of(SPOOLS_FEEDBACK, "false")));
+    expectThrows(IllegalArgumentException.class,
+        () -> QueryOptionsUtils.isSpoolsFeedback(Map.of(SPOOLS_FEEDBACK, "1")));
+    expectThrows(IllegalArgumentException.class,
+        () -> QueryOptionsUtils.isSpoolsFeedback(Map.of(SPOOLS_FEEDBACK, "yes")));
   }
 
   @Test

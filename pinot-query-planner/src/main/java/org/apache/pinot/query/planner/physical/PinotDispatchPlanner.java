@@ -27,6 +27,7 @@ import java.util.Map;
 import java.util.Set;
 import org.apache.pinot.common.config.provider.TableCache;
 import org.apache.pinot.core.routing.MultiClusterRoutingContext;
+import org.apache.pinot.core.routing.SegmentsToQuery;
 import org.apache.pinot.query.context.PlannerContext;
 import org.apache.pinot.query.planner.PlanFragment;
 import org.apache.pinot.query.planner.SubPlan;
@@ -77,7 +78,7 @@ public class PinotDispatchPlanner {
     // 4. compute the mailbox assignment for each stage.
     rootNode.visit(MailboxAssignmentVisitor.INSTANCE, context);
     // 5. Run validations
-    runValidations(rootFragment, context);
+    runValidations(rootFragment, context, ArrayToMvValidationVisitor.hasMvAggregate(rootFragment));
     // 6. convert it into query plan.
     return finalizeDispatchableSubPlan(rootFragment, context);
   }
@@ -107,8 +108,11 @@ public class PinotDispatchPlanner {
     for (var entry : result._planFragmentMap.entrySet()) {
       context.getDispatchablePlanStageRootMap().put(entry.getKey(), entry.getValue().getFragmentRoot());
     }
+    // The physical optimizer assigns the leaf stage segments on its own, so the leaf-stage segment filter of the
+    // worker manager is applied here.
+    _workerManager.applyLeafStageSegmentFilter(context, result._lookupDimensionMetadataMap);
     trackEmptyLeafStages(context);
-    runValidations(rootFragment, context);
+    runValidations(rootFragment, context, ArrayToMvValidationVisitor.hasMvAggregate(rootFragment));
     return finalizeDispatchableSubPlan(rootFragment, context);
   }
 
@@ -153,13 +157,13 @@ public class PinotDispatchPlanner {
   }
 
   /// Run validations on the plan. Since there is only one validator right now, don't try to over-engineer it.
-  private void runValidations(PlanFragment planFragment, DispatchablePlanContext context) {
+  private void runValidations(PlanFragment planFragment, DispatchablePlanContext context, boolean planHasMvAggregate) {
     PlanNode rootPlanNode = planFragment.getFragmentRoot();
-    boolean isIntermediateStage =
-        context.getDispatchablePlanMetadataMap().get(rootPlanNode.getStageId()).getScannedTables().isEmpty();
-    rootPlanNode.visit(ArrayToMvValidationVisitor.INSTANCE, isIntermediateStage);
+    boolean scansTables =
+        !context.getDispatchablePlanMetadataMap().get(rootPlanNode.getStageId()).getScannedTables().isEmpty();
+    ArrayToMvValidationVisitor.validate(rootPlanNode, scansTables, planHasMvAggregate);
     for (PlanFragment child : planFragment.getChildren()) {
-      runValidations(child, context);
+      runValidations(child, context, planHasMvAggregate);
     }
   }
 
@@ -188,12 +192,12 @@ public class PinotDispatchPlanner {
 
   static boolean hasNonEmptyReplicatedLeaf(Map<Integer, DispatchablePlanMetadata> metadataMap) {
     for (DispatchablePlanMetadata metadata : metadataMap.values()) {
-      Map<String, List<String>> replicatedSegments = metadata.getReplicatedSegments();
+      Map<String, SegmentsToQuery> replicatedSegments = metadata.getReplicatedSegments();
       if (replicatedSegments == null) {
         continue;
       }
-      for (List<String> segments : replicatedSegments.values()) {
-        if (segments != null && !segments.isEmpty()) {
+      for (SegmentsToQuery segmentsToQuery : replicatedSegments.values()) {
+        if (!segmentsToQuery.getSegments().isEmpty() || !segmentsToQuery.getOptionalSegments().isEmpty()) {
           return true;
         }
       }

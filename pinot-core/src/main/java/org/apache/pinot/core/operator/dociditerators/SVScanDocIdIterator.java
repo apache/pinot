@@ -26,6 +26,7 @@ import org.apache.pinot.segment.spi.Constants;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.index.reader.ForwardIndexReader;
 import org.apache.pinot.segment.spi.index.reader.ForwardIndexReaderContext;
+import org.apache.pinot.spi.query.QueryThreadContext;
 import org.roaringbitmap.BatchIterator;
 import org.roaringbitmap.RoaringBitmapWriter;
 import org.roaringbitmap.buffer.MutableRoaringBitmap;
@@ -41,6 +42,8 @@ public final class SVScanDocIdIterator implements ScanBasedDocIdIterator {
   private final int _numDocs;
   private final ValueMatcher _valueMatcher;
   private final int[] _batch;
+  // Allocated on the first matchDocIds call with a chunk that is larger than the batch size
+  private int[] _matchBatch;
   private int _firstMismatch;
   private int _cursor;
   private final int _cardinality;
@@ -54,6 +57,8 @@ public final class SVScanDocIdIterator implements ScanBasedDocIdIterator {
     _predicateEvaluator = predicateEvaluator;
     _reader = dataSource.getForwardIndex();
     _readerContext = _reader.createContext(queryOptions);
+    // Released by close() at the end of the scan, or by the QueryThreadContext when the query task ends before that
+    QueryThreadContext.registerResource(_readerContext);
     _numDocs = numDocs;
     _valueMatcher = getValueMatcher();
     _cardinality = dataSource.getDataSourceMetadata().getCardinality();
@@ -65,6 +70,7 @@ public final class SVScanDocIdIterator implements ScanBasedDocIdIterator {
     _predicateEvaluator = predicateEvaluator;
     _reader = reader;
     _readerContext = reader.createContext();
+    QueryThreadContext.registerResource(_readerContext);
     _numDocs = numDocs;
     _valueMatcher = getValueMatcher();
     _cardinality = -1;
@@ -140,6 +146,33 @@ public final class SVScanDocIdIterator implements ScanBasedDocIdIterator {
     }
     close();
     return result.get();
+  }
+
+  /// The value matchers read the values into buffers of the batch size of this iterator, so a chunk that is larger is
+  /// matched one batch at a time.
+  @Override
+  public int matchDocIds(int[] docIds, int limit) {
+    _numEntriesScanned += limit;
+    int batchSize = _batch.length;
+    if (limit <= batchSize) {
+      // matchValues already compacts the matching document ids to the front of the array
+      return _valueMatcher.matchValues(limit, docIds);
+    }
+    int[] batch = _matchBatch;
+    if (batch == null) {
+      batch = new int[batchSize];
+      _matchBatch = batch;
+    }
+    int numMatchingDocIds = 0;
+    for (int start = 0; start < limit; start += batchSize) {
+      int length = Math.min(batchSize, limit - start);
+      System.arraycopy(docIds, start, batch, 0, length);
+      int numMatchingInBatch = _valueMatcher.matchValues(length, batch);
+      // The matching document ids never move past the batch that is read next, because numMatchingDocIds <= start
+      System.arraycopy(batch, 0, docIds, numMatchingDocIds, numMatchingInBatch);
+      numMatchingDocIds += numMatchingInBatch;
+    }
+    return numMatchingDocIds;
   }
 
   @Override
@@ -312,6 +345,7 @@ public final class SVScanDocIdIterator implements ScanBasedDocIdIterator {
   @Override
   public void close() {
     if (_readerContext != null) {
+      QueryThreadContext.unregisterResource(_readerContext);
       _readerContext.close();
     }
   }

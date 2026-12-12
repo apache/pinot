@@ -40,8 +40,10 @@ import org.apache.hc.core5.http.NameValuePair;
 import org.apache.hc.core5.http.message.BasicHeader;
 import org.apache.hc.core5.http.message.BasicNameValuePair;
 import org.apache.hc.core5.net.URIBuilder;
+import org.apache.helix.store.zk.ZkHelixPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.pinot.common.exception.HttpErrorStatusException;
+import org.apache.pinot.common.metadata.ZKMetadataProvider;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.utils.FileUploadDownloadClient;
 import org.apache.pinot.common.utils.SimpleHttpResponse;
@@ -53,8 +55,10 @@ import org.apache.pinot.controller.api.access.AccessControlFactory;
 import org.apache.pinot.controller.api.access.AccessType;
 import org.apache.pinot.controller.helix.ControllerTest;
 import org.apache.pinot.core.auth.TargetType;
+import org.apache.pinot.materializedview.metadata.MaterializedViewDefinitionMetadata;
+import org.apache.pinot.materializedview.metadata.MaterializedViewDefinitionMetadataUtils;
 import org.apache.pinot.segment.local.constants.SegmentUploadConstants;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.V1Constants;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
@@ -70,6 +74,9 @@ import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
+
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertTrue;
 
 
 @Test(groups = "stateless")
@@ -126,13 +133,34 @@ public class PinotSegmentUploadAuthorizationTest extends ControllerTest {
     URI batchUploadUri = URI.create(getControllerBaseApiUrl() + "/segments/batchUpload");
     AtomicInteger segmentDownloadCount = new AtomicInteger();
     HttpServer segmentServer = startSegmentServer(
-        Map.of(SEGMENT_A, _segmentA, SEGMENT_B, _segmentB, SEGMENT_DATABASE, _segmentDatabase),
-        segmentDownloadCount);
+        Map.of(SEGMENT_A, _segmentA, SEGMENT_B, _segmentB), segmentDownloadCount);
+    _controllerConfig.setProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES,
+        segmentUrl(segmentServer, "") + "," + _testDir.toURI());
     File batchMetadataTar = null;
     try (FileUploadDownloadClient client = new FileUploadDownloadClient()) {
       batchMetadataTar = createBatchMetadataTar(_segmentDatabase, SEGMENT_DATABASE,
-          segmentUrl(segmentServer, SEGMENT_DATABASE));
+          _segmentDatabase.toURI().toString());
       File batchMetadataTarForRequest = batchMetadataTar;
+
+      int downloadsBeforeDeniedSource = segmentDownloadCount.get();
+      String unapprovedSource = "http://localhost:" + segmentServer.getAddress().getPort() + "/" + SEGMENT_A;
+      assertHttpStatus(Response.Status.BAD_REQUEST,
+          () -> uploadJson(client, v2UploadUri, unapprovedSource, TABLE_A, List.of()));
+      Assert.assertEquals(segmentDownloadCount.get(), downloadsBeforeDeniedSource);
+      assertNoSegmentState(TABLE_A, TABLE_A_WITH_TYPE, SEGMENT_A);
+
+      String unconfiguredStagingFile = new File(_controllerConfig.getDataDir(), "separate-staging/part.tar.gz")
+          .toURI().toString();
+      List<Header> copyHeaders = List.of(
+          new BasicHeader(FileUploadDownloadClient.CustomHeaders.UPLOAD_TYPE, "METADATA"),
+          new BasicHeader(FileUploadDownloadClient.CustomHeaders.COPY_SEGMENT_TO_DEEP_STORE, "true"),
+          new BasicHeader(FileUploadDownloadClient.CustomHeaders.DOWNLOAD_URI, unconfiguredStagingFile));
+      HttpErrorStatusException stagingError = assertHttpStatus(Response.Status.BAD_REQUEST,
+          () -> client.uploadSegmentMetadata(uploadUri, _segmentA.getName(), _segmentA, copyHeaders,
+              uploadParameters(TABLE_A), HttpClient.DEFAULT_SOCKET_TIMEOUT_MS));
+      Assert.assertTrue(stagingError.getMessage().contains(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES));
+      assertNoSegmentState(TABLE_A, TABLE_A_WITH_TYPE, SEGMENT_A);
+
       SimpleHttpResponse uploadResponse = uploadMultipart(client, uploadUri, _segmentA, TABLE_A, List.of());
       Assert.assertEquals(uploadResponse.getStatusCode(), Response.Status.OK.getStatusCode());
 
@@ -151,7 +179,7 @@ public class PinotSegmentUploadAuthorizationTest extends ControllerTest {
           earlyHeaderMismatch.getMessage());
       Assert.assertEquals(segmentDownloadCount.get(), downloadsBeforeInvalidRequest);
 
-      SimpleHttpResponse refreshResponse = uploadJson(client, uploadUri, segmentAUri, TABLE_A, List.of());
+      SimpleHttpResponse refreshResponse = uploadJson(client, v2UploadUri, segmentAUri, TABLE_A, List.of());
       Assert.assertEquals(refreshResponse.getStatusCode(), Response.Status.OK.getStatusCode());
       segmentAMetadata = _helixResourceManager.getSegmentZKMetadata(TABLE_A_WITH_TYPE, SEGMENT_A);
       Assert.assertTrue(segmentAMetadata.getRefreshTime() > 0);
@@ -217,8 +245,10 @@ public class PinotSegmentUploadAuthorizationTest extends ControllerTest {
           client, uploadUri, _segmentB, null, List.of()));
       assertNoSegmentState(TABLE_B, TABLE_B_WITH_TYPE, SEGMENT_B);
 
+      int downloadsBeforeForbiddenRequest = segmentDownloadCount.get();
       assertHttpStatus(Response.Status.FORBIDDEN,
-          () -> uploadJson(client, uploadUri, segmentUrl(segmentServer, SEGMENT_B), null, List.of()));
+          () -> uploadJson(client, v2UploadUri, segmentUrl(segmentServer, SEGMENT_B), TABLE_B, List.of()));
+      Assert.assertEquals(segmentDownloadCount.get(), downloadsBeforeForbiddenRequest);
       assertNoSegmentState(TABLE_B, TABLE_B_WITH_TYPE, SEGMENT_B);
 
       HttpErrorStatusException mismatch = assertHttpStatus(Response.Status.BAD_REQUEST,
@@ -262,7 +292,98 @@ public class PinotSegmentUploadAuthorizationTest extends ControllerTest {
     } finally {
       DestinationAccessControlFactory.setAllowedTables(Set.of(TABLE_A));
       FileUtils.deleteQuietly(batchMetadataTar);
+      _controllerConfig.clearProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES);
       segmentServer.stop(0);
+    }
+  }
+
+  @Test
+  public void testArchiveLimitsReturnHttp413()
+      throws Exception {
+    String baseUrl = getControllerBaseApiUrl();
+    HttpServer segmentServer = startSegmentServer(Map.of(SEGMENT_A, _segmentA), new AtomicInteger());
+    String httpSegmentUri = segmentUrl(segmentServer, SEGMENT_A);
+    String stagingSegmentUri = _segmentA.toURI().toString();
+    Response.Status limitStatus = Response.Status.REQUEST_ENTITY_TOO_LARGE;
+    _controllerConfig.setProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES,
+        segmentUrl(segmentServer, "") + "," + _testDir.toURI());
+    _controllerConfig.setProperty(ControllerConf.SEGMENT_UPLOAD_ARCHIVE_MAX_EXPANDED_BYTES, 1L);
+    _controllerConfig.setProperty(ControllerConf.SEGMENT_UPLOAD_METADATA_MAX_EXPANDED_BYTES, 1L);
+    try (FileUploadDownloadClient client = new FileUploadDownloadClient()) {
+      URI uploadUri = URI.create(baseUrl + "/segments");
+      URI v2UploadUri = URI.create(baseUrl + "/v2/segments");
+      for (URI uri : List.of(uploadUri, v2UploadUri)) {
+        assertHttpStatus(limitStatus, () -> uploadMultipart(client, uri, _segmentA, TABLE_A, List.of()));
+      }
+      assertHttpStatus(Response.Status.BAD_REQUEST,
+          () -> uploadJson(client, uploadUri, httpSegmentUri, TABLE_A, List.of()));
+      assertHttpStatus(limitStatus, () -> uploadJson(client, v2UploadUri, httpSegmentUri, TABLE_A, List.of()));
+      _controllerConfig.clearProperty(ControllerConf.SEGMENT_UPLOAD_ARCHIVE_MAX_EXPANDED_BYTES);
+
+      List<Header> metadataHeaders = List.of(
+          new BasicHeader(FileUploadDownloadClient.CustomHeaders.UPLOAD_TYPE, "METADATA"),
+          new BasicHeader(FileUploadDownloadClient.CustomHeaders.DOWNLOAD_URI, stagingSegmentUri),
+          new BasicHeader(FileUploadDownloadClient.CustomHeaders.COPY_SEGMENT_TO_DEEP_STORE, "true"));
+      for (String path : List.of("/v2/segments", "/segments/reingested")) {
+        assertHttpStatus(limitStatus,
+            () -> client.uploadSegmentMetadata(URI.create(baseUrl + path), SEGMENT_A, _segmentA, metadataHeaders,
+                uploadParameters(TABLE_A), HttpClient.DEFAULT_SOCKET_TIMEOUT_MS));
+      }
+
+      File batchTar = createBatchMetadataTar(_segmentA, SEGMENT_A, stagingSegmentUri);
+      URI batchUri = URI.create(baseUrl + "/segments/batchUpload");
+      List<Header> batchHeaders = List.of(new BasicHeader(FileUploadDownloadClient.CustomHeaders.UPLOAD_TYPE,
+          "METADATA"));
+      assertHttpStatus(limitStatus, () -> client.uploadSegmentMetadata(batchUri, batchTar.getName(), batchTar,
+          batchHeaders, uploadParameters(TABLE_A), HttpClient.DEFAULT_SOCKET_TIMEOUT_MS));
+      _controllerConfig.clearProperty(ControllerConf.SEGMENT_UPLOAD_METADATA_MAX_EXPANDED_BYTES);
+      _controllerConfig.setProperty(ControllerConf.BATCH_SEGMENT_METADATA_MAX_EXPANDED_BYTES, 1L);
+      assertHttpStatus(limitStatus, () -> client.uploadSegmentMetadata(batchUri, batchTar.getName(), batchTar,
+          batchHeaders, uploadParameters(TABLE_A), HttpClient.DEFAULT_SOCKET_TIMEOUT_MS));
+    } finally {
+      _controllerConfig.clearProperty(ControllerConf.SEGMENT_UPLOAD_ARCHIVE_MAX_EXPANDED_BYTES);
+      _controllerConfig.clearProperty(ControllerConf.SEGMENT_UPLOAD_METADATA_MAX_EXPANDED_BYTES);
+      _controllerConfig.clearProperty(ControllerConf.BATCH_SEGMENT_METADATA_MAX_EXPANDED_BYTES);
+      _controllerConfig.clearProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES);
+      segmentServer.stop(0);
+    }
+  }
+
+  @Test
+  public void testManagedViewUploadRequiresPublisherPermission()
+      throws Exception {
+    String tableName = "segmentAuthView";
+    String tableNameWithType = TableNameBuilder.OFFLINE.tableNameWithType(tableName);
+    String segmentName = "segmentView";
+    addTable(tableName);
+    File segment = buildSegment(tableName, segmentName, segmentName, 1);
+    ZkHelixPropertyStore<ZNRecord> propertyStore = _helixResourceManager.getPropertyStore();
+    MaterializedViewDefinitionMetadataUtils.persist(propertyStore,
+        new MaterializedViewDefinitionMetadata(tableNameWithType, List.of(TABLE_A), "SELECT value FROM " + TABLE_A,
+            Map.of(), null), -1);
+
+    URI uploadUri = URI.create(getControllerBaseApiUrl() + "/v2/segments");
+    // Seed the REALTIME config of a pre-existing table pair without starting ingestion.
+    TableConfig realtimeConfig = new TableConfigBuilder(TableType.REALTIME).setTableName(tableName).build();
+    assertTrue(ZKMetadataProvider.createTableConfig(propertyStore, realtimeConfig));
+    DestinationAccessControlFactory.setAllowedTables(Set.of(tableName, realtimeConfig.getTableName()));
+    try (FileUploadDownloadClient client = new FileUploadDownloadClient()) {
+      for (TableType tableType : List.of(TableType.OFFLINE, TableType.REALTIME)) {
+        HttpErrorStatusException failure = assertHttpStatus(Response.Status.FORBIDDEN,
+            () -> client.uploadSegment(uploadUri, segment.getName(), segment, tableName, tableType));
+        assertTrue(failure.getMessage().contains("Managed materialized view write permission required"),
+            failure.getMessage());
+        assertNoSegmentState(tableName, TableNameBuilder.forType(tableType).tableNameWithType(tableName), segmentName);
+      }
+      URI recoveryUri = URI.create(getControllerBaseApiUrl() + "/segments/" + realtimeConfig.getTableName()
+          + "/uploadFromServerToDeepstore");
+      SimpleHttpResponse response = getHttpClient().sendPostRequest(recoveryUri, null, Map.of());
+      assertEquals(response.getStatusCode(), Response.Status.FORBIDDEN.getStatusCode(), response.getResponse());
+      assertTrue(response.getResponse().contains("Managed materialized view write permission required"),
+          response.getResponse());
+    } finally {
+      DestinationAccessControlFactory.setAllowedTables(Set.of(TABLE_A));
+      ZKMetadataProvider.removeResourceConfigFromPropertyStore(propertyStore, realtimeConfig.getTableName());
     }
   }
 
@@ -287,8 +408,8 @@ public class PinotSegmentUploadAuthorizationTest extends ControllerTest {
 
     GenericRow row = new GenericRow();
     row.putValue("value", value);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(generatorConfig, new GenericRowRecordReader(List.of(row)));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(generatorConfig,
+        new GenericRowRecordReader(List.of(row)));
     driver.build();
 
     File segmentTar = new File(_testDir, artifactName + TarCompressionUtils.TAR_GZ_FILE_EXTENSION);
@@ -337,7 +458,7 @@ public class PinotSegmentUploadAuthorizationTest extends ControllerTest {
 
   private static HttpServer startSegmentServer(Map<String, File> segments, AtomicInteger segmentDownloadCount)
       throws IOException {
-    HttpServer server = HttpServer.create(new InetSocketAddress(0), 0);
+    HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
     for (Map.Entry<String, File> entry : segments.entrySet()) {
       server.createContext("/" + entry.getKey(), exchange -> {
         segmentDownloadCount.incrementAndGet();
@@ -353,7 +474,7 @@ public class PinotSegmentUploadAuthorizationTest extends ControllerTest {
   }
 
   private static String segmentUrl(HttpServer server, String segmentName) {
-    return "http://localhost:" + server.getAddress().getPort() + "/" + segmentName;
+    return "http://127.0.0.1:" + server.getAddress().getPort() + "/" + segmentName;
   }
 
   private void assertNoSegmentState(String rawTableName, String tableNameWithType, String segmentName) {

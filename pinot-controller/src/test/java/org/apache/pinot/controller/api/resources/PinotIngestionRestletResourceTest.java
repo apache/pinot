@@ -20,12 +20,26 @@ package org.apache.pinot.controller.api.resources;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import javax.ws.rs.container.AsyncResponse;
+import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.Response;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.pinot.controller.api.access.AccessControl;
+import org.apache.pinot.controller.api.access.AccessControlFactory;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
+import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
 import org.apache.pinot.segment.local.segment.creator.RecordProcessingException;
+import org.apache.pinot.spi.config.table.TableConfig;
+import org.glassfish.jersey.media.multipart.FormDataMultiPart;
+import org.mockito.ArgumentCaptor;
 import org.testng.annotations.Test;
 
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
@@ -33,10 +47,42 @@ import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 
 
-/// Tests which /ingestFromFile failures expose their causes.
+/// Tests ingestion authorization and which file-ingestion failures expose their causes.
 public class PinotIngestionRestletResourceTest {
   private static final String MESSAGE = "Caught exception when ingesting file into table: testTable_OFFLINE. ";
   private static final String ROOT_CAUSE = "Cannot read single-value from Object[]: [cooper, max] for column: name";
+
+  @Test
+  public void testManagedViewIngestionRequiresPublisherPermission() {
+    String tableNameWithType = "testView_OFFLINE";
+    PinotIngestionRestletResource resource = new PinotIngestionRestletResource();
+    resource._pinotHelixResourceManager = mock(PinotHelixResourceManager.class);
+    resource._accessControlFactory = mock(AccessControlFactory.class);
+    TableConfig tableConfig = mock(TableConfig.class);
+    AccessControl accessControl = mock(AccessControl.class);
+    when(resource._pinotHelixResourceManager.getTableConfig(tableNameWithType)).thenReturn(tableConfig);
+    when(tableConfig.isMaterializedView()).thenReturn(true);
+    when(resource._accessControlFactory.create()).thenReturn(accessControl);
+
+    FormDataMultiPart multipart = mock(FormDataMultiPart.class);
+    HttpHeaders headers = mock(HttpHeaders.class);
+    AsyncResponse fileResponse = mock(AsyncResponse.class);
+    AsyncResponse uriResponse = mock(AsyncResponse.class);
+    String batchConfig = "{\"inputFormat\":\"csv\"}";
+    resource.ingestFromFile(tableNameWithType, batchConfig, multipart, fileResponse, headers);
+    resource.ingestFromURI(tableNameWithType, batchConfig, "https://example.invalid/input.csv", uriResponse, headers);
+
+    ArgumentCaptor<ControllerApplicationException> failure =
+        ArgumentCaptor.forClass(ControllerApplicationException.class);
+    verify(fileResponse).resume(failure.capture());
+    assertEquals(failure.getValue().getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
+    verify(uriResponse).resume(failure.capture());
+    assertEquals(failure.getValue().getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
+    verify(accessControl, times(2)).canWriteMaterializedView(headers, tableNameWithType);
+    verify(resource._pinotHelixResourceManager, times(2)).getTableConfig(tableNameWithType);
+    verifyNoMoreInteractions(resource._pinotHelixResourceManager);
+    verifyNoInteractions(multipart);
+  }
 
   @Test
   public void testRecordFailureIsDescribedByItsCauseChain() {

@@ -95,6 +95,7 @@ import org.apache.pinot.segment.local.utils.TableConfigUtils;
 import org.apache.pinot.segment.spi.ColumnMetadata;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.IndexSegment;
+import org.apache.pinot.segment.spi.MutableSegment;
 import org.apache.pinot.segment.spi.SegmentContext;
 import org.apache.pinot.segment.spi.SegmentMetadata;
 import org.apache.pinot.segment.spi.V1Constants;
@@ -347,13 +348,24 @@ public abstract class BaseTableDataManager implements TableDataManager {
         });
       }
       stopExecutorService.shutdown();
-      try {
-        // Wait at most 10 minutes before exiting this method.
-        if (!stopExecutorService.awaitTermination(10, TimeUnit.MINUTES)) {
-          stopExecutorService.shutdownNow();
+      // Wait at most 10 minutes before exiting this method. An interrupt must not abandon the queued offloads, or a
+      // consuming segment could keep running after its table is gone, so keep waiting and restore the interrupt once
+      // the offloads are done.
+      long deadlineNanos = System.nanoTime() + TimeUnit.MINUTES.toNanos(10);
+      boolean interrupted = false;
+      boolean terminated = false;
+      long remainingNanos;
+      while (!terminated && (remainingNanos = deadlineNanos - System.nanoTime()) > 0) {
+        try {
+          terminated = stopExecutorService.awaitTermination(remainingNanos, TimeUnit.NANOSECONDS);
+        } catch (InterruptedException e) {
+          interrupted = true;
         }
-      } catch (InterruptedException e) {
+      }
+      if (!terminated) {
         stopExecutorService.shutdownNow();
+      }
+      if (interrupted) {
         Thread.currentThread().interrupt();
       }
     }
@@ -416,6 +428,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
     _serverMetrics.addValueToTableGauge(_tableNameWithType, ServerGauge.SEGMENT_COUNT, 1L);
 
     ImmutableSegmentDataManager newSegmentManager = new ImmutableSegmentDataManager(immutableSegment);
+    newSegmentManager.markPartitionMetadataInitialized();
     SegmentDataManager oldSegmentManager = registerSegment(segmentName, newSegmentManager);
     if (oldSegmentManager == null) {
       _logger.info("Added new immutable segment: {}", segmentName);
@@ -542,6 +555,28 @@ public abstract class BaseTableDataManager implements TableDataManager {
         localMetadata.getCrc(), zkMetadata.getCrc());
     downloadAndLoadSegment(zkMetadata, indexLoadingConfig);
     _logger.info("Replaced segment: {} with new CRC: {}", segmentName, zkMetadata.getCrc());
+  }
+
+  /// Returns whether the registered segment is an upsert segment whose upsert metadata is not initialized. A new upsert
+  /// segment is registered before its metadata is initialized, so a failed add leaves it registered with partial valid
+  /// docs while its CRC still matches ZK.
+  protected boolean hasUninitializedUpsertMetadata(SegmentDataManager segmentDataManager) {
+    return isUpsertEnabled()
+        && segmentDataManager instanceof ImmutableSegmentDataManager immutableSegmentDataManager
+        && !immutableSegmentDataManager.isPartitionMetadataInitialized();
+  }
+
+  /// Rebuilds the upsert metadata of a registered segment by reloading the segment, from the local index directory when
+  /// its CRC matches ZK, or from a download when a completed segment has a new CRC. The reload ignores the leftover
+  /// validDocIds snapshot of the segment. The reloaded segment replaces the registered one with its upsert metadata
+  /// initialized.
+  protected void reloadUninitializedUpsertSegment(SegmentDataManager segmentDataManager, SegmentZKMetadata zkMetadata,
+      IndexLoadingConfig indexLoadingConfig)
+      throws Exception {
+    String segmentName = segmentDataManager.getSegmentName();
+    _logger.info("Reloading segment: {} because its upsert metadata is not initialized", segmentName);
+    SegmentMetadata localMetadata = segmentDataManager.getSegment().getSegmentMetadata();
+    reloadSegment(segmentName, indexLoadingConfig, zkMetadata, localMetadata, false);
   }
 
   @Override
@@ -1042,6 +1077,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
       // Register segment after it is preloaded and has initialized its validDocIds. The order of preloading and
       // registering segment doesn't matter much as preloading happens before the table partition is ready for queries.
       partitionUpsertMetadataManager.preloadSegment(immutableSegment);
+      newSegmentManager.markPartitionMetadataInitialized();
       registerSegment(segmentName, newSegmentManager, partitionUpsertMetadataManager);
       _logger.info("Preloaded immutable segment: {} with upsert enabled", segmentName);
       return;
@@ -1051,36 +1087,78 @@ public abstract class BaseTableDataManager implements TableDataManager {
       // When adding a new segment, register it *before* partitionUpsertMetadataManager.addSegment() fully initializes
       // the validDocIds bitmap. This lets queries access the new segment immediately while the bitmap is being built.
       // Without early registration, docs in existing segments that get invalidated by this new segment would become
-      // invisible to queries until addSegment() completes.
+      // invisible to queries until addSegment() completes. If addSegment() fails, the segment stays registered with
+      // partial metadata until the retried ONLINE transition rebuilds it (see hasUninitializedUpsertMetadata()).
       registerSegment(segmentName, newSegmentManager, partitionUpsertMetadataManager);
       partitionUpsertMetadataManager.trackNewlyAddedSegment(segmentName);
       partitionUpsertMetadataManager.addSegment(immutableSegment);
+      newSegmentManager.markPartitionMetadataInitialized();
       _logger.info("Added new immutable segment: {} with upsert enabled", segmentName);
     } else {
+      if (hasUninitializedUpsertMetadata(oldSegmentManager)) {
+        // Brokers do not route a segment whose add failed. Track it as newly added again so that queries include it
+        // while the replacement moves keys from other segments to it.
+        partitionUpsertMetadataManager.trackNewlyAddedSegment(segmentName);
+      }
       replaceUpsertSegment(segmentName, oldSegmentManager, newSegmentManager, partitionUpsertMetadataManager);
     }
   }
 
+  /// Replaces the old segment with the new one in the upsert metadata, then publishes the new segment and offloads the
+  /// old one.
+  ///
+  /// When the upsert metadata replacement fails, the new segment stays loaded until a restart, because the upsert
+  /// metadata can still point at it. If the next ONLINE transition replaces the old segment again, as it does for an
+  /// old segment with uninitialized upsert metadata and for a consuming one, the old segment is registered on its own
+  /// again so that the transition finds it. Under consistency modes SYNC and SNAPSHOT, the keys the failed replacement
+  /// moved to the new segment are then not served until the transition replaces the old segment. Otherwise, under SYNC
+  /// and SNAPSHOT, the `DuoSegmentDataManager` stays registered and keeps serving both segments.
   protected void replaceUpsertSegment(String segmentName, SegmentDataManager oldSegmentManager,
       ImmutableSegmentDataManager newSegmentManager, PartitionUpsertMetadataManager partitionUpsertMetadataManager) {
     IndexSegment oldSegment = oldSegmentManager.getSegment();
     ImmutableSegment immutableSegment = newSegmentManager.getSegment();
     UpsertConfig.ConsistencyMode consistencyMode = _tableUpsertMetadataManager.getContext().getConsistencyMode();
-    if (consistencyMode == UpsertConfig.ConsistencyMode.NONE) {
-      // When replacing a segment, register the new segment *after* replaceSegment() finishes filling its validDocIds
-      // bitmap. Otherwise queries lose access to valid docs in the old segment before the new bitmap is ready.
-      partitionUpsertMetadataManager.replaceSegment(immutableSegment, oldSegment);
-      registerSegment(segmentName, newSegmentManager, partitionUpsertMetadataManager);
-    } else {
+    SegmentDataManager duoSegmentDataManager = null;
+    if (consistencyMode != UpsertConfig.ConsistencyMode.NONE) {
       // For consistency modes, keep both old and new segments visible to queries during replacement so that queries
       // can see the new updates in the new segment while the old segment's validDocIds are still being updated.
       // Register the new segment to the upsert metadata manager before making it visible to queries so the upsert
       // view is updated before any query can access it.
-      SegmentDataManager duoSegmentDataManager = new DuoSegmentDataManager(newSegmentManager, oldSegmentManager);
+      duoSegmentDataManager = new DuoSegmentDataManager(newSegmentManager, oldSegmentManager);
       registerSegment(segmentName, duoSegmentDataManager, partitionUpsertMetadataManager);
-      partitionUpsertMetadataManager.replaceSegment(immutableSegment, oldSegment);
-      registerSegment(segmentName, newSegmentManager, partitionUpsertMetadataManager);
     }
+    // Publish the replacement on its own only after its validDocIds and partition metadata are initialized, preserving
+    // access to the old segment's valid docs during replacement. Mark completion before offload releases the permit.
+    try {
+      partitionUpsertMetadataManager.replaceSegment(immutableSegment, oldSegment);
+    } catch (Throwable t) {
+      // TODO: Revert the upsert metadata changes of a failed replacement, so that the new segment can be released and
+      //   the old segment put back after any failed replacement. Until then, each failed replacement keeps its new
+      //   segment loaded until a restart.
+      if (hasUninitializedUpsertMetadata(oldSegmentManager) || oldSegment instanceof MutableSegment) {
+        // The next ONLINE transition rebuilds an old segment with uninitialized upsert metadata, and downloads the
+        // committed segment to replace a consuming one. It takes over the keys the failed replacement moved to the new
+        // segment, which has the same name.
+        _logger.warn("Failed to replace upsert segment: {}, keeping the old segment registered for the next ONLINE "
+            + "transition to replace it, and the new segment loaded until a restart", segmentName);
+        if (duoSegmentDataManager != null) {
+          // The old segment has been serving all along, so put it back without firing the post-registration hook again
+          boolean putBack;
+          synchronized (_segmentDataManagerMap) {
+            putBack = _segmentDataManagerMap.replace(segmentName, duoSegmentDataManager, oldSegmentManager);
+          }
+          if (putBack) {
+            // Refresh the upsert view with the old segment's bitmap before untracking the new segment, which waits for
+            // queries that acquired the DuoSegmentDataManager to get their views of the new segment
+            partitionUpsertMetadataManager.trackSegmentForUpsertView(oldSegment);
+          }
+          partitionUpsertMetadataManager.untrackSegmentForUpsertView(immutableSegment);
+        }
+      }
+      throw t;
+    }
+    newSegmentManager.markPartitionMetadataInitialized();
+    registerSegment(segmentName, newSegmentManager, partitionUpsertMetadataManager);
     _logger.info("Replaced {} segment: {} with upsert enabled and consistency mode: {}",
         oldSegment instanceof ImmutableSegment ? "immutable" : "mutable", segmentName, consistencyMode);
     oldSegmentManager.offload();
@@ -1296,9 +1374,22 @@ public abstract class BaseTableDataManager implements TableDataManager {
         // Re-validate under the segment lock: the caller's map read in reloadSegment(String, boolean, String) is
         // unlocked, so a concurrent offloadSegment can remove the entry between that read and this lock acquisition.
         // Without this guard, reload would resurrect a segment the cluster has already dropped.
-        if (_segmentDataManagerMap.get(segmentName) == null) {
+        SegmentDataManager segmentDataManager = _segmentDataManagerMap.get(segmentName);
+        if (segmentDataManager == null) {
           _logger.warn("Skipping reload for segment: {} — concurrently offloaded after dispatch", segmentName);
           return;
+        }
+        // A segment whose upsert metadata is not initialized was never tracked for snapshots, so its validDocIds
+        // snapshot comes from an earlier load and does not match the metadata. Delete it so that the reload rebuilds
+        // the metadata from all the docs, as the initial add did.
+        boolean upsertMetadataUninitialized = hasUninitializedUpsertMetadata(segmentDataManager);
+        if (upsertMetadataUninitialized
+            && segmentDataManager.getSegment() instanceof ImmutableSegmentImpl immutableSegment) {
+          immutableSegment.deleteSnapshotFile(V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME);
+          Preconditions.checkState(
+              !immutableSegment.hasSnapshotFile(V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME),
+              "Failed to delete stale validDocIds snapshot of segment: %s in table: %s", segmentName,
+              _tableNameWithType);
         }
         /*
         Determines if a segment should be downloaded from deep storage based on:
@@ -1325,7 +1416,9 @@ public abstract class BaseTableDataManager implements TableDataManager {
         // CRC-mismatched normal reload keeps the local segment (shouldDownload is false), so the local snapshot still
         // maps and the reload proceeds.
         UpsertContext upsertContext = isUpsertEnabled() ? _tableUpsertMetadataManager.getContext() : null;
-        boolean restoreValidDocIdsOnDiskBitmap = upsertContext != null && upsertContext.isSnapshotEnabled()
+        boolean restoreValidDocIdsOnDiskBitmap = upsertContext != null
+            && !upsertMetadataUninitialized
+            && upsertContext.isSnapshotEnabled()
             && (upsertContext.getMetadataTTL() > 0 || upsertContext.getDeletedKeysTTL() > 0);
         if (restoreValidDocIdsOnDiskBitmap && !crcMatch && shouldDownload) {
           throw new IllegalStateException(String.format(
@@ -1363,13 +1456,30 @@ public abstract class BaseTableDataManager implements TableDataManager {
           SegmentDirectory segmentDirectory =
               initSegmentDirectory(segmentName, zkMetadata.getCrc(), indexLoadingConfig, zkMetadata);
           // We should first try to reuse existing segment directory
-          if (canReuseExistingDirectoryForReload(zkMetadata, segmentTier, segmentDirectory, indexLoadingConfig)) {
+          SegmentDirectory reusableDirectory;
+          try {
+            reusableDirectory =
+                getReusableDirectoryForReload(zkMetadata, segmentTier, segmentDirectory, indexLoadingConfig);
+          } catch (Exception e) {
+            closeSegmentDirectoryQuietly(segmentDirectory);
+            throw e;
+          }
+          if (reusableDirectory == segmentDirectory) {
             _logger.info("Reloading segment: {} using existing segment directory as no reprocessing needed",
                 segmentName);
             // No reprocessing needed, reuse the same segment
             ImmutableSegment segment = ImmutableSegmentLoader.load(segmentDirectory, indexLoadingConfig);
             addSegment(segment, zkMetadata);
             return;
+          }
+          if (reusableDirectory != null) {
+            if (restoreValidDocIdsOnDiskBitmap) {
+              // The validDocIds bitmap lives only in the local copy, so the reload must carry it over by copying.
+              closeSegmentDirectoryQuietly(reusableDirectory);
+            } else if (tryLoadReusedDirectory(indexDir, segmentDirectory, reusableDirectory, indexLoadingConfig,
+                zkMetadata)) {
+              return;
+            }
           }
           // Create backup directory to handle failure of segment reloading.
           createBackup(indexDir);
@@ -1429,6 +1539,39 @@ public abstract class BaseTableDataManager implements TableDataManager {
         || zkMetadata.getStatus() == CommonConstants.Segment.Realtime.Status.UPLOADED;
   }
 
+  /// Returns a directory that a reload without download can load as is, or null when the reload must copy the current
+  /// directory out and reprocess it, e.g. to move the segment to another tier.
+  ///
+  /// `currentDirectory` is the segment's directory on its current tier. The default returns it when the segment stays
+  /// on that tier and needs no reprocessing.
+  ///
+  /// Extensions may return another directory, e.g. a copy of the segment that another replica already prepared on the
+  /// target tier. Such a directory must hold the segment with the CRC in `zkMetadata`, be opened for the target tier
+  /// (`zkMetadata.getTier()`), and need no reprocessing for it. Extensions should return one only when
+  /// `currentDirectory` also has that CRC: a reload that gets here with another CRC keeps the local copy on purpose,
+  /// e.g. with CRC checking on segment load disabled. The reload loads the returned directory, and only once it has
+  /// loaded, closes `currentDirectory` and removes the local copy on the current tier. If it fails to load, the reload
+  /// copies `currentDirectory` out and reprocesses it instead. A table that restores the validDocIds bitmap on reload
+  /// never loads another directory, since the bitmap lives only in the local copy.
+  ///
+  /// The default returns `currentDirectory` when [#canReuseExistingDirectoryForReload] returns true, and null
+  /// otherwise, so that existing overrides of that method keep working.
+  ///
+  /// Called under the segment lock.
+  @Nullable
+  protected SegmentDirectory getReusableDirectoryForReload(SegmentZKMetadata zkMetadata,
+      @Nullable String currentSegmentTier, SegmentDirectory currentDirectory, IndexLoadingConfig indexLoadingConfig)
+      throws Exception {
+    return canReuseExistingDirectoryForReload(zkMetadata, currentSegmentTier, currentDirectory, indexLoadingConfig)
+        ? currentDirectory : null;
+  }
+
+  /// Returns whether a reload without download can load the current directory as is: the segment stays on its tier
+  /// and needs no reprocessing.
+  ///
+  /// @deprecated Override [#getReusableDirectoryForReload] instead, which can also return another directory to load.
+  /// Its default implementation still calls this method.
+  @Deprecated
   protected boolean canReuseExistingDirectoryForReload(SegmentZKMetadata segmentZKMetadata, String currentSegmentTier,
       SegmentDirectory segmentDirectory, IndexLoadingConfig indexLoadingConfig)
       throws Exception {
@@ -1436,6 +1579,55 @@ public abstract class BaseTableDataManager implements TableDataManager {
         SegmentDirectoryLoaderRegistry.getSegmentDirectoryLoader(indexLoadingConfig.getSegmentDirectoryLoader());
     return !segmentDirectoryLoader.needsTierMigration(segmentZKMetadata.getTier(), currentSegmentTier)
         && !ImmutableSegmentLoader.needPreprocess(segmentDirectory, indexLoadingConfig);
+  }
+
+  /// Loads a directory other than the current one, returned by [#getReusableDirectoryForReload], in place of the
+  /// segment, and returns true once the segment is replaced. The directory serves the segment on its target tier, so
+  /// the local copy on the current tier is then removed, so that no later load of the segment finds it.
+  ///
+  /// The local copy and `currentDirectory` stay as they are until the directory has loaded. If it fails to load, e.g.
+  /// because an index in it is unreadable although it needs no reprocessing, it is closed and this returns false, so
+  /// that the reload copies `currentDirectory` out and reprocesses it instead of failing on the same directory every
+  /// time. An interrupt propagates, after closing both directories.
+  private boolean tryLoadReusedDirectory(File indexDir, SegmentDirectory currentDirectory,
+      SegmentDirectory reusableDirectory, IndexLoadingConfig indexLoadingConfig, SegmentZKMetadata zkMetadata)
+      throws Exception {
+    String segmentName = zkMetadata.getSegmentName();
+    String targetTier = TierConfigUtils.normalizeTierName(zkMetadata.getTier());
+    _logger.info("Reloading segment: {} using the directory already prepared on tier: {}", segmentName, targetTier);
+    ImmutableSegment segment;
+    try {
+      segment = ImmutableSegmentLoader.load(reusableDirectory,
+          indexLoadingConfig.copyWithSegmentTier(zkMetadata.getTier()));
+    } catch (Exception e) {
+      closeSegmentDirectoryQuietly(reusableDirectory);
+      if (e instanceof InterruptedException || Thread.currentThread().isInterrupted()) {
+        closeSegmentDirectoryQuietly(currentDirectory);
+        throw e;
+      }
+      _logger.warn("Failed to load the directory prepared on tier: {} for segment: {}, reprocessing the local copy "
+          + "instead", targetTier, segmentName, e);
+      return false;
+    }
+    closeSegmentDirectoryQuietly(currentDirectory);
+    addSegment(segment, zkMetadata);
+    removeLocalCopy(indexDir);
+    return true;
+  }
+
+  /// Removes the segment's local directory once the segment no longer serves from it. Renaming it to the temporary
+  /// directory first is atomic, so a failure part way through the delete leaves only the temporary directory, which
+  /// the next reload failure recovery deletes, and never a partial index directory.
+  private static void removeLocalCopy(File indexDir)
+      throws IOException {
+    if (!indexDir.exists()) {
+      return;
+    }
+    File segmentTempDir =
+        new File(indexDir.getParentFile(), indexDir.getName() + CommonConstants.Segment.SEGMENT_TEMP_DIR_SUFFIX);
+    Preconditions.checkState(indexDir.renameTo(segmentTempDir),
+        "Failed to rename index directory: %s to segment temporary directory: %s", indexDir, segmentTempDir);
+    FileUtils.deleteDirectory(segmentTempDir);
   }
 
   /// \_segmentDataManagerMap is used for fetching segments that need to be queried. If a new segment is created,
@@ -2224,6 +2416,18 @@ public abstract class BaseTableDataManager implements TableDataManager {
   protected SegmentDirectory initSegmentDirectory(String segmentName, long segmentCrc,
       IndexLoadingConfig indexLoadingConfig, @Nullable SegmentZKMetadata zkMetadata)
       throws Exception {
+    SegmentDirectoryLoader segmentDirectoryLoader =
+        SegmentDirectoryLoaderRegistry.getSegmentDirectoryLoader(indexLoadingConfig.getSegmentDirectoryLoader());
+    File indexDir =
+        getSegmentDataDir(segmentName, indexLoadingConfig.getSegmentTier(), indexLoadingConfig.getTableConfig());
+    return segmentDirectoryLoader.load(indexDir.toURI(),
+        createSegmentDirectoryLoaderContext(segmentName, segmentCrc, indexLoadingConfig, zkMetadata));
+  }
+
+  /// Creates the context with which [#initSegmentDirectory] loads the segment's directory on the tier of
+  /// `indexLoadingConfig`.
+  protected SegmentDirectoryLoaderContext createSegmentDirectoryLoaderContext(String segmentName, long segmentCrc,
+      IndexLoadingConfig indexLoadingConfig, @Nullable SegmentZKMetadata zkMetadata) {
     SegmentDirectoryLoaderContext loaderContext = new SegmentDirectoryLoaderContext.Builder()
         .setReadMode(indexLoadingConfig.getReadMode())
         .setTableConfig(indexLoadingConfig.getTableConfig())
@@ -2237,12 +2441,8 @@ public abstract class BaseTableDataManager implements TableDataManager {
         .setSegmentCustomConfigs(zkMetadata != null ? zkMetadata.getCustomMap() : Map.of())
         .setSyncSegmentOnLoad(indexLoadingConfig.isSyncSegmentOnLoad())
         .build();
-    SegmentDirectoryLoader segmentDirectoryLoader =
-        SegmentDirectoryLoaderRegistry.getSegmentDirectoryLoader(indexLoadingConfig.getSegmentDirectoryLoader());
-    File indexDir =
-        getSegmentDataDir(segmentName, indexLoadingConfig.getSegmentTier(), indexLoadingConfig.getTableConfig());
-    return segmentDirectoryLoader.load(indexDir.toURI(), indexLoadingConfig.isMappedSegmentMetadataEnabled()
-        ? loaderContext.withMappedMetadataEnabled() : loaderContext);
+    return indexLoadingConfig.isMappedSegmentMetadataEnabled() ? loaderContext.withMappedMetadataEnabled()
+        : loaderContext;
   }
 
   // CRC check can be performed on both segment CRC and data CRC (if available) based on the ZK property value of

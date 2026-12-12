@@ -51,7 +51,7 @@ import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.utils.CrcUtils;
 import org.apache.pinot.segment.spi.ColumnMetadata;
 import org.apache.pinot.segment.spi.IndexSegment;
@@ -78,10 +78,10 @@ import static org.testng.Assert.assertTrue;
 ///
 /// Paths exercised:
 ///
-/// - Row-major: [ArrowRecordReader] → `driver.init(config, recordReader)` →
+/// - Row-major: [ArrowRecordReader] → `new SegmentIndexCreationDriver(config, recordReader)` →
 ///      `driver.build()`
 /// - Column-major (file): [ArrowFileColumnReaderFactory] →
-///      `driver.init(config, columnReaderFactory)` → `driver.build()` →
+///      `new SegmentIndexCreationDriver(config, columnReaderFactory)` → `driver.build()` →
 ///      `buildColumnar()`
 /// - Column-major (in-memory, disk-free): [ArrowColumnReaderFactory] over an
 ///      [ArrowStreamReader] backed by a [ByteArrayInputStream] → same driver path.
@@ -163,8 +163,7 @@ public class ArrowColumnarBuildIntegrationTest {
       SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
       config.setOutDir(rowMajorDir.getAbsolutePath());
       config.setSegmentName("rmTyped");
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(config, reader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, reader);
       driver.build();
     }
 
@@ -173,8 +172,7 @@ public class ArrowColumnarBuildIntegrationTest {
       SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
       config.setOutDir(columnarDir.getAbsolutePath());
       config.setSegmentName("colTyped");
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(config, factory);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, factory);
       driver.build();
     }
 
@@ -293,8 +291,7 @@ public class ArrowColumnarBuildIntegrationTest {
       SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
       config.setOutDir(rowMajorDir.getAbsolutePath());
       config.setSegmentName("rmMismatch");
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(config, reader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, reader);
       driver.build();
     }
 
@@ -303,8 +300,7 @@ public class ArrowColumnarBuildIntegrationTest {
       SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
       config.setOutDir(columnarDir.getAbsolutePath());
       config.setSegmentName("colMismatch");
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(config, factory);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, factory);
       driver.build();
     }
 
@@ -410,16 +406,15 @@ public class ArrowColumnarBuildIntegrationTest {
     SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
     config.setOutDir(outDir.getAbsolutePath());
     config.setSegmentName(segmentName);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
     if (columnar) {
       try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(arrowFile)) {
-        driver.init(config, factory);
+        SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, factory);
         driver.build();
       }
     } else {
       try (ArrowRecordReader reader = new ArrowRecordReader()) {
         reader.init(arrowFile, null, null);
-        driver.init(config, reader);
+        SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, reader);
         driver.build();
       }
     }
@@ -579,16 +574,15 @@ public class ArrowColumnarBuildIntegrationTest {
     SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
     config.setOutDir(outDir.getAbsolutePath());
     config.setSegmentName(segmentName);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
     if (columnar) {
       try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(arrowFile)) {
-        driver.init(config, factory);
+        SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, factory);
         driver.build();
       }
     } else {
       try (ArrowRecordReader reader = new ArrowRecordReader()) {
         reader.init(arrowFile, null, null);
-        driver.init(config, reader);
+        SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, reader);
         driver.build();
       }
     }
@@ -711,8 +705,7 @@ public class ArrowColumnarBuildIntegrationTest {
     SegmentGeneratorConfig config = newSegmentConfig(outputDir, segmentName);
     try (ArrowRecordReader recordReader = new ArrowRecordReader()) {
       recordReader.init(arrowFile, null, null);
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(config, recordReader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, recordReader);
       driver.build();
     }
     return new File(outputDir, segmentName);
@@ -723,8 +716,7 @@ public class ArrowColumnarBuildIntegrationTest {
     File outputDir = _tempDir.resolve("col-file-out-" + segmentName).toFile();
     SegmentGeneratorConfig config = newSegmentConfig(outputDir, segmentName);
     try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(arrowFile)) {
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(config, factory);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, factory);
       driver.build();
     }
     return new File(outputDir, segmentName);
@@ -740,8 +732,7 @@ public class ArrowColumnarBuildIntegrationTest {
             Channels.newChannel(new ByteArrayInputStream(streamBytes)), callerAllocator);
         ArrowColumnReaderFactory factory =
             new ArrowColumnReaderFactory(streamReader, callerAllocator)) {
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(config, factory);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, factory);
       driver.build();
     }
     return new File(outputDir, segmentName);

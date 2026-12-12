@@ -46,6 +46,11 @@ public class AllowAllAccessControlFactory extends AccessControlFactory {
 
   private static class AllowAllAccessControl implements AccessControl {
     @Override
+    public boolean allowsUnrestrictedTableReads(Set<String> tableNames) {
+      return true;
+    }
+
+    @Override
     public AuthorizationResult authorize(RequesterIdentity requesterIdentity, BrokerRequest brokerRequest) {
       return BasicAuthorizationResultImpl.success();
     }

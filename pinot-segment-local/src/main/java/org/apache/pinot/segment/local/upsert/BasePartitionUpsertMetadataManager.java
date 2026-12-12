@@ -26,6 +26,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -349,14 +350,12 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
     }
   }
 
-  protected double getMaxComparisonValue(IndexSegment segment) {
-    if (segment instanceof ImmutableSegmentImpl immutableSegment) {
-      return _segmentMaxComparisonValues.computeIfAbsent(immutableSegment,
-          key -> ((Number) key.getSegmentMetadata().getColumnMetadataFor(_comparisonColumns.get(0))
-              .getMaxValue()).doubleValue());
-    }
-    return ((Number) segment.getSegmentMetadata().getColumnMetadataFor(_comparisonColumns.get(0))
-        .getMaxValue()).doubleValue();
+  /// Only an [ImmutableSegmentImpl] has a max comparison value to read. A consuming segment has no column metadata, and
+  /// the column metadata of an [EmptyIndexSegment] returns null for the max value.
+  protected double getMaxComparisonValue(ImmutableSegmentImpl segment) {
+    return _segmentMaxComparisonValues.computeIfAbsent(segment,
+        key -> ((Number) key.getSegmentMetadata().getColumnMetadataFor(_comparisonColumns.get(0))
+            .getMaxValue()).doubleValue());
   }
 
   protected boolean isOutOfMetadataTTL(double maxComparisonValue) {
@@ -373,9 +372,10 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
   }
 
   protected boolean isOutOfMetadataTTL(IndexSegment segment) {
-    if (_metadataTTL > 0) {
-      double maxComparisonValue = getMaxComparisonValue(segment);
-      return isOutOfMetadataTTL(maxComparisonValue);
+    // Only an ImmutableSegmentImpl has a max comparison value to check. A consuming segment holds the latest records of
+    // the partition, and an empty segment holds no records, so both are within TTL.
+    if (_metadataTTL > 0 && segment instanceof ImmutableSegmentImpl immutableSegment) {
+      return isOutOfMetadataTTL(getMaxComparisonValue(immutableSegment));
     }
     return false;
   }
@@ -662,10 +662,14 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
       replaceSegment(segment, null, null, null, oldSegment);
       return;
     }
+    Preconditions.checkArgument(segment instanceof ImmutableSegmentImpl,
+        "Got unsupported segment implementation: %s for segment: %s, table: %s", segment.getClass(), segmentName,
+        _tableNameWithType);
+    ImmutableSegmentImpl immutableSegment = (ImmutableSegmentImpl) segment;
     // Bump watermark after replaceSegment; see doAddSegment. A segment may be uploaded directly to the table to
     // replace an old one; the incoming validDocIds bitmap is not populated yet, so we cannot skip even if the
     // segment is out of TTL.
-    double maxComparisonValue = isTTLEnabled() ? getMaxComparisonValue(segment) : TTL_WATERMARK_NOT_SET;
+    double maxComparisonValue = isTTLEnabled() ? getMaxComparisonValue(immutableSegment) : TTL_WATERMARK_NOT_SET;
     try (UpsertUtils.RecordInfoReader recordInfoReader = new UpsertUtils.RecordInfoReader(segment, _primaryKeyColumns,
         _comparisonColumns, _deleteRecordColumn)) {
       // Reload-only fast path for an upsert + TTL table. The incoming segment carries a validDocIds snapshot ONLY when
@@ -673,7 +677,7 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
       // build a fresh segment without one and fall through to the full scan below, unaffected. Rebuilding from just the
       // snapshot's valid docs avoids resurrecting primary keys already expired/deleted by TTL.
       MutableRoaringBitmap validDocIdsOnDiskBitmap = null;
-      if (isTTLEnabled() && segment instanceof ImmutableSegmentImpl immutableSegment) {
+      if (isTTLEnabled()) {
         validDocIdsOnDiskBitmap = immutableSegment.loadDocIdsFromSnapshot(
             V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME);
       }
@@ -934,8 +938,15 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
   /// @param hashFunction       hash function configured for Upsert's primary keys
   /// @return iterator that returns de-duplicated records. To resolve ties for comparison column values, we prefer to
   ///         return the latest record.
-  @SuppressWarnings({"rawtypes", "unchecked"})
   protected static Iterator<RecordInfo> resolveComparisonTies(Iterator<RecordInfo> recordInfoIterator,
+      HashFunction hashFunction) {
+    return getDeduplicatedRecordInfos(recordInfoIterator, hashFunction).iterator();
+  }
+
+  /// Returns the records that [#resolveComparisonTies] iterates over. The collection is not modified afterward, so
+  /// iterating it again returns the records in the same order.
+  @SuppressWarnings({"rawtypes", "unchecked"})
+  protected static Collection<RecordInfo> getDeduplicatedRecordInfos(Iterator<RecordInfo> recordInfoIterator,
       HashFunction hashFunction) {
     Map<Object, RecordInfo> deDuplicatedRecordInfo = new HashMap<>();
     while (recordInfoIterator.hasNext()) {
@@ -953,7 +964,7 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
             return maxComparisonValueRecordInfo;
           });
     }
-    return deDuplicatedRecordInfo.values().iterator();
+    return deDuplicatedRecordInfo.values();
   }
 
   @Override

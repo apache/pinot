@@ -23,7 +23,7 @@ import com.google.common.base.Preconditions;
 import java.io.Serializable;
 import java.util.HashMap;
 import java.util.Map;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.segment.spi.creator.name.FixedSegmentNameGenerator;
 import org.apache.pinot.segment.spi.creator.name.InputFileSegmentNameGenerator;
@@ -115,8 +115,7 @@ public class SegmentGenerationTaskRunner implements Serializable {
     segmentGeneratorConfig.setSegmentNameGenerator(segmentNameGenerator);
 
     //build segment
-    SegmentIndexCreationDriverImpl segmentIndexCreationDriver = new SegmentIndexCreationDriverImpl();
-    segmentIndexCreationDriver.init(segmentGeneratorConfig);
+    SegmentIndexCreationDriver segmentIndexCreationDriver = new SegmentIndexCreationDriver(segmentGeneratorConfig);
     segmentIndexCreationDriver.build();
     return segmentIndexCreationDriver.getSegmentName();
   }

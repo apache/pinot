@@ -36,6 +36,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.spi.utils.CommonConstants.Broker.OrderByGroupKeysRewriteMode;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 import org.apache.pinot.spi.utils.CommonConstants.MultiStageQueryRunner.JoinOverFlowMode;
 import org.apache.pinot.spi.utils.CommonConstants.MultiStageQueryRunner.WindowOverFlowMode;
@@ -393,6 +394,29 @@ public class QueryOptionsUtils {
     }
     String value = queryOptions.get(QueryOptionKey.ENABLE_MATERIALIZED_VIEW_REWRITE);
     return value == null || Boolean.parseBoolean(value);
+  }
+
+  /// Returns the query's [QueryOptionKey#ORDER_BY_GROUP_KEYS_REWRITE_MODE], or `null` when the query does not set it,
+  /// in which case the broker's default applies.
+  @Nullable
+  public static OrderByGroupKeysRewriteMode getOrderByGroupKeysRewriteMode(
+      @Nullable Map<String, String> queryOptions) {
+    String mode = queryOptions != null ? queryOptions.get(QueryOptionKey.ORDER_BY_GROUP_KEYS_REWRITE_MODE) : null;
+    if (mode == null) {
+      return null;
+    }
+    return parseOrderByGroupKeysRewriteMode(QueryOptionKey.ORDER_BY_GROUP_KEYS_REWRITE_MODE, mode);
+  }
+
+  /// Parses an [OrderByGroupKeysRewriteMode], case-insensitively, naming the query option or broker config `key` and
+  /// the legal values on failure.
+  public static OrderByGroupKeysRewriteMode parseOrderByGroupKeysRewriteMode(String key, String value) {
+    try {
+      return OrderByGroupKeysRewriteMode.valueOf(value.toUpperCase(Locale.ROOT));
+    } catch (IllegalArgumentException e) {
+      throw new IllegalArgumentException(String.format("Invalid value for %s: '%s'. Expected one of: %s", key, value,
+          Arrays.toString(OrderByGroupKeysRewriteMode.values())));
+    }
   }
 
   /// Returns whether ANY_VALUE(expr) is rewritten to take the data type of `expr`. Defaults to `false`.
@@ -1056,6 +1080,11 @@ public class QueryOptionsUtils {
     return Boolean.parseBoolean(queryOptions.get(QueryOptionKey.VECTOR_EXACT_RERANK));
   }
 
+  /// Returns whether `cosineDistance` may reuse approximate distances from a paired vector index search.
+  public static boolean isVectorApproximateDistance(Map<String, String> queryOptions) {
+    return Boolean.parseBoolean(queryOptions.get(QueryOptionKey.VECTOR_APPROXIMATE_DISTANCE));
+  }
+
   @Nullable
   public static Boolean getVectorExactRerank(Map<String, String> queryOptions) {
     String exactRerank = queryOptions.get(QueryOptionKey.VECTOR_EXACT_RERANK);
@@ -1112,6 +1141,14 @@ public class QueryOptionsUtils {
         queryOptions.get(QueryOptionKey.VECTOR_USE_BOUNDED_QUEUE));
   }
 
+  /// Returns whether the response must describe the spool decisions of the multi-stage planner. Defaults to `false`.
+  ///
+  /// @throws IllegalArgumentException if the option is set to a value other than `true` or `false`
+  public static boolean isSpoolsFeedback(Map<String, String> queryOptions) {
+    return Boolean.TRUE.equals(checkedParseBooleanNullable(QueryOptionKey.SPOOLS_FEEDBACK,
+        queryOptions.get(QueryOptionKey.SPOOLS_FEEDBACK)));
+  }
+
   @Nullable
   private static Boolean checkedParseBooleanNullable(String optionName, @Nullable String optionValue) {
     if (optionValue == null) {
@@ -1146,5 +1183,11 @@ public class QueryOptionsUtils {
     Integer value =
         uncheckedParseInt(QueryOptionKey.SEALED_IN_LIST_THRESHOLD, threshold != null ? threshold.trim() : null);
     return value != null ? value : defaultValue;
+  }
+
+  /// Returns the [QueryOptionKey#PREFER_SELECT_ALIAS_IN_GROUP_BY] option, or `defaultValue` when the option is not set.
+  public static boolean isPreferSelectAliasInGroupBy(Map<String, String> options, boolean defaultValue) {
+    String option = options.get(QueryOptionKey.PREFER_SELECT_ALIAS_IN_GROUP_BY);
+    return option != null ? Boolean.parseBoolean(option) : defaultValue;
   }
 }

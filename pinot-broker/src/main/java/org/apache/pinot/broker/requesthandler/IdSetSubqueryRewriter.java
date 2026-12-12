@@ -39,6 +39,7 @@ import org.apache.calcite.sql.SqlLiteral;
 import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.SqlOrderBy;
 import org.apache.calcite.sql.SqlUnresolvedFunction;
+import org.apache.calcite.sql.SqlUtil;
 import org.apache.calcite.sql.SqlWith;
 import org.apache.calcite.sql.SqlWithItem;
 import org.apache.calcite.sql.parser.SqlParserPos;
@@ -145,6 +146,10 @@ final class IdSetSubqueryRewriter {
 
   private static void setIdSet(SqlBasicCall call, String idSet) {
     call.setOperand(1, SqlLiteral.createCharString(idSet, call.operand(1).getParserPosition()));
+  }
+
+  static boolean containsInSubquery(SqlNode query) {
+    return SqlUtil.containsCall(query, call -> IN_SUBQUERY.equals(getFunctionName(call)));
   }
 
   @Nullable

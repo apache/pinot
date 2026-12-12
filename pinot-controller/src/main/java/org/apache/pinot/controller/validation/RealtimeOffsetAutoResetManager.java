@@ -38,6 +38,7 @@ import org.apache.pinot.controller.helix.core.realtime.PinotLLCRealtimeSegmentMa
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.stream.StreamConfig;
 import org.apache.pinot.spi.utils.IngestionConfigUtils;
+import org.apache.pinot.spi.utils.PinotReflectionUtils;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -212,21 +213,24 @@ public class RealtimeOffsetAutoResetManager extends ControllerPeriodicTask<Realt
       return null;
     }
     try {
-      Class<?> clazz = Class.forName(className);
-      if (!RealtimeOffsetAutoResetHandler.class.isAssignableFrom(clazz)) {
+      Class<? extends RealtimeOffsetAutoResetHandler> clazz;
+      try {
+        clazz = PinotReflectionUtils.loadClassWithoutInitializing(className, RealtimeOffsetAutoResetHandler.class,
+            RealtimeOffsetAutoResetManager.class.getClassLoader());
+      } catch (ClassCastException e) {
         throw new ReflectiveOperationException("Custom handler must implement "
-            + RealtimeOffsetAutoResetHandler.class.getCanonicalName());
+            + RealtimeOffsetAutoResetHandler.class.getCanonicalName(), e);
       }
       try {
         // Preferred: no-arg constructor + explicit init()
-        handler = (RealtimeOffsetAutoResetHandler) clazz.getConstructor().newInstance();
+        handler = clazz.getConstructor().newInstance();
         handler.init(_llcRealtimeSegmentManager, _pinotHelixResourceManager);
       } catch (NoSuchMethodException e) {
         // Backward-compatibility fallback: 2-arg constructor (deprecated SPI contract).
         // Handlers compiled against the previous contract called init() from their own constructor.
         LOGGER.warn("Handler class {} has no no-arg constructor; falling back to deprecated 2-arg constructor. "
             + "Please migrate to a no-arg constructor + init() pattern.", className);
-        handler = (RealtimeOffsetAutoResetHandler) clazz.getConstructor(
+        handler = clazz.getConstructor(
             PinotLLCRealtimeSegmentManager.class, PinotHelixResourceManager.class)
             .newInstance(_llcRealtimeSegmentManager, _pinotHelixResourceManager);
       }
