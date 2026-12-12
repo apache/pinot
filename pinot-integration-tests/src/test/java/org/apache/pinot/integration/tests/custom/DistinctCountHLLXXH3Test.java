@@ -26,6 +26,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import org.apache.pinot.common.utils.TarCompressionUtils;
 import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
@@ -154,6 +155,27 @@ public class DistinctCountHLLXXH3Test extends CustomDataQueryClusterIntegrationT
   }
 
   @Test(dataProvider = "useBothQueryEngines")
+  public void testPartialDictionaryScan(boolean mse)
+      throws Exception {
+    setUseMultiStageQueryEngine(mse);
+    String sql = "SELECT DISTINCTCOUNTHLLXXH3_128(payload, 8), SUM(bucketId) FROM " + getTableName();
+    JsonNode result = postQueryWithOptions(sql, "enableNullHandling=true");
+    assertTrue(result.path("exceptions").isEmpty(), result.toString());
+    assertFalse(result.path("partialResult").asBoolean(), result.toString());
+    HyperLogLog expected = new HyperLogLog(LOG2M);
+    for (int id = 0; id < SEGMENT_ROWS + SEGMENT_ROWS / 2; id++) {
+      expected.offerHashed(ByteBuffer.wrap(HashUtils.hashXXH128(payload(id))).getLong(Long.BYTES));
+    }
+    JsonNode row = result.at("/resultTable/rows/0");
+    assertEquals(row.get(0).asLong(), expected.cardinality());
+    assertEquals(row.get(1).asLong(), SEGMENT_ROWS + 2L);
+    if (!mse) {
+      // SUM reads every row. Only the raw segment also projects payload, including its extra NULL row.
+      assertEquals(result.path("numEntriesScannedPostFilter").asLong(), getCountStarResult() + SEGMENT_ROWS + 1);
+    }
+  }
+
+  @Test(dataProvider = "useBothQueryEngines")
   public void testMixedEncoding(boolean mse)
       throws Exception {
     setUseMultiStageQueryEngine(mse);
@@ -162,6 +184,14 @@ public class DistinctCountHLLXXH3Test extends CustomDataQueryClusterIntegrationT
           + "DISTINCTCOUNTHLLXXH3_128(txt, 8), DISTINCTCOUNTHLLXXH3_128(payload, 8), "
           + "DISTINCTCOUNTHLLXXH3_128(nativeSketch), DISTINCTCOUNTHLL(nativeSketch, 8) FROM " + getTableName()
           + (grouped ? " WHERE bucketId <> 1 GROUP BY bucketId ORDER BY bucketId" : "");
+      JsonNode explain = postQueryWithOptions("EXPLAIN PLAN FOR " + sql,
+          "enableNullHandling=true;explainAskingServers=true;explainPlanVerbose=true");
+      assertTrue(explain.path("exceptions").isEmpty(), explain.toString());
+      JsonNode planRows = explain.at("/resultTable/rows");
+      String plan = (mse ? planRows.get(0).get(1).asText() : planRows.toString()).toLowerCase(Locale.ROOT)
+          .replace("_", "");
+      assertTrue(plan.contains("distinctcounthllxxh3128("), plan);
+      assertTrue(plan.contains("distinctcounthll("), plan);
       JsonNode result = postQueryWithOptions(sql, "enableNullHandling=true");
       assertTrue(result.path("exceptions").isEmpty(), result.toString());
       assertFalse(result.path("partialResult").asBoolean(), result.toString());
