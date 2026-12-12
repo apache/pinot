@@ -110,6 +110,10 @@ public class StarTreeUtils {
   /// A predicate that is always true over a column's values is left out of the map, unless null handling is enabled
   /// and the column holds nulls: a null row is UNKNOWN rather than true, so the predicate is kept, and the column stays
   /// visible to the null checks that decide whether a star-tree can serve the query.
+  ///
+  /// An `IS_NULL` / `IS_NOT_NULL` predicate is solved only when it is constant in the segment, which is when its
+  /// column holds no null, see [#getConstantNullCheckResult]. It is then treated like any other always true or always
+  /// false predicate.
   @Nullable
   public static Map<String, List<CompositePredicateEvaluator>> extractPredicateEvaluatorsMap(IndexSegment indexSegment,
       @Nullable FilterContext filter, List<Pair<Predicate, PredicateEvaluator>> predicateEvaluatorMapping,
@@ -145,6 +149,15 @@ public class StarTreeUtils {
             FilterContext.Type type = negatedChild.getType();
             if (type == FilterContext.Type.PREDICATE) {
               Predicate predicate = negatedChild.getPredicate();
+              Boolean constantNullCheckResult = getConstantNullCheckResult(indexSegment, predicate);
+              if (constantNullCheckResult != null) {
+                // Do not use star-tree when the null check is always false
+                if (constantNullCheckResult == negated) {
+                  return null;
+                }
+                // Skip adding always true null check
+                break;
+              }
               PredicateEvaluator predicateEvaluator =
                   getPredicateEvaluator(indexSegment, predicate, predicateEvaluatorMapping);
               // Do not use star-tree when the predicate cannot be solved with star-tree
@@ -175,6 +188,15 @@ public class StarTreeUtils {
           break;
         case PREDICATE:
           Predicate predicate = filterNode.getPredicate();
+          Boolean constantNullCheckResult = getConstantNullCheckResult(indexSegment, predicate);
+          if (constantNullCheckResult != null) {
+            // Do not use star-tree when the null check is always false
+            if (!constantNullCheckResult) {
+              return null;
+            }
+            // Skip adding always true null check
+            break;
+          }
           PredicateEvaluator predicateEvaluator =
               getPredicateEvaluator(indexSegment, predicate, predicateEvaluatorMapping);
           // Do not use star-tree when the predicate cannot be solved with star-tree or is always false
@@ -252,13 +274,22 @@ public class StarTreeUtils {
     String identifier = null;
     List<ObjectBooleanPair<PredicateEvaluator>> predicateEvaluators = new ArrayList<>();
     for (ObjectBooleanPair<Predicate> predicate : predicates) {
+      boolean negated = predicate.rightBoolean();
+      Boolean constantNullCheckResult = getConstantNullCheckResult(indexSegment, predicate.left());
+      if (constantNullCheckResult != null) {
+        // Use a pair of null values to represent always true
+        if (constantNullCheckResult != negated) {
+          return Pair.of(null, null);
+        }
+        // Skip the always false null check
+        continue;
+      }
       PredicateEvaluator predicateEvaluator =
           getPredicateEvaluator(indexSegment, predicate.left(), predicateEvaluatorMapping);
       if (predicateEvaluator == null) {
         // The predicate cannot be solved with star-tree
         return null;
       }
-      boolean negated = predicate.rightBoolean();
       // Use a pair of null values to represent always true
       if (isAlwaysTrue(predicateEvaluator, negated, indexSegment, predicate.left().getLhs().getIdentifier(),
           nullHandlingEnabled)) {
@@ -341,6 +372,33 @@ public class StarTreeUtils {
         && !(nullHandlingEnabled && FilterOperatorUtils.hasNulls(indexSegment.getDataSource(column)));
   }
 
+  /// Returns the result of an `IS_NULL` / `IS_NOT_NULL` predicate when it is the same for every row of the segment,
+  /// or `null` when it is not, or when the predicate is of another type.
+  ///
+  /// A column that holds no null in the segment makes `IS_NOT_NULL` select every row and `IS_NULL` select none, which
+  /// is also how `FilterPlanNode` plans them. Such a predicate is never applied to the tree, so its column neither has
+  /// to be one of the star-tree dimensions nor to have a dictionary. Null handling does not change the result either,
+  /// because a null check is never UNKNOWN.
+  ///
+  /// A null check on a column that holds nulls is not constant, and cannot be solved with star-tree (see
+  /// [#getPredicateEvaluator]).
+  @Nullable
+  private static Boolean getConstantNullCheckResult(IndexSegment indexSegment, Predicate predicate) {
+    Predicate.Type predicateType = predicate.getType();
+    if (predicateType != Predicate.Type.IS_NULL && predicateType != Predicate.Type.IS_NOT_NULL) {
+      return null;
+    }
+    ExpressionContext lhs = predicate.getLhs();
+    if (lhs.getType() != ExpressionContext.Type.IDENTIFIER) {
+      return null;
+    }
+    DataSource dataSource = indexSegment.getDataSourceNullable(lhs.getIdentifier());
+    if (dataSource == null || FilterOperatorUtils.hasNulls(dataSource)) {
+      return null;
+    }
+    return predicateType == Predicate.Type.IS_NOT_NULL;
+  }
+
   /// Returns the predicate evaluator for the given predicate, or `null` if the predicate cannot be solved with
   /// star-tree.
   @Nullable
@@ -365,7 +423,8 @@ public class StarTreeUtils {
     switch (predicate.getType()) {
       // Do not use star-tree for the following predicates because:
       //   - REGEXP_LIKE: Need to scan the whole dictionary to gather the matching dictionary ids
-      //   - TEXT_MATCH/IS_NULL/IS_NOT_NULL: No way to gather the matching dictionary ids
+      //   - TEXT_MATCH/IS_NULL/IS_NOT_NULL: No way to gather the matching dictionary ids. A null check only gets here
+      //     when its column holds nulls, see getConstantNullCheckResult().
       // TODO: Support IS_NULL / IS_NOT_NULL on a null-aware star-tree.
       //   Nothing in the tree prevents it: a null-aware star-tree groups nulls under a reserved dictionary id one
       //   past the column's last real id, so IS_NULL matches that id alone and IS_NOT_NULL matches every real id.
