@@ -270,6 +270,8 @@ public class AggregationFunctionFactory {
             return new SegmentPartitionedDistinctCountAggregationFunction(arguments, nullHandlingEnabled);
           case DISTINCTCOUNTHLL:
             return new DistinctCountHLLAggregationFunction(arguments, nullHandlingEnabled);
+          case DISTINCTCOUNTHLLXXH3128:
+            return new DistinctCountHLLXXH3AggregationFunction(arguments, nullHandlingEnabled);
           case DISTINCTCOUNTRAWHLL:
             return new DistinctCountRawHLLAggregationFunction(arguments, nullHandlingEnabled);
           case DISTINCTCOUNTSMARTHLL:

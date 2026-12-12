@@ -43,6 +43,7 @@ import org.apache.pinot.segment.spi.SegmentContext;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.datasource.OpenStructDataSource;
 import org.apache.pinot.segment.spi.index.reader.NullValueVectorReader;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
 
 import static org.apache.pinot.segment.spi.AggregationFunctionType.*;
@@ -277,6 +278,11 @@ public class AggregationPlanNode implements PlanNode {
       return false;
     }
 
+    if (functionType == DISTINCTCOUNTHLLXXH3128) {
+      DataType type = dataSource.getDataSourceMetadata().getDataType();
+      return dataSource.getDictionary() != null && dataSource.getDataSourceMetadata().isSingleValue()
+          && (type == DataType.STRING || type == DataType.BYTES);
+    }
     if (dataSource.getDictionary() != null && DICTIONARY_BASED_FUNCTIONS.contains(functionType)) {
       return true;
     }

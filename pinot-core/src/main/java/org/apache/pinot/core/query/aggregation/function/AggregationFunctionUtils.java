@@ -674,6 +674,10 @@ public class AggregationFunctionUtils {
         result = ((DistinctCountOffHeapAggregationFunction) aggregationFunction).extractAggregationResult(
             Objects.requireNonNull(dataSource.getDictionary()));
         break;
+      case DISTINCTCOUNTHLLXXH3128:
+        result = ((DistinctCountHLLXXH3AggregationFunction) aggregationFunction).extractDictionaryResult(
+            Objects.requireNonNull(dataSource.getDictionary()), explainPlanName);
+        break;
       case DISTINCTCOUNTHLL:
       case DISTINCTCOUNTHLLMV:
         result = getDistinctCountHLLResult(dataSource,

@@ -300,7 +300,8 @@ public class AggregationFunctionNullContractTest {
       // Given the option so they can skip null rows. A distinct count over nothing is 0 in every one of these, so
       // the empty-input answer is unchanged; what changed is that a null row no longer contributes the column default.
       AggregationFunctionType.SEGMENTPARTITIONEDDISTINCTCOUNT, AggregationFunctionType.DISTINCTCOUNTBITMAP,
-      AggregationFunctionType.DISTINCTCOUNTHLL, AggregationFunctionType.DISTINCTCOUNTRAWHLL,
+      AggregationFunctionType.DISTINCTCOUNTHLL, AggregationFunctionType.DISTINCTCOUNTHLLXXH3128,
+      AggregationFunctionType.DISTINCTCOUNTRAWHLL,
       AggregationFunctionType.DISTINCTCOUNTSMARTHLL, AggregationFunctionType.DISTINCTCOUNTHLLPLUS,
       AggregationFunctionType.DISTINCTCOUNTRAWHLLPLUS, AggregationFunctionType.DISTINCTCOUNTSMARTHLLPLUS,
       AggregationFunctionType.DISTINCTCOUNTULL, AggregationFunctionType.DISTINCTCOUNTRAWULL,

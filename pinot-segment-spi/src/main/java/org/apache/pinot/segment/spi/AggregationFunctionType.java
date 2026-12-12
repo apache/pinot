@@ -91,6 +91,9 @@ public enum AggregationFunctionType {
   SEGMENTPARTITIONEDDISTINCTCOUNT("segmentPartitionedDistinctCount", ReturnTypes.BIGINT, OperandTypes.ANY),
   DISTINCTCOUNTHLL("distinctCountHLL", ReturnTypes.BIGINT,
       OperandTypes.family(List.of(SqlTypeFamily.ANY, SqlTypeFamily.INTEGER), i -> i == 1), SqlTypeName.OTHER),
+  // Calcite STRING covers both character and binary types.
+  DISTINCTCOUNTHLLXXH3128("distinctCountHLLXXH3_128", ReturnTypes.BIGINT,
+      OperandTypes.family(List.of(SqlTypeFamily.STRING, SqlTypeFamily.INTEGER), i -> i == 1), SqlTypeName.OTHER),
   DISTINCTCOUNTRAWHLL("distinctCountRawHLL", ReturnTypes.VARCHAR,
       OperandTypes.family(List.of(SqlTypeFamily.ANY, SqlTypeFamily.INTEGER), i -> i == 1), SqlTypeName.OTHER),
   DISTINCTCOUNTSMARTHLL("distinctCountSmartHLL", ReturnTypes.BIGINT,
