@@ -246,5 +246,10 @@ public class PinotHintOptions {
     /// Indicates whether the table is replicated across all workers. When table is replicated across all workers,
     /// we can execute the same query on all workers to achieve broadcast without network shuffle.
     public static final String IS_REPLICATED = "is_replicated";
+
+    /// Returns whether the given table hint options declare the table replicated across all workers.
+    public static boolean isReplicated(Map<String, String> tableOptions) {
+      return Boolean.parseBoolean(tableOptions.get(IS_REPLICATED));
+    }
   }
 }
