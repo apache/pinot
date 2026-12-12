@@ -71,8 +71,14 @@ public final class InstanceCapability {
   public static final InstanceCapability SSE_LOGICAL_TABLE_RLS =
       new InstanceCapability("SSE_LOGICAL_TABLE_RLS", InstanceType.SERVER, 1);
 
+  /// The server can execute the `MatchNode` of a multi-stage `MATCH_RECOGNIZE` query. A server that predates it cannot
+  /// read that plan node, so the broker rejects `MATCH_RECOGNIZE` until every server advertises revision 1.
+  public static final InstanceCapability MSE_MATCH_RECOGNIZE =
+      new InstanceCapability("MSE_MATCH_RECOGNIZE", InstanceType.SERVER, 1);
+
   // Declare the constants above this field: it reads them when the class initializes.
-  private static final List<InstanceCapability> VALUES = checkUniqueNames(List.of(SSE_LOGICAL_TABLE_RLS));
+  private static final List<InstanceCapability> VALUES =
+      checkUniqueNames(List.of(SSE_LOGICAL_TABLE_RLS, MSE_MATCH_RECOGNIZE));
 
   private final String _name;
   private final InstanceType _instanceType;
