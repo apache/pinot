@@ -21,6 +21,9 @@ package org.apache.pinot.segment.local.segment.index.readers.text;
 import java.io.IOException;
 import java.util.List;
 import java.util.Random;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import org.apache.lucene.analysis.standard.StandardAnalyzer;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
@@ -30,12 +33,17 @@ import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.Term;
+import org.apache.lucene.search.BooleanClause.Occur;
+import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MultiTermQuery;
+import org.apache.lucene.search.PrefixQuery;
 import org.apache.lucene.search.RegexpQuery;
+import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.RegExp;
+import org.apache.pinot.spi.accounting.ThreadAccountant;
 import org.apache.pinot.spi.accounting.ThreadAccountantUtils;
 import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.exception.QueryException;
@@ -44,15 +52,63 @@ import org.apache.pinot.spi.query.QueryThreadContext;
 import org.apache.pinot.spi.utils.CommonConstants.Accounting;
 import org.testng.annotations.Test;
 
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 
 
 /// Checks suffix counts against Lucene across leaves, repeated terms, Unicode, missing fields and fallback cases.
 public class SuffixRegexpCountTest {
+  @Test
+  public void testPausedDirectoryBuildDoesNotBlockOtherQueries()
+      throws Exception {
+    try (var directory = new ByteBuffersDirectory(); var analyzer = new StandardAnalyzer();
+        var writer = new IndexWriter(directory, new IndexWriterConfig(analyzer))) {
+      for (int i = 0; i < 64; i++) {
+        writer.addDocument(List.of(new StringField("body", i < 32 ? "action" : "reaction", Field.Store.NO)));
+      }
+      try (var reader = DirectoryReader.open(writer); var workers = Executors.newFixedThreadPool(2)) {
+        var index = new ImmutableTermPostings(reader, 1 << 20);
+        var warm = new TermQuery(new Term("body", "action"));
+        var cold = new TermQuery(new Term("body", "reaction"));
+        var cached = index.match(warm);
+        assertEquals(cached.getCardinality(), 32);
+        var paused = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        var accountant = mock(ThreadAccountant.class);
+        when(accountant.waitIfPaused()).thenAnswer(invocation -> {
+          paused.countDown();
+          resume.await();
+          return true;
+        });
+        var fill = workers.submit(() -> {
+          try (var context = QueryThreadContext.open(QueryExecutionContext.forSseTest(), accountant)) {
+            return index.count(new RegexpQuery(new Term("body", ".*tion")));
+          }
+        });
+        try {
+          assertTrue(paused.await(10, TimeUnit.SECONDS));
+          // A retained term is still usable. A miss can immediately delegate to Lucene.
+          assertSame(workers.submit(() -> index.match(warm)).get(5, TimeUnit.SECONDS), cached);
+          assertNull(workers.submit(() -> index.match(cold)).get(5, TimeUnit.SECONDS));
+          var either = new BooleanQuery.Builder().add(warm, Occur.SHOULD).add(cold, Occur.SHOULD).build();
+          assertEquals(workers.submit(() -> index.count(either)).get(5, TimeUnit.SECONDS).intValue(), -1);
+          var prefix = new PrefixQuery(new Term("body", "react"));
+          assertNull(workers.submit(() -> index.match(prefix)).get(5, TimeUnit.SECONDS));
+        } finally {
+          resume.countDown();
+        }
+        assertEquals(fill.get(5, TimeUnit.SECONDS).intValue(), 64);
+        assertEquals(index.match(cold).getCardinality(), 32);
+      }
+    }
+  }
+
   @Test
   public void testOversizedBucketAndLimitedBudgetPreserveExactCount()
       throws IOException {
@@ -124,10 +180,15 @@ public class SuffixRegexpCountTest {
         long expired = System.currentTimeMillis() - 60_000;
         var expiredContext = new QueryExecutionContext(QueryExecutionContext.QueryType.SSE, 1L, "id",
             Accounting.DEFAULT_WORKLOAD_NAME, expired, expired, expired, "broker", "server", "");
+        var index = new ImmutableTermPostings(reader, 1 << 20);
         try (var context = QueryThreadContext.open(expiredContext, ThreadAccountantUtils.getNoOpAccountant())) {
           assertEquals(expectThrows(QueryException.class, () -> SuffixRegexpCount.tryCount(reader, query, 4096, null))
               .getErrorCode(), QueryErrorCode.EXECUTION_TIMEOUT);
+          assertEquals(expectThrows(QueryException.class, () -> index.count(query)).getErrorCode(),
+              QueryErrorCode.EXECUTION_TIMEOUT);
         }
+        // The cancelled build must release the shared permit so a later miss can fill.
+        assertEquals(index.match(new TermQuery(new Term("id", "3"))).getCardinality(), 1);
       }
       writer.deleteDocuments(new Term("id", "3"));
       try (var deleted = DirectoryReader.open(writer)) {

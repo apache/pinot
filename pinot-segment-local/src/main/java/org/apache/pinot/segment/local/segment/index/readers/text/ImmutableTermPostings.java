@@ -21,11 +21,12 @@ package org.apache.pinot.segment.local.segment.index.readers.text;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.annotation.Nullable;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.MultiTerms;
@@ -47,6 +48,7 @@ import org.apache.lucene.search.RegexpQuery;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.WildcardQuery;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.IOSupplier;
 import org.apache.pinot.spi.query.QueryThreadContext;
 import org.roaringbitmap.buffer.BufferFastAggregation;
 import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
@@ -61,13 +63,16 @@ final class ImmutableTermPostings {
   private static final ImmutableRoaringBitmap EMPTY = new MutableRoaringBitmap();
   private final IndexReader _reader;
   private final int _budget;
-  private final Map<Term, ImmutableRoaringBitmap> _terms = new HashMap<>();
-  private final Map<Term, PositionTerm> _positionTerms = new HashMap<>();
+  private final Map<Term, ImmutableRoaringBitmap> _terms = new ConcurrentHashMap<>();
+  private final Map<Term, PositionTerm> _positionTerms = new ConcurrentHashMap<>();
+  // Only the current builder updates the byte budget, rejection set and directory. Readers can keep using
+  // published immutable entries while a builder waits for I/O or pauses at an accounting checkpoint.
+  private final AtomicBoolean _filling = new AtomicBoolean();
   private final Set<Term> _declinedPositionTerms = new HashSet<>();
   private long _used;
   @Nullable
   private SuffixTermDirectory _suffixTerms;
-  private boolean _attemptedSuffixTerms;
+  private volatile boolean _attemptedSuffixTerms;
 
   ImmutableTermPostings(IndexReader reader, int budget) {
     _reader = reader;
@@ -96,6 +101,9 @@ final class ImmutableTermPostings {
           ImmutableRoaringBitmap[] sets = new ImmutableRoaringBitmap[count];
           for (int i = 0; i < count; i++) {
             sets[i] = term(((TermQuery) clauses.get(i).query()).getTerm());
+            if (sets[i] == null) {
+              return -1;
+            }
           }
           if (count == 2) {
             int overlap = ImmutableRoaringBitmap.andCardinality(sets[0], sets[1]);
@@ -111,7 +119,29 @@ final class ImmutableTermPostings {
   }
 
   @Nullable
-  private synchronized SuffixTermDirectory suffixTerms(String field)
+  private <T> T tryFill(IOSupplier<T> builder)
+      throws IOException {
+    if (!_filling.compareAndSet(false, true)) {
+      return null;
+    }
+    try {
+      return builder.get();
+    } finally {
+      _filling.set(false);
+    }
+  }
+
+  @Nullable
+  private SuffixTermDirectory suffixTerms(String field)
+      throws IOException {
+    if (!_attemptedSuffixTerms) {
+      return tryFill(() -> buildSuffixTerms(field));
+    }
+    return _suffixTerms != null && _suffixTerms.field().equals(field) ? _suffixTerms : null;
+  }
+
+  @Nullable
+  private SuffixTermDirectory buildSuffixTerms(String field)
       throws IOException {
     if (!_attemptedSuffixTerms) {
       // Limit auxiliary vocabulary to one eighth of the existing per-reader term budget.
@@ -213,7 +243,11 @@ final class ImmutableTermPostings {
     // Only decode a posting after the dictionary has established that the entire expansion fits.
     MutableRoaringBitmap matches = new MutableRoaringBitmap();
     for (Term t : expanded) {
-      matches.or(term(t));
+      ImmutableRoaringBitmap docs = term(t);
+      if (docs == null) {
+        return null;
+      }
+      matches.or(docs);
     }
     return matches;
   }
@@ -274,7 +308,14 @@ final class ImmutableTermPostings {
   }
 
   @Nullable
-  private synchronized PositionTerm positions(Term term)
+  private PositionTerm positions(Term term)
+      throws IOException {
+    PositionTerm existing = _positionTerms.get(term);
+    return existing != null ? existing : tryFill(() -> buildPositions(term));
+  }
+
+  @Nullable
+  private PositionTerm buildPositions(Term term)
       throws IOException {
     PositionTerm existing = _positionTerms.get(term);
     if (existing != null) {
@@ -297,8 +338,14 @@ final class ImmutableTermPostings {
     return built;
   }
 
-  // Publish only fully built read-only entries. The lock bounds concurrent fills and byte accounting per reader.
-  private synchronized ImmutableRoaringBitmap term(Term term)
+  @Nullable
+  private ImmutableRoaringBitmap term(Term term)
+      throws IOException {
+    ImmutableRoaringBitmap existing = _terms.get(term);
+    return existing != null ? existing : tryFill(() -> buildTerm(term));
+  }
+
+  private ImmutableRoaringBitmap buildTerm(Term term)
       throws IOException {
     ImmutableRoaringBitmap existing = _terms.get(term);
     if (existing != null) {
