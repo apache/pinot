@@ -21,6 +21,7 @@ package org.apache.pinot.core.operator.transform.function;
 import com.google.common.collect.Maps;
 import it.unimi.dsi.fastutil.ints.IntLinkedOpenHashSet;
 import it.unimi.dsi.fastutil.objects.ObjectLinkedOpenHashSet;
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
 import java.text.Normalizer;
@@ -1789,6 +1790,21 @@ public class ScalarTransformFunctionWrapperTest extends BaseTransformFunctionTes
     return sum;
   }
 
+  @ScalarFunction
+  public static UUID[] duplicateUuid(UUID uuid) {
+    return new UUID[]{uuid, uuid};
+  }
+
+  @ScalarFunction
+  public static int countUuids(UUID[] uuids) {
+    return uuids.length;
+  }
+
+  @ScalarFunction
+  public static BigDecimal[] duplicateBigDecimal(BigDecimal value) {
+    return new BigDecimal[]{value, value};
+  }
+
   @Test
   public void testCountTrueBooleansTransformFunction() {
     // Exercises the PRIMITIVE_BOOLEAN_ARRAY dispatch in getNonLiteralValues: the int MV column is
@@ -1838,6 +1854,60 @@ public class ScalarTransformFunctionWrapperTest extends BaseTransformFunctionTes
     testTransformFunction(transformFunction, expectedValues);
   }
 
+  @Test
+  public void testDuplicateUuidTransformFunction() {
+    ExpressionContext expression =
+        RequestContextUtils.getExpression(String.format("duplicateUuid(%s)", UUID_SV_COLUMN));
+    TransformFunction transformFunction = TransformFunctionFactory.get(expression, _dataSourceMap);
+    assertTrue(transformFunction instanceof ScalarTransformFunctionWrapper);
+    assertEquals(transformFunction.getName(), "duplicateUuid");
+    assertEquals(transformFunction.getResultMetadata().getDataType(), DataType.UUID);
+    assertFalse(transformFunction.getResultMetadata().isSingleValue());
+    byte[][][] expectedValues = new byte[NUM_ROWS][][];
+    for (int i = 0; i < NUM_ROWS; i++) {
+      expectedValues[i] = new byte[][]{_uuidSVValues[i], _uuidSVValues[i]};
+    }
+    byte[][][] actualValues = transformFunction.transformToBytesValuesMV(_projectionBlock);
+    for (int i = 0; i < NUM_ROWS; i++) {
+      assertEquals(actualValues[i], expectedValues[i]);
+    }
+  }
+
+  @Test
+  public void testCountUuidsTransformFunction() {
+    // Exercises UUID_ARRAY dispatch in getNonLiteralValues: duplicateUuid returns UUID[] (as BYTES MV),
+    // and countUuids receives UUID[].
+    ExpressionContext expression =
+        RequestContextUtils.getExpression(String.format("countUuids(duplicateUuid(%s))", UUID_SV_COLUMN));
+    TransformFunction transformFunction = TransformFunctionFactory.get(expression, _dataSourceMap);
+    assertTrue(transformFunction instanceof ScalarTransformFunctionWrapper);
+    assertEquals(transformFunction.getName(), "countUuids");
+    assertEquals(transformFunction.getResultMetadata().getDataType(), DataType.INT);
+    assertTrue(transformFunction.getResultMetadata().isSingleValue());
+    int[] expectedValues = new int[NUM_ROWS];
+    Arrays.fill(expectedValues, 2);
+    testTransformFunction(transformFunction, expectedValues);
+  }
+
+  @Test
+  public void testDuplicateBigDecimalTransformFunction() {
+    ExpressionContext expression =
+        RequestContextUtils.getExpression(String.format("duplicateBigDecimal(%s)", BIG_DECIMAL_SV_COLUMN));
+    TransformFunction transformFunction = TransformFunctionFactory.get(expression, _dataSourceMap);
+    assertTrue(transformFunction instanceof ScalarTransformFunctionWrapper);
+    assertEquals(transformFunction.getName(), "duplicateBigDecimal");
+    assertEquals(transformFunction.getResultMetadata().getDataType(), DataType.BIG_DECIMAL);
+    assertFalse(transformFunction.getResultMetadata().isSingleValue());
+    BigDecimal[][] expectedValues = new BigDecimal[NUM_ROWS][];
+    for (int i = 0; i < NUM_ROWS; i++) {
+      expectedValues[i] = new BigDecimal[]{_bigDecimalSVValues[i], _bigDecimalSVValues[i]};
+    }
+    BigDecimal[][] actualValues = transformFunction.transformToBigDecimalValuesMV(_projectionBlock);
+    for (int i = 0; i < NUM_ROWS; i++) {
+      assertEquals(actualValues[i], expectedValues[i]);
+    }
+  }
+
   // Test-only scalar function with an `Object` parameter, registered the same way as the ones above. It returns the
   // Java class of the argument, so the test below can check which class an `Object` parameter receives per type.
 
@@ -1883,7 +1953,6 @@ public class ScalarTransformFunctionWrapperTest extends BaseTransformFunctionTes
     Arrays.fill(expectedValues, expectedClass);
     testTransformFunction(transformFunction, expectedValues);
   }
-
   private static class StaticUuidTransformFunction extends BaseTransformFunction {
     private static final TransformResultMetadata RESULT_METADATA =
         new TransformResultMetadata(DataType.UUID, true, false);

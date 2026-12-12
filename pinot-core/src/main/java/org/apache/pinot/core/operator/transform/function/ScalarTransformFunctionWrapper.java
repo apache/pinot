@@ -500,6 +500,72 @@ public class ScalarTransformFunctionWrapper extends BaseTransformFunction {
     return _stringValuesMV;
   }
 
+  @Override
+  public BigDecimal[][] transformToBigDecimalValuesMV(ValueBlock valueBlock) {
+    if (_resultMetadata.getDataType().getStoredType() != DataType.BIG_DECIMAL) {
+      return super.transformToBigDecimalValuesMV(valueBlock);
+    }
+    if (valueBlock == _evaluatedValueBlock) {
+      return _bigDecimalValuesMV;
+    }
+    int length = valueBlock.getNumDocs();
+    initBigDecimalValuesMV(length);
+    getNonLiteralValues(valueBlock);
+    for (int i = 0; i < length; i++) {
+      for (int j = 0; j < _numNonLiteralArguments; j++) {
+        _scalarArguments[_nonLiteralIndices[j]] = _nonLiteralValues[j][i];
+      }
+      Object value = _functionInvoker.invoke(_scalarArguments);
+      if (value != null) {
+        _bigDecimalValuesMV[i] = (BigDecimal[]) _resultType.toInternal(value);
+      } else {
+        _bigDecimalValuesMV[i] = NullValuePlaceHolder.BIG_DECIMAL_ARRAY;
+        addNullResult(i);
+      }
+    }
+    return _bigDecimalValuesMV;
+  }
+
+  @Override
+  public byte[][][] transformToBytesValuesMV(ValueBlock valueBlock) {
+    if (_resultMetadata.getDataType().getStoredType() != DataType.BYTES) {
+      return super.transformToBytesValuesMV(valueBlock);
+    }
+    if (valueBlock == _evaluatedValueBlock) {
+      return _bytesValuesMV;
+    }
+    int length = valueBlock.getNumDocs();
+    initBytesValuesMV(length);
+    getNonLiteralValues(valueBlock);
+    for (int i = 0; i < length; i++) {
+      for (int j = 0; j < _numNonLiteralArguments; j++) {
+        _scalarArguments[_nonLiteralIndices[j]] = _nonLiteralValues[j][i];
+      }
+      Object value = _functionInvoker.invoke(_scalarArguments);
+      if (value == null) {
+        _bytesValuesMV[i] = NullValuePlaceHolder.BYTES_ARRAY;
+        addNullResult(i);
+        continue;
+      }
+      Object internalValue = _resultType.toInternal(value);
+      if (internalValue == null) {
+        _bytesValuesMV[i] = NullValuePlaceHolder.BYTES_ARRAY;
+        addNullResult(i);
+      } else if (internalValue instanceof ByteArray[]) {
+        ByteArray[] byteArrays = (ByteArray[]) internalValue;
+        int numElements = byteArrays.length;
+        byte[][] bytes = new byte[numElements][];
+        for (int k = 0; k < numElements; k++) {
+          bytes[k] = byteArrays[k] != null ? byteArrays[k].getBytes() : NullValuePlaceHolder.BYTES;
+        }
+        _bytesValuesMV[i] = bytes;
+      } else {
+        _bytesValuesMV[i] = (byte[][]) internalValue;
+      }
+    }
+    return _bytesValuesMV;
+  }
+
   @Nullable
   @Override
   public RoaringBitmap getNullBitmap(ValueBlock valueBlock) {
@@ -558,6 +624,12 @@ public class ScalarTransformFunctionWrapper extends BaseTransformFunction {
           break;
         case STRING:
           transformToStringValuesMV(valueBlock);
+          break;
+        case BIG_DECIMAL:
+          transformToBigDecimalValuesMV(valueBlock);
+          break;
+        case BYTES:
+          transformToBytesValuesMV(valueBlock);
           break;
         default:
           throw new IllegalStateException("Unsupported multi-value result type: " + storedType);
