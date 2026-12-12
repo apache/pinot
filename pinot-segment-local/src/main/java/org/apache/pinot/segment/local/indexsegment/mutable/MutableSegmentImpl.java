@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.segment.local.indexsegment.mutable;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
@@ -164,6 +165,28 @@ public class MutableSegmentImpl implements MutableSegment {
   private final int _mainPartitionId; // partition id designated for this consuming segment
   private final boolean _dropRecordOnPartitionMismatch;
   private final boolean _defaultNullHandlingEnabled;
+  /// Honors `IngestionConfig.continueOnError`. When false, exceptions from dictionary / row / index writes
+  /// propagate after the row is completed. When true, the row is repaired with defaults and consumption continues
+  /// only if that repair succeeded.
+  private final boolean _continueOnError;
+  /// First indexing exception stashed so the row can be published before a strict rethrow.
+  /// Only accessed on the consuming thread that calls [#index].
+  @Nullable
+  private Exception _pendingRowIndexingException;
+  /// Set when a started row cannot be completed or repaired. Further [#index] calls are rejected so the hole
+  /// cannot be preserved by appending at the next document ID (issue #16316).
+  private volatile boolean _unrecoverableIndexingFailure;
+  private boolean _lastIndexingOperationPublished;
+  /// Test-only interceptor invoked immediately before each mutable-index write, including fallback writes.
+  @VisibleForTesting
+  @Nullable
+  IndexWriteInterceptor _indexWriteInterceptor;
+  /// Reused on the single consuming thread. Reset at the start of each [#index] call.
+  private final RowWriteState _rowWriteState = new RowWriteState();
+  /// One reusable prepared write per metric column, used only by [#aggregateMetrics] on the consuming thread.
+  /// `null` when metrics aggregation is disabled.
+  @Nullable
+  private final PreparedMetricWrite[] _preparedMetricWrites;
   private final File _consumerDir;
 
   private final Map<String, IndexContainer> _indexContainerMap = new HashMap<>();
@@ -259,6 +282,7 @@ public class MutableSegmentImpl implements MutableSegment {
     _mainPartitionId = config.getPartitionId();
     _dropRecordOnPartitionMismatch = config.isDropRecordOnPartitionMismatch();
     _defaultNullHandlingEnabled = config.isNullHandlingEnabled();
+    _continueOnError = config.isContinueOnError();
     _consumerDir = new File(config.getConsumerDir());
 
     Collection<FieldSpec> allFieldSpecs = _schema.getAllFieldSpecs();
@@ -301,6 +325,13 @@ public class MutableSegmentImpl implements MutableSegment {
     Map<String, Pair<String, ValueAggregator>> metricsAggregators = Map.of();
     if (_recordIdMap != null) {
       metricsAggregators = getMetricsAggregators(config);
+      PreparedMetricWrite[] preparedMetricWrites = new PreparedMetricWrite[_physicalMetricFieldSpecs.size()];
+      for (int i = 0; i < preparedMetricWrites.length; i++) {
+        preparedMetricWrites[i] = new PreparedMetricWrite();
+      }
+      _preparedMetricWrites = preparedMetricWrites;
+    } else {
+      _preparedMetricWrites = null;
     }
 
     Set<IndexType> specialIndexes =
@@ -641,6 +672,13 @@ public class MutableSegmentImpl implements MutableSegment {
   @Override
   public boolean index(GenericRow row, @Nullable StreamMessageMetadata metadata)
       throws IOException {
+    _lastIndexingOperationPublished = false;
+    if (_unrecoverableIndexingFailure) {
+      throw new IllegalStateException(
+          "Mutable segment " + _segmentName + " is terminal after an unrecoverable indexing failure");
+    }
+    _pendingRowIndexingException = null;
+    _rowWriteState.reset();
     IndexContainer mismatchedPartitionIndexContainer = null;
     String mismatchedPartitionValue = null;
     int mismatchedPartition = -1;
@@ -656,7 +694,7 @@ public class MutableSegmentImpl implements MutableSegment {
         }
         if (_dropRecordOnPartitionMismatch) {
           updateIndexedAndIngestionTime(metadata);
-          return true;
+          return canAddMore();
         }
         mismatchedPartitionIndexContainer = indexContainer;
         mismatchedPartitionValue = stringValue;
@@ -676,86 +714,139 @@ public class MutableSegmentImpl implements MutableSegment {
       }
       trackMismatchedPartition(mismatchedPartitionIndexContainer, mismatchedPartition, mismatchedPartitionValue);
 
-      boolean canTakeMore;
-      // NOTE: out-of-order records can not be dropped or marked when consistent upsert view is enabled.
-      // Since Indexing the record and updation of _numDocsIndexed counter happens before updating the upsert
-      // metadata, we wouldn't be able to actually drop or mark those records as dropped. This order is important for
-      // consistent upsert view, otherwise the latest doc can be missed by query due to 'docId < _numDocs' check
-      // in query filter operators. Here the record becomes queryable before validDocIds bitmaps are updated.
-      if (_upsertConsistencyMode != UpsertConfig.ConsistencyMode.NONE) {
-        updateDictionary(updatedRow);
-        addNewRow(numDocsIndexed, updatedRow);
-        numDocsIndexed++;
-        canTakeMore = numDocsIndexed < _capacity;
-        _numDocsIndexed = numDocsIndexed;
-        // Index the record and update _numDocsIndexed counter before updating the upsert metadata so that the record
-        // becomes queryable before validDocIds bitmaps are updated. This order is important for consistent upsert view,
-        // otherwise the latest doc can be missed by query due to 'docId < _numDocs' check in query filter operators.
-        // NOTE: out-of-order records can not be dropped or marked when consistent upsert view is enabled.
-        _partitionUpsertMetadataManager.addRecord(this, recordInfo);
-      } else {
-        // if record doesn't need to be dropped, then persist in segment and update metadata hashmap
-        // we are doing metadata update first followed by segment data update here, there can be a scenario where
-        // segment indexing or addNewRow call errors out in those scenario, there can be metadata inconsistency where
-        // a key is pointing to some other key's docID
-        // TODO fix this metadata mismatch scenario
-        boolean isOutOfOrderRecord = !_partitionUpsertMetadataManager.addRecord(this, recordInfo);
+      if (!_partitionUpsertMetadataManager.isAcceptingRecords()) {
+        updateIndexedAndIngestionTime(metadata);
+        return canAddMore();
+      }
+      boolean metadataHandled = false;
+      // Consistent views disallow dropping and marking. For other tables, use the non-mutating order check when
+      // the manager supports it. Legacy managers expose the drop/mark decision only through addRecord().
+      if (_upsertConsistencyMode == UpsertConfig.ConsistencyMode.NONE
+          && (_upsertDropOutOfOrderRecord || _upsertOutOfOrderRecordColumn != null)) {
+        boolean supportsOrderCheck = _partitionUpsertMetadataManager.supportsOutOfOrderRecordCheck();
+        boolean isOutOfOrderRecord = supportsOrderCheck ? _partitionUpsertMetadataManager.isOutOfOrderRecord(recordInfo)
+            : !addUpsertRecord(recordInfo);
+        metadataHandled = !supportsOrderCheck;
         if (_upsertOutOfOrderRecordColumn != null) {
           // The input never carries this column, so the null value transformer marked it null; the flag is a real value
           updatedRow.removeNullValueField(_upsertOutOfOrderRecordColumn);
           updatedRow.putValue(_upsertOutOfOrderRecordColumn, BooleanUtils.toInt(isOutOfOrderRecord));
         }
-        if (!isOutOfOrderRecord || !_upsertDropOutOfOrderRecord) {
-          updateDictionary(updatedRow);
-          addNewRow(numDocsIndexed, updatedRow);
-          // Update number of documents indexed before handling the upsert metadata so that the record becomes queryable
-          // once validated
-          numDocsIndexed++;
+        if (isOutOfOrderRecord && _upsertDropOutOfOrderRecord) {
+          // Not addRecord(): the check above ran without the key's lock, and if the key's segment was removed since
+          // then, addRecord() would treat it as new and mark the unwritten doc `numDocsIndexed` valid.
+          if (supportsOrderCheck) {
+            _partitionUpsertMetadataManager.dropOutOfOrderRecord(this, recordInfo);
+          }
+          updateIndexedAndIngestionTime(metadata);
+          return canAddMore();
         }
-        canTakeMore = numDocsIndexed < _capacity;
-        _numDocsIndexed = numDocsIndexed;
       }
+      indexPhysicalRow(numDocsIndexed, updatedRow);
+      numDocsIndexed++;
+      _numDocsIndexed = numDocsIndexed;
+      // Index the record and update _numDocsIndexed counter before updating the upsert metadata so that the record
+      // becomes queryable before validDocIds bitmaps are updated. This order is important for consistent upsert view,
+      // otherwise the latest doc can be missed by query due to 'docId < _numDocs' check in query filter operators.
+      if (!metadataHandled) {
+        addUpsertRecord(recordInfo);
+      }
+      _lastIndexingOperationPublished = true;
       updateIndexedAndIngestionTime(metadata);
-      return canTakeMore;
+      throwPendingRowIndexingExceptionIfStrict();
+      return canTakeMoreRows();
     }
 
     // Validate before dedup or partition tracking so a rejected row cannot leave metadata state behind.
     validateNumMultiValues(row);
     trackMismatchedPartition(mismatchedPartitionIndexContainer, mismatchedPartition, mismatchedPartitionValue);
 
+    DedupRecordInfo pendingDedupRecordInfo = null;
     if (isDedupEnabled()) {
       DedupRecordInfo dedupRecordInfo = getDedupRecordInfo(row);
-      if (_partitionDedupMetadataManager.checkRecordPresentOrUpdate(dedupRecordInfo, this)) {
+      boolean deferredPublication = _partitionDedupMetadataManager.supportsRecordPresenceCheck();
+      boolean duplicate = deferredPublication ? _partitionDedupMetadataManager.isRecordPresent(dedupRecordInfo)
+          : _partitionDedupMetadataManager.checkRecordPresentOrUpdate(dedupRecordInfo, this);
+      if (duplicate) {
         if (_serverMetrics != null) {
           _serverMetrics.addMeteredTableValue(_realtimeTableName, ServerMeter.REALTIME_DEDUP_DROPPED, 1);
         }
         updateIndexedAndIngestionTime(metadata);
-        return true;
+        return canAddMore();
+      }
+      if (deferredPublication) {
+        pendingDedupRecordInfo = dedupRecordInfo;
       }
     }
 
-    // Update dictionary first
-    updateDictionary(row);
-
-    // If metrics aggregation is enabled and if the dimension values were already seen, this will return existing
-    // docId, else this will return a new docId.
+    // Dictionary ids are prepared before the rollup key is computed and before any forward/secondary write.
+    RowWriteState state = _rowWriteState;
+    boolean dictHadError = updateDictionary(row, state);
+    if (state._repairFailed) {
+      markUnrecoverable(state);
+      throwPendingRowIndexingExceptionIfStrict();
+      throw new IllegalStateException(
+          "Mutable segment " + _segmentName + " is terminal after an unrecoverable indexing failure");
+    }
     int docId = getOrCreateDocId();
 
     boolean canTakeMore;
-    if (docId == numDocsIndexed) {
-      // New row
-      addNewRow(numDocsIndexed, row);
-      // Update number of documents indexed at last to make the latest row queryable
+    boolean newDocument = docId == numDocsIndexed;
+    boolean rowCompleted = newDocument;
+    if (newDocument) {
+      // New row: complete every column (or repair) before publishing _numDocsIndexed.
+      boolean rowHadError = addNewRow(numDocsIndexed, row, state);
+      if (dictHadError || rowHadError) {
+        recordIncompleteRow();
+      }
+      if (_unrecoverableIndexingFailure) {
+        throwPendingRowIndexingExceptionIfStrict();
+        throw new IllegalStateException(
+            "Mutable segment " + _segmentName + " is terminal after an unrecoverable indexing failure");
+      }
       canTakeMore = numDocsIndexed++ < _capacity;
     } else {
       assert isAggregateMetricsEnabled();
-      aggregateMetrics(row, docId);
+      try {
+        aggregateMetrics(row, docId);
+        rowCompleted = true;
+        if (dictHadError) {
+          recordIncompleteRow();
+        }
+      } catch (Exception e) {
+        recordIncompleteRow();
+        if (_unrecoverableIndexingFailure) {
+          throw wrapIndexingException("AGGREGATE_METRICS", e);
+        }
+        recordOrThrowIndexingError("AGGREGATE_METRICS", e);
+      }
       canTakeMore = true;
     }
+    if (pendingDedupRecordInfo != null && rowCompleted) {
+      // Claim the key after the physical write but before exposing the doc to queries. If segment loading installed
+      // the key during the write, this segment cannot reuse the partially advanced index state for another row.
+      try {
+        Preconditions.checkState(!_partitionDedupMetadataManager.checkRecordPresentOrUpdate(pendingDedupRecordInfo,
+            this), "Dedup key became present during row indexing");
+      } catch (RuntimeException e) {
+        _unrecoverableIndexingFailure = true;
+        throw e;
+      }
+    }
     _numDocsIndexed = numDocsIndexed;
-
+    _lastIndexingOperationPublished = rowCompleted;
     updateIndexedAndIngestionTime(metadata);
-    return canTakeMore;
+    throwPendingRowIndexingExceptionIfStrict();
+    return canTakeMore && canAddMore();
+  }
+
+  private boolean addUpsertRecord(RecordInfo recordInfo) {
+    try {
+      return _partitionUpsertMetadataManager.addRecord(this, recordInfo);
+    } catch (RuntimeException e) {
+      _unrecoverableIndexingFailure = true;
+      throw e;
+    }
   }
 
   private void trackMismatchedPartition(@Nullable IndexContainer indexContainer, int partition,
@@ -858,192 +949,584 @@ public class MutableSegmentImpl implements MutableSegment {
     }
   }
 
-  private void updateDictionary(GenericRow row) {
+  /// Metadata was derived from these values before the physical write. Substitution would publish a row under
+  /// a different primary key, version, delete state, TTL, or partition, so these columns cannot be repaired.
+  private boolean isMetadataColumn(String column) {
+    return column.equals(_partitionColumn)
+        || (isUpsertEnabled() && (_upsertPrimaryKeyColumns.contains(column) || _upsertComparisonColumns.contains(column)
+        || column.equals(_deleteRecordColumn)))
+        || (isDedupEnabled() && (_dedupPrimaryKeyColumns.contains(column) || column.equals(_dedupTimeColumn)));
+  }
+
+  /// Aggregation keys have already been registered by the time forward indexes are written. Dictionary fallback
+  /// before key creation remains safe, but changing a registered key's physical value is terminal.
+  private boolean isRegisteredAggregationKeyColumn(IndexContainer indexContainer) {
+    FieldSpec.FieldType fieldType = indexContainer._fieldSpec.getFieldType();
+    return isAggregateMetricsEnabled() && (fieldType == FieldSpec.FieldType.DIMENSION
+        || fieldType == FieldSpec.FieldType.DATE_TIME || fieldType == FieldSpec.FieldType.TIME);
+  }
+
+  private static void updateDictionaryBounds(IndexContainer indexContainer) {
+    indexContainer._minValue = indexContainer._dictionary.getMinVal();
+    indexContainer._maxValue = indexContainer._dictionary.getMaxVal();
+  }
+
+  /// Runs dictionary + forward/secondary indexing for a new docId and meters an incomplete row when either step had
+  /// to fall back to defaults (issue #16316).
+  private void indexPhysicalRow(int docId, GenericRow row) {
+    RowWriteState state = _rowWriteState;
+    boolean dictHadError = updateDictionary(row, state);
+    boolean rowHadError = !state._repairFailed && addNewRow(docId, row, state);
+    if (dictHadError || rowHadError) {
+      recordIncompleteRow();
+    }
+    if (state._repairFailed) {
+      markUnrecoverable(state);
+      throwPendingRowIndexingExceptionIfStrict();
+      throw new IllegalStateException(
+          "Mutable segment " + _segmentName + " is terminal after an unrecoverable indexing failure");
+    }
+  }
+
+  /// @return {@code true} if any column required a default/fallback while updating dictionaries.
+  /// When `continueOnError` is false, dictionary failures are stashed and rethrown after the row is published.
+  private boolean updateDictionary(GenericRow row, RowWriteState state) {
+    boolean hadError = false;
     for (Map.Entry<String, IndexContainer> entry : _indexContainerMap.entrySet()) {
       IndexContainer indexContainer = entry.getValue();
       MutableDictionary dictionary = indexContainer._dictionary;
       if (dictionary == null) {
         continue;
       }
-
-      Object value = row.getValue(entry.getKey());
-      if (value == null) {
-        recordIndexingError(entry.getKey(), "DICTIONARY");
-      } else {
+      String column = entry.getKey();
+      Object value = row.getValue(column);
+      try {
+        if (value == null) {
+          recordIndexingError(column, "DICTIONARY");
+          hadError = true;
+          state.markIncomplete();
+          if (isMetadataColumn(column)) {
+            IllegalStateException error = new IllegalStateException("Missing value for metadata column: " + column);
+            state.noteError(error);
+            state.noteRepairFailure(error);
+            continue;
+          }
+          value = getDefaultNullValueForIndexing(indexContainer._fieldSpec);
+          row.putDefaultNullValue(column, value);
+        }
         if (indexContainer._fieldSpec.isSingleValueField()) {
           indexContainer._dictId = dictionary.index(value);
         } else {
           indexContainer._dictIds = dictionary.index((Object[]) value);
         }
-
-        // Update min/max value from dictionary
-        indexContainer._minValue = dictionary.getMinVal();
-        indexContainer._maxValue = dictionary.getMaxVal();
+        updateDictionaryBounds(indexContainer);
+      } catch (Exception e) {
+        recordOrDeferIndexingError(column, "DICTIONARY", e);
+        hadError = true;
+        state.noteError(e);
+        indexContainer._dictId = Integer.MIN_VALUE;
+        indexContainer._dictIds = null;
+        if (isMetadataColumn(column)) {
+          state.noteRepairFailure(e);
+          continue;
+        }
+        try {
+          // Index the field default instead of leaving the sentinel: with metrics aggregation the rollup key is built
+          // from the dict ids (see getOrCreateDocId), and Integer.MIN_VALUE is not a real dict id.
+          Object defaultValue = getDefaultNullValueForIndexing(indexContainer._fieldSpec);
+          if (indexContainer._fieldSpec.isSingleValueField()) {
+            indexContainer._dictId = dictionary.index(defaultValue);
+          } else {
+            indexContainer._dictIds = dictionary.index((Object[]) defaultValue);
+          }
+          row.putDefaultNullValue(column, defaultValue);
+          updateDictionaryBounds(indexContainer);
+        } catch (Exception fallbackError) {
+          _logger.error("Failed to index default null value into dictionary for column: {}", column, fallbackError);
+          state.noteRepairFailure(fallbackError);
+        }
       }
-      updateIndexCapacityThresholdBreached(dictionary, entry.getKey());
+      updateIndexCapacityThresholdBreached(dictionary, column);
     }
+    return hadError;
   }
 
-  private void addNewRow(int docId, GenericRow row) {
+  /// Indexes a new physical row. Always completes the row so seal/query lengths stay aligned with [_numDocsIndexed]
+  /// (issue #16316). Forward indexes are written first from a finalized value; secondary indexes then consume that
+  /// same value. On unrecoverable repair the segment is marked terminal.
+  ///
+  /// @return {@code true} if any column required a default/fallback while indexing
+  private boolean addNewRow(int docId, GenericRow row, RowWriteState state) {
+    boolean rowHadError = false;
     for (Map.Entry<String, IndexContainer> entry : _indexContainerMap.entrySet()) {
       String column = entry.getKey();
       IndexContainer indexContainer = entry.getValue();
-
-      // Handle ingestion aggregation
-      ValueAggregator valueAggregator = indexContainer._valueAggregator;
-      if (valueAggregator != null) {
-        String sourceColumn = indexContainer._sourceColumn;
-        // NOTE: value can be null if the column is not specified in the schema.
-        Object value = row.getValue(sourceColumn);
-        // Handle COUNT(*)
-        if (value == null && sourceColumn.equals(AggregationFunctionColumnPair.STAR)) {
-          assert valueAggregator.getAggregationType() == AggregationFunctionType.COUNT;
-          value = 1;
+      try {
+        if (indexContainer._valueAggregator != null) {
+          if (!addAggregatedColumn(docId, row, column, indexContainer, state)) {
+            rowHadError = true;
+          }
+        } else if (!addPhysicalColumn(docId, row, column, indexContainer, state)) {
+          rowHadError = true;
         }
-
-        // Update numValues info
-        indexContainer._valuesInfo.updateSVNumValues();
-
-        MutableIndex forwardIndex = indexContainer._mutableIndexes.get(StandardIndexes.forward());
-        FieldSpec fieldSpec = indexContainer._fieldSpec;
-
-        DataType dataType = fieldSpec.getDataType();
-        value = valueAggregator.getInitialAggregatedValue(value);
-        // BIG_DECIMAL is actually stored as byte[] and hence can be supported here.
-        switch (dataType.getStoredType()) {
-          case INT:
-            forwardIndex.add(((Number) value).intValue(), -1, docId);
-            break;
-          case LONG:
-            forwardIndex.add(((Number) value).longValue(), -1, docId);
-            break;
-          case FLOAT:
-            forwardIndex.add(((Number) value).floatValue(), -1, docId);
-            break;
-          case DOUBLE:
-            forwardIndex.add(((Number) value).doubleValue(), -1, docId);
-            break;
-          case BIG_DECIMAL:
-          case BYTES:
-            forwardIndex.add(valueAggregator.serializeAggregatedValue(value), -1, docId);
-            break;
-          default:
-            throw new UnsupportedOperationException(
-                "Unsupported data type: " + dataType + " for aggregation: " + column);
+      } catch (Exception e) {
+        recordOrDeferIndexingError(column, "ROW", e);
+        rowHadError = true;
+        state.noteError(e);
+        try {
+          indexDefaultNullColumn(docId, column, indexContainer, state);
+        } catch (Exception fallbackError) {
+          _logger.error("Failed to index default null for column: {} at docId: {}", column, docId, fallbackError);
+          state.noteRepairFailure(fallbackError);
         }
-        continue;
       }
+    }
 
-      // Update the null value vector even if a null value is somehow produced
-      if (indexContainer._nullValueVector != null && row.isNullValue(column)) {
-        indexContainer._nullValueVector.setNull(docId);
+    if (_multiColumnValues != null) {
+      try {
+        // Multi-column text is a row-level secondary index. It is written only after every column has a finalized
+        // value in `_multiColumnValues`. There is no per-doc rollback; a failure leaves this doc absent from the
+        // text index while forward indexes remain complete. Counted once as a secondary-index error.
+        _multiColumnTextIndex.add(_multiColumnValues);
+      } catch (Exception e) {
+        recordOrDeferIndexingError(null, "MULTI_COLUMN_TEXT", e);
+        rowHadError = true;
+        state.noteError(e);
+      } finally {
+        Collections.fill(_multiColumnValues, null);
       }
+    }
+    if (state._repairFailed) {
+      markUnrecoverable(state);
+    }
+    return rowHadError;
+  }
 
-      Object value = row.getValue(column);
-      if (value == null) {
-        // the value should not be null unless something is broken upstream but this will lead to inappropriate reuse
-        // of the dictionary id if this somehow happens. An NPE here can corrupt indexes leading to incorrect query
-        // results, hence the extra care. A metric will already have been emitted when trying to update the dictionary.
-        continue;
+  /// Returns {@code true} when the aggregated column was written without error.
+  private boolean addAggregatedColumn(int docId, GenericRow row, String column, IndexContainer indexContainer,
+      RowWriteState state) {
+    ValueAggregator valueAggregator = indexContainer._valueAggregator;
+    String sourceColumn = indexContainer._sourceColumn;
+    Object value = row.getValue(sourceColumn);
+    if (value == null && sourceColumn.equals(AggregationFunctionColumnPair.STAR)) {
+      assert valueAggregator.getAggregationType() == AggregationFunctionType.COUNT;
+      value = 1;
+    }
+
+    MutableIndex forwardIndex = indexContainer._mutableIndexes.get(StandardIndexes.forward());
+    FieldSpec fieldSpec = indexContainer._fieldSpec;
+    DataType dataType = fieldSpec.getDataType();
+    try {
+      value = valueAggregator.getInitialAggregatedValue(value);
+      addAggregatedForwardValue(forwardIndex, valueAggregator, dataType, value, docId, column);
+      indexContainer._valuesInfo.updateSVNumValues();
+      indexContainer.markForwardWritten(state);
+      return true;
+    } catch (Exception e) {
+      recordOrDeferIndexingError(column, StandardIndexes.forward(), e);
+      state.noteError(e);
+      try {
+        indexDefaultAggregatedValue(docId, column, indexContainer, state);
+      } catch (Exception fallbackError) {
+        state.noteRepairFailure(fallbackError);
       }
+      return false;
+    }
+  }
 
-      FieldSpec fieldSpec = indexContainer._fieldSpec;
-      DataType dataType = fieldSpec.getDataType();
+  private void addAggregatedForwardValue(MutableIndex forwardIndex, ValueAggregator valueAggregator, DataType dataType,
+      Object value, int docId, String column) {
+    maybeIntercept(column, StandardIndexes.forward(), value, docId);
+    switch (dataType.getStoredType()) {
+      case INT:
+        forwardIndex.add(((Number) value).intValue(), -1, docId);
+        break;
+      case LONG:
+        forwardIndex.add(((Number) value).longValue(), -1, docId);
+        break;
+      case FLOAT:
+        forwardIndex.add(((Number) value).floatValue(), -1, docId);
+        break;
+      case DOUBLE:
+        forwardIndex.add(((Number) value).doubleValue(), -1, docId);
+        break;
+      case BIG_DECIMAL:
+      case BYTES:
+        forwardIndex.add(valueAggregator.serializeAggregatedValue(value), -1, docId);
+        break;
+      default:
+        throw new UnsupportedOperationException("Unsupported data type: " + dataType + " for aggregation: " + column);
+    }
+  }
 
-      if (fieldSpec.isSingleValueField()) {
-        // Update numValues info
-        indexContainer._valuesInfo.updateSVNumValues();
+  /// Returns {@code true} when the physical column was written from the row value without error and without falling
+  /// back to the field default.
+  private boolean addPhysicalColumn(int docId, GenericRow row, String column, IndexContainer indexContainer,
+      RowWriteState state) {
+    FieldSpec fieldSpec = indexContainer._fieldSpec;
+    DataType dataType = fieldSpec.getDataType();
+    boolean isNull = row.isNullValue(column);
+    Object value = row.getValue(column);
+    boolean defaultSubstituted = false;
+    if (value == null) {
+      recordIndexingError(column, "NULL_VALUE");
+      if (isMetadataColumn(column)) {
+        IllegalStateException error = new IllegalStateException("Missing value for metadata column: " + column);
+        state.noteError(error);
+        state.noteRepairFailure(error);
+        return false;
+      }
+      value = getDefaultNullValueForIndexing(fieldSpec);
+      isNull = true;
+      defaultSubstituted = true;
+      state.markIncomplete();
+    }
 
-        // Route OPEN_STRUCT values to the dedicated mutable index. OPEN_STRUCT has no forward
-        // index / dictionary / min-max, so the standard per-IndexType loop and the comparable
-        // tracking below would be no-ops at best and crash at worst (Map is not Comparable).
-        if (dataType == DataType.OPEN_STRUCT) {
-          MutableIndex openStructIndex = indexContainer._mutableIndexes.get(StandardIndexes.openStruct());
-          if (openStructIndex != null) {
-            openStructIndex.add(value, -1, docId);
-          }
-          continue;
+    if (fieldSpec.isSingleValueField()) {
+      if (dataType == DataType.OPEN_STRUCT) {
+        return addOpenStructColumn(docId, column, indexContainer, value, defaultSubstituted, state);
+      }
+      int dictId = indexContainer._dictId;
+      if (indexContainer._dictionary != null && dictId == Integer.MIN_VALUE) {
+        try {
+          Object defaultValue = getDefaultNullValueForIndexing(fieldSpec);
+          dictId = indexContainer._dictionary.index(defaultValue);
+          indexContainer._dictId = dictId;
+          updateDictionaryBounds(indexContainer);
+          value = defaultValue;
+          isNull = true;
+          defaultSubstituted = true;
+          state.markIncomplete();
+        } catch (Exception e) {
+          recordOrDeferIndexingError(column, "DICTIONARY", e);
+          state.noteError(e);
+          state.noteRepairFailure(e);
+          return false;
         }
+      }
+      Object parsedJsonValue = defaultSubstituted ? null : row.getParsedJsonValue(column);
+      boolean hadError = writeSingleValueIndexes(docId, column, indexContainer, fieldSpec, dataType, value, dictId,
+          isNull, parsedJsonValue, state);
+      return !hadError && !defaultSubstituted;
+    }
 
-        // Update indexes
-        int dictId = indexContainer._dictId;
-        for (Map.Entry<IndexType, MutableIndex> indexEntry : indexContainer._mutableIndexes.entrySet()) {
-          try {
-            MutableIndex mutableIndex = indexEntry.getValue();
-            if (mutableIndex instanceof MutableJsonIndexImpl) {
-              // Feed the JSON index the parsed value cached by the DataTypeTransformer (if any), so it flattens the
-              // document directly instead of re-parsing the string this column was serialized into for the forward
-              // index; the index falls back to that string for documents it cannot flatten directly. This is
-              // intentionally scoped to Pinot's built-in JSON index implementation.
-              Object parsedValue = row.getParsedJsonValue(column);
-              if (parsedValue != null && value instanceof String) {
-                ((MutableJsonIndexImpl) mutableIndex).addParsed(parsedValue, (String) value);
-                updateIndexCapacityThresholdBreached(mutableIndex, indexEntry.getKey(), column);
-                continue;
-              }
-            }
-            mutableIndex.add(value, dictId, docId);
-            updateIndexCapacityThresholdBreached(mutableIndex, indexEntry.getKey(), column);
-          } catch (Exception e) {
-            recordIndexingError(column, indexEntry.getKey(), e);
-          }
+    Object[] values = value instanceof Object[] ? (Object[]) value : new Object[]{value};
+    int[] dictIds = indexContainer._dictIds;
+    if (indexContainer._dictionary != null && dictIds == null) {
+      try {
+        Object[] defaultValues = (Object[]) getDefaultNullValueForIndexing(fieldSpec);
+        dictIds = indexContainer._dictionary.index(defaultValues);
+        indexContainer._dictIds = dictIds;
+        updateDictionaryBounds(indexContainer);
+        values = defaultValues;
+        isNull = true;
+        defaultSubstituted = true;
+        state.markIncomplete();
+      } catch (Exception e) {
+        recordOrDeferIndexingError(column, "DICTIONARY", e);
+        state.noteError(e);
+        state.noteRepairFailure(e);
+        return false;
+      }
+    }
+    boolean hadError = writeMultiValueIndexes(docId, column, indexContainer, dataType, values, dictIds, isNull, state);
+    return !hadError && !defaultSubstituted;
+  }
+
+  private boolean addOpenStructColumn(int docId, String column, IndexContainer indexContainer, Object value,
+      boolean defaultSubstituted, RowWriteState state) {
+    MutableIndex openStructIndex = indexContainer._mutableIndexes.get(StandardIndexes.openStruct());
+    if (openStructIndex != null) {
+      try {
+        maybeIntercept(column, StandardIndexes.openStruct(), value, docId);
+        openStructIndex.add(value, -1, docId);
+        indexContainer.markForwardWritten(state);
+      } catch (Exception e) {
+        recordOrDeferIndexingError(column, StandardIndexes.openStruct(), e);
+        state.noteError(e);
+        if (isMetadataColumn(column) || isRegisteredAggregationKeyColumn(indexContainer)) {
+          state.noteRepairFailure(e);
+          return false;
         }
-
-        if (dictId < 0) {
-          // Update min/max value from raw value
-          // NOTE: Skip updating min/max value for aggregated metrics because the value will change over time.
-          if (!isAggregateMetricsEnabled() || fieldSpec.getFieldType() != FieldSpec.FieldType.METRIC) {
-            Comparable comparable = toComparableValue(value, dataType, column);
-            if (indexContainer._minValue == null) {
-              indexContainer._minValue = comparable;
-              indexContainer._maxValue = comparable;
-            } else {
-              if (comparable.compareTo(indexContainer._minValue) < 0) {
-                indexContainer._minValue = comparable;
-              }
-              if (comparable.compareTo(indexContainer._maxValue) > 0) {
-                indexContainer._maxValue = comparable;
-              }
-            }
-          }
+        try {
+          Object defaultValue = getDefaultNullValueForIndexing(indexContainer._fieldSpec);
+          maybeIntercept(column, StandardIndexes.openStruct(), defaultValue, docId);
+          openStructIndex.add(defaultValue, -1, docId);
+          indexContainer.markForwardWritten(state);
+        } catch (Exception fallbackError) {
+          state.noteRepairFailure(fallbackError);
+          return false;
         }
+        defaultSubstituted = true;
+      }
+    } else {
+      indexContainer.markForwardWritten(state);
+    }
+    indexContainer._valuesInfo.updateSVNumValues();
+    return !defaultSubstituted;
+  }
 
-        if (_multiColumnValues != null) {
-          int pos = _multiColumnPos.getInt(column);
-          if (pos > -1) {
-            _multiColumnValues.set(pos, value);
-          }
+  /// Writes the canonical forward index first, then every secondary index from that same finalized value.
+  private boolean writeSingleValueIndexes(int docId, String column, IndexContainer indexContainer, FieldSpec fieldSpec,
+      DataType dataType, Object value, int dictId, boolean isNull, @Nullable Object parsedJsonValue,
+      RowWriteState state) {
+    boolean hadError = false;
+    MutableIndex forwardIndex = indexContainer._mutableIndexes.get(StandardIndexes.forward());
+    if (forwardIndex != null && !indexContainer.isForwardWritten(state)) {
+      try {
+        maybeIntercept(column, StandardIndexes.forward(), value, docId);
+        forwardIndex.add(value, dictId, docId);
+        updateIndexCapacityThresholdBreached(forwardIndex, StandardIndexes.forward(), column);
+        indexContainer.markForwardWritten(state);
+      } catch (Exception e) {
+        recordOrDeferIndexingError(column, StandardIndexes.forward(), e);
+        state.noteError(e);
+        hadError = true;
+        if (isMetadataColumn(column) || isRegisteredAggregationKeyColumn(indexContainer)) {
+          state.noteRepairFailure(e);
+          return true;
         }
-      } else {
-        // Multi-value column
-
-        int[] dictIds = indexContainer._dictIds;
-        indexContainer._valuesInfo.updateVarByteMVMaxRowLengthInBytes(value, dataType.getStoredType());
-        Object[] values = (Object[]) value;
-        for (Map.Entry<IndexType, MutableIndex> indexEntry : indexContainer._mutableIndexes.entrySet()) {
-          try {
-            MutableIndex mutableIndex = indexEntry.getValue();
-            mutableIndex.add(values, dictIds, docId);
-            updateIndexCapacityThresholdBreached(mutableIndex, indexEntry.getKey(), column);
-          } catch (Exception e) {
-            recordIndexingError(column, indexEntry.getKey(), e);
+        try {
+          Object defaultValue = getDefaultNullValueForIndexing(fieldSpec);
+          int defaultDictId = dictId;
+          if (indexContainer._dictionary != null) {
+            defaultDictId = indexContainer._dictionary.index(defaultValue);
+            indexContainer._dictId = defaultDictId;
+            updateDictionaryBounds(indexContainer);
           }
+          value = defaultValue;
+          dictId = defaultDictId;
+          isNull = true;
+          parsedJsonValue = null;
+          maybeIntercept(column, StandardIndexes.forward(), value, docId);
+          forwardIndex.add(value, dictId, docId);
+          indexContainer.markForwardWritten(state);
+        } catch (Exception fallbackError) {
+          _logger.error("Failed to write default forward index for column: {} at docId: {}", column, docId,
+              fallbackError);
+          state.noteRepairFailure(fallbackError);
+          return true;
         }
-        indexContainer._valuesInfo.updateMVNumValues(values.length);
+      }
+    }
 
-        if (_multiColumnValues != null) {
-          int pos = _multiColumnPos.getInt(column);
-          if (pos > -1) {
-            _multiColumnValues.set(pos, value);
+    if (indexContainer._nullValueVector != null && isNull) {
+      indexContainer._nullValueVector.setNull(docId);
+    }
+
+    hadError |=
+        writeSecondaryIndexes(docId, column, indexContainer, value, dictId, parsedJsonValue, null, null, true, state);
+
+    if (indexContainer.isForwardWritten(state)) {
+      indexContainer._valuesInfo.updateSVNumValues();
+    }
+
+    if (dictId < 0) {
+      if (!isAggregateMetricsEnabled() || fieldSpec.getFieldType() != FieldSpec.FieldType.METRIC) {
+        Comparable comparable = toComparableValue(value, dataType, column);
+        if (indexContainer._minValue == null) {
+          indexContainer._minValue = comparable;
+          indexContainer._maxValue = comparable;
+        } else {
+          if (comparable.compareTo(indexContainer._minValue) < 0) {
+            indexContainer._minValue = comparable;
+          }
+          if (comparable.compareTo(indexContainer._maxValue) > 0) {
+            indexContainer._maxValue = comparable;
           }
         }
       }
     }
 
     if (_multiColumnValues != null) {
-      _multiColumnTextIndex.add(_multiColumnValues);
-      Collections.fill(_multiColumnValues, null);
+      int pos = _multiColumnPos.getInt(column);
+      if (pos > -1) {
+        _multiColumnValues.set(pos, value);
+      }
     }
+    return hadError;
+  }
+
+  private boolean writeMultiValueIndexes(int docId, String column, IndexContainer indexContainer, DataType dataType,
+      Object[] values, int[] dictIds, boolean isNull, RowWriteState state) {
+    boolean hadError = false;
+    indexContainer._valuesInfo.updateVarByteMVMaxRowLengthInBytes(values, dataType.getStoredType());
+    MutableIndex forwardIndex = indexContainer._mutableIndexes.get(StandardIndexes.forward());
+    if (forwardIndex != null && !indexContainer.isForwardWritten(state)) {
+      try {
+        maybeIntercept(column, StandardIndexes.forward(), values, docId);
+        forwardIndex.add(values, dictIds, docId);
+        updateIndexCapacityThresholdBreached(forwardIndex, StandardIndexes.forward(), column);
+        indexContainer.markForwardWritten(state);
+      } catch (Exception e) {
+        recordOrDeferIndexingError(column, StandardIndexes.forward(), e);
+        state.noteError(e);
+        hadError = true;
+        if (isMetadataColumn(column) || isRegisteredAggregationKeyColumn(indexContainer)) {
+          state.noteRepairFailure(e);
+          return true;
+        }
+        try {
+          Object[] defaultValues = (Object[]) getDefaultNullValueForIndexing(indexContainer._fieldSpec);
+          int[] defaultDictIds = dictIds;
+          if (indexContainer._dictionary != null) {
+            defaultDictIds = indexContainer._dictionary.index(defaultValues);
+            indexContainer._dictIds = defaultDictIds;
+            updateDictionaryBounds(indexContainer);
+          }
+          values = defaultValues;
+          dictIds = defaultDictIds;
+          isNull = true;
+          maybeIntercept(column, StandardIndexes.forward(), values, docId);
+          forwardIndex.add(values, dictIds, docId);
+          indexContainer.markForwardWritten(state);
+        } catch (Exception fallbackError) {
+          _logger.error("Failed to write default MV forward index for column: {} at docId: {}", column, docId,
+              fallbackError);
+          state.noteRepairFailure(fallbackError);
+          return true;
+        }
+      }
+    }
+
+    if (indexContainer._nullValueVector != null && isNull) {
+      indexContainer._nullValueVector.setNull(docId);
+    }
+
+    hadError |= writeSecondaryIndexes(docId, column, indexContainer, null, -1, null, values, dictIds, false, state);
+
+    if (indexContainer.isForwardWritten(state)) {
+      indexContainer._valuesInfo.updateMVNumValues(values.length);
+    }
+
+    if (_multiColumnValues != null) {
+      int pos = _multiColumnPos.getInt(column);
+      if (pos > -1) {
+        _multiColumnValues.set(pos, values);
+      }
+    }
+    return hadError;
+  }
+
+  /// Secondary writers (inverted, range, JSON, text, geospatial, vector) always see the finalized forward value.
+  /// A failure here does not rewrite the canonical forward value. Repair is idempotent: already-committed secondaries
+  /// are not rewritten.
+  private boolean writeSecondaryIndexes(int docId, String column, IndexContainer indexContainer, Object svValue,
+      int dictId, @Nullable Object parsedJsonValue, Object[] mvValues, int[] dictIds, boolean singleValue,
+      RowWriteState state) {
+    boolean hadError = false;
+    IndexType<?, ?, ?>[] secondaryIndexTypes = indexContainer._secondaryIndexTypes;
+    MutableIndex[] secondaryIndexes = indexContainer._secondaryIndexes;
+    long[] secondaryWrittenRowIds = indexContainer._secondaryWrittenRowIds;
+    long rowId = state._rowId;
+    for (int i = 0; i < secondaryIndexes.length; i++) {
+      if (secondaryWrittenRowIds[i] == rowId) {
+        continue;
+      }
+      IndexType<?, ?, ?> indexType = secondaryIndexTypes[i];
+      try {
+        Object interceptValue = singleValue ? svValue : mvValues;
+        maybeIntercept(column, indexType, interceptValue, docId);
+        MutableIndex mutableIndex = secondaryIndexes[i];
+        if (singleValue) {
+          if (parsedJsonValue != null && svValue instanceof String && mutableIndex instanceof MutableJsonIndexImpl) {
+            // Feed the JSON index the parsed value cached by the DataTypeTransformer, so it flattens the document
+            // directly instead of re-parsing the string this column was serialized into for the forward index; the
+            // index falls back to that string for documents it cannot flatten directly. This is intentionally scoped
+            // to Pinot's built-in JSON index implementation.
+            ((MutableJsonIndexImpl) mutableIndex).addParsed(parsedJsonValue, (String) svValue);
+          } else {
+            mutableIndex.add(svValue, dictId, docId);
+          }
+        } else {
+          mutableIndex.add(mvValues, dictIds, docId);
+        }
+        updateIndexCapacityThresholdBreached(mutableIndex, indexType, column);
+        secondaryWrittenRowIds[i] = rowId;
+      } catch (Exception e) {
+        recordOrDeferIndexingError(column, indexType, e);
+        state.noteError(e);
+        hadError = true;
+      }
+    }
+    return hadError;
+  }
+
+  private static Object getDefaultNullValueForIndexing(FieldSpec fieldSpec) {
+    Object defaultNullValue = fieldSpec.getDefaultNullValue();
+    if (fieldSpec.isSingleValueField()) {
+      return defaultNullValue;
+    }
+    return new Object[]{defaultNullValue};
+  }
+
+  private void indexDefaultNullColumn(int docId, String column, IndexContainer indexContainer, RowWriteState state) {
+    if (indexContainer.isForwardWritten(state)) {
+      return;
+    }
+    if (isMetadataColumn(column) || isRegisteredAggregationKeyColumn(indexContainer)) {
+      throw new IllegalStateException("Cannot substitute default for metadata or aggregation key column: " + column);
+    }
+    FieldSpec fieldSpec = indexContainer._fieldSpec;
+    Object defaultValue = getDefaultNullValueForIndexing(fieldSpec);
+    if (indexContainer._nullValueVector != null) {
+      indexContainer._nullValueVector.setNull(docId);
+    }
+    if (fieldSpec.getDataType() == DataType.OPEN_STRUCT) {
+      MutableIndex openStructIndex = indexContainer._mutableIndexes.get(StandardIndexes.openStruct());
+      if (openStructIndex != null) {
+        maybeIntercept(column, StandardIndexes.openStruct(), defaultValue, docId);
+        openStructIndex.add(defaultValue, -1, docId);
+      }
+      indexContainer._valuesInfo.updateSVNumValues();
+      indexContainer.markForwardWritten(state);
+      return;
+    }
+    MutableIndex forwardIndex = indexContainer._mutableIndexes.get(StandardIndexes.forward());
+    if (forwardIndex == null) {
+      indexContainer.markForwardWritten(state);
+      return;
+    }
+    if (fieldSpec.isSingleValueField()) {
+      int dictId = -1;
+      if (indexContainer._dictionary != null) {
+        dictId = indexContainer._dictionary.index(defaultValue);
+        indexContainer._dictId = dictId;
+        updateDictionaryBounds(indexContainer);
+      }
+      maybeIntercept(column, StandardIndexes.forward(), defaultValue, docId);
+      forwardIndex.add(defaultValue, dictId, docId);
+      indexContainer._valuesInfo.updateSVNumValues();
+      indexContainer.markForwardWritten(state);
+      writeSecondaryIndexes(docId, column, indexContainer, defaultValue, dictId, null, null, null, true, state);
+    } else {
+      Object[] defaultValues = (Object[]) defaultValue;
+      int[] dictIds = null;
+      if (indexContainer._dictionary != null) {
+        dictIds = indexContainer._dictionary.index(defaultValues);
+        indexContainer._dictIds = dictIds;
+        updateDictionaryBounds(indexContainer);
+      }
+      maybeIntercept(column, StandardIndexes.forward(), defaultValues, docId);
+      forwardIndex.add(defaultValues, dictIds, docId);
+      indexContainer._valuesInfo.updateMVNumValues(defaultValues.length);
+      indexContainer.markForwardWritten(state);
+      writeSecondaryIndexes(docId, column, indexContainer, null, -1, null, defaultValues, dictIds, false, state);
+    }
+  }
+
+  private void indexDefaultAggregatedValue(int docId, String column, IndexContainer indexContainer,
+      RowWriteState state) {
+    if (indexContainer.isForwardWritten(state)) {
+      return;
+    }
+    ValueAggregator valueAggregator = indexContainer._valueAggregator;
+    MutableIndex forwardIndex = indexContainer._mutableIndexes.get(StandardIndexes.forward());
+    DataType dataType = indexContainer._fieldSpec.getDataType();
+    Object value = valueAggregator.getInitialAggregatedValue(null);
+    addAggregatedForwardValue(forwardIndex, valueAggregator, dataType, value, docId, column);
+    indexContainer._valuesInfo.updateSVNumValues();
+    indexContainer.markForwardWritten(state);
   }
 
   /// Wraps a raw comparison-column value as a Comparable without a per-row schema lookup: a byte[] (a BYTES or UUID
@@ -1099,33 +1582,95 @@ public class MutableSegmentImpl implements MutableSegment {
     }
   }
 
-  private void recordIndexingError(String columnName, IndexType<?, ?, ?> indexType, Exception exception) {
-    _logger.error("Failed to index value for column: {} with index: {}", columnName, indexType, exception);
-    if (_serverMetrics != null) {
-      String indexMetricName = indexType.getPrettyName().toUpperCase(Locale.US);
-      String metricKeyName = _realtimeTableName + "-" + indexMetricName + "-indexingError";
-      _serverMetrics.addMeteredTableValue(metricKeyName, ServerMeter.INDEXING_FAILURES, 1);
+  private void maybeIntercept(String column, IndexType<?, ?, ?> indexType, Object value, int docId) {
+    IndexWriteInterceptor interceptor = _indexWriteInterceptor;
+    if (interceptor != null) {
+      interceptor.beforeAdd(column, indexType, value, docId);
     }
   }
 
-  private void recordIndexingError(String columnName, String indexType) {
-    _logger.error("Failed to index value for column: {} with index: {}", columnName, indexType);
+  /// When [#_continueOnError] is false, rethrows so strict ingestion fails the index operation. When true,
+  /// records the error metric and returns so the caller can complete the row with defaults.
+  private void recordOrThrowIndexingError(String indexType, Exception exception) {
+    if (!_continueOnError) {
+      throw wrapIndexingException(indexType, exception);
+    }
+    recordIndexingError(null, indexType, exception);
+  }
+
+  /// Records an indexing error. When [#_continueOnError] is false the exception is stashed so
+  /// [#index] can publish the completed row and then rethrow.
+  private void recordOrDeferIndexingError(String column, IndexType<?, ?, ?> indexType, Exception exception) {
+    recordOrDeferIndexingError(column, indexType.getPrettyName().toUpperCase(Locale.US), exception);
+  }
+
+  private void recordOrDeferIndexingError(@Nullable String column, String indexType, Exception exception) {
+    recordIndexingError(column, indexType, exception);
+    if (!_continueOnError && _pendingRowIndexingException == null) {
+      _pendingRowIndexingException = exception;
+    }
+  }
+
+  private void throwPendingRowIndexingExceptionIfStrict() {
+    Exception pending = _pendingRowIndexingException;
+    _pendingRowIndexingException = null;
+    if (pending != null) {
+      throw wrapIndexingException("ROW", pending);
+    }
+  }
+
+  private void markUnrecoverable(RowWriteState state) {
+    _unrecoverableIndexingFailure = true;
+    if (state._firstError != null && state._repairError != null && state._firstError != state._repairError) {
+      state._firstError.addSuppressed(state._repairError);
+    }
+    if (_pendingRowIndexingException == null && state._firstError != null) {
+      _pendingRowIndexingException = state._firstError;
+    }
+  }
+
+  private static RuntimeException wrapIndexingException(String indexType, Exception exception) {
+    if (exception instanceof RuntimeException runtimeException) {
+      return runtimeException;
+    }
+    return new RuntimeException("Failed to index value with " + indexType, exception);
+  }
+
+  private void recordIndexingError(String column, String indexType) {
+    recordIndexingError(column, indexType, null);
+  }
+
+  private void recordIndexingError(@Nullable String column, String indexType, @Nullable Exception exception) {
+    if (column == null) {
+      _logger.error("Failed to index value with index: {}", indexType, exception);
+    } else {
+      _logger.error("Failed to index value for column: {} with index: {}", column, indexType, exception);
+    }
     if (_serverMetrics != null) {
       String metricKeyName = _realtimeTableName + "-" + indexType + "-indexingError";
       _serverMetrics.addMeteredTableValue(metricKeyName, ServerMeter.INDEXING_FAILURES, 1);
     }
   }
 
+  private void recordIncompleteRow() {
+    if (_serverMetrics != null) {
+      _serverMetrics.addMeteredTableValue(_realtimeTableName, ServerMeter.INCOMPLETE_REALTIME_ROWS_CONSUMED, 1);
+    }
+  }
+
+  /// Prepares every metric update, then commits them. A failure during prepare leaves prior metrics untouched. A
+  /// failure during commit restores already-written metrics; if restore also fails the segment is marked terminal.
+  /// The prepared writes are reused across rows, so the rollup itself allocates no bookkeeping per row.
   private void aggregateMetrics(GenericRow row, int docId) {
+    PreparedMetricWrite[] writes = _preparedMetricWrites;
+    int numPrepared = 0;
     for (MetricFieldSpec metricFieldSpec : _physicalMetricFieldSpecs) {
-      IndexContainer indexContainer = _indexContainerMap.get(metricFieldSpec.getName());
+      String column = metricFieldSpec.getName();
+      IndexContainer indexContainer = _indexContainerMap.get(column);
       ValueAggregator valueAggregator = indexContainer._valueAggregator;
       String sourceColumn = indexContainer._sourceColumn;
-      // NOTE: value can be null if the column is not specified in the schema.
       Object value = row.getValue(sourceColumn);
-      // Skip aggregation if the input value is null.
       if (value == null) {
-        // Handle COUNT(*)
         if (sourceColumn.equals(AggregationFunctionColumnPair.STAR)) {
           assert valueAggregator.getAggregationType() == AggregationFunctionType.COUNT;
           value = 1;
@@ -1135,77 +1680,165 @@ public class MutableSegmentImpl implements MutableSegment {
       }
       MutableForwardIndex forwardIndex =
           (MutableForwardIndex) indexContainer._mutableIndexes.get(StandardIndexes.forward());
-      DataType dataType = metricFieldSpec.getDataType();
+      prepareMetricWrite(writes[numPrepared], column, valueAggregator, forwardIndex, metricFieldSpec.getDataType(),
+          value, docId);
+      numPrepared++;
+    }
 
-      switch (valueAggregator.getAggregatedValueType()) {
-        case DOUBLE:
-          double oldDoubleValue;
-          double newDoubleValue;
-          switch (dataType) {
-            case INT:
-              oldDoubleValue = forwardIndex.getInt(docId);
-              newDoubleValue = (double) valueAggregator.applyRawValue(oldDoubleValue, value);
-              forwardIndex.setInt(docId, (int) newDoubleValue);
-              break;
-            case LONG:
-              oldDoubleValue = forwardIndex.getLong(docId);
-              newDoubleValue = (double) valueAggregator.applyRawValue(oldDoubleValue, value);
-              forwardIndex.setLong(docId, (long) newDoubleValue);
-              break;
-            case FLOAT:
-              oldDoubleValue = forwardIndex.getFloat(docId);
-              newDoubleValue = (double) valueAggregator.applyRawValue(oldDoubleValue, value);
-              forwardIndex.setFloat(docId, (float) newDoubleValue);
-              break;
-            case DOUBLE:
-              oldDoubleValue = forwardIndex.getDouble(docId);
-              newDoubleValue = (double) valueAggregator.applyRawValue(oldDoubleValue, value);
-              forwardIndex.setDouble(docId, newDoubleValue);
-              break;
-            default:
-              throw new UnsupportedOperationException(String.format("Aggregation type %s of %s not supported for %s",
-                  valueAggregator.getAggregatedValueType(), valueAggregator.getAggregationType(), dataType));
-          }
-          break;
-        case LONG:
-          long oldLongValue;
-          long newLongValue;
-          switch (dataType) {
-            case INT:
-              oldLongValue = forwardIndex.getInt(docId);
-              newLongValue = (long) valueAggregator.applyRawValue(oldLongValue, value);
-              forwardIndex.setInt(docId, (int) newLongValue);
-              break;
-            case LONG:
-              oldLongValue = forwardIndex.getLong(docId);
-              newLongValue = (long) valueAggregator.applyRawValue(oldLongValue, value);
-              forwardIndex.setLong(docId, newLongValue);
-              break;
-            case FLOAT:
-              oldLongValue = (long) forwardIndex.getFloat(docId);
-              newLongValue = (long) valueAggregator.applyRawValue(oldLongValue, value);
-              forwardIndex.setFloat(docId, (float) newLongValue);
-              break;
-            case DOUBLE:
-              oldLongValue = (long) forwardIndex.getDouble(docId);
-              newLongValue = (long) valueAggregator.applyRawValue(oldLongValue, value);
-              forwardIndex.setDouble(docId, (double) newLongValue);
-              break;
-            default:
-              throw new UnsupportedOperationException(String.format("Aggregation type %s of %s not supported for %s",
-                  valueAggregator.getAggregatedValueType(), valueAggregator.getAggregationType(), dataType));
-          }
-          break;
-        case BYTES:
-          Object oldValue = valueAggregator.deserializeAggregatedValue(forwardIndex.getBytes(docId));
-          Object newValue = valueAggregator.applyRawValue(oldValue, value);
-          forwardIndex.setBytes(docId, valueAggregator.serializeAggregatedValue(newValue));
-          break;
-        default:
-          throw new UnsupportedOperationException(
-              String.format("Aggregation type %s of %s not supported for %s", valueAggregator.getAggregatedValueType(),
-                  valueAggregator.getAggregationType(), dataType));
+    int numCommitted = 0;
+    try {
+      while (numCommitted < numPrepared) {
+        PreparedMetricWrite write = writes[numCommitted];
+        maybeInterceptMetricWrite(write, false, docId);
+        commitMetricWrite(write, docId);
+        numCommitted++;
       }
+    } catch (Exception e) {
+      Exception restoreError = null;
+      for (int i = numCommitted - 1; i >= 0; i--) {
+        PreparedMetricWrite write = writes[i];
+        try {
+          maybeInterceptMetricWrite(write, true, docId);
+          restoreMetricWrite(write, docId);
+        } catch (Exception restoreException) {
+          _unrecoverableIndexingFailure = true;
+          if (restoreError == null) {
+            restoreError = restoreException;
+          } else if (restoreError != restoreException) {
+            restoreError.addSuppressed(restoreException);
+          }
+        }
+      }
+      if (restoreError != null && restoreError != e) {
+        e.addSuppressed(restoreError);
+      }
+      throw wrapIndexingException("AGGREGATE_METRICS", e);
+    }
+  }
+
+  /// Boxes the metric value only when the test-only interceptor is installed.
+  private void maybeInterceptMetricWrite(PreparedMetricWrite write, boolean restore, int docId) {
+    IndexWriteInterceptor interceptor = _indexWriteInterceptor;
+    if (interceptor != null) {
+      interceptor.beforeAdd(write._column, StandardIndexes.forward(),
+          restore ? write.restoreInterceptValue() : write.interceptValue(), docId);
+    }
+  }
+
+  /// Computes the new value for one metric into `write` without writing it. The old value is kept exactly as read
+  /// from the forward index, so a restore is bit-exact; the new value is cast to the column's data type.
+  private static void prepareMetricWrite(PreparedMetricWrite write, String column, ValueAggregator valueAggregator,
+      MutableForwardIndex forwardIndex, DataType dataType, Object rawValue, int docId) {
+    write._column = column;
+    write._forwardIndex = forwardIndex;
+    switch (valueAggregator.getAggregatedValueType()) {
+      case DOUBLE:
+        switch (dataType) {
+          case INT: {
+            int oldValue = forwardIndex.getInt(docId);
+            double newValue = (double) valueAggregator.applyRawValue((double) oldValue, rawValue);
+            write.prepareInt(oldValue, (int) newValue);
+            break;
+          }
+          case LONG: {
+            long oldValue = forwardIndex.getLong(docId);
+            double newValue = (double) valueAggregator.applyRawValue((double) oldValue, rawValue);
+            write.prepareLong(oldValue, (long) newValue);
+            break;
+          }
+          case FLOAT: {
+            float oldValue = forwardIndex.getFloat(docId);
+            double newValue = (double) valueAggregator.applyRawValue((double) oldValue, rawValue);
+            write.prepareFloat(oldValue, (float) newValue);
+            break;
+          }
+          case DOUBLE: {
+            double oldValue = forwardIndex.getDouble(docId);
+            double newValue = (double) valueAggregator.applyRawValue(oldValue, rawValue);
+            write.prepareDouble(oldValue, newValue);
+            break;
+          }
+          default:
+            throw new UnsupportedOperationException(String.format("Aggregation type %s of %s not supported for %s",
+                valueAggregator.getAggregatedValueType(), valueAggregator.getAggregationType(), dataType));
+        }
+        break;
+      case LONG:
+        switch (dataType) {
+          case INT: {
+            int oldValue = forwardIndex.getInt(docId);
+            long newValue = (long) valueAggregator.applyRawValue((long) oldValue, rawValue);
+            write.prepareInt(oldValue, (int) newValue);
+            break;
+          }
+          case LONG: {
+            long oldValue = forwardIndex.getLong(docId);
+            long newValue = (long) valueAggregator.applyRawValue(oldValue, rawValue);
+            write.prepareLong(oldValue, newValue);
+            break;
+          }
+          case FLOAT: {
+            float oldValue = forwardIndex.getFloat(docId);
+            long newValue = (long) valueAggregator.applyRawValue((long) oldValue, rawValue);
+            write.prepareFloat(oldValue, (float) newValue);
+            break;
+          }
+          case DOUBLE: {
+            double oldValue = forwardIndex.getDouble(docId);
+            long newValue = (long) valueAggregator.applyRawValue((long) oldValue, rawValue);
+            write.prepareDouble(oldValue, (double) newValue);
+            break;
+          }
+          default:
+            throw new UnsupportedOperationException(String.format("Aggregation type %s of %s not supported for %s",
+                valueAggregator.getAggregatedValueType(), valueAggregator.getAggregationType(), dataType));
+        }
+        break;
+      case BYTES: {
+        // The mutable forward index returns a copy of the stored bytes (FixedByteSVMutableForwardIndex reads through
+        // FixedByteSingleValueMultiColReader.getBytes), so they stay valid as rollback bytes even though AVG and
+        // sketch aggregators mutate the deserialized value in place. This also requires deserializeAggregatedValue()
+        // not to keep a writable view of the array; the fixed-size aggregators allowed here all copy it.
+        byte[] oldBytes = forwardIndex.getBytes(docId);
+        Object newValue =
+            valueAggregator.applyRawValue(valueAggregator.deserializeAggregatedValue(oldBytes), rawValue);
+        write.prepareBytes(oldBytes, valueAggregator.serializeAggregatedValue(newValue));
+        break;
+      }
+      default:
+        throw new UnsupportedOperationException(
+            String.format("Aggregation type %s of %s not supported for %s", valueAggregator.getAggregatedValueType(),
+                valueAggregator.getAggregationType(), dataType));
+    }
+  }
+
+  private static void commitMetricWrite(PreparedMetricWrite write, int docId) {
+    writeMetricValue(write, docId, write._newBits, write._newBytes);
+  }
+
+  private static void restoreMetricWrite(PreparedMetricWrite write, int docId) {
+    writeMetricValue(write, docId, write._oldBits, write._oldBytes);
+  }
+
+  private static void writeMetricValue(PreparedMetricWrite write, int docId, long bits, @Nullable byte[] bytes) {
+    switch (write._kind) {
+      case INT:
+        write._forwardIndex.setInt(docId, (int) bits);
+        break;
+      case LONG:
+        write._forwardIndex.setLong(docId, bits);
+        break;
+      case FLOAT:
+        write._forwardIndex.setFloat(docId, Float.intBitsToFloat((int) bits));
+        break;
+      case DOUBLE:
+        write._forwardIndex.setDouble(docId, Double.longBitsToDouble(bits));
+        break;
+      case BYTES:
+        write._forwardIndex.setBytes(docId, bytes);
+        break;
+      default:
+        throw new UnsupportedOperationException("Unsupported metric write kind: " + write._kind);
     }
   }
 
@@ -1685,7 +2318,24 @@ public class MutableSegmentImpl implements MutableSegment {
   }
 
   public boolean canAddMore() {
-    return !_indexCapacityThresholdBreached;
+    return !_indexCapacityThresholdBreached && !_unrecoverableIndexingFailure;
+  }
+
+  /// Whether the most recent [#index] call completed a new row and its metadata or committed a metric rollup.
+  /// Read immediately after that call on the same thread under the segment's single-writer contract. Reset on every
+  /// call, including rejected writes. Terminal state is reported by [#hasUnrecoverableIndexingFailure].
+  public boolean wasLastIndexingOperationPublished() {
+    return _lastIndexingOperationPublished;
+  }
+
+  /// Whether a failed canonical write, metadata claim, or rollback made the segment unusable for further ingestion.
+  public boolean hasUnrecoverableIndexingFailure() {
+    return _unrecoverableIndexingFailure;
+  }
+
+  /// Row-count capacity plus [#canAddMore]. Consumers use this after a published-then-rethrown repair.
+  public boolean canTakeMoreRows() {
+    return _numDocsIndexed < _capacity && canAddMore();
   }
 
   /// Returns `true` when any column has re-use mutable text index enabled.
@@ -1749,6 +2399,134 @@ public class MutableSegmentImpl implements MutableSegment {
   private record MultiValueLimit(String column, int maxNumMultiValues) {
   }
 
+  /// Per-row publication tracker for issue #16316. Each [#index] call gets a new [#_rowId]; an [IndexContainer] stamps
+  /// its canonical forward write and each committed secondary write with it, so repair is idempotent without per-row
+  /// collections.
+  private static final class RowWriteState {
+    /// Identifies the row being indexed. Starts at 0 and is incremented before each row, so 0 never matches a row.
+    long _rowId;
+    boolean _incomplete;
+    boolean _repairFailed;
+    @Nullable
+    Exception _firstError;
+    @Nullable
+    Exception _repairError;
+
+    void markIncomplete() {
+      _incomplete = true;
+    }
+
+    void noteError(Exception exception) {
+      _incomplete = true;
+      if (_firstError == null) {
+        _firstError = exception;
+      }
+    }
+
+    void noteRepairFailure(Exception exception) {
+      _repairFailed = true;
+      if (_repairError == null) {
+        _repairError = exception;
+      } else if (_repairError != exception) {
+        _repairError.addSuppressed(exception);
+      }
+    }
+
+    void reset() {
+      _rowId++;
+      _incomplete = false;
+      _repairFailed = false;
+      _firstError = null;
+      _repairError = null;
+    }
+  }
+
+  /// Test-only hook invoked immediately before each mutable-index write, including fallback writes.
+  @FunctionalInterface
+  interface IndexWriteInterceptor {
+    void beforeAdd(String column, IndexType<?, ?, ?> indexType, Object value, int docId);
+  }
+
+  private enum MetricWriteKind {
+    INT,
+    LONG,
+    FLOAT,
+    DOUBLE,
+    BYTES
+  }
+
+  /// Prepared in-place metric update. All metrics of a row are prepared before any forward-index write. Instances are
+  /// reused across rows by [#aggregateMetrics] and are only accessed on the consuming thread. Numeric values are kept
+  /// as raw bits of the stored type, so a restore writes back exactly the value that was read.
+  private static final class PreparedMetricWrite {
+    String _column;
+    MutableForwardIndex _forwardIndex;
+    MetricWriteKind _kind;
+    /// INT and LONG keep the value itself; FLOAT and DOUBLE keep [Float#floatToRawIntBits] and
+    /// [Double#doubleToRawLongBits].
+    long _oldBits;
+    long _newBits;
+    @Nullable
+    byte[] _oldBytes;
+    @Nullable
+    byte[] _newBytes;
+
+    void prepareInt(int oldValue, int newValue) {
+      _kind = MetricWriteKind.INT;
+      _oldBits = oldValue;
+      _newBits = newValue;
+    }
+
+    void prepareLong(long oldValue, long newValue) {
+      _kind = MetricWriteKind.LONG;
+      _oldBits = oldValue;
+      _newBits = newValue;
+    }
+
+    void prepareFloat(float oldValue, float newValue) {
+      _kind = MetricWriteKind.FLOAT;
+      _oldBits = Float.floatToRawIntBits(oldValue);
+      _newBits = Float.floatToRawIntBits(newValue);
+    }
+
+    void prepareDouble(double oldValue, double newValue) {
+      _kind = MetricWriteKind.DOUBLE;
+      _oldBits = Double.doubleToRawLongBits(oldValue);
+      _newBits = Double.doubleToRawLongBits(newValue);
+    }
+
+    void prepareBytes(byte[] oldBytes, byte[] newBytes) {
+      _kind = MetricWriteKind.BYTES;
+      _oldBytes = oldBytes;
+      _newBytes = newBytes;
+    }
+
+    Object interceptValue() {
+      return boxedValue(_newBits, _newBytes);
+    }
+
+    Object restoreInterceptValue() {
+      return boxedValue(_oldBits, _oldBytes);
+    }
+
+    private Object boxedValue(long bits, @Nullable byte[] bytes) {
+      switch (_kind) {
+        case INT:
+          return (int) bits;
+        case LONG:
+          return bits;
+        case FLOAT:
+          return Float.intBitsToFloat((int) bits);
+        case DOUBLE:
+          return Double.longBitsToDouble(bits);
+        case BYTES:
+          return bytes;
+        default:
+          throw new UnsupportedOperationException("Unsupported metric write kind: " + _kind);
+      }
+    }
+  }
+
   private class IndexContainer implements Closeable {
     final FieldSpec _fieldSpec;
     final PartitionFunction _partitionFunction;
@@ -1759,6 +2537,15 @@ public class MutableSegmentImpl implements MutableSegment {
     final Map<IndexType, MutableIndex> _mutableIndexes;
     final String _sourceColumn;
     final ValueAggregator _valueAggregator;
+    /// Every mutable index except forward and open-struct, in `_mutableIndexes` iteration order. Secondary indexes
+    /// are fed the finalized forward value by [#writeSecondaryIndexes].
+    final IndexType<?, ?, ?>[] _secondaryIndexTypes;
+    final MutableIndex[] _secondaryIndexes;
+    /// Per secondary index, the [RowWriteState#_rowId] of the last row it committed. Consuming thread only.
+    final long[] _secondaryWrittenRowIds;
+    /// The [RowWriteState#_rowId] of the last row whose canonical forward value this column holds. Consuming thread
+    /// only.
+    long _forwardWrittenRowId;
 
     volatile Comparable _minValue;
     volatile Comparable _maxValue;
@@ -1787,6 +2574,28 @@ public class MutableSegmentImpl implements MutableSegment {
       _valuesInfo = valuesInfo;
       _sourceColumn = sourceColumn;
       _valueAggregator = valueAggregator;
+      // The index map is not modified after construction, so this order matches iterating it per row.
+      List<IndexType<?, ?, ?>> secondaryIndexTypes = new ArrayList<>();
+      List<MutableIndex> secondaryIndexes = new ArrayList<>();
+      for (Map.Entry<IndexType, MutableIndex> entry : mutableIndexes.entrySet()) {
+        IndexType<?, ?, ?> indexType = entry.getKey();
+        if (!indexType.equals(StandardIndexes.forward()) && !indexType.equals(StandardIndexes.openStruct())) {
+          secondaryIndexTypes.add(indexType);
+          secondaryIndexes.add(entry.getValue());
+        }
+      }
+      _secondaryIndexTypes = secondaryIndexTypes.toArray(new IndexType<?, ?, ?>[0]);
+      _secondaryIndexes = secondaryIndexes.toArray(new MutableIndex[0]);
+      _secondaryWrittenRowIds = new long[_secondaryIndexes.length];
+    }
+
+    /// Whether this column already holds its canonical forward value for the row being indexed.
+    boolean isForwardWritten(RowWriteState state) {
+      return _forwardWrittenRowId == state._rowId;
+    }
+
+    void markForwardWritten(RowWriteState state) {
+      _forwardWrittenRowId = state._rowId;
     }
 
     DataSource toDataSource() {
