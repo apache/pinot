@@ -23,6 +23,7 @@ import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.Constructor;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
@@ -57,6 +58,8 @@ import org.slf4j.LoggerFactory;
 /// as and when they are indexed by the consuming segment.
 public class RealtimeLuceneTextIndex implements MutableTextIndex {
   private static final org.slf4j.Logger LOGGER = LoggerFactory.getLogger(RealtimeLuceneTextIndex.class);
+  // The only field read from a hit's stored document
+  private static final Set<String> DOC_ID_FIELDS = Set.of(LuceneTextIndexCreator.PINOT_DOC_ID_STORED_FIELD_NAME);
   private static final RealtimeLuceneTextIndexSearcherPool SEARCHER_POOL =
       RealtimeLuceneTextIndexSearcherPool.getInstance();
   private final LuceneTextIndexCreator _indexCreator;
@@ -346,10 +349,11 @@ public class RealtimeLuceneTextIndex implements MutableTextIndex {
     IntIterator luceneDocIDIterator = luceneDocIds.getIntIterator();
     MutableRoaringBitmap actualDocIDs = new MutableRoaringBitmap();
     try {
+      // Load only the doc id field instead of every stored field
       StoredFields storedFields = indexSearcher.storedFields();
       while (luceneDocIDIterator.hasNext()) {
         int luceneDocId = luceneDocIDIterator.next();
-        Document document = storedFields.document(luceneDocId);
+        Document document = storedFields.document(luceneDocId, DOC_ID_FIELDS);
         int pinotDocId = Integer.parseInt(document.get(LuceneTextIndexCreator.PINOT_DOC_ID_STORED_FIELD_NAME));
         actualDocIDs.add(pinotDocId);
       }
