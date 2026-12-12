@@ -122,7 +122,6 @@ jobs:
         with:
           java-version: ${{ matrix.java }}
           distribution: ${{ matrix.distribution }}
-          cache: 'maven'
       # Step that does that actual cache save and restore
       - uses: actions/cache@v6
         env:
