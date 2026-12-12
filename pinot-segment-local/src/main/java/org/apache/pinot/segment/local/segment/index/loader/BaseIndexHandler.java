@@ -60,19 +60,29 @@ public abstract class BaseIndexHandler implements IndexHandler {
     SegmentMetadataImpl segmentMetadata = segmentDirectory.getSegmentMetadata();
     Preconditions.checkState(segmentMetadata.getTotalDocs() > 0, "Got empty segment: %s in index handler",
         segmentMetadata.getName());
-    if (fieldIndexConfigs.keySet().equals(segmentMetadata.getAllColumns())) {
-      _fieldIndexConfigs = fieldIndexConfigs;
-    } else {
-      _fieldIndexConfigs = new HashMap<>(fieldIndexConfigs);
-      for (String column : segmentMetadata.getAllColumns()) {
-        _fieldIndexConfigs.putIfAbsent(column, FieldIndexConfigs.EMPTY);
-      }
-    }
+    _fieldIndexConfigs = fillMissingSegmentColumns(fieldIndexConfigs, segmentMetadata);
     Preconditions.checkArgument(tableConfig != null, "Table config must be provided");
     _tableConfig = tableConfig;
     Preconditions.checkArgument(schema != null, "Schema must be provided");
     _schema = schema;
     _tmpForwardIndexColumns = new HashSet<>();
+  }
+
+  /// Returns `fieldIndexConfigs` itself when it has an entry for every column of the segment, otherwise a copy with
+  /// [FieldIndexConfigs#EMPTY] added for the missing columns (such as virtual columns); the input is never modified.
+  /// Callers that create several handlers for one segment should call this once and pass the result to each, so the
+  /// handlers share one map instead of each copying it.
+  static Map<String, FieldIndexConfigs> fillMissingSegmentColumns(Map<String, FieldIndexConfigs> fieldIndexConfigs,
+      SegmentMetadataImpl segmentMetadata) {
+    Set<String> allColumns = segmentMetadata.getAllColumns();
+    if (fieldIndexConfigs.keySet().containsAll(allColumns)) {
+      return fieldIndexConfigs;
+    }
+    Map<String, FieldIndexConfigs> result = new HashMap<>(fieldIndexConfigs);
+    for (String column : allColumns) {
+      result.putIfAbsent(column, FieldIndexConfigs.EMPTY);
+    }
+    return result;
   }
 
   @Override

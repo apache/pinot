@@ -24,6 +24,7 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.common.base.Preconditions;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -165,8 +166,33 @@ public class ForwardIndexConfig extends IndexConfig {
     }
   }
 
+  /// Default config per encoding type, indexed by ordinal. Rebuilt by [#getDefault] when a static default it captured
+  /// has changed since. Racy publication is safe because the config is immutable and its fields are final.
+  private static final ForwardIndexConfig[] DEFAULTS = new ForwardIndexConfig[EncodingType.values().length];
+
+  /// Returns the config used for a column that has no forward index config. The instance is shared, because this is
+  /// called for every column whenever index configs are resolved, such as on every reload check. Sharing is safe
+  /// because the config is immutable, including its [#getConfigs()] map.
+  ///
+  /// The same instance is returned until a static default the builder captures changes, so a different instance
+  /// tells callers that cache resolved configs that those defaults changed.
   public static ForwardIndexConfig getDefault(EncodingType encodingType) {
-    return new Builder(encodingType).build();
+    int ordinal = encodingType.ordinal();
+    ForwardIndexConfig config = DEFAULTS[ordinal];
+    if (config == null || !config.hasCurrentStaticDefaults()) {
+      config = new Builder(encodingType).build();
+      DEFAULTS[ordinal] = config;
+    }
+    return config;
+  }
+
+  /// Every static default the [Builder] captures must be checked here, or [#getDefault] keeps returning a stale config
+  /// after it changes. The compression type default is not captured: it is applied when an index is created.
+  private boolean hasCurrentStaticDefaults() {
+    return _rawIndexWriterVersion == _defaultRawIndexWriterVersion
+        && _targetMaxChunkSize.equals(_defaultTargetMaxChunkSize)
+        && _targetMaxChunkSizeBytes == _defaultTargetMaxChunkSizeBytes
+        && _targetDocsPerChunk == _defaultTargetDocsPerChunk;
   }
 
   public static ForwardIndexConfig getDisabled() {
@@ -222,15 +248,19 @@ public class ForwardIndexConfig extends IndexConfig {
     _deriveNumDocsPerChunk = Boolean.TRUE.equals(deriveNumDocsPerChunk);
     _rawIndexWriterVersion = rawIndexWriterVersion == null ? _defaultRawIndexWriterVersion : rawIndexWriterVersion;
     _targetMaxChunkSize = targetMaxChunkSize == null ? _defaultTargetMaxChunkSize : targetMaxChunkSize;
-    _targetMaxChunkSizeBytes =
-        targetMaxChunkSize == null ? _defaultTargetMaxChunkSizeBytes : (int) DataSizeUtils.toBytes(targetMaxChunkSize);
+    // Skip parsing the default size (the builder always passes one): the regex parse dominates construction cost
+    _targetMaxChunkSizeBytes = _targetMaxChunkSize.equals(_defaultTargetMaxChunkSize)
+        ? _defaultTargetMaxChunkSizeBytes
+        : (int) DataSizeUtils.toBytes(_targetMaxChunkSize);
     _targetDocsPerChunk = targetDocsPerChunk == null ? _defaultTargetDocsPerChunk : targetDocsPerChunk;
     Preconditions.checkArgument(
         maxNumMultiValues == null || (maxNumMultiValues > 0 && maxNumMultiValues <= MAX_SUPPORTED_NUM_MULTI_VALUES),
         "%s must be between 1 and %s, found: %s", MAX_NUM_MULTI_VALUES, MAX_SUPPORTED_NUM_MULTI_VALUES,
         maxNumMultiValues);
     _maxNumMultiValues = maxNumMultiValues;
-    _configs = configs != null ? configs : new HashMap<>();
+    // Read-only: the default config is shared JVM-wide by getDefault(), and Builder(other) passes this map on as is.
+    // A null value is allowed in JSON, so the copy is wrapped rather than built with Map.copyOf().
+    _configs = configs == null || configs.isEmpty() ? Map.of() : Collections.unmodifiableMap(new HashMap<>(configs));
     if (_compressionCodec != null) {
       _chunkCompressionType = toChunkCompressionType(_compressionCodec);
       _dictIdCompressionType =
