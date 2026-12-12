@@ -87,7 +87,7 @@ public class RowLevelSecurityFilterOperator extends BaseFilterOperator {
     // The cost of the RLS filter is not reported in the numEntriesScannedInFilter of the response: without an index
     // it is the number of documents of the segment, which shows the size of the table to the user. See
     // getRowFilterDocIds() for where it goes instead.
-    BlockDocIdSet rowFilterDocIdSet = BitmapDocIdSet.create(rowFilterDocIds, _numDocs);
+    BlockDocIdSet rowFilterDocIdSet = BitmapDocIdSet.create(rowFilterDocIds);
     if (_userFilterOperator.isResultMatchingAll()) {
       return rowFilterDocIdSet;
     }
@@ -119,15 +119,9 @@ public class RowLevelSecurityFilterOperator extends BaseFilterOperator {
           scanCost.addEntriesScannedInFilter(numEntriesScanned);
         }
       }
-      // A mutable index can hold documents added after the plan read the number of documents. The rest of the plan
-      // does not see them, so neither does the RLS filter.
       if (docIds == null) {
         Preconditions.checkState(_rowFilterOperator.isResultMatchingAll(), "Missing row filter bitmap");
         docIds = MutableRoaringBitmap.bitmapOfRange(0, _numDocs);
-      } else if (!docIds.isEmpty() && docIds.last() >= _numDocs) {
-        MutableRoaringBitmap bounded = docIds.toMutableRoaringBitmap();
-        bounded.remove(_numDocs, Integer.toUnsignedLong(docIds.last()) + 1);
-        docIds = bounded;
       }
       if (_validDocIds != null) {
         docIds = ImmutableRoaringBitmap.and(docIds, _validDocIds);

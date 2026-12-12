@@ -18,9 +18,11 @@
  */
 package org.apache.pinot.segment.local.realtime.impl.nullvalue;
 
+import org.apache.pinot.common.utils.RoaringBitmapUtils;
 import org.apache.pinot.segment.spi.index.mutable.ThreadSafeMutableRoaringBitmap;
 import org.apache.pinot.segment.spi.index.reader.NullValueVectorReader;
 import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
+import org.roaringbitmap.buffer.MutableRoaringBitmap;
 
 
 /// Mutable null value vector (for CONSUMING segment).
@@ -40,7 +42,9 @@ public class MutableNullValueVector implements NullValueVectorReader {
   }
 
   @Override
-  public ImmutableRoaringBitmap getNullBitmap() {
-    return _nullBitmap.getMutableRoaringBitmap();
+  public ImmutableRoaringBitmap getNullBitmap(int numDocs) {
+    MutableRoaringBitmap nullBitmap = _nullBitmap.getMutableRoaringBitmap();
+    RoaringBitmapUtils.truncate(nullBitmap, numDocs);
+    return nullBitmap;
   }
 }

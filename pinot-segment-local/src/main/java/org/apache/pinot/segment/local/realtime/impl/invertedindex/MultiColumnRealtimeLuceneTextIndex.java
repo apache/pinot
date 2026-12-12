@@ -22,6 +22,7 @@ import it.unimi.dsi.fastutil.booleans.BooleanList;
 import it.unimi.dsi.fastutil.ints.Int2FloatMap;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import java.io.File;
+import java.io.IOException;
 import java.lang.reflect.Constructor;
 import java.util.List;
 import java.util.Map;
@@ -38,6 +39,7 @@ import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.SearcherManager;
 import org.apache.pinot.common.utils.LLCSegmentName;
+import org.apache.pinot.common.utils.RoaringBitmapUtils;
 import org.apache.pinot.segment.local.segment.creator.impl.text.LuceneTextIndexCreator;
 import org.apache.pinot.segment.local.segment.creator.impl.text.MultiColumnLuceneTextIndexCreator;
 import org.apache.pinot.segment.local.segment.index.readers.text.LuceneDocScoreCollector;
@@ -148,12 +150,26 @@ public class MultiColumnRealtimeLuceneTextIndex implements MultiColumnTextIndexR
   }
 
   @Override
-  public MutableRoaringBitmap getDocIds(String searchQuery) {
+  public MutableRoaringBitmap getDocIds(String searchQuery, int numDocs) {
     throw new UnsupportedOperationException("Multi-column text index requires column name to query!");
   }
 
   @Override
-  public MutableRoaringBitmap getDocIds(String column, String searchQuery, @Nullable String optionsString) {
+  public MutableRoaringBitmap getDocIds(String column, String searchQuery, @Nullable String optionsString,
+      int numDocs) {
+    MutableRoaringBitmap docIds = searchDocIds(column, searchQuery, optionsString);
+    RoaringBitmapUtils.truncate(docIds, numDocs);
+    return docIds;
+  }
+
+  @Override
+  public MutableRoaringBitmap getDocIds(String column, String searchQuery, int numDocs) {
+    MutableRoaringBitmap docIds = getDocIdsWithoutOptions(column, searchQuery);
+    RoaringBitmapUtils.truncate(docIds, numDocs);
+    return docIds;
+  }
+
+  private MutableRoaringBitmap searchDocIds(String column, String searchQuery, @Nullable String optionsString) {
     if (optionsString != null && !optionsString.trim().isEmpty()) {
       LuceneTextIndexUtils.LuceneTextIndexOptions options = LuceneTextIndexUtils.createOptions(optionsString);
       Map<String, String> optionsMap = options.getOptions();
@@ -161,11 +177,6 @@ public class MultiColumnRealtimeLuceneTextIndex implements MultiColumnTextIndexR
         return getDocIdsWithOptions(column, searchQuery, options);
       }
     }
-    return getDocIdsWithoutOptions(column, searchQuery);
-  }
-
-  @Override
-  public MutableRoaringBitmap getDocIds(String column, String searchQuery) {
     return getDocIdsWithoutOptions(column, searchQuery);
   }
 
@@ -445,6 +456,24 @@ public class MultiColumnRealtimeLuceneTextIndex implements MultiColumnTextIndexR
 
   public SearcherManager getSearcherManager() {
     return _searcherManager;
+  }
+
+  @Override
+  public int getSearchableDocCount() {
+    IndexSearcher indexSearcher;
+    try {
+      indexSearcher = _searcherManager.acquire();
+    } catch (IOException e) {
+      throw new RuntimeException("Failed to get searchable document count for realtime text index for segment "
+          + _segmentName + " for columns " + _columns, e);
+    }
+    try {
+      // Each row adds one Lucene document in order, so the number of documents the searcher holds, deleted slots
+      // included, is the number of rows it searches
+      return indexSearcher.getIndexReader().maxDoc();
+    } finally {
+      releaseSearcher(indexSearcher);
+    }
   }
 
   public Object2IntOpenHashMap getMapping() {

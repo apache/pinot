@@ -265,18 +265,18 @@ public class LuceneTextIndexReader implements TextIndexReader {
 
   @Deprecated
   @Override
-  public MutableRoaringBitmap getDocIds(String searchQuery) {
-    return getDocIds(searchQuery, null);
+  public MutableRoaringBitmap getDocIds(String searchQuery, int numDocs) {
+    return getDocIds(searchQuery, null, numDocs);
   }
 
   @Override
-  public MutableRoaringBitmap getDocIds(String searchQuery, @Nullable String optionsString) {
-    return getDocIds(searchQuery, optionsString, null);
+  public MutableRoaringBitmap getDocIds(String searchQuery, @Nullable String optionsString, int numDocs) {
+    return getDocIds(searchQuery, optionsString, null, numDocs);
   }
 
   @Override
   public MutableRoaringBitmap getDocIds(String searchQuery, @Nullable String optionsString,
-      @Nullable QueryScopedCache queryScopedCache) {
+      @Nullable QueryScopedCache queryScopedCache, int numDocs) {
     requirePerRowIndex();
     return getMatchingIds(searchQuery, optionsString, queryScopedCache);
   }
@@ -410,13 +410,13 @@ public class LuceneTextIndexReader implements TextIndexReader {
   }
 
   @Override
-  public int getNumMatchingDocs(String searchQuery, @Nullable String optionsString) {
-    return getNumMatchingDocs(searchQuery, optionsString, null);
+  public int getNumMatchingDocs(String searchQuery, @Nullable String optionsString, int numDocs) {
+    return getNumMatchingDocs(searchQuery, optionsString, null, numDocs);
   }
 
   @Override
   public int getNumMatchingDocs(String searchQuery, @Nullable String optionsString,
-      @Nullable QueryScopedCache queryScopedCache) {
+      @Nullable QueryScopedCache queryScopedCache, int numDocs) {
     requirePerRowIndex();
     try {
       validateDocCount();
@@ -443,7 +443,7 @@ public class LuceneTextIndexReader implements TextIndexReader {
   /// Parses a search string into a Lucene query, honouring the options string when one is given, and
   /// reusing the query already parsed for this request when a cache is given.
   ///
-  /// Both [#getDocIds(String, String)] and [#getNumMatchingDocs] go through this method, so a `count(*)` and
+  /// Both [#getDocIds(String, String, int)] and [#getNumMatchingDocs] go through this method, so a `count(*)` and
   /// the filter it counts cannot interpret the same query differently. Keep it that way: any new entry point
   /// that parses a search string itself reintroduces that divergence.
   ///

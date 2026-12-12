@@ -37,12 +37,12 @@ public class RealtimeInvertedIndexReaderTest {
 
     // Add dictionary id 0, document id 0 to the inverted index (single-value dictionary id not added yet)
     // Before adding
-    MutableRoaringBitmap docIds = realtimeInvertedIndexReader.getDocIds(0);
+    MutableRoaringBitmap docIds = realtimeInvertedIndexReader.getDocIds(0, 3);
     assertNotNull(docIds);
     assertTrue(docIds.isEmpty());
     // After adding
     realtimeInvertedIndexReader.add(0, 0);
-    docIds = realtimeInvertedIndexReader.getDocIds(0);
+    docIds = realtimeInvertedIndexReader.getDocIds(0, 3);
     assertNotNull(docIds);
     assertFalse(docIds.isEmpty());
     assertTrue(docIds.contains(0));
@@ -50,12 +50,12 @@ public class RealtimeInvertedIndexReaderTest {
 
     // Add dictionary id 0, document id 1 to the inverted index (single-value dictionary id already added)
     // Before adding
-    docIds = realtimeInvertedIndexReader.getDocIds(1);
+    docIds = realtimeInvertedIndexReader.getDocIds(1, 3);
     assertNotNull(docIds);
     assertTrue(docIds.isEmpty());
     realtimeInvertedIndexReader.add(0, 1);
     // After adding
-    docIds = realtimeInvertedIndexReader.getDocIds(0);
+    docIds = realtimeInvertedIndexReader.getDocIds(0, 3);
     assertNotNull(docIds);
     assertFalse(docIds.isEmpty());
     assertTrue(docIds.contains(0));
@@ -63,44 +63,44 @@ public class RealtimeInvertedIndexReaderTest {
 
     // Add dictionary id 1 and 2, document id 2 to the inverted index (multi-value dictionary ids not added yet)
     // Before adding dictionary id 1
-    docIds = realtimeInvertedIndexReader.getDocIds(1);
+    docIds = realtimeInvertedIndexReader.getDocIds(1, 3);
     assertNotNull(docIds);
     assertTrue(docIds.isEmpty());
-    docIds = realtimeInvertedIndexReader.getDocIds(2);
+    docIds = realtimeInvertedIndexReader.getDocIds(2, 3);
     assertNotNull(docIds);
     assertTrue(docIds.isEmpty());
     // After adding dictionary id 1 but before adding dictionary id 2
     realtimeInvertedIndexReader.add(1, 2);
-    docIds = realtimeInvertedIndexReader.getDocIds(0);
+    docIds = realtimeInvertedIndexReader.getDocIds(0, 3);
     assertNotNull(docIds);
     assertFalse(docIds.isEmpty());
     assertTrue(docIds.contains(0));
     assertTrue(docIds.contains(1));
     assertFalse(docIds.contains(2));
-    docIds = realtimeInvertedIndexReader.getDocIds(1);
+    docIds = realtimeInvertedIndexReader.getDocIds(1, 3);
     assertNotNull(docIds);
     assertFalse(docIds.isEmpty());
     assertFalse(docIds.contains(0));
     assertFalse(docIds.contains(1));
     assertTrue(docIds.contains(2));
-    docIds = realtimeInvertedIndexReader.getDocIds(2);
+    docIds = realtimeInvertedIndexReader.getDocIds(2, 3);
     assertNotNull(docIds);
     assertTrue(docIds.isEmpty());
     // After adding dictionary id 2
     realtimeInvertedIndexReader.add(2, 2);
-    docIds = realtimeInvertedIndexReader.getDocIds(0);
+    docIds = realtimeInvertedIndexReader.getDocIds(0, 3);
     assertNotNull(docIds);
     assertFalse(docIds.isEmpty());
     assertTrue(docIds.contains(0));
     assertTrue(docIds.contains(1));
     assertFalse(docIds.contains(2));
-    docIds = realtimeInvertedIndexReader.getDocIds(1);
+    docIds = realtimeInvertedIndexReader.getDocIds(1, 3);
     assertNotNull(docIds);
     assertFalse(docIds.isEmpty());
     assertFalse(docIds.contains(0));
     assertFalse(docIds.contains(1));
     assertTrue(docIds.contains(2));
-    docIds = realtimeInvertedIndexReader.getDocIds(2);
+    docIds = realtimeInvertedIndexReader.getDocIds(2, 3);
     assertFalse(docIds.isEmpty());
     assertFalse(docIds.contains(0));
     assertFalse(docIds.contains(1));
@@ -116,8 +116,8 @@ public class RealtimeInvertedIndexReaderTest {
 
     realtimeInvertedIndex.close();
 
-    assertTrue(realtimeInvertedIndex.getDocIds(0).isEmpty());
-    assertTrue(realtimeInvertedIndex.getDocIds(1).isEmpty());
+    assertTrue(realtimeInvertedIndex.getDocIds(0, 2).isEmpty());
+    assertTrue(realtimeInvertedIndex.getDocIds(1, 2).isEmpty());
 
     Field bitmapsField = RealtimeInvertedIndex.class.getDeclaredField("_bitmaps");
     bitmapsField.setAccessible(true);
@@ -131,15 +131,27 @@ public class RealtimeInvertedIndexReaderTest {
     realtimeInvertedIndex.reserveNextDictId();
 
     // Reserved dictId 0 has an empty bitmap until a doc is added to it.
-    MutableRoaringBitmap docIds = realtimeInvertedIndex.getDocIds(0);
+    MutableRoaringBitmap docIds = realtimeInvertedIndex.getDocIds(0, 2);
     assertNotNull(docIds);
     assertTrue(docIds.isEmpty());
 
     // Subsequent adds stay aligned: dictId 0 gets doc 0, dictId 1 is a fresh bitmap.
     realtimeInvertedIndex.add(0, 0);
     realtimeInvertedIndex.add(1, 1);
-    assertTrue(realtimeInvertedIndex.getDocIds(0).contains(0));
-    assertTrue(realtimeInvertedIndex.getDocIds(1).contains(1));
+    assertTrue(realtimeInvertedIndex.getDocIds(0, 2).contains(0));
+    assertTrue(realtimeInvertedIndex.getDocIds(1, 2).contains(1));
+  }
+
+  @Test
+  public void testDocsPastNumDocsAreLeftOut() {
+    RealtimeInvertedIndex realtimeInvertedIndex = new RealtimeInvertedIndex();
+    realtimeInvertedIndex.add(0, 0);
+    realtimeInvertedIndex.add(0, 2);
+    realtimeInvertedIndex.add(0, 65536);
+    assertEquals(realtimeInvertedIndex.getDocIds(0, 65537).toArray(), new int[]{0, 2, 65536});
+    assertEquals(realtimeInvertedIndex.getDocIds(0, 3).toArray(), new int[]{0, 2});
+    assertEquals(realtimeInvertedIndex.getDocIds(0, 2).toArray(), new int[]{0});
+    assertTrue(realtimeInvertedIndex.getDocIds(0, 0).isEmpty());
   }
 
   @Test(expectedExceptions = IllegalStateException.class)

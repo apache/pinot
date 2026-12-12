@@ -27,6 +27,7 @@ import org.apache.pinot.spi.data.DimensionFieldSpec;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
+import org.roaringbitmap.buffer.MutableRoaringBitmap;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.*;
@@ -35,6 +36,7 @@ import static org.testng.Assert.*;
 /// Covers [NullDataSource], the data source for a column holding no value in any document. Asserts it is built
 /// like a default column — a single-entry dictionary over the field's default null value, constant sorted or
 /// multi-value readers, and metadata with cardinality one — and that every document is additionally marked null.
+/// Its readers leave out the documents past the number of documents the caller counts.
 public class NullDataSourceTest {
   private static final int NUM_DOCS = 100;
 
@@ -64,8 +66,8 @@ public class NullDataSourceTest {
     assertEquals(forwardIndex.getDictId(NUM_DOCS - 1, null), 0);
 
     SortedIndexReader<?> sortedIndex = (SortedIndexReader<?>) dataSource.getInvertedIndex();
-    assertEquals(sortedIndex.getDocIds(0).getLeft(), 0);
-    assertEquals(sortedIndex.getDocIds(0).getRight(), NUM_DOCS - 1);
+    assertEquals(sortedIndex.getDocIds(0, NUM_DOCS).getLeft(), 0);
+    assertEquals(sortedIndex.getDocIds(0, NUM_DOCS).getRight(), NUM_DOCS - 1);
 
     assertNull(dataSource.getRangeIndex());
     assertNull(dataSource.getJsonIndex());
@@ -82,10 +84,10 @@ public class NullDataSourceTest {
     for (int i = 0; i < 50; i++) {
       assertTrue(nullValueVector.isNull(i));
     }
-    assertEquals(nullValueVector.getNullBitmap().getCardinality(), 50);
+    assertEquals(nullValueVector.getNullBitmap(50).getCardinality(), 50);
 
     dataSource = new NullDataSource(new DimensionFieldSpec("k", DataType.INT, true), 0);
-    assertEquals(dataSource.getNullValueVector().getNullBitmap().getCardinality(), 0);
+    assertEquals(dataSource.getNullValueVector().getNullBitmap(0).getCardinality(), 0);
   }
 
   @Test
@@ -125,8 +127,26 @@ public class NullDataSourceTest {
     assertFalse(forwardIndex.isSingleValue());
     assertEquals(forwardIndex.getNumValuesMV(0, null), 1);
     assertEquals(forwardIndex.getDictIdMV(0, null), new int[]{0});
-    ImmutableRoaringBitmap docIds = (ImmutableRoaringBitmap) dataSource.getInvertedIndex().getDocIds(0);
+    ImmutableRoaringBitmap docIds = (ImmutableRoaringBitmap) dataSource.getInvertedIndex().getDocIds(0, NUM_DOCS);
     assertEquals(docIds.getCardinality(), NUM_DOCS);
+  }
+
+  /// A consuming segment builds the data source over the documents it holds when the column is looked up, which can
+  /// be more than the query counts.
+  @Test
+  public void testDocsPastNumDocsAreLeftOut() {
+    int numDocs = NUM_DOCS / 2;
+    MutableRoaringBitmap expectedDocIds = MutableRoaringBitmap.bitmapOfRange(0, numDocs);
+
+    NullDataSource dataSource = new NullDataSource(new DimensionFieldSpec("k", DataType.INT, true), NUM_DOCS);
+    SortedIndexReader<?> sortedIndex = (SortedIndexReader<?>) dataSource.getInvertedIndex();
+    assertEquals(sortedIndex.getDocIds(0, numDocs).getLeft(), 0);
+    assertEquals(sortedIndex.getDocIds(0, numDocs).getRight(), numDocs - 1);
+    assertEquals(dataSource.getNullValueVector().getNullBitmap(numDocs), expectedDocIds);
+
+    dataSource = new NullDataSource(new DimensionFieldSpec("k", DataType.INT, false), NUM_DOCS);
+    assertEquals(dataSource.getInvertedIndex().getDocIds(0, numDocs), expectedDocIds);
+    assertEquals(dataSource.getNullValueVector().getNullBitmap(numDocs), expectedDocIds);
   }
 
   private static Object dictionaryValue(DataType dataType) {

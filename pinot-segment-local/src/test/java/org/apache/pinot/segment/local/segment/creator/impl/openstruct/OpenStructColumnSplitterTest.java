@@ -588,14 +588,14 @@ public class OpenStructColumnSplitterTest {
       ImmutableJsonIndexReader reader = new ImmutableJsonIndexReader(buffer, 3);
 
       MutableRoaringBitmap us = reader.getMatchingDocIds(FilterContext.forPredicate(
-          new EqPredicate(ExpressionContext.forIdentifier("region"), "us")));
+          new EqPredicate(ExpressionContext.forIdentifier("region"), "us")), 3);
       assertEquals(us.getCardinality(), 1);
       assertTrue(us.contains(0));
       assertFalse(us.contains(1));
       assertFalse(us.contains(2));
 
       MutableRoaringBitmap eu = reader.getMatchingDocIds(FilterContext.forPredicate(
-          new EqPredicate(ExpressionContext.forIdentifier("region"), "eu")));
+          new EqPredicate(ExpressionContext.forIdentifier("region"), "eu")), 3);
       assertEquals(eu.getCardinality(), 1);
       assertTrue(eu.contains(2));
       assertFalse(eu.contains(0));

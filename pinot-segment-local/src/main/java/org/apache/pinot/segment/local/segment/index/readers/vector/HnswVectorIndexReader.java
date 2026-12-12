@@ -203,7 +203,7 @@ public class HnswVectorIndexReader implements FilterAwareVectorIndexReader, EfSe
   }
 
   @Override
-  public MutableRoaringBitmap getDocIds(float[] searchQuery, int topK) {
+  public MutableRoaringBitmap getDocIds(float[] searchQuery, int topK, int numDocs) {
     try {
       return translateTopDocs(search(searchQuery, topK, null));
     } catch (RuntimeException e) {
@@ -281,7 +281,7 @@ public class HnswVectorIndexReader implements FilterAwareVectorIndexReader, EfSe
 
   @Nullable
   @Override
-  public Int2FloatMap getCosineDistances(float[] vector, int topK) {
+  public Int2FloatMap getCosineDistances(float[] vector, int topK, int numDocs) {
     if (!_isCosineIndex) {
       return null;
     }

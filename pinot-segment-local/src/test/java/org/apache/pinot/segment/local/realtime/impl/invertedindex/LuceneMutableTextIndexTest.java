@@ -71,6 +71,7 @@ public class LuceneMutableTextIndexTest {
   private static final RealtimeLuceneTextIndexSearcherPool SEARCHER_POOL =
       RealtimeLuceneTextIndexSearcherPool.init(1);
   private RealtimeLuceneTextIndex _realtimeLuceneTextIndex;
+  private int _numDocs;
   private QueryThreadContext _queryThreadContext;
 
   public LuceneMutableTextIndexTest() {
@@ -102,9 +103,9 @@ public class LuceneMutableTextIndexTest {
   public void testDefaultAnalyzerAndDefaultQueryParser() {
     // Test queries with standard analyzer with default configurations used by Pinot
     configureIndex(null, null, null, null);
-    assertEquals(_realtimeLuceneTextIndex.getDocIds("stream"), ImmutableRoaringBitmap.bitmapOf(0));
-    assertEquals(_realtimeLuceneTextIndex.getDocIds("/.*house.*/"), ImmutableRoaringBitmap.bitmapOf(1));
-    assertEquals(_realtimeLuceneTextIndex.getDocIds("invalid"), ImmutableRoaringBitmap.bitmapOf());
+    assertEquals(_realtimeLuceneTextIndex.getDocIds("stream", _numDocs), ImmutableRoaringBitmap.bitmapOf(0));
+    assertEquals(_realtimeLuceneTextIndex.getDocIds("/.*house.*/", _numDocs), ImmutableRoaringBitmap.bitmapOf(1));
+    assertEquals(_realtimeLuceneTextIndex.getDocIds("invalid", _numDocs), ImmutableRoaringBitmap.bitmapOf());
   }
 
   @Test
@@ -112,9 +113,9 @@ public class LuceneMutableTextIndexTest {
     // Test query with CustomKeywordAnalyzer without any args
     configureIndex(CUSTOM_ANALYZER_FQCN, null, null, null);
     assertEquals(_realtimeLuceneTextIndex.getDocIds(
-            "/.*processing for data ware.*/"), ImmutableRoaringBitmap.bitmapOf(1));
+            "/.*processing for data ware.*/", _numDocs), ImmutableRoaringBitmap.bitmapOf(1));
     assertEquals(_realtimeLuceneTextIndex.getDocIds(
-            "columnar processing for data warehouses"), ImmutableRoaringBitmap.bitmapOf(1));
+            "columnar processing for data warehouses", _numDocs), ImmutableRoaringBitmap.bitmapOf(1));
   }
 
   @Test
@@ -122,9 +123,9 @@ public class LuceneMutableTextIndexTest {
     // Test queries with CustomKeywordAnalyzer without any args and CustomQueryParser
     configureIndex(CUSTOM_ANALYZER_FQCN, null, null, CUSTOM_QUERY_PARSER_FQCN);
     assertEquals(_realtimeLuceneTextIndex.getDocIds(
-            "/.*processing for data ware.*/"), ImmutableRoaringBitmap.bitmapOf(1));
+            "/.*processing for data ware.*/", _numDocs), ImmutableRoaringBitmap.bitmapOf(1));
     assertEquals(_realtimeLuceneTextIndex.getDocIds(
-            "columnar processing for data warehouses"), ImmutableRoaringBitmap.bitmapOf(1));
+            "columnar processing for data warehouses", _numDocs), ImmutableRoaringBitmap.bitmapOf(1));
   }
 
   @Test
@@ -133,9 +134,9 @@ public class LuceneMutableTextIndexTest {
     configureIndex(CUSTOM_ANALYZER_FQCN,
             "a,b", "java.lang.String, java.lang.String", CUSTOM_QUERY_PARSER_FQCN);
     assertEquals(_realtimeLuceneTextIndex.getDocIds(
-            "/.*processing for data ware.*/"), ImmutableRoaringBitmap.bitmapOf(1));
+            "/.*processing for data ware.*/", _numDocs), ImmutableRoaringBitmap.bitmapOf(1));
     assertEquals(_realtimeLuceneTextIndex.getDocIds(
-            "columnar processing for data warehouses"), ImmutableRoaringBitmap.bitmapOf(1));
+            "columnar processing for data warehouses", _numDocs), ImmutableRoaringBitmap.bitmapOf(1));
   }
 
   @Test
@@ -144,9 +145,9 @@ public class LuceneMutableTextIndexTest {
     configureIndex(CUSTOM_ANALYZER_FQCN,
             "a,123", "java.lang.String,java.lang.Integer", CUSTOM_QUERY_PARSER_FQCN);
     assertEquals(_realtimeLuceneTextIndex.getDocIds(
-            "/.*processing for data ware.*/"), ImmutableRoaringBitmap.bitmapOf(1));
+            "/.*processing for data ware.*/", _numDocs), ImmutableRoaringBitmap.bitmapOf(1));
     assertEquals(_realtimeLuceneTextIndex.getDocIds(
-            "columnar processing for data warehouses"), ImmutableRoaringBitmap.bitmapOf(1));
+            "columnar processing for data warehouses", _numDocs), ImmutableRoaringBitmap.bitmapOf(1));
   }
 
   @Test
@@ -155,9 +156,9 @@ public class LuceneMutableTextIndexTest {
     configureIndex(CUSTOM_ANALYZER_FQCN,
             "123", "java.lang.Integer.TYPE", CUSTOM_QUERY_PARSER_FQCN);
     assertEquals(_realtimeLuceneTextIndex.getDocIds(
-            "/.*processing for data ware.*/"), ImmutableRoaringBitmap.bitmapOf(1));
+            "/.*processing for data ware.*/", _numDocs), ImmutableRoaringBitmap.bitmapOf(1));
     assertEquals(_realtimeLuceneTextIndex.getDocIds(
-            "columnar processing for data warehouses"), ImmutableRoaringBitmap.bitmapOf(1));
+            "columnar processing for data warehouses", _numDocs), ImmutableRoaringBitmap.bitmapOf(1));
   }
 
   private static class CustomQueryParser extends QueryParser {
@@ -234,6 +235,7 @@ public class LuceneMutableTextIndexTest {
         _realtimeLuceneTextIndex.add(row);
       }
     }
+    _numDocs = documents.length + 1000 * repeatedDocuments.length;
 
     // ensure searches work after .commit() is called
     _realtimeLuceneTextIndex.commit();
@@ -253,7 +255,7 @@ public class LuceneMutableTextIndexTest {
   private void awaitIndexRefreshed(String sentinelQuery, ImmutableRoaringBitmap expected) {
     long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
     while (true) {
-      if (expected.equals(_realtimeLuceneTextIndex.getDocIds(sentinelQuery))) {
+      if (expected.equals(_realtimeLuceneTextIndex.getDocIds(sentinelQuery, _numDocs))) {
         return;
       }
       if (System.nanoTime() >= deadlineNanos) {
@@ -452,12 +454,32 @@ public class LuceneMutableTextIndexTest {
       });
       index.getSearcherManager().maybeRefreshBlocking();
 
-      assertEquals(index.getDocIds("baz"), ImmutableRoaringBitmap.bitmapOf(2));
+      assertEquals(index.getDocIds("baz", 3), ImmutableRoaringBitmap.bitmapOf(2));
       assertEquals(index.getSearchableDocCount(), 3);
 
       // A refresh with no further writes must retain the full searchable document count.
       index.getSearcherManager().maybeRefreshBlocking();
       assertEquals(index.getSearchableDocCount(), 3);
+    } finally {
+      index.close();
+    }
+  }
+
+  @Test
+  public void testDocsPastNumDocsAreLeftOut()
+      throws IOException {
+    TextIndexConfig config = new TextIndexConfigBuilder().withUseANDForMultiTermQueries(false).build();
+    RealtimeLuceneTextIndex index = new RealtimeLuceneTextIndex(TEXT_COLUMN_NAME, INDEX_DIR,
+        "table__0__" + SEGMENT_NAME_SUFFIX_COUNTER.getAndIncrement() + "__20240601T1818Z", config);
+    try {
+      index.add("hello world");
+      index.add("foo bar");
+      index.add("hello again");
+      index.getSearcherManager().maybeRefreshBlocking();
+
+      assertEquals(index.getDocIds("hello", 3), ImmutableRoaringBitmap.bitmapOf(0, 2));
+      assertEquals(index.getDocIds("hello", 2), ImmutableRoaringBitmap.bitmapOf(0));
+      assertEquals(index.getDocIds("hello", null, 2), ImmutableRoaringBitmap.bitmapOf(0));
     } finally {
       index.close();
     }
@@ -474,9 +496,9 @@ public class LuceneMutableTextIndexTest {
       }
     }, 10000,
         "Background pool did not refresh the searcher manager in time");
-    assertEquals(_realtimeLuceneTextIndex.getDocIds("stream"), ImmutableRoaringBitmap.bitmapOf(0));
-    assertEquals(_realtimeLuceneTextIndex.getDocIds("/.*house.*/"), ImmutableRoaringBitmap.bitmapOf(1));
-    assertEquals(_realtimeLuceneTextIndex.getDocIds("invalid"), ImmutableRoaringBitmap.bitmapOf());
+    assertEquals(_realtimeLuceneTextIndex.getDocIds("stream", _numDocs), ImmutableRoaringBitmap.bitmapOf(0));
+    assertEquals(_realtimeLuceneTextIndex.getDocIds("/.*house.*/", _numDocs), ImmutableRoaringBitmap.bitmapOf(1));
+    assertEquals(_realtimeLuceneTextIndex.getDocIds("invalid", _numDocs), ImmutableRoaringBitmap.bitmapOf());
   }
 
   @Test
@@ -502,7 +524,7 @@ public class LuceneMutableTextIndexTest {
       Future<MutableRoaringBitmap> result = executor.submit(() -> {
         queryTaskStarted.countDown();
         awaitUninterruptibly(runQuery);
-        return _realtimeLuceneTextIndex.getDocIds("/.*read.*/");
+        return _realtimeLuceneTextIndex.getDocIds("/.*read.*/", _numDocs);
       });
       assertTrue(queryTaskStarted.await(10, TimeUnit.SECONDS), "Timed out waiting for query task to start");
 

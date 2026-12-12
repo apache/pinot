@@ -169,11 +169,9 @@ public class AndFilterOperator extends BaseFilterOperator {
 
   @Override
   public boolean mayHaveNulls() {
-    if (_nullHandlingEnabled) {
-      for (BaseFilterOperator filterOperator : _filterOperators) {
-        if (filterOperator.mayHaveNulls()) {
-          return true;
-        }
+    for (BaseFilterOperator filterOperator : _filterOperators) {
+      if (filterOperator.mayHaveNulls()) {
+        return true;
       }
     }
     return false;

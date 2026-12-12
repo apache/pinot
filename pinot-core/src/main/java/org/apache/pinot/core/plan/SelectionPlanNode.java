@@ -28,6 +28,7 @@ import org.apache.pinot.core.operator.BaseProjectOperator;
 import org.apache.pinot.core.operator.DocIdOrderedOperator;
 import org.apache.pinot.core.operator.DocIdSetOperator;
 import org.apache.pinot.core.operator.blocks.results.SelectionResultsBlock;
+import org.apache.pinot.core.operator.filter.FilterOperatorUtils;
 import org.apache.pinot.core.operator.query.EmptySelectionOperator;
 import org.apache.pinot.core.operator.query.SelectionOnlyOperator;
 import org.apache.pinot.core.operator.query.SelectionOrderByOperator;
@@ -40,7 +41,6 @@ import org.apache.pinot.segment.spi.ColumnMetadata;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.SegmentContext;
 import org.apache.pinot.segment.spi.datasource.DataSource;
-import org.apache.pinot.segment.spi.index.reader.NullValueVectorReader;
 
 
 /// The `SelectionPlanNode` class provides the execution plan for selection query on a single segment.
@@ -218,11 +218,8 @@ public class SelectionPlanNode implements PlanNode {
   public static boolean isColumnSorted(IndexSegment segment, QueryContext queryContext, String column) {
     DataSource dataSource = segment.getDataSource(column, queryContext.getSchema());
     // If there are null values, we cannot trust DataSourceMetadata.isSorted
-    if (queryContext.isNullHandlingEnabled()) {
-      NullValueVectorReader nullValueVector = dataSource.getNullValueVector();
-      if (nullValueVector != null && !nullValueVector.getNullBitmap().isEmpty()) {
-        return false;
-      }
+    if (queryContext.isNullHandlingEnabled() && FilterOperatorUtils.hasNulls(dataSource)) {
+      return false;
     }
     return isColumnPhysicallySorted(segment, queryContext, column);
   }

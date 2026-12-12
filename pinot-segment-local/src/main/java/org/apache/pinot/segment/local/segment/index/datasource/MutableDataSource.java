@@ -29,8 +29,10 @@ import org.apache.pinot.segment.spi.index.column.ColumnIndexContainer;
 import org.apache.pinot.segment.spi.index.mutable.MutableDictionary;
 import org.apache.pinot.segment.spi.index.mutable.MutableIndex;
 import org.apache.pinot.segment.spi.index.reader.MultiColumnTextIndexReader;
+import org.apache.pinot.segment.spi.index.reader.NullValueVectorReader;
 import org.apache.pinot.segment.spi.partition.PartitionFunction;
 import org.apache.pinot.spi.data.FieldSpec;
+import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 
 
 /// The `MutableDataSource` class is the data source for a column in the mutable segment.
@@ -47,7 +49,8 @@ public class MutableDataSource extends BaseDataSource {
         new ColumnIndexContainer.FromMap.Builder()
             .withAll(mutableIndexes)
             .with(StandardIndexes.dictionary(), dictionary)
-            .with(StandardIndexes.nullValueVector(), nullValueVector)
+            .with(StandardIndexes.nullValueVector(),
+                nullValueVector != null ? new CachingNullValueVectorReader(nullValueVector) : null)
             .with(multiColTextIndexReader)
             .build());
   }
@@ -141,6 +144,36 @@ public class MutableDataSource extends BaseDataSource {
     @Override
     public int getMaxRowLengthInBytes() {
       return _maxRowLengthInBytes;
+    }
+  }
+
+  /// Reads the null value vector of a consuming segment, copying its null bitmap once for each number of documents
+  /// asked for in a row, instead of on every read: the readers of a data source keep asking for the same number of
+  /// documents. The returned bitmap is shared by them.
+  private static class CachingNullValueVectorReader implements NullValueVectorReader {
+    private final MutableNullValueVector _nullValueVector;
+    private volatile NullBitmap _nullBitmap;
+
+    CachingNullValueVectorReader(MutableNullValueVector nullValueVector) {
+      _nullValueVector = nullValueVector;
+    }
+
+    @Override
+    public boolean isNull(int docId) {
+      return _nullValueVector.isNull(docId);
+    }
+
+    @Override
+    public ImmutableRoaringBitmap getNullBitmap(int numDocs) {
+      NullBitmap nullBitmap = _nullBitmap;
+      if (nullBitmap == null || nullBitmap.numDocs() != numDocs) {
+        nullBitmap = new NullBitmap(numDocs, _nullValueVector.getNullBitmap(numDocs));
+        _nullBitmap = nullBitmap;
+      }
+      return nullBitmap.bitmap();
+    }
+
+    private record NullBitmap(int numDocs, ImmutableRoaringBitmap bitmap) {
     }
   }
 }

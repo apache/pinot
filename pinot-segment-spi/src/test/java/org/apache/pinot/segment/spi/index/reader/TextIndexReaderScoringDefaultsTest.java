@@ -87,7 +87,7 @@ public class TextIndexReaderScoringDefaultsTest {
     }
 
     @Override
-    public MutableRoaringBitmap getDocIds(String searchQuery) {
+    public MutableRoaringBitmap getDocIds(String searchQuery, int numDocs) {
       return new MutableRoaringBitmap();
     }
 
@@ -99,7 +99,8 @@ public class TextIndexReaderScoringDefaultsTest {
   private static class NonScoringMultiColumnTextIndexReader extends NonScoringTextIndexReader
       implements MultiColumnTextIndexReader {
     @Override
-    public MutableRoaringBitmap getDocIds(String column, String searchQuery, @Nullable String optionsString) {
+    public MutableRoaringBitmap getDocIds(String column, String searchQuery, @Nullable String optionsString,
+        int numDocs) {
       return new MutableRoaringBitmap();
     }
   }

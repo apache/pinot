@@ -277,7 +277,7 @@ public class InvertedIndexDistinctOperator extends BaseOperator<DistinctResultsB
         for (int dictId = dictLength - 1; dictId >= 0; dictId--) {
           QueryThreadContext.checkTerminationAndSampleUsagePeriodically(_numEntriesExaminedPostFilter++,
               EXPLAIN_NAME_SORTED_INDEX);
-          Pairs.IntPair range = sortedReader.getDocIds(dictId);
+          Pairs.IntPair range = sortedReader.getDocIds(dictId, _totalDocs);
           int startDocId = range.getLeft();
           int endDocId = range.getRight(); // inclusive
           if (nonNullFilteredDocIds.intersects(startDocId, endDocId + 1L)) {
@@ -294,7 +294,7 @@ public class InvertedIndexDistinctOperator extends BaseOperator<DistinctResultsB
         for (int dictId = 0; dictId < dictLength && filterIter.hasNext(); dictId++) {
           QueryThreadContext.checkTerminationAndSampleUsagePeriodically(_numEntriesExaminedPostFilter++,
               EXPLAIN_NAME_SORTED_INDEX);
-          int endDocId = sortedReader.getDocIds(dictId).getRight(); // inclusive
+          int endDocId = sortedReader.getDocIds(dictId, _totalDocs).getRight(); // inclusive
           if (filterIter.peekNext() <= endDocId) {
             boolean done = addDistinctValue(distinctTable, dictId, orderByExpression, orderedEarlyTermination);
             if (done) {
@@ -341,7 +341,7 @@ public class InvertedIndexDistinctOperator extends BaseOperator<DistinctResultsB
 
       // SortedIndexReader is handled separately in getNextBlock(), so this path only sees bitmap inverted indexes
       // whose getDocIds() returns ImmutableRoaringBitmap.
-      ImmutableRoaringBitmap docIds = (ImmutableRoaringBitmap) _invertedIndexReader.getDocIds(dictId);
+      ImmutableRoaringBitmap docIds = (ImmutableRoaringBitmap) _invertedIndexReader.getDocIds(dictId, _totalDocs);
 
       // Use intersects() for early termination instead of computing full intersection.
       // intersects() short-circuits on the first common element, which is orders of magnitude
@@ -553,7 +553,7 @@ public class InvertedIndexDistinctOperator extends BaseOperator<DistinctResultsB
     if (nullReader == null) {
       return new NullFilterResult(filteredDocIds, false, Dictionary.NULL_VALUE_INDEX);
     }
-    ImmutableRoaringBitmap nullBitmap = nullReader.getNullBitmap();
+    ImmutableRoaringBitmap nullBitmap = nullReader.getNullBitmap(_totalDocs);
     if (nullBitmap == null || nullBitmap.isEmpty()) {
       return new NullFilterResult(filteredDocIds, false, Dictionary.NULL_VALUE_INDEX);
     }

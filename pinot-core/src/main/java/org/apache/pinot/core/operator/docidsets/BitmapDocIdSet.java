@@ -28,16 +28,16 @@ public final class BitmapDocIdSet implements BlockDocIdSet {
   private final long _numEntriesScannedInFilter;
 
   /// Returns a doc id set over the given documents, or [EmptyDocIdSet] when there is none.
-  public static BlockDocIdSet create(ImmutableRoaringBitmap docIds, int numDocs) {
-    return docIds.isEmpty() ? EmptyDocIdSet.unscanned() : new BitmapDocIdSet(docIds, numDocs, 0L);
+  public static BlockDocIdSet create(ImmutableRoaringBitmap docIds) {
+    return docIds.isEmpty() ? EmptyDocIdSet.unscanned() : new BitmapDocIdSet(docIds, 0L);
   }
 
   /// Returns a doc id set over the given documents found by scanning `numEntriesScannedInFilter` entries, or
   /// [EmptyDocIdSet] when there is none.
-  public static BlockDocIdSet create(ImmutableRoaringBitmap docIds, int numDocs, long numEntriesScannedInFilter) {
+  public static BlockDocIdSet create(ImmutableRoaringBitmap docIds, long numEntriesScannedInFilter) {
     return docIds.isEmpty()
         ? new EmptyDocIdSet(numEntriesScannedInFilter)
-        : new BitmapDocIdSet(docIds, numDocs, numEntriesScannedInFilter);
+        : new BitmapDocIdSet(docIds, numEntriesScannedInFilter);
   }
 
   /// Returns a doc id set over the documents of the given iterator, or [EmptyDocIdSet] when there is none.
@@ -45,8 +45,8 @@ public final class BitmapDocIdSet implements BlockDocIdSet {
     return iterator.getDocIds().isEmpty() ? EmptyDocIdSet.unscanned() : new BitmapDocIdSet(iterator);
   }
 
-  private BitmapDocIdSet(ImmutableRoaringBitmap docIds, int numDocs, long numEntriesScannedInFilter) {
-    _iterator = new BitmapDocIdIterator(docIds, numDocs);
+  private BitmapDocIdSet(ImmutableRoaringBitmap docIds, long numEntriesScannedInFilter) {
+    _iterator = new BitmapDocIdIterator(docIds);
     _numEntriesScannedInFilter = numEntriesScannedInFilter;
   }
 

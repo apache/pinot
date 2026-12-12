@@ -54,6 +54,7 @@ import org.apache.pinot.segment.spi.creator.SegmentVersion;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.index.StandardIndexes;
 import org.apache.pinot.segment.spi.index.multicolumntext.MultiColumnTextIndexConstants;
+import org.apache.pinot.segment.spi.index.reader.TextIndexReader;
 import org.apache.pinot.segment.spi.store.SegmentDirectory;
 import org.apache.pinot.segment.spi.store.SegmentDirectoryPaths;
 import org.apache.pinot.segment.spi.utils.SegmentMetadataUtils;
@@ -81,6 +82,8 @@ import static org.testng.Assert.assertTrue;
 
 /// Exercises cross-version text index loading and recovery from retained Pinot source values.
 public class TextIndexRollbackRecoveryTest implements PinotBuffersAfterClassCheckRule {
+  private static final int NUM_DOCS = 2;
+
   private File _tempDir;
   private File _fixtures;
 
@@ -123,17 +126,14 @@ public class TextIndexRollbackRecoveryTest implements PinotBuffersAfterClassChec
     }
     ImmutableSegment segment = ImmutableSegmentLoader.load(segmentDir, loadingConfig, true);
     try {
-      assertEquals(segment.getDataSource("text").getTextIndex().getDocIds("hello", null).toArray(), new int[]{0});
-      assertEquals(segment.getDataSource("text").getTextIndex().getDocIds("other", null).toArray(), new int[]{1});
+      TextIndexReader textIndex = segment.getDataSource("text").getTextIndex();
+      assertEquals(textIndex.getDocIds("hello", null, NUM_DOCS).toArray(), new int[]{0});
+      assertEquals(textIndex.getDocIds("other", null, NUM_DOCS).toArray(), new int[]{1});
       // For MV fields, original values contain duplicate terms and a phrase inside one value.
-      assertEquals(segment.getDataSource("text").getTextIndex().getDocIds("\"hello world\"", null).toArray(),
-          new int[]{0});
+      assertEquals(textIndex.getDocIds("\"hello world\"", null, NUM_DOCS).toArray(), new int[]{0});
       if (multiValue) {
-        assertEquals(
-            segment.getDataSource("text").getTextIndex().getDocIds("\"hello world hello world\"", null).toArray(),
-            new int[]{0});
-        assertEquals(segment.getDataSource("text").getTextIndex().getDocIds("\"value other\"", null).toArray(),
-            new int[]{1});
+        assertEquals(textIndex.getDocIds("\"hello world hello world\"", null, NUM_DOCS).toArray(), new int[]{0});
+        assertEquals(textIndex.getDocIds("\"value other\"", null, NUM_DOCS).toArray(), new int[]{1});
       }
     } finally {
       segment.destroy();
@@ -206,8 +206,8 @@ public class TextIndexRollbackRecoveryTest implements PinotBuffersAfterClassChec
     try {
       MultiColumnLuceneTextIndexReader reader = (MultiColumnLuceneTextIndexReader) segment.getMultiColumnTextIndex();
       // The fixture's terms are absent from the forward index, so rebuilding would change these results.
-      assertEquals(reader.getDocIds("text", "\"legacy world\"", (String) null).toArray(), new int[]{1});
-      assertEquals(reader.getDocIds("other", "delta", (String) null).toArray(), new int[]{0});
+      assertEquals(reader.getDocIds("text", "\"legacy world\"", (String) null, NUM_DOCS).toArray(), new int[]{1});
+      assertEquals(reader.getDocIds("other", "delta", (String) null, NUM_DOCS).toArray(), new int[]{0});
     } finally {
       segment.destroy();
     }
@@ -227,8 +227,8 @@ public class TextIndexRollbackRecoveryTest implements PinotBuffersAfterClassChec
     ImmutableSegment segment = ImmutableSegmentLoader.load(segmentDir, loadingConfig, true);
     try {
       MultiColumnLuceneTextIndexReader reader = (MultiColumnLuceneTextIndexReader) segment.getMultiColumnTextIndex();
-      assertEquals(reader.getDocIds("text", "hello", (String) null).toArray(), new int[]{0});
-      assertEquals(reader.getDocIds("other", "beta", (String) null).toArray(), new int[]{1});
+      assertEquals(reader.getDocIds("text", "hello", (String) null, NUM_DOCS).toArray(), new int[]{0});
+      assertEquals(reader.getDocIds("other", "beta", (String) null, NUM_DOCS).toArray(), new int[]{1});
     } finally {
       segment.destroy();
     }
@@ -252,9 +252,9 @@ public class TextIndexRollbackRecoveryTest implements PinotBuffersAfterClassChec
     ImmutableSegment segment = ImmutableSegmentLoader.load(segmentDir, loadingConfig, true);
     try {
       MultiColumnLuceneTextIndexReader reader = (MultiColumnLuceneTextIndexReader) segment.getMultiColumnTextIndex();
-      assertEquals(reader.getDocIds("text", "hello", (String) null).toArray(), new int[]{0});
-      assertEquals(reader.getDocIds("other", "beta", (String) null).toArray(), new int[]{1});
-      assertEquals(reader.getDocIds("added", "defaultvalue", (String) null).toArray(), new int[]{0, 1});
+      assertEquals(reader.getDocIds("text", "hello", (String) null, NUM_DOCS).toArray(), new int[]{0});
+      assertEquals(reader.getDocIds("other", "beta", (String) null, NUM_DOCS).toArray(), new int[]{1});
+      assertEquals(reader.getDocIds("added", "defaultvalue", (String) null, NUM_DOCS).toArray(), new int[]{0, 1});
     } finally {
       segment.destroy();
     }
@@ -339,13 +339,14 @@ public class TextIndexRollbackRecoveryTest implements PinotBuffersAfterClassChec
     try {
       if (multiColumn) {
         MultiColumnLuceneTextIndexReader reader = (MultiColumnLuceneTextIndexReader) segment.getMultiColumnTextIndex();
-        assertEquals(reader.getDocIds("text", "hello", (String) null).toArray(), new int[]{0});
-        assertEquals(reader.getDocIds("text", "other", (String) null).toArray(), new int[]{1});
-        assertTrue(reader.getDocIds("text", "partial", (String) null).isEmpty());
+        assertEquals(reader.getDocIds("text", "hello", (String) null, NUM_DOCS).toArray(), new int[]{0});
+        assertEquals(reader.getDocIds("text", "other", (String) null, NUM_DOCS).toArray(), new int[]{1});
+        assertTrue(reader.getDocIds("text", "partial", (String) null, NUM_DOCS).isEmpty());
       } else {
-        assertEquals(segment.getDataSource("text").getTextIndex().getDocIds("hello", null).toArray(), new int[]{0});
-        assertEquals(segment.getDataSource("text").getTextIndex().getDocIds("other", null).toArray(), new int[]{1});
-        assertTrue(segment.getDataSource("text").getTextIndex().getDocIds("partial", null).isEmpty());
+        TextIndexReader textIndex = segment.getDataSource("text").getTextIndex();
+        assertEquals(textIndex.getDocIds("hello", null, NUM_DOCS).toArray(), new int[]{0});
+        assertEquals(textIndex.getDocIds("other", null, NUM_DOCS).toArray(), new int[]{1});
+        assertTrue(textIndex.getDocIds("partial", null, NUM_DOCS).isEmpty());
       }
     } finally {
       segment.destroy();

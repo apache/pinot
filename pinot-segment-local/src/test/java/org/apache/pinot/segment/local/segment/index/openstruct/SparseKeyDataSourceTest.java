@@ -350,7 +350,7 @@ public class SparseKeyDataSourceTest {
     SparseKeyDataSource src = source("i", DataType.INT);
     NullValueVectorReader nv = src.getNullValueVector();
     assertNotNull(nv);
-    ImmutableRoaringBitmap bm = nv.getNullBitmap();
+    ImmutableRoaringBitmap bm = nv.getNullBitmap(src.getDataSourceMetadata().getNumDocs());
     assertFalse(bm.contains(0));  // doc 0 has "i"
     assertTrue(bm.contains(1));   // doc 1 is null blob
     assertTrue(bm.contains(2));   // doc 2 has "other", not "i"

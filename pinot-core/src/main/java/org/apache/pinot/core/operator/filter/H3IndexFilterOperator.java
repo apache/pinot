@@ -118,7 +118,7 @@ public class H3IndexFilterOperator extends BaseFilterOperator {
           MutableRoaringBitmap matchAllDocIds = new MutableRoaringBitmap();
           matchAllDocIds.add(0L, _numDocs);
           matchAllDocIds.andNot(nullDocIds);
-          return BitmapDocIdSet.create(matchAllDocIds, _numDocs);
+          return BitmapDocIdSet.create(matchAllDocIds);
         }
 
         // Upper bound only
@@ -128,12 +128,12 @@ public class H3IndexFilterOperator extends BaseFilterOperator {
 
         MutableRoaringBitmap fullMatchDocIds = new MutableRoaringBitmap();
         for (long fullMatchH3Id : fullMatchH3Ids) {
-          fullMatchDocIds.or(_h3IndexReader.getDocIds(fullMatchH3Id));
+          fullMatchDocIds.or(_h3IndexReader.getDocIds(fullMatchH3Id, _numDocs));
         }
 
         MutableRoaringBitmap partialMatchDocIds = new MutableRoaringBitmap();
         for (long partialMatchH3Id : partialMatchH3Ids) {
-          partialMatchDocIds.or(_h3IndexReader.getDocIds(partialMatchH3Id));
+          partialMatchDocIds.or(_h3IndexReader.getDocIds(partialMatchH3Id, _numDocs));
         }
 
         return getFilterBlock(fullMatchDocIds, partialMatchDocIds);
@@ -148,7 +148,7 @@ public class H3IndexFilterOperator extends BaseFilterOperator {
         // Flip the result of possible not match doc ids to get the full match doc ids
         MutableRoaringBitmap fullMatchDocIds = new MutableRoaringBitmap();
         for (long partialMatchH3Id : possibleNotMatchH3Ids) {
-          fullMatchDocIds.or(_h3IndexReader.getDocIds(partialMatchH3Id));
+          fullMatchDocIds.or(_h3IndexReader.getDocIds(partialMatchH3Id, _numDocs));
         }
         fullMatchDocIds.flip(0L, _numDocs);
         // The flip turns non-matching docs into full matches, but null geometries have no posting and must not be
@@ -162,7 +162,7 @@ public class H3IndexFilterOperator extends BaseFilterOperator {
         possibleNotMatchH3Ids.removeAll(alwaysNotMatchH3Ids);
         MutableRoaringBitmap partialMatchDocIds = new MutableRoaringBitmap();
         for (long partialMatchH3Id : possibleNotMatchH3Ids) {
-          partialMatchDocIds.or(_h3IndexReader.getDocIds(partialMatchH3Id));
+          partialMatchDocIds.or(_h3IndexReader.getDocIds(partialMatchH3Id, _numDocs));
         }
 
         return getFilterBlock(fullMatchDocIds, partialMatchDocIds);
@@ -185,7 +185,7 @@ public class H3IndexFilterOperator extends BaseFilterOperator {
       }
       MutableRoaringBitmap fullMatchDocIds = new MutableRoaringBitmap();
       for (long fullMatchH3Id : fullMatchH3Ids) {
-        fullMatchDocIds.or(_h3IndexReader.getDocIds(fullMatchH3Id));
+        fullMatchDocIds.or(_h3IndexReader.getDocIds(fullMatchH3Id, _numDocs));
       }
 
       // Remove the always match H3 ids for the lower bound (always not match H3 ids) and the full match H3 ids from the
@@ -195,7 +195,7 @@ public class H3IndexFilterOperator extends BaseFilterOperator {
       partialMatchH3Ids.removeAll(fullMatchH3Ids);
       MutableRoaringBitmap partialMatchDocIds = new MutableRoaringBitmap();
       for (long partialMatchH3Id : partialMatchH3Ids) {
-        partialMatchDocIds.or(_h3IndexReader.getDocIds(partialMatchH3Id));
+        partialMatchDocIds.or(_h3IndexReader.getDocIds(partialMatchH3Id, _numDocs));
       }
 
       return getFilterBlock(fullMatchDocIds, partialMatchDocIds);
@@ -261,14 +261,14 @@ public class H3IndexFilterOperator extends BaseFilterOperator {
         new ExpressionFilterOperator(segment, queryContext, predicate, numDocs).getTrues();
     if (queryContext.hasRowFilter()) {
       BlockDocIdSet partialMatch =
-          new AndDocIdSet(List.of(BitmapDocIdSet.create(partialMatchDocIds, numDocs), expressionDocIdSet),
+          new AndDocIdSet(List.of(BitmapDocIdSet.create(partialMatchDocIds), expressionDocIdSet),
               queryContext.getQueryOptions(), queryContext.getAndRestrictionPushdown());
-      return new OrDocIdSet(List.of(BitmapDocIdSet.create(fullMatchDocIds, numDocs), partialMatch), numDocs);
+      return new OrDocIdSet(List.of(BitmapDocIdSet.create(fullMatchDocIds), partialMatch));
     }
     ScanBasedDocIdIterator docIdIterator = (ScanBasedDocIdIterator) expressionDocIdSet.iterator();
     MutableRoaringBitmap result = docIdIterator.applyAnd(partialMatchDocIds);
     result.or(fullMatchDocIds);
-    return BitmapDocIdSet.create(result, numDocs, docIdIterator.getNumEntriesScanned());
+    return BitmapDocIdSet.create(result, docIdIterator.getNumEntriesScanned());
   }
 
   /// Returns the null document IDs for the indexed column when query null handling is enabled and the column has a
@@ -283,7 +283,7 @@ public class H3IndexFilterOperator extends BaseFilterOperator {
     if (nullValueVector == null) {
       return null;
     }
-    ImmutableRoaringBitmap nullDocIds = nullValueVector.getNullBitmap();
+    ImmutableRoaringBitmap nullDocIds = nullValueVector.getNullBitmap(_numDocs);
     return nullDocIds != null && !nullDocIds.isEmpty() ? nullDocIds : null;
   }
 

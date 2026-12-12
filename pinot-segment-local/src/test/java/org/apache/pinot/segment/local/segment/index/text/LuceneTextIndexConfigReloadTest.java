@@ -300,7 +300,7 @@ public class LuceneTextIndexConfigReloadTest {
     try {
       LOGGER.debug("Testing query: '{}' - {}", query, description);
 
-      MutableRoaringBitmap results = textIndexReader.getDocIds(query);
+      MutableRoaringBitmap results = textIndexReader.getDocIds(query, TEST_DOCUMENTS.length);
       Assert.assertNotNull(results, "Search results should not be null");
 
       int resultCount = results.getCardinality();

@@ -34,8 +34,8 @@ public interface NullValueVectorReader extends IndexReader {
   /// @return true if docId is absent (null). False otherwise
   boolean isNull(int docId);
 
-  /// Return the underlying null bitmap (used in query execution)
-  ImmutableRoaringBitmap getNullBitmap();
+  /// Returns the ids of the documents with a null value among the first `numDocs` documents, see [IndexReader].
+  ImmutableRoaringBitmap getNullBitmap(int numDocs);
 
   @Override
   default void close()

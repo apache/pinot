@@ -68,39 +68,19 @@ public final class NotDocIdSet implements BlockDocIdSet {
       _childDocIdSet.release();
       return new MutableRoaringBitmap();
     }
-    // NOTE: The candidate set can carry document ids beyond numDocs, because BitmapDocIdIterator#getDocIds() hands out
-    //       the raw bitmap while its next() stops at numDocs. An intersection cannot introduce such ids, but a
-    //       complement can, so the bound NotDocIdIterator applies has to be applied here too.
-    ImmutableRoaringBitmap boundedDocIds = bound(docIds, _numDocs);
-    if (boundedDocIds.isEmpty()) {
-      _childDocIdSet.release();
-      return new MutableRoaringBitmap();
-    }
     // Within the candidate set, NOT(child) is the candidates the child does not match, so the child only has to be
     // evaluated on the candidates: (NOT child) AND docIds == docIds MINUS (child AND docIds).
-    return ImmutableRoaringBitmap.andNot(boundedDocIds, _childDocIdSet.applyAnd(boundedDocIds));
+    return ImmutableRoaringBitmap.andNot(docIds, _childDocIdSet.applyAnd(docIds));
   }
 
   /// Returns the candidates that the child does not match, lazily: the child is only evaluated on the candidates, as
-  /// far as the consumer reads. The candidates are bounded like in [#applyAnd].
+  /// far as the consumer reads.
   @Override
   public BlockDocIdIterator restrictedIterator(ImmutableRoaringBitmap docIds) {
-    ImmutableRoaringBitmap boundedDocIds = bound(docIds, _numDocs);
-    if (boundedDocIds.isEmpty()) {
+    if (docIds.isEmpty()) {
       _childDocIdSet.release();
       return EmptyDocIdIterator.getInstance();
     }
-    return new RestrictedNotDocIdIterator(boundedDocIds.getIntIterator(),
-        _childDocIdSet.restrictedIterator(boundedDocIds));
-  }
-
-  /// Drops the document ids that are not below `numDocs`, without copying when there are none.
-  static ImmutableRoaringBitmap bound(ImmutableRoaringBitmap docIds, int numDocs) {
-    if (docIds.isEmpty() || docIds.last() < numDocs) {
-      return docIds;
-    }
-    MutableRoaringBitmap boundedDocIds = docIds.toMutableRoaringBitmap();
-    boundedDocIds.remove(numDocs, 0x1_0000_0000L);
-    return boundedDocIds;
+    return new RestrictedNotDocIdIterator(docIds.getIntIterator(), _childDocIdSet.restrictedIterator(docIds));
   }
 }

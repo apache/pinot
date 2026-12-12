@@ -333,11 +333,11 @@ public abstract class BaseSegmentProcessorFrameworkTest {
     campaignDataSource = segment.getDataSource("campaign");
     NullValueVectorReader campaignNullValueVector = campaignDataSource.getNullValueVector();
     assertNotNull(campaignNullValueVector);
-    assertEquals(campaignNullValueVector.getNullBitmap().toArray(), new int[]{1, 5, 7});
+    assertEquals(campaignNullValueVector.getNullBitmap(segmentMetadata.getTotalDocs()).toArray(), new int[]{1, 5, 7});
     clicksDataSource = segment.getDataSource("clicks");
     NullValueVectorReader clicksNullValueVector = clicksDataSource.getNullValueVector();
     assertNotNull(clicksNullValueVector);
-    assertEquals(clicksNullValueVector.getNullBitmap().toArray(), new int[]{2, 5});
+    assertEquals(clicksNullValueVector.getNullBitmap(segmentMetadata.getTotalDocs()).toArray(), new int[]{2, 5});
     timeDataSource = segment.getDataSource("time");
     assertNull(timeDataSource.getNullValueVector());
     assertEquals(segmentMetadata.getName(), "myTable_1597719600000_1597892400000_0");
@@ -538,7 +538,7 @@ public abstract class BaseSegmentProcessorFrameworkTest {
     DataSource campaignDataSource = segment.getDataSource("campaign");
     NullValueVectorReader campaignNullValueVector = campaignDataSource.getNullValueVector();
     assertNotNull(campaignNullValueVector);
-    assertEquals(campaignNullValueVector.getNullBitmap().toArray(), new int[]{0});
+    assertEquals(campaignNullValueVector.getNullBitmap(segmentMetadata.getTotalDocs()).toArray(), new int[]{0});
     DataSource clicksDataSource = segment.getDataSource("clicks");
     assertNull(clicksDataSource.getNullValueVector());
     DataSource timeDataSource = segment.getDataSource("time");
@@ -564,7 +564,7 @@ public abstract class BaseSegmentProcessorFrameworkTest {
     timeDataSource = segment.getDataSource("campaign");
     campaignNullValueVector = timeDataSource.getNullValueVector();
     assertNotNull(campaignNullValueVector);
-    assertEquals(campaignNullValueVector.getNullBitmap().toArray(), new int[]{0});
+    assertEquals(campaignNullValueVector.getNullBitmap(segmentMetadata.getTotalDocs()).toArray(), new int[]{0});
     clicksDataSource = segment.getDataSource("clicks");
     assertNull(clicksDataSource.getNullValueVector());
     timeDataSource = segment.getDataSource("time");

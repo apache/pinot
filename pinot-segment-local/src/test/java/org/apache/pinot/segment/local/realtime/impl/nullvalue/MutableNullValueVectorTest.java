@@ -42,4 +42,15 @@ public class MutableNullValueVectorTest {
       Assert.assertTrue(_nullValueVector.isNull(docIds[i]));
     }
   }
+
+  @Test
+  public void testGetNullBitmap() {
+    MutableNullValueVector nullValueVector = new MutableNullValueVector();
+    nullValueVector.setNull(1);
+    nullValueVector.setNull(5);
+    nullValueVector.setNull(7);
+    Assert.assertEquals(nullValueVector.getNullBitmap(8).toArray(), new int[]{1, 5, 7});
+    Assert.assertEquals(nullValueVector.getNullBitmap(7).toArray(), new int[]{1, 5});
+    Assert.assertTrue(nullValueVector.getNullBitmap(1).isEmpty());
+  }
 }

@@ -64,10 +64,10 @@ public class SortedIndexBasedFilterOperator extends BaseColumnFilterOperator {
       // For RANGE predicate, use start/end document id to construct a new document id range
       SortedDictionaryBasedRangePredicateEvaluator rangePredicateEvaluator =
           (SortedDictionaryBasedRangePredicateEvaluator) _predicateEvaluator;
-      int startDocId = _sortedIndexReader.getDocIds(rangePredicateEvaluator.getStartDictId()).getLeft();
+      int startDocId = _sortedIndexReader.getDocIds(rangePredicateEvaluator.getStartDictId(), _numDocs).getLeft();
       // NOTE: End dictionary id is exclusive in OfflineDictionaryBasedRangePredicateEvaluator.
-      int endDocId = _sortedIndexReader.getDocIds(rangePredicateEvaluator.getEndDictId() - 1).getRight();
-      return SortedDocIdSet.create(List.of(new IntPair(startDocId, endDocId)));
+      int endDocId = _sortedIndexReader.getDocIds(rangePredicateEvaluator.getEndDictId() - 1, _numDocs).getRight();
+      return createDocIdSet(List.of(new IntPair(startDocId, endDocId)));
     } else {
       boolean exclusive = _predicateEvaluator.isExclusive();
       int[] dictIds =
@@ -76,7 +76,7 @@ public class SortedIndexBasedFilterOperator extends BaseColumnFilterOperator {
       // NOTE: PredicateEvaluator without matching/non-matching dictionary ids should not reach here.
       Preconditions.checkState(numDictIds > 0);
       if (numDictIds == 1) {
-        IntPair docIdRange = _sortedIndexReader.getDocIds(dictIds[0]);
+        IntPair docIdRange = _sortedIndexReader.getDocIds(dictIds[0], _numDocs);
         if (exclusive) {
           // NOTE: docIdRange has inclusive start and end.
           List<IntPair> docIdRanges = new ArrayList<>(2);
@@ -90,7 +90,7 @@ public class SortedIndexBasedFilterOperator extends BaseColumnFilterOperator {
           }
           return SortedDocIdSet.create(docIdRanges);
         } else {
-          return SortedDocIdSet.create(List.of(docIdRange));
+          return createDocIdSet(List.of(docIdRange));
         }
       } else {
         List<IntPair> docIdRanges = getMergedDocIdRanges(dictIds);
@@ -115,17 +115,31 @@ public class SortedIndexBasedFilterOperator extends BaseColumnFilterOperator {
           docIdRanges = invertedDocIdRanges;
         }
 
-        return SortedDocIdSet.create(docIdRanges);
+        return createDocIdSet(docIdRanges);
       }
     }
+  }
+
+  /// Creates the document id set of the given sorted and disjoint ranges, of which only the last can be empty: the
+  /// sorted index of a consuming segment returns an empty range for documents past the ones the query counts, see
+  /// [SortedIndexReader#getDocIds(int, int)].
+  private static BlockDocIdSet createDocIdSet(List<IntPair> docIdRanges) {
+    int numDocIdRanges = docIdRanges.size();
+    if (numDocIdRanges > 0) {
+      IntPair lastDocIdRange = docIdRanges.get(numDocIdRanges - 1);
+      if (lastDocIdRange.getLeft() > lastDocIdRange.getRight()) {
+        docIdRanges = docIdRanges.subList(0, numDocIdRanges - 1);
+      }
+    }
+    return SortedDocIdSet.create(docIdRanges);
   }
 
   /// Returns the document id ranges of the given dictionary ids, which must be sorted, with adjacent ranges merged.
   private List<IntPair> getMergedDocIdRanges(int[] dictIds) {
     List<IntPair> docIdRanges = new ArrayList<>();
-    IntPair lastDocIdRange = _sortedIndexReader.getDocIds(dictIds[0]);
+    IntPair lastDocIdRange = _sortedIndexReader.getDocIds(dictIds[0], _numDocs);
     for (int i = 1; i < dictIds.length; i++) {
-      IntPair docIdRange = _sortedIndexReader.getDocIds(dictIds[i]);
+      IntPair docIdRange = _sortedIndexReader.getDocIds(dictIds[i], _numDocs);
       // NOTE: docIdRange has inclusive start and end.
       if (docIdRange.getLeft() == lastDocIdRange.getRight() + 1) {
         lastDocIdRange.setRight(docIdRange.getRight());
@@ -155,9 +169,9 @@ public class SortedIndexBasedFilterOperator extends BaseColumnFilterOperator {
       // For RANGE predicate, use start/end document id to construct a new document id range
       SortedDictionaryBasedRangePredicateEvaluator rangePredicateEvaluator =
           (SortedDictionaryBasedRangePredicateEvaluator) _predicateEvaluator;
-      int startDocId = _sortedIndexReader.getDocIds(rangePredicateEvaluator.getStartDictId()).getLeft();
+      int startDocId = _sortedIndexReader.getDocIds(rangePredicateEvaluator.getStartDictId(), _numDocs).getLeft();
       // NOTE: End dictionary id is exclusive in OfflineDictionaryBasedRangePredicateEvaluator.
-      int endDocId = _sortedIndexReader.getDocIds(rangePredicateEvaluator.getEndDictId() - 1).getRight();
+      int endDocId = _sortedIndexReader.getDocIds(rangePredicateEvaluator.getEndDictId() - 1, _numDocs).getRight();
       count = endDocId - startDocId + 1;
       numNulls = countNulls(nullBitmap, startDocId, endDocId);
     } else {
@@ -167,13 +181,13 @@ public class SortedIndexBasedFilterOperator extends BaseColumnFilterOperator {
       // NOTE: PredicateEvaluator without matching/non-matching dictionary ids should not reach here.
       Preconditions.checkState(numDictIds > 0);
       if (numDictIds == 1) {
-        IntPair docIdRange = _sortedIndexReader.getDocIds(dictIds[0]);
+        IntPair docIdRange = _sortedIndexReader.getDocIds(dictIds[0], _numDocs);
         count = docIdRange.getRight() - docIdRange.getLeft() + 1;
         numNulls = countNulls(nullBitmap, docIdRange.getLeft(), docIdRange.getRight());
       } else {
-        IntPair lastDocIdRange = _sortedIndexReader.getDocIds(dictIds[0]);
+        IntPair lastDocIdRange = _sortedIndexReader.getDocIds(dictIds[0], _numDocs);
         for (int i = 1; i < numDictIds; i++) {
-          IntPair docIdRange = _sortedIndexReader.getDocIds(dictIds[i]);
+          IntPair docIdRange = _sortedIndexReader.getDocIds(dictIds[i], _numDocs);
           if (docIdRange.getLeft() == lastDocIdRange.getRight() + 1) {
             lastDocIdRange.setRight(docIdRange.getRight());
           } else {
@@ -207,9 +221,9 @@ public class SortedIndexBasedFilterOperator extends BaseColumnFilterOperator {
       // For RANGE predicate, use start/end document id to construct a new document id range
       SortedDictionaryBasedRangePredicateEvaluator rangePredicateEvaluator =
           (SortedDictionaryBasedRangePredicateEvaluator) _predicateEvaluator;
-      int startDocId = _sortedIndexReader.getDocIds(rangePredicateEvaluator.getStartDictId()).getLeft();
+      int startDocId = _sortedIndexReader.getDocIds(rangePredicateEvaluator.getStartDictId(), _numDocs).getLeft();
       // NOTE: End dictionary id is exclusive in OfflineDictionaryBasedRangePredicateEvaluator.
-      int endDocId = _sortedIndexReader.getDocIds(rangePredicateEvaluator.getEndDictId() - 1).getRight();
+      int endDocId = _sortedIndexReader.getDocIds(rangePredicateEvaluator.getEndDictId() - 1, _numDocs).getRight();
       bitmap = MutableRoaringBitmap.bitmapOfRange(startDocId, endDocId + 1L);
     } else {
       int[] dictIds =
@@ -218,7 +232,7 @@ public class SortedIndexBasedFilterOperator extends BaseColumnFilterOperator {
       // NOTE: PredicateEvaluator without matching/non-matching dictionary ids should not reach here.
       Preconditions.checkState(numDictIds > 0);
       if (numDictIds == 1) {
-        IntPair docIdRange = _sortedIndexReader.getDocIds(dictIds[0]);
+        IntPair docIdRange = _sortedIndexReader.getDocIds(dictIds[0], _numDocs);
         bitmap = MutableRoaringBitmap.bitmapOfRange(docIdRange.getLeft(), docIdRange.getRight() + 1L);
       } else {
         bitmap = RoaringBitmapUtils.fromInclusiveRanges(getMergedDocIdRanges(dictIds));

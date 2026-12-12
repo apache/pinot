@@ -25,11 +25,15 @@ import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 import org.roaringbitmap.buffer.MutableRoaringBitmap;
 
 
+/// Reader of a text index.
+///
+/// A method that returns documents runs the search on each call and returns a new bitmap, which the caller can modify,
+/// see [IndexReader].
 public interface TextIndexReader extends IndexReader {
   /// Returns the matching dictionary ids for the given search query (optional).
   ImmutableRoaringBitmap getDictIds(String searchQuery);
 
-  /// Returns matching dictionary ids using the same query options as [#getDocIds(String, String)].
+  /// Returns matching dictionary ids using the same query options as [#getDocIds(String, String, int)].
   default ImmutableRoaringBitmap getDictIds(String searchQuery, @Nullable String optionsString) {
     if (optionsString != null) {
       throw new UnsupportedOperationException("Dictionary text query options are not supported by this reader");
@@ -37,26 +41,28 @@ public interface TextIndexReader extends IndexReader {
     return getDictIds(searchQuery);
   }
 
-  /// Dictionary-id counterpart of [#getDocIds(String, String, QueryScopedCache)].
+  /// Dictionary-id counterpart of [#getDocIds(String, String, QueryScopedCache, int)].
   /// Only parsed queries may be shared across readers. Matching dictionary ids remain segment-specific.
   default ImmutableRoaringBitmap getDictIds(String searchQuery, @Nullable String optionsString,
       @Nullable QueryScopedCache queryScopedCache) {
     return getDictIds(searchQuery, optionsString);
   }
 
-  /// Returns the matching document ids for the given search query.
+  /// Returns the ids of the documents matching the given search query among the first `numDocs` documents, see
+  /// [IndexReader].
   /// This is the legacy entry point retained for backward compatibility.
-  MutableRoaringBitmap getDocIds(String searchQuery);
+  MutableRoaringBitmap getDocIds(String searchQuery, int numDocs);
 
   /// Returns the matching document ids for the given search query with options string.
   /// This method allows passing options as a string parameter that will be parsed internally.
   /// Lucene-based text index readers should implement this method.
   /// @param searchQuery The search query string
   /// @param optionsString Options string in format "key1=value1,key2=value2", can be null
+  /// @param numDocs Number of documents the caller counted
   /// @return Matching document ids
-  default MutableRoaringBitmap getDocIds(String searchQuery, @Nullable String optionsString) {
+  default MutableRoaringBitmap getDocIds(String searchQuery, @Nullable String optionsString, int numDocs) {
     // Default implementation falls back to the legacy method for backward compatibility.
-    return getDocIds(searchQuery);
+    return getDocIds(searchQuery, numDocs);
   }
 
   /// Returns the matching document ids, reusing a query-scoped parse when the implementation supports it.
@@ -68,8 +74,8 @@ public interface TextIndexReader extends IndexReader {
   ///
   /// Only the *parsed query* is shared. Doc ids are per-segment and must never be cached across readers.
   default MutableRoaringBitmap getDocIds(String searchQuery, @Nullable String optionsString,
-      @Nullable QueryScopedCache queryScopedCache) {
-    return getDocIds(searchQuery, optionsString);
+      @Nullable QueryScopedCache queryScopedCache, int numDocs) {
+    return getDocIds(searchQuery, optionsString, numDocs);
   }
 
   /// Returns the number of documents matching the given search query, without materializing the matching
@@ -85,15 +91,16 @@ public interface TextIndexReader extends IndexReader {
   ///
   /// @param searchQuery The search query string
   /// @param optionsString Options string in format "key1=value1,key2=value2", can be null
+  /// @param numDocs Number of documents the caller counted
   /// @return the number of matching documents
-  default int getNumMatchingDocs(String searchQuery, @Nullable String optionsString) {
-    return getDocIds(searchQuery, optionsString).getCardinality();
+  default int getNumMatchingDocs(String searchQuery, @Nullable String optionsString, int numDocs) {
+    return getDocIds(searchQuery, optionsString, numDocs).getCardinality();
   }
 
-  /// Counting counterpart of [#getDocIds(String, String, QueryScopedCache)].
+  /// Counting counterpart of [#getDocIds(String, String, QueryScopedCache, int)].
   default int getNumMatchingDocs(String searchQuery, @Nullable String optionsString,
-      @Nullable QueryScopedCache queryScopedCache) {
-    return getNumMatchingDocs(searchQuery, optionsString);
+      @Nullable QueryScopedCache queryScopedCache, int numDocs) {
+    return getNumMatchingDocs(searchQuery, optionsString, numDocs);
   }
 
   /// Returns a relevance score for every document matching the given search query, keyed by Pinot doc id.
@@ -103,7 +110,7 @@ public interface TextIndexReader extends IndexReader {
   /// this index only (document frequency, average field length), so they are comparable within one segment but
   /// not across segments.
   ///
-  /// Lucene readers use the parser and options from [#getDocIds(String, String)]. Field references must resolve
+  /// Lucene readers use the parser and options from [#getDocIds(String, String, int)]. Field references must resolve
   /// to the scoring column. Queries whose fields cannot be determined are rejected.
   ///
   /// @param searchQuery The search query string
@@ -155,7 +162,7 @@ public interface TextIndexReader extends IndexReader {
 
   /// Whether this text index was built over the column dictionary (one entry per distinct value) rather than per row.
   /// When true, [#getDictIds(String, String)] returns matching dictionary ids, which callers resolve to rows.
-  /// [#getDocIds(String)] and [#getNumMatchingDocs(String, String)] are only supported for per-row indexes.
+  /// [#getDocIds(String, int)] and [#getNumMatchingDocs(String, String, int)] are only supported for per-row indexes.
   default boolean isBuildOnDictionary() {
     return false;
   }

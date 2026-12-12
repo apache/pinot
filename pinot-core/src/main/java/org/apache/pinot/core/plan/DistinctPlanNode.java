@@ -25,6 +25,7 @@ import org.apache.pinot.core.common.Operator;
 import org.apache.pinot.core.operator.BaseProjectOperator;
 import org.apache.pinot.core.operator.blocks.results.DistinctResultsBlock;
 import org.apache.pinot.core.operator.filter.BaseFilterOperator;
+import org.apache.pinot.core.operator.filter.FilterOperatorUtils;
 import org.apache.pinot.core.operator.query.DictionaryBasedDistinctOperator;
 import org.apache.pinot.core.operator.query.DistinctOperator;
 import org.apache.pinot.core.operator.query.InvertedIndexDistinctOperator;
@@ -34,7 +35,6 @@ import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.SegmentContext;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.index.reader.InvertedIndexReader;
-import org.apache.pinot.segment.spi.index.reader.NullValueVectorReader;
 import org.apache.pinot.segment.spi.index.reader.SortedIndexReader;
 import org.apache.pinot.spi.config.table.FieldConfig;
 
@@ -69,8 +69,7 @@ public class DistinctPlanNode implements PlanNode {
           // TODO: reserve special value in dictionary (e.g. -1) for null in the future so
           //  DictionaryBasedDistinctOperator can be reused since it is more efficient than DistinctOperator for
           //  dictionary-encoded columns.
-          NullValueVectorReader nullValueReader = dataSource.getNullValueVector();
-          if (nullValueReader == null || nullValueReader.getNullBitmap().isEmpty()) {
+          if (!FilterOperatorUtils.hasNulls(dataSource)) {
             return new DictionaryBasedDistinctOperator(dataSource, _queryContext);
           }
         }

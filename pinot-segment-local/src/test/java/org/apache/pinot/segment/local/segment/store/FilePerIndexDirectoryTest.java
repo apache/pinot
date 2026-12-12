@@ -227,10 +227,10 @@ public class FilePerIndexDirectoryTest implements PinotBuffersAfterMethodCheckRu
       assertTrue(fpi.hasIndexFor("foo", StandardIndexes.text()));
       // Verify that the persisted mappings translate the permuted IDs before cleanup.
       try (LuceneTextIndexReader fooReader = new LuceneTextIndexReader("foo", TEMP_DIR, 2, new HashMap<>())) {
-        assertEquals(fooReader.getDocIds("clean", null).toArray(), new int[]{1});
+        assertEquals(fooReader.getDocIds("clean", null, 2).toArray(), new int[]{1});
       }
       try (LuceneTextIndexReader barReader = new LuceneTextIndexReader("bar", TEMP_DIR, 3, new HashMap<>())) {
-        assertEquals(barReader.getDocIds("retain", null).toArray(), new int[]{2});
+        assertEquals(barReader.getDocIds("retain", null, 3).toArray(), new int[]{2});
       }
 
       assertTrue(
@@ -261,8 +261,8 @@ public class FilePerIndexDirectoryTest implements PinotBuffersAfterMethodCheckRu
 
       // Check if the text index still work.
       try (LuceneTextIndexReader barReader = new LuceneTextIndexReader("bar", TEMP_DIR, 3, new HashMap<>())) {
-        assertEquals(barReader.getDocIds("retain", null).toArray(), new int[]{2});
-        MutableRoaringBitmap ids = barReader.getDocIds("retain hold");
+        assertEquals(barReader.getDocIds("retain", null, 3).toArray(), new int[]{2});
+        MutableRoaringBitmap ids = barReader.getDocIds("retain hold", 3);
         assertTrue(ids.contains(0));
         assertTrue(ids.contains(2));
       }

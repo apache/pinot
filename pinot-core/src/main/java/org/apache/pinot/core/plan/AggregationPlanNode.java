@@ -27,6 +27,7 @@ import org.apache.pinot.common.request.context.FunctionContext;
 import org.apache.pinot.core.common.Operator;
 import org.apache.pinot.core.operator.blocks.results.AggregationResultsBlock;
 import org.apache.pinot.core.operator.filter.BaseFilterOperator;
+import org.apache.pinot.core.operator.filter.FilterOperatorUtils;
 import org.apache.pinot.core.operator.query.AggregationOperator;
 import org.apache.pinot.core.operator.query.EmptyAggregationOperator;
 import org.apache.pinot.core.operator.query.FastFilteredCountOperator;
@@ -42,7 +43,6 @@ import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.SegmentContext;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.datasource.OpenStructDataSource;
-import org.apache.pinot.segment.spi.index.reader.NullValueVectorReader;
 import org.apache.pinot.spi.data.Schema;
 
 import static org.apache.pinot.segment.spi.AggregationFunctionType.*;
@@ -222,8 +222,7 @@ public class AggregationPlanNode implements PlanNode {
         switch (argument.getType()) {
           case IDENTIFIER:
             DataSource dataSource = _indexSegment.getDataSource(argument.getIdentifier(), _queryContext.getSchema());
-            NullValueVectorReader nullValueVector = dataSource.getNullValueVector();
-            if (nullValueVector != null && !nullValueVector.getNullBitmap().isEmpty()) {
+            if (FilterOperatorUtils.hasNulls(dataSource)) {
               return true;
             }
             break;
@@ -237,8 +236,7 @@ public class AggregationPlanNode implements PlanNode {
             if (resolvedDs == null) {
               return true;
             }
-            NullValueVectorReader resolvedNullVector = resolvedDs.getNullValueVector();
-            if (resolvedNullVector != null && !resolvedNullVector.getNullBitmap().isEmpty()) {
+            if (FilterOperatorUtils.hasNulls(resolvedDs)) {
               return true;
             }
             break;

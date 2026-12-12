@@ -47,6 +47,7 @@ import org.roaringbitmap.buffer.MutableRoaringBitmap;
 @State(Scope.Benchmark)
 public class BenchmarkNgramFilteringIndex {
   public static final String PREFIX = "somelonglongveryverylongword";
+  private static final int NUM_DOCS = 10000;
   RealtimeNgramFilteringIndex _realtimeNgramFilteringIndex;
 
   public static void main(String[] args)
@@ -60,7 +61,7 @@ public class BenchmarkNgramFilteringIndex {
       throws Exception {
     _realtimeNgramFilteringIndex = new RealtimeNgramFilteringIndex("col", 2, 3);
     // Load the index with 10000 words
-    for (int i = 0; i < 10000; i++) {
+    for (int i = 0; i < NUM_DOCS; i++) {
       _realtimeNgramFilteringIndex.add(PREFIX + i);
     }
   }
@@ -70,7 +71,7 @@ public class BenchmarkNgramFilteringIndex {
   @OutputTimeUnit(TimeUnit.MILLISECONDS)
   public int benchmarkTextMatchingUsingNgram() {
     // First retrieve the docIds using the N-gram index
-    MutableRoaringBitmap map = _realtimeNgramFilteringIndex.getDocIds("ord78");
+    MutableRoaringBitmap map = _realtimeNgramFilteringIndex.getDocIds("ord78", NUM_DOCS);
     IntIterator intIterator = map.getIntIterator();
     // Next doing regex matching on the docIds to validate the results
     while (intIterator.hasNext()) {

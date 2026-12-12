@@ -63,17 +63,18 @@ public class FilterOperatorUtils {
     BaseFilterOperator getNotFilterOperator(QueryContext queryContext, BaseFilterOperator filterOperator, int numDocs);
   }
 
-  /// Returns the null rows of the column in this segment, or `null` when there is none.
+  /// Returns the null rows of the column among the first `numDocs` documents of this segment, or `null` when there is
+  /// none.
   ///
   /// A column reports nulls through its null value vector, which is absent when the segment has none for the column
   /// and can also be present but empty. Under null handling these are the rows a predicate on the column is UNKNOWN
   /// over, and the reason a verdict of always true or always false over the column's values does not cover every row.
-  /// A consuming segment hands out a copy of its vector on each read, so callers read it once and keep the result.
+  /// Reading the vector of a consuming segment can copy it, so callers read it once and keep the result.
   @Nullable
-  public static ImmutableRoaringBitmap getNullBitmap(DataSource dataSource) {
+  public static ImmutableRoaringBitmap getNullBitmap(DataSource dataSource, int numDocs) {
     NullValueVectorReader nullValueVector = dataSource.getNullValueVector();
     if (nullValueVector != null) {
-      ImmutableRoaringBitmap nullBitmap = nullValueVector.getNullBitmap();
+      ImmutableRoaringBitmap nullBitmap = nullValueVector.getNullBitmap(numDocs);
       if (!nullBitmap.isEmpty()) {
         return nullBitmap;
       }
@@ -83,7 +84,7 @@ public class FilterOperatorUtils {
 
   /// Returns whether the column holds any null value in this segment, see [#getNullBitmap].
   public static boolean hasNulls(DataSource dataSource) {
-    return getNullBitmap(dataSource) != null;
+    return getNullBitmap(dataSource, dataSource.getDataSourceMetadata().getNumDocs()) != null;
   }
 
   public static class DefaultImplementation implements Implementation {
@@ -94,13 +95,17 @@ public class FilterOperatorUtils {
       // under either verdict, so it is selected by neither the predicate nor its negation: the leaf has to carry the
       // null rows for the negation to leave them out, instead of collapsing to a constant that knows nothing of them.
       if (predicateEvaluator.isAlwaysFalse()) {
-        ImmutableRoaringBitmap nullBitmap = queryContext.isNullHandlingEnabled() ? getNullBitmap(dataSource) : null;
+        ImmutableRoaringBitmap nullBitmap = queryContext.isNullHandlingEnabled()
+            ? getNullBitmap(dataSource, numDocs)
+            : null;
         if (nullBitmap != null) {
           return new BitmapBasedFilterOperator(new MutableRoaringBitmap(), false, numDocs, nullBitmap);
         }
         return EmptyFilterOperator.getInstance();
       } else if (predicateEvaluator.isAlwaysTrue()) {
-        ImmutableRoaringBitmap nullBitmap = queryContext.isNullHandlingEnabled() ? getNullBitmap(dataSource) : null;
+        ImmutableRoaringBitmap nullBitmap = queryContext.isNullHandlingEnabled()
+            ? getNullBitmap(dataSource, numDocs)
+            : null;
         if (nullBitmap != null) {
           return new BitmapBasedFilterOperator(nullBitmap, true, numDocs, nullBitmap);
         }
