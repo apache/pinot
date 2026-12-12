@@ -18,7 +18,10 @@
  */
 package org.apache.pinot.common.function.scalar;
 
+import com.dynatrace.hash4j.hashing.HashValue128;
+import com.dynatrace.hash4j.hashing.Hasher128;
 import com.google.common.hash.Hashing;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import org.apache.commons.codec.digest.DigestUtils;
 import org.apache.pinot.spi.annotations.ScalarFunction;
@@ -37,7 +40,18 @@ import org.apache.pinot.spi.utils.hash.MurmurHashFunctions;
 /// `SELECT SHA512(bytesColumn) FROM baseballStats LIMIT 10`
 /// `SELECT MD5(bytesColumn) FROM baseballStats LIMIT 10`
 public class HashFunctions {
+  private static final Hasher128 XXH3_128 = com.dynatrace.hash4j.hashing.Hashing.xxh3_128();
+
   private HashFunctions() {
+  }
+
+  /// Returns the unseeded XXH3-128 fingerprint of a BYTES input in canonical big-endian byte order.
+  /// Use `xxh3_128(toUtf8(textColumn))` to fingerprint a STRING. Each result is 16 bytes.
+  @ScalarFunction(names = "xxh3_128")
+  public static byte[] xxh3Hash128(byte[] input) {
+    HashValue128 hash = XXH3_128.hashBytesTo128Bits(input);
+    return ByteBuffer.allocate(16).putLong(hash.getMostSignificantBits()).putLong(hash.getLeastSignificantBits())
+        .array();
   }
 
   /// Return SHA-1 digest as hex string.

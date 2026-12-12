@@ -843,6 +843,7 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
         .enableReplicatedLeafOptionalSegments(enableReplicatedLeafOptionalSegments)
         .defaultEnableGroupTrim(defaultEnableGroupTrim)
         .useApproximateFunction(useApproximateFunction)
+        .useXXH128ForDistinctCount(approximateFunctionSettings.useXXH128ForDistinctCount(queryOptions))
         .approximateFunctionDistinctCountParams(approximateFunctionSettings._distinctCountParams)
         .approximateFunctionPercentileParams(approximateFunctionSettings._percentileParams)
         .defaultEnableDynamicFilteringSemiJoin(defaultEnableDynamicFilteringSemiJoin)

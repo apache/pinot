@@ -77,7 +77,9 @@ import org.apache.pinot.common.request.Function;
 import org.apache.pinot.common.request.Identifier;
 import org.apache.pinot.common.request.Literal;
 import org.apache.pinot.common.request.PinotQuery;
+import org.apache.pinot.common.request.context.FunctionContext;
 import org.apache.pinot.common.request.context.LiteralContext;
+import org.apache.pinot.common.request.context.RequestContextUtils;
 import org.apache.pinot.common.response.BrokerResponse;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
 import org.apache.pinot.common.response.broker.QueryProcessingException;
@@ -92,6 +94,8 @@ import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.common.utils.request.RequestUtils.CrossTableFunction;
 import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.TargetType;
+import org.apache.pinot.core.query.aggregation.function.AggregationFunctionFactory;
+import org.apache.pinot.core.query.aggregation.function.AggregationFunctionUtils;
 import org.apache.pinot.core.query.optimizer.QueryOptimizer;
 import org.apache.pinot.core.query.reduce.BaseGapfillProcessor;
 import org.apache.pinot.core.query.reduce.GapfillProcessorFactory;
@@ -128,6 +132,7 @@ import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.config.table.QueryConfig;
 import org.apache.pinot.spi.config.table.RoutingConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.LogicalTableConfig;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.env.PinotConfiguration;
@@ -791,6 +796,9 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
         offlineTableName != null ? _tableCache.getExpressionOverrideMap(offlineTableName) : null;
     Map<Expression, Expression> realtimeOverrides =
         realtimeTableName != null ? _tableCache.getExpressionOverrideMap(realtimeTableName) : null;
+    if (handlerContext._useXXH128ForDistinctCount && schema != null && !materializedViewContext.isSplitRewrite()) {
+      handleXXH128DistinctCountOverride(serverPinotQuery, schema, offlineOverrides, realtimeOverrides);
+    }
     if (materializedViewRefresh) {
       if (hasCrossTableOverride(offlineOverrides)) {
         return rejectMaterializedViewRefresh(requesterIdentity, requestContext,
@@ -2173,20 +2181,23 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     boolean useApproximateFunction =
         approximateFunctionSettings.isEnabled(queryOptionOverride, useApproximateFunctionOverride);
     return new HandlerContext(disableGroovy, useApproximateFunction,
+        approximateFunctionSettings.useXXH128ForDistinctCount(queryOptions),
         approximateFunctionSettings._distinctCountParams, approximateFunctionSettings._percentileParams);
   }
 
   private static class HandlerContext {
     final boolean _disableGroovy;
     final boolean _useApproximateFunction;
+    final boolean _useXXH128ForDistinctCount;
     /// Parameters for the rewritten calls, empty when the aggregation function defaults apply.
     final String _distinctCountParams;
     final String _percentileParams;
 
-    HandlerContext(boolean disableGroovy, boolean useApproximateFunction, String distinctCountParams,
-        String percentileParams) {
+    HandlerContext(boolean disableGroovy, boolean useApproximateFunction, boolean useXXH128ForDistinctCount,
+        String distinctCountParams, String percentileParams) {
       _disableGroovy = disableGroovy;
       _useApproximateFunction = useApproximateFunction;
+      _useXXH128ForDistinctCount = useXXH128ForDistinctCount;
       _distinctCountParams = distinctCountParams;
       _percentileParams = percentileParams;
     }
@@ -2351,6 +2362,95 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       }
       return applied;
     }
+  }
+
+  /// Rewrites remaining ordinary distinct counts only for single-valued schema-bound STRING and BYTES columns.
+  /// The SSE AST does not carry resolved return types for arbitrary transform expressions.
+  @VisibleForTesting
+  static void handleXXH128DistinctCountOverride(PinotQuery query, Schema schema,
+      @Nullable Map<Expression, Expression> offlineOverrides, @Nullable Map<Expression, Expression> realtimeOverrides) {
+    // Both halves of a hybrid query must receive the same aggregate before their table-specific overrides run.
+    Set<Expression> overriddenExpressions = new HashSet<>();
+    if (offlineOverrides != null) {
+      overriddenExpressions.addAll(offlineOverrides.keySet());
+    }
+    if (realtimeOverrides != null) {
+      overriddenExpressions.addAll(realtimeOverrides.keySet());
+    }
+    query.getSelectList().replaceAll(expression -> {
+      Expression rewritten = rewriteXXH128DistinctCount(expression, schema, overriddenExpressions);
+      if (rewritten == expression || expression.getFunctionCall().getOperator().equals("as")) {
+        return rewritten;
+      }
+      // The implicit result column name must still describe the expression the user selected.
+      FunctionContext original = RequestContextUtils.getFunction(expression.getFunctionCall());
+      String name;
+      if (original.getFunctionName().equals("filter")) {
+        name = AggregationFunctionUtils.getResultColumnName(
+            AggregationFunctionFactory.getAggregationFunction(original.getArguments().get(0).getFunction(), false),
+            RequestContextUtils.getFilter(original.getArguments().get(1)));
+      } else {
+        name = original.toString();
+      }
+      Expression alias = RequestUtils.getIdentifierExpression(name);
+      Expression select = RequestUtils.getFunctionExpression("as", rewritten, alias);
+      return overriddenExpressions.contains(alias) || overriddenExpressions.contains(select) ? expression : select;
+    });
+    if (query.isSetOrderByList()) {
+      query.getOrderByList()
+          .replaceAll(expression -> rewriteXXH128DistinctCount(expression, schema, overriddenExpressions));
+    }
+    if (query.isSetHavingExpression()) {
+      query.setHavingExpression(rewriteXXH128DistinctCount(query.getHavingExpression(), schema, overriddenExpressions));
+    }
+  }
+
+  private static Expression rewriteXXH128DistinctCount(Expression expression, Schema schema,
+      Set<Expression> overriddenExpressions) {
+    Function function = expression.getFunctionCall();
+    if (function == null || overriddenExpressions.contains(expression)) {
+      return expression;
+    }
+    List<Expression> operands = function.getOperands();
+    if (function.getOperator().equals("distinctcount") && function.getOperandsSize() == 1) {
+      Expression column = operands.get(0);
+      if (!column.isSetIdentifier() || overriddenExpressions.contains(column)) {
+        return expression;
+      }
+      FieldSpec field = schema.getFieldSpecFor(column.getIdentifier().getName());
+      if (field == null || !field.isSingleValueField()) {
+        return expression;
+      }
+      Expression bytes = switch (field.getDataType()) {
+        case STRING -> RequestUtils.getFunctionExpression("toutf8", column);
+        case BYTES -> column;
+        default -> null;
+      };
+      if (bytes == null || overriddenExpressions.contains(bytes)) {
+        return expression;
+      }
+      Expression hash = RequestUtils.getFunctionExpression("xxh3128", bytes);
+      Expression aggregate = RequestUtils.getFunctionExpression("distinctcount", hash);
+      // A previously inapplicable table override could match any node introduced by the rewrite.
+      return overriddenExpressions.contains(hash) || overriddenExpressions.contains(aggregate) ? expression : aggregate;
+    }
+    // The parser can share nodes between SELECT, HAVING and ORDER BY. Copy only the paths that change.
+    List<Expression> updated = null;
+    for (int i = 0; i < function.getOperandsSize(); i++) {
+      Expression operand = operands.get(i);
+      Expression rewritten = rewriteXXH128DistinctCount(operand, schema, overriddenExpressions);
+      if (rewritten != operand) {
+        if (updated == null) {
+          updated = new ArrayList<>(operands);
+        }
+        updated.set(i, rewritten);
+      }
+    }
+    if (updated == null) {
+      return expression;
+    }
+    Expression rewritten = RequestUtils.getFunctionExpression(function.getOperator(), updated);
+    return overriddenExpressions.contains(rewritten) ? expression : rewritten;
   }
 
   /// Appends the parameters as the trailing argument of a rewritten call, unless the call has an unexpected arity,

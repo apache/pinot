@@ -544,6 +544,12 @@ public class QueryOptionsUtils {
   }
 
   @Nullable
+  public static Boolean useXXH128ForDistinctCount(Map<String, String> queryOptions) {
+    return checkedParseBooleanNullable(QueryOptionKey.USE_XXH3_128_FOR_DISTINCT_COUNT,
+        queryOptions.get(QueryOptionKey.USE_XXH3_128_FOR_DISTINCT_COUNT));
+  }
+
+  @Nullable
   public static Boolean isUseFixedReplica(Map<String, String> queryOptions) {
     String useFixedReplica = queryOptions.get(CommonConstants.Broker.Request.QueryOptionKey.USE_FIXED_REPLICA);
     return useFixedReplica != null ? Boolean.parseBoolean(useFixedReplica) : null;

@@ -23,6 +23,7 @@ import org.apache.pinot.core.operator.blocks.results.GroupByResultsBlock;
 import org.apache.pinot.core.operator.filter.BaseFilterOperator;
 import org.apache.pinot.core.operator.query.FilteredGroupByOperator;
 import org.apache.pinot.core.operator.query.GroupByOperator;
+import org.apache.pinot.core.query.aggregation.function.AggregationFunction;
 import org.apache.pinot.core.query.aggregation.function.AggregationFunctionUtils;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.segment.spi.IndexSegment;
@@ -30,26 +31,34 @@ import org.apache.pinot.segment.spi.SegmentContext;
 
 
 /// The `GroupByPlanNode` class provides the execution plan for group-by query on a single segment.
+@SuppressWarnings("rawtypes")
 public class GroupByPlanNode implements PlanNode {
   private final IndexSegment _indexSegment;
   private final SegmentContext _segmentContext;
   private final QueryContext _queryContext;
+  private final AggregationFunction[] _aggregationFunctions;
 
   public GroupByPlanNode(SegmentContext segmentContext, QueryContext queryContext) {
+    this(segmentContext, queryContext, queryContext.getAggregationFunctions());
+  }
+
+  public GroupByPlanNode(SegmentContext segmentContext, QueryContext queryContext,
+      AggregationFunction[] aggregationFunctions) {
     _indexSegment = segmentContext.getIndexSegment();
     _segmentContext = segmentContext;
     _queryContext = queryContext;
+    _aggregationFunctions = aggregationFunctions;
   }
 
   @Override
   public Operator<GroupByResultsBlock> run() {
-    assert _queryContext.getAggregationFunctions() != null && _queryContext.getGroupByExpressions() != null;
+    assert _aggregationFunctions != null && _queryContext.getGroupByExpressions() != null;
     return _queryContext.hasFilteredAggregations() ? buildFilteredGroupByPlan() : buildNonFilteredGroupByPlan();
   }
 
   private FilteredGroupByOperator buildFilteredGroupByPlan() {
-    return new FilteredGroupByOperator(_queryContext,
-        AggregationFunctionUtils.buildFilteredAggregationInfos(_segmentContext, _queryContext),
+    return new FilteredGroupByOperator(_queryContext, _aggregationFunctions,
+        AggregationFunctionUtils.buildFilteredAggregationInfos(_segmentContext, _queryContext, _aggregationFunctions),
         _indexSegment.getSegmentMetadata().getTotalDocs());
   }
 
@@ -58,7 +67,7 @@ public class GroupByPlanNode implements PlanNode {
     BaseFilterOperator filterOperator = filterPlanNode.run();
     AggregationFunctionUtils.AggregationInfo aggregationInfo =
         AggregationFunctionUtils.buildAggregationInfo(_segmentContext, _queryContext,
-            _queryContext.getAggregationFunctions(), _queryContext.getFilter(), filterOperator,
+            _aggregationFunctions, _queryContext.getFilter(), filterOperator,
             filterPlanNode.getPredicateEvaluators());
     return new GroupByOperator(_queryContext, aggregationInfo, _indexSegment.getSegmentMetadata().getTotalDocs());
   }

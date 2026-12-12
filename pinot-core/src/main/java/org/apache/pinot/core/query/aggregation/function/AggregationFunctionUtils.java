@@ -491,7 +491,14 @@ public class AggregationFunctionUtils {
   /// Builds swim-lanes (list of {@link AggregationInfo}) for filtered aggregations.
   public static List<AggregationInfo> buildFilteredAggregationInfos(SegmentContext segmentContext,
       QueryContext queryContext) {
-    assert queryContext.getAggregationFunctions() != null && queryContext.getFilteredAggregationFunctions() != null;
+    return buildFilteredAggregationInfos(segmentContext, queryContext, queryContext.getAggregationFunctions());
+  }
+
+  /// Keep each FILTER in its logical slot, using the segment's function instance for both execution and result lookup.
+  public static List<AggregationInfo> buildFilteredAggregationInfos(SegmentContext segmentContext,
+      QueryContext queryContext, AggregationFunction[] functions) {
+    List<Pair<AggregationFunction, FilterContext>> filteredFunctions = queryContext.getFilteredAggregationFunctions();
+    assert filteredFunctions != null && filteredFunctions.size() == functions.length;
 
     FilterPlanNode mainFilterPlan = new FilterPlanNode(segmentContext, queryContext);
     BaseFilterOperator mainFilterOperator = mainFilterPlan.run();
@@ -499,13 +506,12 @@ public class AggregationFunctionUtils {
 
     // No need to process sub-filters when main filter has empty result
     if (mainFilterOperator.isResultEmpty()) {
-      AggregationFunction[] aggregationFunctions = queryContext.getAggregationFunctions();
       Set<ExpressionContext> expressions =
-          collectExpressionsToTransform(aggregationFunctions, queryContext.getGroupByExpressions());
+          collectExpressionsToTransform(functions, queryContext.getGroupByExpressions());
       BaseProjectOperator<?> projectOperator =
           new ProjectPlanNode(segmentContext, queryContext, expressions, DocIdSetPlanNode.MAX_DOC_PER_CALL,
               mainFilterOperator).run();
-      return List.of(new AggregationInfo(aggregationFunctions, projectOperator));
+      return List.of(new AggregationInfo(functions, projectOperator));
     }
 
     // For each aggregation function, check if the aggregation function is a filtered aggregate. If so, populate the
@@ -513,9 +519,9 @@ public class AggregationFunctionUtils {
     Map<FilterContext, FilteredAggregationContext> filteredAggregationContexts = new HashMap<>();
     List<AggregationFunction> nonFilteredFunctions = new ArrayList<>();
     FilterContext mainFilter = queryContext.getFilter();
-    for (Pair<AggregationFunction, FilterContext> functionFilterPair : queryContext.getFilteredAggregationFunctions()) {
-      AggregationFunction aggregationFunction = functionFilterPair.getLeft();
-      FilterContext filter = functionFilterPair.getRight();
+    for (int i = 0; i < functions.length; i++) {
+      AggregationFunction aggregationFunction = functions[i];
+      FilterContext filter = filteredFunctions.get(i).getRight();
       if (filter != null) {
         filteredAggregationContexts.computeIfAbsent(filter, k -> {
           FilterContext combinedFilter;
@@ -630,6 +636,10 @@ public class AggregationFunctionUtils {
     // Every other supported function resolves its result from the column dictionary or metadata, all of which require
     // a non-null data source.
     Objects.requireNonNull(dataSource, "DataSource is null for aggregation function: " + functionType);
+    if (aggregationFunction instanceof DictionaryXXH128DistinctCountAggregationFunction dictionaryCount) {
+      return dictionaryCount.extractDictionaryResult(Objects.requireNonNull(dataSource.getDictionary()),
+          explainPlanName);
+    }
 
     Object result;
     switch (functionType) {

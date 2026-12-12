@@ -19,6 +19,7 @@
 package org.apache.pinot.common.function.scalar;
 
 import java.nio.charset.StandardCharsets;
+import org.apache.pinot.spi.utils.BytesUtils;
 import org.apache.pinot.spi.utils.hash.FnvHashFunctions;
 import org.testng.annotations.Test;
 
@@ -38,6 +39,13 @@ public class HashFunctionsTest {
           "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz";
   private static final String INPUT_LEN_156 = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"
           + "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz";
+
+  @Test
+  public void testXxh3Hash128() {
+    assertEquals(BytesUtils.toHexString(HashFunctions.xxh3Hash128(new byte[0])), "99aa06d3014798d86001c324468d497f");
+    assertEquals(BytesUtils.toHexString(HashFunctions.xxh3Hash128("hello world".getBytes(StandardCharsets.UTF_8))),
+        "df8d09e93f874900a99b8775cc15b6c7");
+  }
 
   @Test
   public void testShaHash() {
