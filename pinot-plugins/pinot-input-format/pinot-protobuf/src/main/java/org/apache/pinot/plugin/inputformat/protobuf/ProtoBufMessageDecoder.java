@@ -30,7 +30,9 @@ import org.apache.pinot.spi.stream.StreamMessageDecoder;
 import org.apache.pinot.spi.utils.ProtoBufDescriptorFallbackListener;
 
 
-//TODO: Add support for Schema Registry
+/// Decodes protobuf messages using a descriptor file given by the 'descriptorFile' decoder property.
+/// This decoder is intentionally file-based and does not resolve schemas from a schema registry; for
+/// Confluent Schema Registry-backed descriptor resolution, use `KafkaConfluentSchemaRegistryProtoBufMessageDecoder`.
 public class ProtoBufMessageDecoder implements StreamMessageDecoder<byte[]> {
   public static final String DESCRIPTOR_FILE_PATH = "descriptorFile";
   public static final String PROTO_CLASS_NAME = "protoClassName";
@@ -48,7 +50,8 @@ public class ProtoBufMessageDecoder implements StreamMessageDecoder<byte[]> {
   public void init(Map<String, String> props, Set<String> fieldsToRead, String topicName)
       throws Exception {
     Preconditions.checkState(props.containsKey(DESCRIPTOR_FILE_PATH),
-        "Protocol Buffer schema descriptor file must be provided");
+        "Property '%s' must be set for ProtoBufMessageDecoder. To resolve descriptors from Confluent Schema Registry, "
+            + "use KafkaConfluentSchemaRegistryProtoBufMessageDecoder instead.", DESCRIPTOR_FILE_PATH);
 
     Descriptors.Descriptor descriptor = ProtoBufUtils.getDescriptor(props.get(DESCRIPTOR_FILE_PATH),
         props.getOrDefault(PROTO_CLASS_NAME, ""), isDescriptorFallbackEnabled(props));
