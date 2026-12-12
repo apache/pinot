@@ -21,6 +21,7 @@ package org.apache.pinot.common.metadata.segment;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.google.common.base.Preconditions;
 import java.io.IOException;
 import java.util.Map;
 import java.util.TreeMap;
@@ -360,6 +361,21 @@ public class SegmentZKMetadata implements ZKMetadata {
 
   public void setEndOffset(String endOffset) {
     setValue(Segment.Realtime.END_OFFSET, endOffset);
+  }
+
+  /// Whether a server reported `endOfPartitionGroup` when committing this segment at its current end offset. The
+  /// evidence is bound to the end offset, so it no longer applies once the end offset is rewritten.
+  public boolean isEndOffsetConfirmedEndOfPartitionGroup() {
+    String endOffset = getEndOffset();
+    return endOffset != null && endOffset.equals(_simpleFields.get(Segment.Realtime.END_OF_PARTITION_GROUP_OFFSET));
+  }
+
+  /// Records that a server reported `endOfPartitionGroup` at the current end offset, which must already be set.
+  public void markEndOffsetAsEndOfPartitionGroup() {
+    String endOffset = getEndOffset();
+    Preconditions.checkState(endOffset != null, "End offset must be set before marking the end of partition group for "
+        + "segment: %s", getSegmentName());
+    setValue(Segment.Realtime.END_OF_PARTITION_GROUP_OFFSET, endOffset);
   }
 
   public int getNumReplicas() {
