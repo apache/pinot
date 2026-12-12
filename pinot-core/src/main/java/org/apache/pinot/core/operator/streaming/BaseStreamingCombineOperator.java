@@ -161,6 +161,7 @@ public abstract class BaseStreamingCombineOperator<T extends BaseResultsBlock> e
         throw new EarlyTerminationException("Timed out waiting to add results block");
       }
     } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
       throw new EarlyTerminationException("Interrupted waiting to add results block");
     }
   }

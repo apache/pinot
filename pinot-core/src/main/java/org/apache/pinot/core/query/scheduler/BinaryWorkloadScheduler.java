@@ -137,6 +137,7 @@ public class BinaryWorkloadScheduler extends QueryScheduler {
           try {
             _secondaryRunnerSemaphore.acquire();
           } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             if (!_isRunning) {
               LOGGER.info("Shutting down scheduler");
             } else {

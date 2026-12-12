@@ -161,6 +161,7 @@ public class ClusterChangeMediator
       _clusterChangeHandlingThread.interrupt();
       _clusterChangeHandlingThread.join();
     } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
       throw new RuntimeException("Interrupted while waiting for cluster change handling thread to finish", e);
     }
   }

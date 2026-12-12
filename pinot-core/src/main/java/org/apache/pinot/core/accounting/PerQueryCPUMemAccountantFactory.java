@@ -398,6 +398,7 @@ public class PerQueryCPUMemAccountantFactory implements ThreadAccountantFactory 
             }
           }
         } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
           LOGGER.warn("WatcherTask interrupted, exiting.");
         }
       }

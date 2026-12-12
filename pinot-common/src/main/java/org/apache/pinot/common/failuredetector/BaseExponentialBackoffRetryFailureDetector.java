@@ -247,6 +247,7 @@ public abstract class BaseExponentialBackoffRetryFailureDetector implements Fail
       _retryThread.interrupt();
       _retryThread.join();
     } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
       throw new RuntimeException("Interrupted while waiting for retry thread to finish", e);
     }
   }

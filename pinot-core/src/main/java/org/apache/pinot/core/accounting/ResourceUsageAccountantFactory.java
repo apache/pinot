@@ -234,6 +234,7 @@ public class ResourceUsageAccountantFactory implements ThreadAccountantFactory {
             }
           }
         } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
           LOGGER.warn("WatcherTask interrupted, exiting.");
         } catch (Error e) {
           LOGGER.error("Caught unexpected error in WatcherTask", e);

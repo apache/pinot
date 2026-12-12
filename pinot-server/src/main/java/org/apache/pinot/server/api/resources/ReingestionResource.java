@@ -305,6 +305,7 @@ public class ReingestionResource {
         // Do not sleep past the deadline, so that the condition is checked once more at the deadline before timing out
         Thread.sleep(Math.min(checkIntervalMs, remainingMs));
       } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
         // Do not restore the interrupt flag, since the interrupt is preserved as the cause of the converted exception
         throw new RuntimeException("Interrupted while waiting for " + description, e);
       } catch (Exception e) {

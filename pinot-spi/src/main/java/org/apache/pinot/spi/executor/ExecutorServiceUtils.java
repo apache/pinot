@@ -122,6 +122,7 @@ public class ExecutorServiceUtils {
         LOGGER.warn("Around {} didn't finish in time after a shutdown", runnables.size());
       }
     } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
       throw new RuntimeException(e);
     }
   }

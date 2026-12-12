@@ -1535,6 +1535,7 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
         _segmentLogger.info("Acquired semaphore for building segment");
       }
     } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
       String errorMessage = "Interrupted while waiting for semaphore";
       reportSegmentBuildFailure(errorMessage, e);
       throw new SegmentBuildFailureException(errorMessage, e);

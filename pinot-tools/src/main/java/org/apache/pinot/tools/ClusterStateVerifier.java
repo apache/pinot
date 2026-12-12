@@ -61,6 +61,9 @@ public class ClusterStateVerifier extends PinotZKChanger {
     try {
       isStable = future.get(timeoutSec, TimeUnit.SECONDS);
     } catch (InterruptedException | ExecutionException ie) {
+      if (ie instanceof InterruptedException) {
+          Thread.currentThread().interrupt();
+      }
       /* Handle the interruption. Or ignore it. */
       LOGGER.error("Exception occurred: ", ie);
     } catch (TimeoutException te) {

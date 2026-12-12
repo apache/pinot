@@ -261,6 +261,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
           try {
             query = _multistageCompileQueryQueue.take();
           } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             // Exit gracefully when the thread is interrupted, presumably when this single thread executor is shutdown.
             // Since this task is all that this single thread is doing, there's no need to preserve the thread's
             // interrupt status flag.

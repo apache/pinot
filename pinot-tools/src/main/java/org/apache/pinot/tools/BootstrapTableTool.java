@@ -304,6 +304,7 @@ public class BootstrapTableTool {
       try {
         Thread.sleep(500L);
       } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
         // Swallow the exception
       }
       try {

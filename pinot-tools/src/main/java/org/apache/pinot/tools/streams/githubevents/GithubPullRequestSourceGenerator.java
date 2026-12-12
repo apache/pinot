@@ -202,6 +202,7 @@ public class GithubPullRequestSourceGenerator implements PinotSourceDataGenerato
       try {
         Thread.sleep(SLEEP_MILLIS);
       } catch (InterruptedException ex) {
+        Thread.currentThread().interrupt();
         LOGGER.error("Caught exception in retry", ex);
       }
     }

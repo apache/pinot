@@ -246,6 +246,7 @@ public class HadoopSegmentCreationMapper extends Mapper<LongWritable, Text, Long
           LOGGER.info("============== Reporting progress ==============");
           _context.progress();
         } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
           LOGGER.info("Progress reporter thread: {} interrupted", Thread.currentThread());
           return;
         }

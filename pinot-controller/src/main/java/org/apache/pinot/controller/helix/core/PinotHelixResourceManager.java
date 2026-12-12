@@ -4437,6 +4437,7 @@ public class PinotHelixResourceManager {
       try {
         Thread.sleep(intervalWaitTimeMs);
       } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
         LOGGER.warn("Got interrupted when sleeping for {}ms to wait until the current state matched for instance: {}",
             intervalWaitTimeMs, instanceName);
         return PinotResourceManagerResponse.failure(

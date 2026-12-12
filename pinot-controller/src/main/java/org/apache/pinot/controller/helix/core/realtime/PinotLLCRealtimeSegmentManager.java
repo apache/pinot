@@ -353,6 +353,7 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
         Thread.sleep(thisWait);
         millisToWait -= thisWait;
       } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
         LOGGER.info("Interrupted: Remaining wait time {} (out of {})", millisToWait,
             MAX_LLC_SEGMENT_METADATA_COMMIT_TIME_MILLIS);
         return;

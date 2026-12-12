@@ -188,6 +188,7 @@ public class BenchmarkGrpcMailboxSend {
         try {
           _readSignal.acquire();
         } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
           return;
         }
         while (_receiver.poll() != null) {

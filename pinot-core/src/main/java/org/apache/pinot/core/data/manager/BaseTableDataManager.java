@@ -354,6 +354,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
         try {
           terminated = stopExecutorService.awaitTermination(remainingNanos, TimeUnit.NANOSECONDS);
         } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
           interrupted = true;
         }
       }

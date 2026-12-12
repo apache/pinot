@@ -890,6 +890,7 @@ public class QueryRunner extends AbstractBaseCommand implements Command {
             Thread.sleep(1);
             continue;
           } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             return;
           }
         }
