@@ -298,6 +298,9 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
   // Configuration constants
   private static final String STOP_ON_DECODE_ERROR_CONFIG = "stopOnDecodeError";
 
+  private static final String DROPPED_UNDECODABLE_ROW_LOG =
+      "Dropped the message at offset: {} of partition: {} that failed to decode: {}";
+
   // Cache stopOnDecodeError configuration as class member to avoid repeated lookups
   private final boolean _stopOnDecodeError;
   private long _startTimeMs = 0;
@@ -830,13 +833,17 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
                   new SegmentErrorInfo(now(), errorMessage, decodedRow.getException()));
           throw new RuntimeException(errorMessage, decodedRow.getException());
         } else {
-          // Log the first decode error, then swallow all subsequent errors
-          if (!_firstDecodeErrorLogged) {
-            _segmentLogger.error("First decode error encountered at offset: {}. "
-                + "Subsequent errors will be silently dropped.", offset, decodedRow.getException());
+          // Log every dropped row with its offset and partition so that it can be backfilled, with the stack trace
+          // only for the first one in the segment to bound the log volume
+          Exception decodeException = decodedRow.getException();
+          if (_firstDecodeErrorLogged) {
+            _segmentLogger.error(DROPPED_UNDECODABLE_ROW_LOG, offset, _streamPartitionId, decodeException.toString());
+          } else {
+            _segmentLogger.error(DROPPED_UNDECODABLE_ROW_LOG, offset, _streamPartitionId, decodeException.toString(),
+                decodeException);
             _firstDecodeErrorLogged = true;
           }
-          // Silently drop the row with error
+          // Drop the row with error
           realtimeRowsDroppedMeter =
               _serverMetrics.addMeteredTableValue(_clientId, ServerMeter.INVALID_REALTIME_ROWS_DROPPED, 1,
                   realtimeRowsDroppedMeter);
