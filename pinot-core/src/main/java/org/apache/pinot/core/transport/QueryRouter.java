@@ -47,6 +47,7 @@ import org.apache.pinot.core.transport.server.routing.stats.ServerRoutingStatsMa
 import org.apache.pinot.spi.accounting.ThreadAccountant;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.env.PinotConfiguration;
+import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.utils.CommonConstants.Broker;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.sql.parsers.CalciteSqlCompiler;
@@ -280,7 +281,9 @@ public class QueryRouter {
         }
       }
       for (SentPing sentPing : sentPings) {
-        if (sentPing.response().getFinalResponses().values().iterator().next().getDataTable() == null) {
+        DataTable dataTable = sentPing.response().getFinalResponses().values().iterator().next().getDataTable();
+        // A decoded error (such as a legacy server's table-missing reply) proves liveness; a synthetic error does not.
+        if (dataTable == null || dataTable.getExceptions().containsKey(QueryErrorCode.DESERIALIZATION_ERROR.getId())) {
           answered = false;
           sentPing.channel().close();
         }
@@ -462,6 +465,13 @@ public class QueryRouter {
     // Query future might be null if the query is already done (maybe due to failure)
     if (asyncQueryResponse != null) {
       asyncQueryResponse.receiveDataTable(serverRoutingInstance, dataTable, responseSize, deserializationTimeMs);
+    }
+  }
+
+  void markServerDeserializationError(ServerRoutingInstance serverRoutingInstance, @Nullable Channel channel,
+      Exception exception, int responseSize, int deserializationTimeMs) {
+    for (AsyncQueryResponse asyncQueryResponse : _asyncQueryResponseMap.values()) {
+      asyncQueryResponse.receiveDeserializationError(serverRoutingInstance, channel, exception, 0, 0);
     }
   }
 
