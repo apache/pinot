@@ -46,6 +46,9 @@ final class SuffixRegexpCount {
   }
 
   static boolean supports(RegexpQuery query) {
+    if (query.getClass() != RegexpQuery.class) {
+      return false;
+    }
     BytesRef suffix = query.getCompiled().commonSuffixRef;
     return query.getRegexp().text().startsWith(".*") && suffix != null && suffix.length >= 2
         && query.getCompiled().runAutomaton != null

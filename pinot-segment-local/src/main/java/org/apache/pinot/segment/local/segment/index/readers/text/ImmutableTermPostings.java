@@ -157,7 +157,7 @@ final class ImmutableTermPostings {
 
   private static boolean areHomogeneousTerms(List<BooleanClause> clauses, boolean required) {
     for (BooleanClause clause : clauses) {
-      if (!(clause.query() instanceof TermQuery) || clause.isProhibited() || clause.isRequired() != required) {
+      if (clause.query().getClass() != TermQuery.class || clause.isProhibited() || clause.isRequired() != required) {
         return false;
       }
     }
@@ -178,11 +178,13 @@ final class ImmutableTermPostings {
     if (remaining[0]-- <= 0) {
       return null;
     }
-    if (query instanceof TermQuery term) {
-      return term(term.getTerm());
+    // Configured parsers can return subclasses that override Lucene's rewrite or matching semantics.
+    Class<?> type = query.getClass();
+    if (type == TermQuery.class) {
+      return term(((TermQuery) query).getTerm());
     }
-    if (query instanceof PhraseQuery phrase) {
-      return matchPhrase(phrase);
+    if (type == PhraseQuery.class) {
+      return matchPhrase((PhraseQuery) query);
     }
     if (query instanceof BoostQuery boost) {
       return match(boost.getQuery(), remaining);
@@ -215,7 +217,7 @@ final class ImmutableTermPostings {
       matches.andNot(excluded);
       return matches;
     }
-    if (query instanceof PrefixQuery || query instanceof WildcardQuery || query instanceof RegexpQuery) {
+    if (type == PrefixQuery.class || type == WildcardQuery.class || type == RegexpQuery.class) {
       MultiTermQuery multi = (MultiTermQuery) query;
       if (multi.getRewriteMethod() == MultiTermQuery.CONSTANT_SCORE_BLENDED_REWRITE
           || multi.getRewriteMethod() == MultiTermQuery.CONSTANT_SCORE_REWRITE) {
