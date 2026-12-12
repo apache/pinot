@@ -40,6 +40,8 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anySet;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 
@@ -90,13 +92,13 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
     setupMinimumIngestionLag(segMngrA1, Long.MAX_VALUE);
     setupMinimumIngestionLag(segMngrB0, Long.MAX_VALUE);
 
-    //              current offset          latest stream offset    minimum ingestion lag
+    //              stream position         latest stream offset    minimum ingestion lag
     // segA0              15                       20                     MAX_VALUE
     // segA1              150                      200                    MAX_VALUE
     // segB0              1500                     2000                   MAX_VALUE
-    when(segMngrA0.getCurrentOffset()).thenReturn(new LongMsgOffset(15));
-    when(segMngrA1.getCurrentOffset()).thenReturn(new LongMsgOffset(150));
-    when(segMngrB0.getCurrentOffset()).thenReturn(new LongMsgOffset(1500));
+    when(segMngrA0.getStreamPosition()).thenReturn(new LongMsgOffset(15));
+    when(segMngrA1.getStreamPosition()).thenReturn(new LongMsgOffset(150));
+    when(segMngrB0.getStreamPosition()).thenReturn(new LongMsgOffset(1500));
 
     StreamMetadataProvider segA0Provider = mock(StreamMetadataProvider.class);
     StreamMetadataProvider segA1Provider = mock(StreamMetadataProvider.class);
@@ -119,22 +121,54 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
 
     assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 3);
 
-    //              current offset          latest stream offset
+    //              stream position         latest stream offset
     // segA0              20                       20
     // segA1              300                      200
     // segB0              1998                     2000
-    when(segMngrA0.getCurrentOffset()).thenReturn(new LongMsgOffset(20));
-    // The unexpected case where currentOffset > latestOffset
-    when(segMngrA1.getCurrentOffset()).thenReturn(new LongMsgOffset(300));
-    when(segMngrB0.getCurrentOffset()).thenReturn(new LongMsgOffset(1998));
+    when(segMngrA0.getStreamPosition()).thenReturn(new LongMsgOffset(20));
+    // The unexpected case where the stream position is past the latest offset
+    when(segMngrA1.getStreamPosition()).thenReturn(new LongMsgOffset(300));
+    when(segMngrB0.getStreamPosition()).thenReturn(new LongMsgOffset(1998));
     assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 1);
 
-    //              current offset          latest stream offset
+    //              stream position         latest stream offset
     // segA0              20                       20
     // segA1              200                      200
     // segB0              2000                     2000
-    when(segMngrB0.getCurrentOffset()).thenReturn(new LongMsgOffset(2000));
+    when(segMngrB0.getStreamPosition()).thenReturn(new LongMsgOffset(2000));
     assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 0);
+  }
+
+  @Test
+  public void testControlRecordTailUsesStreamPositionForCatchup() {
+    String segA0 = "tableA__0__0__123Z";
+    Map<String, Set<String>> consumingSegments = new HashMap<>();
+    consumingSegments.put("tableA_REALTIME", ImmutableSet.of(segA0));
+    InstanceDataManager instanceDataManager = mock(InstanceDataManager.class);
+    FreshnessBasedConsumptionStatusChecker statusChecker =
+        new FreshnessBasedConsumptionStatusChecker(instanceDataManager, consumingSegments,
+            ConsumptionStatusCheckerTestUtils.getConsumingSegments(consumingSegments), 10000L, 0L);
+
+    RealtimeTableDataManager tableDataManagerA = mock(RealtimeTableDataManager.class);
+    when(instanceDataManager.getTableDataManager("tableA_REALTIME")).thenReturn(tableDataManagerA);
+    RealtimeSegmentDataManager segMngrA0 = mock(RealtimeSegmentDataManager.class);
+    when(tableDataManagerA.acquireSegment(segA0)).thenReturn(segMngrA0);
+    setupMinimumIngestionLag(segMngrA0, Long.MAX_VALUE);
+
+    StreamMetadataProvider segA0Provider = mock(StreamMetadataProvider.class);
+    when(tableDataManagerA.getStreamMetadataProvider(segMngrA0)).thenReturn(segA0Provider);
+    when(segMngrA0.getStreamPartitionId()).thenReturn(0);
+    when(segA0Provider.supportsOffsetLag()).thenReturn(true);
+
+    // The partition is still one offset behind before it polls past the commit marker.
+    when(segMngrA0.getStreamPosition()).thenReturn(new LongMsgOffset(10));
+    when(segA0Provider.fetchLatestStreamOffset(anySet(), anyLong())).thenReturn(Map.of(0, new LongMsgOffset(11)));
+    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 1);
+
+    // The empty poll moves the stream position past the marker while the current offset stays at 10.
+    when(segMngrA0.getStreamPosition()).thenReturn(new LongMsgOffset(11));
+    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 0);
+    verify(segMngrA0, never()).getCurrentOffset();
   }
 
   @Test
@@ -171,18 +205,18 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
     when(segA0Provider.supportsOffsetLag()).thenReturn(true);
     when(segA0Provider.fetchLatestStreamOffset(anySet(), anyLong())).thenReturn(Map.of(0, new LongMsgOffset(20)));
 
-    when(segMngrA0.getCurrentOffset()).thenReturn(new LongMsgOffset(0));
+    when(segMngrA0.getStreamPosition()).thenReturn(new LongMsgOffset(0));
     // ensure high lag values are handled - offset catchup will be used
     setupMinimumIngestionLag(segMngrA0, Long.MAX_VALUE);
 
-    //              current offset          latest stream offset    minimum ingestion lag
+    //              stream position         latest stream offset    minimum ingestion lag
     // segA0              0                       20                     MAX_VALUE
     // segA1 (segment is absent)
     // segB0 (table is absent)
     assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 3);
 
     // updatedConsumingSegments still provide 3 segments to checker but one has caught up.
-    when(segMngrA0.getCurrentOffset()).thenReturn(new LongMsgOffset(20));
+    when(segMngrA0.getStreamPosition()).thenReturn(new LongMsgOffset(20));
     assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 2);
     // Remove the missing segments and check again.
     consumingSegments.get("tableA_REALTIME").remove(segA1);
@@ -240,9 +274,9 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
     when(segA0Provider.fetchLatestStreamOffset(anySet(), anyLong())).thenReturn(Map.of(0, new LongMsgOffset(20)));
     when(segA1Provider.fetchLatestStreamOffset(anySet(), anyLong())).thenReturn(Map.of(1, new LongMsgOffset(200)));
     when(segB0Provider.fetchLatestStreamOffset(anySet(), anyLong())).thenReturn(Map.of(0, new LongMsgOffset(2000)));
-    when(segMngrA0.getCurrentOffset()).thenReturn(new LongMsgOffset(0));
-    when(segMngrA1.getCurrentOffset()).thenReturn(new LongMsgOffset(0));
-    when(segMngrB0.getCurrentOffset()).thenReturn(new LongMsgOffset(0));
+    when(segMngrA0.getStreamPosition()).thenReturn(new LongMsgOffset(0));
+    when(segMngrA1.getStreamPosition()).thenReturn(new LongMsgOffset(0));
+    when(segMngrB0.getStreamPosition()).thenReturn(new LongMsgOffset(0));
 
     // High minimum ingestion lag - segments not caught up
     setupMinimumIngestionLag(segMngrA0, 200L);
@@ -322,9 +356,9 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
     when(segA1Provider.fetchLatestStreamOffset(anySet(), anyLong())).thenReturn(Map.of(1, new LongMsgOffset(20)));
     when(segB0Provider.fetchLatestStreamOffset(anySet(), anyLong())).thenReturn(Map.of(0, new LongMsgOffset(20)));
 
-    when(segMngrA0.getCurrentOffset()).thenReturn(new LongMsgOffset(10));
-    when(segMngrA1.getCurrentOffset()).thenReturn(new LongMsgOffset(10));
-    when(segMngrB0.getCurrentOffset()).thenReturn(new LongMsgOffset(10));
+    when(segMngrA0.getStreamPosition()).thenReturn(new LongMsgOffset(10));
+    when(segMngrA1.getStreamPosition()).thenReturn(new LongMsgOffset(10));
+    when(segMngrB0.getStreamPosition()).thenReturn(new LongMsgOffset(10));
 
     // mock minimum ingestion lag higher than the threshold so idle timeout is used
     setupMinimumIngestionLag(segMngrA0, 200L);
@@ -415,9 +449,9 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
     when(segA1Provider.fetchLatestStreamOffset(anySet(), anyLong())).thenReturn(Map.of(1, new LongMsgOffset(20)));
     when(segB0Provider.fetchLatestStreamOffset(anySet(), anyLong())).thenReturn(Map.of(0, new LongMsgOffset(20)));
 
-    when(segMngrA0.getCurrentOffset()).thenReturn(new LongMsgOffset(10));
-    when(segMngrA1.getCurrentOffset()).thenReturn(new LongMsgOffset(10));
-    when(segMngrB0.getCurrentOffset()).thenReturn(new LongMsgOffset(10));
+    when(segMngrA0.getStreamPosition()).thenReturn(new LongMsgOffset(10));
+    when(segMngrA1.getStreamPosition()).thenReturn(new LongMsgOffset(10));
+    when(segMngrB0.getStreamPosition()).thenReturn(new LongMsgOffset(10));
     // minimum ingestion lag is higher than threshold
     setupMinimumIngestionLag(segMngrA0, 200L);
     setupMinimumIngestionLag(segMngrA1, 200L);
@@ -483,9 +517,9 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
     when(segA1Provider.fetchLatestStreamOffset(anySet(), anyLong())).thenReturn(Map.of(1, new LongMsgOffset(200)));
     when(segB0Provider.fetchLatestStreamOffset(anySet(), anyLong())).thenReturn(Map.of(0, new LongMsgOffset(2000)));
 
-    when(segMngrA0.getCurrentOffset()).thenReturn(new LongMsgOffset(0));
-    when(segMngrA1.getCurrentOffset()).thenReturn(new LongMsgOffset(0));
-    when(segMngrB0.getCurrentOffset()).thenReturn(new LongMsgOffset(0));
+    when(segMngrA0.getStreamPosition()).thenReturn(new LongMsgOffset(0));
+    when(segMngrA1.getStreamPosition()).thenReturn(new LongMsgOffset(0));
+    when(segMngrB0.getStreamPosition()).thenReturn(new LongMsgOffset(0));
     // minimum ingestion lag is higher than threshold
     setupMinimumIngestionLag(segMngrA0, 200L);
     setupMinimumIngestionLag(segMngrA1, 200L);
@@ -561,25 +595,25 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
     when(segA1Provider.fetchLatestStreamOffset(anySet(), anyLong())).thenReturn(Map.of(1, new LongMsgOffset(200)));
     when(segB0Provider.fetchLatestStreamOffset(anySet(), anyLong())).thenReturn(Map.of());
 
-    when(segMngrA0.getCurrentOffset()).thenReturn(null);
-    when(segMngrA1.getCurrentOffset()).thenReturn(new LongMsgOffset(0));
-    when(segMngrB0.getCurrentOffset()).thenReturn(new LongMsgOffset(0));
+    when(segMngrA0.getStreamPosition()).thenReturn(null);
+    when(segMngrA1.getStreamPosition()).thenReturn(new LongMsgOffset(0));
+    when(segMngrB0.getStreamPosition()).thenReturn(new LongMsgOffset(0));
     // segA0 and segB0 have unknown minimum lag, segA1 has good lag (caught up)
     setupMinimumIngestionLag(segMngrA0, Long.MAX_VALUE);
     setupMinimumIngestionLag(segMngrA1, 5L);
     setupMinimumIngestionLag(segMngrB0, Long.MAX_VALUE);
 
-    //              current offset          latest stream offset    minimum ingestion lag
+    //              stream position         latest stream offset    minimum ingestion lag
     // segA0              null                    20                     MAX_VALUE (unknown)
     // segA1              0                       200                    5 (caught up)
     // segB0              0                       null                   MAX_VALUE (unknown)
     assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 2);
 
-    //              current offset          latest stream offset    minimum ingestion lag
+    //              stream position         latest stream offset    minimum ingestion lag
     // segA0              20                      20                     MAX_VALUE (offset caught up)
     // segA1              0                       200                    5 (caught up)
     // segB0              0                       0                      MAX_VALUE (offset caught up)
-    when(segMngrA0.getCurrentOffset()).thenReturn(new LongMsgOffset(20));
+    when(segMngrA0.getStreamPosition()).thenReturn(new LongMsgOffset(20));
     when(segB0Provider.fetchLatestStreamOffset(anySet(), anyLong())).thenReturn(Map.of(0, new LongMsgOffset(0)));
     assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 0);
   }
@@ -613,7 +647,7 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
     when(segMngrA0.getStreamPartitionId()).thenReturn(0);
     when(segA0Provider.supportsOffsetLag()).thenReturn(true);
     when(segA0Provider.fetchLatestStreamOffset(anySet(), anyLong())).thenReturn(Map.of(0, new LongMsgOffset(20)));
-    when(segMngrA0.getCurrentOffset()).thenReturn(new LongMsgOffset(20));
+    when(segMngrA0.getStreamPosition()).thenReturn(new LongMsgOffset(20));
     setupMinimumIngestionLag(segMngrA0, 5L);
 
     // tableB: getStreamMetadataProvider throws (simulates stream auth/connectivity failure)
@@ -631,7 +665,7 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
     when(segMngrB0.getStreamPartitionId()).thenReturn(0);
     when(segB0Provider.supportsOffsetLag()).thenReturn(true);
     when(segB0Provider.fetchLatestStreamOffset(anySet(), anyLong())).thenReturn(Map.of(0, new LongMsgOffset(10)));
-    when(segMngrB0.getCurrentOffset()).thenReturn(new LongMsgOffset(10));
+    when(segMngrB0.getStreamPosition()).thenReturn(new LongMsgOffset(10));
     setupMinimumIngestionLag(segMngrB0, 5L);
     assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(0);
   }
@@ -680,8 +714,8 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
     // segA1 provider works normally
     when(segA1Provider.fetchLatestStreamOffset(anySet(), anyLong())).thenReturn(Map.of(1, new LongMsgOffset(20)));
 
-    when(segMngrA0.getCurrentOffset()).thenReturn(new LongMsgOffset(10));
-    when(segMngrA1.getCurrentOffset()).thenReturn(new LongMsgOffset(10));
+    when(segMngrA0.getStreamPosition()).thenReturn(new LongMsgOffset(10));
+    when(segMngrA1.getStreamPosition()).thenReturn(new LongMsgOffset(10));
     // minimum ingestion lag is higher than threshold
     setupMinimumIngestionLag(segMngrA0, Long.MAX_VALUE);
     setupMinimumIngestionLag(segMngrA1, Long.MAX_VALUE);

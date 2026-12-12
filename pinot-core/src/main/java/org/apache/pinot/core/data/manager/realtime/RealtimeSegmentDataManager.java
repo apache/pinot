@@ -280,8 +280,8 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
   private ServerIngestionOomProtectionManager _serverIngestionOomProtectionManager;
   private final MutableSegmentImpl _realtimeSegment;
   private volatile StreamPartitionMsgOffset _currentOffset; // Next offset to be consumed
-  // Furthest next offset reported by a batch without messages, e.g. one past a Kafka transaction marker. Only feeds
-  // consumption lag and the highest-offset gauge (see getStreamPosition()). Written by the consumer thread only.
+  // Furthest next offset reported by a batch without messages, e.g. one past a Kafka transaction marker.
+  // Reports read progress through getStreamPosition(). Written by the consumer thread only.
   @Nullable
   private volatile StreamPartitionMsgOffset _emptyBatchStreamPosition;
   private volatile State _state;
@@ -737,12 +737,10 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
   /// Returns how far the stream has been read: `_currentOffset`, or the furthest next offset reported by a batch
   /// without messages when that is ahead of it. A Kafka consumer moves past transaction markers without delivering
   /// anything, so on a transactional topic a caught-up consumer sits one past the last commit marker while
-  /// `_currentOffset` stays one past the last record. This position only feeds consumption lag
-  /// ([#getConsumerPartitionState]) and [ServerGauge#HIGHEST_STREAM_OFFSET_CONSUMED]. Fetching, catch-up and the end
-  /// offset a segment commits keep using `_currentOffset`, so an empty batch's next offset never decides which records
-  /// a segment holds.
-  @VisibleForTesting
-  StreamPartitionMsgOffset getStreamPosition() {
+  /// `_currentOffset` stays one past the last record. This position feeds the server startup catch-up checks,
+  /// consumption lag ([#getConsumerPartitionState]), and [ServerGauge#HIGHEST_STREAM_OFFSET_CONSUMED].
+  /// Fetching, catch-up, and the end offset a segment commits keep using [#getCurrentOffset()].
+  public StreamPartitionMsgOffset getStreamPosition() {
     StreamPartitionMsgOffset currentOffset = _currentOffset;
     StreamPartitionMsgOffset emptyBatchStreamPosition = _emptyBatchStreamPosition;
     return emptyBatchStreamPosition != null && emptyBatchStreamPosition.compareTo(currentOffset) > 0

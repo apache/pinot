@@ -142,7 +142,7 @@ public class KafkaPartitionLevelConsumerDataLossCheckTest {
 
   /// An out-of-range reset can surface on an empty poll: the client jumps to the new log start without returning a
   /// record, so that batch cannot be told from one that only skipped transaction markers and reports no loss. The
-  /// empty batch reports the client position as the next one, which callers only use for consumption lag, so the
+  /// empty batch reports the client position as the next one, which callers never use as a fetch offset, so the
   /// caller asks for its own offset again and the loss is reported by the next poll that returns records: its first
   /// offset is past the requested one and the log now starts above it.
   @Test
