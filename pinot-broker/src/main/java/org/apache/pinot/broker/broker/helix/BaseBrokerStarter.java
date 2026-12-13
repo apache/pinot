@@ -85,6 +85,7 @@ import org.apache.pinot.common.metrics.BrokerTimer;
 import org.apache.pinot.common.metrics.MseMetrics;
 import org.apache.pinot.common.system.events.SystemEventComponent;
 import org.apache.pinot.common.system.events.SystemEventProcessor;
+import org.apache.pinot.common.system.events.publisher.SystemEventPublisher;
 import org.apache.pinot.common.system.events.SystemEventTransformer;
 import org.apache.pinot.common.utils.PinotAppConfigs;
 import org.apache.pinot.common.utils.ServiceStartableUtils;
@@ -228,6 +229,9 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
   /// Whether startup pre-connect is enabled, and its budget. Read once in `start()`.
   private boolean _preConnectEnabled;
   private long _preConnectTimeoutMs;
+
+  /// processor that handles system events
+  private SystemEventProcessor<BrokerQueryEvent> _systemEventProcessor;
 
   @Override
   public void init(PinotConfiguration brokerConf)
@@ -1342,8 +1346,19 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
   }
 
   private void initializeSystemEvents() {
-    //initialize the system events for the broker.
-    int queueCapacity = Integer.parseInt(_brokerConf.getProperty(CommonConstants.SystemEvents.Broker.QUEUE_CAPACITY));
-    SystemEventProcessor systemEventProcessor = new SystemEventProcessor(SystemEventComponent.BROKER,queueCapacity);
+    //initialize the system events processor for the broker.
+
+    int queueCapacity = Integer.getInteger(_brokerConf.getProperty(CommonConstants.SystemEvents.Broker.QUEUE_CAPACITY));
+
+    //instantiate brokerquerytransformer
+    SystemEventTransformer<BrokerQueryEvent> transformer =
+        new BrokerQueryEventTransformer(/* promotion config from the controller that the
+      user passed */);
+    //this needs to be more generic, we instantiate a publisher that the user passed.
+    SystemEventPublisher publisher =
+        new KafkaSystemEventPublisher(/* Kafka configuration that the user passed */);
+    _systemEventProcessor = new SystemEventProcessor(SystemEventComponent.BROKER, transformer, publisher, queueCapacity);
+
+    _systemEventProcessor.start();
   }
 }

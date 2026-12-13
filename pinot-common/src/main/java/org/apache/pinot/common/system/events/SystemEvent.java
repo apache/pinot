@@ -20,4 +20,9 @@
 package org.apache.pinot.common.system.events;
 
 public class SystemEvent {
+  //define the event payload here, but each one can have differing shapes.
+  //so; define the tiered one here, the transformer will come in after this and will be responsible
+  //for column promotion
+
+
 }

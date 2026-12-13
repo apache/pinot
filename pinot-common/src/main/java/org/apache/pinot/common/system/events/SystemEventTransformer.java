@@ -22,4 +22,8 @@ package org.apache.pinot.common.system.events;
 //different transformation (promotion) rules.
 public interface SystemEventTransformer<E>{
 
+  private void transformEvent(SystemEvent event) {
+
+  }
+
 }

@@ -17,8 +17,16 @@
  * under the License.
  */
 
-package org.apache.pinot.common.system.events;
+package org.apache.pinot.common.system.events.publisher;
 
-public interface SystemEventPublisher<E> {
+import org.apache.pinot.common.system.events.SystemEvent;
+
+
+public interface SystemEventPublisher<E> extends AutoCloseable {
+
+  void publishEvent(SystemEvent event);
+
+  @Override
+  void close();
 
 }
