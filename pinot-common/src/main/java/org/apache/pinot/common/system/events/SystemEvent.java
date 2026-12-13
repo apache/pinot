@@ -19,10 +19,15 @@
 
 package org.apache.pinot.common.system.events;
 
+import java.util.Map;
+
+
 public class SystemEvent {
   //define the event payload here, but each one can have differing shapes.
   //so; define the tiered one here, the transformer will come in after this and will be responsible
   //for column promotion
 
-
+  private EventEnvelope _eventEnvelope;
+  private Map<String,Object> _attributes;
+  private Map<String,Object> _promotedAttributes;
 }

@@ -65,6 +65,7 @@ import org.apache.pinot.broker.requesthandler.SingleConnectionBrokerRequestHandl
 import org.apache.pinot.broker.requesthandler.TimeSeriesRequestHandler;
 import org.apache.pinot.broker.routing.manager.BrokerRoutingManager;
 import org.apache.pinot.broker.routing.tablesampler.TableSamplerFactory;
+import org.apache.pinot.broker.system.event.transformer.BrokerQueryEventTransformer;
 import org.apache.pinot.common.Utils;
 import org.apache.pinot.common.audit.AuditServiceBinder;
 import org.apache.pinot.common.config.DefaultClusterConfigChangeHandler;
@@ -83,10 +84,12 @@ import org.apache.pinot.common.metrics.BrokerMeter;
 import org.apache.pinot.common.metrics.BrokerMetrics;
 import org.apache.pinot.common.metrics.BrokerTimer;
 import org.apache.pinot.common.metrics.MseMetrics;
+import org.apache.pinot.common.system.events.SystemEvent;
 import org.apache.pinot.common.system.events.SystemEventComponent;
 import org.apache.pinot.common.system.events.SystemEventProcessor;
 import org.apache.pinot.common.system.events.publisher.SystemEventPublisher;
 import org.apache.pinot.common.system.events.SystemEventTransformer;
+import org.apache.pinot.common.system.events.publisher.SystemEventPublisherFactory;
 import org.apache.pinot.common.utils.PinotAppConfigs;
 import org.apache.pinot.common.utils.ServiceStartableUtils;
 import org.apache.pinot.common.utils.ServiceStatus;
@@ -128,6 +131,7 @@ import org.apache.pinot.spi.metrics.PinotMetricUtils;
 import org.apache.pinot.spi.metrics.PinotMetricsRegistry;
 import org.apache.pinot.spi.services.ServiceRole;
 import org.apache.pinot.spi.services.ServiceStartable;
+import org.apache.pinot.spi.trace.RequestContext;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.CommonConstants.Broker;
 import org.apache.pinot.spi.utils.CommonConstants.Helix;
@@ -1351,12 +1355,13 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
     int queueCapacity = Integer.getInteger(_brokerConf.getProperty(CommonConstants.SystemEvents.Broker.QUEUE_CAPACITY));
 
     //instantiate brokerquerytransformer
-    SystemEventTransformer<BrokerQueryEvent> transformer =
+    SystemEventTransformer<RequestContext> transformer =
         new BrokerQueryEventTransformer(/* promotion config from the controller that the
       user passed */);
-    //this needs to be more generic, we instantiate a publisher that the user passed.
+    //create a publisher based on the publisher that the user wants
+    //this is done so that the publishe is extensible and generic.
     SystemEventPublisher publisher =
-        new KafkaSystemEventPublisher(/* Kafka configuration that the user passed */);
+        SystemEventPublisherFactory.create(_brokerConf);
     _systemEventProcessor = new SystemEventProcessor(SystemEventComponent.BROKER, transformer, publisher, queueCapacity);
 
     _systemEventProcessor.start();

@@ -18,12 +18,8 @@
  */
 package org.apache.pinot.common.system.events;
 
-//this should be per (component,system event) ; each combination of that can have
-//different transformation (promotion) rules.
 public interface SystemEventTransformer<E>{
 
-  private void transformEvent(SystemEvent event) {
-
-  }
+  SystemEvent transformEvent(E event);
 
 }
