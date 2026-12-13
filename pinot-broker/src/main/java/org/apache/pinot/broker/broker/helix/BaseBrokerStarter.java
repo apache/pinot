@@ -83,6 +83,9 @@ import org.apache.pinot.common.metrics.BrokerMeter;
 import org.apache.pinot.common.metrics.BrokerMetrics;
 import org.apache.pinot.common.metrics.BrokerTimer;
 import org.apache.pinot.common.metrics.MseMetrics;
+import org.apache.pinot.common.system.events.SystemEventComponent;
+import org.apache.pinot.common.system.events.SystemEventProcessor;
+import org.apache.pinot.common.system.events.SystemEventTransformer;
 import org.apache.pinot.common.utils.PinotAppConfigs;
 import org.apache.pinot.common.utils.ServiceStartableUtils;
 import org.apache.pinot.common.utils.ServiceStatus;
@@ -289,7 +292,11 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
     //if brokersystemevents is enabled; initialize the queue, consumer, event transformer and
     //the system event publisher interface with whatever the chosen mode of publishing is.
     //Basebrokerstarter handles the lifecycle of the system event publisher.
-
+    if (_brokerConf.getProperty(CommonConstants.SystemEvents.Broker.ENABLE_BROKER_SYSTEM_EVENTS,
+        CommonConstants.SystemEvents.Broker.DEFAULT_ENABLE_BROKER_SYSTEM_EVENTS)) {
+      //initialize SystemEventProcessor inside this
+      initializeSystemEvents();
+    }
   }
 
   /// Can be overridden to apply custom configs to the broker conf.
@@ -1332,5 +1339,11 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
         new AuditServiceBinder(_clusterConfigChangeHandler, getServiceRole(), _brokerMetrics));
     registerExtraComponents(brokerAdminApiApplication);
     return brokerAdminApiApplication;
+  }
+
+  private void initializeSystemEvents() {
+    //initialize the system events for the broker.
+    int queueCapacity = Integer.parseInt(_brokerConf.getProperty(CommonConstants.SystemEvents.Broker.QUEUE_CAPACITY));
+    SystemEventProcessor systemEventProcessor = new SystemEventProcessor(SystemEventComponent.BROKER,queueCapacity);
   }
 }
