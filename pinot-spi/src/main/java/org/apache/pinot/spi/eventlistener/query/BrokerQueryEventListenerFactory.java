@@ -21,8 +21,10 @@ package org.apache.pinot.spi.eventlistener.query;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Sets;
 import java.util.Set;
+import java.util.function.Consumer;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pinot.spi.env.PinotConfiguration;
+import org.apache.pinot.spi.trace.RequestContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -40,16 +42,19 @@ public class BrokerQueryEventListenerFactory {
   private static Set<String> _trackedHeaders;
 
   /// Initializes BrokerQueryEventListener and tracked headers.
-  public static void init(PinotConfiguration config) {
+  public static void init(PinotConfiguration config, Consumer<RequestContext> eventConsumer) {
     // Initialize BrokerQueryEventListener
-    initializeBrokerQueryEventListener(config);
+    initializeBrokerQueryEventListener(config, eventConsumer);
     // Initialize tracked headers
     initializeTrackedHeaders(config);
   }
 
   /// Initializes BrokerQueryEventListener with event-listener configurations.
-  /// @param config The subset of the configuration containing the event-listener-related keys
-  private static void initializeBrokerQueryEventListener(PinotConfiguration config) {
+  ///
+  /// @param config        The subset of the configuration containing the event-listener-related keys
+  /// @param eventConsumer The function used to consume events.
+  private static void initializeBrokerQueryEventListener(PinotConfiguration config,
+      Consumer<RequestContext> eventConsumer) {
     String brokerQueryEventListenerClassName =
         config.getProperty(CONFIG_OF_BROKER_EVENT_LISTENER_CLASS_NAME, DEFAULT_BROKER_EVENT_LISTENER_CLASS_NAME);
     LOGGER.info("Initializing BrokerQueryEventListener with class name: {}", brokerQueryEventListenerClassName);
@@ -57,7 +62,7 @@ public class BrokerQueryEventListenerFactory {
       _brokerQueryEventListener =
           (BrokerQueryEventListener) Class.forName(brokerQueryEventListenerClassName).getDeclaredConstructor()
               .newInstance();
-      _brokerQueryEventListener.init(config);
+      _brokerQueryEventListener.init(config, eventConsumer);
     } catch (Exception e) {
       throw new RuntimeException(e);
     }

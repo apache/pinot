@@ -108,7 +108,7 @@ public class SystemEventProcessor<E> implements AutoCloseable {
 
   private void processEvent(E event) {
     try {
-      _publisher.publishEvent(_transformer.transformEvent(E));
+      _publisher.publishEvent(_transformer.transformEvent(event));
     } catch (Exception e) {
       LOGGER.error("Failed to process system event for component: {}", _component, e);
     }

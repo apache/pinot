@@ -18,20 +18,30 @@
  */
 package org.apache.pinot.spi.eventlistener.query;
 
+import java.util.function.Consumer;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.trace.RequestContext;
 
 
 public class SystemEventBrokerQueryEventListener implements BrokerQueryEventListener {
 
+  private Consumer<RequestContext> _eventConsumer;
+
   @Override
   public void init(PinotConfiguration eventListenerConfiguration) {
     //what does it do at init??
+  }
+
+  @Override
+  public void init(PinotConfiguration eventListenerConfiguration, Consumer<RequestContext> eventConsumer) {
+    init(eventListenerConfiguration);
+    _eventConsumer = eventConsumer;
   }
 
   public void onQueryCompletion(RequestContext requestContext) {
     // on query completion, hand the request context off to the MPSC queue.
     // Let the consumer and queue
     //handle the column promotion and passing the message to the publisher.
+
   }
 }

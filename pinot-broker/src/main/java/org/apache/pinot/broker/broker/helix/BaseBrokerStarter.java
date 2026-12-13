@@ -235,7 +235,7 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
   private long _preConnectTimeoutMs;
 
   /// processor that handles system events
-  private SystemEventProcessor<BrokerQueryEvent> _systemEventProcessor;
+  private SystemEventProcessor<RequestContext> _systemEventProcessor;
 
   @Override
   public void init(PinotConfiguration brokerConf)
@@ -504,7 +504,8 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
     _tableCache = new ZkTableCache(_propertyStore, caseInsensitive);
 
     LOGGER.info("Initializing Broker Event Listener Factory");
-    BrokerQueryEventListenerFactory.init(_brokerConf.subset(Broker.EVENT_LISTENER_CONFIG_PREFIX));
+    BrokerQueryEventListenerFactory.init(_brokerConf.subset(Broker.EVENT_LISTENER_CONFIG_PREFIX),
+        _systemEventProcessor::submitEvent);
 
     // Initialize the failure detector that removes servers from the broker routing table if they are not healthy
     _failureDetector = FailureDetectorFactory.getFailureDetector(_brokerConf, _brokerMetrics);
@@ -1361,7 +1362,7 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
     //create a publisher based on the publisher that the user wants
     //this is done so that the publishe is extensible and generic.
     SystemEventPublisher publisher =
-        SystemEventPublisherFactory.create(_brokerConf);
+        SystemEventPublisherFactory.init(_brokerConf);
     _systemEventProcessor = new SystemEventProcessor(SystemEventComponent.BROKER, transformer, publisher, queueCapacity);
 
     _systemEventProcessor.start();

@@ -20,15 +20,18 @@
 package org.apache.pinot.common.system.events.publisher;
 
 import org.apache.pinot.spi.env.PinotConfiguration;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 
 public class SystemEventPublisherFactory {
+  private SystemEventPublisherFactory() {}
 
-  public static void create(PinotConfiguration pinotConfiguration) {
+  private static final Logger LOGGER = LoggerFactory.getLogger(SystemEventPublisherFactory.class);
+
+  public static void init(PinotConfiguration pinotConfiguration) {
     //select the publisher based on users config.
     //the user can pass something like the package or class they want
-
-
 
   }
 }
