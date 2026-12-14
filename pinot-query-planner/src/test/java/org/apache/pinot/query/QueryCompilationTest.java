@@ -327,9 +327,11 @@ public class QueryCompilationTest extends QueryEnvironmentTestBase {
     assertNotNull(dispatchableSubPlan);
   }
 
-  /// A `DECIMAL` operand of a polymorphic arithmetic function is typed by Pinot's own decimal mapping, the one the
-  /// runtime uses to pick the implementation. A decimal literal such as `1.0` is `DECIMAL(2, 1)`, which Pinot runs as
-  /// `DOUBLE`, so `greatest(doubleExpr, 1.0)` runs `doubleGreatest` and must be typed `DOUBLE`, not `BIG_DECIMAL`.
+  /// A fractional `DECIMAL` operand of a polymorphic arithmetic function is typed by Pinot's own decimal mapping, the
+  /// one the runtime uses to pick the implementation. A decimal literal such as `1.0` is `DECIMAL(2, 1)`, which Pinot
+  /// runs as `DOUBLE`, so `greatest(doubleExpr, 1.0)` runs `doubleGreatest` and must be typed `DOUBLE`, not
+  /// `BIG_DECIMAL`.
+  /// A scale-zero `DECIMAL` operand keeps the `DECIMAL` result.
   @Test(dataProvider = "polymorphicArithmeticDecimalOperandDataProvider")
   public void testPolymorphicArithmeticScalarFunctionDecimalOperandType(String expression,
       ColumnDataType expectedType) {
@@ -349,9 +351,10 @@ public class QueryCompilationTest extends QueryEnvironmentTestBase {
         {"moduloOrZero(col7, 2.5)", ColumnDataType.DOUBLE},
         {"positiveModulo(col3, 2.5)", ColumnDataType.DOUBLE},
         {"negate(col3 * 1.5)", ColumnDataType.DOUBLE},
-        // Integral decimals map to INT or LONG, like the plan converter does.
-        {"greatest(col3, CAST(2 AS DECIMAL(5, 0)))", ColumnDataType.INT},
-        {"greatest(col7, CAST(2 AS DECIMAL(20, 0)))", ColumnDataType.LONG},
+        // A scale-zero decimal keeps the DECIMAL result, so that the enclosing arithmetic keeps decimal semantics.
+        {"greatest(col3, CAST(2 AS DECIMAL(5, 0)))", ColumnDataType.BIG_DECIMAL},
+        {"greatest(col7, CAST(2 AS DECIMAL(20, 0)))", ColumnDataType.BIG_DECIMAL},
+        {"greatest(CAST(col3 AS REAL), CAST(2 AS DECIMAL(8, 0)))", ColumnDataType.BIG_DECIMAL},
         // A real BIG_DECIMAL operand keeps the BIG_DECIMAL result.
         {"greatest(col4, 1.0)", ColumnDataType.BIG_DECIMAL},
         {"greatest(CAST(col3 AS DOUBLE), CAST(col7 AS DECIMAL(40, 0)))", ColumnDataType.BIG_DECIMAL},

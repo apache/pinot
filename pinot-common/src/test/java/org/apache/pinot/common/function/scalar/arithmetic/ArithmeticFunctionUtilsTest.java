@@ -30,8 +30,8 @@ import org.testng.annotations.Test;
 
 /// Unit tests for [ArithmeticFunctionUtils#normalizeNumericType], pinning that unsigned integer types
 /// (CALCITE-1466, reachable under BABEL as of Calcite 1.41+) normalize to the narrowest signed integral type so the
-/// polymorphic arithmetic scalar functions stay integral instead of widening to DOUBLE, and that a DECIMAL normalizes
-/// to the type Pinot runs it as.
+/// polymorphic arithmetic scalar functions stay integral instead of widening to DOUBLE, and that a fractional DECIMAL
+/// that Pinot runs as DOUBLE normalizes to DOUBLE.
 public class ArithmeticFunctionUtilsTest {
   private static final RelDataTypeFactory TYPE_FACTORY = new SqlTypeFactoryImpl(RelDataTypeSystem.DEFAULT);
   // Calcite's default type system caps DECIMAL precision at 19. Raise it, as Pinot's TypeSystem does, so wide decimals
@@ -62,18 +62,19 @@ public class ArithmeticFunctionUtilsTest {
     Assert.assertEquals(normalize(SqlTypeName.INTEGER), SqlTypeName.INTEGER);
     Assert.assertEquals(normalize(SqlTypeName.BIGINT), SqlTypeName.BIGINT);
     Assert.assertEquals(normalize(SqlTypeName.DOUBLE), SqlTypeName.DOUBLE);
+    Assert.assertEquals(normalize(SqlTypeName.DECIMAL), SqlTypeName.DECIMAL);
   }
 
   @Test
   public void testNormalizeNumericTypeForDecimals() {
-    // A DECIMAL normalizes to the type Pinot runs it as (the multi-stage plan converter's limits), so that a decimal
-    // literal such as 1.0 (DECIMAL(2, 1)) does not turn a DOUBLE function into a BIG_DECIMAL one.
+    // A fractional DECIMAL that Pinot runs as DOUBLE (the multi-stage plan converter's limits) normalizes to DOUBLE, so
+    // that a decimal literal such as 1.0 (DECIMAL(2, 1)) does not turn a DOUBLE function into a BIG_DECIMAL one.
     Assert.assertEquals(normalizeDecimal(2, 1), SqlTypeName.DOUBLE);
     Assert.assertEquals(normalizeDecimal(30, 5), SqlTypeName.DOUBLE);
     Assert.assertEquals(normalizeDecimal(31, 5), SqlTypeName.DECIMAL);
-    Assert.assertEquals(normalizeDecimal(10, 0), SqlTypeName.INTEGER);
-    Assert.assertEquals(normalizeDecimal(11, 0), SqlTypeName.BIGINT);
-    Assert.assertEquals(normalizeDecimal(38, 0), SqlTypeName.BIGINT);
+    // A scale-zero DECIMAL stays DECIMAL, so that the enclosing arithmetic keeps decimal semantics.
+    Assert.assertEquals(normalizeDecimal(5, 0), SqlTypeName.DECIMAL);
+    Assert.assertEquals(normalizeDecimal(20, 0), SqlTypeName.DECIMAL);
     Assert.assertEquals(normalizeDecimal(39, 0), SqlTypeName.DECIMAL);
   }
 

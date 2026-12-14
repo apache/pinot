@@ -108,20 +108,18 @@ final class ArithmeticFunctionUtils {
     }
   }
 
-  /// Maps a `DECIMAL` to the type Pinot runs it as, using the same precision and scale limits as
+  /// Maps a fractional `DECIMAL` that Pinot runs as `DOUBLE` to `DOUBLE`, using the same precision limit as
   /// `RelToPlanNodeConverter#resolveDecimal` in the multi-stage planner. The runtime picks the implementation from that
   /// column type, so the return type must agree with it. For example, the literal `1.0` is `DECIMAL(2, 1)` and runs as
-  /// `DOUBLE`, so `greatest(doubleExpr, 1.0)` returns `DOUBLE`. Only a decimal that Pinot runs as `BIG_DECIMAL` stays
-  /// `DECIMAL`.
+  /// `DOUBLE`, so `greatest(doubleExpr, 1.0)` returns `DOUBLE`.
+  ///
+  /// A scale-zero `DECIMAL` stays `DECIMAL`, although Pinot runs a small one as `INT` or `LONG`. An integral return
+  /// type makes Calcite type the enclosing arithmetic as integral, so
+  /// `greatest(intExpr, CAST(3 AS DECIMAL(5, 0))) / 2` divides as integers. Paired with `REAL`, an integral type also
+  /// makes the result `REAL`, which rounds a large value.
   private static SqlTypeName normalizeDecimalType(RelDataType relDataType) {
-    int precision = relDataType.getPrecision();
-    if (relDataType.getScale() == 0) {
-      if (precision <= 10) {
-        return SqlTypeName.INTEGER;
-      }
-      return precision <= 38 ? SqlTypeName.BIGINT : SqlTypeName.DECIMAL;
-    }
-    return precision <= 30 ? SqlTypeName.DOUBLE : SqlTypeName.DECIMAL;
+    boolean runsAsDouble = relDataType.getScale() > 0 && relDataType.getPrecision() <= 30;
+    return runsAsDouble ? SqlTypeName.DOUBLE : SqlTypeName.DECIMAL;
   }
 
   private static boolean isIntegral(SqlTypeName sqlTypeName) {

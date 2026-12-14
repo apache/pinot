@@ -1157,8 +1157,8 @@ public final class RelToPlanNodeConverter {
   /// [org.apache.pinot.common.utils.request.RequestUtils#getLiteralExpression(
 ///     org.apache.calcite.sql.SqlLiteral)]
   ///
-  /// `ArithmeticFunctionUtils#normalizeDecimalType` (pinot-common) uses the same precision and scale limits to type the
-  /// polymorphic arithmetic scalar functions. Keep the two in sync.
+  /// `ArithmeticFunctionUtils#normalizeDecimalType` (pinot-common) uses the same precision limit for a fractional
+  /// decimal to type the polymorphic arithmetic scalar functions. Keep the two in sync.
   /// @param relDataType the DECIMAL rel data type.
   /// @param isArray
   /// @return proper [ColumnDataType].
