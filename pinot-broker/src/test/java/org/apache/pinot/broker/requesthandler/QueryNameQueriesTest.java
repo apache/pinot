@@ -51,22 +51,22 @@ import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 
 
-/// Runs single-stage queries on a table in column name mode `ALIASES_ONLY` from the broker rewrite through server
+/// Runs single-stage queries on a table in column name mode `ALIASES_OVERRIDE` from the broker rewrite through server
 /// execution to the broker reduce, and checks each against the same query written with physical column names.
 ///
 /// The table `swapped` has the columns `col1` and `col2`, queried by each other's names, `col3`, queried as `amount`,
-/// and `dropped`, which has no aliases and is hidden.
+/// and `kept`, which has no aliases and is queried by its name.
 public class QueryNameQueriesTest extends BaseQueriesTest {
   private static final File INDEX_DIR = new File(FileUtils.getTempDirectory(), "QueryNameQueriesTest");
   private static final String RAW_TABLE_NAME = "swapped";
   private static final String SEGMENT_NAME = "testSegment";
   private static final int NUM_RECORDS = 20;
 
-  private static final String SCHEMA = "{\"schemaName\":\"swapped\",\"columnNameMode\":\"ALIASES_ONLY\","
+  private static final String SCHEMA = "{\"schemaName\":\"swapped\",\"columnNameMode\":\"ALIASES_OVERRIDE\","
       + "\"dimensionFieldSpecs\":["
       + "{\"name\":\"col1\",\"dataType\":\"INT\",\"aliases\":[\"col2\"]},"
       + "{\"name\":\"col2\",\"dataType\":\"INT\",\"aliases\":[\"col1\"]},"
-      + "{\"name\":\"dropped\",\"dataType\":\"INT\"}],"
+      + "{\"name\":\"kept\",\"dataType\":\"INT\"}],"
       + "\"metricFieldSpecs\":[{\"name\":\"col3\",\"dataType\":\"DOUBLE\",\"aliases\":[\"amount\"]}]}";
   private static final TableConfig TABLE_CONFIG =
       new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME).build();
@@ -104,7 +104,7 @@ public class QueryNameQueriesTest extends BaseQueriesTest {
       record.putValue("col1", i % 4);
       record.putValue("col2", (i * 7) % 10 + 100);
       record.putValue("col3", (double) i);
-      record.putValue("dropped", -i);
+      record.putValue("kept", -i);
       records.add(record);
     }
 
@@ -142,13 +142,42 @@ public class QueryNameQueriesTest extends BaseQueriesTest {
         },
         {
             "SELECT * FROM swapped ORDER BY col1, col2, amount LIMIT 100",
-            "SELECT col3, col2, col1 FROM swapped ORDER BY col2, col1, col3 LIMIT 100",
-            List.of("amount", "col1", "col2")
+            "SELECT col3, col2, col1, kept FROM swapped ORDER BY col2, col1, col3 LIMIT 100",
+            List.of("amount", "col1", "col2", "kept")
+        },
+        // A column without aliases keeps its name
+        {
+            "SELECT kept, col1 FROM swapped WHERE kept < -3 ORDER BY kept LIMIT 100",
+            "SELECT kept, col2 FROM swapped WHERE kept < -3 ORDER BY kept LIMIT 100",
+            List.of("kept", "col1")
         },
         {
             "SELECT DISTINCT col1 FROM swapped ORDER BY col1 LIMIT 100",
             "SELECT DISTINCT col2 FROM swapped ORDER BY col2 LIMIT 100",
             List.of("col1")
+        },
+        // Aggregation headers take the format of the reduce, the function's result column name, which can differ from
+        // the expression's string form
+        {
+            "SELECT PERCENTILE(amount, 90), DISTINCTCOUNTHLL(col1, 12) FROM swapped",
+            "SELECT PERCENTILE(col3, 90), DISTINCTCOUNTHLL(col2, 12) FROM swapped",
+            List.of("percentile(amount, 90.0)", "distinctcounthll(col1)")
+        },
+        {
+            "SELECT col1, PERCENTILE(amount, 50) FROM swapped GROUP BY col1 ORDER BY col1 LIMIT 100",
+            "SELECT col2, PERCENTILE(col3, 50) FROM swapped GROUP BY col2 ORDER BY col2 LIMIT 100",
+            List.of("col1", "percentile(amount, 50.0)")
+        },
+        {
+            "SELECT SUM(amount) FILTER (WHERE col1 > 104), COUNT(*) FROM swapped",
+            "SELECT SUM(col3) FILTER (WHERE col2 > 104), COUNT(*) FROM swapped",
+            List.of("sum(amount) FILTER(WHERE col1 > '104')", "count(*)")
+        },
+        {
+            // A post-aggregation is named by its string form
+            "SELECT SUM(amount) + 1 FROM swapped",
+            "SELECT SUM(col3) + 1 FROM swapped",
+            List.of("plus(sum(amount),'1')")
         },
         // Select aliases referenced from other clauses
         {
