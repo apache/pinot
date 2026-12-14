@@ -75,15 +75,23 @@ public final class TextScoreProjection {
     return true;
   }
 
-  public static List<Runnable> tasks(List<Object[]> rows) {
+  /// Each task materializes disjoint rows and retains its operator for segment-level error reporting.
+  public record Task(SelectionOrderByOperator operator, List<Object[]> winners) implements Runnable {
+    @Override
+    public void run() {
+      operator.projectRows(winners);
+    }
+  }
+
+  public static List<Task> tasks(List<Object[]> rows) {
     Map<SelectionOrderByOperator, List<Object[]>> groups = new IdentityHashMap<>();
     for (Object[] row : rows) {
       Candidate candidate = (Candidate) row[1];
       row[1] = candidate.docId();
       groups.computeIfAbsent(candidate.operator(), ignored -> new ArrayList<>()).add(row);
     }
-    List<Runnable> tasks = new ArrayList<>(groups.size());
-    groups.forEach((operator, winners) -> tasks.add(() -> operator.projectRows(winners)));
+    List<Task> tasks = new ArrayList<>(groups.size());
+    groups.forEach((operator, winners) -> tasks.add(new Task(operator, winners)));
     return tasks;
   }
 }

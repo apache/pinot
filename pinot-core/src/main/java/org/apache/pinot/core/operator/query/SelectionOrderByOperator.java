@@ -52,6 +52,8 @@ import org.apache.pinot.core.query.selection.SelectionOperatorUtils;
 import org.apache.pinot.core.query.utils.OrderByComparatorFactory;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.datasource.DataSource;
+import org.apache.pinot.segment.spi.datasource.DataSourceMetadata;
+import org.apache.pinot.segment.spi.datasource.OpenStructDataSource;
 import org.apache.pinot.spi.query.QueryScanCostContext;
 import org.roaringbitmap.RoaringBitmap;
 
@@ -260,8 +262,7 @@ public class SelectionOrderByOperator extends BaseOperator<SelectionResultsBlock
     _numEntriesScannedPostFilter = (long) _numDocsScanned * numColumnsProjected;
 
     if (_deferTextScoreProjection) {
-      // Build the usual schema even for losing or empty segments, without scanning any payload rows.
-      DataSchema schema = projectRows(new ArrayList<>());
+      DataSchema schema = deferredSchema();
       List<Object[]> rows = getSortedRows();
       for (Object[] row : rows) {
         row[1] = new TextScoreProjection.Candidate(this, (int) row[1]);
@@ -280,6 +281,29 @@ public class SelectionOrderByOperator extends BaseOperator<SelectionResultsBlock
 
   void deferTextScoreProjection() {
     _deferTextScoreProjection = true;
+  }
+
+  /// All payload expressions are identifiers. Keep schema checks on losing segments without constructing a
+  /// projection, opening dictionary readers, allocating MV buffers or triggering a custom projection's prefetch.
+  private DataSchema deferredSchema() {
+    int size = _expressions.size();
+    String[] names = new String[size];
+    DataSchema.ColumnDataType[] types = new DataSchema.ColumnDataType[size];
+    names[0] = _expressions.get(0).toString();
+    ColumnContext score = _orderByColumnContexts[0];
+    types[0] = DataSchema.ColumnDataType.fromDataType(score.getDataType(), score.isSingleValue());
+    for (int i = 1; i < size; i++) {
+      ExpressionContext expression = _expressions.get(i);
+      String column = expression.getIdentifier();
+      DataSource source = _indexSegment.getDataSource(column, _queryContext.getSchema());
+      // Match DataFetcher's validation, including virtual OPEN_STRUCT parents that have no forward reader.
+      Preconditions.checkState(source instanceof OpenStructDataSource || source.getForwardIndex() != null,
+          "Forward index disabled for column: %s, cannot create DataFetcher!", column);
+      DataSourceMetadata metadata = source.getDataSourceMetadata();
+      names[i] = expression.toString();
+      types[i] = DataSchema.ColumnDataType.fromDataType(metadata.getDataType(), metadata.isSingleValue());
+    }
+    return new DataSchema(names, types);
   }
 
   /// Sort a shallow copy by document ID. Writes to the shared row arrays preserve their original rank order.
@@ -344,13 +368,12 @@ public class SelectionOrderByOperator extends BaseOperator<SelectionResultsBlock
             }
           }
         }
-        _numEntriesScannedPostFilter += (long) numDocsFetched * numColumns;
-        if (_deferTextScoreProjection) {
-          // This fetch runs on a separate worker. Charge only the values it actually projected.
-          QueryScanCostContext scanCost = getScanCostContext();
-          if (scanCost != null) {
-            scanCost.addEntriesScannedPostFilter((long) numDocsFetched * numColumns);
-          }
+        // Charge the same physical payload reads to execution statistics and the live scan limit in both modes.
+        long entries = (long) numDocsFetched * numColumns;
+        _numEntriesScannedPostFilter += entries;
+        QueryScanCostContext scanCost = getScanCostContext();
+        if (scanCost != null) {
+          scanCost.addEntriesScannedPostFilter(entries);
         }
         rowBaseId += numDocsFetched;
       }

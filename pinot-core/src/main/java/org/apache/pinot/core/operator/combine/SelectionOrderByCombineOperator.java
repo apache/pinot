@@ -54,14 +54,10 @@ public class SelectionOrderByCombineOperator extends BaseSingleBlockCombineOpera
     if (!_lateTextScoreProjection || !(merged instanceof SelectionResultsBlock block) || block.getNumRows() == 0) {
       return merged;
     }
-    if (block.getErrorMessages() != null) {
-      // A schema mismatch must never expose intermediate row handles to the response serializer.
-      block.setRows(List.of());
-      return block;
-    }
 
+    // A schema mismatch only drops the incompatible block. Materialize the retained rows alongside the merge error.
     // Every segment has published its block. The queue is now empty and can carry projection completions or errors.
-    List<Runnable> tasks = TextScoreProjection.tasks(block.getRows());
+    List<TextScoreProjection.Task> tasks = TextScoreProjection.tasks(block.getRows());
     long deadline = _queryContext.getEndTimeMs();
     if (System.currentTimeMillis() >= deadline) {
       return getTimeoutResultsBlock(0);
@@ -72,7 +68,12 @@ public class SelectionOrderByCombineOperator extends BaseSingleBlockCombineOpera
       submitWorkers(workers, () -> {
         int index;
         while (_processingException.get() == null && (index = next.getAndIncrement()) < tasks.size()) {
-          tasks.get(index).run();
+          TextScoreProjection.Task task = tasks.get(index);
+          try {
+            task.run();
+          } catch (RuntimeException e) {
+            throw wrapOperatorException(task.operator(), e);
+          }
           _blockingQueue.offer(block);
         }
       });
