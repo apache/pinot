@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.segment.local.utils;
 
+import com.clearspring.analytics.hash.MurmurHash;
 import com.clearspring.analytics.stream.cardinality.RegisterSet;
 import com.google.common.base.Preconditions;
 import java.nio.ByteBuffer;
@@ -31,6 +32,9 @@ public class HyperLogLogPlusUtils {
   /// bit into an `int`, so a larger `sp` overflows and corrupts the registers once the sketch converts to the normal
   /// representation, even though stream-lib accepts `sp` up to 32.
   public static final int MAX_SP = 25;
+
+  /// Minimum buffer size for [#hashLong(long, byte[])]: the length of `Long.toString(Long.MIN_VALUE)`.
+  public static final int HASH_BUFFER_SIZE = 20;
 
   private static final int MAX_VAR_INT_BYTES = 5;
 
@@ -74,6 +78,38 @@ public class HyperLogLogPlusUtils {
     } else {
       return maxByteSize(version, buffer.getInt());
     }
+  }
+
+  /// Returns the hash that `HyperLogLogPlus.offer(Object)` computes for a boxed `Integer` or `Long` of the given value,
+  /// without allocating. `MurmurHash.hash64(Object)` hashes a number through the bytes of its `toString()`, so this
+  /// writes the same decimal digits into the given buffer and hashes them. The buffer must hold at least
+  /// [#HASH_BUFFER_SIZE] bytes, and it can be reused across calls.
+  public static long hashLong(long value, byte[] buffer) {
+    // Write the digits from the negative value, so that Long.MIN_VALUE does not overflow
+    long negativeValue = value < 0 ? value : -value;
+    int length = value < 0 ? numDigits(negativeValue) + 1 : numDigits(negativeValue);
+    int position = length;
+    do {
+      long quotient = negativeValue / 10;
+      buffer[--position] = (byte) ('0' + quotient * 10 - negativeValue);
+      negativeValue = quotient;
+    } while (negativeValue != 0);
+    if (value < 0) {
+      buffer[0] = '-';
+    }
+    return MurmurHash.hash64(buffer, length);
+  }
+
+  /// Returns the number of decimal digits of the given value, which must not be positive.
+  private static int numDigits(long negativeValue) {
+    long bound = -10;
+    for (int i = 1; i < 19; i++) {
+      if (negativeValue > bound) {
+        return i;
+      }
+      bound *= 10;
+    }
+    return 19;
   }
 
   /// Returns the number of bytes in the unsigned varint encoding of the given value.
