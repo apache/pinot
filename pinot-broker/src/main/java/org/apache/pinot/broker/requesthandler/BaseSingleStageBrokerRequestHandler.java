@@ -1428,6 +1428,16 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
           "IN_PARTITIONED_SUBQUERY is not supported on table: " + rawTableName + " with column name mode: "
               + columnNameResolver.getColumnNameMode()));
     }
+    // Only a nested query, which is supported for gapfill only, is sent to servers as a different query than the
+    // user's. The broker gapfills the server results with the user's query, which keeps query names while the server
+    // results carry physical names, so it could match the wrong column.
+    // TODO: support it by resolving the names of the user's query as well
+    if (resolvesAliases && serverPinotQuery != pinotQuery) {
+      requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
+      return new CompileResult(new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION,
+          "Nested queries (GAPFILL) are not supported on table: " + rawTableName + " with column name mode: "
+              + columnNameResolver.getColumnNameMode()));
+    }
     try {
       if (resolvesAliases) {
         QueryNameRewriter.rewrite(rawTableName, serverPinotQuery, columnNameResolver);
@@ -1534,6 +1544,16 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     Map<String, String> serverQueryOptionsForMcRouting = serverPinotQuery.getQueryOptions();
     if (serverQueryOptionsForMcRouting != null
         && QueryOptionsUtils.isMultiClusterRoutingEnabled(serverQueryOptionsForMcRouting, false)) {
+      return new MaterializedViewCompileOutcome(
+          serverPinotQuery, tableName, rawTableName, schema, MaterializedViewContext.empty());
+    }
+
+    /// Skip rewrite when the table's schema resolves aliases (see `ColumnNameMode`): the query already carries the
+    /// physical column names and the aliases that keep its result headers, and the rewrite to the MV query does not
+    /// resolve query names. The base-table query returns the same result.
+    // TODO: support the MV rewrite for those tables
+    ColumnNameResolver columnNameResolver = _tableCache.getColumnNameResolver(rawTableName);
+    if (columnNameResolver != null && columnNameResolver.getColumnNameMode().usesAliases()) {
       return new MaterializedViewCompileOutcome(
           serverPinotQuery, tableName, rawTableName, schema, MaterializedViewContext.empty());
     }

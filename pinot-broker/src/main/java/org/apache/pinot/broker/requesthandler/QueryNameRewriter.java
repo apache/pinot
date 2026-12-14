@@ -72,9 +72,13 @@ final class QueryNameRewriter {
     UnaryOperator<String> toPhysicalName = name -> resolveColumnName(rawTableName, name, resolver);
     UnaryOperator<String> toQueryName = name -> queryName(rawTableName, name, resolver);
 
+    // Columns are renamed in place, so every expression is copied first: expressions can share objects, as when the
+    // parser replaces a reference to a select alias in the group-by, order-by or having clause with the aliased
+    // expression itself, and a shared column reference would otherwise be renamed twice
     List<Expression> selectList = pinotQuery.getSelectList();
     List<Expression> newSelectList = new ArrayList<>(selectList.size());
-    for (Expression expression : selectList) {
+    for (Expression selectItem : selectList) {
+      Expression expression = selectItem.deepCopy();
       if (isStar(expression)) {
         newSelectList.addAll(expandStar(resolver));
         continue;
@@ -94,22 +98,34 @@ final class QueryNameRewriter {
     }
     pinotQuery.setSelectList(newSelectList);
 
-    renameColumns(pinotQuery.getFilterExpression(), toPhysicalName);
-    List<Expression> groupByList = pinotQuery.getGroupByList();
-    if (groupByList != null) {
-      for (Expression expression : groupByList) {
-        renameColumns(expression, toPhysicalName);
-      }
-    }
-    List<Expression> orderByList = pinotQuery.getOrderByList();
-    if (orderByList != null) {
-      for (Expression expression : orderByList) {
-        // NOTE: Order-by is always a Function with the ordering of the Expression
-        renameColumns(expression.getFunctionCall().getOperands().get(0), toPhysicalName);
-      }
-    }
-    renameColumns(pinotQuery.getHavingExpression(), toPhysicalName);
+    pinotQuery.setFilterExpression(renamedCopy(pinotQuery.getFilterExpression(), toPhysicalName));
+    pinotQuery.setGroupByList(renamedCopies(pinotQuery.getGroupByList(), toPhysicalName));
+    // NOTE: Order-by is always a Function with the ordering of the Expression, whose operator holds no column
+    pinotQuery.setOrderByList(renamedCopies(pinotQuery.getOrderByList(), toPhysicalName));
+    pinotQuery.setHavingExpression(renamedCopy(pinotQuery.getHavingExpression(), toPhysicalName));
     rewriteSkipIndexes(pinotQuery.getQueryOptions(), toPhysicalName);
+  }
+
+  @Nullable
+  private static Expression renamedCopy(@Nullable Expression expression, UnaryOperator<String> rename) {
+    if (expression == null) {
+      return null;
+    }
+    Expression copy = expression.deepCopy();
+    renameColumns(copy, rename);
+    return copy;
+  }
+
+  @Nullable
+  private static List<Expression> renamedCopies(@Nullable List<Expression> expressions, UnaryOperator<String> rename) {
+    if (expressions == null) {
+      return null;
+    }
+    List<Expression> copies = new ArrayList<>(expressions.size());
+    for (Expression expression : expressions) {
+      copies.add(renamedCopy(expression, rename));
+    }
+    return copies;
   }
 
   /// Returns whether the query calls `IN_PARTITIONED_SUBQUERY`. Its subquery is SQL text that servers compile against

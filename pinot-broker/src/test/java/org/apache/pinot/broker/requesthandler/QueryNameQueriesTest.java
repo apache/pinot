@@ -1,0 +1,218 @@
+/**
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package org.apache.pinot.broker.requesthandler;
+
+import java.io.File;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import org.apache.commons.io.FileUtils;
+import org.apache.pinot.common.config.provider.ColumnNameResolver;
+import org.apache.pinot.common.request.PinotQuery;
+import org.apache.pinot.common.response.broker.BrokerResponseNative;
+import org.apache.pinot.common.response.broker.ResultTable;
+import org.apache.pinot.queries.BaseQueriesTest;
+import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
+import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
+import org.apache.pinot.segment.spi.ImmutableSegment;
+import org.apache.pinot.segment.spi.IndexSegment;
+import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
+import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.data.readers.GenericRow;
+import org.apache.pinot.spi.utils.ReadMode;
+import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
+import org.apache.pinot.sql.parsers.CalciteSqlParser;
+import org.testng.annotations.AfterClass;
+import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
+import org.testng.annotations.Test;
+
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertTrue;
+
+
+/// Runs single-stage queries on a table in column name mode `ALIASES_ONLY` from the broker rewrite through server
+/// execution to the broker reduce, and checks each against the same query written with physical column names.
+///
+/// The table `swapped` has the columns `col1` and `col2`, queried by each other's names, `col3`, queried as `amount`,
+/// and `dropped`, which has no aliases and is hidden.
+public class QueryNameQueriesTest extends BaseQueriesTest {
+  private static final File INDEX_DIR = new File(FileUtils.getTempDirectory(), "QueryNameQueriesTest");
+  private static final String RAW_TABLE_NAME = "swapped";
+  private static final String SEGMENT_NAME = "testSegment";
+  private static final int NUM_RECORDS = 20;
+
+  private static final String SCHEMA = "{\"schemaName\":\"swapped\",\"columnNameMode\":\"ALIASES_ONLY\","
+      + "\"dimensionFieldSpecs\":["
+      + "{\"name\":\"col1\",\"dataType\":\"INT\",\"aliases\":[\"col2\"]},"
+      + "{\"name\":\"col2\",\"dataType\":\"INT\",\"aliases\":[\"col1\"]},"
+      + "{\"name\":\"dropped\",\"dataType\":\"INT\"}],"
+      + "\"metricFieldSpecs\":[{\"name\":\"col3\",\"dataType\":\"DOUBLE\",\"aliases\":[\"amount\"]}]}";
+  private static final TableConfig TABLE_CONFIG =
+      new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME).build();
+
+  private ColumnNameResolver _resolver;
+  private IndexSegment _indexSegment;
+  private List<IndexSegment> _indexSegments;
+
+  @Override
+  protected String getFilter() {
+    return "";
+  }
+
+  @Override
+  protected IndexSegment getIndexSegment() {
+    return _indexSegment;
+  }
+
+  @Override
+  protected List<IndexSegment> getIndexSegments() {
+    return _indexSegments;
+  }
+
+  @BeforeClass
+  public void setUp()
+      throws Exception {
+    FileUtils.deleteQuietly(INDEX_DIR);
+    Schema schema = Schema.fromString(SCHEMA);
+    _resolver = ColumnNameResolver.create(schema, false);
+
+    // Distinct values per column, so a query that reads the wrong column returns different rows
+    List<GenericRow> records = new ArrayList<>(NUM_RECORDS);
+    for (int i = 0; i < NUM_RECORDS; i++) {
+      GenericRow record = new GenericRow();
+      record.putValue("col1", i % 4);
+      record.putValue("col2", (i * 7) % 10 + 100);
+      record.putValue("col3", (double) i);
+      record.putValue("dropped", -i);
+      records.add(record);
+    }
+
+    SegmentGeneratorConfig segmentGeneratorConfig = new SegmentGeneratorConfig(TABLE_CONFIG, schema);
+    segmentGeneratorConfig.setTableName(RAW_TABLE_NAME);
+    segmentGeneratorConfig.setSegmentName(SEGMENT_NAME);
+    segmentGeneratorConfig.setOutDir(INDEX_DIR.getPath());
+    SegmentIndexCreationDriver driver =
+        new SegmentIndexCreationDriver(segmentGeneratorConfig, new GenericRowRecordReader(records));
+    driver.build();
+
+    ImmutableSegment segment = ImmutableSegmentLoader.load(new File(INDEX_DIR, SEGMENT_NAME), ReadMode.mmap);
+    _indexSegment = segment;
+    _indexSegments = Arrays.asList(segment, segment);
+  }
+
+  @AfterClass
+  public void tearDown() {
+    _indexSegment.destroy();
+    FileUtils.deleteQuietly(INDEX_DIR);
+  }
+
+  /// Each case: the query in query names, the same query in physical column names, and the expected headers.
+  ///
+  /// A select alias referenced from GROUP BY, HAVING or ORDER BY refers to the select item, even when it is also a
+  /// query name, as in the default mode.
+  @DataProvider
+  public static Object[][] queries() {
+    return new Object[][]{
+        // Headers keep the query names
+        {
+            "SELECT col1, SUM(amount) FROM swapped WHERE col2 > 0 GROUP BY col1 ORDER BY col1 LIMIT 100",
+            "SELECT col2, SUM(col3) FROM swapped WHERE col1 > 0 GROUP BY col2 ORDER BY col2 LIMIT 100",
+            List.of("col1", "sum(amount)")
+        },
+        {
+            "SELECT * FROM swapped ORDER BY col1, col2, amount LIMIT 100",
+            "SELECT col3, col2, col1 FROM swapped ORDER BY col2, col1, col3 LIMIT 100",
+            List.of("amount", "col1", "col2")
+        },
+        {
+            "SELECT DISTINCT col1 FROM swapped ORDER BY col1 LIMIT 100",
+            "SELECT DISTINCT col2 FROM swapped ORDER BY col2 LIMIT 100",
+            List.of("col1")
+        },
+        // Select aliases referenced from other clauses
+        {
+            "SELECT col1 AS x FROM swapped ORDER BY x LIMIT 100",
+            "SELECT col2 AS x FROM swapped ORDER BY col2 LIMIT 100",
+            List.of("x")
+        },
+        {
+            // The alias is another column's query name
+            "SELECT amount AS col2 FROM swapped ORDER BY col2 LIMIT 100",
+            "SELECT col3 AS col2 FROM swapped ORDER BY col3 LIMIT 100",
+            List.of("col2")
+        },
+        {
+            // The alias is a physical name that is not a query name
+            "SELECT col1 AS col3 FROM swapped ORDER BY col3 LIMIT 100",
+            "SELECT col2 AS col3 FROM swapped ORDER BY col2 LIMIT 100",
+            List.of("col3")
+        },
+        {
+            // The aliases undo the swap
+            "SELECT col1 AS col2, col2 AS col1 FROM swapped ORDER BY col1, col2 LIMIT 100",
+            "SELECT col2 AS col2, col1 AS col1 FROM swapped ORDER BY col1, col2 LIMIT 100",
+            List.of("col2", "col1")
+        },
+        {
+            "SELECT col1 AS k, SUM(amount) AS s FROM swapped GROUP BY col1 HAVING s > 20 AND s < 1000 "
+                + "ORDER BY s, k LIMIT 100",
+            "SELECT col2 AS k, SUM(col3) AS s FROM swapped GROUP BY col2 HAVING SUM(col3) > 20 AND SUM(col3) < 1000 "
+                + "ORDER BY SUM(col3), col2 LIMIT 100",
+            List.of("k", "s")
+        },
+        {
+            // GROUP BY a name that is both a select alias and a query name groups by the select item
+            "SELECT col2 AS col1, COUNT(*) FROM swapped GROUP BY col1 ORDER BY col1 LIMIT 100",
+            "SELECT col1 AS col1, COUNT(*) FROM swapped GROUP BY col1 ORDER BY col1 LIMIT 100",
+            List.of("col1", "count(*)")
+        }
+    };
+  }
+
+  @Test(dataProvider = "queries")
+  public void testQueryNames(String query, String physicalQuery, List<String> expectedHeaders) {
+    PinotQuery pinotQuery = CalciteSqlParser.compileToPinotQuery(query);
+    QueryNameRewriter.rewrite(RAW_TABLE_NAME, pinotQuery, _resolver);
+    BrokerResponseNative response = getBrokerResponse(pinotQuery, PLAN_MAKER);
+    BrokerResponseNative expectedResponse = getBrokerResponse(physicalQuery);
+    assertTrue(response.getExceptions().isEmpty(), response.getExceptions().toString());
+    assertTrue(expectedResponse.getExceptions().isEmpty(), expectedResponse.getExceptions().toString());
+
+    ResultTable resultTable = response.getResultTable();
+    ResultTable expectedResultTable = expectedResponse.getResultTable();
+    assertEquals(Arrays.asList(resultTable.getDataSchema().getColumnNames()), expectedHeaders);
+    assertEquals(resultTable.getDataSchema().getColumnDataTypes(),
+        expectedResultTable.getDataSchema().getColumnDataTypes());
+    assertFalse(expectedResultTable.getRows().isEmpty());
+    assertEquals(toLists(resultTable.getRows()), toLists(expectedResultTable.getRows()));
+  }
+
+  private static List<List<Object>> toLists(List<Object[]> rows) {
+    List<List<Object>> lists = new ArrayList<>(rows.size());
+    for (Object[] row : rows) {
+      lists.add(Arrays.asList(row));
+    }
+    return lists;
+  }
+}
