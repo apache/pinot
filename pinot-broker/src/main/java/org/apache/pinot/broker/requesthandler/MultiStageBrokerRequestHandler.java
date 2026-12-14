@@ -321,10 +321,26 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
     _queryDispatcher.shutdown();
   }
 
+  /// Handles one multi-stage query. When row-level security applies to the query, its error messages are withheld,
+  /// see [RlsResponseUtils#redactErrorMessages]. Every failure but a [WebApplicationException] comes back as an error
+  /// in the response, so the response is all there is to redact. The query is compiled with the options of the
+  /// request, so they hold its row filters even when it failed after they were attached.
   @Override
   protected BrokerResponse handleRequest(long requestId, String query, SqlNodeAndOptions sqlNodeAndOptions,
       JsonNode request, @Nullable RequesterIdentity requesterIdentity, RequestContext requestContext,
       HttpHeaders httpHeaders, AccessControl accessControl) {
+    BrokerResponse brokerResponse =
+        handleRequestWithoutRedaction(requestId, query, sqlNodeAndOptions, requesterIdentity, requestContext,
+            httpHeaders);
+    if (_enableRowColumnLevelAuth) {
+      RlsResponseUtils.redactErrorMessages(requestId, sqlNodeAndOptions.getOptions(), brokerResponse);
+    }
+    return brokerResponse;
+  }
+
+  private BrokerResponse handleRequestWithoutRedaction(long requestId, String query,
+      SqlNodeAndOptions sqlNodeAndOptions, @Nullable RequesterIdentity requesterIdentity,
+      RequestContext requestContext, HttpHeaders httpHeaders) {
     try {
       BrokerResponse brokerResponse = handleRequestThrowing(requestId, query, sqlNodeAndOptions, requesterIdentity,
           requestContext, httpHeaders);
