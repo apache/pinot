@@ -93,56 +93,45 @@ public class ColumnNameResolverTest {
   }
 
   @Test
-  public void testAliasesOnly() {
+  public void testAliasesOverride() {
     // A swap: `a` is now called `b` and `b` is now called `a`
-    Schema schema = schema(ColumnNameMode.ALIASES_ONLY, column("a", "b"), column("b", "a", "older"), column("c"));
+    Schema schema = schema(ColumnNameMode.ALIASES_OVERRIDE, column("a", "b"), column("b", "a", "older"), column("c"));
     ColumnNameResolver resolver = ColumnNameResolver.create(schema, true);
 
     assertEquals(resolver.resolve("b"), "a");
     assertEquals(resolver.resolve("a"), "b");
     assertEquals(resolver.resolve("older"), "b");
     assertEquals(resolver.getQueryNameMap().get("b"), "a");
-    // `c` has no aliases, so it is hidden; virtual columns are not
-    assertNull(resolver.resolve("c"));
-    assertTrue(resolver.isHidden("c"));
-    assertFalse(resolver.isHidden("a"));
+    // `c` has no aliases, so it keeps its name, as virtual columns do
+    assertEquals(resolver.resolve("c"), "c");
+    assertEquals(resolver.resolve("C"), "c");
     assertEquals(resolver.resolve("$docId"), "$docId");
     assertEquals(resolver.resolve("$DOCID"), "$docId");
-    assertFalse(resolver.isHidden("$docId"));
 
-    // Shown by the first alias
+    // Shown by the first alias, or by name without aliases
     assertEquals(resolver.getDisplayName("a"), "b");
     assertEquals(resolver.getDisplayName("b"), "a");
+    assertEquals(resolver.getDisplayName("c"), "c");
     assertEquals(resolver.getDisplayNameMap(), Map.of("a", "b", "b", "a"));
   }
 
   @Test
-  public void testAliasesOnlyHidesNameOfAliasedColumn() {
-    Schema schema = schema(ColumnNameMode.ALIASES_ONLY, column("user_id_7", "user.id"));
+  public void testAliasesOverrideName() {
+    // After a rename, the old name no longer resolves
+    Schema schema = schema(ColumnNameMode.ALIASES_OVERRIDE, column("user_id_7", "user.id"), column("c"));
     ColumnNameResolver resolver = ColumnNameResolver.create(schema, true);
     assertEquals(resolver.resolve("user.id"), "user_id_7");
     assertNull(resolver.resolve("user_id_7"));
+    assertEquals(resolver.resolve("c"), "c");
   }
 
   @Test
-  public void testAliasesOnlyDropThenAdd() {
-    // Column `b` was dropped and kept without aliases; a new column took the name `b`
-    Schema schema = schema(ColumnNameMode.ALIASES_ONLY, column("b"), column("b_9", "b"));
+  public void testAliasEqualToNameOfColumnWithoutAliasesIsAmbiguous() {
+    // A new column takes the name `b` of a column without aliases; validation rejects this schema
+    Schema schema = schema(ColumnNameMode.ALIASES_OVERRIDE, column("b"), column("b_9", "b"));
     ColumnNameResolver resolver = ColumnNameResolver.create(schema, true);
-    assertEquals(resolver.resolve("b"), "b_9");
-    assertEquals(resolver.resolve("B"), "b_9");
-    assertTrue(resolver.isHidden("b"));
-    assertFalse(resolver.isHidden("b_9"));
-  }
-
-  @Test
-  public void testOnlyAliasesOnlyHidesColumns() {
-    for (ColumnNameMode mode : List.of(ColumnNameMode.NAME, ColumnNameMode.NAME_AND_ALIASES)) {
-      ColumnNameResolver resolver = ColumnNameResolver.create(schema(mode, column("a", "x"), column("c")), true);
-      assertFalse(resolver.isHidden("a"), mode.name());
-      assertFalse(resolver.isHidden("c"), mode.name());
-      assertEquals(resolver.resolve("c"), "c", mode.name());
-    }
+    BadQueryRequestException e = expectThrows(BadQueryRequestException.class, () -> resolver.resolve("b"));
+    assertTrue(e.getMessage().contains("[b, b_9]"), e.getMessage());
   }
 
   @Test
@@ -160,7 +149,7 @@ public class ColumnNameResolverTest {
 
   @Test
   public void testExactDuplicateIsAmbiguous() {
-    Schema schema = schema(ColumnNameMode.ALIASES_ONLY, column("a", "x"), column("b", "x"));
+    Schema schema = schema(ColumnNameMode.ALIASES_OVERRIDE, column("a", "x"), column("b", "x"));
     ColumnNameResolver resolver = ColumnNameResolver.create(schema, false);
     expectThrows(BadQueryRequestException.class, () -> resolver.resolve("x"));
     assertFalse(resolver.getQueryNameMap().containsKey("x"));
@@ -177,7 +166,7 @@ public class ColumnNameResolverTest {
 
   @Test
   public void testStaticTableCacheExposesResolver() {
-    Schema schema = schema(ColumnNameMode.ALIASES_ONLY, column("a", "x"));
+    Schema schema = schema(ColumnNameMode.ALIASES_OVERRIDE, column("a", "x"));
     StaticTableCache tableCache = new StaticTableCache(List.of(), List.of(schema), null, true);
     ColumnNameResolver resolver = tableCache.getColumnNameResolver("t");
     assertEquals(resolver.resolve("X"), "a");

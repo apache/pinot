@@ -675,8 +675,9 @@ public final class Schema implements Serializable {
   /// - Every alias is non-blank and does not equal, ignoring case, a virtual column name such as `$docId`.
   /// - Every name a query can use refers to exactly one column, also ignoring case. In
   ///   [ColumnNameMode#NAME_AND_ALIASES] those are every `name` and every alias, so a `name` equal to another column's
-  ///   alias is rejected. In [ColumnNameMode#ALIASES_ONLY] those are every alias and the `name` of each virtual
-  ///   column; a column without aliases is hidden and claims no name.
+  ///   alias is rejected. In [ColumnNameMode#ALIASES_OVERRIDE] those are every alias, the `name` of each column without
+  ///   aliases, and the `name` of each virtual column, so renaming a column to the `name` of a column without aliases
+  ///   is rejected, while a swap is allowed.
   ///
   /// A name that repeats within one column (for example an alias equal to the column's own `name`) is allowed, since
   /// it still refers to a single column.
@@ -697,7 +698,7 @@ public final class Schema implements Serializable {
       String columnName = fieldSpec.getName();
       List<String> aliases = fieldSpec.getAliases();
       List<String> queryNames = new ArrayList<>();
-      if (columnNameMode == ColumnNameMode.NAME_AND_ALIASES
+      if (columnNameMode == ColumnNameMode.NAME_AND_ALIASES || CollectionUtils.isEmpty(aliases)
           || lowerCaseVirtualColumnNames.contains(columnName.toLowerCase(Locale.ROOT))) {
         queryNames.add(columnName);
       }

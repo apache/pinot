@@ -130,7 +130,7 @@ public class ZkTableCacheTest {
   private static Schema aliasedSchema(String schemaName, String alias) {
     DimensionFieldSpec fieldSpec = new DimensionFieldSpec("user_id", DataType.INT, true);
     fieldSpec.setAliases(List.of(alias));
-    return new Schema.SchemaBuilder().setSchemaName(schemaName).setColumnNameMode(ColumnNameMode.ALIASES_ONLY)
+    return new Schema.SchemaBuilder().setSchemaName(schemaName).setColumnNameMode(ColumnNameMode.ALIASES_OVERRIDE)
         .addField(fieldSpec).build();
   }
 }

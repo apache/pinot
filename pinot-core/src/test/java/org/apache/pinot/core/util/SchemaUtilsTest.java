@@ -660,7 +660,7 @@ public class SchemaUtilsTest {
     // Loading a stored schema, possibly written by a newer version, still works
     SchemaUtils.validate(schema);
 
-    SchemaUtils.validate(Schema.fromString("{\"schemaName\":\"t\",\"columnNameMode\":\"aliases_only\","
+    SchemaUtils.validate(Schema.fromString("{\"schemaName\":\"t\",\"columnNameMode\":\"aliases_override\","
         + "\"dimensionFieldSpecs\":[{\"name\":\"a\",\"dataType\":\"INT\",\"aliases\":[\"x\"]}]}"), List.of(), false,
         null);
   }

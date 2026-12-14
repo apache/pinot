@@ -31,20 +31,19 @@ import javax.annotation.Nullable;
 /// |---|---|---|
 /// | [#NAME] (default) | `name` | `name` |
 /// | [#NAME_AND_ALIASES] | `name` and every alias | `name` |
-/// | [#ALIASES_ONLY] | every alias; a column without aliases is hidden | the first alias |
+/// | [#ALIASES_OVERRIDE] | every alias of a column that has any, else `name` | the first alias, else `name` |
 ///
-/// With [#ALIASES_ONLY], `name` becomes a storage-only identifier, so a column can be renamed by editing its aliases,
-/// without rewriting segments or config, and hidden by removing them. Virtual columns such as `$docId` have no aliases
-/// and stay queryable by `name` in every mode.
+/// With [#ALIASES_OVERRIDE], a column is renamed by giving it an alias, without rewriting segments or config: the
+/// alias replaces `name` in queries and results, while columns without aliases keep their `name`. Virtual columns such
+/// as `$docId` have no aliases and stay queryable by `name` in every mode.
 public enum ColumnNameMode {
   /// Aliases are ignored at query time. This is the default and the behavior before the mode existed.
   NAME,
   /// A column can be queried by its `name` or any of its aliases. Results show `name`.
   NAME_AND_ALIASES,
-  /// A column can be queried only by its aliases, and results show its first alias. A column without aliases is
-  /// hidden: queries cannot reference it and `SELECT *` leaves it out. Virtual columns are the exception and keep
-  /// their `name`.
-  ALIASES_ONLY;
+  /// The aliases of a column override its `name`: a column with aliases can be queried only by its aliases, and
+  /// results show its first alias. A column without aliases is queried and shown by its `name`, as in [#NAME].
+  ALIASES_OVERRIDE;
 
   /// The mode used when a schema does not set one, or sets one this version does not recognize.
   public static final ColumnNameMode DEFAULT = NAME;

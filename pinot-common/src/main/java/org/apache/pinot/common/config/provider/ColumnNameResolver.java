@@ -20,7 +20,6 @@ package org.apache.pinot.common.config.provider;
 
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -42,9 +41,8 @@ import org.apache.pinot.spi.exception.BadQueryRequestException;
 ///   a lookup of the lower-cased name when the cache ignores case. Display names equal the physical names.
 /// - [ColumnNameMode#NAME_AND_ALIASES]: a column resolves from its `name` and from each of its aliases. Display names
 ///   equal the physical names.
-/// - [ColumnNameMode#ALIASES_ONLY]: a column resolves only from its aliases, and displays as its first alias. A column
-///   without aliases is hidden ([#isHidden(String)]): it does not resolve, and `SELECT *` must leave it out. Virtual
-///   columns such as `$docId` are the exception and resolve from their `name`.
+/// - [ColumnNameMode#ALIASES_OVERRIDE]: a column with aliases resolves only from its aliases, and displays as its first
+///   alias. A column without aliases, and a virtual column such as `$docId`, resolves from and displays as its `name`.
 ///
 /// In both alias modes a query name is first matched exactly. Only when that fails, and the cache ignores case, it is
 /// matched ignoring case. A name that matches more than one column is rejected with a [BadQueryRequestException]
@@ -68,8 +66,6 @@ public final class ColumnNameResolver {
   private final Map<String, Set<String>> _ambiguousLowerCaseQueryNames;
   // Display name keyed by physical column name, only for columns whose display name differs from the physical name
   private final Map<String, String> _displayNameMap;
-  // ALIASES_ONLY only: physical names of the columns no query name resolves to
-  private final Set<String> _hiddenColumns;
 
   private ColumnNameResolver(Schema schema, boolean ignoreCase) {
     _columnNameMode = schema.getColumnNameMode();
@@ -82,7 +78,6 @@ public final class ColumnNameResolver {
       _ambiguousQueryNames = Map.of();
       _ambiguousLowerCaseQueryNames = Map.of();
       _displayNameMap = Map.of();
-      _hiddenColumns = Set.of();
       return;
     }
 
@@ -91,23 +86,20 @@ public final class ColumnNameResolver {
     Map<String, Set<String>> ambiguousQueryNames = new HashMap<>();
     Map<String, Set<String>> ambiguousLowerCaseQueryNames = new HashMap<>();
     Map<String, String> displayNameMap = new HashMap<>();
-    Set<String> hiddenColumns = new HashSet<>();
     for (FieldSpec fieldSpec : schema.getAllFieldSpecs()) {
       String columnName = fieldSpec.getName();
       List<String> aliases = fieldSpec.getAliases();
       boolean hasAliases = CollectionUtils.isNotEmpty(aliases);
-      if (_columnNameMode == ColumnNameMode.NAME_AND_ALIASES || isVirtualColumn(fieldSpec)) {
+      if (_columnNameMode == ColumnNameMode.NAME_AND_ALIASES || !hasAliases || isVirtualColumn(fieldSpec)) {
         addQueryName(columnName, columnName, queryNameMap, ambiguousQueryNames, lowerCaseQueryNameMap,
             ambiguousLowerCaseQueryNames, ignoreCase);
-      } else if (!hasAliases) {
-        hiddenColumns.add(columnName);
       }
       if (hasAliases) {
         for (String alias : aliases) {
           addQueryName(alias, columnName, queryNameMap, ambiguousQueryNames, lowerCaseQueryNameMap,
               ambiguousLowerCaseQueryNames, ignoreCase);
         }
-        if (_columnNameMode == ColumnNameMode.ALIASES_ONLY) {
+        if (_columnNameMode == ColumnNameMode.ALIASES_OVERRIDE) {
           displayNameMap.put(columnName, aliases.get(0));
         }
       }
@@ -117,7 +109,6 @@ public final class ColumnNameResolver {
     _ambiguousQueryNames = Collections.unmodifiableMap(ambiguousQueryNames);
     _ambiguousLowerCaseQueryNames = Collections.unmodifiableMap(ambiguousLowerCaseQueryNames);
     _displayNameMap = Collections.unmodifiableMap(displayNameMap);
-    _hiddenColumns = Collections.unmodifiableSet(hiddenColumns);
   }
 
   /// Built-in virtual columns are added to the cached schema without a virtual column provider, so they are also
@@ -219,15 +210,9 @@ public final class ColumnNameResolver {
   }
 
   /// Returns the name results show for the given physical column name. This is the physical name itself unless the
-  /// schema is in [ColumnNameMode#ALIASES_ONLY] and the column has aliases.
+  /// schema is in [ColumnNameMode#ALIASES_OVERRIDE] and the column has aliases.
   public String getDisplayName(String physicalColumnName) {
     return _displayNameMap.getOrDefault(physicalColumnName, physicalColumnName);
-  }
-
-  /// Returns whether the given physical column is hidden from queries: no query name resolves to it and `SELECT *`
-  /// must leave it out. Only [ColumnNameMode#ALIASES_ONLY] hides columns, namely those without aliases.
-  public boolean isHidden(String physicalColumnName) {
-    return _hiddenColumns.contains(physicalColumnName);
   }
 
   /// Returns the physical column name keyed by exact query name. Empty in [ColumnNameMode#NAME], where

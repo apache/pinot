@@ -57,7 +57,7 @@ public class SchemaColumnNameModeTest {
   @Test
   public void testKnownModeRoundTrip()
       throws Exception {
-    for (ColumnNameMode mode : List.of(ColumnNameMode.NAME_AND_ALIASES, ColumnNameMode.ALIASES_ONLY)) {
+    for (ColumnNameMode mode : List.of(ColumnNameMode.NAME_AND_ALIASES, ColumnNameMode.ALIASES_OVERRIDE)) {
       Schema schema = Schema.fromString(withMode(mode.name()));
       assertEquals(schema.getColumnNameMode(), mode);
       assertEquals(schema.toJsonObject().get("columnNameMode").asText(), mode.name());
@@ -69,9 +69,9 @@ public class SchemaColumnNameModeTest {
     }
 
     // Known values are matched ignoring case and stored by their canonical name
-    Schema lowerCase = Schema.fromString(withMode("aliases_only"));
-    assertEquals(lowerCase.getColumnNameMode(), ColumnNameMode.ALIASES_ONLY);
-    assertEquals(lowerCase.toJsonObject().get("columnNameMode").asText(), "ALIASES_ONLY");
+    Schema lowerCase = Schema.fromString(withMode("aliases_override"));
+    assertEquals(lowerCase.getColumnNameMode(), ColumnNameMode.ALIASES_OVERRIDE);
+    assertEquals(lowerCase.toJsonObject().get("columnNameMode").asText(), "ALIASES_OVERRIDE");
   }
 
   @Test
@@ -87,25 +87,25 @@ public class SchemaColumnNameModeTest {
     schema.validate();
     // Reported, so the controller can reject it on submit
     assertEquals(schema.getUnrecognizedColumnNameMode(), "SOME_FUTURE_MODE");
-    assertNull(Schema.fromString(withMode("aliases_only")).getUnrecognizedColumnNameMode());
+    assertNull(Schema.fromString(withMode("aliases_override")).getUnrecognizedColumnNameMode());
     assertNull(Schema.fromString(SCHEMA_JSON_WITHOUT_MODE).getUnrecognizedColumnNameMode());
   }
 
   @Test
   public void testModeIsKeptByCopies()
       throws Exception {
-    Schema schema = Schema.fromString(withMode("ALIASES_ONLY"));
-    assertEquals(schema.withoutVirtualColumns().getColumnNameMode(), ColumnNameMode.ALIASES_ONLY);
-    assertEquals(Schema.cloneSchemaWithName(schema, "u").getColumnNameMode(), ColumnNameMode.ALIASES_ONLY);
+    Schema schema = Schema.fromString(withMode("ALIASES_OVERRIDE"));
+    assertEquals(schema.withoutVirtualColumns().getColumnNameMode(), ColumnNameMode.ALIASES_OVERRIDE);
+    assertEquals(Schema.cloneSchemaWithName(schema, "u").getColumnNameMode(), ColumnNameMode.ALIASES_OVERRIDE);
     Schema unknown = Schema.fromString(withMode("SOME_FUTURE_MODE"));
     assertEquals(unknown.withoutVirtualColumns().toJsonObject().get("columnNameMode").asText(), "SOME_FUTURE_MODE");
   }
 
   @Test
   public void testBuilderSetsMode() {
-    Schema schema = new Schema.SchemaBuilder().setSchemaName("t").setColumnNameMode(ColumnNameMode.ALIASES_ONLY)
+    Schema schema = new Schema.SchemaBuilder().setSchemaName("t").setColumnNameMode(ColumnNameMode.ALIASES_OVERRIDE)
         .addSingleValueDimension("a", DataType.INT).build();
-    assertEquals(schema.getColumnNameMode(), ColumnNameMode.ALIASES_ONLY);
+    assertEquals(schema.getColumnNameMode(), ColumnNameMode.ALIASES_OVERRIDE);
   }
 
   @Test
@@ -117,7 +117,7 @@ public class SchemaColumnNameModeTest {
 
   @DataProvider
   public Object[][] aliasModes() {
-    return new Object[][]{{ColumnNameMode.NAME_AND_ALIASES}, {ColumnNameMode.ALIASES_ONLY}};
+    return new Object[][]{{ColumnNameMode.NAME_AND_ALIASES}, {ColumnNameMode.ALIASES_OVERRIDE}};
   }
 
   @Test(dataProvider = "aliasModes")
@@ -134,11 +134,16 @@ public class SchemaColumnNameModeTest {
     assertInvalid(schema(mode, column("a", "x"), column("b", "X")), "collides");
   }
 
-  @Test
-  public void testNameAndAliasesAliasMustNotCollideWithUnaliasedColumn() {
+  @Test(dataProvider = "aliasModes")
+  public void testAliasMustNotCollideWithUnaliasedColumn(ColumnNameMode mode) {
     // `b` has no alias, so it is queried by its name
-    assertInvalid(schema(ColumnNameMode.NAME_AND_ALIASES, column("a", "b"), column("b")), "collides");
-    assertInvalid(schema(ColumnNameMode.NAME_AND_ALIASES, column("a", "B"), column("b")), "collides");
+    assertInvalid(schema(mode, column("a", "b"), column("b")), "collides");
+    assertInvalid(schema(mode, column("a", "B"), column("b")), "collides");
+  }
+
+  @Test(dataProvider = "aliasModes")
+  public void testUnaliasedNamesMustBeUniqueIgnoringCase(ColumnNameMode mode) {
+    assertInvalid(schema(mode, column("a"), column("A")), "collides");
   }
 
   @Test(dataProvider = "aliasModes")
@@ -163,28 +168,21 @@ public class SchemaColumnNameModeTest {
   }
 
   @Test
-  public void testAliasesOnlyAllowsNameEqualToAnotherColumnsAlias() {
-    // In ALIASES_ONLY the name of an aliased column is storage-only, so a swap or a rename followed by an add is valid
-    schema(ColumnNameMode.ALIASES_ONLY, column("a", "b"), column("b", "a")).validate();
-    schema(ColumnNameMode.ALIASES_ONLY, column("a", "x"), column("x", "y")).validate();
+  public void testAliasesOverrideAllowsNameEqualToAnotherColumnsAlias() {
+    // In ALIASES_OVERRIDE the name of an aliased column is no longer queryable, so a swap or a rename followed by an
+    // add is valid
+    schema(ColumnNameMode.ALIASES_OVERRIDE, column("a", "b"), column("b", "a")).validate();
+    schema(ColumnNameMode.ALIASES_OVERRIDE, column("a", "x"), column("x", "y")).validate();
+    schema(ColumnNameMode.ALIASES_OVERRIDE, column("a", "x"), column("x", "y"), column("c")).validate();
   }
 
   @Test
-  public void testAliasesOnlyHiddenColumnsClaimNoName() {
-    // Columns without aliases are hidden, so their names never collide, even with each other ignoring case
-    schema(ColumnNameMode.ALIASES_ONLY, column("a"), column("A")).validate();
-    // A dropped column kept without aliases does not block re-adding its name as another column's alias
-    schema(ColumnNameMode.ALIASES_ONLY, column("b"), column("b_9", "b")).validate();
-    schema(ColumnNameMode.ALIASES_ONLY, column("b"), column("b_9", "B")).validate();
-  }
-
-  @Test
-  public void testAliasesOnlyVirtualColumnsKeepTheirName() {
-    // Virtual columns have no aliases but stay queryable, so an alias still cannot take their name
-    Schema schema = schema(ColumnNameMode.ALIASES_ONLY, column("a", "x"));
+  public void testAliasesOverrideVirtualColumnsKeepTheirName() {
+    // Virtual columns have no aliases and stay queryable, so an alias still cannot take their name
+    Schema schema = schema(ColumnNameMode.ALIASES_OVERRIDE, column("a", "x"));
     BuiltInVirtualColumnDefinitions.addToSchema(schema);
     schema.validate();
-    assertInvalid(schema(ColumnNameMode.ALIASES_ONLY, column("a", "$hostName")), "virtual column");
+    assertInvalid(schema(ColumnNameMode.ALIASES_OVERRIDE, column("a", "$hostName")), "virtual column");
   }
 
   @Test
@@ -192,7 +190,7 @@ public class SchemaColumnNameModeTest {
     DimensionFieldSpec fieldSpec = new DimensionFieldSpec("a", DataType.INT, true);
     fieldSpec.setAliases(List.of("$docId"));
     RuntimeException e = expectThrows(RuntimeException.class,
-        () -> new Schema.SchemaBuilder().setSchemaName("t").setColumnNameMode(ColumnNameMode.ALIASES_ONLY)
+        () -> new Schema.SchemaBuilder().setSchemaName("t").setColumnNameMode(ColumnNameMode.ALIASES_OVERRIDE)
             .addField(fieldSpec).build());
     assertTrue(e.getCause().getMessage().contains("virtual column"), e.getCause().getMessage());
   }
@@ -200,8 +198,9 @@ public class SchemaColumnNameModeTest {
   @Test
   public void testFromString() {
     assertEquals(ColumnNameMode.fromString("NAME_AND_ALIASES"), ColumnNameMode.NAME_AND_ALIASES);
-    assertEquals(ColumnNameMode.fromString(" aliases_only "), ColumnNameMode.ALIASES_ONLY);
+    assertEquals(ColumnNameMode.fromString(" aliases_override "), ColumnNameMode.ALIASES_OVERRIDE);
     assertNull(ColumnNameMode.fromString("ALIASES"));
+    assertNull(ColumnNameMode.fromString("ALIASES_ONLY"));
     assertNull(ColumnNameMode.fromString(null));
   }
 
