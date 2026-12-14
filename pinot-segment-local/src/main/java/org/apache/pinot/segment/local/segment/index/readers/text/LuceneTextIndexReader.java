@@ -51,6 +51,7 @@ import org.apache.lucene.search.NamedMatches;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.Scorable;
 import org.apache.lucene.search.ScoreDoc;
+import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.TopScoreDocCollector;
 import org.apache.lucene.search.TopScoreDocCollectorManager;
 import org.apache.lucene.store.Directory;
@@ -357,7 +358,8 @@ public class LuceneTextIndexReader implements TextIndexReader {
       validateDocCount();
       Query score = buildQuery(scoreText, scoreOptions, queryCache);
       Query filter = buildQuery(filterText, filterOptions, queryCache);
-      Query ranked = score.equals(filter) ? score : ThresholdRankQuery.fold(score, filter);
+      Query ranked = score.equals(filter) || isRedundantTermFilter(score, filter)
+          ? score : ThresholdRankQuery.fold(score, filter);
       // Keep the optional score as one clause. Flattening it into the filter can regroup floating-point
       // additions around a shared term and turn distinct scores into a tie at the cutoff.
       Query query = ranked != null
@@ -390,6 +392,19 @@ public class LuceneTextIndexReader implements TextIndexReader {
     }
   }
 
+  // A term present in every document also makes a disjunction containing it match every document.
+  // Otherwise we must retain the filter, including any matches whose score would be zero.
+  private boolean isRedundantTermFilter(Query score, Query filter)
+      throws IOException {
+    if (filter.getClass() != TermQuery.class || !(score instanceof BooleanQuery disjunction)
+        || disjunction.getMinimumNumberShouldMatch() > 1) {
+      return false;
+    }
+    var optional = disjunction.getClauses(BooleanClause.Occur.SHOULD);
+    return optional.size() == disjunction.clauses().size() && optional.contains(filter)
+        && _indexReader.docFreq(((TermQuery) filter).getTerm()) == _indexReader.maxDoc();
+  }
+
   // The score floor must wrap the same single collector throughout this search. The manager overload
   // creates its own collectors, which would bypass the floor applied by FilterCollector.
   @SuppressWarnings("deprecation")
@@ -408,15 +423,20 @@ public class LuceneTextIndexReader implements TextIndexReader {
       public LeafCollector getLeafCollector(LeafReaderContext context)
           throws IOException {
         return new FilterLeafCollector(super.getLeafCollector(context)) {
+          // Timeout checks split a leaf into batches. Lucene can call setScorer again after the local heap
+          // has raised the minimum, so reapplying just the server floor would lower it.
+          private float _minCompetitiveScore = floor;
+
           @Override
           public void setScorer(Scorable scorer)
               throws IOException {
-            scorer.setMinCompetitiveScore(floor);
+            scorer.setMinCompetitiveScore(_minCompetitiveScore);
             super.setScorer(new FilterScorable(scorer) {
               @Override
               public void setMinCompetitiveScore(float minScore)
                   throws IOException {
-                in.setMinCompetitiveScore(Math.max(floor, minScore));
+                _minCompetitiveScore = Math.max(_minCompetitiveScore, minScore);
+                in.setMinCompetitiveScore(_minCompetitiveScore);
               }
 
               @Override

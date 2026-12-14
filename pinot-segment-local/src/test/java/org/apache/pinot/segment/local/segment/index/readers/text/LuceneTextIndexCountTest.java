@@ -42,6 +42,7 @@ import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.Weight;
+import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FSDirectory;
 import org.apache.pinot.segment.local.segment.creator.impl.text.LuceneTextIndexCreator;
@@ -165,6 +166,51 @@ public class LuceneTextIndexCountTest {
       assertEquals(top.size(), 1);
       assertTrue(top.containsKey(bestDoc), top.toString());
       assertEquals(top.get(bestDoc), exhaustive.get(bestDoc));
+    }
+  }
+
+  @Test
+  public void testSharedTermPreservesAllFilterMatches()
+      throws IOException {
+    try (LuceneTextIndexReader reader = new LuceneTextIndexReader(COLUMN, INDEX_DIR, DOCS.length, Map.of())) {
+      for (String filter : new String[]{"sentinelall", "failed"}) {
+        int[] matches = reader.getDocIds(filter, null).toArray();
+        for (String scoring : new String[]{"sentinelall OR failed", "failed OR order", "+failed sentinelall",
+            "sentinelall -order"}) {
+          var exhaustive = reader.getDocScores(scoring, null);
+          var top = reader.getTopDocScores(scoring, null, null, filter, null, DOCS.length, null, 0f);
+          assertEquals(top.size(), matches.length);
+          for (int id : matches) {
+            assertTrue(top.containsKey(id), scoring);
+            assertEquals(top.get(id), exhaustive.getOrDefault(id, 0f), scoring);
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  public void testCompetitiveScoreSurvivesTimeoutBatches()
+      throws IOException {
+    try (Directory directory = new ByteBuffersDirectory();
+        IndexWriter writer = new IndexWriter(directory, new IndexWriterConfig(new StandardAnalyzer()))) {
+      // The first batch raises the collector's minimum above the server floor. A later batch has the best hit.
+      for (int i = 0; i < 512; i++) {
+        Document document = new Document();
+        document.add(new TextField(COLUMN, i == 500 ? "order order" : "order placed", Field.Store.NO));
+        writer.addDocument(document);
+      }
+      try (DirectoryReader index = DirectoryReader.open(writer)) {
+        IndexSearcher searcher = new IndexSearcher(index);
+        Query query = new TermQuery(new Term(COLUMN, "order"));
+        ScoreDoc expected = searcher.search(query, 1).scoreDocs[0];
+        assertEquals(expected.doc, 500);
+        searcher.setTimeout(() -> false);
+        ScoreDoc[] hits = LuceneTextIndexReader.searchTopDocs(searcher, query, 1, Float.MIN_VALUE);
+        assertEquals(hits.length, 1);
+        assertEquals(hits[0].doc, expected.doc);
+        assertEquals(hits[0].score, expected.score);
+      }
     }
   }
 
