@@ -24,7 +24,9 @@ import java.util.Set;
 import javax.annotation.Nullable;
 import javax.ws.rs.core.HttpHeaders;
 import org.apache.pinot.common.request.BrokerRequest;
+import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.FineGrainedAccessControl;
+import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.spi.annotations.InterfaceAudience;
 import org.apache.pinot.spi.annotations.InterfaceStability;
 import org.apache.pinot.spi.auth.AuthorizationResult;
@@ -128,6 +130,13 @@ public interface AccessControl extends FineGrainedAccessControl {
     return authorize(requesterIdentity, tables);
   }
 
+  /// Authorizes access to the routing information for the table selected by a SQL debug request.
+  /// Existing providers can continue to handle this action through the fine-grained check.
+  default boolean hasAccessToSqlRouting(RequesterIdentity requesterIdentity, HttpHeaders httpHeaders,
+      String tableName) {
+    return hasAccess(httpHeaders, TargetType.TABLE, tableName, Actions.Table.GET_ROUTING_TABLE);
+  }
+
   /// Returns whether a row-level filter applies to the physical OFFLINE target of an authorized `LOOKUP`.
   default boolean hasLookupTableRowFilters(RequesterIdentity requesterIdentity, String offlineTableName) {
     return hasPhysicalTableRowFilters(requesterIdentity, offlineTableName);
@@ -164,6 +173,14 @@ public interface AccessControl extends FineGrainedAccessControl {
   default AuthorizationResult authorizeDeleteRows(RequesterIdentity requesterIdentity,
       @Nullable HttpHeaders httpHeaders, String tableName) {
     return new BasicAuthorizationResultImpl(false, "The access control of the broker does not allow deleting rows");
+  }
+
+  /// Whether every principal can read every row and column of all of these tables. A true result guarantees that
+  /// the provider cannot impose table, row, or column restrictions on these names. Providers with mutable policy
+  /// or unknown status must return false. A raw name includes all physical tables it can resolve to.
+  /// The current refresh principal's grants cannot establish this guarantee for future readers of a materialized view.
+  default boolean allowsUnrestrictedTableReads(Set<String> tableNames) {
+    return false;
   }
 
   /// Returns RLS/CLS filters for a particular table. By default, there are no RLS/CLS filters on any table.

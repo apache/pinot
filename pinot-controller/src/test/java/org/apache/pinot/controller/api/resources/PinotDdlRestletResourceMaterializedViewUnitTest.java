@@ -21,6 +21,7 @@ package org.apache.pinot.controller.api.resources;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.Response;
 import org.apache.helix.task.TaskState;
@@ -48,6 +49,7 @@ import org.apache.pinot.spi.utils.CommonConstants.MaterializedViewTask;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.apache.pinot.sql.ddl.compile.CompiledCreateMaterializedView;
 import org.apache.pinot.sql.ddl.compile.DdlCompiler;
+import org.apache.pinot.sql.ddl.compile.MaterializedViewDdlHandler;
 import org.glassfish.grizzly.http.server.Request;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
@@ -264,6 +266,38 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
             resource._accessControlFactory));
     assertEquals(exception.getResponse().getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
     assertTrue(exception.getMessage().contains("OFFLINE"), exception.getMessage());
+  }
+
+  @Test
+  public void customRefreshChecksPermissionsOnEachSource() {
+    PinotDdlRestletResource resource = newResource();
+    HttpHeaders headers = mockHeaders();
+    TableTaskConfig taskConfig = new TableTaskConfig(Map.of("CustomRefresh",
+        Map.of(MaterializedViewTask.DEFINED_SQL_KEY, "sql")));
+    TableConfig view = new TableConfigBuilder(TableType.OFFLINE).setTableName("view")
+        .setIsMaterializedView(true).setTaskConfig(taskConfig).build();
+    AccessControl accessControl = mock(AccessControl.class, Mockito.CALLS_REAL_METHODS);
+    when(resource._accessControlFactory.create()).thenReturn(accessControl);
+    for (String source : List.of("facts", "dimensions")) {
+      when(resource._pinotHelixResourceManager.getTableConfig(source + "_OFFLINE"))
+          .thenReturn(new TableConfigBuilder(TableType.OFFLINE).setTableName(source).build());
+    }
+    MaterializedViewDdlHandler handler = mock(MaterializedViewDdlHandler.class, Mockito.CALLS_REAL_METHODS);
+    when(handler.getCustomRefreshSources(view)).thenReturn(Set.of("facts", "dimensions"));
+    try (MockedStatic<DdlCompiler> compiler = Mockito.mockStatic(DdlCompiler.class)) {
+      compiler.when(DdlCompiler::getMaterializedViewDdlHandler).thenReturn(handler);
+      MaterializedViewSourceAuthorization.check(view, headers, resource._pinotHelixResourceManager,
+          resource._accessControlFactory);
+      for (String source : List.of("facts", "dimensions")) {
+        verify(accessControl).hasAccess(headers, TargetType.TABLE, source + "_OFFLINE", Actions.Table.QUERY);
+      }
+      when(accessControl.hasAccess(headers, TargetType.TABLE, "dimensions_OFFLINE", Actions.Table.QUERY))
+          .thenReturn(false);
+      ControllerApplicationException denied = expectThrows(ControllerApplicationException.class,
+          () -> MaterializedViewSourceAuthorization.check(view, headers, resource._pinotHelixResourceManager,
+              resource._accessControlFactory));
+      assertEquals(denied.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
+    }
   }
 
   @Test

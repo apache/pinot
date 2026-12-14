@@ -27,7 +27,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.pinot.common.utils.TarCompressionUtils;
 import org.apache.pinot.common.utils.config.TagNameUtils;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.spi.config.table.ColumnPartitionConfig;
@@ -255,9 +255,8 @@ public class OfflineUpsertTableTest extends CustomDataQueryClusterIntegrationTes
     config.setTableName(tableConfig.getTableName());
     config.setSegmentName(segmentName);
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
     RecordReader recordReader = new GenericRowRecordReader(rows);
-    driver.init(config, recordReader);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, recordReader);
     driver.build();
 
     File indexDir = new File(segmentDir, segmentName);

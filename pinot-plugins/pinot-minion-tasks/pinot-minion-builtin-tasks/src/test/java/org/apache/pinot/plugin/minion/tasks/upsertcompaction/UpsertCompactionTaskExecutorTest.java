@@ -42,7 +42,7 @@ import org.apache.pinot.core.minion.PinotTaskConfig;
 import org.apache.pinot.minion.MinionContext;
 import org.apache.pinot.plugin.minion.tasks.MinionTaskTestUtils;
 import org.apache.pinot.plugin.minion.tasks.MinionTaskUtils;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.V1Constants.MetadataKeys.Segment.Realtime;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
@@ -156,8 +156,7 @@ public class UpsertCompactionTaskExecutorTest {
         segmentZKPropsConfig.setEndOffset(segmentEndOffset);
         config.setSegmentZKPropsConfig(segmentZKPropsConfig);
       }
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(config, new GenericRowRecordReader(rows));
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, new GenericRowRecordReader(rows));
       driver.build();
       File originalIndexDir = new File(originalSegmentDir, segmentName);
       SegmentMetadataImpl originalSegmentMetadata = new SegmentMetadataImpl(originalIndexDir);
