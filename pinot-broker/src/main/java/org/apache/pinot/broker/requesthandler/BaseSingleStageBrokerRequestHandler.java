@@ -1458,8 +1458,8 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
             new BrokerResponseNative(QueryErrorCode.UNKNOWN_COLUMN, e.getMessage()));
       }
       if (resolvesAliases) {
-        // A partly rewritten query could carry names that were never checked, such as a hidden column's physical name,
-        // so it must not run
+        // A partly rewritten query could carry names that were never checked, such as the `name` of a column renamed
+        // by its aliases, so it must not run
         LOGGER.warn("Caught exception while resolving query names in request {}: {}", requestId,
             _queryLogger.redactQuery(query, requestContext.getQueryFingerprint()), e);
         requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);

@@ -40,15 +40,15 @@ import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 
 
-/// Tests [QueryNameRewriter] on a table `t` in [ColumnNameMode#ALIASES_ONLY] whose columns `a` and `b` were swapped
-/// (`a` is queried as `b` and `b` as `a`), whose column `user_id_7` is queried as `user.id`, and whose column
-/// `dropped` has no aliases and is hidden.
+/// Tests [QueryNameRewriter] on a table `t` in [ColumnNameMode#ALIASES_OVERRIDE] whose columns `a` and `b` were
+/// swapped (`a` is queried as `b` and `b` as `a`), whose column `user_id_7` is queried as `user.id`, and whose column
+/// `c` has no aliases and is queried by its name.
 public class QueryNameRewriterTest {
   private static final String TABLE = "t";
 
   private static final ColumnNameResolver SWAPPED = ColumnNameResolver.create(
-      schema(ColumnNameMode.ALIASES_ONLY, column("a", "b"), column("b", "a"), column("user_id_7", "user.id"),
-          column("dropped")), true);
+      schema(ColumnNameMode.ALIASES_OVERRIDE, column("a", "b"), column("b", "a"), column("user_id_7", "user.id"),
+          column("c")), true);
 
   @Test
   public void testSelectFilterGroupByOrderBy() {
@@ -89,18 +89,42 @@ public class QueryNameRewriterTest {
   }
 
   @Test
-  public void testStarExpandsVisibleColumnsByDisplayName() {
+  public void testStarExpandsColumnsByDisplayName() {
     PinotQuery query = rewrite(SWAPPED, "SELECT * FROM t");
-    // Sorted by display name; the hidden column and virtual columns are left out
+    // Sorted by display name; virtual columns are left out
     assertEquals(query.getSelectList(),
-        List.of(as(id("b"), "a"), as(id("a"), "b"), as(id("user_id_7"), "user.id")));
+        List.of(as(id("b"), "a"), as(id("a"), "b"), id("c"), as(id("user_id_7"), "user.id")));
   }
 
   @Test
-  public void testHiddenAndPhysicalNamesAreUnknown() {
-    assertUnknownColumn(SWAPPED, "SELECT dropped FROM t", "dropped");
+  public void testStarLeavesOutDollarDisplayNames() {
+    // `old` is renamed to a `$` alias, so `*` leaves it out; `$raw` is renamed to `y`, so `*` lists it. A query can
+    // still name `$dropped_7`.
+    ColumnNameResolver resolver = ColumnNameResolver.create(
+        schema(ColumnNameMode.ALIASES_OVERRIDE, column("a", "x"), column("old", "$dropped_7"), column("$raw", "y")),
+        true);
+    assertEquals(rewrite(resolver, "SELECT * FROM t").getSelectList(),
+        List.of(as(id("a"), "x"), as(id("$raw"), "y")));
+    assertEquals(rewrite(resolver, "SELECT \"$dropped_7\" FROM t").getSelectList(),
+        List.of(as(id("old"), "$dropped_7")));
+  }
+
+  @Test
+  public void testColumnWithoutAliasesKeepsItsName() {
+    PinotQuery query = rewrite(SWAPPED, "SELECT c, SUM(b) FROM t WHERE c > 1 GROUP BY c ORDER BY c");
+    assertEquals(query.getSelectList(),
+        List.of(id("c"), as(RequestUtils.getFunctionExpression("sum", id("a")), "sum(b)")));
+    assertEquals(query.getFilterExpression().getFunctionCall().getOperands().get(0), id("c"));
+    assertEquals(query.getGroupByList(), List.of(id("c")));
+    // `C` matches ignoring case and is shown as spelled in the schema, which servers print without an alias
+    assertEquals(rewrite(SWAPPED, "SELECT C FROM t").getSelectList(), List.of(id("c")));
+  }
+
+  @Test
+  public void testNamesReplacedByAliasesAreUnknown() {
     assertUnknownColumn(SWAPPED, "SELECT user_id_7 FROM t", "user_id_7");
     assertUnknownColumn(SWAPPED, "SELECT b FROM t WHERE user_id_7 = 1", "user_id_7");
+    assertUnknownColumn(SWAPPED, "SELECT missing FROM t", "missing");
   }
 
   @Test
@@ -118,10 +142,14 @@ public class QueryNameRewriterTest {
   }
 
   @Test
-  public void testDollarNamesNeverReachHiddenColumns() {
-    ColumnNameResolver resolver =
-        ColumnNameResolver.create(schema(ColumnNameMode.ALIASES_ONLY, column("a", "x"), column("$raw")), true);
+  public void testDollarNamesNeverReachRenamedColumns() {
+    // `$raw` is renamed to `y`, so its name must not be passed to the server either; `$kept` has no aliases
+    ColumnNameResolver resolver = ColumnNameResolver.create(
+        schema(ColumnNameMode.ALIASES_OVERRIDE, column("a", "x"), column("$raw", "y"), column("$kept")), true);
     assertUnknownColumn(resolver, "SELECT \"$raw\" FROM t", "$raw");
+    assertUnknownColumn(resolver, "SELECT \"$RAW\" FROM t", "$RAW");
+    assertEquals(rewrite(resolver, "SELECT \"$kept\", y FROM t").getSelectList(),
+        List.of(id("$kept"), as(id("$raw"), "y")));
     // Virtual columns resolve, and other `$` names are left for the server as in the default mode
     assertEquals(rewrite(resolver, "SELECT $segmentName, $other FROM t").getSelectList(),
         List.of(id("$segmentName"), id("$other")));
@@ -150,7 +178,7 @@ public class QueryNameRewriterTest {
   public void testWholeNameBeforeTableNamePrefix() {
     // `t.x` is a query name of its own, not column `x` of table `t`
     ColumnNameResolver resolver = ColumnNameResolver.create(
-        schema(ColumnNameMode.ALIASES_ONLY, column("c1", "t.x"), column("c2", "x")), true);
+        schema(ColumnNameMode.ALIASES_OVERRIDE, column("c1", "t.x"), column("c2", "x")), true);
     PinotQuery query = rewrite(resolver, "SELECT \"t.x\", x FROM t");
     assertEquals(query.getSelectList(), List.of(as(id("c1"), "t.x"), as(id("c2"), "x")));
   }
@@ -177,13 +205,13 @@ public class QueryNameRewriterTest {
   public void testSkipIndexes() {
     PinotQuery query = rewrite(SWAPPED, "SET skipIndexes='b=inverted,range&user.id=sorted'; SELECT b FROM t");
     assertEquals(query.getQueryOptions().get(QueryOptionKey.SKIP_INDEXES), "a=inverted,range&user_id_7=sorted");
-    assertUnknownColumn(SWAPPED, "SET skipIndexes='dropped=inverted'; SELECT b FROM t", "dropped");
+    assertUnknownColumn(SWAPPED, "SET skipIndexes='user_id_7=inverted'; SELECT b FROM t", "user_id_7");
   }
 
   @Test
   public void testDetectsPartitionedSubquery() {
     assertTrue(QueryNameRewriter.containsPartitionedSubquery(CalciteSqlParser.compileToPinotQuery(
-        "SELECT b FROM t WHERE b > 1 AND IN_PARTITIONED_SUBQUERY(b, 'SELECT ID_SET(dropped) FROM t') = 1")));
+        "SELECT b FROM t WHERE b > 1 AND IN_PARTITIONED_SUBQUERY(b, 'SELECT ID_SET(c) FROM t') = 1")));
     assertFalse(QueryNameRewriter.containsPartitionedSubquery(CalciteSqlParser.compileToPinotQuery(
         "SELECT b FROM t WHERE IN_SUBQUERY(b, 'SELECT ID_SET(a) FROM t') = 1")));
     assertFalse(QueryNameRewriter.containsPartitionedSubquery(CalciteSqlParser.compileToPinotQuery(

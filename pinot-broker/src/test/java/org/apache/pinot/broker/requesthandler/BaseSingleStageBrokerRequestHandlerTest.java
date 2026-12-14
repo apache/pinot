@@ -3168,7 +3168,7 @@ public class BaseSingleStageBrokerRequestHandlerTest {
         + "'1:MILLISECONDS:EPOCH', '0', '86400000', '1:HOURS', FILL(amount, 'FILL_PREVIOUS_VALUE'), "
         + "TIMESERIESON(col1)) AS time_col, amount, col1 FROM swapped LIMIT 100) LIMIT 100", null);
     assertSingleException(response, QueryErrorCode.QUERY_VALIDATION,
-        "Nested queries (GAPFILL) are not supported on table: swapped with column name mode: ALIASES_ONLY");
+        "Nested queries (GAPFILL) are not supported on table: swapped with column name mode: ALIASES_OVERRIDE");
     assertNull(serverRequest.get());
   }
 
@@ -3193,17 +3193,17 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     assertNull(response.getMaterializedViewQueried());
   }
 
-  /// Creates a handler for the OFFLINE table `swapped`, in column name mode `ALIASES_ONLY`, whose columns `col1` and
-  /// `col2` are queried by each other's names, `col3` is queried as `amount`, and `ts` as `ts`.
+  /// Creates a handler for the OFFLINE table `swapped`, in column name mode `ALIASES_OVERRIDE`, whose columns `col1`
+  /// and `col2` are queried by each other's names, `col3` is queried as `amount`, and `ts`, without aliases, as `ts`.
   private static BaseSingleStageBrokerRequestHandler createQueryNameHandler(
       AtomicReference<BrokerRequest> serverRequest, @Nullable MaterializedViewHandler materializedViewHandler)
       throws IOException {
-    Schema schema = Schema.fromString("{\"schemaName\":\"swapped\",\"columnNameMode\":\"ALIASES_ONLY\","
+    Schema schema = Schema.fromString("{\"schemaName\":\"swapped\",\"columnNameMode\":\"ALIASES_OVERRIDE\","
         + "\"dimensionFieldSpecs\":[{\"name\":\"col1\",\"dataType\":\"INT\",\"aliases\":[\"col2\"]},"
         + "{\"name\":\"col2\",\"dataType\":\"INT\",\"aliases\":[\"col1\"]}],"
         + "\"metricFieldSpecs\":[{\"name\":\"col3\",\"dataType\":\"DOUBLE\",\"aliases\":[\"amount\"]}],"
         + "\"dateTimeFieldSpecs\":[{\"name\":\"ts\",\"dataType\":\"LONG\",\"format\":\"1:MILLISECONDS:EPOCH\","
-        + "\"granularity\":\"1:MILLISECONDS\",\"aliases\":[\"ts\"]}]}");
+        + "\"granularity\":\"1:MILLISECONDS\"}]}");
     TableCache tableCache = mock(TableCache.class);
     when(tableCache.getActualTableName("swapped")).thenReturn("swapped");
     when(tableCache.getSchema("swapped")).thenReturn(schema);

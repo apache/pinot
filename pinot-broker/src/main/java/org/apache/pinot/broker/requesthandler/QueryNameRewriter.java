@@ -29,8 +29,13 @@ import org.apache.pinot.common.request.Expression;
 import org.apache.pinot.common.request.ExpressionType;
 import org.apache.pinot.common.request.Function;
 import org.apache.pinot.common.request.PinotQuery;
+import org.apache.pinot.common.request.context.ExpressionContext;
+import org.apache.pinot.common.request.context.FilterContext;
+import org.apache.pinot.common.request.context.FunctionContext;
 import org.apache.pinot.common.request.context.RequestContextUtils;
 import org.apache.pinot.common.utils.request.RequestUtils;
+import org.apache.pinot.core.query.aggregation.function.AggregationFunctionFactory;
+import org.apache.pinot.core.query.aggregation.function.AggregationFunctionUtils;
 import org.apache.pinot.spi.exception.BadQueryRequestException;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 
@@ -41,12 +46,13 @@ import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 ///
 /// - Every identifier in the select list, filter, group-by, order-by and having clauses, and the fact-side join keys of
 ///   `lookup()`, is matched as a whole against the query names first, then with the table name prefix removed.
-/// - Result headers are what servers would print if every column reference were its query name as spelled in the
-///   schema, without a table name prefix. A select item whose header differs from what servers print for the rewritten
-///   item, and that has no alias, gets that header as its alias. So `SELECT "user.id", sum("A.B")` keeps the headers
-///   `user.id` and `sum(a.b)`, while a query that references columns only by their physical names, as in
+/// - Result headers are what the broker reduce would print if every column reference were its query name as spelled in
+///   the schema, without a table name prefix. A select item whose header differs from what the reduce prints for the
+///   rewritten item, and that has no alias, gets that header as its alias. So `SELECT "user.id", sum("A.B")` keeps the
+///   headers `user.id` and `sum(a.b)`, while a query that references columns only by their physical names, as in
 ///   [org.apache.pinot.spi.data.ColumnNameMode#NAME_AND_ALIASES], gets the same headers as in the default mode.
-/// - `*` expands to every visible column, sorted and aliased by display name. Hidden and virtual columns are left out.
+/// - `*` expands to every column, sorted and aliased by display name. Columns whose display name starts with `$`,
+///   such as virtual columns, are left out.
 /// - The column names in the `skipIndexes` query option, which servers parse, are rewritten too.
 ///
 /// Tables in [org.apache.pinot.spi.data.ColumnNameMode#NAME] keep using
@@ -56,6 +62,7 @@ import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 final class QueryNameRewriter {
   private static final String AS = "as";
   private static final String DISTINCT = "distinct";
+  private static final String FILTER = "filter";
   private static final String LOOKUP = "lookup";
   // lookup('dimTable', 'dimColumn', 'dimJoinKey1', factJoinKey1, 'dimJoinKey2', factJoinKey2, ...)
   private static final int LOOKUP_FIRST_FACT_JOIN_KEY_INDEX = 3;
@@ -66,8 +73,9 @@ final class QueryNameRewriter {
 
   /// Rewrites the given query in place.
   ///
-  /// @throws BadQueryRequestException if the query references a column that does not exist, is hidden, or whose name
-  ///                                  matches more than one column
+  /// @throws BadQueryRequestException if the query references a column by a name that is not one of its query names,
+  ///                                  such as the `name` of a column renamed by its aliases, or by a name that matches
+  ///                                  more than one column
   static void rewrite(String rawTableName, PinotQuery pinotQuery, ColumnNameResolver resolver) {
     UnaryOperator<String> toPhysicalName = name -> resolveColumnName(rawTableName, name, resolver);
     UnaryOperator<String> toQueryName = name -> queryName(rawTableName, name, resolver);
@@ -130,7 +138,7 @@ final class QueryNameRewriter {
 
   /// Returns whether the query calls `IN_PARTITIONED_SUBQUERY`. Its subquery is SQL text that servers compile against
   /// physical column names, out of reach of this rewrite, so tables whose schema resolves aliases reject it: it would
-  /// read hidden columns and fail on alias names.
+  /// read columns by the names their aliases replace and fail on alias names.
   // TODO: support it by rewriting the subquery as well
   static boolean containsPartitionedSubquery(PinotQuery pinotQuery) {
     List<Expression> expressions = new ArrayList<>(pinotQuery.getSelectList());
@@ -190,21 +198,46 @@ final class QueryNameRewriter {
     return RequestUtils.getFunctionExpression(AS, expression, RequestUtils.getIdentifierExpression(header));
   }
 
-  /// Returns the column name servers give the expression in their results when it has no alias, or `null` if the
-  /// expression cannot be converted.
+  /// Returns the column name the broker reduce gives the expression in the results when it has no alias, or `null` if
+  /// the expression cannot be converted. The reduce names an aggregation, with or without `FILTER`, by its function's
+  /// result column name (see [org.apache.pinot.core.query.reduce.ReducerDataSchemaUtils]), which can differ from the
+  /// expression's string form, as in `percentile(col, 90.0)`. It names every other select item by the expression's
+  /// string form.
   @Nullable
   private static String header(Expression expression) {
     try {
-      return RequestContextUtils.getExpression(expression).toString();
+      ExpressionContext expressionContext = RequestContextUtils.getExpression(expression);
+      FunctionContext function = expressionContext.getFunction();
+      if (function != null) {
+        if (function.getType() == FunctionContext.Type.AGGREGATION) {
+          return aggregationHeader(function, null);
+        }
+        if (function.getType() == FunctionContext.Type.TRANSFORM && function.getFunctionName().equals(FILTER)) {
+          List<ExpressionContext> arguments = function.getArguments();
+          FunctionContext aggregation = arguments.get(0).getFunction();
+          if (aggregation != null && aggregation.getType() == FunctionContext.Type.AGGREGATION) {
+            return aggregationHeader(aggregation, RequestContextUtils.getFilter(arguments.get(1)));
+          }
+        }
+      }
+      return expressionContext.toString();
     } catch (RuntimeException e) {
       return null;
     }
   }
 
+  // The result column name does not depend on null handling
+  private static String aggregationHeader(FunctionContext aggregation, @Nullable FilterContext filter) {
+    return AggregationFunctionUtils.getResultColumnName(
+        AggregationFunctionFactory.getAggregationFunction(aggregation, false), filter);
+  }
+
+  /// Columns are left out by display name, as in the multi-stage engine: a `$` display name, such as a virtual column
+  /// or a column renamed to a `$` alias, is left out, while a `$` physical column renamed to another name is listed.
   private static List<Expression> expandStar(ColumnNameResolver resolver) {
     List<String> physicalColumnNames = new ArrayList<>();
     for (String physicalColumnName : resolver.getColumnNameMap().values()) {
-      if (physicalColumnName.charAt(0) != '$' && !resolver.isHidden(physicalColumnName)) {
+      if (resolver.getDisplayName(physicalColumnName).charAt(0) != '$') {
         physicalColumnNames.add(physicalColumnName);
       }
     }
@@ -269,11 +302,15 @@ final class QueryNameRewriter {
       return physicalColumnName;
     }
     // As in the default mode, other `$` names are left for the server, which knows virtual columns this schema does
-    // not list; a hidden column is never reachable this way
-    if (!columnName.isEmpty() && columnName.charAt(0) == '$' && !resolver.isHidden(columnName)) {
+    // not list. A schema column is never reached this way: its `name` did not resolve, so its aliases replace it.
+    if (!columnName.isEmpty() && columnName.charAt(0) == '$' && !isSchemaColumn(columnName, resolver)) {
       return columnName;
     }
     throw new BadQueryRequestException("Unknown columnName '" + columnName + "' found in the query");
+  }
+
+  private static boolean isSchemaColumn(String columnName, ColumnNameResolver resolver) {
+    return resolver.getColumnNameMap().containsKey(resolver.isIgnoreCase() ? columnName.toLowerCase() : columnName);
   }
 
   /// Returns the query name, spelled as in the schema and without a table name prefix, that a column reference

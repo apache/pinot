@@ -209,11 +209,11 @@ public class ColumnNameResolverTest {
   @Test
   public void testQueryNameSpelling() {
     ColumnNameResolver resolver =
-        ColumnNameResolver.create(schema(ColumnNameMode.ALIASES_ONLY, column("a", "User.Id"), column("c")), true);
+        ColumnNameResolver.create(schema(ColumnNameMode.ALIASES_OVERRIDE, column("a", "User.Id"), column("Cc")), true);
     assertEquals(resolver.getQueryNameSpelling("User.Id"), "User.Id");
     assertEquals(resolver.getQueryNameSpelling("USER.ID"), "User.Id");
     assertEquals(resolver.getQueryNameSpelling("$DOCID"), "$docId");
-    assertNull(resolver.getQueryNameSpelling("c"));
+    assertEquals(resolver.getQueryNameSpelling("cc"), "Cc");
     assertNull(resolver.getQueryNameSpelling("a"));
 
     // NAME mode: the physical name
