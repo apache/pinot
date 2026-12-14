@@ -58,6 +58,7 @@ import org.apache.pinot.core.routing.TablePartitionInfo;
 import org.apache.pinot.core.routing.TableRouteInfo;
 import org.apache.pinot.core.routing.timeboundary.TimeBoundaryInfo;
 import org.apache.pinot.core.transport.ServerInstance;
+import org.apache.pinot.query.catalog.PinotTable;
 import org.apache.pinot.query.context.PhysicalPlannerContext;
 import org.apache.pinot.query.planner.logical.LeafStageToPinotQuery;
 import org.apache.pinot.query.planner.physical.v2.DistHashFunction;
@@ -191,7 +192,8 @@ public class LeafStageWorkerAssignmentRule extends PRelOptRule {
             .addAll(routingTable.getUnavailableSegments());
       }
     }
-    List<String> fieldNames = tableScan.getRowType().getFieldNames();
+    // Matched against the partition column of the table config
+    List<String> fieldNames = PinotTable.getPhysicalColumnNames(tableScan);
     Map<String, TablePartitionInfo> tablePartitionInfoMap = calculateTablePartitionInfo(tableName,
         routingTableMap.keySet());
     boolean inferInvalidPartitionSegment = QueryOptionsUtils.isInferInvalidSegmentPartition(

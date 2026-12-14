@@ -84,7 +84,7 @@ public class PinotCatalog implements Schema {
       return null;
     }
 
-    return new PinotTable(schema, _excludeVirtualColumns);
+    return new PinotTable(schema, _excludeVirtualColumns, _tableCache.getColumnNameResolver(tableName));
   }
 
   /// acquire a set of available table names.
