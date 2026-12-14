@@ -33,8 +33,10 @@ import java.util.stream.Collectors;
 import org.apache.calcite.rel.RelDistribution;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.query.QueryEnvironment.CompiledQuery;
 import org.apache.pinot.query.planner.PlannerUtils;
+import org.apache.pinot.query.planner.logical.RelToPlanNodeConverter;
 import org.apache.pinot.query.planner.physical.DispatchablePlanFragment;
 import org.apache.pinot.query.planner.physical.DispatchableSubPlan;
 import org.apache.pinot.query.planner.plannode.AggregateNode;
@@ -323,6 +325,39 @@ public class QueryCompilationTest extends QueryEnvironmentTestBase {
         "SELECT abs(col3), negate(col7), least(col4, col4), greatest(col4, col4), positiveModulo(col3, col6), "
             + "moduloOrZero(col4, col4) FROM a");
     assertNotNull(dispatchableSubPlan);
+  }
+
+  /// A `DECIMAL` operand of a polymorphic arithmetic function is typed by Pinot's own decimal mapping, the one the
+  /// runtime uses to pick the implementation. A decimal literal such as `1.0` is `DECIMAL(2, 1)`, which Pinot runs as
+  /// `DOUBLE`, so `greatest(doubleExpr, 1.0)` runs `doubleGreatest` and must be typed `DOUBLE`, not `BIG_DECIMAL`.
+  @Test(dataProvider = "polymorphicArithmeticDecimalOperandDataProvider")
+  public void testPolymorphicArithmeticScalarFunctionDecimalOperandType(String expression,
+      ColumnDataType expectedType) {
+    try (CompiledQuery compiledQuery = _queryEnvironment.compile("SELECT " + expression + " FROM a")) {
+      RelDataType resultType = compiledQuery.getRelRoot().validatedRowType.getFieldList().get(0).getType();
+      assertEquals(RelToPlanNodeConverter.convertToColumnDataType(resultType), expectedType, expression);
+    }
+  }
+
+  @DataProvider
+  public Object[][] polymorphicArithmeticDecimalOperandDataProvider() {
+    // col3 is INT, col4 is BIG_DECIMAL and col7 is LONG.
+    return new Object[][]{
+        {"greatest(CAST(col3 AS DOUBLE), 1.0)", ColumnDataType.DOUBLE},
+        {"least(CAST(col3 AS DOUBLE), 1.0)", ColumnDataType.DOUBLE},
+        {"greatest(col3, 1.5)", ColumnDataType.DOUBLE},
+        {"moduloOrZero(col7, 2.5)", ColumnDataType.DOUBLE},
+        {"positiveModulo(col3, 2.5)", ColumnDataType.DOUBLE},
+        {"negate(col3 * 1.5)", ColumnDataType.DOUBLE},
+        // Integral decimals map to INT or LONG, like the plan converter does.
+        {"greatest(col3, CAST(2 AS DECIMAL(5, 0)))", ColumnDataType.INT},
+        {"greatest(col7, CAST(2 AS DECIMAL(20, 0)))", ColumnDataType.LONG},
+        // A real BIG_DECIMAL operand keeps the BIG_DECIMAL result.
+        {"greatest(col4, 1.0)", ColumnDataType.BIG_DECIMAL},
+        {"greatest(CAST(col3 AS DOUBLE), CAST(col7 AS DECIMAL(40, 0)))", ColumnDataType.BIG_DECIMAL},
+        {"greatest(CAST(col3 AS DOUBLE), CAST(col7 AS DECIMAL(35, 2)))", ColumnDataType.BIG_DECIMAL},
+        {"negate(col4)", ColumnDataType.BIG_DECIMAL}
+    };
   }
 
   @Test

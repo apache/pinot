@@ -102,10 +102,26 @@ final class ArithmeticFunctionUtils {
       case DOUBLE:
         return SqlTypeName.DOUBLE;
       case DECIMAL:
-        return SqlTypeName.DECIMAL;
+        return normalizeDecimalType(relDataType);
       default:
         return SqlTypeName.DOUBLE;
     }
+  }
+
+  /// Maps a `DECIMAL` to the type Pinot runs it as, using the same precision and scale limits as
+  /// `RelToPlanNodeConverter#resolveDecimal` in the multi-stage planner. The runtime picks the implementation from that
+  /// column type, so the return type must agree with it. For example, the literal `1.0` is `DECIMAL(2, 1)` and runs as
+  /// `DOUBLE`, so `greatest(doubleExpr, 1.0)` returns `DOUBLE`. Only a decimal that Pinot runs as `BIG_DECIMAL` stays
+  /// `DECIMAL`.
+  private static SqlTypeName normalizeDecimalType(RelDataType relDataType) {
+    int precision = relDataType.getPrecision();
+    if (relDataType.getScale() == 0) {
+      if (precision <= 10) {
+        return SqlTypeName.INTEGER;
+      }
+      return precision <= 38 ? SqlTypeName.BIGINT : SqlTypeName.DECIMAL;
+    }
+    return precision <= 30 ? SqlTypeName.DOUBLE : SqlTypeName.DECIMAL;
   }
 
   private static boolean isIntegral(SqlTypeName sqlTypeName) {
