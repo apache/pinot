@@ -36,10 +36,15 @@ import org.apache.pinot.segment.spi.store.SegmentDirectory;
 import org.apache.pinot.segment.spi.store.SegmentDirectoryPaths;
 import org.apache.pinot.spi.data.DimensionFieldSpec;
 import org.apache.pinot.spi.data.FieldSpec;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.mockito.Mockito;
 import org.testng.Assert;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
+
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+import static org.testng.Assert.expectThrows;
 
 
 public class VectorIndexTypeTest {
@@ -438,6 +443,42 @@ public class VectorIndexTypeTest {
       }
     } finally {
       FileUtils.deleteQuietly(tempDir);
+    }
+  }
+
+  @DataProvider
+  public Object[][] invalidConsolidatedHeaders() {
+    return new Object[][]{{"HNSW", true, 16}, {"HNSW", false, 1}, {"IVF_FLAT", true, 16}, {"IVF_FLAT", false, 1}};
+  }
+
+  @Test(dataProvider = "invalidConsolidatedHeaders")
+  public void testReaderFactoryRejectsInvalidConsolidatedHeader(String backend, boolean storeInSegmentFile,
+      int headerSize)
+      throws Exception {
+    File segmentPath = new File(FileUtils.getTempDirectory(), "vector-index-type-corrupt-" + System.nanoTime());
+    SegmentDirectory segmentDirectory = mock(SegmentDirectory.class);
+    SegmentDirectory.Reader segmentReader = mock(SegmentDirectory.Reader.class);
+    when(segmentDirectory.getPath()).thenReturn(segmentPath.toPath());
+    when(segmentReader.toSegmentDirectory()).thenReturn(segmentDirectory);
+
+    ColumnMetadata metadata = mock(ColumnMetadata.class);
+    when(metadata.getColumnName()).thenReturn("embedding");
+    when(metadata.getDataType()).thenReturn(DataType.FLOAT);
+    when(metadata.getFieldSpec()).thenReturn(new DimensionFieldSpec("embedding", DataType.FLOAT, false));
+
+    VectorIndexConfig config = new VectorIndexConfig(false, backend, 4, 1,
+        VectorIndexConfig.VectorDistanceFunction.EUCLIDEAN,
+        Map.of(VectorIndexConfig.STORE_IN_SEGMENT_FILE, Boolean.toString(storeInSegmentFile)));
+    FieldIndexConfigs fieldIndexConfigs =
+        new FieldIndexConfigs.Builder().add(StandardIndexes.vector(), config).build();
+
+    try (PinotDataBuffer buffer =
+        PinotDataBuffer.allocateDirect(headerSize, ByteOrder.BIG_ENDIAN, "invalid-vector-header")) {
+      buffer.readFrom(0, new byte[headerSize]);
+      when(segmentReader.getIndexFor("embedding", StandardIndexes.vector())).thenReturn(buffer);
+      expectThrows(RuntimeException.class,
+          () -> StandardIndexes.vector().getReaderFactory().createIndexReader(segmentReader, fieldIndexConfigs,
+              metadata));
     }
   }
 }

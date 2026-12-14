@@ -230,10 +230,11 @@ public class VectorIndexUtils {
     return backendType == VectorBackendType.IVF_ON_DISK ? VectorBackendType.IVF_FLAT : backendType;
   }
 
-  /// Whether `payload` is in the storage format `backendType` reads ([#storageFormatOf]), judged by its leading magic
-  /// bytes. A reader must not be built on a payload of another backend: it fails on the magic check.
-  public static boolean isPayloadOfBackend(PinotDataBuffer payload, VectorBackendType backendType) {
-    return sniffVectorPayloadBackend(payload) == storageFormatOf(backendType);
+  /// Detects a known storage format other than the one `backendType` reads. Leave invalid headers to the reader
+  /// so corrupted indexes fail validation.
+  public static boolean isPayloadOfDifferentBackend(PinotDataBuffer payload, VectorBackendType backendType) {
+    VectorBackendType detectedBackend = sniffVectorPayloadBackend(payload);
+    return detectedBackend != null && detectedBackend != storageFormatOf(backendType);
   }
 
   /// Classifies a vector payload by its leading magic bytes: the HNSW combined pack starts with the

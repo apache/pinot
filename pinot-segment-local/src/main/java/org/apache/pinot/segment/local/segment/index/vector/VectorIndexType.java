@@ -234,7 +234,7 @@ public class VectorIndexType extends AbstractIndexType<VectorIndexConfig, Vector
         if (onDiskHnsw == null || (indexConfig.isStoreInSegmentFile() && !onDiskHnsw.isDirectory())) {
           PinotDataBuffer buffer = readConsolidatedEntry(segmentReader, column);
           if (buffer != null) {
-            if (VectorIndexUtils.isPayloadOfBackend(buffer, VectorBackendType.HNSW)) {
+            if (!VectorIndexUtils.isPayloadOfDifferentBackend(buffer, VectorBackendType.HNSW)) {
               return new HnswVectorIndexReader(column, buffer, metadata.getTotalDocs(), indexConfig);
             }
             if (onDiskHnsw == null) {
@@ -326,15 +326,13 @@ public class VectorIndexType extends AbstractIndexType<VectorIndexConfig, Vector
       }
     }
 
-    /// The column's consolidated vector entry in `columns.psf` when `backendType` can read it, otherwise `null`. An
-    /// entry of another storage format (an IVF_FLAT payload under an IVF_PQ config, say, as a read-only load with a
-    /// changed config sees it) gets no reader rather than one that fails on its magic. The buffer is owned by the
-    /// segment directory.
+    /// The column's consolidated vector entry in `columns.psf`, or `null` if it is absent or uses another known
+    /// storage format. The reader validates the returned buffer, which is owned by the segment directory.
     @Nullable
     private static PinotDataBuffer readConsolidatedEntry(SegmentDirectory.Reader segmentReader, String column,
         VectorBackendType backendType) {
       PinotDataBuffer buffer = readConsolidatedEntry(segmentReader, column);
-      if (buffer != null && !VectorIndexUtils.isPayloadOfBackend(buffer, backendType)) {
+      if (buffer != null && VectorIndexUtils.isPayloadOfDifferentBackend(buffer, backendType)) {
         LOGGER.warn("Ignoring consolidated vector index for column: {}: it was not written by backend: {}", column,
             backendType);
         return null;

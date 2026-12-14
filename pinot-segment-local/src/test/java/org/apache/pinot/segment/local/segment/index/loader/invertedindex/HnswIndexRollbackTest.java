@@ -26,6 +26,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.zip.CRC32;
 import org.apache.commons.io.FileUtils;
 import org.apache.lucene.index.IndexFileNames;
@@ -207,37 +208,57 @@ public class HnswIndexRollbackTest implements PinotBuffersAfterClassCheckRule {
 
   @DataProvider
   public Object[][] stagedTiers() {
-    // Tier the staged copy is processed for, and whether the vector index must stay in columns.psf.
-    return new Object[][]{{"s3_tier", true}, {"local_tier", false}};
+    // Source tier, target tier, packed on source, packed after preprocessing with storeInSegmentFile=false.
+    return new Object[][]{
+        {"s3_tier", "s3_tier", true, true},
+        {"s3_tier", "s3_tier", false, false},
+        {"s3_tier", "other_tier", true, false},
+        {"local_tier", "local_tier", true, false},
+        {"local_tier", "s3_tier", true, false}
+    };
   }
 
-  /// A segment on a remote tier is processed on a local copy staged for that tier and uploaded back. With
-  /// `storeInSegmentFile=false`, an unrelated change that triggers processing (here, a new column) must not move the
-  /// packed HNSW index out of `columns.psf`: the remote tier cannot open a sidecar. On a local tier the configured
-  /// layout still applies, so the index is extracted.
+  /// Only a same-tier copy of a remote segment can carry over a packed index without opting into new packed writes.
   @Test(dataProvider = "stagedTiers")
-  public void testProcessingForRemoteTierKeepsConsolidatedHnswIndexWhenStoreInSegmentFileIsOff(String tier,
-      boolean keepsConsolidated)
+  public void testStagedVectorLayoutWithStoreInSegmentFileOff(String sourceTier, String targetTier, boolean packed,
+      boolean expectPacked)
       throws Exception {
     File tempDir = Files.createTempDirectory("hnsw-staged").toFile();
     try {
-      File segmentDir = buildConsolidatedSegment(tempDir);
       TableConfig tableConfig = tableConfig(false, false);
+      File segmentDir = packed
+          ? buildConsolidatedSegment(tempDir)
+          : buildSegment(tempDir, tableConfig, SegmentVersion.v3);
       tableConfig.setTierConfigsList(List.of(
           new TierConfig("s3_tier", TierFactory.FIXED_SEGMENT_SELECTOR_TYPE, null, List.of("segment"),
+              TierFactory.PINOT_SERVER_STORAGE_TYPE, "tier_OFFLINE", "s3", Map.of()),
+          new TierConfig("other_tier", TierFactory.FIXED_SEGMENT_SELECTOR_TYPE, null, List.of("segment"),
               TierFactory.PINOT_SERVER_STORAGE_TYPE, "tier_OFFLINE", "s3", Map.of()),
           new TierConfig("local_tier", TierFactory.FIXED_SEGMENT_SELECTOR_TYPE, null, List.of("segment"),
               TierFactory.PINOT_SERVER_STORAGE_TYPE, "tier_OFFLINE", null, null)));
       Schema schemaWithNewColumn = new Schema.SchemaBuilder().addMultiValueDimension(COLUMN, DataType.FLOAT)
           .addSingleValueDimension("newColumn", DataType.STRING).build();
-      IndexLoadingConfig loadingConfig = new IndexLoadingConfig(tableConfig, schemaWithNewColumn);
-      loadingConfig.setSegmentTier(tier);
+      IndexLoadingConfig original = new IndexLoadingConfig(tableConfig, schemaWithNewColumn);
+      original.setSegmentTier(sourceTier);
+      IndexLoadingConfig loadingConfig;
+      try (SegmentLocalFSDirectory directory = new SegmentLocalFSDirectory(segmentDir, ReadMode.mmap)) {
+        SegmentDirectory source = directory;
+        if (sourceTier.equals("s3_tier")) {
+          source = withoutLocalIndexDir(directory);
+          // Only packed entries are visible to a remote directory.
+          if (!packed) {
+            doReturn(Set.of()).when(source).getColumnsWithIndex(StandardIndexes.vector());
+          }
+        }
+        loadingConfig = original.withStagedVectorIndexes(source, targetTier).withSegmentTier(targetTier);
+      }
+      assertFalse(original.getFieldIndexConfig(COLUMN).getConfig(StandardIndexes.vector()).isStoreInSegmentFile());
 
       // Processing runs for the new column, and the loaded segment serves vector queries either way.
       assertLoadsAndQueries(segmentDir, loadingConfig);
 
       File sidecar = SegmentDirectoryPaths.findVectorIndexIndexFile(segmentDir, COLUMN, VectorBackendType.HNSW);
-      if (keepsConsolidated) {
+      if (expectPacked) {
         assertNull(sidecar, "the HNSW index must stay in columns.psf for a remote tier");
         assertReaderQueries(segmentDir, false);
         // Nothing left to do: a later load for the same tier does not process the segment again.
@@ -246,7 +267,7 @@ public class HnswIndexRollbackTest implements PinotBuffersAfterClassCheckRule {
           assertFalse(preProcessor.needProcess());
         }
       } else {
-        assertNotNull(sidecar, "a local tier keeps the configured sidecar layout");
+        assertNotNull(sidecar, "new writes must keep the configured sidecar layout");
       }
     } finally {
       FileUtils.deleteDirectory(tempDir);
@@ -316,16 +337,21 @@ public class HnswIndexRollbackTest implements PinotBuffersAfterClassCheckRule {
       throws Exception {
     try (SegmentLocalFSDirectory directory = new SegmentLocalFSDirectory(segmentDir, ReadMode.mmap);
         SegmentDirectory.Reader reader = directory.createReader()) {
-      SegmentMetadataImpl metadata = spy(directory.getSegmentMetadata());
-      doReturn(null).when(metadata).getIndexDir();
-      SegmentDirectory remoteDirectory = spy(directory);
-      doReturn(metadata).when(remoteDirectory).getSegmentMetadata();
+      SegmentDirectory remoteDirectory = withoutLocalIndexDir(directory);
       VectorIndexHandler handler = new VectorIndexHandler(remoteDirectory,
           Map.of(COLUMN, fieldIndexConfigs(storeInSegmentFile)),
           tableConfig(storeInSegmentFile, false), SCHEMA);
       handler.validateRecoverySources(reader);
       return handler.needUpdateIndices(reader);
     }
+  }
+
+  private static SegmentDirectory withoutLocalIndexDir(SegmentLocalFSDirectory directory) {
+    SegmentMetadataImpl metadata = spy(directory.getSegmentMetadata());
+    doReturn(null).when(metadata).getIndexDir();
+    SegmentDirectory remoteDirectory = spy(directory);
+    doReturn(metadata).when(remoteDirectory).getSegmentMetadata();
+    return remoteDirectory;
   }
 
   @DataProvider(name = "interruptedLayouts")
