@@ -70,6 +70,25 @@ public class QueryNameRewriterTest {
   }
 
   @Test
+  public void testSelectAliasReferences() {
+    // The parser replaces the references to `x` and `s` with the aliased expressions themselves, so the clauses share
+    // their objects. Each reference must still be renamed exactly once: twice would swap `a` and `b` back.
+    PinotQuery query = rewrite(SWAPPED,
+        "SELECT b AS x, SUM(a) AS s FROM t GROUP BY x HAVING s > 1 AND s < 10 ORDER BY x, s LIMIT 10");
+    PinotQuery expected = CalciteSqlParser.compileToPinotQuery(
+        "SELECT a AS x, SUM(b) AS s FROM t GROUP BY a HAVING SUM(b) > 1 AND SUM(b) < 10 ORDER BY a, SUM(b) LIMIT 10");
+    assertEquals(query.getSelectList(), expected.getSelectList());
+    assertEquals(query.getGroupByList(), expected.getGroupByList());
+    assertEquals(query.getHavingExpression(), expected.getHavingExpression());
+    assertEquals(query.getOrderByList(), expected.getOrderByList());
+
+    // A select alias that is also a query name refers to the select item, as in the default mode
+    query = rewrite(SWAPPED, "SELECT a AS b FROM t ORDER BY b");
+    assertEquals(query.getSelectList(), List.of(as(id("b"), "b")));
+    assertEquals(query.getOrderByList().get(0).getFunctionCall().getOperands().get(0), id("b"));
+  }
+
+  @Test
   public void testStarExpandsVisibleColumnsByDisplayName() {
     PinotQuery query = rewrite(SWAPPED, "SELECT * FROM t");
     // Sorted by display name; the hidden column and virtual columns are left out
