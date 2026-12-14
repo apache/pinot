@@ -24,7 +24,7 @@
     "mode": "FULL",
     "deleteRecordColumn": "deleted",
     "snapshot": "ENABLE",
-    "metadataTTL": 86400000
+    "metadataTTL": 604800000
   },
   "instanceAssignmentConfigMap": {
     "OFFLINE": {

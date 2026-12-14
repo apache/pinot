@@ -24,12 +24,14 @@
 `upsertOrders` is an OFFLINE upsert table. Each order can have many rows, and a query returns only the latest row of
 each order. The table uses:
 
-- `updatedAt` as the comparison column. The row with the largest value wins. On a tie, the later row wins.
+- `updatedAt` as the comparison column. The row with the largest value wins. On a tie inside one segment, the later
+  row in the segment wins. On a tie across segments, the segment pushed later wins.
 - `deleted` as the delete column. An order whose latest row has `deleted = true` is hidden.
-- `snapshot`, which saves the valid rows of each segment to disk, so a restart can load them instead of comparing
-  every row again.
-- `metadataTTL` of 1 day, which removes orders not updated for 1 day from the in-memory key map. Their rows stay
-  visible.
+- `snapshot`, which saves the valid rows of each segment to disk.
+- `metadataTTL` of 7 days. An order whose latest `updatedAt` is more than 7 days older than the largest `updatedAt`
+  seen is removed from the in-memory key map. Its rows stay visible, but a later row for that order is added as a new
+  order. The data covers only 3 days, so no order expires, and the result does not depend on the order in which the
+  segments load.
 
 An OFFLINE upsert table needs all segments of a partition on the same server, so the table uses replica-group
 instance assignment, `segmentAssignmentConfigMap` and `strictReplicaGroup` routing.
@@ -51,10 +53,9 @@ To compare the latest rows with all rows:
 
 ```sql
 select orderId, status, updatedAt from upsertOrders order by orderId
-select count(*) from upsertOrders option(skipUpsert=true)
+SET skipUpsert=true; select count(*) from upsertOrders
 ```
 
-After each segment is added, the server saves the snapshot and removes the expired keys. In the server data directory,
-each segment of `upsertOrders_OFFLINE` has a `validdocids.bitmap.snapshot` file, and the table directory has a
-`ttl.watermark.partition.0` file with the largest `updatedAt` seen. After day 3, every order last updated before
-day 2 at 03:00 is out of the TTL, and the server log shows `Deleted <n> primary keys based on metadataTTL`.
+When the server takes upsert snapshots for OFFLINE tables (apache/pinot#20391), each segment of `upsertOrders_OFFLINE`
+in the server data directory gets a `validdocids.bitmap.snapshot` file, and the table gets a
+`ttl.watermark.partition.0` file that holds the largest `updatedAt` seen.

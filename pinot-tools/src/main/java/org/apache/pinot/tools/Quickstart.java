@@ -270,7 +270,7 @@ public class Quickstart extends QuickStartBase {
     runAndPrintQuery(runner, "Latest row of each order; deleted orders are hidden",
         "select orderId, status, updatedAt from upsertOrders order by orderId limit 10");
     runAndPrintQuery(runner, "All rows of all orders, including the replaced and deleted ones",
-        "select count(*) from upsertOrders option(skipUpsert=true)");
+        "SET skipUpsert=true; select count(*) from upsertOrders");
   }
 
   private void runTimestampIndexQueries(QuickstartRunner runner)

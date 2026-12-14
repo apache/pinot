@@ -337,7 +337,7 @@ wait_for_query 8000 \
   'latest row of each order on upsertOrders' || PASS=0
 
 wait_for_query 8000 \
-  'select count(*) from upsertOrders option(skipUpsert=true)' \
+  'SET skipUpsert=true; select count(*) from upsertOrders' \
   '(.exceptions | length) == 0 and .resultTable.rows[0][0] == 17' \
   'all rows of upsertOrders with skipUpsert' || PASS=0
 
