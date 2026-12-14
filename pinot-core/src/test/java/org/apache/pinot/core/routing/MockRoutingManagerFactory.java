@@ -29,6 +29,7 @@ import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
 import org.apache.helix.model.InstanceConfig;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
+import org.apache.pinot.common.config.provider.ColumnNameResolver;
 import org.apache.pinot.common.config.provider.TableCache;
 import org.apache.pinot.common.request.BrokerRequest;
 import org.apache.pinot.core.routing.timeboundary.TimeBoundaryInfo;
@@ -182,6 +183,10 @@ public class MockRoutingManagerFactory {
     when(mock.getSchema(anyString())).thenAnswer(invocationOnMock -> {
       String schemaName = invocationOnMock.getArgument(0);
       return _schemaMap.get(schemaName);
+    });
+    when(mock.getColumnNameResolver(anyString())).thenAnswer(invocationOnMock -> {
+      Schema schema = _schemaMap.get(invocationOnMock.getArgument(0));
+      return schema != null ? ColumnNameResolver.create(schema, true) : null;
     });
     when(mock.getTableConfig(anyString())).thenAnswer(invocationOnMock -> {
       String tableName = invocationOnMock.getArgument(0);

@@ -18,12 +18,18 @@
  */
 package org.apache.pinot.query.catalog;
 
+import java.util.ArrayList;
+import java.util.List;
+import javax.annotation.Nullable;
 import org.apache.calcite.DataContext;
 import org.apache.calcite.linq4j.Enumerable;
+import org.apache.calcite.rel.core.TableScan;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.schema.ScannableTable;
 import org.apache.calcite.schema.impl.AbstractTable;
+import org.apache.pinot.common.catalog.QueryNameRecordType;
+import org.apache.pinot.common.config.provider.ColumnNameResolver;
 import org.apache.pinot.query.type.TypeFactory;
 import org.apache.pinot.query.validate.Validator;
 import org.apache.pinot.spi.data.Schema;
@@ -33,9 +39,15 @@ import org.apache.pinot.spi.data.Schema;
 ///
 /// This construct is used to connect a Pinot table to Apache Calcite's relational planner by providing a
 /// [RelDataType] of the table to the planner.
+///
+/// When the schema resolves aliases (see [org.apache.pinot.spi.data.ColumnNameMode]), the row type is a
+/// [QueryNameRecordType]: its fields are named after display names, so the names of a table scan's fields are not
+/// always the physical column names servers read. Use [#getPhysicalColumnNames] for those.
 public class PinotTable extends AbstractTable implements ScannableTable {
   private Schema _schema;
   private boolean _excludeVirtualColumns = false;
+  @Nullable
+  private final ColumnNameResolver _columnNameResolver;
 
   public PinotTable(Schema schema) {
     this(schema, false);
@@ -45,8 +57,30 @@ public class PinotTable extends AbstractTable implements ScannableTable {
   /// This is typically used for NATURAL JOIN operations where virtual columns
   /// should not participate in join condition matching.
   public PinotTable(Schema schema, boolean excludeVirtualColumns) {
+    this(schema, excludeVirtualColumns, null);
+  }
+
+  /// @param columnNameResolver the resolver of the table's query names, or `null` to use the physical column names
+  public PinotTable(Schema schema, boolean excludeVirtualColumns, @Nullable ColumnNameResolver columnNameResolver) {
     _schema = schema;
     _excludeVirtualColumns = excludeVirtualColumns;
+    _columnNameResolver =
+        columnNameResolver != null && columnNameResolver.getColumnNameMode().usesAliases() ? columnNameResolver : null;
+  }
+
+  /// Returns the physical column names of the fields of the given table scan, in field order.
+  public static List<String> getPhysicalColumnNames(TableScan tableScan) {
+    RelDataType rowType = tableScan.getRowType();
+    List<String> fieldNames = rowType.getFieldNames();
+    if (!(rowType instanceof QueryNameRecordType)) {
+      return fieldNames;
+    }
+    QueryNameRecordType queryNameRowType = (QueryNameRecordType) rowType;
+    List<String> physicalColumnNames = new ArrayList<>(fieldNames.size());
+    for (String fieldName : fieldNames) {
+      physicalColumnNames.add(queryNameRowType.getPhysicalColumnName(fieldName));
+    }
+    return physicalColumnNames;
   }
 
   @Override
@@ -58,6 +92,10 @@ public class PinotTable extends AbstractTable implements ScannableTable {
       typeFactory = TypeFactory.INSTANCE;
     }
 
+    if (_columnNameResolver != null) {
+      return typeFactory.createRelDataTypeFromSchema(_schema, _columnNameResolver,
+          _excludeVirtualColumns ? Validator::isVirtualColumn : column -> false);
+    }
     if (_excludeVirtualColumns) {
       return typeFactory.createRelDataTypeFromSchema(_schema, Validator::isVirtualColumn);
     } else {
