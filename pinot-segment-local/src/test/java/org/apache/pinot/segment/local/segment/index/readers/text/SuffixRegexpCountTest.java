@@ -86,9 +86,10 @@ public class SuffixRegexpCountTest {
           resume.await();
           return true;
         });
+        var suffix = new RegexpQuery(new Term("body", ".*tion"));
         var fill = workers.submit(() -> {
           try (var context = QueryThreadContext.open(QueryExecutionContext.forSseTest(), accountant)) {
-            return index.count(new RegexpQuery(new Term("body", ".*tion")));
+            return index.count(suffix);
           }
         });
         try {
@@ -98,13 +99,44 @@ public class SuffixRegexpCountTest {
           assertNull(workers.submit(() -> index.match(cold)).get(5, TimeUnit.SECONDS));
           var either = new BooleanQuery.Builder().add(warm, Occur.SHOULD).add(cold, Occur.SHOULD).build();
           assertEquals(workers.submit(() -> index.count(either)).get(5, TimeUnit.SECONDS).intValue(), -1);
+          assertEquals(workers.submit(() -> index.count(suffix)).get(5, TimeUnit.SECONDS).intValue(), -1);
           var prefix = new PrefixQuery(new Term("body", "react"));
           assertNull(workers.submit(() -> index.match(prefix)).get(5, TimeUnit.SECONDS));
         } finally {
           resume.countDown();
         }
         assertEquals(fill.get(5, TimeUnit.SECONDS).intValue(), 64);
+        assertEquals(index.count(suffix), 64);
         assertEquals(index.match(cold).getCardinality(), 32);
+      }
+    }
+  }
+
+  @Test
+  public void testInsufficientPostingBudgetDelegatesMissAndKeepsPublishedTerm()
+      throws IOException {
+    try (var directory = new ByteBuffersDirectory(); var analyzer = new StandardAnalyzer();
+        var writer = new IndexWriter(directory, new IndexWriterConfig(analyzer))) {
+      for (int i = 0; i < 4096; i++) {
+        writer.addDocument(List.of(new StringField("body", i % 2 == 0 ? "action" : "reaction", Field.Store.NO)));
+      }
+      try (var reader = DirectoryReader.open(writer)) {
+        var first = new TermQuery(new Term("body", "action"));
+        var second = new TermQuery(new Term("body", "reaction"));
+        var either = new BooleanQuery.Builder().add(first, Occur.SHOULD).add(second, Occur.SHOULD).build();
+        // A small budget cannot pay for even one dense term. Do not rebuild both postings on every count.
+        var tiny = new ImmutableTermPostings(reader, 256);
+        assertEquals(tiny.count(either), -1);
+        assertNull(tiny.match(first));
+        assertNull(tiny.match(new PrefixQuery(new Term("body", "act"))));
+        // Alternating IDs put one serialized posting in this budget but leave no room for a second one.
+        var index = new ImmutableTermPostings(reader, 4500);
+        var cached = index.match(first);
+        assertEquals(cached.getCardinality(), 2048);
+        assertNull(index.match(second));
+        assertEquals(index.count(either), -1);
+        assertSame(index.match(first), cached);
+        assertEquals(new IndexSearcher(reader).count(either), 4096);
       }
     }
   }

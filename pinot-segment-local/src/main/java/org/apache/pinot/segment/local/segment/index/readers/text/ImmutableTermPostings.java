@@ -63,6 +63,7 @@ final class ImmutableTermPostings {
   private static final ImmutableRoaringBitmap EMPTY = new MutableRoaringBitmap();
   private final IndexReader _reader;
   private final int _budget;
+  private final long _denseBitmapBytes;
   private final Map<Term, ImmutableRoaringBitmap> _terms = new ConcurrentHashMap<>();
   private final Map<Term, PositionTerm> _positionTerms = new ConcurrentHashMap<>();
   // Only the current builder updates the byte budget, rejection set and directory. Readers can keep using
@@ -77,6 +78,7 @@ final class ImmutableTermPostings {
   ImmutableTermPostings(IndexReader reader, int budget) {
     _reader = reader;
     _budget = budget;
+    _denseBitmapBytes = (reader.maxDoc() + 7L) / Byte.SIZE;
   }
 
   int count(Query query)
@@ -86,7 +88,12 @@ final class ImmutableTermPostings {
       return -1;
     }
     if (query instanceof RegexpQuery regex && SuffixRegexpCount.supports(regex) && !_reader.hasDeletions()) {
-      int count = SuffixRegexpCount.tryCount(_reader, regex, _budget, suffixTerms(regex.getField()));
+      SuffixTermDirectory directory = suffixTerms(regex.getField());
+      if (directory == null && !_attemptedSuffixTerms) {
+        // Another builder is still filling. Let Lucene handle the miss instead of scanning the entire dictionary.
+        return -1;
+      }
+      int count = SuffixRegexpCount.tryCount(_reader, regex, _budget, directory);
       if (count >= 0) {
         return count;
       }
@@ -230,6 +237,10 @@ final class ImmutableTermPostings {
   @Nullable
   private ImmutableRoaringBitmap expand(MultiTermQuery query)
       throws IOException {
+    // A vocabulary scan cannot produce a cacheable expansion if even the initial term budget is too small.
+    if (_budget < _denseBitmapBytes) {
+      return null;
+    }
     Terms terms = MultiTerms.getTerms(_reader, query.getField());
     if (terms == null) {
       return EMPTY;
@@ -347,11 +358,19 @@ final class ImmutableTermPostings {
     return existing != null ? existing : tryFill(() -> buildTerm(term));
   }
 
+  @Nullable
   private ImmutableRoaringBitmap buildTerm(Term term)
       throws IOException {
     ImmutableRoaringBitmap existing = _terms.get(term);
     if (existing != null) {
       return existing;
+    }
+    // Once there is too little room for a dense bitmap, a miss can decode the same postings on every request.
+    // Keep serving published entries, but leave further misses to Lucene.
+    long remaining = _budget - _used;
+    long overhead = PositionTerm.entryCharge(term);
+    if (remaining < overhead + _denseBitmapBytes) {
+      return null;
     }
     PostingsEnum docs = MultiTerms.getTermPostingsEnum(_reader, term.field(), term.bytes(), PostingsEnum.NONE);
     if (docs == null) {
@@ -365,13 +384,13 @@ final class ImmutableTermPostings {
         QueryThreadContext.checkTerminationAndSampleUsage("ImmutableTermPostings");
       }
     }
-    if (scanned < Math.max(32, _reader.maxDoc() / 512) || _used >= _budget) {
+    if (scanned < Math.max(32, _reader.maxDoc() / 512)) {
       return result;
     }
     result.runOptimize();
     int bytes = result.serializedSizeInBytes();
-    long charge = (long) bytes + 256 + term.bytes().length + (long) term.field().length() * 2;
-    if (charge > _budget - _used) {
+    long charge = overhead + bytes;
+    if (charge > remaining) {
       return result;
     }
     ByteBuffer buffer = ByteBuffer.allocate(bytes);
