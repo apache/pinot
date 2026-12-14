@@ -1482,6 +1482,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
           // The SegmentDirectory should initialize accordingly. Like for SegmentLocalFSDirectory, it
           // doesn't load anything from an empty indexDir, but gets the info to complete the copyTo.
           try {
+            indexLoadingConfig = indexLoadingConfig.withStagedVectorIndexes(segmentDirectory, zkMetadata.getTier());
             segmentDirectory.copyTo(indexDir);
           } finally {
             segmentDirectory.close();
@@ -2009,6 +2010,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
         _logger.info("Segment: {} is consistent with latest table config and schema", segmentName);
       } else {
         _logger.info("Segment: {} needs reprocess to reflect latest table config and schema", segmentName);
+        indexLoadingConfig = indexLoadingConfig.withStagedVectorIndexes(segmentDirectory, zkMetadata.getTier());
         segmentDirectory.copyTo(indexDir);
         // Close the stale SegmentDirectory object and recreate it with reprocessed segment.
         closeSegmentDirectoryQuietly(segmentDirectory);
