@@ -1,0 +1,4 @@
+orderId,customerId,status,amount,deleted,updatedAt
+o1,c1,DELIVERED,120.0,false,1767402000000
+o6,c2,SHIPPED,99.99,false,1767405600000
+o9,c5,PLACED,42.0,false,1767409200000

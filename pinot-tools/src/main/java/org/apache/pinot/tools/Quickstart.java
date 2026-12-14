@@ -176,6 +176,7 @@ public class Quickstart extends QuickStartBase {
     runJsonIndexQueries(runner);
     runComplexTypeQueries(runner);
     runTimestampIndexQueries(runner);
+    runUpsertQueries(runner);
     if (hasTables(runner, "fineFoodReviews")) {
       runVectorQueryExamples(runner);
     }
@@ -258,6 +259,18 @@ public class Quickstart extends QuickStartBase {
     runAndPrintQuery(runner, "Flattened commit authors",
         "select id, \"payload.commits.author.name\", \"payload.commits.author.email\" from githubComplexTypeEvents "
             + "limit 10");
+  }
+
+  private void runUpsertQueries(QuickstartRunner runner)
+      throws Exception {
+    if (!hasTables(runner, "upsertOrders")) {
+      return;
+    }
+    printStatus(Color.YELLOW, "***** OFFLINE upsert *****");
+    runAndPrintQuery(runner, "Latest row of each order; deleted orders are hidden",
+        "select orderId, status, updatedAt from upsertOrders order by orderId limit 10");
+    runAndPrintQuery(runner, "All rows of all orders, including the replaced and deleted ones",
+        "select count(*) from upsertOrders option(skipUpsert=true)");
   }
 
   private void runTimestampIndexQueries(QuickstartRunner runner)
