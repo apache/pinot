@@ -38,6 +38,7 @@ import org.apache.pinot.spi.data.DimensionFieldSpec;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.mockito.Mockito;
 import org.testng.Assert;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 
@@ -367,6 +368,76 @@ public class VectorIndexTypeTest {
         buffer.close();
       }
       FileUtils.deleteQuietly(buildDir);
+    }
+  }
+
+  @DataProvider
+  public Object[][] otherBackends() {
+    return new Object[][]{{"IVF_PQ"}, {"HNSW"}};
+  }
+
+  /// A read-only load with a changed config (`RefreshSegmentTask` opens the old segment with the new table config) can
+  /// find only the old backend's consolidated entry: an IVF_FLAT payload under an IVF_PQ or HNSW config with
+  /// `storeInSegmentFile=false`. The reader factory must not build a reader on it (the reader fails on the magic); it
+  /// returns none, so the refresh can rebuild the index.
+  @Test(dataProvider = "otherBackends")
+  public void testReaderFactorySkipsConsolidatedEntryOfAnotherBackend(String configuredBackend)
+      throws Exception {
+    File tempDir = new File(FileUtils.getTempDirectory(), "vector-index-type-backend-mismatch-" + System.nanoTime());
+    File payloadDir = new File(tempDir, "payload");
+    File segmentDir = new File(tempDir, "segment");
+    try {
+      Assert.assertTrue(payloadDir.mkdirs());
+      Assert.assertTrue(segmentDir.mkdirs());
+      int dimension = 4;
+      Map<String, String> creatorProps = new HashMap<>();
+      creatorProps.put("vectorIndexType", "IVF_FLAT");
+      creatorProps.put("vectorDimension", String.valueOf(dimension));
+      creatorProps.put("vectorDistanceFunction", "EUCLIDEAN");
+      creatorProps.put("nlist", "2");
+      creatorProps.put("trainingSeed", "42");
+      VectorIndexConfig creatorConfig = new VectorIndexConfig(false, "IVF_FLAT", dimension, 1,
+          VectorIndexConfig.VectorDistanceFunction.EUCLIDEAN, creatorProps);
+      try (IvfFlatVectorIndexCreator creator = new IvfFlatVectorIndexCreator("embedding", payloadDir, creatorConfig)) {
+        for (int i = 0; i < 8; i++) {
+          creator.add(new float[]{i, i + 1, i + 2, i + 3});
+        }
+        creator.seal();
+      }
+      File ivfFlatPayload =
+          new File(payloadDir, "embedding" + V1Constants.Indexes.VECTOR_IVF_FLAT_INDEX_FILE_EXTENSION);
+      Assert.assertTrue(ivfFlatPayload.exists(), "test setup: IVF_FLAT payload must exist");
+
+      try (PinotDataBuffer consolidatedEntry = PinotDataBuffer.mapReadOnlyBigEndianFile(ivfFlatPayload)) {
+        // The segment's only vector artifact is the IVF_FLAT entry in columns.psf; no sidecar of the configured
+        // backend exists.
+        SegmentDirectory segmentDirectory = Mockito.mock(SegmentDirectory.class);
+        SegmentDirectory.Reader segmentReader = Mockito.mock(SegmentDirectory.Reader.class);
+        Mockito.when(segmentDirectory.getPath()).thenReturn(segmentDir.toPath());
+        Mockito.when(segmentReader.toSegmentDirectory()).thenReturn(segmentDirectory);
+        Mockito.when(segmentReader.hasIndexFor("embedding", StandardIndexes.vector())).thenReturn(true);
+        Mockito.when(segmentReader.getIndexFor("embedding", StandardIndexes.vector())).thenReturn(consolidatedEntry);
+
+        ColumnMetadata metadata = Mockito.mock(ColumnMetadata.class);
+        Mockito.when(metadata.getColumnName()).thenReturn("embedding");
+        Mockito.when(metadata.getDataType()).thenReturn(FieldSpec.DataType.FLOAT);
+        Mockito.when(metadata.getTotalDocs()).thenReturn(8);
+        Mockito.when(metadata.getFieldSpec())
+            .thenReturn(new DimensionFieldSpec("embedding", FieldSpec.DataType.FLOAT, false));
+
+        Map<String, String> props = new HashMap<>();
+        props.put("nlist", "2");
+        props.put(VectorIndexConfig.STORE_IN_SEGMENT_FILE, "false");
+        VectorIndexConfig newConfig = new VectorIndexConfig(false, configuredBackend, dimension, 1,
+            VectorIndexConfig.VectorDistanceFunction.EUCLIDEAN, props);
+        FieldIndexConfigs fieldIndexConfigs =
+            new FieldIndexConfigs.Builder().add(StandardIndexes.vector(), newConfig).build();
+
+        Assert.assertNull(StandardIndexes.vector().getReaderFactory()
+            .createIndexReader(segmentReader, fieldIndexConfigs, metadata));
+      }
+    } finally {
+      FileUtils.deleteQuietly(tempDir);
     }
   }
 }

@@ -31,6 +31,7 @@ import org.apache.commons.io.FileUtils;
 import org.apache.lucene.index.IndexFileNames;
 import org.apache.lucene.index.SegmentInfos;
 import org.apache.lucene.util.Version;
+import org.apache.pinot.common.tier.TierFactory;
 import org.apache.pinot.segment.local.PinotBuffersAfterClassCheckRule;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
@@ -58,6 +59,7 @@ import org.apache.pinot.segment.spi.store.SegmentDirectoryPaths;
 import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.config.table.TierConfig;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.GenericRow;
@@ -198,6 +200,54 @@ public class HnswIndexRollbackTest implements PinotBuffersAfterClassCheckRule {
       assertFalse(needUpdateIndicesWithoutLocalIndexDir(segmentDir, false),
           "a segment without a local index dir must keep its consolidated HNSW index");
       assertReaderQueries(segmentDir, false);
+    } finally {
+      FileUtils.deleteDirectory(tempDir);
+    }
+  }
+
+  @DataProvider
+  public Object[][] stagedTiers() {
+    // Tier the staged copy is processed for, and whether the vector index must stay in columns.psf.
+    return new Object[][]{{"s3_tier", true}, {"local_tier", false}};
+  }
+
+  /// A segment on a remote tier is processed on a local copy staged for that tier and uploaded back. With
+  /// `storeInSegmentFile=false`, an unrelated change that triggers processing (here, a new column) must not move the
+  /// packed HNSW index out of `columns.psf`: the remote tier cannot open a sidecar. On a local tier the configured
+  /// layout still applies, so the index is extracted.
+  @Test(dataProvider = "stagedTiers")
+  public void testProcessingForRemoteTierKeepsConsolidatedHnswIndexWhenStoreInSegmentFileIsOff(String tier,
+      boolean keepsConsolidated)
+      throws Exception {
+    File tempDir = Files.createTempDirectory("hnsw-staged").toFile();
+    try {
+      File segmentDir = buildConsolidatedSegment(tempDir);
+      TableConfig tableConfig = tableConfig(false, false);
+      tableConfig.setTierConfigsList(List.of(
+          new TierConfig("s3_tier", TierFactory.FIXED_SEGMENT_SELECTOR_TYPE, null, List.of("segment"),
+              TierFactory.PINOT_SERVER_STORAGE_TYPE, "tier_OFFLINE", "s3", Map.of()),
+          new TierConfig("local_tier", TierFactory.FIXED_SEGMENT_SELECTOR_TYPE, null, List.of("segment"),
+              TierFactory.PINOT_SERVER_STORAGE_TYPE, "tier_OFFLINE", null, null)));
+      Schema schemaWithNewColumn = new Schema.SchemaBuilder().addMultiValueDimension(COLUMN, DataType.FLOAT)
+          .addSingleValueDimension("newColumn", DataType.STRING).build();
+      IndexLoadingConfig loadingConfig = new IndexLoadingConfig(tableConfig, schemaWithNewColumn);
+      loadingConfig.setSegmentTier(tier);
+
+      // Processing runs for the new column, and the loaded segment serves vector queries either way.
+      assertLoadsAndQueries(segmentDir, loadingConfig);
+
+      File sidecar = SegmentDirectoryPaths.findVectorIndexIndexFile(segmentDir, COLUMN, VectorBackendType.HNSW);
+      if (keepsConsolidated) {
+        assertNull(sidecar, "the HNSW index must stay in columns.psf for a remote tier");
+        assertReaderQueries(segmentDir, false);
+        // Nothing left to do: a later load for the same tier does not process the segment again.
+        try (SegmentDirectory directory = new SegmentLocalFSDirectory(segmentDir, ReadMode.mmap);
+            SegmentPreProcessor preProcessor = new SegmentPreProcessor(directory, loadingConfig)) {
+          assertFalse(preProcessor.needProcess());
+        }
+      } else {
+        assertNotNull(sidecar, "a local tier keeps the configured sidecar layout");
+      }
     } finally {
       FileUtils.deleteDirectory(tempDir);
     }

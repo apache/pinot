@@ -232,15 +232,19 @@ public class VectorIndexType extends AbstractIndexType<VectorIndexConfig, Vector
             ? SegmentDirectoryPaths.findVectorIndexIndexFile(segmentDir, column, VectorBackendType.HNSW)
             : null;
         if (onDiskHnsw == null || (indexConfig.isStoreInSegmentFile() && !onDiskHnsw.isDirectory())) {
-          PinotDataBuffer buffer;
-          try {
-            buffer = VectorIndexUtils.getConsolidatedVectorEntry(segmentReader, column);
-          } catch (IOException e) {
-            throw new RuntimeException(
-                "Failed to read consolidated HNSW vector index from columns.psf for column: " + column, e);
-          }
+          PinotDataBuffer buffer = readConsolidatedEntry(segmentReader, column);
           if (buffer != null) {
-            return new HnswVectorIndexReader(column, buffer, metadata.getTotalDocs(), indexConfig);
+            if (VectorIndexUtils.isPayloadOfBackend(buffer, VectorBackendType.HNSW)) {
+              return new HnswVectorIndexReader(column, buffer, metadata.getTotalDocs(), indexConfig);
+            }
+            if (onDiskHnsw == null) {
+              // The only copy was written by another backend, e.g. a read-only load of an IVF segment with a config
+              // switched to HNSW (RefreshSegmentTask). No reader: the handler rebuilds the index on the next
+              // preprocessing.
+              LOGGER.warn("Skipping HNSW vector index reader for column: {} in segment: {}: its consolidated entry "
+                  + "was written by another vector backend", column, segmentDir);
+              return null;
+            }
           }
           // This branch is only reachable when no legacy Lucene directory exists either (the
           // gate above short-circuits to the directory when one is present), so the legacy read
@@ -263,7 +267,7 @@ public class VectorIndexType extends AbstractIndexType<VectorIndexConfig, Vector
       // reader must NOT close it; a sidecar mmap buffer is owned by the reader.
       PinotDataBuffer buffer = null;
       if (indexConfig.isStoreInSegmentFile()) {
-        buffer = readConsolidatedEntry(segmentReader, column);
+        buffer = readConsolidatedEntry(segmentReader, column, backendType);
       }
       boolean ownsBuffer;
       if (buffer != null) {
@@ -289,11 +293,12 @@ public class VectorIndexType extends AbstractIndexType<VectorIndexConfig, Vector
           // directory without local files cannot hold a sidecar, so it keeps the packed index after the flag is
           // turned off.
           if (!indexConfig.isStoreInSegmentFile()) {
-            buffer = readConsolidatedEntry(segmentReader, column);
+            buffer = readConsolidatedEntry(segmentReader, column, backendType);
           }
           if (buffer == null) {
-            LOGGER.warn("Skipping vector index reader for column: {} because backend {} has neither a consolidated "
-                + "columns.psf entry nor a matching on-disk artifact in segment: {}", column, backendType, segmentDir);
+            LOGGER.warn("Skipping vector index reader for column: {} because backend {} has neither a matching "
+                + "consolidated columns.psf entry nor a matching on-disk artifact in segment: {}", column, backendType,
+                segmentDir);
             return null;
           }
           ownsBuffer = false;
@@ -319,6 +324,22 @@ public class VectorIndexType extends AbstractIndexType<VectorIndexConfig, Vector
           }
           throw new IllegalStateException("Unsupported vector backend type: " + backendType);
       }
+    }
+
+    /// The column's consolidated vector entry in `columns.psf` when `backendType` can read it, otherwise `null`. An
+    /// entry of another storage format (an IVF_FLAT payload under an IVF_PQ config, say, as a read-only load with a
+    /// changed config sees it) gets no reader rather than one that fails on its magic. The buffer is owned by the
+    /// segment directory.
+    @Nullable
+    private static PinotDataBuffer readConsolidatedEntry(SegmentDirectory.Reader segmentReader, String column,
+        VectorBackendType backendType) {
+      PinotDataBuffer buffer = readConsolidatedEntry(segmentReader, column);
+      if (buffer != null && !VectorIndexUtils.isPayloadOfBackend(buffer, backendType)) {
+        LOGGER.warn("Ignoring consolidated vector index for column: {}: it was not written by backend: {}", column,
+            backendType);
+        return null;
+      }
+      return buffer;
     }
 
     /// The column's consolidated vector entry in `columns.psf`, or `null` when there is none. The buffer is owned by

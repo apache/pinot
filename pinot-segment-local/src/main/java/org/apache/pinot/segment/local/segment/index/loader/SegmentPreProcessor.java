@@ -18,9 +18,11 @@
  */
 package org.apache.pinot.segment.local.segment.index.loader;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import java.io.File;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -28,6 +30,7 @@ import java.util.ServiceLoader;
 import java.util.Set;
 import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.pinot.common.metrics.ServerMeter;
 import org.apache.pinot.common.metrics.ServerMetrics;
 import org.apache.pinot.segment.local.segment.index.loader.columnminmaxvalue.ColumnMinMaxValueGenerator;
@@ -49,10 +52,12 @@ import org.apache.pinot.segment.spi.index.IndexHandler;
 import org.apache.pinot.segment.spi.index.IndexService;
 import org.apache.pinot.segment.spi.index.IndexType;
 import org.apache.pinot.segment.spi.index.StandardIndexes;
+import org.apache.pinot.segment.spi.index.creator.VectorIndexConfig;
 import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
 import org.apache.pinot.segment.spi.index.startree.StarTreeV2Metadata;
 import org.apache.pinot.segment.spi.store.SegmentDirectory;
 import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TierConfig;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.plugin.PluginManager;
@@ -191,7 +196,8 @@ public class SegmentPreProcessor implements AutoCloseable {
       // build dict-id-based indexes on top of the new shared dictionary. If this order is violated, downstream
       // handlers fail with an IllegalStateException because the dictionary they require does not yet exist.
       // Any future change to handler scheduling MUST preserve: ForwardIndexHandler → reloadMetadata → other handlers.
-      Map<String, FieldIndexConfigs> configsByCol = _indexLoadingConfig.getFieldIndexConfigByColName();
+      Map<String, FieldIndexConfigs> configsByCol =
+          withPackedVectorIndexesOnRemoteTier(_indexLoadingConfig.getFieldIndexConfigByColName());
       IndexHandler forwardHandler = createHandler(StandardIndexes.forward(), configsByCol);
       indexHandlers.add(forwardHandler);
       forwardHandler.updateIndices(segmentWriter);
@@ -241,6 +247,56 @@ public class SegmentPreProcessor implements AutoCloseable {
         segmentWriter.save();
       }
     }
+  }
+
+  /// `configsByCol`, with `storeInSegmentFile` turned on for every enabled vector index when the segment is loaded for
+  /// a tier with a remote backend (a [TierConfig#getTierBackend()] other than `local`).
+  ///
+  /// A remote tier's segment directory serves only the indexes inside `columns.psf`; it cannot open a vector sidecar.
+  /// Processing happens on a local copy staged for that tier, which is uploaded back once processed, so a sidecar
+  /// written or extracted here would leave the segment without a usable vector index: with `storeInSegmentFile=false`
+  /// another index change would move the packed entry out of `columns.psf`, and a rebuild would write a sidecar.
+  /// Segments on local tiers keep the configured layout.
+  @VisibleForTesting
+  Map<String, FieldIndexConfigs> withPackedVectorIndexesOnRemoteTier(Map<String, FieldIndexConfigs> configsByCol) {
+    if (!isLoadedForRemoteTier()) {
+      return configsByCol;
+    }
+    Map<String, FieldIndexConfigs> result = null;
+    for (Map.Entry<String, FieldIndexConfigs> entry : configsByCol.entrySet()) {
+      FieldIndexConfigs fieldConfigs = entry.getValue();
+      VectorIndexConfig vectorConfig = fieldConfigs.getConfig(StandardIndexes.vector());
+      if (vectorConfig.isDisabled() || vectorConfig.isStoreInSegmentFile()) {
+        continue;
+      }
+      Map<String, String> properties =
+          vectorConfig.getProperties() != null ? new HashMap<>(vectorConfig.getProperties()) : new HashMap<>();
+      properties.put(VectorIndexConfig.STORE_IN_SEGMENT_FILE, "true");
+      VectorIndexConfig packed = new VectorIndexConfig(false, vectorConfig.getVectorIndexType(),
+          vectorConfig.getVectorDimension(), vectorConfig.getVersion(), vectorConfig.getVectorDistanceFunction(),
+          properties);
+      if (result == null) {
+        result = new HashMap<>(configsByCol);
+      }
+      result.put(entry.getKey(), new FieldIndexConfigs.Builder(fieldConfigs).add(StandardIndexes.vector(), packed)
+          .build());
+    }
+    return result != null ? result : configsByCol;
+  }
+
+  private boolean isLoadedForRemoteTier() {
+    String segmentTier = _indexLoadingConfig.getSegmentTier();
+    List<TierConfig> tierConfigs = _tableConfig.getTierConfigsList();
+    if (segmentTier == null || tierConfigs == null) {
+      return false;
+    }
+    for (TierConfig tierConfig : tierConfigs) {
+      if (tierConfig != null && segmentTier.equals(tierConfig.getName())) {
+        String backend = tierConfig.getTierBackend();
+        return StringUtils.isNotBlank(backend) && !"local".equalsIgnoreCase(backend);
+      }
+    }
+    return false;
   }
 
   private IndexHandler createHandler(IndexType<?, ?, ?> type, Map<String, FieldIndexConfigs> configsByCol) {
@@ -308,8 +364,8 @@ public class SegmentPreProcessor implements AutoCloseable {
       // OPEN_STRUCT child configs are resolved here for the same reason process() resolves them: without them a
       // key's index settings are invisible, and a reload that would apply them is never triggered in the first
       // place. A derived copy is used so a config shared across segments does not pick up this segment's children.
-      Map<String, FieldIndexConfigs> configsByCol =
-          _indexLoadingConfig.withOpenStructChildConfigs(segmentMetadata).getFieldIndexConfigByColName();
+      Map<String, FieldIndexConfigs> configsByCol = withPackedVectorIndexesOnRemoteTier(
+          _indexLoadingConfig.withOpenStructChildConfigs(segmentMetadata).getFieldIndexConfigByColName());
       for (IndexType<?, ?, ?> type : IndexService.getInstance().getAllIndexes()) {
         if (createHandler(type, configsByCol).needUpdateIndices(segmentReader)) {
           LOGGER.info("Found index type: {} needs updates in segment: {}", type, segmentName);
