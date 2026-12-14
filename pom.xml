@@ -335,7 +335,7 @@
     <httpcore5.version>5.5.1</httpcore5.version>
 
     <!-- Google Libraries -->
-    <protobuf.version>4.36.2</protobuf.version>
+    <protobuf.version>4.37.0</protobuf.version>
     <grpc.version>1.86.0</grpc.version>
     <guava.version>33.8.0-jre</guava.version>
     <google.cloud.libraries.version>26.95.0</google.cloud.libraries.version>
