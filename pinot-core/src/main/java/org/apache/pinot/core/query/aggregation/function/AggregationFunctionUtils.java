@@ -492,14 +492,70 @@ public class AggregationFunctionUtils {
   }
 
 
+  /// One segment's filter operators and their predicate evaluators. A rejected shared projection must reuse both
+  /// on fallback, since planning a filter can itself scan an entire dictionary. Keep WHERE separate because it can
+  /// include a row policy even when its SQL expression is identical to a FILTER clause.
+  public static final class FilteredAggregationPlan {
+    private final SegmentContext _segmentContext;
+    private final QueryContext _queryContext;
+    private final PlannedFilter _mainFilter;
+    private final int _numDocs;
+    @Nullable
+    private Map<FilterContext, PlannedFilter> _filters;
+
+    public FilteredAggregationPlan(SegmentContext segmentContext, QueryContext queryContext) {
+      _segmentContext = segmentContext;
+      _queryContext = queryContext;
+      FilterPlanNode main = new FilterPlanNode(segmentContext, queryContext);
+      _mainFilter = new PlannedFilter(main.run(), main.getPredicateEvaluators());
+      // A consuming segment can grow between filters. Use the count captured by the main filter for every FILTER.
+      _numDocs = main.getNumDocs();
+    }
+
+    public int getNumDocs() {
+      return _numDocs;
+    }
+
+    public BaseFilterOperator getMainFilter() {
+      return _mainFilter.operator();
+    }
+
+    public BaseFilterOperator getFilter(FilterContext filter) {
+      if (_filters == null) {
+        _filters = new HashMap<>();
+      }
+      return _filters.computeIfAbsent(filter, this::planFilter).operator();
+    }
+
+    private PlannedFilter planFilter(FilterContext filter) {
+      FilterPlanNode node = new FilterPlanNode(_segmentContext, _queryContext, filter, _numDocs);
+      return new PlannedFilter(node.run(), node.getPredicateEvaluators());
+    }
+
+    private PlannedFilter getOrPlan(FilterContext filter) {
+      // Independent projections already group by FILTER, so there is no need to cache a miss.
+      PlannedFilter planned = _filters != null ? _filters.get(filter) : null;
+      return planned != null ? planned : planFilter(filter);
+    }
+
+    private record PlannedFilter(BaseFilterOperator operator, List<Pair<Predicate, PredicateEvaluator>> evaluators) {
+    }
+  }
+
   /// Builds swim-lanes (list of {@link AggregationInfo}) for filtered aggregations.
   public static List<AggregationInfo> buildFilteredAggregationInfos(SegmentContext segmentContext,
       QueryContext queryContext) {
+    return buildFilteredAggregationInfos(new FilteredAggregationPlan(segmentContext, queryContext));
+  }
+
+  /// Builds independent projections, reusing any filters already planned for this segment.
+  public static List<AggregationInfo> buildFilteredAggregationInfos(FilteredAggregationPlan plan) {
+    SegmentContext segmentContext = plan._segmentContext;
+    QueryContext queryContext = plan._queryContext;
     assert queryContext.getAggregationFunctions() != null && queryContext.getFilteredAggregationFunctions() != null;
 
-    FilterPlanNode mainFilterPlan = new FilterPlanNode(segmentContext, queryContext);
-    BaseFilterOperator mainFilterOperator = mainFilterPlan.run();
-    List<Pair<Predicate, PredicateEvaluator>> mainPredicateEvaluators = mainFilterPlan.getPredicateEvaluators();
+    BaseFilterOperator mainFilterOperator = plan.getMainFilter();
+    List<Pair<Predicate, PredicateEvaluator>> mainPredicateEvaluators = plan._mainFilter.evaluators();
 
     // No need to process sub-filters when main filter has empty result
     if (mainFilterOperator.isResultEmpty()) {
@@ -517,8 +573,6 @@ public class AggregationFunctionUtils {
     Map<FilterContext, FilteredAggregationContext> filteredAggregationContexts = new HashMap<>();
     List<AggregationFunction> nonFilteredFunctions = new ArrayList<>();
     FilterContext mainFilter = queryContext.getFilter();
-    // The sub-filters cover the documents the main filter covers, since a consuming segment keeps indexing in between
-    int numDocs = mainFilterPlan.getNumDocs();
     for (Pair<AggregationFunction, FilterContext> functionFilterPair : queryContext.getFilteredAggregationFunctions()) {
       AggregationFunction aggregationFunction = functionFilterPair.getLeft();
       FilterContext filter = functionFilterPair.getRight();
@@ -531,8 +585,8 @@ public class AggregationFunctionUtils {
             combinedFilter = FilterContext.forAnd(List.of(mainFilter, filter));
           }
 
-          FilterPlanNode subFilterPlan = new FilterPlanNode(segmentContext, queryContext, filter, numDocs);
-          BaseFilterOperator subFilterOperator = subFilterPlan.run();
+          var subFilterPlan = plan.getOrPlan(filter);
+          BaseFilterOperator subFilterOperator = subFilterPlan.operator();
           BaseFilterOperator combinedFilterOperator;
           if (mainFilterOperator.isResultMatchingAll() || subFilterOperator.isResultEmpty()) {
             combinedFilterOperator = subFilterOperator;
@@ -544,7 +598,7 @@ public class AggregationFunctionUtils {
                     queryContext.getAndRestrictionPushdown());
           }
 
-          List<Pair<Predicate, PredicateEvaluator>> subPredicateEvaluators = subFilterPlan.getPredicateEvaluators();
+          List<Pair<Predicate, PredicateEvaluator>> subPredicateEvaluators = subFilterPlan.evaluators();
           List<Pair<Predicate, PredicateEvaluator>> combinedPredicateEvaluators =
               new ArrayList<>(mainPredicateEvaluators.size() + subPredicateEvaluators.size());
           combinedPredicateEvaluators.addAll(mainPredicateEvaluators);
