@@ -67,31 +67,35 @@ public class QueryMultiThreadingUtils {
       Consumer<Exception> errHandler, ExecutorService executorService, long deadlineInMs) {
     Phaser phaser = new Phaser(1);
     List<Future<T>> futures = new ArrayList<>(numTasks);
-    for (int i = 0; i < numTasks; i++) {
-      int index = i;
-      futures.add(executorService.submit(new TraceCallable<T>() {
-        @Override
-        public T callJob() {
-          try {
-            // Register the thread to the phaser for main thread to wait for it to complete.
-            if (phaser.register() < 0) {
-              return null;
-            }
-            return taskFunc.apply(index);
-          } finally {
-            phaser.arriveAndDeregister();
-          }
-        }
-      }));
-    }
+    // A bounded executor can time out on submit() while earlier tasks are still using the segments.
     try {
-      // Check deadline while waiting for the task results.
-      for (Future<T> future : futures) {
-        T taskResult = future.get(deadlineInMs - System.currentTimeMillis(), TimeUnit.MILLISECONDS);
-        resCollector.accept(taskResult);
+      for (int i = 0; i < numTasks; i++) {
+        int index = i;
+        futures.add(executorService.submit(new TraceCallable<T>() {
+          @Override
+          public T callJob() {
+            try {
+              // Register the thread to the phaser for main thread to wait for it to complete.
+              if (phaser.register() < 0) {
+                return null;
+              }
+              return taskFunc.apply(index);
+            } finally {
+              phaser.arriveAndDeregister();
+            }
+          }
+        }));
       }
-    } catch (Exception e) {
-      errHandler.accept(e);
+      // Only collection errors go to the handler. A timeout from submit() is already a query exception.
+      try {
+        // Check deadline while waiting for the task results.
+        for (Future<T> future : futures) {
+          T taskResult = future.get(deadlineInMs - System.currentTimeMillis(), TimeUnit.MILLISECONDS);
+          resCollector.accept(taskResult);
+        }
+      } catch (Exception e) {
+        errHandler.accept(e);
+      }
     } finally {
       // Cancel all ongoing jobs
       for (Future<T> future : futures) {

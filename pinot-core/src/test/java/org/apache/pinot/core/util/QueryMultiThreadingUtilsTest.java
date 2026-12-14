@@ -18,15 +18,30 @@
  */
 package org.apache.pinot.core.util;
 
+import com.google.common.util.concurrent.Uninterruptibles;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.pinot.core.query.scheduler.SchedulerGroupAccountant;
+import org.apache.pinot.core.query.scheduler.resources.BoundedAccountingExecutor;
+import org.apache.pinot.spi.accounting.ThreadAccountantUtils;
+import org.apache.pinot.spi.exception.QueryErrorCode;
+import org.apache.pinot.spi.exception.QueryException;
 import org.apache.pinot.spi.query.QueryExecutionContext;
 import org.apache.pinot.spi.query.QueryThreadContext;
 import org.apache.pinot.util.TestUtils;
 import org.testng.Assert;
 import org.testng.annotations.Test;
+
+import static org.mockito.Mockito.mock;
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
+import static org.testng.Assert.fail;
 
 
 public class QueryMultiThreadingUtilsTest {
@@ -82,6 +97,46 @@ public class QueryMultiThreadingUtilsTest {
       }
     }, sum::addAndGet, e -> err[0] = e, exec, System.currentTimeMillis() + 500);
     Assert.assertTrue(err[0] instanceof TimeoutException);
+  }
+
+  @Test(timeOut = 15_000)
+  public void testSubmissionTimeoutWaitsForRunningTask()
+      throws Exception {
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch interrupted = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    try (ExecutorService pool = Executors.newFixedThreadPool(2)) {
+      BoundedAccountingExecutor bounded = new BoundedAccountingExecutor(pool, 1, mock(SchedulerGroupAccountant.class));
+      Future<QueryException> caller = pool.submit(() -> {
+        long start = System.currentTimeMillis();
+        long deadline = start + 600;
+        QueryExecutionContext execution = new QueryExecutionContext(QueryExecutionContext.QueryType.SSE, 42L, "id",
+            "test", start, deadline, deadline, "broker", "server", "hash");
+        try (QueryThreadContext ignored =
+            QueryThreadContext.open(execution, ThreadAccountantUtils.getNoOpAccountant())) {
+          return expectThrows(QueryException.class, () -> QueryMultiThreadingUtils.runTasksWithDeadline(2, index -> {
+            started.countDown();
+            try {
+              release.await();
+            } catch (InterruptedException e) {
+              // A cancelled future can still be reading a segment while it unwinds.
+              interrupted.countDown();
+              Uninterruptibles.awaitUninterruptibly(release);
+            }
+            return index;
+          }, result -> fail("Unexpected result"), e -> fail("Unexpected collection error", e),
+              QueryThreadContext.contextAwareExecutorService(bounded), deadline));
+        }
+      });
+      try {
+        assertTrue(started.await(5, TimeUnit.SECONDS));
+        assertTrue(interrupted.await(5, TimeUnit.SECONDS), "Submission timeout did not cancel the running task");
+        expectThrows(TimeoutException.class, () -> caller.get(100, TimeUnit.MILLISECONDS));
+      } finally {
+        release.countDown();
+      }
+      assertEquals(caller.get(3, TimeUnit.SECONDS).getErrorCode(), QueryErrorCode.EXECUTION_TIMEOUT);
+    }
   }
 
   /// The results of the tasks can be large, for example the per-segment operators that CombinePlanNode builds. The
