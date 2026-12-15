@@ -124,6 +124,14 @@ public class FilterPlanNode implements PlanNode {
     // the snapshot is below it. See FilterPlanNodeTest#testConsistentSnapshot.
     MutableRoaringBitmap docIdsSnapshot = _segmentContext.getDocIdsSnapshot();
     int numDocs = _indexSegment.getSegmentMetadata().getTotalDocs();
+    // A snapshot that has every document restricts nothing, so drop it to plan the segment like one without a snapshot.
+    // A consuming segment keeps it, because its indexes, dictionary and metadata can describe a newer document that
+    // replaces one in the snapshot.
+    if (docIdsSnapshot != null
+        && docIdsSnapshot.getCardinality() == numDocs
+        && !_indexSegment.getSegmentMetadata().isMutableSegment()) {
+      docIdsSnapshot = null;
+    }
     // Vector top-K is not monotonic, so a restricted visible-document set must reach candidate generation instead of
     // only being intersected with the result. Test the snapshot first so ordinary queries skip the filter tree walk.
     _requiredVectorDocIds = docIdsSnapshot != null && _filter != null && containsVectorPredicate(_filter)
@@ -193,6 +201,23 @@ public class FilterPlanNode implements PlanNode {
   /// Returns a mapping from predicates to their evaluators.
   public List<Pair<Predicate, PredicateEvaluator>> getPredicateEvaluators() {
     return _predicateEvaluators;
+  }
+
+  /// Returns whether a query can read the values of a column from its dictionary or metadata (e.g. min/max value)
+  /// instead of scanning the documents matched by the given filter operator, which must be the one returned by
+  /// [#run()].
+  ///
+  /// The dictionary and the metadata describe every document, so the operator must match every document. On a consuming
+  /// segment they are read after the operator is planned, when they can also describe newer documents:
+  /// - Without a query filter or row-level security filter, those documents belong in the result as well, so the values
+  ///   can be read. The result can then hold values of documents that the operator does not cover. An upsert snapshot
+  ///   keeps the operator from matching every document, because a newer document can replace an older one.
+  /// - With either filter, those documents may not match it, so the values cannot be read.
+  public boolean canUseColumnMetadata(BaseFilterOperator filterOperator) {
+    if (!filterOperator.isResultMatchingAll()) {
+      return false;
+    }
+    return (_filter == null && _rowFilter == null) || !_indexSegment.getSegmentMetadata().isMutableSegment();
   }
 
   /// H3 index can be applied on ST_Distance iff:

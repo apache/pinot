@@ -481,8 +481,8 @@ public class NullHandlingEnabledQueriesTest extends BaseQueriesTest {
   }
 
   /// A consuming segment keeps a null value vector for a nullable column that holds no null yet. A null check on such
-  /// a column is a constant, and has to be planned as one: only then can the query be answered from the dictionary
-  /// and the segment metadata instead of the rows.
+  /// a column is a constant, and has to be planned as one: only then can COUNT be answered from the segment metadata
+  /// instead of the filter.
   @Test
   public void testNullCheckOnMutableSegmentColumnWithoutNullsIsPlannedAsConstant()
       throws Exception {
@@ -501,8 +501,7 @@ public class NullHandlingEnabledQueriesTest extends BaseQueriesTest {
     assertTrue(nullValueVector.getNullBitmap().isEmpty());
 
     for (String options : new String[]{"", "SET enableNullHandling = true; "}) {
-      String query = String.format("%sSELECT DISTINCTCOUNT(%2$s), COUNT(*) FROM testTable WHERE %2$s IS NOT NULL",
-          options, COLUMN1);
+      String query = String.format("%sSELECT COUNT(*) FROM testTable WHERE %s IS NOT NULL", options, COLUMN1);
       BaseOperator<?> operator = getOperator(query);
       assertTrue(operator instanceof NonScanBasedAggregationOperator, "Got: " + operator.getClass().getSimpleName());
       operator.nextBlock();
