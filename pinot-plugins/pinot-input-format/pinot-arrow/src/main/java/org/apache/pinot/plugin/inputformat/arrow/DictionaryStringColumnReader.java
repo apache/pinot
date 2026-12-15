@@ -31,6 +31,7 @@ final class DictionaryStringColumnReader extends ArrowColumnReader {
   private final String[] _strings;
 
   DictionaryStringColumnReader(String column, IntVector keys, VarCharVector values, String[] strings) {
+    // The superclass derives the logical type from values, but docIds index keys. Read values via keyForRow().
     super(column, values, false, keys.getValueCount());
     _keys = keys;
     _values = values;

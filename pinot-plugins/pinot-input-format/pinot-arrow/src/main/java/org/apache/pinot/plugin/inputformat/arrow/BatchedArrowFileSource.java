@@ -59,6 +59,8 @@ import org.apache.pinot.spi.data.readers.BatchColumnReaderFactory.ColumnBatchCon
 final class BatchedArrowFileSource implements Closeable {
   private static final int MAX_STRING_DICTIONARY_ENTRIES = 4096;
   private static final long STRING_DICTIONARY_BUDGET_BYTES = 4L << 20;
+  // String object, backing array header and cache slot, excluding character data.
+  private static final long ESTIMATED_STRING_ENTRY_OVERHEAD_BYTES = 64L;
 
   private final RootAllocator _allocator;
   private final FileInputStream _fileInputStream;
@@ -205,7 +207,7 @@ final class BatchedArrowFileSource implements Closeable {
       return;
     }
     if (source instanceof IntVector keys && dictionary.getVector() instanceof VarCharVector values) {
-      String[] strings = cachedStrings(dictionary.getEncoding().getId(), values);
+      String[] strings = tryGetOrCreateStringCache(dictionary.getEncoding().getId(), values);
       if (strings != null) {
         consumer.accept(startDocId, new DictionaryStringColumnReader(column, keys, values, strings));
         return;
@@ -217,7 +219,7 @@ final class BatchedArrowFileSource implements Closeable {
   }
 
   @Nullable
-  private String[] cachedStrings(long dictionaryId, VarCharVector values) {
+  private String[] tryGetOrCreateStringCache(long dictionaryId, VarCharVector values) {
     String[] strings = _stringsByDictionaryId.get(dictionaryId);
     if (strings != null) {
       return strings;
@@ -226,9 +228,10 @@ final class BatchedArrowFileSource implements Closeable {
     if (entries == 0 || entries > MAX_STRING_DICTIONARY_ENTRIES) {
       return null;
     }
-    // Reserve once per file dictionary, even if several columns share it. Charge for the String,
-    // backing array and cache slot per entry, plus up to two UTF-16 bytes per input byte.
-    long reservation = 64L * (entries + 1) + 2L * values.getEndOffset(entries - 1);
+    // Reserve once per dictionary, allowing one extra entry's overhead for the cache array
+    // and up to two UTF-16 bytes per input byte.
+    long utf8Bytes = values.getEndOffset(entries - 1);
+    long reservation = ESTIMATED_STRING_ENTRY_OVERHEAD_BYTES * (entries + 1) + 2 * utf8Bytes;
     if (reservation > _remainingStringCacheBytes) {
       return null;
     }
