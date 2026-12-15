@@ -29,7 +29,7 @@ import org.apache.pinot.plugin.inputformat.csv.CSVRecordReader;
 import org.apache.pinot.plugin.inputformat.csv.CSVRecordReaderConfig;
 import org.apache.pinot.plugin.inputformat.json.JSONRecordReader;
 import org.apache.pinot.plugin.inputformat.parquet.ParquetRecordReader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
@@ -101,8 +101,8 @@ public class PinotSegmentConverterTest {
     segmentGeneratorConfig.setSegmentName(SEGMENT_NAME);
     segmentGeneratorConfig.setOutDir(TEMP_DIR.getPath());
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(segmentGeneratorConfig, new GenericRowRecordReader(List.of(record)));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig,
+        new GenericRowRecordReader(List.of(record)));
     driver.build();
 
     _segmentDir = driver.getOutputDirectory().getPath();
@@ -244,8 +244,8 @@ public class PinotSegmentConverterTest {
     config.setTableName("uuidTable");
     config.setSegmentName("uuidSegment");
     config.setOutDir(new File(TEMP_DIR, "uuidSegment").getPath());
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(List.of(record)));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config,
+        new GenericRowRecordReader(List.of(record)));
     driver.build();
     String segmentDir = driver.getOutputDirectory().getPath();
 
@@ -305,8 +305,8 @@ public class PinotSegmentConverterTest {
     config.setTableName("logicalTable");
     config.setSegmentName("logicalSegment");
     config.setOutDir(new File(TEMP_DIR, "logicalSegment").getPath());
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(List.of(record)));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config,
+        new GenericRowRecordReader(List.of(record)));
     driver.build();
     String segmentDir = driver.getOutputDirectory().getPath();
 

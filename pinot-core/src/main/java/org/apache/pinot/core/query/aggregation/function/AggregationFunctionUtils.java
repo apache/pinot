@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.core.query.aggregation.function;
 
+import com.clearspring.analytics.hash.MurmurHash;
 import com.clearspring.analytics.stream.cardinality.HyperLogLog;
 import com.clearspring.analytics.stream.cardinality.HyperLogLogPlus;
 import com.dynatrace.hash4j.distinctcount.UltraLogLog;
@@ -45,6 +46,8 @@ import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.request.context.FilterContext;
 import org.apache.pinot.common.request.context.predicate.Predicate;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
+import org.apache.pinot.common.utils.RoaringBitmapUnion;
+import org.apache.pinot.common.utils.RoaringBitmapUtils;
 import org.apache.pinot.common.utils.config.QueryOptionsUtils;
 import org.apache.pinot.core.common.BlockValSet;
 import org.apache.pinot.core.common.datatable.DataTableBuilder;
@@ -73,6 +76,7 @@ import org.apache.pinot.spi.exception.BadQueryRequestException;
 import org.apache.pinot.spi.query.QueryThreadContext;
 import org.apache.pinot.spi.utils.ByteArray;
 import org.apache.pinot.spi.utils.UuidUtils;
+import org.roaringbitmap.RoaringBitmap;
 
 
 /// The `AggregationFunctionUtils` class provides utility methods for aggregation function.
@@ -455,8 +459,8 @@ public class AggregationFunctionUtils {
     if (filterOperator.isResultEmpty()) {
       return null;
     }
-    return StarTreeUtils.createStarTreeBasedAggregationInfo(segmentContext.getIndexSegment(), queryContext,
-        aggregationFunctions, filter, predicateEvaluators);
+    return StarTreeUtils.createStarTreeBasedAggregationInfo(segmentContext, queryContext, aggregationFunctions, filter,
+        predicateEvaluators);
   }
 
   /// Builds [AggregationInfo] for aggregations without using star-tree index.
@@ -673,6 +677,10 @@ public class AggregationFunctionUtils {
         result = ((DistinctCountOffHeapAggregationFunction) aggregationFunction).extractAggregationResult(
             Objects.requireNonNull(dataSource.getDictionary()));
         break;
+      case DISTINCTCOUNTBITMAP:
+      case DISTINCTCOUNTBITMAPMV:
+        result = getDistinctCountBitmapResult(dataSource, explainPlanName);
+        break;
       case DISTINCTCOUNTHLL:
       case DISTINCTCOUNTHLLMV:
         result = getDistinctCountHLLResult(dataSource,
@@ -846,12 +854,72 @@ public class AggregationFunctionUtils {
     }
   }
 
+  /// Resolves DISTINCTCOUNTBITMAP from the dictionary, which holds every value of the column exactly once. Reading it
+  /// instead of the rows keeps the work proportional to the number of distinct values.
+  private static RoaringBitmap getDistinctCountBitmapResult(DataSource dataSource, String explainPlanName) {
+    Dictionary dictionary = dataSource.getDictionary();
+    assert dictionary != null;
+    DataSourceMetadata metadata = dataSource.getDataSourceMetadata();
+    if (metadata.getDataType() == DataType.BYTES && metadata.isSingleValue()) {
+      // Logical single-value BYTES dictionary entries are serialized RoaringBitmap objects.
+      RoaringBitmapUnion union = new RoaringBitmapUnion();
+      int numBitmaps = dictionary.length();
+      for (int i = 0; i < numBitmaps; i++) {
+        QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
+        union.add(RoaringBitmapUtils.deserialize(dictionary.getBytesValue(i)));
+      }
+      return union.take();
+    }
+    // Convert the dictionary in ranges, to check for termination as often as the other dictionary loops do
+    int length = dictionary.length();
+    int rangeSize = QueryThreadContext.CHECK_TERMINATION_AND_SAMPLE_USAGE_RECORD_MASK + 1;
+    RoaringBitmap valueBitmap = new RoaringBitmap();
+    int fromDictId = 0;
+    while (fromDictId < length) {
+      QueryThreadContext.checkTerminationAndSampleUsage(explainPlanName);
+      int toDictId = (int) Math.min((long) fromDictId + rangeSize, length);
+      DistinctCountBitmapAggregationFunction.addDictionaryValues(dictionary, fromDictId, toDictId, valueBitmap);
+      fromDictId = toDictId;
+    }
+    return valueBitmap;
+  }
+
   private static HyperLogLog getDistinctValueHLL(Dictionary dictionary, int log2m, String explainPlanName) {
     HyperLogLog hll = new HyperLogLog(log2m);
     int length = dictionary.length();
-    for (int i = 0; i < length; i++) {
-      QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
-      hll.offer(dictionary.get(i));
+    // HyperLogLog.offer(Object) hashes a boxed number with MurmurHash.hashLong(). Offering that hash for the primitive
+    // value gives the same sketch without allocating an object per dictionary entry.
+    switch (dictionary.getValueType()) {
+      case INT:
+        for (int i = 0; i < length; i++) {
+          QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
+          hll.offerHashed(MurmurHash.hashLong(dictionary.getIntValue(i)));
+        }
+        break;
+      case LONG:
+        for (int i = 0; i < length; i++) {
+          QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
+          hll.offerHashed(MurmurHash.hashLong(dictionary.getLongValue(i)));
+        }
+        break;
+      case FLOAT:
+        for (int i = 0; i < length; i++) {
+          QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
+          hll.offerHashed(MurmurHash.hashLong(Float.floatToRawIntBits(dictionary.getFloatValue(i))));
+        }
+        break;
+      case DOUBLE:
+        for (int i = 0; i < length; i++) {
+          QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
+          hll.offerHashed(MurmurHash.hashLong(Double.doubleToRawLongBits(dictionary.getDoubleValue(i))));
+        }
+        break;
+      default:
+        for (int i = 0; i < length; i++) {
+          QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
+          hll.offer(dictionary.get(i));
+        }
+        break;
     }
     return hll;
   }

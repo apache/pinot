@@ -31,8 +31,11 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream;
+import org.apache.commons.compress.archivers.tar.TarConstants;
 import org.apache.commons.compress.compressors.CompressorException;
 import org.apache.commons.compress.compressors.CompressorOutputStream;
 import org.apache.commons.compress.compressors.CompressorStreamFactory;
@@ -356,6 +359,108 @@ public class TarCompressionUtilsTest {
           () -> TarCompressionUtils.untar(archive, UNTAR_DIR, new ArchivePathBudget(2, 16, 4096)));
       assertEquals(failure.getMessage(), "Archive extended header exceeds the path limit");
     }
+  }
+
+  @Test
+  public void testConsecutiveExtendedHeaderLimit()
+      throws IOException {
+    ArchivePathBudget budget = new ArchivePathBudget(1, 128, 4096);
+    budget.checkExtendedHeaderDepth(16);
+    assertThrows(ArchivePathLimitException.class, () -> budget.checkExtendedHeaderDepth(17));
+  }
+
+  @Test
+  public void testConsecutiveGnuLongNameAndLocalPaxHeaders()
+      throws IOException {
+    String firstName = "segment-first-" + "x".repeat(100);
+    String secondName = "segment-other-" + "x".repeat(100);
+    TarArchiveEntry firstEntry = new TarArchiveEntry(firstName);
+    firstEntry.addPaxHeader("comment", "Caf\u00e9\nGNU.sparse.name=metadata");
+    TarArchiveEntry secondEntry = new TarArchiveEntry(secondName);
+    secondEntry.addPaxHeader("comment", "Second metadata entry");
+    File archive = createExtendedHeaderArchive(firstEntry, secondEntry);
+    long expandedBytes;
+    try (InputStream in = new GZIPInputStream(Files.newInputStream(archive.toPath()))) {
+      expandedBytes = in.transferTo(OutputStream.nullOutputStream());
+    }
+
+    assertEquals(TarCompressionUtils.untarWithLimits(archive, UNTAR_DIR, expandedBytes, 2,
+        new ArchivePathBudget(1, 128, 4096, 2)),
+        List.of(new File(UNTAR_DIR, firstName), new File(UNTAR_DIR, secondName)));
+
+    File rejectedDir = new File(TEMP_DIR, "rejected");
+    FileUtils.forceMkdir(rejectedDir);
+    ArchivePathLimitException failure = expectThrows(ArchivePathLimitException.class,
+        () -> TarCompressionUtils.untarWithLimits(archive, rejectedDir, expandedBytes, 2,
+            new ArchivePathBudget(1, 128, 4096, 1)));
+    assertEquals(failure.getMessage(), "Archive has too many consecutive extended headers");
+    assertFalse(new File(rejectedDir, firstName).exists());
+    assertFalse(new File(rejectedDir, secondName).exists());
+  }
+
+  @Test
+  public void testEmptyLocalPaxHeaderCountsAgainstPathWork()
+      throws IOException {
+    String fileName = "metadata.properties";
+    File archive = createExtendedHeaderArchive(new TarArchiveEntry("pax", TarConstants.LF_PAX_EXTENDED_HEADER_LC),
+        new TarArchiveEntry(fileName));
+    long requiredWork = TarConstants.DEFAULT_RCDSIZE + fileName.length();
+
+    assertEquals(TarCompressionUtils.untarWithLimits(archive, UNTAR_DIR, 32 * 1024, 1,
+        new ArchivePathBudget(1, 128, requiredWork)), List.of(new File(UNTAR_DIR, fileName)));
+    File rejectedDir = new File(TEMP_DIR, "rejected");
+    assertThrows(ArchivePathLimitException.class, () -> TarCompressionUtils.untarWithLimits(archive, rejectedDir,
+        32 * 1024, 1, new ArchivePathBudget(1, 128, requiredWork - 1)));
+    assertFalse(new File(rejectedDir, fileName).exists());
+  }
+
+  @Test
+  public void testRejectsUnsupportedArchiveMetadata()
+      throws IOException {
+    TarArchiveEntry localPax = new TarArchiveEntry("metadata.properties");
+    localPax.addPaxHeader("GNU.sparse.name", "metadata.properties");
+    List<TarArchiveEntry> entries = List.of(new TarArchiveEntry("pax", TarConstants.LF_PAX_GLOBAL_EXTENDED_HEADER),
+        new TarArchiveEntry("metadata.properties", TarConstants.LF_GNUTYPE_SPARSE), localPax);
+    for (TarArchiveEntry entry : entries) {
+      File archive = createExtendedHeaderArchive(entry);
+      assertThrows(ArchivePathLimitException.class, () -> TarCompressionUtils.untarWithLimits(archive, UNTAR_DIR,
+          32 * 1024, 1, new ArchivePathBudget(1, 128, 4096)));
+      assertFalse(new File(UNTAR_DIR, "metadata.properties").exists());
+    }
+  }
+
+  @Test
+  public void testPinotBatchMetadataLongNameRoundTrip()
+      throws IOException {
+    String dirName = "allSegmentsMetadataDir-00000000-0000-0000-0000-000000000000";
+    String fileName = "events_daily_2026-12-08_partition_0036.metadata.properties";
+    File sourceDir = new File(DATA_DIR, dirName);
+    FileUtils.write(new File(sourceDir, fileName), "segment.name=events", StandardCharsets.UTF_8);
+    File archive = new File(TAR_DIR, "batch-metadata.tar.gz");
+    TarCompressionUtils.createCompressedTarFile(sourceDir, archive);
+
+    File targetDir = new File(UNTAR_DIR, dirName);
+    File metadata = new File(targetDir, fileName);
+    assertEquals(TarCompressionUtils.untarWithLimits(archive, UNTAR_DIR, 32 * 1024, 2,
+        new ArchivePathBudget(2, 128, 4096)), List.of(targetDir, metadata));
+    assertEquals(FileUtils.readFileToString(metadata, StandardCharsets.UTF_8), "segment.name=events");
+  }
+
+  private static File createExtendedHeaderArchive(TarArchiveEntry... entries)
+      throws IOException {
+    File archive = new File(TAR_DIR, "extended.tar.gz");
+    try (OutputStream fileOut = Files.newOutputStream(archive.toPath());
+        GZIPOutputStream gzipOut = new GZIPOutputStream(fileOut);
+        TarArchiveOutputStream tarOut = new TarArchiveOutputStream(gzipOut)) {
+      tarOut.setLongFileMode(TarArchiveOutputStream.LONGFILE_GNU);
+      for (TarArchiveEntry entry : entries) {
+        tarOut.putArchiveEntry(entry);
+        if (!entry.isGlobalPaxHeader()) {
+          tarOut.closeArchiveEntry();
+        }
+      }
+    }
+    return archive;
   }
 
   @Test

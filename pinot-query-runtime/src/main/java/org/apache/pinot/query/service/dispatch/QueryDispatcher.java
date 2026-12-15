@@ -20,7 +20,9 @@ package org.apache.pinot.query.service.dispatch;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
+import com.google.common.collect.HashMultimap;
 import com.google.common.collect.Maps;
+import com.google.common.collect.SetMultimap;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import io.grpc.ConnectivityState;
@@ -257,8 +259,17 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
   public QueryResult submitAndReduce(RequestContext context, DispatchableSubPlan dispatchableSubPlan, long timeoutMs,
       Map<String, String> queryOptions, @Nullable ServerRoutingStatsManager statsManager)
       throws Exception {
-    if (QueryOptionsUtils.isStreamStats(queryOptions, _streamStatsDefault)) {
-      return submitAndReduceWithStream(context, dispatchableSubPlan, timeoutMs, queryOptions, statsManager);
+    return submitAndReduce(context, dispatchableSubPlan, timeoutMs, queryOptions, statsManager, false);
+  }
+
+  /// With `requireCompleteStats`, use streaming dispatch and verify the stats payload for each assigned worker.
+  /// The caller must check the returned per-stage coverage before accepting the result for materialization.
+  public QueryResult submitAndReduce(RequestContext context, DispatchableSubPlan dispatchableSubPlan, long timeoutMs,
+      Map<String, String> queryOptions, @Nullable ServerRoutingStatsManager statsManager, boolean requireCompleteStats)
+      throws Exception {
+    if (requireCompleteStats || QueryOptionsUtils.isStreamStats(queryOptions, _streamStatsDefault)) {
+      return submitAndReduceWithStream(context, dispatchableSubPlan, timeoutMs, queryOptions, statsManager,
+          requireCompleteStats);
     }
     long requestId = context.getRequestId();
     Set<QueryServerInstance> servers = new HashSet<>();
@@ -319,7 +330,8 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
   /// transport error during dispatch, [#submitWithStream] surfaces the throwable through the ack queue,
   /// [#processResults] throws, and this method fans out cancel via the session before propagating the failure.
   private QueryResult submitAndReduceWithStream(RequestContext context, DispatchableSubPlan dispatchableSubPlan,
-      long timeoutMs, Map<String, String> queryOptions, @Nullable ServerRoutingStatsManager statsManager)
+      long timeoutMs, Map<String, String> queryOptions, @Nullable ServerRoutingStatsManager statsManager,
+      boolean requireCompleteStats)
       throws Exception {
     long requestId = context.getRequestId();
     long deadlineMs = System.currentTimeMillis() + timeoutMs;
@@ -333,16 +345,20 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
     Set<DispatchablePlanFragment> stagePlansWithoutRoot = dispatchableSubPlan.getQueryStagesWithoutRoot();
     int totalExpected = 0;
     Map<Integer, Integer> expectedByStage = new HashMap<>();
+    SetMultimap<Integer, Integer> expectedWorkers = requireCompleteStats ? HashMultimap.create() : null;
     for (DispatchablePlanFragment stagePlan : stagePlansWithoutRoot) {
       int stageId = stagePlan.getPlanFragment().getFragmentId();
       int stageCount = 0;
       for (List<Integer> workerIds : stagePlan.getServerInstanceToWorkerIdMap().values()) {
         stageCount += workerIds.size();
+        if (expectedWorkers != null) {
+          expectedWorkers.putAll(stageId, workerIds);
+        }
       }
       totalExpected += stageCount;
       expectedByStage.put(stageId, stageCount);
     }
-    StreamingQuerySession session = new StreamingQuerySession(requestId, totalExpected);
+    StreamingQuerySession session = new StreamingQuerySession(requestId, totalExpected, expectedWorkers);
 
     try {
       submitWithStream(requestId, dispatchableSubPlan, timeoutMs, servers, queryOptions, session);
@@ -363,9 +379,10 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
         session.fanOutCancel();
       }
 
-      // Receiving mailbox finished — data is ready. Wait for stats on a best-effort basis; cap at
-      // _statsDrainMs so a single slow opchain cannot delay the client response.
-      long statsWaitMs = Math.min(_statsDrainMs, Math.max(0, deadlineMs - System.currentTimeMillis()));
+      // A successful refresh needs every worker's stats and can use the remaining query budget.
+      // Other queries (and refreshes that already failed) collect stats on a best-effort basis.
+      long statsWaitMs = statsWaitMs(deadlineMs - System.currentTimeMillis(), _statsDrainMs,
+          requireCompleteStats && brokerResult.getProcessingException() == null);
       boolean fullCoverage = session.awaitCompletion(statsWaitMs, TimeUnit.MILLISECONDS);
       if (!fullCoverage) {
         LOGGER.warn("Stream-mode request {} timed out waiting for stats after mailbox EOS; coverage may be partial",
@@ -388,6 +405,11 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
         _streamSessionsByQuery.remove(requestId);
       }
     }
+  }
+
+  @VisibleForTesting
+  static long statsWaitMs(long remainingQueryMs, long statsDrainMs, boolean requireCompleteStats) {
+    return Math.max(0, requireCompleteStats ? remainingQueryMs : Math.min(remainingQueryMs, statsDrainMs));
   }
 
   /// Streaming variant of [#submit]: opens one `SubmitWithStream` bidi RPC per server, registers each
@@ -601,7 +623,7 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
     session.fanOutCancel();
     // Cap the wait: the query result is already determined, so we collect stats on a best-effort basis only.
     // Using the full remaining timeout here would regress error-path latency to the query deadline.
-    long statsWaitMs = Math.min(_statsDrainMs, Math.max(0, deadlineMs - System.currentTimeMillis()));
+    long statsWaitMs = statsWaitMs(deadlineMs - System.currentTimeMillis(), _statsDrainMs, false);
     try {
       session.awaitCompletion(statsWaitMs, TimeUnit.MILLISECONDS);
     } catch (InterruptedException ie) {

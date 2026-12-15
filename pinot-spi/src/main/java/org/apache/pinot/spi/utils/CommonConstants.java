@@ -395,6 +395,30 @@ public class CommonConstants {
         "pinot.broker.query.log.sqlRedaction";
     public static final String DEFAULT_BROKER_QUERY_LOG_SQL_REDACTION = "none";
     public static final String CONFIG_OF_BROKER_QUERY_ENABLE_NULL_HANDLING = "pinot.broker.query.enable.null.handling";
+    /// Default of the query option [Request.QueryOptionKey#ORDER_BY_GROUP_KEYS_REWRITE_MODE] for the queries that do
+    /// not set it: one of [OrderByGroupKeysRewriteMode], case-insensitive. Unset, [OrderByGroupKeysRewriteMode#AUTO].
+    public static final String CONFIG_OF_BROKER_QUERY_ORDER_BY_GROUP_KEYS_REWRITE_MODE =
+        "pinot.broker.query.order.by.group.keys.rewrite.mode";
+    public static final OrderByGroupKeysRewriteMode DEFAULT_BROKER_QUERY_ORDER_BY_GROUP_KEYS_REWRITE_MODE =
+        OrderByGroupKeysRewriteMode.AUTO;
+
+    /// Which GROUP BY queries the single-stage broker orders on all their group-by expressions before it sends them to
+    /// the servers (`OrderByGroupKeysRewriter`), so that every server and the broker keep the same groups. The broker
+    /// appends each group-by expression the query does not order on, ascending and in the GROUP BY order, after the
+    /// query's own ORDER BY terms. A GROUPING SETS, ROLLUP or CUBE query is never rewritten.
+    public enum OrderByGroupKeysRewriteMode {
+      /// Every GROUP BY query, including one without ORDER BY, with HAVING, ordered on an aggregate, or with a LIMIT at
+      /// or above `sortAggregateLimitThreshold`. Only the ordering is forced: the servers pick the combine, and
+      /// whether they may keep only `LIMIT` groups, from the rewritten query as from any other.
+      ON,
+      /// No query: the servers get every query as written.
+      OFF,
+      /// A query the servers then merge in the sorted combine: without HAVING, with an ORDER BY on group-by expressions
+      /// alone or none, and with a `LIMIT` below `sortAggregateLimitThreshold`. `GROUP BY a, b ORDER BY a` qualifies,
+      /// ordered on `a, b`. Other queries go as written.
+      AUTO
+    }
+
     /// How query option keys supplied through SQL `SET` / `OPTION(...)` on DQL queries are validated.
     /// Cluster config key: `pinot.broker.query.option.validationMode`, applied live and not read from the broker
     /// instance config. One of `QueryOptionsUtils.SqlQueryOptionValidationMode`: `NONE` (default, unknown keys are
@@ -981,6 +1005,12 @@ public class CommonConstants {
         /// This will help in getting accurate and correct result for queries
         /// with group by and limit but  without order by
         public static final String ACCURATE_GROUP_BY_WITHOUT_ORDER_BY = "accurateGroupByWithoutOrderBy";
+
+        /// Which GROUP BY queries the single-stage broker orders on all their group-by expressions before it sends
+        /// them to the servers: one of [Broker.OrderByGroupKeysRewriteMode], case-insensitive. Defaults to the broker
+        /// config [Broker#CONFIG_OF_BROKER_QUERY_ORDER_BY_GROUP_KEYS_REWRITE_MODE], and to
+        /// [Broker.OrderByGroupKeysRewriteMode#AUTO] when that is unset.
+        public static final String ORDER_BY_GROUP_KEYS_REWRITE_MODE = "orderByGroupKeysRewriteMode";
 
         /// For GROUP BY GROUPING SETS / ROLLUP / CUBE: when enabled (OPT-IN, default off), each segment
         /// aggregates only the base grouping (the union of all grouping-set columns) using the regular group-by
@@ -1617,6 +1647,13 @@ public class CommonConstants {
       public static final String DEFAULT_COMPRESSION = "ZSTD";
       public static final String ENCODING = "encoding";
       public static final String DEFAULT_ENCODING = "JSON";
+      /// Request metadata that restricts the query to a supported materialized-view source.
+      public static final String MATERIALIZED_VIEW_REFRESH = "materializedViewRefresh";
+      /// Request metadata identifying the destination for refresh diagnostics.
+      public static final String MATERIALIZED_VIEW_NAME = "materializedViewName";
+      /// Response metadata confirming that refresh source restrictions were validated.
+      public static final String MATERIALIZED_VIEW_REFRESH_POLICY_VERSION = "materializedViewRefreshPolicyVersion";
+      public static final String MATERIALIZED_VIEW_REFRESH_POLICY_VERSION_1 = "1";
     }
 
     public static final String PREFIX_OF_CONFIG_OF_PINOT_FS_FACTORY = "pinot.broker.storage.factory";
@@ -1985,7 +2022,9 @@ public class CommonConstants {
     // The only current case where we have seen this is low volume streams using read_committed
     // because of transactional publishes where the last message in the stream is an
     // un-consumable kafka control message, and it is impossible to tell if the consumer is stuck
-    // or some offsets will never be consumable.
+    // or some offsets will never be consumable. The offset catch-up checks now compare the consumer's
+    // stream position, which moves past such control records once the consumer polls past them, so
+    // that case no longer depends on this timeout.
     //
     // When in doubt, do not enable this configuration as it can cause a lagged server to start
     // serving queries.

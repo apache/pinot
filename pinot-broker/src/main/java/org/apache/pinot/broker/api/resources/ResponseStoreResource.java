@@ -28,6 +28,7 @@ import io.swagger.annotations.Authorization;
 import io.swagger.annotations.SecurityDefinition;
 import io.swagger.annotations.SwaggerDefinition;
 import java.util.Collection;
+import java.util.Set;
 import javax.inject.Inject;
 import javax.ws.rs.DELETE;
 import javax.ws.rs.GET;
@@ -43,6 +44,7 @@ import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.MediaType;
 import javax.ws.rs.core.Response;
 import org.apache.pinot.broker.api.AccessControl;
+import org.apache.pinot.broker.api.HttpRequesterIdentity;
 import org.apache.pinot.broker.broker.AccessControlFactory;
 import org.apache.pinot.common.cursors.AbstractResponseStore;
 import org.apache.pinot.common.metrics.BrokerMeter;
@@ -110,10 +112,9 @@ public class ResponseStoreResource {
   @ManualAuthorization
   public BrokerResponse getSqlQueryMetadata(
       @ApiParam(value = "Request ID of the query", required = true) @PathParam("requestId") String requestId,
-      @Context org.glassfish.grizzly.http.server.Request requestContext) {
+      @Context org.glassfish.grizzly.http.server.Request requestContext, @Context HttpHeaders headers) {
     try {
-      checkRequestExistsAndAuthorized(requestId, requestContext);
-      return _responseStore.readResponse(requestId);
+      return getAuthorizedResponse(requestId, requestContext, headers);
     } catch (WebApplicationException wae) {
       throw wae;
     } catch (Exception e) {
@@ -141,7 +142,7 @@ public class ResponseStoreResource {
       @Context HttpHeaders headers,
       @Suspended AsyncResponse asyncResponse) {
     try {
-      checkRequestExistsAndAuthorized(requestId, requestContext);
+      getAuthorizedResponse(requestId, requestContext, headers);
       if (numRows == null) {
         numRows = _brokerConf.getProperty(CommonConstants.CursorConfigs.CURSOR_FETCH_ROWS,
             CommonConstants.CursorConfigs.DEFAULT_CURSOR_FETCH_ROWS);
@@ -204,21 +205,36 @@ public class ResponseStoreResource {
     }
   }
 
-  private void checkRequestExistsAndAuthorized(String requestId, Request requestContext)
+  private CursorResponse getAuthorizedResponse(String requestId, Request requestContext, HttpHeaders headers)
       throws Exception {
-    if (_responseStore.exists(requestId)) {
-      CursorResponse response = _responseStore.readResponse(requestId);
-      AccessControl accessControl = _accessControlFactory.create();
-      TableAuthorizationResult result = accessControl.authorize(
-          PinotClientRequest.makeHttpIdentity(requestContext),
-          response.getTablesQueried());
-      if (!result.hasAccess()) {
-        throw new WebApplicationException(
-            Response.status(Response.Status.FORBIDDEN).entity(result.getFailureMessage()).build());
-      }
-    } else {
+    if (!_responseStore.exists(requestId)) {
       throw new WebApplicationException(Response.status(Response.Status.NOT_FOUND)
           .entity(String.format("Query results for %s not found.", requestId)).build());
     }
+    CursorResponse response = _responseStore.readResponse(requestId);
+    AccessControl accessControl = _accessControlFactory.create();
+    HttpRequesterIdentity requester = PinotClientRequest.makeHttpIdentity(requestContext);
+    TableAuthorizationResult result = accessControl.authorize(requester, response.getTablesQueried());
+    if (!result.hasAccess()) {
+      throw new WebApplicationException(
+          Response.status(Response.Status.FORBIDDEN).entity(result.getFailureMessage()).build());
+    }
+    Set<String> lookupTables = response.getAuthorizedLookupTables();
+    if (lookupTables == null) {
+      throw new WebApplicationException("Cursor permission scope is unavailable. Run the query again.",
+          Response.Status.FORBIDDEN);
+    }
+    if (!lookupTables.isEmpty()) {
+      boolean rowFiltersEnabled = _brokerConf.getProperty(
+          CommonConstants.Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH,
+          CommonConstants.Broker.DEFAULT_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH);
+      if (!accessControl.authorizeLookupTables(requester, lookupTables).hasAccess()
+          || lookupTables.stream().anyMatch(table ->
+              !accessControl.hasAccess(headers, TargetType.TABLE, table, Actions.Table.QUERY)
+                  || (rowFiltersEnabled && accessControl.hasLookupTableRowFilters(requester, table)))) {
+        throw new WebApplicationException("Permission denied.", Response.Status.FORBIDDEN);
+      }
+    }
+    return response;
   }
 }

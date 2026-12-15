@@ -66,6 +66,7 @@ import org.slf4j.LoggerFactory;
 ///
 /// - Use [InvertedIndexHandler] to create inverted indices
 /// - Use [DefaultColumnHandler] to update auto-generated default columns
+/// - Use [MultiValueEntryCountRepair] to correct the stale value count of raw multi-value columns
 /// - Use [ColumnMinMaxValueGenerator] to add min/max value to column metadata
 public class SegmentPreProcessor implements AutoCloseable {
   private static final Logger LOGGER = LoggerFactory.getLogger(SegmentPreProcessor.class);
@@ -169,6 +170,9 @@ public class SegmentPreProcessor implements AutoCloseable {
               segmentWriter, _segmentDirectory);
       defaultColumnHandler.updateDefaultColumns();
       _segmentDirectory.reloadMetadata();
+
+      // Correct the stale value count of raw multi-value columns before any handler sizes an index from it
+      MultiValueEntryCountRepair.repair(_segmentDirectory, segmentWriter);
 
       // Resolve per-key index configs for OPEN_STRUCT child columns so index handlers don't strip
       // inverted/range indexes that the OpenStructColumnSplitter wrote during segment creation.
@@ -290,6 +294,14 @@ public class SegmentPreProcessor implements AutoCloseable {
           DefaultColumnHandlerFactory.getDefaultColumnHandler(null, segmentMetadata, _indexLoadingConfig, null);
       if (defaultColumnHandler.needUpdateDefaultColumns()) {
         LOGGER.info("Found default columns need updates in segment: {}", segmentName);
+        return true;
+      }
+      // Check if there is need to correct the value count of raw multi-value columns
+      List<String> columnsWithStaleEntryCount = MultiValueEntryCountRepair.getColumnsToRepair(segmentMetadata,
+          segmentReader);
+      if (!columnsWithStaleEntryCount.isEmpty()) {
+        LOGGER.info("Found stale total number of entries for columns: {} in segment: {}", columnsWithStaleEntryCount,
+            segmentName);
         return true;
       }
       // Check if there is need to update single-column indices, like inverted index, json index etc. The

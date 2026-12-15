@@ -73,6 +73,16 @@ public class BasicAuthAccessControlFactoryTest {
   }
 
   @Test(dataProvider = "accessControls")
+  public void testMaterializedViewWriters(AccessControl accessControl) {
+    String view = ALLOWED_TABLE + "_OFFLINE";
+    assertTrue(accessControl.canWriteMaterializedView(headers(SCOPED_ADMIN_USER, SCOPED_ADMIN_PASSWORD), view));
+    assertFalse(accessControl.canWriteMaterializedView(headers(SCOPED_ADMIN_USER, "wrongPassword"), view));
+    assertFalse(accessControl.canWriteMaterializedView(headers(FULL_USER, FULL_PASSWORD), view));
+    assertFalse(accessControl.canWriteMaterializedView(headers(), view));
+    assertTrue(new AllowAllAccessFactory().create().canWriteMaterializedView(headers(), view));
+  }
+
+  @Test(dataProvider = "accessControls")
   public void testClusterPermissions(AccessControl accessControl) {
     // A principal confined to a subset of tables holds no cluster-wide access, whichever permissions it was granted.
     for (Map.Entry<String, String> tableScopedUser : Map.of(RESTRICTED_USER, RESTRICTED_PASSWORD, SCOPED_ADMIN_USER,
@@ -257,6 +267,7 @@ public class BasicAuthAccessControlFactoryTest {
 
   private static AccessControl createStaticAccessControl() {
     Map<String, Object> properties = Map.ofEntries(
+        Map.entry(BaseBasicAuthAccessControl.MATERIALIZED_VIEW_WRITER_PRINCIPALS, SCOPED_ADMIN_USER + ", *"),
         Map.entry("controller.admin.access.control.principals",
             "restricted,full,wildcard,scopedAdmin,excluded,clusterReader"),
         Map.entry("controller.admin.access.control.principals.restricted.password", RESTRICTED_PASSWORD),
@@ -313,7 +324,10 @@ public class BasicAuthAccessControlFactoryTest {
     Mockito.when(resourceManager.getPropertyStore()).thenReturn(propertyStore);
 
     ZkBasicAuthAccessControlFactory factory = new ZkBasicAuthAccessControlFactory();
-    factory.init(new ControllerConf(), resourceManager);
+    ControllerConf configuration = new ControllerConf();
+    configuration.setProperty(BaseBasicAuthAccessControl.MATERIALIZED_VIEW_WRITER_PRINCIPALS,
+        SCOPED_ADMIN_USER + ", *");
+    factory.init(configuration, resourceManager);
     return factory.create();
   }
 

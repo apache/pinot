@@ -19,7 +19,9 @@
 package org.apache.pinot.common.response.broker;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.util.Set;
 import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.testng.annotations.Test;
@@ -31,6 +33,20 @@ import static org.testng.Assert.assertTrue;
 
 
 public class BrokerResponseNativeTest {
+  @Test
+  public void testCursorCopyPreservesInternalLookupScope()
+      throws IOException {
+    CursorResponseNative cursor = new CursorResponseNative();
+    assertNull(new CursorResponseNative(cursor).getAuthorizedLookupTables());
+    cursor.setAuthorizedLookupTables(Set.of());
+    assertEquals(new CursorResponseNative(cursor).getAuthorizedLookupTables(), Set.of());
+    cursor.setAuthorizedLookupTables(Set.of("inventory_OFFLINE"));
+    assertEquals(new CursorResponseNative(cursor).getAuthorizedLookupTables(), Set.of("inventory_OFFLINE"));
+    ByteArrayOutputStream output = new ByteArrayOutputStream();
+    cursor.toOutputStream(output);
+    assertFalse(JsonUtils.bytesToJsonNode(output.toByteArray()).has("authorizedLookupTables"));
+  }
+
   @Test
   public void testEmptyResponse()
       throws IOException {

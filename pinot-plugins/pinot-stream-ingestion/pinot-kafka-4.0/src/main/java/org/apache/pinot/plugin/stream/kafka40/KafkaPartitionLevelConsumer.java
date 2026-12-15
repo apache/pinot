@@ -156,13 +156,15 @@ public class KafkaPartitionLevelConsumer extends KafkaPartitionLevelConnectionHa
       // advanced past offsets it never delivers: transaction control records (commit/abort
       // markers) under either isolation level, and records filtered out as aborted under
       // read_committed. Snap _nextReadOffset to the consumer's actual position and report it as
-      // the next batch's offset. RealtimeSegmentDataManager only uses it for consumption lag
-      // and calls us again with the same startOffset, which the seek-check above does not undo.
-      // The move is not validated (it may also be an out-of-range reset), which is fine because
-      // no caller resumes from it: the next poll that returns records checks its first offset
-      // against the caller's startOffset below. The call is bounded by the same timeout as
-      // poll() so a sick broker can't stall this loop unbounded; after a poll it is normally
-      // answered locally.
+      // the next batch's offset. RealtimeSegmentDataManager uses it for consumption lag and
+      // startup catch-up checks, never as a fetch or commit offset, and calls us again with the
+      // same startOffset, which the seek-check above does not undo. The move is not validated
+      // (it may also be an out-of-range reset), which is fine because no caller resumes from it:
+      // the next poll that returns records checks its first offset against the caller's
+      // startOffset below. An out-of-range reset is still a truthful read position because the
+      // repeated-startOffset rule above keeps the client there. The call is bounded by the same
+      // timeout as poll() so a sick broker can't stall this loop unbounded; after a poll it is
+      // normally answered locally.
       long currentPosition;
       try {
         currentPosition = _consumer.position(_topicPartition, Duration.ofMillis(timeoutMs));
