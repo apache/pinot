@@ -85,8 +85,9 @@ public interface PartitionUpsertMetadataManager extends Closeable {
   /// Returns the merged record when partial-upsert is enabled.
   GenericRow updateRecord(GenericRow record, RecordInfo recordInfo);
 
-  /// Takes snapshot for all the tracked immutable segments when snapshot is enabled. This method should be invoked
-  /// before a new consuming segment starts consuming.
+  /// Takes snapshot for all the tracked immutable segments when snapshot is enabled. For a REALTIME table, this method
+  /// should be invoked before a new consuming segment starts consuming. For an OFFLINE table, it is invoked after a
+  /// segment is added or replaced, once all the segments of the partition are loaded.
   void takeSnapshot();
 
   /// Takes a snapshot with the triggering consumer's startup context. Older implementations may ignore the context.

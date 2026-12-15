@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.core.data.manager.offline;
 
+import com.google.common.cache.CacheBuilder;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
@@ -31,6 +32,7 @@ import org.apache.helix.store.zk.ZkHelixPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.pinot.common.metadata.segment.SegmentPartitionMetadata;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
+import org.apache.pinot.core.data.manager.DuoSegmentDataManager;
 import org.apache.pinot.segment.local.upsert.PartitionUpsertMetadataManager;
 import org.apache.pinot.segment.local.upsert.UpsertContext;
 import org.apache.pinot.segment.spi.ImmutableSegment;
@@ -159,6 +161,32 @@ public class OfflineTableDataManagerTest {
     verify(partition0, times(1)).takeSnapshot();
   }
 
+  /// A registered segment counts as loaded only once its upsert metadata is initialized. Until then its add is still
+  /// running or failed, or it is being replaced, and the snapshot or the removal could see its keys half added.
+  @Test
+  public void testWaitsForSegmentBeingAdded() {
+    PartitionUpsertMetadataManager partitionManager = mockPartitionManager(30);
+    OfflineTableDataManager tableDataManager = new TestOfflineTableDataManager(() -> true);
+    _idealState.setPartitionState("adding", SERVER, "ONLINE");
+    _segmentPartitions.put("adding", 0);
+    ImmutableSegmentDataManager adding = new ImmutableSegmentDataManager(mock(ImmutableSegment.class));
+    tableDataManager.registerSegment("adding", adding);
+    tableDataManager.onUpsertSegmentAdded(0, partitionManager);
+    verify(partitionManager, never()).takeSnapshot();
+
+    // A replacement in progress, under the SYNC and SNAPSHOT consistency modes
+    ImmutableSegmentDataManager replacement = new ImmutableSegmentDataManager(mock(ImmutableSegment.class));
+    replacement.markPartitionMetadataInitialized();
+    tableDataManager.registerSegment("adding", new DuoSegmentDataManager(replacement, adding));
+    tableDataManager.onUpsertSegmentAdded(0, partitionManager);
+    verify(partitionManager, never()).takeSnapshot();
+
+    tableDataManager.registerSegment("adding", replacement);
+    tableDataManager.onUpsertSegmentAdded(0, partitionManager);
+    verify(partitionManager).takeSnapshot();
+    verify(partitionManager).removeExpiredPrimaryKeys();
+  }
+
   /// A failure doesn't fail the segment add.
   @Test
   public void testFailureDoesNotFailSegmentAdd() {
@@ -248,6 +276,7 @@ public class OfflineTableDataManagerTest {
       _tableNameWithType = TABLE_NAME_WITH_TYPE;
       _logger = LoggerFactory.getLogger(OfflineTableDataManagerTest.class);
       _helixManager = mockHelixManager();
+      _recentlyDeletedSegments = CacheBuilder.newBuilder().build();
       ImmutableSegmentDataManager loaded = new ImmutableSegmentDataManager(mock(ImmutableSegment.class));
       loaded.markPartitionMetadataInitialized();
       _segmentDataManagerMap.put("loaded", loaded);
