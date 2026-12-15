@@ -24,7 +24,9 @@ import java.io.File;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -429,7 +431,7 @@ public class SegmentGenerationJobUtilsTest {
       throws Exception {
     File sourceDir = new File(_tempDir, "src");
     File destDir = new File(_tempDir, "dest");
-    writeRegeneratedPartition(sourceDir, destDir);
+    writeRegeneratedPartitions(sourceDir, destDir);
     List<String> movedSources = new CopyOnWriteArrayList<>();
     PinotFS fs = new LocalPinotFS() {
       @Override
@@ -451,9 +453,48 @@ public class SegmentGenerationJobUtilsTest {
     SegmentGenerationJobUtils.moveFiles(fs, sourceDir.toURI(), destDir.toURI(), true, 2);
 
     // Every file is its own move, so the old archive is left next to the new one.
-    assertEquals(movedSources, List.of("day/seg.tar.zst"));
-    assertEquals(Set.of(new File(destDir, "day").list()),
-        Set.of("seg.tar.gz", "seg.metadata.tar.gz", "seg.tar.zst"));
+    assertEquals(movedSources.size(), 2);
+    assertEquals(Set.copyOf(movedSources), Set.of("day-1/seg.tar.zst", "day-2/seg.tar.zst"));
+    for (String partition : List.of("day-1", "day-2")) {
+      assertEquals(Set.of(new File(destDir, partition).list()),
+          Set.of("seg.tar.gz", "seg.metadata.tar.gz", "seg.tar.zst"));
+    }
+  }
+
+  @Test
+  public void testMoveFilesHandlesUnorderedListingWithDuplicates()
+      throws Exception {
+    File sourceDir = new File(_tempDir, "src");
+    File destDir = new File(_tempDir, "dest");
+    writeRegeneratedPartitions(sourceDir, destDir);
+    List<String> movedSources = new CopyOnWriteArrayList<>();
+    PinotFS fs = new LocalPinotFS() {
+      @Override
+      public String[] listFiles(URI fileUri, boolean recursive)
+          throws IOException {
+        // Children before their directory, and every entry twice.
+        List<String> listing = new ArrayList<>(Arrays.asList(super.listFiles(fileUri, recursive)));
+        Collections.reverse(listing);
+        listing.addAll(List.copyOf(listing));
+        return listing.toArray(new String[0]);
+      }
+
+      @Override
+      public boolean move(URI srcUri, URI dstUri, boolean overwrite)
+          throws IOException {
+        movedSources.add(sourceDir.toURI().relativize(srcUri).getPath());
+        return super.move(srcUri, dstUri, overwrite);
+      }
+    };
+
+    SegmentGenerationJobUtils.moveFiles(fs, sourceDir.toURI(), destDir.toURI(), true, 2);
+
+    // Each partition directory is moved once, as a whole.
+    assertEquals(movedSources.size(), 2);
+    assertEquals(Set.copyOf(movedSources), Set.of("day-1", "day-2"));
+    for (String partition : List.of("day-1", "day-2")) {
+      assertEquals(Set.of(new File(destDir, partition).list()), Set.of("seg.tar.zst"));
+    }
   }
 
   @Test
@@ -637,16 +678,28 @@ public class SegmentGenerationJobUtilsTest {
       throws Exception {
     File sourceDir = new File(_tempDir, "src");
     File destDir = new File(_tempDir, "dest");
-    writeRegeneratedPartition(sourceDir, destDir);
-    LocalPinotFS fs = new LocalPinotFS();
+    writeRegeneratedPartitions(sourceDir, destDir);
+    Set<Thread> movingThreads = ConcurrentHashMap.newKeySet();
+    LocalPinotFS fs = new LocalPinotFS() {
+      @Override
+      public boolean move(URI srcUri, URI dstUri, boolean overwrite)
+          throws IOException {
+        movingThreads.add(Thread.currentThread());
+        return super.move(srcUri, dstUri, overwrite);
+      }
+    };
 
     SegmentGenerationJobUtils.moveFiles(fs, sourceDir.toURI(), destDir.toURI(), true, parallelism);
 
-    assertEquals(Set.of(new File(destDir, "day").list()), Set.of("seg.tar.zst"));
-    assertEquals(readFile(new File(destDir, "day/seg.tar.zst")), "new");
+    // Each partition directory is one move, so with more than one worker they run on worker threads.
+    assertEquals(movingThreads.contains(Thread.currentThread()), parallelism == 1);
+    for (String partition : List.of("day-1", "day-2")) {
+      assertEquals(Set.of(new File(destDir, partition).list()), Set.of("seg.tar.zst"));
+      assertEquals(readFile(new File(destDir, partition + "/seg.tar.zst")), "new");
+      assertFalse(new File(sourceDir, partition).exists());
+    }
     assertEquals(readFile(new File(destDir, "other.tar.gz")), "other");
-    assertFalse(new File(sourceDir, "day").exists());
-    // The push job lists the regular files under the output directory, and must find one archive for the partition.
+    // The push job lists the regular files under the output directory, and must find one archive per partition.
     String[] outputFiles = Arrays.stream(fs.listFiles(destDir.toURI(), true)).filter(path -> new File(path).isFile())
         .toArray(String[]::new);
     Set<String> pushedFiles = new HashSet<>();
@@ -654,16 +707,18 @@ public class SegmentGenerationJobUtilsTest {
         outputFiles).values()) {
       pushedFiles.add(destDir.toURI().relativize(new File(pushedPath).toURI()).getPath());
     }
-    assertEquals(pushedFiles, Set.of("day/seg.tar.zst", "other.tar.gz"));
+    assertEquals(pushedFiles, Set.of("day-1/seg.tar.zst", "day-2/seg.tar.zst", "other.tar.gz"));
   }
 
-  /// An earlier run wrote gzip archives to `destDir`, and this run regenerated the `day` partition with zstd.
-  private static void writeRegeneratedPartition(File sourceDir, File destDir)
+  /// An earlier run wrote gzip archives to `destDir`, and this run regenerated two partitions with zstd.
+  private static void writeRegeneratedPartitions(File sourceDir, File destDir)
       throws IOException {
-    writeFile(new File(destDir, "day/seg.tar.gz"), "old");
-    writeFile(new File(destDir, "day/seg.metadata.tar.gz"), "old");
+    for (String partition : List.of("day-1", "day-2")) {
+      writeFile(new File(destDir, partition + "/seg.tar.gz"), "old");
+      writeFile(new File(destDir, partition + "/seg.metadata.tar.gz"), "old");
+      writeFile(new File(sourceDir, partition + "/seg.tar.zst"), "new");
+    }
     writeFile(new File(destDir, "other.tar.gz"), "other");
-    writeFile(new File(sourceDir, "day/seg.tar.zst"), "new");
   }
 
   private static void writeFile(File file, String content)

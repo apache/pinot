@@ -337,8 +337,8 @@ public class SegmentGenerationJobUtils implements Serializable {
   }
 
   /// Lists the entries to move, sorted by path, which puts every directory before the entries under it whatever order
-  /// the filesystem lists them in. An entry under one that is already being moved is left out, because moving the outer
-  /// entry takes it along.
+  /// the filesystem lists them in. An entry that is already being moved, or that is under one, is left out, because
+  /// moving the outer entry takes it along.
   private static List<MoveUnit> listMoveUnits(PinotFS fs, URI sourceDir, URI destDir, boolean overwrite)
       throws IOException, URISyntaxException {
     List<URI> sourceUris = new ArrayList<>();
@@ -350,7 +350,7 @@ public class SegmentGenerationJobUtils implements Serializable {
     Set<String> movedPaths = new HashSet<>();
     for (URI sourceUri : sourceUris) {
       String sourcePath = getNormalizedPath(sourceUri);
-      if (isUnderMovedPath(sourcePath, movedPaths)) {
+      if (isAlreadyMoved(sourcePath, movedPaths)) {
         continue;
       }
       String sourceName = SegmentGenerationUtils.getFileName(sourceUri);
@@ -371,7 +371,10 @@ public class SegmentGenerationJobUtils implements Serializable {
     return path.length() > 1 && path.endsWith("/") ? path.substring(0, path.length() - 1) : path;
   }
 
-  private static boolean isUnderMovedPath(String path, Set<String> movedPaths) {
+  private static boolean isAlreadyMoved(String path, Set<String> movedPaths) {
+    if (movedPaths.contains(path)) {
+      return true;
+    }
     for (int slash = path.lastIndexOf('/'); slash > 0; slash = path.lastIndexOf('/', slash - 1)) {
       if (movedPaths.contains(path.substring(0, slash))) {
         return true;
