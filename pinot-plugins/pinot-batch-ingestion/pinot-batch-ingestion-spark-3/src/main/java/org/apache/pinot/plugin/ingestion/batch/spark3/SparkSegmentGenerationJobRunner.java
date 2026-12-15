@@ -332,7 +332,8 @@ public class SparkSegmentGenerationJobRunner implements IngestionJobRunner, Seri
             _spec.getExecutionFrameworkSpec().getExtraConfigs());
         LOGGER.info("Trying to move segment tars from staging directory: [{}] to output directory [{}] "
                 + "with parallelism {}", stagingDirURI, outputDirURI, stagingCopyParallelism);
-        SegmentGenerationJobUtils.moveFiles(outputDirFS, stagingDirURI, outputDirURI, true, stagingCopyParallelism);
+        SegmentGenerationJobUtils.moveFiles(outputDirFS, stagingDirURI, outputDirURI, _spec.isOverwriteOutput(),
+            stagingCopyParallelism);
       }
     } finally {
       if (stagingDirURI != null) {

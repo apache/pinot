@@ -23,10 +23,13 @@ import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 import org.apache.commons.io.FileUtils;
+import org.apache.pinot.plugin.ingestion.batch.common.SegmentGenerationJobUtils;
 import org.apache.pinot.plugin.inputformat.csv.CSVRecordReader;
 import org.apache.pinot.plugin.inputformat.csv.CSVRecordReaderConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
@@ -206,6 +209,39 @@ public class SparkSegmentGenerationJobRunnerTest {
     Assert.assertTrue(newSegmentFile.length() > 0);
 
     // FUTURE - validate contents of file?
+  }
+
+  @Test
+  public void testStagingMoveHonorsOverwriteOutput()
+      throws Exception {
+    File testDir = Files.createTempDirectory("testStagingMoveHonorsOverwriteOutput-").toFile();
+    SegmentGenerationJobSpec jobSpec = setupAppendTableSpec(testDir);
+    FileUtils.writeLines(new File(testDir, "input/input2.csv"),
+        Lists.newArrayList("col1,col2", "value3,3", "value4,4"));
+    File stagingDir = new File(testDir, "staging");
+    jobSpec.getExecutionFrameworkSpec().setExtraConfigs(new HashMap<>(
+        Map.of(SegmentGenerationJobUtils.STAGING_DIR, stagingDir.toURI().toString(),
+            SegmentGenerationJobUtils.STAGING_COPY_PARALLELISM, "2")));
+
+    new SparkSegmentGenerationJobRunner(jobSpec).run();
+
+    File outputDir = new File(testDir, "output");
+    File existingSegmentFile = new File(outputDir, "myTable_OFFLINE_0.tar.gz");
+    File newSegmentFile = new File(outputDir, "myTable_OFFLINE_1.tar.gz");
+    File unrelatedSegmentFile = new File(outputDir, "myTable_OFFLINE_100.tar.gz");
+    // overwriteOutput=false has to hold for the final staging move too, not only for the executors' writes.
+    Assert.assertEquals(existingSegmentFile.length(), 0);
+    Assert.assertTrue(newSegmentFile.length() > 0);
+    Assert.assertEquals(unrelatedSegmentFile.length(), 0);
+    Assert.assertFalse(stagingDir.exists());
+
+    jobSpec.setOverwriteOutput(true);
+    new SparkSegmentGenerationJobRunner(jobSpec).run();
+
+    Assert.assertTrue(existingSegmentFile.length() > 0);
+    Assert.assertTrue(newSegmentFile.length() > 0);
+    Assert.assertEquals(unrelatedSegmentFile.length(), 0);
+    Assert.assertFalse(stagingDir.exists());
   }
 
   @Test
