@@ -64,7 +64,7 @@ import org.apache.pinot.minion.executor.MinionTaskZkMetadataManager;
 import org.apache.pinot.plugin.minion.tasks.BaseTaskExecutor;
 import org.apache.pinot.plugin.minion.tasks.SegmentConversionResult;
 import org.apache.pinot.plugin.minion.tasks.SegmentConversionUtils;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.spi.auth.AuthProvider;
@@ -742,8 +742,8 @@ public class MaterializedViewTaskExecutor extends BaseTaskExecutor {
     eventObserver.notifyProgress(pinotTaskConfig,
         String.format("Building segment %d: %s (%d rows)", segIdx, segmentName, chunk.size()));
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(segmentGeneratorConfig, new GenericRowRecordReader(chunk));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig,
+        new GenericRowRecordReader(chunk));
     driver.build();
 
     File segmentDir = new File(segmentOutputDir, segmentName);

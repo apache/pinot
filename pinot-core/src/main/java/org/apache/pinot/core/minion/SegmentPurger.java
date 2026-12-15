@@ -26,7 +26,7 @@ import java.util.Set;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
 import org.apache.commons.lang3.StringUtils;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.PinotSegmentRecordReader;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorCustomConfigs;
@@ -141,9 +141,8 @@ public class SegmentPurger {
         }
       }
 
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
       purgeRecordReader.rewind();
-      driver.init(_segmentGeneratorConfig, purgeRecordReader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(_segmentGeneratorConfig, purgeRecordReader);
       driver.build();
     }
 

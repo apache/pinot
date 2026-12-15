@@ -26,7 +26,7 @@ import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.segment.creator.SegmentTestUtils;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.converter.SegmentV1V2ToV3FormatConverter;
 import org.apache.pinot.segment.local.segment.index.text.TextIndexConfigBuilder;
 import org.apache.pinot.segment.local.segment.store.SegmentLocalFSDirectory;
@@ -129,8 +129,7 @@ public class LoaderTest {
     SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
     config.setInputFilePath(_avroFile.getAbsolutePath());
     config.setOutDir(INDEX_DIR.getAbsolutePath());
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config);
     driver.build();
 
     _indexDir = new File(INDEX_DIR, driver.getSegmentName());
@@ -309,8 +308,7 @@ public class LoaderTest {
     SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
     config.setInputFilePath(_avroFile.getAbsolutePath());
     config.setOutDir(INDEX_DIR.getAbsolutePath());
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config);
     driver.build();
 
     _indexDir = new File(INDEX_DIR, driver.getSegmentName());
@@ -458,8 +456,7 @@ public class LoaderTest {
     SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
     config.setInputFilePath(_avroFile.getAbsolutePath());
     config.setOutDir(INDEX_DIR.getAbsolutePath());
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config);
     driver.build();
 
     _indexDir = new File(INDEX_DIR, driver.getSegmentName());
@@ -615,8 +612,7 @@ public class LoaderTest {
     SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
     config.setInputFilePath(_avroFile.getAbsolutePath());
     config.setOutDir(INDEX_DIR.getAbsolutePath());
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config);
     driver.build();
 
     _indexDir = new File(INDEX_DIR, driver.getSegmentName());
@@ -809,8 +805,7 @@ public class LoaderTest {
     SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
     config.setInputFilePath(_vectorAvroFile.getAbsolutePath());
     config.setOutDir(INDEX_DIR.getAbsolutePath());
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config);
     driver.build();
 
     _indexDir = new File(INDEX_DIR, driver.getSegmentName());

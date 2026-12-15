@@ -141,6 +141,7 @@ import org.apache.pinot.spi.trace.QueryFingerprint;
 import org.apache.pinot.spi.trace.RequestContext;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.CommonConstants.Broker;
+import org.apache.pinot.spi.utils.CommonConstants.Broker.OrderByGroupKeysRewriteMode;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 import org.apache.pinot.spi.utils.DataSizeUtils;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
@@ -149,6 +150,7 @@ import org.apache.pinot.sql.parsers.CalciteSqlCompiler;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
 import org.apache.pinot.sql.parsers.SqlNodeAndOptions;
 import org.apache.pinot.sql.parsers.rewriter.ExprMinMaxRewriter;
+import org.apache.pinot.sql.parsers.rewriter.OrderByGroupKeysRewriter;
 import org.apache.pinot.sql.parsers.rewriter.RlsFiltersRewriter;
 import org.apache.pinot.sql.parsers.rewriter.RlsUtils;
 import org.slf4j.Logger;
@@ -174,6 +176,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       Set.of(CommonConstants.RewriterConstants.CHILD_AGGREGATION_NAME_PREFIX + EXPR_MIN,
           CommonConstants.RewriterConstants.CHILD_AGGREGATION_NAME_PREFIX + EXPR_MAX);
   private static final int MAX_UNAVAILABLE_SEGMENTS_TO_PRINT_IN_QUERY_EXCEPTION = 10;
+  private static final OrderByGroupKeysRewriter ORDER_BY_GROUP_KEYS_REWRITER = new OrderByGroupKeysRewriter();
 
   protected final QueryOptimizer _queryOptimizer = new QueryOptimizer();
   @Nullable
@@ -182,6 +185,8 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
   protected final int _defaultHllLog2m;
   protected final boolean _enableQueryLimitOverride;
   protected final boolean _enableDistinctCountBitmapOverride;
+  /// The mode of a query that does not set [QueryOptionKey#ORDER_BY_GROUP_KEYS_REWRITE_MODE].
+  protected final OrderByGroupKeysRewriteMode _orderByGroupKeysRewriteMode;
   protected final int _queryResponseLimit;
   // maps broker-generated query id with the servers that are running the query
   protected final Map<Long, QueryServers> _serversById;
@@ -222,6 +227,10 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     _enableQueryLimitOverride = _config.getProperty(Broker.CONFIG_OF_ENABLE_QUERY_LIMIT_OVERRIDE, false);
     _enableDistinctCountBitmapOverride =
         _config.getProperty(CommonConstants.Helix.ENABLE_DISTINCT_COUNT_BITMAP_OVERRIDE_KEY, false);
+    _orderByGroupKeysRewriteMode = QueryOptionsUtils.parseOrderByGroupKeysRewriteMode(
+        Broker.CONFIG_OF_BROKER_QUERY_ORDER_BY_GROUP_KEYS_REWRITE_MODE,
+        _config.getProperty(Broker.CONFIG_OF_BROKER_QUERY_ORDER_BY_GROUP_KEYS_REWRITE_MODE,
+            Broker.DEFAULT_BROKER_QUERY_ORDER_BY_GROUP_KEYS_REWRITE_MODE.name()));
     _queryResponseLimit =
         config.getProperty(Broker.CONFIG_OF_BROKER_QUERY_RESPONSE_LIMIT, Broker.DEFAULT_BROKER_QUERY_RESPONSE_LIMIT);
     if (isQueryCancellationEnabled()) {
@@ -1399,6 +1408,20 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     if (_enableDistinctCountBitmapOverride) {
       handleDistinctCountBitmapOverride(serverPinotQuery);
     }
+    // Order a GROUP BY on all its group keys as its mode allows, the query's or else the broker's, so that every
+    // server and the reduce, which reads this query, keep the same groups. Only this rewrite reads the mode, and
+    // both a query and its IN_SUBQUERY subqueries come through here. The materialized view rewrite runs later and
+    // sees the ordering as if the user wrote it.
+    OrderByGroupKeysRewriteMode orderByGroupKeysRewriteMode;
+    try {
+      orderByGroupKeysRewriteMode =
+          QueryOptionsUtils.getOrderByGroupKeysRewriteMode(serverPinotQuery.getQueryOptions());
+    } catch (IllegalArgumentException e) {
+      requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
+      return new CompileResult(new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION, e.getMessage()));
+    }
+    ORDER_BY_GROUP_KEYS_REWRITER.rewrite(serverPinotQuery,
+        orderByGroupKeysRewriteMode != null ? orderByGroupKeysRewriteMode : _orderByGroupKeysRewriteMode);
 
     Schema schema = _tableCache.getSchema(rawTableName);
     _queryOptimizer.optimize(serverPinotQuery, schema);

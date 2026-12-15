@@ -74,7 +74,6 @@ import org.apache.pinot.segment.spi.index.multicolumntext.MultiColumnTextMetadat
 import org.apache.pinot.segment.spi.index.reader.FilterAwareVectorIndexReader;
 import org.apache.pinot.segment.spi.index.reader.ForwardIndexReader;
 import org.apache.pinot.segment.spi.index.reader.JsonIndexReader;
-import org.apache.pinot.segment.spi.index.reader.NullValueVectorReader;
 import org.apache.pinot.segment.spi.index.reader.TextIndexReader;
 import org.apache.pinot.segment.spi.index.reader.VectorIndexReader;
 import org.apache.pinot.spi.config.table.FieldConfig;
@@ -412,18 +411,22 @@ public class FilterPlanNode implements PlanNode {
             case VECTOR_SIMILARITY_RADIUS:
               return constructVectorRadiusOperator(dataSource,
                   (VectorSimilarityRadiusPredicate) predicate, column, numDocs);
+            // A column without any null row gives the null checks a constant answer, whether the segment has no null
+            // value vector for it or an empty one. Returning the constant operator instead of an operator over the
+            // empty bitmap lets the callers that test for a match-all or empty filter see it (AND/OR simplification,
+            // dictionary/metadata based aggregation, fast filtered count).
             case IS_NULL: {
-              NullValueVectorReader nullValueVector = dataSource.getNullValueVector();
-              if (nullValueVector != null) {
-                return new BitmapBasedFilterOperator(nullValueVector.getNullBitmap(), false, numDocs);
+              ImmutableRoaringBitmap nullBitmap = FilterOperatorUtils.getNullBitmap(dataSource);
+              if (nullBitmap != null) {
+                return new BitmapBasedFilterOperator(nullBitmap, false, numDocs);
               } else {
                 return EmptyFilterOperator.getInstance();
               }
             }
             case IS_NOT_NULL: {
-              NullValueVectorReader nullValueVector = dataSource.getNullValueVector();
-              if (nullValueVector != null) {
-                return new BitmapBasedFilterOperator(nullValueVector.getNullBitmap(), true, numDocs);
+              ImmutableRoaringBitmap nullBitmap = FilterOperatorUtils.getNullBitmap(dataSource);
+              if (nullBitmap != null) {
+                return new BitmapBasedFilterOperator(nullBitmap, true, numDocs);
               } else {
                 return new MatchAllFilterOperator(numDocs);
               }

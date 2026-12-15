@@ -58,7 +58,7 @@ import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.materializedview.metadata.MaterializedViewDefinitionMetadata;
 import org.apache.pinot.materializedview.metadata.MaterializedViewDefinitionMetadataUtils;
 import org.apache.pinot.segment.local.constants.SegmentUploadConstants;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.V1Constants;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
@@ -408,8 +408,8 @@ public class PinotSegmentUploadAuthorizationTest extends ControllerTest {
 
     GenericRow row = new GenericRow();
     row.putValue("value", value);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(generatorConfig, new GenericRowRecordReader(List.of(row)));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(generatorConfig,
+        new GenericRowRecordReader(List.of(row)));
     driver.build();
 
     File segmentTar = new File(_testDir, artifactName + TarCompressionUtils.TAR_GZ_FILE_EXTENSION);

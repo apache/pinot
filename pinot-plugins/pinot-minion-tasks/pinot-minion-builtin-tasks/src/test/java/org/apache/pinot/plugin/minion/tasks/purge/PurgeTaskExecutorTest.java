@@ -39,7 +39,7 @@ import org.apache.pinot.core.minion.PinotTaskConfig;
 import org.apache.pinot.minion.MinionContext;
 import org.apache.pinot.plugin.minion.tasks.MinionTaskTestUtils;
 import org.apache.pinot.plugin.minion.tasks.SegmentConversionResult;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.segment.readers.PinotSegmentRecordReader;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
@@ -268,8 +268,7 @@ public class PurgeTaskExecutorTest {
       segmentZKPropsConfig.setEndOffset(endOffset);
       config.setSegmentZKPropsConfig(segmentZKPropsConfig);
     }
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, genericRowRecordReader);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, genericRowRecordReader);
     driver.build();
     return new File(outputDir, segmentName);
   }

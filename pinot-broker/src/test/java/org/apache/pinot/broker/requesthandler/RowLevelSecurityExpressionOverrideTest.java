@@ -53,7 +53,7 @@ import org.apache.pinot.core.transport.ServerInstance;
 import org.apache.pinot.segment.local.data.manager.SegmentDataManager;
 import org.apache.pinot.segment.local.data.manager.TableDataManager;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.ImmutableSegment;
@@ -145,8 +145,8 @@ public class RowLevelSecurityExpressionOverrideTest {
     generatorConfig.setTableName(RAW_TABLE_NAME);
     generatorConfig.setSegmentName(SEGMENT_NAME);
     generatorConfig.setOutDir(_indexDir.getPath());
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(generatorConfig, new GenericRowRecordReader(rows));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(generatorConfig,
+        new GenericRowRecordReader(rows));
     driver.build();
     _segment = ImmutableSegmentLoader.load(new File(_indexDir, SEGMENT_NAME),
         new IndexLoadingConfig(_tableConfig, _schema));

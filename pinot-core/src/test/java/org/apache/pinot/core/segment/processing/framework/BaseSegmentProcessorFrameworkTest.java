@@ -37,7 +37,7 @@ import org.apache.pinot.core.segment.processing.partitioner.PartitionerFactory;
 import org.apache.pinot.core.segment.processing.timehandler.TimeHandler;
 import org.apache.pinot.core.segment.processing.timehandler.TimeHandlerConfig;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.segment.readers.PinotSegmentColumnReader;
 import org.apache.pinot.segment.spi.AggregationFunctionType;
@@ -197,8 +197,7 @@ public abstract class BaseSegmentProcessorFrameworkTest {
       SegmentGeneratorConfig segmentGeneratorConfig = new SegmentGeneratorConfig(_tableConfigNullValueEnabled, schema);
       segmentGeneratorConfig.setOutDir(inputDir.getPath());
       segmentGeneratorConfig.setSequenceId(idx++);
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(segmentGeneratorConfig, recordReader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig, recordReader);
       driver.build();
       segmentDirs.add(driver.getOutputDirectory());
     }
@@ -252,8 +251,7 @@ public abstract class BaseSegmentProcessorFrameworkTest {
         new SegmentGeneratorConfig(_tableConfigWithComplexType, _schemaWithComplexType);
     segmentGeneratorConfig.setOutDir(complexTypeInputDir.getPath());
     segmentGeneratorConfig.setSequenceId(0);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(segmentGeneratorConfig, recordReader);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig, recordReader);
     driver.build();
     List<File> segmentDirs = List.of(driver.getOutputDirectory());
 
@@ -613,8 +611,7 @@ public abstract class BaseSegmentProcessorFrameworkTest {
       SegmentGeneratorConfig segmentGeneratorConfig = new SegmentGeneratorConfig(_tableConfigNullValueEnabled, schema);
       segmentGeneratorConfig.setOutDir(inputDir.getPath());
       segmentGeneratorConfig.setSequenceId(idx++);
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(segmentGeneratorConfig, recordReader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig, recordReader);
       driver.build();
       segmentDirs.add(driver.getOutputDirectory());
     }
@@ -659,8 +656,7 @@ public abstract class BaseSegmentProcessorFrameworkTest {
         schemaWithInvalidColumn);
     segmentGeneratorConfig.setOutDir(inputDir.getPath());
     segmentGeneratorConfig.setSequenceId(0);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(segmentGeneratorConfig, recordReader);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig, recordReader);
     driver.build();
     return List.of(driver.getOutputDirectory());
   }
@@ -1271,8 +1267,8 @@ public abstract class BaseSegmentProcessorFrameworkTest {
     SegmentGeneratorConfig segmentGeneratorConfig = new SegmentGeneratorConfig(tableConfig, schema);
     segmentGeneratorConfig.setOutDir(inputDir.getPath());
     segmentGeneratorConfig.setSequenceId(0);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(segmentGeneratorConfig, new GenericRowRecordReader(inputRows));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig,
+        new GenericRowRecordReader(inputRows));
     driver.build();
 
     Map<String, AggregationFunctionType> aggregationTypes = new HashMap<>();
@@ -1354,8 +1350,8 @@ public abstract class BaseSegmentProcessorFrameworkTest {
     SegmentGeneratorConfig segmentGeneratorConfig = new SegmentGeneratorConfig(tableConfig, schema);
     segmentGeneratorConfig.setOutDir(inputDir.getPath());
     segmentGeneratorConfig.setSequenceId(0);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(segmentGeneratorConfig, new GenericRowRecordReader(inputRows));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig,
+        new GenericRowRecordReader(inputRows));
     driver.build();
 
     Map<String, AggregationFunctionType> aggregationTypes = new HashMap<>();
