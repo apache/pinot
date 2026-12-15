@@ -35,6 +35,7 @@ import org.apache.commons.io.FileUtils;
 import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.request.context.RequestContextUtils;
 import org.apache.pinot.queries.FluentQueryTest;
+import org.apache.pinot.segment.spi.index.reader.Dictionary;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
@@ -1105,5 +1106,86 @@ public class JsonExtractScalarTransformFunctionTest extends BaseTransformFunctio
         // Cast STRING-result to LONG triggers the base-class cross-type path: STRING → parseLong.
         .whenQuery("SELECT CAST(jsonExtractScalar(json, '$.v', 'STRING') AS LONG) FROM testTable")
         .thenResultIs(new Object[]{42L}, new Object[]{42L});
+  }
+
+  @Test
+  public void testEvaluatedOncePerDictionaryValue() {
+    TransformFunction transformFunction = TransformFunctionFactory.get(
+        RequestContextUtils.getExpression("jsonExtractScalar(" + JSON_LABELS_SV_COLUMN + ", '$.path', 'STRING')"),
+        _dataSourceMap);
+    Dictionary dictionary = transformFunction.getDictionary();
+    Assert.assertNotNull(dictionary);
+    Assert.assertTrue(transformFunction.getResultMetadata().hasDictionary());
+    Assert.assertEquals(dictionary.length(), 4);
+    int[] dictIds = transformFunction.transformToDictIdsSV(_projectionBlock);
+    String[] values = transformFunction.transformToStringValuesSV(_projectionBlock);
+    for (int i = 0; i < NUM_ROWS; i++) {
+      String expected = "/api/p" + (i % 8 == 7 ? 3 : i % 4);
+      Assert.assertEquals(dictionary.getStringValue(dictIds[i]), expected);
+      Assert.assertEquals(values[i], expected);
+    }
+  }
+
+  @Test
+  public void testDictionaryUsesDefaultForUnresolvedValues() {
+    TransformFunction transformFunction = TransformFunctionFactory.get(RequestContextUtils.getExpression(
+        "jsonExtractScalar(" + JSON_LABELS_SV_COLUMN + ", '$.le', 'STRING', 'none')"), _dataSourceMap);
+    Dictionary dictionary = transformFunction.getDictionary();
+    Assert.assertNotNull(dictionary);
+    int[] dictIds = transformFunction.transformToDictIdsSV(_projectionBlock);
+    for (int i = 0; i < NUM_ROWS; i++) {
+      Assert.assertEquals(dictionary.getStringValue(dictIds[i]), i % 8 == 7 ? "none" : Integer.toString(i % 2));
+    }
+  }
+
+  @Test
+  public void testUnresolvedValueFailsOnlyTheRowsReadingIt() {
+    // Without a default, a row whose document lacks the key must still fail as on the per-row path
+    TransformFunction transformFunction = TransformFunctionFactory.get(
+        RequestContextUtils.getExpression("jsonExtractScalar(" + JSON_LABELS_SV_COLUMN + ", '$.le', 'STRING')"),
+        _dataSourceMap);
+    Assert.assertNotNull(transformFunction.getDictionary());
+    Assert.assertThrows(IllegalArgumentException.class, () -> transformFunction.transformToDictIdsSV(_projectionBlock));
+    Assert.assertThrows(IllegalArgumentException.class,
+        () -> transformFunction.transformToStringValuesSV(_projectionBlock));
+  }
+
+  @Test
+  public void testNoDictionaryWhenValuesDoNotRepeat() {
+    // Every jsonSV value is distinct, so per-dictionary evaluation would not save work
+    for (String functionName : JSON_EXTRACT_SCALAR_FUNCTIONS) {
+      TransformFunction transformFunction = TransformFunctionFactory.get(RequestContextUtils.getExpression(
+          functionName + "(" + JSON_STRING_SV_COLUMN + ", '$.stringVal', 'STRING')"), _dataSourceMap);
+      Assert.assertNull(transformFunction.getDictionary());
+    }
+    // Other extraction modes keep their own per-row semantics even on repeated values
+    for (String functionName : Arrays.copyOfRange(JSON_EXTRACT_SCALAR_FUNCTIONS, 1, 4)) {
+      TransformFunction transformFunction = TransformFunctionFactory.get(RequestContextUtils.getExpression(
+          functionName + "(" + JSON_LABELS_SV_COLUMN + ", '$.path', 'STRING')"), _dataSourceMap);
+      Assert.assertNull(transformFunction.getDictionary());
+    }
+  }
+
+  @Test
+  public void testGroupByOnDictionaryResult() {
+    Schema schema = new Schema.SchemaBuilder().setSchemaName("testTable")
+        .addSingleValueDimension("labels", DataType.STRING)
+        .addMetric("value", DataType.DOUBLE)
+        .build();
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName("testTable").build();
+    List<Object[]> rows = new ArrayList<>();
+    for (int i = 0; i < 128; i++) {
+      rows.add(new Object[]{"{\"path\":\"/p" + (i % 2) + "\",\"le\":\"" + (i % 4) + "\"}", (double) i});
+    }
+    // Documents without "le" sit in the dictionary but the filter never reads them
+    rows.add(new Object[]{"{\"path\":\"/p2\"}", 1000.0});
+    // /p0 holds le 0 and 2, /p1 holds le 1 and 3; the test framework serves the rows from two segments
+    FluentQueryTest.withBaseDir(_baseDir)
+        .givenTable(schema, tableConfig)
+        .onFirstInstance(rows.toArray(new Object[0][]))
+        .whenQuery("SELECT jsonExtractScalar(labels, '$.path', 'STRING') p, jsonExtractScalar(labels, '$.le', "
+            + "'STRING') le, SUM(value) FROM testTable "
+            + "WHERE jsonExtractScalar(labels, '$.path', 'STRING') = '/p0' GROUP BY p, le ORDER BY le")
+        .thenResultIs(new Object[]{"/p0", "0", 3968.0}, new Object[]{"/p0", "2", 4096.0});
   }
 }

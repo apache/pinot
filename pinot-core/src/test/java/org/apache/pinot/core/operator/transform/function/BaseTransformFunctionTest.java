@@ -83,6 +83,8 @@ public abstract class BaseTransformFunctionTest {
   protected static final String BIG_DECIMAL_SV_COLUMN = "bigDecimalSV";
   protected static final String STRING_SV_COLUMN = "stringSV";
   protected static final String JSON_STRING_SV_COLUMN = "jsonSV";
+  // Few distinct JSON documents repeated over all rows; the "le" key is missing from one of them
+  protected static final String JSON_LABELS_SV_COLUMN = "jsonLabelsSV";
   protected static final String STRING_SV_NULL_COLUMN = "stringSVNull";
   protected static final String BYTES_SV_COLUMN = "bytesSV";
   protected static final String UUID_SV_COLUMN = "uuidSV";
@@ -133,6 +135,7 @@ public abstract class BaseTransformFunctionTest {
   protected final BigDecimal[] _bigDecimalSVValues = new BigDecimal[NUM_ROWS];
   protected final String[] _stringSVValues = new String[NUM_ROWS];
   protected final String[] _jsonSVValues = new String[NUM_ROWS];
+  protected final String[] _jsonLabelsSVValues = new String[NUM_ROWS];
   protected final String[] _jsonArrayValues = new String[NUM_ROWS];
   protected final String[] _stringAlphaNumericSVValues = new String[NUM_ROWS];
   protected final byte[][] _bytesSVValues = new byte[NUM_ROWS][];
@@ -174,6 +177,8 @@ public abstract class BaseTransformFunctionTest {
       _bigDecimalSVValues[i] =
           BigDecimal.valueOf(RANDOM.nextDouble()).multiply(BigDecimal.valueOf(_intSVValues[i])).stripTrailingZeros();
       _stringSVValues[i] = df.format(_intSVValues[i] * RANDOM.nextDouble());
+      _jsonLabelsSVValues[i] = i % 8 == 7 ? "{\"path\":\"/api/p3\"}"
+          : String.format("{\"path\":\"/api/p%d\",\"le\":\"%d\"}", i % 4, i % 2);
       _jsonSVValues[i] = String.format(
           "{\"intVal\":%s, \"longVal\":%s, \"floatVal\":%s, \"doubleVal\":%s, \"bigDecimalVal\":%s, "
               + "\"stringVal\":\"%s\", \"arrayField\": [{\"arrIntField\": 1, \"arrStringField\": \"abc\"}, "
@@ -297,6 +302,7 @@ public abstract class BaseTransformFunctionTest {
       map.put(FLOAT_MV_COLUMN_2, ArrayUtils.toObject(_floatMV2Values[i]));
       map.put(DOUBLE_MV_COLUMN_2, ArrayUtils.toObject(_doubleMV2Values[i]));
       map.put(JSON_STRING_SV_COLUMN, _jsonSVValues[i]);
+      map.put(JSON_LABELS_SV_COLUMN, _jsonLabelsSVValues[i]);
       GenericRow row = new GenericRow();
       row.putValues(map);
       rows.add(row);
@@ -310,6 +316,7 @@ public abstract class BaseTransformFunctionTest {
         .addMetric(BIG_DECIMAL_SV_COLUMN, FieldSpec.DataType.BIG_DECIMAL)
         .addSingleValueDimension(STRING_SV_COLUMN, FieldSpec.DataType.STRING)
         .addSingleValueDimension(JSON_STRING_SV_COLUMN, FieldSpec.DataType.STRING, 5000, "{}")
+        .addSingleValueDimension(JSON_LABELS_SV_COLUMN, FieldSpec.DataType.STRING)
         .addSingleValueDimension(STRING_SV_NULL_COLUMN, FieldSpec.DataType.STRING)
         .addSingleValueDimension(STRING_ALPHANUM_SV_COLUMN, FieldSpec.DataType.STRING)
         .addSingleValueDimension(STRING_ALPHANUM_NULL_SV_COLUMN, FieldSpec.DataType.STRING)

@@ -34,6 +34,8 @@ import org.apache.pinot.common.function.scalar.JsonFunctions;
 import org.apache.pinot.core.operator.ColumnContext;
 import org.apache.pinot.core.operator.blocks.ValueBlock;
 import org.apache.pinot.core.operator.transform.TransformResultMetadata;
+import org.apache.pinot.segment.local.realtime.impl.dictionary.StringOnHeapMutableDictionary;
+import org.apache.pinot.segment.spi.index.reader.Dictionary;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.roaringbitmap.RoaringBitmap;
 
@@ -102,6 +104,12 @@ public class JsonExtractScalarTransformFunction extends BaseTransformFunction {
   public static final String FAST_FUNCTION_NAME = "jsonExtractScalarFast";
   public static final String FIRST_MATCH_FUNCTION_NAME = "jsonExtractScalarFirstMatch";
   public static final String FORY_FUNCTION_NAME = "jsonExtractScalarFory";
+  // Bounds on the input dictionary evaluated up front, which costs one parse per value per segment and query
+  @VisibleForTesting
+  static final int MAX_DICTIONARY_SIZE = 100_000;
+  @VisibleForTesting
+  static final int MIN_DOCS_PER_DICTIONARY_VALUE = 16;
+  private static final int UNRESOLVED = -1;
 
   private enum ExtractionMode {
     JAYWAY,
@@ -122,6 +130,11 @@ public class JsonExtractScalarTransformFunction extends BaseTransformFunction {
   private boolean _defaultIsNull;
   private boolean _foryEligible;
   private TransformResultMetadata _resultMetadata;
+  // Set when the result is evaluated per dictionary value of the input column, see buildDictionary
+  @Nullable
+  private Dictionary _dictionary;
+  private int[] _dictIdMap;
+  private int[] _dictIdsSV;
 
   public JsonExtractScalarTransformFunction() {
     this(FUNCTION_NAME, ExtractionMode.JAYWAY);
@@ -234,13 +247,85 @@ public class JsonExtractScalarTransformFunction extends BaseTransformFunction {
           );
       }
     }
-    _resultMetadata = new TransformResultMetadata(_dataType, isSingleValue, false);
     DataType inputDataType = firstArgument.getResultMetadata().getDataType();
+    if (_extractionMode == ExtractionMode.JAYWAY && isSingleValue && _dataType == DataType.STRING && !_defaultIsNull
+        && firstArgument instanceof IdentifierTransformFunction) {
+      ColumnContext columnContext =
+          columnContextMap.get(((IdentifierTransformFunction) firstArgument).getColumnName());
+      if (columnContext != null && columnContext.isDictionaryEncoded() && columnContext.isSingleValue()
+          && columnContext.getDataType() == DataType.STRING && columnContext.getDataSource() != null) {
+        buildDictionary(columnContext.getDictionary(),
+            columnContext.getDataSource().getDataSourceMetadata().getNumDocs());
+      }
+    }
+    _resultMetadata = new TransformResultMetadata(_dataType, isSingleValue, _dictionary != null);
     // STRING/JSON use the BigDecimal-preserving parser because non-string JSON values are serialized to the output.
     // Fory materializes fractional numbers as Double, so enabling it here would lose numeric precision.
     _foryEligible = _extractionMode == ExtractionMode.FORY && _simpleJsonPath != null
         && inputDataType == DataType.STRING && isSingleValue && _dataType != DataType.STRING
         && _dataType != DataType.JSON && _dataType != DataType.BIG_DECIMAL;
+  }
+
+  /// When the JSON argument is a dictionary-encoded STRING column whose values repeat (at most
+  /// [#MAX_DICTIONARY_SIZE] values and at most one per [#MIN_DOCS_PER_DICTIONARY_VALUE] documents), extracts the
+  /// path once per dictionary value instead of once per row, and exposes the distinct results as this function's own
+  /// dictionary. Grouping on, filtering on or projecting the result then reads only dictionary ids. A dictionary value
+  /// that does not resolve, with no default value, is marked so that only a row reading it fails, with the same error
+  /// as the per-row path: the dictionary holds every value of the segment, not only those of the queried rows.
+  private void buildDictionary(Dictionary inputDictionary, int numDocs) {
+    int inputLength = inputDictionary.length();
+    if (inputLength > MAX_DICTIONARY_SIZE || (long) inputLength * MIN_DOCS_PER_DICTIONARY_VALUE > numDocs) {
+      return;
+    }
+    int[] dictIdMap = new int[inputLength];
+    StringOnHeapMutableDictionary dictionary = new StringOnHeapMutableDictionary();
+    for (int dictId = 0; dictId < inputLength; dictId++) {
+      Object result = null;
+      try {
+        result = JsonFunctions.PARSE_CONTEXT_WITH_BIG_DECIMAL.parse(inputDictionary.getStringValue(dictId))
+            .read(_jsonPath);
+      } catch (Exception ignored) {
+      }
+      String value;
+      if (result != null) {
+        value = toString(result);
+      } else if (_defaultValue != null) {
+        value = (String) _defaultValue;
+      } else {
+        dictIdMap[dictId] = UNRESOLVED;
+        continue;
+      }
+      dictIdMap[dictId] = dictionary.index(value);
+    }
+    _dictionary = dictionary;
+    _dictIdMap = dictIdMap;
+  }
+
+  @Override
+  @Nullable
+  public Dictionary getDictionary() {
+    return _dictionary;
+  }
+
+  @Override
+  public int[] transformToDictIdsSV(ValueBlock valueBlock) {
+    if (_dictionary == null) {
+      return super.transformToDictIdsSV(valueBlock);
+    }
+    int numDocs = valueBlock.getNumDocs();
+    int[] inputDictIds = _jsonFieldTransformFunction.transformToDictIdsSV(valueBlock);
+    if (_dictIdsSV == null || _dictIdsSV.length < numDocs) {
+      _dictIdsSV = new int[numDocs];
+    }
+    for (int i = 0; i < numDocs; i++) {
+      int dictId = _dictIdMap[inputDictIds[i]];
+      if (dictId == UNRESOLVED) {
+        throw new IllegalArgumentException(
+            "Cannot resolve JSON path on some records. Consider setting a default value.");
+      }
+      _dictIdsSV[i] = dictId;
+    }
+    return _dictIdsSV;
   }
 
   @VisibleForTesting
@@ -439,9 +524,16 @@ public class JsonExtractScalarTransformFunction extends BaseTransformFunction {
       return super.transformToStringValuesSV(valueBlock);
     }
     initStringValuesSV(valueBlock.getNumDocs());
+    int numDocs = valueBlock.getNumDocs();
+    if (_dictionary != null) {
+      int[] dictIds = transformToDictIdsSV(valueBlock);
+      for (int i = 0; i < numDocs; i++) {
+        _stringValuesSV[i] = _dictionary.getStringValue(dictIds[i]);
+      }
+      return _stringValuesSV;
+    }
     IntFunction<Object> resultExtractor = getResultExtractorWithBigDecimal(valueBlock);
     String defaultValue = (String) _defaultValue;
-    int numDocs = valueBlock.getNumDocs();
     for (int i = 0; i < numDocs; i++) {
       Object result = null;
       try {
