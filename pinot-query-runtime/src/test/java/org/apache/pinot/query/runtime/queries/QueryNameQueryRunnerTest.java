@@ -22,6 +22,8 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import javax.annotation.Nullable;
+import org.apache.pinot.common.response.broker.ResultTable;
 import org.apache.pinot.query.QueryEnvironmentTestBase;
 import org.apache.pinot.query.QueryServerEnclosure;
 import org.apache.pinot.query.mailbox.MailboxService;
@@ -34,14 +36,18 @@ import org.apache.pinot.query.testutils.MockInstanceDataManagerFactory;
 import org.apache.pinot.query.testutils.QueryTestUtils;
 import org.apache.pinot.spi.config.instance.InstanceType;
 import org.apache.pinot.spi.data.ColumnNameMode;
+import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants.MultiStageQueryRunner;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
@@ -55,6 +61,11 @@ import static org.testng.Assert.expectThrows;
 ///   `m2`, and `ts` has no alias, so it is queried by its name.
 /// - `renamed` ([ColumnNameMode#NAME_AND_ALIASES]): `col1` can also be queried as `name`.
 /// - `a` ([ColumnNameMode#NAME]).
+/// - `ignored` ([ColumnNameMode#NAME]) has the aliases of `swapped`, which the default mode ignores.
+///
+/// The table `literal`, in the default mode, holds the data of `swapped` under physical columns named after its query
+/// names: `col1` holds the values of `swapped.col2`, `col2` those of `swapped.col1`, and `amount` those of
+/// `swapped.col3`. A query on `swapped` must behave as the same query does on `literal`.
 public class QueryNameQueryRunnerTest extends QueryRunnerTestBase {
 
   @BeforeClass
@@ -69,7 +80,12 @@ public class QueryNameQueryRunnerTest extends QueryRunnerTestBase {
     renamed.setColumnNameMode(ColumnNameMode.NAME_AND_ALIASES);
     renamed.getFieldSpecFor("col1").setAliases(List.of("name"));
     Schema plain = copySchema("a");
-    Map<String, Schema> schemas = Map.of("swapped", swapped, "renamed", renamed, "a", plain);
+    Schema ignored = copySchema("ignored");
+    ignored.getFieldSpecFor("col1").setAliases(List.of("col2"));
+    ignored.getFieldSpecFor("col2").setAliases(List.of("col1"));
+    ignored.getFieldSpecFor("col3").setAliases(List.of("amount", "m2"));
+    Map<String, Schema> schemas =
+        Map.of("swapped", swapped, "renamed", renamed, "a", plain, "ignored", ignored);
 
     MockInstanceDataManagerFactory factory1 = new MockInstanceDataManagerFactory("server1");
     MockInstanceDataManagerFactory factory2 = new MockInstanceDataManagerFactory("server2");
@@ -80,6 +96,17 @@ public class QueryNameQueryRunnerTest extends QueryRunnerTestBase {
       factory1.addSegment(tableNameWithType, QueryRunnerTest.buildRows(tableNameWithType));
       factory2.addSegment(tableNameWithType, QueryRunnerTest.buildRows(tableNameWithType));
     }
+    Schema literal = new Schema.SchemaBuilder().setSchemaName("literal")
+        .addSingleValueDimension("col1", FieldSpec.DataType.STRING, "")
+        .addSingleValueDimension("col2", FieldSpec.DataType.STRING, "")
+        .addDateTime("ts", FieldSpec.DataType.LONG, "1:MILLISECONDS:EPOCH", "1:HOURS")
+        .addMetric("amount", FieldSpec.DataType.INT, 0)
+        .setEnableColumnBasedNullHandling(true)
+        .build();
+    factory1.registerTable(literal, "literal_OFFLINE");
+    factory2.registerTable(literal, "literal_OFFLINE");
+    factory1.addSegment("literal_OFFLINE", buildLiteralRows());
+    factory2.addSegment("literal_OFFLINE", buildLiteralRows());
 
     // H2 holds the same data under the physical column names
     setH2Connection();
@@ -119,6 +146,20 @@ public class QueryNameQueryRunnerTest extends QueryRunnerTestBase {
     Schema schema = Schema.fromString(QueryRunnerTest.SCHEMA_BUILDER.build().toSingleLineJsonString());
     schema.setSchemaName(schemaName);
     return schema;
+  }
+
+  /// The rows of `swapped` under the physical column names of `literal`
+  private static List<GenericRow> buildLiteralRows() {
+    List<GenericRow> literalRows = new ArrayList<>();
+    for (GenericRow row : QueryRunnerTest.buildRows("literal_OFFLINE")) {
+      GenericRow literalRow = new GenericRow();
+      literalRow.putValue("col1", row.getValue("col2"));
+      literalRow.putValue("col2", row.getValue("col1"));
+      literalRow.putValue("amount", row.getValue("col3"));
+      literalRow.putValue("ts", row.getValue("ts"));
+      literalRows.add(literalRow);
+    }
+    return literalRows;
   }
 
   @AfterClass
@@ -255,6 +296,122 @@ public class QueryNameQueryRunnerTest extends QueryRunnerTestBase {
     }
     for (PlanNode input : node.getInputs()) {
       collectScanColumns(input, scanColumns);
+    }
+  }
+
+  /// Queries where a select alias and a query name meet. Each case: the query and its expected headers, or `null` where
+  /// it fails. Whatever the outcome, the query must behave on `swapped` as it does on `literal` in the default mode.
+  @DataProvider
+  public static Object[][] aliasCollisionQueries() {
+    List<String> fails = null;
+    return new Object[][]{
+        // WHERE never sees select aliases: `col2` there is the column queried as `col2`; ORDER BY `col2` is the alias
+        {"SELECT col1 AS col2 FROM swapped WHERE col2 <> 'foo' ORDER BY col2", List.of("col2")},
+        {"SELECT SUM(amount) AS col1 FROM swapped WHERE col1 <> 'foo'", List.of("col1")},
+        {"SELECT col1 AS col2 FROM swapped s WHERE s.col2 <> 'foo' ORDER BY col2", List.of("col2")},
+        // A select alias is not a column in WHERE
+        {"SELECT col1 AS x FROM swapped WHERE x <> 'foo'", fails},
+        // The alias equals the name of a column without aliases
+        {"SELECT amount AS ts FROM swapped WHERE ts > 0 ORDER BY ts", List.of("ts")},
+        // The alias equals the query name of the column the select item aggregates
+        {"SELECT col1, SUM(amount) AS amount FROM swapped GROUP BY col1 HAVING amount > 5 ORDER BY amount, col1",
+            List.of("col1", "amount")},
+        {"SELECT col1 AS amount, SUM(amount) FROM swapped GROUP BY col1 ORDER BY amount, 2",
+            List.of("amount", "EXPR$1")},
+        // HAVING with a name that is both a select alias and a query name
+        {"SELECT col1 AS col2, COUNT(*) AS c FROM swapped GROUP BY col1 HAVING col2 <> 'foo' ORDER BY c, col2",
+            List.of("col2", "c")},
+        // GROUP BY a name that is both a select alias and a query name refers to the column, unless
+        // preferSelectAliasInGroupBy is set
+        {"SELECT col2 AS col1, COUNT(*) FROM swapped GROUP BY col1", fails},
+        {"SET preferSelectAliasInGroupBy=true; SELECT col2 AS col1, COUNT(*) FROM swapped GROUP BY col1 ORDER BY 1, 2",
+            List.of("col1", "EXPR$1")},
+        {"SELECT UPPER(col1) AS col2, COUNT(*) FROM swapped GROUP BY col2 ORDER BY col2", fails},
+        // An aggregate aliased as a grouped column
+        {"SELECT col2, MAX(amount) AS col2 FROM swapped GROUP BY col2 ORDER BY col2", fails},
+        // Ordinals
+        {"SELECT col1, COUNT(*) FROM swapped GROUP BY 1 ORDER BY 1, 2", List.of("col1", "EXPR$1")},
+        {"SELECT col2 AS col1, COUNT(*) FROM swapped GROUP BY 1 ORDER BY 1 DESC, 2", List.of("col1", "EXPR$1")},
+        // Two select items with the same header, one by its query name and one by alias
+        {"SELECT col1, col2 AS col1 FROM swapped ORDER BY col1", fails},
+        {"SELECT col1, col2 AS col1 FROM swapped ORDER BY 1, 2", List.of("col1", "col1")},
+        // An alias inside an ORDER BY expression is not replaced in the multi-stage engine: `col1` is the column
+        {"SELECT amount AS col1 FROM swapped ORDER BY UPPER(col1), amount", List.of("col1")},
+        // A prefixed name is a column, never a select alias
+        {"SELECT swapped.col1 AS col2 FROM swapped ORDER BY swapped.col2, col2", List.of("col2")},
+        {"SELECT DISTINCT col1 AS col2 FROM swapped ORDER BY col2", List.of("col2")},
+        // The aliases undo the swap, with a filter on a swapped name
+        {"SELECT col1 AS col2, col2 AS col1 FROM swapped WHERE col1 <> 'foo' ORDER BY col1, col2",
+            List.of("col2", "col1")},
+        // The alias is a physical name that is no query name; the physical name itself stays unknown
+        {"SELECT amount AS col3 FROM swapped ORDER BY col3", List.of("col3")},
+        {"SELECT col3 AS amount FROM swapped", fails},
+        // Case-insensitive, for column names and select aliases alike
+        {"SELECT amount AS COL1 FROM swapped ORDER BY col1, amount", List.of("COL1")},
+        {"SELECT Col1 AS col2 FROM swapped WHERE COL2 <> 'foo' ORDER BY col2", List.of("col2")},
+        // A subquery's alias is what the outer query sees
+        {"SELECT col2 FROM (SELECT col1 AS col2 FROM swapped) ORDER BY col2", List.of("col2")},
+        {"SELECT t.col1 AS col2, s.col2 FROM swapped s JOIN swapped t ON s.col1 = t.col1 ORDER BY 1, 2",
+            List.of("col2", "col2")},
+        // A window partitions by the column, not the select alias
+        {"SELECT col1 AS col2, SUM(amount) OVER (PARTITION BY col2) AS s FROM swapped ORDER BY col2, s",
+            List.of("col2", "s")}
+    };
+  }
+
+  @Test(dataProvider = "aliasCollisionQueries")
+  public void testAliasCollisionsMatchTheDefaultMode(String sql, @Nullable List<String> expectedColumns) {
+    for (String options : List.of("", "SET usePhysicalOptimizer=true; ")) {
+      String query = options + sql;
+      List<String> errors = new ArrayList<>();
+      ResultTable resultTable = runOrNull(query, errors);
+      ResultTable literalResultTable = runOrNull(query.replace("swapped", "literal"), errors);
+      if (expectedColumns == null) {
+        // Fails the same way
+        assertNull(resultTable, query);
+        assertNull(literalResultTable, query);
+        assertEquals(errors.get(0), errors.get(1), query);
+        continue;
+      }
+      assertTrue(errors.isEmpty(), query + ": " + errors);
+      assertEquals(List.of(resultTable.getDataSchema().getColumnNames()), expectedColumns, query);
+      assertEquals(resultTable.getDataSchema(), literalResultTable.getDataSchema(), query);
+      assertFalse(literalResultTable.getRows().isEmpty(), query);
+      compareRowEquals(resultTable, literalResultTable.getRows(), sql.contains("ORDER BY"));
+    }
+  }
+
+  @Nullable
+  private ResultTable runOrNull(String sql, List<String> errors) {
+    try {
+      QueryDispatcher.QueryResult result = queryRunner(sql, false);
+      if (result.getProcessingException() != null) {
+        errors.add(String.valueOf(result.getProcessingException()));
+        return null;
+      }
+      return result.getResultTable();
+    } catch (Exception e) {
+      errors.add(e.getMessage());
+      return null;
+    }
+  }
+
+  /// The default mode ignores aliases in the schema, as before the mode existed
+  @Test
+  public void testDefaultModeIgnoresAliases()
+      throws Exception {
+    assertQuery("SELECT col1, col2, col3 FROM ignored WHERE col2 <> 'foo' ORDER BY col1",
+        "SELECT col1, col2, col3 FROM ignored WHERE col2 <> 'foo' ORDER BY col1", List.of("col1", "col2", "col3"));
+    assertQuery("SELECT col1 AS col2 FROM ignored WHERE col2 <> 'foo' ORDER BY col2",
+        "SELECT col1 AS col2 FROM ignored WHERE col2 <> 'foo' ORDER BY col1", List.of("col2"));
+    // Same columns, in the same order, as a table without aliases
+    QueryDispatcher.QueryResult star = queryRunner("SELECT * FROM ignored", false);
+    QueryDispatcher.QueryResult plainStar = queryRunner("SELECT * FROM a", false);
+    assertEquals(star.getResultTable().getDataSchema(), plainStar.getResultTable().getDataSchema());
+    for (String sql : List.of("SELECT amount FROM ignored", "SELECT m2 FROM ignored WHERE col1 <> 'foo'")) {
+      Exception e = expectThrows(Exception.class, () -> planQuery(sql));
+      assertTrue(e.getMessage().contains("not found") || e.getMessage().contains("depends on itself"),
+          sql + ": " + e.getMessage());
     }
   }
 
