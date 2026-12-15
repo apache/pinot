@@ -22,6 +22,7 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.common.config.provider.ColumnNameResolver;
 import org.apache.pinot.common.request.PinotQuery;
@@ -48,6 +49,8 @@ import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 
 
@@ -56,10 +59,16 @@ import static org.testng.Assert.assertTrue;
 ///
 /// The table `swapped` has the columns `col1` and `col2`, queried by each other's names, `col3`, queried as `amount`,
 /// and `kept`, which has no aliases and is queried by its name.
+///
+/// The table `literal`, in the default mode, holds the same data under physical columns named after those query names:
+/// its `col1` holds the values of `swapped.col2`, and so on. A query on `swapped` must behave as the same query does on
+/// `literal` through the default-mode path, [BaseSingleStageBrokerRequestHandler#updateColumnNames], including how
+/// select aliases interact with column names.
 public class QueryNameQueriesTest extends BaseQueriesTest {
   private static final File INDEX_DIR = new File(FileUtils.getTempDirectory(), "QueryNameQueriesTest");
   private static final String RAW_TABLE_NAME = "swapped";
   private static final String SEGMENT_NAME = "testSegment";
+  private static final String LITERAL_SEGMENT_NAME = "literalSegment";
   private static final int NUM_RECORDS = 20;
 
   private static final String SCHEMA = "{\"schemaName\":\"swapped\",\"columnNameMode\":\"ALIASES_OVERRIDE\","
@@ -70,10 +79,25 @@ public class QueryNameQueriesTest extends BaseQueriesTest {
       + "\"metricFieldSpecs\":[{\"name\":\"col3\",\"dataType\":\"DOUBLE\",\"aliases\":[\"amount\"]}]}";
   private static final TableConfig TABLE_CONFIG =
       new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME).build();
+  // Default mode, physical columns named after the query names of `swapped`
+  private static final String LITERAL_SCHEMA = "{\"schemaName\":\"literal\",\"dimensionFieldSpecs\":["
+      + "{\"name\":\"col1\",\"dataType\":\"INT\"},"
+      + "{\"name\":\"col2\",\"dataType\":\"INT\"},"
+      + "{\"name\":\"kept\",\"dataType\":\"INT\"}],"
+      + "\"metricFieldSpecs\":[{\"name\":\"amount\",\"dataType\":\"DOUBLE\"}]}";
+  private static final TableConfig LITERAL_TABLE_CONFIG =
+      new TableConfigBuilder(TableType.OFFLINE).setTableName("literal").build();
 
+  private Schema _schema;
+  private Schema _literalSchema;
   private ColumnNameResolver _resolver;
   private IndexSegment _indexSegment;
   private List<IndexSegment> _indexSegments;
+  private IndexSegment _literalIndexSegment;
+  private List<IndexSegment> _literalIndexSegments;
+  // The segments queries run on
+  private IndexSegment _activeIndexSegment;
+  private List<IndexSegment> _activeIndexSegments;
 
   @Override
   protected String getFilter() {
@@ -82,23 +106,25 @@ public class QueryNameQueriesTest extends BaseQueriesTest {
 
   @Override
   protected IndexSegment getIndexSegment() {
-    return _indexSegment;
+    return _activeIndexSegment;
   }
 
   @Override
   protected List<IndexSegment> getIndexSegments() {
-    return _indexSegments;
+    return _activeIndexSegments;
   }
 
   @BeforeClass
   public void setUp()
       throws Exception {
     FileUtils.deleteQuietly(INDEX_DIR);
-    Schema schema = Schema.fromString(SCHEMA);
-    _resolver = ColumnNameResolver.create(schema, false);
+    _schema = Schema.fromString(SCHEMA);
+    _literalSchema = Schema.fromString(LITERAL_SCHEMA);
+    _resolver = ColumnNameResolver.create(_schema, false);
 
     // Distinct values per column, so a query that reads the wrong column returns different rows
     List<GenericRow> records = new ArrayList<>(NUM_RECORDS);
+    List<GenericRow> literalRecords = new ArrayList<>(NUM_RECORDS);
     for (int i = 0; i < NUM_RECORDS; i++) {
       GenericRow record = new GenericRow();
       record.putValue("col1", i % 4);
@@ -106,24 +132,43 @@ public class QueryNameQueriesTest extends BaseQueriesTest {
       record.putValue("col3", (double) i);
       record.putValue("kept", -i);
       records.add(record);
+      GenericRow literalRecord = new GenericRow();
+      literalRecord.putValue("col1", (i * 7) % 10 + 100);
+      literalRecord.putValue("col2", i % 4);
+      literalRecord.putValue("amount", (double) i);
+      literalRecord.putValue("kept", -i);
+      literalRecords.add(literalRecord);
     }
 
-    SegmentGeneratorConfig segmentGeneratorConfig = new SegmentGeneratorConfig(TABLE_CONFIG, schema);
-    segmentGeneratorConfig.setTableName(RAW_TABLE_NAME);
-    segmentGeneratorConfig.setSegmentName(SEGMENT_NAME);
+    _indexSegment = buildSegment(TABLE_CONFIG, _schema, SEGMENT_NAME, records);
+    _indexSegments = Arrays.asList(_indexSegment, _indexSegment);
+    _literalIndexSegment = buildSegment(LITERAL_TABLE_CONFIG, _literalSchema, LITERAL_SEGMENT_NAME, literalRecords);
+    _literalIndexSegments = Arrays.asList(_literalIndexSegment, _literalIndexSegment);
+    useSegments(false);
+  }
+
+  private static ImmutableSegment buildSegment(TableConfig tableConfig, Schema schema, String segmentName,
+      List<GenericRow> records)
+      throws Exception {
+    SegmentGeneratorConfig segmentGeneratorConfig = new SegmentGeneratorConfig(tableConfig, schema);
+    segmentGeneratorConfig.setTableName(tableConfig.getTableName());
+    segmentGeneratorConfig.setSegmentName(segmentName);
     segmentGeneratorConfig.setOutDir(INDEX_DIR.getPath());
     SegmentIndexCreationDriver driver =
         new SegmentIndexCreationDriver(segmentGeneratorConfig, new GenericRowRecordReader(records));
     driver.build();
+    return ImmutableSegmentLoader.load(new File(INDEX_DIR, segmentName), ReadMode.mmap);
+  }
 
-    ImmutableSegment segment = ImmutableSegmentLoader.load(new File(INDEX_DIR, SEGMENT_NAME), ReadMode.mmap);
-    _indexSegment = segment;
-    _indexSegments = Arrays.asList(segment, segment);
+  private void useSegments(boolean literal) {
+    _activeIndexSegment = literal ? _literalIndexSegment : _indexSegment;
+    _activeIndexSegments = literal ? _literalIndexSegments : _indexSegments;
   }
 
   @AfterClass
   public void tearDown() {
     _indexSegment.destroy();
+    _literalIndexSegment.destroy();
     FileUtils.deleteQuietly(INDEX_DIR);
   }
 
@@ -221,6 +266,7 @@ public class QueryNameQueriesTest extends BaseQueriesTest {
 
   @Test(dataProvider = "queries")
   public void testQueryNames(String query, String physicalQuery, List<String> expectedHeaders) {
+    useSegments(false);
     PinotQuery pinotQuery = CalciteSqlParser.compileToPinotQuery(query);
     QueryNameRewriter.rewrite(RAW_TABLE_NAME, pinotQuery, _resolver);
     BrokerResponseNative response = getBrokerResponse(pinotQuery, PLAN_MAKER);
@@ -235,6 +281,143 @@ public class QueryNameQueriesTest extends BaseQueriesTest {
         expectedResultTable.getDataSchema().getColumnDataTypes());
     assertFalse(expectedResultTable.getRows().isEmpty());
     assertEquals(toLists(resultTable.getRows()), toLists(expectedResultTable.getRows()));
+  }
+
+  /// Queries where a select alias and a query name meet. Each case: the query, then the expected headers with a
+  /// case-sensitive and with a case-insensitive broker, or `null` where the query fails. Whatever the outcome, the
+  /// query must behave on `swapped` as it does on `literal` in the default mode.
+  @DataProvider
+  public static Object[][] aliasCollisionQueries() {
+    List<String> fails = null;
+    return new Object[][]{
+        // WHERE never sees select aliases: `col2` there is the column queried as `col2`; ORDER BY `col2` is the alias
+        {"SELECT col1 AS col2 FROM swapped WHERE col2 > 1 ORDER BY col2 LIMIT 100", List.of("col2"), List.of("col2")},
+        {"SELECT SUM(amount) AS col1 FROM swapped WHERE col1 > 104", List.of("col1"), List.of("col1")},
+        // A select alias is not a column in WHERE
+        {"SELECT col1 AS x FROM swapped WHERE x > 1 LIMIT 100", fails, fails},
+        // The alias equals the name of a column without aliases
+        {"SELECT amount AS kept FROM swapped WHERE kept < -3 ORDER BY kept LIMIT 100", List.of("kept"),
+            List.of("kept")},
+        {"SELECT kept AS col1, col1 AS kept FROM swapped ORDER BY kept, col1 LIMIT 100", List.of("col1", "kept"),
+            List.of("col1", "kept")},
+        // The alias equals the query name of the column the select item aggregates
+        {"SELECT col1, SUM(amount) AS amount FROM swapped GROUP BY col1 HAVING amount > 20 ORDER BY amount LIMIT 100",
+            List.of("col1", "amount"), List.of("col1", "amount")},
+        // HAVING sees the alias, not the column queried by that name
+        {"SELECT col1 AS col2, COUNT(*) AS c FROM swapped GROUP BY col1 HAVING col2 > 101 ORDER BY c, col2 LIMIT 100",
+            List.of("col2", "c"), List.of("col2", "c")},
+        // GROUP BY an alias of an expression that shares its name with a column
+        {"SELECT col1 + 1 AS col2, COUNT(*) FROM swapped GROUP BY col2 ORDER BY col2 LIMIT 100",
+            List.of("col2", "count(*)"), List.of("col2", "count(*)")},
+        // An aggregate aliased as a grouped column
+        {"SELECT col2, MAX(amount) AS col2 FROM swapped GROUP BY col2 ORDER BY col2 LIMIT 100", fails, fails},
+        // Ordinals put the select expression, without its alias, in GROUP BY and ORDER BY
+        {"SELECT col1, COUNT(*) FROM swapped GROUP BY 1 ORDER BY 1 LIMIT 100", List.of("col1", "count(*)"),
+            List.of("col1", "count(*)")},
+        {"SELECT col2 AS col1, COUNT(*) FROM swapped GROUP BY 1 ORDER BY 1 DESC LIMIT 100",
+            List.of("col1", "count(*)"), List.of("col1", "count(*)")},
+        // Two select items with the same header, one by its query name and one by alias
+        {"SELECT col1, col2 AS col1 FROM swapped ORDER BY col1 LIMIT 100", List.of("col1", "col1"),
+            List.of("col1", "col1")},
+        {"SELECT *, col1 AS col2 FROM swapped ORDER BY col2 LIMIT 100",
+            List.of("amount", "col1", "col2", "kept", "col2"), List.of("amount", "col1", "col2", "kept", "col2")},
+        // An alias inside an ORDER BY expression is replaced too, in the single-stage engine
+        {"SELECT amount AS col1 FROM swapped ORDER BY col1 + 1, amount LIMIT 100", List.of("col1"), List.of("col1")},
+        // A prefixed name is a column, never a select alias
+        {"SELECT swapped.col1 AS col2 FROM swapped ORDER BY swapped.col2, col2 LIMIT 100", List.of("col2"),
+            List.of("col2")},
+        // The parser does not apply aliases inside DISTINCT, so ORDER BY `col2` is the column queried as `col2`, which
+        // is not selected
+        {"SELECT DISTINCT col1 AS col2 FROM swapped ORDER BY col2 LIMIT 100", fails, fails},
+        {"SELECT DISTINCT col1 AS col2 FROM swapped ORDER BY col1 LIMIT 100", List.of("col2"), List.of("col2")},
+        // The aliases undo the swap, with a filter on a swapped name
+        {"SELECT col1 AS col2, col2 AS col1 FROM swapped WHERE col1 > 104 ORDER BY col1, col2 LIMIT 100",
+            List.of("col2", "col1"), List.of("col2", "col1")},
+        // The alias is a physical name that is no query name; the physical name itself stays unknown
+        {"SELECT amount AS col3 FROM swapped ORDER BY col3 LIMIT 100", List.of("col3"), List.of("col3")},
+        {"SELECT col3 AS amount FROM swapped LIMIT 100", fails, fails},
+        // Select aliases match exactly, column names follow the broker's case setting
+        {"SELECT amount AS COL1 FROM swapped ORDER BY col1, amount LIMIT 100", List.of("COL1"), List.of("COL1")},
+        {"SELECT Col1 AS col2 FROM swapped WHERE COL2 > 1 ORDER BY col2 LIMIT 100", fails, List.of("col2")},
+        {"SELECT AMOUNT, Col1 FROM swapped ORDER BY COL1 LIMIT 100", fails, List.of("amount", "col1")}
+    };
+  }
+
+  @Test(dataProvider = "aliasCollisionQueries")
+  public void testAliasCollisionsMatchTheDefaultMode(String query, List<String> expectedCaseSensitiveHeaders,
+      List<String> expectedCaseInsensitiveHeaders) {
+    for (boolean ignoreCase : new boolean[]{false, true}) {
+      List<String> expectedHeaders = ignoreCase ? expectedCaseInsensitiveHeaders : expectedCaseSensitiveHeaders;
+      String message = query + " (ignoreCase: " + ignoreCase + ")";
+      Outcome outcome = runWithQueryNames(query, ignoreCase);
+      Outcome defaultModeOutcome = runInDefaultMode(query, ignoreCase);
+      if (expectedHeaders == null) {
+        // Fails the same way
+        assertNotNull(outcome._error, message);
+        assertEquals(outcome._error, defaultModeOutcome._error, message);
+        continue;
+      }
+      assertNull(outcome._error, message);
+      assertNull(defaultModeOutcome._error, message);
+      ResultTable resultTable = outcome._response.getResultTable();
+      ResultTable defaultModeResultTable = defaultModeOutcome._response.getResultTable();
+      assertEquals(Arrays.asList(resultTable.getDataSchema().getColumnNames()), expectedHeaders, message);
+      assertEquals(resultTable.getDataSchema(), defaultModeResultTable.getDataSchema(), message);
+      assertFalse(defaultModeResultTable.getRows().isEmpty(), message);
+      assertEquals(toLists(resultTable.getRows()), toLists(defaultModeResultTable.getRows()), message);
+    }
+  }
+
+  /// Runs the query on `swapped` with its query names resolved
+  private Outcome runWithQueryNames(String query, boolean ignoreCase) {
+    useSegments(false);
+    try {
+      PinotQuery pinotQuery = CalciteSqlParser.compileToPinotQuery(query);
+      QueryNameRewriter.rewrite(RAW_TABLE_NAME, pinotQuery, ColumnNameResolver.create(_schema, ignoreCase));
+      return Outcome.of(getBrokerResponse(pinotQuery, PLAN_MAKER));
+    } catch (Exception e) {
+      return Outcome.failed(e.toString());
+    }
+  }
+
+  /// Runs the query on `literal` through the default-mode column name fix of the broker
+  private Outcome runInDefaultMode(String query, boolean ignoreCase) {
+    useSegments(true);
+    try {
+      PinotQuery pinotQuery = CalciteSqlParser.compileToPinotQuery(query);
+      ColumnNameResolver resolver = ColumnNameResolver.create(_literalSchema, ignoreCase);
+      BaseSingleStageBrokerRequestHandler.updateColumnNames(RAW_TABLE_NAME, pinotQuery, ignoreCase,
+          resolver.getColumnNameMap());
+      return Outcome.of(getBrokerResponse(pinotQuery, PLAN_MAKER));
+    } catch (Exception e) {
+      return Outcome.failed(e.toString());
+    } finally {
+      useSegments(false);
+    }
+  }
+
+  /// The response of a query, or why it failed
+  private static final class Outcome {
+    @Nullable
+    final BrokerResponseNative _response;
+    @Nullable
+    final String _error;
+
+    private Outcome(@Nullable BrokerResponseNative response, @Nullable String error) {
+      _response = response;
+      _error = error;
+    }
+
+    static Outcome of(BrokerResponseNative response) {
+      if (!response.getExceptions().isEmpty()) {
+        return failed(response.getExceptions().toString());
+      }
+      return response.getResultTable() != null ? new Outcome(response, null) : failed("No result table");
+    }
+
+    static Outcome failed(String error) {
+      return new Outcome(null, error);
+    }
   }
 
   private static List<List<Object>> toLists(List<Object[]> rows) {
