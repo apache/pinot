@@ -144,5 +144,60 @@
         "outputs": []
       }
     ]
+  },
+  "aggregate_join_to_semi_join": {
+    "extraProps": {
+      "enableColumnBasedNullHandling": true
+    },
+    "tables": {
+      "tbl": {
+        "schema": [
+          {"name": "int_col", "type": "INT"},
+          {"name": "string_col", "type": "STRING"},
+          {"name": "val", "type": "INT"},
+          {"name": "group_col", "type": "STRING"}
+        ],
+        "inputs": [
+          [1, "a", 10, "x"],
+          [1, "a", 20, "y"],
+          [2, "b", 30, "x"],
+          [2, "b", 40, "x"],
+          [3, "c", 50, "y"],
+          [null, "d", 60, "x"]
+        ]
+      }
+    },
+    "queries": [
+      {
+        "description": "Distinct count of a left column over a join with duplicate and null right keys",
+        "sql": "SET enableNullHandling=true; SET usePlannerRules='AggregateJoinToSemiJoin'; SELECT count(DISTINCT a.int_col) FROM {tbl} a JOIN {tbl} b ON a.int_col = b.int_col WHERE b.group_col = 'x'",
+        "outputs": [[2]]
+      },
+      {
+        "description": "MIN and MAX of a left column grouped by a left column",
+        "sql": "SET enableNullHandling=true; SET usePlannerRules='AggregateJoinToSemiJoin'; SELECT a.string_col, MIN(a.val), MAX(a.val) FROM {tbl} a JOIN {tbl} b ON a.int_col = b.int_col WHERE b.group_col = 'x' GROUP BY a.string_col ORDER BY a.string_col",
+        "outputs": [["a", 10, 20], ["b", 30, 40]]
+      },
+      {
+        "description": "SUM DISTINCT of a left column",
+        "sql": "SET enableNullHandling=true; SET usePlannerRules='AggregateJoinToSemiJoin'; SELECT SUM(DISTINCT a.val) FROM {tbl} a JOIN {tbl} b ON a.int_col = b.int_col WHERE b.group_col = 'x'",
+        "outputs": [[100]]
+      },
+      {
+        "description": "Distinct count of an expression on a left column",
+        "sql": "SET enableNullHandling=true; SET usePlannerRules='AggregateJoinToSemiJoin'; SELECT count(DISTINCT a.val + 1) FROM {tbl} a JOIN {tbl} b ON a.int_col = b.int_col WHERE b.group_col = 'x'",
+        "outputs": [[4]]
+      },
+      {
+        "description": "A join with a non-equi condition stays an inner join",
+        "sql": "SET enableNullHandling=true; SET usePlannerRules='AggregateJoinToSemiJoin'; SELECT count(DISTINCT a.val) FROM {tbl} a JOIN {tbl} b ON a.int_col = b.int_col AND a.val < b.val",
+        "outputs": [[2]]
+      },
+      {
+        "description": "COUNT(*) counts every match, so the join stays an inner join",
+        "sql": "SET enableNullHandling=true; SET usePlannerRules='AggregateJoinToSemiJoin'; SELECT count(*) FROM {tbl} a JOIN {tbl} b ON a.int_col = b.int_col WHERE b.group_col = 'x'",
+        "outputs": [[6]]
+      }
+    ]
   }
 }
