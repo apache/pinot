@@ -3193,21 +3193,68 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     assertNull(response.getMaterializedViewQueried());
   }
 
+  /// A schema that has aliases but no `columnNameMode` is in the default mode: the broker ignores the aliases and
+  /// fixes column names exactly as before the mode existed, with either case setting.
+  @Test
+  public void testDefaultModeIgnoresAliases()
+      throws Exception {
+    for (boolean ignoreCase : new boolean[]{false, true}) {
+      String sql = "SELECT col1 AS col2, col3, ts FROM swapped WHERE col2 > 1 ORDER BY col2, ts";
+      String spelledSql = ignoreCase ? sql.toUpperCase().replace("SWAPPED", "swapped") : sql;
+      AtomicReference<BrokerRequest> serverRequest = new AtomicReference<>();
+      MaterializedViewQueryRewriteEngine materializedViewEngine = mock(MaterializedViewQueryRewriteEngine.class);
+      BaseSingleStageBrokerRequestHandler handler = createQueryNameHandler(serverRequest,
+          new DefaultMaterializedViewHandler(materializedViewEngine), null, ignoreCase);
+
+      BrokerResponseNative response = handleRequest(handler, spelledSql, null);
+      assertTrue(response.getExceptions().isEmpty(), response.getExceptions().toString());
+      // Same as the legacy column name fix, with no alias added for headers
+      PinotQuery expected = CalciteSqlParser.compileToPinotQuery(spelledSql);
+      BaseSingleStageBrokerRequestHandler.updateColumnNames("swapped", expected, ignoreCase,
+          Map.of("col1", "col1", "col2", "col2", "col3", "col3", "ts", "ts"));
+      PinotQuery serverQuery = serverRequest.get().getPinotQuery();
+      assertEquals(serverQuery.getSelectList(), expected.getSelectList());
+      assertEquals(serverQuery.getFilterExpression(), expected.getFilterExpression());
+      assertEquals(serverQuery.getGroupByList(), expected.getGroupByList());
+      assertEquals(serverQuery.getOrderByList(), expected.getOrderByList());
+      // The materialized view rewrite is still tried
+      verify(materializedViewEngine).tryRewrite(any(PinotQuery.class), anyString());
+
+      // An alias is not a column name
+      serverRequest.set(null);
+      assertSingleException(handleRequest(handler, "SELECT amount FROM swapped", null), QueryErrorCode.UNKNOWN_COLUMN,
+          "Unknown columnName 'amount' found in the query");
+      assertNull(serverRequest.get());
+    }
+  }
+
   /// Creates a handler for the OFFLINE table `swapped`, in column name mode `ALIASES_OVERRIDE`, whose columns `col1`
   /// and `col2` are queried by each other's names, `col3` is queried as `amount`, and `ts`, without aliases, as `ts`.
   private static BaseSingleStageBrokerRequestHandler createQueryNameHandler(
       AtomicReference<BrokerRequest> serverRequest, @Nullable MaterializedViewHandler materializedViewHandler)
       throws IOException {
-    Schema schema = Schema.fromString("{\"schemaName\":\"swapped\",\"columnNameMode\":\"ALIASES_OVERRIDE\","
+    return createQueryNameHandler(serverRequest, materializedViewHandler, "ALIASES_OVERRIDE", false);
+  }
+
+  /// Same as above with the given column name mode, or none, and case setting
+  private static BaseSingleStageBrokerRequestHandler createQueryNameHandler(
+      AtomicReference<BrokerRequest> serverRequest, @Nullable MaterializedViewHandler materializedViewHandler,
+      @Nullable String columnNameMode, boolean ignoreCase)
+      throws IOException {
+    Schema schema = Schema.fromString("{\"schemaName\":\"swapped\","
+        + (columnNameMode != null ? "\"columnNameMode\":\"" + columnNameMode + "\"," : "")
         + "\"dimensionFieldSpecs\":[{\"name\":\"col1\",\"dataType\":\"INT\",\"aliases\":[\"col2\"]},"
         + "{\"name\":\"col2\",\"dataType\":\"INT\",\"aliases\":[\"col1\"]}],"
         + "\"metricFieldSpecs\":[{\"name\":\"col3\",\"dataType\":\"DOUBLE\",\"aliases\":[\"amount\"]}],"
         + "\"dateTimeFieldSpecs\":[{\"name\":\"ts\",\"dataType\":\"LONG\",\"format\":\"1:MILLISECONDS:EPOCH\","
         + "\"granularity\":\"1:MILLISECONDS\"}]}");
+    ColumnNameResolver resolver = ColumnNameResolver.create(schema, ignoreCase);
     TableCache tableCache = mock(TableCache.class);
+    when(tableCache.isIgnoreCase()).thenReturn(ignoreCase);
     when(tableCache.getActualTableName("swapped")).thenReturn("swapped");
     when(tableCache.getSchema("swapped")).thenReturn(schema);
-    when(tableCache.getColumnNameResolver("swapped")).thenReturn(ColumnNameResolver.create(schema, false));
+    when(tableCache.getColumnNameResolver("swapped")).thenReturn(resolver);
+    when(tableCache.getColumnNameMap("swapped")).thenReturn(resolver.getColumnNameMap());
     TableConfig tableConfig = mock(TableConfig.class);
     when(tableConfig.getTenantConfig()).thenReturn(new TenantConfig("t_BROKER", "t_SERVER", null));
     when(tableCache.getTableConfig("swapped_OFFLINE")).thenReturn(tableConfig);
