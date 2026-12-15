@@ -34,8 +34,8 @@ property described below.
 
 This precision-preserving parse applies only to **JSON text** (and PostgreSQL `jsonb`, whose wire body is
 text JSON). Avro and Protobuf extractors already carry typed numeric values; Avro's `decimal` logical type
-is already `BigDecimal`. Smile and CBOR keep native IEEE floats. SQLite JSONB still decodes its ASCII floats
-as `DOUBLE` (including JSON5 `Infinity` / `NaN`).
+is already `BigDecimal`. Smile and CBOR keep their native values: IEEE floats, and `BigDecimal` for native
+decimals. SQLite JSONB still decodes its ASCII floats as `DOUBLE` (including JSON5 `Infinity` / `NaN`).
 
 Batch `JSONRecordReader` uses the same BigDecimal-aware reader, so stream and batch text JSON now agree.
 
@@ -46,13 +46,23 @@ do `instanceof Double` (or otherwise assume Jackson's default `Double`) must acc
 `STRING` column stores `BigDecimal.toPlainString()` rather than `Double.toString()` (so `1.23e10` becomes
 `12300000000` instead of `1.23E10`). There is no opt-out flag.
 
-**Extreme exponents.** A floating literal whose `BigDecimal` scale is beyond ±10,000 (for example
-`1e999999999` or `1e-999999999`) is kept as `Double` instead: writing it out in plain notation for a
-`STRING` column takes about as many characters as the exponent's magnitude (a billion for `1e999999999`).
-With Jackson's default limit of 1000 characters per number, every such literal is outside the `double`
-range, so it becomes an infinity or a zero, the same value it had before decimals were decoded as
-`BigDecimal`. The bound is applied by `JSONRecordExtractor.convert`; a custom `recordExtractorClass`
-receives the raw `BigDecimal` and must apply its own bound if it needs one.
+**Extreme exponents.** A text JSON floating literal whose `BigDecimal` scale would be beyond ±10,000 (for
+example `1e999999999`, `1e-999999999`, or `1e-2147483649`, whose scale does not even fit in a `BigDecimal`) is
+read as `Double` instead: writing it out in plain notation for a `STRING` column takes about as many characters
+as the exponent's magnitude (a billion for `1e999999999`). With Jackson's default limit of 1000 characters per
+number, every such literal is outside the `double` range, so it becomes an infinity or a zero, the same value
+it had before decimals were decoded as `BigDecimal`. The text JSON parsers apply the bound while parsing, to
+top-level and nested values, in both the stream decoder and `JSONRecordReader`, so a custom
+`recordExtractorClass` sees the same `Double`. Smile and CBOR decimals are native values and pass through
+unchanged.
+
+**Out-of-range decimals in `INT` / `LONG` / `TIMESTAMP` columns.** Ingestion saturates a `BigDecimal` outside
+the column's range at the nearest bound (`3000000000.0` into an `INT` column becomes `2147483647`, `1e19` into
+a `LONG` column becomes `Long.MAX_VALUE`), which is what the `Double` it used to be did. Multi-value columns
+saturate each decimal element, and other element types keep their usual conversion. This applies to every
+ingested `BigDecimal`, whatever the input format, and only at ingestion: query-time `CAST` of a `BIG_DECIMAL`
+to `INT` / `LONG` / `TIMESTAMP` is unchanged and still keeps `BigDecimal.intValue()` / `longValue()`
+semantics, for literals and columns alike.
 
 > The `jsonFormat` property applies to the **stream decoder** (`JSONMessageDecoder`) only. Batch ingestion via
 > `JSONRecordReader` always reads text JSON.
@@ -77,7 +87,7 @@ values.
 Every format still feeds the same extractor and schema conversion, so the same table config, schema, and
 transform functions work regardless of the wire encoding. Integers narrow to `INT` / `LONG` / `BIG_DECIMAL`.
 Text JSON and PostgreSQL `jsonb` keep floating literals as `BigDecimal` until the target column type is
-applied. Smile and CBOR keep native IEEE floats. Objects and arrays become nested JSON. (The binary formats
+applied. Smile and CBOR keep native IEEE floats and decimals. Objects and arrays become nested JSON. (The binary formats
 can additionally carry native `float` and `byte[]` scalars, which Pinot converts to the target column type.)
 
 ## Default behavior and `AUTO`

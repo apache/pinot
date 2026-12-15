@@ -48,12 +48,13 @@ abstract class JacksonPayloadParser implements JsonPayloadParser {
     this(new ObjectMapper(factory).reader());
   }
 
-  /// When the reader has `USE_BIG_DECIMAL_FOR_FLOATS` (text JSON and PostgreSQL jsonb), floating tokens
-  /// become `BigDecimal` on both the map path and the streaming scalar path. Binary formats keep the
-  /// default reader so native `Float` / `Double` values are not rewritten.
+  /// When the reader has `USE_BIG_DECIMAL_FOR_FLOATS` (text JSON and PostgreSQL jsonb, which pass
+  /// [TextJsonDecimals#READER]), floating tokens become `BigDecimal` on both the map path and the streaming scalar
+  /// path. Binary formats keep the default reader so their native `Float` / `Double` / `BigDecimal` values are not
+  /// rewritten.
   ///
   /// [#readValue] reads top-level scalars straight off the parser, so the same feature must be honored
-  /// there with `getDecimalValue()`; databind alone would preserve precision only inside containers.
+  /// there with [TextJsonDecimals#readFloat]; databind alone would preserve precision only inside containers.
   JacksonPayloadParser(ObjectReader reader) {
     _factory = reader.getFactory();
     _mapReader = reader.forType(JsonUtils.MAP_TYPE_REFERENCE);
@@ -114,9 +115,9 @@ abstract class JacksonPayloadParser implements JsonPayloadParser {
 
   /// Materializes the value at the parser's current token in [JSONRecordExtractor]'s converted shape. Scalars
   /// are read straight off the parser rather than through databind, which allocates a fresh
-  /// `DeserializationContext` per `readValue` call. `getNumberValue()` keeps the binary formats' `Float`
-  /// (never upcast to `Double`). Text-backed formats use `getDecimalValue()` for floats so decimal literals
-  /// are not rounded to `Double` before Pinot's schema conversion.
+  /// `DeserializationContext` per `readValue` call. `getNumberValue()` keeps the binary formats' native `Float`
+  /// (never upcast to `Double`) and `BigDecimal`. Text-backed formats use [TextJsonDecimals#readFloat] so decimal
+  /// literals are not rounded to `Double` before Pinot's schema conversion.
   @Nullable
   private Object readValue(JsonParser parser, JsonToken valueToken)
       throws IOException {
@@ -129,10 +130,9 @@ abstract class JacksonPayloadParser implements JsonPayloadParser {
       case VALUE_NUMBER_FLOAT:
         // JSON text stores decimals as decimal *text*. Jackson's default getNumberValue() rounds that text
         // to Double. Avro and Protobuf extractors do not have this problem: they carry typed numeric
-        // values (Avro's decimal logical type is already BigDecimal). Binary JSON formats encode IEEE
-        // floats natively, so they keep getNumberValue().
-        return JSONRecordExtractor.convert(
-            _preserveDecimalFloats ? parser.getDecimalValue() : parser.getNumberValue());
+        // values (Avro's decimal logical type is already BigDecimal). Binary JSON formats encode their
+        // floats and decimals natively, so they keep getNumberValue().
+        return _preserveDecimalFloats ? TextJsonDecimals.readFloat(parser) : parser.getNumberValue();
       case VALUE_TRUE:
         return Boolean.TRUE;
       case VALUE_FALSE:

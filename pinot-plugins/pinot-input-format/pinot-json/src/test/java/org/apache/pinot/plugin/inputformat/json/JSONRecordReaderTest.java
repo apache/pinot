@@ -84,6 +84,29 @@ public class JSONRecordReaderTest extends AbstractRecordReaderTest {
     }
   }
 
+  /// Batch reads use the same text JSON reader as the stream decoder: an exponent beyond the int range keeps its
+  /// legacy Double value, at the top level and nested, instead of failing the file.
+  @Test
+  public void testRecordReaderExponentBeyondIntRangeKeepsLegacyDouble()
+      throws Exception {
+    File dataFile = new File(_tempDir, "extreme_exponent_data.json");
+    try (FileWriter fileWriter = new FileWriter(dataFile)) {
+      fileWriter.write("{\"v\":1e-2147483649,\"w\":1e2147483649,\"a\":[1e-2147483649,1.5],"
+          + "\"m\":{\"x\":-1e2147483649}}\n{\"v\":2.5}");
+    }
+
+    try (JSONRecordReader recordReader = new JSONRecordReader()) {
+      recordReader.init(dataFile, Set.of("v", "w", "a", "m"), null);
+      GenericRow actualRecord = recordReader.next();
+      Assert.assertEquals(actualRecord.getValue("v"), 0.0d);
+      Assert.assertEquals(actualRecord.getValue("w"), Double.POSITIVE_INFINITY);
+      Assert.assertEquals(actualRecord.getValue("a"), new Object[]{0.0d, new BigDecimal("1.5")});
+      Assert.assertEquals(actualRecord.getValue("m"), Map.of("x", Double.NEGATIVE_INFINITY));
+      Assert.assertEquals(recordReader.next().getValue("v"), new BigDecimal("2.5"));
+      Assert.assertFalse(recordReader.hasNext());
+    }
+  }
+
   @Override
   protected void checkValue(RecordReader recordReader, List<Map<String, Object>> expectedRecordsMap,
       List<Object[]> expectedPrimaryKeys)

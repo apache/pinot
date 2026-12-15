@@ -29,6 +29,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.apache.pinot.spi.data.readers.GenericRow;
+import org.apache.pinot.spi.stream.StreamMessageDecoder;
+import org.apache.pinot.spi.utils.BigDecimalUtils;
+import org.apache.pinot.spi.utils.PinotDataType;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
@@ -119,6 +122,36 @@ public class JSONMessageDecoderBinaryTest {
         assertTrue(row.getValue("f") instanceof Float, "expected Float, got " + row.getValue("f").getClass());
         assertEquals(row.getValue("f"), 1.5f);
         assertEquals((byte[]) row.getValue("bin"), new byte[]{1, 2, 3});
+      }
+    }
+  }
+
+  /// Smile and CBOR carry decimals natively, so a native `BigDecimal` keeps its exact value, including a scale
+  /// (10001) that text JSON reads as `Double`; it still fits Pinot's serialized BIG_DECIMAL form. Covers the
+  /// top level, an array and an object, through the streaming path (default extractor) and the map path (an
+  /// extractor subclass), then the conversion to SV and MV BIG_DECIMAL columns.
+  @Test
+  public void testBinaryFormatsKeepNativeDecimals()
+      throws Exception {
+    BigDecimal decimal = new BigDecimal("1E-10001");
+    Map<String, Object> doc = Map.of("v", decimal, "a", List.of(decimal), "m", Map.of("x", decimal));
+    Map<String, byte[]> payloads = Map.of("SMILE", smile(doc), "CBOR", cbor(doc));
+    for (Map.Entry<String, byte[]> entry : payloads.entrySet()) {
+      for (String extractor : List.of(JSONRecordExtractor.class.getName(),
+          JSONMessageDecoderTest.MapPathRecordExtractor.class.getName())) {
+        Map<String, String> props = Map.of(JSONMessageDecoder.JSON_FORMAT_CONFIG_KEY, entry.getKey(),
+            StreamMessageDecoder.RECORD_EXTRACTOR_CONFIG_KEY, extractor);
+        GenericRow row = decode(props, Set.of("v", "a", "m"), entry.getValue());
+        String context = entry.getKey() + " via " + extractor;
+        assertEquals(row.getValue("v"), decimal, context);
+        assertEquals(row.getValue("a"), new Object[]{decimal}, context);
+        assertEquals(row.getValue("m"), Map.of("x", decimal), context);
+
+        BigDecimal singleValue = (BigDecimal) PinotDataType.BIG_DECIMAL.convert(row.getValue("v"),
+            PinotDataType.BIG_DECIMAL);
+        assertEquals(BigDecimalUtils.deserialize(BigDecimalUtils.serialize(singleValue)), decimal, context);
+        assertEquals(PinotDataType.BIG_DECIMAL_ARRAY.convert(row.getValue("a"), PinotDataType.BIG_DECIMAL_ARRAY),
+            new BigDecimal[]{decimal}, context);
       }
     }
   }

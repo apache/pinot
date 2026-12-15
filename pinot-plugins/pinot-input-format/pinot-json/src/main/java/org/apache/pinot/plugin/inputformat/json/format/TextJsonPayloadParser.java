@@ -18,16 +18,15 @@
  */
 package org.apache.pinot.plugin.inputformat.json.format;
 
-import org.apache.pinot.spi.utils.JsonUtils;
-
 
 /// Parses UTF-8 text JSON, the historical [org.apache.pinot.plugin.inputformat.json.JSONMessageDecoder]
 /// format. Floating literals are `BigDecimal` so high-precision decimals survive ingestion; this is
-/// always on because it is the correct behavior for decimal text, not an opt-in.
+/// always on because it is the correct behavior for decimal text, not an opt-in. See [TextJsonDecimals] for the
+/// `Double` fallback of literals with an extreme exponent.
 class TextJsonPayloadParser extends JacksonPayloadParser {
 
   TextJsonPayloadParser() {
-    super(JsonUtils.READER_WITH_BIG_DECIMAL);
+    super(TextJsonDecimals.READER);
   }
 
   @Override

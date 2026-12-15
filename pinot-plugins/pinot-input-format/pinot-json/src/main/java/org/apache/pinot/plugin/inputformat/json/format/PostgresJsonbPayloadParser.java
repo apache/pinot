@@ -22,7 +22,6 @@ import java.util.Map;
 import java.util.Set;
 import javax.annotation.Nullable;
 import org.apache.pinot.spi.data.readers.GenericRow;
-import org.apache.pinot.spi.utils.JsonUtils;
 
 
 /// Parses the PostgreSQL `jsonb` binary wire format: a single version byte (currently `1`) followed by the
@@ -43,7 +42,7 @@ class PostgresJsonbPayloadParser extends JacksonPayloadParser {
   private static final byte JSONB_VERSION = 1;
 
   PostgresJsonbPayloadParser() {
-    super(JsonUtils.READER_WITH_BIG_DECIMAL);
+    super(TextJsonDecimals.READER);
   }
 
   @Override

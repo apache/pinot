@@ -81,23 +81,17 @@ public class JSONRecordExtractorTest {
     assertEquals(result, value);
   }
 
-  /// A scale beyond ±MAX_DECIMAL_SCALE falls back to Double: the plain form of 1e999999999 would have about a
-  /// billion characters. At the bound the value stays BigDecimal.
+  /// The extractor passes every `BigDecimal` through, whatever its scale: the `Double` fallback for an extreme
+  /// exponent belongs to the text JSON parsers (see `TextJsonDecimalsTest`), so a native Smile / CBOR decimal such as
+  /// `1E-10001` keeps its exact value.
   @Test
-  public void testOutOfRangeScaleFallsBackToDouble() {
-    BigDecimal atPositiveScaleBound = new BigDecimal("1E-" + JSONRecordExtractor.MAX_DECIMAL_SCALE);
-    BigDecimal atNegativeScaleBound = new BigDecimal("1E+" + JSONRecordExtractor.MAX_DECIMAL_SCALE);
-    assertEquals(extract(atPositiveScaleBound), atPositiveScaleBound);
-    assertEquals(extract(atNegativeScaleBound), atNegativeScaleBound);
-
-    assertEquals(extract(new BigDecimal("1E-" + (JSONRecordExtractor.MAX_DECIMAL_SCALE + 1))), 0.0d);
-    assertEquals(extract(new BigDecimal("1E+" + (JSONRecordExtractor.MAX_DECIMAL_SCALE + 1))),
-        Double.POSITIVE_INFINITY);
-    assertEquals(extract(new BigDecimal("1e999999999")), Double.POSITIVE_INFINITY);
-    assertEquals(extract(new BigDecimal("-1e999999999")), Double.NEGATIVE_INFINITY);
-    assertEquals(extract(new BigDecimal("1e-999999999")), 0.0d);
-    assertEquals(extract(List.of(new BigDecimal("1e999999999"), new BigDecimal("1.5"))),
-        new Object[]{Double.POSITIVE_INFINITY, new BigDecimal("1.5")});
+  public void testBigDecimalWithLargeScalePreserved() {
+    BigDecimal tiny = new BigDecimal("1E-10001");
+    BigDecimal huge = new BigDecimal("1E+999999999");
+    assertEquals(extract(tiny), tiny);
+    assertEquals(extract(huge), huge);
+    assertEquals(extract(List.of(tiny, new BigDecimal("1.5"))), new Object[]{tiny, new BigDecimal("1.5")});
+    assertEquals(extract(Map.of("x", tiny)), Map.of("x", tiny));
   }
 
   @Test

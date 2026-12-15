@@ -26,6 +26,7 @@ import java.math.BigDecimal;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.apache.pinot.spi.data.FieldSpec;
@@ -257,6 +258,36 @@ public class JSONMessageDecoderTest {
     assertEquals(row.getValue("n"), Double.NEGATIVE_INFINITY);
     assertEquals(row.getValue("a"), new Object[]{Double.POSITIVE_INFINITY, new BigDecimal("1.5")});
     assertEquals(PinotDataType.STRING.convert(row.getValue("s"), PinotDataType.DOUBLE), "Infinity");
+  }
+
+  /// An exponent beyond the int range cannot become a BigDecimal (its scale would not fit), so the literal keeps
+  /// its legacy Double value instead of failing the record. Covers text JSON and PostgreSQL jsonb, top-level and
+  /// nested values, and both the streaming path (default extractor) and the map path (an extractor subclass).
+  @Test
+  public void testExponentBeyondIntRangeKeepsLegacyDouble()
+      throws Exception {
+    String json = "{\"v\":1e-2147483649,\"w\":1e2147483649,\"a\":[1e-2147483649,1.5],\"m\":{\"x\":-1e2147483649}}";
+    byte[] text = json.getBytes(StandardCharsets.UTF_8);
+    byte[] postgres = new byte[text.length + 1];
+    postgres[0] = 1;
+    System.arraycopy(text, 0, postgres, 1, text.length);
+    for (String extractor : List.of(JSONRecordExtractor.class.getName(), MapPathRecordExtractor.class.getName())) {
+      for (String format : List.of("TEXT", "POSTGRES_JSONB")) {
+        JSONMessageDecoder decoder = new JSONMessageDecoder();
+        decoder.init(Map.of(JSONMessageDecoder.JSON_FORMAT_CONFIG_KEY, format,
+            StreamMessageDecoder.RECORD_EXTRACTOR_CONFIG_KEY, extractor), Set.of("v", "w", "a", "m"), "testTopic");
+        GenericRow row = decoder.decode(format.equals("TEXT") ? text : postgres, new GenericRow());
+        String context = format + " via " + extractor;
+        assertEquals(row.getValue("v"), 0.0d, context);
+        assertEquals(row.getValue("w"), Double.POSITIVE_INFINITY, context);
+        assertEquals(row.getValue("a"), new Object[]{0.0d, new BigDecimal("1.5")}, context);
+        assertEquals(row.getValue("m"), Map.of("x", Double.NEGATIVE_INFINITY), context);
+      }
+    }
+  }
+
+  /// A subclass is not the exact default extractor, so the decoder takes the map path instead of streaming.
+  public static class MapPathRecordExtractor extends JSONRecordExtractor {
   }
 
   public static class DecimalTypeRecordExtractor implements RecordExtractor<Map<String, Object>> {
