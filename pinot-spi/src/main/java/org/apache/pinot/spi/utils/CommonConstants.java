@@ -2022,7 +2022,9 @@ public class CommonConstants {
     // The only current case where we have seen this is low volume streams using read_committed
     // because of transactional publishes where the last message in the stream is an
     // un-consumable kafka control message, and it is impossible to tell if the consumer is stuck
-    // or some offsets will never be consumable.
+    // or some offsets will never be consumable. The offset catch-up checks now compare the consumer's
+    // stream position, which moves past such control records once the consumer polls past them, so
+    // that case no longer depends on this timeout.
     //
     // When in doubt, do not enable this configuration as it can cause a lagged server to start
     // serving queries.
