@@ -18,12 +18,15 @@
  */
 package org.apache.pinot.plugin.inputformat.arrow;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.BitVector;
 import org.apache.arrow.vector.TimeStampMilliVector;
+import org.apache.arrow.vector.VarCharVector;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
@@ -34,6 +37,27 @@ import static org.testng.Assert.assertNull;
 /// [ArrowColumnReader#getValueType()] returns `null` and both are read through [ArrowColumnReader#getValue(int)] —
 /// a `Boolean` for `Bool`; a `Timestamp`, or a raw epoch `Long` under `extractRawTimeValues`, for `Timestamp`.
 public class ArrowColumnReaderTest {
+
+  @Test
+  public void testUtf8ReadsReturnIndependentStrings()
+      throws IOException {
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+        VarCharVector strings = new VarCharVector("s", allocator)) {
+      strings.allocateNew();
+      String multibyte = "long-\u20ac-\ud83d\udc1f";
+      strings.setSafe(0, multibyte.getBytes(StandardCharsets.UTF_8));
+      strings.setSafe(1, new byte[0]);
+      strings.setNull(2);
+      strings.setSafe(3, new byte[]{(byte) 0xc3, '('});
+      strings.setValueCount(4);
+      ArrowColumnReader reader = new ArrowColumnReader("s", strings);
+      Object first = reader.getValue(0);
+      assertEquals(reader.getString(1), "");
+      assertNull(reader.getValue(2));
+      assertEquals(reader.getValue(3), "\ufffd(");
+      assertEquals(first, multibyte);
+    }
+  }
 
   @Test
   public void testBooleanReadsAsBooleanThroughGetValue()

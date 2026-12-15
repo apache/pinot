@@ -23,7 +23,6 @@ import java.io.Closeable;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -33,6 +32,8 @@ import java.util.Set;
 import javax.annotation.Nullable;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.FieldVector;
+import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.dictionary.Dictionary;
 import org.apache.arrow.vector.dictionary.DictionaryEncoder;
@@ -46,19 +47,18 @@ import org.apache.pinot.spi.data.readers.BatchColumnReaderFactory.ColumnBatchCon
 
 /// Reads an Apache Arrow IPC file **one record batch at a time** through the seekable
 /// [ArrowFileReader] ([ArrowFileReader#getRecordBlocks()] +
-/// [ArrowFileReader#loadRecordBatch]), so peak resident off-heap memory is a single record
-/// batch rather than the whole materialised column set. Shared by the per-column
+/// [ArrowFileReader#loadRecordBatch]), without materializing whole columns. Shared by the per-column
 /// [BatchedArrowColumnReader]s created over it: at most one batch is loaded at any instant.
 ///
-/// Peak memory therefore equals the largest record batch, which is a write-time, producer-chosen
-/// property — the same memory model as the row-major [ArrowRecordReader]. Reading a column to
-/// completion can re-load every batch (Arrow Java loads whole batches). Batch-first scans instead
-/// consume all selected columns before moving to the next batch. Dictionary-encoded columns are decoded per batch
-/// (mirroring the row-major [ArrowRecordExtractor]); the transient decoded vectors are released
-/// when the next batch loads.
+/// Reading one column to completion can reload every batch. Batch scans instead visit all selected columns
+/// while the batch is resident. For small UTF-8 dictionaries with Int32 keys, scans cache immutable strings
+/// across passes within a file-wide heap budget. Other dictionaries use a temporary decoded vector, or
+/// borrow the resident decoded vector if a whole-column reader has already loaded it.
 ///
 /// This class is not thread-safe.
 final class BatchedArrowFileSource implements Closeable {
+  private static final int MAX_STRING_DICTIONARY_ENTRIES = 4096;
+  private static final long STRING_DICTIONARY_BUDGET_BYTES = 4L << 20;
 
   private final RootAllocator _allocator;
   private final FileInputStream _fileInputStream;
@@ -76,6 +76,8 @@ final class BatchedArrowFileSource implements Closeable {
   private long _batchGeneration;
   // Decoded vectors for the currently-loaded batch, keyed by column; closed when the next batch loads.
   private final Map<String, FieldVector> _decodedCache = new HashMap<>();
+  private final Map<Long, String[]> _stringsByDictionaryId = new HashMap<>();
+  private long _remainingStringCacheBytes = STRING_DICTIONARY_BUDGET_BYTES;
 
   BatchedArrowFileSource(File dataFile, long allocatorLimit, boolean extractRawTimeValues)
       throws IOException {
@@ -106,14 +108,11 @@ final class BatchedArrowFileSource implements Closeable {
     }
   }
 
-  int getTotalDocs() {
+  int getTotalDocs()
+      throws IOException {
     // Whole-column random access needs the offsets; a batch-first build learns them in its stats pass.
-    try {
-      while (_numIndexedBatches < _blocks.size()) {
-        loadBatch(_numIndexedBatches);
-      }
-    } catch (IOException e) {
-      throw new UncheckedIOException("Failed reading Arrow record batch " + _numIndexedBatches, e);
+    while (_numIndexedBatches < _blocks.size()) {
+      loadBatch(_numIndexedBatches);
     }
     return _batchStartDoc[_blocks.size()];
   }
@@ -180,29 +179,63 @@ final class BatchedArrowFileSource implements Closeable {
       return cached;
     }
     FieldVector source = _vectors.get(columnName);
-    FieldVector decoded = decodeDictionary(source);
-    if (decoded == null) {
+    Dictionary dictionary = resolveDictionary(source);
+    if (dictionary == null) {
       // Raw vector owned by the VectorSchemaRoot; refilled in place on the next loadRecordBatch.
       return source;
     }
+    FieldVector decoded = (FieldVector) DictionaryEncoder.decode(source, dictionary);
     _decodedCache.put(columnName, decoded);
     return decoded;
   }
 
   /// The root owns the encoded batch. Keep only the current column's expanded dictionary values alongside it.
-  void visitColumn(String column, int batchIdx, ColumnBatchConsumer consumer)
+  void visitColumn(String column, int startDocId, ColumnBatchConsumer consumer)
       throws IOException {
+    FieldVector cached = _decodedCache.get(column);
+    if (cached != null) {
+      // A whole-column reader still owns a delegate over this vector until the next batch load.
+      consumer.accept(startDocId, new ArrowColumnReader(column, cached, _extractRawTimeValues));
+      return;
+    }
     FieldVector source = _vectors.get(column);
-    try (FieldVector decoded = decodeDictionary(source)) {
-      consumer.accept(_batchStartDoc[batchIdx],
-          new ArrowColumnReader(column, decoded != null ? decoded : source, _extractRawTimeValues));
+    Dictionary dictionary = resolveDictionary(source);
+    if (dictionary == null) {
+      consumer.accept(startDocId, new ArrowColumnReader(column, source, _extractRawTimeValues));
+      return;
+    }
+    if (source instanceof IntVector keys && dictionary.getVector() instanceof VarCharVector values) {
+      String[] strings = cachedStrings(dictionary.getEncoding().getId(), values);
+      if (strings != null) {
+        consumer.accept(startDocId, new DictionaryStringColumnReader(column, keys, values, strings));
+        return;
+      }
+    }
+    try (FieldVector decoded = (FieldVector) DictionaryEncoder.decode(source, dictionary)) {
+      consumer.accept(startDocId, new ArrowColumnReader(column, decoded, _extractRawTimeValues));
     }
   }
 
   @Nullable
-  private FieldVector decodeDictionary(FieldVector source) {
-    Dictionary dictionary = resolveDictionary(source);
-    return dictionary != null ? (FieldVector) DictionaryEncoder.decode(source, dictionary) : null;
+  private String[] cachedStrings(long dictionaryId, VarCharVector values) {
+    String[] strings = _stringsByDictionaryId.get(dictionaryId);
+    if (strings != null) {
+      return strings;
+    }
+    int entries = values.getValueCount();
+    if (entries == 0 || entries > MAX_STRING_DICTIONARY_ENTRIES) {
+      return null;
+    }
+    // Reserve once per file dictionary, even if several columns share it. Charge for the String,
+    // backing array and cache slot per entry, plus up to two UTF-16 bytes per input byte.
+    long reservation = 64L * (entries + 1) + 2L * values.getEndOffset(entries - 1);
+    if (reservation > _remainingStringCacheBytes) {
+      return null;
+    }
+    _remainingStringCacheBytes -= reservation;
+    strings = new String[entries];
+    _stringsByDictionaryId.put(dictionaryId, strings);
+    return strings;
   }
 
   /// The bound dictionary for `source` if it is dictionary-encoded, or `null` otherwise.
@@ -233,9 +266,16 @@ final class BatchedArrowFileSource implements Closeable {
       if (!loaded) {
         throw new IOException("Missing Arrow record batch " + batchIdx);
       }
+      int rows = _root.getRowCount();
       if (batchIdx == _numIndexedBatches) {
-        _batchStartDoc[batchIdx + 1] = Math.addExact(_batchStartDoc[batchIdx], _root.getRowCount());
+        _batchStartDoc[batchIdx + 1] = Math.addExact(_batchStartDoc[batchIdx], rows);
         _numIndexedBatches++;
+      } else {
+        int expected = _batchStartDoc[batchIdx + 1] - _batchStartDoc[batchIdx];
+        if (rows != expected) {
+          throw new IOException("Row count changed for Arrow record batch " + batchIdx + ": expected " + expected
+              + ", got " + rows);
+        }
       }
       _loadedBatchIdx = batchIdx;
     }
@@ -257,6 +297,7 @@ final class BatchedArrowFileSource implements Closeable {
   public void close()
       throws IOException {
     IOException firstException = null;
+    _stringsByDictionaryId.clear();
     closeDecoded();
     if (_reader != null) {
       try {

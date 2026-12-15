@@ -51,8 +51,8 @@ import org.apache.pinot.spi.data.readers.ColumnReader;
 /// it; supplying schema-evolution defaults for such
 /// columns is the columnar build driver's responsibility.
 ///
-/// Dictionary-encoded columns are supported; see [BatchedArrowFileSource] for how each batch
-/// is decoded against its bound dictionary.
+/// The file must remain unchanged across passes. See [BatchedArrowFileSource] for dictionary lookup
+/// and the lifetime of decoded values.
 ///
 /// This class is not thread-safe. `@SuppressWarnings("serial")`: [BatchColumnReaderFactory]
 /// is [java.io.Serializable] by SPI contract, but this factory holds non-serializable Arrow
@@ -183,17 +183,20 @@ public class ArrowFileColumnReaderFactory implements BatchColumnReaderFactory {
   public int scanBatches(Set<String> columns, ColumnBatchConsumer consumer)
       throws IOException {
     requireInitialized();
+    int totalDocs = 0;
     for (int batch = 0; batch < _source.numBatches(); batch++) {
-      if (_source.loadBatch(batch) == 0) {
+      int rows = _source.loadBatch(batch);
+      if (rows == 0) {
         continue;
       }
       for (String column : columns) {
         Preconditions.checkState(_columnReaders.containsKey(column), "Failed to find column reader for column: %s",
             column);
-        _source.visitColumn(column, batch, consumer);
+        _source.visitColumn(column, totalDocs, consumer);
       }
+      totalDocs = Math.addExact(totalDocs, rows);
     }
-    return _source.getTotalDocs();
+    return totalDocs;
   }
 
   long bytesRead() {

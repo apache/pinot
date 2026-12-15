@@ -19,6 +19,7 @@
 package org.apache.pinot.plugin.inputformat.arrow;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.math.BigDecimal;
 import javax.annotation.Nullable;
 import org.apache.arrow.vector.FieldVector;
@@ -74,18 +75,22 @@ public class BatchedArrowColumnReader implements ColumnReader {
 
   @Override
   public int getTotalDocs() {
-    return _source.getTotalDocs();
+    try {
+      return _source.getTotalDocs();
+    } catch (IOException e) {
+      throw new UncheckedIOException("Failed reading row count for column " + _columnName, e);
+    }
   }
 
   // Random access seeks to the owning batch and reads it.
   @Override
   public boolean isNull(int docId) {
-    checkBounds(docId);
-    int batchIdx = _source.batchIndexForDoc(docId);
     try {
+      checkBounds(docId);
+      int batchIdx = _source.batchIndexForDoc(docId);
       return delegate(batchIdx).isNull(localRow(docId, batchIdx));
     } catch (IOException e) {
-      throw new RuntimeException("Failed reading column " + _columnName + " at doc " + docId, e);
+      throw new UncheckedIOException("Failed reading column " + _columnName + " at doc " + docId, e);
     }
   }
 
@@ -233,8 +238,9 @@ public class BatchedArrowColumnReader implements ColumnReader {
     return docId - _source.batchStartDoc(batchIdx);
   }
 
-  private void checkBounds(int docId) {
-    int totalDocs = getTotalDocs();
+  private void checkBounds(int docId)
+      throws IOException {
+    int totalDocs = _source.getTotalDocs();
     if (docId < 0 || docId >= totalDocs) {
       throw new IndexOutOfBoundsException(
           "docId " + docId + " is out of range [0, " + totalDocs + ") for column " + _columnName);
