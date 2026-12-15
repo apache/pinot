@@ -1397,6 +1397,7 @@ public class CommonConstants {
       public static final String EVALUATE_LITERAL_PROJECT = "EvaluateProjectLiteral";
       public static final String EVALUATE_LITERAL_FILTER = "EvaluateFilterLiteral";
       public static final String JOIN_PUSH_EXPRESSIONS = "JoinPushExpressions";
+      public static final String AGGREGATE_JOIN_TO_SEMI_JOIN = "AggregateJoinToSemiJoin";
       public static final String PROJECT_TO_SEMI_JOIN = "ProjectToSemiJoin";
       public static final String SEMI_JOIN_DISTINCT_PROJECT = "SemiJoinDistinctProject";
       public static final String UNION_TO_DISTINCT = "UnionToDistinct";
@@ -1454,6 +1455,7 @@ public class CommonConstants {
         PlannerRuleNames.AGGREGATE_UNION_AGGREGATE,
         PlannerRuleNames.JOIN_TO_ENRICHED_JOIN,
         PlannerRuleNames.AGGREGATE_FUNCTION_REWRITE,
+        PlannerRuleNames.AGGREGATE_JOIN_TO_SEMI_JOIN,
         // Stock Calcite rule kept opt-in via usePlannerRules — see SORT_PROJECT_TRANSPOSE javadoc
         // above for the rationale (firing in BASIC_RULES disrupts ProjectToSemiJoinRule on
         // partition-hinted IN(SELECT) queries, breaking colocated broadcast semi-joins).

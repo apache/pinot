@@ -28,11 +28,22 @@ import javax.annotation.Nullable;
 public abstract class LookupTable {
   // TODO: Make it configurable
   protected static final int INITIAL_CAPACITY = 10000;
+  /// Value stored by [#addKeyIfAbsent] for a key without its rows.
+  protected static final Object[] KEY_ONLY_ROW = new Object[0];
 
   protected boolean _keysUnique = true;
 
   /// Adds a row to the lookup table.
   public abstract void addRow(@Nullable Object key, Object[] row);
+
+  /// Adds the key with an empty row unless it is already present, for joins that only check whether a key exists.
+  /// Keys stay unique, so the table keeps one entry per distinct key however often the key repeats. [#lookup] then
+  /// returns the empty row for the key, so a table filled this way must not be used to join rows.
+  public void addKeyIfAbsent(@Nullable Object key) {
+    if (!containsKey(key)) {
+      addRow(key, KEY_ONLY_ROW);
+    }
+  }
 
   @SuppressWarnings("unchecked")
   protected Object computeNewValue(Object[] row, @Nullable Object currentValue) {
