@@ -28,7 +28,7 @@ import java.util.Random;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.segment.local.PinotBuffersAfterClassCheckRule;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.readers.BaseImmutableDictionary;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.segment.readers.PinotSegmentRecordReader;
@@ -185,8 +185,7 @@ public class SegmentGenerationWithBytesTypeTest implements PinotBuffersAfterClas
     config.setSegmentName(SEGMENT_NAME);
 
     try (RecordReader recordReader = new GenericRowRecordReader(_rows)) {
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(config, recordReader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, recordReader);
       driver.build();
     }
   }

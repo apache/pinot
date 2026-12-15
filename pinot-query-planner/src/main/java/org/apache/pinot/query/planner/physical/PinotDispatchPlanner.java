@@ -108,6 +108,9 @@ public class PinotDispatchPlanner {
     for (var entry : result._planFragmentMap.entrySet()) {
       context.getDispatchablePlanStageRootMap().put(entry.getKey(), entry.getValue().getFragmentRoot());
     }
+    // The physical optimizer assigns the leaf stage segments on its own, so the leaf-stage segment filter of the
+    // worker manager is applied here.
+    _workerManager.applyLeafStageSegmentFilter(context, result._lookupDimensionMetadataMap);
     trackEmptyLeafStages(context);
     runValidations(rootFragment, context, ArrayToMvValidationVisitor.hasMvAggregate(rootFragment));
     return finalizeDispatchableSubPlan(rootFragment, context);

@@ -26,7 +26,7 @@ import java.util.List;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
@@ -122,8 +122,7 @@ public class DistinctCountBitmapRawQueriesTest extends BaseQueriesTest {
     config.setTableName(TABLE_NAME);
     config.setSegmentName(segmentName);
     config.setOutDir(_indexDir.getPath());
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(records));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, new GenericRowRecordReader(records));
     driver.build();
     return ImmutableSegmentLoader.load(new File(_indexDir, segmentName), ReadMode.mmap);
   }

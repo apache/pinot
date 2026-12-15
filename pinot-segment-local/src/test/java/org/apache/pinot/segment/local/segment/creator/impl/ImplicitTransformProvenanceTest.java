@@ -92,8 +92,8 @@ public class ImplicitTransformProvenanceTest {
       row.putValue("source", 1);
       row.putValue("attributes", Map.of("first", "one", "second", "two"));
       row.putValue("incomingHours", 440_496L);
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(config, new GenericRowRecordReader(List.of(row)));
+      SegmentIndexCreationDriver driver =
+          new SegmentIndexCreationDriver(config, new GenericRowRecordReader(List.of(row)));
       driver.build();
 
       SegmentMetadataImpl metadata = new SegmentMetadataImpl(driver.getOutputDirectory());

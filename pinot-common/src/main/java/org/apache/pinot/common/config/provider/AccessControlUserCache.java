@@ -21,6 +21,7 @@ package org.apache.pinot.common.config.provider;
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -47,6 +48,7 @@ public class AccessControlUserCache {
   private static final Logger LOGGER = LoggerFactory.getLogger(AccessControlUserCache.class);
   private static final String USER_CONFIG_PARENT_PATH = "/CONFIGS/USER";
   private static final String USER_CONFIG_PATH_PREFIX = "/CONFIGS/USER/";
+  private static final String BROKER_USER_SUFFIX = "_" + ComponentType.BROKER;
   private static final int USER_PASSWORD_EXPIRE_TIME = 24 * 60 * 60;
 
   private final ZkHelixPropertyStore<ZNRecord> _propertyStore;
@@ -55,7 +57,8 @@ public class AccessControlUserCache {
 
   private final Map<String, UserConfig> _userConfigMap = new ConcurrentHashMap<>();
   private final Map<String, UserConfig> _userControllerConfigMap = new ConcurrentHashMap<>();
-  private final Map<String, UserConfig> _userBrokerConfigMap = new ConcurrentHashMap<>();
+  // Each normalized username maps to an immutable snapshot of its ZooKeeper records.
+  private final Map<String, Map<String, UserConfig>> _userBrokerConfigMap = new ConcurrentHashMap<>();
   private final Map<String, UserConfig> _userServerConfigMap = new ConcurrentHashMap<>();
   private Cache<String, String> _userPasswordAuthCache =
       CacheBuilder.newBuilder().expireAfterWrite(USER_PASSWORD_EXPIRE_TIME, TimeUnit.SECONDS).build();
@@ -113,8 +116,17 @@ public class AccessControlUserCache {
     return matchedUserConfig;
   }
 
+  /// Returns the cache-owned config when the username identifies exactly one broker user.
+  /// Treat the returned config as read-only.
+  @Nullable
+  public UserConfig getBrokerUserConfigForUsername(String username) {
+    Map<String, UserConfig> configs = _userBrokerConfigMap.get(username);
+    return configs != null && configs.size() == 1 ? configs.values().iterator().next() : null;
+  }
+
   public List<UserConfig> getAllBrokerUserConfig() {
-    return _userBrokerConfigMap.values().stream().collect(Collectors.toList());
+    return _userBrokerConfigMap.values().stream().flatMap(configs -> configs.values().stream())
+        .collect(Collectors.toList());
   }
 
   public List<UserConfig> getAllServerUserConfig() {
@@ -134,16 +146,7 @@ public class AccessControlUserCache {
     for (ZNRecord userRecord : allUserRecords) {
       if (userRecord != null) {
         try {
-          UserConfig userConfig = AccessControlUserConfigUtils.fromZNRecord(userRecord);
-          String username = userConfig.getUsernameWithComponent();
-
-          if (userConfig.getComponentType().equals(ComponentType.CONTROLLER)) {
-            _userControllerConfigMap.put(username, userConfig);
-          } else if (userConfig.getComponentType().equals(ComponentType.BROKER)) {
-            _userBrokerConfigMap.put(username, userConfig);
-          } else if (userConfig.getComponentType().equals(ComponentType.SERVER)) {
-            _userServerConfigMap.put(username, userConfig);
-          }
+          cacheUserConfig(AccessControlUserConfigUtils.fromZNRecord(userRecord));
         } catch (Exception e) {
           LOGGER.error("Caught exception while adding user config for ZNRecord:{}", userRecord.getId(), e);
         }
@@ -151,11 +154,53 @@ public class AccessControlUserCache {
     }
   }
 
+  private void cacheUserConfig(UserConfig userConfig) {
+    String usernameWithComponent = userConfig.getUsernameWithComponent();
+    switch (userConfig.getComponentType()) {
+      case CONTROLLER:
+        _userControllerConfigMap.put(usernameWithComponent, userConfig);
+        break;
+      case BROKER:
+        // Principal names historically trimmed the stored username. Retain the individual records so ambiguous
+        // names cannot authenticate and deleting one of the records recovers the remaining account.
+        _userBrokerConfigMap.compute(userConfig.getUserName().trim(), (username, configs) -> {
+          if (configs == null) {
+            return Map.of(usernameWithComponent, userConfig);
+          }
+          Map<String, UserConfig> updated = new HashMap<>(configs);
+          updated.put(usernameWithComponent, userConfig);
+          return Map.copyOf(updated);
+        });
+        break;
+      case SERVER:
+        _userServerConfigMap.put(usernameWithComponent, userConfig);
+        break;
+      default:
+        break;
+    }
+  }
+
+  private static String getBrokerUsername(String usernameWithComponent) {
+    return usernameWithComponent.substring(0, usernameWithComponent.length() - BROKER_USER_SUFFIX.length()).trim();
+  }
+
+  private boolean hasBrokerUserConfig(String usernameWithComponent) {
+    if (!usernameWithComponent.endsWith(BROKER_USER_SUFFIX)) {
+      return false;
+    }
+    Map<String, UserConfig> configs = _userBrokerConfigMap.get(getBrokerUsername(usernameWithComponent));
+    return configs != null && configs.containsKey(usernameWithComponent);
+  }
+
   private void removeUserConfig(String userStoreZKPath) {
     _propertyStore.unsubscribeDataChanges(userStoreZKPath, _userConfigChangeListener);
     String usernameWithComponentType = userStoreZKPath.substring(USER_CONFIG_PATH_PREFIX.length());
-    if (usernameWithComponentType.endsWith("BROKER")) {
-      _userBrokerConfigMap.remove(usernameWithComponentType);
+    if (usernameWithComponentType.endsWith(BROKER_USER_SUFFIX)) {
+      _userBrokerConfigMap.computeIfPresent(getBrokerUsername(usernameWithComponentType), (username, configs) -> {
+        Map<String, UserConfig> updated = new HashMap<>(configs);
+        updated.remove(usernameWithComponentType);
+        return updated.isEmpty() ? null : Map.copyOf(updated);
+      });
     } else if (usernameWithComponentType.endsWith("CONTROLLER")) {
       _userControllerConfigMap.remove(usernameWithComponentType);
     } else if (usernameWithComponentType.endsWith("SERVER")) {
@@ -173,7 +218,7 @@ public class AccessControlUserCache {
 
       List<String> newUserPathToAdd = new ArrayList<>();
       for (String user : allUserList) {
-        if (!_userControllerConfigMap.containsKey(user) && !_userBrokerConfigMap.containsKey(user)
+        if (!_userControllerConfigMap.containsKey(user) && !hasBrokerUserConfig(user)
             && !_userServerConfigMap.containsKey(user)) {
           newUserPathToAdd.add(USER_CONFIG_PATH_PREFIX + user);
         }
@@ -189,15 +234,7 @@ public class AccessControlUserCache {
       if (changedUserConfig != null) {
         ZNRecord userRecord = (ZNRecord) changedUserConfig;
         try {
-          UserConfig userConfig = AccessControlUserConfigUtils.fromZNRecord(userRecord);
-          String usernameWithComponentType = userConfig.getUsernameWithComponent();
-          if (userConfig.getComponentType().equals(ComponentType.CONTROLLER)) {
-            _userControllerConfigMap.put(usernameWithComponentType, userConfig);
-          } else if (userConfig.getComponentType().equals(ComponentType.BROKER)) {
-            _userBrokerConfigMap.put(usernameWithComponentType, userConfig);
-          } else if (userConfig.getComponentType().equals(ComponentType.SERVER)) {
-            _userServerConfigMap.put(usernameWithComponentType, userConfig);
-          }
+          cacheUserConfig(AccessControlUserConfigUtils.fromZNRecord(userRecord));
         } catch (Exception e) {
           LOGGER.error("caught exception while refreshing table config for ZNRecord: {}", userRecord.getId(), e);
         }

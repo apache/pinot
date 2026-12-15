@@ -20,6 +20,7 @@ package org.apache.pinot.query.runtime.queries;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -28,6 +29,7 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
 import org.apache.pinot.common.response.broker.ResultTable;
+import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.query.QueryEnvironmentTestBase;
 import org.apache.pinot.query.QueryServerEnclosure;
 import org.apache.pinot.query.mailbox.MailboxService;
@@ -566,6 +568,75 @@ public class QueryRunnerTest extends QueryRunnerTestBase {
             + "CONCAT('\",\"b\":\"', b.col1)), '\"}'), "
             + "'$.v', 'INT_ARRAY', NULL) FROM a JOIN b ON a.col1 = b.col1",
         new int[0], 15);
+  }
+
+  /// Runs each expression on the leaf stage (`col3`) and, if `checkIntermediateStage`, through the join in an
+  /// intermediate stage (`a.col3 * b.col3`, also 1). A scale-zero decimal operand keeps decimal semantics in the
+  /// enclosing arithmetic and does not narrow a `REAL` result. A fractional decimal operand runs as `DOUBLE`.
+  @Test(dataProvider = "arithmeticDecimalOperandSql")
+  public void testArithmeticFunctionDecimalOperand(String expression, String expectedValue,
+      @Nullable ColumnDataType expectedType, boolean checkIntermediateStage) {
+    List<String> sqls = new ArrayList<>();
+    sqls.add("SELECT " + String.format(expression, "col3") + " FROM a WHERE col3 = 1");
+    if (checkIntermediateStage) {
+      sqls.add("SELECT " + String.format(expression, "a.col3 * b.col3")
+          + " FROM a JOIN b ON a.col1 = b.col1 WHERE a.col3 = 1");
+    }
+    for (String sql : sqls) {
+      QueryDispatcher.QueryResult queryResult = queryRunner(sql, false);
+      assertNull(queryResult.getProcessingException(), "Query failed: " + queryResult.getProcessingException());
+      ResultTable resultTable = queryResult.getResultTable();
+      assertNotNull(resultTable, "Query returned no result table: " + sql);
+      assertEquals(resultTable.getRows().size(), 9, sql);
+      if (expectedType != null) {
+        assertEquals(resultTable.getDataSchema().getColumnDataType(0), expectedType, sql);
+      }
+      for (Object[] row : resultTable.getRows()) {
+        assertEquals(new BigDecimal(row[0].toString()).compareTo(new BigDecimal(expectedValue)), 0,
+            sql + " returned " + row[0]);
+      }
+    }
+  }
+
+  /// `greatest` above an aggregate runs in a downstream stage, which reads the aggregate result from the stage before
+  /// it. With the literal `1.0` (`DECIMAL(2, 1)`), the result is typed and runs as `DOUBLE`, also inside a cast.
+  @Test
+  public void testGreatestOfAggregateWithDecimalLiteral() {
+    // SUM(col3) over table a is 3 segments x (1 + 42 + 1 + 42 + 1) = 261.
+    for (String sql : new String[]{
+        "SELECT greatest(CAST(SUM(col3) AS DOUBLE), 1.0) FROM a",
+        "SELECT CAST(greatest(CAST(SUM(col3) AS DOUBLE), 1.0) AS DOUBLE) FROM a"
+    }) {
+      QueryDispatcher.QueryResult queryResult = queryRunner(sql, false);
+      assertNull(queryResult.getProcessingException(), "Query failed: " + queryResult.getProcessingException());
+      ResultTable resultTable = queryResult.getResultTable();
+      assertNotNull(resultTable, "Query returned no result table: " + sql);
+      assertEquals(resultTable.getDataSchema().getColumnDataType(0), ColumnDataType.DOUBLE, sql);
+      assertEquals(resultTable.getRows().size(), 1, sql);
+      assertEquals(resultTable.getRows().get(0)[0], 261D, sql);
+    }
+  }
+
+  @DataProvider(name = "arithmeticDecimalOperandSql")
+  public Object[][] arithmeticDecimalOperandSql() {
+    return new Object[][]{
+        // Scale-zero decimal: the division is not an integer division and the addition does not overflow INT.
+        {"greatest(%s, CAST(3 AS DECIMAL(5, 0))) / 2", "1.5", null, true},
+        {"greatest(%s, CAST(2147483647 AS DECIMAL(10, 0))) + 1", "2147483648", null, true},
+        // Scale-zero decimal with REAL: the leaf does not round the result to a float. The intermediate stage runs
+        // (FLOAT, INT) and (FLOAT, LONG) with the FLOAT implementation, which rounds these values. So it is not
+        // checked.
+        {"greatest(CAST(%s AS REAL), CAST(16777217 AS DECIMAL(20, 0)))", "16777217", null, false},
+        {"greatest(CAST(%s AS REAL), CAST(16777217 AS DECIMAL(8, 0)))", "16777217", null, false},
+        {"least(CAST(%s AS REAL), CAST(-16777217 AS DECIMAL(20, 0)))", "-16777217", null, false},
+        // Fractional decimal: runs and is typed as DOUBLE.
+        {"greatest(CAST(%s AS DOUBLE), 1.5)", "1.5", ColumnDataType.DOUBLE, true},
+        {"least(%s, 0.5)", "0.5", ColumnDataType.DOUBLE, true},
+        {"greatest(%s, 1.5) / 2", "0.75", ColumnDataType.DOUBLE, true},
+        {"greatest(CAST(%s AS REAL), 16777217.5)", "16777217.5", ColumnDataType.DOUBLE, true},
+        {"moduloOrZero(%s, 2.5)", "1", ColumnDataType.DOUBLE, true},
+        {"negate(%s * 1.5)", "-1.5", ColumnDataType.DOUBLE, true}
+    };
   }
 
   private void assertSingleColumnValue(String sql, Object expectedValue, int expectedRows) {

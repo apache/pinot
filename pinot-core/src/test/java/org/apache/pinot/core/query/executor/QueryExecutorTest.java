@@ -63,18 +63,16 @@ import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.segment.local.data.manager.TableDataManager;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.segment.creator.SegmentTestUtils;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.utils.SegmentLocks;
 import org.apache.pinot.segment.local.utils.ServerReloadJobStatusCache;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
-import org.apache.pinot.segment.spi.creator.SegmentIndexCreationDriver;
 import org.apache.pinot.spi.config.instance.InstanceDataManagerConfig;
 import org.apache.pinot.spi.config.table.QueryConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
-import org.apache.pinot.spi.data.IngestionSchemaValidator;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.FileFormat;
 import org.apache.pinot.spi.env.CommonsConfigurationUtils;
@@ -154,14 +152,8 @@ public class QueryExecutorTest {
           SegmentTestUtils.getSegmentGeneratorConfig(avroFile, FileFormat.AVRO, tableDataDir, RAW_TABLE_NAME,
               tableConfig, schema);
       config.setSegmentNamePostfix(Integer.toString(i));
-      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriverImpl();
-      driver.init(config);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config);
       driver.build();
-      IngestionSchemaValidator ingestionSchemaValidator = driver.getIngestionSchemaValidator();
-      Assert.assertFalse(ingestionSchemaValidator.getDataTypeMismatchResult().isMismatchDetected());
-      Assert.assertFalse(ingestionSchemaValidator.getSingleValueMultiValueFieldMismatchResult().isMismatchDetected());
-      Assert.assertFalse(ingestionSchemaValidator.getMultiValueStructureMismatchResult().isMismatchDetected());
-      Assert.assertFalse(ingestionSchemaValidator.getMissingPinotColumnResult().isMismatchDetected());
       _indexSegments.add(ImmutableSegmentLoader.load(new File(tableDataDir, driver.getSegmentName()), ReadMode.mmap));
       _segmentNames.add(driver.getSegmentName());
     }
@@ -173,8 +165,7 @@ public class QueryExecutorTest {
           SegmentTestUtils.getSegmentGeneratorConfig(jsonFile, FileFormat.JSON, tableDataDir, RAW_TABLE_NAME,
               tableConfig, schema);
       config.setSegmentNamePostfix(Integer.toString(i));
-      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriverImpl();
-      driver.init(config);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config);
       driver.build();
       _indexSegments.add(ImmutableSegmentLoader.load(new File(tableDataDir, driver.getSegmentName()), ReadMode.mmap));
       _segmentNames.add(driver.getSegmentName());
@@ -278,6 +269,22 @@ public class QueryExecutorTest {
     tableNotOnServer.setSegments(List.of("segment"));
     String error = executeExpectingFailure(newLogicalTableRequest(query, tableNotOnServer));
     assertTrue(error.contains("Failed to find table: otherTable_OFFLINE"), error);
+  }
+
+  @Test
+  public void testLogicalTableAggregationsApplyRowFilters() {
+    TableSegmentsInfo backingTable = newTableSegmentsInfo(OFFLINE_TABLE_NAME, _segmentNames, null);
+    Map<String, String> policies = Map.of(RlsUtils.LOGICAL_TABLE_RLS_FILTER_KEY, "orderAmount >= 100",
+        RlsUtils.buildRlsFilterKey(OFFLINE_TABLE_NAME), "orderAmount < 900");
+    // The fixture loads two copies of the same input data.
+    Map<String, Number> expected = Map.of("COUNT(*)", 47430L, "MIN(orderAmount)", 100.0,
+        "MAX(orderAmount)", 899.0, "COUNT(*) FILTER (WHERE orderAmount >= 700)", 11430L);
+    for (Map.Entry<String, Number> aggregation : expected.entrySet()) {
+      InstanceRequest request = newLogicalTableRequest("SELECT " + aggregation.getKey() + " FROM logicalTable_OFFLINE",
+          backingTable);
+      request.getQuery().getPinotQuery().setQueryOptions(new HashMap<>(policies));
+      assertEquals(aggregate(request), aggregation.getValue(), aggregation.getKey());
+    }
   }
 
   private static TableSegmentsInfo newTableSegmentsInfo(String tableNameWithType, List<String> segments,

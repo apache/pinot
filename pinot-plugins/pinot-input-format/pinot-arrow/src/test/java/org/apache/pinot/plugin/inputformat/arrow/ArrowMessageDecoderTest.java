@@ -29,6 +29,7 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
+import static org.testng.Assert.expectThrows;
 
 
 /// Tests [ArrowMessageDecoder] — decoder-specific concerns: lifecycle (init / re-init / close /
@@ -51,6 +52,15 @@ public class ArrowMessageDecoderTest {
     ArrowMessageDecoder defaultDecoder = new ArrowMessageDecoder();
     defaultDecoder.init(new HashMap<>(), Set.of("field1"), "test-topic-default");
     defaultDecoder.close();
+  }
+
+  @Test
+  public void testRejectsUnrelatedExtractorClass() {
+    String className = Object.class.getName();
+    Map<String, String> props = Map.of(ArrowMessageDecoder.RECORD_EXTRACTOR_CONFIG_KEY, className);
+    IllegalStateException error = expectThrows(IllegalStateException.class,
+        () -> new ArrowMessageDecoder().init(props, Set.of("id"), "test-topic"));
+    assertEquals(error.getMessage(), "Record extractor class " + className + " must extend ArrowRecordExtractor");
   }
 
   @Test

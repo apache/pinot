@@ -43,7 +43,7 @@ import org.apache.pinot.segment.local.recordtransformer.TransformProvenanceUtils
 import org.apache.pinot.segment.local.segment.creator.RecordReaderSegmentCreationDataSource;
 import org.apache.pinot.segment.local.segment.creator.TransformPipeline;
 import org.apache.pinot.segment.local.segment.creator.impl.BaseSegmentCreator;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.readers.PinotSegmentRecordReader;
 import org.apache.pinot.segment.local.utils.NullValueTransformerUtils;
@@ -197,7 +197,8 @@ public class RefreshSegmentTaskExecutor extends BaseSingleSegmentConversionExecu
       recordReader.initWithFieldsToRead(segment, fieldsToRead);
       SegmentGeneratorConfig config =
           getSegmentGeneratorConfig(workingDir, tableConfig, segmentMetadata, segmentName, schema);
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
+      // Keep the stream start/end offsets, which are lost unless carried over to the refreshed segment
+      config.setSegmentZKPropsConfig(getStreamOffsets(tableNameWithType, segmentName, segmentMetadata));
       List<RecordTransformer> recordTransformers = new ArrayList<>(
           RecordTransformerUtils.getDefaultTransformers(tableConfig, schema, fieldsToRead, trustedTransformColumns));
       ReplayDefaultValueTransformer replayDefaults =
@@ -206,7 +207,8 @@ public class RefreshSegmentTaskExecutor extends BaseSingleSegmentConversionExecu
         // Observe producer output after enrichment. Expressions can read the defaults before the normal null pass.
         recordTransformers.add(indexOfReplayDefaults(recordTransformers), replayDefaults);
       }
-      driver.init(config, new RecordReaderSegmentCreationDataSource(recordReader),
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config,
+          new RecordReaderSegmentCreationDataSource(recordReader),
           new TransformPipeline(tableConfig.getTableName(), recordTransformers));
       driver.build();
       preserveOriginalColumnMetadata(new File(workingDir, segmentName), originalColumnMetadata,

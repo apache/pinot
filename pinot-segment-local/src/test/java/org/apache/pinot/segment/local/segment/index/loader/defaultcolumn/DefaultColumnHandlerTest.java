@@ -33,7 +33,7 @@ import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoa
 import org.apache.pinot.segment.local.recordtransformer.TransformProvenanceUtils;
 import org.apache.pinot.segment.local.segment.creator.SegmentTestUtils;
 import org.apache.pinot.segment.local.segment.creator.impl.BaseSegmentCreator;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.index.loader.defaultcolumn.BaseDefaultColumnHandler.DefaultColumnAction;
 import org.apache.pinot.segment.local.segment.readers.PinotSegmentRecordReader;
@@ -107,8 +107,7 @@ public class DefaultColumnHandlerTest {
     config.setInputFilePath(avroFile.getAbsolutePath());
     config.setOutDir(TEMP_DIR.getAbsolutePath());
     config.setSegmentName(SEGMENT_NAME);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config);
     driver.build();
   }
 
@@ -712,8 +711,7 @@ public class DefaultColumnHandlerTest {
     config.setInputFilePath(avroFile.getAbsolutePath());
     config.setOutDir(segmentGenerationTempDir.getAbsolutePath());
     config.setSegmentName(SEGMENT_NAME);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config);
     driver.build();
     return new File(segmentGenerationTempDir, SEGMENT_NAME);
   }

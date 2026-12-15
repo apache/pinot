@@ -71,7 +71,10 @@ public class JSONMessageDecoder implements StreamMessageDecoder<byte[]> {
     if (recordExtractorClass == null) {
       recordExtractorClass = JSON_RECORD_EXTRACTOR_CLASS;
     }
-    _jsonRecordExtractor = PluginManager.get().createInstance(recordExtractorClass);
+    @SuppressWarnings("unchecked") // The generic input type is erased at runtime.
+    RecordExtractor<Map<String, Object>> extractor =
+        PluginManager.get().createTypedInstance(recordExtractorClass, RecordExtractor.class);
+    _jsonRecordExtractor = extractor;
     _jsonRecordExtractor.init(fieldsToRead, null);
     _fieldsToRead = CollectionUtils.isNotEmpty(fieldsToRead) ? Set.copyOf(fieldsToRead) : null;
     // Direct parsing implements JSONRecordExtractor's conversion contract and bypasses extract(). Require the

@@ -21,7 +21,7 @@ package org.apache.pinot.segment.local.segment.index.loader;
 import java.io.File;
 import java.util.List;
 import org.apache.commons.io.FileUtils;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.readers.text.MultiColumnLuceneTextIndexReader;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.segment.store.SegmentLocalFSDirectory;
@@ -131,8 +131,8 @@ public class DerivedColumnMultiColumnTextReloadTest {
     SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
     config.setOutDir(outDir.getAbsolutePath());
     config.setSegmentName(SEGMENT);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(List.of(row, row2)));
+    SegmentIndexCreationDriver driver =
+        new SegmentIndexCreationDriver(config, new GenericRowRecordReader(List.of(row, row2)));
     driver.build();
     return new File(outDir, SEGMENT);
   }

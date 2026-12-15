@@ -45,6 +45,7 @@ import org.apache.pinot.controller.api.resources.PinotControllerLogger;
 import org.apache.pinot.controller.api.resources.PinotControllerPeriodicTaskRestletResource;
 import org.apache.pinot.controller.api.resources.PinotInstanceRestletResource;
 import org.apache.pinot.controller.api.resources.PinotQueryResource;
+import org.apache.pinot.controller.api.resources.PinotSegmentRestletResource;
 import org.apache.pinot.controller.api.resources.PinotTableRestletResource;
 import org.apache.pinot.controller.api.resources.PinotTaskRestletResource;
 import org.apache.pinot.core.auth.Actions;
@@ -289,6 +290,22 @@ public class AuthenticationFilterTest {
     assertReadAccess(PinotInstanceRestletResource.class, "instanceTagUpdateSafetyCheck");
     assertReadAccess(PinotTableRestletResource.class, "rebalanceStatus");
     assertReadAccess(PinotControllerLogger.class, "downloadLogFile", "downloadLogFileFromInstance");
+  }
+
+  @Test
+  public void testTimeWindowSegmentDeletionDeclaresTableAuthorization()
+      throws Exception {
+    Method method = PinotSegmentRestletResource.class.getMethod("deleteSegmentsWithTimeWindow", String.class,
+        String.class, boolean.class, String.class, String.class, boolean.class, String.class, HttpHeaders.class);
+    assertEquals(method.getAnnotation(Authenticate.class).value(), AccessType.DELETE);
+    Authorize authorize = method.getAnnotation(Authorize.class);
+    assertNotNull(authorize);
+    assertEquals(authorize.targetType(), TargetType.TABLE);
+    assertEquals(authorize.action(), Actions.Table.DELETE_SEGMENT);
+
+    MultivaluedMap<String, String> pathParams = new MultivaluedHashMap<>();
+    pathParams.putSingle("tableName", "someTable");
+    assertEquals(AuthenticationFilter.extractTableName(method, pathParams, new MultivaluedHashMap<>()), "someTable");
   }
 
   @Test

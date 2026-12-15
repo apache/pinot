@@ -25,7 +25,7 @@ import java.util.Set;
 import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.exception.ExceptionUtils;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
@@ -62,8 +62,8 @@ public class RecordProcessingExceptionTest {
     validRow.putValue(COLUMN, "kylo");
     GenericRow invalidRow = new GenericRow();
     invalidRow.putValue(COLUMN, new Object[]{"cooper", "max"});
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(getSegmentGeneratorConfig(), new GenericRowRecordReader(List.of(validRow, invalidRow)));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(getSegmentGeneratorConfig(),
+        new GenericRowRecordReader(List.of(validRow, invalidRow)));
 
     RecordProcessingException e = expectThrows(RecordProcessingException.class, driver::build);
 
@@ -78,8 +78,8 @@ public class RecordProcessingExceptionTest {
     GenericRow row = new GenericRow();
     row.putValue(COLUMN, "kylo");
     IOException readFailure = new IOException("Failed to read record");
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(getSegmentGeneratorConfig(), new FailsAfterFirstPassRecordReader(List.of(row), readFailure));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(getSegmentGeneratorConfig(),
+        new FailsAfterFirstPassRecordReader(List.of(row), readFailure));
 
     RecordProcessingException e = expectThrows(RecordProcessingException.class, driver::build);
 

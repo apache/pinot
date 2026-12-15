@@ -36,6 +36,7 @@ import org.apache.pinot.common.evaluator.GroovyFunctionEvaluator;
 import org.apache.pinot.core.operator.ColumnContext;
 import org.apache.pinot.core.operator.blocks.ValueBlock;
 import org.apache.pinot.core.operator.transform.TransformResultMetadata;
+import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.utils.JsonUtils;
 
@@ -77,6 +78,13 @@ public class GroovyTransformFunction extends BaseTransformFunction {
   @Override
   public String getName() {
     return FUNCTION_NAME;
+  }
+
+  @Override
+  public void init(List<TransformFunction> arguments, Map<String, ColumnContext> columnContextMap,
+      QueryContext queryContext) {
+    Preconditions.checkState(!queryContext.isGroovyDisabled(), "Groovy is disabled for server gRPC queries");
+    super.init(arguments, columnContextMap, queryContext);
   }
 
   @Override

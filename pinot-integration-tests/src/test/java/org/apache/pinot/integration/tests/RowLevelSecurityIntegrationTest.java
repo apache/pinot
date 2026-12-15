@@ -28,8 +28,12 @@ import org.apache.pinot.client.Connection;
 import org.apache.pinot.client.ConnectionFactory;
 import org.apache.pinot.client.JsonAsyncHttpPinotClientTransportFactory;
 import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.data.LogicalTableConfig;
+import org.apache.pinot.spi.data.PhysicalTableConfig;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.env.PinotConfiguration;
+import org.apache.pinot.spi.utils.builder.LogicalTableConfigBuilder;
+import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.util.TestUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -52,6 +56,10 @@ public class RowLevelSecurityIntegrationTest extends BaseClusterIntegrationTest 
   public static final Map<String, String> AUTH_HEADER_USER_2 = Map.of("Authorization", AUTH_TOKEN_USER_2);
   private static final String DEFAULT_TABLE_NAME_2 = "mytable2";
   private static final String DEFAULT_TABLE_NAME_3 = "mytable3";
+  private static final String LOGICAL_BACKING_TABLE = TableNameBuilder.REALTIME.tableNameWithType(DEFAULT_TABLE_NAME_2);
+  private static final String LOGICAL_ROW_FILTER = "AirlineID = 19805";
+  private static final String USER_TABLES = String.join(", ", DEFAULT_TABLE_NAME, DEFAULT_TABLE_NAME_2,
+      DEFAULT_TABLE_NAME_3, LOGICAL_BACKING_TABLE, DEFAULT_LOGICAL_TABLE_NAME);
 
   protected List<File> _avroFiles;
   private static final Logger LOGGER = LoggerFactory.getLogger(RowLevelSecurityIntegrationTest.class);
@@ -65,7 +73,7 @@ public class RowLevelSecurityIntegrationTest extends BaseClusterIntegrationTest 
     properties.put("controller.admin.access.control.principals.admin.password", "verysecret");
     properties.put("controller.admin.access.control.principals.user.password", "secret");
     properties.put("controller.admin.access.control.principals.user2.password", "notSoSecret");
-    properties.put("controller.admin.access.control.principals.user.tables", "mytable, mytable2, mytable3");
+    properties.put("controller.admin.access.control.principals.user.tables", USER_TABLES);
     properties.put("controller.admin.access.control.principals.user.permissions", "read");
     properties.put("controller.admin.access.control.principals.user2.tables", "mytable, mytable2, mytable3");
     properties.put("controller.admin.access.control.principals.user2.permissions", "read");
@@ -80,9 +88,11 @@ public class RowLevelSecurityIntegrationTest extends BaseClusterIntegrationTest 
     brokerConf.setProperty("pinot.broker.access.control.principals.admin.password", "verysecret");
     brokerConf.setProperty("pinot.broker.access.control.principals.user.password", "secret");
     brokerConf.setProperty("pinot.broker.access.control.principals.user2.password", "notSoSecret");
-    brokerConf.setProperty("pinot.broker.access.control.principals.user.tables", "mytable, mytable2, mytable3");
+    brokerConf.setProperty("pinot.broker.access.control.principals.user.tables", USER_TABLES);
     brokerConf.setProperty("pinot.broker.access.control.principals.user.permissions", "read");
     brokerConf.setProperty("pinot.broker.access.control.principals.user.mytable.rls", "AirlineID='19805'");
+    brokerConf.setProperty("pinot.broker.access.control.principals.user." + DEFAULT_LOGICAL_TABLE_NAME + ".rls",
+        LOGICAL_ROW_FILTER);
     brokerConf.setProperty("pinot.broker.access.control.principals.user.mytable3.rls",
         "AirlineID='20409' OR AirTime>'300', DestStateName='Florida'");
     brokerConf.setProperty("pinot.broker.access.control.principals.user2.tables", "mytable, mytable2, mytable3");
@@ -136,6 +146,15 @@ public class RowLevelSecurityIntegrationTest extends BaseClusterIntegrationTest 
     setupTable(DEFAULT_TABLE_NAME);
     setupTable(DEFAULT_TABLE_NAME_2);
     setupTable(DEFAULT_TABLE_NAME_3);
+
+    Schema logicalSchema = createSchema();
+    logicalSchema.setSchemaName(DEFAULT_LOGICAL_TABLE_NAME);
+    addSchema(logicalSchema);
+    LogicalTableConfig logicalTable = new LogicalTableConfigBuilder().setTableName(DEFAULT_LOGICAL_TABLE_NAME)
+        .setBrokerTenant(getBrokerTenant()).setRefRealtimeTableName(LOGICAL_BACKING_TABLE)
+        .setPhysicalTableConfigMap(Map.of(LOGICAL_BACKING_TABLE, new PhysicalTableConfig())).build();
+    getOrCreateAdminClient().getLogicalTableClient().createLogicalTable(logicalTable.toSingleLineJsonString());
+    waitForAllDocsLoaded(DEFAULT_LOGICAL_TABLE_NAME, 60_000L);
   }
 
   private void setupTable(String tableName)
@@ -157,6 +176,7 @@ public class RowLevelSecurityIntegrationTest extends BaseClusterIntegrationTest 
   public void tearDown()
       throws IOException {
     LOGGER.info("Tearing down...");
+    dropLogicalTable(DEFAULT_LOGICAL_TABLE_NAME);
     dropRealtimeTable(getTableName());
     stopServer();
     stopBroker();
@@ -178,6 +198,21 @@ public class RowLevelSecurityIntegrationTest extends BaseClusterIntegrationTest 
     // compare admin response with that of user
     assertTrue(compareRows(queryBroker(queryWithFiltersForUser1, AUTH_HEADER), queryBroker(query, AUTH_HEADER_USER)));
     assertTrue(compareRows(queryBroker(queryWithFiltersForUser2, AUTH_HEADER), queryBroker(query, AUTH_HEADER_USER_2)));
+  }
+
+  @Test(dataProvider = "useBothQueryEngines")
+  public void testLogicalNameRowFilter(boolean useMultiStageQueryEngine)
+      throws Exception {
+    setUseMultiStageQueryEngine(useMultiStageQueryEngine);
+    JsonNode expected = queryBroker(
+        "SELECT COUNT(*) FROM " + DEFAULT_TABLE_NAME_2 + " WHERE " + LOGICAL_ROW_FILTER, AUTH_HEADER);
+    JsonNode actual = queryBroker("SELECT COUNT(*) FROM " + DEFAULT_LOGICAL_TABLE_NAME, AUTH_HEADER_USER);
+
+    assertTrue(expected.get("exceptions").isEmpty(), expected.toString());
+    assertTrue(actual.get("exceptions").isEmpty(), actual.toString());
+    long expectedCount = expected.get("resultTable").get("rows").get(0).get(0).asLong();
+    assertTrue(expectedCount > 0 && expectedCount < getCountStarResult(), "Unexpected filtered count " + expectedCount);
+    assertTrue(compareRows(expected, actual));
   }
 
   @Test

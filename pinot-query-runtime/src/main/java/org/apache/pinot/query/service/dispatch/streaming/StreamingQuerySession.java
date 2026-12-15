@@ -18,6 +18,8 @@
  */
 package org.apache.pinot.query.service.dispatch.streaming;
 
+import com.google.common.collect.HashMultimap;
+import com.google.common.collect.SetMultimap;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -56,6 +58,9 @@ public class StreamingQuerySession {
   private final long _requestId;
   private final int _expectedOpChains;
   private final CountDownLatch _completionLatch;
+  /// Present when complete worker stats are required. Only the worker's own first report can cover its assignment.
+  @Nullable
+  private final SetMultimap<Integer, Integer> _unreportedWorkers;
   /// Guards [#_stageAccumulator], [#_respondedByStage], [#_mergeFailedByStage],
   /// [#_openStreams], and [#_peerErrorObserved]. Lock hold time is proportional to the merge work (a few
   /// map operations), not to proto decode; see [#recordOpChainComplete] for why decode is done outside.
@@ -102,6 +107,12 @@ public class StreamingQuerySession {
   private boolean _finalized = false;
 
   public StreamingQuerySession(long requestId, int expectedOpChains) {
+    this(requestId, expectedOpChains, null);
+  }
+
+  public StreamingQuerySession(long requestId, int expectedOpChains,
+      @Nullable SetMultimap<Integer, Integer> expectedWorkers) {
+    _unreportedWorkers = expectedWorkers != null ? HashMultimap.create(expectedWorkers) : null;
     _requestId = requestId;
     _expectedOpChains = expectedOpChains;
     _completionLatch = new CountDownLatch(expectedOpChains);
@@ -146,6 +157,11 @@ public class StreamingQuerySession {
   /// mutations are done under the lock, which keeps lock hold time proportional to the (small) merge work rather than
   /// the full recursive decode.
   public void recordOpChainComplete(Worker.OpChainComplete message) {
+    tryRecordOpChainComplete(message);
+  }
+
+  /// Returns whether the report consumed one expected assignment, for the stream's per-server count.
+  boolean tryRecordOpChainComplete(Worker.OpChainComplete message) {
     int stageId = message.getStageId();
     boolean isSuccess = message.getSuccess();
     Worker.MultiStageStatsTree statsTree = message.getStats();
@@ -162,13 +178,14 @@ public class StreamingQuerySession {
     }
 
     boolean shouldFanOutCancel = false;
+    boolean assignedWorker;
     _lock.lock();
     try {
       if (_finalized) {
         // The broker already snapshotted coverage and stopped waiting; ignore this late report so we don't mutate
         // accumulator StatMaps the broker may be flattening/serializing concurrently. The latch is also already past
         // awaitCompletion, so there is nothing left to count down.
-        return;
+        return false;
       }
       if (!isSuccess) {
         if (!_peerErrorObserved) {
@@ -181,18 +198,27 @@ public class StreamingQuerySession {
           }
         }
       }
-      if (decodeError != null) {
+      assignedWorker = _unreportedWorkers == null || _unreportedWorkers.remove(stageId, message.getWorkerId());
+      if (!assignedWorker) {
+        LOGGER.warn("Unexpected or repeated stats report for stage={} worker={} on request {}", stageId,
+            message.getWorkerId(), _requestId);
+      } else if (decodeError != null) {
         LOGGER.warn("Decode failed for opchain stage={} worker={} on request {}: {}",
             stageId, message.getWorkerId(), _requestId, decodeError.getMessage());
+        incrementLocked(_mergeFailedByStage, stageId);
+      } else if (_unreportedWorkers != null
+          && (!isSuccess || decoded == null || decoded.getCurrentStageId() != stageId)) {
         incrementLocked(_mergeFailedByStage, stageId);
       } else if (decoded != null) {
         boolean currentMerged =
             mergeIntoAccumulatorLocked(decoded.getCurrentStageId(), decoded.getCurrentStage(), true);
-        for (Map.Entry<Integer, StageStatsTreeNode> upstream : decoded.getUpstreamStages().entrySet()) {
-          // Upstream trees belong to a DIFFERENT stage than the reporting opchain: merge (or poison) them, but do
-          // not touch that stage's coverage counters — those count the stage's own opchain reports, and crediting
-          // or blaming them for another stage's payload would break responded + mergeFailed + missing == expected.
-          mergeIntoAccumulatorLocked(upstream.getKey(), upstream.getValue(), false);
+        // A refresh relies exclusively on each dispatched worker's own tree. A carried upstream tree must not
+        // contribute stats twice or invalidate a stage already verified by that stage's own workers.
+        if (_unreportedWorkers == null) {
+          for (Map.Entry<Integer, StageStatsTreeNode> upstream : decoded.getUpstreamStages().entrySet()) {
+            // Carried stats do not affect that stage's coverage counters, which count its own workers' reports.
+            mergeIntoAccumulatorLocked(upstream.getKey(), upstream.getValue(), false);
+          }
         }
         // Count this opchain as responded only when its current-stage merge succeeded. On a shape mismatch,
         // mergeIntoAccumulatorLocked already recorded mergeFailed for the stage; counting it as responded too would
@@ -207,10 +233,13 @@ public class StreamingQuerySession {
     } finally {
       _lock.unlock();
     }
-    _completionLatch.countDown();
+    if (assignedWorker) {
+      _completionLatch.countDown();
+    }
     if (shouldFanOutCancel) {
       fanOutCancel();
     }
+    return assignedWorker;
   }
 
   /// Merges `incoming` into the accumulator for `stageId`. Returns `true` if it was stored or merged

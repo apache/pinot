@@ -63,3 +63,15 @@ github:
         - root
       restrict_deletion: true
       restrict_force_push: true
+    - name: "Required Unit Check"
+      type: branch
+      branches:
+        includes:
+          - master
+      bypass_teams:
+        - root
+      restrict_deletion: false
+      restrict_force_push: false
+      required_status_checks:
+        - name: "Pinot Unit Check"
+          app_slug: github-actions

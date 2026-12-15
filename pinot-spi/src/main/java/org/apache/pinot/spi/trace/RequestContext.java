@@ -20,6 +20,8 @@ package org.apache.pinot.spi.trace;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import javax.annotation.Nullable;
 import org.apache.pinot.spi.exception.QueryErrorCode;
 
 
@@ -105,6 +107,36 @@ public interface RequestContext {
   String getTableName();
 
   List<String> getTableNames();
+
+  /// Records ordinary tables read by a completed broker subquery.
+  default void addCursorSubqueryTables(Set<String> tables) {
+    CursorDependencyTracker tracker = CursorDependencyTracker.get(this);
+    if (tracker != null) {
+      tracker.queryTables().addAll(tables);
+    }
+  }
+
+  /// Returns ordinary subquery dependencies, or null when this context does not track them.
+  @Nullable
+  default Set<String> getCursorSubqueryTables() {
+    CursorDependencyTracker tracker = CursorDependencyTracker.get(this);
+    return tracker != null ? Set.copyOf(tracker.queryTables()) : null;
+  }
+
+  /// Records dimension tables verified by the broker for this request.
+  default void addAuthorizedLookupTables(Set<String> tableNames) {
+    CursorDependencyTracker tracker = CursorDependencyTracker.get(this);
+    if (tracker != null) {
+      tracker.lookupTables().addAll(tableNames);
+    }
+  }
+
+  /// Returns the dimension tables to reauthorize when serving a stored result, or null if they were not tracked.
+  @Nullable
+  default Set<String> getAuthorizedLookupTables() {
+    CursorDependencyTracker tracker = CursorDependencyTracker.get(this);
+    return tracker != null ? Set.copyOf(tracker.lookupTables()) : null;
+  }
 
   long getProcessingTimeMillis();
 
