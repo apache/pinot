@@ -28,7 +28,7 @@ import org.apache.pinot.common.response.broker.BrokerResponseNativeV2;
 import org.apache.pinot.common.response.broker.BrokerResponseNativeV2.StatKey;
 import org.apache.pinot.common.response.broker.QueryProcessingException;
 import org.apache.pinot.spi.exception.QueryErrorCode;
-import org.apache.pinot.spi.trace.RequestContext;
+import org.apache.pinot.spi.exception.QueryException;
 import org.apache.pinot.sql.parsers.rewriter.RlsUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -109,11 +109,12 @@ public class RlsResponseUtils {
   /// @param brokerResponse the response to the query, whose error list is changed in place
   public static void redactErrorMessages(long requestId, @Nullable Map<String, String> queryOptions,
       BrokerResponse brokerResponse) {
-    if (!brokerResponse.getRLSFiltersApplied() && !hasRowFilters(queryOptions)) {
-      return;
-    }
+    // Checked first, because most responses have no errors and the options would otherwise be scanned for each one.
     List<QueryProcessingException> exceptions = brokerResponse.getExceptions();
     if (exceptions == null || exceptions.isEmpty()) {
+      return;
+    }
+    if (!brokerResponse.getRLSFiltersApplied() && !hasRowFilters(queryOptions)) {
       return;
     }
     List<String> withheld = null;
@@ -143,24 +144,24 @@ public class RlsResponseUtils {
     return queryOptions != null && !RlsUtils.extractRlsFilters(queryOptions).isEmpty();
   }
 
-  /// Returns the response that answers a query that RLS applies to and that failed with `thrown`, which would
-  /// otherwise reach the client with its message. The response holds one error: the code `thrown` carries, or
-  /// [QueryErrorCode#INTERNAL] when it carries none, with a message that names the request, as
-  /// [#redactErrorMessages] writes it. The response has the `rlsFiltersApplied` flag set, as the response the handler
-  /// returns for such a query has. `thrown` is logged with its stack trace under the request id, and `requestContext`
-  /// gets the code.
-  public static BrokerResponse getRedactedErrorResponse(long requestId, RequestContext requestContext,
-      Exception thrown) {
-    QueryErrorCode queryErrorCode = QueryErrorCode.fromThrowable(thrown, QueryErrorCode.INTERNAL);
-    LOGGER.error("Request {}: the query failed with an exception, whose message is withheld from the response because "
+  /// Returns the exception to throw in place of `thrown`, which a query that RLS applies to failed with and which
+  /// would otherwise reach the client with its message. The query still fails the way it did, only without the
+  /// details: the REST resource answers with HTTP 500, so a client that waits on the call still sees it fail, and
+  /// whoever catches the exception assigns the error code it did before.
+  ///
+  /// A [QueryException] becomes a [QueryException] with the same code. Any other exception becomes a
+  /// [RuntimeException], which carries no code, so the caller falls back to its own: the handler of an `IN_SUBQUERY`
+  /// subquery, for one, reports such a failure as [QueryErrorCode#QUERY_EXECUTION]. The message names the request, as
+  /// [#redactErrorMessages] writes it, and the exception has no cause, as the cause holds the original message.
+  /// `thrown` is logged with its stack trace under the request id.
+  public static Exception getRedactedException(long requestId, Exception thrown) {
+    LOGGER.error("Request {}: the query failed with an exception, whose message is withheld from the client because "
         + "row-level security applies to the query", requestId, thrown);
-    requestContext.setErrorCode(queryErrorCode);
-    // Not the constructor that takes a code and a message: it puts the default message of the code in front again.
-    BrokerResponseNative brokerResponse = new BrokerResponseNative();
-    brokerResponse.addException(new QueryProcessingException(queryErrorCode.getId(),
-        getRedactedMessage(requestId, queryErrorCode.getId(), queryErrorCode)));
-    brokerResponse.setRLSFiltersApplied(true);
-    return brokerResponse;
+    if (thrown instanceof QueryException) {
+      QueryErrorCode queryErrorCode = ((QueryException) thrown).getErrorCode();
+      return new QueryException(queryErrorCode, getRedactedMessage(requestId, queryErrorCode.getId(), queryErrorCode));
+    }
+    return new RuntimeException(getRedactedMessage(requestId, "Query failed"));
   }
 
   /// Returns the [QueryErrorCode] with id `errorCode`, or null when there is none.
@@ -178,6 +179,10 @@ public class RlsResponseUtils {
     String name = queryErrorCode != null && !queryErrorCode.getDefaultMessage().isEmpty()
         ? queryErrorCode.getDefaultMessage()
         : "Error " + errorCode;
+    return getRedactedMessage(requestId, name);
+  }
+
+  private static String getRedactedMessage(long requestId, String name) {
     return name + ": error details are withheld because row-level security applies to this query. An administrator "
         + "can find them in the broker log under request id " + requestId + ".";
   }

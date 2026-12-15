@@ -461,10 +461,12 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
   /// When row-level security applies to the query, its error messages are withheld, see
   /// [RlsResponseUtils#redactErrorMessages]. That includes a query that fails with an exception: most failures come
   /// back as an error in the response, but some, such as a timeout, a termination or a failed scatter, leave as an
-  /// exception, which the REST resource answers with its message. Such a query is answered with an error response
-  /// instead, see [RlsResponseUtils#getRedactedErrorResponse]. A [WebApplicationException] is always thrown again: it
-  /// is an HTTP error the broker wrote on purpose, such as the 403 for a table the principal may not read, the client
-  /// depends on its status, and its message describes the request, not a row.
+  /// exception, which the REST resource answers with its message. Such an exception is replaced by one without the
+  /// details, see [RlsResponseUtils#getRedactedException]. The query still fails the same way: the REST resource
+  /// answers with HTTP 500, and an `IN_SUBQUERY` subquery reports the same error code to the outer query. A
+  /// [WebApplicationException] is always thrown as it is: it is an HTTP error the broker wrote on purpose, such as the
+  /// 403 for a table the principal may not read, the client depends on its status, and its message describes the
+  /// request, not a row.
   ///
   /// For an exception, only the options of the request can say whether row filters apply, as there is no response to
   /// carry the `rlsFiltersApplied` flag. The row filters go into the options of the server query, which are those of
@@ -483,7 +485,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
           || !RlsResponseUtils.hasRowFilters(sqlNodeAndOptions.getOptions())) {
         throw e;
       }
-      return RlsResponseUtils.getRedactedErrorResponse(requestId, requestContext, e);
+      throw RlsResponseUtils.getRedactedException(requestId, e);
     }
     if (_enableRowColumnLevelAuth) {
       // The options are read after the query ran, because the handler attaches the row filters while it runs.

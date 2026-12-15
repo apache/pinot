@@ -32,8 +32,6 @@ import org.apache.pinot.common.response.broker.QueryProcessingException;
 import org.apache.pinot.spi.exception.BadQueryRequestException;
 import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.exception.QueryException;
-import org.apache.pinot.spi.trace.DefaultRequestContext;
-import org.apache.pinot.spi.trace.RequestContext;
 import org.apache.pinot.sql.parsers.rewriter.RlsUtils;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -41,6 +39,7 @@ import org.testng.annotations.Test;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotSame;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 
@@ -213,32 +212,30 @@ public class RlsResponseUtilsTest {
   }
 
   /// The REST resource answers an exception that leaves the request handler with its message, so a row value in it
-  /// would reach the client the way one in a response does. The code is the one the exception carries, if any.
+  /// would reach the client the way one in a response does. The replacement keeps the code the exception carries, and
+  /// carries none when the exception does not, so the caller still falls back to its own code.
   @DataProvider
   public Object[][] thrown() {
     return new Object[][]{
-        {new IllegalStateException(LEAKING_MESSAGE), QueryErrorCode.INTERNAL, "InternalError"},
-        {new TimeoutException("Timed out on the row of " + ROW_VALUE), QueryErrorCode.INTERNAL, "InternalError"},
+        {new IllegalStateException(LEAKING_MESSAGE), RuntimeException.class, null, "Query failed"},
+        {new TimeoutException("Timed out on the row of " + ROW_VALUE), RuntimeException.class, null, "Query failed"},
         {new QueryException(QueryErrorCode.BROKER_TIMEOUT, "Timed out on the row of " + ROW_VALUE),
-            QueryErrorCode.BROKER_TIMEOUT, "BrokerTimeoutError"},
-        {new BadQueryRequestException("Cannot use the value " + ROW_VALUE), QueryErrorCode.QUERY_VALIDATION,
-            "QueryValidationError"},
+            QueryException.class, QueryErrorCode.BROKER_TIMEOUT, "BrokerTimeoutError"},
+        {new BadQueryRequestException("Cannot use the value " + ROW_VALUE), QueryException.class,
+            QueryErrorCode.QUERY_VALIDATION, "QueryValidationError"},
     };
   }
 
   @Test(dataProvider = "thrown")
-  public void testGetRedactedErrorResponseKeepsTheCodeAndNoDetails(Exception thrown, QueryErrorCode code,
-      String codeName) {
-    RequestContext requestContext = new DefaultRequestContext();
+  public void testGetRedactedExceptionKeepsTheCodeAndNoDetails(Exception thrown,
+      Class<? extends Exception> expectedClass, @Nullable QueryErrorCode code, String codeName) {
+    Exception redacted = RlsResponseUtils.getRedactedException(REQUEST_ID, thrown);
 
-    BrokerResponse response = RlsResponseUtils.getRedactedErrorResponse(REQUEST_ID, requestContext, thrown);
-
-    assertEquals(response.getExceptions().size(), 1);
-    assertEquals(response.getExceptions().get(0).getErrorCode(), code.getId());
-    assertEquals(response.getExceptions().get(0).getMessage(), codeName + WITHHELD);
-    assertEquals(requestContext.getErrorCode(), code.getId());
-    // The handler sets the flag on the response it returns for such a query, and the query log copies it.
-    assertTrue(response.getRLSFiltersApplied());
+    assertEquals(redacted.getClass(), expectedClass);
+    assertEquals(QueryErrorCode.fromThrowable(redacted, null), code);
+    assertEquals(redacted.getMessage(), codeName + WITHHELD);
+    // The cause would carry the original message.
+    assertNull(redacted.getCause());
   }
 
   /// The multi-stage broker hides the stats that show the layout of the whole table.
