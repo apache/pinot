@@ -112,6 +112,27 @@ public class QueryNamePlannerTest {
         .getRowType(TypeFactory.INSTANCE) instanceof QueryNameRecordType);
   }
 
+  /// A schema in the default mode keeps the row type it had before the mode existed, even when it has aliases, for
+  /// either case setting and with or without virtual columns.
+  @Test
+  public void testDefaultModeKeepsTheRowType() {
+    Schema schema = QueryEnvironmentTestBase.getSchemaBuilder("t").build();
+    schema.getFieldSpecFor("col1").setAliases(List.of("col2"));
+    schema.getFieldSpecFor("col2").setAliases(List.of("col1"));
+    schema.getFieldSpecFor("col3").setAliases(List.of("amount"));
+    for (boolean ignoreCase : new boolean[]{false, true}) {
+      for (boolean excludeVirtualColumns : new boolean[]{false, true}) {
+        ColumnNameResolver resolver = ColumnNameResolver.create(schema, ignoreCase);
+        RelDataType rowType =
+            new PinotTable(schema, excludeVirtualColumns, resolver).getRowType(TypeFactory.INSTANCE);
+        RelDataType legacyRowType = new PinotTable(schema, excludeVirtualColumns).getRowType(TypeFactory.INSTANCE);
+        assertFalse(rowType instanceof QueryNameRecordType);
+        assertEquals(rowType, legacyRowType);
+        assertEquals(rowType.getFieldNames(), legacyRowType.getFieldNames());
+      }
+    }
+  }
+
   private MailboxSendNode windowInputSendNode(String sql) {
     DispatchableSubPlan plan = _queryEnvironment.planQuery(sql);
     WindowNode window = null;
