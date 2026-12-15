@@ -205,6 +205,7 @@ public class HadoopSegmentGenerationJobRunner extends Configured implements Inge
         createInputFileUriAndSeqIdFile(inputFileURI, outputDirFS, stagingInputDir, i);
       }
     }
+    boolean retainStaging = false;
     try {
       // Set up the job
       Job job = Job.getInstance(getConf());
@@ -279,11 +280,25 @@ public class HadoopSegmentGenerationJobRunner extends Configured implements Inge
           _spec.getExecutionFrameworkSpec().getExtraConfigs());
       LOGGER.info("Moving segment tars from staging directory [{}] to output directory [{}] with parallelism {}",
           stagingDirURI, outputDirURI, stagingCopyParallelism);
-      SegmentGenerationJobUtils.moveFiles(outputDirFS, new Path(stagingDir, SEGMENT_TAR_SUBDIR_NAME).toUri(),
-          outputDirURI, _spec.isOverwriteOutput(), stagingCopyParallelism);
+      URI stagingSegmentTarDirURI = new Path(stagingDir, SEGMENT_TAR_SUBDIR_NAME).toUri();
+      try {
+        SegmentGenerationJobUtils.moveFiles(outputDirFS, stagingSegmentTarDirURI, outputDirURI,
+            _spec.isOverwriteOutput(), stagingCopyParallelism);
+      } catch (Exception e) {
+        // An overwrite that failed may already have deleted the old output, leaving the staged segment as the only
+        // copy, so the staging directory is kept.
+        retainStaging = true;
+        LOGGER.error("Failed to move segment tars from staging directory [{}] to output directory [{}]. Keeping the "
+            + "staging directory: the segments that were not moved are still in [{}]. Move them to the output "
+            + "directory, or run the job again, which clears the staging directory first.", stagingDirURI,
+            outputDirURI, stagingSegmentTarDirURI);
+        throw e;
+      }
     } finally {
-      LOGGER.info("Trying to clean up staging directory: [{}]", stagingDirURI);
-      outputDirFS.delete(stagingDirURI, true);
+      if (!retainStaging) {
+        LOGGER.info("Trying to clean up staging directory: [{}]", stagingDirURI);
+        outputDirFS.delete(stagingDirURI, true);
+      }
     }
   }
 

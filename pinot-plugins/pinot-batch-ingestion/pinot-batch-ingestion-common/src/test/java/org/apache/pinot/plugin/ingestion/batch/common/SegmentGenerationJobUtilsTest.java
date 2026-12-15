@@ -50,11 +50,9 @@ import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
-import static org.testng.Assert.fail;
 
 
 public class SegmentGenerationJobUtilsTest {
@@ -165,21 +163,25 @@ public class SegmentGenerationJobUtilsTest {
   }
 
   @Test
-  public void testMoveFilesAggregatesIndependentFailures()
+  public void testMoveFilesAggregatesConcurrentFailures()
       throws Exception {
     File sourceDir = new File(_tempDir, "src");
     File destDir = new File(_tempDir, "dest");
-    FileUtils.forceMkdir(sourceDir);
     FileUtils.forceMkdir(destDir);
-    FileUtils.writeStringToFile(new File(sourceDir, "ok.tar.gz"), "ok", StandardCharsets.UTF_8);
+    writeFile(new File(sourceDir, "ok.tar.gz"), "ok");
     for (String fileName : List.of("bad-one.tar.gz", "bad-two.tar.gz")) {
-      FileUtils.writeStringToFile(new File(sourceDir, fileName), "bad", StandardCharsets.UTF_8);
+      writeFile(new File(sourceDir, fileName), "bad");
     }
-
+    // Every move starts before any of them fails, so all three are attempted.
+    CountDownLatch allMovesStarted = new CountDownLatch(3);
     PinotFS fs = new LocalPinotFS() {
       @Override
       public boolean move(URI srcUri, URI dstUri, boolean overwrite)
           throws IOException {
+        allMovesStarted.countDown();
+        if (!Uninterruptibles.awaitUninterruptibly(allMovesStarted, 10, TimeUnit.SECONDS)) {
+          throw new IOException("Moves did not overlap");
+        }
         String fileName = new File(srcUri).getName();
         if (fileName.startsWith("bad-")) {
           throw new IOException(fileName);
@@ -189,11 +191,25 @@ public class SegmentGenerationJobUtilsTest {
     };
 
     IOException failure = expectThrows(IOException.class,
-        () -> SegmentGenerationJobUtils.moveFiles(fs, sourceDir.toURI(), destDir.toURI(), true, 2));
+        () -> SegmentGenerationJobUtils.moveFiles(fs, sourceDir.toURI(), destDir.toURI(), true, 3));
+
+    // The first failure in path order is thrown, and the other one is attached.
+    assertEquals(failure.getMessage(), "bad-one.tar.gz");
     assertEquals(failure.getSuppressed().length, 1);
-    assertEquals(Set.of(failure.getMessage(), failure.getSuppressed()[0].getMessage()),
-        Set.of("bad-one.tar.gz", "bad-two.tar.gz"));
-    assertEquals(FileUtils.readFileToString(new File(destDir, "ok.tar.gz"), StandardCharsets.UTF_8), "ok");
+    assertEquals(failure.getSuppressed()[0].getMessage(), "bad-two.tar.gz");
+    assertEquals(readFile(new File(destDir, "ok.tar.gz")), "ok");
+  }
+
+  @Test
+  public void testMoveFilesStopsStartingOverwritesAfterFailure()
+      throws Exception {
+    assertFailureStopsLaterOverwrites(2);
+  }
+
+  @Test
+  public void testMoveFilesSeriallyStopsAtFirstFailure()
+      throws Exception {
+    assertFailureStopsLaterOverwrites(1);
   }
 
   @Test
@@ -425,41 +441,38 @@ public class SegmentGenerationJobUtilsTest {
   }
 
   @Test
-  public void testMoveFilesInterruptedCancelsOutstandingMoves()
+  public void testMoveFilesAlreadyInterruptedStartsNoMove()
       throws Exception {
     File sourceDir = new File(_tempDir, "src");
     File destDir = new File(_tempDir, "dest");
-    FileUtils.forceMkdir(sourceDir);
     FileUtils.forceMkdir(destDir);
     for (int i = 0; i < 8; i++) {
-      FileUtils.writeStringToFile(new File(sourceDir, "seg-" + i + ".tar.gz"), "c" + i, StandardCharsets.UTF_8);
+      writeFile(new File(sourceDir, "seg-" + i + ".tar.gz"), "c" + i);
     }
-    CountDownLatch neverReleased = new CountDownLatch(1);
+    AtomicInteger moveCalls = new AtomicInteger();
     PinotFS fs = new LocalPinotFS() {
       @Override
       public boolean move(URI srcUri, URI dstUri, boolean overwrite)
           throws IOException {
-        try {
-          neverReleased.await(30, TimeUnit.SECONDS);
-        } catch (InterruptedException e) {
-          Thread.currentThread().interrupt();
-          throw new IOException(e);
-        }
+        moveCalls.incrementAndGet();
         return super.move(srcUri, dstUri, overwrite);
       }
     };
 
     Thread.currentThread().interrupt();
+    IOException failure;
     try {
-      SegmentGenerationJobUtils.moveFiles(fs, sourceDir.toURI(), destDir.toURI(), true, 4);
-      fail("Expected IOException when the caller is interrupted");
-    } catch (IOException e) {
+      failure = expectThrows(IOException.class,
+          () -> SegmentGenerationJobUtils.moveFiles(fs, sourceDir.toURI(), destDir.toURI(), true, 4));
+    } finally {
       // Thread.interrupted() also clears the flag so it cannot leak into the next test.
-      assertTrue(Thread.interrupted(), "Interrupt status must be restored");
-      assertTrue(e.getMessage().contains("Interrupted"), e.getMessage());
+      assertTrue(Thread.interrupted(), "Interrupt status must be kept");
     }
-    // Outstanding moves are cancelled, so nothing reaches the destination.
+    assertTrue(failure.getMessage().contains("Interrupted"), failure.getMessage());
+    assertTrue(failure.getCause() instanceof InterruptedException, String.valueOf(failure.getCause()));
+    assertEquals(moveCalls.get(), 0);
     assertEquals(destDir.list().length, 0);
+    assertEquals(sourceDir.list().length, 8);
   }
 
   @Test
@@ -467,27 +480,28 @@ public class SegmentGenerationJobUtilsTest {
       throws Exception {
     File sourceDir = new File(_tempDir, "src");
     File destDir = new File(_tempDir, "dest");
-    FileUtils.forceMkdir(sourceDir);
-    FileUtils.forceMkdir(destDir);
     int fileCount = 4;
     int parallelism = 2;
     for (int i = 0; i < fileCount; i++) {
       String name = "seg-" + i + ".tar.gz";
-      FileUtils.writeStringToFile(new File(sourceDir, name), "new", StandardCharsets.UTF_8);
-      FileUtils.writeStringToFile(new File(destDir, name), "old", StandardCharsets.UTF_8);
+      writeFile(new File(sourceDir, name), "new");
+      writeFile(new File(destDir, name), "old");
     }
     CountDownLatch movesStarted = new CountDownLatch(parallelism);
-    CountDownLatch workersInterrupted = new CountDownLatch(parallelism);
     CountDownLatch release = new CountDownLatch(1);
-    CountDownLatch cleanupStarted = new CountDownLatch(1);
+    CountDownLatch driverReturned = new CountDownLatch(1);
     AtomicInteger movesEntered = new AtomicInteger();
-    AtomicInteger movesFinished = new AtomicInteger();
-    AtomicBoolean movedAfterCleanup = new AtomicBoolean();
+    AtomicInteger interruptedWorkers = new AtomicInteger();
+    AtomicBoolean oldDestinationPresent = new AtomicBoolean();
+    AtomicBoolean movedAfterReturn = new AtomicBoolean();
     PinotFS fs = new LocalPinotFS() {
       @Override
       public boolean doMove(URI srcUri, URI dstUri)
           throws IOException {
-        // BasePinotFS has already checked the source and removed the old destination at this point.
+        // BasePinotFS has already deleted the old destination, so aborting here would lose both copies.
+        if (new File(dstUri).exists()) {
+          oldDestinationPresent.set(true);
+        }
         movesEntered.incrementAndGet();
         movesStarted.countDown();
         try {
@@ -495,23 +509,17 @@ public class SegmentGenerationJobUtilsTest {
             throw new IOException("Timed out waiting for the test to release the move");
           }
         } catch (InterruptedException e) {
-          // A move that ignores the interrupt, like a remote copy that is already under way.
-          workersInterrupted.countDown();
-          if (!Uninterruptibles.awaitUninterruptibly(release, 10, TimeUnit.SECONDS)) {
-            throw new IOException("Timed out waiting for the test to release the interrupted move", e);
-          }
+          // Like an HDFS or S3 client call, give up when interrupted.
+          interruptedWorkers.incrementAndGet();
+          throw new IOException("aborted", e);
         }
-        if (cleanupStarted.getCount() == 0) {
-          movedAfterCleanup.set(true);
+        if (driverReturned.getCount() == 0) {
+          movedAfterReturn.set(true);
         }
-        boolean moved = super.doMove(srcUri, dstUri);
-        movesFinished.incrementAndGet();
-        return moved;
+        return super.doMove(srcUri, dstUri);
       }
     };
-    AtomicInteger movesFinishedAtCleanup = new AtomicInteger(-1);
     AtomicReference<Throwable> failure = new AtomicReference<>();
-    AtomicReference<IOException> cleanupFailure = new AtomicReference<>();
     AtomicBoolean interruptRestored = new AtomicBoolean();
     Thread driver = new Thread(() -> {
       try {
@@ -519,15 +527,8 @@ public class SegmentGenerationJobUtilsTest {
       } catch (Throwable t) {
         failure.set(t);
       } finally {
-        // Both staging callers run cleanup immediately, even when moveFiles throws.
         interruptRestored.set(Thread.currentThread().isInterrupted());
-        movesFinishedAtCleanup.set(movesFinished.get());
-        cleanupStarted.countDown();
-        try {
-          fs.delete(sourceDir.toURI(), true);
-        } catch (IOException e) {
-          cleanupFailure.set(e);
-        }
+        driverReturned.countDown();
       }
     }, "staging-copy-test-driver");
     driver.setDaemon(true);
@@ -536,30 +537,76 @@ public class SegmentGenerationJobUtilsTest {
     try {
       assertTrue(movesStarted.await(5, TimeUnit.SECONDS), "Expected two in-flight overwrites");
       driver.interrupt();
-      assertTrue(workersInterrupted.await(5, TimeUnit.SECONDS), "Both workers should observe cancellation");
-      assertFalse(cleanupStarted.await(1, TimeUnit.SECONDS), "Cleanup must wait for in-flight overwrites");
-      assertEquals(sourceDir.list().length, fileCount, "Staging must still contain the replacement inputs");
+      // The runners clean up staging as soon as moveFiles returns, so it has to wait for the running moves.
+      assertFalse(driverReturned.await(1, TimeUnit.SECONDS), "moveFiles must wait for in-flight overwrites");
     } finally {
       release.countDown();
       driver.join(TimeUnit.SECONDS.toMillis(5));
     }
 
     assertFalse(driver.isAlive(), "The driver should finish once the workers have returned");
-    assertEquals(movesEntered.get(), parallelism, "Queued moves should be cancelled");
-    assertEquals(movesFinishedAtCleanup.get(), parallelism);
-    assertFalse(movedAfterCleanup.get());
+    assertEquals(interruptedWorkers.get(), 0, "In-flight moves must not be interrupted");
+    assertFalse(oldDestinationPresent.get());
+    assertFalse(movedAfterReturn.get());
+    assertEquals(movesEntered.get(), parallelism, "No queued move may start after the interrupt");
     assertTrue(failure.get() instanceof IOException, String.valueOf(failure.get()));
     assertTrue(failure.get().getCause() instanceof InterruptedException, String.valueOf(failure.get().getCause()));
     assertTrue(interruptRestored.get(), "Interrupt status must be restored");
-    assertNull(cleanupFailure.get());
-    assertFalse(sourceDir.exists());
-    int replacements = 0;
-    for (File file : destDir.listFiles()) {
-      if (FileUtils.readFileToString(file, StandardCharsets.UTF_8).equals("new")) {
-        replacements++;
+    for (int i = 0; i < fileCount; i++) {
+      String name = "seg-" + i + ".tar.gz";
+      if (i < parallelism) {
+        assertEquals(readFile(new File(destDir, name)), "new");
+        assertFalse(new File(sourceDir, name).exists());
+      } else {
+        assertEquals(readFile(new File(destDir, name)), "old");
+        assertEquals(readFile(new File(sourceDir, name)), "new");
       }
     }
-    assertEquals(replacements, parallelism);
+  }
+
+  /// Every move deletes the old destination and then fails, like a remote copy that breaks halfway.
+  private void assertFailureStopsLaterOverwrites(int parallelism)
+      throws Exception {
+    File sourceDir = new File(_tempDir, "src");
+    File destDir = new File(_tempDir, "dest");
+    int fileCount = 6;
+    for (int i = 0; i < fileCount; i++) {
+      String name = "seg-" + i + ".tar.gz";
+      writeFile(new File(sourceDir, name), "new");
+      writeFile(new File(destDir, name), "old");
+    }
+    AtomicInteger doMoveCalls = new AtomicInteger();
+    // Hold each worker until all of them are inside a move, so none can fail before the others have started.
+    CountDownLatch allWorkersMoving = new CountDownLatch(parallelism);
+    PinotFS fs = new LocalPinotFS() {
+      @Override
+      public boolean doMove(URI srcUri, URI dstUri)
+          throws IOException {
+        doMoveCalls.incrementAndGet();
+        allWorkersMoving.countDown();
+        if (!Uninterruptibles.awaitUninterruptibly(allWorkersMoving, 10, TimeUnit.SECONDS)) {
+          throw new IOException("Moves did not overlap");
+        }
+        throw new IOException("Failed to move " + new File(srcUri).getName());
+      }
+    };
+
+    IOException failure = expectThrows(IOException.class,
+        () -> SegmentGenerationJobUtils.moveFiles(fs, sourceDir.toURI(), destDir.toURI(), true, parallelism));
+
+    assertEquals(doMoveCalls.get(), parallelism, "No overwrite may start after a failure");
+    assertEquals(failure.getMessage(), "Failed to move seg-0.tar.gz");
+    assertEquals(failure.getSuppressed().length, parallelism - 1);
+    for (int i = 0; i < fileCount; i++) {
+      String name = "seg-" + i + ".tar.gz";
+      // Every replacement stays staged, which is the only copy left for the failed overwrites.
+      assertEquals(readFile(new File(sourceDir, name)), "new");
+      if (i < parallelism) {
+        assertFalse(new File(destDir, name).exists(), name);
+      } else {
+        assertEquals(readFile(new File(destDir, name)), "old");
+      }
+    }
   }
 
   private void assertRerunReplacesRegeneratedDirectory(int parallelism)

@@ -18,7 +18,6 @@
  */
 package org.apache.pinot.plugin.ingestion.batch.common;
 
-import com.google.common.util.concurrent.Uninterruptibles;
 import java.io.File;
 import java.io.IOException;
 import java.io.Serializable;
@@ -30,13 +29,17 @@ import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.common.segment.generation.SegmentGenerationUtils;
 import org.apache.pinot.common.utils.TarCompressionUtils;
@@ -149,13 +152,17 @@ public class SegmentGenerationJobUtils implements Serializable {
   /// move, so direct callers of this overload cannot exceed the cap that
   /// [#getStagingCopyParallelism] enforces.
   ///
-  /// Failure handling depends on the effective parallelism. With an effective parallelism of 1, entries are moved
-  /// one at a time on the calling thread and the first failure is thrown immediately, so the remaining entries are
-  /// not moved. With more than one worker, a failure does not cancel the other moves: every submitted move runs to
-  /// completion, then the first failure (in path order) is thrown as an [IOException] with any further failures
-  /// attached as suppressed exceptions. On interruption, all outstanding moves are cancelled, moves already in
-  /// progress are awaited, the interrupt status is restored, and an [IOException] is thrown. This method never
-  /// returns while a worker is still inside [PinotFS#move].
+  /// With an effective parallelism of 1, entries are moved one at a time on the calling thread and the first failure
+  /// is thrown right away, so the remaining entries are not moved. With more workers, each worker takes the next entry
+  /// in path order until none is left. After the first failure no new move starts, the moves already running finish,
+  /// and the failure of the first failed entry in path order is thrown as an [IOException] with the other failures
+  /// attached as suppressed exceptions. A move that has started is never interrupted, because with `overwrite` it may
+  /// already have deleted the old destination. If the calling thread is interrupted, no new move starts either: this
+  /// method waits for the running moves, restores the interrupt status and throws an [IOException] caused by the
+  /// [InterruptedException]. A caller that is already interrupted gets that exception before any worker starts.
+  ///
+  /// Entries that were not moved stay in `sourceDir`, which then holds the only copy of every failed replacement, and
+  /// this method never returns while a worker is still inside [PinotFS#move].
   ///
   /// @param fs filesystem used for both source and destination (must be safe for concurrent move of
   ///     distinct paths)
@@ -182,55 +189,92 @@ public class SegmentGenerationJobUtils implements Serializable {
       return;
     }
 
+    if (Thread.currentThread().isInterrupted()) {
+      throw new IOException("Interrupted before moving files from " + sourceDir + " to " + destDir,
+          new InterruptedException());
+    }
+    moveInParallel(fs, moveUnits, overwrite, effectiveParallelism, sourceDir, destDir);
+  }
+
+  private static void moveInParallel(PinotFS fs, List<MoveUnit> moveUnits, boolean overwrite, int parallelism,
+      URI sourceDir, URI destDir)
+      throws IOException {
+    AtomicInteger nextIndex = new AtomicInteger();
+    AtomicBoolean stop = new AtomicBoolean();
+    ConcurrentSkipListMap<Integer, Throwable> failures = new ConcurrentSkipListMap<>();
+    Runnable worker = () -> {
+      while (!stop.get()) {
+        int index = nextIndex.getAndIncrement();
+        if (index >= moveUnits.size()) {
+          return;
+        }
+        try {
+          move(fs, moveUnits.get(index), overwrite);
+        } catch (Throwable t) {
+          failures.put(index, t);
+          stop.set(true);
+        }
+      }
+    };
     AtomicInteger threadIndex = new AtomicInteger();
-    ExecutorService executor = Executors.newFixedThreadPool(effectiveParallelism, r -> {
+    ExecutorService executor = Executors.newFixedThreadPool(parallelism, r -> {
       Thread t = new Thread(r, "pinot-staging-copy-" + threadIndex.getAndIncrement());
       t.setDaemon(true);
       return t;
     });
+    InterruptedException interruption;
     try {
-      List<Future<Void>> futures = new ArrayList<>(moveUnits.size());
-      for (MoveUnit moveUnit : moveUnits) {
-        futures.add(executor.submit(() -> {
-          move(fs, moveUnit, overwrite);
-          return null;
-        }));
+      for (int i = 0; i < parallelism; i++) {
+        executor.execute(worker);
       }
-      IOException firstFailure = null;
-      for (Future<Void> future : futures) {
-        try {
-          future.get();
-        } catch (InterruptedException e) {
-          // Cancel every outstanding move and stop waiting instead of blocking on the remaining futures.
-          futures.forEach(f -> f.cancel(true));
-          Thread.currentThread().interrupt();
-          IOException interruptedFailure =
-              new IOException("Interrupted while moving files from " + sourceDir + " to " + destDir, e);
-          if (firstFailure == null) {
-            firstFailure = interruptedFailure;
-          } else {
-            firstFailure.addSuppressed(interruptedFailure);
-          }
+    } catch (RuntimeException | Error e) {
+      stop.set(true);
+      throw e;
+    } finally {
+      // An orderly shutdown: no worker is interrupted, so a move that started always finishes.
+      executor.shutdown();
+      interruption = awaitWorkers(executor, stop);
+    }
+
+    if (interruption != null) {
+      IOException failure =
+          new IOException("Interrupted while moving files from " + sourceDir + " to " + destDir, interruption);
+      failures.values().forEach(failure::addSuppressed);
+      throw failure;
+    }
+    if (!failures.isEmpty()) {
+      Iterator<Throwable> iterator = failures.values().iterator();
+      Throwable firstFailure = iterator.next();
+      IOException failure = firstFailure instanceof IOException ? (IOException) firstFailure
+          : new IOException("Failed to move files from " + sourceDir + " to " + destDir, firstFailure);
+      iterator.forEachRemaining(failure::addSuppressed);
+      throw failure;
+    }
+  }
+
+  /// Waits until every worker has returned. An interrupt sets `stop`, so no new move starts, but the wait goes on
+  /// for the moves already running, so none of them is cut short by the caller's staging cleanup or by the JVM exiting
+  /// (the workers are daemon threads). Returns the first interrupt, with the interrupt status restored, or `null` if
+  /// there was none.
+  @Nullable
+  private static InterruptedException awaitWorkers(ExecutorService executor, AtomicBoolean stop) {
+    InterruptedException interruption = null;
+    while (true) {
+      try {
+        if (executor.awaitTermination(Long.MAX_VALUE, TimeUnit.NANOSECONDS)) {
           break;
-        } catch (Exception e) {
-          Throwable cause = e.getCause() != null ? e.getCause() : e;
-          if (firstFailure == null) {
-            firstFailure = cause instanceof IOException ? (IOException) cause
-                : new IOException("Failed to move files from " + sourceDir + " to " + destDir, cause);
-          } else {
-            firstFailure.addSuppressed(cause);
-          }
+        }
+      } catch (InterruptedException e) {
+        stop.set(true);
+        if (interruption == null) {
+          interruption = e;
         }
       }
-      if (firstFailure != null) {
-        throw firstFailure;
-      }
-    } finally {
-      executor.shutdownNow();
-      // Callers delete the staging dir once this returns, so no worker may still be inside PinotFS.move. The wait is
-      // unbounded on purpose: a hung move hangs the job instead of racing the runners' staging cleanup.
-      Uninterruptibles.awaitTerminationUninterruptibly(executor);
     }
+    if (interruption != null) {
+      Thread.currentThread().interrupt();
+    }
+    return interruption;
   }
 
   /// Resolve staging-copy parallelism from job `executionFrameworkSpec.extraConfigs`.

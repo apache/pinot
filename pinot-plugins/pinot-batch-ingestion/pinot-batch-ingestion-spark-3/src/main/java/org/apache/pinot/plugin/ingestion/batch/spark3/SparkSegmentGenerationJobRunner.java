@@ -165,8 +165,15 @@ public class SparkSegmentGenerationJobRunner implements IngestionJobRunner, Seri
         throw new RuntimeException("The scheme of staging directory URI [" + stagingDirURI + "] and output directory "
             + "URI [" + outputDirURI + "] has to be same.");
       }
+      // Leftovers of an earlier run, such as a staging directory kept after a failed move, must not be moved to the
+      // output with this run's segments.
+      if (outputDirFS.exists(stagingDirURI)) {
+        LOGGER.info("Clearing out existing staging directory: [{}]", stagingDirURI);
+        outputDirFS.delete(stagingDirURI, true);
+      }
       outputDirFS.mkdir(stagingDirURI);
     }
+    boolean retainStaging = false;
     try {
       JavaSparkContext sparkContext = JavaSparkContext.fromSparkContext(SparkContext.getOrCreate());
 
@@ -332,11 +339,22 @@ public class SparkSegmentGenerationJobRunner implements IngestionJobRunner, Seri
             _spec.getExecutionFrameworkSpec().getExtraConfigs());
         LOGGER.info("Trying to move segment tars from staging directory: [{}] to output directory [{}] "
                 + "with parallelism {}", stagingDirURI, outputDirURI, stagingCopyParallelism);
-        SegmentGenerationJobUtils.moveFiles(outputDirFS, stagingDirURI, outputDirURI, _spec.isOverwriteOutput(),
-            stagingCopyParallelism);
+        try {
+          SegmentGenerationJobUtils.moveFiles(outputDirFS, stagingDirURI, outputDirURI, _spec.isOverwriteOutput(),
+              stagingCopyParallelism);
+        } catch (Exception e) {
+          // An overwrite that failed may already have deleted the old output, leaving the staged segment as the only
+          // copy, so the staging directory is kept.
+          retainStaging = true;
+          LOGGER.error("Failed to move segment tars from staging directory [{}] to output directory [{}]. Keeping "
+              + "the staging directory: the segments that were not moved are still there. Move them to the output "
+              + "directory, or run the job again, which clears the staging directory first.", stagingDirURI,
+              outputDirURI);
+          throw e;
+        }
       }
     } finally {
-      if (stagingDirURI != null) {
+      if (stagingDirURI != null && !retainStaging) {
         LOGGER.info("Trying to clean up staging directory: [{}]", stagingDirURI);
         outputDirFS.delete(stagingDirURI, true);
       }

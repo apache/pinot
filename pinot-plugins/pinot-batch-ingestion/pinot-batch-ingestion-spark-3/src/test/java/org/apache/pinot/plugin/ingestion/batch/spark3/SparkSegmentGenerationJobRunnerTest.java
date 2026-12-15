@@ -20,6 +20,8 @@ package org.apache.pinot.plugin.ingestion.batch.spark3;
 
 import com.google.common.collect.Lists;
 import java.io.File;
+import java.io.IOException;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.Arrays;
@@ -39,7 +41,9 @@ import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.Schema.SchemaBuilder;
+import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.filesystem.LocalPinotFS;
+import org.apache.pinot.spi.filesystem.PinotFSFactory;
 import org.apache.pinot.spi.ingestion.batch.spec.Constants;
 import org.apache.pinot.spi.ingestion.batch.spec.ExecutionFrameworkSpec;
 import org.apache.pinot.spi.ingestion.batch.spec.PinotFSSpec;
@@ -309,6 +313,42 @@ public class SparkSegmentGenerationJobRunnerTest {
   }
 
   @Test
+  public void testFailedStagingMoveKeepsStagingDirectory()
+      throws Exception {
+    File testDir = Files.createTempDirectory("testFailedStagingMoveKeepsStagingDirectory-").toFile();
+    SegmentGenerationJobSpec jobSpec = setupAppendTableSpec(testDir);
+    jobSpec.setOverwriteOutput(true);
+    File stagingDir = new File(testDir, "staging");
+    jobSpec.getExecutionFrameworkSpec().setExtraConfigs(
+        new HashMap<>(Map.of(SegmentGenerationJobUtils.STAGING_DIR, stagingDir.toURI().toString())));
+    List<PinotFSSpec> localFSSpecs = jobSpec.getPinotFSSpecs();
+    PinotFSSpec failingFSSpec = new PinotFSSpec();
+    failingFSSpec.setScheme("file");
+    failingFSSpec.setClassName(FailingMoveLocalPinotFS.class.getName());
+    jobSpec.setPinotFSSpecs(List.of(failingFSSpec));
+    File outputSegmentFile = new File(testDir, "output/myTable_OFFLINE_0.tar.gz");
+
+    try {
+      Assert.expectThrows(IOException.class, () -> new SparkSegmentGenerationJobRunner(jobSpec).run());
+    } finally {
+      PinotFSFactory.register("file", LocalPinotFS.class.getName(), new PinotConfiguration());
+    }
+
+    // The overwrite deleted the old output before the move failed, so staging holds the only copy of the segment.
+    Assert.assertFalse(outputSegmentFile.exists());
+    Assert.assertTrue(new File(stagingDir, "myTable_OFFLINE_0.tar.gz").length() > 0);
+
+    // The next run starts from an empty staging directory, so a leftover file is not moved to the output.
+    FileUtils.touch(new File(stagingDir, "myTable_OFFLINE_7.tar.gz"));
+    jobSpec.setPinotFSSpecs(localFSSpecs);
+    new SparkSegmentGenerationJobRunner(jobSpec).run();
+
+    Assert.assertTrue(outputSegmentFile.length() > 0);
+    Assert.assertFalse(new File(testDir, "output/myTable_OFFLINE_7.tar.gz").exists());
+    Assert.assertFalse(stagingDir.exists());
+  }
+
+  @Test
   public void testSegmentGenerationWithConsistentPush()
       throws Exception {
     File testDir = Files.createTempDirectory("testSegmentGenerationWithConsistentPush-").toFile();
@@ -390,5 +430,15 @@ public class SparkSegmentGenerationJobRunnerTest {
       Assert.assertEquals(Set.of(new File(outputDir, partition).list()), Set.of("myTable_OFFLINE_0.tar.zst"));
     }
     Assert.assertFalse(stagingDir.exists());
+  }
+
+  /// Fails every move, like a deep store that breaks during the final move from staging. The executors only copy
+  /// files into staging, so only that final move is affected.
+  public static class FailingMoveLocalPinotFS extends LocalPinotFS {
+    @Override
+    public boolean doMove(URI srcUri, URI dstUri)
+        throws IOException {
+      throw new IOException("Injected failure moving " + srcUri);
+    }
   }
 }
