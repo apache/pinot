@@ -20,7 +20,6 @@ package org.apache.pinot.plugin.ingestion.batch.spark3;
 
 import com.google.common.collect.Lists;
 import java.io.File;
-import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -329,7 +328,7 @@ public class SparkSegmentGenerationJobRunnerTest {
     File outputSegmentFile = new File(testDir, "output/myTable_OFFLINE_0.tar.gz");
 
     try {
-      Assert.expectThrows(IOException.class, () -> new SparkSegmentGenerationJobRunner(jobSpec).run());
+      Assert.expectThrows(LinkageError.class, () -> new SparkSegmentGenerationJobRunner(jobSpec).run());
     } finally {
       PinotFSFactory.register("file", LocalPinotFS.class.getName(), new PinotConfiguration());
     }
@@ -432,13 +431,12 @@ public class SparkSegmentGenerationJobRunnerTest {
     Assert.assertFalse(stagingDir.exists());
   }
 
-  /// Fails every move, like a deep store that breaks during the final move from staging. The executors only copy
-  /// files into staging, so only that final move is affected.
+  /// Fails every move with an [Error], like a deep store client that hits a class loading problem during the final
+  /// move from staging. The executors only copy files into staging, so only that final move is affected.
   public static class FailingMoveLocalPinotFS extends LocalPinotFS {
     @Override
-    public boolean doMove(URI srcUri, URI dstUri)
-        throws IOException {
-      throw new IOException("Injected failure moving " + srcUri);
+    public boolean doMove(URI srcUri, URI dstUri) {
+      throw new LinkageError("Injected failure moving " + srcUri);
     }
   }
 }

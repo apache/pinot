@@ -19,6 +19,7 @@
 package org.apache.pinot.plugin.ingestion.batch.common;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Throwables;
 import java.io.File;
 import java.io.IOException;
 import java.io.Serializable;
@@ -154,13 +155,16 @@ public class SegmentGenerationJobUtils implements Serializable {
   /// [#getStagingCopyParallelism] enforces. Moves to S3 stay serial for now, see [#resolveEffectiveParallelism].
   ///
   /// With an effective parallelism of 1, entries are moved one at a time on the calling thread and the first failure
-  /// is thrown right away, so the remaining entries are not moved. With more workers, each worker takes the next entry
-  /// in path order until none is left. After the first failure no new move starts, the moves already running finish,
-  /// and the failure of the first failed entry in path order is thrown as an [IOException] with the other failures
-  /// attached as suppressed exceptions. A move that has started is never interrupted, because with `overwrite` it may
-  /// already have deleted the old destination. If the calling thread is interrupted, no new move starts either: this
-  /// method waits for the running moves, restores the interrupt status and throws an [IOException] caused by the
-  /// [InterruptedException]. A caller that is already interrupted gets that exception before any worker starts.
+  /// is thrown right away, so the remaining entries are not moved. The interrupt status is not checked in that case.
+  ///
+  /// With more workers, each worker takes the next entry in path order until none is left. After the first failure
+  /// the workers stop taking entries, the moves already running finish, and the failure of the first failed entry in
+  /// path order is thrown with the other failures attached as suppressed exceptions. It is wrapped in an
+  /// [IOException] unless it already is one or is an [Error]. A move that has started is never interrupted, because
+  /// with `overwrite` it may already have deleted the old destination. If the calling thread is interrupted, the
+  /// workers stop taking entries too: this method waits for the running moves, restores the interrupt status and
+  /// throws an [IOException] caused by the [InterruptedException]. A caller that is already interrupted gets that
+  /// exception before any worker starts.
   ///
   /// Entries that were not moved stay in `sourceDir`, which then holds the only copy of every failed replacement, and
   /// this method never returns while a worker is still inside [PinotFS#move].
@@ -203,16 +207,18 @@ public class SegmentGenerationJobUtils implements Serializable {
     AtomicBoolean stop = new AtomicBoolean();
     ConcurrentSkipListMap<Integer, Throwable> failures = new ConcurrentSkipListMap<>();
     Runnable worker = () -> {
-      while (!stop.get()) {
+      while (true) {
         int index = nextIndex.getAndIncrement();
-        if (index >= moveUnits.size()) {
+        // Checked after taking an entry, right before its move starts, so the window in which a failure or an
+        // interrupt elsewhere can still be missed is as small as possible.
+        if (index >= moveUnits.size() || stop.get()) {
           return;
         }
         try {
           move(fs, moveUnits.get(index), overwrite);
         } catch (Throwable t) {
-          failures.put(index, t);
           stop.set(true);
+          failures.put(index, t);
         }
       }
     };
@@ -222,34 +228,40 @@ public class SegmentGenerationJobUtils implements Serializable {
       t.setDaemon(true);
       return t;
     });
-    InterruptedException interruption;
+    Throwable submitFailure = null;
     try {
       for (int i = 0; i < parallelism; i++) {
         executor.execute(worker);
       }
     } catch (RuntimeException | Error e) {
+      // For example no native thread could be created. The workers that did start still have to finish.
       stop.set(true);
-      throw e;
-    } finally {
-      // An orderly shutdown: no worker is interrupted, so a move that started always finishes.
-      executor.shutdown();
-      interruption = awaitWorkers(executor, stop);
+      submitFailure = e;
     }
+    // An orderly shutdown: no worker is interrupted, so a move that started always finishes.
+    executor.shutdown();
+    InterruptedException interruption = awaitWorkers(executor, stop);
 
-    if (interruption != null) {
-      IOException failure =
-          new IOException("Interrupted while moving files from " + sourceDir + " to " + destDir, interruption);
-      failures.values().forEach(failure::addSuppressed);
-      throw failure;
+    if (submitFailure == null && interruption == null && failures.isEmpty()) {
+      return;
     }
-    if (!failures.isEmpty()) {
-      Iterator<Throwable> iterator = failures.values().iterator();
-      Throwable firstFailure = iterator.next();
-      IOException failure = firstFailure instanceof IOException ? (IOException) firstFailure
+    Iterator<Throwable> moveFailures = failures.values().iterator();
+    Throwable failure;
+    if (submitFailure != null) {
+      failure = submitFailure;
+      if (interruption != null) {
+        failure.addSuppressed(interruption);
+      }
+    } else if (interruption != null) {
+      failure = new IOException("Interrupted while moving files from " + sourceDir + " to " + destDir, interruption);
+    } else {
+      Throwable firstFailure = moveFailures.next();
+      failure = firstFailure instanceof IOException || firstFailure instanceof Error ? firstFailure
           : new IOException("Failed to move files from " + sourceDir + " to " + destDir, firstFailure);
-      iterator.forEachRemaining(failure::addSuppressed);
-      throw failure;
     }
+    moveFailures.forEachRemaining(failure::addSuppressed);
+    Throwables.throwIfUnchecked(failure);
+    throw (IOException) failure;
   }
 
   /// Waits until every worker has returned. An interrupt sets `stop`, so no new move starts, but the wait goes on

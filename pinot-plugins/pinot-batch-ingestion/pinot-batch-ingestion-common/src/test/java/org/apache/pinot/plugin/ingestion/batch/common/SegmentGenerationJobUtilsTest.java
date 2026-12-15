@@ -553,6 +553,14 @@ public class SegmentGenerationJobUtilsTest {
     try {
       assertTrue(movesStarted.await(5, TimeUnit.SECONDS), "Expected two in-flight overwrites");
       driver.interrupt();
+      // Wait until the driver has taken the interrupt and gone back to waiting, so that it has stopped the workers
+      // from taking more entries before they are released.
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+      while ((driver.isInterrupted() || driver.getState() != Thread.State.TIMED_WAITING)
+          && System.nanoTime() < deadline) {
+        Thread.sleep(10);
+      }
+      assertFalse(driver.isInterrupted(), "The driver should have handled the interrupt");
       // The runners clean up staging as soon as moveFiles returns, so it has to wait for the running moves.
       assertFalse(driverReturned.await(1, TimeUnit.SECONDS), "moveFiles must wait for in-flight overwrites");
     } finally {
