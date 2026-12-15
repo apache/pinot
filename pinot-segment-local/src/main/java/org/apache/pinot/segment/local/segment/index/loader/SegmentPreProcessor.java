@@ -34,6 +34,7 @@ import org.apache.pinot.segment.local.segment.index.loader.columnminmaxvalue.Col
 import org.apache.pinot.segment.local.segment.index.loader.columnminmaxvalue.ColumnMinMaxValueGeneratorMode;
 import org.apache.pinot.segment.local.segment.index.loader.defaultcolumn.DefaultColumnHandler;
 import org.apache.pinot.segment.local.segment.index.loader.defaultcolumn.DefaultColumnHandlerFactory;
+import org.apache.pinot.segment.local.segment.index.loader.defaultcolumn.DefaultColumnPublishMarker;
 import org.apache.pinot.segment.local.segment.index.loader.invertedindex.LegacyRawValueInvertedIndexCleanup;
 import org.apache.pinot.segment.local.segment.index.loader.invertedindex.MultiColumnTextIndexHandler;
 import org.apache.pinot.segment.local.segment.index.loader.invertedindex.TextIndexHandler;
@@ -144,6 +145,7 @@ public class SegmentPreProcessor implements AutoCloseable {
 
     // Segment processing has to be done with a local directory.
     File indexDir = new File(_segmentDirectory.getIndexDir());
+    DefaultColumnPublishMarker.checkNotPresent(indexDir, segmentName);
 
     // This fixes the issue of temporary files not getting deleted after creating new inverted indexes.
     removeInvertedIndexTempFiles(indexDir);
@@ -229,6 +231,11 @@ public class SegmentPreProcessor implements AutoCloseable {
 
       segmentWriter.save();
     }
+    // The default column handler marks the directory before it replaces columns in place. The replacement is complete
+    // now that the writer has closed, which for V3 also drops the replaced entries from columns.psf and index_map.
+    // Star-trees and the multi-column text index over the replaced columns were invalidated on disk before the
+    // replacement, so a crash from here on only leaves them to be rebuilt by the next load.
+    DefaultColumnPublishMarker.clear(indexDir);
 
     // Startree creation will load the segment again, so we need to close and re-open the segment writer to make sure
     // that the other required indices (e.g. forward index) are up-to-date.
@@ -313,6 +320,7 @@ public class SegmentPreProcessor implements AutoCloseable {
       return false;
     }
     String segmentName = segmentMetadata.getName();
+    DefaultColumnPublishMarker.checkNotPresent(segmentMetadata.getIndexDir(), segmentName);
     try (SegmentDirectory.Reader segmentReader = _segmentDirectory.createReader()) {
       // Check if there is need to update default columns according to the schema.
       DefaultColumnHandler defaultColumnHandler =

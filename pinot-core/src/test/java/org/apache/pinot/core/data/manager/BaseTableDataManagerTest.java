@@ -64,6 +64,7 @@ import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentImp
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
+import org.apache.pinot.segment.local.segment.index.loader.defaultcolumn.DefaultColumnPublishMarker;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.segment.readers.PinotSegmentRecordReader;
 import org.apache.pinot.segment.local.upsert.PartitionUpsertMetadataManager;
@@ -1480,6 +1481,49 @@ public class BaseTableDataManagerTest {
       // raw segment from deep store, but it would fail with bad download uri.
       assertEquals(e.getMessage(), "Operation failed after 3 attempts");
     }
+  }
+
+  /// A local copy left by an unfinished default column update is not reused, even though its CRC matches, so the
+  /// segment is downloaded again.
+  @Test
+  public void testAddSegmentDownloadsWhenLocalCopyHasUnfinishedDefaultColumnUpdate()
+      throws Exception {
+    File indexDir = createSegment(SegmentVersion.v3, 5);
+    SegmentZKMetadata zkMetadata = makeRawSegment(indexDir,
+        new File(TEMP_DIR, SEGMENT_NAME + TarCompressionUtils.TAR_COMPRESSED_FILE_EXTENSION), false);
+    assertEquals(getCRC(indexDir), zkMetadata.getCrc());
+    File marker = DefaultColumnPublishMarker.getFile(indexDir);
+    FileUtils.touch(marker);
+
+    BaseTableDataManager tableDataManager = createTableManager();
+    assertFalse(tableDataManager.tryLoadExistingSegment(zkMetadata, new IndexLoadingConfig()));
+    assertNull(tableDataManager.getSegmentDataManager(SEGMENT_NAME));
+    assertTrue(marker.exists());
+
+    tableDataManager.addNewOnlineSegment(zkMetadata, new IndexLoadingConfig());
+    assertNotNull(tableDataManager.getSegmentDataManager(SEGMENT_NAME));
+    assertFalse(marker.exists());
+    assertEquals(new SegmentMetadataImpl(indexDir).getTotalDocs(), 5);
+  }
+
+  /// A reload does not reuse a local copy left by an unfinished default column update either.
+  @Test
+  public void testReloadDownloadsWhenLocalCopyHasUnfinishedDefaultColumnUpdate()
+      throws Exception {
+    File indexDir = createSegment(SegmentVersion.v3, 5);
+    SegmentZKMetadata zkMetadata = makeRawSegment(indexDir,
+        new File(TEMP_DIR, SEGMENT_NAME + TarCompressionUtils.TAR_COMPRESSED_FILE_EXTENSION), false);
+    BaseTableDataManager tableDataManager = spy(createTableManager());
+    seedZKMetadata(tableDataManager, SEGMENT_NAME, zkMetadata);
+    doAnswer(invocation -> new IndexLoadingConfig()).when(tableDataManager).fetchIndexLoadingConfig();
+    tableDataManager.addNewOnlineSegment(zkMetadata, new IndexLoadingConfig());
+    File marker = DefaultColumnPublishMarker.getFile(indexDir);
+    FileUtils.touch(marker);
+
+    tableDataManager.reloadSegment(SEGMENT_NAME, false, null);
+    verify(tableDataManager).downloadSegment(zkMetadata);
+    assertFalse(marker.exists());
+    assertEquals(new SegmentMetadataImpl(indexDir).getTotalDocs(), 5);
   }
 
   @Test

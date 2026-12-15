@@ -80,6 +80,7 @@ import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoa
 import org.apache.pinot.segment.local.segment.index.dictionary.DictionaryIndexType;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.index.loader.LoaderUtils;
+import org.apache.pinot.segment.local.segment.index.loader.defaultcolumn.DefaultColumnPublishMarker;
 import org.apache.pinot.segment.local.segment.index.loader.invertedindex.MultiColumnTextIndexHandler;
 import org.apache.pinot.segment.local.startree.StarTreeBuilderUtils;
 import org.apache.pinot.segment.local.startree.v2.builder.StarTreeV2BuilderConfig;
@@ -1394,13 +1395,17 @@ public abstract class BaseTableDataManager implements TableDataManager {
            - The "DONE" status confirms that the COMMIT_END_METADATA call succeeded
              and the segment is available in deep storage or with a peer before discarding
              the local copy.
+        3. A local copy left by an unfinished default column update (see DefaultColumnPublishMarker), which cannot be
+           reused even when its CRC matches.
 
         Otherwise:
         - Copy the backup directory back to the original index directory.
         - Continue loading the segment from the index directory.
         */
         boolean crcMatch = hasSameCRC(zkMetadata, localMetadata);
-        boolean shouldDownload = forceDownload || shouldDownloadForCrcMismatch(zkMetadata, localMetadata);
+        boolean unfinishedDefaultColumnUpdate = DefaultColumnPublishMarker.exists(indexDir);
+        boolean shouldDownload = forceDownload || shouldDownloadForCrcMismatch(zkMetadata, localMetadata)
+            || unfinishedDefaultColumnUpdate;
         // For an upsert table with metadata TTL and snapshots enabled, a reload must not blindly re-scan
         // the segment and re-add every primary key, as that would resurrect keys already expired (metadataTTL)
         // or deleted (deletedKeysTTL). Instead we rebuild the upsert metadata from the persisted validDocIds snapshot
@@ -1435,6 +1440,9 @@ public abstract class BaseTableDataManager implements TableDataManager {
               V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME) : null;
           if (forceDownload) {
             _logger.info("Force downloading segment: {}", segmentName);
+          } else if (unfinishedDefaultColumnUpdate) {
+            _logger.info("Downloading segment: {} because its local copy has an unfinished default column update",
+                segmentName);
           } else {
             _logger.info("Downloading segment: {} because its CRC has changed from: {} to: {}", segmentName,
                 localMetadata.getCrc(), zkMetadata.getCrc());

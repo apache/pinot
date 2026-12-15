@@ -360,14 +360,14 @@ public abstract class BaseDefaultColumnHandler implements DefaultColumnHandler {
           changingColumns.add(column);
         }
       });
+      // From here on the directory is changed in place, and the new metadata is only saved once every column is
+      // published. Mark the directory first: until the caller clears the marker, a crash or failure leaves a directory
+      // that the next load rejects, so the server downloads a fresh copy instead of serving a mix of old and new
+      // columns. On reload, BaseTableDataManager restores the backup it took before preprocessing instead.
+      DefaultColumnPublishMarker.write(_indexDir, changingColumns);
       beforePublish.invalidate(changingColumns);
       // Re-read metadata so this save retains the shared-index invalidation already recorded on disk.
       _segmentProperties = SegmentMetadataUtils.getPropertiesConfiguration(_segmentMetadata);
-      // A failure from here on leaves the directory partly published. On reload, BaseTableDataManager restores the
-      // backup it took before preprocessing. On a first load (restart or download) there is no backup: the load fails
-      // and the directory is not served. If a partly published directory is reused (crash or retry), the star-tree is
-      // already removed and the multi-column text index is already marked on disk by beforePublish, so both are
-      // rebuilt from the new values.
       for (Map.Entry<String, DefaultColumnAction> entry : actionMap.entrySet()) {
         String column = entry.getKey();
         if (!entry.getValue().isAddAction()) {

@@ -26,6 +26,7 @@ import org.apache.commons.configuration2.PropertiesConfiguration;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
+import org.apache.pinot.segment.local.segment.index.loader.defaultcolumn.DefaultColumnPublishMarker;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.segment.store.SegmentLocalFSDirectory;
 import org.apache.pinot.segment.spi.ColumnMetadata;
@@ -219,8 +220,8 @@ public class DerivedColumnStarTreeReloadTest {
 
   /// On a first load (restart or download) there is no reload backup. A failure while publishing the replacement column
   /// fails the load so the directory is not served, and still leaves no star-tree over the old values because the tree
-  /// is removed on disk before any column is replaced. If the partly published directory is reused on a retry, the
-  /// replacement completes and the star-tree is rebuilt from the new values.
+  /// is removed on disk before any column is replaced. The partly published directory is marked, so a retry refuses it
+  /// and the server downloads a fresh copy instead.
   @Test
   public void testFirstLoadFailureAfterInvalidationLeavesNoStaleIndex()
       throws Exception {
@@ -258,9 +259,9 @@ public class DerivedColumnStarTreeReloadTest {
     assertNotNull(stagingDirs);
     assertEquals(stagingDirs.length, 0);
 
-    // Reusing the partly published directory on a retry finishes the replacement and rebuilds the star-tree.
-    preprocess(indexDir, tableConfig(UPDATED_TRANSFORM, true), schema);
-    assertEquals(readStarTreeGrandTotal(indexDir), 66L);
+    // The partly published directory is not reused on a retry.
+    assertTrue(DefaultColumnPublishMarker.exists(indexDir));
+    expectThrows(IllegalStateException.class, () -> preprocess(indexDir, tableConfig(UPDATED_TRANSFORM, true), schema));
   }
 
   private static File buildBaseSegment(String dirName)

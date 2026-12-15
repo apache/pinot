@@ -32,6 +32,9 @@ public interface DefaultColumnHandler {
       throws Exception;
 
   /// Runs the invalidation hook before publishing replacements for existing transform-derived columns.
+  ///
+  /// Before it replaces existing columns in place, the handler writes a [DefaultColumnPublishMarker]. The caller clears
+  /// it once the segment writer has closed, which is when the replacement is complete on disk.
   default void updateDefaultColumns(BeforePublish beforePublish)
       throws Exception {
     beforePublish.invalidate(getColumnsWithPendingTransformValueChanges());
