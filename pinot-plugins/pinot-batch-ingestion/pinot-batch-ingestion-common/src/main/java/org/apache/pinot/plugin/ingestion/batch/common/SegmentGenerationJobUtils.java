@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.plugin.ingestion.batch.common;
 
+import com.google.common.annotations.VisibleForTesting;
 import java.io.File;
 import java.io.IOException;
 import java.io.Serializable;
@@ -150,7 +151,7 @@ public class SegmentGenerationJobUtils implements Serializable {
   ///
   /// `parallelism` is clamped to at most [#MAX_STAGING_COPY_PARALLELISM] and to the number of entries to
   /// move, so direct callers of this overload cannot exceed the cap that
-  /// [#getStagingCopyParallelism] enforces.
+  /// [#getStagingCopyParallelism] enforces. Moves to S3 stay serial for now, see [#resolveEffectiveParallelism].
   ///
   /// With an effective parallelism of 1, entries are moved one at a time on the calling thread and the first failure
   /// is thrown right away, so the remaining entries are not moved. With more workers, each worker takes the next entry
@@ -178,8 +179,7 @@ public class SegmentGenerationJobUtils implements Serializable {
     if (moveUnits.isEmpty()) {
       return;
     }
-    int effectiveParallelism =
-        Math.max(1, Math.min(Math.min(parallelism, MAX_STAGING_COPY_PARALLELISM), moveUnits.size()));
+    int effectiveParallelism = resolveEffectiveParallelism(destDir, parallelism, moveUnits.size());
     LOGGER.info("Moving {} entries from [{}] to [{}] with parallelism {}", moveUnits.size(), sourceDir, destDir,
         effectiveParallelism);
     if (effectiveParallelism == 1) {
@@ -275,6 +275,24 @@ public class SegmentGenerationJobUtils implements Serializable {
       Thread.currentThread().interrupt();
     }
     return interruption;
+  }
+
+  /// Returns how many workers move `numMoveUnits` entries to `destDir` when `requested` were asked for: at least 1,
+  /// and at most [#MAX_STAGING_COPY_PARALLELISM] and `numMoveUnits`.
+  ///
+  /// Moves to an `s3` or `s3a` destination always get 1 worker for now. `S3PinotFS` shares one client between
+  /// threads, and a 401/403 makes the failing thread replace and close that client while other threads may still
+  /// have requests in flight on it. Remove this once `S3PinotFS` retires a client only after its requests finish.
+  @VisibleForTesting
+  static int resolveEffectiveParallelism(URI destDir, int requested, int numMoveUnits) {
+    int parallelism = Math.max(1, Math.min(Math.min(requested, MAX_STAGING_COPY_PARALLELISM), numMoveUnits));
+    String scheme = destDir.getScheme();
+    if (parallelism > 1 && ("s3".equalsIgnoreCase(scheme) || "s3a".equalsIgnoreCase(scheme))) {
+      LOGGER.warn("Moving files to [{}] with parallelism 1 instead of {}: parallel moves are disabled for S3 until "
+          + "S3PinotFS can refresh its client while other requests are in flight", destDir, parallelism);
+      return 1;
+    }
+    return parallelism;
   }
 
   /// Resolve staging-copy parallelism from job `executionFrameworkSpec.extraConfigs`.

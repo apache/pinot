@@ -116,6 +116,22 @@ public class SegmentGenerationJobUtilsTest {
   }
 
   @Test
+  public void testResolveEffectiveParallelism() {
+    // Parallel moves stay off for S3 until S3PinotFS can refresh its client safely.
+    for (String destDir : List.of("s3://bucket/output", "s3a://bucket/output", "S3://bucket/output")) {
+      assertEquals(SegmentGenerationJobUtils.resolveEffectiveParallelism(URI.create(destDir), 8, 100), 1, destDir);
+    }
+    for (String destDir : List.of("file:/tmp/output", "hdfs://namenode/output", "gs://bucket/output")) {
+      URI destDirUri = URI.create(destDir);
+      assertEquals(SegmentGenerationJobUtils.resolveEffectiveParallelism(destDirUri, 8, 100), 8, destDir);
+      assertEquals(SegmentGenerationJobUtils.resolveEffectiveParallelism(destDirUri, 8, 3), 3, destDir);
+      assertEquals(SegmentGenerationJobUtils.resolveEffectiveParallelism(destDirUri, 1000, 100),
+          SegmentGenerationJobUtils.MAX_STAGING_COPY_PARALLELISM, destDir);
+      assertEquals(SegmentGenerationJobUtils.resolveEffectiveParallelism(destDirUri, 0, 100), 1, destDir);
+    }
+  }
+
+  @Test
   public void testMoveFilesParallelismOnePreservesRelativeLayout()
       throws Exception {
     runMoveAndAssertLayout(1);
