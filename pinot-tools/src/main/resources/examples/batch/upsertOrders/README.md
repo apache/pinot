@@ -31,13 +31,13 @@ each order. The table uses:
   apache/pinot#20391.
 - `metadataTTL` of 7 days. With apache/pinot#20391, an order whose latest `updatedAt` is more than 7 days older than
   the largest `updatedAt` seen is removed from the in-memory key map. Its rows stay visible, and a later row for that
-  order does not replace them, so the order then shows 2 rows. The data covers only 3 days, so no order expires, and
+  order does not replace them, so the order then shows 2 rows. The data covers only 5 days, so no order expires, and
   the result does not depend on the order in which the segments load.
 
 An OFFLINE upsert table needs all segments of a partition on the same server, so the table uses replica-group
 instance assignment, `segmentAssignmentConfigMap` and `strictReplicaGroup` routing.
 
-The data covers 3 days, one segment per day:
+The data covers 5 days, one segment per day:
 
 | Order | What it shows | Latest row |
 |---|---|---|
@@ -49,6 +49,12 @@ The data covers 3 days, one segment per day:
 | `o6` | Updated on day 2 and day 3 | `SHIPPED` |
 | `o7`, `o8` | Never updated | `PLACED` |
 | `o9` | Added on day 3 | `PLACED` |
+| `o10` | Deleted on day 3, then added again on day 5 | `PLACED` |
+| `o11` | Updated, then deleted later in the same segment | hidden |
+| `o12` | Shipped on day 4; a delete with an older `updatedAt` arrives on day 5 and loses | `SHIPPED` |
+| `o13` | Deleted on day 4; an update with an older `updatedAt` arrives on day 5 and loses | hidden |
+| `o14` | Added on day 4, updated on day 5 | `PACKED` |
+| `o15` | Updated on 3 days, then deleted on day 5 | hidden |
 
 To compare the latest rows with all rows:
 

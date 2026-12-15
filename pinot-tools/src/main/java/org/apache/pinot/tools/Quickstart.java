@@ -268,7 +268,7 @@ public class Quickstart extends QuickStartBase {
     }
     printStatus(Color.YELLOW, "***** OFFLINE upsert *****");
     runAndPrintQuery(runner, "Latest row of each order; deleted orders are hidden",
-        "select orderId, status, updatedAt from upsertOrders order by orderId limit 10");
+        "select orderId, status, updatedAt from upsertOrders order by orderId limit 20");
     runAndPrintQuery(runner, "All rows of all orders, including the replaced and deleted ones",
         "SET skipUpsert=true; select count(*) from upsertOrders");
   }
