@@ -27,6 +27,7 @@ import java.math.BigDecimal;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -94,6 +95,7 @@ import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.function.FunctionEvaluator;
+import org.apache.pinot.spi.utils.MapUtils;
 import org.apache.pinot.spi.utils.PinotDataType;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -611,18 +613,29 @@ public abstract class BaseDefaultColumnHandler implements DefaultColumnHandler {
   /// Helper method to create the V1 indices for a MAP column with default values. A MAP column is stored without a
   /// dictionary, so it cannot take the dictionary-based path of [#createDefaultValueColumnV1Indices(String)]; it is
   /// built the way [#createDerivedColumnV1Indices] builds a derived MAP column, with the default map on every document.
+  /// The map is collected and serialized once, however many documents hold it.
   private void createDefaultValueMapColumnV1Indices(String column, FieldSpec fieldSpec)
       throws Exception {
     int totalDocs = _segmentMetadata.getTotalDocs();
-    Object[] values = new Object[totalDocs];
-    Arrays.fill(values, fieldSpec.getDefaultNullValue());
+    //noinspection unchecked
+    Map<String, Object> defaultValue = (Map<String, Object>) fieldSpec.getDefaultNullValue();
+    // The one collected map stands for every document, so the counts are those of the segment
     MapColumnPreIndexStatsCollector statsCollector =
-        new MapColumnPreIndexStatsCollector(column, new StatsCollectorConfig(_tableConfig, _schema, null));
-    for (Object value : values) {
-      statsCollector.collect(value);
-    }
+        new MapColumnPreIndexStatsCollector(column, new StatsCollectorConfig(_tableConfig, _schema, null)) {
+          @Override
+          public int getTotalDocs() {
+            return totalDocs;
+          }
+
+          @Override
+          public int getTotalNumberOfEntries() {
+            return totalDocs;
+          }
+        };
+    statsCollector.collect(defaultValue);
     statsCollector.seal();
-    createDerivedColumnForwardIndexWithoutDictionary(column, fieldSpec, values, statsCollector);
+    createDerivedColumnForwardIndexWithoutDictionary(column, fieldSpec,
+        Collections.nCopies(totalDocs, MapUtils.serializeMap(defaultValue)), statsCollector);
     createAllNullValueVector(column, fieldSpec, totalDocs);
   }
 
@@ -901,7 +914,8 @@ public abstract class BaseDefaultColumnHandler implements DefaultColumnHandler {
         createDerivedColumnForwardIndexWithDictionary(column, fieldSpec, outputValues, statsCollector,
             useVarLengthDictionary);
       } else {
-        createDerivedColumnForwardIndexWithoutDictionary(column, fieldSpec, outputValues, statsCollector);
+        createDerivedColumnForwardIndexWithoutDictionary(column, fieldSpec, Arrays.asList(outputValues),
+            statsCollector);
       }
       // Only once the column exists: a column that failed to be created must not feed the rest of the chain.
       if (expressionValues != null) {
@@ -1244,11 +1258,11 @@ public abstract class BaseDefaultColumnHandler implements DefaultColumnHandler {
 
   /// Helper method to create a forward index for a raw encoded column with derived values.
   private void createDerivedColumnForwardIndexWithoutDictionary(String column, FieldSpec fieldSpec,
-      Object[] outputValues, ColumnStatistics columnStatistics)
+      List<?> outputValues, ColumnStatistics columnStatistics)
       throws Exception {
 
     // Create forward index
-    int numDocs = outputValues.length;
+    int numDocs = outputValues.size();
     boolean isSingleValue = fieldSpec.isSingleValueField();
 
     CompressionStatsMetadata compressionMetadata;

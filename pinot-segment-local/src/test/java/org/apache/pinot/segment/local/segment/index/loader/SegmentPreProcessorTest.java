@@ -33,6 +33,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import javax.annotation.Nullable;
 import org.apache.commons.configuration2.PropertiesConfiguration;
 import org.apache.commons.configuration2.ex.ConfigurationException;
@@ -2373,13 +2374,7 @@ public class SegmentPreProcessorTest implements PinotBuffersAfterClassCheckRule 
     try {
       DataSource dataSource = segment.getDataSource(MAP_COLUMN, mapSchema);
       assertMapValues(dataSource, Map.of());
-      NullValueVectorReader nullValueVector = dataSource.getNullValueVector();
-      if (nullHandlingEnabled) {
-        assertNotNull(nullValueVector);
-        assertEquals(nullValueVector.getNullBitmap().getCardinality(), ID_ONLY_SEGMENT_NUM_DOCS);
-      } else {
-        assertNull(nullValueVector);
-      }
+      assertAllNull(dataSource, nullHandlingEnabled);
     } finally {
       segment.destroy();
     }
@@ -2432,11 +2427,137 @@ public class SegmentPreProcessorTest implements PinotBuffersAfterClassCheckRule 
     }
   }
 
+  /// The default map is collected once for the whole segment. The metadata written for the added column must still be
+  /// the one segment creation writes for a column holding that map on every row, counts included.
+  @Test(dataProvider = "bothV1AndV3")
+  public void testAddedMapColumnMetadataMatchesBuiltColumn(SegmentVersion segmentVersion)
+      throws Exception {
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME).build();
+    Schema mapSchema = createIdAndMapSchema(Map.of("k1", "a", "k2", "bc"));
+
+    // The rows hold no value for the MAP column, so segment creation fills in its default
+    buildSegment(tableConfig, mapSchema, segmentVersion);
+    Map<String, Object> expected = getMapColumnProperties();
+    assertEquals(expected.get(V1Constants.MetadataKeys.Column.getKeyFor(MAP_COLUMN,
+        V1Constants.MetadataKeys.Column.TOTAL_NUMBER_OF_ENTRIES)), String.valueOf(ID_ONLY_SEGMENT_NUM_DOCS));
+
+    buildIdOnlySegment(tableConfig, segmentVersion);
+    addMapColumn(new IndexLoadingConfig(tableConfig, mapSchema));
+    Map<String, Object> actual = getMapColumnProperties();
+    assertEquals(actual.remove(V1Constants.MetadataKeys.Column.getKeyFor(MAP_COLUMN,
+        V1Constants.MetadataKeys.Column.IS_AUTO_GENERATED)), "true");
+    assertEquals(actual, expected);
+  }
+
+  /// The raw properties of [#MAP_COLUMN] in the segment metadata, as written, not as the reader normalizes them.
+  private static Map<String, Object> getMapColumnProperties()
+      throws Exception {
+    PropertiesConfiguration properties =
+        SegmentMetadataUtils.getPropertiesConfiguration(new SegmentMetadataImpl(INDEX_DIR));
+    Map<String, Object> mapColumnProperties = new TreeMap<>();
+    for (Iterator<String> keys = properties.getKeys(); keys.hasNext(); ) {
+      String key = keys.next();
+      if (key.startsWith(V1Constants.MetadataKeys.Column.COLUMN_PROPS_KEY_PREFIX + MAP_COLUMN)) {
+        mapColumnProperties.put(key, properties.getProperty(key));
+      }
+    }
+    return mapColumnProperties;
+  }
+
+  /// A raw forward index of an older format sizes its header by the number of documents, so it must be created with
+  /// the segment's, not with the one document the default map is collected from.
+  @Test(dataProvider = "bothV1AndV3")
+  public void testAddMapColumnWithOlderRawIndexFormat(SegmentVersion segmentVersion)
+      throws Exception {
+    FieldConfig fieldConfig = new FieldConfig.Builder(MAP_COLUMN).withEncodingType(FieldConfig.EncodingType.RAW)
+        .withIndexes(JsonUtils.stringToJsonNode("{\"forward\":{\"rawIndexWriterVersion\":2,\"targetDocsPerChunk\":1}}"))
+        .build();
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME)
+        .setFieldConfigList(List.of(fieldConfig))
+        .build();
+    buildIdOnlySegment(new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME).build(),
+        segmentVersion);
+
+    Map<String, Object> defaultValue = Map.of("k1", "a,b", "k2", "c");
+    Schema mapSchema = createIdAndMapSchema(defaultValue);
+    IndexLoadingConfig indexLoadingConfig = new IndexLoadingConfig(tableConfig, mapSchema);
+    addMapColumn(indexLoadingConfig);
+
+    ImmutableSegment segment = ImmutableSegmentLoader.load(INDEX_DIR, indexLoadingConfig, false);
+    try {
+      assertMapValues(segment.getDataSource(MAP_COLUMN, mapSchema), defaultValue);
+    } finally {
+      segment.destroy();
+    }
+  }
+
+  /// Giving an added MAP column another default rebuilds it: every row holds the new map, and stays null where null
+  /// handling is on.
+  @Test(dataProvider = "versionAndNullHandling")
+  public void testChangeDefaultOfAddedMapColumn(SegmentVersion segmentVersion, boolean nullHandlingEnabled)
+      throws Exception {
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME)
+        .setNullHandlingEnabled(nullHandlingEnabled)
+        .build();
+    buildIdOnlySegment(tableConfig, segmentVersion);
+    addMapColumnAndCheckMetadata(new IndexLoadingConfig(tableConfig, createIdAndMapSchema()));
+
+    Map<String, Object> newDefaultValue = Map.of("k", "v");
+    Schema mapSchema = createIdAndMapSchema(newDefaultValue);
+    IndexLoadingConfig indexLoadingConfig = new IndexLoadingConfig(tableConfig, mapSchema);
+    preprocess(indexLoadingConfig);
+
+    ImmutableSegment segment = ImmutableSegmentLoader.load(INDEX_DIR, indexLoadingConfig, false);
+    try {
+      DataSource dataSource = segment.getDataSource(MAP_COLUMN, mapSchema);
+      assertMapValues(dataSource, newDefaultValue);
+      assertAllNull(dataSource, nullHandlingEnabled);
+    } finally {
+      segment.destroy();
+    }
+  }
+
+  /// Removing an added MAP column from the schema removes it from the segment, with its indexes, and the column can be
+  /// added again.
+  @Test(dataProvider = "versionAndNullHandling")
+  public void testRemoveAddedMapColumn(SegmentVersion segmentVersion, boolean nullHandlingEnabled)
+      throws Exception {
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME)
+        .setNullHandlingEnabled(nullHandlingEnabled)
+        .build();
+    buildIdOnlySegment(tableConfig, segmentVersion);
+    IndexLoadingConfig withMapColumn = new IndexLoadingConfig(tableConfig, createIdAndMapSchema());
+    addMapColumnAndCheckMetadata(withMapColumn);
+
+    IndexLoadingConfig withoutMapColumn = new IndexLoadingConfig(tableConfig, createIdOnlySchema());
+    preprocess(withoutMapColumn);
+    SegmentMetadataImpl segmentMetadata = new SegmentMetadataImpl(INDEX_DIR);
+    assertNull(segmentMetadata.getColumnMetadataFor(MAP_COLUMN));
+    assertEquals(segmentMetadata.getAllColumns(), Set.of("id"));
+    try (SegmentDirectory segmentDirectory = new SegmentLocalFSDirectory(INDEX_DIR, ReadMode.mmap);
+        SegmentDirectory.Reader reader = segmentDirectory.createReader();
+        SegmentPreProcessor processor = new SegmentPreProcessor(segmentDirectory, withoutMapColumn)) {
+      assertFalse(reader.hasIndexFor(MAP_COLUMN, StandardIndexes.forward()));
+      assertFalse(reader.hasIndexFor(MAP_COLUMN, StandardIndexes.nullValueVector()));
+      assertFalse(processor.needProcess());
+    }
+
+    addMapColumnAndCheckMetadata(withMapColumn);
+  }
+
+  private static Schema createIdOnlySchema() {
+    return new Schema.SchemaBuilder().setSchemaName(RAW_TABLE_NAME).addSingleValueDimension("id", DataType.INT).build();
+  }
+
   /// Builds a segment holding only an `id` column, in [#INDEX_DIR].
   private void buildIdOnlySegment(TableConfig tableConfig, SegmentVersion segmentVersion)
       throws Exception {
-    Schema schema =
-        new Schema.SchemaBuilder().setSchemaName(RAW_TABLE_NAME).addSingleValueDimension("id", DataType.INT).build();
+    buildSegment(tableConfig, createIdOnlySchema(), segmentVersion);
+  }
+
+  /// Builds a segment of the given schema in [#INDEX_DIR], from rows that set only the `id` column.
+  private void buildSegment(TableConfig tableConfig, Schema schema, SegmentVersion segmentVersion)
+      throws Exception {
     List<GenericRow> rows = new ArrayList<>(ID_ONLY_SEGMENT_NUM_DOCS);
     for (int i = 0; i < ID_ONLY_SEGMENT_NUM_DOCS; i++) {
       GenericRow row = new GenericRow();
@@ -2459,8 +2580,7 @@ public class SegmentPreProcessorTest implements PinotBuffersAfterClassCheckRule 
   /// A schema with an `id` column and [#MAP_COLUMN], a map of STRING keys to STRING values, with the given default, or
   /// the empty map when it is null.
   private static Schema createIdAndMapSchema(@Nullable Map<String, Object> defaultValue) {
-    Schema schema =
-        new Schema.SchemaBuilder().setSchemaName(RAW_TABLE_NAME).addSingleValueDimension("id", DataType.INT).build();
+    Schema schema = createIdOnlySchema();
     ComplexFieldSpec mapFieldSpec = new ComplexFieldSpec(MAP_COLUMN, DataType.MAP, true,
         Map.of(ComplexFieldSpec.KEY_FIELD, new DimensionFieldSpec(ComplexFieldSpec.KEY_FIELD, DataType.STRING, true),
             ComplexFieldSpec.VALUE_FIELD,
@@ -2472,6 +2592,13 @@ public class SegmentPreProcessorTest implements PinotBuffersAfterClassCheckRule 
 
   /// Preprocesses the segment to add [#MAP_COLUMN].
   private void addMapColumn(IndexLoadingConfig indexLoadingConfig)
+      throws Exception {
+    assertNull(new SegmentMetadataImpl(INDEX_DIR).getColumnMetadataFor(MAP_COLUMN));
+    preprocess(indexLoadingConfig);
+  }
+
+  /// Preprocesses the segment, which must need it.
+  private void preprocess(IndexLoadingConfig indexLoadingConfig)
       throws Exception {
     try (SegmentDirectory segmentDirectory = new SegmentLocalFSDirectory(INDEX_DIR, ReadMode.mmap);
         SegmentPreProcessor processor = new SegmentPreProcessor(segmentDirectory, indexLoadingConfig)) {
@@ -2493,6 +2620,17 @@ public class SegmentPreProcessorTest implements PinotBuffersAfterClassCheckRule 
     try (SegmentDirectory segmentDirectory = new SegmentLocalFSDirectory(INDEX_DIR, ReadMode.mmap);
         SegmentPreProcessor processor = new SegmentPreProcessor(segmentDirectory, indexLoadingConfig)) {
       assertFalse(processor.needProcess());
+    }
+  }
+
+  /// Checks that every row is null when null handling is on, and that the column has no null value vector otherwise.
+  private static void assertAllNull(DataSource dataSource, boolean nullHandlingEnabled) {
+    NullValueVectorReader nullValueVector = dataSource.getNullValueVector();
+    if (nullHandlingEnabled) {
+      assertNotNull(nullValueVector);
+      assertEquals(nullValueVector.getNullBitmap().getCardinality(), ID_ONLY_SEGMENT_NUM_DOCS);
+    } else {
+      assertNull(nullValueVector);
     }
   }
 

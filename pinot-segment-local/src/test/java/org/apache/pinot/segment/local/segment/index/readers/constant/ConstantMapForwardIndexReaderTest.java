@@ -19,6 +19,8 @@
 package org.apache.pinot.segment.local.segment.index.readers.constant;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.utils.JsonUtils;
@@ -29,6 +31,7 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
+import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 
 
@@ -59,5 +62,27 @@ public class ConstantMapForwardIndexReaderTest {
       assertEquals(reader.getMapEntryValueAsString(docId, null, "b"), "2");
       assertNull(reader.getMapEntryValue(docId, null, "absent"));
     }
+  }
+
+  /// The reader hands the same map to every document, and is given the schema's own default value. A caller must not
+  /// be able to change what the next document reads, and neither side may see a change made on the other.
+  @Test
+  public void testMapIsAnUnmodifiableCopy() {
+    Map<String, Object> value = new HashMap<>(Map.of("a", "1", "nested", new HashMap<>(Map.of("b", List.of(2)))));
+    Map<String, Object> expected = Map.of("a", "1", "nested", Map.of("b", List.of(2)));
+    ConstantMapForwardIndexReader reader = new ConstantMapForwardIndexReader(value);
+
+    Map<String, Object> map = reader.getMap(0, null);
+    assertThrows(UnsupportedOperationException.class, () -> map.put("c", "3"));
+    assertThrows(UnsupportedOperationException.class, () -> map.remove("a"));
+    assertThrows(UnsupportedOperationException.class, map::clear);
+    assertEquals(reader.getMap(1, null), expected);
+    assertEquals(value, expected);
+
+    //noinspection unchecked
+    ((Map<String, Object>) value.get("nested")).put("b", "changed");
+    value.put("a", "changed");
+    assertEquals(reader.getMap(1, null), expected);
+    assertEquals(MapUtils.deserializeMap(reader.getBytes(1, null)), expected);
   }
 }

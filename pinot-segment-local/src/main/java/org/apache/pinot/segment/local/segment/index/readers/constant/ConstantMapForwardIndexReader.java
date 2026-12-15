@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.segment.local.segment.index.readers.constant;
 
+import java.util.Collections;
 import java.util.Map;
 import org.apache.pinot.segment.spi.index.reader.ForwardIndexReader;
 import org.apache.pinot.segment.spi.index.reader.ForwardIndexReaderContext;
@@ -31,16 +32,17 @@ import org.apache.pinot.spi.utils.MapUtils;
 /// Like a stored raw MAP forward index, it serves the map as is, as its serialized frame
 /// ([MapUtils#serializeMap(Map)]), which is what selecting the column reads, and as JSON. Each form is built once.
 ///
-/// Thread-safe: its state is fixed at construction. It returns the same map and frame for every document, so callers
-/// must not modify them.
+/// Thread-safe: its state is fixed at construction. It returns the same map and frame for every document. The map is an
+/// unmodifiable copy that shares nothing with the given one, which for a default column is the schema's own default
+/// value. Callers must not modify the frame, or a map or list nested in the map.
 public final class ConstantMapForwardIndexReader implements ForwardIndexReader<ForwardIndexReaderContext> {
   private final Map<String, Object> _value;
   private final byte[] _serializedValue;
   private final String _jsonValue;
 
   public ConstantMapForwardIndexReader(Map<String, Object> value) {
-    _value = value;
     _serializedValue = MapUtils.serializeMap(value);
+    _value = Collections.unmodifiableMap(MapUtils.deserializeMap(_serializedValue));
     _jsonValue = MapUtils.frameToJsonString(_serializedValue);
   }
 
