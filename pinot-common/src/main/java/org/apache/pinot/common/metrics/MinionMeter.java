@@ -46,7 +46,7 @@ public enum MinionMeter implements AbstractMetrics.Meter {
   // Single-segment conversion task skipped because the segment CRC in ZK changed after the task was generated
   SEGMENT_CRC_CHANGED_TASK_SKIPPED("segments", false),
   // Upsert compaction: CRC checks and skips before the compacted segment is built
-  UPSERT_COMPACTION_DEEPSTORE_CRC_MISMATCH("segments", false),
+  UPSERT_COMPACTION_DOWNLOADED_SEGMENT_CRC_MISMATCH("segments", false),
   UPSERT_COMPACTION_VALID_DOC_IDS_FETCH_FAILURES("segments", false),
   UPSERT_COMPACTION_EMPTY_VALID_DOC_IDS_SKIPPED("segments", false);
 

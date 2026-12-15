@@ -546,7 +546,7 @@ public class MinionTaskUtils {
   /// data CRC (a checksum over only the forward index and dictionary, so index/metadata-only changes don't affect
   /// it) when both copies report one (`>= 0`). A negative segment or data CRC means "not reported", so two copies
   /// that both lack a segment CRC do not match. Mirrors the data CRC fallback of `BaseTableDataManager.hasSameCRC`
-  /// and is used by the generator's pre-scheduling check and by the executor's per-server and deepstore checks.
+  /// and is used by the generator's pre-scheduling check and by the executor's per-server and downloaded copy checks.
   public static boolean crcMatches(long segmentCrc, long dataCrc, long otherSegmentCrc, long otherDataCrc) {
     if (segmentCrc >= 0 && segmentCrc == otherSegmentCrc) {
       return true;

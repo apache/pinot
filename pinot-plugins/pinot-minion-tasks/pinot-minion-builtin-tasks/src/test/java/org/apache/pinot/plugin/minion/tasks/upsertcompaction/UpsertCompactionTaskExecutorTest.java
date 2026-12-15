@@ -30,6 +30,7 @@ import org.apache.commons.configuration2.PropertiesConfiguration;
 import org.apache.commons.io.FileUtils;
 import org.apache.helix.AccessOption;
 import org.apache.helix.HelixAdmin;
+import org.apache.helix.HelixException;
 import org.apache.helix.HelixManager;
 import org.apache.helix.model.ExternalView;
 import org.apache.helix.model.InstanceConfig;
@@ -101,6 +102,7 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotEquals;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertThrows;
@@ -116,6 +118,10 @@ public class UpsertCompactionTaskExecutorTest {
   private static final String TASK_TYPE = UpsertCompactionTask.TASK_TYPE;
   private static final long EXPECTED_CRC = 1000L;
   private static final long DATA_CRC = 5000L;
+  private static final String PK_COLUMN = "pk";
+  private static final String METRIC_COLUMN = "m";
+  private static final String SEGMENT_ZK_METADATA_PATH =
+      ZKMetadataProvider.constructPropertyStorePathForSegment(REALTIME_TABLE_NAME, SEGMENT_NAME);
 
   private MinionMetrics _minionMetrics;
   private MinionMetrics _previousMinionMetrics;
@@ -302,9 +308,10 @@ public class UpsertCompactionTaskExecutorTest {
   }
 
   @Test
-  public void testValidateDeepStoreCrcMatch() {
+  public void testValidateDownloadedSegmentCrcMatch() {
     TestableExecutor executor = newExecutor();
-    executor.validateDeepStoreCrc(REALTIME_TABLE_NAME, SEGMENT_NAME, EXPECTED_CRC, EXPECTED_CRC, DATA_CRC, false);
+    executor.validateDownloadedSegmentCrc(REALTIME_TABLE_NAME, SEGMENT_NAME, EXPECTED_CRC, EXPECTED_CRC, DATA_CRC,
+        false, true);
     // Equal segment CRCs need no ZK read.
     assertEquals(executor._zkDataCrcReads, 0);
     verifyNoInteractions(_minionMetrics);
@@ -317,49 +324,72 @@ public class UpsertCompactionTaskExecutorTest {
   }
 
   @Test(dataProvider = "mismatchedDataCrcs")
-  public void testValidateDeepStoreCrcMismatchThrowsAndMeters(long zkDataCrc, long deepstoreDataCrc) {
+  public void testValidateDownloadedSegmentCrcMismatchThrowsAndMeters(long zkDataCrc, long downloadedDataCrc) {
     TestableExecutor executor = newExecutor();
     executor._zkDataCrc = zkDataCrc;
     IllegalStateException e = expectThrows(IllegalStateException.class,
-        () -> executor.validateDeepStoreCrc(REALTIME_TABLE_NAME, SEGMENT_NAME, EXPECTED_CRC, 9999L, deepstoreDataCrc,
-            false));
+        () -> executor.validateDownloadedSegmentCrc(REALTIME_TABLE_NAME, SEGMENT_NAME, EXPECTED_CRC, 9999L,
+            downloadedDataCrc, false, true));
     assertTrue(e.getMessage().contains("Crc mismatched"), e.getMessage());
     verify(_minionMetrics).addMeteredTableValue(REALTIME_TABLE_NAME,
-        MinionMeter.UPSERT_COMPACTION_DEEPSTORE_CRC_MISMATCH, 1L);
+        MinionMeter.UPSERT_COMPACTION_DOWNLOADED_SEGMENT_CRC_MISMATCH, 1L);
     verifyNoMoreInteractions(_minionMetrics);
   }
 
   @Test
-  public void testValidateDeepStoreCrcDataCrcFallback() {
+  public void testValidateDownloadedSegmentCrcDataCrcFallback() {
     // Segment CRCs differ but ZK and the downloaded copy report the same data CRC (index-only drift).
     TestableExecutor executor = newExecutor();
     executor._zkDataCrc = DATA_CRC;
-    executor.validateDeepStoreCrc(REALTIME_TABLE_NAME, SEGMENT_NAME, EXPECTED_CRC, 9999L, DATA_CRC, false);
+    executor.validateDownloadedSegmentCrc(REALTIME_TABLE_NAME, SEGMENT_NAME, EXPECTED_CRC, 9999L, DATA_CRC, false,
+        true);
     assertEquals(executor._zkDataCrcReads, 1);
     verifyNoInteractions(_minionMetrics);
   }
 
   @Test
-  public void testValidateDeepStoreCrcIgnoreMismatch() {
+  public void testValidateDownloadedSegmentCrcNoDataCrcFallbackForNullableColumns() {
+    // The data CRCs match, but they don't cover null value vectors, so they can't vouch for the downloaded copy.
+    TestableExecutor executor = newExecutor();
+    executor._zkDataCrc = DATA_CRC;
+    IllegalStateException e = expectThrows(IllegalStateException.class,
+        () -> executor.validateDownloadedSegmentCrc(REALTIME_TABLE_NAME, SEGMENT_NAME, EXPECTED_CRC, 9999L, DATA_CRC,
+            false, false));
+    assertTrue(e.getMessage().contains("nullable columns"), e.getMessage());
+    assertEquals(executor._zkDataCrcReads, 0);
+    verify(_minionMetrics).addMeteredTableValue(REALTIME_TABLE_NAME,
+        MinionMeter.UPSERT_COMPACTION_DOWNLOADED_SEGMENT_CRC_MISMATCH, 1L);
+    verifyNoMoreInteractions(_minionMetrics);
+  }
+
+  @Test
+  public void testValidateDownloadedSegmentCrcIgnoreMismatch() {
     TestableExecutor executor = newExecutor();
     executor._zkDataCrc = -1;
-    executor.validateDeepStoreCrc(REALTIME_TABLE_NAME, SEGMENT_NAME, EXPECTED_CRC, 9999L, DATA_CRC, true);
+    executor.validateDownloadedSegmentCrc(REALTIME_TABLE_NAME, SEGMENT_NAME, EXPECTED_CRC, 9999L, DATA_CRC, true,
+        false);
     assertEquals(executor._zkDataCrcReads, 0);
     verifyNoInteractions(_minionMetrics);
   }
 
   @Test
-  public void testGetZkDataCrcOnlyForTheGeneratedSegmentVersion() {
+  public void testGetZkDataCrcOnlyForTheGeneratedSegmentVersionWithUseDataCrc() {
     UpsertCompactionTaskExecutor executor = new UpsertCompactionTaskExecutor();
     SegmentZKMetadata segmentZKMetadata = new SegmentZKMetadata(SEGMENT_NAME);
     segmentZKMetadata.setCrc(EXPECTED_CRC);
     segmentZKMetadata.setDataCrc(DATA_CRC);
+    segmentZKMetadata.setUseDataCrc(true);
     try (MockedStatic<ZKMetadataProvider> zk = mockStatic(ZKMetadataProvider.class)) {
       zk.when(() -> ZKMetadataProvider.getSegmentZKMetadata(any(), eq(REALTIME_TABLE_NAME), eq(SEGMENT_NAME)))
           .thenReturn(segmentZKMetadata);
       assertEquals(executor.getZkDataCrc(REALTIME_TABLE_NAME, SEGMENT_NAME, EXPECTED_CRC), DATA_CRC);
       // The segment was replaced after the task was generated: its data CRC must not vouch for the old version.
       assertEquals(executor.getZkDataCrc(REALTIME_TABLE_NAME, SEGMENT_NAME, EXPECTED_CRC + 1), -1L);
+
+      // Uploaded or refreshed segments don't use the data CRC.
+      segmentZKMetadata.setUseDataCrc(false);
+      assertEquals(executor.getZkDataCrc(REALTIME_TABLE_NAME, SEGMENT_NAME, EXPECTED_CRC), -1L);
+      segmentZKMetadata.setUseDataCrc(true);
 
       segmentZKMetadata.setDataCrc(-1);
       assertEquals(executor.getZkDataCrc(REALTIME_TABLE_NAME, SEGMENT_NAME, EXPECTED_CRC), -1L);
@@ -368,6 +398,28 @@ public class UpsertCompactionTaskExecutorTest {
           .thenReturn(null);
       assertEquals(executor.getZkDataCrc(REALTIME_TABLE_NAME, SEGMENT_NAME, EXPECTED_CRC), -1L);
     }
+  }
+
+  @Test
+  public void testHasNullableColumn() {
+    TableConfig tableConfig = createUpsertTableConfig();
+    Schema schema = new Schema.SchemaBuilder().setSchemaName(RAW_TABLE_NAME)
+        .addSingleValueDimension(PK_COLUMN, FieldSpec.DataType.INT)
+        .addMetric(METRIC_COLUMN, FieldSpec.DataType.INT)
+        .build();
+    assertFalse(UpsertCompactionTaskExecutor.hasNullableColumn(tableConfig, schema));
+    tableConfig.getIndexingConfig().setNullHandlingEnabled(true);
+    assertTrue(UpsertCompactionTaskExecutor.hasNullableColumn(tableConfig, schema));
+
+    // Column-based null handling ignores the table level flag, and a column is nullable unless marked notNull.
+    schema.setEnableColumnBasedNullHandling(true);
+    assertTrue(UpsertCompactionTaskExecutor.hasNullableColumn(tableConfig, schema));
+    schema.getFieldSpecFor(PK_COLUMN).setNotNull(true);
+    schema.getFieldSpecFor(METRIC_COLUMN).setNotNull(true);
+    assertFalse(UpsertCompactionTaskExecutor.hasNullableColumn(tableConfig, schema));
+    schema.getFieldSpecFor(METRIC_COLUMN).setNotNull(false);
+    tableConfig.getIndexingConfig().setNullHandlingEnabled(false);
+    assertTrue(UpsertCompactionTaskExecutor.hasNullableColumn(tableConfig, schema));
   }
 
   @Test
@@ -391,7 +443,7 @@ public class UpsertCompactionTaskExecutorTest {
   }
 
   @Test
-  public void testConvertDeepStoreCrcMismatchThrows()
+  public void testConvertDownloadedSegmentCrcMismatchThrows()
       throws Exception {
     TestableExecutor executor = newExecutor();
     executor._zkDataCrc = -1;
@@ -401,7 +453,7 @@ public class UpsertCompactionTaskExecutorTest {
           () -> executor.convert(createTaskConfig(false), _indexDir, _workingDir));
       assertTrue(e.getMessage().contains("Crc mismatched"), e.getMessage());
       verify(_minionMetrics).addMeteredTableValue(REALTIME_TABLE_NAME,
-          MinionMeter.UPSERT_COMPACTION_DEEPSTORE_CRC_MISMATCH, 1L);
+          MinionMeter.UPSERT_COMPACTION_DOWNLOADED_SEGMENT_CRC_MISMATCH, 1L);
       verifyNoMoreInteractions(_minionMetrics);
       mocked.verify(() -> MinionTaskUtils.getValidDocIdFromServerMatchingCrc(anyString(), anyString(), anyString(),
           any(), anyLong(), anyLong(), anyString()), never());
@@ -487,6 +539,129 @@ public class UpsertCompactionTaskExecutorTest {
     }
   }
 
+  /// A server can leave the cluster between the external view lookup and the instance config read, outside the HTTP
+  /// fetch that maps its failures to [IllegalStateException].
+  @Test
+  public void testConvertMetersAndRethrowsInstanceConfigFailure()
+      throws Exception {
+    HelixAdmin admin = setUpReplicas("server1");
+    HelixException helixException = new HelixException("Instance server1 does not exist in cluster " + CLUSTER_NAME);
+    when(admin.getInstanceConfig(CLUSTER_NAME, "server1")).thenThrow(helixException);
+    TestableExecutor executor = newExecutor();
+    PinotTaskConfig task = createTaskConfig(false);
+    try (MockedConstruction<SegmentMetadataImpl> ignored = mockSegmentMetadata(EXPECTED_CRC)) {
+      HelixException e = expectThrows(HelixException.class, () -> executor.convert(task, _indexDir, _workingDir));
+      assertSame(e, helixException);
+      verify(_minionMetrics).addMeteredTableValue(REALTIME_TABLE_NAME,
+          MinionMeter.UPSERT_COMPACTION_VALID_DOC_IDS_FETCH_FAILURES, 1L);
+      verifyNoMoreInteractions(_minionMetrics);
+      verify(_eventObserver).notifyProgress(eq(task), contains("Failed to get validDocIds"));
+    }
+  }
+
+  @Test
+  public void testConvertMetersAndRethrowsCorruptBitmap()
+      throws Exception {
+    setUpReplicas("server1");
+    TestableExecutor executor = newExecutor();
+    PinotTaskConfig task = createTaskConfig(false);
+    ValidDocIdsBitmapResponse corrupt = new ValidDocIdsBitmapResponse(SEGMENT_NAME, Long.toString(EXPECTED_CRC), null,
+        ValidDocIdsType.SNAPSHOT, new byte[]{1, 2, 3}, "server1", ServiceStatus.Status.GOOD);
+    try (MockedConstruction<SegmentMetadataImpl> ignored = mockSegmentMetadata(EXPECTED_CRC);
+        MockedConstruction<ServerSegmentMetadataReader> readers = mockReplicaResponses(corrupt)) {
+      // Not an IllegalStateException: before, such failures skipped the meter and the progress message.
+      RuntimeException e = expectThrows(RuntimeException.class, () -> executor.convert(task, _indexDir, _workingDir));
+      assertFalse(e instanceof IllegalStateException, e.toString());
+      assertEquals(readers.constructed().size(), 1);
+      verify(_minionMetrics).addMeteredTableValue(REALTIME_TABLE_NAME,
+          MinionMeter.UPSERT_COMPACTION_VALID_DOC_IDS_FETCH_FAILURES, 1L);
+      verifyNoMoreInteractions(_minionMetrics);
+      verify(_eventObserver).notifyProgress(eq(task), contains("Failed to get validDocIds"));
+    }
+  }
+
+  /// Two copies of a segment that differ only in which value of a nullable column is null share their data CRC,
+  /// which covers only forward indexes and dictionaries. Even with `useDataCrc` set in ZK, the downloaded copy must be
+  /// rejected before any replica is asked for its validDocIds, or the surviving doc would keep the wrong null bit.
+  @Test
+  public void testConvertRejectsCopyDifferingOnlyInNullPositions()
+      throws Exception {
+    TableConfig tableConfig = createRealSegmentTableConfig(true, null);
+    Schema schema = createRealSegmentSchema();
+    // The metric's default null value is 0, so a null metric is stored as 0 in the forward index and dictionary.
+    File zkCopy = buildSegment(tableConfig, schema, "zkCopy", row(0, null), row(1, 0));
+    File downloadedCopy = buildSegment(tableConfig, schema, "downloadedCopy", row(0, 0), row(1, null));
+    SegmentMetadataImpl zkCopyMetadata = new SegmentMetadataImpl(zkCopy);
+    SegmentMetadataImpl downloadedMetadata = new SegmentMetadataImpl(downloadedCopy);
+    assertEquals(downloadedMetadata.getDataCrc(), zkCopyMetadata.getDataCrc());
+    assertNotEquals(downloadedMetadata.getCrc(), zkCopyMetadata.getCrc());
+
+    ZkHelixPropertyStore<ZNRecord> propertyStore = mockPropertyStore(tableConfig, schema, zkCopyMetadata, true);
+    UpsertCompactionTaskExecutor executor = new UpsertCompactionTaskExecutor();
+    executor.setMinionEventObserver(_eventObserver);
+    // The fetch is not stubbed: stubbing it records a call of its own, which never() would count.
+    try (MockedStatic<MinionTaskUtils> mocked = mockStatic(MinionTaskUtils.class, CALLS_REAL_METHODS)) {
+      IllegalStateException e = expectThrows(IllegalStateException.class,
+          () -> executor.convert(createTaskConfig(false, zkCopyMetadata.getCrc()), downloadedCopy, _workingDir));
+      assertTrue(e.getMessage().contains("Crc mismatched"), e.getMessage());
+      mocked.verify(() -> MinionTaskUtils.getValidDocIdFromServerMatchingCrc(anyString(), anyString(), anyString(),
+          any(), anyLong(), anyLong(), anyString()), never());
+    }
+    verify(_minionMetrics).addMeteredTableValue(REALTIME_TABLE_NAME,
+        MinionMeter.UPSERT_COMPACTION_DOWNLOADED_SEGMENT_CRC_MISMATCH, 1L);
+    verifyNoMoreInteractions(_minionMetrics);
+    // The data CRC is never consulted, so the segment ZK metadata is not even read.
+    verify(propertyStore, never()).get(eq(SEGMENT_ZK_METADATA_PATH), any(), anyInt());
+    assertFalse(new File(_workingDir, SEGMENT_NAME).exists());
+  }
+
+  @DataProvider
+  public Object[][] useDataCrc() {
+    return new Object[][]{{true}, {false}};
+  }
+
+  /// Control for [#testConvertRejectsCopyDifferingOnlyInNullPositions]: without nullable columns, a downloaded copy
+  /// that differs only in an extra bloom filter is accepted on the data CRC, but only when ZK sets `useDataCrc`.
+  @Test(dataProvider = "useDataCrc")
+  public void testConvertDataCrcFallbackForNonNullableTable(boolean useDataCrc)
+      throws Exception {
+    TableConfig tableConfig = createRealSegmentTableConfig(false, null);
+    Schema schema = createRealSegmentSchema();
+    File zkCopy = buildSegment(tableConfig, schema, "zkCopy", row(0, 10), row(1, 20));
+    File downloadedCopy = buildSegment(createRealSegmentTableConfig(false, List.of(PK_COLUMN)), schema,
+        "downloadedCopy", row(0, 10), row(1, 20));
+    SegmentMetadataImpl zkCopyMetadata = new SegmentMetadataImpl(zkCopy);
+    SegmentMetadataImpl downloadedMetadata = new SegmentMetadataImpl(downloadedCopy);
+    assertEquals(downloadedMetadata.getDataCrc(), zkCopyMetadata.getDataCrc());
+    assertNotEquals(downloadedMetadata.getCrc(), zkCopyMetadata.getCrc());
+
+    mockPropertyStore(tableConfig, schema, zkCopyMetadata, useDataCrc);
+    UpsertCompactionTaskExecutor executor = new UpsertCompactionTaskExecutor();
+    executor.setMinionEventObserver(_eventObserver);
+    PinotTaskConfig task = createTaskConfig(false, zkCopyMetadata.getCrc());
+    try (MockedStatic<MinionTaskUtils> mocked = mockStatic(MinionTaskUtils.class, CALLS_REAL_METHODS)) {
+      if (useDataCrc) {
+        stubValidDocIdsFetch(mocked).thenReturn(RoaringBitmap.bitmapOf(0));
+        File compacted = executor.convert(task, downloadedCopy, _workingDir).getFile();
+        assertEquals(new SegmentMetadataImpl(compacted).getTotalDocs(), 1);
+        mocked.verify(() -> MinionTaskUtils.getValidDocIdFromServerMatchingCrc(eq(REALTIME_TABLE_NAME),
+            eq(SEGMENT_NAME), anyString(), any(), eq(zkCopyMetadata.getCrc()), eq(downloadedMetadata.getDataCrc()),
+            anyString()));
+        verify(_minionMetrics, never()).addMeteredTableValue(anyString(),
+            eq(MinionMeter.UPSERT_COMPACTION_DOWNLOADED_SEGMENT_CRC_MISMATCH), anyLong());
+      } else {
+        IllegalStateException e = expectThrows(IllegalStateException.class,
+            () -> executor.convert(task, downloadedCopy, _workingDir));
+        assertTrue(e.getMessage().contains("Crc mismatched"), e.getMessage());
+        mocked.verify(() -> MinionTaskUtils.getValidDocIdFromServerMatchingCrc(anyString(), anyString(), anyString(),
+            any(), anyLong(), anyLong(), anyString()), never());
+        verify(_minionMetrics).addMeteredTableValue(REALTIME_TABLE_NAME,
+            MinionMeter.UPSERT_COMPACTION_DOWNLOADED_SEGMENT_CRC_MISMATCH, 1L);
+        verifyNoMoreInteractions(_minionMetrics);
+      }
+    }
+  }
+
   @Test
   public void testConvertLeavesNoOutputWhenReplicasDisagree()
       throws Exception {
@@ -516,10 +691,14 @@ public class UpsertCompactionTaskExecutorTest {
   }
 
   private static PinotTaskConfig createTaskConfig(boolean ignoreCrcMismatch) {
+    return createTaskConfig(ignoreCrcMismatch, EXPECTED_CRC);
+  }
+
+  private static PinotTaskConfig createTaskConfig(boolean ignoreCrcMismatch, long expectedCrc) {
     Map<String, String> configs = new HashMap<>();
     configs.put(MinionConstants.TABLE_NAME_KEY, REALTIME_TABLE_NAME);
     configs.put(MinionConstants.SEGMENT_NAME_KEY, SEGMENT_NAME);
-    configs.put(MinionConstants.ORIGINAL_SEGMENT_CRC_KEY, String.valueOf(EXPECTED_CRC));
+    configs.put(MinionConstants.ORIGINAL_SEGMENT_CRC_KEY, String.valueOf(expectedCrc));
     configs.put(UpsertCompactionTask.IGNORE_CRC_MISMATCH_KEY, String.valueOf(ignoreCrcMismatch));
     configs.put(UpsertCompactionTask.VALID_DOC_IDS_TYPE, ValidDocIdsType.SNAPSHOT.name());
     return new PinotTaskConfig(TASK_TYPE, configs);
@@ -532,6 +711,61 @@ public class UpsertCompactionTaskExecutorTest {
         Map.of(TASK_TYPE, Map.of(UpsertCompactionTask.VALID_DOC_IDS_CONSENSUS_MODE_KEY, "EQUAL"));
     return new TableConfigBuilder(TableType.REALTIME).setTableName("testTable").setUpsertConfig(upsertConfig)
         .setTaskConfig(new TableTaskConfig(taskTypeConfigs)).build();
+  }
+
+  private static TableConfig createRealSegmentTableConfig(boolean nullHandlingEnabled,
+      @Nullable List<String> bloomFilterColumns) {
+    return new TableConfigBuilder(TableType.REALTIME).setTableName(RAW_TABLE_NAME)
+        .setUpsertConfig(new UpsertConfig(UpsertConfig.Mode.FULL)).setNullHandlingEnabled(nullHandlingEnabled)
+        .setBloomFilterColumns(bloomFilterColumns).build();
+  }
+
+  private static Schema createRealSegmentSchema() {
+    return new Schema.SchemaBuilder().setSchemaName(RAW_TABLE_NAME)
+        .addSingleValueDimension(PK_COLUMN, FieldSpec.DataType.INT)
+        .addMetric(METRIC_COLUMN, FieldSpec.DataType.INT)
+        .setPrimaryKeyColumns(List.of(PK_COLUMN))
+        .build();
+  }
+
+  private static GenericRow row(int pk, @Nullable Integer metric) {
+    GenericRow row = new GenericRow();
+    row.putValue(PK_COLUMN, pk);
+    row.putValue(METRIC_COLUMN, metric);
+    return row;
+  }
+
+  /// Builds a copy of [#SEGMENT_NAME] under `_tempDir/copyName` and returns its index directory.
+  private File buildSegment(TableConfig tableConfig, Schema schema, String copyName, GenericRow... rows)
+      throws Exception {
+    File outDir = new File(_tempDir, copyName);
+    SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
+    config.setOutDir(outDir.getPath());
+    config.setSegmentName(SEGMENT_NAME);
+    SegmentIndexCreationDriver driver =
+        new SegmentIndexCreationDriver(config, new GenericRowRecordReader(List.of(rows)));
+    driver.build();
+    return new File(outDir, SEGMENT_NAME);
+  }
+
+  /// Serves the table config, the schema and the segment ZK metadata of the copy the task was generated for.
+  @SuppressWarnings("unchecked")
+  private static ZkHelixPropertyStore<ZNRecord> mockPropertyStore(TableConfig tableConfig, Schema schema,
+      SegmentMetadataImpl zkCopyMetadata, boolean useDataCrc)
+      throws Exception {
+    SegmentZKMetadata segmentZKMetadata = new SegmentZKMetadata(SEGMENT_NAME);
+    segmentZKMetadata.setCrc(zkCopyMetadata.getCrc());
+    segmentZKMetadata.setDataCrc(zkCopyMetadata.getDataCrc());
+    segmentZKMetadata.setUseDataCrc(useDataCrc);
+    ZkHelixPropertyStore<ZNRecord> propertyStore = mock(ZkHelixPropertyStore.class);
+    when(propertyStore.get("/CONFIGS/TABLE/" + REALTIME_TABLE_NAME, null, AccessOption.PERSISTENT))
+        .thenReturn(TableConfigSerDeUtils.toZNRecord(tableConfig));
+    when(propertyStore.get("/SCHEMAS/" + RAW_TABLE_NAME, null, AccessOption.PERSISTENT))
+        .thenReturn(SchemaSerDeUtils.toZNRecord(schema));
+    when(propertyStore.get(SEGMENT_ZK_METADATA_PATH, null, AccessOption.PERSISTENT))
+        .thenReturn(segmentZKMetadata.toZNRecord());
+    MinionContext.getInstance().setHelixPropertyStore(propertyStore);
+    return propertyStore;
   }
 
   /// The downloaded copy reports the given segment CRC and [#DATA_CRC] as its data CRC.
@@ -547,8 +781,8 @@ public class UpsertCompactionTaskExecutorTest {
         anyString(), any(), anyLong(), anyLong(), anyString()));
   }
 
-  /// Registers the given ONLINE replicas of the segment with the minion's Helix view.
-  private static void setUpReplicas(String... servers) {
+  /// Registers the given ONLINE replicas of the segment with the minion's Helix view, and returns its Helix admin.
+  private static HelixAdmin setUpReplicas(String... servers) {
     HelixAdmin admin = mock(HelixAdmin.class);
     ExternalView externalView = new ExternalView(REALTIME_TABLE_NAME);
     Map<String, String> assignment = new HashMap<>();
@@ -565,6 +799,7 @@ public class UpsertCompactionTaskExecutorTest {
     when(helixManager.getClusterName()).thenReturn(CLUSTER_NAME);
     when(helixManager.getClusterManagmentTool()).thenReturn(admin);
     MinionContext.getInstance().setHelixManager(helixManager);
+    return admin;
   }
 
   /// Each bitmap fetch returns the next response, in call order (production creates one reader per replica).
@@ -581,7 +816,7 @@ public class UpsertCompactionTaskExecutorTest {
         RoaringBitmapUtils.serialize(bitmap), server, ServiceStatus.Status.GOOD);
   }
 
-  /// Stubs the table config and the ZK data CRC lookup so convert() runs without a Helix property store.
+  /// Stubs the table config, the schema and the ZK data CRC lookup so convert() runs without a Helix property store.
   private static class TestableExecutor extends UpsertCompactionTaskExecutor {
     long _zkDataCrc = -1;
     int _zkDataCrcReads;
@@ -589,6 +824,11 @@ public class UpsertCompactionTaskExecutorTest {
     @Override
     protected TableConfig getTableConfig(String tableNameWithType) {
       return createUpsertTableConfig();
+    }
+
+    @Override
+    protected Schema getSchema(String tableName) {
+      return createRealSegmentSchema();
     }
 
     @Override

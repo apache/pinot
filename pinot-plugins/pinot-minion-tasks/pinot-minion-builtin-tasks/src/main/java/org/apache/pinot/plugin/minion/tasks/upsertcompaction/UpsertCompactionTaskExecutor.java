@@ -21,7 +21,6 @@ package org.apache.pinot.plugin.minion.tasks.upsertcompaction;
 import com.google.common.annotations.VisibleForTesting;
 import java.io.File;
 import java.util.Map;
-import javax.ws.rs.NotFoundException;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.common.metadata.ZKMetadataProvider;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
@@ -39,6 +38,7 @@ import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
 import org.apache.pinot.spi.config.instance.InstanceType;
 import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.utils.Obfuscator;
 import org.roaringbitmap.RoaringBitmap;
@@ -63,6 +63,7 @@ public class UpsertCompactionTaskExecutor extends BaseSingleSegmentConversionExe
 
     String tableNameWithType = configs.get(MinionConstants.TABLE_NAME_KEY);
     TableConfig tableConfig = getTableConfig(tableNameWithType);
+    Schema schema = getSchema(tableNameWithType);
 
     String validDocIdsTypeStr = MinionTaskUtils.getValidDocIdsType(tableConfig.getUpsertConfig(), configs,
         UpsertCompactionTask.VALID_DOC_IDS_TYPE).toString();
@@ -71,8 +72,9 @@ public class UpsertCompactionTaskExecutor extends BaseSingleSegmentConversionExe
     long crcFromDeepStorageSegment = segmentMetadata.getCrc();
     boolean ignoreCrcMismatch = Boolean.parseBoolean(configs.getOrDefault(UpsertCompactionTask.IGNORE_CRC_MISMATCH_KEY,
         String.valueOf(UpsertCompactionTask.DEFAULT_IGNORE_CRC_MISMATCH)));
-    validateDeepStoreCrc(tableNameWithType, segmentName, originalSegmentCrcFromTaskGenerator, crcFromDeepStorageSegment,
-        segmentMetadata.getDataCrc(), ignoreCrcMismatch);
+    validateDownloadedSegmentCrc(tableNameWithType, segmentName, originalSegmentCrcFromTaskGenerator,
+        crcFromDeepStorageSegment, segmentMetadata.getDataCrc(), ignoreCrcMismatch,
+        !hasNullableColumn(tableConfig, schema));
 
     // Executor-only: read comparison mode string from task config (no auth resolution or URL hits).
     Map<String, String> taskConfigs =
@@ -86,9 +88,10 @@ public class UpsertCompactionTaskExecutor extends BaseSingleSegmentConversionExe
       validDocIds = MinionTaskUtils.getValidDocIdFromServerMatchingCrc(tableNameWithType, segmentName,
           validDocIdsTypeStr, MINION_CONTEXT, originalSegmentCrcFromTaskGenerator, segmentMetadata.getDataCrc(),
           consensusMode);
-    } catch (IllegalStateException | NotFoundException e) {
-      // Rethrow unchanged; only make the failure visible in metrics and task progress.
-      reportValidDocIdsFetchFailure(pinotTaskConfig, tableNameWithType, e.getMessage());
+    } catch (RuntimeException e) {
+      // Rethrow unchanged; only make the failure visible in metrics and task progress. Besides the HTTP fetch, the
+      // server lookup, the instance config read and the bitmap deserialization can all fail here.
+      reportValidDocIdsFetchFailure(pinotTaskConfig, tableNameWithType, e.toString());
       throw e;
     }
     if (validDocIds == null) {
@@ -120,8 +123,8 @@ public class UpsertCompactionTaskExecutor extends BaseSingleSegmentConversionExe
     int totalDocsAfterCompaction;
     try (CompactedPinotSegmentRecordReader compactedRecordReader = new CompactedPinotSegmentRecordReader(validDocIds)) {
       compactedRecordReader.init(indexDir, null, null);
-      SegmentGeneratorConfig config = getSegmentGeneratorConfig(workingDir, tableConfig, segmentMetadata, segmentName,
-          getSchema(tableNameWithType));
+      SegmentGeneratorConfig config =
+          getSegmentGeneratorConfig(workingDir, tableConfig, segmentMetadata, segmentName, schema);
       // Keep the stream start/end offsets, which are lost unless carried over to the compacted segment
       config.setSegmentZKPropsConfig(getStreamOffsets(tableNameWithType, segmentName, segmentMetadata));
       SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, compactedRecordReader);
@@ -149,28 +152,53 @@ public class UpsertCompactionTaskExecutor extends BaseSingleSegmentConversionExe
     return result;
   }
 
-  /// Checks that the downloaded (deepstore) copy is the segment the task was generated for. The segment CRCs must be
-  /// equal or, when they differ, the data CRC in ZK must equal the data CRC of the downloaded copy (see
-  /// [MinionTaskUtils#crcMatches]). Skipped when `ignoreCrcMismatch` is set.
+  /// Checks that the downloaded copy (from deep store, or from a peer when the deep store download fails) is the
+  /// segment the task was generated for. The segment CRCs must be equal. When they differ, the data CRC in ZK can still
+  /// vouch for the downloaded copy (see [MinionTaskUtils#crcMatches]), but only when `allowDataCrcFallback` is set: the
+  /// data CRC covers only forward indexes and dictionaries, so it can't tell apart two copies that differ only in which
+  /// values are null. Skipped when `ignoreCrcMismatch` is set.
   @VisibleForTesting
-  void validateDeepStoreCrc(String tableNameWithType, String segmentName, long expectedSegmentCrc,
-      long deepstoreSegmentCrc, long deepstoreDataCrc, boolean ignoreCrcMismatch) {
-    if (ignoreCrcMismatch || expectedSegmentCrc == deepstoreSegmentCrc) {
+  void validateDownloadedSegmentCrc(String tableNameWithType, String segmentName, long expectedSegmentCrc,
+      long downloadedSegmentCrc, long downloadedDataCrc, boolean ignoreCrcMismatch, boolean allowDataCrcFallback) {
+    if (ignoreCrcMismatch || expectedSegmentCrc == downloadedSegmentCrc) {
       return;
     }
-    // The ZK data CRC is only needed (and only read) when the segment CRCs differ.
-    long zkDataCrc = getZkDataCrc(tableNameWithType, segmentName, expectedSegmentCrc);
-    if (MinionTaskUtils.crcMatches(expectedSegmentCrc, zkDataCrc, deepstoreSegmentCrc, deepstoreDataCrc)) {
-      LOGGER.info("Segment CRC differs between ZK: {} and deepstore copy: {} of segment: {}, but data CRC: {} matches",
-          expectedSegmentCrc, deepstoreSegmentCrc, segmentName, zkDataCrc);
-      return;
+    String message = "Crc mismatched between ZK and downloaded copy of segment: " + segmentName
+        + ". Expected crc from ZK: " + expectedSegmentCrc + ", crc of downloaded copy: " + downloadedSegmentCrc;
+    if (allowDataCrcFallback) {
+      // The ZK data CRC is only needed (and only read) when the segment CRCs differ.
+      long zkDataCrc = getZkDataCrc(tableNameWithType, segmentName, expectedSegmentCrc);
+      if (MinionTaskUtils.crcMatches(expectedSegmentCrc, zkDataCrc, downloadedSegmentCrc, downloadedDataCrc)) {
+        LOGGER.info("Segment CRC differs between ZK: {} and downloaded copy: {} of segment: {}, but data CRC: {} "
+            + "matches", expectedSegmentCrc, downloadedSegmentCrc, segmentName, zkDataCrc);
+        return;
+      }
+      message += ", data crc from ZK: " + zkDataCrc + ", data crc of downloaded copy: " + downloadedDataCrc;
+    } else {
+      message += ". The data crc is not used because the table has nullable columns";
     }
-    String message = "Crc mismatched between ZK and deepstore copy of segment: " + segmentName
-        + ". Expected crc from ZK: " + expectedSegmentCrc + ", crc from deepstore: " + deepstoreSegmentCrc
-        + ", data crc from ZK: " + zkDataCrc + ", data crc from deepstore: " + deepstoreDataCrc;
     LOGGER.error(message);
-    _minionMetrics.addMeteredTableValue(tableNameWithType, MinionMeter.UPSERT_COMPACTION_DEEPSTORE_CRC_MISMATCH, 1L);
+    _minionMetrics.addMeteredTableValue(tableNameWithType,
+        MinionMeter.UPSERT_COMPACTION_DOWNLOADED_SEGMENT_CRC_MISMATCH, 1L);
     throw new IllegalStateException(message);
+  }
+
+  /// Whether the compacted segment gets a null value vector for any column. Resolved the way `NullValueIndexType`
+  /// resolves it: [FieldSpec#isNullable] when the schema enables column-based null handling, otherwise the table level
+  /// `nullHandlingEnabled` flag. The current config is what matters, because the null value vectors of the compacted
+  /// segment come only from it: without them the record reader passes the stored value through, which is the same in
+  /// both copies when their data CRCs match.
+  @VisibleForTesting
+  static boolean hasNullableColumn(TableConfig tableConfig, Schema schema) {
+    if (!schema.isEnableColumnBasedNullHandling()) {
+      return tableConfig.getIndexingConfig().isNullHandlingEnabled();
+    }
+    for (FieldSpec fieldSpec : schema.getAllFieldSpecs()) {
+      if (fieldSpec.isNullable()) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private void reportValidDocIdsFetchFailure(PinotTaskConfig pinotTaskConfig, String tableNameWithType,
@@ -180,17 +208,17 @@ public class UpsertCompactionTaskExecutor extends BaseSingleSegmentConversionExe
     _eventObserver.notifyProgress(pinotTaskConfig, "Failed to get validDocIds: " + message);
   }
 
-  /// Returns the data CRC recorded in ZK for the segment, or -1 when the metadata or the data CRC is absent, or when
-  /// the segment CRC in ZK is no longer `expectedSegmentCrc` (the segment was replaced after the task was generated,
-  /// so its data CRC says nothing about the version this task works on). The `useDataCrc` flag is not consulted: it
-  /// only controls whether servers may keep a local copy instead of replacing it, while compaction only needs both
-  /// copies to have the same forward index and dictionary, which is also how the per-server check uses the data CRC
-  /// of the downloaded copy.
+  /// Returns the data CRC recorded in ZK for the segment, or -1 when it can't vouch for the version this task works
+  /// on: the metadata or the data CRC is absent, `useDataCrc` is not set (it is set when a realtime segment is
+  /// committed and cleared when a segment is uploaded or refreshed, the same flag the task generator and
+  /// `BaseTableDataManager.hasSameCRC` honor), or the segment CRC in ZK is no longer `expectedSegmentCrc` (the segment
+  /// was replaced after the task was generated).
   @VisibleForTesting
   long getZkDataCrc(String tableNameWithType, String segmentName, long expectedSegmentCrc) {
     SegmentZKMetadata segmentZKMetadata =
         ZKMetadataProvider.getSegmentZKMetadata(MINION_CONTEXT.getHelixPropertyStore(), tableNameWithType, segmentName);
-    if (segmentZKMetadata == null || segmentZKMetadata.getCrc() != expectedSegmentCrc) {
+    if (segmentZKMetadata == null || !segmentZKMetadata.isUseDataCrc()
+        || segmentZKMetadata.getCrc() != expectedSegmentCrc) {
       return -1;
     }
     return segmentZKMetadata.getDataCrc();
