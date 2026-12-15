@@ -84,14 +84,11 @@ public class BatchedArrowColumnReader implements ColumnReader {
 
   // Random access seeks to the owning batch and reads it.
   @Override
-  public boolean isNull(int docId) {
-    try {
-      checkBounds(docId);
-      int batchIdx = _source.batchIndexForDoc(docId);
-      return delegate(batchIdx).isNull(localRow(docId, batchIdx));
-    } catch (IOException e) {
-      throw new UncheckedIOException("Failed reading column " + _columnName + " at doc " + docId, e);
-    }
+  public boolean isNull(int docId)
+      throws IOException {
+    checkBounds(docId);
+    int batchIdx = _source.batchIndexForDoc(docId);
+    return delegate(batchIdx).isNull(localRow(docId, batchIdx));
   }
 
   @Override

@@ -453,6 +453,7 @@ public class ArrowFileColumnReaderFactoryTest {
       factory.init(oneIntColumnSchema("seqCol"));
       ColumnReader reader = factory.getColumnReader("seqCol");
       Files.write(file.toPath(), new byte[0]); // Footer was read at init; the payload read must now fail.
+      assertThrows(IOException.class, () -> reader.isNull(0));
       assertThrows(IOException.class, () -> reader.getValue(0));
       assertThrows(IOException.class, () -> reader.getInt(0));
       assertThrows(UncheckedIOException.class, reader::getTotalDocs);
