@@ -30,6 +30,7 @@ import org.apache.pinot.common.response.broker.ResultTable;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.core.operator.BaseOperator;
 import org.apache.pinot.core.operator.blocks.results.SelectionResultsBlock;
+import org.apache.pinot.core.operator.query.NonScanBasedAggregationOperator;
 import org.apache.pinot.core.operator.query.SelectionPartiallyOrderedByDescOperation;
 import org.apache.pinot.core.plan.DocIdSetPlanNode;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
@@ -40,6 +41,7 @@ import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
+import org.apache.pinot.segment.spi.index.reader.NullValueVectorReader;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.FieldSpec;
@@ -476,6 +478,41 @@ public class NullHandlingEnabledQueriesTest extends BaseQueriesTest {
         FieldSpec.DEFAULT_DIMENSION_NULL_VALUE_OF_INT)).get(0)[0], 0L);
     assertEquals(getRows(String.format("SELECT COUNT(*) FROM testTable WHERE NOT (%s = 1)", COLUMN1)).get(0)[0],
         (long) NUM_OF_SEGMENT_COPIES);
+  }
+
+  /// A consuming segment keeps a null value vector for a nullable column that holds no null yet. A null check on such
+  /// a column is a constant, and has to be planned as one: only then can the query be answered from the dictionary
+  /// and the segment metadata instead of the rows.
+  @Test
+  public void testNullCheckOnMutableSegmentColumnWithoutNullsIsPlannedAsConstant()
+      throws Exception {
+    Schema schema = schemaBuilder().addSingleValueDimension(COLUMN1, DataType.INT).build();
+    MutableSegmentImpl mutableSegment =
+        MutableSegmentImplTestUtils.createMutableSegmentImpl(schema, Set.of(), Set.of(), Set.of(COLUMN1), false, true);
+    for (int value : new int[]{1, 2, 2}) {
+      GenericRow row = new GenericRow();
+      row.putValue(COLUMN1, value);
+      mutableSegment.index(row, null);
+    }
+    _indexSegment = mutableSegment;
+    _indexSegments = List.of(mutableSegment, mutableSegment);
+    NullValueVectorReader nullValueVector = mutableSegment.getDataSource(COLUMN1).getNullValueVector();
+    assertNotNull(nullValueVector);
+    assertTrue(nullValueVector.getNullBitmap().isEmpty());
+
+    for (String options : new String[]{"", "SET enableNullHandling = true; "}) {
+      String query = String.format("%sSELECT DISTINCTCOUNT(%2$s), COUNT(*) FROM testTable WHERE %2$s IS NOT NULL",
+          options, COLUMN1);
+      BaseOperator<?> operator = getOperator(query);
+      assertTrue(operator instanceof NonScanBasedAggregationOperator, "Got: " + operator.getClass().getSimpleName());
+      operator.nextBlock();
+      assertEquals(operator.getExecutionStatistics().getNumDocsScanned(), 3L);
+      assertEquals(operator.getExecutionStatistics().getNumEntriesScannedPostFilter(), 0L);
+    }
+
+    assertEquals(getRows(String.format("SELECT DISTINCTCOUNT(%1$s), COUNT(*) FROM testTable WHERE %1$s IS NOT NULL",
+        COLUMN1)).get(0), new Object[]{2, 3L * NUM_OF_SEGMENT_COPIES});
+    assertEquals(getRows(String.format("SELECT COUNT(*) FROM testTable WHERE %s IS NULL", COLUMN1)).get(0)[0], 0L);
   }
 
   /// The index-based distinct takes the filter's bitmap as its set of rows, so the null row has to be gone from the
