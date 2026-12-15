@@ -21,11 +21,21 @@ package org.apache.pinot.controller.api.resources;
 import java.lang.reflect.Field;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import javax.ws.rs.core.HttpHeaders;
+import javax.ws.rs.core.Response;
 import org.apache.pinot.common.metrics.ControllerGauge;
 import org.apache.pinot.common.metrics.ControllerMeter;
 import org.apache.pinot.common.metrics.ControllerMetrics;
 import org.apache.pinot.common.metrics.ControllerTimer;
+import org.apache.pinot.controller.api.access.AccessControl;
+import org.apache.pinot.controller.api.access.AccessControlFactory;
+import org.apache.pinot.controller.api.exception.ControllerApplicationException;
+import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
+import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.mockito.ArgumentCaptor;
+import org.slf4j.LoggerFactory;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
@@ -34,7 +44,10 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 public class ResourceUtilsTest {
 
@@ -51,6 +64,24 @@ public class ResourceUtilsTest {
     resetStaticCounter("_deepStoreWriteBytesInProgress");
     resetStaticCounter("_deepStoreReadOpsInProgress");
     resetStaticCounter("_deepStoreReadBytesInProgress");
+  }
+
+  @Test
+  public void testPublisherPolicyAppliesToSharedTableStorage() {
+    String viewName = RAW_TABLE + "_OFFLINE";
+    PinotHelixResourceManager resourceManager = mock(PinotHelixResourceManager.class);
+    TableConfig viewConfig =
+        new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE).setIsMaterializedView(true).build();
+    when(resourceManager.getTableConfig(viewName)).thenReturn(viewConfig);
+    AccessControlFactory accessControlFactory = mock(AccessControlFactory.class);
+    AccessControl accessControl = mock(AccessControl.class);
+    when(accessControlFactory.create()).thenReturn(accessControl);
+    HttpHeaders headers = mock(HttpHeaders.class);
+    ControllerApplicationException exception = expectThrows(ControllerApplicationException.class,
+        () -> ResourceUtils.checkMaterializedViewWrite(RAW_TABLE + "_REALTIME", headers, resourceManager,
+            accessControlFactory, LoggerFactory.getLogger(ResourceUtilsTest.class)));
+    assertEquals(exception.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
+    verify(accessControl).canWriteMaterializedView(headers, viewName);
   }
 
   @Test

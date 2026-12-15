@@ -2554,7 +2554,6 @@ public class MultiStageEngineIntegrationTest extends BaseClusterIntegrationTestS
         .setNullHandlingEnabled(false)
         .setSkipSegmentPreprocess(false)
         .setOptimizeDictionaryType(false)
-        .setColumnMajorSegmentBuilderEnabled(false)
         .setStreamConfigs(streamConfigs)
         .setRoutingConfig(routingConfig)
         .setUpsertConfig(upsertConfig)

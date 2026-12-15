@@ -43,7 +43,7 @@ import org.apache.pinot.core.query.prefetch.FetchPlannerRegistry;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.index.readers.bloom.OnHeapGuavaBloomFilterReader;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
@@ -155,8 +155,8 @@ public class BloomFilterSegmentPrunerTest {
       SegmentGeneratorConfig generatorConfig = new SegmentGeneratorConfig(tableConfig, schema);
       generatorConfig.setSegmentName(segmentName);
       generatorConfig.setOutDir(indexDir.getAbsolutePath());
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(generatorConfig, new GenericRowRecordReader(rows));
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(generatorConfig,
+          new GenericRowRecordReader(rows));
       driver.build();
 
       File segmentDir = new File(indexDir, segmentName);

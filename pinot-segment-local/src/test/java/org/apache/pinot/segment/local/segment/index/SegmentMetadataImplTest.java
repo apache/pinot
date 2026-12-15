@@ -39,13 +39,15 @@ import java.util.Set;
 import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
 import java.util.zip.CRC32C;
+import javax.annotation.Nullable;
 import org.apache.commons.configuration2.PropertiesConfiguration;
 import org.apache.commons.configuration2.ex.ConfigurationException;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.segment.creator.SegmentTestUtils;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.converter.SegmentV1V2ToV3FormatConverter;
+import org.apache.pinot.segment.local.segment.index.datasource.ImmutableDataSource;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.segment.store.SegmentLocalFSDirectory;
@@ -53,12 +55,13 @@ import org.apache.pinot.segment.spi.ColumnMetadata;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.V1Constants;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
-import org.apache.pinot.segment.spi.creator.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.spi.creator.SegmentVersion;
+import org.apache.pinot.segment.spi.datasource.DataSourceMetadata;
 import org.apache.pinot.segment.spi.index.IndexPlugin;
 import org.apache.pinot.segment.spi.index.IndexService;
 import org.apache.pinot.segment.spi.index.IndexType;
 import org.apache.pinot.segment.spi.index.StandardIndexes;
+import org.apache.pinot.segment.spi.index.column.ColumnIndexContainer;
 import org.apache.pinot.segment.spi.index.metadata.ColumnMetadataImpl;
 import org.apache.pinot.segment.spi.index.metadata.MappedColumnMetadata;
 import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
@@ -67,14 +70,17 @@ import org.apache.pinot.segment.spi.memory.PinotDataBuffer;
 import org.apache.pinot.segment.spi.store.ColumnIndexUtils;
 import org.apache.pinot.segment.spi.store.SegmentDirectory;
 import org.apache.pinot.segment.spi.store.SegmentDirectoryPaths;
+import org.apache.pinot.segment.spi.utils.SegmentMetadataUtils;
 import org.apache.pinot.spi.config.instance.InstanceDataManagerConfig;
 import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.config.table.OpenStructIndexConfig;
+import org.apache.pinot.spi.config.table.SegmentZKPropsConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.ComplexFieldSpec;
 import org.apache.pinot.spi.data.DimensionFieldSpec;
 import org.apache.pinot.spi.data.FieldSpec;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.OpenStructNaming;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.GenericRow;
@@ -87,6 +93,7 @@ import org.apache.pinot.util.TestUtils;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.mockito.Mockito.mock;
@@ -122,8 +129,7 @@ public class SegmentMetadataImplTest {
             "testTable");
     config.setSegmentNamePostfix("1");
     config.setCustomProperties(Map.of("custom.k1", "v1", "custom.k2", "v2"));
-    final SegmentIndexCreationDriver driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config);
+    final SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config);
     driver.build();
     _segmentDirectory = new File(INDEX_DIR, driver.getSegmentName());
   }
@@ -311,6 +317,13 @@ public class SegmentMetadataImplTest {
       mapped.close();
       expectThrows(IllegalStateException.class, column::getCardinality);
       expectThrows(IllegalStateException.class, column::getParentColumn);
+      // Min/max reads skip the store monitor, but they still reject reads that start after close.
+      MappedColumnMetadata mappedColumn = (MappedColumnMetadata) column;
+      assertTrue(mappedColumn.isFixedWidth());
+      expectThrows(IllegalStateException.class, column::getMinValue);
+      expectThrows(IllegalStateException.class, column::getMaxValue);
+      expectThrows(IllegalStateException.class, () -> mappedColumn.isOutsideFixedWidthRange(0, true, 0, true));
+      expectThrows(IllegalStateException.class, () -> mappedColumn.isOutsideFixedWidthRange(List.of(0)));
     }
   }
 
@@ -369,6 +382,112 @@ public class SegmentMetadataImplTest {
         Files.move(movedDirectory.toPath(), _segmentDirectory.toPath());
       }
     }
+  }
+
+  @Test
+  public void testMappedColumnRangeComparison()
+      throws Exception {
+    File segmentDir = Files.createTempDirectory("mapped-column-range").toFile();
+    try {
+      Files.writeString(new File(segmentDir, "metadata.properties").toPath(), """
+          segment.name = mappedBounds
+          segment.table.name = testTable
+          segment.total.docs = 2
+          segment.version = v1
+          segment.dimension.column.names = ints,longs,doubles,floats,strings,uuids
+          column.ints.columnType = DIMENSION
+          column.ints.cardinality = 2
+          column.ints.dataType = INT
+          column.ints.maxValue = -7
+          column.longs.columnType = DIMENSION
+          column.longs.cardinality = 2
+          column.longs.dataType = LONG
+          column.longs.minValue = 9007199254740993
+          column.longs.maxValue = 9007199254740994
+          column.doubles.columnType = DIMENSION
+          column.doubles.cardinality = 2
+          column.doubles.dataType = DOUBLE
+          column.doubles.minValue = -0.0
+          column.doubles.maxValue = -0.0
+          column.floats.columnType = DIMENSION
+          column.floats.cardinality = 2
+          column.floats.dataType = FLOAT
+          column.floats.minValue = Infinity
+          column.floats.maxValue = NaN
+          column.strings.columnType = DIMENSION
+          column.strings.cardinality = 2
+          column.strings.dataType = STRING
+          column.strings.minValue = beta
+          column.strings.maxValue = beta
+          column.uuids.columnType = DIMENSION
+          column.uuids.cardinality = 2
+          column.uuids.dataType = UUID
+          column.uuids.minValue = 00000000000000000000000000000001
+          column.uuids.maxValue = 00000000000000000000000000000001
+          """);
+      try (SegmentMetadataImpl mapped = SegmentMetadataImpl.loadMapped(segmentDir)) {
+        assertTrue(mapped.isMapped());
+        assertTrue(((MappedColumnMetadata) mapped.getColumnMetadataFor("ints")).isFixedWidth());
+        assertTrue(((MappedColumnMetadata) mapped.getColumnMetadataFor("doubles")).isFixedWidth());
+        assertFalse(((MappedColumnMetadata) mapped.getColumnMetadataFor("strings")).isFixedWidth());
+        assertFalse(((MappedColumnMetadata) mapped.getColumnMetadataFor("uuids")).isFixedWidth());
+        DataSourceMetadata ints = getDataSourceMetadata(mapped, "ints");
+        assertFalse(ints.isOutsideMinMaxRange(null, false, Integer.MIN_VALUE, true));
+        assertFalse(ints.isOutsideMinMaxRange(-7, true, null, false));
+        assertTrue(ints.isOutsideMinMaxRange(-7, false, null, false));
+        assertTrue(ints.isOutsideMinMaxRange(List.of()));
+        assertTrue(ints.isOutsideMinMaxRange(List.of(-6, 0)));
+        assertFalse(ints.isOutsideMinMaxRange(List.of(-6, Integer.MIN_VALUE)));
+        assertNull(ints.getMinValue());
+
+        DataSourceMetadata longs = getDataSourceMetadata(mapped, "longs");
+        long min = 9_007_199_254_740_993L;
+        assertTrue(longs.isOutsideMinMaxRange(null, false, min - 1, true));
+        assertTrue(longs.isOutsideMinMaxRange(null, false, min, false));
+        assertFalse(longs.isOutsideMinMaxRange(null, false, min, true));
+        assertTrue(longs.isOutsideMinMaxRange(min + 1, false, null, false));
+        assertFalse(longs.isOutsideMinMaxRange(min + 1, true, null, false));
+        assertTrue(longs.isOutsideMinMaxRange(List.of(min - 1, min + 2)));
+        assertFalse(longs.isOutsideMinMaxRange(List.of(min - 1, min + 1)));
+        Comparable<?> minimum = longs.getMinValue();
+        assertEquals(minimum, Long.valueOf(min));
+        assertEquals(longs.getMaxValue(), Long.valueOf(min + 1));
+        assertNotSame(longs.getMinValue(), minimum);
+
+        DataSourceMetadata doubles = getDataSourceMetadata(mapped, "doubles");
+        assertTrue(doubles.isOutsideMinMaxRange(0.0d, true, 0.0d, true));
+        assertFalse(doubles.isOutsideMinMaxRange(-0.0d, true, -0.0d, true));
+        assertTrue(doubles.isOutsideMinMaxRange(List.of(0.0d)));
+        assertFalse(doubles.isOutsideMinMaxRange(List.of(-0.0d)));
+        assertEquals(doubles.getMinValue(), Double.valueOf(-0.0d));
+        DataSourceMetadata floats = getDataSourceMetadata(mapped, "floats");
+        assertTrue(floats.isOutsideMinMaxRange(null, false, Float.MAX_VALUE, true));
+        assertFalse(floats.isOutsideMinMaxRange(Float.NaN, true, null, false));
+        assertTrue(floats.isOutsideMinMaxRange(Float.NaN, false, null, false));
+        assertTrue(floats.isOutsideMinMaxRange(List.of(Float.MAX_VALUE)));
+        assertFalse(floats.isOutsideMinMaxRange(List.of(Float.POSITIVE_INFINITY)));
+        assertFalse(floats.isOutsideMinMaxRange(List.of(Float.NaN)));
+
+        DataSourceMetadata strings = getDataSourceMetadata(mapped, "strings");
+        assertTrue(strings.isOutsideMinMaxRange(null, false, "beta", false));
+        assertFalse(strings.isOutsideMinMaxRange("beta", true, "beta", true));
+        assertTrue(strings.isOutsideMinMaxRange(List.of("alpha", "gamma")));
+        assertFalse(strings.isOutsideMinMaxRange(List.of("alpha", "beta")));
+
+        DataSourceMetadata uuids = getDataSourceMetadata(mapped, "uuids");
+        Comparable<?> uuid = DataType.UUID.convertInternal("00000000-0000-0000-0000-000000000001");
+        assertTrue(uuids.isOutsideMinMaxRange(null, false, uuid, false));
+        assertFalse(uuids.isOutsideMinMaxRange(uuid, true, uuid, true));
+        assertSame(uuids.getMinValue(), uuids.getMinValue());
+      }
+    } finally {
+      FileUtils.deleteQuietly(segmentDir);
+    }
+  }
+
+  private static DataSourceMetadata getDataSourceMetadata(SegmentMetadataImpl metadata, String column) {
+    return new ImmutableDataSource(metadata.getColumnMetadataFor(column), ColumnIndexContainer.Empty.INSTANCE)
+        .getDataSourceMetadata();
   }
 
   @Test
@@ -657,13 +776,13 @@ public class SegmentMetadataImplTest {
       // An unsupported sidecar version must rebuild from canonical metadata.
       byte[] unsupportedVersion = Files.readAllBytes(sidecar.toPath());
       ByteBuffer header = ByteBuffer.wrap(unsupportedVersion).order(ByteOrder.BIG_ENDIAN);
-      header.putInt(4, 2);
+      header.putInt(4, 3);
       header.putInt(40, sidecarCrc(unsupportedVersion));
       Files.write(sidecar.toPath(), unsupportedVersion);
       try (SegmentMetadataImpl mapped = SegmentMetadataImpl.loadMapped(segmentDir)) {
         assertEquals(mapped.getSchema(), eager.getSchema());
       }
-      assertEquals(ByteBuffer.wrap(Files.readAllBytes(sidecar.toPath())).order(ByteOrder.BIG_ENDIAN).getInt(4), 1);
+      assertEquals(ByteBuffer.wrap(Files.readAllBytes(sidecar.toPath())).order(ByteOrder.BIG_ENDIAN).getInt(4), 2);
     } finally {
       FileUtils.deleteQuietly(segmentDir);
     }
@@ -893,6 +1012,166 @@ public class SegmentMetadataImplTest {
     }
   }
 
+  @DataProvider(name = "streamOffsets")
+  public Object[][] streamOffsets() {
+    return new Object[][]{
+        // testCase, start offset, end offset
+        // Kafka offsets are numbers
+        {"kafka", "100", "200"},
+        // Kinesis offsets are JSON strings
+        {"kinesis", "{\"shardId-000000000000\":\"100\"}", "{\"shardId-000000000000\":\"200\"}"},
+        // The offsets of a custom stream are opaque strings which can contain commas, with or without whitespace
+        {"commas", "p0,100", "p0,200"},
+        {"commasAndWhitespace", "{p0=100, p1=110}", "{p0=200, p1=210}"},
+        {"commasOnly", ",", ",,"},
+        // Backslashes, along with commas as long as no backslash is followed by another one or by a comma
+        {"escapedQuote", "{\"k\":\"a\\\"b\",\"c\":1}", "{\"k\":\"a\\\"b\",\"c\":2}"},
+        {"backslashes", "a\\b,c\\", "\\\\"},
+        // A `${` without a later `}` is not a variable reference
+        {"unclosedVariable", "p0,100${open", "}${"},
+        // Only one of the offsets
+        {"startOffsetOnly", "100", null},
+        {"endOffsetOnly", null, "200"}
+    };
+  }
+
+  /// A stream offset is an opaque string, which must be read back the way it was given when the segment was built.
+  @Test(dataProvider = "streamOffsets")
+  public void testStreamOffsets(String testCase, @Nullable String startOffset, @Nullable String endOffset)
+      throws Exception {
+    File segmentDir = buildSegmentWithStreamOffsets(testCase, startOffset, endOffset);
+    try {
+      SegmentMetadataImpl metadata = new SegmentMetadataImpl(segmentDir);
+      assertEquals(metadata.getStartOffset(), startOffset);
+      assertEquals(metadata.getEndOffset(), endOffset);
+
+      // Older versions read the offsets as plain strings, and must get them in full as well
+      PropertiesConfiguration properties = SegmentMetadataUtils.getPropertiesConfiguration(segmentDir);
+      assertEquals(properties.getString(V1Constants.MetadataKeys.Segment.Realtime.START_OFFSET, null), startOffset);
+      assertEquals(properties.getString(V1Constants.MetadataKeys.Segment.Realtime.END_OFFSET, null), endOffset);
+
+      // So a rewrite keeps them
+      for (String offset : new String[]{startOffset, endOffset}) {
+        if (offset != null) {
+          assertTrue(SegmentMetadataUtils.isStreamOffsetPreserved(offset), offset);
+        }
+      }
+    } finally {
+      FileUtils.deleteQuietly(segmentDir);
+    }
+  }
+
+  @DataProvider(name = "streamOffsetsNotPreserved")
+  public Object[][] streamOffsetsNotPreserved() {
+    return new Object[][]{
+        // testCase, offset
+        {"variable", "p0,${segment.name},100"},
+        {"leadingWhitespace", " 100"},
+        {"trailingWhitespace", "100 "},
+        {"escapedBackslash", "{\"k\":\"a\\\\b\",\"c\":1}"},
+        {"backslashBeforeComma", "p0\\,100"},
+        {"supplementaryCharacter", "p0\uD83D\uDE00"}
+    };
+  }
+
+  /// A stream offset which a segment build does not keep exactly for every version is not kept by a rewrite either,
+  /// see [SegmentMetadataUtils#isStreamOffsetPreserved].
+  @Test(dataProvider = "streamOffsetsNotPreserved")
+  public void testStreamOffsetsNotPreserved(String testCase, String offset)
+      throws Exception {
+    File segmentDir = buildSegmentWithStreamOffsets(testCase, offset, offset);
+    try {
+      SegmentMetadataImpl metadata = new SegmentMetadataImpl(segmentDir);
+      PropertiesConfiguration properties = SegmentMetadataUtils.getPropertiesConfiguration(segmentDir);
+      String oldVersionStartOffset =
+          properties.getString(V1Constants.MetadataKeys.Segment.Realtime.START_OFFSET, null);
+      assertTrue(!offset.equals(metadata.getStartOffset()) || !offset.equals(oldVersionStartOffset),
+          metadata.getStartOffset() + " / " + oldVersionStartOffset);
+      assertFalse(SegmentMetadataUtils.isStreamOffsetPreserved(offset));
+    } finally {
+      FileUtils.deleteQuietly(segmentDir);
+    }
+  }
+
+  /// A stream offset is read as it is stored, while reading it as a plain string, the way older versions do,
+  /// interpolates variables in it. A rewrite does not keep such an offset, see
+  /// [SegmentMetadataUtils#isStreamOffsetPreserved].
+  @Test
+  public void testStreamOffsetsNotInterpolated()
+      throws Exception {
+    String startOffset = "p0,${segment.name},100";
+    String endOffset = "${segment.name}";
+    File segmentDir = buildSegmentWithStreamOffsets("notInterpolated", startOffset, endOffset);
+    try {
+      SegmentMetadataImpl metadata = new SegmentMetadataImpl(segmentDir);
+      assertEquals(metadata.getStartOffset(), startOffset);
+      assertEquals(metadata.getEndOffset(), endOffset);
+
+      PropertiesConfiguration properties = SegmentMetadataUtils.getPropertiesConfiguration(segmentDir);
+      assertEquals(properties.getString(V1Constants.MetadataKeys.Segment.Realtime.START_OFFSET),
+          "p0,streamOffsetsSegment,100");
+      assertEquals(properties.getString(V1Constants.MetadataKeys.Segment.Realtime.END_OFFSET), "streamOffsetsSegment");
+    } finally {
+      FileUtils.deleteQuietly(segmentDir);
+    }
+  }
+
+  /// Segments used to be written with a stream offset split into a list on its commas, where reading it as a plain
+  /// string returns only the part before the first comma. The offsets of such a segment must be put back together.
+  @Test
+  public void testStreamOffsetsSplitIntoList()
+      throws Exception {
+    String startOffset = "p0,100";
+    String endOffset = "p0,200,";
+    File segmentDir = buildSegmentWithStreamOffsets("splitIntoList", startOffset, endOffset);
+    try {
+      // Set the offsets as is, the way they used to be written
+      PropertiesConfiguration properties = SegmentMetadataUtils.getPropertiesConfiguration(segmentDir);
+      properties.setProperty(V1Constants.MetadataKeys.Segment.Realtime.START_OFFSET, startOffset);
+      properties.setProperty(V1Constants.MetadataKeys.Segment.Realtime.END_OFFSET, endOffset);
+      SegmentMetadataUtils.savePropertiesConfiguration(properties, segmentDir);
+      properties = SegmentMetadataUtils.getPropertiesConfiguration(segmentDir);
+      assertEquals(properties.getList(V1Constants.MetadataKeys.Segment.Realtime.START_OFFSET), List.of("p0", "100"));
+      assertEquals(properties.getString(V1Constants.MetadataKeys.Segment.Realtime.START_OFFSET), "p0");
+      assertEquals(properties.getList(V1Constants.MetadataKeys.Segment.Realtime.END_OFFSET),
+          List.of("p0", "200", ""));
+      assertEquals(properties.getString(V1Constants.MetadataKeys.Segment.Realtime.END_OFFSET), "p0");
+
+      SegmentMetadataImpl metadata = new SegmentMetadataImpl(segmentDir);
+      assertEquals(metadata.getStartOffset(), startOffset);
+      assertEquals(metadata.getEndOffset(), endOffset);
+    } finally {
+      FileUtils.deleteQuietly(segmentDir);
+    }
+  }
+
+  /// Builds a small segment that records the given stream start/end offsets, the way a committed realtime segment
+  /// does.
+  private static File buildSegmentWithStreamOffsets(String testCase, @Nullable String startOffset,
+      @Nullable String endOffset)
+      throws Exception {
+    Schema schema = new Schema.SchemaBuilder().setSchemaName("testStreamOffsets")
+        .addSingleValueDimension("dim", FieldSpec.DataType.INT)
+        .build();
+    TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME).setTableName("testStreamOffsets").build();
+    SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
+    config.setOutDir(new File(INDEX_DIR, "streamOffsets-" + testCase).getAbsolutePath());
+    config.setSegmentName("streamOffsetsSegment");
+    SegmentZKPropsConfig segmentZKPropsConfig = new SegmentZKPropsConfig();
+    segmentZKPropsConfig.setStartOffset(startOffset);
+    segmentZKPropsConfig.setEndOffset(endOffset);
+    config.setSegmentZKPropsConfig(segmentZKPropsConfig);
+    List<GenericRow> rows = new ArrayList<>();
+    for (int i = 0; i < 10; i++) {
+      GenericRow row = new GenericRow();
+      row.putValue("dim", i);
+      rows.add(row);
+    }
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, new GenericRowRecordReader(rows));
+    driver.build();
+    return driver.getOutputDirectory();
+  }
+
   private static File buildOpenStructSegment(String parent)
       throws Exception {
     Map<String, FieldSpec> children = new HashMap<>();
@@ -923,8 +1202,7 @@ public class SegmentMetadataImplTest {
       row.putValue("dim", "val-" + i);
       rows.add(row);
     }
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(rows));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, new GenericRowRecordReader(rows));
     driver.build();
     return driver.getOutputDirectory();
   }

@@ -35,8 +35,10 @@ import org.apache.pinot.segment.spi.creator.SegmentVersion;
 import org.apache.pinot.segment.spi.index.FieldIndexConfigs;
 import org.apache.pinot.segment.spi.index.FieldIndexConfigsUtil;
 import org.apache.pinot.segment.spi.index.StandardIndexes;
+import org.apache.pinot.segment.spi.index.creator.VectorIndexConfig;
 import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
 import org.apache.pinot.segment.spi.loader.SegmentDirectoryLoaderRegistry;
+import org.apache.pinot.segment.spi.store.SegmentDirectory;
 import org.apache.pinot.spi.config.instance.InstanceDataManagerConfig;
 import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.config.table.IndexConfig;
@@ -420,6 +422,45 @@ public class IndexLoadingConfig {
   public IndexLoadingConfig copyWithSegmentTier(@Nullable String segmentTier) {
     IndexLoadingConfig derived = new IndexLoadingConfig(this);
     derived.setSegmentTier(segmentTier);
+    return derived;
+  }
+
+  /// Preserves the vector entries served by a remote directory when staging a copy for the same tier. Extracting
+  /// them to sidecars would make them unreadable after upload. Only carry over existing entries: packing a new
+  /// index under the default configuration can break older replicas sharing that tier during a rolling upgrade.
+  /// Enable storeInSegmentFile on the target tier to opt into packing new indexes once all replicas can read them.
+  public IndexLoadingConfig withStagedVectorIndexes(SegmentDirectory source, @Nullable String targetTier) {
+    if (!Objects.equals(_segmentTier, targetTier) || source.getSegmentMetadata().getIndexDir() != null
+        || source.getSegmentMetadata().getVersion() != SegmentVersion.v3) {
+      return this;
+    }
+    Map<String, FieldIndexConfigs> updatedConfigs = null;
+    for (String column : source.getColumnsWithIndex(StandardIndexes.vector())) {
+      FieldIndexConfigs fieldConfigs = getFieldIndexConfig(column);
+      if (fieldConfigs == null) {
+        continue;
+      }
+      VectorIndexConfig vectorConfig = fieldConfigs.getConfig(StandardIndexes.vector());
+      if (vectorConfig.isDisabled() || vectorConfig.isStoreInSegmentFile()) {
+        continue;
+      }
+      Map<String, String> properties =
+          vectorConfig.getProperties() != null ? new HashMap<>(vectorConfig.getProperties()) : new HashMap<>();
+      properties.put(VectorIndexConfig.STORE_IN_SEGMENT_FILE, "true");
+      VectorIndexConfig packed = new VectorIndexConfig(false, vectorConfig.getVectorIndexType(),
+          vectorConfig.getVectorDimension(), vectorConfig.getVersion(), vectorConfig.getVectorDistanceFunction(),
+          properties);
+      if (updatedConfigs == null) {
+        updatedConfigs = new HashMap<>(getFieldIndexConfigByColName());
+      }
+      updatedConfigs.put(column, new FieldIndexConfigs.Builder(fieldConfigs).add(StandardIndexes.vector(), packed)
+          .build());
+    }
+    if (updatedConfigs == null) {
+      return this;
+    }
+    IndexLoadingConfig derived = new IndexLoadingConfig(this);
+    derived._resolvedIndexState = getResolvedIndexState().withIndexConfigsByColName(updatedConfigs);
     return derived;
   }
 

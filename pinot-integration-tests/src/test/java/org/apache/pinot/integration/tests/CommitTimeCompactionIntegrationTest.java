@@ -67,10 +67,8 @@ public class CommitTimeCompactionIntegrationTest extends BaseClusterIntegrationT
   public static final String UPSERT_SCHEMA_FILE_NAME = "upsert_table_test.schema";
   /// Index of the baseline table without commit-time compaction in the array [#createTables] returns
   private static final int BASELINE = 0;
-  /// Index of the table with commit-time compaction and the row-major segment builder
-  private static final int ROW_MAJOR = 1;
-  /// Index of the table with commit-time compaction and the column-major segment builder
-  private static final int COLUMN_MAJOR = 2;
+  /// Index of the table with commit-time compaction in the array [#createTables] returns
+  private static final int COMPACTED = 1;
 
   @BeforeClass
   public void setUp()
@@ -104,14 +102,14 @@ public class CommitTimeCompactionIntegrationTest extends BaseClusterIntegrationT
   public void testCommitTimeCompactionComparison()
       throws Exception {
     // Validate that enableCommitTimeCompaction=true removes invalid records compared to
-    // enableCommitTimeCompaction=false, with both the row-major and the column-major segment builder
+    // enableCommitTimeCompaction=false
     String kafkaTopicName = getKafkaTopic() + "-compaction-comparison";
     setUpKafka(kafkaTopicName, INPUT_DATA_SMALL_TAR_FILE);
     String[] tables = createTables("gameScoresCommitTime", kafkaTopicName, getNumKafkaPartitions(), CSV_SCHEMA_HEADER,
         this::createSchema, () -> new UpsertConfig(UpsertConfig.Mode.FULL), indexingConfig -> {
         });
 
-    // All three tables serve the latest fixture row per player
+    // Both tables serve the latest fixture row per player
     waitForAllDocsLoaded(tables, 90_000L, 10);
     assertRowsOnTables(UpsertDedupTestFixtures.GAME_SCORES_COLUMNS, UpsertDedupTestFixtures.GAME_SCORES_WINNERS,
         tables);
@@ -247,7 +245,7 @@ public class CommitTimeCompactionIntegrationTest extends BaseClusterIntegrationT
         }, indexingConfig -> {
         });
 
-    // All three tables serve the merged row per player. Out-of-order fixture rows are not merged, and UNION keeps the
+    // Both tables serve the merged row per player. Out-of-order fixture rows are not merged, and UNION keeps the
     // values sorted.
     waitForAllDocsLoaded(tables, 90_000L, 10);
     assertRowsOnTables(UpsertDedupTestFixtures.GAME_SCORES_COLUMNS, List.of(
@@ -390,19 +388,17 @@ public class CommitTimeCompactionIntegrationTest extends BaseClusterIntegrationT
     pushCsvIntoKafka(dataFiles.get(0), kafkaTopicName, 0);
   }
 
-  /// Creates the three tables every test compares, all consuming the same topic: a baseline table without
-  /// commit-time compaction, and two tables with it, built with the row-major and the column-major segment builder.
-  /// Only the compaction and the segment builder differ between the three.
+  /// Creates the two tables every test compares, both consuming the same topic: a baseline table without commit-time
+  /// compaction, and a table with it. Only the compaction differs between the two.
   ///
-  /// @return the table names, indexed by [#BASELINE], [#ROW_MAJOR] and [#COLUMN_MAJOR]
+  /// @return the table names, indexed by [#BASELINE] and [#COMPACTED]
   private String[] createTables(String namePrefix, String kafkaTopicName, int numPartitions, String csvHeader,
       Callable<Schema> schemaSupplier, Supplier<UpsertConfig> upsertConfigSupplier,
       Consumer<IndexingConfig> indexingConfigCustomizer)
       throws Exception {
-    String[] tableNames = new String[3];
+    String[] tableNames = new String[2];
     tableNames[BASELINE] = namePrefix + "CompactionDisabled";
-    tableNames[ROW_MAJOR] = namePrefix + "CompactionEnabled";
-    tableNames[COLUMN_MAJOR] = namePrefix + "CompactionColumnMajor";
+    tableNames[COMPACTED] = namePrefix + "CompactionEnabled";
     for (int i = 0; i < tableNames.length; i++) {
       Schema schema = schemaSupplier.call();
       schema.setSchemaName(tableNames[i]);
@@ -415,7 +411,6 @@ public class CommitTimeCompactionIntegrationTest extends BaseClusterIntegrationT
       TableConfig tableConfig = createCSVUpsertTableConfig(tableNames[i], kafkaTopicName, numPartitions,
           csvDecoderProperties, upsertConfig, PRIMARY_KEY_COL);
       indexingConfigCustomizer.accept(tableConfig.getIndexingConfig());
-      tableConfig.getIndexingConfig().setColumnMajorSegmentBuilderEnabled(i == COLUMN_MAJOR);
       addTableConfig(tableConfig);
     }
     return tableNames;
@@ -551,14 +546,13 @@ public class CommitTimeCompactionIntegrationTest extends BaseClusterIntegrationT
     }
   }
 
-  /// Validates the tables after the commit: each compacted table holds exactly the expected rows physically, i.e.
+  /// Validates the tables after the commit: the compacted table holds exactly the expected rows physically, i.e.
   /// commit-time compaction dropped every replaced row and kept every valid one; the baseline table keeps every
-  /// ingested row; and all three tables still serve the expected rows.
+  /// ingested row; and both tables still serve the expected rows.
   protected void validatePostCommitCompaction(String[] tableNames, long expectedBaselineRawDocs, String columns,
       List<List<Object>> expectedRows)
       throws Exception {
-    assertRows(rawRowsQuery(columns, tableNames[ROW_MAJOR]), expectedRows);
-    assertRows(rawRowsQuery(columns, tableNames[COLUMN_MAJOR]), expectedRows);
+    assertRows(rawRowsQuery(columns, tableNames[COMPACTED]), expectedRows);
     assertEquals(getCurrentRawCountStarResult(tableNames[BASELINE]), expectedBaselineRawDocs,
         "Baseline table without commit-time compaction should keep every ingested row");
     assertRowsOnTables(columns, expectedRows, tableNames);
@@ -634,8 +628,7 @@ public class CommitTimeCompactionIntegrationTest extends BaseClusterIntegrationT
     List<List<Object>> expectedRawRows = List.of(expectedRows.get(0),
         List.of(101, "Alice-Updated1", "dota", 2000.0, 1681300001000L, true), expectedRows.get(1),
         List.of(103, "Charlie-New", "chess", 2500.0, 1681300004000L, true));
-    assertRows(rawRowsQuery(UpsertDedupTestFixtures.GAME_SCORES_COLUMNS, tables[ROW_MAJOR]), expectedRawRows);
-    assertRows(rawRowsQuery(UpsertDedupTestFixtures.GAME_SCORES_COLUMNS, tables[COLUMN_MAJOR]), expectedRawRows);
+    assertRows(rawRowsQuery(UpsertDedupTestFixtures.GAME_SCORES_COLUMNS, tables[COMPACTED]), expectedRawRows);
     assertEquals(getCurrentRawCountStarResult(tables[BASELINE]), 15L,
         "Baseline table without commit-time compaction should keep every ingested row");
 

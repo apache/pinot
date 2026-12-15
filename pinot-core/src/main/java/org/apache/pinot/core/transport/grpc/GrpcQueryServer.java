@@ -70,6 +70,8 @@ import org.slf4j.LoggerFactory;
 
 
 // TODO: Plug in QueryScheduler
+/// Serves single-stage queries submitted over gRPC. Groovy transforms are disabled on this listener,
+/// including for brokers configured with `pinot.broker.request.handler.type=grpc`.
 public class GrpcQueryServer extends PinotQueryServerGrpc.PinotQueryServerImplBase {
   private static final Logger LOGGER = LoggerFactory.getLogger(GrpcQueryServer.class);
   // the key is the hashCode of the TlsConfig, the value is the SslContext

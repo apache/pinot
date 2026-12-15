@@ -20,8 +20,10 @@ package org.apache.pinot.spi.trace;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import org.apache.pinot.spi.exception.QueryErrorCode;
 
@@ -37,6 +39,8 @@ public class DefaultRequestContext implements RequestScope {
   private String _query;
   private QueryFingerprint _queryFingerprint;
   private List<String> _tableNames = new ArrayList<>();
+  private Set<String> _authorizedLookupTables = Set.of();
+  private Set<String> _cursorSubqueryTables = Set.of();
   private long _processingTimeMillis = -1;
   private long _totalDocs;
   private long _numDocsScanned;
@@ -288,6 +292,34 @@ public class DefaultRequestContext implements RequestScope {
   @Override
   public List<String> getTableNames() {
     return _tableNames;
+  }
+
+  @Override
+  public void addCursorSubqueryTables(Set<String> tableNames) {
+    if (_cursorSubqueryTables.isEmpty()) {
+      _cursorSubqueryTables = new HashSet<>(tableNames);
+    } else {
+      _cursorSubqueryTables.addAll(tableNames);
+    }
+  }
+
+  @Override
+  public Set<String> getCursorSubqueryTables() {
+    return Set.copyOf(_cursorSubqueryTables);
+  }
+
+  @Override
+  public void addAuthorizedLookupTables(Set<String> tableNames) {
+    if (_authorizedLookupTables.isEmpty()) {
+      _authorizedLookupTables = new HashSet<>(tableNames);
+    } else {
+      _authorizedLookupTables.addAll(tableNames);
+    }
+  }
+
+  @Override
+  public Set<String> getAuthorizedLookupTables() {
+    return Set.copyOf(_authorizedLookupTables);
   }
 
   @Override

@@ -47,6 +47,7 @@ import org.apache.pinot.segment.spi.index.IndexType;
 import org.apache.pinot.segment.spi.index.reader.JsonIndexReader;
 import org.apache.pinot.segment.spi.index.reader.NullValueVectorReader;
 import org.apache.pinot.spi.data.FieldSpec;
+import org.apache.pinot.spi.data.Schema;
 import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 
 
@@ -74,6 +75,11 @@ public class MapFilterOperator extends BaseFilterOperator {
 
   public MapFilterOperator(IndexSegment indexSegment, Predicate predicate, QueryContext queryContext,
       int numDocs) {
+    this(indexSegment, predicate, queryContext, numDocs, queryContext.getSchema());
+  }
+
+  public MapFilterOperator(IndexSegment indexSegment, Predicate predicate, QueryContext queryContext, int numDocs,
+      Schema schema) {
     super(numDocs, queryContext.isNullHandlingEnabled());
     _predicate = predicate;
 
@@ -102,7 +108,7 @@ public class MapFilterOperator extends BaseFilterOperator {
       return;
     }
 
-    _delegate = new ExpressionFilterOperator(indexSegment, queryContext, predicate, numDocs);
+    _delegate = new ExpressionFilterOperator(indexSegment, queryContext, predicate, numDocs, schema);
     _delegateType = DelegateType.EXPRESSION_FILTER;
   }
 
