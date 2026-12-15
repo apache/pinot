@@ -29,7 +29,7 @@ import org.apache.pinot.common.response.broker.ResultTable;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.core.operator.query.SelectionOnlyOperator;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.IndexSegment;
@@ -176,9 +176,7 @@ public class MapColumnMissingFromSegmentQueriesTest extends BaseQueriesTest {
     SegmentGeneratorConfig config = new SegmentGeneratorConfig(TABLE_CONFIG, SCHEMA_WITHOUT_MAP);
     config.setOutDir(INDEX_DIR.getPath());
     config.setSegmentName(SEGMENT_NAME);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(rows));
-    driver.build();
+    new SegmentIndexCreationDriver(config, new GenericRowRecordReader(rows)).build();
 
     Schema loadSchema = columnAdded ? SCHEMA_WITH_MAP : SCHEMA_WITHOUT_MAP;
     _indexSegment = ImmutableSegmentLoader.load(new File(INDEX_DIR, SEGMENT_NAME),

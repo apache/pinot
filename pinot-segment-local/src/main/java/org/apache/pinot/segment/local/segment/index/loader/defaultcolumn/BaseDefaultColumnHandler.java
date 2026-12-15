@@ -90,7 +90,6 @@ import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
 import org.apache.pinot.spi.config.table.ingestion.TransformConfig;
-import org.apache.pinot.spi.data.ComplexFieldSpec;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
@@ -365,8 +364,7 @@ public abstract class BaseDefaultColumnHandler implements DefaultColumnHandler {
             defaultColumnActionMap.put(column, DefaultColumnAction.UPDATE_DATE_TIME_DEFAULT_VALUE);
           }
         } else if (fieldTypeInMetadata == COMPLEX) {
-          if (dataTypeInMetadata != dataTypeInSchema
-              || mapKeyOrValueTypeDiffers(fieldSpecInMetadata, fieldSpecInSchema)) {
+          if (dataTypeInMetadata != dataTypeInSchema) {
             defaultColumnActionMap.put(column, DefaultColumnAction.UPDATE_COMPLEX_DATA_TYPE);
           } else if (!defaultValueInSchema.equals(defaultValueInMetadata)) {
             defaultColumnActionMap.put(column, DefaultColumnAction.UPDATE_COMPLEX_DEFAULT_VALUE);
@@ -608,27 +606,6 @@ public abstract class BaseDefaultColumnHandler implements DefaultColumnHandler {
     long uncompressedValueSizeInBytes = (long) columnStatistics.getTotalNumberOfEntries()
         * (storedType.isFixedWidth() ? storedType.size() : dictionaryElementSize);
     putDictionaryCompressionStats(column, uncompressedValueSizeInBytes);
-  }
-
-  /// Whether two specs of the same COMPLEX data type are MAP specs that differ in their key or value type, which decide
-  /// how the values are stored. The rest of each child spec is not compared.
-  private static boolean mapKeyOrValueTypeDiffers(FieldSpec fieldSpecInMetadata, FieldSpec fieldSpecInSchema) {
-    if (fieldSpecInSchema.getDataType() != DataType.MAP) {
-      return false;
-    }
-    for (String child : List.of(ComplexFieldSpec.KEY_FIELD, ComplexFieldSpec.VALUE_FIELD)) {
-      if (childDataType((ComplexFieldSpec) fieldSpecInMetadata, child)
-          != childDataType((ComplexFieldSpec) fieldSpecInSchema, child)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  @Nullable
-  private static DataType childDataType(ComplexFieldSpec complexFieldSpec, String child) {
-    FieldSpec childFieldSpec = complexFieldSpec.getChildFieldSpec(child);
-    return childFieldSpec != null ? childFieldSpec.getDataType() : null;
   }
 
   /// Helper method to create the V1 indices for a MAP column with default values. A MAP column is stored without a

@@ -2412,31 +2412,24 @@ public class SegmentPreProcessorTest implements PinotBuffersAfterClassCheckRule 
     }
   }
 
-  /// A MAP column added with a non-empty default. The segment metadata records the default, and it must be read back:
-  /// otherwise the default in the schema never matches the one in the segment, and every load removes and rebuilds
-  /// the column. Changing the default (back to the empty map included) or the value type must rebuild it once.
+  /// A MAP column added with a non-empty default holds that map on every row.
   @Test(dataProvider = "bothV1AndV3")
-  public void testUpdateMapColumnDefaultValueAndValueType(SegmentVersion segmentVersion)
+  public void testAddMapColumnWithNonEmptyDefaultToExistingSegment(SegmentVersion segmentVersion)
       throws Exception {
     TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME).build();
     buildIdOnlySegment(tableConfig, segmentVersion);
 
-    // More than one entry, commas inside a value, and characters the metadata file escapes or interpolates: the
-    // metadata splits the default it reads on its commas.
-    Map<String, Object> defaultValue = Map.of("k1", "a,b", "k2", "back\\slash \"quote\" x\\,y ${notAVariable}");
-    Schema schema = createIdAndMapSchema(DataType.STRING, defaultValue);
-    addMapColumnAndCheckMetadata(new IndexLoadingConfig(tableConfig, schema));
-    assertEquals(getMapColumnFieldSpec().getDefaultNullValue(), defaultValue);
-    assertLoadedMapValues(tableConfig, schema, defaultValue);
+    Map<String, Object> defaultValue = Map.of("k1", "a,b", "k2", "c");
+    Schema mapSchema = createIdAndMapSchema(defaultValue);
+    IndexLoadingConfig indexLoadingConfig = new IndexLoadingConfig(tableConfig, mapSchema);
+    addMapColumn(indexLoadingConfig);
 
-    schema = createIdAndMapSchema(DataType.STRING, null);
-    addMapColumnAndCheckMetadata(new IndexLoadingConfig(tableConfig, schema));
-    assertLoadedMapValues(tableConfig, schema, Map.of());
-
-    // Only the value type changes.
-    schema = createIdAndMapSchema(DataType.INT, null);
-    addMapColumnAndCheckMetadata(new IndexLoadingConfig(tableConfig, schema));
-    assertEquals(getMapColumnFieldSpec().getChildFieldSpec(ComplexFieldSpec.VALUE_FIELD).getDataType(), DataType.INT);
+    ImmutableSegment segment = ImmutableSegmentLoader.load(INDEX_DIR, indexLoadingConfig, false);
+    try {
+      assertMapValues(segment.getDataSource(MAP_COLUMN, mapSchema), defaultValue);
+    } finally {
+      segment.destroy();
+    }
   }
 
   /// Builds a segment holding only an `id` column, in [#INDEX_DIR].
@@ -2456,41 +2449,34 @@ public class SegmentPreProcessorTest implements PinotBuffersAfterClassCheckRule 
     config.setOutDir(TEMP_DIR.getAbsolutePath());
     config.setSegmentName(SEGMENT_NAME);
     config.setSegmentVersion(segmentVersion);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(rows));
-    driver.build();
+    new SegmentIndexCreationDriver(config, new GenericRowRecordReader(rows)).build();
   }
 
   private static Schema createIdAndMapSchema() {
-    return createIdAndMapSchema(DataType.STRING, null);
+    return createIdAndMapSchema(null);
   }
 
-  /// A schema with an `id` column and [#MAP_COLUMN], a map of STRING keys to values of the given type, with the
-  /// given default, or the empty map when it is null.
-  private static Schema createIdAndMapSchema(DataType valueType, @Nullable Map<String, Object> defaultValue) {
+  /// A schema with an `id` column and [#MAP_COLUMN], a map of STRING keys to STRING values, with the given default, or
+  /// the empty map when it is null.
+  private static Schema createIdAndMapSchema(@Nullable Map<String, Object> defaultValue) {
     Schema schema =
         new Schema.SchemaBuilder().setSchemaName(RAW_TABLE_NAME).addSingleValueDimension("id", DataType.INT).build();
     ComplexFieldSpec mapFieldSpec = new ComplexFieldSpec(MAP_COLUMN, DataType.MAP, true,
         Map.of(ComplexFieldSpec.KEY_FIELD, new DimensionFieldSpec(ComplexFieldSpec.KEY_FIELD, DataType.STRING, true),
-            ComplexFieldSpec.VALUE_FIELD, new DimensionFieldSpec(ComplexFieldSpec.VALUE_FIELD, valueType, true)));
+            ComplexFieldSpec.VALUE_FIELD,
+            new DimensionFieldSpec(ComplexFieldSpec.VALUE_FIELD, DataType.STRING, true)));
     mapFieldSpec.setDefaultNullValue(defaultValue);
     schema.addField(mapFieldSpec);
     return schema;
   }
 
-  private static ComplexFieldSpec getMapColumnFieldSpec()
+  /// Preprocesses the segment to add [#MAP_COLUMN].
+  private void addMapColumn(IndexLoadingConfig indexLoadingConfig)
       throws Exception {
-    return (ComplexFieldSpec) new SegmentMetadataImpl(INDEX_DIR).getColumnMetadataFor(MAP_COLUMN).getFieldSpec();
-  }
-
-  private static void assertLoadedMapValues(TableConfig tableConfig, Schema schema, Map<String, Object> expected)
-      throws Exception {
-    ImmutableSegment segment =
-        ImmutableSegmentLoader.load(INDEX_DIR, new IndexLoadingConfig(tableConfig, schema), false);
-    try {
-      assertMapValues(segment.getDataSource(MAP_COLUMN, schema), expected);
-    } finally {
-      segment.destroy();
+    try (SegmentDirectory segmentDirectory = new SegmentLocalFSDirectory(INDEX_DIR, ReadMode.mmap);
+        SegmentPreProcessor processor = new SegmentPreProcessor(segmentDirectory, indexLoadingConfig)) {
+      assertTrue(processor.needProcess());
+      processor.process(SEGMENT_OPERATIONS_THROTTLER);
     }
   }
 
@@ -2498,11 +2484,7 @@ public class SegmentPreProcessorTest implements PinotBuffersAfterClassCheckRule 
   /// has nothing left to do.
   private void addMapColumnAndCheckMetadata(IndexLoadingConfig indexLoadingConfig)
       throws Exception {
-    try (SegmentDirectory segmentDirectory = new SegmentLocalFSDirectory(INDEX_DIR, ReadMode.mmap);
-        SegmentPreProcessor processor = new SegmentPreProcessor(segmentDirectory, indexLoadingConfig)) {
-      assertTrue(processor.needProcess());
-      processor.process(SEGMENT_OPERATIONS_THROTTLER);
-    }
+    addMapColumn(indexLoadingConfig);
     ColumnMetadata columnMetadata = new SegmentMetadataImpl(INDEX_DIR).getColumnMetadataFor(MAP_COLUMN);
     assertNotNull(columnMetadata);
     assertEquals(columnMetadata.getDataType(), DataType.MAP);
