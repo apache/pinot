@@ -61,9 +61,10 @@ public class SegmentGenerationJobUtils implements Serializable {
   public static final String DEPENDENCY_JAR_DIR = "dependencyJarDir";
   public static final String STAGING_DIR = "stagingDir";
   /// Optional extraConfigs key controlling the number of parallel staging to deep-store copy threads.
-  /// Default is [#DEFAULT_STAGING_COPY_PARALLELISM]. Cap is [#MAX_STAGING_COPY_PARALLELISM].
+  /// Default is [#DEFAULT_STAGING_COPY_PARALLELISM], which keeps the copy serial, so parallel moves are opt-in.
+  /// Cap is [#MAX_STAGING_COPY_PARALLELISM].
   public static final String STAGING_COPY_PARALLELISM = "stagingCopyParallelism";
-  public static final int DEFAULT_STAGING_COPY_PARALLELISM = 10;
+  public static final int DEFAULT_STAGING_COPY_PARALLELISM = 1;
   public static final int MAX_STAGING_COPY_PARALLELISM = 64;
 
   /// Always use local directory sequence id unless explicitly config: "use.global.directory.sequence.id".
@@ -116,7 +117,7 @@ public class SegmentGenerationJobUtils implements Serializable {
   /// If <overwrite> is true, and the source file exists in the destination directory, then replace it, otherwise
   /// log a warning and continue. We assume that source and destination directories are on the same filesystem,
   /// so that move() can be used.
-  /// Uses [#DEFAULT_STAGING_COPY_PARALLELISM] worker threads.
+  /// Uses [#DEFAULT_STAGING_COPY_PARALLELISM] workers, so files are moved one at a time on the calling thread.
   ///
   /// The shared [PinotFS] instance must support concurrent `move` of distinct paths (true for
   /// `LocalPinotFS` and typical remote implementations).

@@ -94,11 +94,14 @@ public class SegmentGenerationJobUtilsTest {
 
   @Test
   public void testGetStagingCopyParallelism() {
-    assertEquals(SegmentGenerationJobUtils.getStagingCopyParallelism(null), 10);
+    // Parallel moves are opt-in.
+    assertEquals(SegmentGenerationJobUtils.DEFAULT_STAGING_COPY_PARALLELISM, 1);
+    assertEquals(SegmentGenerationJobUtils.getStagingCopyParallelism(null),
+        SegmentGenerationJobUtils.DEFAULT_STAGING_COPY_PARALLELISM);
     assertEquals(SegmentGenerationJobUtils.getStagingCopyParallelism(Map.of()),
         SegmentGenerationJobUtils.DEFAULT_STAGING_COPY_PARALLELISM);
     assertEquals(SegmentGenerationJobUtils.getStagingCopyParallelism(
-        Map.of(SegmentGenerationJobUtils.STAGING_COPY_PARALLELISM, "1")), 1);
+        Map.of(SegmentGenerationJobUtils.STAGING_COPY_PARALLELISM, "4")), 4);
     assertEquals(SegmentGenerationJobUtils.getStagingCopyParallelism(
             Map.of(SegmentGenerationJobUtils.STAGING_COPY_PARALLELISM, "0")),
         SegmentGenerationJobUtils.DEFAULT_STAGING_COPY_PARALLELISM);
