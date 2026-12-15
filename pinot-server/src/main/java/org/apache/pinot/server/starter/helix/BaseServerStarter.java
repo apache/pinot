@@ -864,7 +864,7 @@ public abstract class BaseServerStarter implements ServiceStartable {
       }
     }
 
-    // Register handler to refresh the GRPC mailbox channels to servers when they come online
+    // Register handlers to refresh the GRPC mailbox channels to servers and brokers when they restart
     WorkerQueryServer workerQueryServer = _serverInstance.getWorkerQueryServer();
     if (workerQueryServer != null) {
       MailboxService mailboxService = workerQueryServer.getQueryRunner().getMailboxService();
@@ -875,8 +875,14 @@ public abstract class BaseServerStarter implements ServiceStartable {
       } catch (Exception e) {
         LOGGER.error("Failed to register ServerMailboxChannelRefreshHandler", e);
       }
+      LOGGER.info("Registering BrokerMailboxChannelRefreshHandler");
+      try {
+        _helixManager.addLiveInstanceChangeListener(new BrokerMailboxChannelRefreshHandler(mailboxService));
+      } catch (Exception e) {
+        LOGGER.error("Failed to register BrokerMailboxChannelRefreshHandler", e);
+      }
     } else {
-      LOGGER.info("Multi-stage query engine not enabled, skipping ServerMailboxChannelRefreshHandler registration");
+      LOGGER.info("Multi-stage query engine not enabled, skipping mailbox channel refresh handler registration");
     }
 
     // Start restlet server for admin API endpoint
