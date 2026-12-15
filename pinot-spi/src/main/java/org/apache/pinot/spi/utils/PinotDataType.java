@@ -519,17 +519,11 @@ public enum PinotDataType {
   BIG_DECIMAL {
     @Override
     public int toInt(Object value) {
-      if (value instanceof BigDecimal) {
-        return (int) saturatedLongValue((BigDecimal) value, MIN_INT_DECIMAL, MAX_INT_DECIMAL);
-      }
       return ((Number) value).intValue();
     }
 
     @Override
     public long toLong(Object value) {
-      if (value instanceof BigDecimal) {
-        return saturatedLongValue((BigDecimal) value, MIN_LONG_DECIMAL, MAX_LONG_DECIMAL);
-      }
       return ((Number) value).longValue();
     }
 
@@ -560,7 +554,7 @@ public enum PinotDataType {
 
     @Override
     public Timestamp toTimestamp(Object value) {
-      return new Timestamp(toLong(value));
+      return new Timestamp(((Number) value).longValue());
     }
 
     @Override
@@ -1413,11 +1407,6 @@ public enum PinotDataType {
 
   OBJECT_ARRAY;
 
-  private static final BigDecimal MIN_INT_DECIMAL = BigDecimal.valueOf(Integer.MIN_VALUE);
-  private static final BigDecimal MAX_INT_DECIMAL = BigDecimal.valueOf(Integer.MAX_VALUE);
-  private static final BigDecimal MIN_LONG_DECIMAL = BigDecimal.valueOf(Long.MIN_VALUE);
-  private static final BigDecimal MAX_LONG_DECIMAL = BigDecimal.valueOf(Long.MAX_VALUE);
-
   /// NOTE: override toInt(), toLong(), toFloat(), toDouble(), toBoolean(), toTimestamp(), toString(), and
   /// toBytes() for single-value types.
 
@@ -1693,7 +1682,11 @@ public enum PinotDataType {
       boolean[] booleanArray = new boolean[length];
       PinotDataType singleValueType = getSingleValueType();
       for (int i = 0; i < length; i++) {
-        booleanArray[i] = singleValueType.toBoolean(valueArray[i]);
+        try {
+          booleanArray[i] = singleValueType.toBoolean(valueArray[i]);
+        } catch (ClassCastException e) {
+          booleanArray[i] = anyToBoolean(valueArray[i]);
+        }
       }
       return booleanArray;
     }
@@ -1711,7 +1704,11 @@ public enum PinotDataType {
       Boolean[] booleanArray = new Boolean[length];
       PinotDataType singleValueType = getSingleValueType();
       for (int i = 0; i < length; i++) {
-        booleanArray[i] = singleValueType.toBoolean(valueArray[i]);
+        try {
+          booleanArray[i] = singleValueType.toBoolean(valueArray[i]);
+        } catch (ClassCastException e) {
+          booleanArray[i] = anyToBoolean(valueArray[i]);
+        }
       }
       return booleanArray;
     }
@@ -1729,7 +1726,11 @@ public enum PinotDataType {
       Timestamp[] timestampArray = new Timestamp[length];
       PinotDataType singleValueType = getSingleValueType();
       for (int i = 0; i < length; i++) {
-        timestampArray[i] = singleValueType.toTimestamp(valueArray[i]);
+        try {
+          timestampArray[i] = singleValueType.toTimestamp(valueArray[i]);
+        } catch (ClassCastException e) {
+          timestampArray[i] = anyToTimestamp(valueArray[i]);
+        }
       }
       return timestampArray;
     }
@@ -2049,25 +2050,20 @@ public enum PinotDataType {
     return getSingleValueType(val).toDouble(val);
   }
 
-  /// Truncates `value` toward zero and saturates it at `[min, max]`, which is what a `double` to `int`/`long`
-  /// cast does. JSON floats used to be decoded as `Double`, so this keeps an out-of-range decimal at the nearest
-  /// bound; `BigDecimal.intValue()`/`longValue()` would instead keep only its low-order bits.
-  private static long saturatedLongValue(BigDecimal value, BigDecimal min, BigDecimal max) {
-    if (value.compareTo(max) >= 0) {
-      return max.longValue();
-    }
-    if (value.compareTo(min) <= 0) {
-      return min.longValue();
-    }
-    return value.longValue();
-  }
-
   private static BigDecimal anyToBigDecimal(Object val) {
     return getSingleValueType(val).toBigDecimal(val);
   }
 
   private static String anyToString(Object val) {
     return getSingleValueType(val).toString(val);
+  }
+
+  private static boolean anyToBoolean(Object val) {
+    return getSingleValueType(val).toBoolean(val);
+  }
+
+  private static Timestamp anyToTimestamp(Object val) {
+    return getSingleValueType(val).toTimestamp(val);
   }
 
   /// Returns the [PinotDataType] for the given [FieldSpec] for data ingestion purpose. Returns object array

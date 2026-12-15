@@ -269,30 +269,39 @@ public class PinotDataTypeTest {
         new boolean[]{false, true});
   }
 
-  /// JSON floats used to be decoded as Double, whose narrowing to int/long saturates. A BigDecimal outside the
-  /// target range must saturate the same way instead of keeping only its low-order bits.
+  /// `BIG_DECIMAL` narrowing keeps `BigDecimal.intValue()`/`longValue()` semantics, so a constant-folded `CAST`
+  /// matches a column `CAST`, whose dictionary and raw readers narrow the same way. Ingestion saturates out-of-range
+  /// decimals separately, in `DataTypeTransformerUtils`.
   @Test
-  public void testBigDecimalNarrowingSaturates() {
-    String[] literals = {"3000000000.0", "-3000000000.0", "1E+19", "-1E+19", "2147483647.9", "-2.5"};
-    int[] expectedInts = {Integer.MAX_VALUE, Integer.MIN_VALUE, Integer.MAX_VALUE, Integer.MIN_VALUE,
-        Integer.MAX_VALUE, -2};
-    long[] expectedLongs = {3_000_000_000L, -3_000_000_000L, Long.MAX_VALUE, Long.MIN_VALUE, 2_147_483_647L, -2L};
-    for (int i = 0; i < literals.length; i++) {
-      BigDecimal decimal = new BigDecimal(literals[i]);
-      Double legacyDouble = Double.valueOf(literals[i]);
-      assertEquals(INT.convert(decimal, BIG_DECIMAL), expectedInts[i], literals[i]);
-      assertEquals(INT.convert(decimal, BIG_DECIMAL), INT.convert(legacyDouble, DOUBLE), literals[i]);
-      assertEquals(LONG.convert(decimal, BIG_DECIMAL), expectedLongs[i], literals[i]);
-      assertEquals(LONG.convert(decimal, BIG_DECIMAL), LONG.convert(legacyDouble, DOUBLE), literals[i]);
-      assertEquals(TIMESTAMP.convert(decimal, BIG_DECIMAL), new Timestamp(expectedLongs[i]), literals[i]);
-      assertEquals(TIMESTAMP.convert(decimal, BIG_DECIMAL), TIMESTAMP.convert(legacyDouble, DOUBLE), literals[i]);
+  public void testBigDecimalNarrowingWraps() {
+    assertEquals(BIG_DECIMAL.toInt(new BigDecimal("3000000000")), -1294967296);
+    String[] literals = {"3000000000", "3000000000.0", "-3000000000.0", "1E+19", "-1E+19", "2147483647.9", "-2.5"};
+    for (String literal : literals) {
+      BigDecimal decimal = new BigDecimal(literal);
+      assertEquals(INT.convert(decimal, BIG_DECIMAL), decimal.intValue(), literal);
+      assertEquals(LONG.convert(decimal, BIG_DECIMAL), decimal.longValue(), literal);
+      assertEquals(TIMESTAMP.convert(decimal, BIG_DECIMAL), new Timestamp(decimal.longValue()), literal);
     }
+  }
 
-    // Mixed-type MV array: the Integer element goes through BIG_DECIMAL as well and keeps its own value.
-    assertEquals(PRIMITIVE_INT_ARRAY.convert(new Object[]{new BigDecimal("3000000000.0"), 1}, BIG_DECIMAL_ARRAY),
-        new int[]{Integer.MAX_VALUE, 1});
-    assertEquals(PRIMITIVE_LONG_ARRAY.convert(new Object[]{new BigDecimal("-1E+19"), 1}, BIG_DECIMAL_ARRAY),
-        new long[]{Long.MIN_VALUE, 1L});
+  /// The MV source type is inferred from the first element only. An element of another type (e.g. JSON
+  /// `[1e-10001, 1.5]` decodes to `Double` 0.0 and `BigDecimal` 1.5) must convert by its own type instead of
+  /// failing the first element's cast.
+  @Test
+  public void testToBooleanAndTimestampArrayWithMixedNumbers() {
+    BigDecimal decimal = new BigDecimal("1.5");
+    BigDecimal zero = new BigDecimal("0.0");
+    assertEquals(PRIMITIVE_BOOLEAN_ARRAY.convert(new Object[]{0.0, decimal}, DOUBLE_ARRAY), new boolean[]{false, true});
+    assertEquals(PRIMITIVE_BOOLEAN_ARRAY.convert(new Object[]{1.5, zero}, DOUBLE_ARRAY), new boolean[]{true, false});
+    assertEquals(PRIMITIVE_BOOLEAN_ARRAY.convert(new Object[]{0L, decimal, 0}, LONG_ARRAY),
+        new boolean[]{false, true, false});
+    assertEquals(BOOLEAN_ARRAY.convert(new Object[]{0.0, decimal}, DOUBLE_ARRAY), new Boolean[]{false, true});
+    assertEquals(BOOLEAN_ARRAY.convert(new Object[]{1.5, zero}, DOUBLE_ARRAY), new Boolean[]{true, false});
+    assertEquals(BOOLEAN_ARRAY.convert(new Object[]{1, zero, 2.5f}, INT_ARRAY), new Boolean[]{true, false, true});
+    assertEquals(TIMESTAMP_ARRAY.convert(new Object[]{0.0, decimal}, DOUBLE_ARRAY),
+        new Timestamp[]{new Timestamp(0L), new Timestamp(1L)});
+    assertEquals(TIMESTAMP_ARRAY.convert(new Object[]{2.5, new BigDecimal("1E+3")}, DOUBLE_ARRAY),
+        new Timestamp[]{new Timestamp(2L), new Timestamp(1000L)});
   }
 
   @Test

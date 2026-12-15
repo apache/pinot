@@ -514,4 +514,82 @@ public class DataTypeTransformerTest {
     assertEquals(row.getValue("negL"), Long.MIN_VALUE);
     assertEquals(row.getValue("ints"), new Integer[]{Integer.MAX_VALUE, 1});
   }
+
+  /// Out-of-range decimals saturate per element in MV columns whatever the first element's type: the conversion
+  /// infers the array's source type from the first element only, so `[1, 1e19]` converts as an INT array.
+  @Test
+  public void testTransformDecodedMixedOutOfRangeArrays()
+      throws Exception {
+    Schema schema = new Schema.SchemaBuilder().addMultiValueDimension("l", FieldSpec.DataType.LONG)
+        .addMultiValueDimension("l2", FieldSpec.DataType.LONG)
+        .addMultiValueDimension("i", FieldSpec.DataType.INT)
+        .addMultiValueDimension("i2", FieldSpec.DataType.INT)
+        .addMultiValueDimension("i3", FieldSpec.DataType.INT)
+        .addMultiValueDimension("t", FieldSpec.DataType.TIMESTAMP)
+        .addMultiValueDimension("t2", FieldSpec.DataType.TIMESTAMP).build();
+    TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME).setTableName("test").build();
+    DataTypeTransformer transformer = new DataTypeTransformer(tableConfig, schema);
+    JSONMessageDecoder decoder = new JSONMessageDecoder();
+    decoder.init(Map.of(), schema.getPhysicalColumnNames(), "testTopic");
+
+    String json = "{\"l\":[1,1e19],\"l2\":[1e19,1],\"i\":[1,3000000000.0],\"i2\":[3000000000.0,1],"
+        + "\"i3\":[2147483648,3000000000.0],\"t\":[1700000000000,1e19],\"t2\":[-1e19,1700000000000]}";
+    GenericRow row = decoder.decode(json.getBytes(UTF_8), new GenericRow());
+    transformer.transform(row);
+    assertEquals(row.getValue("l"), new Long[]{1L, Long.MAX_VALUE});
+    assertEquals(row.getValue("l2"), new Long[]{Long.MAX_VALUE, 1L});
+    assertEquals(row.getValue("i"), new Integer[]{1, Integer.MAX_VALUE});
+    assertEquals(row.getValue("i2"), new Integer[]{Integer.MAX_VALUE, 1});
+    // 2147483648 is a JSON integer, decoded as a Long, which narrows to INT by wrapping exactly as before JSON floats
+    // were decoded as BigDecimal. Only the decimal element saturates.
+    assertEquals(row.getValue("i3"), new Integer[]{Integer.MIN_VALUE, Integer.MAX_VALUE});
+    assertEquals(row.getValue("t"), new Long[]{1700000000000L, Long.MAX_VALUE});
+    assertEquals(row.getValue("t2"), new Long[]{Long.MIN_VALUE, 1700000000000L});
+  }
+
+  /// Saturation covers boxed and primitive destination arrays and typed source arrays, and never modifies the
+  /// caller's array.
+  @Test
+  public void testTransformOutOfRangeDecimalArrays() {
+    BigDecimal tooLarge = new BigDecimal("1E+19");
+    Object[] values = {1, tooLarge};
+    assertEquals(DataTypeTransformerUtils.transformValue(COLUMN, values, PinotDataType.LONG_ARRAY),
+        new Long[]{1L, Long.MAX_VALUE});
+    assertEquals(DataTypeTransformerUtils.transformValue(COLUMN, values, PinotDataType.PRIMITIVE_LONG_ARRAY),
+        new long[]{1L, Long.MAX_VALUE});
+    assertEquals(DataTypeTransformerUtils.transformValue(COLUMN, values, PinotDataType.PRIMITIVE_INT_ARRAY),
+        new int[]{1, Integer.MAX_VALUE});
+    BigDecimal[] decimals = {new BigDecimal("-3000000000.5"), new BigDecimal("2.5")};
+    assertEquals(DataTypeTransformerUtils.transformValue(COLUMN, decimals, PinotDataType.INT_ARRAY),
+        new Integer[]{Integer.MIN_VALUE, 2});
+    assertEquals(DataTypeTransformerUtils.transformValue(COLUMN, decimals, PinotDataType.TIMESTAMP_ARRAY),
+        new Long[]{-3000000000L, 2L});
+    assertEquals(values, new Object[]{1, tooLarge});
+    assertEquals(decimals, new BigDecimal[]{new BigDecimal("-3000000000.5"), new BigDecimal("2.5")});
+    // Destinations other than INT, LONG and TIMESTAMP keep the decimal unchanged.
+    assertEquals(DataTypeTransformerUtils.transformValue(COLUMN, tooLarge, PinotDataType.BIG_DECIMAL), tooLarge);
+    assertEquals(DataTypeTransformerUtils.transformValue(COLUMN, tooLarge, PinotDataType.DOUBLE), 1e19);
+  }
+
+  /// `1e-10001` decodes to `Double` 0.0 (its scale is out of bounds), so `[1e-10001, 1.5]` mixes `Double` and
+  /// `BigDecimal`. Each element must convert by its own type in MV BOOLEAN and TIMESTAMP columns.
+  @Test
+  public void testTransformDecodedMixedDoubleAndDecimalArrays()
+      throws Exception {
+    Schema schema = new Schema.SchemaBuilder().addMultiValueDimension("b", FieldSpec.DataType.BOOLEAN)
+        .addMultiValueDimension("b2", FieldSpec.DataType.BOOLEAN)
+        .addMultiValueDimension("t", FieldSpec.DataType.TIMESTAMP).build();
+    TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME).setTableName("test").build();
+    DataTypeTransformer transformer = new DataTypeTransformer(tableConfig, schema);
+    JSONMessageDecoder decoder = new JSONMessageDecoder();
+    decoder.init(Map.of(), schema.getPhysicalColumnNames(), "testTopic");
+
+    String json = "{\"b\":[1e-10001,1.5],\"b2\":[1.5,1e-10001],\"t\":[1e-10001,1.5]}";
+    GenericRow row = decoder.decode(json.getBytes(UTF_8), new GenericRow());
+    assertEquals(row.getValue("b"), new Object[]{0.0, new BigDecimal("1.5")});
+    transformer.transform(row);
+    assertEquals(row.getValue("b"), new Integer[]{0, 1});
+    assertEquals(row.getValue("b2"), new Integer[]{1, 0});
+    assertEquals(row.getValue("t"), new Long[]{0L, 1L});
+  }
 }

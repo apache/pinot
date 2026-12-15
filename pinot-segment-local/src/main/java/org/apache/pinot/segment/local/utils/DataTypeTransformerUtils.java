@@ -20,6 +20,7 @@ package org.apache.pinot.segment.local.utils;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -33,6 +34,10 @@ import org.apache.pinot.spi.utils.PinotDataType;
 /// DataTypeTransformer (record-level) and DataTypeColumnTransformer (column-level).
 @SuppressWarnings("rawtypes")
 public class DataTypeTransformerUtils {
+  private static final BigDecimal MIN_INT_DECIMAL = BigDecimal.valueOf(Integer.MIN_VALUE);
+  private static final BigDecimal MAX_INT_DECIMAL = BigDecimal.valueOf(Integer.MAX_VALUE);
+  private static final BigDecimal MIN_LONG_DECIMAL = BigDecimal.valueOf(Long.MIN_VALUE);
+  private static final BigDecimal MAX_LONG_DECIMAL = BigDecimal.valueOf(Long.MAX_VALUE);
 
   private DataTypeTransformerUtils() {
     // Utility class - prevent instantiation
@@ -89,9 +94,74 @@ public class DataTypeTransformerUtils {
     // if the source type is not Object[] (but sth like Integer[], Double[]). For Object[],
     // the conversion loops through values in the array like before, but can catch the
     // ClassCastException if it happens and continue the conversion now.
+    value = saturateBigDecimals(value, destDataType);
     value = destDataType.convert(value, sourceDataType);
     value = destDataType.toInternal(value);
 
+    return value;
+  }
+
+  /// Clamps every `BigDecimal` in `value` (a single value or each element of a multi-value array) to the range of
+  /// an `INT`, `LONG` or `TIMESTAMP` destination, so an out-of-range decimal ingests as the nearest bound, the
+  /// same as an out-of-range `Double` (a `double` to `int`/`long` cast saturates). Without it,
+  /// [PinotDataType] narrows a `BigDecimal` with `intValue()`/`longValue()` and keeps only the low-order bits.
+  ///
+  /// This is ingestion-only: query-time `CAST` and the segment readers keep `BigDecimal`'s wrap-around narrowing.
+  /// Clamping each element here covers mixed-type arrays whatever their first element's type, because the
+  /// conversion that follows infers the source type from the first element only. Elements of other types (e.g.
+  /// a `Long` into an `INT` column) keep their existing conversion. The array is copied only when an element
+  /// changes.
+  private static Object saturateBigDecimals(Object value, PinotDataType destDataType) {
+    BigDecimal min;
+    BigDecimal max;
+    switch (destDataType) {
+      case INT:
+      case INT_ARRAY:
+      case PRIMITIVE_INT_ARRAY:
+        min = MIN_INT_DECIMAL;
+        max = MAX_INT_DECIMAL;
+        break;
+      case LONG:
+      case LONG_ARRAY:
+      case PRIMITIVE_LONG_ARRAY:
+      case TIMESTAMP:
+      case TIMESTAMP_ARRAY:
+        min = MIN_LONG_DECIMAL;
+        max = MAX_LONG_DECIMAL;
+        break;
+      default:
+        return value;
+    }
+    if (value instanceof BigDecimal) {
+      return saturate((BigDecimal) value, min, max);
+    }
+    if (value instanceof Object[]) {
+      Object[] values = (Object[]) value;
+      Object[] saturatedValues = null;
+      for (int i = 0; i < values.length; i++) {
+        if (values[i] instanceof BigDecimal) {
+          BigDecimal element = (BigDecimal) values[i];
+          BigDecimal saturated = saturate(element, min, max);
+          if (saturated != element) {
+            if (saturatedValues == null) {
+              saturatedValues = values.clone();
+            }
+            saturatedValues[i] = saturated;
+          }
+        }
+      }
+      return saturatedValues != null ? saturatedValues : values;
+    }
+    return value;
+  }
+
+  private static BigDecimal saturate(BigDecimal value, BigDecimal min, BigDecimal max) {
+    if (value.compareTo(max) > 0) {
+      return max;
+    }
+    if (value.compareTo(min) < 0) {
+      return min;
+    }
     return value;
   }
 
