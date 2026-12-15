@@ -24,6 +24,7 @@ import java.io.File;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -38,9 +39,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.commons.io.FileUtils;
-import org.apache.pinot.spi.filesystem.FileMetadata;
+import org.apache.pinot.segment.local.utils.SegmentPushUtils;
 import org.apache.pinot.spi.filesystem.LocalPinotFS;
 import org.apache.pinot.spi.filesystem.PinotFS;
+import org.apache.pinot.spi.ingestion.batch.spec.PushJobSpec;
 import org.apache.pinot.spi.ingestion.batch.spec.SegmentNameGeneratorSpec;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
@@ -317,38 +319,13 @@ public class SegmentGenerationJobUtilsTest {
   }
 
   @Test
-  public void testMoveFilesFallsBackWhenMetadataListingUnsupported()
-      throws Exception {
-    File sourceDir = new File(_tempDir, "src");
-    File destDir = new File(_tempDir, "dest");
-    FileUtils.forceMkdir(new File(sourceDir, "part-a"));
-    FileUtils.writeStringToFile(new File(sourceDir, "part-a/seg.tar.gz"), "content", StandardCharsets.UTF_8);
-    PinotFS fs = new LocalPinotFS() {
-      @Override
-      public List<FileMetadata> listFilesWithMetadata(URI fileUri, boolean recursive) {
-        throw new UnsupportedOperationException();
-      }
-    };
-
-    SegmentGenerationJobUtils.moveFiles(fs, sourceDir.toURI(), destDir.toURI(), true, 2);
-
-    assertEquals(FileUtils.readFileToString(new File(destDir, "part-a/seg.tar.gz"), StandardCharsets.UTF_8),
-        "content");
-  }
-
-  @Test
-  public void testMoveFilesDoesNotFallbackOnMetadataListingIoFailure() {
+  public void testMoveFilesPropagatesListingFailure() {
     IOException listingFailure = new IOException("Cannot list staging directory");
     PinotFS fs = new LocalPinotFS() {
       @Override
-      public List<FileMetadata> listFilesWithMetadata(URI fileUri, boolean recursive)
+      public String[] listFiles(URI fileUri, boolean recursive)
           throws IOException {
         throw listingFailure;
-      }
-
-      @Override
-      public String[] listFiles(URI fileUri, boolean recursive) {
-        throw new AssertionError("An I/O failure must propagate to the caller");
       }
     };
 
@@ -362,11 +339,89 @@ public class SegmentGenerationJobUtilsTest {
       throws Exception {
     File sourceDir = new File(_tempDir, "src");
     File destDir = new File(_tempDir, "dest");
-    FileUtils.forceMkdir(new File(sourceDir, "empty-directory"));
+    FileUtils.forceMkdir(sourceDir);
 
     SegmentGenerationJobUtils.moveFiles(new LocalPinotFS(), sourceDir.toURI(), destDir.toURI(), true, 2);
 
     assertFalse(destDir.exists());
+  }
+
+  @Test
+  public void testMoveFilesMovesEmptyDirectories()
+      throws Exception {
+    File sourceDir = new File(_tempDir, "src");
+    File destDir = new File(_tempDir, "dest");
+    FileUtils.forceMkdir(new File(sourceDir, "empty-directory"));
+
+    SegmentGenerationJobUtils.moveFiles(new LocalPinotFS(), sourceDir.toURI(), destDir.toURI(), true, 2);
+
+    assertTrue(new File(destDir, "empty-directory").isDirectory());
+    assertFalse(new File(sourceDir, "empty-directory").exists());
+  }
+
+  @Test
+  public void testMoveFilesSeriallyReplacesRegeneratedDirectory()
+      throws Exception {
+    assertRerunReplacesRegeneratedDirectory(1);
+  }
+
+  @Test
+  public void testMoveFilesInParallelReplacesRegeneratedDirectory()
+      throws Exception {
+    assertRerunReplacesRegeneratedDirectory(4);
+  }
+
+  @Test
+  public void testMoveFilesWithoutOverwriteMergesIntoExistingDirectories()
+      throws Exception {
+    File sourceDir = new File(_tempDir, "src");
+    File destDir = new File(_tempDir, "dest");
+    writeFile(new File(destDir, "day/seg-0.tar.gz"), "old");
+    writeFile(new File(sourceDir, "day/seg-0.tar.gz"), "new");
+    writeFile(new File(sourceDir, "day/seg-1.tar.gz"), "new");
+    writeFile(new File(sourceDir, "new-day/seg-0.tar.gz"), "new");
+
+    SegmentGenerationJobUtils.moveFiles(new LocalPinotFS(), sourceDir.toURI(), destDir.toURI(), false, 2);
+
+    assertEquals(readFile(new File(destDir, "day/seg-0.tar.gz")), "old");
+    assertEquals(readFile(new File(destDir, "day/seg-1.tar.gz")), "new");
+    assertEquals(readFile(new File(destDir, "new-day/seg-0.tar.gz")), "new");
+    // The file that was not overwritten stays in staging.
+    assertTrue(new File(sourceDir, "day/seg-0.tar.gz").exists());
+    assertFalse(new File(sourceDir, "day/seg-1.tar.gz").exists());
+    assertFalse(new File(sourceDir, "new-day").exists());
+  }
+
+  @Test
+  public void testMoveFilesWithoutDirectoryListingMovesFileByFile()
+      throws Exception {
+    File sourceDir = new File(_tempDir, "src");
+    File destDir = new File(_tempDir, "dest");
+    writeRegeneratedPartition(sourceDir, destDir);
+    List<String> movedSources = new CopyOnWriteArrayList<>();
+    PinotFS fs = new LocalPinotFS() {
+      @Override
+      public String[] listFiles(URI fileUri, boolean recursive)
+          throws IOException {
+        // Like S3, list objects only.
+        return Arrays.stream(super.listFiles(fileUri, recursive)).filter(path -> new File(path).isFile())
+            .toArray(String[]::new);
+      }
+
+      @Override
+      public boolean move(URI srcUri, URI dstUri, boolean overwrite)
+          throws IOException {
+        movedSources.add(sourceDir.toURI().relativize(srcUri).getPath());
+        return super.move(srcUri, dstUri, overwrite);
+      }
+    };
+
+    SegmentGenerationJobUtils.moveFiles(fs, sourceDir.toURI(), destDir.toURI(), true, 2);
+
+    // Every file is its own move, so the old archive is left next to the new one.
+    assertEquals(movedSources, List.of("day/seg.tar.zst"));
+    assertEquals(Set.of(new File(destDir, "day").list()),
+        Set.of("seg.tar.gz", "seg.metadata.tar.gz", "seg.tar.zst"));
   }
 
   @Test
@@ -505,6 +560,49 @@ public class SegmentGenerationJobUtilsTest {
       }
     }
     assertEquals(replacements, parallelism);
+  }
+
+  private void assertRerunReplacesRegeneratedDirectory(int parallelism)
+      throws Exception {
+    File sourceDir = new File(_tempDir, "src");
+    File destDir = new File(_tempDir, "dest");
+    writeRegeneratedPartition(sourceDir, destDir);
+    LocalPinotFS fs = new LocalPinotFS();
+
+    SegmentGenerationJobUtils.moveFiles(fs, sourceDir.toURI(), destDir.toURI(), true, parallelism);
+
+    assertEquals(Set.of(new File(destDir, "day").list()), Set.of("seg.tar.zst"));
+    assertEquals(readFile(new File(destDir, "day/seg.tar.zst")), "new");
+    assertEquals(readFile(new File(destDir, "other.tar.gz")), "other");
+    assertFalse(new File(sourceDir, "day").exists());
+    // The push job lists the regular files under the output directory, and must find one archive for the partition.
+    String[] outputFiles = Arrays.stream(fs.listFiles(destDir.toURI(), true)).filter(path -> new File(path).isFile())
+        .toArray(String[]::new);
+    Set<String> pushedFiles = new HashSet<>();
+    for (String pushedPath : SegmentPushUtils.getSegmentUriToTarPathMap(destDir.toURI(), new PushJobSpec(),
+        outputFiles).values()) {
+      pushedFiles.add(destDir.toURI().relativize(new File(pushedPath).toURI()).getPath());
+    }
+    assertEquals(pushedFiles, Set.of("day/seg.tar.zst", "other.tar.gz"));
+  }
+
+  /// An earlier run wrote gzip archives to `destDir`, and this run regenerated the `day` partition with zstd.
+  private static void writeRegeneratedPartition(File sourceDir, File destDir)
+      throws IOException {
+    writeFile(new File(destDir, "day/seg.tar.gz"), "old");
+    writeFile(new File(destDir, "day/seg.metadata.tar.gz"), "old");
+    writeFile(new File(destDir, "other.tar.gz"), "other");
+    writeFile(new File(sourceDir, "day/seg.tar.zst"), "new");
+  }
+
+  private static void writeFile(File file, String content)
+      throws IOException {
+    FileUtils.writeStringToFile(file, content, StandardCharsets.UTF_8);
+  }
+
+  private static String readFile(File file)
+      throws IOException {
+    return FileUtils.readFileToString(file, StandardCharsets.UTF_8);
   }
 
   private void moveWithFalseResult(boolean destinationAppears)

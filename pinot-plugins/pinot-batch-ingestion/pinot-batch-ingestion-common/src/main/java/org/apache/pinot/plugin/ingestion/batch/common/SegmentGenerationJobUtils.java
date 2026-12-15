@@ -29,8 +29,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -39,7 +41,6 @@ import org.apache.commons.io.FileUtils;
 import org.apache.pinot.common.segment.generation.SegmentGenerationUtils;
 import org.apache.pinot.common.utils.TarCompressionUtils;
 import org.apache.pinot.segment.spi.V1Constants;
-import org.apache.pinot.spi.filesystem.FileMetadata;
 import org.apache.pinot.spi.filesystem.PinotFS;
 import org.apache.pinot.spi.filesystem.PinotFSFactory;
 import org.apache.pinot.spi.ingestion.batch.spec.SegmentNameGeneratorSpec;
@@ -133,18 +134,25 @@ public class SegmentGenerationJobUtils implements Serializable {
     moveFiles(fs, sourceDir, destDir, overwrite, DEFAULT_STAGING_COPY_PARALLELISM);
   }
 
-  /// Move all files from the <sourceDir> to the <destDir> using up to `parallelism` threads.
-  /// Directories in the source listing are skipped; parent directories on the destination are created by
-  /// [PinotFS#move]. Relative path layout under `sourceDir` is preserved.
+  /// Move the contents of `sourceDir` to `destDir` using up to `parallelism` threads, preserving the relative
+  /// layout under `sourceDir`.
   ///
-  /// `parallelism` is clamped to at most [#MAX_STAGING_COPY_PARALLELISM] and to the number of files to
+  /// Entries come from a recursive listing of `sourceDir`, and an entry that is moved takes everything under it
+  /// along. With `overwrite`, each top-level entry is moved as a whole, so a staged directory replaces the destination
+  /// directory and files that an earlier run left there (for example a segment archive written with another
+  /// compression codec) do not survive next to the new ones. Without `overwrite`, an entry whose destination already
+  /// exists is skipped and the entries under it are considered on their own, so new files are merged into existing
+  /// directories and existing files are kept. On a filesystem whose listing contains no directories, such as S3, every
+  /// file is its own move either way.
+  ///
+  /// `parallelism` is clamped to at most [#MAX_STAGING_COPY_PARALLELISM] and to the number of entries to
   /// move, so direct callers of this overload cannot exceed the cap that
   /// [#getStagingCopyParallelism] enforces.
   ///
-  /// Failure handling depends on the effective parallelism. With an effective parallelism of 1, files are moved
-  /// one at a time on the calling thread and the first failure is thrown immediately, so the remaining files are
+  /// Failure handling depends on the effective parallelism. With an effective parallelism of 1, entries are moved
+  /// one at a time on the calling thread and the first failure is thrown immediately, so the remaining entries are
   /// not moved. With more than one worker, a failure does not cancel the other moves: every submitted move runs to
-  /// completion, then the first failure (in listing order) is thrown as an [IOException] with any further failures
+  /// completion, then the first failure (in path order) is thrown as an [IOException] with any further failures
   /// attached as suppressed exceptions. On interruption, all outstanding moves are cancelled, moves already in
   /// progress are awaited, the interrupt status is restored, and an [IOException] is thrown. This method never
   /// returns while a worker is still inside [PinotFS#move].
@@ -159,17 +167,17 @@ public class SegmentGenerationJobUtils implements Serializable {
   /// @throws URISyntaxException on URI construction failure
   public static void moveFiles(PinotFS fs, URI sourceDir, URI destDir, boolean overwrite, int parallelism)
       throws IOException, URISyntaxException {
-    List<URI> sourceFileUris = listSourceFiles(fs, sourceDir);
-    if (sourceFileUris.isEmpty()) {
+    List<MoveUnit> moveUnits = listMoveUnits(fs, sourceDir, destDir, overwrite);
+    if (moveUnits.isEmpty()) {
       return;
     }
     int effectiveParallelism =
-        Math.max(1, Math.min(Math.min(parallelism, MAX_STAGING_COPY_PARALLELISM), sourceFileUris.size()));
-    LOGGER.info("Moving {} files from [{}] to [{}] with parallelism {}", sourceFileUris.size(), sourceDir, destDir,
+        Math.max(1, Math.min(Math.min(parallelism, MAX_STAGING_COPY_PARALLELISM), moveUnits.size()));
+    LOGGER.info("Moving {} entries from [{}] to [{}] with parallelism {}", moveUnits.size(), sourceDir, destDir,
         effectiveParallelism);
     if (effectiveParallelism == 1) {
-      for (URI sourceFileUri : sourceFileUris) {
-        moveOneFile(fs, sourceDir, sourceFileUri, destDir, overwrite);
+      for (MoveUnit moveUnit : moveUnits) {
+        move(fs, moveUnit, overwrite);
       }
       return;
     }
@@ -181,10 +189,10 @@ public class SegmentGenerationJobUtils implements Serializable {
       return t;
     });
     try {
-      List<Future<Void>> futures = new ArrayList<>(sourceFileUris.size());
-      for (URI sourceFileUri : sourceFileUris) {
+      List<Future<Void>> futures = new ArrayList<>(moveUnits.size());
+      for (MoveUnit moveUnit : moveUnits) {
         futures.add(executor.submit(() -> {
-          moveOneFile(fs, sourceDir, sourceFileUri, destDir, overwrite);
+          move(fs, moveUnit, overwrite);
           return null;
         }));
       }
@@ -254,47 +262,71 @@ public class SegmentGenerationJobUtils implements Serializable {
     }
   }
 
-  private static List<URI> listSourceFiles(PinotFS fs, URI sourceDir)
+  /// Lists the entries to move, sorted by path, which puts every directory before the entries under it whatever order
+  /// the filesystem lists them in. An entry under one that is already being moved is left out, because moving the outer
+  /// entry takes it along.
+  private static List<MoveUnit> listMoveUnits(PinotFS fs, URI sourceDir, URI destDir, boolean overwrite)
       throws IOException, URISyntaxException {
-    List<URI> sourceFileUris = new ArrayList<>();
-    try {
-      // Recursive listings include directory entries on several implementations, so always filter them out.
-      for (FileMetadata fileMetadata : fs.listFilesWithMetadata(sourceDir, true)) {
-        if (!fileMetadata.isDirectory()) {
-          sourceFileUris.add(SegmentGenerationUtils.getFileURI(fileMetadata.getFilePath(), sourceDir));
-        }
-      }
-    } catch (UnsupportedOperationException e) {
-      // The PinotFS SPI default throws this when the implementation has no metadata listing: fall back to
-      // listFiles() plus one isDirectory() stat per entry. IOExceptions are left to propagate.
-      sourceFileUris.clear();
-      for (String sourcePath : fs.listFiles(sourceDir, true)) {
-        URI sourceFileUri = SegmentGenerationUtils.getFileURI(sourcePath, sourceDir);
-        if (!fs.isDirectory(sourceFileUri)) {
-          sourceFileUris.add(sourceFileUri);
-        }
-      }
+    List<URI> sourceUris = new ArrayList<>();
+    for (String sourcePath : fs.listFiles(sourceDir, true)) {
+      sourceUris.add(SegmentGenerationUtils.getFileURI(sourcePath, sourceDir));
     }
-    return sourceFileUris;
+    sourceUris.sort((left, right) -> getNormalizedPath(left).compareTo(getNormalizedPath(right)));
+    List<MoveUnit> moveUnits = new ArrayList<>();
+    Set<String> movedPaths = new HashSet<>();
+    for (URI sourceUri : sourceUris) {
+      String sourcePath = getNormalizedPath(sourceUri);
+      if (isUnderMovedPath(sourcePath, movedPaths)) {
+        continue;
+      }
+      String sourceName = SegmentGenerationUtils.getFileName(sourceUri);
+      URI destUri = SegmentGenerationUtils.getRelativeOutputPath(sourceDir, sourceUri, destDir).resolve(sourceName);
+      if (!overwrite && fs.exists(destUri)) {
+        // A directory is not moved as a whole here: the entries under it are checked one by one.
+        LOGGER.warn("Can't overwrite existing output path: {}", destUri);
+        continue;
+      }
+      movedPaths.add(sourcePath);
+      moveUnits.add(new MoveUnit(sourceUri, destUri));
+    }
+    return moveUnits;
   }
 
-  private static void moveOneFile(PinotFS fs, URI sourceDir, URI sourceFileUri, URI destDir, boolean overwrite)
-      throws IOException, URISyntaxException {
-    String sourceFilename = SegmentGenerationUtils.getFileName(sourceFileUri);
-    URI destFileUri =
-        SegmentGenerationUtils.getRelativeOutputPath(sourceDir, sourceFileUri, destDir).resolve(sourceFilename);
-    if (!overwrite && fs.exists(destFileUri)) {
-      LOGGER.warn("Can't overwrite existing output segment tar file: {}", destFileUri);
-      return;
+  private static String getNormalizedPath(URI uri) {
+    String path = uri.getPath();
+    return path.length() > 1 && path.endsWith("/") ? path.substring(0, path.length() - 1) : path;
+  }
+
+  private static boolean isUnderMovedPath(String path, Set<String> movedPaths) {
+    for (int slash = path.lastIndexOf('/'); slash > 0; slash = path.lastIndexOf('/', slash - 1)) {
+      if (movedPaths.contains(path.substring(0, slash))) {
+        return true;
+      }
     }
-    // The exists() check above is only a cheap short-circuit; passing the flag down lets PinotFS.move reject a
-    // destination that showed up in between, which parallel moves make more likely.
-    if (!fs.move(sourceFileUri, destFileUri, overwrite)) {
-      if (!overwrite && fs.exists(destFileUri)) {
-        LOGGER.warn("Can't overwrite existing output segment tar file: {}", destFileUri);
+    return false;
+  }
+
+  private static void move(PinotFS fs, MoveUnit moveUnit, boolean overwrite)
+      throws IOException {
+    // The exists() check in listMoveUnits is only a cheap short-circuit; passing the flag down lets PinotFS.move
+    // reject a destination that showed up in between, which parallel moves make more likely.
+    if (!fs.move(moveUnit._source, moveUnit._destination, overwrite)) {
+      if (!overwrite && fs.exists(moveUnit._destination)) {
+        LOGGER.warn("Can't overwrite existing output path: {}", moveUnit._destination);
         return;
       }
-      throw new IOException("Failed to move " + sourceFileUri + " to " + destFileUri);
+      throw new IOException("Failed to move " + moveUnit._source + " to " + moveUnit._destination);
+    }
+  }
+
+  /// A staged file or directory and where it goes.
+  private static final class MoveUnit {
+    final URI _source;
+    final URI _destination;
+
+    MoveUnit(URI source, URI destination) {
+      _source = source;
+      _destination = destination;
     }
   }
 }

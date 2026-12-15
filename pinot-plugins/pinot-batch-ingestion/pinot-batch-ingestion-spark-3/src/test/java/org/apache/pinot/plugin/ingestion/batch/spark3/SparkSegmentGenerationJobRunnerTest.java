@@ -40,6 +40,7 @@ import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.Schema.SchemaBuilder;
 import org.apache.pinot.spi.filesystem.LocalPinotFS;
+import org.apache.pinot.spi.ingestion.batch.spec.Constants;
 import org.apache.pinot.spi.ingestion.batch.spec.ExecutionFrameworkSpec;
 import org.apache.pinot.spi.ingestion.batch.spec.PinotFSSpec;
 import org.apache.pinot.spi.ingestion.batch.spec.RecordReaderSpec;
@@ -145,6 +146,69 @@ public class SparkSegmentGenerationJobRunnerTest {
     jobSpec.setInputDirURI(inputDir.toURI().toString());
     jobSpec.setOutputDirURI(outputDir.toURI().toString());
     jobSpec.setOverwriteOutput(false);
+
+    RecordReaderSpec recordReaderSpec = new RecordReaderSpec();
+    recordReaderSpec.setDataFormat("csv");
+    recordReaderSpec.setClassName(CSVRecordReader.class.getName());
+    recordReaderSpec.setConfigClassName(CSVRecordReaderConfig.class.getName());
+    jobSpec.setRecordReaderSpec(recordReaderSpec);
+
+    TableSpec tableSpec = new TableSpec();
+    tableSpec.setTableName("myTable");
+    tableSpec.setSchemaURI(schemaFile.toURI().toString());
+    tableSpec.setTableConfigURI(tableConfigFile.toURI().toString());
+    jobSpec.setTableSpec(tableSpec);
+
+    ExecutionFrameworkSpec efSpec = new ExecutionFrameworkSpec();
+    efSpec.setName("standalone");
+    efSpec.setSegmentGenerationJobRunnerClassName(SparkSegmentGenerationJobRunner.class.getName());
+    jobSpec.setExecutionFrameworkSpec(efSpec);
+
+    PinotFSSpec pfsSpec = new PinotFSSpec();
+    pfsSpec.setScheme("file");
+    pfsSpec.setClassName(LocalPinotFS.class.getName());
+    jobSpec.setPinotFSSpecs(List.of(pfsSpec));
+
+    return jobSpec;
+  }
+
+  /// Input files with the same name in the `2009` and `2010` sub-directories, written to matching output
+  /// sub-directories with overwriteOutput enabled.
+  private SegmentGenerationJobSpec setupNestedInputSpec(File testDir)
+      throws Exception {
+    File inputDir = new File(testDir, "input");
+    File inputSubDir1 = new File(inputDir, "2009");
+    File inputSubDir2 = new File(inputDir, "2010");
+    inputSubDir1.mkdirs();
+    inputSubDir2.mkdirs();
+
+    File inputFile1 = new File(inputSubDir1, "input.csv");
+    FileUtils.writeLines(inputFile1, Lists.newArrayList("col1,col2", "value1,1", "value2,2"));
+
+    File inputFile2 = new File(inputSubDir2, "input.csv");
+    FileUtils.writeLines(inputFile2, Lists.newArrayList("col1,col2", "value3,3", "value4,4"));
+
+    File outputDir = new File(testDir, "output");
+
+    // Set up schema file.
+    final String schemaName = "mySchema";
+    File schemaFile = new File(testDir, "schema");
+    Schema schema = new SchemaBuilder().setSchemaName(schemaName).addSingleValueDimension("col1", DataType.STRING)
+        .addMetric("col2", DataType.INT).build();
+    FileUtils.write(schemaFile, schema.toPrettyJsonString(), StandardCharsets.UTF_8);
+
+    // Set up table config file.
+    File tableConfigFile = new File(testDir, "tableConfig");
+    TableConfig tableConfig =
+        new TableConfigBuilder(TableType.OFFLINE).setTableName("myTable").setNumReplicas(1).build();
+    FileUtils.write(tableConfigFile, tableConfig.toJsonString(), StandardCharsets.UTF_8);
+
+    SegmentGenerationJobSpec jobSpec = new SegmentGenerationJobSpec();
+    jobSpec.setJobType("SegmentCreation");
+    jobSpec.setInputDirURI(inputDir.toURI().toString());
+    jobSpec.setSearchRecursively(true);
+    jobSpec.setOutputDirURI(outputDir.toURI().toString());
+    jobSpec.setOverwriteOutput(true);
 
     RecordReaderSpec recordReaderSpec = new RecordReaderSpec();
     recordReaderSpec.setDataFormat("csv");
@@ -281,61 +345,8 @@ public class SparkSegmentGenerationJobRunnerTest {
     testDir.delete();
     testDir.mkdirs();
 
-    File inputDir = new File(testDir, "input");
-    File inputSubDir1 = new File(inputDir, "2009");
-    File inputSubDir2 = new File(inputDir, "2010");
-    inputSubDir1.mkdirs();
-    inputSubDir2.mkdirs();
-
-    File inputFile1 = new File(inputSubDir1, "input.csv");
-    FileUtils.writeLines(inputFile1, Lists.newArrayList("col1,col2", "value1,1", "value2,2"));
-
-    File inputFile2 = new File(inputSubDir2, "input.csv");
-    FileUtils.writeLines(inputFile2, Lists.newArrayList("col1,col2", "value3,3", "value4,4"));
-
+    SegmentGenerationJobSpec jobSpec = setupNestedInputSpec(testDir);
     File outputDir = new File(testDir, "output");
-
-    // Set up schema file.
-    final String schemaName = "mySchema";
-    File schemaFile = new File(testDir, "schema");
-    Schema schema = new SchemaBuilder().setSchemaName(schemaName).addSingleValueDimension("col1", DataType.STRING)
-        .addMetric("col2", DataType.INT).build();
-    FileUtils.write(schemaFile, schema.toPrettyJsonString(), StandardCharsets.UTF_8);
-
-    // Set up table config file.
-    File tableConfigFile = new File(testDir, "tableConfig");
-    TableConfig tableConfig =
-        new TableConfigBuilder(TableType.OFFLINE).setTableName("myTable").setNumReplicas(1).build();
-    FileUtils.write(tableConfigFile, tableConfig.toJsonString(), StandardCharsets.UTF_8);
-
-    SegmentGenerationJobSpec jobSpec = new SegmentGenerationJobSpec();
-    jobSpec.setJobType("SegmentCreation");
-    jobSpec.setInputDirURI(inputDir.toURI().toString());
-    jobSpec.setSearchRecursively(true);
-    jobSpec.setOutputDirURI(outputDir.toURI().toString());
-    jobSpec.setOverwriteOutput(true);
-
-    RecordReaderSpec recordReaderSpec = new RecordReaderSpec();
-    recordReaderSpec.setDataFormat("csv");
-    recordReaderSpec.setClassName(CSVRecordReader.class.getName());
-    recordReaderSpec.setConfigClassName(CSVRecordReaderConfig.class.getName());
-    jobSpec.setRecordReaderSpec(recordReaderSpec);
-
-    TableSpec tableSpec = new TableSpec();
-    tableSpec.setTableName("myTable");
-    tableSpec.setSchemaURI(schemaFile.toURI().toString());
-    tableSpec.setTableConfigURI(tableConfigFile.toURI().toString());
-    jobSpec.setTableSpec(tableSpec);
-
-    ExecutionFrameworkSpec efSpec = new ExecutionFrameworkSpec();
-    efSpec.setName("standalone");
-    efSpec.setSegmentGenerationJobRunnerClassName(SparkSegmentGenerationJobRunner.class.getName());
-    jobSpec.setExecutionFrameworkSpec(efSpec);
-
-    PinotFSSpec pfsSpec = new PinotFSSpec();
-    pfsSpec.setScheme("file");
-    pfsSpec.setClassName(LocalPinotFS.class.getName());
-    jobSpec.setPinotFSSpecs(List.of(pfsSpec));
 
     SparkSegmentGenerationJobRunner jobRunner = new SparkSegmentGenerationJobRunner(jobSpec);
     jobRunner.run();
@@ -351,5 +362,33 @@ public class SparkSegmentGenerationJobRunnerTest {
     Assert.assertTrue(newSegmentFile2010.exists());
     Assert.assertTrue(newSegmentFile2010.isFile());
     Assert.assertTrue(newSegmentFile2010.length() > 0);
+  }
+
+  @Test
+  public void testRerunWithStagingReplacesRegeneratedPartitions()
+      throws Exception {
+    File testDir = Files.createTempDirectory("testRerunWithStagingReplacesRegeneratedPartitions-").toFile();
+    SegmentGenerationJobSpec jobSpec = setupNestedInputSpec(testDir);
+    File stagingDir = new File(testDir, "staging");
+    jobSpec.getExecutionFrameworkSpec().setExtraConfigs(new HashMap<>(
+        Map.of(SegmentGenerationJobUtils.STAGING_DIR, stagingDir.toURI().toString(),
+            SegmentGenerationJobUtils.STAGING_COPY_PARALLELISM, "2")));
+    File outputDir = new File(testDir, "output");
+
+    new SparkSegmentGenerationJobRunner(jobSpec).run();
+
+    for (String partition : List.of("2009", "2010")) {
+      Assert.assertEquals(Set.of(new File(outputDir, partition).list()), Set.of("myTable_OFFLINE_0.tar.gz"));
+    }
+
+    // Regenerate both partitions with another codec. The push job selects every segment archive under the output
+    // directory, so the gzip archives of the first run must not be left next to the new ones.
+    jobSpec.setSegmentTarCompressionCodec(Constants.SEGMENT_COMPRESSION_CODEC_ZSTD);
+    new SparkSegmentGenerationJobRunner(jobSpec).run();
+
+    for (String partition : List.of("2009", "2010")) {
+      Assert.assertEquals(Set.of(new File(outputDir, partition).list()), Set.of("myTable_OFFLINE_0.tar.zst"));
+    }
+    Assert.assertFalse(stagingDir.exists());
   }
 }
