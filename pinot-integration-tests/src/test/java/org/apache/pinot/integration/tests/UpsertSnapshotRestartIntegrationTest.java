@@ -36,6 +36,7 @@ import org.apache.pinot.client.ResultSetGroup;
 import org.apache.pinot.common.metrics.MetricValueUtils;
 import org.apache.pinot.common.metrics.ServerGauge;
 import org.apache.pinot.common.metrics.ServerMetrics;
+import org.apache.pinot.common.metrics.ServerTimer;
 import org.apache.pinot.common.restlet.resources.RebalanceConfig;
 import org.apache.pinot.common.restlet.resources.RebalanceResult;
 import org.apache.pinot.common.utils.LLCSegmentName;
@@ -44,8 +45,10 @@ import org.apache.pinot.core.data.manager.BaseTableDataManager;
 import org.apache.pinot.segment.local.data.manager.SegmentDataManager;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentImpl;
 import org.apache.pinot.segment.local.upsert.PartitionUpsertMetadataManager.SnapshotPass;
+import org.apache.pinot.segment.local.utils.WatermarkUtils;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.V1Constants;
+import org.apache.pinot.server.starter.helix.BaseServerStarter;
 import org.apache.pinot.spi.config.table.ColumnPartitionConfig;
 import org.apache.pinot.spi.config.table.RoutingConfig;
 import org.apache.pinot.spi.config.table.SegmentPartitionConfig;
@@ -72,6 +75,7 @@ import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertTrue;
 
 
 /// Restarts the server of a full upsert table with metadata TTL, snapshot and preload enabled, consuming from Kafka.
@@ -220,6 +224,43 @@ public class UpsertSnapshotRestartIntegrationTest extends BaseClusterIntegration
     dropOfflineTable(table);
   }
 
+  /// A restart with segment preload threads preloads the segments with a validDocIds snapshot before the Helix state
+  /// transitions, using the TTL watermark on disk, instead of adding them through the regular flow as in
+  /// testOfflineRestart. The valid docs, the key map and the rows must be the same as before the restart: the key
+  /// removed as out of TTL must not come back, and its row in segA must stay hidden.
+  // Runs after testOfflineRestart, so that the preload threads it turns on don't apply to that restart
+  @Test(priority = 2)
+  public void testOfflineRestartWithPreload()
+      throws Exception {
+    String table = "upsertSnapshotRestart_offlinePreload";
+    String offlineTable = TableNameBuilder.OFFLINE.tableNameWithType(table);
+    createOfflineTableWithExpiredKey(table, "preload");
+    waitForSnapshotPass(offlineTable, pass -> pass.numSegments() == 3);
+    assertEquals(numSnapshotValidDocs(offlineTable), Map.of("A", 0, "B", 1, "C", NUM_KEYS));
+    // The watermark is the largest comparison value, i.e. the row of key NUM_KEYS in segC
+    File watermarkFile =
+        new File(tdm(offlineTable).getTableDataDir(), V1Constants.TTL_WATERMARK_TABLE_PARTITION + 0);
+    assertEquals(WatermarkUtils.loadWatermark(watermarkFile, Double.NEGATIVE_INFINITY),
+        (double) (OFFLINE_BASE_TS + PHASE2_BASE_TS + NUM_KEYS));
+
+    BaseServerStarter serverStarter = _serverStarters.get(0);
+    serverStarter.getConfig()
+        .setProperty(Server.INSTANCE_DATA_MANAGER_CONFIG_PREFIX + ".max.segment.preload.threads", "1");
+    _serverStarters.set(0, restartServer(serverStarter));
+    waitForRawRowCount(table, 3 * NUM_KEYS + 2);
+    // The preload time is recorded only when the segments are preloaded
+    assertTrue(ServerMetrics.get().getMetricsRegistry().allMetrics().keySet().stream()
+            .map(metricName -> metricName.getMetricName().toString())
+            .anyMatch(metricName -> metricName.contains(offlineTable)
+                && metricName.contains(ServerTimer.UPSERT_PRELOAD_TIME_MS.getTimerName())),
+        "expected the segments to be preloaded");
+    assertEquals(MetricValueUtils.getPartitionGaugeValue(ServerMetrics.get(), offlineTable, 0,
+        ServerGauge.UPSERT_PRIMARY_KEYS_COUNT), NUM_KEYS, "expected the key out of TTL to stay removed");
+    assertValidDocsWithExpiredKey(0, offlineTable);
+    assertRows(rowsQuery(table), expectedRowsWithExpiredKey());
+    dropOfflineTable(table);
+  }
+
   /// A table reload replaces every segment, and rebuilds the upsert metadata from the validDocIds snapshots when TTL is
   /// enabled, so the rows hidden before the reload stay hidden: the key expired by the TTL cleanup still returns its
   /// row from segB only, and not again from segA.
@@ -253,8 +294,8 @@ public class UpsertSnapshotRestartIntegrationTest extends BaseClusterIntegration
   /// snapshot and removes the expired keys once all of them are loaded, and ends up with the same valid docs as the
   /// first server, so both replica-groups return the same rows. The segments usually load in name order here, so this
   /// checks the end state; UpsertSnapshotRestartTest#testRemovingExpiredKeysBeforeOlderSegmentLoads covers the order.
-  // Runs after testOfflineRestart, as it adds a server for the rest of the class
-  @Test(priority = 2)
+  // Runs after the OFFLINE restarts, as it adds a server for the rest of the class
+  @Test(priority = 3)
   public void testOfflineRebalance()
       throws Exception {
     String table = "upsertSnapshotRestart_offlineRebalance";
