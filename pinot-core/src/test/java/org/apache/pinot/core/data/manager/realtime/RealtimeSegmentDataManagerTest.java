@@ -29,8 +29,10 @@ import java.lang.reflect.Method;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.List;
@@ -72,6 +74,7 @@ import org.apache.pinot.core.realtime.impl.fakestream.FakeStreamConsumerFactory;
 import org.apache.pinot.core.realtime.impl.fakestream.FakeStreamMessageDecoder;
 import org.apache.pinot.segment.local.data.manager.SegmentDataManager;
 import org.apache.pinot.segment.local.data.manager.TableDataManager;
+import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentImpl;
 import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl;
 import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImplTestUtils;
 import org.apache.pinot.segment.local.realtime.impl.RealtimeSegmentStatsHistory;
@@ -984,10 +987,14 @@ public class RealtimeSegmentDataManagerTest {
     try (FakeRealtimeSegmentDataManager segmentDataManager = createFakeSegmentManager(false, new TimeSupplier(), null,
         null, tableConfig)) {
       PartitionUpsertMetadataManager manager = mockUpsertMetadataManager(segmentDataManager, 20);
-      doThrow(new IllegalStateException("TTL cleanup failed")).when(manager).removeExpiredPrimaryKeys();
-      RecordingStreamConsumerFactory.BEFORE_CREATE_WITH_POLICY.set(segmentDataManager::stop);
+      // The metadata work runs before the stream consumer is created, so a stop that fails it leaves no consumer.
+      doAnswer(invocation -> {
+        segmentDataManager.stop();
+        throw new IllegalStateException("TTL cleanup failed");
+      }).when(manager).removeExpiredPrimaryKeys();
       segmentDataManager.createPartitionConsumer().run();
-      assertNotNull(segmentDataManager.getPartitionGroupConsumer());
+      assertNull(segmentDataManager.getPartitionGroupConsumer());
+      assertEquals(RecordingStreamConsumerFactory.CREATE_WITH_POLICY_COUNT.get(), 0);
       segmentDataManager._consumeOffsets.add(new LongMsgOffset(START_OFFSET_VALUE + 1));
       SegmentZKMetadata committedMetadata = createZkMetadata();
       committedMetadata.setEndOffset(Long.toString(START_OFFSET_VALUE + 1));
@@ -998,6 +1005,98 @@ public class RealtimeSegmentDataManagerTest {
       assertFalse(segmentDataManager._buildAndReplaceCalled);
       assertEquals(segmentDataManager.getCurrentOffset().toString(), START_OFFSET.toString());
       verify(manager).removeExpiredPrimaryKeys();
+    }
+  }
+
+  @DataProvider
+  public Object[][] interruptedStartupPaths() {
+    return new Object[][]{{false}, {true}};
+  }
+
+  /// ONLINE can stop the worker after it owns the permit, either before it creates the stream consumer or while
+  /// creation fails. ONLINE then downloads the committed segment, whose replacement updates the same primary-key map,
+  /// so startup must have taken the snapshot and expired out-of-TTL keys. Full upsert with metadataTTL=20: the previous
+  /// segment holds A@10 and B@100, the committed segment A@110. A stale A@10 entry would make the replacement
+  /// invalidate A@10, which TTL expiration leaves queryable.
+  @Test(dataProvider = "interruptedStartupPaths", timeOut = 20_000)
+  public void testInterruptedStartupExpiresUpsertMetadataBeforeDownload(boolean stopDuringCreation)
+      throws Exception {
+    TableConfig tableConfig = Fixtures.createTableConfig(RecordingStreamConsumerFactory.class.getName(),
+        FakeStreamMessageDecoder.class.getName());
+    Map<Integer, ConsumerCoordinator> coordinators = new HashMap<>();
+    ConsumerCoordinator coordinator = spy(new ConsumerCoordinator(false, createTableDataManager(tableConfig)));
+    coordinators.put(PARTITION_GROUP_ID, coordinator);
+    try (FakeRealtimeSegmentDataManager segmentDataManager =
+        createStartupSegmentManager(SEQUENCE_ID, coordinators, () -> true, tableConfig)) {
+      Schema schema = Fixtures.createSchema();
+      schema.setPrimaryKeyColumns(List.of("d"));
+      File tableIndexDir = new File(TEMP_DIR, "ttl-download-" + stopDuringCreation);
+      FileUtils.forceMkdir(tableIndexDir);
+      UpsertContext context = new UpsertContext.Builder().setTableConfig(tableConfig).setSchema(schema)
+          .setPrimaryKeyColumns(List.of("d")).setComparisonColumns(List.of("m"))
+          .setEnableSnapshot(true).setMetadataTTL(20).setTableDataManager(segmentDataManager._tableDataManager)
+          .setTableIndexDir(tableIndexDir).build();
+      ConcurrentMapPartitionUpsertMetadataManager manager =
+          new ConcurrentMapPartitionUpsertMetadataManager(REALTIME_TABLE_NAME, PARTITION_GROUP_ID, context);
+      try {
+        ThreadSafeMutableRoaringBitmap previousValidDocIds = new ThreadSafeMutableRoaringBitmap();
+        MutableSegment previousSegment = mock(MutableSegment.class);
+        when(previousSegment.getValidDocIds()).thenReturn(previousValidDocIds);
+        when(previousSegment.getSegmentName()).thenReturn("previous");
+        manager.addRecord(previousSegment, new RecordInfo(new PrimaryKey(new Object[]{"A"}), 0, 10L, false));
+        manager.addRecord(previousSegment, new RecordInfo(new PrimaryKey(new Object[]{"B"}), 1, 100L, false));
+        assertEquals(previousValidDocIds.getCardinality(), 2);
+
+        MutableSegmentImpl currentSegment = MutableSegmentImplTestUtils.createMutableSegmentImpl(schema, Set.of(),
+            Set.of(), Set.of(), false, false, "minutesSinceEpoch", manager, null);
+        segmentDataManager.getSegment().destroy();
+        segmentDataManager.setRealtimeSegment(currentSegment);
+        segmentDataManager.setPartitionUpsertMetadataManager(manager);
+
+        // The committed segment replaces the consuming one in the upsert metadata, as the real download does.
+        ImmutableSegmentImpl committedSegment = mock(ImmutableSegmentImpl.class);
+        when(committedSegment.getSegmentName()).thenReturn(SEGMENT_NAME_STR);
+        segmentDataManager._useRealDownloadAndReplace = true;
+        doAnswer(invocation -> {
+          manager.replaceSegment(committedSegment, null, null,
+              List.of(new RecordInfo(new PrimaryKey(new Object[]{"A"}), 0, 110L, false)).iterator(), currentSegment);
+          return null;
+        }).when(segmentDataManager._tableDataManager).downloadAndReplaceConsumingSegment(any());
+
+        if (stopDuringCreation) {
+          RecordingStreamConsumerFactory.BEFORE_CREATE_WITH_POLICY.set(() -> {
+            segmentDataManager.stop();
+            throw new IllegalStateException("Interrupted while creating the stream consumer");
+          });
+        } else {
+          doAnswer(invocation -> {
+            segmentDataManager.stop();
+            return invocation.callRealMethod();
+          }).when(coordinator).register(any());
+        }
+
+        segmentDataManager.createPartitionConsumer().run();
+
+        assertTrue(segmentDataManager.getConsumerSemaphoreAcquired().get(), "Startup must own the permit");
+        assertNull(segmentDataManager.getPartitionGroupConsumer());
+        assertEquals(RecordingStreamConsumerFactory.CREATE_WITH_POLICY_COUNT.get(), stopDuringCreation ? 1 : 0);
+        assertFalse(segmentDataManager._postConsumeStoppedCalled);
+        SegmentZKMetadata committedMetadata = createZkMetadata();
+        committedMetadata.setEndOffset(Long.toString(START_OFFSET_VALUE + 1));
+
+        segmentDataManager.goOnlineFromConsuming(committedMetadata);
+
+        assertTrue(segmentDataManager._downloadAndReplaceCalled);
+        assertFalse(segmentDataManager._buildAndReplaceCalled);
+        verify(segmentDataManager._tableDataManager).downloadAndReplaceConsumingSegment(committedMetadata);
+        assertTrue(previousValidDocIds.contains(0),
+            "TTL expiration must preserve historical A@10 when the downloaded segment brings A@110");
+        assertTrue(previousValidDocIds.contains(1));
+        assertNotNull(manager.getLastSnapshotPass());
+      } finally {
+        manager.stop();
+        manager.close();
+      }
     }
   }
 
@@ -1102,6 +1201,96 @@ public class RealtimeSegmentDataManagerTest {
       assertNull(segmentDataManager.getPartitionGroupConsumer());
       assertEquals(RecordingStreamConsumerFactory.CLOSE_COUNT.get(), 1);
       assertFalse(segmentDataManager._postConsumeStoppedCalled);
+    }
+  }
+
+  @DataProvider
+  public Object[][] permitAfterFailedCommit() {
+    return new Object[][]{{false}, {true}};
+  }
+
+  /// An append-only table closes the stream consumer and releases the permit before building for COMMIT. When that
+  /// commit fails and the controller then asks this replica to CATCH_UP to a higher offset, the worker must take the
+  /// permit back and reopen the consumer instead of fetching from the closed one. If the next consuming segment holds
+  /// the permit, the worker keeps holding and ONLINE downloads the committed segment.
+  @Test(dataProvider = "permitAfterFailedCommit", timeOut = 60_000)
+  public void testCatchupAfterFailedCommitReopensConsumerWithPermit(boolean permitHeldBySuccessor)
+      throws Exception {
+    TableConfig tableConfig = Fixtures.createTableConfig(RecordingStreamConsumerFactory.class.getName(),
+        FakeStreamMessageDecoder.class.getName());
+    Map<Integer, ConsumerCoordinator> coordinators = new HashMap<>();
+    ConsumerCoordinator coordinator = spy(new ConsumerCoordinator(false, createTableDataManager(tableConfig)));
+    coordinators.put(PARTITION_GROUP_ID, coordinator);
+    Semaphore semaphore = coordinator.getSemaphore();
+    try (FakeRealtimeSegmentDataManager segmentDataManager =
+        createStartupSegmentManager(SEQUENCE_ID, coordinators, () -> true, tableConfig)) {
+      // Records the consumer each build closed before releasing the permit.
+      List<PartitionGroupConsumer> releasedConsumers = new ArrayList<>();
+      doAnswer(invocation -> {
+        releasedConsumers.add(segmentDataManager.getPartitionGroupConsumer());
+        invocation.callRealMethod();
+        if (permitHeldBySuccessor) {
+          assertTrue(semaphore.tryAcquire(), "The next consuming segment takes the released permit");
+        }
+        return null;
+      }).when(coordinator).releaseUnsealed(anyString(), any());
+      segmentDataManager._stubConsumeLoop = false;
+      segmentDataManager._releaseSemaphoreOnBuild = true;
+      // The segment is full at once, so the initial consumption ends at the start offset without fetching.
+      segmentDataManager.setIndexCapacityThresholdBreached(true);
+      segmentDataManager._commitResults.add(false);
+      long catchupOffset = START_OFFSET_VALUE + 1;
+      RecordingStreamConsumerFactory.MESSAGE_BATCH.set(new ScriptedMessageBatch(catchupOffset, START_OFFSET_VALUE));
+      segmentDataManager._responses.add(new SegmentCompletionProtocol.Response(
+          new SegmentCompletionProtocol.Response.Params().withStreamPartitionMsgOffset(START_OFFSET.toString())
+              .withStatus(SegmentCompletionProtocol.ControllerResponseStatus.COMMIT)));
+      segmentDataManager._responses.add(new SegmentCompletionProtocol.Response(
+          new SegmentCompletionProtocol.Response.Params().withStreamPartitionMsgOffset(Long.toString(catchupOffset))
+              .withStatus(SegmentCompletionProtocol.ControllerResponseStatus.CATCH_UP)));
+      if (!permitHeldBySuccessor) {
+        segmentDataManager._responses.add(new SegmentCompletionProtocol.Response(
+            new SegmentCompletionProtocol.Response.Params().withStreamPartitionMsgOffset(Long.toString(catchupOffset))
+                .withStatus(SegmentCompletionProtocol.ControllerResponseStatus.COMMIT)));
+      }
+
+      segmentDataManager.createPartitionConsumer().run();
+
+      assertEquals(RecordingStreamConsumerFactory.FETCH_AFTER_CLOSE_COUNT.get(), 0,
+          "The worker must not fetch from the consumer closed for the failed commit");
+      assertFalse(segmentDataManager._postConsumeStoppedCalled);
+      if (permitHeldBySuccessor) {
+        assertEquals(segmentDataManager._state.get(segmentDataManager), RealtimeSegmentDataManager.State.HOLDING);
+        assertEquals(segmentDataManager._postedOffsets, List.of(START_OFFSET_VALUE, START_OFFSET_VALUE));
+        assertEquals(RecordingStreamConsumerFactory.CREATE_WITH_POLICY_COUNT.get(), 1);
+        assertTrue(segmentDataManager.isStreamConsumerClosed());
+        assertFalse(segmentDataManager.getConsumerSemaphoreAcquired().get());
+        assertEquals(semaphore.availablePermits(), 0, "The next consuming segment keeps the permit");
+
+        SegmentZKMetadata committedMetadata = createZkMetadata();
+        committedMetadata.setEndOffset(Long.toString(catchupOffset));
+        segmentDataManager.goOnlineFromConsuming(committedMetadata);
+
+        assertTrue(segmentDataManager._downloadAndReplaceCalled);
+        assertFalse(segmentDataManager._buildAndReplaceCalled);
+        assertEquals(segmentDataManager.getCurrentOffset().toString(), START_OFFSET.toString());
+      } else {
+        assertEquals(segmentDataManager._state.get(segmentDataManager), RealtimeSegmentDataManager.State.COMMITTED);
+        assertEquals(segmentDataManager._postedOffsets,
+            List.of(START_OFFSET_VALUE, START_OFFSET_VALUE, catchupOffset));
+        assertEquals(segmentDataManager.getCurrentOffset().toString(), Long.toString(catchupOffset));
+        assertEquals(RecordingStreamConsumerFactory.CREATE_WITH_POLICY_COUNT.get(), 2);
+        // The second build closed the reopened consumer and released the permit it had taken back.
+        assertEquals(releasedConsumers.size(), 2);
+        assertNotSame(releasedConsumers.get(1), releasedConsumers.get(0));
+        assertEquals(RecordingStreamConsumerFactory.CLOSE_COUNT.get(), 2);
+        assertFalse(segmentDataManager.getConsumerSemaphoreAcquired().get());
+        assertEquals(semaphore.availablePermits(), 1);
+
+        segmentDataManager.offload();
+
+        assertEquals(RecordingStreamConsumerFactory.CLOSE_COUNT.get(), 2);
+        assertEquals(semaphore.availablePermits(), 1);
+      }
     }
   }
 
@@ -3654,6 +3843,8 @@ public class RealtimeSegmentDataManagerTest {
     // Offsets posted with segmentConsumed(), which the real postSegmentConsumedMsg() reads from getCurrentOffset()
     public List<Long> _postedOffsets = new ArrayList<>();
     public boolean _commitSegmentCalled = false;
+    // Results of successive commitSegment() calls; a commit succeeds once these run out.
+    public final Deque<Boolean> _commitResults = new ArrayDeque<>();
     public boolean _buildSegmentCalled = false;
     public boolean _failSegmentBuild = false;
     public boolean _buildAndReplaceCalled = false;
@@ -3959,7 +4150,8 @@ public class RealtimeSegmentDataManagerTest {
     protected boolean commitSegment(String controllerVipUrl) {
       terminateLoopIfNecessary();
       _commitSegmentCalled = true;
-      return true;
+      Boolean result = _commitResults.poll();
+      return result == null || result;
     }
 
     @Override

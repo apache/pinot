@@ -263,8 +263,11 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
   private final Schema _schema;
   private final LLCSegmentName _llcSegmentName;
   private final AtomicBoolean _streamConsumerClosed = new AtomicBoolean(false);
-  // Serializes publishing a started consumer, claiming it for recreation, and claiming it for offload.
+  // Serializes publishing a started consumer, claiming it for recreation or offload, and reopening it for catch-up.
   private final Object _streamConsumerLock = new Object();
+  // Set when the segment is offloaded. The build for a failed commit also closes the consumer, but CATCH_UP can reopen
+  // it then. Offload is terminal: no consumer is published after it. Guarded by _streamConsumerLock.
+  private boolean _streamConsumerOffloaded;
   // Semaphore for each partitionGroupId only, which is to prevent two different stream consumers
   // from consuming with the same partitionGroupId in parallel in the same host.
   // See the comments in {@link RealtimeTableDataManager}.
@@ -1078,15 +1081,9 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
         _segmentLogger.info("Starting consumption on segment: {}, maxRowCount: {}, maxEndTime: {}.", _llcSegmentName,
             _segmentMaxRowCount, new DateTime(_consumeEndTime, DateTimeZone.UTC));
 
-        if (_shouldStop || _streamConsumerClosed.get()) {
-          return;
-        }
-        if (_partitionGroupConsumer == null && !makeStreamConsumer("Starting")) {
-          return;
-        }
-
-        // ONLINE can stop the worker during creation and reuse the consumer for catch-up. Complete the metadata
-        // work while still holding the permit, even when stop() arrives after the consumer starts.
+        // Run the snapshot and TTL work as soon as this worker owns the permit, before a stop can end startup. ONLINE
+        // either catches up with the consumer created below or downloads the committed segment, and both update the
+        // primary-key map that this work prepares.
         // TODO:
         //   When reaching here, the current consuming segment has already acquired the consumer semaphore, but there is
         //   no guarantee that the previous consuming segment is already persisted (replaced with immutable segment). It
@@ -1132,6 +1129,13 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
         }
         _consumptionInitialized = true;
 
+        if (_shouldStop || _streamConsumerClosed.get()) {
+          return;
+        }
+        if (_partitionGroupConsumer == null && !makeStreamConsumer("Starting")) {
+          return;
+        }
+
         // NOTE: _shouldStop is set to true when stop() is called to terminate the consumer thread. We check this flag
         //       after every operation that can take a long time, such as consuming messages, communicating with
         //       controller, holding, etc. so that we can stop the thread as soon as possible.
@@ -1175,6 +1179,10 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
                 // Something wrong with the controller. Back off and try again.
                 _segmentLogger.error("Invalid catchup offset {} in controller response, current offset {}", rspOffset,
                     _currentOffset);
+                hold();
+              } else if (_streamConsumerClosed.get() && !reopenStreamConsumerForCatchup()) {
+                // The consumer closed for a failed commit cannot be reopened, e.g. the next consuming segment took the
+                // released permit. Keep holding; ONLINE downloads the committed segment.
                 hold();
               } else {
                 _state = State.CATCHING_UP;
@@ -2194,7 +2202,11 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
     } catch (Exception e) {
       _segmentLogger.error("Caught exception while stopping the consumer thread", e);
     }
-    // Close the stream consumer first so that nothing can consume into the segment once it is offloaded.
+    // Close the stream consumer first so that nothing can consume into the segment once it is offloaded. Marking it
+    // offloaded also keeps a catch-up reopen from publishing a new consumer.
+    synchronized (_streamConsumerLock) {
+      _streamConsumerOffloaded = true;
+    }
     closeStreamConsumer();
     // Remove this segment's upsert/dedup metadata BEFORE releasing the consumer semaphore. For partial upsert in
     // PROTECTED consistency mode, offload() reverts the primary keys owned by this consuming segment to their previous
@@ -2613,7 +2625,7 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
           CONSUMER_RECREATE_RETRY_POLICY);
       consumer.start(_currentOffset);
       synchronized (_streamConsumerLock) {
-        if (!_streamConsumerClosed.get()) {
+        if (!_streamConsumerClosed.get() && !_streamConsumerOffloaded) {
           _partitionGroupConsumer = consumer;
           published = true;
         }
@@ -2638,6 +2650,8 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
     PartitionGroupConsumer previous = _partitionGroupConsumer;
     _currentOffset = previous.checkpoint(_currentOffset);
     synchronized (_streamConsumerLock) {
+      // Closed for a build, download or offload. CATCH_UP reopens a consumer closed for a failed commit before
+      // consuming, see reopenStreamConsumerForCatchup().
       if (_streamConsumerClosed.get()) {
         return;
       }
@@ -2645,6 +2659,33 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
     }
     closePartitionGroupConsumer(previous);
     makeStreamConsumer(reason);
+  }
+
+  /// Reopens the stream consumer that the build for a failed commit closed, so that the worker can catch up when the
+  /// controller picks a committer at a higher offset. That build also released the partition permit, so the worker
+  /// first takes it back without waiting. If the next consuming segment holds it, or the segment is offloaded, nothing
+  /// is reopened. The next build closes the new consumer and releases the permit again. Called on the consumer thread.
+  /// @return whether a new consumer was published
+  private boolean reopenStreamConsumerForCatchup() {
+    synchronized (_streamConsumerLock) {
+      if (_streamConsumerOffloaded) {
+        return false;
+      }
+      if (!_consumerSemaphoreAcquired.get()) {
+        if (!_consumerCoordinator.tryReacquireUnsealed(_segmentNameStr)) {
+          _segmentLogger.warn("Cannot reopen the stream consumer to catch up from offset {}: the consumer semaphore is "
+              + "held by another consumer", _currentOffset);
+          return false;
+        }
+        _consumerSemaphoreAcquired.set(true);
+        _hasReleasedConsumerSemaphore = false;
+        _segmentLogger.info("Reacquired consumer semaphore to catch up from offset: {}", _currentOffset);
+      }
+      // The closed consumer was checkpointed before the build. Drop it so that only a started consumer is published.
+      _partitionGroupConsumer = null;
+      _streamConsumerClosed.set(false);
+    }
+    return makeStreamConsumer("Catch up after failed commit");
   }
 
   /// Creates a new stream metadata provider

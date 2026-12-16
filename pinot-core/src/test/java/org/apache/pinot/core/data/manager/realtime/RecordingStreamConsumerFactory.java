@@ -44,6 +44,7 @@ public class RecordingStreamConsumerFactory extends FakeStreamConsumerFactory {
   static final AtomicReference<MessageBatch<?>> MESSAGE_BATCH = new AtomicReference<>();
   static final AtomicInteger FAILED_START_CLOSE_COUNT = new AtomicInteger();
   static final AtomicInteger CLOSE_COUNT = new AtomicInteger();
+  static final AtomicInteger FETCH_AFTER_CLOSE_COUNT = new AtomicInteger();
 
   static void reset() {
     CREATE_WITHOUT_POLICY_COUNT.set(0);
@@ -53,6 +54,7 @@ public class RecordingStreamConsumerFactory extends FakeStreamConsumerFactory {
     BEFORE_CREATE_WITH_POLICY.set(null);
     AFTER_START.set(null);
     CLOSE_COUNT.set(0);
+    FETCH_AFTER_CLOSE_COUNT.set(0);
     FAILED_START_CLOSE_COUNT.set(0);
     START_FAILURE.set(null);
     FAIL_CLOSE.set(false);
@@ -89,6 +91,7 @@ public class RecordingStreamConsumerFactory extends FakeStreamConsumerFactory {
   private static final class CloseCountingPartitionGroupConsumer implements PartitionGroupConsumer {
     private final PartitionGroupConsumer _delegate;
     private boolean _startFailed;
+    private volatile boolean _closed;
 
     CloseCountingPartitionGroupConsumer(PartitionGroupConsumer delegate) {
       _delegate = delegate;
@@ -111,6 +114,11 @@ public class RecordingStreamConsumerFactory extends FakeStreamConsumerFactory {
     @Override
     public MessageBatch fetchMessages(StreamPartitionMsgOffset startOffset, int timeoutMs)
         throws TimeoutException {
+      if (_closed) {
+        // Like the Kafka consumer, reject fetches once closed.
+        FETCH_AFTER_CLOSE_COUNT.incrementAndGet();
+        throw new IllegalStateException("This consumer has already been closed.");
+      }
       MessageBatch<?> batch = MESSAGE_BATCH.get();
       return batch != null ? batch : _delegate.fetchMessages(startOffset, timeoutMs);
     }
@@ -123,6 +131,7 @@ public class RecordingStreamConsumerFactory extends FakeStreamConsumerFactory {
     @Override
     public void close()
         throws IOException {
+      _closed = true;
       CLOSE_COUNT.incrementAndGet();
       if (_startFailed) {
         FAILED_START_CLOSE_COUNT.incrementAndGet();
