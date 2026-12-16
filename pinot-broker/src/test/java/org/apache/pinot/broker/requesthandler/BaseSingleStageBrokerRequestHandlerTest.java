@@ -38,6 +38,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 import javax.annotation.Nullable;
 import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.core.Response;
@@ -123,6 +124,7 @@ import org.mockito.Mockito;
 import org.slf4j.MDC;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.mockito.ArgumentMatchers.any;
@@ -2070,6 +2072,136 @@ public class BaseSingleStageBrokerRequestHandlerTest {
         return serverResponse;
       }
     };
+  }
+
+  /// What a server reports when a scalar function fails: the function and its arguments, which are the values of the
+  /// row it failed on.
+  private static final String LEAKING_ERROR = "Query execution error on: Server_1 Caught exception while invoking "
+      + "method: fromDateTime with arguments: [California, yyyy]";
+  private static final String ROW_FILTER = "level > 0";
+  /// The end of every message the broker writes in place of an error message, but for the request id and the period.
+  private static final String WITHHELD = ": error details are withheld because row-level security applies to this "
+      + "query. An administrator can find them in the broker log under request id ";
+
+  /// Drives the single-stage pipeline (compile, authorize, attach the row filters, route) and fails the query the way
+  /// a server does. The error must come back without the row values.
+  @Test
+  public void testRowFilteredQueryErrorsCarryNoRowValues()
+      throws Exception {
+    BrokerResponse response =
+        newLeakingRlsHandler(true, List.of(ROW_FILTER)).handleRequest("SELECT ts FROM faroEvents LIMIT 10");
+
+    assertTrue(response.getRLSFiltersApplied());
+    assertEquals(response.getExceptions().size(), 1);
+    QueryProcessingException error = response.getExceptions().get(0);
+    assertEquals(error.getErrorCode(), QueryErrorCode.QUERY_EXECUTION.getId());
+    assertEquals(error.getMessage(), "QueryExecutionError" + withheldFrom(response));
+  }
+
+  /// Without row filters, or with row-column-level auth off, errors and exceptions keep their message.
+  @DataProvider
+  public Object[][] unredactedQueries() {
+    return new Object[][]{
+        {"no row filters", true, List.of()},
+        {"row-column-level auth off", false, List.of(ROW_FILTER)},
+    };
+  }
+
+  @Test(dataProvider = "unredactedQueries")
+  public void testUnfilteredQueryErrorsKeepTheirMessage(String name, boolean enableRls, List<String> rowFilters)
+      throws Exception {
+    BrokerResponse response =
+        newLeakingRlsHandler(enableRls, rowFilters).handleRequest("SELECT ts FROM faroEvents LIMIT 10");
+
+    assertFalse(response.getRLSFiltersApplied(), name);
+    assertEquals(response.getExceptions().size(), 1, name);
+    assertEquals(response.getExceptions().get(0).getMessage(), LEAKING_ERROR, name);
+  }
+
+  /// Fails the query with an exception that leaves `doHandleRequest` instead of an error in the response. The REST
+  /// resource would answer it with HTTP 500 and its message, so the handler throws one without the details instead,
+  /// which still fails the call. No such exception is known to quote a row today; the message here stands in for one
+  /// that does.
+  @Test
+  public void testRowFilteredQueryExceptionsCarryNoRowValues() {
+    BaseSingleStageBrokerRequestHandler handler = newThrowingRlsHandler(true, List.of(ROW_FILTER));
+
+    RuntimeException thrown =
+        expectThrows(RuntimeException.class, () -> handler.handleRequest("SELECT ts FROM faroEvents LIMIT 10"));
+
+    // The original carries no error code, and neither does its replacement, so the caller falls back to its own.
+    assertEquals(thrown.getClass(), RuntimeException.class);
+    assertNull(thrown.getCause());
+    String message = thrown.getMessage();
+    assertTrue(message.matches(Pattern.quote("Query failed" + WITHHELD) + "\\d+\\."), message);
+  }
+
+  @Test(dataProvider = "unredactedQueries")
+  public void testUnfilteredQueryExceptionsAreThrown(String name, boolean enableRls, List<String> rowFilters) {
+    BaseSingleStageBrokerRequestHandler handler = newThrowingRlsHandler(enableRls, rowFilters);
+
+    IllegalStateException thrown = expectThrows(IllegalStateException.class,
+        () -> handler.handleRequest("SELECT ts FROM faroEvents LIMIT 10"));
+
+    assertEquals(thrown.getMessage(), LEAKING_ERROR, name);
+  }
+
+  /// An `IN_SUBQUERY` subquery fails the outer query with its error in the message, whether the subquery returns
+  /// the error or throws it.
+  @DataProvider
+  public Object[][] subqueryFailures() {
+    return new Object[][]{
+        {"returned", false, "Caught exception while executing subquery: ", "QueryExecutionError"},
+        {"thrown", true, "QueryExecutionError: ", "Query failed"},
+    };
+  }
+
+  /// An `IN_SUBQUERY` subquery runs while the outer query is compiled, before the outer query has its row filters.
+  /// The subquery has row filters of its own, so its error is redacted before the outer query quotes it. The outer
+  /// query fails with [QueryErrorCode#QUERY_EXECUTION] either way, as it does without row filters: a thrown exception
+  /// that carries no code must not get one, or the query would count as a critical error.
+  @Test(dataProvider = "subqueryFailures")
+  public void testRowFilteredSubqueryErrorsCarryNoRowValues(String name, boolean thrown, String outerMessage,
+      String subqueryErrorName)
+      throws Exception {
+    BaseSingleStageBrokerRequestHandler handler = thrown
+        ? newThrowingRlsHandler(true, List.of(ROW_FILTER))
+        : newLeakingRlsHandler(true, List.of(ROW_FILTER));
+
+    BrokerResponse response = handler.handleRequest(
+        "SELECT ts FROM faroEvents WHERE IN_SUBQUERY(level, 'SELECT ID_SET(level) FROM faroEvents') = 1");
+
+    assertEquals(response.getExceptions().size(), 1, name);
+    QueryProcessingException error = response.getExceptions().get(0);
+    assertEquals(error.getErrorCode(), QueryErrorCode.QUERY_EXECUTION.getId(), name);
+    String message = error.getMessage();
+    assertFalse(message.contains("California"), message);
+    assertTrue(message.contains(outerMessage), message);
+    assertTrue(message.endsWith(subqueryErrorName + withheldFrom(response)), message);
+  }
+
+  /// A handler for `faroEvents` whose servers answer every query with [#LEAKING_ERROR], and whose access control
+  /// returns `rowFilters` for the table.
+  private static BaseSingleStageBrokerRequestHandler newLeakingRlsHandler(boolean enableRls, List<String> rowFilters) {
+    BrokerResponseNative serverResponse = new BrokerResponseNative();
+    serverResponse.addException(new QueryProcessingException(QueryErrorCode.QUERY_EXECUTION, LEAKING_ERROR));
+    return newRlsHandler(enableRls, Map.of("faroEvents", rowFilters), new AtomicReference<>(), serverResponse,
+        (tableCache, routingManager) -> { });
+  }
+
+  /// A handler like [#newLeakingRlsHandler] whose servers fail with an exception that carries [#LEAKING_ERROR], so
+  /// the failure leaves `doHandleRequest` as an exception.
+  private static BaseSingleStageBrokerRequestHandler newThrowingRlsHandler(boolean enableRls,
+      List<String> rowFilters) {
+    return newRlsHandler(enableRls, Map.of("faroEvents", rowFilters), new AtomicReference<>(),
+        new BrokerResponseNative(), (tableCache, routingManager) -> { }, (original, route) -> {
+          throw new IllegalStateException(LEAKING_ERROR);
+        });
+  }
+
+  /// The end of every message the broker writes in place of an error message of `response`.
+  private static String withheldFrom(BrokerResponse response) {
+    return WITHHELD + response.getRequestId() + ".";
   }
 
   /// When an expression override rewrites a nested predicate to a literal (e.g. `REGEXP_LIKE(foo, '.*') -> TRUE`),
