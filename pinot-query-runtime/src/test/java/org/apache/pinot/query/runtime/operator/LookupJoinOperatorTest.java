@@ -21,21 +21,31 @@ package org.apache.pinot.query.runtime.operator;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import javax.annotation.Nullable;
 import org.apache.calcite.rel.core.JoinRelType;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
+import org.apache.pinot.core.data.manager.offline.DimensionTableDataManager;
+import org.apache.pinot.core.query.request.ServerQueryRequest;
+import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.query.planner.logical.RexExpression;
 import org.apache.pinot.query.planner.plannode.FilterNode;
 import org.apache.pinot.query.planner.plannode.JoinNode;
 import org.apache.pinot.query.planner.plannode.PlanNode;
 import org.apache.pinot.query.planner.plannode.ProjectNode;
 import org.apache.pinot.query.planner.plannode.TableScanNode;
+import org.apache.pinot.query.runtime.blocks.MseBlock;
+import org.apache.pinot.spi.data.readers.PrimaryKey;
 import org.apache.pinot.spi.utils.ByteArray;
+import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
@@ -50,7 +60,8 @@ import static org.testng.Assert.expectThrows;
 /// The dimension table is a hash map keyed by the primary key values, so a key is only usable when it holds one value
 /// per primary key column, in the order the dimension table schema declares them, and with the type of each column.
 /// These tests cover the cases that a query alone cannot reach, such as a null constant and a constant of the wrong
-/// type. End-to-end coverage is in `LookupJoin.json`.
+/// type, and run the operator against a mocked dimension table for the join keys that become residual conditions.
+/// End-to-end coverage is in `LookupJoin.json`.
 public class LookupJoinOperatorTest {
   private static final String TABLE_NAME = "dim_tbl_OFFLINE";
 
@@ -184,24 +195,155 @@ public class LookupJoinOperatorTest {
   }
 
   @Test
-  public void testJoinKeyOnNonPrimaryKeyColumnIsRejected() {
-    // The condition on "rate" is a join key, so it is not in the non-equi conditions and no filter applies it.
-    // Dropping it would return rows that do not match the join condition.
+  public void testJoinKeyOnNonPrimaryKeyColumnBecomesResidualCondition() {
+    // The condition on "rate" is a join key, so it is not in the non-equi conditions. The lookup key has no place for
+    // it, so it must run as a filter after the lookup, or the join returns rows that do not match it.
+    LookupJoinOperator.KeyPlan keyPlan = compileKeyPlan(List.of(joinKey(FACT_CURRENCY, DIM_CURRENCY),
+        joinKey(FACT_RATE_START_DATE, DIM_RATE_START_DATE), joinKey(FACT_RATE_START_DATE, DIM_RATE)), List.of());
+
+    assertEquals(keyPlan._sources[KEY_CURRENCY], FACT_CURRENCY);
+    assertEquals(keyPlan._sources[KEY_RATE_START_DATE], FACT_RATE_START_DATE);
+    assertEquals(keyPlan._residualConditions, List.of(factEqualsDim(FACT_RATE_START_DATE, DIM_RATE)));
+  }
+
+  @Test
+  public void testDuplicateJoinKeyOnPrimaryKeyColumnBecomesResidualCondition() {
+    // Only the first of the two conditions on currency can build the key. The second one runs as a filter.
+    LookupJoinOperator.KeyPlan keyPlan = compileKeyPlan(List.of(joinKey(FACT_CURRENCY, DIM_CURRENCY),
+        joinKey(FACT_RATE_START_DATE, DIM_CURRENCY), joinKey(FACT_RATE_START_DATE, DIM_RATE_START_DATE)), List.of());
+
+    assertEquals(keyPlan._sources[KEY_CURRENCY], FACT_CURRENCY);
+    assertEquals(keyPlan._sources[KEY_RATE_START_DATE], FACT_RATE_START_DATE);
+    assertEquals(keyPlan._residualConditions, List.of(factEqualsDim(FACT_RATE_START_DATE, DIM_CURRENCY)));
+  }
+
+  @Test
+  public void testJoinKeysOnPrimaryKeyColumnsLeaveNoResidualCondition() {
+    LookupJoinOperator.KeyPlan keyPlan = compileKeyPlan(
+        List.of(joinKey(FACT_CURRENCY, DIM_CURRENCY), joinKey(FACT_RATE_START_DATE, DIM_RATE_START_DATE)), List.of());
+
+    assertTrue(keyPlan._residualConditions.isEmpty());
+  }
+
+  @Test
+  public void testOpenPrimaryKeyColumnIsRejectedWithResidualCondition() {
+    // ON dim.rate_start_date = fact.rate_start_date AND dim.rate = fact.currency. The residual condition does not give
+    // a value for currency.
     IllegalStateException exception = expectThrows(IllegalStateException.class,
-        () -> compileKeyPlan(List.of(joinKey(FACT_CURRENCY, DIM_CURRENCY),
-            joinKey(FACT_RATE_START_DATE, DIM_RATE_START_DATE), joinKey(FACT_RATE_START_DATE, DIM_RATE)), List.of()));
-    assertTrue(exception.getMessage().contains("join key on column: rate, which is not a primary key column"),
+        () -> compileKeyPlan(List.of(joinKey(FACT_RATE_START_DATE, DIM_RATE_START_DATE),
+            joinKey(FACT_CURRENCY, DIM_RATE)), List.of()));
+    assertTrue(exception.getMessage().contains("cannot determine primary key columns: [currency]"),
         exception.getMessage());
   }
 
   @Test
-  public void testDuplicateJoinKeysOnSamePrimaryKeyColumnAreRejected() {
-    // Only one of the two conditions on currency can build the key, and the other one has nowhere to run.
+  public void testJoinKeyOnNonPrimaryKeyBytesColumnIsRejected() {
+    // A dimension table returns a non-primary key BYTES value as a raw byte[], which the residual condition cannot
+    // compare, so the join fails up front instead of at the first lookup hit.
     IllegalStateException exception = expectThrows(IllegalStateException.class,
-        () -> compileKeyPlan(List.of(joinKey(FACT_CURRENCY, DIM_CURRENCY), joinKey(FACT_RATE_START_DATE, DIM_CURRENCY),
-            joinKey(FACT_RATE_START_DATE, DIM_RATE_START_DATE)), List.of()));
-    assertTrue(exception.getMessage().contains("multiple join keys on primary key column: currency"),
+        () -> compileKeyPlan(BYTES_PAYLOAD_DIM_SCHEMA, List.of("id"), List.of(joinKey(0, 0), joinKey(1, 1)),
+            List.of()));
+    assertTrue(exception.getMessage().contains("non-primary key column: payload of type BYTES"),
         exception.getMessage());
+  }
+
+  @Test
+  public void testDuplicateJoinKeyOnPrimaryKeyBytesColumnBecomesResidualCondition() {
+    // A dimension table returns primary key BYTES values as ByteArray, so the residual condition can compare them.
+    LookupJoinOperator.KeyPlan keyPlan =
+        compileKeyPlan(BYTES_DIM_SCHEMA, List.of("id"), List.of(joinKey(0, 0), joinKey(1, 0)), List.of());
+
+    assertEquals(keyPlan._sources[0], 0);
+    assertEquals(keyPlan._residualConditions, List.of(factEqualsDim(1, 0)));
+  }
+
+  @Test
+  public void testSemiAndAntiJoinsRejectJoinKeyOnNonPrimaryKeyColumn() {
+    // SEMI and ANTI joins only probe the dimension table for the key, so a residual condition has nowhere to run.
+    for (JoinRelType joinType : List.of(JoinRelType.SEMI, JoinRelType.ANTI)) {
+      IllegalStateException exception = expectThrows(IllegalStateException.class,
+          () -> compileKeyPlan(joinType, List.of(joinKey(FACT_CURRENCY, DIM_CURRENCY),
+              joinKey(FACT_RATE_START_DATE, DIM_RATE_START_DATE), joinKey(FACT_RATE_START_DATE, DIM_RATE))));
+      assertTrue(exception.getMessage().contains(
+              "Lookup join type: " + joinType + " on dimension table: " + TABLE_NAME
+                  + " supports one join key per primary key column only, got a join key on column: rate"),
+          exception.getMessage());
+    }
+  }
+
+  @Test
+  public void testSemiAndAntiJoinsRejectDuplicateJoinKeyOnPrimaryKeyColumn() {
+    for (JoinRelType joinType : List.of(JoinRelType.SEMI, JoinRelType.ANTI)) {
+      IllegalStateException exception = expectThrows(IllegalStateException.class,
+          () -> compileKeyPlan(joinType, List.of(joinKey(FACT_CURRENCY, DIM_CURRENCY),
+              joinKey(FACT_RATE_START_DATE, DIM_CURRENCY), joinKey(FACT_RATE_START_DATE, DIM_RATE_START_DATE))));
+      assertTrue(exception.getMessage().contains(
+              "Lookup join type: " + joinType + " on dimension table: " + TABLE_NAME
+                  + " supports one join key per primary key column only, got a join key on column: currency"),
+          exception.getMessage());
+    }
+  }
+
+  @Test
+  public void testSemiJoinOnPrimaryKeyColumnsIsAccepted() {
+    LookupJoinOperator.KeyPlan keyPlan = compileKeyPlan(JoinRelType.SEMI,
+        List.of(joinKey(FACT_CURRENCY, DIM_CURRENCY), joinKey(FACT_RATE_START_DATE, DIM_RATE_START_DATE)));
+
+    assertEquals(keyPlan._sources[KEY_CURRENCY], FACT_CURRENCY);
+    assertTrue(keyPlan._residualConditions.isEmpty());
+  }
+
+  @Test
+  public void testInnerJoinAppliesJoinKeyOnNonPrimaryKeyColumn() {
+    // ON dim.currency = fact.currency AND dim.rate_start_date = fact.rate_start_date AND dim.rate = fact.amount
+    List<Object[]> rows = runOperator(JoinRelType.INNER, NON_PRIMARY_KEY_JOIN_LEFT_KEYS,
+        NON_PRIMARY_KEY_JOIN_RIGHT_KEYS);
+
+    assertEquals(rows.size(), 1);
+    assertEquals(rows.get(0), new Object[]{"gbp", 1L, 125, "gbp", "gbp", 125, 1L});
+  }
+
+  @Test
+  public void testLeftJoinAppliesJoinKeyOnNonPrimaryKeyColumn() {
+    // The usd row finds its dimension row, but the rate does not match the amount, so it is null-padded like the eur
+    // row that finds no dimension row at all.
+    List<Object[]> rows = runOperator(JoinRelType.LEFT, NON_PRIMARY_KEY_JOIN_LEFT_KEYS,
+        NON_PRIMARY_KEY_JOIN_RIGHT_KEYS);
+
+    assertEquals(rows.size(), 3);
+    assertEquals(rows.get(0), new Object[]{"gbp", 1L, 125, "gbp", "gbp", 125, 1L});
+    assertEquals(rows.get(1), new Object[]{"usd", 1L, 99, "gbp", null, null, null});
+    assertEquals(rows.get(2), new Object[]{"eur", 1L, 0, "eur", null, null, null});
+  }
+
+  @Test
+  public void testInnerJoinAppliesDuplicateJoinKeyOnPrimaryKeyColumn() {
+    // ON dim.currency = fact.currency AND dim.rate_start_date = fact.rate_start_date
+    // AND dim.currency = fact.alt_currency
+    List<Object[]> rows = runOperator(JoinRelType.INNER, DUPLICATE_PRIMARY_KEY_JOIN_LEFT_KEYS,
+        DUPLICATE_PRIMARY_KEY_JOIN_RIGHT_KEYS);
+
+    assertEquals(rows.size(), 1);
+    assertEquals(rows.get(0), new Object[]{"gbp", 1L, 125, "gbp", "gbp", 125, 1L});
+  }
+
+  @Test
+  public void testLeftJoinAppliesDuplicateJoinKeyOnPrimaryKeyColumn() {
+    // The usd row finds its dimension row through fact.currency, but fact.alt_currency is gbp, so it is null-padded.
+    List<Object[]> rows = runOperator(JoinRelType.LEFT, DUPLICATE_PRIMARY_KEY_JOIN_LEFT_KEYS,
+        DUPLICATE_PRIMARY_KEY_JOIN_RIGHT_KEYS);
+
+    assertEquals(rows.size(), 3);
+    assertEquals(rows.get(0), new Object[]{"gbp", 1L, 125, "gbp", "gbp", 125, 1L});
+    assertEquals(rows.get(1), new Object[]{"usd", 1L, 99, "gbp", null, null, null});
+    assertEquals(rows.get(2), new Object[]{"eur", 1L, 0, "eur", null, null, null});
+  }
+
+  @Test
+  public void testSemiJoinOperatorRejectsJoinKeyOnNonPrimaryKeyColumn() {
+    IllegalStateException exception = expectThrows(IllegalStateException.class,
+        () -> runOperator(JoinRelType.SEMI, NON_PRIMARY_KEY_JOIN_LEFT_KEYS, NON_PRIMARY_KEY_JOIN_RIGHT_KEYS));
+    assertTrue(exception.getMessage().contains("got a join key on column: rate"), exception.getMessage());
   }
 
   @Test
@@ -297,6 +439,87 @@ public class LookupJoinOperatorTest {
         exception.getMessage());
   }
 
+  /// Fact table columns of the operator tests. The dimension table columns of the joined row start after these.
+  private static final DataSchema OPERATOR_FACT_SCHEMA =
+      new DataSchema(new String[]{"currency", "rate_start_date", "amount", "alt_currency"}, new ColumnDataType[]{
+          ColumnDataType.STRING, ColumnDataType.LONG, ColumnDataType.INT, ColumnDataType.STRING
+      });
+  private static final DataSchema OPERATOR_RESULT_SCHEMA = new DataSchema(
+      new String[]{"currency", "rate_start_date", "amount", "alt_currency", "currency0", "rate", "rate_start_date0"},
+      new ColumnDataType[]{
+          ColumnDataType.STRING, ColumnDataType.LONG, ColumnDataType.INT, ColumnDataType.STRING,
+          ColumnDataType.STRING, ColumnDataType.INT, ColumnDataType.LONG
+      });
+  private static final String OPERATOR_TABLE_NAME = "lookupJoinOperatorTest_dim_tbl_OFFLINE";
+  /// Dimension table rows by primary key (currency, rate_start_date), with the values in [#DIM_SCHEMA] order.
+  private static final Map<PrimaryKey, Object[]> DIM_ROWS = Map.of(
+      new PrimaryKey(new Object[]{"gbp", 1L}), new Object[]{"gbp", 125, 1L},
+      new PrimaryKey(new Object[]{"usd", 1L}), new Object[]{"usd", 100, 1L});
+  /// Fact rows: a full match, a row whose lookup hits but whose extra join key does not match, and a lookup miss.
+  private static final Object[][] FACT_ROWS = {
+      {"gbp", 1L, 125, "gbp"},
+      {"usd", 1L, 99, "gbp"},
+      {"eur", 1L, 0, "eur"}
+  };
+  private static final List<Integer> NON_PRIMARY_KEY_JOIN_LEFT_KEYS = List.of(0, 1, 2);
+  private static final List<Integer> NON_PRIMARY_KEY_JOIN_RIGHT_KEYS = List.of(DIM_CURRENCY, DIM_RATE_START_DATE,
+      DIM_RATE);
+  private static final List<Integer> DUPLICATE_PRIMARY_KEY_JOIN_LEFT_KEYS = List.of(0, 1, 3);
+  private static final List<Integer> DUPLICATE_PRIMARY_KEY_JOIN_RIGHT_KEYS = List.of(DIM_CURRENCY,
+      DIM_RATE_START_DATE, DIM_CURRENCY);
+
+  @BeforeClass
+  public void registerDimensionTable() {
+    DimensionTableDataManager dimensionTable = mock(DimensionTableDataManager.class);
+    when(dimensionTable.getPrimaryKeyColumns()).thenReturn(PRIMARY_KEY_COLUMNS);
+    when(dimensionTable.containsKey(any(PrimaryKey.class))).thenAnswer(
+        invocation -> DIM_ROWS.containsKey(invocation.<PrimaryKey>getArgument(0)));
+    when(dimensionTable.lookupValues(any(PrimaryKey.class), any(String[].class))).thenAnswer(invocation -> {
+      Object[] row = DIM_ROWS.get(invocation.<PrimaryKey>getArgument(0));
+      if (row == null) {
+        return null;
+      }
+      String[] columns = invocation.getArgument(1);
+      Object[] values = new Object[columns.length];
+      for (int i = 0; i < columns.length; i++) {
+        values[i] = row[List.of(DIM_SCHEMA.getColumnNames()).indexOf(columns[i])];
+      }
+      return values;
+    });
+    DimensionTableDataManager.registerDimensionTable(OPERATOR_TABLE_NAME, dimensionTable);
+  }
+
+  /// Runs a lookup join of [#FACT_ROWS] against [#DIM_ROWS] and returns the joined rows.
+  private static List<Object[]> runOperator(JoinRelType joinType, List<Integer> leftKeys, List<Integer> rightKeys) {
+    QueryContext queryContext = mock(QueryContext.class);
+    when(queryContext.getTableName()).thenReturn(OPERATOR_TABLE_NAME);
+    ServerQueryRequest request = mock(ServerQueryRequest.class);
+    when(request.getQueryContext()).thenReturn(queryContext);
+    LeafOperator rightInput = mock(LeafOperator.class);
+    when(rightInput.getRequests()).thenReturn(List.of(request));
+    when(rightInput.getDataSchema()).thenReturn(DIM_SCHEMA);
+
+    BlockListMultiStageOperator.Builder leftInputBuilder =
+        new BlockListMultiStageOperator.Builder(OPERATOR_FACT_SCHEMA);
+    for (Object[] factRow : FACT_ROWS) {
+      leftInputBuilder.addRow(factRow);
+    }
+    MultiStageOperator leftInput = leftInputBuilder.buildWithEos();
+    DataSchema resultSchema = joinType.projectsRight() ? OPERATOR_RESULT_SCHEMA : OPERATOR_FACT_SCHEMA;
+    JoinNode node = new JoinNode(0, resultSchema, PlanNode.NodeHint.EMPTY, List.of(tableScan(), tableScan()),
+        joinType, leftKeys, rightKeys, List.of(), JoinNode.JoinStrategy.LOOKUP);
+    LookupJoinOperator operator = new LookupJoinOperator(OperatorTestUtil.getNoTracingContext(), leftInput,
+        OPERATOR_FACT_SCHEMA, rightInput, node);
+
+    List<Object[]> rows = new ArrayList<>();
+    MseBlock block = operator.nextBlock();
+    while (!block.isEos()) {
+      rows.addAll(((MseBlock.Data) block).asRowHeap().getRows());
+      block = operator.nextBlock();
+    }
+    return rows;
+  }
+
   private static TableScanNode tableScan() {
     return new TableScanNode(0, DIM_SCHEMA, PlanNode.NodeHint.EMPTY, List.of(), "dim_tbl",
         List.of(DIM_SCHEMA.getColumnNames()));
@@ -306,6 +529,8 @@ public class LookupJoinOperatorTest {
       new DataSchema(new String[]{"amount"}, new ColumnDataType[]{ColumnDataType.BIG_DECIMAL});
   private static final DataSchema BYTES_DIM_SCHEMA =
       new DataSchema(new String[]{"id"}, new ColumnDataType[]{ColumnDataType.BYTES});
+  private static final DataSchema BYTES_PAYLOAD_DIM_SCHEMA = new DataSchema(new String[]{"id", "payload"},
+      new ColumnDataType[]{ColumnDataType.INT, ColumnDataType.BYTES});
 
   /// A join key, as the pair of column ids that Calcite splits a `fact_column = dim_column` condition into.
   private static Pair<Integer, Integer> joinKey(int factColumnId, int dimColumnId) {
@@ -314,11 +539,21 @@ public class LookupJoinOperatorTest {
 
   private static LookupJoinOperator.KeyPlan compileKeyPlan(List<Pair<Integer, Integer>> joinKeys,
       List<RexExpression> nonEquiConditions) {
-    return compileKeyPlan(DIM_SCHEMA, PRIMARY_KEY_COLUMNS, joinKeys, nonEquiConditions);
+    return compileKeyPlan(JoinRelType.INNER, DIM_SCHEMA, PRIMARY_KEY_COLUMNS, joinKeys, nonEquiConditions);
+  }
+
+  private static LookupJoinOperator.KeyPlan compileKeyPlan(JoinRelType joinType,
+      List<Pair<Integer, Integer>> joinKeys) {
+    return compileKeyPlan(joinType, DIM_SCHEMA, PRIMARY_KEY_COLUMNS, joinKeys, List.of());
   }
 
   private static LookupJoinOperator.KeyPlan compileKeyPlan(DataSchema dimSchema, List<String> primaryKeyColumns,
       List<Pair<Integer, Integer>> joinKeys, List<RexExpression> nonEquiConditions) {
+    return compileKeyPlan(JoinRelType.INNER, dimSchema, primaryKeyColumns, joinKeys, nonEquiConditions);
+  }
+
+  private static LookupJoinOperator.KeyPlan compileKeyPlan(JoinRelType joinType, DataSchema dimSchema,
+      List<String> primaryKeyColumns, List<Pair<Integer, Integer>> joinKeys, List<RexExpression> nonEquiConditions) {
     List<Integer> leftKeys = new ArrayList<>(joinKeys.size());
     List<Integer> rightKeys = new ArrayList<>(joinKeys.size());
     for (Pair<Integer, Integer> joinKey : joinKeys) {
@@ -326,10 +561,17 @@ public class LookupJoinOperatorTest {
       rightKeys.add(joinKey.getRight());
     }
     JoinNode node =
-        new JoinNode(0, dimSchema, PlanNode.NodeHint.EMPTY, List.of(), JoinRelType.INNER, leftKeys, rightKeys,
+        new JoinNode(0, dimSchema, PlanNode.NodeHint.EMPTY, List.of(), joinType, leftKeys, rightKeys,
             nonEquiConditions, JoinNode.JoinStrategy.LOOKUP);
     return LookupJoinOperator.compileKeyPlan(node, TABLE_NAME, primaryKeyColumns, dimSchema, dimSchema.getColumnNames(),
         LEFT_COLUMN_SIZE);
+  }
+
+  /// Builds the `fact_column = dim_column` residual condition of a join key. Like the non-equi conditions, it indexes
+  /// the joined row.
+  private static RexExpression factEqualsDim(int factColumnId, int dimColumnId) {
+    return new RexExpression.FunctionCall(ColumnDataType.BOOLEAN, SqlKind.EQUALS.name(),
+        List.of(new RexExpression.InputRef(factColumnId), new RexExpression.InputRef(LEFT_COLUMN_SIZE + dimColumnId)));
   }
 
   /// Builds a `dim_column = constant` condition. Non-equi conditions index the joined row, so the dimension table
