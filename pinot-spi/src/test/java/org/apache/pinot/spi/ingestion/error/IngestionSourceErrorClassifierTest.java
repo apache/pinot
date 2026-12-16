@@ -44,6 +44,7 @@ import org.apache.logging.log4j.core.layout.PatternLayout;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
@@ -393,7 +394,7 @@ public class IngestionSourceErrorClassifierTest {
   }
 
   private static final class WarnCapture extends AbstractAppender {
-    private static final PatternLayout RENDERING = PatternLayout.newBuilder().withPattern("%m%n%throwable").build();
+    private static final PatternLayout RENDERING = PatternLayout.newBuilder().setPattern("%m%n%throwable").build();
     final List<String> _rendered = new CopyOnWriteArrayList<>();
     private final Logger _logger;
 
@@ -494,6 +495,23 @@ public class IngestionSourceErrorClassifierTest {
   }
 
   @Test
+  public void boundaryPreservesEvidenceFromTheSourceClient() {
+    IOException source = IngestionSourceErrorEvidence.attach(new IOException(),
+        new IngestionSourceErrorEvidence().setEvidence(0, IngestionSourceErrorEvidence.UNREACHABLE)
+            .setTarget(IngestionSourceErrorVerdict.TARGET_BROKER).setResource("https://broker.example.com"));
+    Throwable task = new RuntimeException();
+    task.addSuppressed(sourceCall(source));
+    task.addSuppressed(new SSLHandshakeException("Received fatal alert: bad_certificate"));
+
+    IngestionSourceErrorClassification result = IngestionSourceErrorClassifier.classify(task).orElseThrow();
+    assertThat(result.getCategory()).isEqualTo(IngestionSourceErrorCategory.SOURCE_READ);
+    assertThat(result.getException()).isSameAs(source);
+    assertThat(result.getEvidence().getCode()).isEqualTo(IngestionSourceErrorEvidence.UNREACHABLE);
+    assertThat(result.getEvidence().getTarget()).isEqualTo(IngestionSourceErrorVerdict.TARGET_BROKER);
+    assertThat(result.getEvidence().getResource()).isEqualTo("https://broker.example.com");
+  }
+
+  @Test
   public void boundaryLimitsTheReadToTheSourcesBranches() {
     register(TEST_RULES);
     Throwable failure = new RuntimeException("task failed");
@@ -519,6 +537,12 @@ public class IngestionSourceErrorClassifierTest {
         IngestionSourceErrorEvidence.attach(new RuntimeException("wrapper", refusal), evidence)).get();
     assertSame(classification.getException(), refusal);
     assertEquals(classification.getEvidence().getResource(), "https://broker.example.com:9093");
+  }
+
+  @Test
+  public void oversizedEndpointIsNotRetainedInEvidence() {
+    String uri = "https://" + "a".repeat(100_000) + ".example.com:9092/topic";
+    assertThat(new IngestionSourceErrorEvidence().setResource(uri).getResource()).isEqualTo("unknown");
   }
 
   @Test

@@ -23,9 +23,14 @@ import java.util.List;
 import javax.annotation.Nullable;
 
 
+/// A plugin rule can run concurrently and must treat its inputs as read-only. Match SDK types by name with
+/// {@link #hasClass} because plugins can load distinct copies of the same class. Built-in rules run first.
 @FunctionalInterface
 public interface IngestionSourceErrorRule {
 
+  /// Evaluates one exception with its causes, immediate cause first, and the closest evidence on this node or
+  /// its wrappers. Return {@code null} to defer, or {@link IngestionSourceErrorVerdict#none} to stop classification
+  /// of this chain. Among registered rules, an explicit exclusion wins over AUTH, then SOURCE_READ.
   @Nullable
   IngestionSourceErrorVerdict decide(Throwable node, List<Throwable> below,
       @Nullable IngestionSourceErrorEvidence evidence);

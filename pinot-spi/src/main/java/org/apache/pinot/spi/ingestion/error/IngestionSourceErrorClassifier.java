@@ -36,6 +36,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 
+/// Thread-safe classifier with process-wide rule registries. Within each cause chain the deepest source decision
+/// wins. Generic rules apply only when the chain has no source decision. Across chains, authentication and
+/// authorization failures take precedence. If any source boundary is present, only nodes at or below one qualify.
+/// Plugins must unregister their rules before unloading.
 public final class IngestionSourceErrorClassifier {
   private static final int MAX_NODES = 1_000;
   private static final Logger LOGGER = LoggerFactory.getLogger(IngestionSourceErrorClassifier.class);

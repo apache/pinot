@@ -21,6 +21,8 @@ package org.apache.pinot.spi.ingestion.error;
 import javax.annotation.Nullable;
 
 
+/// Pairs the winning verdict with the original exception and its nearest evidence. The references are final,
+/// but callers must treat the shared exception and evidence as read-only.
 public final class IngestionSourceErrorClassification {
   private final IngestionSourceErrorVerdict _verdict;
   private final Throwable _exception;

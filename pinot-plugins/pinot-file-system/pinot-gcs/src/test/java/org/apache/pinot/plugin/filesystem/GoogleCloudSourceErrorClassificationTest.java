@@ -47,6 +47,7 @@ import java.util.Date;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.net.ssl.SSLHandshakeException;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.apache.pinot.spi.ingestion.error.IngestionSourceErrorAssertions.assertAuth;
@@ -160,6 +161,21 @@ public class GoogleCloudSourceErrorClassificationTest {
     assertAuth(tokenRefreshFailure(CLOCK_SKEW), null);
   }
 
+  @DataProvider
+  public Object[][] unavailableTokenEndpoint() {
+    return new Object[][]{
+        {404, KEY_REVOKED},
+        {400, "{\"error\":\"server_error\"}"},
+        {400, "{\"error\":\"temporarily_unavailable\"}"}
+    };
+  }
+
+  @Test(dataProvider = "unavailableTokenEndpoint")
+  public void tokenRefreshAppliesEndpointStatusAndOAuthError(int status, String body)
+      throws Exception {
+    assertSourceRead(tokenRefreshFailure(tokenEndpoint(status, body)), TARGET_IDP);
+  }
+
   @Test
   public void tokenEndpointThatNeverAnsweredIsSourceRead()
       throws Exception {
@@ -176,6 +192,7 @@ public class GoogleCloudSourceErrorClassificationTest {
       }
     };
     assertSourceRead(tokenRefreshFailure(unreachable), null);
+    assertSourceRead(impersonationFailure(404), TARGET_IDP);
     assertEquals(assertSourceRead(impersonationFailure(503), TARGET_IDP).getCode(), "503");
     assertAuth(impersonationFailure(403), null);
     assertSourceRead(Status.UNAUTHENTICATED.withCause(new IOException(

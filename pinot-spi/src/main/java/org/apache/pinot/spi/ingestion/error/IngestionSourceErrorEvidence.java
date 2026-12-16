@@ -25,8 +25,11 @@ import java.util.concurrent.ConcurrentMap;
 import javax.annotation.Nullable;
 
 
+/// Carries source metadata that a client would otherwise discard. Supply codes and endpoint URIs only, never
+/// messages or credentials. Build and attach evidence on one thread before publishing the failure to other threads.
 public final class IngestionSourceErrorEvidence extends RuntimeException {
   private static final long serialVersionUID = 1L;
+  private static final int MAX_RESOURCE_LENGTH = 512;
 
   public static final String UNREACHABLE = "unreachable";
   public static final String LOCAL_PRECHECK = "local_precheck";
@@ -48,8 +51,15 @@ public final class IngestionSourceErrorEvidence extends RuntimeException {
     super(null, null, false, false);
   }
 
+  /// Attaches a copy to a failure owned by this operation. Never attach to a shared exception such as Kafka's
+  /// {@code Errors.exception()}, since later operations would inherit this evidence. The first record wins, but an
+  /// enclosing caller can still mark its source boundary.
   public static <T extends Throwable> T attach(T failure, IngestionSourceErrorEvidence evidence) {
-    if (of(failure) != null) {
+    IngestionSourceErrorEvidence existing = of(failure);
+    if (existing != null) {
+      if (evidence.isBoundary()) {
+        existing.setBoundary(true);
+      }
       return failure;
     }
     IngestionSourceErrorEvidence copy = evidence.copy();
@@ -136,7 +146,9 @@ public final class IngestionSourceErrorEvidence extends RuntimeException {
       if (parsed.getScheme() == null || parsed.getHost() == null) {
         return "unknown";
       }
-      return parsed.getScheme() + "://" + parsed.getHost() + (parsed.getPort() >= 0 ? ":" + parsed.getPort() : "");
+      String resource = parsed.getScheme() + "://" + parsed.getHost()
+          + (parsed.getPort() >= 0 ? ":" + parsed.getPort() : "");
+      return resource.length() <= MAX_RESOURCE_LENGTH ? resource : "unknown";
     } catch (URISyntaxException e) {
       return "unknown";
     }

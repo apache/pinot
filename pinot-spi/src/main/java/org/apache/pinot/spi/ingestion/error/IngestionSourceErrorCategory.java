@@ -18,6 +18,8 @@
  */
 package org.apache.pinot.spi.ingestion.error;
 
+/// Immutable categories distinguish authentication or authorization failures from other source read failures.
+/// Neither category determines whether the caller should retry.
 public enum IngestionSourceErrorCategory {
   AUTH,
   SOURCE_READ

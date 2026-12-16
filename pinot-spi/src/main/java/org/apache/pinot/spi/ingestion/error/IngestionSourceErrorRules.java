@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.spi.ingestion.error;
 
+import java.io.IOException;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
@@ -31,6 +32,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.annotation.Nullable;
 import javax.net.ssl.SSLException;
+import org.apache.pinot.spi.utils.JsonUtils;
 
 
 final class IngestionSourceErrorRules {
@@ -138,10 +140,16 @@ final class IngestionSourceErrorRules {
       if (isNetworkFailure(cause) || hasAnyClass(cause.getClass(), APACHE_NO_HTTP_RESPONSE)) {
         return sourceRead(cause.getClass().getSimpleName(), TARGET_IDP);
       }
-      Object status = hasClass(cause.getClass(), GOOGLE_HTTP_RESPONSE_EXCEPTION) ? invoke(cause, "getStatusCode")
-          : hasClass(cause.getClass(), AWS_CORE_SERVICE_EXCEPTION) ? invoke(cause, "statusCode") : null;
-      if (status instanceof Integer && isUnavailable((Integer) status)) {
-        return sourceRead(String.valueOf(status), TARGET_IDP);
+      if (hasClass(cause.getClass(), GOOGLE_HTTP_RESPONSE_EXCEPTION)) {
+        IngestionSourceErrorVerdict verdict = googleTokenResponse(cause);
+        if (verdict != null) {
+          return verdict;
+        }
+      } else if (hasClass(cause.getClass(), AWS_CORE_SERVICE_EXCEPTION)) {
+        Object status = invoke(cause, "statusCode");
+        if (status instanceof Integer && isUnavailable((Integer) status)) {
+          return sourceRead(String.valueOf(status), TARGET_IDP);
+        }
       }
     }
     return auth(code, target);
@@ -576,13 +584,33 @@ final class IngestionSourceErrorRules {
   private static IngestionSourceErrorVerdict googleAuth(List<Throwable> below) {
     for (Throwable cause : below) {
       if (hasClass(cause.getClass(), GOOGLE_HTTP_RESPONSE_EXCEPTION)) {
-        Object status = invoke(cause, "getStatusCode");
-        if (status instanceof Integer && isUnavailable((Integer) status)) {
-          return sourceRead(String.valueOf(status), TARGET_IDP);
-        }
+        return googleTokenResponse(cause);
       }
     }
     return null;
+  }
+
+  @Nullable
+  private static IngestionSourceErrorVerdict googleTokenResponse(Throwable response) {
+    Object status = invoke(response, "getStatusCode");
+    if (!(status instanceof Integer)) {
+      return null;
+    }
+    int httpStatus = (Integer) status;
+    if (httpStatus == 404 || isUnavailable(httpStatus)) {
+      return sourceRead(String.valueOf(httpStatus), TARGET_IDP);
+    }
+    Object content = invoke(response, "getContent");
+    if (!(content instanceof String)) {
+      return null;
+    }
+    try {
+      String error = JsonUtils.stringToJsonNode((String) content).path("error").textValue();
+      IngestionSourceErrorVerdict verdict = oauth(error, httpStatus);
+      return verdict != null && verdict.getCategory() == IngestionSourceErrorCategory.SOURCE_READ ? verdict : null;
+    } catch (IOException e) {
+      return null;
+    }
   }
 
   private static IngestionSourceErrorVerdict auth(@Nullable String code, @Nullable String target) {

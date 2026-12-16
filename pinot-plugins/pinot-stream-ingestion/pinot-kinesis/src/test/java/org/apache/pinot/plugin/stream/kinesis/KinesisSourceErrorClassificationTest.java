@@ -272,6 +272,7 @@ public class KinesisSourceErrorClassificationTest {
   }
 
   @Test
+  @SuppressWarnings("deprecation") // Exercise the HTTP 4 transport alongside the SDK's default HTTP 5 transport.
   public void endpointThatClosesWithoutAnsweringIsSourceRead()
       throws IOException {
     try (ServerSocket endpoint = droppingEndpoint();

@@ -21,6 +21,8 @@ package org.apache.pinot.spi.ingestion.error;
 import javax.annotation.Nullable;
 
 
+/// Immutable decision for one exception. Use only source codes and service identifiers safe for logging.
+/// A {@link #none} decision excludes the chain even when a wrapper would otherwise match.
 public final class IngestionSourceErrorVerdict {
   public static final String TARGET_BROKER = "broker";
   public static final String TARGET_SCHEMA_REGISTRY = "schema_registry";
