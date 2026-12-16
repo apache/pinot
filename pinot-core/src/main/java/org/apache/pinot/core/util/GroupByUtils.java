@@ -641,6 +641,10 @@ public final class GroupByUtils {
   }
 
   /// Creates an indexed table for the data table reducer given a sample data table.
+  /// For a query with HAVING and a positive LIMIT and OFFSET, the reducer and server requests disable early group
+  /// trimming: a group can qualify only after its partial aggregates are merged, and only qualifying groups count
+  /// toward the offset. This can increase server response sizes and broker memory and sorting costs. For plain GROUP
+  /// BY, `numGroupsLimit` bounds groups per segment, not the number of distinct groups merged on a server.
   public static IndexedTable createIndexedTableForDataTableReducer(DataTable dataTable, QueryContext queryContext,
       DataTableReducerContext reducerContext, int numThreads, ExecutorService executorService) {
     DataSchema dataSchema = dataTable.getDataSchema();
@@ -652,7 +656,6 @@ public final class GroupByUtils {
     boolean hasHaving = queryContext.getHavingFilter() != null;
     boolean hasFinalInput =
         queryContext.isServerReturnFinalResult() || queryContext.isServerReturnFinalResultKeyUnpartitioned();
-    // For HAVING pagination, retain all merged groups until HAVING can be evaluated.
     int minTrimSize = hasHaving && offset > 0 && limit > 0 ? 0 : reducerContext.getMinGroupTrimSize();
     int minInitialIndexedTableCapacity = reducerContext.getMinInitialIndexedTableCapacity();
 

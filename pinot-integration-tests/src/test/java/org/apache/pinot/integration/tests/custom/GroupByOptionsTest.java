@@ -41,6 +41,7 @@ import org.testng.Assert;
 import org.testng.annotations.Test;
 
 import static org.apache.pinot.integration.tests.ClusterIntegrationTestUtils.getBrokerQueryApiUrl;
+import static org.testng.Assert.assertEquals;
 
 
 @Test(suiteName = "CustomClusterIntegrationTest")
@@ -305,6 +306,33 @@ public class GroupByOptionsTest extends CustomDataQueryClusterIntegrationTest {
             + "                  Project(columns=[[i, j]])\n"
             + "                    DocIdSet(maxDocs=[40000])\n"
             + "                      FilterExpression(predicate=[plus(i,j) > '10'], operator=[RANGE])\n");
+  }
+
+  @Test
+  public void testSseGroupByOffset()
+      throws Exception {
+    assertSseGroupByPage("SELECT j, COUNT(*) AS cnt FROM " + getTableName()
+        + " GROUP BY j ORDER BY j LIMIT 3 OFFSET 2", "\"j\"[\"LONG\"],\t\"cnt\"[\"LONG\"]\n2,\t8\n3,\t8\n4,\t8");
+  }
+
+  @Test
+  public void testSseGroupByHavingOffset()
+      throws Exception {
+    // Keep the first eight j values split by file (count 2 per group). Only j=8 and j=9 reach count 8 after
+    // merging all four segments. Their groups sort after the ten candidates the normal trim would keep.
+    String trimOptions = "SET minSegmentGroupTrimSize=1; SET minServerGroupTrimSize=1; SET minBrokerGroupTrimSize=1; ";
+    assertSseGroupByPage(trimOptions + "SELECT j, COUNT(*) AS cnt FROM " + getTableName()
+        + " GROUP BY j, CASE WHEN j < 8 THEN i ELSE 0 END HAVING COUNT(*) = 8 ORDER BY j LIMIT 1 OFFSET 1",
+        "\"j\"[\"LONG\"],\t\"cnt\"[\"LONG\"]\n9,\t8");
+  }
+
+  private void assertSseGroupByPage(String query, String expectedResult)
+      throws Exception {
+    JsonNode response = postQuery(query, getBrokerQueryApiUrl(getBrokerBaseApiUrl(), false), null,
+        Map.of("queryOptions", "useMultistageEngine=false"));
+    assertEquals(response.path("exceptions").size(), 0, response.toString());
+    assertEquals(response.path("numServersQueried").asInt(), SERVERS_NO, response.toString());
+    assertEquals(toResultStr(response), expectedResult);
   }
 
   @Test
