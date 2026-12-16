@@ -39,6 +39,7 @@ import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.GenericRow;
+import org.apache.pinot.spi.exception.BadQueryRequestException;
 import org.apache.pinot.spi.utils.ReadMode;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
@@ -52,6 +53,7 @@ import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 
 /// Runs single-stage queries on a table in column name mode `ALIASES_OVERRIDE` from the broker rewrite through server
@@ -366,6 +368,89 @@ public class QueryNameQueriesTest extends BaseQueriesTest {
       assertFalse(defaultModeResultTable.getRows().isEmpty(), message);
       assertEquals(toLists(resultTable.getRows()), toLists(defaultModeResultTable.getRows()), message);
     }
+  }
+
+  /// The physical columns of `swapped` under aliases that differ only in case, or that hold names a column cannot
+  /// have. Valid on a case-sensitive cluster only.
+  private static Schema caseSensitiveSchema()
+      throws Exception {
+    Schema schema = Schema.fromString(SCHEMA.replace("\"swapped\"", "\"special\""));
+    schema.getFieldSpecFor("col1").setAliases(List.of("Amount"));
+    schema.getFieldSpecFor("col2").setAliases(List.of("amount"));
+    schema.getFieldSpecFor("col3").setAliases(List.of("Order Id"));
+    schema.getFieldSpecFor("kept").setAliases(List.of("user.id"));
+    schema.validateQueryNames(false);
+    expectThrows(IllegalStateException.class, () -> schema.validateQueryNames(true));
+    return schema;
+  }
+
+  /// On a case-sensitive cluster each spelling is its own query name, and quoted names may hold spaces and dots
+  @Test
+  public void testCaseSensitiveQueryNames()
+      throws Exception {
+    useSegments(false);
+    ColumnNameResolver resolver = ColumnNameResolver.create(caseSensitiveSchema(), false);
+    assertSameAsPhysical("SELECT \"Amount\", amount, \"Order Id\", \"user.id\" FROM special WHERE \"Order Id\" > 3 "
+            + "ORDER BY \"Order Id\" LIMIT 100",
+        "SELECT col1 AS \"Amount\", col2 AS amount, col3 AS \"Order Id\", kept AS \"user.id\" FROM swapped "
+            + "WHERE col3 > 3 ORDER BY col3 LIMIT 100", resolver, List.of("Amount", "amount", "Order Id", "user.id"));
+    assertSameAsPhysical("SELECT amount, SUM(\"Order Id\") FROM special WHERE \"Amount\" > 1 GROUP BY amount "
+            + "ORDER BY amount LIMIT 100",
+        "SELECT col2 AS amount, SUM(col3) AS \"sum(Order Id)\" FROM swapped WHERE col1 > 1 GROUP BY col2 "
+            + "ORDER BY col2 LIMIT 100", resolver, List.of("amount", "sum(Order Id)"));
+    // Sorted by display name, as String#compareTo orders them
+    assertSameAsPhysical("SELECT * FROM special ORDER BY \"Order Id\" LIMIT 100",
+        "SELECT col1 AS \"Amount\", col3 AS \"Order Id\", col2 AS amount, kept AS \"user.id\" FROM swapped "
+            + "ORDER BY col3 LIMIT 100", resolver, List.of("Amount", "Order Id", "amount", "user.id"));
+    // The single-stage parser joins an unquoted dotted name into one identifier
+    assertSameAsPhysical("SELECT user.id FROM special ORDER BY user.id LIMIT 100",
+        "SELECT kept AS \"user.id\" FROM swapped ORDER BY kept LIMIT 100", resolver, List.of("user.id"));
+
+    PinotQuery skipIndexes = CalciteSqlParser.compileToPinotQuery(
+        "SET skipIndexes='Order Id=inverted&amount=range'; SELECT amount FROM special");
+    QueryNameRewriter.rewrite("special", skipIndexes, resolver);
+    assertEquals(skipIndexes.getQueryOptions().get("skipIndexes"), "col3=inverted&col2=range");
+
+    // Other spellings, and the names the aliases replace, are unknown
+    for (String query : List.of("SELECT AMOUNT FROM special", "SELECT \"order id\" FROM special",
+        "SELECT col1 FROM special")) {
+      PinotQuery pinotQuery = CalciteSqlParser.compileToPinotQuery(query);
+      BadQueryRequestException e = expectThrows(BadQueryRequestException.class,
+          () -> QueryNameRewriter.rewrite("special", pinotQuery, resolver));
+      assertTrue(e.getMessage().contains("Unknown columnName"), query + ": " + e.getMessage());
+    }
+  }
+
+  /// If a case-sensitive cluster is made case-insensitive, each exact spelling still resolves and other spellings fail
+  /// as ambiguous instead of picking a column
+  @Test
+  public void testCaseSensitiveQueryNamesOnACaseInsensitiveCluster()
+      throws Exception {
+    useSegments(false);
+    ColumnNameResolver resolver = ColumnNameResolver.create(caseSensitiveSchema(), true);
+    assertSameAsPhysical("SELECT \"Amount\", amount, \"order id\" FROM special ORDER BY \"ORDER ID\" LIMIT 100",
+        "SELECT col1 AS \"Amount\", col2 AS amount, col3 AS \"Order Id\" FROM swapped ORDER BY col3 LIMIT 100",
+        resolver, List.of("Amount", "amount", "Order Id"));
+    PinotQuery pinotQuery = CalciteSqlParser.compileToPinotQuery("SELECT AMOUNT FROM special");
+    BadQueryRequestException e = expectThrows(BadQueryRequestException.class,
+        () -> QueryNameRewriter.rewrite("special", pinotQuery, resolver));
+    assertTrue(e.getMessage().contains("ambiguous") && e.getMessage().contains("[col1, col2]"), e.getMessage());
+  }
+
+  private void assertSameAsPhysical(String query, String physicalQuery, ColumnNameResolver resolver,
+      List<String> expectedHeaders) {
+    PinotQuery pinotQuery = CalciteSqlParser.compileToPinotQuery(query);
+    QueryNameRewriter.rewrite("special", pinotQuery, resolver);
+    BrokerResponseNative response = getBrokerResponse(pinotQuery, PLAN_MAKER);
+    BrokerResponseNative expectedResponse = getBrokerResponse(physicalQuery);
+    assertTrue(response.getExceptions().isEmpty(), query + ": " + response.getExceptions());
+    assertTrue(expectedResponse.getExceptions().isEmpty(), physicalQuery + ": " + expectedResponse.getExceptions());
+    ResultTable resultTable = response.getResultTable();
+    ResultTable expectedResultTable = expectedResponse.getResultTable();
+    assertEquals(Arrays.asList(resultTable.getDataSchema().getColumnNames()), expectedHeaders, query);
+    assertEquals(resultTable.getDataSchema(), expectedResultTable.getDataSchema(), query);
+    assertFalse(expectedResultTable.getRows().isEmpty(), physicalQuery);
+    assertEquals(toLists(resultTable.getRows()), toLists(expectedResultTable.getRows()), query);
   }
 
   /// Runs the query on `swapped` with its query names resolved
