@@ -23,6 +23,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.Collectors;
 import org.apache.pinot.spi.stream.BytesStreamMessage;
 import org.apache.pinot.spi.stream.ConsumerPartitionState;
 import org.apache.pinot.spi.stream.LongMsgOffset;
@@ -309,9 +310,10 @@ public class KinesisStreamMetadataProviderTest {
   @Test
   public void testClosedShardMessagesRemainingKeepsParent()
       throws Exception {
-    KinesisPartitionGroupOffset endOffset = new KinesisPartitionGroupOffset(SHARD_ID_0, "1");
+    KinesisPartitionGroupOffset startOffset = new KinesisPartitionGroupOffset(SHARD_ID_0, "1");
+    KinesisPartitionGroupOffset endOffset = new KinesisPartitionGroupOffset(SHARD_ID_0, "50");
     List<PartitionGroupConsumptionStatus> currentPartitionGroupMeta = List.of(
-        new PartitionGroupConsumptionStatus(0, 1, endOffset, endOffset, "DONE"));
+        new PartitionGroupConsumptionStatus(0, 1, startOffset, endOffset, "DONE"));
 
     Shard closedParent = Shard.builder().shardId(SHARD_ID_0).sequenceNumberRange(
         SequenceNumberRange.builder().startingSequenceNumber("1").endingSequenceNumber("100").build()).build();
@@ -326,13 +328,9 @@ public class KinesisStreamMetadataProviderTest {
     when(_partitionGroupConsumer.fetchMessages(any(), anyInt()))
         .thenReturn(new KinesisMessageBatch(List.of(remaining), endOffset, true, 1));
 
-    List<PartitionGroupMetadata> result =
-        _kinesisStreamMetadataProvider.computePartitionGroupMetadata(CLIENT_ID, getStreamConfig(),
-            currentPartitionGroupMeta, TIMEOUT);
-
-    // Parent still has unconsumed messages — keep parent, do not admit child yet.
-    Assert.assertEquals(result.size(), 1);
-    Assert.assertEquals(result.get(0).getPartitionGroupId(), 0);
+    // Parent still has unconsumed messages: it restarts at the checkpoint and the child is not admitted yet.
+    assertEquals(startOffsets(_kinesisStreamMetadataProvider, getStreamConfig(), currentPartitionGroupMeta, TIMEOUT),
+        Map.of(0, endOffset.toString()));
   }
 
   @Test
@@ -385,13 +383,18 @@ public class KinesisStreamMetadataProviderTest {
     PartitionGroupConsumptionStatus status = new PartitionGroupConsumptionStatus(0, 1, start, malformed, "DONE");
     when(_kinesisConnectionHandler.getShards()).thenReturn(List.of(closedShard(SHARD_ID_0, "100"), childShard()));
 
-    assertEquals(partitionIds(_kinesisStreamMetadataProvider, getStreamConfig(), List.of(status), TIMEOUT), List.of(0));
+    // A rejected checkpoint is neither a restart offset nor proof that the parent was consumed, even with the marker:
+    // nothing is scheduled for partition 0 and the child is not admitted until the end offset is repaired.
+    assertEquals(startOffsets(_kinesisStreamMetadataProvider, getStreamConfig(), List.of(status), TIMEOUT), Map.of());
     status.setEndOfPartitionGroup(true);
-    assertEquals(partitionIds(_kinesisStreamMetadataProvider, getStreamConfig(), List.of(status), TIMEOUT), List.of(1));
-    // A checkpoint of another shard is unexpected: it keeps the parent (even with the marker) instead of failing the
-    // metadata fetch for the whole table, and the child is not admitted.
+    assertEquals(startOffsets(_kinesisStreamMetadataProvider, getStreamConfig(), List.of(status), TIMEOUT), Map.of());
+    // Resuming from a checkpoint of another shard would make partition 0 read child 1 while parent 0 may still have
+    // records. It is rejected without failing the metadata fetch for the whole table.
+    status.setEndOfPartitionGroup(false);
     status.setEndOffset(wrongShard);
-    assertEquals(partitionIds(_kinesisStreamMetadataProvider, getStreamConfig(), List.of(status), TIMEOUT), List.of(0));
+    assertEquals(startOffsets(_kinesisStreamMetadataProvider, getStreamConfig(), List.of(status), TIMEOUT), Map.of());
+    status.setEndOfPartitionGroup(true);
+    assertEquals(startOffsets(_kinesisStreamMetadataProvider, getStreamConfig(), List.of(status), TIMEOUT), Map.of());
     verify(_streamConsumerFactory, never()).createPartitionGroupConsumer(anyString(), any());
   }
 
@@ -403,10 +406,61 @@ public class KinesisStreamMetadataProviderTest {
         new PartitionGroupConsumptionStatus(0, 1, start, new LongMsgOffset(1), "DONE");
     when(_kinesisConnectionHandler.getShards()).thenReturn(List.of(closedShard(SHARD_ID_0, "100"), childShard()));
 
-    assertEquals(partitionIds(_kinesisStreamMetadataProvider, getStreamConfig(), List.of(status), TIMEOUT), List.of(0));
+    assertEquals(startOffsets(_kinesisStreamMetadataProvider, getStreamConfig(), List.of(status), TIMEOUT), Map.of());
     status.setEndOfPartitionGroup(true);
-    assertEquals(partitionIds(_kinesisStreamMetadataProvider, getStreamConfig(), List.of(status), TIMEOUT), List.of(0));
+    assertEquals(startOffsets(_kinesisStreamMetadataProvider, getStreamConfig(), List.of(status), TIMEOUT), Map.of());
     verify(_streamConsumerFactory, never()).createPartitionGroupConsumer(anyString(), any());
+  }
+
+  @Test
+  public void testCheckpointPastEndingSequenceNumberIsInconsistent()
+      throws Exception {
+    KinesisPartitionGroupOffset start = new KinesisPartitionGroupOffset(SHARD_ID_0, "1");
+    KinesisPartitionGroupOffset pastEnd = new KinesisPartitionGroupOffset(SHARD_ID_0, "999");
+    PartitionGroupConsumptionStatus status = new PartitionGroupConsumptionStatus(0, 1, start, pastEnd, "DONE");
+    when(_kinesisConnectionHandler.getShards()).thenReturn(List.of(closedShard(SHARD_ID_0, "100"), childShard()));
+
+    // A checkpoint is the sequence number of the last consumed record, which can't be past the end of the shard's
+    // range. Unlike a checkpoint equal to the ending sequence number, it neither retires the parent nor restarts it.
+    assertEquals(startOffsets(_kinesisStreamMetadataProvider, getStreamConfig(), List.of(status), TIMEOUT), Map.of());
+    status.setEndOfPartitionGroup(true);
+    assertEquals(startOffsets(_kinesisStreamMetadataProvider, getStreamConfig(), List.of(status), TIMEOUT), Map.of());
+    verify(_streamConsumerFactory, never()).createPartitionGroupConsumer(anyString(), any());
+  }
+
+  @Test
+  public void testProbeBudgetSharedAcrossClosedShards()
+      throws Exception {
+    KinesisPartitionGroupOffset first = new KinesisPartitionGroupOffset(SHARD_ID_0, "1");
+    KinesisPartitionGroupOffset second = new KinesisPartitionGroupOffset(SHARD_ID_1, "1");
+    PartitionGroupConsumptionStatus firstStatus = new PartitionGroupConsumptionStatus(0, 1, first, first, "DONE");
+    PartitionGroupConsumptionStatus secondStatus = new PartitionGroupConsumptionStatus(1, 1, second, second, "DONE");
+    Shard childOfSecond = Shard.builder().shardId(SHARD_ID_2).parentShardId(SHARD_ID_1)
+        .sequenceNumberRange(SequenceNumberRange.builder().startingSequenceNumber("1").build()).build();
+    when(_kinesisConnectionHandler.getShards()).thenReturn(
+        List.of(closedShard(SHARD_ID_0, "100"), closedShard(SHARD_ID_1, "100"), childOfSecond));
+    when(_streamConsumerFactory.createPartitionGroupConsumer(anyString(), any())).thenReturn(_partitionGroupConsumer);
+    // Every fetch is throttled: it returns nothing with a live iterator and uses up the whole budget of the call.
+    AtomicLong nowMs = new AtomicLong(100);
+    KinesisMessageBatch empty = new KinesisMessageBatch(List.of(), first, false, 0);
+    when(_partitionGroupConsumer.fetchMessages(any(), anyInt())).thenAnswer(invocation -> {
+      nowMs.addAndGet(TIMEOUT);
+      return empty;
+    });
+    StreamConfig streamConfig = getStreamConfig();
+    KinesisStreamMetadataProvider provider = providerWithClock(streamConfig, nowMs);
+    List<PartitionGroupConsumptionStatus> statuses = List.of(firstStatus, secondStatus);
+
+    // Shard 0 uses the budget of the call, so shard 1 is not probed, and both restart at their checkpoints.
+    assertEquals(startOffsets(provider, streamConfig, statuses, TIMEOUT),
+        Map.of(0, first.toString(), 1, second.toString()));
+    verify(_streamConsumerFactory, times(1)).createPartitionGroupConsumer(anyString(), any());
+    verify(_partitionGroupConsumer, times(1)).fetchMessages(any(), anyInt());
+
+    // A confirmed marker needs no probe, so it still retires shard 1 and admits its child once the budget is gone.
+    secondStatus.setEndOfPartitionGroup(true);
+    assertEquals(partitionIds(provider, streamConfig, statuses, TIMEOUT), List.of(0, 2));
+    verify(_partitionGroupConsumer, times(2)).fetchMessages(any(), anyInt());
   }
 
   @Test
@@ -445,6 +499,15 @@ public class KinesisStreamMetadataProviderTest {
       throws Exception {
     return provider.computePartitionGroupMetadata(CLIENT_ID, streamConfig, statuses, timeoutMs)
         .stream().map(PartitionGroupMetadata::getPartitionGroupId).sorted().toList();
+  }
+
+  /// Maps each returned partition ID to its start offset, i.e. where the next segment of the partition resumes.
+  private static Map<Integer, String> startOffsets(KinesisStreamMetadataProvider provider, StreamConfig streamConfig,
+      List<PartitionGroupConsumptionStatus> statuses, int timeoutMs)
+      throws Exception {
+    return provider.computePartitionGroupMetadata(CLIENT_ID, streamConfig, statuses, timeoutMs).stream()
+        .collect(Collectors.toMap(PartitionGroupMetadata::getPartitionGroupId,
+            metadata -> metadata.getStartOffset().toString()));
   }
 
   @Test
