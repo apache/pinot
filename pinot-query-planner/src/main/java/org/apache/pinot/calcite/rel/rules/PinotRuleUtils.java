@@ -26,15 +26,19 @@ import java.util.List;
 import java.util.Set;
 import javax.annotation.Nullable;
 import org.apache.calcite.plan.Contexts;
+import org.apache.calcite.plan.RelOptUtil;
 import org.apache.calcite.plan.RelTraitSet;
 import org.apache.calcite.plan.hep.HepRelVertex;
+import org.apache.calcite.rel.BiRel;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.Aggregate;
+import org.apache.calcite.rel.core.Correlate;
 import org.apache.calcite.rel.core.Exchange;
 import org.apache.calcite.rel.core.Filter;
 import org.apache.calcite.rel.core.Join;
 import org.apache.calcite.rel.core.Project;
 import org.apache.calcite.rel.core.RelFactories;
+import org.apache.calcite.rel.core.Sort;
 import org.apache.calcite.rel.core.TableScan;
 import org.apache.calcite.rel.core.Window;
 import org.apache.calcite.rel.logical.LogicalAsofJoin;
@@ -54,6 +58,7 @@ import org.apache.calcite.sql.SqlOperator;
 import org.apache.calcite.sql2rel.SqlToRelConverter;
 import org.apache.calcite.tools.RelBuilder;
 import org.apache.calcite.tools.RelBuilderFactory;
+import org.apache.calcite.util.ImmutableBitSet;
 import org.apache.calcite.util.Util;
 import org.apache.pinot.calcite.rel.hint.PinotHintStrategyTable;
 import org.apache.pinot.calcite.sql.fun.PinotOperatorTable;
@@ -120,6 +125,43 @@ public class PinotRuleUtils {
 
   public static boolean isAggregate(RelNode rel) {
     return unboxRel(rel) instanceof Aggregate;
+  }
+
+  /// Returns the columns of `node` that can hold an `ARRAY_TO_MV` value. Such a column holds all the values of a
+  /// multi-value column in one row, so a predicate on it does not make it a single value per row.
+  ///
+  /// The columns are the `Project` columns whose expression contains `ARRAY_TO_MV` or reads such a column of the
+  /// input, passed on through `Filter`, `Sort`, `Exchange`, and the inputs of a join. Any other node ends the search
+  /// with no column, for example an aggregate, whose group key over `ARRAY_TO_MV` has one value per row.
+  public static ImmutableBitSet arrayToMvColumns(RelNode node) {
+    node = node.stripped();
+    if (node instanceof Project) {
+      ImmutableBitSet inputColumns = arrayToMvColumns(((Project) node).getInput());
+      List<RexNode> projects = ((Project) node).getProjects();
+      ImmutableBitSet.Builder columns = ImmutableBitSet.builder();
+      for (int i = 0; i < projects.size(); i++) {
+        RexNode expression = projects.get(i);
+        if (PinotProjectJoinTransposeRule.containsArrayToMv(expression) || RelOptUtil.InputFinder.bits(expression)
+            .intersects(inputColumns)) {
+          columns.set(i);
+        }
+      }
+      return columns.build();
+    }
+    if (node instanceof Filter || node instanceof Sort || node instanceof Exchange) {
+      return arrayToMvColumns(node.getInput(0));
+    }
+    if (node instanceof Join || node instanceof Correlate) {
+      // A SEMI or ANTI join outputs only the columns of its left input.
+      BiRel join = (BiRel) node;
+      int numLeftColumns = join.getLeft().getRowType().getFieldCount();
+      ImmutableBitSet columns = arrayToMvColumns(join.getLeft());
+      if (node.getRowType().getFieldCount() > numLeftColumns) {
+        columns = columns.union(arrayToMvColumns(join.getRight()).shift(numLeftColumns));
+      }
+      return columns;
+    }
+    return ImmutableBitSet.of();
   }
 
   /// utility logic to determine if a JOIN can be pushed down to the leaf-stage execution and leverage the
