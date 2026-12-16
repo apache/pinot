@@ -84,6 +84,10 @@ public class HyperLogLogPlusUtils {
   /// without allocating. `MurmurHash.hash64(Object)` hashes a number through the bytes of its `toString()`, so this
   /// writes the same decimal digits into the given buffer and hashes them. The buffer must hold at least
   /// [#HASH_BUFFER_SIZE] bytes, and it can be reused across calls.
+  ///
+  /// This depends on a stream-lib implementation detail, not on its API. If a stream-lib upgrade changes how numbers
+  /// are hashed, `HyperLogLogPlusUtilsTest.testHashLong` fails. Update this method in the same change, so that
+  /// dictionary based sketches keep matching scan based sketches.
   public static long hashLong(long value, byte[] buffer) {
     // Write the digits from the negative value, so that Long.MIN_VALUE does not overflow
     long negativeValue = value < 0 ? value : -value;
