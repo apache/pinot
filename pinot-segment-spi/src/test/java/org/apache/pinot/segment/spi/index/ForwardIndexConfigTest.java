@@ -177,6 +177,19 @@ public class ForwardIndexConfigTest {
   }
 
   @Test
+  public void invalidDefaultChunkSizeLeavesDefaultUnchanged() {
+    String chunkSize = ForwardIndexConfig.getDefaultTargetMaxChunkSize();
+    int chunkSizeBytes = ForwardIndexConfig.getDefaultTargetMaxChunkSizeBytes();
+    ForwardIndexConfig before = ForwardIndexConfig.getDefault(FieldConfig.EncodingType.RAW);
+
+    expectThrows(IllegalArgumentException.class, () -> ForwardIndexConfig.setDefaultTargetMaxChunkSize("2 bananas"));
+
+    assertEquals(ForwardIndexConfig.getDefaultTargetMaxChunkSize(), chunkSize);
+    assertEquals(ForwardIndexConfig.getDefaultTargetMaxChunkSizeBytes(), chunkSizeBytes);
+    assertSame(ForwardIndexConfig.getDefault(FieldConfig.EncodingType.RAW), before);
+  }
+
+  @Test
   public void explicitChunkSizeOtherThanDefaultIsParsed() {
     ForwardIndexConfig config = new ForwardIndexConfig.Builder(FieldConfig.EncodingType.RAW)
         .withTargetMaxChunkSize(512 * 1024)

@@ -30,6 +30,7 @@ import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 
 
@@ -83,6 +84,20 @@ public class SidecarFileUtilsTest {
   }
 
   @Test
+  public void testUnlistableDirectoryFallsBackToPerColumnProbes()
+      throws IOException {
+    touch("colA.text.inprogress");
+    assertTrue(new File(_dir, "colB.text.index").mkdir());
+    File unlistable = new UnlistableDirectory(_dir);
+    assertNull(unlistable.list());
+
+    assertEquals(SidecarFileUtils.getColumnsWithEntrySuffix(unlistable, List.of("colA", "colB", "colC"),
+        ".text.inprogress", ".text.index"), Set.of("colA", "colB"));
+    assertEquals(SidecarFileUtils.getColumnsWithEntrySuffix(new UnlistableDirectory(new File(_dir, "missing")),
+        List.of("colA"), ".text.inprogress"), Set.of());
+  }
+
+  @Test
   public void testTextAndVectorHelpersAgreeWithPerColumnProbes()
       throws IOException {
     List<String> columns = List.of("text1", "text2", "legacy", "vec1", "vec2", "plain");
@@ -108,5 +123,17 @@ public class SidecarFileUtilsTest {
   private void touch(String name)
       throws IOException {
     FileUtils.touch(new File(_dir, name));
+  }
+
+  /// A directory that can be searched by name but not listed, as when listing it hits an I/O error.
+  private static class UnlistableDirectory extends File {
+    UnlistableDirectory(File dir) {
+      super(dir.getPath());
+    }
+
+    @Override
+    public String[] list() {
+      return null;
+    }
   }
 }
