@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.core.plan;
 
+import java.util.ArrayList;
 import java.util.List;
 import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.utils.config.QueryOptionsUtils;
@@ -29,6 +30,7 @@ import org.apache.pinot.core.operator.query.DictionaryBasedDistinctOperator;
 import org.apache.pinot.core.operator.query.DistinctOperator;
 import org.apache.pinot.core.operator.query.InvertedIndexDistinctOperator;
 import org.apache.pinot.core.operator.query.JsonIndexDistinctOperator;
+import org.apache.pinot.core.operator.query.MultiColumnInvertedIndexDistinctOperator;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.SegmentContext;
@@ -107,6 +109,24 @@ public class DistinctPlanNode implements PlanNode {
                 dataSource);
           }
         }
+      }
+    }
+
+    // Multi-column distinct over low-cardinality columns with inverted indexes, opted in by the same query option
+    if (expressions.size() > 1 && QueryOptionsUtils.isUseIndexBasedDistinctOperator(_queryContext.getQueryOptions())) {
+      List<DataSource> dataSources = new ArrayList<>(expressions.size());
+      for (ExpressionContext expression : expressions) {
+        String column = expression.getIdentifier();
+        if (column == null || !_queryContext.isIndexUseAllowed(column, FieldConfig.IndexType.INVERTED)) {
+          dataSources = null;
+          break;
+        }
+        dataSources.add(_indexSegment.getDataSource(column, _queryContext.getSchema()));
+      }
+      if (dataSources != null && MultiColumnInvertedIndexDistinctOperator.canUse(_queryContext, dataSources)) {
+        BaseFilterOperator filterOperator = new FilterPlanNode(_segmentContext, _queryContext).run();
+        return new MultiColumnInvertedIndexDistinctOperator(_indexSegment, _segmentContext, _queryContext,
+            filterOperator, dataSources);
       }
     }
 
