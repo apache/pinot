@@ -381,6 +381,40 @@ public class RowLevelSecurityIntegrationTest extends BaseClusterIntegrationTest 
     }
   }
 
+  /// A function that fails on a row reports the row: `fromDateTime` quotes the text it could not parse, here the
+  /// `DestStateName` of the row. The query fails on a row the principal may see, so the message would quote a visible
+  /// value; the broker withholds it anyway, because it cannot tell which values a message quotes.
+  @Test(dataProvider = "useBothQueryEngines")
+  public void testErrorMessagesCarryNoRowValuesForPrincipalWithRowFilters(boolean useMultiStageQueryEngine)
+      throws Exception {
+    setUseMultiStageQueryEngine(useMultiStageQueryEngine);
+    String query =
+        "SELECT fromDateTime(DestStateName, 'yyyy') FROM mytable WHERE DestStateName = 'California' LIMIT 1";
+
+    // Without row filters the message quotes the row. The query holds the value in single quotes, so the
+    // double-quoted form can only come from the error.
+    JsonNode adminResponse = queryBroker(query, AUTH_HEADER);
+    assertFalse(adminResponse.get("rlsFiltersApplied").asBoolean());
+    JsonNode adminError = firstError(adminResponse);
+    assertTrue(adminError.get("message").asText().contains("\"California\""), adminError.toString());
+
+    JsonNode userResponse = queryBroker(query, AUTH_HEADER_USER);
+    assertTrue(userResponse.get("rlsFiltersApplied").asBoolean(), userResponse.toString());
+    JsonNode userError = firstError(userResponse);
+    assertEquals(userError.get("errorCode").asInt(), adminError.get("errorCode").asInt(), userResponse.toString());
+    String message = userError.get("message").asText();
+    assertFalse(message.contains("California"), message);
+    assertTrue(message.endsWith(": error details are withheld because row-level security applies to this query. An "
+        + "administrator can find them in the broker log under request id " + userResponse.get("requestId").asText()
+        + "."), message);
+  }
+
+  private static JsonNode firstError(JsonNode response) {
+    JsonNode exceptions = response.get("exceptions");
+    assertTrue(exceptions != null && !exceptions.isEmpty(), "Expected the query to fail, got " + response);
+    return exceptions.get(0);
+  }
+
   /// Returns whether the JSON tree holds a field with the given name at any depth.
   private static boolean containsField(JsonNode node, String fieldName) {
     if (node == null) {
