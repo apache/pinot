@@ -301,7 +301,8 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
         SegmentZKMetadata segmentZKMetadata = getSegmentZKMetadata(tableNameWithType, llcSegmentName.getSegmentName());
         PartitionGroupConsumptionStatus partitionGroupConsumptionStatus =
             new PartitionGroupConsumptionStatus(partitionGroupId, llcSegmentName.getSequenceNumber(),
-                offsetFactory.create(segmentZKMetadata.getStartOffset()),
+                segmentZKMetadata.getStartOffset() != null ? offsetFactory.create(segmentZKMetadata.getStartOffset())
+                    : null,
                 segmentZKMetadata.getEndOffset() != null ? offsetFactory.create(segmentZKMetadata.getEndOffset())
                     : null, segmentZKMetadata.getStatus().toString());
         partitionGroupConsumptionStatusList.add(partitionGroupConsumptionStatus);
@@ -322,7 +323,8 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
         }
         PartitionGroupConsumptionStatus partitionGroupConsumptionStatus =
             new PartitionGroupConsumptionStatus(partitionGroupId, streamPartitionId, llcSegmentName.getSequenceNumber(),
-                offsetFactory.create(segmentZKMetadata.getStartOffset()),
+                segmentZKMetadata.getStartOffset() != null ? offsetFactory.create(segmentZKMetadata.getStartOffset())
+                    : null,
                 segmentZKMetadata.getEndOffset() != null ? offsetFactory.create(segmentZKMetadata.getEndOffset())
                     : null, segmentZKMetadata.getStatus().toString());
         partitionGroupConsumptionStatusList.add(partitionGroupConsumptionStatus);
