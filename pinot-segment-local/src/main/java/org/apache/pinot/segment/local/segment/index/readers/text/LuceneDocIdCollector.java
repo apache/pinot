@@ -22,6 +22,7 @@ import java.io.IOException;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.CollectionTerminatedException;
 import org.apache.lucene.search.Collector;
+import org.apache.lucene.search.DocIdStream;
 import org.apache.lucene.search.LeafCollector;
 import org.apache.lucene.search.Scorable;
 import org.apache.lucene.search.ScoreMode;
@@ -43,6 +44,8 @@ import org.roaringbitmap.buffer.MutableRoaringBitmap;
 /// as part of doc id iteration etc.
 public class LuceneDocIdCollector implements Collector {
 
+  private static final int BATCH_SIZE = 4096;
+
   private final MutableRoaringBitmap _docIds;
   private final DocIdTranslator _docIdTranslator;
 
@@ -59,7 +62,10 @@ public class LuceneDocIdCollector implements Collector {
   @Override
   public LeafCollector getLeafCollector(LeafReaderContext context) {
     return new LeafCollector() {
-
+      // Matches arrive in increasing doc ID order within a leaf, and leaves in increasing docBase order, so the
+      // translated IDs are appended in batches with addN instead of one binary-searched add per match.
+      private final int[] _buffer = new int[BATCH_SIZE];
+      private int _size;
       private int _numDocsCollected = 0;
 
       @Override
@@ -71,25 +77,48 @@ public class LuceneDocIdCollector implements Collector {
       @Override
       public void collect(int doc)
           throws IOException {
-        try {
-          QueryThreadContext.checkTerminationAndSampleUsagePeriodically(
-              _numDocsCollected++, "LuceneDocIdCollector");
-        } catch (RuntimeException e) {
-          // Why CollectionTerminatedException: Lucene's IndexSearcher.search() specially handles this exception
-          // to gracefully stop document collection without treating it as an error. If we let the original
-          // TerminationException propagate, Lucene would wrap it and log errors unnecessarily.
-          //
-          // How termination info is preserved: When checkTerminationAndSampleUsagePeriodically() throws
-          // TerminationException (for OOM/timeout), it's already stored in QueryExecutionContext._terminateException
-          // before being thrown. After search completes, higher-level code retrieves the actual error via
-          // QueryThreadContext.getTerminateException() to include proper error details in query response.
-          throw new CollectionTerminatedException();
-        }
-
+        checkTermination(_numDocsCollected++);
         // Compute the absolute lucene docID across
         // sub-indexes because that's how the lookup table in docIdTranslator is built
-        _docIds.add(_docIdTranslator.getPinotDocId(context.docBase + doc));
+        _buffer[_size++] = _docIdTranslator.getPinotDocId(context.docBase + doc);
+        if (_size == BATCH_SIZE) {
+          flush();
+        }
+      }
+
+      @Override
+      public void collect(DocIdStream stream)
+          throws IOException {
+        stream.forEach(this::collect);
+      }
+
+      @Override
+      public void finish() {
+        flush();
+      }
+
+      private void flush() {
+        if (_size > 0) {
+          _docIds.addN(_buffer, 0, _size);
+          _size = 0;
+        }
       }
     };
+  }
+
+  private static void checkTermination(int numDocsCollected) {
+    try {
+      QueryThreadContext.checkTerminationAndSampleUsagePeriodically(numDocsCollected, "LuceneDocIdCollector");
+    } catch (RuntimeException e) {
+      // Why CollectionTerminatedException: Lucene's IndexSearcher.search() specially handles this exception
+      // to gracefully stop document collection without treating it as an error. If we let the original
+      // TerminationException propagate, Lucene would wrap it and log errors unnecessarily.
+      //
+      // How termination info is preserved: When checkTerminationAndSampleUsagePeriodically() throws
+      // TerminationException (for OOM/timeout), it's already stored in QueryExecutionContext._terminateException
+      // before being thrown. After search completes, higher-level code retrieves the actual error via
+      // QueryThreadContext.getTerminateException() to include proper error details in query response.
+      throw new CollectionTerminatedException();
+    }
   }
 }
