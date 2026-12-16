@@ -22,6 +22,7 @@ import com.google.common.collect.ImmutableSet;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.annotation.Nullable;
 import org.apache.pinot.common.request.context.FilterContext;
 import org.apache.pinot.core.query.request.context.QueryContext;
@@ -32,6 +33,7 @@ import org.apache.pinot.segment.spi.SegmentMetadata;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.datasource.DataSourceMetadata;
 import org.apache.pinot.segment.spi.index.mutable.ThreadSafeMutableRoaringBitmap;
+import org.apache.pinot.segment.spi.index.reader.NullValueVectorReader;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
 import org.testng.annotations.Test;
@@ -51,8 +53,7 @@ public class SelectionQuerySegmentPrunerTest {
 
   public static final String FILTER_COLUMN = "foo";
 
-  // Schema with a LONG order-by column and a STRING column, used by the filter-aware tests. Null handling is off, so
-  // these columns are not treated as null-handling-active even though they are nullable by default.
+  // Schema with a LONG order-by column and a STRING column, used by the filter-aware tests
   private static final Schema SCHEMA = new Schema.SchemaBuilder()
       .addSingleValueDimension(ORDER_BY_COLUMN, FieldSpec.DataType.LONG)
       .addSingleValueDimension(FILTER_COLUMN, FieldSpec.DataType.STRING)
@@ -283,6 +284,22 @@ public class SelectionQuerySegmentPrunerTest {
     assertEquals(result.size(), 3);
   }
 
+  @Test
+  public void testSegmentsWithAndWithoutMaskedDocs() {
+    IndexSegment regular = getIndexSegment(0L, 10L, 10);
+    IndexSegment upsert = getIndexSegment(20L, 30L, 10, true);
+    IndexSegment withDeletedDocs = getIndexSegment(20L, 30L, 10);
+    when(withDeletedDocs.hasDeletedDocIds()).thenReturn(true);
+
+    // Should not prune any segment when one of them can have docs that are not returned
+    for (IndexSegment masked : List.of(upsert, withDeletedDocs)) {
+      List<IndexSegment> segments = List.of(regular, masked, getIndexSegment(40L, 50L, 10));
+      assertEquals(prune(segments, "SELECT * FROM testTable LIMIT 15"), segments);
+      assertEquals(prune(segments, "SELECT * FROM testTable ORDER BY testColumn LIMIT 15"), segments);
+      assertEquals(prune(segments, "SELECT * FROM testTable WHERE foo >= 'a' ORDER BY testColumn LIMIT 15"), segments);
+    }
+  }
+
   /// Range-partitioned, non-overlapping segments on `testColumn`: \[0,9\], \[10,19\], \[20,29\], \[30,39\], \[40,49\].
   private List<IndexSegment> rangePartitionedSegments() {
     return Arrays.asList(
@@ -416,13 +433,69 @@ public class SelectionQuerySegmentPrunerTest {
   }
 
   @Test
-  public void testPruneCalledWithNullHandlingActive() {
-    // prune() invoked directly (bypassing isApplicableTo) with null handling on: the predicate column is
-    // null-handling-active, so it is never provably full and nothing is pruned.
+  public void testOrderByColumnWithNulls() {
+    // Nulls are stored as the default value, so the all-null segment has the lowest min and max
+    IndexSegment allNulls = getIndexSegment(Long.MIN_VALUE, Long.MIN_VALUE, 100);
+    addNullValueVector(allNulls, ORDER_BY_COLUMN, false);
+    IndexSegment low = getIndexSegment(1L, 100L, 100);
+    IndexSegment high = getIndexSegment(101L, 200L, 100);
+    List<IndexSegment> segments = List.of(allNulls, low, high);
+
+    for (String filter : List.of("", " WHERE foo >= 'a'")) {
+      String asc = "SELECT * FROM testTable" + filter + " ORDER BY testColumn LIMIT 10";
+      String desc = "SELECT * FROM testTable" + filter + " ORDER BY testColumn DESC LIMIT 10";
+
+      // Null handling disabled: nulls are regular rows with the default value
+      assertEquals(prune(segments, asc), List.of(allNulls));
+      assertEquals(prune(segments, desc), List.of(high));
+
+      // Null handling enabled: the segment with nulls is kept without counting towards the LIMIT, and the segments
+      // without nulls are pruned against each other
+      assertEquals(prune(segments, "SET enableNullHandling=true; " + asc), List.of(allNulls, low));
+      assertEquals(prune(segments, "SET enableNullHandling=true; " + desc), List.of(allNulls, high));
+    }
+  }
+
+  @Test
+  public void testFilterColumnWithNulls() {
     List<IndexSegment> segments = rangePartitionedSegments();
-    List<IndexSegment> result = prune(segments, "SET enableNullHandling=true; "
-        + "SELECT * FROM testTable WHERE testColumn > 25 ORDER BY testColumn DESC LIMIT 100");
-    assertEquals(result.size(), segments.size());
+    addNullValueVector(segments.get(4), FILTER_COLUMN, false);
+    String query = "SELECT * FROM testTable WHERE foo >= 'a' ORDER BY testColumn DESC LIMIT 5";
+    assertEquals(prune(segments, query), List.of(segments.get(4)));
+    // The null rows in the top segment do not match the filter, so the next segment is needed to fulfill the LIMIT
+    assertEquals(prune(segments, "SET enableNullHandling=true; " + query), List.of(segments.get(4), segments.get(3)));
+  }
+
+  @Test
+  public void testEmptyNullValueVector() {
+    List<IndexSegment> segments = rangePartitionedSegments();
+    for (IndexSegment segment : segments) {
+      addNullValueVector(segment, ORDER_BY_COLUMN, true);
+      addNullValueVector(segment, FILTER_COLUMN, true);
+    }
+    for (String filter : List.of("", " WHERE foo >= 'a'")) {
+      String query = "SELECT * FROM testTable" + filter + " ORDER BY testColumn DESC LIMIT 5";
+      assertEquals(prune(segments, "SET enableNullHandling=true; " + query), List.of(segments.get(4)));
+    }
+  }
+
+  @Test
+  public void testDocsIndexedDuringPruning() {
+    // The consuming segment indexes another doc right after its column metadata is read, so only the first 9 docs are
+    // known to be within the column min/max value
+    IndexSegment consuming = getIndexSegment(1L, 9L, 9);
+    IndexSegment completed = getIndexSegment(10L, 19L, 10);
+    AtomicInteger totalDocs = new AtomicInteger(9);
+    SegmentMetadata segmentMetadata = consuming.getSegmentMetadata();
+    when(segmentMetadata.getTotalDocs()).thenAnswer(invocation -> totalDocs.get());
+    DataSource dataSource = consuming.getDataSource(ORDER_BY_COLUMN, SCHEMA);
+    when(consuming.getDataSource(eq(ORDER_BY_COLUMN), any(Schema.class))).thenAnswer(invocation -> {
+      totalDocs.set(10);
+      return dataSource;
+    });
+
+    List<IndexSegment> segments = List.of(consuming, completed);
+    assertEquals(prune(segments, "SELECT * FROM testTable ORDER BY testColumn LIMIT 10"), segments);
   }
 
   @Test
@@ -470,6 +543,26 @@ public class SelectionQuerySegmentPrunerTest {
     assertTrue(result.contains(realSegment), "segment [10, 20] holding the top-n must not be pruned");
   }
 
+  @Test
+  public void testSignedZeroNotTreatedAsFullMatch() {
+    // -0.0 equals 0.0 when filtering, so none of the zeros matches
+    IndexSegment zero = getDoubleSegment(0.0, 0.0, 10);
+    IndexSegment positive = getDoubleSegment(1.0, 2.0, 10);
+    List<IndexSegment> segments = List.of(zero, positive);
+    assertEquals(prune(segments, "SELECT * FROM testTable WHERE testColumn > '-0.0' ORDER BY testColumn LIMIT 5"),
+        segments);
+    assertEquals(prune(segments, "SELECT * FROM testTable WHERE testColumn <> '-0.0' ORDER BY testColumn LIMIT 5"),
+        segments);
+
+    IndexSegment negativeZero = getDoubleSegment(-0.0, -0.0, 10);
+    IndexSegment negative = getDoubleSegment(-2.0, -1.0, 10);
+    segments = List.of(negativeZero, negative);
+    assertEquals(prune(segments, "SELECT * FROM testTable WHERE testColumn < 0 ORDER BY testColumn DESC LIMIT 5"),
+        segments);
+    assertEquals(prune(segments, "SELECT * FROM testTable WHERE testColumn <> 0 ORDER BY testColumn DESC LIMIT 5"),
+        segments);
+  }
+
   private IndexSegment getDoubleSegment(Double minValue, Double maxValue, int totalDocs) {
     IndexSegment indexSegment = mock(IndexSegment.class);
     DataSource dataSource = mock(DataSource.class);
@@ -493,46 +586,17 @@ public class SelectionQuerySegmentPrunerTest {
     // LIMIT 0 with a filter: applicable (just keeps one segment for the schema).
     assertTrue(_segmentPruner.isApplicableTo(
         queryWithSchema("SELECT * FROM testTable WHERE testColumn > 5 ORDER BY testColumn LIMIT 0")));
-    // Filtered order-by on a non-nullable identifier: applicable.
+    // Filtered order-by on an identifier: applicable.
     assertTrue(_segmentPruner.isApplicableTo(
         queryWithSchema("SELECT * FROM testTable WHERE testColumn > 5 ORDER BY testColumn DESC LIMIT 5")));
+    // Filtered order-by with null handling enabled: applicable (nulls are checked per segment).
+    assertTrue(_segmentPruner.isApplicableTo(queryWithSchema(
+        "SET enableNullHandling=true; SELECT * FROM testTable WHERE testColumn > 5 ORDER BY testColumn DESC LIMIT 5")));
     // Filtered selection-only (no order by): not applicable (count-based pruning unsafe with a filter).
     assertFalse(_segmentPruner.isApplicableTo(queryWithSchema("SELECT * FROM testTable WHERE testColumn > 5 LIMIT 5")));
     // Filtered order-by on a non-identifier: not applicable.
     assertFalse(_segmentPruner.isApplicableTo(
         queryWithSchema("SELECT * FROM testTable WHERE testColumn > 5 ORDER BY testColumn + 1 DESC LIMIT 5")));
-    // Filtered order-by but null handling enabled -> column treated as nullable -> not applicable.
-    assertFalse(_segmentPruner.isApplicableTo(queryWithSchema(
-        "SET enableNullHandling=true; SELECT * FROM testTable WHERE testColumn > 5 ORDER BY testColumn DESC LIMIT 5")));
-    // Null handling on but no schema available -> conservatively treated as null-handling-active -> not applicable.
-    assertFalse(_segmentPruner.isApplicableTo(QueryContextConverterUtils.getQueryContext(
-        "SET enableNullHandling=true; SELECT * FROM testTable WHERE testColumn > 5 ORDER BY testColumn DESC LIMIT 5")));
-  }
-
-  @Test
-  public void testIsApplicableToColumnBasedNullHandling() {
-    String query = "SET enableNullHandling=true; "
-        + "SELECT * FROM testTable WHERE testColumn > 5 ORDER BY testColumn DESC LIMIT 5";
-
-    // Column-based null handling + non-nullable column: nulls cannot occur, so the optimization still applies even
-    // though null handling is enabled.
-    QueryContext queryContext = QueryContextConverterUtils.getQueryContext(query);
-    queryContext.setSchema(columnBasedNullHandlingSchema(false));
-    assertTrue(_segmentPruner.isApplicableTo(queryContext));
-
-    // Column-based null handling + nullable column: skip (min/max may be polluted by nulls).
-    queryContext = QueryContextConverterUtils.getQueryContext(query);
-    queryContext.setSchema(columnBasedNullHandlingSchema(true));
-    assertFalse(_segmentPruner.isApplicableTo(queryContext));
-  }
-
-  private static Schema columnBasedNullHandlingSchema(boolean orderByColumnNullable) {
-    Schema schema = new Schema.SchemaBuilder()
-        .addSingleValueDimension(ORDER_BY_COLUMN, FieldSpec.DataType.LONG)
-        .setEnableColumnBasedNullHandling(true)
-        .build();
-    schema.getFieldSpecFor(ORDER_BY_COLUMN).setNullable(orderByColumnNullable);
-    return schema;
   }
 
   private QueryContext queryWithSchema(String query) {
@@ -548,6 +612,13 @@ public class SelectionQuerySegmentPrunerTest {
     when(metadata.getDataType()).thenReturn(FieldSpec.DataType.INT);
     when(metadata.getMinValue()).thenReturn(min);
     when(metadata.getMaxValue()).thenReturn(max);
+  }
+
+  private void addNullValueVector(IndexSegment segment, String column, boolean nonNull) {
+    NullValueVectorReader nullValueVector = mock(NullValueVectorReader.class);
+    when(nullValueVector.isNonNull()).thenReturn(nonNull);
+    DataSource dataSource = segment.getDataSource(column, SCHEMA);
+    when(dataSource.getNullValueVector()).thenReturn(nullValueVector);
   }
 
   private IndexSegment getIndexSegment(@Nullable Long minValue, @Nullable Long maxValue, int totalDocs) {
