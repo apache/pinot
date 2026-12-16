@@ -98,6 +98,20 @@ public class KafkaSourceErrorClassificationTest {
   }
 
   @Test
+  public void malformedJaasCredentialsInTheRealClient() {
+    Properties props = consumerProperties();
+    props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, "localhost:9092");
+    props.put("security.protocol", "SASL_PLAINTEXT");
+    props.put("sasl.mechanism", "PLAIN");
+    props.put("sasl.jaas.config", "org.apache.kafka.common.security.plain.PlainLoginModule");
+    assertAuth(constructConsumer(props), null);
+    assertAuth(new KafkaException(new IllegalArgumentException(
+        "Could not find a 'KafkaClient' entry in the JAAS configuration. System property "
+            + "'java.security.auth.login.config' is not set")), null);
+    assertNotClassified(new KafkaException(new IllegalArgumentException("Invalid poll timeout")));
+  }
+
+  @Test
   public void connectionThrottleIsSourceRead() {
     assertSourceRead(new SaslAuthenticationException("[uuid]: Too many connects"), TARGET_BROKER);
     assertSourceRead(new ThrottlingQuotaExceededException(0, "quota exceeded"), TARGET_BROKER);

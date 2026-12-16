@@ -265,6 +265,11 @@ final class IngestionSourceErrorRules {
   }
 
   private static final String KAFKA_ERRORS = "org.apache.kafka.common.errors.";
+  private static final String KAFKA_EXCEPTION = "org.apache.kafka.common.KafkaException";
+  private static final Set<String> KAFKA_JAAS_FAILURES = Set.of(
+      "Login module control flag not specified in JAAS config",
+      "Could not find a 'KafkaClient' entry in the JAAS configuration. System property "
+          + "'java.security.auth.login.config' is not set");
   private static final String KAFKA_AUTHENTICATION = KAFKA_ERRORS + "AuthenticationException";
   private static final String KAFKA_AUTHORIZATION = KAFKA_ERRORS + "AuthorizationException";
   private static final String KAFKA_SASL_AUTHENTICATION = KAFKA_ERRORS + "SaslAuthenticationException";
@@ -302,6 +307,10 @@ final class IngestionSourceErrorRules {
     }
     if (hasClass(clazz, KAFKA_CONFIG_EXCEPTION)) {
       return sourceRead(code, messageOf(node).startsWith("No resolvable bootstrap urls") ? TARGET_BROKER : null);
+    }
+    if (!below.isEmpty() && below.get(0) instanceof IllegalArgumentException && hasClass(clazz, KAFKA_EXCEPTION)
+        && KAFKA_JAAS_FAILURES.contains(messageOf(below.get(0)))) {
+      return auth(code, null);
     }
     return null;
   }
