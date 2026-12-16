@@ -50,6 +50,7 @@ import org.apache.pinot.spi.utils.StringUtil;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -265,18 +266,31 @@ public class PinotFSSegmentUploaderTest {
     }
   }
 
-  @Test
-  public void testTimeoutAfterPublicationReturnsUri()
+  @DataProvider
+  public Object[][] successMeterThrows() {
+    return new Object[][]{{false}, {true}};
+  }
+
+  @Test(dataProvider = "successMeterThrows")
+  public void testTimeoutAfterPublicationReturnsUri(boolean successMeterThrows)
       throws Exception {
     CountDownLatch published = new CountDownLatch(1);
     CountDownLatch finishWorker = new CountDownLatch(1);
     ServerMetrics metrics = blockTimingAfterPublication(published, finishWorker);
-    SegmentUploader segmentUploader = new PinotFSSegmentUploader("record://root", TIMEOUT_IN_MS, metrics);
+    if (successMeterThrows) {
+      throwOnSuccessMeter(metrics);
+    }
+    ExecutorService worker = Executors.newSingleThreadExecutor();
     ExecutorService caller = Executors.newSingleThreadExecutor();
     try {
+      SegmentUploader segmentUploader = new PinotFSSegmentUploader("record://root", TIMEOUT_IN_MS, metrics, worker);
       Future<URI> upload = caller.submit(() -> segmentUploader.uploadSegment(_file, _llcSegmentName));
       assertTrue(published.await(5, TimeUnit.SECONDS));
       URI result = upload.get(5, TimeUnit.SECONDS);
+      // Let the worker finish, so any cleanup it would run has run before the delete checks.
+      finishWorker.countDown();
+      worker.shutdown();
+      assertTrue(worker.awaitTermination(5, TimeUnit.SECONDS));
       assertNotNull(result);
       assertUuidTempUri(result);
       assertEquals(RecordingPinotFS.COPIED_DEST_URIS, List.of(result));
@@ -286,8 +300,37 @@ public class PinotFSSegmentUploaderTest {
       verify(metrics, never()).addMeteredTableValue(anyString(), eq(ServerMeter.SEGMENT_UPLOAD_FAILURE), anyLong());
     } finally {
       finishWorker.countDown();
+      worker.shutdownNow();
       caller.shutdownNow();
     }
+  }
+
+  @Test
+  public void testSuccessMeterFailureOnCompletedUploadKeepsUri()
+      throws Exception {
+    ServerMetrics metrics = mock(ServerMetrics.class);
+    throwOnSuccessMeter(metrics);
+    ExecutorService worker = Executors.newSingleThreadExecutor();
+    try {
+      SegmentUploader uploader = new PinotFSSegmentUploader("record://root", 30_000, metrics, worker);
+      URI result = uploader.uploadSegment(_file, _llcSegmentName);
+      // Any cleanup runs on the worker, so wait for it before the delete checks.
+      worker.shutdown();
+      assertTrue(worker.awaitTermination(5, TimeUnit.SECONDS));
+      assertNotNull(result);
+      assertUuidTempUri(result);
+      assertEquals(RecordingPinotFS.COPIED_DEST_URIS, List.of(result));
+      assertTrue(RecordingPinotFS.DELETED_DEST_URIS.isEmpty());
+      verify(metrics).addMeteredTableValue(anyString(), eq(ServerMeter.SEGMENT_UPLOAD_SUCCESS), eq(1L));
+      verify(metrics, never()).addMeteredTableValue(anyString(), eq(ServerMeter.SEGMENT_UPLOAD_FAILURE), anyLong());
+    } finally {
+      worker.shutdownNow();
+    }
+  }
+
+  private static void throwOnSuccessMeter(ServerMetrics metrics) {
+    doThrow(new IllegalStateException("success meter failed")).when(metrics)
+        .addMeteredTableValue(anyString(), eq(ServerMeter.SEGMENT_UPLOAD_SUCCESS), anyLong());
   }
 
   @Test

@@ -105,13 +105,9 @@ public class PinotFSSegmentUploader implements SegmentUploader {
     }
     AtomicReference<AttemptState> state = new AtomicReference<>(AttemptState.IN_FLIGHT);
     Future<URI> future = _executorService.submit(() -> copySegment(pinotFS, segmentFile, destUri, rawTableName, state));
+    URI published = null;
     try {
-      URI segmentLocation = future.get(timeoutInMillis, TimeUnit.MILLISECONDS);
-      if (segmentLocation != null) {
-        LOGGER.info("Successfully upload segment {} to {}.", segmentName, segmentLocation);
-        _serverMetrics.addMeteredTableValue(rawTableName, ServerMeter.SEGMENT_UPLOAD_SUCCESS, 1);
-        return segmentLocation;
-      }
+      published = future.get(timeoutInMillis, TimeUnit.MILLISECONDS);
     } catch (InterruptedException e) {
       try {
         abandonAndDeleteIfPublished(state, pinotFS, destUri);
@@ -121,20 +117,37 @@ public class PinotFSSegmentUploader implements SegmentUploader {
       }
     } catch (TimeoutException e) {
       if (abandonUnlessPublished(state)) {
-        LOGGER.info("Successfully upload segment {} to {}.", segmentName, destUri);
-        _serverMetrics.addMeteredTableValue(rawTableName, ServerMeter.SEGMENT_UPLOAD_SUCCESS, 1);
-        return destUri;
+        // The worker published before the wait ended, so this attempt succeeded.
+        published = destUri;
+      } else {
+        _serverMetrics.addMeteredTableValue(rawTableName, ServerMeter.SEGMENT_UPLOAD_TIMEOUT, 1);
+        LOGGER.warn("Timed out waiting to upload segment: {} for table: {}", segmentName.getSegmentName(),
+            rawTableName);
       }
-      _serverMetrics.addMeteredTableValue(rawTableName, ServerMeter.SEGMENT_UPLOAD_TIMEOUT, 1);
-      LOGGER.warn("Timed out waiting to upload segment: {} for table: {}", segmentName.getSegmentName(), rawTableName);
     } catch (Exception e) {
       // A timing metric can throw after the worker publishes the object.
       abandonAndDeleteIfPublished(state, pinotFS, destUri);
       LOGGER.warn("Failed to upload file {} of segment {} for table {}",
           segmentFile.getAbsolutePath(), segmentName, rawTableName, e);
     }
+    if (published != null) {
+      return recordUploadSuccess(segmentName, rawTableName, published);
+    }
     _serverMetrics.addMeteredTableValue(rawTableName, ServerMeter.SEGMENT_UPLOAD_FAILURE, 1);
     return null;
+  }
+
+  /// Shared success path for a published upload, whether the wait returned the worker's result or timed out after the
+  /// worker published. The caller owns the published object, so the success meter is best-effort: a meter failure
+  /// must neither drop the URI nor delete the object.
+  private URI recordUploadSuccess(LLCSegmentName segmentName, String rawTableName, URI segmentLocation) {
+    LOGGER.info("Successfully upload segment {} to {}.", segmentName, segmentLocation);
+    try {
+      _serverMetrics.addMeteredTableValue(rawTableName, ServerMeter.SEGMENT_UPLOAD_SUCCESS, 1);
+    } catch (RuntimeException e) {
+      LOGGER.warn("Failed to record upload success of segment {} for table {}", segmentName, rawTableName, e);
+    }
+    return segmentLocation;
   }
 
   /// Settles a wait that ended without the worker's result (timeout or interrupt) against the worker's publish.
