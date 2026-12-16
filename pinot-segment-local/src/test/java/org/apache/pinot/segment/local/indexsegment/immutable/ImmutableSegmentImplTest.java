@@ -18,6 +18,11 @@
  */
 package org.apache.pinot.segment.local.indexsegment.immutable;
 
+import java.io.File;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
@@ -25,17 +30,28 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import org.apache.commons.io.FileUtils;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
+import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
+import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.ColumnMetadata;
+import org.apache.pinot.segment.spi.ImmutableSegment;
+import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.segment.spi.index.column.ColumnIndexContainer;
 import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
 import org.apache.pinot.segment.spi.store.SegmentDirectory;
+import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.ComplexFieldSpec;
 import org.apache.pinot.spi.data.DimensionFieldSpec;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.data.readers.GenericRow;
+import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.testng.annotations.Test;
 
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -49,7 +65,7 @@ import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 
 
-/// Tests for the post-registration lifecycle hook of [ImmutableSegmentImpl].
+/// Tests for the lifecycle hooks of [ImmutableSegmentImpl] and for copying its files out.
 public class ImmutableSegmentImplTest {
 
   @Test
@@ -185,6 +201,83 @@ public class ImmutableSegmentImplTest {
       reading.releaseReadLock();
       executor.shutdownNow();
     }
+  }
+
+  /// The copy must be a complete segment that loads with the same data, must leave the source untouched, and must skip
+  /// the incomplete mapped metadata files that a reload does not copy either.
+  @Test
+  public void testCopyToCopiesLoadedSegment()
+      throws Exception {
+    File tempDir = Files.createTempDirectory("immutable-segment-copy-to").toFile();
+    try {
+      Schema schema = new Schema.SchemaBuilder().setSchemaName("test")
+          .addSingleValueDimension("intCol", DataType.INT)
+          .addSingleValueDimension("stringCol", DataType.STRING)
+          .build();
+      TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName("test").build();
+      List<GenericRow> rows = new ArrayList<>();
+      for (int i = 0; i < 10; i++) {
+        GenericRow row = new GenericRow();
+        row.putValue("intCol", i);
+        row.putValue("stringCol", "value" + i);
+        rows.add(row);
+      }
+      SegmentGeneratorConfig generatorConfig = new SegmentGeneratorConfig(tableConfig, schema);
+      generatorConfig.setOutDir(tempDir.getAbsolutePath());
+      generatorConfig.setSegmentName("seg");
+      new SegmentIndexCreationDriver(generatorConfig, new GenericRowRecordReader(rows)).build();
+      File indexDir = new File(tempDir, "seg");
+      File incompleteMetadataFile = new File(indexDir, ".segment_metadata.123.tmp");
+      assertTrue(incompleteMetadataFile.createNewFile());
+      Set<String> sourceFiles = listRelativeFiles(indexDir);
+
+      IndexLoadingConfig indexLoadingConfig = new IndexLoadingConfig(tableConfig, schema);
+      ImmutableSegmentImpl segment = (ImmutableSegmentImpl) ImmutableSegmentLoader.load(indexDir, indexLoadingConfig);
+      File copyDir = new File(tempDir, "copy");
+      try {
+        segment.copyTo(copyDir);
+      } finally {
+        segment.destroy();
+      }
+
+      assertEquals(listRelativeFiles(indexDir), sourceFiles);
+      Set<String> expectedCopiedFiles = new HashSet<>(sourceFiles);
+      expectedCopiedFiles.remove(incompleteMetadataFile.getName());
+      assertEquals(listRelativeFiles(copyDir), expectedCopiedFiles);
+
+      ImmutableSegment copy = ImmutableSegmentLoader.load(copyDir, indexLoadingConfig);
+      try {
+        assertEquals(copy.getSegmentMetadata().getName(), "seg");
+        assertEquals(copy.getSegmentMetadata().getTotalDocs(), rows.size());
+        for (int docId = 0; docId < rows.size(); docId++) {
+          assertEquals(copy.getValue(docId, "intCol"), docId);
+          assertEquals(copy.getValue(docId, "stringCol"), "value" + docId);
+        }
+      } finally {
+        copy.destroy();
+      }
+    } finally {
+      FileUtils.deleteQuietly(tempDir);
+    }
+  }
+
+  @Test
+  public void testCopyToRejectsDestroyedSegment()
+      throws Exception {
+    SegmentDirectory segmentDirectory = mock(SegmentDirectory.class);
+    ImmutableSegmentImpl segment = createSegment(segmentDirectory);
+    segment.destroy();
+
+    assertThrows(IllegalStateException.class, () -> segment.copyTo(new File("unused")));
+    verify(segmentDirectory, never()).copyTo(any());
+  }
+
+  private static Set<String> listRelativeFiles(File dir) {
+    Set<String> files = new HashSet<>();
+    for (File file : FileUtils.listFiles(dir, null, true)) {
+      files.add(dir.toPath().relativize(file.toPath()).toString());
+    }
+    return files;
   }
 
   private static ImmutableSegmentImpl createSegment(SegmentDirectory segmentDirectory) {
