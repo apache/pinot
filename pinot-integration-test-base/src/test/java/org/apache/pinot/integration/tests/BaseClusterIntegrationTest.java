@@ -1212,14 +1212,16 @@ public abstract class BaseClusterIntegrationTest extends ClusterTest {
     }
   }
 
-  /// Asserts that an upsert table fed with the given Avro files serves, for each primary key, the record with the
-  /// largest comparison value, with the given columns. See [ClusterIntegrationTestUtils#latestRowPerKey].
-  protected void assertLatestRowPerKey(String tableName, List<File> avroFiles, String primaryKeyColumn,
-      String comparisonColumn, List<String> columns)
+  /// Waits until an upsert table fed with the given Avro files serves, for each primary key, the record with the
+  /// largest comparison value, with the given columns. See [ClusterIntegrationTestUtils#latestRowPerKey]. It waits
+  /// because the upsert view can lag the loaded docs, e.g. until the next refresh in SNAPSHOT consistency mode.
+  protected void waitForLatestRowPerKey(String tableName, List<File> avroFiles, String primaryKeyColumn,
+      String comparisonColumn, List<String> columns, long timeoutMs)
       throws Exception {
-    assertRows("SELECT " + String.join(", ", columns) + " FROM " + tableName + " ORDER BY " + primaryKeyColumn
+    waitForRows("SELECT " + String.join(", ", columns) + " FROM " + tableName + " ORDER BY " + primaryKeyColumn
             + " LIMIT 10000",
-        ClusterIntegrationTestUtils.latestRowPerKey(avroFiles, primaryKeyColumn, comparisonColumn, columns));
+        ClusterIntegrationTestUtils.latestRowPerKey(avroFiles, primaryKeyColumn, comparisonColumn, columns),
+        timeoutMs);
   }
 
   /// Describes how the actual rows differ from the expected rows: which expected rows are missing, which served rows

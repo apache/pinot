@@ -26,7 +26,6 @@ import org.apache.avro.Schema.Field;
 import org.apache.avro.Schema.Type;
 import org.apache.avro.file.DataFileWriter;
 import org.apache.avro.generic.GenericData;
-import org.apache.pinot.client.ResultSet;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
@@ -35,7 +34,6 @@ import org.apache.pinot.util.TestUtils;
 import org.testng.annotations.Test;
 
 import static org.apache.avro.Schema.create;
-import static org.testng.Assert.assertEquals;
 
 
 /// Verifies realtime UUID ingestion and full-upsert deduplication with a UUID primary key.
@@ -115,18 +113,10 @@ public class UuidUpsertRealtimeTest extends CustomDataQueryClusterIntegrationTes
   }
 
   @Test
-  public void testUuidPrimaryKeyUpsert()
-      throws Exception {
-    ResultSet resultSet = getPinotConnection().execute(
-        "SELECT " + UUID_PK_COLUMN + ", " + getTimeColumnName() + " FROM " + getTableName()
-            + " ORDER BY " + UUID_PK_COLUMN).getResultSet(0);
-    assertEquals(resultSet.getRowCount(), 2);
-    assertRow(resultSet, 0, UUID_PK_VALUES.get(0), BASE_TIME_MS + 2);
-    assertRow(resultSet, 1, UUID_PK_VALUES.get(1), BASE_TIME_MS + 1);
-  }
-
-  private static void assertRow(ResultSet resultSet, int row, String uuidPk, long timestamp) {
-    assertEquals(resultSet.getString(row, 0), uuidPk);
-    assertEquals(resultSet.getLong(row, 1), timestamp);
+  public void testUuidPrimaryKeyUpsert() {
+    waitForRows("SELECT " + UUID_PK_COLUMN + ", " + getTimeColumnName() + " FROM " + getTableName()
+            + " ORDER BY " + UUID_PK_COLUMN,
+        List.of(List.of(UUID_PK_VALUES.get(0), BASE_TIME_MS + 2), List.of(UUID_PK_VALUES.get(1), BASE_TIME_MS + 1)),
+        30_000L);
   }
 }

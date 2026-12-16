@@ -155,14 +155,14 @@ public class OfflineUpsertTableTest extends CustomDataQueryClusterIntegrationTes
       throws Exception {
     waitForAllDocsLoaded(TOTAL_RAW_RECORDS, timeoutMs);
     waitForClusterStateSettled(TableNameBuilder.OFFLINE.tableNameWithType(TABLE_NAME), timeoutMs);
-    assertRows(ROWS_QUERY, List.of(ROW_100, ROW_101, ROW_102));
+    waitForRows(ROWS_QUERY, List.of(ROW_100, ROW_101, ROW_102), 30_000L);
   }
 
   @Test
   public void testUpsertQueryResults()
       throws Exception {
     // The latest row per player
-    assertRows(ROWS_QUERY, List.of(ROW_100, ROW_101, ROW_102));
+    waitForRows(ROWS_QUERY, List.of(ROW_100, ROW_101, ROW_102), 30_000L);
     // Every uploaded row
     assertRows(RAW_ROWS_QUERY, List.of(ROW_100_OLD, ROW_100, ROW_101_OLD, ROW_101, ROW_102_OLD, ROW_102));
   }
@@ -193,7 +193,7 @@ public class OfflineUpsertTableTest extends CustomDataQueryClusterIntegrationTes
 
     // The uploaded row replaces player 100; the other players keep their rows
     List<Object> updatedRow100 = List.of(100, "UpdatedPlayer", "chess", 9999.0, 1691036400000L);
-    assertRows(ROWS_QUERY, List.of(updatedRow100, ROW_101, ROW_102));
+    waitForRows(ROWS_QUERY, List.of(updatedRow100, ROW_101, ROW_102), 30_000L);
     // Every uploaded row is still stored, the new one included
     assertRows(RAW_ROWS_QUERY,
         List.of(ROW_100_OLD, ROW_100, updatedRow100, ROW_101_OLD, ROW_101, ROW_102_OLD, ROW_102));
