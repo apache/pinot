@@ -20,6 +20,7 @@ package org.apache.pinot.segment.local.indexsegment.mutable;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -39,17 +40,20 @@ import org.apache.pinot.segment.local.dedup.PartitionDedupMetadataManager;
 import org.apache.pinot.segment.local.dedup.TableDedupMetadataManager;
 import org.apache.pinot.segment.local.dedup.TableDedupMetadataManagerFactory;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
+import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl.IndexingOutcome;
 import org.apache.pinot.segment.local.realtime.converter.RealtimeSegmentConverter;
 import org.apache.pinot.segment.local.realtime.impl.RealtimeSegmentConfig;
 import org.apache.pinot.segment.local.realtime.impl.invertedindex.RealtimeLuceneIndexRefreshManager;
 import org.apache.pinot.segment.local.realtime.impl.invertedindex.RealtimeLuceneTextIndexSearcherPool;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.upsert.ConcurrentMapPartitionUpsertMetadataManager;
+import org.apache.pinot.segment.local.upsert.ConcurrentMapPartitionUpsertMetadataManagerForConsistentDeletes;
 import org.apache.pinot.segment.local.upsert.PartitionUpsertMetadataManager;
 import org.apache.pinot.segment.local.upsert.RecordInfo;
 import org.apache.pinot.segment.local.upsert.TableUpsertMetadataManager;
 import org.apache.pinot.segment.local.upsert.TableUpsertMetadataManagerFactory;
 import org.apache.pinot.segment.local.upsert.UpsertContext;
+import org.apache.pinot.segment.spi.ColumnMetadata;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.creator.SegmentVersion;
@@ -62,6 +66,7 @@ import org.apache.pinot.segment.spi.index.reader.ForwardIndexReaderContext;
 import org.apache.pinot.segment.spi.index.reader.JsonIndexReader;
 import org.apache.pinot.segment.spi.partition.PartitionFunction;
 import org.apache.pinot.spi.config.table.DedupConfig;
+import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.config.table.JsonIndexConfig;
 import org.apache.pinot.spi.config.table.MultiColumnTextIndexConfig;
 import org.apache.pinot.spi.config.table.SegmentZKPropsConfig;
@@ -364,11 +369,14 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
     ServerMetrics serverMetrics = mock(ServerMetrics.class);
     MutableSegmentImpl segment = createSegment(schema, Set.of(), Set.of(INT_COL, STRING_COL), serverMetrics, false);
     try {
-      expectThrows(Exception.class, () -> segment.index(badJsonRow(), METADATA));
+      // An inverted-index miss can always be sealed, so strict mode publishes the row and then rethrows.
+      MutableSegmentImplTestUtils.failNextIndexWrite(segment, STRING_COL, StandardIndexes.inverted());
+      expectThrows(Exception.class, () -> segment.index(goodRow(7, "inverted-miss"), METADATA));
+      assertEquals(segment.getLastIndexingOutcome(), IndexingOutcome.PUBLISHED);
       assertEquals(segment.getNumDocsIndexed(), 1);
       GenericRow published = segment.getRecord(0, new GenericRow());
       assertEquals(published.getValue(INT_COL), 7);
-      assertEquals(published.getValue(STRING_COL), "bad-json-row");
+      assertEquals(published.getValue(STRING_COL), "inverted-miss");
       verify(serverMetrics, times(1)).addMeteredTableValue(eq(TABLE_NAME + "_REALTIME"),
           eq(ServerMeter.INCOMPLETE_REALTIME_ROWS_CONSUMED), eq(1L));
 
@@ -437,6 +445,8 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
   @Test
   public void testForwardFailureAfterAnotherColumnIsRepaired()
       throws IOException {
+    // 42 is already in the dictionary, so replacing it with the default leaves no unreferenced dictionary value.
+    _mutableSegment.index(goodRow(42, "seed"), METADATA);
     _mutableSegment._indexWriteInterceptor = (column, indexType, value, docId) -> {
       if (INT_COL.equals(column) && indexType.equals(StandardIndexes.forward()) && Integer.valueOf(42).equals(value)) {
         throw new RuntimeException("injected forward failure");
@@ -446,8 +456,8 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
     GenericRow row = goodRow(42, "kept");
     _mutableSegment.index(row, METADATA);
 
-    assertEquals(_mutableSegment.getNumDocsIndexed(), 1);
-    GenericRow result = _mutableSegment.getRecord(0, new GenericRow());
+    assertEquals(_mutableSegment.getNumDocsIndexed(), 2);
+    GenericRow result = _mutableSegment.getRecord(1, new GenericRow());
     assertEquals(result.getValue(INT_COL), FieldSpec.DEFAULT_DIMENSION_NULL_VALUE_OF_INT);
     assertEquals(result.getValue(STRING_COL), "kept");
     assertEquals(result.getValue(JSON_COL), "{\"valid\": \"json\"}");
@@ -474,9 +484,29 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
         eq(ServerMeter.INCOMPLETE_REALTIME_ROWS_CONSUMED), eq(1L));
   }
 
+  /// Replacing a value that this row added to the dictionary would leave that value with no document, where
+  /// dictionary-only plans (DISTINCT, MIN/MAX) and seal-time statistics would still see it. Such a repair is refused.
+  @Test
+  public void testForwardFailureOnFirstSeenDictionaryValueIsTerminal()
+      throws IOException {
+    _mutableSegment.index(goodRow(1, "seed"), METADATA);
+    _mutableSegment._indexWriteInterceptor = (column, indexType, value, docId) -> {
+      if (INT_COL.equals(column) && indexType.equals(StandardIndexes.forward()) && Integer.valueOf(42).equals(value)) {
+        throw new RuntimeException("injected forward failure");
+      }
+    };
+
+    // A terminal row rethrows its first error, here the injected forward failure.
+    expectThrows(RuntimeException.class, () -> _mutableSegment.index(goodRow(42, "order"), METADATA));
+    assertEquals(_mutableSegment.getLastIndexingOutcome(), IndexingOutcome.REJECTED);
+    assertTrue(_mutableSegment.hasUnrecoverableIndexingFailure());
+    assertEquals(_mutableSegment.getNumDocsIndexed(), 1);
+  }
+
   @Test
   public void testForwardFailureDoesNotLeaveOriginalValueInSecondary()
       throws IOException {
+    _mutableSegment.index(goodRow(42, "seed"), METADATA);
     _mutableSegment._indexWriteInterceptor = (column, indexType, value, docId) -> {
       if (INT_COL.equals(column) && indexType.equals(StandardIndexes.forward()) && Integer.valueOf(42).equals(value)) {
         throw new RuntimeException("injected forward failure");
@@ -484,15 +514,271 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
     };
 
     _mutableSegment.index(goodRow(42, "order"), METADATA);
-    Dictionary dictionary = _mutableSegment.getDataSource(INT_COL).getDictionary();
+    assertEquals(_mutableSegment.getNumDocsIndexed(), 2);
+    DataSource dataSource = _mutableSegment.getDataSource(INT_COL);
+    Dictionary dictionary = dataSource.getDictionary();
     int originalDictId = dictionary.indexOf(42);
     int defaultDictId = dictionary.indexOf(FieldSpec.DEFAULT_DIMENSION_NULL_VALUE_OF_INT);
     assertTrue(originalDictId >= 0);
     assertTrue(defaultDictId >= 0);
-    assertFalse(invertedDocIds(_mutableSegment.getDataSource(INT_COL), originalDictId).contains(0));
-    assertTrue(invertedDocIds(_mutableSegment.getDataSource(INT_COL), defaultDictId).contains(0));
-    assertEquals(_mutableSegment.getRecord(0, new GenericRow()).getValue(INT_COL),
+    assertFalse(invertedDocIds(dataSource, originalDictId).contains(1));
+    assertTrue(invertedDocIds(dataSource, defaultDictId).contains(1));
+    assertEquals(_mutableSegment.getRecord(1, new GenericRow()).getValue(INT_COL),
         FieldSpec.DEFAULT_DIMENSION_NULL_VALUE_OF_INT);
+    // Every dictionary value is referenced by some document.
+    for (int dictId = 0; dictId < dictionary.length(); dictId++) {
+      assertFalse(invertedDocIds(dataSource, dictId).isEmpty(), "unreferenced dictionary id: " + dictId);
+    }
+  }
+
+  @DataProvider
+  public Object[][] dictionaryRepairCases() {
+    // {multi-value, failing row value, failure: forward write or partial dictionary insert}
+    return new Object[][]{
+        {false, 42, true}, {true, new Object[]{42, 43}, true}, {true, new Object[]{42, "not-an-int"}, false}
+    };
+  }
+
+  @Test(dataProvider = "dictionaryRepairCases")
+  public void testRepairOfFirstSeenDictionaryValueIsTerminal(boolean multiValue, Object value,
+      boolean failForward)
+      throws Exception {
+    Schema schema = dictionaryRepairSchema(multiValue);
+    MutableSegmentImpl segment = MutableSegmentImplTestUtils.createMutableSegmentImpl(schema, Set.of(), Set.of(),
+        Set.of(INT_COL), false, false, true);
+    try {
+      segment.index(dictionaryRepairRow(multiValue ? new Object[]{1} : 1, 1000L), METADATA);
+      if (failForward) {
+        MutableSegmentImplTestUtils.failNextForwardIndexWrite(segment, INT_COL);
+      }
+      // A terminal row rethrows its first error: the injected forward failure or the dictionary ClassCastException.
+      expectThrows(RuntimeException.class, () -> segment.index(dictionaryRepairRow(value, 2000L), METADATA));
+      assertTrue(segment.hasUnrecoverableIndexingFailure());
+      assertEquals(segment.getNumDocsIndexed(), 1);
+    } finally {
+      segment.destroy();
+    }
+  }
+
+  /// When every value of the failed row is already in the dictionary, the repair is kept, and sealing (with the
+  /// column sorted where it is single-value) produces exactly the dictionary values the documents hold.
+  @Test(dataProvider = "dictionaryRepairCases")
+  public void testRepairOfKnownDictionaryValueSeals(boolean multiValue, Object value, boolean failForward)
+      throws Exception {
+    Schema schema = dictionaryRepairSchema(multiValue);
+    TableConfigBuilder tableConfigBuilder = new TableConfigBuilder(TableType.REALTIME).setTableName(TABLE_NAME)
+        .setTimeColumnName(TIME_COL).setInvertedIndexColumns(List.of(INT_COL));
+    if (!multiValue) {
+      tableConfigBuilder.setSortedColumn(INT_COL);
+    }
+    TableConfig tableConfig = tableConfigBuilder.build();
+    MutableSegmentImpl segment = MutableSegmentImplTestUtils.createMutableSegmentImpl(schema, Set.of(), Set.of(),
+        Set.of(INT_COL), false, false, true);
+    File outputDir = new File(FileUtils.getTempDirectory(), "IndexingFailureDictRepair-" + System.nanoTime());
+    ImmutableSegment sealed = null;
+    try {
+      Object seedValue = multiValue ? new Object[]{42, 43} : 42;
+      segment.index(dictionaryRepairRow(seedValue, 1000L), METADATA);
+      if (failForward) {
+        MutableSegmentImplTestUtils.failNextForwardIndexWrite(segment, INT_COL);
+      }
+      segment.index(dictionaryRepairRow(value, 2000L), METADATA);
+      assertFalse(segment.hasUnrecoverableIndexingFailure());
+      assertEquals(segment.getNumDocsIndexed(), 2);
+      Object defaultValue = multiValue ? new Object[]{Integer.MIN_VALUE} : Integer.MIN_VALUE;
+      assertEquals(segment.getRecord(1, new GenericRow()).getValue(INT_COL), defaultValue);
+
+      sealed = sealAndLoad(segment, schema, tableConfig, outputDir);
+      assertEquals(sealed.getSegmentMetadata().getTotalDocs(), 2);
+      Dictionary dictionary = sealed.getDataSource(INT_COL).getDictionary();
+      Set<Integer> dictionaryValues = new HashSet<>();
+      for (int dictId = 0; dictId < dictionary.length(); dictId++) {
+        dictionaryValues.add(dictionary.getIntValue(dictId));
+      }
+      assertEquals(dictionaryValues, multiValue ? Set.of(Integer.MIN_VALUE, 42, 43) : Set.of(Integer.MIN_VALUE, 42));
+      Set<Object> sealedValues = new HashSet<>();
+      for (int docId = 0; docId < 2; docId++) {
+        Object sealedValue = sealed.getRecord(docId, new GenericRow()).getValue(INT_COL);
+        sealedValues.add(multiValue ? List.of((Object[]) sealedValue) : sealedValue);
+      }
+      assertEquals(sealedValues, multiValue ? Set.of(List.of(42, 43), List.of(Integer.MIN_VALUE))
+          : Set.of(42, Integer.MIN_VALUE));
+      if (!multiValue) {
+        assertTrue(sealed.getSegmentMetadata().getColumnMetadataFor(INT_COL).isSorted());
+        assertEquals(sealed.getRecord(0, new GenericRow()).getValue(INT_COL), Integer.MIN_VALUE);
+      }
+    } finally {
+      if (sealed != null) {
+        sealed.destroy();
+      }
+      segment.destroy();
+      FileUtils.deleteQuietly(outputDir);
+    }
+  }
+
+  private static Schema jsonSealSchema() {
+    return new Schema.SchemaBuilder().setSchemaName(TABLE_NAME)
+        .addSingleValueDimension(INT_COL, DataType.INT)
+        .addSingleValueDimension(STRING_COL, DataType.STRING)
+        .addSingleValueDimension(JSON_COL, DataType.JSON)
+        .addDateTime(TIME_COL, DataType.LONG, "1:MILLISECONDS:EPOCH", "1:MILLISECONDS")
+        .build();
+  }
+
+  private static GenericRow mvRow(Object[] values, long ts) {
+    GenericRow row = new GenericRow();
+    row.putValue(MV_COL, values);
+    row.putValue(TIME_COL, ts);
+    return row;
+  }
+
+  private static Schema dictionaryRepairSchema(boolean multiValue) {
+    Schema.SchemaBuilder builder = new Schema.SchemaBuilder().setSchemaName(TABLE_NAME)
+        .addDateTime(TIME_COL, DataType.LONG, "1:MILLISECONDS:EPOCH", "1:MILLISECONDS");
+    return (multiValue ? builder.addMultiValueDimension(INT_COL, DataType.INT)
+        : builder.addSingleValueDimension(INT_COL, DataType.INT)).build();
+  }
+
+  private static GenericRow dictionaryRepairRow(Object value, long ts) {
+    GenericRow row = new GenericRow();
+    row.putValue(INT_COL, value);
+    row.putValue(TIME_COL, ts);
+    return row;
+  }
+
+  /// The sealed JSON index re-parses each stored value and skips a bad one only with continueOnError (or
+  /// skipInvalidJson). Without either, a row whose JSON the mutable index rejected cannot be sealed, so the segment
+  /// goes terminal before publishing it and the rows before it still seal.
+  @Test(dataProvider = "booleanValues")
+  public void testJsonSecondaryFailureSealability(boolean continueOnError)
+      throws Exception {
+    Schema schema = jsonSealSchema();
+    IngestionConfig ingestionConfig = new IngestionConfig();
+    ingestionConfig.setContinueOnError(continueOnError);
+    TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME).setTableName(TABLE_NAME)
+        .setTimeColumnName(TIME_COL).setInvertedIndexColumns(List.of(INT_COL, STRING_COL))
+        .setJsonIndexConfigs(Map.of(JSON_COL, new JsonIndexConfig())).setIngestionConfig(ingestionConfig).build();
+    MutableSegmentImpl segment = MutableSegmentImplTestUtils.createMutableSegmentImpl(schema, Set.of(), Set.of(),
+        Set.of(INT_COL, STRING_COL), Map.of(JSON_COL, new JsonIndexConfig()), mock(ServerMetrics.class),
+        continueOnError);
+    File outputDir = new File(FileUtils.getTempDirectory(), "IndexingFailureJsonSeal-" + System.nanoTime());
+    ImmutableSegment sealed = null;
+    try {
+      segment.index(goodRowWithTime(1, "good", 1000L), METADATA);
+      if (continueOnError) {
+        segment.index(badJsonRowWithTime(2000L), METADATA);
+        assertEquals(segment.getLastIndexingOutcome(), IndexingOutcome.PUBLISHED);
+        assertFalse(segment.hasUnrecoverableIndexingFailure());
+      } else {
+        expectThrows(Exception.class, () -> segment.index(badJsonRowWithTime(2000L), METADATA));
+        assertEquals(segment.getLastIndexingOutcome(), IndexingOutcome.REJECTED);
+        assertTrue(segment.hasUnrecoverableIndexingFailure());
+      }
+      int numDocs = continueOnError ? 2 : 1;
+      assertEquals(segment.getNumDocsIndexed(), numDocs);
+
+      sealed = sealAndLoad(segment, schema, tableConfig, outputDir);
+      assertEquals(sealed.getSegmentMetadata().getTotalDocs(), numDocs);
+      try (QueryThreadContext ignore = QueryThreadContext.openForSseTest()) {
+        ImmutableRoaringBitmap matching =
+            sealed.getDataSource(JSON_COL).getJsonIndex().getMatchingDocIds("valid = 'json'");
+        assertEquals(matching.getCardinality(), 1);
+        assertTrue(matching.contains(0));
+      }
+      if (continueOnError) {
+        assertEquals(sealed.getRecord(1, new GenericRow()).getValue(STRING_COL), "bad-json-row");
+      }
+    } finally {
+      if (sealed != null) {
+        sealed.destroy();
+      }
+      segment.destroy();
+      FileUtils.deleteQuietly(outputDir);
+    }
+  }
+
+  /// A missed inverted-index posting is safe to publish because the sealed inverted index is rebuilt from the forward
+  /// values, but seal-time sorting must then not read the mutable postings.
+  @Test
+  public void testSortedColumnWithMissingInvertedPostingSeals()
+      throws Exception {
+    Schema schema = jsonSealSchema();
+    TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME).setTableName(TABLE_NAME)
+        .setTimeColumnName(TIME_COL).setSortedColumn(INT_COL).setInvertedIndexColumns(List.of(INT_COL))
+        .setJsonIndexConfigs(Map.of(JSON_COL, new JsonIndexConfig())).build();
+    MutableSegmentImpl segment = MutableSegmentImplTestUtils.createMutableSegmentImpl(schema, Set.of(), Set.of(),
+        Set.of(INT_COL), Map.of(JSON_COL, new JsonIndexConfig()), mock(ServerMetrics.class), true);
+    File outputDir = new File(FileUtils.getTempDirectory(), "IndexingFailureSortedSeal-" + System.nanoTime());
+    ImmutableSegment sealed = null;
+    try {
+      segment.index(goodRowWithTime(3, "c", 1000L), METADATA);
+      MutableSegmentImplTestUtils.failNextIndexWrite(segment, INT_COL, StandardIndexes.inverted());
+      segment.index(goodRowWithTime(1, "a", 2000L), METADATA);
+      segment.index(goodRowWithTime(2, "b", 3000L), METADATA);
+      assertFalse(segment.hasUnrecoverableIndexingFailure());
+      assertEquals(segment.getNumDocsIndexed(), 3);
+      assertFalse(invertedDocIds(segment.getDataSource(INT_COL), 1).contains(1), "the posting was not written");
+
+      sealed = sealAndLoad(segment, schema, tableConfig, outputDir);
+      assertEquals(sealed.getSegmentMetadata().getTotalDocs(), 3);
+      assertTrue(sealed.getSegmentMetadata().getColumnMetadataFor(INT_COL).isSorted());
+      for (int docId = 0; docId < 3; docId++) {
+        GenericRow row = sealed.getRecord(docId, new GenericRow());
+        assertEquals(row.getValue(INT_COL), docId + 1);
+        assertEquals(row.getValue(STRING_COL), String.valueOf((char) ('a' + docId)));
+      }
+    } finally {
+      if (sealed != null) {
+        sealed.destroy();
+      }
+      segment.destroy();
+      FileUtils.deleteQuietly(outputDir);
+    }
+  }
+
+  /// The MV row length sizes v2/v3 raw chunks at seal, so it must come from the values the forward index holds, not
+  /// from the incoming row that a fallback replaced.
+  @Test
+  public void testMultiValueRowLengthUsesWrittenValues()
+      throws Exception {
+    Schema schema = new Schema.SchemaBuilder().setSchemaName(TABLE_NAME)
+        .addMultiValueDimension(MV_COL, DataType.STRING)
+        .addDateTime(TIME_COL, DataType.LONG, "1:MILLISECONDS:EPOCH", "1:MILLISECONDS")
+        .build();
+    FieldConfig rawV3 = new FieldConfig.Builder(MV_COL).withEncodingType(FieldConfig.EncodingType.RAW)
+        .withProperties(Map.of(FieldConfig.RAW_INDEX_WRITER_VERSION, "3")).build();
+    TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME).setTableName(TABLE_NAME)
+        .setTimeColumnName(TIME_COL).setNoDictionaryColumns(List.of(MV_COL)).setFieldConfigList(List.of(rawV3))
+        .build();
+    // A consuming segment always dictionary-encodes MV STRING columns; the sealed copy is raw.
+    MutableSegmentImpl segment = MutableSegmentImplTestUtils.createMutableSegmentImpl(schema, Set.of(), Set.of(),
+        Set.of(), false, false, true);
+    File outputDir = new File(FileUtils.getTempDirectory(), "IndexingFailureMvRowLength-" + System.nanoTime());
+    ImmutableSegment sealed = null;
+    try {
+      segment.index(mvRow(new Object[]{"x"}, 1000L), METADATA);
+      MutableSegmentImplTestUtils.failNextForwardIndexWrite(segment, MV_COL);
+      segment.index(mvRow(new Object[]{"x"}, 2000L), METADATA);
+      assertFalse(segment.hasUnrecoverableIndexingFailure());
+      assertEquals(segment.getNumDocsIndexed(), 2);
+      Object[] defaultRow = new Object[]{FieldSpec.DEFAULT_DIMENSION_NULL_VALUE_OF_STRING};
+      assertEquals(segment.getRecord(1, new GenericRow()).getValue(MV_COL), defaultRow);
+      // The written default "null" (4 bytes) is the longest row; the replaced ["x"] is 1 byte.
+      assertEquals(segment.getDataSource(MV_COL).getDataSourceMetadata().getMaxRowLengthInBytes(), 4);
+
+      sealed = sealAndLoad(segment, schema, tableConfig, outputDir);
+      ColumnMetadata columnMetadata = sealed.getSegmentMetadata().getColumnMetadataFor(MV_COL);
+      assertFalse(columnMetadata.hasDictionary());
+      assertEquals(columnMetadata.getMaxRowLengthInBytes(), 4);
+      assertEquals(sealed.getRecord(0, new GenericRow()).getValue(MV_COL), new Object[]{"x"});
+      assertEquals(sealed.getRecord(1, new GenericRow()).getValue(MV_COL), defaultRow);
+    } finally {
+      if (sealed != null) {
+        sealed.destroy();
+      }
+      segment.destroy();
+      FileUtils.deleteQuietly(outputDir);
+    }
   }
 
   @Test
@@ -519,9 +805,9 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
         .addMultiValueDimension(MV_COL, FieldSpec.DataType.STRING)
         .build();
     ServerMetrics serverMetrics = mock(ServerMetrics.class);
-    MutableSegmentImpl segment = MutableSegmentImplTestUtils.createMutableSegmentImpl(schema, Set.of(), Set.of(),
-        Set.of(INT_COL, STRING_COL, MV_COL), Map.of(), Map.of(), false, null, true, null, null, null, serverMetrics,
-        true);
+    // INT_COL is raw: a repaired first-seen dictionary value would make the segment terminal instead.
+    MutableSegmentImpl segment = MutableSegmentImplTestUtils.createMutableSegmentImpl(schema, Set.of(INT_COL), Set.of(),
+        Set.of(STRING_COL, MV_COL), Map.of(), Map.of(), false, null, true, null, null, null, serverMetrics, true);
     try {
       segment._indexWriteInterceptor = (column, indexType, value, docId) -> {
         if (INT_COL.equals(column) && indexType.equals(StandardIndexes.forward())
@@ -560,9 +846,10 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
     VectorIndexConfig vectorIndexConfig =
         new VectorIndexConfig(false, "HNSW", 4, 1, VectorIndexConfig.VectorDistanceFunction.COSINE,
             Map.of("vectorIndexType", "HNSW", "vectorDimension", "4", "commitDocs", "1"));
-    MutableSegmentImpl segment = MutableSegmentImplTestUtils.createMutableSegmentImpl(schema, Set.of("embedding"),
-        Set.of(), Set.of(STRING_COL), Map.of(), Map.of("embedding", vectorIndexConfig), false, null, true, null, null,
-        null, mock(ServerMetrics.class), true);
+    // STRING_COL is raw: a repaired first-seen dictionary value would make the segment terminal instead.
+    MutableSegmentImpl segment = MutableSegmentImplTestUtils.createMutableSegmentImpl(schema,
+        Set.of("embedding", STRING_COL), Set.of(), Set.of(), Map.of(), Map.of("embedding", vectorIndexConfig), false,
+        null, true, null, null, null, mock(ServerMetrics.class), true);
     try {
       segment._indexWriteInterceptor = (column, indexType, value, docId) -> {
         if (STRING_COL.equals(column) && indexType.equals(StandardIndexes.forward()) && "bad".equals(value)) {
@@ -583,6 +870,37 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
     }
   }
 
+  /// The sealed vector index has no way to skip a document, so even with continueOnError a vector index failure
+  /// leaves the row unpublished and makes the segment terminal.
+  @Test
+  public void testVectorIndexFailureIsTerminal()
+      throws Exception {
+    RealtimeLuceneTextIndexSearcherPool.init(1);
+    Schema schema = new Schema.SchemaBuilder().setSchemaName(TABLE_NAME)
+        .addSingleValueDimension(STRING_COL, FieldSpec.DataType.STRING)
+        .addMultiValueDimension("embedding", FieldSpec.DataType.FLOAT)
+        .build();
+    VectorIndexConfig vectorIndexConfig =
+        new VectorIndexConfig(false, "HNSW", 4, 1, VectorIndexConfig.VectorDistanceFunction.COSINE,
+            Map.of("vectorIndexType", "HNSW", "vectorDimension", "4", "commitDocs", "1"));
+    MutableSegmentImpl segment = MutableSegmentImplTestUtils.createMutableSegmentImpl(schema,
+        Set.of("embedding", STRING_COL), Set.of(), Set.of(), Map.of(), Map.of("embedding", vectorIndexConfig), false,
+        null, true, null, null, null, mock(ServerMetrics.class), true);
+    try {
+      GenericRow row = new GenericRow();
+      row.putValue(STRING_COL, "a");
+      row.putValue("embedding", new Object[]{0.1f, 0.2f, 0.3f, 0.4f});
+      segment.index(row, METADATA);
+      MutableSegmentImplTestUtils.failNextIndexWrite(segment, "embedding", StandardIndexes.vector());
+      expectThrows(RuntimeException.class, () -> segment.index(row, METADATA));
+      assertEquals(segment.getLastIndexingOutcome(), MutableSegmentImpl.IndexingOutcome.REJECTED);
+      assertTrue(segment.hasUnrecoverableIndexingFailure());
+      assertEquals(segment.getNumDocsIndexed(), 1);
+    } finally {
+      segment.destroy();
+    }
+  }
+
   @Test
   public void testMultiColumnTextCardinalityMatchesForward()
       throws Exception {
@@ -593,8 +911,10 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
         .addSingleValueDimension(STRING_COL, FieldSpec.DataType.STRING)
         .addSingleValueDimension("body", FieldSpec.DataType.STRING)
         .build();
-    MutableSegmentImpl segment = MutableSegmentImplTestUtils.createMutableSegmentImplWithTextIndex(schema, Set.of(),
-        Set.of(INT_COL), new MultiColumnTextIndexConfig(List.of(STRING_COL, "body")), mock(ServerMetrics.class), true);
+    // INT_COL is raw: a repaired first-seen dictionary value would make the segment terminal instead.
+    MutableSegmentImpl segment = MutableSegmentImplTestUtils.createMutableSegmentImplWithTextIndex(schema,
+        Set.of(INT_COL), Set.of(), new MultiColumnTextIndexConfig(List.of(STRING_COL, "body")),
+        mock(ServerMetrics.class), true);
     try {
       segment._indexWriteInterceptor = (column, indexType, value, docId) -> {
         if (INT_COL.equals(column) && indexType.equals(StandardIndexes.forward()) && Integer.valueOf(3).equals(value)) {
@@ -758,7 +1078,9 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
         MutableSegmentImplTestUtils.createMutableSegmentImpl(schema, true, TIME_COL, upsertMetadataManager, null);
     try {
       segment.index(upsertRow("pk-1", "first", 20L), METADATA);
+      assertEquals(segment.getLastIndexingOutcome(), IndexingOutcome.PUBLISHED);
       segment.index(upsertRow("pk-1", "ooo", 10L), METADATA);
+      assertEquals(segment.getLastIndexingOutcome(), IndexingOutcome.SKIPPED, "a dropped out-of-order row is a skip");
       assertEquals(segment.getNumDocsIndexed(), 1);
       assertTrue(segment.getValidDocIds().getMutableRoaringBitmap().contains(0));
       verify(serverMetrics, atLeastOnce()).addMeteredTableValue(eq(TABLE_NAME + "_REALTIME"),
@@ -837,6 +1159,86 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
     }
   }
 
+  /// The consistent-deletes manager counts the segments that hold each key, so TTL cleanup keeps a tombstone while an
+  /// older row for its key still exists. The order precheck runs without the key's lock: if a newer tombstone loads
+  /// right after it, the row is still written and reaches addRecord() out of order, and its segment must be counted.
+  @Test
+  public void testRacingTombstoneKeepsConsistentDeletesSegmentCount()
+      throws Exception {
+    String deleteColumn = "deleted";
+    Schema schema = upsertSchema();
+    schema.addField(new DimensionFieldSpec(deleteColumn, DataType.BOOLEAN, true));
+    TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME).setTableName(TABLE_NAME)
+        .setTimeColumnName(TIME_COL)
+        .build();
+    UpsertContext upsertContext = new UpsertContext.Builder().setTableConfig(tableConfig)
+        .setSchema(schema)
+        .setTableDataManager(mock(TableDataManager.class))
+        .setPrimaryKeyColumns(List.of(PK_COL))
+        .setComparisonColumns(List.of(TIME_COL))
+        .setDeleteRecordColumn(deleteColumn)
+        .setDeletedKeysTTL(20)
+        .setEnableDeletedKeysCompactionConsistency(true)
+        .setDropOutOfOrderRecord(true)
+        .build();
+    AtomicReference<GenericRow> tombstoneOnNextPeek = new AtomicReference<>();
+    AtomicReference<MutableSegmentImpl> tombstoneSegmentRef = new AtomicReference<>();
+    ConcurrentMapPartitionUpsertMetadataManagerForConsistentDeletes upsertMetadataManager =
+        new ConcurrentMapPartitionUpsertMetadataManagerForConsistentDeletes(TABLE_NAME + "_REALTIME", 0,
+            upsertContext) {
+          @Override
+          public boolean supportsOutOfOrderRecordCheck() {
+            // The built-in class opts in only for its exact type; keep the same precheck order here.
+            return true;
+          }
+
+          @Override
+          public boolean isOutOfOrderRecord(RecordInfo recordInfo) {
+            boolean outOfOrder = super.isOutOfOrderRecord(recordInfo);
+            // Stands in for a newer tombstone loading in another segment right after the unlocked peek.
+            GenericRow tombstone = tombstoneOnNextPeek.getAndSet(null);
+            if (tombstone != null) {
+              try {
+                tombstoneSegmentRef.get().index(tombstone, METADATA);
+              } catch (IOException e) {
+                throw new UncheckedIOException(e);
+              }
+            }
+            return outOfOrder;
+          }
+        };
+    MutableSegmentImpl tombstoneSegment =
+        MutableSegmentImplTestUtils.createMutableSegmentImpl(schema, true, TIME_COL, upsertMetadataManager, null);
+    tombstoneSegmentRef.set(tombstoneSegment);
+    MutableSegmentImpl segment =
+        MutableSegmentImplTestUtils.createMutableSegmentImpl(schema, true, TIME_COL, upsertMetadataManager, null);
+    try {
+      GenericRow tombstone = upsertRow("A", "tombstone", 10L);
+      tombstone.putValue(deleteColumn, 1);
+      tombstoneOnNextPeek.set(tombstone);
+      GenericRow older = upsertRow("A", "a5", 5L);
+      older.putValue(deleteColumn, 0);
+      segment.index(older, METADATA);
+      assertEquals(segment.getLastIndexingOutcome(), IndexingOutcome.PUBLISHED);
+      assertEquals(segment.getNumDocsIndexed(), 1);
+      assertTrue(segment.getValidDocIds().getMutableRoaringBitmap().isEmpty());
+      assertTrue(tombstoneSegment.getValidDocIds().getMutableRoaringBitmap().contains(0));
+
+      // Move the largest seen comparison value past the tombstone's TTL.
+      GenericRow later = upsertRow("B", "b100", 100L);
+      later.putValue(deleteColumn, 0);
+      segment.index(later, METADATA);
+      upsertMetadataManager.removeExpiredPrimaryKeys();
+      assertTrue(tombstoneSegment.getValidDocIds().getMutableRoaringBitmap().contains(0),
+          "the tombstone must outlive the older row for its key");
+    } finally {
+      segment.destroy();
+      tombstoneSegment.destroy();
+      upsertMetadataManager.stop();
+      upsertMetadataManager.close();
+    }
+  }
+
   @Test
   public void testPartialUpsertPublishesRepairedRowBeforeMetadata()
       throws Exception {
@@ -852,9 +1254,10 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
         TableUpsertMetadataManagerFactory.create(new PinotConfiguration(), tableConfig, schema,
             mock(TableDataManager.class), null);
     PartitionUpsertMetadataManager upsertMetadataManager = tableUpsertMetadataManager.getOrCreatePartitionManager(0);
+    // STRING_COL is raw: a repaired first-seen dictionary value would make the segment terminal instead.
     MutableSegmentImpl segment =
-        MutableSegmentImplTestUtils.createMutableSegmentImpl(schema, Set.of(), Set.of(), Set.of(), Map.of(), Map.of(),
-            false, null, true, TIME_COL, upsertMetadataManager, null, mock(ServerMetrics.class), true);
+        MutableSegmentImplTestUtils.createMutableSegmentImpl(schema, Set.of(STRING_COL), Set.of(), Set.of(), Map.of(),
+            Map.of(), false, null, true, TIME_COL, upsertMetadataManager, null, mock(ServerMetrics.class), true);
     try {
       segment._indexWriteInterceptor = (column, indexType, value, docId) -> {
         if (STRING_COL.equals(column) && indexType.equals(StandardIndexes.forward()) && "sf".equals(value)) {
@@ -925,12 +1328,7 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
     ServerMetrics.register(mock(ServerMetrics.class));
     File tmpDir = new File(FileUtils.getTempDirectory(), "IndexingFailureSealTest-" + System.nanoTime());
     FileUtils.forceMkdir(tmpDir);
-    Schema schema = new Schema.SchemaBuilder().setSchemaName(TABLE_NAME)
-        .addSingleValueDimension(INT_COL, FieldSpec.DataType.INT)
-        .addSingleValueDimension(STRING_COL, FieldSpec.DataType.STRING)
-        .addSingleValueDimension(JSON_COL, FieldSpec.DataType.JSON)
-        .addDateTime(TIME_COL, FieldSpec.DataType.LONG, "1:MILLISECONDS:EPOCH", "1:MILLISECONDS")
-        .build();
+    Schema schema = jsonSealSchema();
     TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME).setTableName(TABLE_NAME)
         .setTimeColumnName(TIME_COL)
         .setInvertedIndexColumns(List.of(INT_COL, STRING_COL))
@@ -940,7 +1338,8 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
         Set.of(INT_COL, STRING_COL), Map.of(JSON_COL, new JsonIndexConfig()), mock(ServerMetrics.class), true);
     ImmutableSegment immutableSegment = null;
     try {
-      segment.index(goodRowWithTime(1, "ok", 1000L), METADATA);
+      // The first row puts 7 in the dictionary, so the repaired row leaves no unreferenced dictionary value.
+      segment.index(goodRowWithTime(7, "ok", 1000L), METADATA);
       segment._indexWriteInterceptor = (column, indexType, value, docId) -> {
         if (INT_COL.equals(column) && indexType.equals(StandardIndexes.forward()) && Integer.valueOf(7).equals(value)) {
           throw new RuntimeException("injected forward failure before seal");
@@ -951,18 +1350,7 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
       segment.index(goodRowWithTime(3, "later", 3000L), METADATA);
       assertEquals(segment.getNumDocsIndexed(), 3);
 
-      File outputDir = new File(tmpDir, "output");
-      SegmentZKPropsConfig zkProps = new SegmentZKPropsConfig();
-      zkProps.setStartOffset("1");
-      zkProps.setEndOffset("3");
-      String segmentName = "testTable__0__0__155555";
-      RealtimeSegmentConverter converter =
-          new RealtimeSegmentConverter(segment, zkProps, outputDir.getAbsolutePath(), schema,
-              tableConfig.getTableName(), tableConfig, segmentName, true);
-      converter.build(SegmentVersion.v3);
-
-      File indexDir = new File(outputDir, segmentName);
-      immutableSegment = ImmutableSegmentLoader.load(indexDir, ReadMode.mmap);
+      immutableSegment = sealAndLoad(segment, schema, tableConfig, new File(tmpDir, "output"));
       assertEquals(immutableSegment.getSegmentMetadata().getTotalDocs(), 3);
       for (int docId = 0; docId < 3; docId++) {
         GenericRow sealed = immutableSegment.getRecord(docId, new GenericRow());
@@ -1037,18 +1425,20 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
     UpsertConfig upsertConfig = new UpsertConfig(UpsertConfig.Mode.FULL);
     upsertConfig.setDeleteRecordColumn(deleteColumn);
     TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME).setTableName(TABLE_NAME)
-        .setTimeColumnName(TIME_COL).setUpsertConfig(upsertConfig).setNullHandlingEnabled(true).build();
+        .setTimeColumnName(TIME_COL).setUpsertConfig(upsertConfig).setNullHandlingEnabled(true)
+        .setNoDictionaryColumns(List.of(STRING_COL)).build();
     UpsertContext context = new UpsertContext.Builder().setTableConfig(tableConfig).setSchema(schema)
         .setTableDataManager(mock(TableDataManager.class)).setPrimaryKeyColumns(List.of(PK_COL))
         .setComparisonColumns(List.of(TIME_COL)).setDeleteRecordColumn(deleteColumn).build();
-    String segmentName = "testTable__0__0__155555";
     File outputDir = new File(FileUtils.getTempDirectory(), "IndexingFailureUpsertSealTest-" + System.nanoTime());
     PartitionUpsertMetadataManager liveManager =
         new ConcurrentMapPartitionUpsertMetadataManager(tableConfig.getTableName(), 0, context);
     PartitionUpsertMetadataManager rebuiltManager =
         new ConcurrentMapPartitionUpsertMetadataManager(tableConfig.getTableName(), 0, context);
-    MutableSegmentImpl segment = MutableSegmentImplTestUtils.createMutableSegmentImpl(schema, Set.of(), Set.of(),
-        Set.of(), Map.of(), Map.of(), false, null, true, TIME_COL, liveManager, null, mock(ServerMetrics.class), true);
+    // STRING_COL is raw: a repaired first-seen dictionary value would make the segment terminal instead.
+    MutableSegmentImpl segment = MutableSegmentImplTestUtils.createMutableSegmentImpl(schema, Set.of(STRING_COL),
+        Set.of(), Set.of(), Map.of(), Map.of(), false, null, true, TIME_COL, liveManager, null,
+        mock(ServerMetrics.class), true);
     ImmutableSegment sealed = null;
     try {
       GenericRow first = upsertRow("A", "original value", 1000L);
@@ -1064,12 +1454,7 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
       assertEquals(segment.getValidDocIds().getMutableRoaringBitmap().toArray(), new int[]{1, 2});
       assertEquals(segment.getQueryableDocIds().getMutableRoaringBitmap().toArray(), new int[]{1});
 
-      SegmentZKPropsConfig zkProps = new SegmentZKPropsConfig();
-      zkProps.setStartOffset("1");
-      zkProps.setEndOffset("4");
-      new RealtimeSegmentConverter(segment, zkProps, outputDir.getAbsolutePath(), schema,
-          tableConfig.getTableName(), tableConfig, segmentName, true).build(SegmentVersion.v3);
-      sealed = ImmutableSegmentLoader.load(new File(outputDir, segmentName), ReadMode.mmap);
+      sealed = sealAndLoad(segment, schema, tableConfig, outputDir);
       rebuiltManager.addSegment(sealed);
       assertEquals(sealed.getValidDocIds().getMutableRoaringBitmap().toArray(), new int[]{1, 2});
       assertEquals(sealed.getQueryableDocIds().getMutableRoaringBitmap().toArray(), new int[]{1});
@@ -1098,7 +1483,9 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
         MutableSegmentImplTestUtils.createMutableSegmentImpl(upsertSchema(), true, TIME_COL, null, manager);
     try {
       segment.index(upsertRow("A", "first", 10L), METADATA);
+      assertEquals(segment.getLastIndexingOutcome(), IndexingOutcome.PUBLISHED);
       segment.index(upsertRow("A", "duplicate", 20L), METADATA);
+      assertEquals(segment.getLastIndexingOutcome(), IndexingOutcome.SKIPPED, "a duplicate is a deliberate skip");
       assertEquals(segment.getNumDocsIndexed(), 1, "legacy duplicate result must be honored before publication");
       assertEquals(segment.getRecord(0, new GenericRow()).getValue(STRING_COL), "first");
       assertEquals(manager.getNumPrimaryKeys(), 1);
@@ -1137,7 +1524,7 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
         assertSame(thrown, failure);
       }
       assertEquals(segment.getNumDocsIndexed(), 0);
-      assertFalse(segment.wasLastIndexingOperationPublished());
+      assertEquals(segment.getLastIndexingOutcome(), IndexingOutcome.REJECTED);
       assertTrue(segment.hasUnrecoverableIndexingFailure());
     } finally {
       segment.destroy();
@@ -1160,7 +1547,7 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
     try {
       assertSame(expectThrows(RuntimeException.class, () -> segment.index(upsertRow("A", "a", 10L), METADATA)),
           failure);
-      assertFalse(segment.wasLastIndexingOperationPublished());
+      assertEquals(segment.getLastIndexingOutcome(), IndexingOutcome.REJECTED);
       assertTrue(segment.hasUnrecoverableIndexingFailure());
     } finally {
       segment.destroy();
@@ -1200,7 +1587,7 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
       expectThrows(IllegalStateException.class, () -> segment.index(upsertRow("B", "b20", 20L), METADATA));
       verify(manager, times(3)).addRecord(any(), any());
       assertEquals(segment.getNumDocsIndexed(), expectedDocs);
-      assertFalse(segment.wasLastIndexingOperationPublished());
+      assertEquals(segment.getLastIndexingOutcome(), IndexingOutcome.REJECTED);
       assertTrue(segment.hasUnrecoverableIndexingFailure());
       expectThrows(IllegalStateException.class, () -> segment.index(upsertRow("C", "c30", 30L), METADATA));
       verify(manager, times(3)).addRecord(any(), any());
@@ -1262,7 +1649,7 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
       bad.putValue("deleted", 1);
       Exception failure = expectThrows(Exception.class, () -> segment.index(bad, METADATA));
       assertEquals(failure.getMessage(), "metadata field forward failure");
-      assertFalse(segment.wasLastIndexingOperationPublished());
+      assertEquals(segment.getLastIndexingOutcome(), IndexingOutcome.REJECTED);
       assertEquals(segment.getNumDocsIndexed(), 0);
       assertTrue(segment.getValidDocIds().getMutableRoaringBitmap().isEmpty());
       assertFalse(segment.canAddMore(), "metadata fields cannot be repaired under an original metadata claim");
@@ -1405,15 +1792,18 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
     MutableSegmentImpl segment = MutableSegmentImplTestUtils.createMutableSegmentImpl(schema, Set.of(), Set.of(),
         Set.of(), false, false, true);
     try {
+      GenericRow row = new GenericRow();
+      row.putValue(INT_COL, multiValue ? new Object[]{42, 43} : 42);
+      // Seed the values first: repairing values this row added to the dictionary would make the segment terminal.
+      segment.index(row, METADATA);
       AtomicBoolean failOnce = new AtomicBoolean(true);
       segment._indexWriteInterceptor = (column, indexType, value, docId) -> {
         if (indexType.equals(StandardIndexes.forward()) && failOnce.getAndSet(false)) {
           throw new RuntimeException("forward failure before fallback dictionary insertion");
         }
       };
-      GenericRow row = new GenericRow();
-      row.putValue(INT_COL, multiValue ? new Object[]{42, 43} : 42);
       segment.index(row, METADATA);
+      assertEquals(segment.getNumDocsIndexed(), 2);
       assertEquals(segment.getDataSource(INT_COL).getDataSourceMetadata().getMinValue(), Math.min(42, defaultValue));
       assertEquals(segment.getDataSource(INT_COL).getDataSourceMetadata().getMaxValue(),
           Math.max(multiValue ? 43 : 42, defaultValue));
@@ -1557,6 +1947,19 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
     row.putValue(STRING_COL, city);
     row.putValue(TIME_COL, ts);
     return row;
+  }
+
+  /// Seals the consuming segment with the production converter, then loads the result.
+  private static ImmutableSegment sealAndLoad(MutableSegmentImpl segment, Schema schema, TableConfig tableConfig,
+      File outputDir)
+      throws Exception {
+    SegmentZKPropsConfig zkProps = new SegmentZKPropsConfig();
+    zkProps.setStartOffset("1");
+    zkProps.setEndOffset(Integer.toString(segment.getNumDocsIndexed() + 1));
+    String segmentName = "testTable__0__0__155555";
+    new RealtimeSegmentConverter(segment, zkProps, outputDir.getAbsolutePath(), schema, tableConfig.getTableName(),
+        tableConfig, segmentName, true).build(SegmentVersion.v3);
+    return ImmutableSegmentLoader.load(new File(outputDir, segmentName), ReadMode.mmap);
   }
 
   /// Mutable inverted indexes return a generic doc-id container; realtime tests need the roaring bitmap.

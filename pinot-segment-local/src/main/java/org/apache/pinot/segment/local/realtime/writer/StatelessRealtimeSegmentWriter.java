@@ -38,6 +38,7 @@ import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.utils.LLCSegmentName;
 import org.apache.pinot.common.utils.TarCompressionUtils;
 import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl;
+import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl.IndexingOutcome;
 import org.apache.pinot.segment.local.io.writer.impl.MmapMemoryManager;
 import org.apache.pinot.segment.local.realtime.DecodeRetryTracker;
 import org.apache.pinot.segment.local.realtime.converter.RealtimeSegmentConverter;
@@ -544,14 +545,16 @@ public class StatelessRealtimeSegmentWriter implements Closeable {
   }
 
   /// Continues after a published repair; rethrows unpublished or terminal failures. Same contract as
-  /// [org.apache.pinot.core.data.manager.realtime.RealtimeSegmentDataManager]'s per-row catch.
+  /// [org.apache.pinot.core.data.manager.realtime.RealtimeSegmentDataManager]'s per-row catch. A row rejected without
+  /// an exception (a metric rollup rolled back with `continueOnError=true`) is skipped; this writer keeps no
+  /// consumed-row counters.
   static void indexTransformedRow(MutableSegmentImpl segment, GenericRow row,
       @Nullable StreamMessageMetadata metadata)
       throws Exception {
     try {
       segment.index(row, metadata);
     } catch (Exception e) {
-      if (segment.wasLastIndexingOperationPublished() && !segment.hasUnrecoverableIndexingFailure()) {
+      if (segment.getLastIndexingOutcome() == IndexingOutcome.PUBLISHED && !segment.hasUnrecoverableIndexingFailure()) {
         return;
       }
       throw e;

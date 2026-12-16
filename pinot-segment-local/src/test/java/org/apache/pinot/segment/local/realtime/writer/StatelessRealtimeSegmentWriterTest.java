@@ -46,12 +46,15 @@ import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.metrics.ServerMetrics;
 import org.apache.pinot.common.utils.LLCSegmentName;
 import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl;
+import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl.IndexingOutcome;
 import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImplTestUtils;
 import org.apache.pinot.segment.local.io.writer.impl.DirectMemoryManager;
 import org.apache.pinot.segment.local.realtime.impl.RealtimeSegmentConfig;
 import org.apache.pinot.segment.local.realtime.impl.RealtimeSegmentStatsHistory;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
+import org.apache.pinot.segment.spi.index.IndexType;
 import org.apache.pinot.segment.spi.index.StandardIndexes;
+import org.apache.pinot.spi.config.table.IndexConfig;
 import org.apache.pinot.spi.config.table.JsonIndexConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
@@ -131,26 +134,22 @@ public class StatelessRealtimeSegmentWriterTest {
     }
   }
 
-  // A published-then-rethrown index() must not abort stateless consumption (issue #16316).
+  // A published-then-rethrown index() must not abort stateless consumption (issue #16316). An inverted-index miss is
+  // always sealable (the sealed index is rebuilt from forward values), so strict mode publishes the row and rethrows.
   @Test
   public void testCapacityFillingRepairDoesNotAbort()
       throws Exception {
     Schema schema = new Schema.SchemaBuilder().setSchemaName(RAW_TABLE_NAME)
-        .addSingleValueDimension("json", DataType.STRING).build();
+        .addSingleValueDimension("dim", DataType.STRING).build();
     String segmentName = "testTable__0__0__0";
     Path consumerDir = Files.createTempDirectory("capacity-repair-consumer");
-    RealtimeSegmentConfig config = new RealtimeSegmentConfig.Builder()
-        .setTableNameWithType(RAW_TABLE_NAME + "_REALTIME").setSegmentName(segmentName)
-        .setStreamName(STREAM_TYPE).setSchema(schema).setCapacity(1)
-        .setIndex("json", StandardIndexes.json(), new JsonIndexConfig())
-        .setSegmentZKMetadata(new SegmentZKMetadata(segmentName))
-        .setConsumerDir(consumerDir.toString())
-        .setMemoryManager(new DirectMemoryManager(segmentName))
-        .setStatsHistory(mock(RealtimeSegmentStatsHistory.class)).setContinueOnError(false).build();
-    MutableSegmentImpl segment = new MutableSegmentImpl(config, null);
+    MutableSegmentImpl segment =
+        new MutableSegmentImpl(capacityOneConfig(schema, segmentName, consumerDir, "dim", StandardIndexes.inverted(),
+            IndexConfig.ENABLED), null);
     try {
+      MutableSegmentImplTestUtils.failNextIndexWrite(segment, "dim", StandardIndexes.inverted());
       GenericRow row = new GenericRow();
-      row.putValue("json", "{truncated");
+      row.putValue("dim", "value");
       StatelessRealtimeSegmentWriter.indexTransformedRow(segment, row, null);
       assertEquals(segment.getNumDocsIndexed(), 1);
       assertFalse(segment.canTakeMoreRows());
@@ -159,6 +158,43 @@ public class StatelessRealtimeSegmentWriterTest {
       segment.destroy();
       FileUtils.deleteDirectory(consumerDir.toFile());
     }
+  }
+
+  // Without continueOnError the sealed JSON index cannot skip a bad document, so the row is not published and the
+  // segment goes terminal; stateless consumption must stop on it.
+  @Test
+  public void testUnsealableJsonFailureAborts()
+      throws Exception {
+    Schema schema = new Schema.SchemaBuilder().setSchemaName(RAW_TABLE_NAME)
+        .addSingleValueDimension("json", DataType.STRING).build();
+    String segmentName = "testTable__0__0__0";
+    Path consumerDir = Files.createTempDirectory("unsealable-json-consumer");
+    MutableSegmentImpl segment =
+        new MutableSegmentImpl(capacityOneConfig(schema, segmentName, consumerDir, "json", StandardIndexes.json(),
+            new JsonIndexConfig()), null);
+    try {
+      GenericRow row = new GenericRow();
+      row.putValue("json", "{truncated");
+      expectThrows(RuntimeException.class,
+          () -> StatelessRealtimeSegmentWriter.indexTransformedRow(segment, row, null));
+      assertEquals(segment.getNumDocsIndexed(), 0);
+      assertTrue(segment.hasUnrecoverableIndexingFailure());
+    } finally {
+      segment.destroy();
+      FileUtils.deleteDirectory(consumerDir.toFile());
+    }
+  }
+
+  private static <C extends IndexConfig> RealtimeSegmentConfig capacityOneConfig(Schema schema, String segmentName,
+      Path consumerDir, String column, IndexType<C, ?, ?> indexType, C indexConfig) {
+    return new RealtimeSegmentConfig.Builder()
+        .setTableNameWithType(RAW_TABLE_NAME + "_REALTIME").setSegmentName(segmentName)
+        .setStreamName(STREAM_TYPE).setSchema(schema).setCapacity(1)
+        .setIndex(column, indexType, indexConfig)
+        .setSegmentZKMetadata(new SegmentZKMetadata(segmentName))
+        .setConsumerDir(consumerDir.toString())
+        .setMemoryManager(new DirectMemoryManager(segmentName))
+        .setStatsHistory(mock(RealtimeSegmentStatsHistory.class)).setContinueOnError(false).build();
   }
 
   @Test
@@ -196,7 +232,7 @@ public class StatelessRealtimeSegmentWriterTest {
   public void testPublishedRepairDoesNotAbort()
       throws Exception {
     MutableSegmentImpl segment = mock(MutableSegmentImpl.class);
-    when(segment.wasLastIndexingOperationPublished()).thenReturn(true);
+    when(segment.getLastIndexingOutcome()).thenReturn(IndexingOutcome.PUBLISHED);
     when(segment.canAddMore()).thenReturn(true);
     when(segment.canTakeMoreRows()).thenReturn(true);
     when(segment.index(any(), any())).thenThrow(new RuntimeException("repaired then rethrown"));
@@ -218,7 +254,7 @@ public class StatelessRealtimeSegmentWriterTest {
   public void testTerminalPublishedRepairRethrows()
       throws Exception {
     MutableSegmentImpl segment = mock(MutableSegmentImpl.class);
-    when(segment.wasLastIndexingOperationPublished()).thenReturn(true);
+    when(segment.getLastIndexingOutcome()).thenReturn(IndexingOutcome.PUBLISHED);
     when(segment.canAddMore()).thenReturn(false);
     when(segment.canTakeMoreRows()).thenReturn(false);
     when(segment.hasUnrecoverableIndexingFailure()).thenReturn(true);

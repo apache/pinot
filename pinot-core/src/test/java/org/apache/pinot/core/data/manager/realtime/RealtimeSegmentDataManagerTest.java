@@ -71,6 +71,8 @@ import org.apache.pinot.core.realtime.impl.fakestream.FakeStreamMessageDecoder;
 import org.apache.pinot.segment.local.data.manager.SegmentDataManager;
 import org.apache.pinot.segment.local.data.manager.TableDataManager;
 import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl;
+import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl.IndexingOutcome;
+import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImplTestUtils;
 import org.apache.pinot.segment.local.realtime.impl.RealtimeSegmentStatsHistory;
 import org.apache.pinot.segment.local.segment.creator.Fixtures;
 import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
@@ -134,6 +136,7 @@ import static org.mockito.Mockito.anyString;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -1222,6 +1225,69 @@ public class RealtimeSegmentDataManagerTest {
     }
   }
 
+  /// A terminal indexing failure on the consumer thread is swallowed once stop() is requested, so the state stays
+  /// INITIAL_CONSUMING, HOLDING or CATCHING_UP. Even at the committed offset, such a segment must be downloaded.
+  @Test(dataProvider = "terminalOnlineTransitionStates")
+  public void testOnlineTransitionDownloadsTerminalSegment(RealtimeSegmentDataManager.State state)
+      throws Exception {
+    SegmentZKMetadata metadata = new SegmentZKMetadata(SEGMENT_NAME_STR);
+    long finalOffsetValue = START_OFFSET_VALUE + 600;
+    metadata.setEndOffset(new LongMsgOffset(finalOffsetValue).toString());
+    try (FakeRealtimeSegmentDataManager segmentDataManager = createFakeSegmentManager()) {
+      MutableSegmentImpl realtimeSegment = spy((MutableSegmentImpl) segmentDataManager.getSegment());
+      doReturn(true).when(realtimeSegment).hasUnrecoverableIndexingFailure();
+      segmentDataManager.setRealtimeSegment(realtimeSegment);
+      segmentDataManager.getConsumerSemaphoreAcquired().set(true);
+      segmentDataManager._stopWaitTimeMs = 0;
+      segmentDataManager._state.set(segmentDataManager, state);
+      if (state == RealtimeSegmentDataManager.State.CATCHING_UP) {
+        segmentDataManager._consumeOffsets.add(new LongMsgOffset(finalOffsetValue));
+      } else {
+        segmentDataManager.setCurrentOffset(finalOffsetValue);
+      }
+
+      segmentDataManager.goOnlineFromConsuming(metadata);
+
+      assertTrue(segmentDataManager._downloadAndReplaceCalled);
+      assertFalse(segmentDataManager._buildAndReplaceCalled);
+      assertFalse(segmentDataManager._buildSegmentCalled);
+    }
+  }
+
+  @DataProvider
+  public Object[][] terminalOnlineTransitionStates() {
+    return new Object[][]{
+        {RealtimeSegmentDataManager.State.INITIAL_CONSUMING}, {RealtimeSegmentDataManager.State.HOLDING},
+        {RealtimeSegmentDataManager.State.CATCHING_UP}
+    };
+  }
+
+  /// A terminal failure during catch-up still reaches buildSegmentAndReplace(), which must refuse to build.
+  @Test
+  public void testTerminalFailureDuringCatchUpSkipsLocalBuild()
+      throws Exception {
+    SegmentZKMetadata metadata = new SegmentZKMetadata(SEGMENT_NAME_STR);
+    long finalOffsetValue = START_OFFSET_VALUE + 600;
+    metadata.setEndOffset(new LongMsgOffset(finalOffsetValue).toString());
+    try (FakeRealtimeSegmentDataManager segmentDataManager = createFakeSegmentManager()) {
+      MutableSegmentImpl realtimeSegment = spy((MutableSegmentImpl) segmentDataManager.getSegment());
+      // Healthy when the transition starts, terminal once catch-up has run.
+      doReturn(false).doReturn(true).when(realtimeSegment).hasUnrecoverableIndexingFailure();
+      segmentDataManager.setRealtimeSegment(realtimeSegment);
+      segmentDataManager._useRealBuildAndReplace = true;
+      segmentDataManager.getConsumerSemaphoreAcquired().set(true);
+      segmentDataManager._stopWaitTimeMs = 0;
+      segmentDataManager._state.set(segmentDataManager, RealtimeSegmentDataManager.State.CATCHING_UP);
+      segmentDataManager._consumeOffsets.add(new LongMsgOffset(finalOffsetValue));
+
+      segmentDataManager.goOnlineFromConsuming(metadata);
+
+      assertTrue(segmentDataManager._buildAndReplaceCalled);
+      assertFalse(segmentDataManager._buildSegmentCalled, "a terminal segment must never be built locally");
+      assertTrue(segmentDataManager._downloadAndReplaceCalled);
+    }
+  }
+
   @Test
   public void testOffloadRemovesSegmentMetadataBeforeReleasingConsumerSemaphore()
       throws Exception {
@@ -1561,28 +1627,50 @@ public class RealtimeSegmentDataManagerTest {
     }
   }
 
-  @Test
-  public void testCapacityFillingRepairCompletesAndAdvancesOffset()
+  @DataProvider
+  public Object[][] continueOnErrorValues() {
+    return new Object[][]{{true}, {false}};
+  }
+
+  /// The real decoder produces a non-JSON string in d, which the mutable JSON index rejects. With continueOnError the
+  /// row is published, fills the capacity, and the real segment build skips the bad document. Without it the sealed
+  /// JSON index could not skip the document either, so the row is rejected and the segment goes terminal.
+  @Test(dataProvider = "continueOnErrorValues")
+  public void testCapacityFillingRepairCompletesAndAdvancesOffset(boolean continueOnError)
       throws Exception {
     TableConfig tableConfig = createTableConfig();
     tableConfig.getIndexingConfig().setJsonIndexConfigs(Map.of("d", new JsonIndexConfig()));
+    IngestionConfig ingestionConfig = new IngestionConfig();
+    ingestionConfig.setContinueOnError(continueOnError);
+    tableConfig.setIngestionConfig(ingestionConfig);
     try (FakeRealtimeSegmentDataManager segmentDataManager =
         createFakeSegmentManager(true, new TimeSupplier(), "1", "10m", tableConfig)) {
       segmentDataManager._stubConsumeLoop = false;
+      segmentDataManager._useRealBuildAndReplace = true;
+      segmentDataManager._useRealBuildSegmentInternal = true;
       segmentDataManager._state.set(segmentDataManager, RealtimeSegmentDataManager.State.INITIAL_CONSUMING);
       segmentDataManager._responses.add(new SegmentCompletionProtocol.Response(
           new SegmentCompletionProtocol.Response.Params().withStatus(
               SegmentCompletionProtocol.ControllerResponseStatus.KEEP)));
 
-      // The real decoder produces a non-JSON string in d. Its recoverable JSON-index failure rethrows after
-      // publishing the only row, so capacity alone must not send the consumer to ERROR.
       segmentDataManager.createPartitionConsumer().run();
 
-      assertEquals(segmentDataManager._state.get(segmentDataManager), RealtimeSegmentDataManager.State.RETAINED);
-      assertEquals(segmentDataManager.getSegment().getNumDocsIndexed(), 1);
-      assertEquals(segmentDataManager.getCurrentOffset().toString(), Long.toString(START_OFFSET_VALUE + 1));
-      assertEquals(segmentDataManager.getNumRowsErrored(), 0);
-      assertFalse(((MutableSegmentImpl) segmentDataManager.getSegment()).canTakeMoreRows());
+      MutableSegmentImpl segment = (MutableSegmentImpl) segmentDataManager.getSegment();
+      if (continueOnError) {
+        assertEquals(segmentDataManager._state.get(segmentDataManager), RealtimeSegmentDataManager.State.RETAINED);
+        assertEquals(segment.getNumDocsIndexed(), 1);
+        assertEquals(segmentDataManager.getCurrentOffset().toString(), Long.toString(START_OFFSET_VALUE + 1));
+        assertEquals(segmentDataManager.getNumRowsErrored(), 0);
+        assertFalse(segment.canTakeMoreRows());
+        assertTrue(segmentDataManager._buildSegmentCalled);
+        verify(segmentDataManager.getTableDataManager()).replaceConsumingSegment(eq(SEGMENT_NAME_STR), any());
+      } else {
+        assertEquals(segmentDataManager._state.get(segmentDataManager), RealtimeSegmentDataManager.State.ERROR);
+        assertEquals(segment.getNumDocsIndexed(), 0);
+        assertTrue(segment.hasUnrecoverableIndexingFailure());
+        assertEquals(segmentDataManager.getCurrentOffset().toString(), Long.toString(START_OFFSET_VALUE));
+        assertFalse(segmentDataManager._buildSegmentCalled);
+      }
     }
   }
 
@@ -1622,6 +1710,76 @@ public class RealtimeSegmentDataManagerTest {
       assertEquals(segmentDataManager.getCurrentOffset().toString(), Long.toString(START_OFFSET_VALUE + 1));
       assertEquals(segmentDataManager.getNumRowsErrored(), 0,
           "a completed aggregate repair must be consumed even though document count did not grow");
+      verify(serverMetrics).addMeteredGlobalValue(ServerMeter.REALTIME_ROWS_CONSUMED, 1L);
+    }
+  }
+
+  /// A rolled-back metric rollup publishes nothing. With continueOnError=true index() returns normally, so the
+  /// consumer must read the outcome to count the row as errored instead of consumed, in both modes.
+  @Test(dataProvider = "continueOnErrorValues")
+  public void testRolledBackAggregateIsCountedAsErroredRow(boolean continueOnError)
+      throws Exception {
+    TableConfig tableConfig = createTableConfig();
+    tableConfig.getIndexingConfig().setAggregateMetrics(true);
+    tableConfig.getIndexingConfig().setNoDictionaryColumns(List.of("m"));
+    IngestionConfig ingestionConfig = new IngestionConfig();
+    ingestionConfig.setContinueOnError(continueOnError);
+    tableConfig.setIngestionConfig(ingestionConfig);
+    ServerMetrics serverMetrics = mock(ServerMetrics.class);
+    try (FakeRealtimeSegmentDataManager segmentDataManager =
+        createFakeSegmentManager(true, new TimeSupplier(), null, null, tableConfig, serverMetrics)) {
+      Schema schema = Fixtures.createSchema();
+      Object defaultDimension = schema.getFieldSpecFor("d").getDefaultNullValue();
+      Object defaultTime = schema.getFieldSpecFor("minutesSinceEpoch").getDefaultNullValue();
+      MutableSegmentImpl segment = (MutableSegmentImpl) segmentDataManager.getSegment();
+      GenericRow seed = new GenericRow();
+      seed.putValue("d", defaultDimension);
+      seed.putValue("minutesSinceEpoch", defaultTime);
+      seed.putValue("m", 10L);
+      segment.index(seed, null);
+      MutableSegmentImpl realtimeSegment = spy(segment);
+      doAnswer(invocation -> {
+        GenericRow transformedRow = invocation.getArgument(0);
+        // Roll up into the seeded group, whose only metric write then fails and is rolled back.
+        transformedRow.putValue("d", defaultDimension);
+        transformedRow.putValue("minutesSinceEpoch", defaultTime);
+        transformedRow.putValue("m", 3L);
+        return invocation.callRealMethod();
+      }).when(realtimeSegment).index(any(), any());
+      MutableSegmentImplTestUtils.failNextForwardIndexWrite(realtimeSegment, "m");
+      segmentDataManager.setRealtimeSegment(realtimeSegment);
+
+      segmentDataManager.invokeProcessStreamEvents(singleMessageBatch());
+
+      assertEquals(realtimeSegment.getLastIndexingOutcome(), IndexingOutcome.REJECTED);
+      assertEquals(realtimeSegment.getNumDocsIndexed(), 1);
+      assertEquals(realtimeSegment.getRecord(0, new GenericRow()).getValue("m"), 10L);
+      assertEquals(segmentDataManager.getCurrentOffset().toString(), Long.toString(START_OFFSET_VALUE + 1));
+      assertEquals(segmentDataManager.getNumRowsErrored(), 1);
+      assertEquals(segmentDataManager.getNumBytesDropped(), 1L);
+      verify(serverMetrics, never()).addMeteredGlobalValue(ServerMeter.REALTIME_ROWS_CONSUMED, 1L);
+    }
+  }
+
+  /// Deliberate drops (dedup duplicates, out-of-order drops) are consumed rows, as on master, not errors.
+  @Test
+  public void testSkippedRowIsCountedAsConsumed()
+      throws Exception {
+    ServerMetrics serverMetrics = mock(ServerMetrics.class);
+    try (FakeRealtimeSegmentDataManager segmentDataManager =
+        createFakeSegmentManager(true, new TimeSupplier(), null, null, null, serverMetrics)) {
+      MutableSegmentImpl realtimeSegment = mock(MutableSegmentImpl.class);
+      when(realtimeSegment.index(any(), any())).thenReturn(true);
+      when(realtimeSegment.getLastIndexingOutcome()).thenReturn(IndexingOutcome.SKIPPED);
+      when(realtimeSegment.canAddMore()).thenReturn(true);
+      when(realtimeSegment.canTakeMoreRows()).thenReturn(true);
+      segmentDataManager.setRealtimeSegment(realtimeSegment);
+
+      segmentDataManager.invokeProcessStreamEvents(singleMessageBatch());
+
+      assertEquals(segmentDataManager.getNumRowsErrored(), 0);
+      assertEquals(segmentDataManager.getNumBytesDropped(), 0L);
+      assertEquals(segmentDataManager.getCurrentOffset().toString(), Long.toString(START_OFFSET_VALUE + 1));
       verify(serverMetrics).addMeteredGlobalValue(ServerMeter.REALTIME_ROWS_CONSUMED, 1L);
     }
   }
@@ -1677,7 +1835,7 @@ public class RealtimeSegmentDataManagerTest {
       when(realtimeSegment.canAddMore()).thenReturn(true);
       when(realtimeSegment.canTakeMoreRows()).thenReturn(true);
       when(realtimeSegment.getNumDocsIndexed()).thenReturn(1);
-      when(realtimeSegment.wasLastIndexingOperationPublished()).thenReturn(true);
+      when(realtimeSegment.getLastIndexingOutcome()).thenReturn(IndexingOutcome.PUBLISHED);
       segmentDataManager.setRealtimeSegment(realtimeSegment);
 
       segmentDataManager.invokeProcessStreamEvents(singleMessageBatch());
@@ -3354,6 +3512,8 @@ public class RealtimeSegmentDataManagerTest {
     public boolean _releaseSemaphoreOnBuild = false;
     // When set, downloadSegmentAndReplace runs the real implementation against the mocked table data manager.
     public boolean _useRealDownloadAndReplace = false;
+    // When set, buildSegmentInternal runs the real segment build (RealtimeSegmentConverter) into the resource dirs.
+    public boolean _useRealBuildSegmentInternal = false;
     private Field _streamMsgOffsetFactory;
     public LinkedList<LongMsgOffset> _consumeOffsets = new LinkedList<>();
     public LinkedList<SegmentCompletionProtocol.Response> _responses = new LinkedList<>();
@@ -3649,9 +3809,13 @@ public class RealtimeSegmentDataManagerTest {
     }
 
     @Override
-    protected SegmentBuildDescriptor buildSegmentInternal(boolean forCommit) {
+    protected SegmentBuildDescriptor buildSegmentInternal(boolean forCommit)
+        throws SegmentBuildFailureException {
       terminateLoopIfNecessary();
       _buildSegmentCalled = true;
+      if (_useRealBuildSegmentInternal) {
+        return super.buildSegmentInternal(forCommit);
+      }
       // Through the real predicate, so the guard is exercised rather than bypassed.
       if (_releaseSemaphoreOnBuild && shouldReleaseSemaphoreBeforeBuild()) {
         closeStreamConsumerAndReleaseSemaphore();
@@ -3724,6 +3888,10 @@ public class RealtimeSegmentDataManagerTest {
 
     public int getNumRowsErrored() {
       return getInt("_numRowsErrored");
+    }
+
+    public long getNumBytesDropped() {
+      return getLong("_numBytesDropped");
     }
 
     public void setFinalOffset(long offset) {

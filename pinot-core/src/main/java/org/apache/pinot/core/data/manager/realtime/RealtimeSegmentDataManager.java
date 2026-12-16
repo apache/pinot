@@ -63,6 +63,7 @@ import org.apache.pinot.segment.local.data.manager.SegmentDataManager;
 import org.apache.pinot.segment.local.dedup.DedupContext;
 import org.apache.pinot.segment.local.dedup.PartitionDedupMetadataManager;
 import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl;
+import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl.IndexingOutcome;
 import org.apache.pinot.segment.local.io.writer.impl.DirectMemoryManager;
 import org.apache.pinot.segment.local.io.writer.impl.MmapMemoryManager;
 import org.apache.pinot.segment.local.realtime.DecodeRetryTracker;
@@ -884,7 +885,7 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
               _segmentLogger.error(errorMessage, e);
               _realtimeTableDataManager.addSegmentError(_segmentNameStr, new SegmentErrorInfo(now(), errorMessage, e));
               // continueOnError=false finishes a repairable row, then rethrows. Count a completed row as consumed.
-              boolean published = _realtimeSegment.wasLastIndexingOperationPublished();
+              boolean published = _realtimeSegment.getLastIndexingOutcome() == IndexingOutcome.PUBLISHED;
               if (!published) {
                 _numRowsErrored++;
                 _numBytesDropped += rowSizeInBytes;
@@ -896,6 +897,13 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
               if (!published) {
                 continue;
               }
+            }
+            if (_realtimeSegment.getLastIndexingOutcome() == IndexingOutcome.REJECTED) {
+              // continueOnError=true rolled back a metric rollup and returned normally. Count it as an errored row,
+              // not a consumed one; the offset still advances past it.
+              _numRowsErrored++;
+              _numBytesDropped += rowSizeInBytes;
+              continue;
             }
             indexedMessageCount++;
             _lastRowMetadata = metadata;
@@ -1734,10 +1742,18 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
   /// Confirmed CRC mismatches are counted via {@link ServerMeter#SEGMENT_BUILD_WITH_CRC_MISMATCH} regardless of
   /// whether the caller's download fallback succeeds. Build failures and CRC-read errors are not counted.
   ///
+  /// Never builds a consuming segment that has an unrecoverable indexing failure.
+  ///
   /// @param committedSegmentZKMetadata committed ZK metadata carrying the CRC, or `null` to skip the check
   /// @return `true` if the consuming segment was replaced with the local copy; `false` if the caller should download
   protected boolean buildSegmentAndReplace(@Nullable SegmentZKMetadata committedSegmentZKMetadata)
       throws Exception {
+    if (_realtimeSegment.hasUnrecoverableIndexingFailure()) {
+      // Covers the KEEP response and a successful catch-up: a terminal segment must be downloaded, never built.
+      _segmentLogger.warn("Skipping local build of segment: {} after an unrecoverable indexing failure",
+          _segmentNameStr);
+      return false;
+    }
     SegmentBuildDescriptor descriptor;
     try {
       descriptor = buildSegmentInternal(false);
@@ -2001,6 +2017,14 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
         case HOLDING:
         case COMMITTING:
         case INITIAL_CONSUMING:
+          if (_realtimeSegment.hasUnrecoverableIndexingFailure()) {
+            // The consumer thread hit a terminal indexing failure; once stopping, run() swallows it, so the state
+            // never became ERROR. The in-memory rows cannot be sealed, so never build them locally.
+            _segmentLogger.warn("State {}. Consuming segment has an unrecoverable indexing failure. Downloading to "
+                + "replace", _state);
+            downloadSegmentAndReplace(segmentZKMetadata);
+            break;
+          }
           // WARNING: DOWNLOAD mode with pauseless ingestion can trigger a race condition where the
           // committing (lead) server downloads the segment instead of building it locally, causing it
           // to go missing. See https://github.com/apache/pinot/pull/17885 for details.

@@ -86,12 +86,15 @@ public class ColumnValueSegmentPrunerTest {
     MutableSegmentImpl segment = MutableSegmentImplTestUtils.createMutableSegmentImpl(schema, Set.of(), Set.of(),
         Set.of(), false, false, true);
     try {
-      MutableSegmentImplTestUtils.failNextForwardIndexWrite(segment, "column");
       GenericRow row = new GenericRow();
       row.putValue("column", 42);
+      // Seed 42 first: repairing a value the failed row itself added to the dictionary makes the segment terminal.
+      segment.index(row, null);
+      MutableSegmentImplTestUtils.failNextForwardIndexWrite(segment, "column");
       segment.index(row, null);
 
-      assertEquals(segment.getRecord(0, new GenericRow()).getValue("column"), Integer.MIN_VALUE);
+      assertEquals(segment.getRecord(1, new GenericRow()).getValue("column"), Integer.MIN_VALUE);
+      // The fallback default must widen the bounds, or the min would still be 42 and `column < 0` would be pruned.
       assertFalse(runPruner(segment, "SELECT COUNT(*) FROM testTable WHERE column < 0"));
       assertTrue(runPruner(segment, "SELECT COUNT(*) FROM testTable WHERE column > 100"));
     } finally {

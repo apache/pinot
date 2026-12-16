@@ -60,7 +60,7 @@ public class AggregateMetricsFailureTest implements PinotBuffersAfterMethodCheck
     try {
       GenericRow first = metricRow(1, 10L, 20L);
       segment.index(first, METADATA);
-      assertTrue(segment.wasLastIndexingOperationPublished());
+      assertEquals(segment.getLastIndexingOutcome(), MutableSegmentImpl.IndexingOutcome.PUBLISHED);
       assertEquals(segment.getNumDocsIndexed(), 1);
       assertEquals(segment.getRecord(0, new GenericRow()).getValue(METRIC_1), 10L);
       assertEquals(segment.getRecord(0, new GenericRow()).getValue(METRIC_2), 20L);
@@ -75,7 +75,8 @@ public class AggregateMetricsFailureTest implements PinotBuffersAfterMethodCheck
       GenericRow rollup = metricRow(1, 3L, 4L);
       RuntimeException thrown = expectThrows(RuntimeException.class, () -> segment.index(rollup, METADATA));
       assertTrue(thrown.getMessage().contains("second metric"));
-      assertFalse(segment.wasLastIndexingOperationPublished(), "a rolled-back update must not report publication");
+      assertEquals(segment.getLastIndexingOutcome(), MutableSegmentImpl.IndexingOutcome.REJECTED,
+          "a rolled-back update must not report publication");
       assertEquals(segment.getNumDocsIndexed(), 1);
       GenericRow afterFailure = segment.getRecord(0, new GenericRow());
       assertEquals(afterFailure.getValue(METRIC_1), 10L);
@@ -177,7 +178,8 @@ public class AggregateMetricsFailureTest implements PinotBuffersAfterMethodCheck
         }
       };
       segment.index(metricRow(1, 3L, 4L), METADATA);
-      assertFalse(segment.wasLastIndexingOperationPublished());
+      // Returns normally with continueOnError, but the rolled-back rollup must not read as published or skipped.
+      assertEquals(segment.getLastIndexingOutcome(), MutableSegmentImpl.IndexingOutcome.REJECTED);
       assertEquals(segment.getNumDocsIndexed(), 1);
       GenericRow afterFailure = segment.getRecord(0, new GenericRow());
       assertEquals(afterFailure.getValue(METRIC_1), 10L);

@@ -33,6 +33,7 @@ import org.apache.pinot.segment.local.realtime.impl.RealtimeSegmentConfig;
 import org.apache.pinot.segment.local.realtime.impl.RealtimeSegmentStatsHistory;
 import org.apache.pinot.segment.local.upsert.PartitionUpsertMetadataManager;
 import org.apache.pinot.segment.spi.index.DictionaryIndexConfig;
+import org.apache.pinot.segment.spi.index.IndexType;
 import org.apache.pinot.segment.spi.index.StandardIndexes;
 import org.apache.pinot.segment.spi.index.creator.VectorIndexConfig;
 import org.apache.pinot.segment.spi.partition.PartitionFunction;
@@ -58,10 +59,15 @@ public class MutableSegmentImplTestUtils {
 
   /// Fails the next physical forward write for the given column, then lets recovery write the default.
   public static void failNextForwardIndexWrite(MutableSegmentImpl segment, String column) {
+    failNextIndexWrite(segment, column, StandardIndexes.forward());
+  }
+
+  /// Fails the next write of the given mutable index type for the given column. Later writes go through.
+  public static void failNextIndexWrite(MutableSegmentImpl segment, String column, IndexType<?, ?, ?> failedType) {
     segment._indexWriteInterceptor = (writingColumn, indexType, value, docId) -> {
-      if (column.equals(writingColumn) && indexType.equals(StandardIndexes.forward())) {
+      if (column.equals(writingColumn) && indexType.equals(failedType)) {
         segment._indexWriteInterceptor = null;
-        throw new IllegalStateException("Injected forward index failure for column " + column);
+        throw new IllegalStateException("Injected " + failedType.getId() + " failure for column " + column);
       }
     };
   }

@@ -176,7 +176,7 @@ public class MutableSegmentImpl implements MutableSegment {
   /// Set when a started row cannot be completed or repaired. Further [#index] calls are rejected so the hole
   /// cannot be preserved by appending at the next document ID (issue #16316).
   private volatile boolean _unrecoverableIndexingFailure;
-  private boolean _lastIndexingOperationPublished;
+  private IndexingOutcome _lastIndexingOutcome = IndexingOutcome.REJECTED;
   /// Test-only interceptor invoked immediately before each mutable-index write, including fallback writes.
   @VisibleForTesting
   @Nullable
@@ -484,9 +484,10 @@ public class MutableSegmentImpl implements MutableSegment {
         }
       }
 
+      boolean skipInvalidJson = indexConfigs.getConfig(StandardIndexes.json()).getSkipInvalidJson();
       _indexContainerMap.put(column,
           new IndexContainer(fieldSpec, partitionFunction, partitions, new ValuesInfo(), mutableIndexes, dictionary,
-              nullValueVector, sourceColumn, valueAggregator));
+              nullValueVector, sourceColumn, valueAggregator, skipInvalidJson));
     }
     _hasColumnWithReuseMutableTextIndex = hasColumnWithReuseMutableTextIndex;
     _multiValueLimits = multiValueLimits.toArray(new MultiValueLimit[0]);
@@ -672,7 +673,7 @@ public class MutableSegmentImpl implements MutableSegment {
   @Override
   public boolean index(GenericRow row, @Nullable StreamMessageMetadata metadata)
       throws IOException {
-    _lastIndexingOperationPublished = false;
+    _lastIndexingOutcome = IndexingOutcome.REJECTED;
     if (_unrecoverableIndexingFailure) {
       throw new IllegalStateException(
           "Mutable segment " + _segmentName + " is terminal after an unrecoverable indexing failure");
@@ -693,6 +694,7 @@ public class MutableSegmentImpl implements MutableSegment {
           _serverMetrics.addMeteredTableValue(_realtimeTableName, ServerMeter.REALTIME_PARTITION_MISMATCH, 1);
         }
         if (_dropRecordOnPartitionMismatch) {
+          _lastIndexingOutcome = IndexingOutcome.SKIPPED;
           updateIndexedAndIngestionTime(metadata);
           return canAddMore();
         }
@@ -715,6 +717,7 @@ public class MutableSegmentImpl implements MutableSegment {
       trackMismatchedPartition(mismatchedPartitionIndexContainer, mismatchedPartition, mismatchedPartitionValue);
 
       if (!_partitionUpsertMetadataManager.isAcceptingRecords()) {
+        _lastIndexingOutcome = IndexingOutcome.SKIPPED;
         updateIndexedAndIngestionTime(metadata);
         return canAddMore();
       }
@@ -738,6 +741,7 @@ public class MutableSegmentImpl implements MutableSegment {
           if (supportsOrderCheck) {
             _partitionUpsertMetadataManager.dropOutOfOrderRecord(this, recordInfo);
           }
+          _lastIndexingOutcome = IndexingOutcome.SKIPPED;
           updateIndexedAndIngestionTime(metadata);
           return canAddMore();
         }
@@ -751,7 +755,7 @@ public class MutableSegmentImpl implements MutableSegment {
       if (!metadataHandled) {
         addUpsertRecord(recordInfo);
       }
-      _lastIndexingOperationPublished = true;
+      _lastIndexingOutcome = IndexingOutcome.PUBLISHED;
       updateIndexedAndIngestionTime(metadata);
       throwPendingRowIndexingExceptionIfStrict();
       return canTakeMoreRows();
@@ -771,6 +775,7 @@ public class MutableSegmentImpl implements MutableSegment {
         if (_serverMetrics != null) {
           _serverMetrics.addMeteredTableValue(_realtimeTableName, ServerMeter.REALTIME_DEDUP_DROPPED, 1);
         }
+        _lastIndexingOutcome = IndexingOutcome.SKIPPED;
         updateIndexedAndIngestionTime(metadata);
         return canAddMore();
       }
@@ -834,7 +839,8 @@ public class MutableSegmentImpl implements MutableSegment {
       }
     }
     _numDocsIndexed = numDocsIndexed;
-    _lastIndexingOperationPublished = rowCompleted;
+    // A rolled-back metric rollup with continueOnError=true returns normally but stays REJECTED.
+    _lastIndexingOutcome = rowCompleted ? IndexingOutcome.PUBLISHED : IndexingOutcome.REJECTED;
     updateIndexedAndIngestionTime(metadata);
     throwPendingRowIndexingExceptionIfStrict();
     return canTakeMore && canAddMore();
@@ -1000,6 +1006,8 @@ public class MutableSegmentImpl implements MutableSegment {
       }
       String column = entry.getKey();
       Object value = row.getValue(column);
+      // Dictionary ids at or above this mark were added by this row; see hasUnreferencedNewDictIds().
+      indexContainer._dictLengthAtRowStart = dictionary.length();
       try {
         if (value == null) {
           recordIndexingError(column, "DICTIONARY");
@@ -1041,6 +1049,8 @@ public class MutableSegmentImpl implements MutableSegment {
           }
           row.putDefaultNullValue(column, defaultValue);
           updateDictionaryBounds(indexContainer);
+          // A multi-value insert can fail after adding its first values.
+          noteRepairFailureIfDictionaryLeaksValue(column, indexContainer, state);
         } catch (Exception fallbackError) {
           _logger.error("Failed to index default null value into dictionary for column: {}", column, fallbackError);
           state.noteRepairFailure(fallbackError);
@@ -1085,13 +1095,14 @@ public class MutableSegmentImpl implements MutableSegment {
     if (_multiColumnValues != null) {
       try {
         // Multi-column text is a row-level secondary index. It is written only after every column has a finalized
-        // value in `_multiColumnValues`. There is no per-doc rollback; a failure leaves this doc absent from the
-        // text index while forward indexes remain complete. Counted once as a secondary-index error.
+        // value in `_multiColumnValues`. There is no per-doc rollback, and the sealed index cannot skip a doc, so a
+        // failure is terminal like a single-column text index failure.
         _multiColumnTextIndex.add(_multiColumnValues);
       } catch (Exception e) {
         recordOrDeferIndexingError(null, "MULTI_COLUMN_TEXT", e);
         rowHadError = true;
         state.noteError(e);
+        state.noteRepairFailure(e);
       } finally {
         Collections.fill(_multiColumnValues, null);
       }
@@ -1293,6 +1304,9 @@ public class MutableSegmentImpl implements MutableSegment {
             defaultDictId = indexContainer._dictionary.index(defaultValue);
             indexContainer._dictId = defaultDictId;
             updateDictionaryBounds(indexContainer);
+            if (noteRepairFailureIfDictionaryLeaksValue(column, indexContainer, state)) {
+              return true;
+            }
           }
           value = defaultValue;
           dictId = defaultDictId;
@@ -1350,7 +1364,6 @@ public class MutableSegmentImpl implements MutableSegment {
   private boolean writeMultiValueIndexes(int docId, String column, IndexContainer indexContainer, DataType dataType,
       Object[] values, int[] dictIds, boolean isNull, RowWriteState state) {
     boolean hadError = false;
-    indexContainer._valuesInfo.updateVarByteMVMaxRowLengthInBytes(values, dataType.getStoredType());
     MutableIndex forwardIndex = indexContainer._mutableIndexes.get(StandardIndexes.forward());
     if (forwardIndex != null && !indexContainer.isForwardWritten(state)) {
       try {
@@ -1373,6 +1386,9 @@ public class MutableSegmentImpl implements MutableSegment {
             defaultDictIds = indexContainer._dictionary.index(defaultValues);
             indexContainer._dictIds = defaultDictIds;
             updateDictionaryBounds(indexContainer);
+            if (noteRepairFailureIfDictionaryLeaksValue(column, indexContainer, state)) {
+              return true;
+            }
           }
           values = defaultValues;
           dictIds = defaultDictIds;
@@ -1396,7 +1412,8 @@ public class MutableSegmentImpl implements MutableSegment {
     hadError |= writeSecondaryIndexes(docId, column, indexContainer, null, -1, null, values, dictIds, false, state);
 
     if (indexContainer.isForwardWritten(state)) {
-      indexContainer._valuesInfo.updateMVNumValues(values.length);
+      // Measured from the values actually written, which differ from the row's values after a fallback.
+      recordMvValues(indexContainer, values, dataType.getStoredType());
     }
 
     if (_multiColumnValues != null) {
@@ -1447,9 +1464,34 @@ public class MutableSegmentImpl implements MutableSegment {
         recordOrDeferIndexingError(column, indexType, e);
         state.noteError(e);
         hadError = true;
+        if (indexType.equals(StandardIndexes.inverted())) {
+          // Seal-time sorting must not rely on the postings; the sealed inverted index is rebuilt from forward values.
+          indexContainer._invertedIndexIncomplete = true;
+        } else if (!canSealWithoutSecondaryEntry(indexContainer, indexType)) {
+          state.noteRepairFailure(e);
+        }
       }
     }
     return hadError;
+  }
+
+  /// Whether a segment whose secondary index of this type missed a document can still be sealed. Inverted, range and
+  /// bloom filter indexes are rebuilt from the forward values at seal time. The JSON, H3, FST and IFST creators
+  /// rebuild from the forward values too, but only skip a bad value when `continueOnError` (or, for JSON,
+  /// `skipInvalidJson`) is set; otherwise sealing would fail on the same value. Text (which can reuse the mutable
+  /// index), vector and plugin indexes have no such fallback, so their failure is terminal.
+  private boolean canSealWithoutSecondaryEntry(IndexContainer indexContainer, IndexType<?, ?, ?> indexType) {
+    if (indexType.equals(StandardIndexes.range()) || indexType.equals(StandardIndexes.bloomFilter())) {
+      return true;
+    }
+    if (indexType.equals(StandardIndexes.json())) {
+      return _continueOnError || indexContainer._skipInvalidJson;
+    }
+    if (indexType.equals(StandardIndexes.h3()) || indexType.equals(StandardIndexes.fst())
+        || indexType.equals(StandardIndexes.ifst())) {
+      return _continueOnError;
+    }
+    return false;
   }
 
   private static Object getDefaultNullValueForIndexing(FieldSpec fieldSpec) {
@@ -1493,6 +1535,7 @@ public class MutableSegmentImpl implements MutableSegment {
         dictId = indexContainer._dictionary.index(defaultValue);
         indexContainer._dictId = dictId;
         updateDictionaryBounds(indexContainer);
+        checkNoUnreferencedNewDictIds(column, indexContainer);
       }
       maybeIntercept(column, StandardIndexes.forward(), defaultValue, docId);
       forwardIndex.add(defaultValue, dictId, docId);
@@ -1506,13 +1549,63 @@ public class MutableSegmentImpl implements MutableSegment {
         dictIds = indexContainer._dictionary.index(defaultValues);
         indexContainer._dictIds = dictIds;
         updateDictionaryBounds(indexContainer);
+        checkNoUnreferencedNewDictIds(column, indexContainer);
       }
       maybeIntercept(column, StandardIndexes.forward(), defaultValues, docId);
       forwardIndex.add(defaultValues, dictIds, docId);
-      indexContainer._valuesInfo.updateMVNumValues(defaultValues.length);
+      recordMvValues(indexContainer, defaultValues, fieldSpec.getDataType().getStoredType());
       indexContainer.markForwardWritten(state);
       writeSecondaryIndexes(docId, column, indexContainer, null, -1, null, defaultValues, dictIds, false, state);
     }
+  }
+
+  /// Records the MV value count and var-byte row length from the values the forward index actually holds.
+  private static void recordMvValues(IndexContainer indexContainer, Object[] values, DataType storedType) {
+    indexContainer._valuesInfo.updateVarByteMVMaxRowLengthInBytes(values, storedType);
+    indexContainer._valuesInfo.updateMVNumValues(values.length);
+  }
+
+  /// A repair may only be published if it leaves no dictionary entry without a document: dictionary-only query plans
+  /// (DISTINCT, MIN/MAX) and seal-time statistics read every dictionary id. When the repaired value would leave one,
+  /// the repair fails and the segment goes terminal, so the committed copy is downloaded instead.
+  ///
+  /// @return `true` if the repair failure was recorded
+  private boolean noteRepairFailureIfDictionaryLeaksValue(String column, IndexContainer indexContainer,
+      RowWriteState state) {
+    if (!hasUnreferencedNewDictIds(indexContainer)) {
+      return false;
+    }
+    IllegalStateException error = unreferencedDictIdError(column);
+    _logger.error("Cannot repair column: {}", column, error);
+    state.noteRepairFailure(error);
+    return true;
+  }
+
+  private static void checkNoUnreferencedNewDictIds(String column, IndexContainer indexContainer) {
+    if (hasUnreferencedNewDictIds(indexContainer)) {
+      throw unreferencedDictIdError(column);
+    }
+  }
+
+  private static IllegalStateException unreferencedDictIdError(String column) {
+    return new IllegalStateException(
+        "Repairing column: " + column + " would leave a dictionary value that no document references");
+  }
+
+  /// Whether this row added a dictionary id that the column's current (final) dictionary id(s) do not reference.
+  /// Only called on the failure path. Values already in the dictionary and raw columns never trip this check.
+  private static boolean hasUnreferencedNewDictIds(IndexContainer indexContainer) {
+    MutableDictionary dictionary = indexContainer._dictionary;
+    if (dictionary == null) {
+      return false;
+    }
+    int length = dictionary.length();
+    for (int dictId = indexContainer._dictLengthAtRowStart; dictId < length; dictId++) {
+      if (!indexContainer.referencesDictId(dictId)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private void indexDefaultAggregatedValue(int docId, String column, IndexContainer indexContainer,
@@ -2090,7 +2183,8 @@ public class MutableSegmentImpl implements MutableSegment {
     if (indexContainer._dictionary == null) {
       return getSortedDocIdsWithRawForwardIndex(column, indexContainer);
     }
-    if (indexContainer._mutableIndexes.containsKey(StandardIndexes.inverted())) {
+    if (indexContainer._mutableIndexes.containsKey(StandardIndexes.inverted())
+        && !indexContainer._invertedIndexIncomplete) {
       return getSortedDocIdsWithInvertedIndex(indexContainer);
     }
     return getSortedDocIdsWithDictIdForwardIndex(indexContainer);
@@ -2321,11 +2415,11 @@ public class MutableSegmentImpl implements MutableSegment {
     return !_indexCapacityThresholdBreached && !_unrecoverableIndexingFailure;
   }
 
-  /// Whether the most recent [#index] call completed a new row and its metadata or committed a metric rollup.
-  /// Read immediately after that call on the same thread under the segment's single-writer contract. Reset on every
-  /// call, including rejected writes. Terminal state is reported by [#hasUnrecoverableIndexingFailure].
-  public boolean wasLastIndexingOperationPublished() {
-    return _lastIndexingOperationPublished;
+  /// Outcome of the most recent [#index] call, whether it returned normally or threw. Read immediately after that
+  /// call on the same thread under the segment's single-writer contract. Reset to [IndexingOutcome#REJECTED] at the
+  /// start of every call. Terminal state is reported separately by [#hasUnrecoverableIndexingFailure].
+  public IndexingOutcome getLastIndexingOutcome() {
+    return _lastIndexingOutcome;
   }
 
   /// Whether a failed canonical write, metadata claim, or rollback made the segment unusable for further ingestion.
@@ -2341,6 +2435,20 @@ public class MutableSegmentImpl implements MutableSegment {
   /// Returns `true` when any column has re-use mutable text index enabled.
   public boolean hasColumnWithReuseMutableTextIndex() {
     return _hasColumnWithReuseMutableTextIndex;
+  }
+
+  /// What the most recent [#index] call did with its row. Callers use it to tell a deliberate skip apart from a row
+  /// that was rejected because indexing failed, including a rejection that returned normally with `continueOnError`.
+  /// Plain value type; safe to share across threads.
+  public enum IndexingOutcome {
+    /// A new row (and its upsert or dedup metadata) or a metric rollup was committed and is visible to queries.
+    PUBLISHED,
+    /// The row was dropped on purpose: partition mismatch drop, dedup duplicate, out-of-order drop, or an upsert
+    /// manager that stopped accepting records. Nothing was written.
+    SKIPPED,
+    /// Indexing failed and nothing was published: a rolled-back metric rollup, a terminal failure, or a call on a
+    /// terminal segment.
+    REJECTED
   }
 
   // NOTE: Okay for single-writer
@@ -2546,6 +2654,12 @@ public class MutableSegmentImpl implements MutableSegment {
     /// The [RowWriteState#_rowId] of the last row whose canonical forward value this column holds. Consuming thread
     /// only.
     long _forwardWrittenRowId;
+    /// Dictionary length before this row touched the dictionary. Set by [#updateDictionary]; consuming thread only.
+    int _dictLengthAtRowStart;
+    /// Set once an inverted-index write failed, so the mutable postings no longer cover every document.
+    volatile boolean _invertedIndexIncomplete;
+    /// From the column's JSON index config: the sealed JSON index skips invalid documents instead of failing.
+    final boolean _skipInvalidJson;
 
     volatile Comparable _minValue;
     volatile Comparable _maxValue;
@@ -2560,7 +2674,7 @@ public class MutableSegmentImpl implements MutableSegment {
     IndexContainer(FieldSpec fieldSpec, @Nullable PartitionFunction partitionFunction,
         @Nullable Set<Integer> partitions, ValuesInfo valuesInfo, Map<IndexType, MutableIndex> mutableIndexes,
         @Nullable MutableDictionary dictionary, @Nullable MutableNullValueVector nullValueVector,
-        @Nullable String sourceColumn, @Nullable ValueAggregator valueAggregator) {
+        @Nullable String sourceColumn, @Nullable ValueAggregator valueAggregator, boolean skipInvalidJson) {
       Preconditions.checkArgument(
           mutableIndexes.containsKey(StandardIndexes.forward())
               || mutableIndexes.containsKey(StandardIndexes.openStruct()),
@@ -2574,6 +2688,7 @@ public class MutableSegmentImpl implements MutableSegment {
       _valuesInfo = valuesInfo;
       _sourceColumn = sourceColumn;
       _valueAggregator = valueAggregator;
+      _skipInvalidJson = skipInvalidJson;
       // The index map is not modified after construction, so this order matches iterating it per row.
       List<IndexType<?, ?, ?>> secondaryIndexTypes = new ArrayList<>();
       List<MutableIndex> secondaryIndexes = new ArrayList<>();
@@ -2596,6 +2711,22 @@ public class MutableSegmentImpl implements MutableSegment {
 
     void markForwardWritten(RowWriteState state) {
       _forwardWrittenRowId = state._rowId;
+    }
+
+    /// Whether the dictionary id(s) prepared for the current row include the given id.
+    boolean referencesDictId(int dictId) {
+      if (_fieldSpec.isSingleValueField()) {
+        return _dictId == dictId;
+      }
+      int[] dictIds = _dictIds;
+      if (dictIds != null) {
+        for (int id : dictIds) {
+          if (id == dictId) {
+            return true;
+          }
+        }
+      }
+      return false;
     }
 
     DataSource toDataSource() {

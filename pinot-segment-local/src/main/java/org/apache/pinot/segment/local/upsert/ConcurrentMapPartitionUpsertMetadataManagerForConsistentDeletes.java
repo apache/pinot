@@ -557,9 +557,13 @@ public class ConcurrentMapPartitionUpsertMetadataManagerForConsistentDeletes
               if (segment == currentSegment) {
                 return currentRecordLocation;
               } else {
+                // With the order precheck, the consuming segment drops out-of-order records before writing them, so
+                // a record reaching here was written: a newer record arrived after the precheck. It occurs in this
+                // segment, and removeSegment() will decrement for it, so count it.
+                boolean recordDropped = _context.isDropOutOfOrderRecord() && !supportsOutOfOrderRecordCheck();
                 return new RecordLocation(currentSegment, currentRecordLocation.getDocId(),
                     currentRecordLocation.getComparisonValue(),
-                    _context.isDropOutOfOrderRecord() ? currentRecordLocation.getDistinctSegmentCount()
+                    recordDropped ? currentRecordLocation.getDistinctSegmentCount()
                         : RecordLocation.incrementSegmentCount(currentRecordLocation.getDistinctSegmentCount()));
               }
             }
