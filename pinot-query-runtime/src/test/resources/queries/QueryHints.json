@@ -799,6 +799,54 @@
       "sql": "SELECT /*+ joinOptions(right_distribution_type = 'local') */ {tbl1}.num, {tbl1}.name, {tbl2}.num, {tbl2}.val FROM {tbl1} JOIN {tbl2} /*+ tableOptions(is_replicated='true') */ ON {tbl1}.num = {tbl2}.num"
     },
     {
+      "description": "Hash on the left and local on a replicated right table, with several workers per server: each worker reads the copy on its own server",
+      "sql": "SET stageParallelism=2; SELECT /*+ joinOptions(right_distribution_type = 'local') */ {tbl1}.num, {tbl1}.name, {tbl2}.num, {tbl2}.val FROM {tbl1} JOIN {tbl2} /*+ tableOptions(is_replicated='true') */ ON {tbl1}.num = {tbl2}.num"
+    },
+    {
+      "description": "Local left side and a broadcast replicated right table: one worker reads the table, so each match is emitted once",
+      "sql": "SELECT /*+ joinOptions(left_distribution_type = 'local', right_distribution_type = 'broadcast') */ {tbl1}.num, {tbl1}.name, {tbl2}.num, {tbl2}.val FROM {tbl1} JOIN {tbl2} /*+ tableOptions(is_replicated='true') */ ON {tbl1}.num = {tbl2}.num"
+    },
+    {
+      "description": "Hash JOIN against a replicated right table without distribution type hints: one worker reads the table, so each match is emitted once",
+      "sql": "SELECT {tbl1}.num, {tbl1}.name, {tbl2}.num, {tbl2}.val FROM {tbl1} JOIN {tbl2} /*+ tableOptions(is_replicated='true') */ ON {tbl1}.num = {tbl2}.num"
+    },
+    {
+      "description": "Hash JOIN against a replicated right table, with several workers per server",
+      "sql": "SET stageParallelism=2; SELECT {tbl1}.num, {tbl1}.name, {tbl2}.num, {tbl2}.val FROM {tbl1} JOIN {tbl2} /*+ tableOptions(is_replicated='true') */ ON {tbl1}.num = {tbl2}.num"
+    },
+    {
+      "description": "Hash JOIN against a replicated left table",
+      "sql": "SELECT {tbl1}.num, {tbl1}.name, {tbl2}.num, {tbl2}.val FROM {tbl2} /*+ tableOptions(is_replicated='true') */ JOIN {tbl1} ON {tbl2}.num = {tbl1}.num"
+    },
+    {
+      "description": "Hash LEFT JOIN against a replicated right table",
+      "sql": "SELECT {tbl1}.num, {tbl1}.name, {tbl2}.num, {tbl2}.val FROM {tbl1} LEFT JOIN {tbl2} /*+ tableOptions(is_replicated='true') */ ON {tbl1}.num = {tbl2}.num"
+    },
+    {
+      "description": "Hash JOIN between two scans of a replicated table",
+      "sql": "SELECT a.num, a.val, b.val FROM {tbl2} /*+ tableOptions(is_replicated='true') */ a JOIN {tbl2} /*+ tableOptions(is_replicated='true') */ b ON a.num = b.num"
+    },
+    {
+      "description": "Broadcast JOIN of a replicated right table",
+      "sql": "SELECT /*+ joinOptions(right_distribution_type = 'broadcast') */ {tbl1}.num, {tbl1}.name, {tbl2}.num, {tbl2}.val FROM {tbl1} JOIN {tbl2} /*+ tableOptions(is_replicated='true') */ ON {tbl1}.num = {tbl2}.num"
+    },
+    {
+      "description": "Broadcast JOIN of a replicated right table, with several workers per server",
+      "sql": "SET stageParallelism=2; SELECT /*+ joinOptions(right_distribution_type = 'broadcast') */ {tbl1}.num, {tbl1}.name, {tbl2}.num, {tbl2}.val FROM {tbl1} JOIN {tbl2} /*+ tableOptions(is_replicated='true') */ ON {tbl1}.num = {tbl2}.num"
+    },
+    {
+      "description": "JOIN without equi keys against a replicated right table, which is broadcast by default",
+      "sql": "SELECT {tbl1}.num, {tbl1}.name, {tbl2}.num, {tbl2}.val FROM {tbl1} JOIN {tbl2} /*+ tableOptions(is_replicated='true') */ ON {tbl1}.num > {tbl2}.num"
+    },
+    {
+      "description": "GROUP BY over a replicated table: one worker sends the partial aggregates",
+      "sql": "SELECT {tbl2}.num, COUNT(*) FROM {tbl2} /*+ tableOptions(is_replicated='true') */ GROUP BY {tbl2}.num"
+    },
+    {
+      "description": "GROUP BY over a replicated table, with several workers per server",
+      "sql": "SET stageParallelism=2; SELECT {tbl2}.num, COUNT(*) FROM {tbl2} /*+ tableOptions(is_replicated='true') */ GROUP BY {tbl2}.num"
+    },
+    {
       "description": "Local JOIN between two replicated tables repeats the join result once per worker",
       "sql": "SELECT /*+ joinOptions(left_distribution_type = 'local', right_distribution_type = 'local') */ {tbl1}.num, {tbl1}.name, {tbl2}.num, {tbl2}.val FROM {tbl1} /*+ tableOptions(is_replicated='true') */ JOIN {tbl2} /*+ tableOptions(is_replicated='true') */ ON {tbl1}.num > {tbl2}.num",
       "expectedException": ".*Cannot give every worker the whole of both sides of the join.*",
