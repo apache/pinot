@@ -302,7 +302,6 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
     //Basebrokerstarter handles the lifecycle of the system event publisher.
     if (_brokerConf.getProperty(CommonConstants.SystemEvents.Broker.ENABLE_BROKER_SYSTEM_EVENTS,
         CommonConstants.SystemEvents.Broker.DEFAULT_ENABLE_BROKER_SYSTEM_EVENTS)) {
-      //initialize SystemEventProcessor inside this
       initializeSystemEvents();
     }
   }
@@ -1356,11 +1355,10 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
     int queueCapacity = Integer.getInteger(_brokerConf.getProperty(CommonConstants.SystemEvents.Broker.QUEUE_CAPACITY));
 
     //instantiate brokerquerytransformer
-    SystemEventTransformer<RequestContext> transformer =
-        new BrokerQueryEventTransformer(/* promotion config from the controller that the
-      user passed */);
+    SystemEventTransformer<RequestContext> transformer = new
+        BrokerQueryEventTransformer(SystemEventComponent.BROKER);
     //create a publisher based on the publisher that the user wants
-    //this is done so that the publishe is extensible and generic.
+    //this is done so that the publisher is extensible and generic.
     SystemEventPublisher publisher =
         SystemEventPublisherFactory.init(_brokerConf);
     _systemEventProcessor = new SystemEventProcessor(SystemEventComponent.BROKER, transformer, publisher, queueCapacity);

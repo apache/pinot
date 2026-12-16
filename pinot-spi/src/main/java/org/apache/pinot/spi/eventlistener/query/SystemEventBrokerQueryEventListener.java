@@ -42,6 +42,9 @@ public class SystemEventBrokerQueryEventListener implements BrokerQueryEventList
     // on query completion, hand the request context off to the MPSC queue.
     // Let the consumer and queue
     //handle the column promotion and passing the message to the publisher.
-
+    if  (_eventConsumer != null) {
+      //only blocks till it hands it off to the MPSC queue
+      _eventConsumer.accept(requestContext);
+    }
   }
 }

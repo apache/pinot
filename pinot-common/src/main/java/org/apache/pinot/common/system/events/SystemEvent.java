@@ -23,11 +23,16 @@ import java.util.Map;
 
 
 public class SystemEvent {
-  //define the event payload here, but each one can have differing shapes.
-  //so; define the tiered one here, the transformer will come in after this and will be responsible
-  //for column promotion
+  //all transformers convert everything to a generic systemEvent shape.
+  private final SystemEventEnvelope _eventEnvelope;
+  private final Map<String,String> _attributes;
+  private final Map<String,String> _promotedAttributes;
 
-  private EventEnvelope _eventEnvelope;
-  private Map<String,Object> _attributes;
-  private Map<String,Object> _promotedAttributes;
+  public SystemEvent(SystemEventEnvelope systemEventEnvelope, Map<String, String> attributes,
+      Map<String, String> promotedAttributes) {
+    _eventEnvelope = systemEventEnvelope;
+    _attributes = attributes;
+    _promotedAttributes = promotedAttributes;
+  }
+
 }
