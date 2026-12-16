@@ -308,6 +308,20 @@ public class ImmutableSegmentImpl implements ImmutableSegment {
     return _segmentDirectory.getTier();
   }
 
+  /// Copies this segment's files into `dest` through its [SegmentDirectory], the same way a reload copies a segment
+  /// out of its current storage before reprocessing it. Unlike copying [SegmentMetadataImpl#getIndexDir()], this works
+  /// for any [SegmentDirectory] implementation, including one whose files are not in a local directory.
+  ///
+  /// The segment itself is not modified. The caller must hold a reference to the segment for the whole copy (e.g. one
+  /// acquired from its table data manager) so that it is not destroyed while its files are read.
+  ///
+  /// @param dest the destination directory
+  public void copyTo(File dest)
+      throws Exception {
+    Preconditions.checkState(!_destroyed, "Cannot copy destroyed segment: %s", getSegmentName());
+    _segmentDirectory.copyTo(dest);
+  }
+
   @Override
   public String getSegmentName() {
     return _segmentMetadata.getName();
