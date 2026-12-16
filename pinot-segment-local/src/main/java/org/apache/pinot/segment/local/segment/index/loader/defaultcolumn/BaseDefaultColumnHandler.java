@@ -1363,10 +1363,12 @@ public abstract class BaseDefaultColumnHandler implements DefaultColumnHandler {
     if (forwardIndexConfig == null) {
       forwardIndexConfig = ForwardIndexConfig.getDefault(
           hasDictionary ? FieldConfig.EncodingType.DICTIONARY : FieldConfig.EncodingType.RAW);
-    } else if (!hasDictionary && forwardIndexConfig.getEncodingType() == FieldConfig.EncodingType.DICTIONARY) {
-      // A column built without a dictionary, such as a MAP column, which never has one, can still resolve to the
-      // default DICTIONARY encoding when the table config does not set one. Without a dictionary the forward index
-      // must be RAW, as segment creation reconciles in BaseSegmentCreator#adaptConfig.
+    } else if (forwardIndexConfig.getEncodingType() == FieldConfig.EncodingType.DICTIONARY
+        && _schema.getFieldSpecFor(column).getDataType().getStoredType() == DataType.MAP) {
+      // A MAP column never has a dictionary, but resolves to the default DICTIONARY encoding when the table config does
+      // not set one. Its forward index must be RAW, as segment creation reconciles in BaseSegmentCreator#adaptConfig.
+      // Other types get here only with a config that table validation refuses. Building those RAW would fail the
+      // segment load, because ForwardIndexHandler then asks for the missing dictionary, so they are left alone.
       forwardIndexConfig = new ForwardIndexConfig.Builder(forwardIndexConfig, FieldConfig.EncodingType.RAW).build();
     }
     return forwardIndexConfig;
