@@ -59,7 +59,6 @@ public class IndexingConfig extends BaseJsonConfig {
   private SegmentPartitionConfig _segmentPartitionConfig;
   private boolean _aggregateMetrics;
   private boolean _nullHandlingEnabled;
-  private boolean _columnMajorSegmentBuilderEnabled = true;
   private boolean _skipSegmentPreprocess;
   // If set to true, uses NoDictColumnStatisticsCollector for stats collection for no-dictionary columns.
   // Once we are confident about the stability of NoDictColumnStatisticsCollector,
@@ -332,14 +331,6 @@ public class IndexingConfig extends BaseJsonConfig {
 
   public void setNullHandlingEnabled(boolean nullHandlingEnabled) {
     _nullHandlingEnabled = nullHandlingEnabled;
-  }
-
-  public boolean isColumnMajorSegmentBuilderEnabled() {
-    return _columnMajorSegmentBuilderEnabled;
-  }
-
-  public void setColumnMajorSegmentBuilderEnabled(boolean columnMajorSegmentBuilderEnabled) {
-    _columnMajorSegmentBuilderEnabled = columnMajorSegmentBuilderEnabled;
   }
 
   public boolean isSkipSegmentPreprocess() {

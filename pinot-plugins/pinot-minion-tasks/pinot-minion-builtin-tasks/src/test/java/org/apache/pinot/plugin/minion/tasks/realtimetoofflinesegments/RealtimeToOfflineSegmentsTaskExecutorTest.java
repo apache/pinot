@@ -31,13 +31,12 @@ import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.pinot.common.utils.config.SchemaSerDeUtils;
 import org.apache.pinot.common.utils.config.TableConfigSerDeUtils;
 import org.apache.pinot.core.common.MinionConstants;
-import org.apache.pinot.core.common.ObjectSerDeUtils;
 import org.apache.pinot.core.minion.PinotTaskConfig;
 import org.apache.pinot.minion.MinionContext;
 import org.apache.pinot.plugin.minion.tasks.MinionTaskTestUtils;
 import org.apache.pinot.plugin.minion.tasks.SegmentConversionResult;
 import org.apache.pinot.segment.local.customobject.AvgPair;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.segment.readers.PinotSegmentRecordReader;
 import org.apache.pinot.segment.spi.ColumnMetadata;
@@ -162,8 +161,7 @@ public class RealtimeToOfflineSegmentsTaskExecutorTest {
       config.setOutDir(ORIGINAL_SEGMENT_DIR.getPath());
       config.setTableName(TABLE_NAME);
       config.setSegmentName(segmentName);
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(config, recordReader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, recordReader);
       driver.build();
       _segmentIndexDirList.add(new File(ORIGINAL_SEGMENT_DIR, segmentName));
     }
@@ -178,8 +176,7 @@ public class RealtimeToOfflineSegmentsTaskExecutorTest {
       config.setOutDir(ORIGINAL_SEGMENT_DIR.getPath());
       config.setTableName(TABLE_NAME_EPOCH_HOURS);
       config.setSegmentName(segmentName);
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(config, recordReader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, recordReader);
       driver.build();
       _segmentIndexDirListEpochHours.add(new File(ORIGINAL_SEGMENT_DIR, segmentName));
     }
@@ -194,8 +191,7 @@ public class RealtimeToOfflineSegmentsTaskExecutorTest {
       config.setOutDir(ORIGINAL_SEGMENT_DIR.getPath());
       config.setTableName(TABLE_NAME_SDF);
       config.setSegmentName(segmentName);
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(config, recordReader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, recordReader);
       driver.build();
       _segmentIndexDirListSDF.add(new File(ORIGINAL_SEGMENT_DIR, segmentName));
     }
@@ -217,8 +213,7 @@ public class RealtimeToOfflineSegmentsTaskExecutorTest {
       config.setOutDir(ORIGINAL_SEGMENT_DIR.getPath());
       config.setTableName(TABLE_NAME_AVG);
       config.setSegmentName(segmentName);
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(config, recordReader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, recordReader);
       driver.build();
       _segmentIndexDirListAvg.add(new File(ORIGINAL_SEGMENT_DIR, segmentName));
     }
@@ -414,7 +409,7 @@ public class RealtimeToOfflineSegmentsTaskExecutorTest {
     for (int v = start; v < end; v++) {
       avgPair.apply(v);
     }
-    return ObjectSerDeUtils.AVG_PAIR_SER_DE.serialize(avgPair);
+    return avgPair.toBytes();
   }
 
   private static AvgPair readAvgPair(File segmentDir)
@@ -424,7 +419,7 @@ public class RealtimeToOfflineSegmentsTaskExecutorTest {
     try {
       Assert.assertTrue(reader.hasNext());
       GenericRow row = reader.next();
-      return ObjectSerDeUtils.AVG_PAIR_SER_DE.deserialize((byte[]) row.getValue(M_AVG));
+      return AvgPair.fromBytes((byte[]) row.getValue(M_AVG));
     } finally {
       reader.close();
     }

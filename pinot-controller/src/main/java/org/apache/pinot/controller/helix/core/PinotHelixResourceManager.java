@@ -215,6 +215,8 @@ import org.apache.pinot.spi.utils.TimeUtils;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.spi.utils.retry.RetryPolicies;
 import org.apache.pinot.spi.utils.retry.RetryPolicy;
+import org.apache.pinot.sql.ddl.compile.DdlCompiler;
+import org.apache.pinot.sql.ddl.compile.MaterializedViewDdlHandler;
 import org.apache.zookeeper.KeeperException;
 import org.apache.zookeeper.Op;
 import org.apache.zookeeper.data.Stat;
@@ -426,7 +428,7 @@ public class PinotHelixResourceManager {
   protected SegmentDeletionManager createSegmentDeletionManager(String dataDir, HelixAdmin helixAdmin,
       String helixClusterName, ZkHelixPropertyStore<ZNRecord> propertyStore, int deletedSegmentsRetentionInDays) {
     return new SegmentDeletionManager(dataDir, helixAdmin, helixClusterName, propertyStore,
-        deletedSegmentsRetentionInDays);
+        deletedSegmentsRetentionInDays, _controllerConf != null && _controllerConf.isDeletedSegmentsPreserveMetadata());
   }
 
   /// Get the Helix manager.
@@ -2015,23 +2017,9 @@ public class PinotHelixResourceManager {
       LOGGER.info("Adding table {} with {} stream metadata entries", tableNameWithType, streamMetadataList.size());
     }
 
-    if (getTableConfig(tableNameWithType) != null) {
-      throw new TableAlreadyExistsException("Table config for " + tableNameWithType
-          + " already exists. If this is unexpected, try deleting the table to remove all metadata associated"
-          + " with it before attempting to recreate.");
-    }
-
+    checkTableCreationConflicts(tableConfig);
     String rawTableName = TableNameBuilder.extractRawTableName(tableNameWithType);
-    if (ZKMetadataProvider.isLogicalTableExists(_propertyStore, rawTableName)) {
-      throw new TableAlreadyExistsException(
-          "Logical table '" + rawTableName + "' already exists. Please use a different name for the physical table.");
-    }
-    if (_helixAdmin.getResourceExternalView(_helixClusterName, tableNameWithType) != null) {
-      throw new TableAlreadyExistsException("External view for " + tableNameWithType
-          + " still exists. If the table is just deleted, please wait for the clean up to finish before recreating it. "
-          + "If the external view is not removed after a long time, try restarting the servers showing up in the "
-          + "external view");
-    }
+    TableType tableType = tableConfig.getTableType();
 
     LOGGER.info("Adding table {}: Validate table configs", tableNameWithType);
     validateTableTenantConfig(tableConfig);
@@ -2043,7 +2031,6 @@ public class PinotHelixResourceManager {
 
     IdealState idealState =
         PinotTableIdealStateBuilder.buildEmptyIdealStateFor(tableNameWithType, tableConfig.getReplication());
-    TableType tableType = tableConfig.getTableType();
     // Ensure that table is not created if schema is not present
     if (ZKMetadataProvider.getSchema(_propertyStore, rawTableName) == null) {
       throw new InvalidTableConfigException("No schema defined for table: " + tableNameWithType);
@@ -2101,6 +2088,45 @@ public class PinotHelixResourceManager {
     persistMaterializedViewDefinitionMetadataBestEffort(tableConfig);
     notifyMaterializedViewConsistencyManagerForTableCreate(tableConfig);
     LOGGER.info("Adding table {}: Successfully added table", tableNameWithType);
+  }
+
+  /// Checks for existing metadata or shared names that conflict with creating the table.
+  /// @throws TableAlreadyExistsException if the table cannot be created because of a conflict
+  public void checkTableCreationConflicts(TableConfig tableConfig) {
+    String tableNameWithType = tableConfig.getTableName();
+    if (getTableConfig(tableNameWithType) != null) {
+      throw new TableAlreadyExistsException("Table config for " + tableNameWithType
+          + " already exists. If this is unexpected, try deleting the table to remove all metadata associated"
+          + " with it before attempting to recreate.");
+    }
+
+    String rawTableName = TableNameBuilder.extractRawTableName(tableNameWithType);
+    if (ZKMetadataProvider.isLogicalTableExists(_propertyStore, rawTableName)) {
+      throw new TableAlreadyExistsException(
+          "Logical table '" + rawTableName + "' already exists. Please use a different name for the physical table.");
+    }
+    // The OFFLINE and REALTIME variants share segment storage under the raw table name.
+    if (TableNameBuilder.isRealtimeTableResource(tableNameWithType)) {
+      String offlineTableName = rawTableName + "_" + TableType.OFFLINE;
+      TableConfig offlineConfig = getTableConfig(offlineTableName);
+      String definitionPath = ZKMetadataProvider.constructPropertyStorePathForMaterializedViewDefinition(
+          offlineTableName);
+      if ((offlineConfig != null && offlineConfig.isMaterializedView())
+          || _propertyStore.exists(definitionPath, AccessOption.PERSISTENT)) {
+        throw new TableAlreadyExistsException(
+            "A materialized view already uses the REALTIME table name '" + rawTableName + "'.");
+      }
+    } else if (tableConfig.isMaterializedView()
+        && getTableConfig(rawTableName + "_" + TableType.REALTIME) != null) {
+      throw new TableAlreadyExistsException(
+          "A REALTIME table already uses the materialized view name '" + rawTableName + "'.");
+    }
+    if (_helixAdmin.getResourceExternalView(_helixClusterName, tableNameWithType) != null) {
+      throw new TableAlreadyExistsException("External view for " + tableNameWithType
+          + " still exists. If the table is just deleted, please wait for the clean up to finish before recreating it. "
+          + "If the external view is not removed after a long time, try restarting the servers showing up in the "
+          + "external view");
+    }
   }
 
   /// Adds a logical table.
@@ -2386,6 +2412,11 @@ public class PinotHelixResourceManager {
     return _helixDataAccessor.getBaseDataAccessor().remove(path, -1);
   }
 
+  /// Removes only a leaf, even if children are added concurrently.
+  public boolean deleteZKLeaf(String path) {
+    return _helixDataAccessor.getBaseDataAccessor().removeWithExpectedVersion(path, AccessOption.PERSISTENT, -1);
+  }
+
   public ZNRecord readZKData(String path) {
     return _helixDataAccessor.getBaseDataAccessor().get(path, null, -1);
   }
@@ -2615,10 +2646,15 @@ public class PinotHelixResourceManager {
     String tableNameWithType = tableConfig.getTableName();
     TableConfig existingTableConfig = getTableConfig(tableNameWithType);
     if (existingTableConfig != null) {
+      if (existingTableConfig.isMaterializedView() && tableConfig.isMaterializedView()) {
+        MaterializedViewDdlHandler handler = DdlCompiler.getMaterializedViewDdlHandler();
+        existingTableConfig = handler.normalizeRefreshTask(existingTableConfig);
+        tableConfig = handler.normalizeRefreshTask(tableConfig);
+      }
       List<String> violations = TableConfigUtils.validateBackwardCompatibility(tableConfig, existingTableConfig);
       if (!violations.isEmpty()) {
         String tableName = tableConfig.getTableName();
-        if (force) {
+        if (force && !existingTableConfig.isMaterializedView() && !tableConfig.isMaterializedView()) {
           LOGGER.warn("Forcing a config update for table: {} with violations: {}."
               + "This may cause data inconsistencies or data loss. Be cautious during compactions, and "
               + "pause consumption beforehand and disable SNAPSHOT mode in upsertConfig and restart for the changes"
@@ -4519,7 +4555,7 @@ public class PinotHelixResourceManager {
   /// server instances. With BiMap, both mappings are easily available
   public BiMap<String, String> getDataInstanceAdminEndpoints(Set<String> instances)
       throws InvalidConfigException {
-    BiMap<String, String> endpointToInstance = HashBiMap.create(instances.size());
+    BiMap<String, String> instanceToEndpoint = HashBiMap.create(instances.size());
     for (String instance : instances) {
       String instanceAdminEndpoint;
       try {
@@ -4531,9 +4567,9 @@ public class PinotHelixResourceManager {
         LOGGER.error(errorMessage, e);
         throw new InvalidConfigException(errorMessage);
       }
-      endpointToInstance.put(instance, instanceAdminEndpoint);
+      instanceToEndpoint.put(instance, instanceAdminEndpoint);
     }
-    return endpointToInstance;
+    return instanceToEndpoint;
   }
 
   /// Returns the service identity provider used for outbound Server admin API requests.
@@ -4617,18 +4653,10 @@ public class PinotHelixResourceManager {
     // Create a segment lineage entry id
     String segmentLineageEntryId = SegmentLineageUtils.generateLineageEntryId();
 
-    // Check that all the segments from 'segmentsFrom' exist in the table
-    Set<String> segmentsForTable = new HashSet<>(getSegmentsFor(tableNameWithType, true));
-    for (String segment : segmentsFrom) {
-      Preconditions.checkState(segmentsForTable.contains(segment),
-          "Segment: %s from 'segmentsFrom' does not exist in table: %s", segment, tableNameWithType);
-    }
-
-    // Check that all the segments from 'segmentTo' does not exist in the table
-    for (String segment : segmentsTo) {
-      Preconditions.checkState(!segmentsForTable.contains(segment), "Segment: %s from 'segmentsTo' exists in table: %s",
-          segment, tableNameWithType);
-    }
+    validateSegmentsForStartReplace(tableNameWithType, segmentsFrom, segmentsTo,
+        new HashSet<>(getSegmentsFor(tableNameWithType, true)));
+    Set<String> segmentsFromSet = new HashSet<>(segmentsFrom);
+    Set<String> segmentsToSet = new HashSet<>(segmentsTo);
     List<String> segmentsToCleanUp = new ArrayList<>();
     int attemptCount;
     synchronized (getLineageUpdaterLock(tableNameWithType)) {
@@ -4655,6 +4683,12 @@ public class PinotHelixResourceManager {
           Preconditions.checkState(segmentLineage.getLineageEntry(segmentLineageEntryId) == null,
               "Entry id: %s already exists in the segment lineage for table: %s", segmentLineageEntryId,
               tableNameWithType);
+
+          // The check before the lock can be stale because a concurrent 'endReplaceSegments' or revert may change which
+          // segments are served. Re-run it against the lineage read here, which the versioned write below guards.
+          Set<String> servedSegments = new HashSet<>(getSegmentsFor(tableNameWithType, false));
+          SegmentLineageUtils.filterSegmentsBasedOnLineageInPlace(servedSegments, segmentLineage);
+          validateSegmentsForStartReplace(tableNameWithType, segmentsFrom, segmentsTo, servedSegments);
 
           Iterator<Map.Entry<String, LineageEntry>> entryIterator =
               segmentLineage.getLineageEntries().entrySet().iterator();
@@ -4683,8 +4717,8 @@ public class PinotHelixResourceManager {
             //    at any time in case of REFRESH use case.
             if (forceCleanup) {
               if (lineageEntry.getState() == LineageEntryState.IN_PROGRESS && (
-                  !Collections.disjoint(segmentsFrom, lineageEntry.getSegmentsFrom()) || !Collections.disjoint(
-                      segmentsTo, lineageEntry.getSegmentsTo()))) {
+                  !Collections.disjoint(segmentsFromSet, lineageEntry.getSegmentsFrom()) || !Collections.disjoint(
+                      segmentsToSet, lineageEntry.getSegmentsTo()))) {
                 LOGGER.info(
                     "Detected the incomplete lineage entry with overlapped 'segmentsFrom' or 'segmentsTo'. Deleting or "
                         + "reverting the lineage entry to unblock the new segment protocol. tableNameWithType={}, "
@@ -4799,6 +4833,20 @@ public class PinotHelixResourceManager {
         System.currentTimeMillis() - startReplaceSegmentsTs, attemptCount + 1, tableNameWithType, segmentsFrom,
         segmentsTo, segmentLineageEntryId);
     return segmentLineageEntryId;
+  }
+
+  /// Checks that every segment in 'segmentsFrom' is served and no segment in 'segmentsTo' is. 'servedSegments' must
+  /// exclude the segments hidden by the segment lineage.
+  private static void validateSegmentsForStartReplace(String tableNameWithType, List<String> segmentsFrom,
+      List<String> segmentsTo, Set<String> servedSegments) {
+    for (String segment : segmentsFrom) {
+      Preconditions.checkState(servedSegments.contains(segment),
+          "Segment: %s from 'segmentsFrom' does not exist in table: %s", segment, tableNameWithType);
+    }
+    for (String segment : segmentsTo) {
+      Preconditions.checkState(!servedSegments.contains(segment), "Segment: %s from 'segmentsTo' exists in table: %s",
+          segment, tableNameWithType);
+    }
   }
 
   /// Computes the end segment replace phase

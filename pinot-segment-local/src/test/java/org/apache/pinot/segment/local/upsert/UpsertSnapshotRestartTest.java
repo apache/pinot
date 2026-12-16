@@ -29,7 +29,7 @@ import org.apache.pinot.common.metrics.ServerMetrics;
 import org.apache.pinot.segment.local.data.manager.TableDataManager;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentImpl;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.utils.WatermarkUtils;
 import org.apache.pinot.segment.spi.MutableSegment;
@@ -257,8 +257,7 @@ public class UpsertSnapshotRestartTest {
     config.setOutDir(SEGMENTS_DIR.getAbsolutePath());
     config.setSegmentName(segmentName);
     config.setTableName(RAW_TABLE_NAME);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(rows));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, new GenericRowRecordReader(rows));
     driver.build();
   }
 
@@ -279,7 +278,7 @@ public class UpsertSnapshotRestartTest {
       throws Exception {
     ImmutableSegmentImpl segment = load(segmentName);
     try {
-      return segment.loadDocIdsFromSnapshot(V1Constants.VALID_DOC_IDS_SNAPSHOT_FILE_NAME) != null;
+      return segment.loadDocIdsFromSnapshot(V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME) != null;
     } finally {
       segment.destroy();
     }
@@ -289,7 +288,7 @@ public class UpsertSnapshotRestartTest {
       throws Exception {
     ImmutableSegmentImpl segment = load(segmentName);
     try {
-      return String.valueOf(segment.loadDocIdsFromSnapshot(V1Constants.VALID_DOC_IDS_SNAPSHOT_FILE_NAME));
+      return String.valueOf(segment.loadDocIdsFromSnapshot(V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME));
     } finally {
       segment.destroy();
     }
@@ -324,7 +323,7 @@ public class UpsertSnapshotRestartTest {
     List<ImmutableSegmentImpl> segments = addSegBFirst ? List.of(segB, segA) : List.of(segA, segB);
     List<ImmutableSegmentImpl> segmentsToAdd = new ArrayList<>();
     for (ImmutableSegmentImpl segment : segments) {
-      if (preload && segment.loadDocIdsFromSnapshot(V1Constants.VALID_DOC_IDS_SNAPSHOT_FILE_NAME) != null) {
+      if (preload && segment.loadDocIdsFromSnapshot(V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME) != null) {
         manager.preloadSegment(segment);
       } else {
         segmentsToAdd.add(segment);

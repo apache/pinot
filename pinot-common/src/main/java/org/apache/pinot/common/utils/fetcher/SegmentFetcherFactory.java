@@ -22,6 +22,7 @@ import java.io.File;
 import java.net.URI;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
@@ -122,6 +123,26 @@ public class SegmentFetcherFactory {
   public static void fetchSegmentToLocal(URI uri, File dest)
       throws Exception {
     getSegmentFetcher(uri.getScheme()).fetchSegmentToLocal(uri, dest);
+  }
+
+  /// Fetches a segment for an upload after the caller validates the source against its upload policy.
+  /// HTTP(S) uploads require a built-in fetcher so the transport can enforce destination checks and disable redirects.
+  public static void fetchSegmentToLocalForUpload(URI uri, File dest)
+      throws Exception {
+    String scheme = uri.getScheme();
+    if (CommonConstants.HTTP_PROTOCOL.equalsIgnoreCase(scheme)
+        || CommonConstants.HTTPS_PROTOCOL.equalsIgnoreCase(scheme)) {
+      if (uri.getHost() == null || uri.getRawUserInfo() != null) {
+        throw new IllegalArgumentException("Invalid HTTP upload source");
+      }
+      SegmentFetcher fetcher = getSegmentFetcher(scheme.toLowerCase(Locale.ROOT));
+      if (fetcher.getClass() != HttpSegmentFetcher.class && fetcher.getClass() != HttpsSegmentFetcher.class) {
+        throw new IllegalArgumentException("HTTP uploads require a built-in segment fetcher");
+      }
+      ((HttpSegmentFetcher) fetcher).fetchSegmentToLocalForUpload(uri, dest);
+    } else {
+      fetchSegmentToLocal(uri, dest);
+    }
   }
 
   /// Fetches a segment from URI location to local.

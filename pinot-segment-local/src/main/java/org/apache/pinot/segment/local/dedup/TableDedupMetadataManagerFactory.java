@@ -28,6 +28,7 @@ import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants.Server.Dedup;
+import org.apache.pinot.spi.utils.PinotReflectionUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -55,8 +56,9 @@ public class TableDedupMetadataManagerFactory {
       LOGGER.info("Creating TableDedupMetadataManager with class: {} for table: {}", metadataManagerClass,
           tableNameWithType);
       try {
-        metadataManager =
-            (TableDedupMetadataManager) Class.forName(metadataManagerClass).getConstructor().newInstance();
+        metadataManager = PinotReflectionUtils.loadClassWithoutInitializing(metadataManagerClass,
+                TableDedupMetadataManager.class, TableDedupMetadataManagerFactory.class.getClassLoader())
+            .getConstructor().newInstance();
       } catch (Exception e) {
         throw new RuntimeException(
             String.format("Caught exception while constructing TableDedupMetadataManager with class: %s for table: %s",

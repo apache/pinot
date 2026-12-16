@@ -19,7 +19,6 @@
 package org.apache.pinot.segment.local.indexsegment.mutable;
 
 import com.google.common.base.Preconditions;
-import com.google.common.base.Utf8;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import it.unimi.dsi.fastutil.booleans.BooleanArrayList;
@@ -90,6 +89,7 @@ import org.apache.pinot.segment.spi.index.FieldIndexConfigsUtil;
 import org.apache.pinot.segment.spi.index.IndexService;
 import org.apache.pinot.segment.spi.index.IndexType;
 import org.apache.pinot.segment.spi.index.StandardIndexes;
+import org.apache.pinot.segment.spi.index.TextIndexConfig;
 import org.apache.pinot.segment.spi.index.VectorIndexConfigProvider;
 import org.apache.pinot.segment.spi.index.creator.VectorIndexConfig;
 import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
@@ -126,6 +126,7 @@ import org.apache.pinot.spi.utils.BooleanUtils;
 import org.apache.pinot.spi.utils.ByteArray;
 import org.apache.pinot.spi.utils.FixedIntArray;
 import org.apache.pinot.spi.utils.MapUtils;
+import org.apache.pinot.spi.utils.Utf8Utils;
 import org.apache.pinot.spi.utils.UuidUtils;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.roaringbitmap.BatchIterator;
@@ -187,14 +188,10 @@ public class MutableSegmentImpl implements MutableSegment {
   private final String _upsertOutOfOrderRecordColumn;
   private final UpsertConfig.ConsistencyMode _upsertConsistencyMode;
 
-  // The valid doc ids are maintained locally instead of in the upsert metadata manager because:
-  // 1. There is only one consuming segment per partition, the committed segments do not need to modify the valid doc
-  //    ids for the consuming segment.
-  // 2. During the segment commitment, when loading the immutable version of this segment, in order to keep the result
-  //    correct, the valid doc ids should not be changed, only the record location should be changed.
-  // FIXME: There is a corner case for this approach which could cause inconsistency. When there is segment load during
-  //        consumption with newer timestamp (late event in consuming segment), the record location will be updated, but
-  //        the valid doc ids won't be updated.
+  // Maintained by the upsert metadata manager (via getValidDocIds() / getQueryableDocIds()) as records are indexed and
+  // as segments are loaded or replaced in the partition. During segment commitment (ConsistencyMode.NONE),
+  // replaceSegment() works on a snapshot copy of _validDocIds so the consuming segment's bitmap stays intact for
+  // concurrent queries until the immutable replacement is swapped in.
   private final ThreadSafeMutableRoaringBitmap _validDocIds;
   private final ThreadSafeMutableRoaringBitmap _queryableDocIds;
   private boolean _indexCapacityThresholdBreached;
@@ -297,7 +294,7 @@ public class MutableSegmentImpl implements MutableSegment {
     _logger =
         LoggerFactory.getLogger(MutableSegmentImpl.class.getName() + "_" + _segmentName + "_" + config.getStreamName());
 
-    // Metric aggregation can be enabled only if config is specified, and all dimensions have dictionary,
+    // Metric aggregation can be enabled only if config is specified, all dimensions and metrics are single-valued,
     // and no metrics have dictionary. If not enabled, the map returned is null.
     _recordIdMap = enableMetricsAggregationIfPossible(config);
 
@@ -347,6 +344,11 @@ public class MutableSegmentImpl implements MutableSegment {
       if (vectorIndexConfig.isEnabled()) {
         // A vector column holds one value per dimension, which may exceed the default cap
         contextBuilder.withMaxNumMultiValues(vectorIndexConfig.getVectorDimension());
+      } else if (!fieldSpec.isSingleValueField()) {
+        Integer maxNumMultiValues = indexConfigs.getConfig(StandardIndexes.forward()).getMaxNumMultiValues();
+        if (maxNumMultiValues != null) {
+          contextBuilder.withMaxNumMultiValues(maxNumMultiValues);
+        }
       }
       MutableIndexContext context = contextBuilder.build();
 
@@ -424,10 +426,12 @@ public class MutableSegmentImpl implements MutableSegment {
       // If the raw value is provided, use it for the forward/dictionary index of this column by wrapping the
       // already created MutableIndex with a SameValue implementation. This optimization can only be done when
       // the mutable index is being reused
-      boolean reuseMutableIndex = indexConfigs.getConfig(StandardIndexes.text()).isReuseMutableIndex();
+      // Dictionary-based text indexes rebuild at sealing and require the original dictionary values.
+      TextIndexConfig textIndexConfig = indexConfigs.getConfig(StandardIndexes.text());
+      boolean reuseMutableIndex = textIndexConfig.isReuseMutableIndex() && !textIndexConfig.isBuildOnDictionary();
       if (reuseMutableIndex) {
         hasColumnWithReuseMutableTextIndex = true;
-        Object rawValueForTextIndex = indexConfigs.getConfig(StandardIndexes.text()).getRawValueForTextIndex();
+        Object rawValueForTextIndex = textIndexConfig.getRawValueForTextIndex();
         if (rawValueForTextIndex != null) {
           if (dictionary == null) {
             MutableIndex forwardIndex = mutableIndexes.get(StandardIndexes.forward());
@@ -697,6 +701,8 @@ public class MutableSegmentImpl implements MutableSegment {
         // TODO fix this metadata mismatch scenario
         boolean isOutOfOrderRecord = !_partitionUpsertMetadataManager.addRecord(this, recordInfo);
         if (_upsertOutOfOrderRecordColumn != null) {
+          // The input never carries this column, so the null value transformer marked it null; the flag is a real value
+          updatedRow.removeNullValueField(_upsertOutOfOrderRecordColumn);
           updatedRow.putValue(_upsertOutOfOrderRecordColumn, BooleanUtils.toInt(isOutOfOrderRecord));
         }
         if (!isOutOfOrderRecord || !_upsertDropOutOfOrderRecord) {
@@ -862,7 +868,7 @@ public class MutableSegmentImpl implements MutableSegment {
 
       Object value = row.getValue(entry.getKey());
       if (value == null) {
-        recordIndexingError("DICTIONARY");
+        recordIndexingError(entry.getKey(), "DICTIONARY");
       } else {
         if (indexContainer._fieldSpec.isSingleValueField()) {
           indexContainer._dictId = dictionary.index(value);
@@ -979,7 +985,7 @@ public class MutableSegmentImpl implements MutableSegment {
             mutableIndex.add(value, dictId, docId);
             updateIndexCapacityThresholdBreached(mutableIndex, indexEntry.getKey(), column);
           } catch (Exception e) {
-            recordIndexingError(indexEntry.getKey(), e);
+            recordIndexingError(column, indexEntry.getKey(), e);
           }
         }
 
@@ -1020,7 +1026,7 @@ public class MutableSegmentImpl implements MutableSegment {
             mutableIndex.add(values, dictIds, docId);
             updateIndexCapacityThresholdBreached(mutableIndex, indexEntry.getKey(), column);
           } catch (Exception e) {
-            recordIndexingError(indexEntry.getKey(), e);
+            recordIndexingError(column, indexEntry.getKey(), e);
           }
         }
         indexContainer._valuesInfo.updateMVNumValues(values.length);
@@ -1093,8 +1099,8 @@ public class MutableSegmentImpl implements MutableSegment {
     }
   }
 
-  private void recordIndexingError(IndexType<?, ?, ?> indexType, Exception exception) {
-    _logger.error("failed to index value with {}", indexType, exception);
+  private void recordIndexingError(String columnName, IndexType<?, ?, ?> indexType, Exception exception) {
+    _logger.error("Failed to index value for column: {} with index: {}", columnName, indexType, exception);
     if (_serverMetrics != null) {
       String indexMetricName = indexType.getPrettyName().toUpperCase(Locale.US);
       String metricKeyName = _realtimeTableName + "-" + indexMetricName + "-indexingError";
@@ -1102,8 +1108,8 @@ public class MutableSegmentImpl implements MutableSegment {
     }
   }
 
-  private void recordIndexingError(String indexType) {
-    _logger.error("failed to index value with {}", indexType);
+  private void recordIndexingError(String columnName, String indexType) {
+    _logger.error("Failed to index value for column: {} with index: {}", columnName, indexType);
     if (_serverMetrics != null) {
       String metricKeyName = _realtimeTableName + "-" + indexType + "-indexingError";
       _serverMetrics.addMeteredTableValue(metricKeyName, ServerMeter.INDEXING_FAILURES, 1);
@@ -1591,12 +1597,11 @@ public class MutableSegmentImpl implements MutableSegment {
     }
 
     int i = 0;
-    // Dimension and time columns form the aggregation key. They are always dictionary encoded in the consuming
-    // segment (isNoDictionaryColumn forces a dictionary on them when aggregation is enabled), so the _dictId read
-    // below is always valid. Keep this set of columns in sync with the field types forced there.
+    // Dimension and time columns form the aggregation key. They are always single-valued (enforced in
+    // enableMetricsAggregationIfPossible; see https://github.com/apache/pinot/issues/3867) and dictionary encoded in
+    // the consuming segment (isNoDictionaryColumn forces a dictionary on them when aggregation is enabled), so the
+    // _dictId read below is always valid. Keep this set of columns in sync with the field types forced there.
     int[] dictIds = new int[_numKeyColumns]; // dimensions + date time columns + time column.
-
-    // FIXME: this for loop breaks for multi value dimensions. https://github.com/apache/pinot/issues/3867
     for (FieldSpec fieldSpec : _physicalDimensionFieldSpecs) {
       dictIds[i++] = _indexContainerMap.get(fieldSpec.getName())._dictId;
     }
@@ -1720,7 +1725,7 @@ public class MutableSegmentImpl implements MutableSegment {
       switch (dataType) {
         case STRING: {
           for (Object value : values) {
-            rowLength += Utf8.encodedLength((String) value);
+            rowLength += Utf8Utils.encodedLength((String) value);
           }
 
           _varByteMVMaxRowLengthInBytes = Math.max(_varByteMVMaxRowLengthInBytes, rowLength);

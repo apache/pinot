@@ -166,7 +166,7 @@ public class ConcurrentMapPartitionUpsertMetadataManagerForConsistentDeletesTest
       @Nullable List<PrimaryKey> primaryKeys, SegmentMetadataImpl segmentMetadata, MutableRoaringBitmap snapshot) {
     ImmutableSegmentImpl segment = mockImmutableSegment(sequenceNumber, validDocIds, queryableDocIds, primaryKeys);
     when(segment.getSegmentMetadata()).thenReturn(segmentMetadata);
-    when(segment.loadDocIdsFromSnapshot(V1Constants.VALID_DOC_IDS_SNAPSHOT_FILE_NAME)).thenReturn(snapshot);
+    when(segment.loadDocIdsFromSnapshot(V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME)).thenReturn(snapshot);
     return segment;
   }
 
@@ -404,37 +404,37 @@ public class ConcurrentMapPartitionUpsertMetadataManagerForConsistentDeletesTest
   public void testGetQueryableDocIds() {
     boolean[] deleteFlags1 = new boolean[]{false, false, false, true, true, false};
     int[] docIds1 = new int[]{2, 4, 5};
-    MutableRoaringBitmap validDocIdsSnapshot1 = new MutableRoaringBitmap();
-    validDocIdsSnapshot1.add(docIds1);
+    MutableRoaringBitmap validDocIdsOnDiskBitmap1 = new MutableRoaringBitmap();
+    validDocIdsOnDiskBitmap1.add(docIds1);
     MutableRoaringBitmap queryableDocIds1 = new MutableRoaringBitmap();
     queryableDocIds1.add(new int[]{2, 5});
-    verifyGetQueryableDocIds(false, deleteFlags1, validDocIdsSnapshot1, queryableDocIds1);
+    verifyGetQueryableDocIds(false, deleteFlags1, validDocIdsOnDiskBitmap1, queryableDocIds1);
 
     // all records are not deleted
     boolean[] deleteFlags2 = new boolean[]{false, false, false, false, false, false};
     int[] docIds2 = new int[]{2, 4, 5};
-    MutableRoaringBitmap validDocIdsSnapshot2 = new MutableRoaringBitmap();
-    validDocIdsSnapshot2.add(docIds2);
+    MutableRoaringBitmap validDocIdsOnDiskBitmap2 = new MutableRoaringBitmap();
+    validDocIdsOnDiskBitmap2.add(docIds2);
     MutableRoaringBitmap queryableDocIds2 = new MutableRoaringBitmap();
     queryableDocIds2.add(docIds2);
-    verifyGetQueryableDocIds(false, deleteFlags2, validDocIdsSnapshot2, queryableDocIds2);
+    verifyGetQueryableDocIds(false, deleteFlags2, validDocIdsOnDiskBitmap2, queryableDocIds2);
 
     // delete column has null values
     boolean[] deleteFlags3 = new boolean[]{false, false, false, false, false, false};
     int[] docIds3 = new int[]{2, 4, 5};
-    MutableRoaringBitmap validDocIdsSnapshot3 = new MutableRoaringBitmap();
-    validDocIdsSnapshot3.add(docIds3);
+    MutableRoaringBitmap validDocIdsOnDiskBitmap3 = new MutableRoaringBitmap();
+    validDocIdsOnDiskBitmap3.add(docIds3);
     MutableRoaringBitmap queryableDocIds3 = new MutableRoaringBitmap();
     queryableDocIds3.add(docIds3);
-    verifyGetQueryableDocIds(true, deleteFlags3, validDocIdsSnapshot3, queryableDocIds3);
+    verifyGetQueryableDocIds(true, deleteFlags3, validDocIdsOnDiskBitmap3, queryableDocIds3);
 
     // All records are deleted record.
     boolean[] deleteFlags4 = new boolean[]{true, true, true, true, true, true};
     int[] docIds4 = new int[]{2, 4, 5};
-    MutableRoaringBitmap validDocIdsSnapshot4 = new MutableRoaringBitmap();
-    validDocIdsSnapshot4.add(docIds4);
+    MutableRoaringBitmap validDocIdsOnDiskBitmap4 = new MutableRoaringBitmap();
+    validDocIdsOnDiskBitmap4.add(docIds4);
     MutableRoaringBitmap queryableDocIds4 = new MutableRoaringBitmap();
-    verifyGetQueryableDocIds(false, deleteFlags4, validDocIdsSnapshot4, queryableDocIds4);
+    verifyGetQueryableDocIds(false, deleteFlags4, validDocIdsOnDiskBitmap4, queryableDocIds4);
   }
 
   private void verifyAddReplaceRemoveSegment(HashFunction hashFunction)
@@ -458,11 +458,11 @@ public class ConcurrentMapPartitionUpsertMetadataManagerForConsistentDeletesTest
     ImmutableSegmentImpl segment1 =
         mockImmutableSegmentWithSegmentMetadata(1, validDocIds1, null, primaryKeys1, segmentMetadata1, null);
     List<RecordInfo> recordInfoList1;
-    // get recordInfo from validDocIdSnapshot.
+    // get recordInfo from validDocIdsOnDiskBitmap.
     // segment1 snapshot: 0 -> {5, 100}, 1 -> {4, 120}, 2 -> {2, 100}
     int[] docIds1 = new int[]{2, 4, 5};
-    MutableRoaringBitmap validDocIdsSnapshot1 = new MutableRoaringBitmap();
-    validDocIdsSnapshot1.add(docIds1);
+    MutableRoaringBitmap validDocIdsOnDiskBitmap1 = new MutableRoaringBitmap();
+    validDocIdsOnDiskBitmap1.add(docIds1);
     recordInfoList1 = getRecordInfoList(primaryKeys.length, primaryKeys, timestamps, null);
     upsertMetadataManager.addSegment(segment1, validDocIds1, null, recordInfoList1.iterator());
     trackedSegments.add(segment1);
@@ -485,11 +485,11 @@ public class ConcurrentMapPartitionUpsertMetadataManagerForConsistentDeletesTest
         mockImmutableSegmentWithSegmentMetadata(2, validDocIds2, null, getPrimaryKeyList(numRecords, primaryKeys),
             segmentMetadata2, null);
     List<RecordInfo> recordInfoList2;
-    // get recordInfo from validDocIdSnapshot.
+    // get recordInfo from validDocIdsOnDiskBitmap.
     // segment2 snapshot: 0 -> {0, 100}, 2 -> {2, 120}, 3 -> {3, 80}
     // segment1 snapshot: 1 -> {4, 120}
-    MutableRoaringBitmap validDocIdsSnapshot2 = new MutableRoaringBitmap();
-    validDocIdsSnapshot2.add(0, 2, 3);
+    MutableRoaringBitmap validDocIdsOnDiskBitmap2 = new MutableRoaringBitmap();
+    validDocIdsOnDiskBitmap2.add(0, 2, 3);
     recordInfoList2 = getRecordInfoList(primaryKeys.length, primaryKeys, timestamps, null);
     upsertMetadataManager.addSegment(segment2, validDocIds2, null, recordInfoList2.iterator());
     trackedSegments.add(segment2);
@@ -754,11 +754,11 @@ public class ConcurrentMapPartitionUpsertMetadataManagerForConsistentDeletesTest
     List<PrimaryKey> primaryKeys1 = getPrimaryKeyList(numRecords, primaryKeys);
     ImmutableSegmentImpl segment1 = mockImmutableSegment(1, validDocIds1, queryableDocIds1, primaryKeys1);
     List<RecordInfo> recordInfoList1;
-    // get recordInfo from validDocIdSnapshot.
+    // get recordInfo from validDocIdsOnDiskBitmap.
     // segment1 snapshot: 0 -> {5, 100}, 1 -> {4, 120}, 2 -> {2, 100}
     int[] docIds1 = new int[]{2, 4, 5};
-    MutableRoaringBitmap validDocIdsSnapshot1 = new MutableRoaringBitmap();
-    validDocIdsSnapshot1.add(docIds1);
+    MutableRoaringBitmap validDocIdsOnDiskBitmap1 = new MutableRoaringBitmap();
+    validDocIdsOnDiskBitmap1.add(docIds1);
     recordInfoList1 = getRecordInfoList(primaryKeys.length, primaryKeys, timestamps, deleteFlags);
     upsertMetadataManager.addSegment(segment1, validDocIds1, queryableDocIds1, recordInfoList1.iterator());
     trackedSegments.add(segment1);
@@ -783,11 +783,11 @@ public class ConcurrentMapPartitionUpsertMetadataManagerForConsistentDeletesTest
     ImmutableSegmentImpl segment2 = mockImmutableSegmentWithSegmentMetadata(2, validDocIds2, queryableDocIds2,
         getPrimaryKeyList(numRecords, primaryKeys), segmentMetadata2, null);
     List<RecordInfo> recordInfoList2;
-    // get recordInfo from validDocIdSnapshot.
+    // get recordInfo from validDocIdsOnDiskBitmap.
     // segment2 snapshot: 0 -> {0, 100}, 2 -> {2, 120}, 3 -> {3, 80}
     // segment1 snapshot: 1 -> {4, 120}
-    MutableRoaringBitmap validDocIdsSnapshot2 = new MutableRoaringBitmap();
-    validDocIdsSnapshot2.add(0, 2, 3);
+    MutableRoaringBitmap validDocIdsOnDiskBitmap2 = new MutableRoaringBitmap();
+    validDocIdsOnDiskBitmap2.add(0, 2, 3);
     recordInfoList2 = getRecordInfoList(primaryKeys.length, primaryKeys, timestamps, deleteFlags);
     upsertMetadataManager.addSegment(segment2, validDocIds2, queryableDocIds2, recordInfoList2.iterator());
     trackedSegments.add(segment2);
@@ -922,11 +922,11 @@ public class ConcurrentMapPartitionUpsertMetadataManagerForConsistentDeletesTest
     return recordInfoList;
   }
 
-  /// Get recordInfo from validDocIdsSnapshot (enabledSnapshot = True).
-  private List<RecordInfo> getRecordInfoList(MutableRoaringBitmap validDocIdsSnapshot, int[] primaryKeys,
+  /// Get recordInfo from validDocIdsOnDiskBitmap (enabledSnapshot = True).
+  private List<RecordInfo> getRecordInfoList(MutableRoaringBitmap validDocIdsOnDiskBitmap, int[] primaryKeys,
       int[] timestamps, @Nullable boolean[] deleteRecordFlags) {
     List<RecordInfo> recordInfoList = new ArrayList<>();
-    Iterator<java.lang.Integer> validDocIdsIterator = validDocIdsSnapshot.iterator();
+    Iterator<java.lang.Integer> validDocIdsIterator = validDocIdsOnDiskBitmap.iterator();
     validDocIdsIterator.forEachRemaining((docId) -> recordInfoList.add(
         new RecordInfo(makePrimaryKey(primaryKeys[docId]), docId, timestamps[docId],
             deleteRecordFlags != null && deleteRecordFlags[docId])));
@@ -1308,8 +1308,76 @@ public class ConcurrentMapPartitionUpsertMetadataManagerForConsistentDeletesTest
     upsertMetadataManager.close();
   }
 
+  @Test
+  public void testReplaceSegmentAfterFailedAdd()
+      throws IOException {
+    verifyReplaceSegmentAfterFailedAdd(HashFunction.NONE);
+    verifyReplaceSegmentAfterFailedAdd(HashFunction.MD5);
+    verifyReplaceSegmentAfterFailedAdd(HashFunction.MURMUR3);
+  }
+
+  private void verifyReplaceSegmentAfterFailedAdd(HashFunction hashFunction)
+      throws IOException {
+    ConcurrentMapPartitionUpsertMetadataManagerForConsistentDeletes upsertMetadataManager =
+        new ConcurrentMapPartitionUpsertMetadataManagerForConsistentDeletes(REALTIME_TABLE_NAME, 0,
+            _contextBuilder.setHashFunction(hashFunction).build());
+    Map<Object, ConcurrentMapPartitionUpsertMetadataManagerForConsistentDeletes.RecordLocation> recordLocationMap =
+        upsertMetadataManager._primaryKeyToRecordLocationMap;
+
+    // segment1: 0 -> {0, 100}
+    ThreadSafeMutableRoaringBitmap validDocIds1 = new ThreadSafeMutableRoaringBitmap();
+    ThreadSafeMutableRoaringBitmap queryableDocIds1 = new ThreadSafeMutableRoaringBitmap();
+    ImmutableSegmentImpl segment1 =
+        mockImmutableSegment(1, validDocIds1, queryableDocIds1, getPrimaryKeyList(1, new int[]{0}));
+    upsertMetadataManager.addSegment(segment1, validDocIds1, queryableDocIds1,
+        getRecordInfoList(1, new int[]{0}, new int[]{100}, null).iterator());
+
+    // segment2 deletes key 0. Its add fails on the tombstone, whose comparison value cannot be compared with the one
+    // of key 0 in segment1.
+    int[] primaryKeys = new int[]{1, 0};
+    ThreadSafeMutableRoaringBitmap validDocIds2 = new ThreadSafeMutableRoaringBitmap();
+    ThreadSafeMutableRoaringBitmap queryableDocIds2 = new ThreadSafeMutableRoaringBitmap();
+    ImmutableSegmentImpl segment2 =
+        mockImmutableSegment(2, validDocIds2, queryableDocIds2, getPrimaryKeyList(2, primaryKeys));
+    List<RecordInfo> recordInfos = List.of(
+        new RecordInfo(makePrimaryKey(1), 0, 100, false),
+        new RecordInfo(makePrimaryKey(0), 1, "invalid", true)
+    );
+    expectThrows(ClassCastException.class,
+        () -> upsertMetadataManager.addSegment(segment2, validDocIds2, queryableDocIds2, recordInfos.iterator()));
+    checkRecordLocation(recordLocationMap, 0, segment1, 0, 100, 1, hashFunction);
+
+    // Replace segment2 with a copy that adds all its records. Key 0 is in segment1 and the new copy.
+    // newSegment2: 1 -> {0, 100}, 0 -> {1, 150}
+    ThreadSafeMutableRoaringBitmap newValidDocIds2 = new ThreadSafeMutableRoaringBitmap();
+    ThreadSafeMutableRoaringBitmap newQueryableDocIds2 = new ThreadSafeMutableRoaringBitmap();
+    ImmutableSegmentImpl newSegment2 =
+        mockImmutableSegment(2, newValidDocIds2, newQueryableDocIds2, getPrimaryKeyList(2, primaryKeys));
+    upsertMetadataManager.replaceSegment(newSegment2, newValidDocIds2, newQueryableDocIds2,
+        getRecordInfoList(2, primaryKeys, new int[]{100, 150}, new boolean[]{false, true}).iterator(), segment2);
+    checkRecordLocation(recordLocationMap, 0, newSegment2, 1, 150, 2, hashFunction);
+    checkRecordLocation(recordLocationMap, 1, newSegment2, 0, 100, 1, hashFunction);
+    assertTrue(validDocIds1.getMutableRoaringBitmap().isEmpty());
+    assertEquals(newValidDocIds2.getMutableRoaringBitmap().toArray(), new int[]{0, 1});
+    assertEquals(newQueryableDocIds2.getMutableRoaringBitmap().toArray(), new int[]{0});
+
+    // The tombstone of key 0 is out of the TTL window, and stays while segment1 still holds key 0
+    MutableSegment segment3 =
+        mockMutableSegment(3, new ThreadSafeMutableRoaringBitmap(), new ThreadSafeMutableRoaringBitmap());
+    upsertMetadataManager.addRecord(segment3, new RecordInfo(makePrimaryKey(2), 0, 200, false));
+    upsertMetadataManager.removeExpiredPrimaryKeys();
+    checkRecordLocation(recordLocationMap, 0, newSegment2, 1, 150, 2, hashFunction);
+    assertEquals(newValidDocIds2.getMutableRoaringBitmap().toArray(), new int[]{0, 1});
+
+    // Stop the metadata manager
+    upsertMetadataManager.stop();
+
+    // Close the metadata manager
+    upsertMetadataManager.close();
+  }
+
   public void verifyGetQueryableDocIds(boolean isDeleteColumnNull, boolean[] deleteFlags,
-      MutableRoaringBitmap validDocIdsSnapshot, MutableRoaringBitmap queryableDocIds) {
+      MutableRoaringBitmap validDocIdsOnDiskBitmap, MutableRoaringBitmap queryableDocIds) {
     ConcurrentMapPartitionUpsertMetadataManagerForConsistentDeletes upsertMetadataManager =
         new ConcurrentMapPartitionUpsertMetadataManagerForConsistentDeletes(REALTIME_TABLE_NAME, 0,
             _contextBuilder.build());
@@ -1332,8 +1400,8 @@ public class ConcurrentMapPartitionUpsertMetadataManagerForConsistentDeletesTest
 
       ImmutableSegmentImpl segment =
           mockImmutableSegmentWithSegmentMetadata(1, new ThreadSafeMutableRoaringBitmap(), null, null, segmentMetadata,
-              validDocIdsSnapshot);
-      assertEquals(upsertMetadataManager.getQueryableDocIds(segment, validDocIdsSnapshot), queryableDocIds);
+              validDocIdsOnDiskBitmap);
+      assertEquals(upsertMetadataManager.getQueryableDocIds(segment, validDocIdsOnDiskBitmap), queryableDocIds);
     }
   }
 
@@ -1457,7 +1525,9 @@ public class ConcurrentMapPartitionUpsertMetadataManagerForConsistentDeletesTest
     upsertMetadataManager.replaceSegment(immutableSegment, validDocIdsImmutable, null,
         getRecordInfoList(numRecords, primaryKeys, timestamps, null).iterator(), mutableSegment);
 
+    // Key 30 is not in the sealed segment, so it is reverted; keys 10 and 20 point to the sealed segment
     assertEquals(recordLocationMap.size(), 2);
+    assertEquals(validDocIdsImmutable.getMutableRoaringBitmap().toArray(), new int[]{0, 1});
 
     upsertMetadataManager.stop();
     upsertMetadataManager.close();
@@ -1499,7 +1569,10 @@ public class ConcurrentMapPartitionUpsertMetadataManagerForConsistentDeletesTest
 
     assertTrue(duration < 1000, "Immutable-to-immutable replacement should complete quickly, took: " + duration + "ms");
 
+    // Only key 10 is in the replacing segment; keys 20 and 30 go away with the replaced segment
     assertEquals(recordLocationMap.size(), 1);
+    assertEquals(validDocIds2.getMutableRoaringBitmap().toArray(), new int[]{0});
+    checkRecordLocation(recordLocationMap, 10, segment2, 0, 1500, 1, HashFunction.NONE);
 
     upsertMetadataManager.stop();
     upsertMetadataManager.close();

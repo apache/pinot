@@ -28,9 +28,11 @@ import java.util.Optional;
 import java.util.Random;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import org.apache.commons.configuration2.Configuration;
+import org.apache.commons.configuration2.ex.ConversionException;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.helix.controller.rebalancer.strategy.AutoRebalanceStrategy;
 import org.apache.pinot.common.protocols.SegmentCompletionProtocol;
@@ -338,6 +340,10 @@ public class ControllerConf extends PinotConfiguration {
 
   public static final String SERVER_ADMIN_REQUEST_TIMEOUT_SECONDS = "server.request.timeoutSeconds";
   public static final String MINION_ADMIN_REQUEST_TIMEOUT_SECONDS = "minion.request.timeoutSeconds";
+  // Entries the segments metadata API fetches when the maxEntries query param is omitted
+  public static final String SEGMENT_METADATA_DEFAULT_ENTRY_LIMIT = "controller.segment.metadata.default.entry.limit";
+  // Upper bound on the maxEntries query param of the segments metadata API
+  public static final String SEGMENT_METADATA_MAX_ENTRY_LIMIT = "controller.segment.metadata.max.entry.limit";
   public static final String SEGMENT_COMMIT_TIMEOUT_SECONDS = "controller.realtime.segment.commit.timeoutSeconds";
   public static final String CONTROLLER_EXECUTOR_NUM_THREADS = "controller.executor.numThreads";
   public static final String CONTROLLER_EXECUTOR_REBALANCE_NUM_THREADS = "controller.executor.rebalance.numThreads";
@@ -354,6 +360,10 @@ public class ControllerConf extends PinotConfiguration {
   public static final String CONTROLLER_ENABLE_INSTANCE_CHANGE_PROPAGATION =
       "controller.enable.instance.change.propagation";
   public static final String DELETED_SEGMENTS_RETENTION_IN_DAYS = "controller.deleted.segments.retentionInDays";
+  // When enabled, a segment's metadata sidecar (<segment>.metadata.tar.gz) is kept under
+  // Deleted_Segments_Metadata/<table>/ when the segment is deleted with retention > 0; otherwise (or when disabled) it
+  // is deleted with the segment.
+  public static final String DELETED_SEGMENTS_PRESERVE_METADATA = "controller.deleted.segments.preserveMetadata";
   public static final String TABLE_MIN_REPLICAS = "table.minReplicas";
   public static final String JERSEY_ADMIN_API_PORT = "jersey.admin.api.port";
   public static final String JERSEY_ADMIN_IS_PRIMARY = "jersey.admin.isprimary";
@@ -370,6 +380,51 @@ public class ControllerConf extends PinotConfiguration {
   // Amount of the time the segment can take from the beginning of upload to the end of upload. Used when parallel push
   // protection is enabled. If the upload does not finish within the timeout, next upload can override the previous one.
   public static final String SEGMENT_UPLOAD_TIMEOUT_IN_MILLIS = "controller.segment.upload.timeoutInMillis";
+  /// Comma-separated trusted source directories for segment uploads. Use rawTableName=directoryURI to scope a
+  /// directory to one table, or directoryURI for a staging area shared by all authorized uploaders.
+  /// Match the stored raw table name exactly, including case, even when table lookup is case-insensitive.
+  /// Percent-encode commas in directory URI paths as %2C.
+  public static final String SEGMENT_UPLOAD_ALLOWED_SOURCES = "controller.segment.upload.allowedSources";
+  /// Maximum bytes for both the expanded metadata TAR (including framing) and the total extracted file size of
+  /// each batch segment upload. Defaults to 512 MiB. Larger batches return HTTP 413 and must be submitted as smaller
+  /// jobs or use a higher controller limit.
+  public static final String BATCH_SEGMENT_METADATA_MAX_EXPANDED_BYTES =
+      "controller.segment.upload.batch.metadata.max.expanded.bytes";
+  /// Maximum number of files and directories in each batch upload metadata TAR. Defaults to 100,000.
+  public static final String BATCH_SEGMENT_METADATA_MAX_ENTRIES =
+      "controller.segment.upload.batch.metadata.max.entries";
+  /// Maximum bytes for both the expanded TAR (including framing) and the total extracted file size of a single
+  /// metadata archive, including reingest and per-segment metadata within a batch. Defaults to 512 MiB.
+  public static final String SEGMENT_UPLOAD_METADATA_MAX_EXPANDED_BYTES =
+      "controller.segment.upload.metadata.max.expanded.bytes";
+  /// Maximum number of files and directories in each single segment metadata TAR. Defaults to 100,000.
+  public static final String SEGMENT_UPLOAD_METADATA_MAX_ENTRIES = "controller.segment.upload.metadata.max.entries";
+  /// Maximum bytes for both the expanded TAR (including framing) and the total extracted file size of a full
+  /// segment archive in SEGMENT or URI mode. Defaults to 16 GiB. Increase it if valid uploads return HTTP 413.
+  public static final String SEGMENT_UPLOAD_ARCHIVE_MAX_EXPANDED_BYTES =
+      "controller.segment.upload.archive.max.expanded.bytes";
+  /// Maximum number of files and directories in each full segment TAR. Defaults to 100,000.
+  public static final String SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRIES = "controller.segment.upload.archive.max.entries";
+  /// Positive maximum number of path components in a segment upload archive entry.
+  public static final String SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_DEPTH =
+      "controller.segment.upload.archive.max.path.depth";
+  /// Positive maximum number of characters in a segment upload archive entry name.
+  public static final String SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRY_NAME_LENGTH =
+      "controller.segment.upload.archive.max.entry.name.length";
+  /// Positive path-work budget shared by all archive extractions in a single segment upload request.
+  public static final String SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_WORK =
+      "controller.segment.upload.archive.max.path.work";
+  /// If true, the controller may reject single-segment uploads with HTTP 403 when segment data end is past the table
+  /// data retention window (see {@link org.apache.pinot.controller.api.upload.SegmentValidationUtils}).
+  ///
+  /// This also applies to minion task uploads that push through `POST /segments`: always for Purge, UpsertCompaction
+  /// and RefreshSegment, and for RealtimeToOffline, MergeRollup and UpsertCompactMerge unless `batchSegmentUpload` is
+  /// on.
+  /// A rejected RealtimeToOffline upload does not advance its watermark, so the task retries the same window until the
+  /// source segments age out (indefinitely with the hybrid retention strategy, since the time boundary cannot advance).
+  /// Review task schedules and buffer periods against table retention before enabling.
+  public static final String SEGMENT_UPLOAD_REJECT_OUT_OF_RETENTION =
+      "controller.segment.upload.reject.out.of.retention";
   public static final String REALTIME_SEGMENT_METADATA_COMMIT_NUMLOCKS =
       "controller.realtime.segment.metadata.commit.numLocks";
   public static final String ENABLE_STORAGE_QUOTA_CHECK = "controller.enable.storage.quota.check";
@@ -406,19 +461,32 @@ public class ControllerConf extends PinotConfiguration {
 
   public static final int DEFAULT_SERVER_ADMIN_REQUEST_TIMEOUT_SECONDS = 30;
   public static final int DEFAULT_MINION_ADMIN_REQUEST_TIMEOUT_SECONDS = 30;
+  public static final int DEFAULT_SEGMENT_METADATA_DEFAULT_ENTRY_LIMIT = 50_000;
+  public static final int DEFAULT_SEGMENT_METADATA_MAX_ENTRY_LIMIT = 100_000;
   public static final int DEFAULT_DELETED_SEGMENTS_RETENTION_IN_DAYS = 7;
+  public static final boolean DEFAULT_DELETED_SEGMENTS_PRESERVE_METADATA = false;
   public static final int DEFAULT_TABLE_MIN_REPLICAS = 1;
   public static final int DEFAULT_JERSEY_ADMIN_PORT = 21000;
   public static final boolean DEFAULT_INGEST_FROM_URI_ALLOW_LOCAL_FILE_SYSTEM = false;
   public static final String DEFAULT_ACCESS_CONTROL_FACTORY_CLASS =
       "org.apache.pinot.controller.api.access.AllowAllAccessFactory";
   public static final String DEFAULT_ACCESS_CONTROL_USERNAME = "admin";
-  public static final String DEFAULT_ACCESS_CONTROL_PASSWORD = "admin";
   public static final String DEFAULT_LINEAGE_MANAGER =
       "org.apache.pinot.controller.helix.core.lineage.DefaultLineageManager";
   public static final String DEFAULT_REBALANCE_PRE_CHECKER =
       "org.apache.pinot.controller.helix.core.rebalance.DefaultRebalancePreChecker";
   public static final long DEFAULT_SEGMENT_UPLOAD_TIMEOUT_IN_MILLIS = 600_000L; // 10 minutes
+  public static final long DEFAULT_BATCH_SEGMENT_METADATA_MAX_EXPANDED_BYTES = 512L * 1024 * 1024;
+  public static final int DEFAULT_BATCH_SEGMENT_METADATA_MAX_ENTRIES = 100_000;
+  public static final long DEFAULT_SEGMENT_UPLOAD_METADATA_MAX_EXPANDED_BYTES = 512L * 1024 * 1024;
+  public static final int DEFAULT_SEGMENT_UPLOAD_METADATA_MAX_ENTRIES = 100_000;
+  public static final long DEFAULT_SEGMENT_UPLOAD_ARCHIVE_MAX_EXPANDED_BYTES = 16L * 1024 * 1024 * 1024;
+  public static final int DEFAULT_SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRIES = 100_000;
+  public static final int DEFAULT_SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_DEPTH = 32;
+  public static final int DEFAULT_SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRY_NAME_LENGTH = 4_096;
+  public static final long DEFAULT_SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_WORK = 64L * 1024 * 1024;
+  /// Default for {@link #SEGMENT_UPLOAD_REJECT_OUT_OF_RETENTION}: disabled until explicitly enabled.
+  public static final boolean DEFAULT_SEGMENT_UPLOAD_REJECT_OUT_OF_RETENTION = false;
   public static final int DEFAULT_MIN_NUM_CHARS_IN_IS_TO_TURN_ON_COMPRESSION = -1;
   public static final int DEFAULT_REALTIME_SEGMENT_METADATA_COMMIT_NUMLOCKS = 64;
   public static final boolean DEFAULT_ENABLE_STORAGE_QUOTA_CHECK = true;
@@ -444,8 +512,8 @@ public class ControllerConf extends PinotConfiguration {
 
   public static final String DEFAULT_PINOT_FS_FACTORY_CLASS_LOCAL = LocalPinotFS.class.getName();
 
-  public static final String DISABLE_GROOVY = "controller.disable.ingestion.groovy";
-  public static final boolean DEFAULT_DISABLE_GROOVY = true;
+  public static final String DISABLE_GROOVY = CommonConstants.Groovy.DISABLE_INGESTION_GROOVY;
+  public static final boolean DEFAULT_DISABLE_GROOVY = CommonConstants.Groovy.DEFAULT_DISABLE_INGESTION_GROOVY;
 
   public static final String ENFORCE_POOL_BASED_ASSIGNMENT_KEY = "enforce.pool.based.assignment";
   public static final boolean DEFAULT_ENFORCE_POOL_BASED_ASSIGNMENT = false;
@@ -478,6 +546,7 @@ public class ControllerConf extends PinotConfiguration {
   public static final int DEFAULT_SEGMENT_REPLACE_MAX_RETRY_ATTEMPTS = 5;
 
   private final Map<String, String> _invalidConfigs = new ConcurrentHashMap<>();
+  private volatile Boolean _clusterIngestionGroovyDisabled;
 
   public ControllerConf() {
     super(new HashMap<>());
@@ -1104,6 +1173,23 @@ public class ControllerConf extends PinotConfiguration {
     return getProperty(SERVER_ADMIN_REQUEST_TIMEOUT_SECONDS, DEFAULT_SERVER_ADMIN_REQUEST_TIMEOUT_SECONDS);
   }
 
+  public int getSegmentMetadataDefaultEntryLimit() {
+    return getProperty(SEGMENT_METADATA_DEFAULT_ENTRY_LIMIT, DEFAULT_SEGMENT_METADATA_DEFAULT_ENTRY_LIMIT);
+  }
+
+  public int getSegmentMetadataMaxEntryLimit() {
+    return getProperty(SEGMENT_METADATA_MAX_ENTRY_LIMIT, DEFAULT_SEGMENT_METADATA_MAX_ENTRY_LIMIT);
+  }
+
+  /// Checks `0 < default entry limit <= max entry limit` for the segments metadata API.
+  public void validateSegmentMetadataEntryLimits() {
+    int defaultLimit = getSegmentMetadataDefaultEntryLimit();
+    int maxLimit = getSegmentMetadataMaxEntryLimit();
+    Preconditions.checkState(defaultLimit > 0 && defaultLimit <= maxLimit,
+        "Invalid segments metadata entry limits: %s (%s) must be positive and at most %s (%s)",
+        SEGMENT_METADATA_DEFAULT_ENTRY_LIMIT, defaultLimit, SEGMENT_METADATA_MAX_ENTRY_LIMIT, maxLimit);
+  }
+
   public void setMinionAdminRequestTimeoutSeconds(int timeoutSeconds) {
     setProperty(MINION_ADMIN_REQUEST_TIMEOUT_SECONDS, timeoutSeconds);
   }
@@ -1118,6 +1204,10 @@ public class ControllerConf extends PinotConfiguration {
 
   public void setDeletedSegmentsRetentionInDays(int retentionInDays) {
     setProperty(DELETED_SEGMENTS_RETENTION_IN_DAYS, retentionInDays);
+  }
+
+  public boolean isDeletedSegmentsPreserveMetadata() {
+    return getProperty(DELETED_SEGMENTS_PRESERVE_METADATA, DEFAULT_DELETED_SEGMENTS_PRESERVE_METADATA);
   }
 
   public boolean isSkipLateCronSchedule() {
@@ -1215,7 +1305,10 @@ public class ControllerConf extends PinotConfiguration {
   }
 
   public String getInitAccessControlPassword() {
-    return getProperty(ACCESS_CONTROL_PASSWORD, DEFAULT_ACCESS_CONTROL_PASSWORD);
+    String password = getProperty(ACCESS_CONTROL_PASSWORD);
+    Preconditions.checkState(StringUtils.isNotBlank(password),
+        "Set %s to a nonblank password to initialize ZooKeeper access control", ACCESS_CONTROL_PASSWORD);
+    return password;
   }
 
   public String getAccessControlFactoryClass() {
@@ -1246,12 +1339,108 @@ public class ControllerConf extends PinotConfiguration {
     return getProperty(SEGMENT_UPLOAD_TIMEOUT_IN_MILLIS, DEFAULT_SEGMENT_UPLOAD_TIMEOUT_IN_MILLIS);
   }
 
+  public long getBatchSegmentMetadataMaxExpandedBytes() {
+    return getProperty(BATCH_SEGMENT_METADATA_MAX_EXPANDED_BYTES, DEFAULT_BATCH_SEGMENT_METADATA_MAX_EXPANDED_BYTES);
+  }
+
+  public int getBatchSegmentMetadataMaxEntries() {
+    return getProperty(BATCH_SEGMENT_METADATA_MAX_ENTRIES, DEFAULT_BATCH_SEGMENT_METADATA_MAX_ENTRIES);
+  }
+
+  public long getSegmentUploadMetadataMaxExpandedBytes() {
+    return getProperty(SEGMENT_UPLOAD_METADATA_MAX_EXPANDED_BYTES, DEFAULT_SEGMENT_UPLOAD_METADATA_MAX_EXPANDED_BYTES);
+  }
+
+  public int getSegmentUploadMetadataMaxEntries() {
+    return getProperty(SEGMENT_UPLOAD_METADATA_MAX_ENTRIES, DEFAULT_SEGMENT_UPLOAD_METADATA_MAX_ENTRIES);
+  }
+
+  public long getSegmentUploadArchiveMaxExpandedBytes() {
+    return getProperty(SEGMENT_UPLOAD_ARCHIVE_MAX_EXPANDED_BYTES, DEFAULT_SEGMENT_UPLOAD_ARCHIVE_MAX_EXPANDED_BYTES);
+  }
+
+  public int getSegmentUploadArchiveMaxEntries() {
+    return getProperty(SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRIES, DEFAULT_SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRIES);
+  }
+
+  public int getSegmentUploadArchiveMaxPathDepth() {
+    return getProperty(SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_DEPTH, DEFAULT_SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_DEPTH);
+  }
+
+  public int getSegmentUploadArchiveMaxEntryNameLength() {
+    return getProperty(SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRY_NAME_LENGTH,
+        DEFAULT_SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRY_NAME_LENGTH);
+  }
+
+  public long getSegmentUploadArchiveMaxPathWork() {
+    return getProperty(SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_WORK, DEFAULT_SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_WORK);
+  }
+
+  /// Validates all segment upload archive limits after applying controller configuration overrides.
+  public void validateSegmentUploadArchiveLimits() {
+    validateArchiveLimit(BATCH_SEGMENT_METADATA_MAX_EXPANDED_BYTES, this::getBatchSegmentMetadataMaxExpandedBytes);
+    validateArchiveLimit(BATCH_SEGMENT_METADATA_MAX_ENTRIES, this::getBatchSegmentMetadataMaxEntries);
+    validateArchiveLimit(SEGMENT_UPLOAD_METADATA_MAX_EXPANDED_BYTES, this::getSegmentUploadMetadataMaxExpandedBytes);
+    validateArchiveLimit(SEGMENT_UPLOAD_METADATA_MAX_ENTRIES, this::getSegmentUploadMetadataMaxEntries);
+    validateArchiveLimit(SEGMENT_UPLOAD_ARCHIVE_MAX_EXPANDED_BYTES, this::getSegmentUploadArchiveMaxExpandedBytes);
+    validateArchiveLimit(SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRIES, this::getSegmentUploadArchiveMaxEntries);
+    validateArchiveLimit(SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_DEPTH, this::getSegmentUploadArchiveMaxPathDepth);
+    validateArchiveLimit(SEGMENT_UPLOAD_ARCHIVE_MAX_ENTRY_NAME_LENGTH, this::getSegmentUploadArchiveMaxEntryNameLength);
+    validateArchiveLimit(SEGMENT_UPLOAD_ARCHIVE_MAX_PATH_WORK, this::getSegmentUploadArchiveMaxPathWork);
+  }
+
+  private static void validateArchiveLimit(String key, LongSupplier configuredLimit) {
+    long limit;
+    try {
+      limit = configuredLimit.getAsLong();
+    } catch (NumberFormatException | ConversionException e) {
+      throw new IllegalStateException(key + " must be a positive integer", e);
+    }
+    Preconditions.checkState(limit > 0, "%s must be positive", key);
+  }
+
   public int getMinNumCharsInISToTurnOnCompression() {
     return getProperty(MIN_NUM_CHARS_IN_IS_TO_TURN_ON_COMPRESSION, DEFAULT_MIN_NUM_CHARS_IN_IS_TO_TURN_ON_COMPRESSION);
   }
 
   public void setSegmentUploadTimeoutInMillis(long segmentUploadTimeoutInMillis) {
     setProperty(SEGMENT_UPLOAD_TIMEOUT_IN_MILLIS, segmentUploadTimeoutInMillis);
+  }
+
+  public List<String> getSegmentUploadAllowedSources(@Nullable String rawTableName) {
+    return getSegmentUploadAllowedSources(rawTableName, false);
+  }
+
+  /// Returns every configured source prefix for startup validation, regardless of table scope.
+  public List<String> getAllSegmentUploadAllowedSources() {
+    return getSegmentUploadAllowedSources(null, true);
+  }
+
+  private List<String> getSegmentUploadAllowedSources(@Nullable String rawTableName, boolean includeAllTables) {
+    List<String> allowed = new ArrayList<>();
+    for (String entry : getCommaSeparatedList(SEGMENT_UPLOAD_ALLOWED_SOURCES, List.of())) {
+      // An equals sign after the URI scheme is part of the URI, not a table selector.
+      int selector = entry.indexOf('=');
+      int scheme = entry.indexOf(':');
+      if (selector < 0 || (scheme >= 0 && scheme < selector)) {
+        allowed.add(entry);
+      } else if (selector == 0) {
+        throw new IllegalArgumentException("Empty table name in " + SEGMENT_UPLOAD_ALLOWED_SOURCES);
+      } else if (includeAllTables || entry.substring(0, selector).equals(rawTableName)) {
+        allowed.add(entry.substring(selector + 1));
+      }
+    }
+    return allowed;
+  }
+
+  /// @return whether out-of-retention single-segment upload rejection is enabled
+  public boolean isSegmentUploadRejectOutOfRetention() {
+    return getProperty(SEGMENT_UPLOAD_REJECT_OUT_OF_RETENTION, DEFAULT_SEGMENT_UPLOAD_REJECT_OUT_OF_RETENTION);
+  }
+
+  /// @param rejectOutOfRetention value for {@link #SEGMENT_UPLOAD_REJECT_OUT_OF_RETENTION}
+  public void setSegmentUploadRejectOutOfRetention(boolean rejectOutOfRetention) {
+    setProperty(SEGMENT_UPLOAD_REJECT_OUT_OF_RETENTION, rejectOutOfRetention);
   }
 
   public int getRealtimeSegmentMetadataCommitNumLocks() {
@@ -1544,9 +1733,15 @@ public class ControllerConf extends PinotConfiguration {
     return getProperty(CONTROLLER_RESOURCE_PACKAGES, DEFAULT_CONTROLLER_RESOURCE_PACKAGES);
   }
 
-  /// @return true if Groovy functions are disabled in controller config, otherwise returns false.
+  /// Updates the live cluster policy without mutating the instance configuration shared by request threads.
+  public void setClusterIngestionGroovyDisabled(boolean disabled) {
+    _clusterIngestionGroovyDisabled = disabled;
+  }
+
+  /// @return true if ingestion Groovy functions are disabled by the cluster policy or controller config.
   public boolean isDisableIngestionGroovy() {
-    return getProperty(DISABLE_GROOVY, DEFAULT_DISABLE_GROOVY);
+    Boolean clusterDisabled = _clusterIngestionGroovyDisabled;
+    return clusterDisabled != null ? clusterDisabled : getProperty(DISABLE_GROOVY, DEFAULT_DISABLE_GROOVY);
   }
 
   private long convertPeriodToUnit(String period, TimeUnit timeUnitToConvertTo) {

@@ -71,16 +71,21 @@ import org.apache.pinot.spi.utils.ReadMode;
 /// Versioned, file-backed metadata for a sealed segment. The source `metadata.properties` remains the canonical
 /// representation for old readers and preprocessing.
 ///
-/// The big-endian file starts with a 64-byte header containing the magic, format version, total length, source
-/// `metadata.properties` and `index_map` length/CRC fingerprints, registered index IDs, payload CRC,
-/// segment-property blob reference,
-/// column count, and record-table bounds. Sorted columns occupy fixed 180-byte records, followed by variable blobs;
-/// each blob reference is an absolute 32-bit offset and length. Numeric column statistics are read directly from the
+/// The big-endian file starts with a 72-byte header. Its first 64 bytes hold the magic, format version, total length,
+/// source `metadata.properties` and `index_map` length/CRC fingerprints, registered index IDs, payload CRC,
+/// segment-property blob reference, column count, and record-table bounds; the rest is padding. Sorted columns occupy
+/// fixed 192-byte records (180 bytes of fields, then padding), followed by variable blobs; each blob reference is an
+/// absolute 32-bit offset and length. Numeric column statistics are read directly from the
 /// backing buffer. The column layout retains names and reusable [FieldSpec] references on heap.
 ///
 /// A stale or corrupt sidecar is rebuilt from the canonical source and replaced locally, using atomic rename where
 /// supported. Change `VERSION` whenever the encoding or the values derived from canonical metadata change;
 /// unsupported versions are rebuilt rather than migrated.
+///
+/// Buffer reads synchronize with [#close()], so a read after close throws instead of touching unmapped memory.
+/// Min/max reads are the exception: pruning runs them per segment for every query, and a shared monitor there
+/// contends across concurrent queries. They only check that the store is open, so the owner must not close it while
+/// they can run. Serving segments close it together with their index buffers after readers release the segment.
 final class MappedSegmentMetadataStore implements Closeable {
   static final String FILE_NAME = "segment_metadata.bin";
   private static final String TEMP_FILE_PREFIX = ".segment_metadata.";
@@ -95,9 +100,12 @@ final class MappedSegmentMetadataStore implements Closeable {
   }
 
   private static final int MAGIC = 0x504d4431; // PMD1
-  private static final int VERSION = 1;
-  private static final int HEADER_SIZE = 64;
-  private static final int RECORD_SIZE = 180;
+  private static final int VERSION = 2;
+  // A mapped sidecar starts on a page boundary. With a 72-byte header and 192-byte records, each record's min/max
+  // fields (bytes 56 to 87) then start on a 64-byte boundary, so pruning reads one cache line per column instead of
+  // sometimes two. Heap read mode copies the file into memory that may be less aligned.
+  static final int HEADER_SIZE = 72;
+  static final int RECORD_SIZE = 192;
 
   static final int NAME = 0;
   static final int FIELD_SPEC = 8;
@@ -153,6 +161,12 @@ final class MappedSegmentMetadataStore implements Closeable {
   private final int _tableOffset;
   private final int _segmentConfigOffset;
   private final int _segmentConfigLength;
+  // Big-endian view of the column records, so min/max reads skip the PinotDataBuffer wrapper. It shares the mapping,
+  // so it must not be read after close.
+  private final ByteBuffer _records;
+  // Written under the monitor by close(). Min/max reads check it without the monitor, which still rejects reads
+  // ordered after close. Making it volatile could not stop a read that races with close either, and on AArch64 it would
+  // make every pruning check an acquire load.
   private boolean _closed;
 
   private MappedSegmentMetadataStore(PinotDataBuffer buffer, ColumnLayout columns, int tableOffset,
@@ -162,6 +176,7 @@ final class MappedSegmentMetadataStore implements Closeable {
     _tableOffset = tableOffset;
     _segmentConfigOffset = segmentConfigOffset;
     _segmentConfigLength = segmentConfigLength;
+    _records = buffer.toDirectByteBuffer(tableOffset, columns._names.length * RECORD_SIZE, ByteOrder.BIG_ENDIAN);
   }
 
   static SegmentMetadataImpl.EagerSnapshot captureEagerSnapshot(File indexDir)
@@ -332,10 +347,12 @@ final class MappedSegmentMetadataStore implements Closeable {
     return _columns._fieldSpecs[ordinal];
   }
 
+  /// Returns the column minimum or maximum. Fixed-width values are read without the monitor; see the class comment.
   @Nullable
   Comparable<?> value(int ordinal, boolean minimum) {
-    int tag = getInt(ordinal, minimum ? MIN_TAG : MAX_TAG);
-    long raw = getLong(ordinal, minimum ? MIN_RAW : MAX_RAW);
+    int recordOffset = openRecordOffset(ordinal);
+    int tag = _records.getInt(recordOffset + (minimum ? MIN_TAG : MAX_TAG));
+    long raw = _records.getLong(recordOffset + (minimum ? MIN_RAW : MAX_RAW));
     int blobField = minimum ? MIN_BLOB : MAX_BLOB;
     switch (tag) {
       case NO_VALUE:
@@ -356,6 +373,58 @@ final class MappedSegmentMetadataStore implements Closeable {
         return new ByteArray(blob(ordinal, blobField));
       default:
         throw new IllegalStateException("Invalid value tag: " + tag);
+    }
+  }
+
+  /// Checks a predicate range against fixed-width bounds without the monitor; see the class comment.
+  boolean isOutsideRange(int ordinal, @Nullable Comparable<?> lowerBound, boolean lowerInclusive,
+      @Nullable Comparable<?> upperBound, boolean upperInclusive) {
+    int recordOffset = openRecordOffset(ordinal);
+    return (upperBound != null && isOutsideBound(recordOffset, upperBound, upperInclusive, true))
+        || (lowerBound != null && isOutsideBound(recordOffset, lowerBound, lowerInclusive, false));
+  }
+
+  private boolean isOutsideBound(int recordOffset, Comparable<?> endpoint, boolean inclusive, boolean minimum) {
+    int tag = _records.getInt(recordOffset + (minimum ? MIN_TAG : MAX_TAG));
+    if (tag == NO_VALUE) {
+      return false;
+    }
+    long raw = _records.getLong(recordOffset + (minimum ? MIN_RAW : MAX_RAW));
+    int comparison = compareBound(endpoint, tag, raw);
+    return (minimum ? comparison < 0 : comparison > 0) || (comparison == 0 && !inclusive);
+  }
+
+  /// Checks IN values against fixed-width bounds without the monitor; see the class comment.
+  boolean isOutsideValues(int ordinal, List<? extends Comparable<?>> values) {
+    if (values.isEmpty()) {
+      return true;
+    }
+    int recordOffset = openRecordOffset(ordinal);
+    int minTag = _records.getInt(recordOffset + MIN_TAG);
+    int maxTag = _records.getInt(recordOffset + MAX_TAG);
+    long min = _records.getLong(recordOffset + MIN_RAW);
+    long max = _records.getLong(recordOffset + MAX_RAW);
+    for (Comparable<?> endpoint : values) {
+      if ((minTag == NO_VALUE || compareBound(endpoint, minTag, min) >= 0)
+          && (maxTag == NO_VALUE || compareBound(endpoint, maxTag, max) <= 0)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static int compareBound(Comparable<?> endpoint, int tag, long raw) {
+    switch (tag) {
+      case INT_VALUE:
+        return Integer.compare((Integer) endpoint, (int) raw);
+      case LONG_VALUE:
+        return Long.compare((Long) endpoint, raw);
+      case FLOAT_VALUE:
+        return Float.compare((Float) endpoint, Float.intBitsToFloat((int) raw));
+      case DOUBLE_VALUE:
+        return Double.compare((Double) endpoint, Double.longBitsToDouble(raw));
+      default:
+        throw new IllegalStateException("Unexpected fixed-width bound tag: " + tag);
     }
   }
 
@@ -399,6 +468,12 @@ final class MappedSegmentMetadataStore implements Closeable {
     if (_closed) {
       throw new IllegalStateException("Mapped segment metadata is closed");
     }
+  }
+
+  /// Checks that the store is open and returns the record's offset in [#_records].
+  private int openRecordOffset(int ordinal) {
+    ensureOpen();
+    return ordinal * RECORD_SIZE;
   }
 
   private static byte[] build(File indexDir, Fingerprint propertiesFingerprint, Fingerprint indexMapFingerprint,

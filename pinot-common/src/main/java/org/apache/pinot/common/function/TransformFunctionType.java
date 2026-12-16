@@ -96,6 +96,11 @@ public enum TransformFunctionType {
   TEXT_MATCH("textMatch", ReturnTypes.BOOLEAN, OperandTypes.family(
       List.of(SqlTypeFamily.CHARACTER, SqlTypeFamily.CHARACTER, SqlTypeFamily.CHARACTER),
       i -> i >= 2)),
+  // Relevance score (BM25 by default) of each document for a text search query; 0 for non-matching documents.
+  // Optional 4th argument: global statistics from TEXT_SCORE_STATS, to score with corpus-wide IDF / average length
+  TEXT_SCORE("textScore", ReturnTypes.DOUBLE, OperandTypes.family(
+      List.of(SqlTypeFamily.CHARACTER, SqlTypeFamily.CHARACTER, SqlTypeFamily.CHARACTER, SqlTypeFamily.CHARACTER),
+      i -> i >= 2)),
 
   // date type conversion functions
   CAST("cast"),
@@ -179,8 +184,7 @@ public enum TransformFunctionType {
   // Nullable: both the transform and the scalar function return NULL for a NULL value, unless the IdSet is empty. The
   // multi-stage planner also uses this operator for the inIdSet scalar function (see IdSetFunctions).
   IN_ID_SET("inIdSet", ReturnTypes.BOOLEAN_NULLABLE, OperandTypes.family(SqlTypeFamily.ANY, SqlTypeFamily.CHARACTER)),
-  // Reads another table: a DELETE predicate rejects it, see DeleteStatement#CROSS_TABLE_FUNCTIONS, which lists the
-  // functions by hand and must gain any new function that reads another table
+  // Reads another table. Register any new table-reading transform in RequestUtils.CrossTableFunction as well.
   LOOKUP("lookUp"),
   // Runs a script: a DELETE predicate rejects it, see DeleteStatement#SCRIPT_FUNCTIONS, which must gain any new
   // script function

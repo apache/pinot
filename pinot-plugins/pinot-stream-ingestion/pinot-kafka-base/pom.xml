@@ -32,7 +32,7 @@
   <url>https://pinot.apache.org/</url>
   <properties>
     <pinot.root>${basedir}/../../..</pinot.root>
-    <shade.phase.prop>package</shade.phase.prop>
+    <shade.phase.prop>${plugin.shade.phase}</shade.phase.prop>
   </properties>
   <dependencies>
     <dependency>
@@ -74,6 +74,11 @@
     <dependency>
       <groupId>software.amazon.awssdk</groupId>
       <artifactId>sdk-core</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.bitbucket.b_c</groupId>
+      <artifactId>jose4j</artifactId>
       <scope>test</scope>
     </dependency>
   </dependencies>

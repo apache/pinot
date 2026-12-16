@@ -223,6 +223,8 @@
                 <include>org/apache/pinot/integration/tests/N*Test.java</include>
                 <include>org/apache/pinot/integration/tests/GrpcBrokerClusterIntegrationTest.java</include>
                 <include>org/apache/pinot/integration/tests/legacy/*Test.java</include>
+                <!-- This class starts its own cluster and is excluded from LogicalTableSuite. -->
+                <include>org/apache/pinot/integration/tests/logicaltable/KafkaPartitionSubsetChaosIntegrationTest.java</include>
               </includes>
               <excludes>
                 <exclude>org/apache/pinot/integration/tests/IngestionConfigHybridIntegrationTest.java</exclude>
@@ -291,11 +293,6 @@
                 <include>org/apache/pinot/integration/tests/P*Test.java</include>
                 <include>org/apache/pinot/integration/tests/Q*Test.java</include>
                 <include>org/apache/pinot/integration/tests/R*Test.java</include>
-                <!--
-                  In the logicaltable package but not a BaseLogicalTableIntegrationTest subclass: it runs its own
-                  cluster, so LogicalTableSuite below excludes it and it runs here instead.
-                -->
-                <include>org/apache/pinot/integration/tests/logicaltable/KafkaPartitionSubsetChaosIntegrationTest.java</include>
               </includes>
               <excludes>
                 <exclude>org/apache/pinot/integration/tests/OfflineClusterIntegrationTest.java</exclude>
@@ -358,6 +355,8 @@
                 <include>org/apache/pinot/server/realtime/**</include>
               </includes>
               <excludes>
+                <exclude>org/apache/pinot/integration/tests/SegmentUploadIntegrationTest.java</exclude>
+                <exclude>org/apache/pinot/integration/tests/SegmentWriterUploaderIntegrationTest.java</exclude>
                 <exclude>org/apache/pinot/integration/tests/SpoolIntegrationTest.java</exclude>
                 <exclude>org/apache/pinot/integration/tests/TenantRebalanceIntegrationTest.java</exclude>
               </excludes>
@@ -502,32 +501,25 @@
     </dependency>
     <dependency>
       <groupId>org.apache.pinot</groupId>
-      <artifactId>pinot-kafka-3.0</artifactId>
+      <artifactId>pinot-kafka-4.0</artifactId>
       <type>test-jar</type>
       <scope>test</scope>
     </dependency>
     <dependency>
       <groupId>org.apache.kafka</groupId>
-      <artifactId>kafka_${scala.compat.version}</artifactId>
-      <classifier>test</classifier>
+      <artifactId>kafka-test-common-runtime</artifactId>
       <scope>test</scope>
-      <exclusions>
-        <exclusion>
-          <groupId>commons-logging</groupId>
-          <artifactId>commons-logging</artifactId>
-        </exclusion>
-      </exclusions>
     </dependency>
+    <!-- KafkaClusterTestKit's SSL setup needs client test fixtures and Bouncy Castle, absent from Kafka's POM. -->
     <dependency>
       <groupId>org.apache.kafka</groupId>
       <artifactId>kafka-clients</artifactId>
-      <classifier>test</classifier>
+      <classifier>test-fixtures</classifier>
       <scope>test</scope>
     </dependency>
     <dependency>
-      <groupId>org.apache.kafka</groupId>
-      <artifactId>kafka-server-common</artifactId>
-      <classifier>test</classifier>
+      <groupId>org.bouncycastle</groupId>
+      <artifactId>bcpkix-jdk18on</artifactId>
       <scope>test</scope>
     </dependency>
     <dependency>
@@ -600,12 +592,6 @@
     <dependency>
       <groupId>org.apache.pinot</groupId>
       <artifactId>pinot-batch-ingestion-spark-3</artifactId>
-      <scope>test</scope>
-    </dependency>
-    <!-- Runtime dependency of the embedded Kafka broker (EmbeddedKafkaCluster); not a test framework -->
-    <dependency>
-      <groupId>org.junit.jupiter</groupId>
-      <artifactId>junit-jupiter-api</artifactId>
       <scope>test</scope>
     </dependency>
     <!-- @Suite classes under suites/ that run the shared-cluster integration suites in one fork -->

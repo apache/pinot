@@ -45,6 +45,7 @@ import javax.ws.rs.Path;
 import javax.ws.rs.PathParam;
 import javax.ws.rs.Produces;
 import javax.ws.rs.QueryParam;
+import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.core.Context;
 import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.MediaType;
@@ -215,7 +216,15 @@ public class TableConfigsRestletResource {
           Response.Status.BAD_REQUEST);
     }
 
-    validateConfig(tableConfigs, databaseName, skipTypes);
+    // Authorize before validation can compile schema or table transform functions.
+    String endpointUrl = request.getRequestURL().toString();
+    AccessControl accessControl = _accessControlFactory.create();
+    AccessControlUtils.validatePermission(rawTableName, AccessType.CREATE, httpHeaders, endpointUrl, accessControl);
+    if (!accessControl.hasAccess(httpHeaders, TargetType.TABLE, rawTableName, Actions.Table.CREATE_TABLE)) {
+      throw new ControllerApplicationException(LOGGER, "Permission denied", Response.Status.FORBIDDEN);
+    }
+
+    validateConfig(tableConfigs, databaseName, skipTypes, httpHeaders);
     tableConfigs.setTableName(rawTableName);
 
     TableConfig offlineTableConfig = tableConfigs.getOffline();
@@ -223,23 +232,18 @@ public class TableConfigsRestletResource {
     Schema schema = tableConfigs.getSchema();
 
     try {
-      // validate permission
-      String endpointUrl = request.getRequestURL().toString();
-      AccessControl accessControl = _accessControlFactory.create();
-      AccessControlUtils.validatePermission(rawTableName, AccessType.CREATE, httpHeaders, endpointUrl,
-          accessControl);
-      if (!accessControl.hasAccess(httpHeaders, TargetType.TABLE, rawTableName, Actions.Table.CREATE_TABLE)) {
-        throw new ControllerApplicationException(LOGGER, "Permission denied", Response.Status.FORBIDDEN);
-      }
-
       if (offlineTableConfig != null) {
         applyTuning(offlineTableConfig, schema);
+        MaterializedViewSourceAuthorization.check(offlineTableConfig, httpHeaders, _pinotHelixResourceManager,
+            _accessControlFactory);
         if (!ignoreActiveTasks) {
           PinotTableRestletResource.tableTasksValidation(offlineTableConfig, _pinotHelixTaskResourceManager);
         }
       }
       if (realtimeTableConfig != null) {
         applyTuning(realtimeTableConfig, schema);
+        MaterializedViewSourceAuthorization.check(realtimeTableConfig, httpHeaders, _pinotHelixResourceManager,
+            _accessControlFactory);
         if (!ignoreActiveTasks) {
           PinotTableRestletResource.tableTasksValidation(realtimeTableConfig, _pinotHelixTaskResourceManager);
         }
@@ -273,7 +277,7 @@ public class TableConfigsRestletResource {
             rawTableName, e.getMessage()), Response.Status.BAD_REQUEST, e);
       } else if (e instanceof TableAlreadyExistsException) {
         throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.CONFLICT, e);
-      } else if (e instanceof ControllerApplicationException) {
+      } else if (e instanceof WebApplicationException) {
         throw e;
       } else {
         throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.INTERNAL_SERVER_ERROR, e);
@@ -371,18 +375,21 @@ public class TableConfigsRestletResource {
       tableConfigsAndUnrecognizedProps =
           JsonUtils.stringToObjectAndUnrecognizedProperties(tableConfigsStr, TableConfigs.class);
       tableConfigs = tableConfigsAndUnrecognizedProps.getLeft();
-      validateConfig(tableConfigs, databaseName, skipTypes);
+      validateConfig(tableConfigs, databaseName, skipTypes, headers);
       Preconditions.checkState(
           DatabaseUtils.translateTableName(tableConfigs.getTableName(), databaseName).equals(tableName),
           "'tableName' in TableConfigs: %s must match provided tableName: %s", tableConfigs.getTableName(), tableName);
       tableConfigs.setTableName(tableName);
+    } catch (WebApplicationException e) {
+      throw e;
     } catch (Exception e) {
       throw new ControllerApplicationException(LOGGER, String.format("Invalid TableConfigs: %s. Reason: %s", tableName,
           e.getMessage()), Response.Status.BAD_REQUEST, e);
     }
 
-    if (!_pinotHelixResourceManager.hasOfflineTable(tableName) && !_pinotHelixResourceManager.hasRealtimeTable(
-        tableName)) {
+    boolean hasOfflineTable = _pinotHelixResourceManager.hasOfflineTable(tableName);
+    boolean hasRealtimeTable = _pinotHelixResourceManager.hasRealtimeTable(tableName);
+    if (!hasOfflineTable && !hasRealtimeTable) {
       throw new ControllerApplicationException(LOGGER,
           String.format("TableConfigs: %s does not exist. Use POST to create it first.", tableName),
           Response.Status.BAD_REQUEST);
@@ -393,12 +400,29 @@ public class TableConfigsRestletResource {
     Schema schema = tableConfigs.getSchema();
 
     try {
+      if (offlineTableConfig != null) {
+        applyTuning(offlineTableConfig, schema);
+      }
+      if (realtimeTableConfig != null) {
+        applyTuning(realtimeTableConfig, schema);
+      }
+      MaterializedViewSourceAuthorization.check(offlineTableConfig, headers, _pinotHelixResourceManager,
+          _accessControlFactory);
+      MaterializedViewSourceAuthorization.check(realtimeTableConfig, headers, _pinotHelixResourceManager,
+          _accessControlFactory);
+
+      // Check for creation conflicts before writing the schema or either table config.
+      if (offlineTableConfig != null && !hasOfflineTable) {
+        _pinotHelixResourceManager.checkTableCreationConflicts(offlineTableConfig);
+      }
+      if (realtimeTableConfig != null && !hasRealtimeTable) {
+        _pinotHelixResourceManager.checkTableCreationConflicts(realtimeTableConfig);
+      }
       _pinotHelixResourceManager.updateSchema(schema, reload, forceTableSchemaUpdate);
       LOGGER.info("Updated schema: {}", tableName);
 
       if (offlineTableConfig != null) {
-        applyTuning(offlineTableConfig, schema);
-        if (_pinotHelixResourceManager.hasOfflineTable(tableName)) {
+        if (hasOfflineTable) {
           _pinotHelixResourceManager.updateTableConfig(offlineTableConfig, forceTableSchemaUpdate);
           LOGGER.info("Updated offline table config: {}", tableName);
         } else {
@@ -407,8 +431,7 @@ public class TableConfigsRestletResource {
         }
       }
       if (realtimeTableConfig != null) {
-        applyTuning(realtimeTableConfig, schema);
-        if (_pinotHelixResourceManager.hasRealtimeTable(tableName)) {
+        if (hasRealtimeTable) {
           _pinotHelixResourceManager.updateTableConfig(realtimeTableConfig, forceTableSchemaUpdate);
           LOGGER.info("Updated realtime table config: {}", tableName);
         } else {
@@ -416,6 +439,9 @@ public class TableConfigsRestletResource {
           LOGGER.info("Created realtime table config: {}", tableName);
         }
       }
+    } catch (TableAlreadyExistsException e) {
+      _controllerMetrics.addMeteredGlobalValue(ControllerMeter.CONTROLLER_TABLE_UPDATE_ERROR, 1L);
+      throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.CONFLICT, e);
     } catch (TableConfigBackwardIncompatibleException e) {
       _controllerMetrics.addMeteredGlobalValue(ControllerMeter.CONTROLLER_TABLE_UPDATE_ERROR, 1L);
       throw new ControllerApplicationException(LOGGER,
@@ -424,6 +450,9 @@ public class TableConfigsRestletResource {
       _controllerMetrics.addMeteredGlobalValue(ControllerMeter.CONTROLLER_TABLE_UPDATE_ERROR, 1L);
       throw new ControllerApplicationException(LOGGER,
           String.format("Invalid TableConfigs for: %s, %s", tableName, e.getMessage()), Response.Status.BAD_REQUEST, e);
+    } catch (WebApplicationException e) {
+      _controllerMetrics.addMeteredGlobalValue(ControllerMeter.CONTROLLER_TABLE_UPDATE_ERROR, 1L);
+      throw e;
     } catch (Exception e) {
       _controllerMetrics.addMeteredGlobalValue(ControllerMeter.CONTROLLER_TABLE_UPDATE_ERROR, 1L);
       throw new ControllerApplicationException(LOGGER,
@@ -496,8 +525,17 @@ public class TableConfigsRestletResource {
     }
     String databaseName = DatabaseUtils.extractDatabaseFromHttpHeaders(httpHeaders);
     TableConfigs tableConfigs = tableConfigsAndUnrecognizedProps.getLeft();
-    validateConfig(tableConfigs, databaseName, skipTypes);
     String rawTableName = DatabaseUtils.translateTableName(tableConfigs.getTableName(), databaseName);
+
+    // Authorize before validation can compile schema or table transform functions.
+    String endpointUrl = request.getRequestURL().toString();
+    AccessControl accessControl = _accessControlFactory.create();
+    AccessControlUtils.validatePermission(rawTableName, AccessType.READ, httpHeaders, endpointUrl, accessControl);
+    if (!accessControl.hasAccess(httpHeaders, TargetType.TABLE, rawTableName, Actions.Table.VALIDATE_TABLE_CONFIGS)) {
+      throw new ControllerApplicationException(LOGGER, "Permission denied", Response.Status.FORBIDDEN);
+    }
+
+    validateConfig(tableConfigs, databaseName, skipTypes, httpHeaders);
     tableConfigs.setTableName(rawTableName);
 
     // Cluster-aware validations are exclusive to the validate/tune pre-flight endpoints so that users get fail-fast
@@ -520,13 +558,6 @@ public class TableConfigsRestletResource {
           String.format("Invalid TableConfigs: %s. %s", rawTableName, e.getMessage()), Response.Status.BAD_REQUEST, e);
     }
 
-    // validate permission
-    String endpointUrl = request.getRequestURL().toString();
-    AccessControl accessControl = _accessControlFactory.create();
-    AccessControlUtils.validatePermission(rawTableName, AccessType.READ, httpHeaders, endpointUrl, accessControl);
-    if (!accessControl.hasAccess(httpHeaders, TargetType.TABLE, rawTableName, Actions.Table.VALIDATE_TABLE_CONFIGS)) {
-      throw new ControllerApplicationException(LOGGER, "Permission denied", Response.Status.FORBIDDEN);
-    }
     return tableConfigsAndUnrecognizedProps;
   }
 
@@ -549,11 +580,15 @@ public class TableConfigsRestletResource {
   /// Validates the provided TableConfigs. Hybrid table validation is performed only on the provided
   /// configs and does not check for conflicts with existing tables in the cluster.
   private void validateConfig(TableConfigs tableConfigs, String database,
-      @Nullable EnumSet<ValidationType> skipTypes) {
+      @Nullable EnumSet<ValidationType> skipTypes, HttpHeaders headers) {
     String rawTableName = DatabaseUtils.translateTableName(tableConfigs.getTableName(), database);
     TableConfig offlineTableConfig = tableConfigs.getOffline();
     TableConfig realtimeTableConfig = tableConfigs.getRealtime();
     Schema schema = tableConfigs.getSchema();
+    MaterializedViewSourceAuthorization.check(offlineTableConfig, headers, _pinotHelixResourceManager,
+        _accessControlFactory);
+    MaterializedViewSourceAuthorization.check(realtimeTableConfig, headers, _pinotHelixResourceManager,
+        _accessControlFactory);
     try {
       Preconditions.checkState(offlineTableConfig != null || realtimeTableConfig != null,
           "Must provide at least one of 'realtime' or 'offline' table configs for adding TableConfigs: %s",
@@ -564,6 +599,7 @@ public class TableConfigsRestletResource {
 
       Preconditions.checkState(rawTableName.equals(schemaName),
           "'tableName': %s must be equal to 'schemaName' from 'schema': %s", rawTableName, schema.getSchemaName());
+      TableConfigValidationUtils.validateSchemaGroovy(schema, _controllerConf);
       SchemaUtils.validateIngestionTransformVolatility(schema, _pinotHelixResourceManager.getSchema(schemaName));
       SchemaUtils.validate(schema);
       if (offlineTableConfig != null) {

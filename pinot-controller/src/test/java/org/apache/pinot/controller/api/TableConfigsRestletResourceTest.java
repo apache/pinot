@@ -22,17 +22,25 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.collect.Sets;
 import java.io.IOException;
+import java.net.URI;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import javax.ws.rs.core.Response;
 import org.apache.pinot.client.admin.PinotAdminClient;
+import org.apache.pinot.common.utils.SimpleHttpResponse;
+import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.helix.ControllerTest;
+import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
 import org.apache.pinot.core.realtime.impl.fakestream.FakeStreamConfigUtils;
+import org.apache.pinot.materializedview.metadata.MaterializedViewDefinitionMetadata;
+import org.apache.pinot.materializedview.metadata.MaterializedViewDefinitionMetadataUtils;
 import org.apache.pinot.spi.config.TableConfigs;
 import org.apache.pinot.spi.config.table.SegmentsValidationAndRetentionConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.config.table.TunerConfig;
+import org.apache.pinot.spi.config.table.ingestion.FilterConfig;
 import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
 import org.apache.pinot.spi.config.table.ingestion.TransformConfig;
 import org.apache.pinot.spi.data.DateTimeFieldSpec;
@@ -52,6 +60,10 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 import org.testng.collections.Lists;
 
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
 
 
@@ -512,6 +524,47 @@ public class TableConfigsRestletResourceTest extends ControllerTest {
   }
 
   @Test
+  public void testRealtimeUpdateOfManagedViewLeavesTableConfigsUnchanged()
+      throws Exception {
+    PinotAdminClient adminClient = getOrCreateAdminClient();
+    PinotHelixResourceManager resourceManager = DEFAULT_INSTANCE.getHelixResourceManager();
+    String tableName = "managedViewRealtimeUpdate";
+    String viewName = TableNameBuilder.OFFLINE.tableNameWithType(tableName);
+    TableConfigs original = new TableConfigs(tableName, createDummySchema(tableName),
+        createOfflineTableConfig(tableName), null);
+    adminClient.getTableClient().createTableConfigs(original.toJsonString(), null, null);
+    try {
+      // Model an existing managed view from its persisted definition.
+      String sourceTable = "managedViewSource";
+      MaterializedViewDefinitionMetadataUtils.persist(resourceManager.getPropertyStore(),
+          new MaterializedViewDefinitionMetadata(viewName, List.of(sourceTable),
+              "SELECT timeColumn FROM " + sourceTable, Map.of(), null), -1);
+      try {
+        TableConfigs storedBefore = adminClient.getTableClient().getTableConfigsObject(tableName);
+        Schema updatedSchema = createDummySchema(tableName);
+        updatedSchema.addField(new MetricFieldSpec("newMetric", FieldSpec.DataType.LONG));
+        TableConfig updatedOffline = createOfflineTableConfig(tableName);
+        updatedOffline.getValidationConfig().setRetentionTimeValue("49");
+        TableConfig realtime = createRealtimeTableConfig(tableName);
+        TableConfigs update = new TableConfigs(tableName, updatedSchema, updatedOffline, realtime);
+
+        URI updateUri = URI.create(DEFAULT_INSTANCE.getControllerRequestURLBuilder().forTableConfigsUpdate(tableName));
+        SimpleHttpResponse response = getHttpClient().sendJsonPutRequest(updateUri, update.toJsonString());
+        assertEquals(response.getStatusCode(), Response.Status.CONFLICT.getStatusCode(), response.getResponse());
+        assertTrue(response.getResponse().contains("A materialized view already uses the REALTIME table name"),
+            response.getResponse());
+        TableConfigs storedAfter = adminClient.getTableClient().getTableConfigsObject(tableName);
+        assertEquals(storedAfter.toJsonObject(), storedBefore.toJsonObject());
+        assertNull(resourceManager.getTableConfig(realtime.getTableName()));
+      } finally {
+        MaterializedViewDefinitionMetadataUtils.delete(resourceManager.getPropertyStore(), viewName);
+      }
+    } finally {
+      adminClient.getTableClient().deleteTableConfigs(tableName, null);
+    }
+  }
+
+  @Test
   public void testNonDeterministicTransformCreateAndLegacyUpdate()
       throws Exception {
     PinotAdminClient adminClient = getOrCreateAdminClient();
@@ -608,6 +661,56 @@ public class TableConfigsRestletResourceTest extends ControllerTest {
       } else if (DEFAULT_INSTANCE.getHelixResourceManager().getSchema(tableName) != null) {
         adminClient.getSchemaClient().deleteSchema(tableName);
       }
+    }
+  }
+
+  // Exercise legacy FieldSpec transforms supplied through the combined schema/table endpoints.
+  @SuppressWarnings("deprecation")
+  @Test
+  public void testSchemaGroovyPolicy()
+      throws Exception {
+    PinotAdminClient adminClient = getOrCreateAdminClient();
+    ControllerConf controllerConf = DEFAULT_INSTANCE.getControllerConfig();
+    boolean originalDisableGroovy = controllerConf.isDisableIngestionGroovy();
+    String tableName = "tableConfigsSchemaGroovyPolicy";
+    Schema schema = createDummySchema(tableName);
+    TableConfigs tableConfigs = new TableConfigs(tableName, schema, createOfflineTableConfig(tableName), null);
+    String disabledMessage = "Groovy transform functions are disabled for schema";
+    try {
+      DEFAULT_INSTANCE.setClusterIngestionGroovyConfig(null);
+      schema.getFieldSpecFor("dimA").setTransformFunction("Groovy({dimB.reverse()}, dimB)");
+      assertTrue(expectThrows(Exception.class,
+          () -> adminClient.getTableClient().validateTableConfigs(tableConfigs.toJsonString(), "ALL"))
+          .getMessage().contains(disabledMessage));
+      assertTrue(expectThrows(Exception.class,
+          () -> adminClient.getTableClient().createTableConfigs(tableConfigs.toJsonString(), "ALL", null))
+          .getMessage().contains(disabledMessage));
+      assertTrue(expectThrows(Exception.class, () -> sendPostRequest(
+          DEFAULT_INSTANCE.getControllerRequestURLBuilder().forTableConfigsTune(), tableConfigs.toJsonString()))
+          .getMessage().contains(disabledMessage));
+
+      schema.getFieldSpecFor("dimA").setTransformFunction("reverse(dimB)");
+      adminClient.getTableClient().createTableConfigs(tableConfigs.toJsonString(), null, null);
+      schema.getFieldSpecFor("dimA").setTransformFunction("Groovy({dimB.reverse()}, dimB)");
+      assertTrue(expectThrows(Exception.class, () -> adminClient.getTableClient()
+          .updateTableConfigs(tableName, tableConfigs.toJsonString(), "ALL", false, false))
+          .getMessage().contains(disabledMessage));
+
+      DEFAULT_INSTANCE.setClusterIngestionGroovyConfig("false");
+      IngestionConfig ingestionConfig = new IngestionConfig();
+      ingestionConfig.setFilterConfig(new FilterConfig("Groovy({dimB.length() > 0}, dimB)"));
+      tableConfigs.getOffline().setIngestionConfig(ingestionConfig);
+      adminClient.getTableClient().validateTableConfigs(tableConfigs.toJsonString(), null);
+      adminClient.getTableClient().updateTableConfigs(tableName, tableConfigs.toJsonString(), null, false, false);
+
+      DEFAULT_INSTANCE.setClusterIngestionGroovyConfig("true");
+      schema.getFieldSpecFor("dimA").setTransformFunction("reverse(dimB)");
+      assertTrue(expectThrows(Exception.class,
+          () -> adminClient.getTableClient().validateTableConfigs(tableConfigs.toJsonString(), null))
+          .getMessage().contains("Groovy filter functions are disabled for table config"));
+    } finally {
+      DEFAULT_INSTANCE.setClusterIngestionGroovyConfig(Boolean.toString(originalDisableGroovy));
+      adminClient.getTableClient().deleteTableConfigs(tableName, null);
     }
   }
 

@@ -73,6 +73,16 @@ public class BasicAuthAccessControlFactoryTest {
   }
 
   @Test(dataProvider = "accessControls")
+  public void testMaterializedViewWriters(AccessControl accessControl) {
+    String view = ALLOWED_TABLE + "_OFFLINE";
+    assertTrue(accessControl.canWriteMaterializedView(headers(SCOPED_ADMIN_USER, SCOPED_ADMIN_PASSWORD), view));
+    assertFalse(accessControl.canWriteMaterializedView(headers(SCOPED_ADMIN_USER, "wrongPassword"), view));
+    assertFalse(accessControl.canWriteMaterializedView(headers(FULL_USER, FULL_PASSWORD), view));
+    assertFalse(accessControl.canWriteMaterializedView(headers(), view));
+    assertTrue(new AllowAllAccessFactory().create().canWriteMaterializedView(headers(), view));
+  }
+
+  @Test(dataProvider = "accessControls")
   public void testClusterPermissions(AccessControl accessControl) {
     // A principal confined to a subset of tables holds no cluster-wide access, whichever permissions it was granted.
     for (Map.Entry<String, String> tableScopedUser : Map.of(RESTRICTED_USER, RESTRICTED_PASSWORD, SCOPED_ADMIN_USER,
@@ -141,6 +151,21 @@ public class BasicAuthAccessControlFactoryTest {
     // able to sign in and work with the tables it is scoped to. Cluster requests are denied by the checks above.
     assertTrue(accessControl.hasAccess(headers(RESTRICTED_USER, RESTRICTED_PASSWORD), TargetType.CLUSTER));
     assertTrue(accessControl.hasAccess(headers(SCOPED_ADMIN_USER, SCOPED_ADMIN_PASSWORD), TargetType.CLUSTER));
+  }
+
+  @Test
+  public void testUserMutationAuthorization()
+      throws Exception {
+    AccessControl zk = createZkAccessControl();
+    AccessControl file = createStaticAccessControl();
+    HttpHeaders fullUser = headers(FULL_USER, FULL_PASSWORD);
+    HttpHeaders admin = headers("admin", FULL_PASSWORD);
+    for (String action : List.of(Actions.Cluster.CREATE_USER, Actions.Cluster.UPDATE_USER,
+        Actions.Cluster.DELETE_USER)) {
+      assertFalse(zk.hasAccess(fullUser, TargetType.CLUSTER, null, action), action);
+      assertTrue(zk.hasAccess(admin, TargetType.CLUSTER, null, action), action);
+      assertTrue(file.hasAccess(fullUser, TargetType.CLUSTER, null, action), action);
+    }
   }
 
   @Test(dataProvider = "accessControls")
@@ -242,6 +267,7 @@ public class BasicAuthAccessControlFactoryTest {
 
   private static AccessControl createStaticAccessControl() {
     Map<String, Object> properties = Map.ofEntries(
+        Map.entry(BaseBasicAuthAccessControl.MATERIALIZED_VIEW_WRITER_PRINCIPALS, SCOPED_ADMIN_USER + ", *"),
         Map.entry("controller.admin.access.control.principals",
             "restricted,full,wildcard,scopedAdmin,excluded,clusterReader"),
         Map.entry("controller.admin.access.control.principals.restricted.password", RESTRICTED_PASSWORD),
@@ -270,6 +296,8 @@ public class BasicAuthAccessControlFactoryTest {
         user(FULL_USER, FULL_PASSWORD, null,
             List.of(org.apache.pinot.spi.config.user.AccessType.values())),
         user(WILDCARD_USER, WILDCARD_PASSWORD, null, null),
+        new UserConfig("admin", BcryptUtils.encrypt(FULL_PASSWORD), ComponentType.CONTROLLER.name(),
+            RoleType.ADMIN.name(), null, null, null),
         user(SCOPED_ADMIN_USER, SCOPED_ADMIN_PASSWORD, List.of(ALLOWED_TABLE),
             List.of(org.apache.pinot.spi.config.user.AccessType.values())),
         user(EXCLUDED_USER, EXCLUDED_PASSWORD, null, List.of("otherTable"), null),
@@ -296,7 +324,10 @@ public class BasicAuthAccessControlFactoryTest {
     Mockito.when(resourceManager.getPropertyStore()).thenReturn(propertyStore);
 
     ZkBasicAuthAccessControlFactory factory = new ZkBasicAuthAccessControlFactory();
-    factory.init(new ControllerConf(), resourceManager);
+    ControllerConf configuration = new ControllerConf();
+    configuration.setProperty(BaseBasicAuthAccessControl.MATERIALIZED_VIEW_WRITER_PRINCIPALS,
+        SCOPED_ADMIN_USER + ", *");
+    factory.init(configuration, resourceManager);
     return factory.create();
   }
 

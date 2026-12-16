@@ -52,7 +52,8 @@ import org.apache.pinot.core.data.table.TableResizer;
 import org.apache.pinot.core.data.table.UnboundedConcurrentIndexedTable;
 import org.apache.pinot.core.operator.blocks.results.GroupByResultsBlock;
 import org.apache.pinot.core.query.aggregation.function.AggregationFunction;
-import org.apache.pinot.core.query.aggregation.function.AggregationFunction.SerializedIntermediateResult;
+import org.apache.pinot.core.query.aggregation.function.AggregationFunction.SerializedBytes;
+import org.apache.pinot.core.query.aggregation.function.AggregationFunction.SerializedResult;
 import org.apache.pinot.core.query.aggregation.function.AggregationFunctionUtils;
 import org.apache.pinot.core.query.aggregation.groupby.AggregationGroupByResult;
 import org.apache.pinot.core.query.aggregation.groupby.GroupByResultHolder;
@@ -186,7 +187,7 @@ public final class GroupByUtils {
     /// CPC / tuple sketch accumulators flush their pending lists in getResult), so concurrent serialization of
     /// the same base object by multiple derive tasks corrupts it. After this pass, derive tasks read only the
     /// immutable bytes and deserialize their own private copies.
-    SerializedIntermediateResult[][] serializedIntermediates =
+    SerializedResult[][] serializedIntermediates =
         preSerializeObjectIntermediates(baseEntries, aggregationFunctions, numUnionColumns, numTasks,
             queryContext, executorService);
 
@@ -311,7 +312,7 @@ public final class GroupByUtils {
   /// intermediates (scalar intermediates are immutable and need no cloning). Row `i` of the result corresponds
   /// to `baseEntries.get(i)`; column `j` is `null` for non-OBJECT aggregation `j`.
   @Nullable
-  private static SerializedIntermediateResult[][] preSerializeObjectIntermediates(
+  private static SerializedResult[][] preSerializeObjectIntermediates(
       List<Map.Entry<Key, Record>> baseEntries, AggregationFunction[] aggregationFunctions, int numUnionColumns,
       int numTasks, QueryContext queryContext, ExecutorService executorService) {
     int numAggregationFunctions = aggregationFunctions.length;
@@ -323,7 +324,7 @@ public final class GroupByUtils {
       return null;
     }
     int numEntries = baseEntries.size();
-    SerializedIntermediateResult[][] serialized = new SerializedIntermediateResult[numEntries][];
+    SerializedResult[][] serialized = new SerializedResult[numEntries][];
     int numChunks = Math.max(1, Math.min(numTasks, numEntries));
     if (numChunks == 1) {
       serializeChunk(baseEntries, serialized, 0, numEntries, numUnionColumns, aggregationFunctions);
@@ -347,22 +348,21 @@ public final class GroupByUtils {
   }
 
   private static void serializeChunk(List<Map.Entry<Key, Record>> baseEntries,
-      SerializedIntermediateResult[][] serialized, int from, int to, int numUnionColumns,
+      SerializedResult[][] serialized, int from, int to, int numUnionColumns,
       AggregationFunction[] aggregationFunctions) {
     int numAggregationFunctions = aggregationFunctions.length;
     for (int e = from; e < to; e++) {
       QueryThreadContext.checkTerminationAndSampleUsagePeriodically(e - from, "GroupByUtils#serializeChunk");
       Object[] baseValues = baseEntries.get(e).getValue().getValues();
-      SerializedIntermediateResult[] row = new SerializedIntermediateResult[numAggregationFunctions];
+      SerializedResult[] row = new SerializedResult[numAggregationFunctions];
       for (int i = 0; i < numAggregationFunctions; i++) {
         Object intermediate = baseValues[numUnionColumns + i];
         if (intermediate != null
             && aggregationFunctions[i].getIntermediateResultColumnType() == ColumnDataType.OBJECT) {
           // The derive tasks read these bytes later, so take a snapshot instead of keeping a result that serializes
           // the live intermediate result on demand.
-          SerializedIntermediateResult serializedResult =
-              aggregationFunctions[i].serializeIntermediateResult(intermediate);
-          row[i] = new SerializedIntermediateResult(serializedResult.getType(), serializedResult.getBytes());
+          SerializedResult serializedResult = aggregationFunctions[i].serializeIntermediateResult(intermediate);
+          row[i] = new SerializedBytes(serializedResult.getType(), serializedResult.getBytes());
         }
       }
       serialized[e] = row;
@@ -382,7 +382,7 @@ public final class GroupByUtils {
   /// never merge (base keys are unique) and after the pre-pass no other task touches those objects.
   @SuppressWarnings("unchecked")
   private static Map<Key, Record>[] deriveSets(List<Map.Entry<Key, Record>> baseEntries,
-      @Nullable SerializedIntermediateResult[][] serializedIntermediates, boolean[][] setContains,
+      @Nullable SerializedResult[][] serializedIntermediates, boolean[][] setContains,
       boolean[] isFullUnionSet, int taskIndex, int numTaskSlots, int numUnionColumns, int numAggregationFunctions,
       AggregationFunction[] aggregationFunctions) {
     int numSets = setContains.length;
@@ -403,8 +403,7 @@ public final class GroupByUtils {
       Map.Entry<Key, Record> baseEntry = baseEntries.get(e);
       Object[] baseKeys = baseEntry.getKey().getValues();
       Object[] baseValues = baseEntry.getValue().getValues();
-      SerializedIntermediateResult[] serializedRow =
-          serializedIntermediates != null ? serializedIntermediates[e] : null;
+      SerializedResult[] serializedRow = serializedIntermediates != null ? serializedIntermediates[e] : null;
       for (int s = taskIndex; s < numSets; s += numTaskSlots) {
         // Keep the derive responsive to query timeout / cancellation and visible to resource accounting, like
         // the segment-merge loop in GroupByCombineOperator.
@@ -498,8 +497,8 @@ public final class GroupByUtils {
   /// (`serializedRow[i]` is null for them); `null` (nothing aggregated) is the merge identity; OBJECT
   /// accumulators are deserialized from the pre-serialized bytes, never touching the shared base object.
   private static Object cloneIntermediate(AggregationFunction aggregationFunction, Object[] baseValues,
-      @Nullable SerializedIntermediateResult[] serializedRow, int numUnionColumns, int i) {
-    SerializedIntermediateResult serialized = serializedRow != null ? serializedRow[i] : null;
+      @Nullable SerializedResult[] serializedRow, int numUnionColumns, int i) {
+    SerializedResult serialized = serializedRow != null ? serializedRow[i] : null;
     if (serialized == null) {
       return baseValues[numUnionColumns + i];
     }
@@ -521,6 +520,17 @@ public final class GroupByUtils {
     return capacityByLimit > Integer.MAX_VALUE ? Integer.MAX_VALUE : Math.max((int) capacityByLimit, minNumGroups);
   }
 
+  /// Returns how many groups a combine or reducer table keeps when it trims: [#getTableCapacity(int, int)], or the
+  /// `limit` itself when the query is ordered only by its group keys with no HAVING (a safe trim). Then the query's
+  /// `limit` smallest keys are among the `limit` smallest of every table that has them, so keeping more changes
+  /// nothing. A non-positive `minTrimSize` disables the trim.
+  public static int getTrimSize(QueryContext queryContext, int limit, int minTrimSize) {
+    if (minTrimSize <= 0) {
+      return Integer.MAX_VALUE;
+    }
+    return queryContext.isUnsafeTrim() ? getTableCapacity(limit, minTrimSize) : limit;
+  }
+
   /// Returns the actual trim threshold used for the indexed table. Trim threshold should be at least (2 \* trimSize) to
   /// avoid excessive trimming. When trim threshold is non-positive or higher than 10^9, trim is considered disabled,
   /// where `Integer.MAX_VALUE` is returned.
@@ -530,6 +540,19 @@ public final class GroupByUtils {
       return Integer.MAX_VALUE;
     }
     return Math.max(trimThreshold, 2 * trimSize);
+  }
+
+  /// Returns the size at which a combine or reducer table trims down to `trimSize`: [#getIndexedTableTrimThreshold],
+  /// or twice `trimSize`, the least that rule allows, under a safe trim (see [#getTrimSize]). Such a table needs only
+  /// its `limit` smallest keys, so it trims once it holds twice as many instead of growing to the configured threshold
+  /// first. A threshold that disables the trim still disables it, and a `trimSize` of 0 keeps that rule, since a
+  /// threshold of 0 would trim on every insert.
+  public static int getTrimThreshold(QueryContext queryContext, int trimSize, int trimThreshold) {
+    int indexedTableTrimThreshold = getIndexedTableTrimThreshold(trimSize, trimThreshold);
+    if (indexedTableTrimThreshold == Integer.MAX_VALUE || trimSize == 0 || queryContext.isUnsafeTrim()) {
+      return indexedTableTrimThreshold;
+    }
+    return 2 * trimSize;
   }
 
   /// Returns the initial capacity of the indexed table required by the given query.
@@ -573,8 +596,7 @@ public final class GroupByUtils {
           executorService);
     }
 
-    // Disable trim when min trim size is non-positive
-    int trimSize = minTrimSize > 0 ? getTableCapacity(limit, minTrimSize) : Integer.MAX_VALUE;
+    int trimSize = getTrimSize(queryContext, limit, minTrimSize);
 
     // When there is no ORDER BY, trim is not required because the indexed table stops accepting new groups once the
     // result size is reached
@@ -585,7 +607,9 @@ public final class GroupByUtils {
         resultSize = trimSize;
       } else {
         // TODO: Keeping only 'LIMIT' groups can cause inaccurate result because the groups are randomly selected
-        //       without ordering. Consider ordering on group-by columns if no ordering is specified.
+        //       without ordering. By default, the single-stage broker orders such a query on its group-by columns
+        //       when its LIMIT is below the sort aggregate limit threshold (OrderByGroupKeysRewriter). Consider a
+        //       larger LIMIT too.
         resultSize = limit;
       }
       int initialCapacity = getIndexedTableInitialCapacity(resultSize, numGroups, minInitialIndexedTableCapacity);
@@ -600,7 +624,7 @@ public final class GroupByUtils {
     } else {
       resultSize = trimSize;
     }
-    int trimThreshold = getIndexedTableTrimThreshold(trimSize, queryContext.getGroupTrimThreshold());
+    int trimThreshold = getTrimThreshold(queryContext, trimSize, queryContext.getGroupTrimThreshold());
     int initialCapacity = getIndexedTableInitialCapacity(trimThreshold, numGroups, minInitialIndexedTableCapacity);
     if (trimThreshold == Integer.MAX_VALUE) {
       return getTrimDisabledIndexedTable(dataSchema, false, queryContext, resultSize, initialCapacity, numThreads,
@@ -624,8 +648,7 @@ public final class GroupByUtils {
     int minTrimSize = reducerContext.getMinGroupTrimSize();
     int minInitialIndexedTableCapacity = reducerContext.getMinInitialIndexedTableCapacity();
 
-    // Disable trim when min trim size is non-positive
-    int trimSize = minTrimSize > 0 ? getTableCapacity(limit, minTrimSize) : Integer.MAX_VALUE;
+    int trimSize = getTrimSize(queryContext, limit, minTrimSize);
 
     // Keep more groups when there is HAVING clause
     // TODO: Resolve the HAVING clause within the IndexedTable before returning the result
@@ -649,7 +672,7 @@ public final class GroupByUtils {
           numThreads, executorService);
     }
 
-    int trimThreshold = getIndexedTableTrimThreshold(trimSize, reducerContext.getGroupByTrimThreshold());
+    int trimThreshold = getTrimThreshold(queryContext, trimSize, reducerContext.getGroupByTrimThreshold());
     int initialCapacity = getIndexedTableInitialCapacity(trimThreshold, numGroups, minInitialIndexedTableCapacity);
     if (trimThreshold == Integer.MAX_VALUE) {
       return getTrimDisabledIndexedTable(dataSchema, hasFinalInput, queryContext, resultSize, initialCapacity,

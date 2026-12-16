@@ -58,7 +58,7 @@ public class ZooKeeperSslContextSupplier implements Supplier<SSLContext> {
           }
           properties.setProperty(util.getSslCipherSuitesProperty(), String.join(",", ciphers));
         }
-        // ZooKeeper 3.9.6 supports supplied SSLContext instances only with its JDK provider.
+        // ZooKeeper supports supplied SSLContext instances only with its JDK provider.
         properties.setProperty(util.getSslProviderProperty(), "JDK");
         properties.setProperty(util.getSslContextSupplierClassProperty(), ZooKeeperSslContextSupplier.class.getName());
       }
@@ -69,7 +69,7 @@ public class ZooKeeperSslContextSupplier implements Supplier<SSLContext> {
   public SSLContext get() {
     try (ClientX509Util util = new ClientX509Util()) {
       // Bypass supplier loading without temporarily removing the process-wide supplier property.
-      return util.createSSLContextAndOptionsFromConfig(new ZKConfig()).getSSLContext();
+      return util.createSSLContextAndOptionsFromConfig(new ZKConfig()).getClientSSLContext();
     } catch (SSLContextException e) {
       throw new IllegalStateException("Unable to create the ZooKeeper TLS context from bootstrap configuration", e);
     }

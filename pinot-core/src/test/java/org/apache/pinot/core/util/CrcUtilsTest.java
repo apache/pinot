@@ -31,12 +31,11 @@ import java.util.Map;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.plugin.inputformat.csv.CSVRecordReaderConfig;
 import org.apache.pinot.segment.local.segment.creator.SegmentTestUtils;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.converter.SegmentV1V2ToV3FormatConverter;
 import org.apache.pinot.segment.local.utils.CrcUtils;
 import org.apache.pinot.segment.spi.V1Constants;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
-import org.apache.pinot.segment.spi.creator.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.spi.creator.SegmentVersion;
 import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
@@ -100,8 +99,7 @@ public class CrcUtilsTest {
     config.setInputFilePath(avroFile.getAbsolutePath());
     config.setSegmentVersion(SegmentVersion.v1);
     config.setOutDir(INDEX_DIR.getAbsolutePath());
-    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config);
     driver.build();
 
     File indexDir = driver.getOutputDirectory();
@@ -130,8 +128,7 @@ public class CrcUtilsTest {
     config.setInputFilePath(avroFile.getAbsolutePath());
     config.setSegmentVersion(SegmentVersion.v1);
     config.setOutDir(INDEX_DIR.getAbsolutePath());
-    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config);
     driver.build();
 
     File indexDir = driver.getOutputDirectory();
@@ -160,8 +157,7 @@ public class CrcUtilsTest {
     config.setInputFilePath(avroFile.getAbsolutePath());
     config.setSegmentVersion(SegmentVersion.v1);
     config.setOutDir(INDEX_DIR.getAbsolutePath());
-    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config);
     driver.build();
 
     // Lucene text index data is not deterministic, thus leading to different segment crc across each test runs.
@@ -217,8 +213,7 @@ public class CrcUtilsTest {
         csvReaderConfig.setSkipHeader(false);
 
         config.setReaderConfig(csvReaderConfig);
-        SegmentIndexCreationDriver driver = new SegmentIndexCreationDriverImpl();
-        driver.init(config);
+        SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config);
         driver.build();
 
         File indexDir = driver.getOutputDirectory();
@@ -291,8 +286,7 @@ public class CrcUtilsTest {
       csvReaderConfig.setSkipHeader(false);
 
       config.setReaderConfig(csvReaderConfig);
-      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriverImpl();
-      driver.init(config);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config);
       driver.build();
 
       File indexDir = driver.getOutputDirectory();
