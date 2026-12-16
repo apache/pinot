@@ -111,7 +111,7 @@ public class CommitTimeCompactionIntegrationTest extends BaseClusterIntegrationT
 
     // Both tables serve the latest fixture row per player
     waitForAllDocsLoaded(tables, 90_000L, 10);
-    waitForRowsOnTables(UpsertDedupTestFixtures.GAME_SCORES_COLUMNS, UpsertDedupTestFixtures.GAME_SCORES_WINNERS,
+    assertRowsOnTables(UpsertDedupTestFixtures.GAME_SCORES_COLUMNS, UpsertDedupTestFixtures.GAME_SCORES_WINNERS,
         tables);
 
     updateCommitAndValidate(tables, kafkaTopicName,
@@ -137,7 +137,7 @@ public class CommitTimeCompactionIntegrationTest extends BaseClusterIntegrationT
         indexingConfig -> indexingConfig.setSortedColumn(List.of("score")));
 
     waitForAllDocsLoaded(tables, 90_000L, 10);
-    waitForRowsOnTables(UpsertDedupTestFixtures.GAME_SCORES_COLUMNS, UpsertDedupTestFixtures.GAME_SCORES_WINNERS,
+    assertRowsOnTables(UpsertDedupTestFixtures.GAME_SCORES_COLUMNS, UpsertDedupTestFixtures.GAME_SCORES_WINNERS,
         tables);
 
     // Add more diverse data with different primary keys and varying scores for better sorting validation
@@ -173,7 +173,7 @@ public class CommitTimeCompactionIntegrationTest extends BaseClusterIntegrationT
         indexingConfig -> indexingConfig.setNoDictionaryColumns(List.of("name", "game")));
 
     waitForAllDocsLoaded(tables, 90_000L, 10);
-    waitForRowsOnTables(UpsertDedupTestFixtures.GAME_SCORES_COLUMNS, UpsertDedupTestFixtures.GAME_SCORES_WINNERS,
+    assertRowsOnTables(UpsertDedupTestFixtures.GAME_SCORES_COLUMNS, UpsertDedupTestFixtures.GAME_SCORES_WINNERS,
         tables);
 
     updateCommitAndValidate(tables, kafkaTopicName, List.of("100,Alice Raw,chess,95.5,1681354200000,false",
@@ -248,7 +248,7 @@ public class CommitTimeCompactionIntegrationTest extends BaseClusterIntegrationT
     // Both tables serve the merged row per player. Out-of-order fixture rows are not merged, and UNION keeps the
     // values sorted.
     waitForAllDocsLoaded(tables, 90_000L, 10);
-    waitForRowsOnTables(UpsertDedupTestFixtures.GAME_SCORES_COLUMNS, List.of(
+    assertRowsOnTables(UpsertDedupTestFixtures.GAME_SCORES_COLUMNS, List.of(
         List.of(100, "Zook", List.of("counter-strike"), 2050.0, 1681256400000L, false),
         List.of(101, "Suess", List.of("counter-strike"), 12500.2, 1681258290000L, false),
         List.of(102, "Clifford", List.of("counter-strike"), 102.0, 1681036400000L, false)), tables);
@@ -339,7 +339,7 @@ public class CommitTimeCompactionIntegrationTest extends BaseClusterIntegrationT
     String levelColumns = "playerId, JSON_EXTRACT_SCALAR(userAttributes, '$.level', 'INT') AS level";
     String levelAboveTen = "JSON_EXTRACT_SCALAR(userAttributes, '$.level', 'INT') > 10";
     List<List<Object>> levelsAboveTen = List.of(List.of(400, 12), List.of(401, 18));
-    waitForRowsOnTables(levelColumns, levelAboveTen, levelsAboveTen, tables);
+    assertRowsOnTables(levelColumns, levelAboveTen, levelsAboveTen, tables);
 
     // The push above auto-created the topic with one partition
     commitAndValidate(tables, 1, 5, UpsertDedupTestFixtures.GAME_SCORES_COLUMNS + ", userAttributes", List.of(
@@ -347,8 +347,8 @@ public class CommitTimeCompactionIntegrationTest extends BaseClusterIntegrationT
         List.of(401, "Player401Updated", "game2", 95.0, 1681154300000L, false, "{\"level\":18}"),
         List.of(402, "Player402", "game3", 78.0, 1681054400000L, false, "{\"level\":8}")));
 
-    waitForRowsOnTables(levelColumns, levelAboveTen, levelsAboveTen, tables);
-    waitForRowsOnTables(levelColumns, "JSON_EXTRACT_SCALAR(userAttributes, '$.level', 'INT') IS NOT NULL",
+    assertRowsOnTables(levelColumns, levelAboveTen, levelsAboveTen, tables);
+    assertRowsOnTables(levelColumns, "JSON_EXTRACT_SCALAR(userAttributes, '$.level', 'INT') IS NOT NULL",
         List.of(List.of(400, 12), List.of(401, 18), List.of(402, 8)), tables);
 
     cleanupTablesAndSchemas(tables);
@@ -491,15 +491,17 @@ public class CommitTimeCompactionIntegrationTest extends BaseClusterIntegrationT
         + " ORDER BY playerId, timestampInEpoch LIMIT 100 OPTION(skipUpsert=true)";
   }
 
-  /// Waits until every table serves exactly the expected rows, ordered by playerId.
-  private void waitForRowsOnTables(String columns, List<List<Object>> expectedRows, String... tableNames) {
-    waitForRowsOnTables(columns, null, expectedRows, tableNames);
+  /// Asserts that every table serves exactly the expected rows, ordered by playerId.
+  private void assertRowsOnTables(String columns, List<List<Object>> expectedRows, String... tableNames)
+      throws Exception {
+    assertRowsOnTables(columns, null, expectedRows, tableNames);
   }
 
-  /// Waits until every table serves exactly the expected rows that match the filter, ordered by playerId. It waits
+  /// Asserts that every table serves exactly the expected rows that match the filter, ordered by playerId. It retries
   /// because the upsert view can lag the loaded docs, e.g. until the next refresh in SNAPSHOT consistency mode.
-  private void waitForRowsOnTables(String columns, @Nullable String filter, List<List<Object>> expectedRows,
-      String... tableNames) {
+  private void assertRowsOnTables(String columns, @Nullable String filter, List<List<Object>> expectedRows,
+      String... tableNames)
+      throws Exception {
     for (String tableName : tableNames) {
       waitForRows(rowsQuery(columns, filter, tableName), expectedRows, 30_000L);
     }
@@ -520,7 +522,7 @@ public class CommitTimeCompactionIntegrationTest extends BaseClusterIntegrationT
   private void commitAndValidate(String[] tableNames, int numStreamPartitions, long expectedRawDocs, String columns,
       List<List<Object>> expectedRows)
       throws Exception {
-    waitForRowsOnTables(columns, expectedRows, tableNames);
+    assertRowsOnTables(columns, expectedRows, tableNames);
     // One committed and one new consuming segment per partition
     performCommitAndWait(tableNames, 90_000L, 2 * numStreamPartitions, numStreamPartitions);
     validatePostCommitCompaction(tableNames, expectedRawDocs, columns, expectedRows);
@@ -554,7 +556,7 @@ public class CommitTimeCompactionIntegrationTest extends BaseClusterIntegrationT
     assertRows(rawRowsQuery(columns, tableNames[COMPACTED]), expectedRows);
     assertEquals(getCurrentRawCountStarResult(tableNames[BASELINE]), expectedBaselineRawDocs,
         "Baseline table without commit-time compaction should keep every ingested row");
-    waitForRowsOnTables(columns, expectedRows, tableNames);
+    assertRowsOnTables(columns, expectedRows, tableNames);
   }
 
   protected void cleanupTablesAndSchemas(String[] tableNames) {
@@ -605,7 +607,7 @@ public class CommitTimeCompactionIntegrationTest extends BaseClusterIntegrationT
         });
 
     waitForAllDocsLoaded(tables, 90_000L, 10);
-    waitForRowsOnTables(UpsertDedupTestFixtures.GAME_SCORES_COLUMNS, UpsertDedupTestFixtures.GAME_SCORES_WINNERS,
+    assertRowsOnTables(UpsertDedupTestFixtures.GAME_SCORES_COLUMNS, UpsertDedupTestFixtures.GAME_SCORES_WINNERS,
         tables);
 
     // Updates including deletes of an existing player (101) and of a new player (103)
@@ -619,9 +621,9 @@ public class CommitTimeCompactionIntegrationTest extends BaseClusterIntegrationT
     List<List<Object>> expectedRows = List.of(
         List.of(100, "Zook-Updated2", "valorant", 1500.0, 1681300003000L, false),
         List.of(102, "Bob-Updated1", "cs2", 3000.0, 1681300002000L, false));
-    waitForRowsOnTables(UpsertDedupTestFixtures.GAME_SCORES_COLUMNS, expectedRows, tables);
+    assertRowsOnTables(UpsertDedupTestFixtures.GAME_SCORES_COLUMNS, expectedRows, tables);
     performCommitAndWait(tables, 90_000L, 4, 2);
-    waitForRowsOnTables(UpsertDedupTestFixtures.GAME_SCORES_COLUMNS, expectedRows, tables);
+    assertRowsOnTables(UpsertDedupTestFixtures.GAME_SCORES_COLUMNS, expectedRows, tables);
 
     // Compaction keeps the latest row of each player, including the delete rows, and drops the rest
     List<List<Object>> expectedRawRows = List.of(expectedRows.get(0),
