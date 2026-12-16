@@ -330,6 +330,23 @@ wait_for_query 8000 \
   '(.exceptions | length) == 0 and (.resultTable.rows | length) == 1' \
   'timestamp index generated columns on airlineStats' || PASS=0
 
+# OFFLINE upsert: one row per order with its latest status, deleted orders hidden, and every row with skipUpsert
+wait_for_query 8000 \
+  'select orderId, status from upsertOrders order by orderId limit 20' \
+  '(.exceptions | length) == 0 and .resultTable.rows == [["o1","DELIVERED"],["o10","PLACED"],["o12","SHIPPED"],["o14","PACKED"],["o2","SHIPPED"],["o3","PACKED"],["o5","PLACED"],["o6","SHIPPED"],["o7","PLACED"],["o8","PLACED"],["o9","PLACED"]]' \
+  'latest row of each order on upsertOrders' || PASS=0
+
+# o10 is deleted on day three and placed again on day five: the visible row must be the day-five one
+wait_for_query 8000 \
+  "select updatedAt from upsertOrders where orderId = 'o10'" \
+  '(.exceptions | length) == 0 and .resultTable.rows == [[1767578400000]]' \
+  'reinserted order o10 on upsertOrders' || PASS=0
+
+wait_for_query 8000 \
+  'SET skipUpsert=true; select count(*) from upsertOrders' \
+  '(.exceptions | length) == 0 and .resultTable.rows[0][0] == 36' \
+  'all rows of upsertOrders with skipUpsert' || PASS=0
+
 cleanup "${PID}"
 if [ "${PASS}" -eq 0 ]; then
   echo 'Batch Quickstart failed: see the query check failures above.'
