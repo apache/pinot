@@ -664,4 +664,60 @@ public class SchemaUtilsTest {
         + "\"dimensionFieldSpecs\":[{\"name\":\"a\",\"dataType\":\"INT\",\"aliases\":[\"x\"]}]}"), List.of(), false,
         null);
   }
+
+  /// A name a column cannot have, such as one with a space, can be a query name through an alias
+  @Test
+  public void testAliasCanHoldANameAColumnCannotHave()
+      throws IOException {
+    for (String mode : List.of("NAME_AND_ALIASES", "ALIASES_OVERRIDE")) {
+      Schema schema = Schema.fromString("{\"schemaName\":\"t\",\"columnNameMode\":\"" + mode + "\","
+          + "\"dimensionFieldSpecs\":[{\"name\":\"order_id\",\"dataType\":\"INT\",\"aliases\":[\"Order Id\"]}]}");
+      for (boolean isIgnoreCase : new boolean[]{false, true}) {
+        SchemaUtils.validate(schema, List.of(), isIgnoreCase, null);
+      }
+    }
+    checkValidationFails(Schema.fromString("{\"schemaName\":\"t\",\"columnNameMode\":\"ALIASES_OVERRIDE\","
+        + "\"dimensionFieldSpecs\":[{\"name\":\"Order Id\",\"dataType\":\"INT\",\"aliases\":[\"order_id\"]}]}"));
+  }
+
+  /// Query names follow the cluster's case setting, as column names do: names that differ only in case are rejected
+  /// on a case-insensitive cluster and allowed on a case-sensitive one
+  @Test
+  public void testQueryNamesFollowTheCaseSetting()
+      throws IOException {
+    Schema aliases = Schema.fromString("{\"schemaName\":\"t\",\"columnNameMode\":\"ALIASES_OVERRIDE\","
+        + "\"dimensionFieldSpecs\":[{\"name\":\"a\",\"dataType\":\"INT\",\"aliases\":[\"Amount\"]},"
+        + "{\"name\":\"b\",\"dataType\":\"INT\",\"aliases\":[\"amount\"]}]}");
+    IllegalStateException e = Assert.expectThrows(IllegalStateException.class,
+        () -> SchemaUtils.validate(aliases, List.of(), true, null));
+    Assert.assertTrue(e.getMessage().contains("collides"), e.getMessage());
+    SchemaUtils.validate(aliases, List.of(), false, null);
+
+    // Names spelled the same collide either way
+    Schema sameSpelling = Schema.fromString("{\"schemaName\":\"t\",\"columnNameMode\":\"ALIASES_OVERRIDE\","
+        + "\"dimensionFieldSpecs\":[{\"name\":\"a\",\"dataType\":\"INT\",\"aliases\":[\"amount\"]},"
+        + "{\"name\":\"b\",\"dataType\":\"INT\",\"aliases\":[\"amount\"]}]}");
+    for (boolean isIgnoreCase : new boolean[]{false, true}) {
+      Assert.expectThrows(IllegalStateException.class,
+          () -> SchemaUtils.validate(sameSpelling, List.of(), isIgnoreCase, null));
+    }
+
+    // Same rule as for column names in the default mode
+    Schema columns = Schema.fromString("{\"schemaName\":\"t\",\"dimensionFieldSpecs\":["
+        + "{\"name\":\"amount\",\"dataType\":\"INT\"},{\"name\":\"Amount\",\"dataType\":\"INT\"}]}");
+    Assert.expectThrows(IllegalStateException.class, () -> SchemaUtils.validate(columns, List.of(), true, null));
+    SchemaUtils.validate(columns, List.of(), false, null);
+  }
+
+  /// Servers validate the schema whenever they start consuming a segment, through [SchemaUtils#validate(Schema)].
+  /// That path does not check query names, so a stored schema never stops ingestion over names only queries use.
+  @Test
+  public void testServerSideValidationDoesNotCheckQueryNames()
+      throws IOException {
+    Schema schema = Schema.fromString("{\"schemaName\":\"t\",\"columnNameMode\":\"ALIASES_OVERRIDE\","
+        + "\"dimensionFieldSpecs\":[{\"name\":\"a\",\"dataType\":\"INT\",\"aliases\":[\"x\"]},"
+        + "{\"name\":\"b\",\"dataType\":\"INT\",\"aliases\":[\"x\"]}]}");
+    SchemaUtils.validate(schema);
+    Assert.expectThrows(IllegalStateException.class, () -> SchemaUtils.validate(schema, List.of(), false, null));
+  }
 }

@@ -85,6 +85,7 @@ public class SchemaColumnNameModeTest {
     assertNotEquals(schema, Schema.fromString(SCHEMA_JSON_WITHOUT_MODE));
     // Not validated as an alias mode
     schema.validate();
+    schema.validateQueryNames(true);
     // Reported, so the controller can reject it on submit
     assertEquals(schema.getUnrecognizedColumnNameMode(), "SOME_FUTURE_MODE");
     assertNull(Schema.fromString(withMode("aliases_override")).getUnrecognizedColumnNameMode());
@@ -113,6 +114,8 @@ public class SchemaColumnNameModeTest {
     // Aliases that would be invalid in an alias mode are not checked in NAME mode
     Schema schema = schema(ColumnNameMode.NAME, column("a", "b"), column("b", "$docId"), column("c", "B"));
     schema.validate();
+    schema.validateQueryNames(true);
+    schema.validateQueryNames(false);
   }
 
   @DataProvider
@@ -122,32 +125,44 @@ public class SchemaColumnNameModeTest {
 
   @Test(dataProvider = "aliasModes")
   public void testValidAliases(ColumnNameMode mode) {
-    // Several aliases per column; aliases may hold characters Pinot names cannot; an alias equal to the column's own
-    // name, ignoring case, still refers to one column; `$` aliases that are not virtual columns are allowed
-    schema(mode, column("a", "x", "a.b"), column("b", "B", "my col"), column("c"), column("d", "$dropped_7"))
-        .validate();
+    // Several aliases per column; aliases may hold characters Pinot names cannot, such as a space; an alias equal to
+    // the column's own name, ignoring case, still refers to one column; `$` aliases that are not virtual columns are
+    // allowed
+    Schema schema =
+        schema(mode, column("a", "x", "a.b"), column("b", "B", "my col"), column("c"), column("d", "$dropped_7"));
+    schema.validateQueryNames(true);
+    schema.validateQueryNames(false);
   }
 
   @Test(dataProvider = "aliasModes")
-  public void testAliasesMustBeUniqueIgnoringCase(ColumnNameMode mode) {
+  public void testAliasesMustBeUnique(ColumnNameMode mode) {
     assertInvalid(schema(mode, column("a", "x"), column("b", "x")), "collides");
-    assertInvalid(schema(mode, column("a", "x"), column("b", "X")), "collides");
+    // Names that differ only in case collide only when the cluster ignores case
+    Schema schema = schema(mode, column("a", "x"), column("b", "X"));
+    assertInvalid(schema, true, "collides");
+    schema.validateQueryNames(false);
   }
 
   @Test(dataProvider = "aliasModes")
   public void testAliasMustNotCollideWithUnaliasedColumn(ColumnNameMode mode) {
     // `b` has no alias, so it is queried by its name
     assertInvalid(schema(mode, column("a", "b"), column("b")), "collides");
-    assertInvalid(schema(mode, column("a", "B"), column("b")), "collides");
+    Schema schema = schema(mode, column("a", "B"), column("b"));
+    assertInvalid(schema, true, "collides");
+    schema.validateQueryNames(false);
   }
 
   @Test(dataProvider = "aliasModes")
-  public void testUnaliasedNamesMustBeUniqueIgnoringCase(ColumnNameMode mode) {
-    assertInvalid(schema(mode, column("a"), column("A")), "collides");
+  public void testUnaliasedNamesMustBeUniqueIgnoringCaseOnlyWhenIgnoringCase(ColumnNameMode mode) {
+    // As for column names in the default mode, see SchemaUtils.validate(Schema, boolean)
+    Schema schema = schema(mode, column("a"), column("A"));
+    assertInvalid(schema, true, "collides");
+    schema.validateQueryNames(false);
   }
 
   @Test(dataProvider = "aliasModes")
   public void testAliasMustNotCollideWithVirtualColumn(ColumnNameMode mode) {
+    // Ignoring case even on a case-sensitive cluster
     assertInvalid(schema(mode, column("a", "$docId")), "virtual column");
     assertInvalid(schema(mode, column("a", "$DOCID")), "virtual column");
     assertInvalid(schema(mode, column("a", "$segmentName")), "virtual column");
@@ -164,16 +179,18 @@ public class SchemaColumnNameModeTest {
     // would refer to two columns.
     assertInvalid(schema(ColumnNameMode.NAME_AND_ALIASES, column("a", "b"), column("b", "a")), "collides");
     assertInvalid(schema(ColumnNameMode.NAME_AND_ALIASES, column("a", "x"), column("x", "y")), "collides");
-    assertInvalid(schema(ColumnNameMode.NAME_AND_ALIASES, column("a"), column("A", "y")), "collides");
+    Schema schema = schema(ColumnNameMode.NAME_AND_ALIASES, column("a"), column("A", "y"));
+    assertInvalid(schema, true, "collides");
+    schema.validateQueryNames(false);
   }
 
   @Test
   public void testAliasesOverrideAllowsNameEqualToAnotherColumnsAlias() {
     // In ALIASES_OVERRIDE the name of an aliased column is no longer queryable, so a swap or a rename followed by an
     // add is valid
-    schema(ColumnNameMode.ALIASES_OVERRIDE, column("a", "b"), column("b", "a")).validate();
-    schema(ColumnNameMode.ALIASES_OVERRIDE, column("a", "x"), column("x", "y")).validate();
-    schema(ColumnNameMode.ALIASES_OVERRIDE, column("a", "x"), column("x", "y"), column("c")).validate();
+    schema(ColumnNameMode.ALIASES_OVERRIDE, column("a", "b"), column("b", "a")).validateQueryNames(true);
+    schema(ColumnNameMode.ALIASES_OVERRIDE, column("a", "x"), column("x", "y")).validateQueryNames(true);
+    schema(ColumnNameMode.ALIASES_OVERRIDE, column("a", "x"), column("x", "y"), column("c")).validateQueryNames(true);
   }
 
   @Test
@@ -181,18 +198,21 @@ public class SchemaColumnNameModeTest {
     // Virtual columns have no aliases and stay queryable, so an alias still cannot take their name
     Schema schema = schema(ColumnNameMode.ALIASES_OVERRIDE, column("a", "x"));
     BuiltInVirtualColumnDefinitions.addToSchema(schema);
-    schema.validate();
+    schema.validateQueryNames(true);
+    schema.validateQueryNames(false);
     assertInvalid(schema(ColumnNameMode.ALIASES_OVERRIDE, column("a", "$hostName")), "virtual column");
   }
 
+  /// Servers call [Schema#validate()] whenever they start consuming a segment, so it does not check aliases: a stored
+  /// schema must never stop ingestion over names that only queries use. Building a schema does not check them either.
   @Test
-  public void testBuildValidatesAliasMode() {
+  public void testValidateAndBuildDoNotCheckAliases() {
     DimensionFieldSpec fieldSpec = new DimensionFieldSpec("a", DataType.INT, true);
     fieldSpec.setAliases(List.of("$docId"));
-    RuntimeException e = expectThrows(RuntimeException.class,
-        () -> new Schema.SchemaBuilder().setSchemaName("t").setColumnNameMode(ColumnNameMode.ALIASES_OVERRIDE)
-            .addField(fieldSpec).build());
-    assertTrue(e.getCause().getMessage().contains("virtual column"), e.getCause().getMessage());
+    Schema schema = new Schema.SchemaBuilder().setSchemaName("t").setColumnNameMode(ColumnNameMode.ALIASES_OVERRIDE)
+        .addField(fieldSpec).build();
+    schema.validate();
+    assertInvalid(schema, "virtual column");
   }
 
   @Test
@@ -226,8 +246,15 @@ public class SchemaColumnNameModeTest {
     return schema;
   }
 
+  /// Asserts the query names are invalid whether or not the cluster ignores case
   private static void assertInvalid(Schema schema, String expectedMessagePart) {
-    IllegalStateException e = expectThrows(IllegalStateException.class, schema::validate);
+    assertInvalid(schema, true, expectedMessagePart);
+    assertInvalid(schema, false, expectedMessagePart);
+  }
+
+  private static void assertInvalid(Schema schema, boolean ignoreCase, String expectedMessagePart) {
+    IllegalStateException e =
+        expectThrows(IllegalStateException.class, () -> schema.validateQueryNames(ignoreCase));
     assertTrue(e.getMessage().contains(expectedMessagePart), e.getMessage());
   }
 }

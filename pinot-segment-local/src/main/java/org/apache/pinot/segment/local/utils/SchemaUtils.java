@@ -90,6 +90,8 @@ public class SchemaUtils {
       validateCompatibilityWithTableConfig(schema, tableConfig);
     }
     validate(schema, isIgnoreCase);
+    // Like the rejects above, only on paths that accept new or updated schemas, so servers never stop over aliases
+    schema.validateQueryNames(isIgnoreCase);
   }
 
   /// Validates that new or changed legacy schema-level transform functions are immutable. An exact transform on the

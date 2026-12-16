@@ -651,8 +651,8 @@ public final class Schema implements Serializable {
   /// [SchemaBuilder#build()] stays a pure DTO operation; controller-side ingest validation continues
   /// to call `SchemaUtils.validate(Schema)` which enforces those constraints.
   ///
-  /// In a [ColumnNameMode] that resolves aliases, also validates the names queries can use, see
-  /// [#validateQueryNames(ColumnNameMode)].
+  /// The names queries can use in a [ColumnNameMode] that resolves aliases are not validated here, see
+  /// [#validateQueryNames(boolean)].
   public void validate() {
     for (FieldSpec fieldSpec : _fieldSpecMap.values()) {
       FieldType fieldType = fieldSpec.getFieldType();
@@ -664,24 +664,32 @@ public final class Schema implements Serializable {
         throw new IllegalStateException(e.getMessage() + ": " + fieldName);
       }
     }
-    ColumnNameMode columnNameMode = getColumnNameMode();
-    if (columnNameMode.usesAliases()) {
-      validateQueryNames(columnNameMode);
-    }
   }
 
-  /// Validates the names a query can use in the given alias-resolving mode:
+  /// Validates the names a query can use when the [ColumnNameMode] resolves aliases. Does nothing in
+  /// [ColumnNameMode#NAME].
   ///
   /// - Every alias is non-blank and does not equal, ignoring case, a virtual column name such as `$docId`.
-  /// - Every name a query can use refers to exactly one column, also ignoring case. In
-  ///   [ColumnNameMode#NAME_AND_ALIASES] those are every `name` and every alias, so a `name` equal to another column's
-  ///   alias is rejected. In [ColumnNameMode#ALIASES_OVERRIDE] those are every alias, the `name` of each column without
-  ///   aliases, and the `name` of each virtual column, so renaming a column to the `name` of a column without aliases
-  ///   is rejected, while a swap is allowed.
+  /// - Every name a query can use refers to exactly one column. In [ColumnNameMode#NAME_AND_ALIASES] those are every
+  ///   `name` and every alias, so a `name` equal to another column's alias is rejected. In
+  ///   [ColumnNameMode#ALIASES_OVERRIDE] those are every alias, the `name` of each column without aliases, and the
+  ///   `name` of each virtual column, so renaming a column to the `name` of a column without aliases is rejected, while
+  ///   a swap is allowed. With `ignoreCase` names are compared ignoring case; otherwise only names spelled the same
+  ///   collide, so `Amount` and `amount` can be query names of different columns.
   ///
   /// A name that repeats within one column (for example an alias equal to the column's own `name`) is allowed, since
   /// it still refers to a single column.
-  private void validateQueryNames(ColumnNameMode columnNameMode) {
+  ///
+  /// Only paths that accept a new or updated schema call this, not [#validate()]: servers call [#validate()] whenever
+  /// they start consuming a segment and never read aliases, so a stored schema never stops ingestion over its aliases.
+  ///
+  /// @param ignoreCase whether queries match column names ignoring case, as the cluster config
+  ///                   `enable.case.insensitive` sets
+  public void validateQueryNames(boolean ignoreCase) {
+    ColumnNameMode columnNameMode = getColumnNameMode();
+    if (!columnNameMode.usesAliases()) {
+      return;
+    }
     Set<String> lowerCaseVirtualColumnNames = new HashSet<>();
     for (String virtualColumnName : BuiltInVirtualColumnDefinitions.NAMES) {
       lowerCaseVirtualColumnNames.add(virtualColumnName.toLowerCase(Locale.ROOT));
@@ -692,8 +700,8 @@ public final class Schema implements Serializable {
       }
     }
 
-    // Lower-case query name -> name of the column it refers to
-    Map<String, String> columnByLowerCaseQueryName = new HashMap<>();
+    // Query name, lower-cased when ignoring case -> name of the column it refers to
+    Map<String, String> columnByQueryNameKey = new HashMap<>();
     for (FieldSpec fieldSpec : _fieldSpecMap.values()) {
       String columnName = fieldSpec.getName();
       List<String> aliases = fieldSpec.getAliases();
@@ -711,12 +719,12 @@ public final class Schema implements Serializable {
         }
       }
       for (String queryName : queryNames) {
-        String existingColumnName =
-            columnByLowerCaseQueryName.putIfAbsent(queryName.toLowerCase(Locale.ROOT), columnName);
+        String existingColumnName = columnByQueryNameKey.putIfAbsent(
+            ignoreCase ? queryName.toLowerCase(Locale.ROOT) : queryName, columnName);
         Preconditions.checkState(existingColumnName == null || existingColumnName.equals(columnName),
-            "Query name: %s of column: %s collides with a query name of column: %s (query names must be unique, "
-                + "ignoring case, with column name mode: %s)", queryName, columnName, existingColumnName,
-            columnNameMode);
+            "Query name: %s of column: %s collides with a query name of column: %s (query names must be unique%s "
+                + "with column name mode: %s)", queryName, columnName, existingColumnName,
+            ignoreCase ? ", ignoring case," : "", columnNameMode);
       }
     }
   }

@@ -603,6 +603,8 @@ public class TableConfigsRestletResource {
       SchemaUtils.validateIngestionTransformVolatility(schema, _pinotHelixResourceManager.getSchema(schemaName));
       SchemaUtils.rejectUnrecognizedColumnNameMode(schema);
       SchemaUtils.validate(schema);
+      // Query names follow the cluster's case setting, as through the schema API
+      schema.validateQueryNames(_pinotHelixResourceManager.getTableCache().isIgnoreCase());
       if (offlineTableConfig != null) {
         String offlineRawTableName = DatabaseUtils.translateTableName(
             TableNameBuilder.extractRawTableName(offlineTableConfig.getTableName()), database);

@@ -46,8 +46,9 @@ import org.apache.pinot.spi.exception.BadQueryRequestException;
 ///
 /// In both alias modes a query name is first matched exactly. Only when that fails, and the cache ignores case, it is
 /// matched ignoring case. A name that matches more than one column is rejected with a [BadQueryRequestException]
-/// instead of picking one. Schema validation already rejects such names, so this only guards schemas stored without
-/// it.
+/// instead of picking one. Validation of submitted schemas rejects such names under the cluster's case setting, so
+/// this guards schemas stored without it, and names that differ only in case once a case-sensitive cluster is made
+/// case-insensitive.
 ///
 /// Instances are immutable and thread-safe. The table cache builds a new one on every schema change, so a rename made
 /// through the aliases takes effect without reloading segments.

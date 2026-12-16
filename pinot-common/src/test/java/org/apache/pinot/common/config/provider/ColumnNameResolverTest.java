@@ -136,7 +136,8 @@ public class ColumnNameResolverTest {
 
   @Test
   public void testExactMatchFirst() {
-    // Names that differ only in case would fail validation; the resolver must still pick the exact match
+    // Names that differ only in case fail validation on a case-insensitive cluster; the resolver must still pick the
+    // exact match
     Schema schema = schema(ColumnNameMode.NAME_AND_ALIASES, column("a", "Foo"), column("b", "foo"));
     ColumnNameResolver resolver = ColumnNameResolver.create(schema, true);
     assertEquals(resolver.resolve("Foo"), "a");
@@ -162,6 +163,32 @@ public class ColumnNameResolverTest {
     assertEquals(resolver.resolve("Foo"), "a");
     assertEquals(resolver.resolve("foo"), "b");
     assertNull(resolver.resolve("FOO"));
+  }
+
+  /// On a case-sensitive cluster, aliases that differ only in case name different columns, and an alias can hold a
+  /// name a column cannot have
+  @Test
+  public void testAliasesOverrideOnACaseSensitiveCluster() {
+    Schema schema = schema(ColumnNameMode.ALIASES_OVERRIDE, column("a", "Amount"), column("b", "amount"),
+        column("order_id", "Order Id"));
+    schema.validateQueryNames(false);
+    ColumnNameResolver resolver = ColumnNameResolver.create(schema, false);
+    assertEquals(resolver.resolve("Amount"), "a");
+    assertEquals(resolver.resolve("amount"), "b");
+    assertEquals(resolver.resolve("Order Id"), "order_id");
+    assertNull(resolver.resolve("AMOUNT"));
+    assertNull(resolver.resolve("order id"));
+    assertNull(resolver.resolve("order_id"));
+    assertEquals(resolver.getDisplayName("a"), "Amount");
+    assertEquals(resolver.getDisplayName("b"), "amount");
+
+    // Once the cluster ignores case, each exact spelling still resolves, and other spellings are ambiguous
+    ColumnNameResolver ignoringCase = ColumnNameResolver.create(schema, true);
+    assertEquals(ignoringCase.resolve("Amount"), "a");
+    assertEquals(ignoringCase.resolve("amount"), "b");
+    assertEquals(ignoringCase.resolve("order id"), "order_id");
+    BadQueryRequestException e = expectThrows(BadQueryRequestException.class, () -> ignoringCase.resolve("AMOUNT"));
+    assertTrue(e.getMessage().contains("ambiguous") && e.getMessage().contains("[a, b]"), e.getMessage());
   }
 
   @Test
