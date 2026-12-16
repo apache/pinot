@@ -887,6 +887,12 @@ public class ImmutableJsonIndexReader implements JsonIndexReader {
         String arrayIndex = key.substring(leftBracketIndex + 1, rightBracketIndex);
         String rightPart = key.substring(rightBracketIndex + 1);
 
+        if (isQuotedKey(arrayIndex)) {
+          // "$['a.b']" names the object key "a.b", which is flattened the same way as "$.a.b"
+          key = leftPart + JsonUtils.KEY_SEPARATOR + arrayIndex.substring(1, arrayIndex.length() - 1) + rightPart;
+          continue;
+        }
+
         if (!arrayIndex.equals(JsonUtils.WILDCARD)) {
           // "[0]"=1 -> ".$index"='0' && "."='1'
           // ".foo[1].bar"='abc' -> ".foo.$index"=1 && ".foo..bar"='abc'
@@ -947,5 +953,14 @@ public class ImmutableJsonIndexReader implements JsonIndexReader {
   public void close() {
     // NOTE: DO NOT close the PinotDataBuffer here because it is tracked by the caller and might be reused later. The
     // caller is responsible of closing the PinotDataBuffer.
+  }
+
+  private static boolean isQuotedKey(String bracketContent) {
+    int length = bracketContent.length();
+    if (length < 2) {
+      return false;
+    }
+    char first = bracketContent.charAt(0);
+    return (first == '\'' || first == '"') && bracketContent.charAt(length - 1) == first;
   }
 }
