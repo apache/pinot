@@ -536,13 +536,13 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
       throw QueryErrorCode.QUERY_VALIDATION.asException("Materialized-view refresh requires a named view and query");
     }
     AccessControl accessControl = _accessControlFactory.create();
-    requireUnrestrictedRefreshTables(accessControl, Set.of(view));
+    requireRefreshAccess(accessControl, identity, view, Set.of(view));
     if (IdSetSubqueryRewriter.containsInSubquery(sqlNodeAndOptions.getSqlNode())) {
       throw QueryErrorCode.QUERY_VALIDATION.asException("Materialized-view refresh does not support IN_SUBQUERY. "
           + "Include the source table in a JOIN supported by the refresh handler.");
     }
     MaterializedViewRefreshValidator validator = prepareMaterializedViewRefresh(view, query, sqlNodeAndOptions,
-        accessControl);
+        accessControl, identity);
     if (validator == null) {
       throw QueryErrorCode.QUERY_VALIDATION.asException("Multi-stage materialized-view refresh is unsupported");
     }
@@ -552,14 +552,22 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
       tables.addAll(plan.getTableNames());
       tables.addAll(getPlannedLogicalTableSources(plan.getQueryStageMap().values()));
       tables.add(view);
-      requireUnrestrictedRefreshTables(accessControl, tables);
+      requireRefreshAccess(accessControl, identity, view, tables);
     };
   }
 
-  private static void requireUnrestrictedRefreshTables(AccessControl accessControl, Set<String> tables) {
-    if (!accessControl.allowsUnrestrictedTableReads(tables)) {
+  private static void requireRefreshAccess(AccessControl accessControl, RequesterIdentity identity, String view,
+      Set<String> tables) {
+    if (!accessControl.canRefreshMaterializedView(identity, view, tables)) {
       throw QueryErrorCode.QUERY_VALIDATION.asException("Materialized-view refresh requires unrestricted table reads");
     }
+  }
+
+  /// A refresh implementation must also authorize sources of the stored definition that planning can eliminate.
+  /// The default delegates to the original hook for implementations that require unrestricted table reads.
+  protected MaterializedViewRefreshValidator prepareMaterializedViewRefresh(String viewTableName, String query,
+      SqlNodeAndOptions sqlNodeAndOptions, AccessControl accessControl, RequesterIdentity identity) {
+    return prepareMaterializedViewRefresh(viewTableName, query, sqlNodeAndOptions, accessControl);
   }
 
   /// Validates the named destination and source query before any refresh work runs. A downstream implementation
@@ -1499,7 +1507,8 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
   static void validateCompleteRefreshResult(BrokerResponseNativeV2 response,
       @Nullable List<QueryDispatcher.QueryResult.StageCoverage> stageCoverage, boolean allLeafStagesEmpty) {
     if (response.getResultTable() == null || response.isPartialResult() || response.isGroupsTrimmed()
-        || response.isApproximatedResult() || response.getNumSegmentsPrunedInvalid() > 0) {
+        || response.isApproximatedResult() || response.getNumSegmentsPrunedInvalid() > 0
+        || response.getRLSFiltersApplied()) {
       throw QueryErrorCode.QUERY_EXECUTION.asException("Materialized-view refresh returned an incomplete result");
     }
     // An empty-leaf plan executes only on the broker and has no remote workers to report stats.
