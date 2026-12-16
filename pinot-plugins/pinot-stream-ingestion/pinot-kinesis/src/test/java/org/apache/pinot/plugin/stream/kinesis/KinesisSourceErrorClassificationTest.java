@@ -92,6 +92,8 @@ public class KinesisSourceErrorClassificationTest {
 
   @Test
   public void permissionDenied() {
+    assertAuth(KinesisException.builder().awsErrorDetails(details("Kinesis", "Forbidden"))
+        .statusCode(403).message("Forbidden").build(), null);
     assertAuth(underPinot(AccessDeniedException.builder().awsErrorDetails(details("Kinesis", "AccessDeniedException"))
             .statusCode(400).message("User: arn is not authorized to perform: kinesis:GetRecords on resource: stream")
             .build()), null);
@@ -192,6 +194,7 @@ public class KinesisSourceErrorClassificationTest {
 
   @Test
   public void invalidRequestOrExpiredIteratorIsSourceRead() {
+    assertSourceRead(kinesis("RequestTimeout", "Request timed out"), null);
     assertSourceRead(ExpiredIteratorException.builder()
         .awsErrorDetails(details("Kinesis", "ExpiredIteratorException")).statusCode(400).message("expired").build(),
         null);
@@ -200,6 +203,8 @@ public class KinesisSourceErrorClassificationTest {
 
   @Test
   public void clientSideFailures() {
+    assertSourceRead(SdkClientException.create("Failed to load credentials from IMDS.",
+        SdkServiceException.builder().statusCode(404).message("Not Found").build()), TARGET_IDP);
     assertAuth(underPinot(SdkClientException.create(
             "Unable to load credentials from any of the providers in the chain AwsCredentialsProviderChain")),
         null);
@@ -269,6 +274,11 @@ public class KinesisSourceErrorClassificationTest {
       }
     }
     return false;
+  }
+
+  @Test
+  public void requestTimeoutWithoutAnErrorCodeIsSourceRead() {
+    assertSourceRead(KinesisException.builder().statusCode(408).message("Request Timeout").build(), null);
   }
 
   @Test

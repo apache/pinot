@@ -147,7 +147,7 @@ final class IngestionSourceErrorRules {
         }
       } else if (hasClass(cause.getClass(), AWS_CORE_SERVICE_EXCEPTION)) {
         Object status = invoke(cause, "statusCode");
-        if (status instanceof Integer && isUnavailable((Integer) status)) {
+        if (status instanceof Integer && ((Integer) status == 404 || isUnavailable((Integer) status))) {
           return sourceRead(String.valueOf(status), TARGET_IDP);
         }
       }
@@ -185,7 +185,7 @@ final class IngestionSourceErrorRules {
       "InternalError", "InternalFailure", "Throttling", "ThrottlingException", "EntityNotFoundException",
       "InternalServiceException", "ResourceNotFoundException", "ResourceInUseException",
       "ProvisionedThroughputExceededException", "LimitExceededException", "ExpiredIteratorException",
-      "ExpiredNextTokenException", "IDPCommunicationError");
+      "ExpiredNextTokenException", "IDPCommunicationError", "RequestTimeout");
   private static final Set<String> AWS_KMS_SOURCE_READ_CODES = Set.of("KMS.DisabledException",
       "KMS.KMSInvalidStateException", "KMS.NotFoundException", "KMSDisabledException", "KMSInvalidStateException",
       "KMSNotFoundException", "KMSThrottlingException");
@@ -211,7 +211,7 @@ final class IngestionSourceErrorRules {
       if (status == 403) {
         return auth("403", target);
       }
-      if (status == 404 || status == 400 || status == 429 || (status >= 300 && status < 400) || status >= 500) {
+      if (status == 404 || status == 400 || isUnavailable(status) || (status >= 300 && status < 400)) {
         return sourceRead(String.valueOf(status), target);
       }
       return null;
@@ -230,13 +230,13 @@ final class IngestionSourceErrorRules {
     if (AWS_KMS_SOURCE_READ_CODES.contains(code)) {
       return sourceRead(code, TARGET_KMS);
     }
-    if (AWS_SOURCE_READ_CODES.contains(code) || status == 429 || status >= 500) {
+    if (AWS_SOURCE_READ_CODES.contains(code) || isUnavailable(status)) {
       return sourceRead(code, target);
     }
     if (AWS_INVALID_REQUEST_CODES.contains(code)) {
       return sts ? auth(code, target) : sourceRead(code, target);
     }
-    return null;
+    return status == 403 ? auth(code, target) : null;
   }
 
   @Nullable
@@ -274,6 +274,7 @@ final class IngestionSourceErrorRules {
       KAFKA_ERRORS + "DisconnectException", KAFKA_ERRORS + "UnknownTopicOrPartitionException",
       KAFKA_ERRORS + "OffsetOutOfRangeException", "org.apache.kafka.clients.consumer.OffsetOutOfRangeException");
   private static final String KAFKA_THROTTLING_QUOTA = KAFKA_ERRORS + "ThrottlingQuotaExceededException";
+  private static final Pattern REGISTRY_ERROR = Pattern.compile(".*; error code: -?\\d+", Pattern.DOTALL);
   private static final String SASL_EXCEPTION = "javax.security.sasl.SaslException";
   private static final Set<String> CERTIFICATE_REJECTED = Set.of("java.security.cert.CertificateException",
       "java.security.cert.CertPathValidatorException", "sun.security.validator.ValidatorException");
@@ -293,7 +294,8 @@ final class IngestionSourceErrorRules {
       return kafkaAuthentication(node, below);
     }
     if (hasClass(clazz, KAFKA_THROTTLING_QUOTA)) {
-      return sourceRead(code, TARGET_SCHEMA_REGISTRY);
+      boolean registry = REGISTRY_ERROR.matcher(messageOf(node)).matches();
+      return sourceRead(code, registry ? TARGET_SCHEMA_REGISTRY : TARGET_BROKER);
     }
     if (hasAnyClass(clazz, KAFKA_BROKER_SOURCE_READ)) {
       return sourceRead(code, below.isEmpty() ? TARGET_BROKER : null);
@@ -351,6 +353,8 @@ final class IngestionSourceErrorRules {
   }
 
   private static final String LOGIN_EXCEPTION = "javax.security.auth.login.LoginException";
+  private static final Pattern LOGIN_TLS_ALERT =
+      Pattern.compile("javax\\.net\\.ssl\\.SSLHandshakeException: " + TLS_ALERT.pattern());
   private static final Pattern OAUTH_RESPONSE_CODE = Pattern.compile("The (?:unexpected )?response code (\\d{3})");
   private static final Pattern OAUTH_ERROR =
       Pattern.compile("error response \\{\"([^\"]+)\" -|\"error\"\\s*:\\s*\"([^\"]+)\"");
@@ -365,7 +369,7 @@ final class IngestionSourceErrorRules {
   private static final List<String> KERBEROS_UNREACHABLE = List.of("Cannot contact any KDC", "Receive timed out");
   private static final List<String> KERBEROS_LOCAL_FAILURES = List.of("Clock skew too great",
       "Unable to obtain password", "Cannot locate default realm", "Cannot locate KDC");
-  private static final Pattern KERBEROS_REJECTED = Pattern.compile("\\((6|18|24)\\)");
+  private static final Pattern KERBEROS_REJECTED = Pattern.compile("\\((6|18|23|24)\\)");
 
   @Nullable
   private static IngestionSourceErrorVerdict login(Throwable node) {
@@ -375,6 +379,10 @@ final class IngestionSourceErrorRules {
       Matcher error = OAUTH_ERROR.matcher(message);
       String oauthError = error.find() ? (error.group(1) != null ? error.group(1) : error.group(2)) : null;
       return oauth(oauthError, Integer.parseInt(responseCode.group(1)));
+    }
+    Matcher alert = LOGIN_TLS_ALERT.matcher(message);
+    if (alert.find() && TLS_REFUSAL_ALERTS.contains(alert.group(1))) {
+      return auth(alert.group(1), TARGET_IDP);
     }
     if (message.contains(OAUTH_TOKEN_UNAVAILABLE)) {
       return sourceRead("token_unavailable", TARGET_IDP);

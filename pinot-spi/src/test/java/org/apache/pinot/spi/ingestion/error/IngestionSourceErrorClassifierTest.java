@@ -433,11 +433,11 @@ public class IngestionSourceErrorClassifierTest {
     Throwable root = new RuntimeException("outermost");
     Throwable current = root;
     for (int i = 0; i < 5_000; i++) {
-      Throwable nested = new RuntimeException("level " + i);
+      Throwable nested = i == 998 ? new ConnectException("unreachable") : new RuntimeException("level " + i);
       current.addSuppressed(nested);
       current = nested;
     }
-    current.addSuppressed(new ConnectException("deepest"));
+    current.addSuppressed(new SSLHandshakeException("Received fatal alert: bad_certificate"));
     AtomicReference<Object> result = new AtomicReference<>();
     Thread thread = new Thread(null, () -> {
       try {
@@ -448,7 +448,7 @@ public class IngestionSourceErrorClassifierTest {
     }, "classify", 256 * 1024);
     thread.start();
     thread.join();
-    assertTrue(result.get() instanceof Optional, String.valueOf(result.get()));
+    assertThat(result.get()).isEqualTo(Optional.of(IngestionSourceErrorCategory.SOURCE_READ));
   }
 
   @Test

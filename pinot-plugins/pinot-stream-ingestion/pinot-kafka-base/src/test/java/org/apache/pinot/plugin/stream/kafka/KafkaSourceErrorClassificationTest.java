@@ -42,6 +42,7 @@ import org.apache.kafka.common.errors.IllegalSaslStateException;
 import org.apache.kafka.common.errors.InvalidConfigurationException;
 import org.apache.kafka.common.errors.SaslAuthenticationException;
 import org.apache.kafka.common.errors.SslAuthenticationException;
+import org.apache.kafka.common.errors.ThrottlingQuotaExceededException;
 import org.apache.kafka.common.errors.TimeoutException;
 import org.apache.kafka.common.errors.TopicAuthorizationException;
 import org.apache.kafka.common.errors.UnsupportedSaslMechanismException;
@@ -99,6 +100,15 @@ public class KafkaSourceErrorClassificationTest {
   @Test
   public void connectionThrottleIsSourceRead() {
     assertSourceRead(new SaslAuthenticationException("[uuid]: Too many connects"), TARGET_BROKER);
+    assertSourceRead(new ThrottlingQuotaExceededException(0, "quota exceeded"), TARGET_BROKER);
+  }
+
+  @Test
+  public void tokenEndpointRejectingTheClientCertificateIsAuth() {
+    assertAuth(new LoginException("Unable to obtain token: "
+        + new SSLHandshakeException("Received fatal alert: certificate_required")), TARGET_IDP);
+    assertSourceRead(new LoginException("Unable to obtain token: "
+        + new SSLHandshakeException("Received fatal alert: handshake_failure")), TARGET_IDP);
   }
 
   @Test
@@ -183,6 +193,7 @@ public class KafkaSourceErrorClassificationTest {
   @Test
   public void oauthTokenEndpointThatFailedIsSourceReadInTheRealClient()
       throws Exception {
+    assertSourceRead(underPinot(constructOAuthConsumer(404, "{\"error\":\"invalid_client\"}")), TARGET_IDP);
     assertSourceRead(underPinot(constructOAuthConsumer(503, "unavailable")), TARGET_IDP);
     assertSourceRead(underPinot(constructOAuthConsumer(503, "{\"error\":\"backend_error\"}")), TARGET_IDP);
     assertSourceRead(underPinot(constructOAuthConsumer(503, "{\"error\":\"invalid_client\"}")), TARGET_IDP);
@@ -202,6 +213,7 @@ public class KafkaSourceErrorClassificationTest {
     Throwable rejected = new KafkaException("Failed to construct kafka consumer",
         new KafkaException(new LoginException("Pre-authentication information was invalid (24)")));
     assertAuth(rejected, TARGET_IDP);
+    assertAuth(new LoginException("Password has expired (23)"), TARGET_IDP);
     assertAuth(new LoginException("Client not found in Kerberos database (6)"),
         TARGET_IDP);
     assertSourceRead(new LoginException("Cannot contact any KDC for realm 'EXAMPLE.COM'"), TARGET_IDP);
