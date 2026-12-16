@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import javax.annotation.Nullable;
 import org.apache.pinot.common.response.broker.ResultTable;
+import org.apache.pinot.query.QueryEnvironment;
 import org.apache.pinot.query.QueryEnvironmentTestBase;
 import org.apache.pinot.query.QueryServerEnclosure;
 import org.apache.pinot.query.mailbox.MailboxService;
@@ -62,11 +63,15 @@ import static org.testng.Assert.expectThrows;
 /// - `renamed` ([ColumnNameMode#NAME_AND_ALIASES]): `col1` can also be queried as `name`.
 /// - `a` ([ColumnNameMode#NAME]).
 /// - `ignored` ([ColumnNameMode#NAME]) has the aliases of `swapped`, which the default mode ignores.
+/// - `special` ([ColumnNameMode#ALIASES_OVERRIDE]): `col1` is queried as `Name` and `col2` as `name`, which only a
+///   case-sensitive cluster allows; `col3` is queried as `Order Id` and `ts` as `event.ts`, names a column cannot have.
 ///
 /// The table `literal`, in the default mode, holds the data of `swapped` under physical columns named after its query
 /// names: `col1` holds the values of `swapped.col2`, `col2` those of `swapped.col1`, and `amount` those of
 /// `swapped.col3`. A query on `swapped` must behave as the same query does on `literal`.
 public class QueryNameQueryRunnerTest extends QueryRunnerTestBase {
+  // Matches column names exactly, as on a cluster with `enable.case.insensitive=false`
+  private QueryEnvironment _caseSensitiveQueryEnvironment;
 
   @BeforeClass
   public void setUp()
@@ -84,8 +89,16 @@ public class QueryNameQueryRunnerTest extends QueryRunnerTestBase {
     ignored.getFieldSpecFor("col1").setAliases(List.of("col2"));
     ignored.getFieldSpecFor("col2").setAliases(List.of("col1"));
     ignored.getFieldSpecFor("col3").setAliases(List.of("amount", "m2"));
+    // Valid on a case-sensitive cluster only
+    Schema special = copySchema("special");
+    special.setColumnNameMode(ColumnNameMode.ALIASES_OVERRIDE);
+    special.getFieldSpecFor("col1").setAliases(List.of("Name"));
+    special.getFieldSpecFor("col2").setAliases(List.of("name"));
+    special.getFieldSpecFor("col3").setAliases(List.of("Order Id"));
+    special.getFieldSpecFor("ts").setAliases(List.of("event.ts"));
+    special.validateQueryNames(false);
     Map<String, Schema> schemas =
-        Map.of("swapped", swapped, "renamed", renamed, "a", plain, "ignored", ignored);
+        Map.of("swapped", swapped, "renamed", renamed, "a", plain, "ignored", ignored, "special", special);
 
     MockInstanceDataManagerFactory factory1 = new MockInstanceDataManagerFactory("server1");
     MockInstanceDataManagerFactory factory2 = new MockInstanceDataManagerFactory("server2");
@@ -138,6 +151,9 @@ public class QueryNameQueryRunnerTest extends QueryRunnerTestBase {
     _queryEnvironment = QueryEnvironmentTestBase.getQueryEnvironment(_reducerPort, port1, port2,
         factory1.getRegisteredSchemaMap(), factory1.buildTableSegmentNameMap(), factory2.buildTableSegmentNameMap(),
         null);
+    _caseSensitiveQueryEnvironment = QueryEnvironmentTestBase.getQueryEnvironment(_reducerPort, port1, port2,
+        factory1.getRegisteredSchemaMap(), factory1.buildTableSegmentNameMap(), factory2.buildTableSegmentNameMap(),
+        null, true);
   }
 
   /// [QueryRunnerTest#SCHEMA_BUILDER] returns the same instance every time, so it must not be modified
@@ -413,6 +429,54 @@ public class QueryNameQueryRunnerTest extends QueryRunnerTestBase {
       assertTrue(e.getMessage().contains("not found") || e.getMessage().contains("depends on itself"),
           sql + ": " + e.getMessage());
     }
+  }
+
+  /// On a case-sensitive cluster each spelling is its own query name, also through subqueries and joins, whose row
+  /// types Calcite matches without the resolver; quoted names may hold spaces and dots
+  @Test
+  public void testCaseSensitiveQueryNames()
+      throws Exception {
+    QueryEnvironment queryEnvironment = _queryEnvironment;
+    _queryEnvironment = _caseSensitiveQueryEnvironment;
+    try {
+      for (String options : List.of("", "SET usePhysicalOptimizer=true; ")) {
+        assertQuery(options + "SELECT \"Name\", name, \"Order Id\", \"event.ts\" FROM special WHERE \"Order Id\" > 1",
+            "SELECT col1, col2, col3, ts FROM special WHERE col3 > 1", List.of("Name", "name", "Order Id", "event.ts"));
+        assertQuery(options + "SELECT name, SUM(\"Order Id\") FROM special WHERE \"Name\" <> 'foo' GROUP BY name",
+            "SELECT col2, SUM(col3) FROM special WHERE col1 <> 'foo' GROUP BY col2", List.of("name", "EXPR$1"));
+        assertQuery(options + "SELECT s.name, a.col3 FROM special s JOIN a ON s.\"Name\" = a.col1",
+            "SELECT s.col2, a.col3 FROM special s JOIN a ON s.col1 = a.col1", List.of("name", "col3"));
+      }
+      // Sorted by display name, as String#compareTo orders them, through a derived table too
+      assertQuery("SELECT * FROM special", "SELECT col1, col3, ts, col2 FROM special",
+          List.of("Name", "Order Id", "event.ts", "name"));
+      assertQuery("SELECT * FROM (SELECT * FROM special) WHERE name <> 'foo'",
+          "SELECT col1, col3, ts, col2 FROM special WHERE col2 <> 'foo'",
+          List.of("Name", "Order Id", "event.ts", "name"));
+      assertQuery("SELECT n, \"Name\" FROM (SELECT name AS n, \"Name\" FROM special) WHERE \"Name\" <> 'foo'",
+          "SELECT col2, col1 FROM special WHERE col1 <> 'foo'", List.of("n", "Name"));
+
+      // Other spellings, and the names the aliases replace, are unknown
+      for (String sql : List.of("SELECT NAME FROM special", "SELECT \"order id\" FROM special",
+          "SELECT col1 FROM special", "SELECT name FROM (SELECT \"Name\" FROM special)")) {
+        Exception e = expectThrows(Exception.class, () -> planQuery(sql));
+        assertTrue(e.getMessage().contains("not found") || e.getMessage().contains("depends on itself"),
+            sql + ": " + e.getMessage());
+      }
+    } finally {
+      _queryEnvironment = queryEnvironment;
+    }
+  }
+
+  /// If a case-sensitive cluster is made case-insensitive, each exact spelling still resolves and other spellings fail
+  /// as ambiguous instead of picking a column
+  @Test
+  public void testCaseSensitiveQueryNamesOnACaseInsensitiveCluster()
+      throws Exception {
+    assertQuery("SELECT \"Name\", name, \"order id\" FROM special", "SELECT col1, col2, col3 FROM special",
+        List.of("Name", "name", "order id"));
+    Exception e = expectThrows(Exception.class, () -> planQuery("SELECT NAME FROM special"));
+    assertTrue(e.getMessage().contains("ambiguous"), e.getMessage());
   }
 
   private void assertQuery(String sql, String physicalSql, List<String> expectedColumns)

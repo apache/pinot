@@ -175,6 +175,11 @@ public class MockRoutingManagerFactory {
   }
 
   public TableCache buildTableCache() {
+    return buildTableCache(true);
+  }
+
+  /// @param ignoreCase whether column name resolvers match names ignoring case; table names always match exactly
+  public TableCache buildTableCache(boolean ignoreCase) {
     TableCache mock = mock(TableCache.class);
     when(mock.getTableNameMap()).thenReturn(_tableNameMap);
     when(mock.getActualTableName(anyString())).thenAnswer(invocationOnMock -> {
@@ -187,7 +192,7 @@ public class MockRoutingManagerFactory {
     });
     when(mock.getColumnNameResolver(anyString())).thenAnswer(invocationOnMock -> {
       Schema schema = _schemaMap.get(invocationOnMock.getArgument(0));
-      return schema != null ? ColumnNameResolver.create(schema, true) : null;
+      return schema != null ? ColumnNameResolver.create(schema, ignoreCase) : null;
     });
     when(mock.getTableConfig(anyString())).thenAnswer(invocationOnMock -> {
       String tableName = invocationOnMock.getArgument(0);
