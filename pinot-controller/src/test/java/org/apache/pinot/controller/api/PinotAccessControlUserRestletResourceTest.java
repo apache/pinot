@@ -19,6 +19,9 @@
 package org.apache.pinot.controller.api;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.apache.pinot.client.admin.UserAdminClient;
+import org.apache.pinot.common.metadata.ZKMetadataProvider;
 import org.apache.pinot.common.utils.BcryptUtils;
 import org.apache.pinot.controller.helix.ControllerTest;
 import org.apache.pinot.spi.config.user.ComponentType;
@@ -30,6 +33,7 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 
 
@@ -46,37 +50,32 @@ public class PinotAccessControlUserRestletResourceTest {
         .setRoleType(RoleType.USER);
   }
 
-  private UserConfig getUserConfig(String username, String componentType)
-      throws Exception {
-    String userConfigString =
-        TEST_INSTANCE.getOrCreateAdminClient().getUserClient().getUser(username, componentType);
-    String usernameWithType = username + "_" + componentType;
-    return JsonUtils.jsonNodeToObject(JsonUtils.stringToJsonNode(userConfigString).get(usernameWithType),
-        UserConfig.class);
-  }
-
   @Test
   public void testUpdateUserConfig()
       throws Exception {
     String username = "updateTC";
-    String userConfigString =
-        _userConfigBuilder.setUsername(username).setComponentType(ComponentType.CONTROLLER).build().toJsonString();
-    TEST_INSTANCE.getOrCreateAdminClient().getUserClient().createUser(userConfigString);
-    // user creation should succeed
-    UserConfig userConfig = getUserConfig(username, "CONTROLLER");
-    assertEquals(userConfig.getRoleType().toString(), RoleType.USER.toString());
-    assertTrue(BcryptUtils.checkpw("123456", userConfig.getPassword()));
-    userConfig.setRole("ADMIN");
-    userConfig.setPassword("654321");
+    UserConfig config = _userConfigBuilder.setUsername(username).setComponentType(ComponentType.CONTROLLER).build();
+    String key = config.getUsernameWithComponent();
+    UserAdminClient client = TEST_INSTANCE.getOrCreateAdminClient().getUserClient();
+    client.createUser(config.toJsonString());
 
-    JsonNode jsonResponse = JsonUtils.stringToJsonNode(
-        TEST_INSTANCE.getOrCreateAdminClient().getUserClient().updateUser(username, "CONTROLLER", true,
-            userConfig.toString()));
-    assertTrue(jsonResponse.has("status"));
+    ObjectNode user = (ObjectNode) JsonUtils.stringToJsonNode(client.getUser(username, "CONTROLLER")).get(key);
+    assertEquals(user.get("role").asText(), "USER");
+    assertFalse(user.has("password"));
+    String users = ControllerTest.sendGetRequest(TEST_INSTANCE.getControllerBaseApiUrl() + "/users");
+    assertEquals(JsonUtils.stringToJsonNode(users).get("users").get(key), user);
 
-    UserConfig modifiedConfig = getUserConfig(username, "CONTROLLER");
-    assertEquals(modifiedConfig.getRoleType().toString(), "ADMIN");
-    assertTrue(BcryptUtils.checkpw("654321", modifiedConfig.getPassword()));
+    user.put("role", "ADMIN");
+    client.updateUser(username, "CONTROLLER", false, user.toString());
+    UserConfig stored = ZKMetadataProvider.getUserConfig(TEST_INSTANCE.getPropertyStore(), key);
+    assertEquals(stored.getRoleType(), RoleType.ADMIN);
+    assertTrue(BcryptUtils.checkpw(config.getPassword(), stored.getPassword()));
+
+    user.put("password", "654321");
+    JsonNode response = JsonUtils.stringToJsonNode(client.updateUser(username, "CONTROLLER", true, user.toString()));
+    assertTrue(response.has("status"));
+    stored = ZKMetadataProvider.getUserConfig(TEST_INSTANCE.getPropertyStore(), key);
+    assertTrue(BcryptUtils.checkpw("654321", stored.getPassword()));
   }
 
   @Test

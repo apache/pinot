@@ -41,7 +41,7 @@ type Props = {
   setUserInfo: Function,
   userProp?: {
     username: string,
-    password: string,
+    password?: string,
     component: string,
     role: string,
     tables: Array<string>,
@@ -79,7 +79,7 @@ export default function UpdateUser({
         userCopy.username = val;
         break;
       case 'password':
-        userCopy.password = val;
+        userCopy.password = val || undefined;
         break;
       case 'component':
         userCopy.component = val;
@@ -166,7 +166,7 @@ export default function UpdateUser({
             id="standard-adornment-password"
             type={showPassword ? 'text' : 'password'}
             autoComplete='new-password'
-            value={user.password}
+            value={user.password ?? ''}
             onChange={(e)=>changeHandler('password', e)}
             endAdornment={
               <InputAdornment position="end">
