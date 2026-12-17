@@ -55,6 +55,23 @@
                       <exclude>org.apache.spark:*</exclude>
                     </excludes>
                   </artifactSet>
+                  <filters>
+                    <filter>
+                      <artifact>*:*</artifact>
+                      <excludes>
+                        <exclude>META-INF/services/jakarta.servlet.ServletContainerInitializer</exclude>
+                        <exclude>META-INF/services/javax.servlet.ServletContainerInitializer</exclude>
+                        <exclude>jakarta/servlet/**</exclude>
+                        <exclude>javax/servlet/**</exclude>
+                        <exclude>org/glassfish/jersey/servlet/**</exclude>
+                        <!-- Spark 4 ships its own Netty; drop it from the shaded jar to avoid conflicts. -->
+                        <exclude>io/netty/**</exclude>
+                        <exclude>META-INF/*.SF</exclude>
+                        <exclude>META-INF/*.DSA</exclude>
+                        <exclude>META-INF/*.RSA</exclude>
+                      </excludes>
+                    </filter>
+                  </filters>
                   <relocations>
                     <relocation>
                       <pattern>com</pattern>
@@ -62,21 +79,16 @@
                       <includes>
                         <include>com.google.protobuf.**</include>
                         <include>com.google.common.**</include>
+                        <include>com.codahale.metrics.**</include>
                       </includes>
                     </relocation>
-                    <!-- Spark provides its own Netty. Keep Pinot's gRPC providers and Netty JNI libraries isolated. -->
+                    <!-- Spark provides its own Netty. Keep Pinot's gRPC providers isolated. -->
                     <relocation>
                       <pattern>io</pattern>
                       <shadedPattern>${shadeBase}.io</shadedPattern>
                       <includes>
                         <include>io.grpc.**</include>
-                        <include>io.netty.**</include>
                       </includes>
-                    </relocation>
-                    <relocation>
-                      <pattern>^META-INF/native/(lib)?netty_</pattern>
-                      <shadedPattern>META-INF/native/$1org_apache_pinot_shaded_netty_</shadedPattern>
-                      <rawString>true</rawString>
                     </relocation>
                   </relocations>
                 </configuration>
@@ -193,6 +205,15 @@
     <dependency>
       <groupId>org.apache.pinot</groupId>
       <artifactId>pinot-spark-common</artifactId>
+    </dependency>
+    <!--
+      Ensure a concrete PinotMetricsFactory is registered via SPI (DropwizardMetricsFactory).
+      pinot-spark-common brings pinot-yammer as the default; pinot-dropwizard makes the
+      Dropwizard implementation available so Spark executors have a metrics factory to load.
+    -->
+    <dependency>
+      <groupId>org.apache.pinot</groupId>
+      <artifactId>pinot-dropwizard</artifactId>
     </dependency>
   </dependencies>
 </project>
