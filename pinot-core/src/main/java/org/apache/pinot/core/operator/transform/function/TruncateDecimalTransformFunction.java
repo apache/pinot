@@ -19,10 +19,9 @@
 package org.apache.pinot.core.operator.transform.function;
 
 import com.google.common.base.Preconditions;
-import java.math.BigDecimal;
-import java.math.RoundingMode;
 import java.util.List;
 import java.util.Map;
+import org.apache.pinot.common.function.scalar.ArithmeticFunctions;
 import org.apache.pinot.core.operator.ColumnContext;
 import org.apache.pinot.core.operator.blocks.ValueBlock;
 import org.apache.pinot.core.operator.transform.TransformResultMetadata;
@@ -88,12 +87,12 @@ public class TruncateDecimalTransformFunction extends BaseTransformFunction {
     double[] leftValues = _leftTransformFunction.transformToDoubleValuesSV(valueBlock);
     if (_fixedScale) {
       for (int i = 0; i < length; i++) {
-        _doubleValuesSV[i] = truncate(leftValues[i], _scale);
+        _doubleValuesSV[i] = ArithmeticFunctions.truncate(leftValues[i], _scale);
       }
     } else if (_rightTransformFunction != null) {
       int[] rightValues = _rightTransformFunction.transformToIntValuesSV(valueBlock);
       for (int i = 0; i < length; i++) {
-        _doubleValuesSV[i] = truncate(leftValues[i], rightValues[i]);
+        _doubleValuesSV[i] = ArithmeticFunctions.truncate(leftValues[i], rightValues[i]);
       }
     } else {
       for (int i = 0; i < length; i++) {
@@ -116,13 +115,5 @@ public class TruncateDecimalTransformFunction extends BaseTransformFunction {
       }
     }
     return _doubleValuesSV;
-  }
-
-  private static double truncate(double value, int scale) {
-    if (!Double.isFinite(value)) {
-      // NaN and +/- Inf are returned as is, like the no-scale path and round_decimal
-      return value;
-    }
-    return BigDecimal.valueOf(value).setScale(scale, RoundingMode.DOWN).doubleValue();
   }
 }
