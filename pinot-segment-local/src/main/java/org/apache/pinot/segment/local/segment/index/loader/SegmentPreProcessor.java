@@ -34,6 +34,7 @@ import org.apache.pinot.segment.local.segment.index.loader.columnminmaxvalue.Col
 import org.apache.pinot.segment.local.segment.index.loader.columnminmaxvalue.ColumnMinMaxValueGeneratorMode;
 import org.apache.pinot.segment.local.segment.index.loader.defaultcolumn.DefaultColumnHandler;
 import org.apache.pinot.segment.local.segment.index.loader.defaultcolumn.DefaultColumnHandlerFactory;
+import org.apache.pinot.segment.local.segment.index.loader.defaultcolumn.DefaultColumnPublishMarker;
 import org.apache.pinot.segment.local.segment.index.loader.invertedindex.LegacyRawValueInvertedIndexCleanup;
 import org.apache.pinot.segment.local.segment.index.loader.invertedindex.MultiColumnTextIndexHandler;
 import org.apache.pinot.segment.local.segment.index.loader.invertedindex.TextIndexHandler;
@@ -50,6 +51,7 @@ import org.apache.pinot.segment.spi.index.IndexService;
 import org.apache.pinot.segment.spi.index.IndexType;
 import org.apache.pinot.segment.spi.index.StandardIndexes;
 import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
+import org.apache.pinot.segment.spi.index.multicolumntext.MultiColumnTextMetadata;
 import org.apache.pinot.segment.spi.index.startree.StarTreeV2Metadata;
 import org.apache.pinot.segment.spi.store.SegmentDirectory;
 import org.apache.pinot.spi.config.table.TableConfig;
@@ -143,6 +145,7 @@ public class SegmentPreProcessor implements AutoCloseable {
 
     // Segment processing has to be done with a local directory.
     File indexDir = new File(_segmentDirectory.getIndexDir());
+    DefaultColumnPublishMarker.checkNotPresent(indexDir, segmentName);
 
     // This fixes the issue of temporary files not getting deleted after creating new inverted indexes.
     removeInvertedIndexTempFiles(indexDir);
@@ -168,7 +171,9 @@ public class SegmentPreProcessor implements AutoCloseable {
       DefaultColumnHandler defaultColumnHandler =
           DefaultColumnHandlerFactory.getDefaultColumnHandler(indexDir, segmentMetadata, _indexLoadingConfig,
               segmentWriter, _segmentDirectory);
-      defaultColumnHandler.updateDefaultColumns();
+      SegmentMetadataImpl metadataBeforeColumnUpdate = segmentMetadata;
+      defaultColumnHandler.updateDefaultColumns(
+          columns -> invalidateIndexesOverChangingColumns(indexDir, metadataBeforeColumnUpdate, columns));
       _segmentDirectory.reloadMetadata();
 
       // Correct the stale value count of raw multi-value columns before any handler sizes an index from it
@@ -226,6 +231,11 @@ public class SegmentPreProcessor implements AutoCloseable {
 
       segmentWriter.save();
     }
+    // The default column handler marks the directory before it replaces columns in place. The replacement is complete
+    // now that the writer has closed, which for V3 also drops the replaced entries from columns.psf and index_map.
+    // Star-trees and the multi-column text index over the replaced columns were invalidated on disk before the
+    // replacement, so a crash from here on only leaves them to be rebuilt by the next load.
+    DefaultColumnPublishMarker.clear(indexDir);
 
     // Startree creation will load the segment again, so we need to close and re-open the segment writer to make sure
     // that the other required indices (e.g. forward index) are up-to-date.
@@ -240,6 +250,28 @@ public class SegmentPreProcessor implements AutoCloseable {
         //_segmentDirectory.reloadMetadata();
         segmentWriter.save();
       }
+    }
+  }
+
+  /// A column whose transform function changed is rewritten in place by the default column handler. Before that, drop
+  /// the star-trees and mark the multi-column text index for rebuild, both on disk, so that a crash between the
+  /// rewrite and the rebuild cannot leave either index over the old values: the missing star-trees and the unfinished
+  /// text index are rebuilt by the steps that follow, or by the next load.
+  private void invalidateIndexesOverChangingColumns(File indexDir, SegmentMetadataImpl segmentMetadata,
+      Set<String> changingColumns)
+      throws Exception {
+    if (changingColumns.isEmpty()) {
+      return;
+    }
+    if (StarTreeBuilderUtils.usesAnyColumn(segmentMetadata.getStarTreeV2MetadataList(), changingColumns)) {
+      LOGGER.info("Removing star-trees from segment: {} before regenerating columns: {}", segmentMetadata.getName(),
+          changingColumns);
+      StarTreeBuilderUtils.removeStarTrees(indexDir);
+    }
+    MultiColumnTextMetadata textIndexMetadata = segmentMetadata.getMultiColumnTextMetadata();
+    if (textIndexMetadata != null && textIndexMetadata.getColumns().stream().anyMatch(changingColumns::contains)) {
+      new MultiColumnTextIndexHandler(_segmentDirectory, _indexLoadingConfig,
+          _indexLoadingConfig.getMultiColTextIndexConfig()).markForRebuild();
     }
   }
 
@@ -288,6 +320,7 @@ public class SegmentPreProcessor implements AutoCloseable {
       return false;
     }
     String segmentName = segmentMetadata.getName();
+    DefaultColumnPublishMarker.checkNotPresent(segmentMetadata.getIndexDir(), segmentName);
     try (SegmentDirectory.Reader segmentReader = _segmentDirectory.createReader()) {
       // Check if there is need to update default columns according to the schema.
       DefaultColumnHandler defaultColumnHandler =

@@ -43,7 +43,6 @@ import org.apache.pinot.segment.local.utils.IngestionUtils;
 import org.apache.pinot.segment.spi.MutableSegment;
 import org.apache.pinot.segment.spi.creator.ColumnStatistics;
 import org.apache.pinot.segment.spi.creator.SegmentCreationDataSource;
-import org.apache.pinot.segment.spi.creator.SegmentCreator;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.segment.spi.creator.SegmentPreIndexStatsContainer;
 import org.apache.pinot.segment.spi.creator.StatsCollectorConfig;
@@ -92,7 +91,7 @@ public class SegmentIndexCreationDriver {
 
   // NOTE: Use TreeMap so that the columns are ordered alphabetically
   private final TreeMap<String, ColumnStatistics> _columnStatisticsMap = new TreeMap<>();
-  private final SegmentCreator _indexCreator = new SegmentColumnarIndexCreator();
+  private final BaseSegmentCreator _indexCreator = new SegmentColumnarIndexCreator();
   private final File _tempIndexDir;
 
   private SegmentPreIndexStatsContainer _segmentStats;
@@ -306,6 +305,10 @@ public class SegmentIndexCreationDriver {
 
     LOGGER.info("Finished records indexing in IndexCreator!");
 
+    if (_transformPipeline != null) {
+      _indexCreator.setTransformProvenanceColumns(_transformPipeline.getColumnsWithOnlyTransformedValues(),
+          _transformPipeline.getColumnsWithDependencyClosedTransformValues());
+    }
     handlePostCreation();
   }
 
