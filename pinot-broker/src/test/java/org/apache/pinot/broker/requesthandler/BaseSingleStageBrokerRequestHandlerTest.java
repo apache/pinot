@@ -3172,6 +3172,41 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     assertNull(serverRequest.get());
   }
 
+  /// Servers parse the filter arguments of the theta sketch functions against physical column names, so with the swap
+  /// `col1 = 1` would filter on the column queried as `col2`
+  @Test
+  public void testThetaSketchRejectedOnTableResolvingQueryNames()
+      throws Exception {
+    AtomicReference<BrokerRequest> serverRequest = new AtomicReference<>();
+    BaseSingleStageBrokerRequestHandler handler = createQueryNameHandler(serverRequest, null);
+    for (String function : List.of("DISTINCTCOUNTTHETASKETCH", "DISTINCTCOUNTRAWTHETASKETCH")) {
+      BrokerResponseNative response = handleRequest(handler,
+          "SELECT " + function + "(col2, '', 'col1 = 1', 'SET_UNION($1)') FROM swapped", null);
+      assertSingleException(response, QueryErrorCode.QUERY_VALIDATION,
+          function + " is not supported on table: swapped with column name mode: ALIASES_OVERRIDE");
+      assertNull(serverRequest.get());
+    }
+    // Still allowed in the default mode
+    handler = createQueryNameHandler(serverRequest, null, null, false);
+    BrokerResponseNative response = handleRequest(handler,
+        "SELECT DISTINCTCOUNTTHETASKETCH(col2, '', 'col1 = 1', 'SET_UNION($1)') FROM swapped", null);
+    assertTrue(response.getExceptions().isEmpty(), response.getExceptions().toString());
+  }
+
+  /// A mode this broker does not know would resolve as the default mode, which reads the other column when aliases
+  /// swap two names
+  @Test
+  public void testUnrecognizedColumnNameModeRejected()
+      throws Exception {
+    AtomicReference<BrokerRequest> serverRequest = new AtomicReference<>();
+    BaseSingleStageBrokerRequestHandler handler =
+        createQueryNameHandler(serverRequest, null, "SOME_FUTURE_MODE", false);
+    BrokerResponseNative response = handleRequest(handler, "SELECT col1 FROM swapped", null);
+    assertSingleException(response, QueryErrorCode.QUERY_VALIDATION,
+        "Unrecognized column name mode: SOME_FUTURE_MODE of table: swapped, which needs a newer broker");
+    assertNull(serverRequest.get());
+  }
+
   @Test
   public void testMaterializedViewRewriteSkippedOnTableResolvingQueryNames()
       throws Exception {

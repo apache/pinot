@@ -36,6 +36,7 @@ import org.apache.pinot.common.request.context.RequestContextUtils;
 import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.core.query.aggregation.function.AggregationFunctionFactory;
 import org.apache.pinot.core.query.aggregation.function.AggregationFunctionUtils;
+import org.apache.pinot.segment.spi.AggregationFunctionType;
 import org.apache.pinot.spi.exception.BadQueryRequestException;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 
@@ -67,6 +68,8 @@ final class QueryNameRewriter {
   // lookup('dimTable', 'dimColumn', 'dimJoinKey1', factJoinKey1, 'dimJoinKey2', factJoinKey2, ...)
   private static final int LOOKUP_FIRST_FACT_JOIN_KEY_INDEX = 3;
   private static final String STAR = "*";
+  private static final List<AggregationFunctionType> FUNCTIONS_WITH_COLUMN_NAMES_IN_LITERALS =
+      List.of(AggregationFunctionType.DISTINCTCOUNTTHETASKETCH, AggregationFunctionType.DISTINCTCOUNTRAWTHETASKETCH);
 
   private QueryNameRewriter() {
   }
@@ -136,11 +139,15 @@ final class QueryNameRewriter {
     return copies;
   }
 
-  /// Returns whether the query calls `IN_PARTITIONED_SUBQUERY`. Its subquery is SQL text that servers compile against
-  /// physical column names, out of reach of this rewrite, so tables whose schema resolves aliases reject it: it would
-  /// read columns by the names their aliases replace and fail on alias names.
-  // TODO: support it by rewriting the subquery as well
-  static boolean containsPartitionedSubquery(PinotQuery pinotQuery) {
+  /// Returns the name of the first function in the query that reads column names out of a string literal, or `null`
+  /// if there is none. Servers compile those literals against physical column names, out of reach of this rewrite, so
+  /// tables whose schema resolves aliases reject them: they would read columns by the names their aliases replace,
+  /// which is the other column when aliases swap two names, and fail on alias names.
+  /// - `IN_PARTITIONED_SUBQUERY`: its subquery is SQL text.
+  /// - `DISTINCTCOUNTTHETASKETCH` and `DISTINCTCOUNTRAWTHETASKETCH`: their filter arguments are SQL predicates.
+  // TODO: support them by rewriting those literals as well
+  @Nullable
+  static String getFunctionWithColumnNamesInLiterals(PinotQuery pinotQuery) {
     List<Expression> expressions = new ArrayList<>(pinotQuery.getSelectList());
     expressions.add(pinotQuery.getFilterExpression());
     expressions.add(pinotQuery.getHavingExpression());
@@ -151,28 +158,37 @@ final class QueryNameRewriter {
       expressions.addAll(pinotQuery.getOrderByList());
     }
     for (Expression expression : expressions) {
-      if (containsPartitionedSubquery(expression)) {
-        return true;
+      String functionName = getFunctionWithColumnNamesInLiterals(expression);
+      if (functionName != null) {
+        return functionName;
       }
     }
-    return false;
+    return null;
   }
 
-  private static boolean containsPartitionedSubquery(@Nullable Expression expression) {
+  @Nullable
+  private static String getFunctionWithColumnNamesInLiterals(@Nullable Expression expression) {
     Function function = expression != null ? expression.getFunctionCall() : null;
     if (function == null) {
-      return false;
+      return null;
     }
-    if (RequestUtils.classifyCrossTableFunction(function.getOperator())
-        == RequestUtils.CrossTableFunction.IN_PARTITIONED_SUBQUERY) {
-      return true;
+    String operator = function.getOperator();
+    if (RequestUtils.classifyCrossTableFunction(operator) == RequestUtils.CrossTableFunction.IN_PARTITIONED_SUBQUERY) {
+      return RequestUtils.CrossTableFunction.IN_PARTITIONED_SUBQUERY.name();
     }
-    for (Expression operand : function.getOperands()) {
-      if (containsPartitionedSubquery(operand)) {
-        return true;
+    String canonicalName = RequestUtils.canonicalizeFunctionName(operator);
+    for (AggregationFunctionType functionType : FUNCTIONS_WITH_COLUMN_NAMES_IN_LITERALS) {
+      if (canonicalName.equals(RequestUtils.canonicalizeFunctionName(functionType.getName()))) {
+        return functionType.name();
       }
     }
-    return false;
+    for (Expression operand : function.getOperands()) {
+      String functionName = getFunctionWithColumnNamesInLiterals(operand);
+      if (functionName != null) {
+        return functionName;
+      }
+    }
+    return null;
   }
 
   private static boolean isStar(Expression expression) {

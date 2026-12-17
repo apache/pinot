@@ -28,6 +28,9 @@ import org.apache.calcite.rel.type.RelDataTypeField;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pinot.common.config.provider.ColumnNameResolver;
 import org.apache.pinot.common.config.provider.TableCache;
+import org.apache.pinot.common.request.Expression;
+import org.apache.pinot.common.request.Function;
+import org.apache.pinot.common.request.Identifier;
 import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.request.context.FilterContext;
 import org.apache.pinot.common.response.BrokerResponse;
@@ -165,34 +168,6 @@ public class EmptyResponseUtils {
     }
   }
 
-  /// Tries to fill an [DataSchema] when no row has been returned.
-  ///
-  /// Response data schema can be inaccurate (all columns set to STRING) when all segments are pruned on broker or
-  /// server.
-  ///
-  /// Priority is:
-  /// - Types from multi-stage engine validation for the given query (if allowed).
-  /// - Types from schema for the given table (only applicable to identifiers).
-  /// - Types from single-stage engine response (no action).
-  ///
-  /// Multi-stage engine schema will be available only if query compiles.
-  /// Returns the field spec of a result column. In a schema that resolves aliases the result columns carry the names
-  /// the query used, which can differ from, or even equal another column's, physical name.
-  @Nullable
-  private static FieldSpec getFieldSpec(Schema schema, String columnName,
-      @Nullable ColumnNameResolver columnNameResolver) {
-    if (columnNameResolver == null || !columnNameResolver.getColumnNameMode().usesAliases()) {
-      return schema.getFieldSpecFor(columnName);
-    }
-    String physicalColumnName;
-    try {
-      physicalColumnName = columnNameResolver.resolve(columnName);
-    } catch (BadQueryRequestException e) {
-      return null;
-    }
-    return physicalColumnName != null ? schema.getFieldSpecFor(physicalColumnName) : null;
-  }
-
   /// Returns whether to compile the query with the multi-stage planner to fill the schema of an empty response. Never
   /// for a table whose schema resolves aliases (see [org.apache.pinot.spi.data.ColumnNameMode]), even when enabled:
   /// the multi-stage catalog lists physical columns, so `SELECT *` would come back with hidden columns and physical
@@ -208,8 +183,33 @@ public class EmptyResponseUtils {
     return columnNameResolver == null || !columnNameResolver.getColumnNameMode().usesAliases();
   }
 
+  /// Same as [#fillEmptyResponseSchema(boolean, BrokerResponse, TableCache, Schema, String, String, List)] without the
+  /// select list, so result columns are matched to schema columns by name only.
   public static void fillEmptyResponseSchema(boolean useMSE, BrokerResponse response, TableCache tableCache,
       Schema schema, String database, String query) {
+    fillEmptyResponseSchema(useMSE, response, tableCache, schema, database, query, null);
+  }
+
+  /// Tries to fill an [DataSchema] when no row has been returned.
+  ///
+  /// Response data schema can be inaccurate (all columns set to STRING) when all segments are pruned on broker or
+  /// server.
+  ///
+  /// Priority is:
+  /// - Types from multi-stage engine validation for the given query (if allowed).
+  /// - Types from schema for the given table (only applicable to columns).
+  /// - Types from single-stage engine response (no action).
+  ///
+  /// Multi-stage engine schema will be available only if query compiles.
+  ///
+  /// @param selectList the select list of the query servers ran, with physical column names, or `null`. When it has
+  ///                   one item per result column, a result column takes the type of the column its item selects, and
+  ///                   none if the item is not a column, whatever its header: a select alias can equal the name of
+  ///                   another column, as in `SELECT a + 1 AS b`, and in a schema that resolves aliases a header is a
+  ///                   query name, which can be another column's physical name. Otherwise result columns are matched
+  ///                   by header.
+  public static void fillEmptyResponseSchema(boolean useMSE, BrokerResponse response, TableCache tableCache,
+      Schema schema, String database, String query, @Nullable List<Expression> selectList) {
     Preconditions.checkState(response.getNumRowsResultSet() == 0, "Cannot fill schema for non-empty response");
 
     DataSchema dataSchema = response.getResultTable() != null ? response.getResultTable().getDataSchema() : null;
@@ -272,9 +272,13 @@ public class EmptyResponseUtils {
     } else {
       // Fill data type with the schema when validated row type is not available.
       String[] columnNames = dataSchema.getColumnNames();
-      ColumnNameResolver columnNameResolver = tableCache.getColumnNameResolver(schema.getSchemaName());
+      List<Expression> selectItems = selectList != null ? getSelectItems(selectList) : null;
+      boolean matchByPosition = selectItems != null && selectItems.size() == numColumns;
+      ColumnNameResolver columnNameResolver =
+          matchByPosition ? null : tableCache.getColumnNameResolver(schema.getSchemaName());
       for (int i = 0; i < numColumns; i++) {
-        FieldSpec fieldSpec = getFieldSpec(schema, columnNames[i], columnNameResolver);
+        FieldSpec fieldSpec = matchByPosition ? getSelectedFieldSpec(schema, selectItems.get(i))
+            : getFieldSpec(schema, columnNames[i], columnNameResolver);
         if (fieldSpec != null) {
           try {
             columnDataTypes[i] = ColumnDataType.fromDataType(fieldSpec.getDataType(), fieldSpec.isSingleValueField());
@@ -284,5 +288,51 @@ public class EmptyResponseUtils {
         }
       }
     }
+  }
+
+  /// Returns the select items, with the items of a `DISTINCT` select list in place of the `DISTINCT` call, and `null`
+  /// for a select list with `*`, which servers expand.
+  @Nullable
+  private static List<Expression> getSelectItems(List<Expression> selectList) {
+    if (selectList.size() == 1) {
+      Function function = selectList.get(0).getFunctionCall();
+      if (function != null && function.getOperator().equals("distinct")) {
+        return getSelectItems(function.getOperands());
+      }
+    }
+    for (Expression expression : selectList) {
+      Identifier identifier = expression.getIdentifier();
+      if (identifier != null && identifier.getName().equals("*")) {
+        return null;
+      }
+    }
+    return selectList;
+  }
+
+  /// Returns the field spec of the column the select item selects, or `null` if it selects anything else
+  @Nullable
+  private static FieldSpec getSelectedFieldSpec(Schema schema, Expression selectItem) {
+    Function function = selectItem.getFunctionCall();
+    Expression selected = function != null && function.getOperator().equals("as") ? function.getOperands().get(0)
+        : selectItem;
+    Identifier identifier = selected.getIdentifier();
+    return identifier != null ? schema.getFieldSpecFor(identifier.getName()) : null;
+  }
+
+  /// Returns the field spec of a result column by its header. In a schema that resolves aliases a header is a query
+  /// name, which can differ from, or even equal another column's, physical name.
+  @Nullable
+  private static FieldSpec getFieldSpec(Schema schema, String columnName,
+      @Nullable ColumnNameResolver columnNameResolver) {
+    if (columnNameResolver == null || !columnNameResolver.getColumnNameMode().usesAliases()) {
+      return schema.getFieldSpecFor(columnName);
+    }
+    String physicalColumnName;
+    try {
+      physicalColumnName = columnNameResolver.resolve(columnName);
+    } catch (BadQueryRequestException e) {
+      return null;
+    }
+    return physicalColumnName != null ? schema.getFieldSpecFor(physicalColumnName) : null;
   }
 }

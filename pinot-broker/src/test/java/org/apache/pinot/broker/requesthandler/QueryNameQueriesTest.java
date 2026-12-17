@@ -22,6 +22,7 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.common.config.provider.ColumnNameResolver;
@@ -37,6 +38,11 @@ import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.data.ColumnNameMode;
+import org.apache.pinot.spi.data.DimensionFieldSpec;
+import org.apache.pinot.spi.data.FieldSpec;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
+import org.apache.pinot.spi.data.MetricFieldSpec;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.exception.BadQueryRequestException;
@@ -90,13 +96,24 @@ public class QueryNameQueriesTest extends BaseQueriesTest {
   private static final TableConfig LITERAL_TABLE_CONFIG =
       new TableConfigBuilder(TableType.OFFLINE).setTableName("literal").build();
 
+  // `nested`: MAP columns `map1` and `map2`, queried by each other's names, and the JSON column `doc`, with a JSON
+  // index, queried as `payload`. `literalNested` holds the same data in the default mode under those query names.
+  private static final TableConfig NESTED_TABLE_CONFIG = new TableConfigBuilder(TableType.OFFLINE)
+      .setTableName("nested").setJsonIndexColumns(List.of("doc")).build();
+  private static final TableConfig LITERAL_NESTED_TABLE_CONFIG = new TableConfigBuilder(TableType.OFFLINE)
+      .setTableName("literalNested").setJsonIndexColumns(List.of("payload")).build();
+
   private Schema _schema;
   private Schema _literalSchema;
+  private Schema _nestedSchema;
+  private Schema _literalNestedSchema;
   private ColumnNameResolver _resolver;
   private IndexSegment _indexSegment;
   private List<IndexSegment> _indexSegments;
   private IndexSegment _literalIndexSegment;
   private List<IndexSegment> _literalIndexSegments;
+  private ImmutableSegment _nestedIndexSegment;
+  private ImmutableSegment _literalNestedIndexSegment;
   // The segments queries run on
   private IndexSegment _activeIndexSegment;
   private List<IndexSegment> _activeIndexSegments;
@@ -146,7 +163,52 @@ public class QueryNameQueriesTest extends BaseQueriesTest {
     _indexSegments = Arrays.asList(_indexSegment, _indexSegment);
     _literalIndexSegment = buildSegment(LITERAL_TABLE_CONFIG, _literalSchema, LITERAL_SEGMENT_NAME, literalRecords);
     _literalIndexSegments = Arrays.asList(_literalIndexSegment, _literalIndexSegment);
+
+    _nestedSchema = new Schema.SchemaBuilder().setSchemaName("nested")
+        .addComplex("map1", DataType.MAP, mapChildren())
+        .addComplex("map2", DataType.MAP, mapChildren())
+        .addSingleValueDimension("doc", DataType.JSON)
+        .build();
+    _nestedSchema.setColumnNameMode(ColumnNameMode.ALIASES_OVERRIDE);
+    _nestedSchema.getFieldSpecFor("map1").setAliases(List.of("map2"));
+    _nestedSchema.getFieldSpecFor("map2").setAliases(List.of("map1"));
+    _nestedSchema.getFieldSpecFor("doc").setAliases(List.of("payload"));
+    _literalNestedSchema = new Schema.SchemaBuilder().setSchemaName("literalNested")
+        .addComplex("map1", DataType.MAP, mapChildren())
+        .addComplex("map2", DataType.MAP, mapChildren())
+        .addSingleValueDimension("payload", DataType.JSON)
+        .build();
+    List<GenericRow> nestedRecords = new ArrayList<>(NUM_RECORDS);
+    List<GenericRow> literalNestedRecords = new ArrayList<>(NUM_RECORDS);
+    for (int i = 0; i < NUM_RECORDS; i++) {
+      Map<String, Object> map1 = Map.of("k1", i % 5, "k2", i);
+      Map<String, Object> map2 = Map.of("k1", 100 + i % 3, "k2", 200 + i);
+      String doc = "{\"a\":" + i + ",\"b\":\"s" + (i % 3) + "\"}";
+      GenericRow record = new GenericRow();
+      record.putValue("map1", map1);
+      record.putValue("map2", map2);
+      record.putValue("doc", doc);
+      nestedRecords.add(record);
+      GenericRow literalRecord = new GenericRow();
+      literalRecord.putValue("map1", map2);
+      literalRecord.putValue("map2", map1);
+      literalRecord.putValue("payload", doc);
+      literalNestedRecords.add(literalRecord);
+    }
+    _nestedIndexSegment = buildSegment(NESTED_TABLE_CONFIG, _nestedSchema, "nestedSegment", nestedRecords);
+    _literalNestedIndexSegment = buildSegment(LITERAL_NESTED_TABLE_CONFIG, _literalNestedSchema,
+        "literalNestedSegment", literalNestedRecords);
     useSegments(false);
+  }
+
+  private static Map<String, FieldSpec> mapChildren() {
+    return Map.of("key", new DimensionFieldSpec("key", DataType.STRING, true), "value",
+        new MetricFieldSpec("value", DataType.INT));
+  }
+
+  private void useSegment(IndexSegment indexSegment) {
+    _activeIndexSegment = indexSegment;
+    _activeIndexSegments = Arrays.asList(indexSegment, indexSegment);
   }
 
   private static ImmutableSegment buildSegment(TableConfig tableConfig, Schema schema, String segmentName,
@@ -171,6 +233,8 @@ public class QueryNameQueriesTest extends BaseQueriesTest {
   public void tearDown() {
     _indexSegment.destroy();
     _literalIndexSegment.destroy();
+    _nestedIndexSegment.destroy();
+    _literalNestedIndexSegment.destroy();
     FileUtils.deleteQuietly(INDEX_DIR);
   }
 
@@ -368,6 +432,50 @@ public class QueryNameQueriesTest extends BaseQueriesTest {
       assertFalse(defaultModeResultTable.getRows().isEmpty(), message);
       assertEquals(toLists(resultTable.getRows()), toLists(defaultModeResultTable.getRows()), message);
     }
+  }
+
+  /// MAP keys, JSON functions and a filter served by the JSON index, through query names: each query must return on
+  /// `nested` what it returns on `literalNested` in the default mode, with the same headers
+  @DataProvider
+  public static Object[][] nestedQueries() {
+    return new Object[][]{
+        {"SELECT map1['k1'], map2['k2'] FROM nested ORDER BY map2['k2'] LIMIT 100"},
+        {"SELECT map2['k2'] FROM nested WHERE map1['k1'] > 100 ORDER BY map2['k2'] LIMIT 100"},
+        {"SELECT map1['k1'], COUNT(*), SUM(map2['k2']) FROM nested GROUP BY map1['k1'] ORDER BY map1['k1'] LIMIT 100"},
+        {"SELECT map1['k1'] AS k, MAX(map2['k1']) FROM nested GROUP BY map1['k1'] HAVING MAX(map2['k1']) > 1 "
+            + "ORDER BY k LIMIT 100"},
+        {"SELECT jsonExtractScalar(payload, '$.a', 'INT') FROM nested "
+            + "WHERE jsonExtractScalar(payload, '$.b', 'STRING') = 's1' "
+            + "ORDER BY jsonExtractScalar(payload, '$.a', 'INT') LIMIT 100"},
+        {"SELECT jsonExtractScalar(payload, '$.b', 'STRING'), COUNT(*) FROM nested "
+            + "GROUP BY jsonExtractScalar(payload, '$.b', 'STRING') ORDER BY 1 LIMIT 100"},
+        // Needs the JSON index, which only the physical column `doc` has
+        {"SELECT payload, map2['k2'] FROM nested WHERE JSON_MATCH(payload, '\"$.a\" > 14') ORDER BY map2['k2'] "
+            + "LIMIT 100"},
+        {"SELECT COUNT(*) FROM nested WHERE JSON_MATCH(payload, '\"$.b\" = ''s2''') AND map2['k1'] = 102"}
+    };
+  }
+
+  @Test(dataProvider = "nestedQueries")
+  public void testNestedColumns(String query) {
+    PinotQuery pinotQuery = CalciteSqlParser.compileToPinotQuery(query);
+    QueryNameRewriter.rewrite("nested", pinotQuery, ColumnNameResolver.create(_nestedSchema, false));
+    useSegment(_nestedIndexSegment);
+    BrokerResponseNative response = getBrokerResponse(pinotQuery, PLAN_MAKER);
+    PinotQuery literalQuery = CalciteSqlParser.compileToPinotQuery(query.replace("FROM nested", "FROM literalNested"));
+    BaseSingleStageBrokerRequestHandler.updateColumnNames("literalNested", literalQuery, false,
+        ColumnNameResolver.create(_literalNestedSchema, false).getColumnNameMap());
+    useSegment(_literalNestedIndexSegment);
+    BrokerResponseNative expectedResponse = getBrokerResponse(literalQuery, PLAN_MAKER);
+    useSegments(false);
+
+    assertTrue(response.getExceptions().isEmpty(), query + ": " + response.getExceptions());
+    assertTrue(expectedResponse.getExceptions().isEmpty(), query + ": " + expectedResponse.getExceptions());
+    ResultTable resultTable = response.getResultTable();
+    ResultTable expectedResultTable = expectedResponse.getResultTable();
+    assertEquals(resultTable.getDataSchema(), expectedResultTable.getDataSchema(), query);
+    assertFalse(expectedResultTable.getRows().isEmpty(), query);
+    assertEquals(toLists(resultTable.getRows()), toLists(expectedResultTable.getRows()), query);
   }
 
   /// The physical columns of `swapped` under aliases that differ only in case, or that hold names a column cannot
