@@ -165,6 +165,9 @@ public class GoogleCloudSourceErrorClassificationTest {
   public Object[][] unavailableTokenEndpoint() {
     return new Object[][]{
         {404, KEY_REVOKED},
+        {408, KEY_REVOKED},
+        {429, KEY_REVOKED},
+        {503, KEY_REVOKED},
         {400, "{\"error\":\"server_error\"}"},
         {400, "{\"error\":\"temporarily_unavailable\"}"}
     };

@@ -47,6 +47,7 @@ import org.apache.kafka.common.errors.TimeoutException;
 import org.apache.kafka.common.errors.TopicAuthorizationException;
 import org.apache.kafka.common.errors.UnsupportedSaslMechanismException;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 import software.amazon.awssdk.core.exception.SdkClientException;
 
@@ -197,11 +198,20 @@ public class KafkaSourceErrorClassificationTest {
         TARGET_IDP);
   }
 
-  @Test
-  public void oauthTokenUrlThatIsNotATokenEndpointDecidesByStatus()
+  @DataProvider
+  public Object[][] nonTokenResponses() {
+    return new Object[][]{
+        {405, "{\"status\":405,\"error\":\"Method Not Allowed\",\"path\":\"/oauth2/v1/keys\"}"},
+        {406, "{\"error\":\"Not Acceptable\"}"},
+        {409, "{\"error\":\"Conflict\"}"},
+        {415, "{\"error\":\"Unsupported Media Type\"}"}
+    };
+  }
+
+  @Test(dataProvider = "nonTokenResponses")
+  public void oauthTokenUrlThatIsNotATokenEndpointDecidesByStatus(int status, String body)
       throws Exception {
-    assertNotClassified(underPinot(constructOAuthConsumer(405,
-        "{\"status\":405,\"error\":\"Method Not Allowed\",\"path\":\"/oauth2/v1/keys\"}")));
+    assertNotClassified(underPinot(constructOAuthConsumer(status, body)));
   }
 
   @Test
