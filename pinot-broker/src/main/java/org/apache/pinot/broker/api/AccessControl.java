@@ -118,6 +118,29 @@ public interface AccessControl extends FineGrainedAccessControl {
         : new TableAuthorizationResult(tables);
   }
 
+  /// Authenticates the caller and authorizes cluster-wide schema and table config reads for compilation validation.
+  /// The default delegates to the existing broker and fine-grained checks. Implementations that restrict access
+  /// by table without enforcing cluster actions must override this method to enforce their table scope.
+  default AuthorizationResult authorizeCatalogRead(RequesterIdentity requesterIdentity, HttpHeaders httpHeaders) {
+    AuthorizationResult result = authorize(requesterIdentity);
+    if (!result.hasAccess()) {
+      return result;
+    }
+    // Some plugins verify credentials in the table check even when no tables are supplied.
+    try {
+      result = authorize(requesterIdentity, Set.of());
+    } catch (UnsupportedOperationException e) {
+      return new BasicAuthorizationResultImpl(false, "The broker access control does not support the table check");
+    }
+    if (!result.hasAccess()) {
+      return result;
+    }
+    result = authorize(httpHeaders, TargetType.CLUSTER, null, Actions.Cluster.GET_SCHEMA);
+    if (!result.hasAccess()) {
+      return result;
+    }
+    return authorize(httpHeaders, TargetType.CLUSTER, null, Actions.Cluster.GET_TABLE_CONFIG);
+  }
 
   /// Authorizes the physical OFFLINE tables read by the single-stage `LOOKUP` function.
   default TableAuthorizationResult authorizeLookupTables(RequesterIdentity requesterIdentity,

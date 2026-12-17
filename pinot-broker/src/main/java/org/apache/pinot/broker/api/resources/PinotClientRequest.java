@@ -1209,10 +1209,7 @@ public class PinotClientRequest {
       @Context org.glassfish.grizzly.http.server.Request requestContext, @Context HttpHeaders httpHeaders) {
     HttpRequesterIdentity requesterIdentity = makeHttpIdentity(requestContext);
     AccessControl accessControl = _accessControlFactory.create();
-    if (!canAuthenticateCompilationRequest(accessControl, requesterIdentity)
-        || !accessControl.authorize(httpHeaders, TargetType.CLUSTER, null, Actions.Cluster.GET_SCHEMA).hasAccess()
-        || !accessControl.authorize(httpHeaders, TargetType.CLUSTER, null, Actions.Cluster.GET_TABLE_CONFIG)
-            .hasAccess()) {
+    if (!accessControl.authorizeCatalogRead(requesterIdentity, httpHeaders).hasAccess()) {
       throw new ForbiddenException("Permission denied for query compilation");
     }
 
@@ -1276,19 +1273,5 @@ public class PinotClientRequest {
       }
     }
     return responses;
-  }
-
-  private static boolean canAuthenticateCompilationRequest(AccessControl accessControl,
-      RequesterIdentity requesterIdentity) {
-    if (!accessControl.authorize(requesterIdentity).hasAccess()) {
-      return false;
-    }
-    // ZooKeeper Basic Auth verifies credentials in the table check, even when no tables are supplied.
-    try {
-      return accessControl.authorize(requesterIdentity, Set.of()).hasAccess();
-    } catch (UnsupportedOperationException e) {
-      // A plugin that only supports BrokerRequest checks cannot authenticate this batch through the table check.
-      return false;
-    }
   }
 }

@@ -1383,15 +1383,37 @@ public class PinotClientRequestTest {
   }
 
   @Test
-  public void testValidateQueryCompilationRejectsMissingCredentials() {
+  public void testValidateQueryCompilationRequiresUnrestrictedReadAccess() {
     BasicAuthAccessControlFactory factory = new BasicAuthAccessControlFactory();
-    factory.init(new PinotConfiguration(Map.of("principals", "reader", "principals.reader.password", "secret")));
+    factory.init(new PinotConfiguration(Map.of(
+        "principals", "reader,restricted,writer",
+        "principals.reader.password", "secret",
+        "principals.reader.permissions", "read",
+        "principals.restricted.password", "secret",
+        "principals.restricted.permissions", "read",
+        "principals.restricted.tables", "otherTable",
+        "principals.writer.password", "secret",
+        "principals.writer.permissions", "update")));
     when(_accessControlFactory.create()).thenReturn(factory.create());
+    String sql = "SET useMultistageEngine=true; SELECT id FROM myTable";
     SqlCompilationValidationRequest request = new SqlCompilationValidationRequest(
-        List.of(createQueryNode("SELECT 1")), null, null, null, false);
+        List.of(createQueryNode(sql)), null, null, null, false);
     expectThrows(NotAuthorizedException.class, () -> _pinotClientRequest.validateQueryCompilation(
         request, mockRequest("Accept", "application/json"), _httpHeaders));
+    for (String user : List.of("restricted", "writer")) {
+      Request denied = mockRequest(AccessControlFactory.HEADER_AUTHORIZATION,
+          BasicAuthTokenUtils.toBasicAuthToken(user, "secret"));
+      expectThrows(ForbiddenException.class, () -> _pinotClientRequest.validateQueryCompilation(
+          request, denied, _httpHeaders));
+    }
     verifyNoInteractions(_tableCache, _multiStageHandler);
+
+    mockLiveOfflineTableCache("myTable", new Schema.SchemaBuilder().setSchemaName("myTable")
+        .addSingleValueDimension("id", DataType.INT).build());
+    Request reader = mockRequest(AccessControlFactory.HEADER_AUTHORIZATION,
+        BasicAuthTokenUtils.toBasicAuthToken("reader", "secret"));
+    assertSuccessfulValidation(getOnlyResponse(
+        _pinotClientRequest.validateQueryCompilation(request, reader, _httpHeaders)), sql);
   }
 
   @Test

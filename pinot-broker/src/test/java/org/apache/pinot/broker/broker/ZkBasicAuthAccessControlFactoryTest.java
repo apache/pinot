@@ -179,6 +179,13 @@ public class ZkBasicAuthAccessControlFactoryTest {
   }
 
   @Test
+  public void testCatalogReadRequiresUnrestrictedTableAccess() {
+    assertFalse(_accessControl.authorizeCatalogRead(identity("reader", "readsecret"), null).hasAccess());
+    assertFalse(_accessControl.authorizeCatalogRead(identity("excluder", "exclsecret"), null).hasAccess());
+    assertTrue(_accessControl.authorizeCatalogRead(identity("unrestricted", "unrsecret"), null).hasAccess());
+  }
+
+  @Test
   public void testDeleteRowsRequiresTheDeletePermission() {
     assertDeleteRows("deleter", "delsecret", "orders", true, "");
     assertDeleteRows("deleter", "delsecret", "other", false,
