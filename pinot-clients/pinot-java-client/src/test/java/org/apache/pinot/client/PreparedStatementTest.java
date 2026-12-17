@@ -21,10 +21,8 @@ package org.apache.pinot.client;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import org.mockito.Mockito;
+import org.testng.Assert;
 import org.testng.annotations.Test;
-
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.expectThrows;
 
 
 /// Tests for prepared statement escaping
@@ -42,14 +40,14 @@ public class PreparedStatementTest {
     PreparedStatement preparedStatement = connection.prepareStatement("SELECT foo FROM bar WHERE baz = ?");
     preparedStatement.setString(0, "'hello'");
     preparedStatement.execute();
-    assertEquals("SELECT foo FROM bar WHERE baz = '''hello'''", _dummyPinotClientTransport.getLastQuery());
-    assertEquals("bar", _dummyPinotClientTransport.getLastBrokerAddress());
+    Assert.assertEquals("SELECT foo FROM bar WHERE baz = '''hello'''", _dummyPinotClientTransport.getLastQuery());
+    Assert.assertEquals("bar", _dummyPinotClientTransport.getLastBrokerAddress());
 
     preparedStatement = connection.prepareStatement("SELECT bar FROM foo WHERE baz = ?");
     preparedStatement.setString(0, "'world'");
     preparedStatement.executeAsync();
-    assertEquals("SELECT bar FROM foo WHERE baz = '''world'''", _dummyPinotClientTransport.getLastQuery());
-    assertEquals("foo", _dummyPinotClientTransport.getLastBrokerAddress());
+    Assert.assertEquals("SELECT bar FROM foo WHERE baz = '''world'''", _dummyPinotClientTransport.getLastQuery());
+    Assert.assertEquals("foo", _dummyPinotClientTransport.getLastBrokerAddress());
   }
 
   @Test
@@ -62,7 +60,7 @@ public class PreparedStatementTest {
     preparedStatement.execute();
 
     // Check that the query sent is appropriately escaped
-    assertEquals("SELECT foo FROM bar WHERE baz = '''hello'''", _dummyPinotClientTransport.getLastQuery());
+    Assert.assertEquals("SELECT foo FROM bar WHERE baz = '''hello'''", _dummyPinotClientTransport.getLastQuery());
   }
 
   @Test
@@ -73,7 +71,7 @@ public class PreparedStatementTest {
     preparedStatement.setString(2, "xyz");
     preparedStatement.execute();
 
-    assertEquals(_dummyPinotClientTransport.getLastQuery(),
+    Assert.assertEquals(_dummyPinotClientTransport.getLastQuery(),
         "SELECT * FROM myTable WHERE team IN ('abc', 'pqr with (?)', 'xyz')");
   }
 
@@ -84,7 +82,7 @@ public class PreparedStatementTest {
     preparedStatement.setLong(1, 42L);
     preparedStatement.execute();
 
-    assertEquals(_dummyPinotClientTransport.getLastQuery(),
+    Assert.assertEquals(_dummyPinotClientTransport.getLastQuery(),
         "SELECT * FROM myTable WHERE title LIKE '%?%' AND id = 42");
   }
 
@@ -94,7 +92,7 @@ public class PreparedStatementTest {
     preparedStatement.setString(0, "$8.00");
     preparedStatement.execute();
 
-    assertEquals(_dummyPinotClientTransport.getLastQuery(), "SELECT * FROM myTable WHERE price = '$8.00'");
+    Assert.assertEquals(_dummyPinotClientTransport.getLastQuery(), "SELECT * FROM myTable WHERE price = '$8.00'");
   }
 
   @Test
@@ -105,7 +103,7 @@ public class PreparedStatementTest {
     preparedStatement.setString(2, "it's \"quoted\" \\$0 ?");
     preparedStatement.execute();
 
-    assertEquals(_dummyPinotClientTransport.getLastQuery(),
+    Assert.assertEquals(_dummyPinotClientTransport.getLastQuery(),
         "SELECT * FROM myTable WHERE a = '$1' AND b = 'C:\\temp\\' AND c = 'it''s \"quoted\" \\$0 ?'");
   }
 
@@ -114,8 +112,8 @@ public class PreparedStatementTest {
     PreparedStatement preparedStatement = prepareStatement("SELECT * FROM myTable WHERE a = ? AND b = ?");
     preparedStatement.setString(0, "x");
 
-    PinotClientException exception = expectThrows(PinotClientException.class, preparedStatement::execute);
-    assertEquals(exception.getMessage(), "No value set for parameter at index 1");
+    PinotClientException exception = Assert.expectThrows(PinotClientException.class, preparedStatement::execute);
+    Assert.assertEquals(exception.getMessage(), "No value set for parameter at index 1");
   }
 
   private PreparedStatement prepareStatement(String query) {
