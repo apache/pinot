@@ -45,23 +45,32 @@ import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
 import org.apache.pinot.spi.config.table.ingestion.StreamIngestionConfig;
 import org.apache.pinot.spi.stream.LongMsgOffset;
+import org.apache.pinot.spi.stream.StreamConsumerFactory;
+import org.apache.pinot.spi.stream.StreamConsumerFactoryProvider;
 import org.apache.pinot.spi.stream.StreamMetadataProvider;
 import org.apache.pinot.spi.stream.StreamPartitionMsgOffset;
 import org.apache.pinot.spi.utils.IngestionConfigUtils;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.util.TestUtils;
+import org.mockito.MockedStatic;
+import org.mockito.verification.VerificationMode;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anySet;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -83,12 +92,15 @@ public class IngestionDelayTrackerTest {
 
   @BeforeMethod
   public void setUp() {
-    TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME).setTableName(RAW_TABLE_NAME)
-            .setTimeColumnName("ts")
-            .setNullHandlingEnabled(true)
-            .setStreamConfigs(getStreamConfigs())
-            .build();
-    when(REALTIME_TABLE_DATA_MANAGER.getCachedTableConfigAndSchema()).thenReturn(Pair.of(tableConfig, null));
+    when(REALTIME_TABLE_DATA_MANAGER.getCachedTableConfigAndSchema()).thenReturn(Pair.of(buildTableConfig(), null));
+  }
+
+  private static TableConfig buildTableConfig() {
+    return new TableConfigBuilder(TableType.REALTIME).setTableName(RAW_TABLE_NAME)
+        .setTimeColumnName("ts")
+        .setNullHandlingEnabled(true)
+        .setStreamConfigs(getStreamConfigs())
+        .build();
   }
 
   private static Map<String, String> getStreamConfigs() {
@@ -107,17 +119,16 @@ public class IngestionDelayTrackerTest {
     private ScheduledExecutorService _scheduledExecutorService;
 
     public MockIngestionDelayTracker(ServerMetrics serverMetrics, String tableNameWithType,
-        RealtimeTableDataManager realtimeTableDataManager, boolean periodicOffsetLagTrackingEnabled)
+        RealtimeTableDataManager realtimeTableDataManager)
         throws RuntimeException {
-      this(serverMetrics, tableNameWithType, realtimeTableDataManager, 5, 5, () -> true,
-              periodicOffsetLagTrackingEnabled);
+      this(serverMetrics, tableNameWithType, realtimeTableDataManager, 5, 5, () -> true);
     }
 
     public MockIngestionDelayTracker(ServerMetrics serverMetrics, String tableNameWithType,
         RealtimeTableDataManager realtimeTableDataManager, int timerThreadTickIntervalMs, int metricTrackingIntervalMs,
-        BooleanSupplier isServerReadyToServeQueries, boolean periodicOffsetLagTrackingEnabled) {
+        BooleanSupplier isServerReadyToServeQueries) {
       super(serverMetrics, tableNameWithType, realtimeTableDataManager, timerThreadTickIntervalMs,
-          metricTrackingIntervalMs, isServerReadyToServeQueries, periodicOffsetLagTrackingEnabled);
+          metricTrackingIntervalMs, isServerReadyToServeQueries);
     }
 
     @Override
@@ -130,8 +141,7 @@ public class IngestionDelayTrackerTest {
       }
       Map<String, List<Long>> metricToValues = new HashMap<>();
       _partitionToMetricToValues.put(partitionId, metricToValues);
-      if (_streamConfigIndexToStreamMetadataProvider.get(0).supportsOffsetLag()
-              && _periodicOffsetLagTrackingEnabled) {
+      if (_streamConfigIndexToStreamMetadataProvider.get(0).supportsOffsetLag()) {
         metricToValues.put(ServerGauge.REALTIME_INGESTION_OFFSET_LAG.getGaugeName(), new ArrayList<>());
         metricToValues.put(ServerGauge.REALTIME_INGESTION_CONSUMING_OFFSET.getGaugeName(), new ArrayList<>());
         metricToValues.put(ServerGauge.REALTIME_INGESTION_UPSTREAM_OFFSET.getGaugeName(), new ArrayList<>());
@@ -141,8 +151,7 @@ public class IngestionDelayTrackerTest {
 
       _scheduledExecutorService.scheduleWithFixedDelay(() -> _partitionToMetricToValues.compute(partitionId, (k, v) -> {
         Map<String, List<Long>> metricToValuesForPartition = _partitionToMetricToValues.get(partitionId);
-        if (_streamConfigIndexToStreamMetadataProvider.get(0).supportsOffsetLag()
-                && _periodicOffsetLagTrackingEnabled) {
+        if (_streamConfigIndexToStreamMetadataProvider.get(0).supportsOffsetLag()) {
           metricToValuesForPartition.get(ServerGauge.REALTIME_INGESTION_OFFSET_LAG.getGaugeName())
               .add(getPartitionIngestionOffsetLag(partitionId));
           metricToValuesForPartition.get(ServerGauge.REALTIME_INGESTION_CONSUMING_OFFSET.getGaugeName())
@@ -173,7 +182,7 @@ public class IngestionDelayTrackerTest {
   }
 
   private IngestionDelayTracker createTracker() {
-    return new MockIngestionDelayTracker(_serverMetrics, REALTIME_TABLE_NAME, REALTIME_TABLE_DATA_MANAGER, true);
+    return new MockIngestionDelayTracker(_serverMetrics, REALTIME_TABLE_NAME, REALTIME_TABLE_DATA_MANAGER);
   }
 
   /// Shutdown must stop an in-flight upstream offset fetch before closing the provider it runs on: a stream consumer
@@ -355,7 +364,7 @@ public class IngestionDelayTrackerTest {
   public void testTrackerConstructors() {
     // Test regular constructor
     IngestionDelayTracker ingestionDelayTracker =
-        new MockIngestionDelayTracker(_serverMetrics, REALTIME_TABLE_NAME, REALTIME_TABLE_DATA_MANAGER, true);
+        new MockIngestionDelayTracker(_serverMetrics, REALTIME_TABLE_NAME, REALTIME_TABLE_DATA_MANAGER);
 
     Clock clock = Clock.systemUTC();
     ingestionDelayTracker.setClock(clock);
@@ -369,7 +378,7 @@ public class IngestionDelayTrackerTest {
     // Test constructor with timer arguments
     ingestionDelayTracker =
         new MockIngestionDelayTracker(_serverMetrics, REALTIME_TABLE_NAME, REALTIME_TABLE_DATA_MANAGER,
-            METRICS_CLEANUP_TICK_INTERVAL_MS, METRICS_TRACKING_TICK_INTERVAL_MS, () -> true, true);
+            METRICS_CLEANUP_TICK_INTERVAL_MS, METRICS_TRACKING_TICK_INTERVAL_MS, () -> true);
     // Untracked partitions should return null (metric not emitted)
     assertNull(ingestionDelayTracker.getPartitionIngestionDelayMs(0));
     assertNull(ingestionDelayTracker.getPartitionEndToEndIngestionDelayMs(0));
@@ -683,7 +692,7 @@ public class IngestionDelayTrackerTest {
     RealtimeTableDataManager realtimeTableDataManager = mock(RealtimeTableDataManager.class);
     when(realtimeTableDataManager.getCachedTableConfigAndSchema()).thenReturn(Pair.of(tableConfig, null));
     ingestionDelayTracker =
-        new MockIngestionDelayTracker(_serverMetrics, REALTIME_TABLE_NAME, realtimeTableDataManager, true);
+        new MockIngestionDelayTracker(_serverMetrics, REALTIME_TABLE_NAME, realtimeTableDataManager);
     try {
       partitionsHosted.add(IngestionConfigUtils.getPinotPartitionIdFromStreamPartitionId(0, 1));
       ingestionDelayTracker.updateLatestStreamOffset(partitionsHosted);
@@ -703,7 +712,7 @@ public class IngestionDelayTrackerTest {
   public void testIngestionDelay() {
     MockIngestionDelayTracker ingestionDelayTracker =
         new MockIngestionDelayTracker(_serverMetrics, REALTIME_TABLE_NAME, REALTIME_TABLE_DATA_MANAGER,
-            METRICS_CLEANUP_TICK_INTERVAL_MS, METRICS_TRACKING_TICK_INTERVAL_MS, () -> true, true);
+            METRICS_CLEANUP_TICK_INTERVAL_MS, METRICS_TRACKING_TICK_INTERVAL_MS, () -> true);
 
     final int partition0 = 0;
     final String segment0 = new LLCSegmentName(RAW_TABLE_NAME, partition0, 0, 123).getSegmentName();
@@ -739,76 +748,65 @@ public class IngestionDelayTrackerTest {
     ingestionDelayTracker.shutdown();
   }
 
-  @Test
-  public void testIngestionDelayWithOffsetLagTrackingDisabled() {
-    MockIngestionDelayTracker ingestionDelayTracker =
-        new MockIngestionDelayTracker(_serverMetrics, REALTIME_TABLE_NAME, REALTIME_TABLE_DATA_MANAGER,
-            METRICS_CLEANUP_TICK_INTERVAL_MS, METRICS_TRACKING_TICK_INTERVAL_MS, () -> true, false);
-
-    final int partition0 = 0;
-    final String segment0 = new LLCSegmentName(RAW_TABLE_NAME, partition0, 0, 123).getSegmentName();
-    final int partition1 = 1;
-
-    ingestionDelayTracker._partitionsHostedByThisServer.put(partition0, true);
-    ingestionDelayTracker._partitionsHostedByThisServer.put(partition1, true);
-    ingestionDelayTracker.updateMetrics(segment0, partition0, System.currentTimeMillis(), System.currentTimeMillis(),
-        new LongMsgOffset(50));
-
-    TestUtils.waitForCondition((aVoid) -> {
-      try {
-        verifyMetricsWithOffsetLagDisabled(ingestionDelayTracker._partitionToMetricToValues);
-      } catch (Throwable t) {
-        return false;
-      }
-      return true;
-    }, 10, 2000, "Failed to verify the ingestion delay metrics with offset lag tracking disabled.");
-
-    ingestionDelayTracker.shutdown();
+  @DataProvider
+  public Object[][] periodicOffsetLagTrackingCases() {
+    // enabled, stream supports offset lag, expect polling and offset gauges
+    return new Object[][]{{true, true, true}, {false, true, false}, {true, false, false}};
   }
 
-  @Test
-  public void testIngestionDelayWithOffsetLagTrackingEnabledWithUnsupportedStream() {
-    MockIngestionDelayTracker ingestionDelayTracker =
-            new MockIngestionDelayTracker(_serverMetrics, REALTIME_TABLE_NAME, REALTIME_TABLE_DATA_MANAGER,
-                    METRICS_CLEANUP_TICK_INTERVAL_MS, METRICS_TRACKING_TICK_INTERVAL_MS, () -> true, true);
-    StreamMetadataProvider mockStreamMetadataProvider = mock(StreamMetadataProvider.class);
-    when(mockStreamMetadataProvider.supportsOffsetLag()).thenReturn(false);
-    ingestionDelayTracker._streamConfigIndexToStreamMetadataProvider.put(0, mockStreamMetadataProvider);
-    final int partition0 = 0;
-    final String segment0 = new LLCSegmentName(RAW_TABLE_NAME, partition0, 0, 123).getSegmentName();
-    final int partition1 = 1;
+  @Test(dataProvider = "periodicOffsetLagTrackingCases")
+  public void testPeriodicOffsetLagTracking(boolean enabled, boolean supportsOffsetLag, boolean expectOffsetMetrics) {
+    ServerMetrics serverMetrics = mock(ServerMetrics.class);
+    RealtimeTableDataManager tableDataManager = mock(RealtimeTableDataManager.class);
+    when(tableDataManager.getCachedTableConfigAndSchema()).thenReturn(Pair.of(buildTableConfig(), null));
+    StreamMetadataProvider provider = mock(StreamMetadataProvider.class);
+    when(provider.supportsOffsetLag()).thenReturn(supportsOffsetLag);
+    when(provider.fetchLatestStreamOffset(anySet(), anyLong())).thenReturn(Map.of(0, new LongMsgOffset(150)));
+    StreamConsumerFactory factory = mock(StreamConsumerFactory.class);
+    when(factory.createStreamMetadataProvider(anyString())).thenReturn(provider);
 
-    ingestionDelayTracker._partitionsHostedByThisServer.put(partition0, true);
-    ingestionDelayTracker._partitionsHostedByThisServer.put(partition1, true);
-    ingestionDelayTracker.updateMetrics(segment0, partition0, System.currentTimeMillis(), System.currentTimeMillis(),
-            new LongMsgOffset(50));
-
-    TestUtils.waitForCondition((aVoid) -> {
-      try {
-        verifyMetricsWithOffsetLagDisabled(ingestionDelayTracker._partitionToMetricToValues);
-      } catch (Throwable t) {
-        return false;
-      }
-      return true;
-    }, 10, 2000, "Failed to verify the ingestion delay metrics with offset lag tracking disabled.");
-
-    ingestionDelayTracker.shutdown();
-  }
-
-  private void verifyMetricsWithOffsetLagDisabled(Map<Integer, Map<String, List<Long>>> partitionToMetricToValues) {
-    assertEquals(partitionToMetricToValues.size(), 2);
-    for (Map<String, List<Long>> metrics : partitionToMetricToValues.values()) {
-      assertFalse(metrics.containsKey(ServerGauge.REALTIME_INGESTION_OFFSET_LAG.getGaugeName()),
-          "Offset lag metric should not be tracked when offset lag tracking is disabled");
-      assertFalse(metrics.containsKey(ServerGauge.REALTIME_INGESTION_CONSUMING_OFFSET.getGaugeName()),
-          "Consuming offset metric should not be tracked when offset lag tracking is disabled");
-      assertFalse(metrics.containsKey(ServerGauge.REALTIME_INGESTION_UPSTREAM_OFFSET.getGaugeName()),
-          "Upstream offset metric should not be tracked when offset lag tracking is disabled");
-      assertTrue(metrics.containsKey(ServerGauge.REALTIME_INGESTION_DELAY_MS.getGaugeName()),
-          "Delay ms metric should still be tracked when offset lag tracking is disabled");
-      assertFalse(metrics.get(ServerGauge.REALTIME_INGESTION_DELAY_MS.getGaugeName()).isEmpty(),
-          "Delay ms metric should have values");
+    IngestionDelayTracker tracker;
+    // This static mock is thread-local: only provider creation in the constructor uses it.
+    try (MockedStatic<StreamConsumerFactoryProvider> factoryMock = mockStatic(StreamConsumerFactoryProvider.class)) {
+      factoryMock.when(() -> StreamConsumerFactoryProvider.create(any())).thenReturn(factory);
+      tracker = new IngestionDelayTracker(serverMetrics, REALTIME_TABLE_NAME, tableDataManager, 60_000,
+          METRICS_TRACKING_TICK_INTERVAL_MS, () -> true, enabled);
     }
+    try {
+      String segment = new LLCSegmentName(RAW_TABLE_NAME, 0, 0, 123).getSegmentName();
+      long ingestionTimeMs = System.currentTimeMillis();
+      tracker.updateMetrics(segment, 0, ingestionTimeMs, ingestionTimeMs, new LongMsgOffset(50));
+      // The reporting gauge is registered after the polling and other gauge logic has run.
+      verify(serverMetrics, timeout(10_000)).setOrUpdatePartitionGauge(eq(REALTIME_TABLE_NAME), eq(0),
+          eq(ServerGauge.REALTIME_INGESTION_DELAY_REPORTING_STATUS), any());
+      if (expectOffsetMetrics) {
+        assertEquals(tracker.getPartitionIngestionOffsetLag(0), 100L);
+      }
+    } finally {
+      tracker.shutdown();
+    }
+
+    verify(factory, enabled ? times(1) : never()).createStreamMetadataProvider(anyString());
+    if (!enabled) {
+      // The scheduler would read the table config again if it tried to create a provider.
+      verify(tableDataManager, never()).getCachedTableConfigAndSchema();
+    }
+    if (expectOffsetMetrics) {
+      verify(provider, atLeastOnce()).fetchLatestStreamOffset(eq(Set.of(0)), anyLong());
+    } else {
+      verify(provider, never()).fetchLatestStreamOffset(anySet(), anyLong());
+    }
+    VerificationMode offsetGauges = expectOffsetMetrics ? times(1) : never();
+    verify(serverMetrics, offsetGauges).setOrUpdatePartitionGauge(eq(REALTIME_TABLE_NAME), eq(0),
+        eq(ServerGauge.REALTIME_INGESTION_OFFSET_LAG), any());
+    verify(serverMetrics, offsetGauges).setOrUpdatePartitionGauge(eq(REALTIME_TABLE_NAME), eq(0),
+        eq(ServerGauge.REALTIME_INGESTION_CONSUMING_OFFSET), any());
+    verify(serverMetrics, offsetGauges).setOrUpdatePartitionGauge(eq(REALTIME_TABLE_NAME), eq(0),
+        eq(ServerGauge.REALTIME_INGESTION_UPSTREAM_OFFSET), any());
+    verify(serverMetrics).setOrUpdatePartitionGauge(eq(REALTIME_TABLE_NAME), eq(0),
+        eq(ServerGauge.REALTIME_INGESTION_DELAY_MS), any());
+    verify(serverMetrics).setOrUpdatePartitionGauge(eq(REALTIME_TABLE_NAME), eq(0),
+        eq(ServerGauge.END_TO_END_REALTIME_INGESTION_DELAY_MS), any());
   }
 
   private void verifyMetrics(Map<Integer, Map<String, List<Long>>> partitionToMetricToValues) {

@@ -554,6 +554,7 @@ public class RealtimeTableReadinessTest {
         _config.setDedupConfig(new DedupConfig());
       }
       _instanceDataManagerConfig = mock(InstanceDataManagerConfig.class);
+      when(_instanceDataManagerConfig.getConfig()).thenReturn(new PinotConfiguration());
       when(_instanceDataManagerConfig.getUpsertConfig()).thenReturn(new PinotConfiguration());
       when(_instanceDataManagerConfig.getDedupConfig()).thenReturn(new PinotConfiguration());
       _instanceId = SERVER;

@@ -133,6 +133,7 @@ public class IngestionDelayTracker {
   private final String _metricName;
   private final RealtimeTableDataManager _realTimeTableDataManager;
   private final BooleanSupplier _isServerReadyToServeQueries;
+  private final boolean _periodicOffsetLagTrackingEnabled;
   private final Cache<String, Boolean> _segmentsToIgnore =
       CacheBuilder.newBuilder().expireAfterAccess(IGNORED_SEGMENT_CACHE_TIME_MINUTES, TimeUnit.MINUTES).build();
 
@@ -158,7 +159,6 @@ public class IngestionDelayTracker {
 
   protected volatile Map<Integer, StreamPartitionMsgOffset> _partitionIdToLatestOffset = new ConcurrentHashMap<>();
   protected volatile ConcurrentHashMap<Integer, Boolean> _partitionsHostedByThisServer = new ConcurrentHashMap<>();
-  protected final boolean _periodicOffsetLagTrackingEnabled;
   // Map of StreamMetadataProvider to fetch upstream latest stream offset (Table can have multiple upstream topics)
   // This map is accessed by:
   // 1. _ingestionDelayTrackingScheduler thread.
@@ -204,7 +204,9 @@ public class IngestionDelayTracker {
     _metricsRemovalScheduler.scheduleWithFixedDelay(this::timeoutInactivePartitions,
         INITIAL_SCHEDULED_EXECUTOR_THREAD_DELAY_MS, metricsRemovalIntervalMs, TimeUnit.MILLISECONDS);
 
-    createOrUpdateStreamMetadataProvider();
+    if (_periodicOffsetLagTrackingEnabled) {
+      createOrUpdateStreamMetadataProvider();
+    }
 
     _ingestionDelayTrackingScheduler = Executors.newSingleThreadScheduledExecutor(
         getThreadFactory("IngestionDelayTrackingThread-" + TableNameBuilder.extractRawTableName(tableNameWithType)));
@@ -292,6 +294,10 @@ public class IngestionDelayTracker {
 
   @VisibleForTesting
   void updateLatestStreamOffset(Set<Integer> partitionsHosted) {
+    if (!_periodicOffsetLagTrackingEnabled) {
+      return;
+    }
+
     Map<Integer, Set<Integer>> streamIndexToStreamPartitionIds =
         IngestionConfigUtils.getStreamConfigIndexToStreamPartitions(partitionsHosted);
 
@@ -310,7 +316,7 @@ public class IngestionDelayTracker {
         continue;
       }
 
-      if (streamMetadataProvider.supportsOffsetLag() && _periodicOffsetLagTrackingEnabled) {
+      if (streamMetadataProvider.supportsOffsetLag()) {
         Set<Integer> streamPartitionIds = streamIndexToStreamPartitionIds.get(streamIndex);
         try {
           Map<Integer, StreamPartitionMsgOffset> streamPartitionIdToLatestOffset =
