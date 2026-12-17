@@ -19,6 +19,7 @@
 package org.apache.pinot.broker.requesthandler;
 
 import java.util.List;
+import javax.annotation.Nullable;
 import org.apache.pinot.common.config.provider.ColumnNameResolver;
 import org.apache.pinot.common.request.Expression;
 import org.apache.pinot.common.request.PinotQuery;
@@ -35,7 +36,7 @@ import org.apache.pinot.sql.parsers.CalciteSqlParser;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 
@@ -209,13 +210,26 @@ public class QueryNameRewriterTest {
   }
 
   @Test
-  public void testDetectsPartitionedSubquery() {
-    assertTrue(QueryNameRewriter.containsPartitionedSubquery(CalciteSqlParser.compileToPinotQuery(
-        "SELECT b FROM t WHERE b > 1 AND IN_PARTITIONED_SUBQUERY(b, 'SELECT ID_SET(c) FROM t') = 1")));
-    assertFalse(QueryNameRewriter.containsPartitionedSubquery(CalciteSqlParser.compileToPinotQuery(
-        "SELECT b FROM t WHERE IN_SUBQUERY(b, 'SELECT ID_SET(a) FROM t') = 1")));
-    assertFalse(QueryNameRewriter.containsPartitionedSubquery(CalciteSqlParser.compileToPinotQuery(
-        "SELECT b, COUNT(*) FROM t GROUP BY b HAVING COUNT(*) > 1 ORDER BY b")));
+  public void testDetectsFunctionsWithColumnNamesInLiterals() {
+    assertEquals(functionWithColumnNamesInLiterals(
+        "SELECT b FROM t WHERE b > 1 AND IN_PARTITIONED_SUBQUERY(b, 'SELECT ID_SET(c) FROM t') = 1"),
+        "IN_PARTITIONED_SUBQUERY");
+    assertEquals(functionWithColumnNamesInLiterals(
+        "SELECT DISTINCTCOUNTTHETASKETCH(c, '', 'b = 1', 'SET_UNION($1)') FROM t"), "DISTINCTCOUNTTHETASKETCH");
+    assertEquals(functionWithColumnNamesInLiterals(
+        "SELECT b, distinct_count_raw_theta_sketch(c, '', 'b = 1', '$1') FROM t GROUP BY b"),
+        "DISTINCTCOUNTRAWTHETASKETCH");
+    assertEquals(functionWithColumnNamesInLiterals(
+        "SELECT b FROM t GROUP BY b HAVING distinctCountThetaSketch(c) > 1"), "DISTINCTCOUNTTHETASKETCH");
+    assertNull(
+        functionWithColumnNamesInLiterals("SELECT b FROM t WHERE IN_SUBQUERY(b, 'SELECT ID_SET(a) FROM t') = 1"));
+    assertNull(functionWithColumnNamesInLiterals(
+        "SELECT b, COUNT(*) FROM t GROUP BY b HAVING COUNT(*) > 1 ORDER BY b"));
+  }
+
+  @Nullable
+  private static String functionWithColumnNamesInLiterals(String query) {
+    return QueryNameRewriter.getFunctionWithColumnNamesInLiterals(CalciteSqlParser.compileToPinotQuery(query));
   }
 
   @Test

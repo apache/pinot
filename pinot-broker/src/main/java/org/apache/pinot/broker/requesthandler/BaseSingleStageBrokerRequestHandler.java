@@ -1421,11 +1421,20 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     }
 
     ColumnNameResolver columnNameResolver = _tableCache.getColumnNameResolver(rawTableName);
-    boolean resolvesAliases = columnNameResolver != null && columnNameResolver.getColumnNameMode().usesAliases();
-    if (resolvesAliases && QueryNameRewriter.containsPartitionedSubquery(serverPinotQuery)) {
+    // A mode this broker does not know resolves as NAME, which reads the other column when aliases swap two names
+    if (columnNameResolver != null && columnNameResolver.getUnrecognizedColumnNameMode() != null) {
       requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
       return new CompileResult(new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION,
-          "IN_PARTITIONED_SUBQUERY is not supported on table: " + rawTableName + " with column name mode: "
+          "Unrecognized column name mode: " + columnNameResolver.getUnrecognizedColumnNameMode() + " of table: "
+              + rawTableName + ", which needs a newer broker"));
+    }
+    boolean resolvesAliases = columnNameResolver != null && columnNameResolver.getColumnNameMode().usesAliases();
+    String functionWithColumnNamesInLiterals =
+        resolvesAliases ? QueryNameRewriter.getFunctionWithColumnNamesInLiterals(serverPinotQuery) : null;
+    if (functionWithColumnNamesInLiterals != null) {
+      requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
+      return new CompileResult(new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION,
+          functionWithColumnNamesInLiterals + " is not supported on table: " + rawTableName + " with column name mode: "
               + columnNameResolver.getColumnNameMode()));
     }
     // Only a nested query, which is supported for gapfill only, is sent to servers as a different query than the
@@ -1870,7 +1879,9 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     if (brokerResponse.getNumRowsResultSet() == 0) {
       boolean useMSE =
           QueryOptionsUtils.isUseMSEToFillEmptySchema(pinotQuery.getQueryOptions(), _useMSEToFillEmptyResponseSchema);
-      EmptyResponseUtils.fillEmptyResponseSchema(useMSE, brokerResponse, _tableCache, schema, database, query);
+      // The select list has physical column names, resolved by the time the response is filled
+      EmptyResponseUtils.fillEmptyResponseSchema(useMSE, brokerResponse, _tableCache, schema, database, query,
+          pinotQuery.getSelectList());
     }
   }
 
