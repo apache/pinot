@@ -20,8 +20,10 @@ package org.apache.pinot.query.planner.physical;
 
 import com.google.common.base.Preconditions;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -32,6 +34,7 @@ import org.apache.pinot.query.context.PlannerContext;
 import org.apache.pinot.query.planner.PlanFragment;
 import org.apache.pinot.query.planner.SubPlan;
 import org.apache.pinot.query.planner.physical.v2.PlanFragmentAndMailboxAssignment;
+import org.apache.pinot.query.planner.plannode.JoinNode;
 import org.apache.pinot.query.planner.plannode.MailboxReceiveNode;
 import org.apache.pinot.query.planner.plannode.MailboxSendNode;
 import org.apache.pinot.query.planner.plannode.PlanNode;
@@ -177,6 +180,14 @@ public class PinotDispatchPlanner {
     }
     Map<Integer, DispatchablePlanFragment> fragmentMap =
         dispatchablePlanContext.constructDispatchablePlanFragmentMap(subPlanRoot);
+    if (allLeafStagesEmpty && containsLookupJoin(fragmentMap)) {
+      // A lookup join reads its dimension table from a leaf operator on the server, and the dimension side only
+      // carries an empty placeholder segment assignment, so it looks empty to this check even when the table has
+      // data. Collapsing the plan to the broker would inline the dimension scan as an empty ValueNode, which
+      // LookupJoinOperator rejects ("Right input must be leaf operator"). Dispatch the plan as usual instead: the
+      // pruned fact leaf passes empty input to the lookup join and the query returns the correct empty result.
+      allLeafStagesEmpty = false;
+    }
     if (allLeafStagesEmpty) {
       rewriteReduceStageForEmptyLeaves(fragmentMap);
       // Drop orphan stages so EXPLAIN PLAN and stats consumers don't see unreferenced entries.
@@ -188,6 +199,37 @@ public class PinotDispatchPlanner {
         populateTableUnavailableSegments(dispatchablePlanContext.getDispatchablePlanMetadataMap()),
         dispatchablePlanContext.getNumSegmentsPrunedByBroker(),
         allLeafStagesEmpty);
+  }
+
+  static boolean containsLookupJoin(Map<Integer, DispatchablePlanFragment> fragmentMap) {
+    Set<PlanNode> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+    for (DispatchablePlanFragment fragment : fragmentMap.values()) {
+      if (containsLookupJoin(fragment.getPlanFragment().getFragmentRoot(), visited)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean containsLookupJoin(PlanNode node, Set<PlanNode> visited) {
+    if (node == null || !visited.add(node)) {
+      return false;
+    }
+    if (node instanceof JoinNode && ((JoinNode) node).getJoinStrategy() == JoinNode.JoinStrategy.LOOKUP) {
+      return true;
+    }
+    for (PlanNode input : node.getInputs()) {
+      if (containsLookupJoin(input, visited)) {
+        return true;
+      }
+    }
+    if (node instanceof MailboxReceiveNode) {
+      MailboxSendNode sender = ((MailboxReceiveNode) node).getSender();
+      if (sender != null && containsLookupJoin(sender, visited)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   static boolean hasNonEmptyReplicatedLeaf(Map<Integer, DispatchablePlanMetadata> metadataMap) {
