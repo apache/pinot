@@ -266,9 +266,11 @@ public class AsyncQueryResponseTest {
 
   @Test
   public void testReceiveDeserializationErrorSetsFailedServerAndDataTable() {
+    Channel channel = mock(Channel.class);
     AsyncQueryResponse response = newResponse(Set.of(SERVER_1, SERVER_2), 10_000L, true);
+    response.markRequestChannel(SERVER_1, channel);
 
-    response.receiveDeserializationError(SERVER_1, null, new RuntimeException("bad bytes"), 100, 5);
+    response.receiveDeserializationError(SERVER_1, channel, new RuntimeException("bad bytes"));
 
     // The query is not failed globally
     assertNull(response.getException());
@@ -276,25 +278,27 @@ public class AsyncQueryResponseTest {
     // The failed server is recorded for the failure detector
     assertEquals(response.getFailedServer(), SERVER_1);
 
-    // The ServerResponse contains a synthetic DataTable with DESERIALIZATION_ERROR
+    // The ServerResponse contains a synthetic DataTable with DATA_TABLE_DESERIALIZATION
     ServerResponse serverResponse = response.getCurrentResponses().get(SERVER_1);
     assertNotNull(serverResponse);
     assertNotNull(serverResponse.getDataTable());
     assertTrue(serverResponse.getDataTable().getExceptions()
-        .containsKey(QueryErrorCode.DESERIALIZATION_ERROR.getId()));
-    assertEquals(serverResponse.getResponseSize(), 100);
-    assertEquals(serverResponse.getDeserializationTimeMs(), 5);
+        .containsKey(QueryErrorCode.DATA_TABLE_DESERIALIZATION.getId()));
+    assertEquals(serverResponse.getResponseSize(), 0);
+    assertEquals(serverResponse.getDeserializationTimeMs(), 0);
     assertEquals(serverResponse.getResponseDelayMs(), -1);
   }
 
   @Test
   public void testSkipServerResponseThenDeserializationErrorIsIdempotent()
       throws Exception {
-    AsyncQueryResponse response = newResponse(Set.of(SERVER_1, SERVER_2), 500L, true);
+    Channel channel = mock(Channel.class);
+    AsyncQueryResponse response = newResponse(Set.of(SERVER_1, SERVER_2), 0L, true);
+    response.markRequestChannel(SERVER_1, channel);
 
     response.skipServerResponse(SERVER_1);
     // The later deserialization error for the same server must be a no-op for the latch.
-    response.receiveDeserializationError(SERVER_1, null, new RuntimeException("bad bytes"), 0, 0);
+    response.receiveDeserializationError(SERVER_1, channel, new RuntimeException("bad bytes"));
 
     // Only SERVER_1's single slot was released; SERVER_2 never responds, so the query must TIME OUT, not COMPLETE.
     Map<ServerRoutingInstance, ServerResponse> responses = response.getFinalResponses();
@@ -307,9 +311,11 @@ public class AsyncQueryResponseTest {
   @Test
   public void testReceiveDeserializationErrorThenServerUnavailableIsIdempotent()
       throws Exception {
-    AsyncQueryResponse response = newResponse(Set.of(SERVER_1, SERVER_2), 500L, true);
+    Channel channel = mock(Channel.class);
+    AsyncQueryResponse response = newResponse(Set.of(SERVER_1, SERVER_2), 0L, true);
+    response.markRequestChannel(SERVER_1, channel);
 
-    response.receiveDeserializationError(SERVER_1, null, new RuntimeException("bad bytes"), 0, 0);
+    response.receiveDeserializationError(SERVER_1, channel, new RuntimeException("bad bytes"));
     // The later channel-inactive report for the same server must be a no-op for the latch.
     assertFalse(response.markServerUnavailable(SERVER_1, new RuntimeException("channel inactive")));
 
@@ -324,9 +330,11 @@ public class AsyncQueryResponseTest {
   @Test
   public void testReceiveDeserializationErrorThenReceiveDataTableIsIdempotent()
       throws Exception {
-    AsyncQueryResponse response = newResponse(Set.of(SERVER_1, SERVER_2), 500L, true);
+    Channel channel = mock(Channel.class);
+    AsyncQueryResponse response = newResponse(Set.of(SERVER_1, SERVER_2), 0L, true);
+    response.markRequestChannel(SERVER_1, channel);
 
-    response.receiveDeserializationError(SERVER_1, null, new RuntimeException("bad"), 0, 0);
+    response.receiveDeserializationError(SERVER_1, channel, new RuntimeException("bad"));
     response.receiveDataTable(SERVER_1, mock(DataTable.class), 100, 5);
 
     Map<ServerRoutingInstance, ServerResponse> responses = response.getFinalResponses();
@@ -339,17 +347,19 @@ public class AsyncQueryResponseTest {
     assertNotNull(serverResponse);
     assertNotNull(serverResponse.getDataTable());
     assertTrue(serverResponse.getDataTable().getExceptions()
-        .containsKey(QueryErrorCode.DESERIALIZATION_ERROR.getId()));
+        .containsKey(QueryErrorCode.DATA_TABLE_DESERIALIZATION.getId()));
   }
 
   @Test
   public void testReceiveDataTableThenReceiveDeserializationErrorIsIdempotent()
       throws Exception {
-    AsyncQueryResponse response = newResponse(Set.of(SERVER_1, SERVER_2), 500L, true);
+    Channel channel = mock(Channel.class);
+    AsyncQueryResponse response = newResponse(Set.of(SERVER_1, SERVER_2), 0L, true);
+    response.markRequestChannel(SERVER_1, channel);
 
     DataTable dataTable = mock(DataTable.class);
     response.receiveDataTable(SERVER_1, dataTable, 100, 5);
-    response.receiveDeserializationError(SERVER_1, null, new RuntimeException("bad"), 0, 0);
+    response.receiveDeserializationError(SERVER_1, channel, new RuntimeException("bad"));
     Map<ServerRoutingInstance, ServerResponse> responses = response.getFinalResponses();
     assertEquals(responses.size(), 2);
     assertEquals(response.getStatus(), QueryResponse.Status.TIMED_OUT);
@@ -367,12 +377,12 @@ public class AsyncQueryResponseTest {
     response.markRequestSubmitted(SERVER_2);
 
     // Deserialization error on other channel should NOT affect SERVER_1's query
-    response.receiveDeserializationError(SERVER_1, otherChannel, new RuntimeException("other"), 100, 5);
+    response.receiveDeserializationError(SERVER_1, otherChannel, new RuntimeException("other"));
     assertEquals(response.getStatus(), QueryResponse.Status.IN_PROGRESS);
     assertNull(response.getFailedServer());
 
     // Deserialization error on SERVER_1's own channel affects it
-    response.receiveDeserializationError(SERVER_1, requestChannel, new RuntimeException("own"), 100, 5);
+    response.receiveDeserializationError(SERVER_1, requestChannel, new RuntimeException("own"));
     assertEquals(response.getStatus(), QueryResponse.Status.IN_PROGRESS);
     assertEquals(response.getFailedServer(), SERVER_1);
   }

@@ -19,6 +19,7 @@
 package org.apache.pinot.core.transport;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Preconditions;
 import io.netty.channel.Channel;
 import java.util.ArrayList;
 import java.util.List;
@@ -278,7 +279,8 @@ public class QueryRouter {
       for (SentPing sentPing : sentPings) {
         DataTable dataTable = sentPing.response().getFinalResponses().values().iterator().next().getDataTable();
         // A decoded error (such as a legacy server's table-missing reply) proves liveness; a synthetic error does not.
-        if (dataTable == null || dataTable.getExceptions().containsKey(QueryErrorCode.DESERIALIZATION_ERROR.getId())) {
+        if (dataTable == null
+            || dataTable.getExceptions().containsKey(QueryErrorCode.DATA_TABLE_DESERIALIZATION.getId())) {
           answered = false;
           sentPing.channel().close();
         }
@@ -463,10 +465,11 @@ public class QueryRouter {
     }
   }
 
-  void markServerDeserializationError(ServerRoutingInstance serverRoutingInstance, @Nullable Channel channel,
-      Exception exception, int responseSize, int deserializationTimeMs) {
+  void markServerDeserializationError(ServerRoutingInstance serverRoutingInstance, Channel channel,
+      Exception exception) {
+    Preconditions.checkNotNull(channel, "Channel must not be null");
     for (AsyncQueryResponse asyncQueryResponse : _asyncQueryResponseMap.values()) {
-      asyncQueryResponse.receiveDeserializationError(serverRoutingInstance, channel, exception, 0, 0);
+      asyncQueryResponse.receiveDeserializationError(serverRoutingInstance, channel, exception);
     }
   }
 

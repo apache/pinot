@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.core.transport;
 
+import com.google.common.base.Preconditions;
 import io.netty.channel.Channel;
 import java.util.Map;
 import java.util.Set;
@@ -49,10 +50,6 @@ public class AsyncQueryResponse implements QueryResponse {
   private final long _timeoutMs;
   private final ServerRoutingStatsManager _serverRoutingStatsManager;
   private final boolean _skipUnavailableServers;
-  // Tracks servers whose latch slot has already been released (via receiveDataTable, receiveDeserializationError,
-  // skipServerResponse, or markServerUnavailable) ensuring each server's slot is counted down at most once for this
-  // query.
-  private final Set<ServerRoutingInstance> _countedDownServers = ConcurrentHashMap.newKeySet();
 
   private volatile ServerRoutingInstance _failedServer;
   private volatile Exception _exception;
@@ -216,31 +213,31 @@ public class AsyncQueryResponse implements QueryResponse {
     _responseMap.get(serverRoutingInstance).markRequestSent(requestSentLatencyMs);
   }
 
-  void receiveDeserializationError(ServerRoutingInstance serverRoutingInstance, @Nullable Channel channel,
-      Exception exception, int responseSize, int deserializationTimeMs) {
+  void receiveDeserializationError(ServerRoutingInstance serverRoutingInstance, Channel channel, Exception exception) {
+    Preconditions.checkNotNull(channel, "Channel must not be null");
     if (!shouldActOnServerDown(serverRoutingInstance, channel)) {
       return;
     }
-    if (!_countedDownServers.add(serverRoutingInstance)) {
+    ServerResponse response = _responseMap.get(serverRoutingInstance);
+    if (response == null || !response.tryClaimCompletion()) {
       return;
     }
     _failedServer = serverRoutingInstance;
     DataTable dataTable = DataTableBuilderFactory.getEmptyDataTable();
     dataTable.getMetadata().put(DataTable.MetadataKey.REQUEST_ID.getName(), Long.toString(_requestId));
-    dataTable.addException(QueryErrorCode.DESERIALIZATION_ERROR.getId(),
+    dataTable.addException(QueryErrorCode.DATA_TABLE_DESERIALIZATION.getId(),
         exception.getMessage() != null ? exception.getMessage() : exception.toString());
-    ServerResponse response = _responseMap.get(serverRoutingInstance);
-    response.receiveDeserializationError(dataTable, responseSize, deserializationTimeMs);
+    response.receiveDeserializationError(dataTable);
     _numServersResponded.getAndIncrement();
     _countDownLatch.countDown();
   }
 
   void receiveDataTable(ServerRoutingInstance serverRoutingInstance, DataTable dataTable, int responseSize,
       int deserializationTimeMs) {
-    if (!_countedDownServers.add(serverRoutingInstance)) {
+    ServerResponse response = _responseMap.get(serverRoutingInstance);
+    if (response == null || !response.tryClaimCompletion()) {
       return;
     }
-    ServerResponse response = _responseMap.get(serverRoutingInstance);
     response.receiveDataTable(dataTable, responseSize, deserializationTimeMs);
 
     _numServersResponded.getAndIncrement();
@@ -262,8 +259,11 @@ public class AsyncQueryResponse implements QueryResponse {
     if (reportServer) {
       _failedServer = serverRoutingInstance;
     }
-    _countedDownServers.add(serverRoutingInstance);
     _exception = exception;
+    ServerResponse response = _responseMap.get(serverRoutingInstance);
+    if (response != null) {
+      response.tryClaimCompletion();
+    }
     int count = (int) _countDownLatch.getCount();
     for (int i = 0; i < count; i++) {
       _countDownLatch.countDown();
@@ -292,7 +292,8 @@ public class AsyncQueryResponse implements QueryResponse {
       // Best-effort: degrade to partial results. Record the down server so the failure detector can quarantine it from
       // routing, but do NOT set the query-global exception/status (no BROKER_REQUEST_SEND error, query stays
       // COMPLETED)
-      if (_countedDownServers.add(serverRoutingInstance)) {
+      ServerResponse response = _responseMap.get(serverRoutingInstance);
+      if (response != null && response.tryClaimCompletion()) {
         if (reportServer) {
           _failedServer = serverRoutingInstance;
         }
@@ -326,7 +327,7 @@ public class AsyncQueryResponse implements QueryResponse {
   /// connect fails and fails it.
   private boolean shouldActOnServerDown(ServerRoutingInstance serverRoutingInstance, @Nullable Channel channel) {
     ServerResponse serverResponse = _responseMap.get(serverRoutingInstance);
-    if (serverResponse == null || serverResponse.getDataTable() != null) {
+    if (serverResponse == null || serverResponse.isCompleted() || serverResponse.getDataTable() != null) {
       return false;
     }
     return channel == null || serverResponse.getChannel() == channel;
@@ -334,8 +335,9 @@ public class AsyncQueryResponse implements QueryResponse {
 
   /// Whether the request to the server was written to `channel` and is still waiting for its response.
   boolean isAwaitingResponseOn(ServerRoutingInstance serverRoutingInstance, Channel channel) {
-    return !_countedDownServers.contains(serverRoutingInstance) && shouldActOnServerDown(serverRoutingInstance,
-        channel);
+    ServerResponse serverResponse = _responseMap.get(serverRoutingInstance);
+    return serverResponse != null && !serverResponse.isCompleted()
+        && shouldActOnServerDown(serverRoutingInstance, channel);
   }
 
   /// Releases the latch slot for a server that was skipped at request-submission time (the send failed and the
@@ -348,7 +350,8 @@ public class AsyncQueryResponse implements QueryResponse {
   /// As [#skipServerResponse(ServerRoutingInstance)], recording the server for the failure detector only when
   /// `reportServer` is set.
   void skipServerResponse(ServerRoutingInstance serverRoutingInstance, boolean reportServer) {
-    if (_countedDownServers.add(serverRoutingInstance)) {
+    ServerResponse response = _responseMap.get(serverRoutingInstance);
+    if (response != null && response.tryClaimCompletion()) {
       if (reportServer) {
         _failedServer = serverRoutingInstance;
       }

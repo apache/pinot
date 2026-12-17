@@ -341,10 +341,10 @@ public class QueryRoutingTest {
     ServerResponse serverResponse = response.get(_offlineServerRoutingInstance);
     assertNotNull(serverResponse.getDataTable());
     assertTrue(serverResponse.getDataTable().getExceptions()
-        .containsKey(QueryErrorCode.DESERIALIZATION_ERROR.getId()));
+        .containsKey(QueryErrorCode.DATA_TABLE_DESERIALIZATION.getId()));
     assertEquals(serverResponse.getResponseDelayMs(), -1);
     assertEquals(serverResponse.getResponseSize(), 0);
-    assertTrue(serverResponse.getDeserializationTimeMs() >= 0);
+    assertEquals(serverResponse.getDeserializationTimeMs(), 0);
     assertEquals(asyncQueryResponse.getStatus(), QueryResponse.Status.COMPLETED);
     assertNull(asyncQueryResponse.getException());
     assertEquals(asyncQueryResponse.getFailedServer(), _offlineServerRoutingInstance);
@@ -1224,7 +1224,7 @@ public class QueryRoutingTest {
     QueryServer invalidServer = getQueryServer(0, new byte[0], 0);
     int invalidPort = startAndGetPort(invalidServer);
 
-    QueryRouter queryRouter = newIsolatedQueryRouter();
+    QueryRouter queryRouter = newQueryRouterWithoutStats();
     try {
       ServerInstance healthyInstance = new ServerInstance("localhost", healthyPort);
       ServerInstance invalidInstance = new ServerInstance("localhost", invalidPort);
@@ -1256,7 +1256,7 @@ public class QueryRoutingTest {
       ServerResponse invalidResponse = response.get(invalidRoutingInstance);
       assertNotNull(invalidResponse.getDataTable());
       assertTrue(invalidResponse.getDataTable().getExceptions()
-          .containsKey(QueryErrorCode.DESERIALIZATION_ERROR.getId()));
+          .containsKey(QueryErrorCode.DATA_TABLE_DESERIALIZATION.getId()));
 
       assertEquals(asyncQueryResponse.getFailedServer(), invalidRoutingInstance);
       assertTrue(elapsed < timeoutMs, "Expected immediate completion before timeout, elapsed=" + elapsed);
@@ -1278,7 +1278,7 @@ public class QueryRoutingTest {
     });
     initializeTestFixtures(QueryServerTestUtils.startAndGetPort(_queryServer));
 
-    QueryRouter queryRouter = newIsolatedQueryRouter();
+    QueryRouter queryRouter = newQueryRouterWithoutStats();
     try {
       long timeoutMs = 10_000L;
       long startTimeMs = System.currentTimeMillis();
@@ -1304,7 +1304,7 @@ public class QueryRoutingTest {
       assertNotNull(serverResponse1);
       assertNotNull(serverResponse1.getDataTable());
       assertTrue(serverResponse1.getDataTable().getExceptions()
-          .containsKey(QueryErrorCode.DESERIALIZATION_ERROR.getId()));
+          .containsKey(QueryErrorCode.DATA_TABLE_DESERIALIZATION.getId()));
 
       assertEquals(response2.getStatus(), QueryResponse.Status.COMPLETED);
       assertNull(response2.getException());
@@ -1313,7 +1313,7 @@ public class QueryRoutingTest {
       assertNotNull(serverResponse2);
       assertNotNull(serverResponse2.getDataTable());
       assertTrue(serverResponse2.getDataTable().getExceptions()
-          .containsKey(QueryErrorCode.DESERIALIZATION_ERROR.getId()));
+          .containsKey(QueryErrorCode.DATA_TABLE_DESERIALIZATION.getId()));
     } finally {
       queryRouter.shutDown();
     }
@@ -1418,7 +1418,7 @@ public class QueryRoutingTest {
       // The pending query on the same connection distinguishes a decode failure from an unanswered ping.
       DataTable response = pendingQuery.getFinalResponses().get(_offlineServerRoutingInstance).getDataTable();
       assertNotNull(response, "The broker must have handled a decode failure, not just closed a silent connection");
-      assertEquals(response.getExceptions().keySet(), Set.of(QueryErrorCode.DESERIALIZATION_ERROR.getId()));
+      assertEquals(response.getExceptions().keySet(), Set.of(QueryErrorCode.DATA_TABLE_DESERIALIZATION.getId()));
     } finally {
       queryRouter.shutDown();
     }

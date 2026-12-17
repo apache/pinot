@@ -187,10 +187,9 @@ const queryErrorCodeMap = {
   420: "BrokerInstanceMissingError",
   425: "BrokerRequestSend",
   427: "ServerNotResponding",
+  428: "DataTableDeserializationError",
   429: "TooManyRequests",
   430: "WorkloadBudgetExceededError",
-  // Mapping for DataTable deserialization error
-  435: "DeserializationError",
   450: "InternalError",
   500: "MergeResponseError",
   503: "QueryCancellationError",

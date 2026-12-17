@@ -102,8 +102,7 @@ public class DataTableHandler extends SimpleChannelInboundHandler<ByteBuf> {
       // has already isolated this frame before DataTable parsing, a deserialization exception does not itself establish
       // broken TCP framing, and the completion guard handles late responses for requests already completed).
       try {
-        _queryRouter.markServerDeserializationError(_serverRoutingInstance, ctx.channel(), e, responseSize,
-            (int) (System.currentTimeMillis() - deserializationStartTimeMs));
+        _queryRouter.markServerDeserializationError(_serverRoutingInstance, ctx.channel(), e);
       } finally {
         ctx.close();
       }

@@ -19,6 +19,7 @@
 package org.apache.pinot.core.transport;
 
 import io.netty.channel.Channel;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
 import org.apache.pinot.common.datatable.DataTable;
@@ -28,6 +29,7 @@ import org.apache.pinot.common.datatable.DataTable;
 @ThreadSafe
 public class ServerResponse {
   private final long _startTimeMs;
+  private final AtomicBoolean _completed = new AtomicBoolean(false);
   private volatile long _submitRequestTimeMs;
   // The channel the request was written to, so that a channel going down only affects the queries written to it
   private volatile Channel _channel;
@@ -105,6 +107,14 @@ public class ServerResponse {
     _requestSentLatencyMs = requestSentLatencyMs;
   }
 
+  boolean tryClaimCompletion() {
+    return _completed.compareAndSet(false, true);
+  }
+
+  boolean isCompleted() {
+    return _completed.get();
+  }
+
   void receiveDataTable(DataTable dataTable, int responseSize, int deserializationTimeMs) {
     _receiveDataTableTimeMs = System.currentTimeMillis();
     _dataTable = dataTable;
@@ -113,9 +123,7 @@ public class ServerResponse {
   }
 
   // Record synthetic error DataTable without setting receive timestamp so responseDelayMs remains -1
-  void receiveDeserializationError(DataTable dataTable, int responseSize, int deserializationTimeMs) {
+  void receiveDeserializationError(DataTable dataTable) {
     _dataTable = dataTable;
-    _responseSize = responseSize;
-    _deserializationTimeMs = deserializationTimeMs;
   }
 }
