@@ -23,8 +23,12 @@ import java.util.List;
 import java.util.Map;
 import org.apache.pinot.core.routing.SegmentsToQuery;
 import org.apache.pinot.query.QueryEnvironmentTestBase;
+import org.apache.pinot.query.planner.PlanFragment;
+import org.apache.pinot.query.planner.plannode.JoinNode;
+import org.apache.pinot.query.planner.plannode.MailboxReceiveNode;
 import org.apache.pinot.query.planner.plannode.MailboxSendNode;
 import org.apache.pinot.query.planner.plannode.PlanNode;
+import org.mockito.Mockito;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
@@ -157,6 +161,43 @@ public class PinotDispatchPlannerTest extends QueryEnvironmentTestBase {
       assertEquals(countMultiReceiverSends(_queryEnvironment.planQuery("SET useSpools='" + mode + "'; " + random)), 0,
           "Mode " + mode + " shared a stage that calls RAND()");
     }
+  }
+
+  /// A lookup join must not be collapsed to the broker by the all-leaf-stages-empty short-circuit: its dimension
+  /// side only carries an empty placeholder segment assignment, so it looks empty even when it has data, and
+  /// inlining its scan as an empty ValueNode makes LookupJoinOperator fail with
+  /// "Right input must be leaf operator" when the fact side is fully pruned.
+  @Test
+  public void testContainsLookupJoin() {
+    JoinNode lookupJoin = mockJoinNode(JoinNode.JoinStrategy.LOOKUP);
+    assertTrue(PinotDispatchPlanner.containsLookupJoin(Map.of(1, fragmentWithRoot(lookupJoin))));
+
+    JoinNode hashJoin = mockJoinNode(JoinNode.JoinStrategy.HASH);
+    assertFalse(PinotDispatchPlanner.containsLookupJoin(Map.of(1, fragmentWithRoot(hashJoin))));
+    assertFalse(PinotDispatchPlanner.containsLookupJoin(Map.of()));
+  }
+
+  @Test
+  public void testContainsLookupJoinNestedBehindMailboxReceive() {
+    JoinNode lookupJoin = mockJoinNode(JoinNode.JoinStrategy.LOOKUP);
+    MailboxSendNode sender = Mockito.mock(MailboxSendNode.class);
+    Mockito.when(sender.getInputs()).thenReturn(List.of(lookupJoin));
+    MailboxReceiveNode receive = Mockito.mock(MailboxReceiveNode.class);
+    Mockito.when(receive.getInputs()).thenReturn(List.of());
+    Mockito.when(receive.getSender()).thenReturn(sender);
+    assertTrue(PinotDispatchPlanner.containsLookupJoin(Map.of(0, fragmentWithRoot(receive))));
+  }
+
+  private static JoinNode mockJoinNode(JoinNode.JoinStrategy strategy) {
+    JoinNode joinNode = Mockito.mock(JoinNode.class);
+    Mockito.when(joinNode.getJoinStrategy()).thenReturn(strategy);
+    Mockito.when(joinNode.getInputs()).thenReturn(List.of());
+    return joinNode;
+  }
+
+  private static DispatchablePlanFragment fragmentWithRoot(PlanNode root) {
+    Mockito.when(root.getStageId()).thenReturn(1);
+    return new DispatchablePlanFragment(new PlanFragment(1, root, List.of()));
   }
 
   private static int countMultiReceiverSends(DispatchableSubPlan subPlan) {
