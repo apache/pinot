@@ -36,7 +36,7 @@ import org.apache.pinot.minion.MinionContext;
 import org.apache.pinot.plugin.minion.tasks.MinionTaskTestUtils;
 import org.apache.pinot.plugin.minion.tasks.SegmentConversionResult;
 import org.apache.pinot.segment.local.customobject.AvgPair;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.segment.readers.PinotSegmentRecordReader;
 import org.apache.pinot.segment.spi.ColumnMetadata;
@@ -161,8 +161,7 @@ public class RealtimeToOfflineSegmentsTaskExecutorTest {
       config.setOutDir(ORIGINAL_SEGMENT_DIR.getPath());
       config.setTableName(TABLE_NAME);
       config.setSegmentName(segmentName);
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(config, recordReader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, recordReader);
       driver.build();
       _segmentIndexDirList.add(new File(ORIGINAL_SEGMENT_DIR, segmentName));
     }
@@ -177,8 +176,7 @@ public class RealtimeToOfflineSegmentsTaskExecutorTest {
       config.setOutDir(ORIGINAL_SEGMENT_DIR.getPath());
       config.setTableName(TABLE_NAME_EPOCH_HOURS);
       config.setSegmentName(segmentName);
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(config, recordReader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, recordReader);
       driver.build();
       _segmentIndexDirListEpochHours.add(new File(ORIGINAL_SEGMENT_DIR, segmentName));
     }
@@ -193,8 +191,7 @@ public class RealtimeToOfflineSegmentsTaskExecutorTest {
       config.setOutDir(ORIGINAL_SEGMENT_DIR.getPath());
       config.setTableName(TABLE_NAME_SDF);
       config.setSegmentName(segmentName);
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(config, recordReader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, recordReader);
       driver.build();
       _segmentIndexDirListSDF.add(new File(ORIGINAL_SEGMENT_DIR, segmentName));
     }
@@ -216,8 +213,7 @@ public class RealtimeToOfflineSegmentsTaskExecutorTest {
       config.setOutDir(ORIGINAL_SEGMENT_DIR.getPath());
       config.setTableName(TABLE_NAME_AVG);
       config.setSegmentName(segmentName);
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(config, recordReader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, recordReader);
       driver.build();
       _segmentIndexDirListAvg.add(new File(ORIGINAL_SEGMENT_DIR, segmentName));
     }

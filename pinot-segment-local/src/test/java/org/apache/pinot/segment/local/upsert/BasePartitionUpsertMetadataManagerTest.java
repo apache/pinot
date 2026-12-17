@@ -39,6 +39,7 @@ import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.common.metrics.ServerMetrics;
 import org.apache.pinot.segment.local.data.manager.TableDataManager;
+import org.apache.pinot.segment.local.indexsegment.immutable.EmptyIndexSegment;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentImpl;
 import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
@@ -48,12 +49,15 @@ import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.MutableSegment;
 import org.apache.pinot.segment.spi.SegmentContext;
 import org.apache.pinot.segment.spi.V1Constants;
+import org.apache.pinot.segment.spi.index.metadata.EmptyColumnMetadata;
 import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
 import org.apache.pinot.segment.spi.index.mutable.ThreadSafeMutableRoaringBitmap;
 import org.apache.pinot.segment.spi.store.SegmentDirectory;
 import org.apache.pinot.spi.config.table.HashFunction;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.UpsertConfig;
+import org.apache.pinot.spi.data.DimensionFieldSpec;
+import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.data.readers.PrimaryKey;
 import org.apache.pinot.util.TestUtils;
@@ -148,6 +152,37 @@ public class BasePartitionUpsertMetadataManagerTest {
 
     assertEquals(manager.getWatermarkToPersist(), 150.0);
     verify(live).releaseReadLock();
+  }
+
+  @Test
+  public void testOutOfMetadataTTLSkipsEmptySegment() {
+    UpsertContext context = mock(UpsertContext.class);
+    when(context.isSnapshotEnabled()).thenReturn(true);
+    when(context.getMetadataTTL()).thenReturn(100.0);
+    when(context.getComparisonColumns()).thenReturn(List.of("eventTime"));
+    when(context.getTableIndexDir()).thenReturn(TEMP_DIR);
+    DummyPartitionUpsertMetadataManager manager =
+        new DummyPartitionUpsertMetadataManager("myTable_REALTIME", 0, context);
+    manager.updateLargestSeenComparisonValue(1_000.0);
+
+    // A segment whose max comparison value is below the watermark minus TTL is out of TTL
+    ImmutableSegmentImpl segment = mock(ImmutableSegmentImpl.class);
+    SegmentMetadataImpl metadata = mock(SegmentMetadataImpl.class);
+    ColumnMetadata columnMetadata = mock(ColumnMetadata.class);
+    when(segment.getSegmentMetadata()).thenReturn(metadata);
+    when(metadata.getColumnMetadataFor("eventTime")).thenReturn(columnMetadata);
+    doReturn(50).when(columnMetadata).getMaxValue();
+    assertTrue(manager.isOutOfMetadataTTL(segment));
+
+    // The column metadata of an empty segment has no max value, so the TTL check must not read it
+    EmptyColumnMetadata emptyColumnMetadata =
+        new EmptyColumnMetadata(new DimensionFieldSpec("eventTime", FieldSpec.DataType.LONG, true), null, null);
+    assertNull(emptyColumnMetadata.getMaxValue());
+    SegmentMetadataImpl emptySegmentMetadata = mock(SegmentMetadataImpl.class);
+    when(emptySegmentMetadata.getColumnMetadataFor("eventTime")).thenReturn(emptyColumnMetadata);
+    EmptyIndexSegment emptySegment = new EmptyIndexSegment(emptySegmentMetadata);
+    assertFalse(manager.isOutOfMetadataTTL(emptySegment));
+    verify(emptySegmentMetadata, never()).getColumnMetadataFor(anyString());
   }
 
   @Test

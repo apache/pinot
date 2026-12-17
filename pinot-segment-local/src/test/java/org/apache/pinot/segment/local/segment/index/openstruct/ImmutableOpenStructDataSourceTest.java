@@ -29,7 +29,7 @@ import java.util.List;
 import java.util.Map;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.datasource.NullDataSource;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.segment.readers.PinotSegmentRecordReader;
@@ -702,8 +702,8 @@ public class ImmutableOpenStructDataSourceTest {
       SegmentGeneratorConfig segmentConfig = new SegmentGeneratorConfig(tableConfig, schema);
       segmentConfig.setOutDir(tempDir.getAbsolutePath());
       segmentConfig.setSegmentName("testRoundTripSegment");
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(segmentConfig, new GenericRowRecordReader(rows));
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentConfig,
+          new GenericRowRecordReader(rows));
       driver.build();
 
       ImmutableSegment segment = ImmutableSegmentLoader.load(driver.getOutputDirectory(), ReadMode.mmap);

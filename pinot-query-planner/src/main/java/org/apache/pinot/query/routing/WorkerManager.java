@@ -137,6 +137,47 @@ public class WorkerManager {
     }
   }
 
+  /// Applies [#filterLeafStageSegments] to the leaf stages of a plan whose workers the physical optimizer assigned.
+  /// Such a plan does not go through [#assignWorkers], which applies the filter to each leaf stage that it assigns.
+  ///
+  /// A lookup join stage is not handed to the filter, as in [#assignWorkers]: it carries empty segment lists for the
+  /// dimension table, which the join reads in full from the server. `lookupDimensionMetadataMap` holds instead, by
+  /// the id of each lookup join stage, the scan of its dimension table with the segments that routing selected for
+  /// it. Planning fails when the filter narrows them, as the join would still match the rows of the segments that
+  /// were filtered out.
+  ///
+  /// The physical optimizer assigns no replicated leaf stage, so there is nothing for
+  /// [#filterReplicatedLeafStageSegments] to filter in such a plan.
+  public void applyLeafStageSegmentFilter(DispatchablePlanContext context,
+      Map<Integer, DispatchablePlanMetadata> lookupDimensionMetadataMap) {
+    for (Map.Entry<Integer, DispatchablePlanMetadata> entry : context.getDispatchablePlanMetadataMap().entrySet()) {
+      if (isLeafPlan(entry.getValue()) && !lookupDimensionMetadataMap.containsKey(entry.getKey())) {
+        filterLeafStageSegments(context, entry.getValue());
+      }
+    }
+    for (DispatchablePlanMetadata dimensionMetadata : lookupDimensionMetadataMap.values()) {
+      int numSegments = getNumSegments(dimensionMetadata);
+      filterLeafStageSegments(context, dimensionMetadata);
+      Preconditions.checkState(getNumSegments(dimensionMetadata) == numSegments,
+          "Cannot filter segments of lookup join dimension table %s. Remove the lookup join hint.",
+          dimensionMetadata.getScannedTables().get(0));
+    }
+  }
+
+  /// Returns the number of segments, optional segments included, that the workers of the given leaf stage scan.
+  private static int getNumSegments(DispatchablePlanMetadata metadata) {
+    Map<Integer, Map<String, SegmentsToQuery>> workerIdToSegmentsMap = metadata.getWorkerIdToSegmentsMap() != null
+        ? metadata.getWorkerIdToSegmentsMap()
+        : metadata.getWorkerIdToTableSegmentsMap();
+    int numSegments = 0;
+    for (Map<String, SegmentsToQuery> segmentsMap : workerIdToSegmentsMap.values()) {
+      for (SegmentsToQuery segmentsToQuery : segmentsMap.values()) {
+        numSegments += segmentsToQuery.getSegments().size() + segmentsToQuery.getOptionalSegments().size();
+      }
+    }
+    return numSegments;
+  }
+
   /// Decides which partition classes get a worker, for every colocated group of fragments that may be reduced, and
   /// publishes the decision on each partitioned leaf of the group (see
   /// [DispatchablePlanMetadata#getPartitionClassIds()] and [DispatchablePlanMetadata#getPaddedClassCandidates()]).
@@ -1309,7 +1350,9 @@ public class WorkerManager {
     filterReplicatedLeafStageSegments(context, metadata);
   }
 
-  /// Extension point to filter the non-replicated leaf-stage per-worker segment assignment; no-op by default.
+  /// Extension point to filter the non-replicated leaf-stage per-worker segment assignment; no-op by default. Both
+  /// planner paths call it: [#assignWorkers] as it assigns the leaf stages, and [#applyLeafStageSegmentFilter] for a
+  /// plan whose workers the physical optimizer assigned.
   ///
   /// An override must treat the assignment it is handed as read-only and publish its result by replacing the
   /// [SegmentsToQuery] of a worker (or the whole map) on the metadata, rather than by editing the segment lists in

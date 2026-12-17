@@ -39,7 +39,7 @@ public final class VectorSearchDistances {
   /// A query with a row-level security filter always uses scalar distances. Its policy and user filters are
   /// evaluated independently and must not share search results.
   public static boolean isEnabled(QueryContext queryContext) {
-    return queryContext.getRowFilter() == null && QueryOptionsUtils.isVectorApproximateDistance(
+    return !queryContext.hasRowFilter() && QueryOptionsUtils.isVectorApproximateDistance(
         queryContext.getQueryOptions());
   }
 

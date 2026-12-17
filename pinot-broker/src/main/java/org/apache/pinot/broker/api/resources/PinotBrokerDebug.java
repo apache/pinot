@@ -45,6 +45,7 @@ import javax.ws.rs.core.Context;
 import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.MediaType;
 import javax.ws.rs.core.Response;
+import org.apache.pinot.broker.api.HttpRequesterIdentity;
 import org.apache.pinot.broker.broker.AccessControlFactory;
 import org.apache.pinot.broker.queryquota.QueryQuotaManager;
 import org.apache.pinot.broker.routing.manager.BrokerRoutingManager;
@@ -67,6 +68,7 @@ import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.query.QueryExecutionContext.QueryType;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.sql.parsers.CalciteSqlCompiler;
+import org.glassfish.grizzly.http.server.Request;
 
 import static org.apache.pinot.spi.utils.CommonConstants.DATABASE;
 import static org.apache.pinot.spi.utils.CommonConstants.SWAGGER_AUTHORIZATION_KEY;
@@ -217,9 +219,9 @@ public class PinotBrokerDebug {
   })
   public Map<ServerInstance, List<String>> getRoutingTableForQuery(
       @ApiParam(value = "SQL query (table name should have type suffix)") @QueryParam("query") String query,
-      @Context HttpHeaders httpHeaders) {
+      @Context HttpHeaders httpHeaders, @Context Request request) {
     BrokerRequest brokerRequest = CalciteSqlCompiler.compileToBrokerRequest(query);
-    checkAccessControl(brokerRequest, httpHeaders);
+    checkAccessControl(brokerRequest, httpHeaders, request);
     RoutingTable routingTable = _routingManager.getRoutingTable(brokerRequest, getRequestId());
     if (routingTable != null) {
       return removeOptionalSegments(routingTable.getServerInstanceToSegmentsMap());
@@ -240,9 +242,9 @@ public class PinotBrokerDebug {
   })
   public Map<ServerInstance, SegmentsToQuery> getRoutingTableForQueryWithOptionalSegments(
       @ApiParam(value = "SQL query (table name should have type suffix)") @QueryParam("query") String query,
-      @Context HttpHeaders httpHeaders) {
+      @Context HttpHeaders httpHeaders, @Context Request request) {
     BrokerRequest brokerRequest = CalciteSqlCompiler.compileToBrokerRequest(query);
-    checkAccessControl(brokerRequest, httpHeaders);
+    checkAccessControl(brokerRequest, httpHeaders, request);
     RoutingTable routingTable = _routingManager.getRoutingTable(brokerRequest, getRequestId());
     if (routingTable != null) {
       return routingTable.getServerInstanceToSegmentsMap();
@@ -251,16 +253,15 @@ public class PinotBrokerDebug {
     }
   }
 
-  private void checkAccessControl(BrokerRequest brokerRequest, HttpHeaders httpHeaders) {
+  private void checkAccessControl(BrokerRequest brokerRequest, HttpHeaders httpHeaders, Request request) {
     // TODO: Handle nested queries
-    if (brokerRequest.isSetQuerySource() && brokerRequest.getQuerySource().isSetTableName()) {
-      if (!_accessControlFactory.create()
-          .hasAccess(httpHeaders, TargetType.TABLE, brokerRequest.getQuerySource().getTableName(),
-              Actions.Table.GET_ROUTING_TABLE)) {
-        throw new WebApplicationException("Permission denied", Response.Status.FORBIDDEN);
-      }
-    } else {
+    if (!brokerRequest.isSetQuerySource() || !brokerRequest.getQuerySource().isSetTableName()) {
       throw new WebApplicationException("Table name is not set in the query", Response.Status.BAD_REQUEST);
+    }
+    String tableName = brokerRequest.getQuerySource().getTableName();
+    if (!_accessControlFactory.create()
+        .hasAccessToSqlRouting(HttpRequesterIdentity.fromRequest(request), httpHeaders, tableName)) {
+      throw new WebApplicationException("Permission denied", Response.Status.FORBIDDEN);
     }
   }
 

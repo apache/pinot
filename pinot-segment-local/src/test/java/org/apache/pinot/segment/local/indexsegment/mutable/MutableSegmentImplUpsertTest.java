@@ -28,7 +28,7 @@ import org.apache.pinot.segment.local.data.manager.TableDataManager;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentImpl;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.segment.creator.TransformPipeline;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.upsert.PartitionUpsertMetadataManager;
 import org.apache.pinot.segment.local.upsert.TableUpsertMetadataManager;
@@ -244,8 +244,8 @@ public class MutableSegmentImplUpsertTest {
       generatorConfig.setOutDir(tempDir.getAbsolutePath());
       generatorConfig.setSegmentName(segmentName);
       generatorConfig.setTableName(RAW_TABLE_NAME);
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(generatorConfig, new GenericRowRecordReader(immutableRows));
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(generatorConfig,
+          new GenericRowRecordReader(immutableRows));
       driver.build();
       immutableSegment =
           (ImmutableSegmentImpl) ImmutableSegmentLoader.load(new File(tempDir, segmentName), ReadMode.mmap);

@@ -30,6 +30,7 @@ import org.apache.pinot.common.request.context.RequestContextUtils;
 import org.apache.pinot.core.query.executor.ResultsBlockStreamer;
 import org.apache.pinot.core.query.optimizer.QueryOptimizer;
 import org.apache.pinot.core.query.request.context.QueryContext;
+import org.apache.pinot.core.query.request.context.QueryContext.SegmentRowFilter;
 import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
 import org.apache.pinot.segment.spi.FetchContext;
 import org.apache.pinot.segment.spi.IndexSegment;
@@ -278,6 +279,41 @@ public class InstancePlanMakerImplV2Test {
           assertEquals(queryContext.getColumns(), hasDayColumn ? Set.of("eventDay") : Set.of("eventTime"));
         }
       }
+    }
+  }
+
+  @Test
+  public void testSegmentRowFilterTimestampHintRequiresColumnOnEverySegment() {
+    Schema schema = new Schema.SchemaBuilder().setSchemaName("logicalTable")
+        .addSingleValueDimension("eventTime", DataType.LONG)
+        .addSingleValueDimension("eventDay", DataType.LONG)
+        .build();
+    Expression dayExpression = CalciteSqlParser.compileToExpression("DATETRUNC('DAY', eventTime)");
+    String policy = "DATETRUNC('DAY', eventTime) <> 172800000";
+    PinotQuery pinotQuery = CalciteSqlParser.compileToPinotQuery("SELECT COUNT(*) FROM logicalTable");
+    pinotQuery.setExpressionOverrideHints(Map.of(dayExpression, CalciteSqlParser.compileToExpression("eventDay")));
+
+    IndexSegment firstSegment = mock(IndexSegment.class);
+    when(firstSegment.getColumnNames()).thenReturn(Set.of("eventTime", "eventDay"));
+    IndexSegment secondSegment = mock(IndexSegment.class);
+    List<SegmentContext> segments = List.of(new SegmentContext(firstSegment), new SegmentContext(secondSegment));
+    InstancePlanMakerImplV2 planMaker = new InstancePlanMakerImplV2();
+
+    for (boolean bothSegmentsIndexed : new boolean[]{false, true}) {
+      when(secondSegment.getColumnNames()).thenReturn(
+          bothSegmentsIndexed ? Set.of("eventTime", "eventDay") : Set.of("eventTime"));
+      QueryContext queryContext = QueryContextConverterUtils.getQueryContext(pinotQuery);
+      queryContext.setSchema(schema);
+      SegmentRowFilter rowFilter = new SegmentRowFilter(
+          RequestContextUtils.getFilter(CalciteSqlParser.compileToExpression(policy)), schema);
+      queryContext.setSegmentRowFilters(Map.of(firstSegment, rowFilter, secondSegment, rowFilter));
+
+      planMaker.makeInstancePlan(segments, queryContext, null);
+
+      String expectedPolicy = bothSegmentsIndexed ? "eventDay <> 172800000" : policy;
+      assertEquals(queryContext.getRowFilter(firstSegment),
+          RequestContextUtils.getFilter(CalciteSqlParser.compileToExpression(expectedPolicy)));
+      assertEquals(queryContext.getRowFilter(secondSegment), queryContext.getRowFilter(firstSegment));
     }
   }
 

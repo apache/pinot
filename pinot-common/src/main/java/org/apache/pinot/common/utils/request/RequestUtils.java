@@ -695,6 +695,26 @@ public class RequestUtils {
     return false;
   }
 
+  /// Returns whether the query has a cross-table call in a projection, predicate, grouping, or ordering expression.
+  public static boolean containsCrossTableFunctions(PinotQuery query) {
+    return containsCrossTableFunctions(query.getSelectList())
+        || containsCrossTableFunction(query.getFilterExpression())
+        || containsCrossTableFunction(query.getHavingExpression())
+        || containsCrossTableFunctions(query.getGroupByList())
+        || containsCrossTableFunctions(query.getOrderByList());
+  }
+
+  private static boolean containsCrossTableFunctions(@Nullable List<Expression> expressions) {
+    if (expressions != null) {
+      for (Expression expression : expressions) {
+        if (containsCrossTableFunction(expression)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   /// Returns true iff `expression` is an `AS`-wrapped function call
   /// (i.e. shaped like `expr AS alias` after Calcite parsing).
   ///

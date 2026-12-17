@@ -56,7 +56,7 @@ public class DistinctPlanNode implements PlanNode {
     List<ExpressionContext> expressions = _queryContext.getSelectExpressions();
 
     // Use dictionary to solve the query if possible
-    if (_queryContext.getFilter() == null && expressions.size() == 1) {
+    if (_queryContext.getFilter() == null && !_queryContext.hasRowFilter() && expressions.size() == 1) {
       String column = expressions.get(0).getIdentifier();
       if (column != null) {
         DataSource dataSource = _indexSegment.getDataSource(column, _queryContext.getSchema());

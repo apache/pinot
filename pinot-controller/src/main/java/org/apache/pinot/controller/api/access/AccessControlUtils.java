@@ -19,6 +19,8 @@
 
 package org.apache.pinot.controller.api.access;
 
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import javax.annotation.Nullable;
 import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.core.HttpHeaders;
@@ -32,11 +34,19 @@ import org.slf4j.LoggerFactory;
 
 /// Utility class to simplify access control validation. This class is simple wrapper around AccessControl class.
 public final class AccessControlUtils {
+  private static final Logger LOGGER = LoggerFactory.getLogger(AccessControlUtils.class);
+  private static final Set<Class<?>> REPORTED_MISSING_MATERIALIZED_VIEW_POLICIES = ConcurrentHashMap.newKeySet();
+
   private AccessControlUtils() {
     // left blank
   }
 
-  private static final Logger LOGGER = LoggerFactory.getLogger(AccessControlUtils.class);
+  static void logMissingMaterializedViewWritePolicy(Class<?> accessControlClass) {
+    if (REPORTED_MISSING_MATERIALIZED_VIEW_POLICIES.add(accessControlClass)) {
+      LOGGER.error("Controller access control {} must override AccessControl.canWriteMaterializedView to authorize "
+          + "managed materialized view publishers.", accessControlClass.getName());
+    }
+  }
 
   /// Validate permission for the given access type against the given table
   ///

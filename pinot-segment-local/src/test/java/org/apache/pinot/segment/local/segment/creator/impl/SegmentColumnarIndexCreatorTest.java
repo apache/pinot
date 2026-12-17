@@ -195,8 +195,7 @@ public class SegmentColumnarIndexCreatorTest implements PinotBuffersAfterClassCh
       assertEquals(sourceSegment.getSegmentMetadata().getColumnMetadataFor(COLUMN_NAME).getMaxNumberOfMultiValues(),
           1001);
       limitedConfig.setSegmentName("overLimitColumnar");
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(limitedConfig, factory);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(limitedConfig, factory);
       assertEquals(expectThrows(IllegalStateException.class, driver::build).getMessage(),
           "Number of values: 1001 in MV column: " + COLUMN_NAME + " exceeds the maximum allowed: " + limit);
     } finally {
@@ -236,8 +235,8 @@ public class SegmentColumnarIndexCreatorTest implements PinotBuffersAfterClassCh
     Object[] values = IntStream.range(0, numValues).asLongStream().boxed().toArray();
     GenericRow row = new GenericRow();
     row.putValue(COLUMN_NAME, values);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(List.of(row)));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config,
+        new GenericRowRecordReader(List.of(row)));
     driver.build();
   }
 
@@ -264,8 +263,7 @@ public class SegmentColumnarIndexCreatorTest implements PinotBuffersAfterClassCh
       row.putValue(timeColumn, testDateTime);
       List<GenericRow> rows = List.of(row);
 
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(config, new GenericRowRecordReader(rows));
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, new GenericRowRecordReader(rows));
       driver.build();
       indexSegment = ImmutableSegmentLoader.load(new File(indexDirPath, segmentName), ReadMode.heap);
       SegmentMetadata md = indexSegment.getSegmentMetadata();
