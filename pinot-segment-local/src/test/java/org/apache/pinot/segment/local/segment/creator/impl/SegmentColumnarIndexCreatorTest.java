@@ -129,14 +129,15 @@ public class SegmentColumnarIndexCreatorTest implements PinotBuffersAfterClassCh
     SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
     config.setSegmentName("decimal-arrays-" + encoding.name());
     config.setOutDir(TEMP_DIR.getPath());
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
+    File segmentDir;
     try (JSONRecordReader reader = new JSONRecordReader()) {
       reader.init(inputFile, schema.getPhysicalColumnNames(), null);
-      driver.init(config, reader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, reader);
       driver.build();
+      segmentDir = driver.getOutputDirectory();
     }
 
-    ImmutableSegment segment = ImmutableSegmentLoader.load(driver.getOutputDirectory(), ReadMode.heap);
+    ImmutableSegment segment = ImmutableSegmentLoader.load(segmentDir, ReadMode.heap);
     try (PinotSegmentRecordReader reader = new PinotSegmentRecordReader()) {
       assertEquals(segment.getDataSource("v").getForwardIndex().isDictionaryEncoded(),
           encoding == EncodingType.DICTIONARY);
