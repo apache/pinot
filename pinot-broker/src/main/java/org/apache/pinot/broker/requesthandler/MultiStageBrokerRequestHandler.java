@@ -791,7 +791,25 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
     return false;
   }
 
-  private ImmutableQueryEnvironment.Config getQueryEnvConf(HttpHeaders httpHeaders, Map<String, String> queryOptions,
+  /// Creates a planner for validation with the same broker defaults as ordinary compilation. Static metadata cannot
+  /// use the broker's routing information because it may describe tables from a different cluster.
+  public QueryEnvironment createCompilationValidationEnvironment(@Nullable HttpHeaders httpHeaders,
+      Map<String, String> queryOptions, TableCache tableCache, boolean useLiveMetadata) {
+    ImmutableQueryEnvironment.Config config = getQueryEnvConf(httpHeaders, queryOptions, -1L)
+        .withTableCache(tableCache)
+        .withMeterGroupByAliasShadowedByColumn(false);
+    if (useLiveMetadata) {
+      return new QueryEnvironment(config, _multiClusterRoutingContext);
+    }
+    if (QueryOptionsUtils.isUsePhysicalOptimizer(queryOptions, false)) {
+      throw QueryErrorCode.QUERY_VALIDATION.asException("The physical optimizer requires live metadata and routing");
+    }
+    return new QueryEnvironment(config.withWorkerManager(null).withDefaultUsePhysicalOptimizer(false)
+        .withIsCaseSensitive(!tableCache.isIgnoreCase()));
+  }
+
+  private ImmutableQueryEnvironment.Config getQueryEnvConf(@Nullable HttpHeaders httpHeaders,
+      Map<String, String> queryOptions,
       long requestId) {
     String database = DatabaseUtils.extractDatabaseFromQueryRequest(queryOptions, httpHeaders);
     boolean inferPartitionHint = _config.getProperty(CommonConstants.Broker.CONFIG_OF_INFER_PARTITION_HINT,

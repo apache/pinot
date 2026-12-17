@@ -49,6 +49,7 @@ import javax.inject.Named;
 import javax.ws.rs.BadRequestException;
 import javax.ws.rs.DELETE;
 import javax.ws.rs.DefaultValue;
+import javax.ws.rs.ForbiddenException;
 import javax.ws.rs.GET;
 import javax.ws.rs.POST;
 import javax.ws.rs.Path;
@@ -72,6 +73,8 @@ import org.apache.pinot.broker.broker.BrokerAdminApiApplication;
 import org.apache.pinot.broker.querylog.QueryLogger;
 import org.apache.pinot.broker.querylog.QueryLogger.SqlRedactionMode;
 import org.apache.pinot.broker.requesthandler.BrokerRequestHandler;
+import org.apache.pinot.broker.requesthandler.BrokerRequestHandlerDelegate;
+import org.apache.pinot.broker.requesthandler.MultiStageBrokerRequestHandler;
 import org.apache.pinot.common.config.provider.StaticTableCache;
 import org.apache.pinot.common.config.provider.TableCache;
 import org.apache.pinot.common.metrics.BrokerMeter;
@@ -82,7 +85,6 @@ import org.apache.pinot.common.response.broker.BrokerResponseNative;
 import org.apache.pinot.common.response.broker.QueryProcessingException;
 import org.apache.pinot.common.response.mapper.TimeSeriesResponseMapper;
 import org.apache.pinot.common.utils.DataSchema;
-import org.apache.pinot.common.utils.DatabaseUtils;
 import org.apache.pinot.common.utils.LoggerUtils;
 import org.apache.pinot.common.utils.config.QueryOptionsUtils;
 import org.apache.pinot.common.utils.request.QueryFingerprintUtils;
@@ -1190,18 +1192,30 @@ public class PinotClientRequest {
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Validate query compilation",
       notes = "Performs the same compilation step used by the selected query engine without "
-          + "executing the query. Accepts a non-empty `queries` list. "
+          + "executing the query. Accepts a non-empty `queries` list. Supply both `tableConfigs` and `schemas` "
+          + "for static validation. Otherwise, validation uses the broker catalog. "
           + "For SSE queries, compiles SQL into PinotQuery including rewrites and validation. "
           + "For MSE queries, parses, validates and optimizes the query into a compiled "
           + "representation.")
   @ApiResponses(value = {
       @ApiResponse(code = 200, message = "Compilation validation result"),
       @ApiResponse(code = 400, message = "Malformed request body"),
+      @ApiResponse(code = 401, message = "Authentication required"),
+      @ApiResponse(code = 403, message = "Permission denied"),
       @ApiResponse(code = 500, message = "Internal Server Error")
   })
   @ManualAuthorization
   public List<SqlCompilationValidationResponse> validateQueryCompilation(SqlCompilationValidationRequest request,
-      @Context HttpHeaders httpHeaders) {
+      @Context org.glassfish.grizzly.http.server.Request requestContext, @Context HttpHeaders httpHeaders) {
+    HttpRequesterIdentity requesterIdentity = makeHttpIdentity(requestContext);
+    AccessControl accessControl = _accessControlFactory.create();
+    if (!canAuthenticateCompilationRequest(accessControl, requesterIdentity)
+        || !accessControl.authorize(httpHeaders, TargetType.CLUSTER, null, Actions.Cluster.GET_SCHEMA).hasAccess()
+        || !accessControl.authorize(httpHeaders, TargetType.CLUSTER, null, Actions.Cluster.GET_TABLE_CONFIG)
+            .hasAccess()) {
+      throw new ForbiddenException("Permission denied for query compilation");
+    }
+
     List<ObjectNode> queryNodes = request.getQueries();
     if (queryNodes == null || queryNodes.isEmpty()) {
       return List.of(
@@ -1212,7 +1226,8 @@ public class PinotClientRequest {
     List<TableConfig> tableConfigs =
         request.getTableConfigs() != null ? request.getTableConfigs() : List.of();
     List<Schema> schemas = request.getSchemas() != null ? request.getSchemas() : List.of();
-    TableCache tableCache = !tableConfigs.isEmpty() && !schemas.isEmpty()
+    boolean useStaticMetadata = !tableConfigs.isEmpty() && !schemas.isEmpty();
+    TableCache tableCache = useStaticMetadata
         ? new StaticTableCache(tableConfigs, schemas, request.getLogicalTableConfigs(), request.isIgnoreCase())
         : _tableCache;
 
@@ -1234,9 +1249,17 @@ public class PinotClientRequest {
         SqlNodeAndOptions sqlNodeAndOptions = RequestUtils.parseQuery(sql, queryNode);
         Map<String, String> queryOptionsMap = sqlNodeAndOptions.getOptions();
         if (QueryOptionsUtils.isUseMultistageEngine(queryOptionsMap)) {
-          String database = DatabaseUtils.extractDatabaseFromQueryRequest(queryOptionsMap, httpHeaders);
-          try (QueryEnvironment.CompiledQuery compiled = new QueryEnvironment(database, tableCache, null)
-              .compile(sql, sqlNodeAndOptions)) {
+          MultiStageBrokerRequestHandler multiStageHandler = switch (_requestHandler) {
+            case MultiStageBrokerRequestHandler handler -> handler;
+            case BrokerRequestHandlerDelegate delegate -> delegate.getMultiStageBrokerRequestHandler();
+            default -> null;
+          };
+          if (multiStageHandler == null) {
+            throw QueryErrorCode.QUERY_VALIDATION.asException("Multi-stage query engine is not enabled on this broker");
+          }
+          QueryEnvironment queryEnvironment = multiStageHandler.createCompilationValidationEnvironment(httpHeaders,
+              queryOptionsMap, tableCache, !useStaticMetadata);
+          try (QueryEnvironment.CompiledQuery compiled = queryEnvironment.compile(sql, sqlNodeAndOptions)) {
             // Validation only needs compilation to succeed; the compiled form is intentionally discarded.
           }
         } else {
@@ -1253,5 +1276,19 @@ public class PinotClientRequest {
       }
     }
     return responses;
+  }
+
+  private static boolean canAuthenticateCompilationRequest(AccessControl accessControl,
+      RequesterIdentity requesterIdentity) {
+    if (!accessControl.authorize(requesterIdentity).hasAccess()) {
+      return false;
+    }
+    // ZooKeeper Basic Auth verifies credentials in the table check, even when no tables are supplied.
+    try {
+      return accessControl.authorize(requesterIdentity, Set.of()).hasAccess();
+    } catch (UnsupportedOperationException e) {
+      // A plugin that only supports BrokerRequest checks cannot authenticate this batch through the table check.
+      return false;
+    }
   }
 }

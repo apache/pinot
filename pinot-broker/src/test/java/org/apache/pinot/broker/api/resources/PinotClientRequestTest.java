@@ -31,6 +31,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Executor;
 import javax.annotation.Nullable;
+import javax.ws.rs.ForbiddenException;
 import javax.ws.rs.NotAuthorizedException;
 import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.container.AsyncResponse;
@@ -44,7 +45,8 @@ import org.apache.pinot.broker.api.HttpRequesterIdentity;
 import org.apache.pinot.broker.broker.AccessControlFactory;
 import org.apache.pinot.broker.broker.AllowAllAccessControlFactory;
 import org.apache.pinot.broker.broker.BasicAuthAccessControlFactory;
-import org.apache.pinot.broker.requesthandler.BrokerRequestHandler;
+import org.apache.pinot.broker.requesthandler.BrokerRequestHandlerDelegate;
+import org.apache.pinot.broker.requesthandler.MultiStageBrokerRequestHandler;
 import org.apache.pinot.common.auth.BasicAuthTokenUtils;
 import org.apache.pinot.common.config.provider.TableCache;
 import org.apache.pinot.common.metrics.BrokerMeter;
@@ -55,10 +57,12 @@ import org.apache.pinot.common.response.PinotBrokerTimeSeriesResponse;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
 import org.apache.pinot.common.response.broker.ResultTable;
 import org.apache.pinot.common.utils.DataSchema;
+import org.apache.pinot.common.utils.DatabaseUtils;
 import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.core.query.executor.sql.SqlQueryExecutor;
+import org.apache.pinot.query.QueryEnvironment;
 import org.apache.pinot.spi.auth.AuthorizationResult;
 import org.apache.pinot.spi.auth.BasicAuthorizationResultImpl;
 import org.apache.pinot.spi.auth.TableAuthorizationResult;
@@ -91,6 +95,7 @@ import org.testng.annotations.Test;
 
 import static org.apache.pinot.spi.utils.CommonConstants.Controller.PINOT_QUERY_ERROR_CODE_HEADER;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 import static org.testng.Assert.assertEquals;
@@ -98,6 +103,7 @@ import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 
 public class PinotClientRequestTest {
@@ -105,7 +111,9 @@ public class PinotClientRequestTest {
   @Mock
   private SqlQueryExecutor _sqlQueryExecutor;
   @Mock
-  private BrokerRequestHandler _requestHandler;
+  private BrokerRequestHandlerDelegate _requestHandler;
+  @Mock
+  private MultiStageBrokerRequestHandler _multiStageHandler;
   @Mock
   private BrokerMetrics _brokerMetrics;
   @Mock
@@ -128,6 +136,16 @@ public class PinotClientRequestTest {
     MockitoAnnotations.openMocks(this);
     when(_tableCache.getTableNameMap()).thenReturn(Map.of());
     when(_tableCache.getLogicalTableNameMap()).thenReturn(Map.of());
+    when(_accessControlFactory.create()).thenReturn(new AllowAllAccessControlFactory().create());
+    when(_requestHandler.getMultiStageBrokerRequestHandler()).thenReturn(_multiStageHandler);
+    when(_multiStageHandler.createCompilationValidationEnvironment(any(), any(), any(), anyBoolean()))
+        .thenAnswer(invocation -> {
+          TableCache tableCache = invocation.getArgument(2);
+          return new QueryEnvironment(QueryEnvironment.configBuilder().requestId(-1L)
+              .database(DatabaseUtils.extractDatabaseFromQueryRequest(invocation.getArgument(1),
+                  invocation.getArgument(0)))
+              .tableCache(tableCache).isCaseSensitive(!tableCache.isIgnoreCase()).build());
+        });
     doAnswer(invocation -> {
       Runnable runnable = invocation.getArgument(0);
       runnable.run();
@@ -1365,6 +1383,58 @@ public class PinotClientRequestTest {
   }
 
   @Test
+  public void testValidateQueryCompilationRejectsMissingCredentials() {
+    BasicAuthAccessControlFactory factory = new BasicAuthAccessControlFactory();
+    factory.init(new PinotConfiguration(Map.of("principals", "reader", "principals.reader.password", "secret")));
+    when(_accessControlFactory.create()).thenReturn(factory.create());
+    SqlCompilationValidationRequest request = new SqlCompilationValidationRequest(
+        List.of(createQueryNode("SELECT 1")), null, null, null, false);
+    expectThrows(NotAuthorizedException.class, () -> _pinotClientRequest.validateQueryCompilation(
+        request, mockRequest("Accept", "application/json"), _httpHeaders));
+    verifyNoInteractions(_tableCache, _multiStageHandler);
+  }
+
+  @Test
+  public void testValidateQueryCompilationRequiresBothClusterReads() {
+    List<ObjectNode> queries = List.of(createQueryNode("SET useMultistageEngine=true; SELECT id FROM myTable"));
+    List<TableConfig> configs = List.of(new TableConfigBuilder(TableType.OFFLINE).setTableName("myTable").build());
+    List<Schema> schemas = List.of(new Schema.SchemaBuilder().setSchemaName("myTable")
+        .addSingleValueDimension("id", DataType.INT).build());
+    for (String denied : List.of(Actions.Cluster.GET_SCHEMA, Actions.Cluster.GET_TABLE_CONFIG)) {
+      when(_accessControlFactory.create()).thenReturn(new RecordingAccessControl(null, denied));
+      for (SqlCompilationValidationRequest request : List.of(
+          new SqlCompilationValidationRequest(queries, null, null, null, false),
+          new SqlCompilationValidationRequest(queries, configs, schemas, null, false))) {
+        expectThrows(ForbiddenException.class,
+            () -> _pinotClientRequest.validateQueryCompilation(request, mockRequest(), _httpHeaders));
+      }
+    }
+    verifyNoInteractions(_tableCache, _multiStageHandler);
+  }
+
+  @Test
+  public void testValidateQueryCompilationDoesNotFillStaticCatalogFromLiveMetadata() {
+    RecordingAccessControl accessControl = new RecordingAccessControl();
+    when(_accessControlFactory.create()).thenReturn(accessControl);
+    List<TableConfig> configs =
+        List.of(new TableConfigBuilder(TableType.OFFLINE).setTableName("providedTable").build());
+    List<Schema> schemas = List.of(new Schema.SchemaBuilder().setSchemaName("providedTable")
+        .addSingleValueDimension("id", DataType.INT).build());
+    String supplied = "SET useMultistageEngine=true; SELECT id FROM providedTable";
+    String missing = "SET useMultistageEngine=true; SELECT a.id FROM providedTable a JOIN anotherTable b "
+        + "ON a.id = b.id";
+    SqlCompilationValidationRequest request = new SqlCompilationValidationRequest(
+        List.of(createQueryNode(supplied), createQueryNode(missing)), configs, schemas, null, false);
+    List<SqlCompilationValidationResponse> results =
+        _pinotClientRequest.validateQueryCompilation(request, mockRequest(), _httpHeaders);
+    assertEquals(accessControl._checks, List.of("broker", "tables []", Actions.Cluster.GET_SCHEMA + " CLUSTER null",
+        Actions.Cluster.GET_TABLE_CONFIG + " CLUSTER null"));
+    assertSuccessfulValidation(results.get(0), supplied);
+    assertFailedValidation(results.get(1), QueryErrorCode.TABLE_DOES_NOT_EXIST, missing);
+    verifyNoInteractions(_tableCache);
+  }
+
+  @Test
   public void testValidateQueryCompilationApiWithIgnoreCaseOption() {
     List<TableConfig> tableConfigs =
         List.of(new TableConfigBuilder(TableType.OFFLINE).setTableName("StaticTableTest").build());
@@ -1401,7 +1471,7 @@ public class PinotClientRequestTest {
   @Test
   public void testValidateQueryCompilationApiRejectsEmptyBatch() {
     List<SqlCompilationValidationResponse> responses = _pinotClientRequest.validateQueryCompilation(
-        new SqlCompilationValidationRequest(List.of(), null, null, null, false), null);
+        new SqlCompilationValidationRequest(List.of(), null, null, null, false), mockRequest(), _httpHeaders);
     assertEquals(responses.size(), 1);
     SqlCompilationValidationResponse response = responses.get(0);
     assertFailedValidation(response, QueryErrorCode.JSON_PARSING, null);
@@ -1412,13 +1482,13 @@ public class PinotClientRequestTest {
   public void testValidateQueryCompilationApiMissingSql() {
     ObjectNode queryNode = JsonUtils.newObjectNode();
     SqlCompilationValidationResponse response = getOnlyResponse(_pinotClientRequest.validateQueryCompilation(
-        new SqlCompilationValidationRequest(List.of(queryNode), null, null, null, false), null));
+        new SqlCompilationValidationRequest(List.of(queryNode), null, null, null, false), mockRequest(), _httpHeaders));
     assertFalse(response.isCompiledSuccessfully());
     assertNotNull(response.getErrorMessage());
     assertTrue(response.getErrorMessage().contains("include string field 'sql'"));
     assertNull(response.getSql());
     response = getOnlyResponse(_pinotClientRequest.validateQueryCompilation(
-        new SqlCompilationValidationRequest(null, null, null, null, false), null));
+        new SqlCompilationValidationRequest(null, null, null, null, false), mockRequest(), _httpHeaders));
     assertFalse(response.isCompiledSuccessfully());
     assertEquals(response.getErrorCode(), QueryErrorCode.JSON_PARSING);
     assertNull(response.getSql());
@@ -1431,15 +1501,14 @@ public class PinotClientRequestTest {
 
   private SqlCompilationValidationResponse validateQueryCompilation(ObjectNode queryNode,
       List<TableConfig> tableConfigs, List<Schema> schemas, boolean ignoreCase) {
-    return getOnlyResponse(_pinotClientRequest.validateQueryCompilation(
-        new SqlCompilationValidationRequest(List.of(queryNode), tableConfigs, schemas, null, ignoreCase),
-        null));
+    return getOnlyResponse(validateQueryCompilation(List.of(queryNode), tableConfigs, schemas, ignoreCase));
   }
 
   private List<SqlCompilationValidationResponse> validateQueryCompilation(List<ObjectNode> queries,
       List<TableConfig> tableConfigs, List<Schema> schemas, boolean ignoreCase) {
     return _pinotClientRequest.validateQueryCompilation(
-        new SqlCompilationValidationRequest(queries, tableConfigs, schemas, null, ignoreCase), null);
+        new SqlCompilationValidationRequest(queries, tableConfigs, schemas, null, ignoreCase), mockRequest(),
+        _httpHeaders);
   }
 
   private static SqlCompilationValidationResponse getOnlyResponse(List<SqlCompilationValidationResponse> responses) {

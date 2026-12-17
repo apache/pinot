@@ -37,6 +37,7 @@ import org.apache.pinot.broker.broker.AccessControlFactory;
 import org.apache.pinot.broker.broker.AllowAllAccessControlFactory;
 import org.apache.pinot.broker.grpc.GrpcRequesterIdentity;
 import org.apache.pinot.broker.queryquota.QueryQuotaManager;
+import org.apache.pinot.common.config.provider.StaticTableCache;
 import org.apache.pinot.common.config.provider.TableCache;
 import org.apache.pinot.common.datatable.StatMap;
 import org.apache.pinot.common.failuredetector.FailureDetector;
@@ -49,6 +50,7 @@ import org.apache.pinot.common.response.broker.QueryProcessingException;
 import org.apache.pinot.common.response.broker.ResultTable;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
+import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.core.routing.MockRoutingManagerFactory;
@@ -84,8 +86,11 @@ import org.apache.pinot.spi.accounting.ThreadAccountantUtils;
 import org.apache.pinot.spi.auth.TableAuthorizationResult;
 import org.apache.pinot.spi.auth.TableRowColAccessResultImpl;
 import org.apache.pinot.spi.auth.broker.RequesterIdentity;
+import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.LogicalTableConfig;
 import org.apache.pinot.spi.data.PhysicalTableConfig;
+import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.eventlistener.query.BrokerQueryEventListenerFactory;
 import org.apache.pinot.spi.exception.QueryErrorCode;
@@ -102,6 +107,7 @@ import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 import org.apache.pinot.spi.utils.CommonConstants.MultiStageQueryRunner;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.apache.pinot.spi.utils.NetUtils;
+import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
 import org.apache.pinot.sql.parsers.SqlNodeAndOptions;
 import org.apache.pinot.sql.parsers.rewriter.RlsUtils;
@@ -260,6 +266,41 @@ public class MultiStageBrokerRequestHandlerTest extends QueryEnvironmentTestBase
       throws Exception {
     return handler.handleRequest(JsonUtils.newObjectNode().put(CommonConstants.Broker.Request.SQL, query), null,
         identity, new DefaultRequestContext(), null);
+  }
+
+  @Test
+  public void testCompilationValidationUsesBrokerDefaultsUnlessTheRequestOverridesThem()
+      throws Exception {
+    PinotConfiguration config = new PinotConfiguration();
+    String aliasConfig = CommonConstants.Broker.CONFIG_OF_PREFER_SELECT_ALIAS_IN_GROUP_BY;
+    config.setProperty(aliasConfig, true);
+    Schema schema = new Schema.SchemaBuilder().setSchemaName("a")
+        .addSingleValueDimension("col1", DataType.STRING)
+        .addSingleValueDimension("col2", DataType.STRING).build();
+    TableCache tableCache = new StaticTableCache(
+        List.of(new TableConfigBuilder(TableType.REALTIME).setTableName("a").build()),
+        List.of(schema), null, false);
+    String sql = "SELECT col2 AS col1, COUNT(*) FROM a GROUP BY col1";
+    try (MockedConstruction<QueryDispatcher> ignored = mockConstruction(QueryDispatcher.class)) {
+      MultiStageBrokerRequestHandler handler =
+          newHandler(config, mock(RoutingManager.class), mock(FailureDetector.class), null);
+      try {
+        SqlNodeAndOptions inherited = RequestUtils.parseQuery(sql);
+        try (QueryEnvironment.CompiledQuery query = handler.createCompilationValidationEnvironment(null,
+            inherited.getOptions(), tableCache, false).compile(sql, inherited)) {
+          assertEquals(query.getTableNames(), Set.of("a"));
+        }
+
+        SqlNodeAndOptions disabled = RequestUtils.parseQuery(sql,
+            JsonUtils.newObjectNode().put("queryOptions", "preferSelectAliasInGroupBy=false"));
+        QueryException exception = expectThrows(QueryException.class,
+            () -> handler.createCompilationValidationEnvironment(null, disabled.getOptions(), tableCache, false)
+                .compile(sql, disabled).close());
+        assertEquals(exception.getErrorCode(), QueryErrorCode.QUERY_VALIDATION);
+      } finally {
+        handler.shutDown();
+      }
+    }
   }
 
   @Test
