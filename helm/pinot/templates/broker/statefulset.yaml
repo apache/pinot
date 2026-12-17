@@ -124,7 +124,7 @@ spec:
           successThreshold: {{ .Values.broker.probes.startup.successThreshold | default .Values.probes.successThreshold }}
           timeoutSeconds: {{ .Values.broker.probes.startup.timeoutSeconds | default .Values.probes.timeoutSeconds }}
           httpGet:
-            path: {{ .Values.broker.probes.endpoint }}
+            path: {{ .Values.broker.probes.startup.endpoint | default .Values.broker.probes.endpoint }}
             port: {{ .Values.broker.service.port }}
         {{- end }}
         resources:

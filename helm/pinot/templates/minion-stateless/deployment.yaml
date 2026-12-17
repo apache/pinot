@@ -110,7 +110,7 @@ spec:
           successThreshold: {{ .Values.minionStateless.probes.startup.successThreshold | default .Values.probes.successThreshold }}
           timeoutSeconds: {{ .Values.minionStateless.probes.startup.timeoutSeconds | default .Values.probes.timeoutSeconds }}
           httpGet:
-            path: {{ .Values.minionStateless.probes.endpoint }}
+            path: {{ .Values.minionStateless.probes.startup.endpoint | default .Values.minionStateless.probes.endpoint }}
             port: {{ .Values.minionStateless.service.port }}
           {{- end }}
         volumeMounts:
