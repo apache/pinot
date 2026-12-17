@@ -23,6 +23,10 @@ import java.util.List;
 import javax.annotation.Nullable;
 import org.apache.calcite.DataContext;
 import org.apache.calcite.linq4j.Enumerable;
+import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.RelVisitor;
+import org.apache.calcite.rel.core.Aggregate;
+import org.apache.calcite.rel.core.AggregateCall;
 import org.apache.calcite.rel.core.TableScan;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
@@ -30,9 +34,12 @@ import org.apache.calcite.schema.ScannableTable;
 import org.apache.calcite.schema.impl.AbstractTable;
 import org.apache.pinot.common.catalog.QueryNameRecordType;
 import org.apache.pinot.common.config.provider.ColumnNameResolver;
+import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.query.type.TypeFactory;
 import org.apache.pinot.query.validate.Validator;
+import org.apache.pinot.segment.spi.AggregationFunctionType;
 import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.exception.BadQueryRequestException;
 
 
 /// Wrapper for pinot internal info for a table.
@@ -81,6 +88,61 @@ public class PinotTable extends AbstractTable implements ScannableTable {
       physicalColumnNames.add(queryNameRowType.getPhysicalColumnName(fieldName));
     }
     return physicalColumnNames;
+  }
+
+  /// Rejects an aggregation that reads column names out of a string literal over a table whose schema resolves
+  /// aliases. Servers compile the filter arguments of `DISTINCTCOUNTTHETASKETCH` and `DISTINCTCOUNTRAWTHETASKETCH`,
+  /// which are SQL predicates, against physical column names, so they would read the columns by the names their
+  /// aliases replace, which is the other column when aliases swap two names.
+  ///
+  /// @throws BadQueryRequestException if the plan has such an aggregation over such a table
+  // TODO: support them by rewriting those literals
+  public static void rejectFunctionsWithColumnNamesInLiterals(RelNode root) {
+    new RelVisitor() {
+      @Override
+      public void visit(RelNode node, int ordinal, @Nullable RelNode parent) {
+        if (node instanceof Aggregate) {
+          for (AggregateCall aggregateCall : ((Aggregate) node).getAggCallList()) {
+            String functionName = getFunctionWithColumnNamesInLiterals(aggregateCall.getAggregation().getName());
+            QueryNameRecordType rowType =
+                functionName != null ? findQueryNameRowType(((Aggregate) node).getInput()) : null;
+            if (rowType != null) {
+              throw new BadQueryRequestException(
+                  functionName + " is not supported on table: " + rowType.getTableName() + " with column name mode: "
+                      + rowType.getColumnNameMode());
+            }
+          }
+        }
+        super.visit(node, ordinal, parent);
+      }
+    }.go(root);
+  }
+
+  @Nullable
+  private static String getFunctionWithColumnNamesInLiterals(String functionName) {
+    String canonicalName = RequestUtils.canonicalizeFunctionName(functionName);
+    for (AggregationFunctionType functionType : List.of(AggregationFunctionType.DISTINCTCOUNTTHETASKETCH,
+        AggregationFunctionType.DISTINCTCOUNTRAWTHETASKETCH)) {
+      if (canonicalName.equals(RequestUtils.canonicalizeFunctionName(functionType.getName()))) {
+        return functionType.name();
+      }
+    }
+    return null;
+  }
+
+  /// Returns the row type of a table scan under the given node whose schema resolves aliases, or `null` if none
+  @Nullable
+  private static QueryNameRecordType findQueryNameRowType(RelNode node) {
+    if (node instanceof TableScan && node.getRowType() instanceof QueryNameRecordType) {
+      return (QueryNameRecordType) node.getRowType();
+    }
+    for (RelNode input : node.getInputs()) {
+      QueryNameRecordType rowType = findQueryNameRowType(input);
+      if (rowType != null) {
+        return rowType;
+      }
+    }
+    return null;
   }
 
   @Override

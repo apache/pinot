@@ -18,11 +18,16 @@
  */
 package org.apache.pinot.query.runtime.queries;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.io.File;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import javax.annotation.Nullable;
+import org.apache.commons.io.FileUtils;
 import org.apache.pinot.common.response.broker.ResultTable;
 import org.apache.pinot.query.QueryEnvironment;
 import org.apache.pinot.query.QueryEnvironmentTestBase;
@@ -35,13 +40,24 @@ import org.apache.pinot.query.routing.QueryServerInstance;
 import org.apache.pinot.query.service.dispatch.QueryDispatcher;
 import org.apache.pinot.query.testutils.MockInstanceDataManagerFactory;
 import org.apache.pinot.query.testutils.QueryTestUtils;
+import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
+import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
+import org.apache.pinot.segment.spi.ImmutableSegment;
+import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.spi.config.instance.InstanceType;
+import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.ColumnNameMode;
+import org.apache.pinot.spi.data.DimensionFieldSpec;
 import org.apache.pinot.spi.data.FieldSpec;
+import org.apache.pinot.spi.data.MetricFieldSpec;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants.MultiStageQueryRunner;
+import org.apache.pinot.spi.utils.ReadMode;
+import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
@@ -97,8 +113,12 @@ public class QueryNameQueryRunnerTest extends QueryRunnerTestBase {
     special.getFieldSpecFor("col3").setAliases(List.of("Order Id"));
     special.getFieldSpecFor("ts").setAliases(List.of("event.ts"));
     special.validateQueryNames(false);
-    Map<String, Schema> schemas =
-        Map.of("swapped", swapped, "renamed", renamed, "a", plain, "ignored", ignored, "special", special);
+    // Written by a newer version, with a mode this version does not know
+    ObjectNode futureJson = copySchema("future").toJsonObject();
+    futureJson.put("columnNameMode", "SOME_FUTURE_MODE");
+    Schema future = Schema.fromString(futureJson.toString());
+    Map<String, Schema> schemas = Map.of("swapped", swapped, "renamed", renamed, "a", plain, "ignored", ignored,
+        "special", special, "future", future);
 
     MockInstanceDataManagerFactory factory1 = new MockInstanceDataManagerFactory("server1");
     MockInstanceDataManagerFactory factory2 = new MockInstanceDataManagerFactory("server2");
@@ -120,6 +140,7 @@ public class QueryNameQueryRunnerTest extends QueryRunnerTestBase {
     factory2.registerTable(literal, "literal_OFFLINE");
     factory1.addSegment("literal_OFFLINE", buildLiteralRows());
     factory2.addSegment("literal_OFFLINE", buildLiteralRows());
+    addNestedTables(factory1, factory2);
 
     // H2 holds the same data under the physical column names
     setH2Connection();
@@ -162,6 +183,78 @@ public class QueryNameQueryRunnerTest extends QueryRunnerTestBase {
     Schema schema = Schema.fromString(QueryRunnerTest.SCHEMA_BUILDER.build().toSingleLineJsonString());
     schema.setSchemaName(schemaName);
     return schema;
+  }
+
+  /// Adds `nested`, whose MAP columns `map1` and `map2` are queried by each other's names and whose JSON column `doc`,
+  /// with a JSON index, is queried as `payload`, and `literalNested`, which holds the same data in the default mode
+  /// under those query names. Their segments are built here, as the factory builds segments without a JSON index.
+  private static void addNestedTables(MockInstanceDataManagerFactory... factories)
+      throws Exception {
+    Schema nested = nestedSchema("nested", "doc");
+    nested.setColumnNameMode(ColumnNameMode.ALIASES_OVERRIDE);
+    nested.getFieldSpecFor("map1").setAliases(List.of("map2"));
+    nested.getFieldSpecFor("map2").setAliases(List.of("map1"));
+    nested.getFieldSpecFor("doc").setAliases(List.of("payload"));
+    Schema literalNested = nestedSchema("literalNested", "payload");
+    List<GenericRow> nestedRows = new ArrayList<>();
+    List<GenericRow> literalNestedRows = new ArrayList<>();
+    for (int i = 0; i < 20; i++) {
+      Map<String, Object> map1 = Map.of("k1", i % 5, "k2", i);
+      Map<String, Object> map2 = Map.of("k1", 100 + i % 3, "k2", 200 + i);
+      String doc = "{\"a\":" + i + ",\"b\":\"s" + (i % 3) + "\"}";
+      GenericRow row = new GenericRow();
+      row.putValue("map1", map1);
+      row.putValue("map2", map2);
+      row.putValue("doc", doc);
+      row.putValue("ts", 1_700_000_000_000L + i);
+      nestedRows.add(row);
+      GenericRow literalRow = new GenericRow();
+      literalRow.putValue("map1", map2);
+      literalRow.putValue("map2", map1);
+      literalRow.putValue("payload", doc);
+      literalRow.putValue("ts", 1_700_000_000_000L + i);
+      literalNestedRows.add(literalRow);
+    }
+    for (MockInstanceDataManagerFactory factory : factories) {
+      factory.registerTable(nested, "nested_OFFLINE");
+      factory.addSegment("nested_OFFLINE", buildSegment(nested, "doc", nestedRows));
+      factory.registerTable(literalNested, "literalNested_OFFLINE");
+      factory.addSegment("literalNested_OFFLINE", buildSegment(literalNested, "payload", literalNestedRows));
+    }
+  }
+
+  private static Schema nestedSchema(String schemaName, String jsonColumn) {
+    Map<String, FieldSpec> mapChildren = Map.of("key", new DimensionFieldSpec("key", FieldSpec.DataType.STRING, true),
+        "value", new MetricFieldSpec("value", FieldSpec.DataType.INT));
+    return new Schema.SchemaBuilder().setSchemaName(schemaName)
+        .addComplex("map1", FieldSpec.DataType.MAP, mapChildren)
+        .addComplex("map2", FieldSpec.DataType.MAP, mapChildren)
+        .addSingleValueDimension(jsonColumn, FieldSpec.DataType.JSON)
+        .addDateTime("ts", FieldSpec.DataType.LONG, "1:MILLISECONDS:EPOCH", "1:HOURS")
+        .build();
+  }
+
+  private static ImmutableSegment buildSegment(Schema schema, String jsonColumn, List<GenericRow> rows)
+      throws Exception {
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(schema.getSchemaName())
+        .setTimeColumnName("ts").setJsonIndexColumns(List.of(jsonColumn)).build();
+    File outDir = new File(FileUtils.getTempDirectory(), "QueryNameQueryRunnerTest");
+    String segmentName = schema.getSchemaName() + "_" + UUID.randomUUID();
+    SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
+    config.setOutDir(outDir.getPath());
+    config.setTableName(schema.getSchemaName() + "_OFFLINE");
+    config.setSegmentName(segmentName);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, new GenericRowRecordReader(rows));
+    driver.build();
+    return ImmutableSegmentLoader.load(new File(outDir, segmentName), ReadMode.mmap);
+  }
+
+  private static List<List<Object>> toLists(List<Object[]> rows) {
+    List<List<Object>> lists = new ArrayList<>(rows.size());
+    for (Object[] row : rows) {
+      lists.add(Arrays.asList(row));
+    }
+    return lists;
   }
 
   /// The rows of `swapped` under the physical column names of `literal`
@@ -477,6 +570,63 @@ public class QueryNameQueryRunnerTest extends QueryRunnerTestBase {
         List.of("Name", "name", "order id"));
     Exception e = expectThrows(Exception.class, () -> planQuery("SELECT NAME FROM special"));
     assertTrue(e.getMessage().contains("ambiguous"), e.getMessage());
+  }
+
+  /// Servers parse the filter arguments of the theta sketch functions against physical column names, so with the swap
+  /// `col1 = 'foo'` would filter on the column queried as `col2`
+  @Test
+  public void testThetaSketchRejectedOnTableResolvingQueryNames() {
+    for (String sql : List.of(
+        "SELECT DISTINCTCOUNTTHETASKETCH(col2, '', 'col1 = ''foo''', 'SET_UNION($1)') FROM swapped",
+        "SELECT col1, DISTINCTCOUNTRAWTHETASKETCH(col2, '', 'col1 = ''foo''', '$1') FROM swapped GROUP BY col1",
+        "SELECT DISTINCTCOUNTTHETASKETCH(a.col2) FROM a JOIN swapped ON a.col1 = swapped.col1")) {
+      Exception e = expectThrows(Exception.class, () -> planQuery(sql));
+      assertTrue(e.getMessage().contains("THETASKETCH is not supported on table: swapped with column name mode: "
+          + "ALIASES_OVERRIDE"), sql + ": " + e.getMessage());
+    }
+    // Still allowed in the default mode
+    planQuery("SELECT DISTINCTCOUNTTHETASKETCH(col2, '', 'col1 = ''foo''', 'SET_UNION($1)') FROM a");
+  }
+
+  /// A mode this version does not know would resolve as the default mode, which reads the other column when aliases
+  /// swap two names
+  @Test
+  public void testUnrecognizedColumnNameModeRejected() {
+    Exception e = expectThrows(Exception.class, () -> planQuery("SELECT col1 FROM future"));
+    assertTrue(e.getMessage().contains("Unrecognized column name mode: SOME_FUTURE_MODE of table: future"),
+        e.getMessage());
+  }
+
+  /// MAP keys, JSON functions and a filter served by the JSON index, through query names: each query must return on
+  /// `nested` what it returns on `literalNested` in the default mode, with the same headers
+  @DataProvider
+  public static Object[][] nestedQueries() {
+    return new Object[][]{
+        {"SELECT map1['k1'], map2['k2'] FROM nested ORDER BY map2['k2']"},
+        {"SELECT map2['k2'] FROM nested WHERE map1['k1'] > 100 ORDER BY map2['k2']"},
+        {"SELECT map1['k1'], COUNT(*), SUM(map2['k2']) FROM nested GROUP BY map1['k1'] ORDER BY map1['k1']"},
+        {"SELECT jsonExtractScalar(payload, '$.a', 'INT') AS a FROM nested "
+            + "WHERE jsonExtractScalar(payload, '$.b', 'STRING') = 's1' ORDER BY a"},
+        {"SELECT jsonExtractScalar(payload, '$.b', 'STRING') AS b, COUNT(*) FROM nested GROUP BY 1 ORDER BY 1"},
+        // Needs the JSON index, which only the physical column `doc` has
+        {"SELECT map2['k2'] FROM nested WHERE JSON_MATCH(payload, '\"$.a\" > 14') ORDER BY map2['k2']"},
+        {"SELECT COUNT(*) FROM nested WHERE JSON_MATCH(payload, '\"$.b\" = ''s2''') AND map2['k1'] = 102"}
+    };
+  }
+
+  @Test(dataProvider = "nestedQueries")
+  public void testNestedColumns(String sql) {
+    for (String options : List.of("", "SET usePhysicalOptimizer=true; ")) {
+      QueryDispatcher.QueryResult result = queryRunner(options + sql, false);
+      QueryDispatcher.QueryResult expected =
+          queryRunner(options + sql.replace("FROM nested", "FROM literalNested"), false);
+      assertNull(result.getProcessingException(), options + sql);
+      assertNull(expected.getProcessingException(), options + sql);
+      assertEquals(result.getResultTable().getDataSchema(), expected.getResultTable().getDataSchema(), options + sql);
+      assertFalse(expected.getResultTable().getRows().isEmpty(), options + sql);
+      assertEquals(toLists(result.getResultTable().getRows()), toLists(expected.getResultTable().getRows()),
+          options + sql);
+    }
   }
 
   private void assertQuery(String sql, String physicalSql, List<String> expectedColumns)
