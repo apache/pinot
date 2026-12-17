@@ -84,9 +84,9 @@ public class StreamingDistinctCombineOperatorTest {
   // The MSE leaf stage pushes no LIMIT down, so the leaf query runs with Integer.MAX_VALUE. That is what makes
   // DistinctTable.hasLimit() false and sends every executor down the unbounded add path, so model it here.
   private static final String NO_LIMIT = " LIMIT " + Integer.MAX_VALUE;
-  // A filter (any filter) keeps DistinctPlanNode off the DictionaryBasedDistinctOperator fast path, which reads the
-  // whole dictionary instead of scanning.
-  private static final String MATCH_ALL = " WHERE intColumn >= 0";
+  // Matches every document, but on a raw column, so the planner cannot tell. That keeps DistinctPlanNode off the
+  // DictionaryBasedDistinctOperator fast path, which reads the whole dictionary instead of scanning.
+  private static final String MATCH_ALL = " WHERE rawStringColumn <> 'none'";
 
   private static final TableConfig TABLE_CONFIG =
       new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME)
@@ -496,8 +496,7 @@ public class StreamingDistinctCombineOperatorTest {
         segments.add(ImmutableSegmentLoader.load(new File(nullDir, segmentName), ReadMode.mmap));
       }
 
-      QueryContext queryContext =
-          newQueryContext("SELECT DISTINCT nullableColumn FROM testTable" + MATCH_ALL + NO_LIMIT);
+      QueryContext queryContext = newQueryContext("SELECT DISTINCT nullableColumn FROM testTable" + NO_LIMIT);
       queryContext.setNullHandlingEnabled(true);
       List<Operator> operators = new ArrayList<>(segments.size());
       for (IndexSegment segment : segments) {
