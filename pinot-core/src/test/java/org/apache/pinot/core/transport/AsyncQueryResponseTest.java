@@ -39,6 +39,7 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 
 
@@ -80,6 +81,28 @@ public class AsyncQueryResponseTest {
     assertEquals(response.getStatus(), QueryResponse.Status.FAILED);
     assertNotNull(response.getException());
     assertEquals(response.getFailedServer(), SERVER_1);
+  }
+
+  @Test(timeOut = 5_000L)
+  public void testCancelQueryAfterSkipServerResponseImmediatelyFails()
+      throws Exception {
+    AsyncQueryResponse response = newResponse(Set.of(SERVER_1, SERVER_2), 10_000L, true);
+
+    response.skipServerResponse(SERVER_1);
+    assertEquals(response.getStatus(), QueryResponse.Status.IN_PROGRESS);
+
+    QueryCancelledException cancellationException =
+        new QueryCancelledException("Query cancelled as broker is out of direct memory");
+    response.cancelQuery(SERVER_1, cancellationException);
+
+    assertEquals(response.getStatus(), QueryResponse.Status.FAILED);
+    assertSame(response.getException(), cancellationException);
+    assertEquals(response.getFailedServer(), SERVER_1);
+    // Must return immediately without waiting for the 10s timeout on SERVER_2.
+    Map<ServerRoutingInstance, ServerResponse> responses = response.getFinalResponses();
+    assertEquals(responses.size(), 2);
+    assertEquals(response.getStatus(), QueryResponse.Status.FAILED);
+    assertSame(response.getException(), cancellationException);
   }
 
   @Test

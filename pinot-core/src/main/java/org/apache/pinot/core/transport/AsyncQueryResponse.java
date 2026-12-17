@@ -306,21 +306,20 @@ public class AsyncQueryResponse implements QueryResponse {
     return false;
   }
 
-  /// Cancels the query because the broker is shedding it (eg. direct-memory OOM), not because a server is unavailable
+  /// Cancels the query because the broker is shedding it (eg. direct-memory OOM), not because a server is unavailable.
+  /// Independent of [ServerResponse#isCompleted()] so a query that already skipped `serverRoutingInstance` (e.g. under
+  /// `skipUnavailableServers`) still fails immediately instead of waiting until timeout for other servers whose
+  /// channels were closed.
   void cancelQuery(ServerRoutingInstance serverRoutingInstance, Exception exception) {
-    if (!shouldActOnServerDown(serverRoutingInstance)) {
+    ServerResponse serverResponse = _responseMap.get(serverRoutingInstance);
+    if (serverResponse == null || serverResponse.getDataTable() != null) {
       return;
     }
     markQueryFailed(serverRoutingInstance, exception);
   }
 
   /// Returns `true` if a server-down event should be acted on: the server was queried by this response and has not
-  /// responded yet
-  private boolean shouldActOnServerDown(ServerRoutingInstance serverRoutingInstance) {
-    return shouldActOnServerDown(serverRoutingInstance, null);
-  }
-
-  /// As above, and when `channel` is given the request must have been written to that channel. A request whose
+  /// responded yet. When `channel` is given, the request must have been written to that channel. A request whose
   /// channel is not known yet has not been written: it is waiting for the channel lock or a connect, possibly to the
   /// channel replacing the one that went down. It is left alone, whoever closed the channel, because its own send
   /// settles it: it is either written to a live channel, from when on that channel's events apply, or its write or
@@ -335,9 +334,7 @@ public class AsyncQueryResponse implements QueryResponse {
 
   /// Whether the request to the server was written to `channel` and is still waiting for its response.
   boolean isAwaitingResponseOn(ServerRoutingInstance serverRoutingInstance, Channel channel) {
-    ServerResponse serverResponse = _responseMap.get(serverRoutingInstance);
-    return serverResponse != null && !serverResponse.isCompleted()
-        && shouldActOnServerDown(serverRoutingInstance, channel);
+    return shouldActOnServerDown(serverRoutingInstance, channel);
   }
 
   /// Releases the latch slot for a server that was skipped at request-submission time (the send failed and the
