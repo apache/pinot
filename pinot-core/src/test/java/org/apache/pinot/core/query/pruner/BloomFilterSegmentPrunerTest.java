@@ -91,6 +91,7 @@ import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 
@@ -242,6 +243,56 @@ public class BloomFilterSegmentPrunerTest {
     try {
       segment = buildLiteralFormsSegment(indexDir, noDictionary, createOnLoad, true);
       assertNotPruned(segment, "decimalCol = '1.50'", "decimalCol = 100", "decimalCol = '100'");
+      if (createOnLoad) {
+        // The filter built on load also holds the stripped form of each value, so another scale of the same number
+        // matches as well. A filter built at ingestion with allowTrailingZeros has only the stored form.
+        assertNotPruned(segment, "decimalCol = 1.5", "decimalCol = '1.5'", "decimalCol = 1.500", "decimalCol = 100.0",
+            "decimalCol = '100.0'", "decimalCol = 1e2", "decimalCol = '1E+2'");
+      }
+    } finally {
+      if (segment != null) {
+        segment.destroy();
+      }
+      FileUtils.deleteDirectory(indexDir);
+    }
+  }
+
+  /// A raw multi-value BIG_DECIMAL column gets its bloom filter on load too, with every element and both scales of it.
+  @Test
+  public void testBloomFilterOnLoadForRawMultiValueBigDecimal()
+      throws Exception {
+    File indexDir = Files.createTempDirectory("multiValueDecimalBloomSegment").toFile();
+    ImmutableSegment segment = null;
+    try {
+      Schema schema = new Schema.SchemaBuilder().addMultiValueDimension("decimalMvCol", DataType.BIG_DECIMAL).build();
+      schema.getFieldSpecFor("decimalMvCol").setAllowTrailingZeros(true);
+      TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName("testTable")
+          .setNoDictionaryColumns(List.of("decimalMvCol")).build();
+      TableConfig bloomTableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName("testTable")
+          .setNoDictionaryColumns(List.of("decimalMvCol")).build();
+      bloomTableConfig.getIndexingConfig()
+          .setBloomFilterConfigs(Map.of("decimalMvCol", new BloomFilterConfig(1e-9, 0, false)));
+
+      GenericRow row = new GenericRow();
+      row.putValue("decimalMvCol", new Object[]{new BigDecimal("100"), new BigDecimal("1.50")});
+      GenericRow row2 = new GenericRow();
+      row2.putValue("decimalMvCol", new Object[]{new BigDecimal("2")});
+      SegmentGeneratorConfig generatorConfig = new SegmentGeneratorConfig(tableConfig, schema);
+      generatorConfig.setSegmentName("multiValueDecimalSegment");
+      generatorConfig.setOutDir(indexDir.getAbsolutePath());
+      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
+      driver.init(generatorConfig, new GenericRowRecordReader(List.of(row, row2)));
+      driver.build();
+      segment = ImmutableSegmentLoader.load(new File(indexDir, "multiValueDecimalSegment"),
+          new IndexLoadingConfig(bloomTableConfig, schema));
+
+      DataSource dataSource = segment.getDataSource("decimalMvCol");
+      assertNull(dataSource.getDictionary(), "the column stays raw");
+      assertNotNull(dataSource.getBloomFilter());
+      // The second element of the first row, in each of its spellings, and the first element
+      assertNotPruned(segment, "decimalMvCol = '1.50'", "decimalMvCol = 1.5", "decimalMvCol = 100",
+          "decimalMvCol = 100.0", "decimalMvCol = 2");
+      assertTrue(runPruner(segment, "SELECT COUNT(*) FROM testTable WHERE decimalMvCol = 7"));
     } finally {
       if (segment != null) {
         segment.destroy();

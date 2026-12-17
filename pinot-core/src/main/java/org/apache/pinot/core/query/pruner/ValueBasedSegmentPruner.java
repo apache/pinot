@@ -46,6 +46,7 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.exception.BadQueryRequestException;
 import org.apache.pinot.spi.exception.QueryCancelledException;
 import org.apache.pinot.spi.exception.QueryException;
+import org.apache.pinot.spi.utils.BigDecimalUtils;
 import org.apache.pinot.spi.utils.CommonConstants.Server;
 
 
@@ -385,7 +386,7 @@ abstract public class ValueBasedSegmentPruner implements SegmentPruner {
         if (_comparableValue instanceof BigDecimal) {
           // Ingestion strips trailing zeros by default, so the bloom filter holds e.g. 1E+2 for a stored 100. Also
           // check that form, so that 100, 100.0 and 1e2 all match it.
-          String normalizedValue = normalizeBigDecimal((BigDecimal) _comparableValue);
+          String normalizedValue = BigDecimalUtils.toStrippedString((BigDecimal) _comparableValue);
           if (normalizedValue != null && !normalizedValue.equals(value)) {
             GuavaBloomFilterReaderUtils.Hash128AsLongs normalizedHash =
                 GuavaBloomFilterReaderUtils.hashAsLongs(normalizedValue);
@@ -395,17 +396,6 @@ abstract public class ValueBasedSegmentPruner implements SegmentPruner {
           }
         }
         _hashed = true;
-      }
-
-      /// Returns null when the value cannot be normalized (stripping the trailing zeros of e.g. 100e2147483647
-      /// overflows the scale), in which case only the original form is checked.
-      @Nullable
-      private static String normalizeBigDecimal(BigDecimal value) {
-        try {
-          return value.stripTrailingZeros().toString();
-        } catch (ArithmeticException e) {
-          return null;
-        }
       }
     }
   }
