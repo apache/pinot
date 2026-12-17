@@ -189,9 +189,8 @@ public class ForwardIndexConfig extends IndexConfig {
   /// because the config is immutable, including its [#getConfigs()] map.
   ///
   /// Reuse is best effort: concurrent callers can get different instances for the same defaults, so a different
-  /// instance does not mean a default changed. The reverse holds: a call that starts after a static default the
-  /// builder captures has changed never returns an instance built before the change. So a cache keyed on the returned
-  /// instance never keeps a config from before a change, though it may rebuild when nothing changed.
+  /// instance does not mean a default changed. A cached instance is reused only when its captured values match the
+  /// current defaults.
   public static ForwardIndexConfig getDefault(EncodingType encodingType) {
     int ordinal = encodingType.ordinal();
     ForwardIndexConfig config = DEFAULTS[ordinal];
