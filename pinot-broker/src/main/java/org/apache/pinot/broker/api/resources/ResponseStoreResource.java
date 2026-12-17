@@ -214,7 +214,8 @@ public class ResponseStoreResource {
     CursorResponse response = _responseStore.readResponse(requestId);
     AccessControl accessControl = _accessControlFactory.create();
     HttpRequesterIdentity requester = PinotClientRequest.makeHttpIdentity(requestContext);
-    TableAuthorizationResult result = accessControl.authorize(requester, response.getTablesQueried());
+    Set<String> tables = response.getTablesQueried();
+    TableAuthorizationResult result = accessControl.authorize(requester, tables);
     if (!result.hasAccess()) {
       throw new WebApplicationException(
           Response.status(Response.Status.FORBIDDEN).entity(result.getFailureMessage()).build());
@@ -224,10 +225,17 @@ public class ResponseStoreResource {
       throw new WebApplicationException("Cursor permission scope is unavailable. Run the query again.",
           Response.Status.FORBIDDEN);
     }
+    boolean rowFiltersEnabled = _brokerConf.getProperty(
+        CommonConstants.Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH,
+        CommonConstants.Broker.DEFAULT_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH);
+    // Stored results cannot be rewritten with the current requester's row filters.
+    for (String table : tables) {
+      if (!accessControl.hasAccess(headers, TargetType.TABLE, table, Actions.Table.QUERY)
+          || (rowFiltersEnabled && AccessControl.hasRowFilters(accessControl, requester, table))) {
+        throw new WebApplicationException("Permission denied.", Response.Status.FORBIDDEN);
+      }
+    }
     if (!lookupTables.isEmpty()) {
-      boolean rowFiltersEnabled = _brokerConf.getProperty(
-          CommonConstants.Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH,
-          CommonConstants.Broker.DEFAULT_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH);
       if (!accessControl.authorizeLookupTables(requester, lookupTables).hasAccess()
           || lookupTables.stream().anyMatch(table ->
               !accessControl.hasAccess(headers, TargetType.TABLE, table, Actions.Table.QUERY)
