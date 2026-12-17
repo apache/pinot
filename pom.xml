@@ -227,7 +227,7 @@
     <hadoop-shaded-guava.version>1.5.0</hadoop-shaded-guava.version>
     <jsonpath.version>2.10.0</jsonpath.version>
     <jsonsmart.version>2.6.1</jsonsmart.version>
-    <json-java.version>20260814</json-java.version>
+    <json-java.version>20261213</json-java.version>
     <quartz.version>2.5.2</quartz.version>
     <calcite.version>1.42.0</calcite.version>
     <joou.version>0.9.6</joou.version>
