@@ -33,6 +33,7 @@ import org.testng.annotations.Test;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 
@@ -70,6 +71,55 @@ public class ColumnNameResolverTest {
     assertEquals(resolver.getColumnNameMode(), ColumnNameMode.NAME);
     assertEquals(resolver.resolve("a"), "a");
     assertNull(resolver.resolve("x"));
+    // Kept so query engines can reject queries on it
+    assertEquals(resolver.getUnrecognizedColumnNameMode(), "SOME_FUTURE_MODE");
+    assertSame(resolver.getSchema(), schema);
+    assertNull(ColumnNameResolver.create(schema(ColumnNameMode.ALIASES_OVERRIDE, column("a", "x")), true)
+        .getUnrecognizedColumnNameMode());
+  }
+
+  /// A schema change breaks queries when a name that resolved before no longer resolves, or resolves to another column
+  @Test
+  public void testChangedQueryNames() {
+    Schema name = schema(ColumnNameMode.NAME, column("a", "x"), column("b"));
+    Schema nameAndAliases = schema(ColumnNameMode.NAME_AND_ALIASES, column("a", "x"), column("b"));
+    Schema override = schema(ColumnNameMode.ALIASES_OVERRIDE, column("a", "x"), column("b"));
+    // Adding names is compatible: aliases in NAME mode are not query names, and NAME_AND_ALIASES keeps every name
+    assertChangedQueryNames(name, nameAndAliases, List.of());
+    assertChangedQueryNames(name, schema(ColumnNameMode.NAME_AND_ALIASES, column("a", "x", "y"), column("b", "z")),
+        List.of());
+    assertChangedQueryNames(override, schema(ColumnNameMode.ALIASES_OVERRIDE, column("a", "x", "y"), column("b")),
+        List.of());
+    // Physical names come back
+    assertChangedQueryNames(override, nameAndAliases, List.of());
+    // A name aliases replace stops resolving
+    assertChangedQueryNames(name, override, List.of("a"));
+    assertChangedQueryNames(nameAndAliases, override, List.of("a"));
+    assertChangedQueryNames(override, schema(ColumnNameMode.ALIASES_OVERRIDE, column("a", "x"), column("b", "y")),
+        List.of("b"));
+    // Aliases removed, renamed or moved to another column
+    assertChangedQueryNames(override, name, List.of("x"));
+    assertChangedQueryNames(override, schema(ColumnNameMode.ALIASES_OVERRIDE, column("a", "y"), column("b")),
+        List.of("x"));
+    assertChangedQueryNames(override, schema(ColumnNameMode.ALIASES_OVERRIDE, column("a"), column("b", "x")),
+        List.of("b", "x"));
+    // Swapping two names
+    Schema swapped = schema(ColumnNameMode.ALIASES_OVERRIDE, column("a", "b"), column("b", "a"));
+    assertChangedQueryNames(name, swapped, List.of("a", "b"));
+    assertChangedQueryNames(swapped, name, List.of("a", "b"));
+    // A dropped column is reported on its own
+    assertChangedQueryNames(override, schema(ColumnNameMode.ALIASES_OVERRIDE, column("b")), List.of());
+    // Case follows the cluster setting
+    Schema upperCase = schema(ColumnNameMode.ALIASES_OVERRIDE, column("a", "X"), column("b"));
+    assertTrue(ColumnNameResolver.getChangedQueryNames(override, upperCase, true).isEmpty());
+    assertEquals(ColumnNameResolver.getChangedQueryNames(override, upperCase, false), List.of("x"));
+  }
+
+  private static void assertChangedQueryNames(Schema oldSchema, Schema newSchema, List<String> expected) {
+    for (boolean ignoreCase : new boolean[]{false, true}) {
+      assertEquals(ColumnNameResolver.getChangedQueryNames(oldSchema, newSchema, ignoreCase), expected,
+          oldSchema.getColumnNameMode() + " -> " + newSchema.getColumnNameMode() + " (ignoreCase: " + ignoreCase + ")");
+    }
   }
 
   @Test

@@ -659,6 +659,16 @@ public class SchemaUtilsTest {
     Assert.assertTrue(e.getMessage().contains("Unrecognized columnNameMode: 'ALIAS_ONLY'"), e.getMessage());
     // Loading a stored schema, possibly written by a newer version, still works
     SchemaUtils.validate(schema);
+    // After a rollback, the stored schema can still be updated, for example with a new column, as long as its mode is
+    // kept; a different unknown mode is still rejected
+    Schema updated = Schema.fromString("{\"schemaName\":\"t\",\"columnNameMode\":\"ALIAS_ONLY\","
+        + "\"dimensionFieldSpecs\":[{\"name\":\"a\",\"dataType\":\"INT\"},{\"name\":\"b\",\"dataType\":\"INT\"}]}");
+    SchemaUtils.validate(updated, List.of(), false, schema);
+    Schema otherMode = Schema.fromString("{\"schemaName\":\"t\",\"columnNameMode\":\"OTHER_MODE\","
+        + "\"dimensionFieldSpecs\":[{\"name\":\"a\",\"dataType\":\"INT\"}]}");
+    e = Assert.expectThrows(IllegalStateException.class, () -> SchemaUtils.validate(otherMode, List.of(), false,
+        schema));
+    Assert.assertTrue(e.getMessage().contains("Unrecognized columnNameMode: 'OTHER_MODE'"), e.getMessage());
 
     SchemaUtils.validate(Schema.fromString("{\"schemaName\":\"t\",\"columnNameMode\":\"aliases_override\","
         + "\"dimensionFieldSpecs\":[{\"name\":\"a\",\"dataType\":\"INT\",\"aliases\":[\"x\"]}]}"), List.of(), false,

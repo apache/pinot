@@ -53,7 +53,10 @@ import org.apache.pinot.spi.exception.BadQueryRequestException;
 /// Instances are immutable and thread-safe. The table cache builds a new one on every schema change, so a rename made
 /// through the aliases takes effect without reloading segments.
 public final class ColumnNameResolver {
+  private final Schema _schema;
   private final ColumnNameMode _columnNameMode;
+  @Nullable
+  private final String _unrecognizedColumnNameMode;
   private final boolean _ignoreCase;
   // Column name map as brokers have always used it: actual column name keyed by column name, lower-cased when ignoring
   // case. Kept for the existing callers and for resolution in NAME mode.
@@ -69,7 +72,9 @@ public final class ColumnNameResolver {
   private final Map<String, String> _displayNameMap;
 
   private ColumnNameResolver(Schema schema, boolean ignoreCase) {
+    _schema = schema;
     _columnNameMode = schema.getColumnNameMode();
+    _unrecognizedColumnNameMode = schema.getUnrecognizedColumnNameMode();
     _ignoreCase = ignoreCase;
     _columnNameMap = buildColumnNameMap(schema, ignoreCase);
 
@@ -165,8 +170,49 @@ public final class ColumnNameResolver {
     }
   }
 
+  /// Returns the schema this resolver was created from, so that a caller can use both from one table cache read.
+  public Schema getSchema() {
+    return _schema;
+  }
+
   public ColumnNameMode getColumnNameMode() {
     return _columnNameMode;
+  }
+
+  /// Returns the schema's `columnNameMode` when this version does not recognize it, such as one written by a newer
+  /// version, or `null`. Such a schema resolves as in [ColumnNameMode#NAME], which can be the wrong column, so query
+  /// engines reject queries on it.
+  @Nullable
+  public String getUnrecognizedColumnNameMode() {
+    return _unrecognizedColumnNameMode;
+  }
+
+  /// Returns the query names that resolve to a column with the old schema but no longer resolve to that same column
+  /// with the new one, sorted: queries using them would fail or read another column. Names of columns the new schema
+  /// no longer has are left out, as dropping a column is reported on its own.
+  public static List<String> getChangedQueryNames(Schema oldSchema, Schema newSchema, boolean ignoreCase) {
+    ColumnNameResolver oldResolver = create(oldSchema, ignoreCase);
+    ColumnNameResolver newResolver = create(newSchema, ignoreCase);
+    Map<String, String> oldQueryNameMap =
+        oldResolver._columnNameMode.usesAliases() ? oldResolver._queryNameMap : oldResolver._columnNameMap;
+    Set<String> changedQueryNames = new TreeSet<>();
+    for (Map.Entry<String, String> entry : oldQueryNameMap.entrySet()) {
+      String queryName = entry.getKey();
+      String oldColumnName = entry.getValue();
+      if (!newSchema.hasColumn(oldColumnName)) {
+        continue;
+      }
+      String newColumnName;
+      try {
+        newColumnName = newResolver.resolve(queryName);
+      } catch (BadQueryRequestException e) {
+        newColumnName = null;
+      }
+      if (!oldColumnName.equals(newColumnName)) {
+        changedQueryNames.add(queryName);
+      }
+    }
+    return List.copyOf(changedQueryNames);
   }
 
   public boolean isIgnoreCase() {

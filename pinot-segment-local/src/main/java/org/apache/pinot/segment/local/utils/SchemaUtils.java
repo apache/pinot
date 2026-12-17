@@ -84,7 +84,7 @@ public class SchemaUtils {
     // loading. New / updated schemas submitted via the controller REST API are blocked.
     // See https://github.com/apache/pinot/issues/2756 for the TimeFieldSpec deprecation plan.
     rejectDeprecatedTimeFieldSpec(schema);
-    rejectUnrecognizedColumnNameMode(schema);
+    rejectUnrecognizedColumnNameMode(schema, existingSchema);
     validateIngestionTransformVolatility(schema, existingSchema);
     for (TableConfig tableConfig : tableConfigs) {
       validateCompatibilityWithTableConfig(schema, tableConfig);
@@ -120,18 +120,21 @@ public class SchemaUtils {
     }
   }
 
-  @SuppressWarnings("deprecation")
   /// Rejects a `columnNameMode` this version does not recognize, such as a typo, which would otherwise silently act as
   /// the default mode. Like the TimeFieldSpec reject, this belongs only on paths that accept new or updated schemas
-  /// (not on server-side table loading), so a schema written by a newer version still loads everywhere.
-  public static void rejectUnrecognizedColumnNameMode(Schema schema) {
+  /// (not on server-side table loading), so a schema written by a newer version still loads everywhere. The mode of
+  /// the stored schema is accepted unchanged, so that after a rollback such a schema can still be updated, for example
+  /// to add a column. Queries on it are rejected until the version that wrote it is back.
+  public static void rejectUnrecognizedColumnNameMode(Schema schema, @Nullable Schema existingSchema) {
     String columnNameMode = schema.getUnrecognizedColumnNameMode();
-    if (columnNameMode != null) {
+    if (columnNameMode != null && (existingSchema == null
+        || !columnNameMode.equals(existingSchema.getUnrecognizedColumnNameMode()))) {
       throw new IllegalStateException("Unrecognized columnNameMode: '" + columnNameMode + "', supported values: "
           + Arrays.toString(ColumnNameMode.values()));
     }
   }
 
+  @SuppressWarnings("deprecation")
   private static void rejectDeprecatedTimeFieldSpec(Schema schema) {
     if (schema.getTimeFieldSpec() != null) {
       throw new IllegalStateException(

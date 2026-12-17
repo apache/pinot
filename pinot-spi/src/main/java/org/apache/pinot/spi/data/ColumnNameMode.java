@@ -36,6 +36,16 @@ import javax.annotation.Nullable;
 /// With [#ALIASES_OVERRIDE], a column is renamed by giving it an alias, without rewriting segments or config: the
 /// alias replaces `name` in queries and results, while columns without aliases keep their `name`. Virtual columns such
 /// as `$docId` have no aliases and stay queryable by `name` in every mode.
+///
+/// Only query names are resolved. Everything configured outside the query keeps naming columns by `name`: table, index
+/// and partition config, expression overrides, row-level security filters, and the `skipIndexes` query option in the
+/// multi-stage engine.
+///
+/// Upgrades: set a mode other than [#NAME] only once every controller and broker runs a version that knows it. A
+/// controller or broker of an older version ignores the mode, so it resolves names as [#NAME]; when aliases swap the
+/// names of two columns, queries then read the other column without an error, and a schema updated through an older
+/// controller loses the mode. For the same reason, switch tables back to [#NAME] before rolling back to such a
+/// version.
 public enum ColumnNameMode {
   /// Aliases are ignored at query time. This is the default and the behavior before the mode existed.
   NAME,
