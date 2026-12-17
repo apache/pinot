@@ -873,9 +873,12 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
   }
 
   /// Records the server's `endOfPartitionGroup` stop reason at the committed end offset, in the same ZK write as the
-  /// status change. Other stop reasons leave the segment unmarked, so the stream plugin decides as before.
+  /// status change. Requires an explicit wire `reasonCode=120` (introduced after #15563) rather than trusting the
+  /// legacy `reason=endOfPartitionGroup` string alone: pre-1.4.0 servers could send `reason=endOfPartitionGroup` on a
+  /// non-empty final batch while committing the previous offset, so leaving legacy reason-only commits unmarked lets
+  /// the stream plugin probe and avoid skipping unread records during a controller-first rolling upgrade.
   private static void recordEndOfPartitionGroup(SegmentZKMetadata metadata, CommittingSegmentDescriptor descriptor) {
-    if (SegmentCompletionProtocol.REASON_END_OF_PARTITION_GROUP.equals(descriptor.getStopReason())) {
+    if (descriptor.getExplicitStopReasonCode() == SegmentCompletionProtocol.ReasonCode.END_OF_PARTITION_GROUP) {
       metadata.markEndOffsetAsEndOfPartitionGroup();
     }
   }

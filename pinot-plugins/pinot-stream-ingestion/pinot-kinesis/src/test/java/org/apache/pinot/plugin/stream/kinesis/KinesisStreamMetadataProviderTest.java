@@ -182,7 +182,6 @@ public class KinesisStreamMetadataProviderTest {
       throws Exception {
     List<PartitionGroupConsumptionStatus> currentPartitionGroupMeta = new ArrayList<>();
 
-    // Checkpoint below ending SN so the probe path runs (not the sequence short-circuit).
     KinesisPartitionGroupOffset kinesisPartitionGroupOffset = new KinesisPartitionGroupOffset("0", "1");
 
     currentPartitionGroupMeta.add(
@@ -252,7 +251,7 @@ public class KinesisStreamMetadataProviderTest {
 
     Shard shard0 = Shard.builder().shardId(SHARD_ID_0).parentShardId(SHARD_ID_1)
         .sequenceNumberRange(SequenceNumberRange.builder().startingSequenceNumber("1").build()).build();
-    // Parent closed with ending SN above checkpoint so EOP probe path runs.
+    // Parent shard is closed.
     Shard shard1 = Shard.builder().shardId(SHARD_ID_1).sequenceNumberRange(
         SequenceNumberRange.builder().startingSequenceNumber("1").endingSequenceNumber("100").build()).build();
 
@@ -272,16 +271,32 @@ public class KinesisStreamMetadataProviderTest {
   }
 
   @Test
-  public void testClosedShardSequenceNumberShortCircuit()
+  public void testCheckpointEqualToEndingSequenceNumberIsProbedNotShortCircuited()
       throws Exception {
     String endingSequence = "999999999999999999999999999999999999999";
     KinesisPartitionGroupOffset endOffset = new KinesisPartitionGroupOffset(SHARD_ID_0, endingSequence);
     PartitionGroupConsumptionStatus status = new PartitionGroupConsumptionStatus(0, 1, endOffset, endOffset, "DONE");
     when(_kinesisConnectionHandler.getShards()).thenReturn(
         List.of(closedShard(SHARD_ID_0, endingSequence), childShard()));
+    when(_streamConsumerFactory.createPartitionGroupConsumer(anyString(), any())).thenReturn(_partitionGroupConsumer);
 
+    BytesStreamMessage remaining = new BytesStreamMessage(new byte[]{1},
+        new StreamMessageMetadata.Builder().setOffset(endOffset, endOffset).setRecordIngestionTimeMs(1L).build());
+    when(_partitionGroupConsumer.fetchMessages(any(), anyInt()))
+        .thenReturn(new KinesisMessageBatch(List.of(remaining), endOffset, true, 1))
+        .thenReturn(new KinesisMessageBatch(List.of(), endOffset, true, 0));
+
+    // Equality with endingSequenceNumber does not bypass probing: unread records still keep the parent active
+    assertEquals(startOffsets(_kinesisStreamMetadataProvider, getStreamConfig(), List.of(status), TIMEOUT),
+        Map.of(0, endOffset.toString()));
+    // Once a probe confirms iterator exhaustion, the parent retires and the child is admitted
     assertEquals(partitionIds(_kinesisStreamMetadataProvider, getStreamConfig(), List.of(status), TIMEOUT), List.of(1));
-    verify(_streamConsumerFactory, never()).createPartitionGroupConsumer(anyString(), any());
+    verify(_partitionGroupConsumer, times(2)).fetchMessages(any(), anyInt());
+
+    // A confirmed endOfPartitionGroup marker still retires the parent without probing
+    status.setEndOfPartitionGroup(true);
+    assertEquals(partitionIds(_kinesisStreamMetadataProvider, getStreamConfig(), List.of(status), TIMEOUT), List.of(1));
+    verify(_partitionGroupConsumer, times(2)).fetchMessages(any(), anyInt());
   }
 
   @Test
@@ -413,19 +428,52 @@ public class KinesisStreamMetadataProviderTest {
   }
 
   @Test
-  public void testCheckpointPastEndingSequenceNumberIsInconsistent()
+  public void testCheckpointGreaterThanEndingSequenceNumberIsProbedNotRejected()
       throws Exception {
+    // Emulators such as LocalStack set endingSequenceNumber to Long.MAX_VALUE while actual 56-digit Kinesis sequence
+    // numbers are numerically larger. A numeric checkpoint greater than endingSequenceNumber must neither be rejected
+    // as inconsistent nor silently short-circuit past unread records; it falls through to probing / marker checks.
+    String localStackEndingSequence = String.valueOf(Long.MAX_VALUE);
     KinesisPartitionGroupOffset start = new KinesisPartitionGroupOffset(SHARD_ID_0, "1");
-    KinesisPartitionGroupOffset pastEnd = new KinesisPartitionGroupOffset(SHARD_ID_0, "999");
-    PartitionGroupConsumptionStatus status = new PartitionGroupConsumptionStatus(0, 1, start, pastEnd, "DONE");
-    when(_kinesisConnectionHandler.getShards()).thenReturn(List.of(closedShard(SHARD_ID_0, "100"), childShard()));
+    KinesisPartitionGroupOffset localStackCheckpoint = new KinesisPartitionGroupOffset(SHARD_ID_0,
+        "49681185925329539723035933443066206920296297437430022146");
+    PartitionGroupConsumptionStatus status =
+        new PartitionGroupConsumptionStatus(0, 1, start, localStackCheckpoint, "DONE");
+    when(_kinesisConnectionHandler.getShards()).thenReturn(
+        List.of(closedShard(SHARD_ID_0, localStackEndingSequence), childShard()));
+    when(_streamConsumerFactory.createPartitionGroupConsumer(anyString(), any())).thenReturn(_partitionGroupConsumer);
 
-    // A checkpoint is the sequence number of the last consumed record, which can't be past the end of the shard's
-    // range. Unlike a checkpoint equal to the ending sequence number, it neither retires the parent nor restarts it.
-    assertEquals(startOffsets(_kinesisStreamMetadataProvider, getStreamConfig(), List.of(status), TIMEOUT), Map.of());
-    status.setEndOfPartitionGroup(true);
-    assertEquals(startOffsets(_kinesisStreamMetadataProvider, getStreamConfig(), List.of(status), TIMEOUT), Map.of());
-    verify(_streamConsumerFactory, never()).createPartitionGroupConsumer(anyString(), any());
+    BytesStreamMessage remaining = new BytesStreamMessage(new byte[]{1},
+        new StreamMessageMetadata.Builder().setOffset(localStackCheckpoint, localStackCheckpoint)
+            .setRecordIngestionTimeMs(1L).build());
+    when(_partitionGroupConsumer.fetchMessages(any(), anyInt()))
+        .thenReturn(new KinesisMessageBatch(List.of(remaining), localStackCheckpoint, true, 1))
+        .thenReturn(new KinesisMessageBatch(List.of(), localStackCheckpoint, true, 0));
+
+    // Unread records remain: parent resumes at the checkpoint and child waits
+    assertEquals(startOffsets(_kinesisStreamMetadataProvider, getStreamConfig(), List.of(status), TIMEOUT),
+        Map.of(0, localStackCheckpoint.toString()));
+    // Exhausted iterator on probe: parent retires and child is admitted
+    assertEquals(partitionIds(_kinesisStreamMetadataProvider, getStreamConfig(), List.of(status), TIMEOUT), List.of(1));
+    verify(_partitionGroupConsumer, times(2)).fetchMessages(any(), anyInt());
+
+    // Also verify a smaller synthetic greater-than pair ("999" > "100"): without a confirmed marker or exhausted
+    // probe it must not silently retire the parent and admit the child; with a confirmed marker it retires without
+    // probing.
+    KinesisPartitionGroupOffset greaterCheckpoint = new KinesisPartitionGroupOffset(SHARD_ID_0, "999");
+    PartitionGroupConsumptionStatus greaterStatus =
+        new PartitionGroupConsumptionStatus(0, 1, start, greaterCheckpoint, "DONE");
+    when(_kinesisConnectionHandler.getShards()).thenReturn(List.of(closedShard(SHARD_ID_0, "100"), childShard()));
+    when(_partitionGroupConsumer.fetchMessages(any(), anyInt()))
+        .thenReturn(new KinesisMessageBatch(List.of(), greaterCheckpoint, false, 0));
+    assertEquals(startOffsets(_kinesisStreamMetadataProvider, getStreamConfig(), List.of(greaterStatus), TIMEOUT),
+        Map.of(0, greaterCheckpoint.toString()));
+    verify(_partitionGroupConsumer, times(7)).fetchMessages(any(), anyInt());
+
+    greaterStatus.setEndOfPartitionGroup(true);
+    assertEquals(partitionIds(_kinesisStreamMetadataProvider, getStreamConfig(), List.of(greaterStatus), TIMEOUT),
+        List.of(1));
+    verify(_partitionGroupConsumer, times(7)).fetchMessages(any(), anyInt());
   }
 
   @Test
@@ -469,6 +517,7 @@ public class KinesisStreamMetadataProviderTest {
     KinesisPartitionGroupOffset first = new KinesisPartitionGroupOffset(SHARD_ID_0, "100");
     KinesisPartitionGroupOffset second = new KinesisPartitionGroupOffset(SHARD_ID_1, "1");
     PartitionGroupConsumptionStatus firstStatus = new PartitionGroupConsumptionStatus(0, 1, first, first, "DONE");
+    firstStatus.setEndOfPartitionGroup(true);
     PartitionGroupConsumptionStatus secondStatus = new PartitionGroupConsumptionStatus(1, 1, second, null, "CONSUMING");
     Shard merged = Shard.builder().shardId(SHARD_ID_2).parentShardId(SHARD_ID_0).adjacentParentShardId(SHARD_ID_1)
         .sequenceNumberRange(SequenceNumberRange.builder().startingSequenceNumber("1").build()).build();

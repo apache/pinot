@@ -20,7 +20,6 @@ package org.apache.pinot.plugin.stream.kinesis;
 
 import com.google.common.annotations.VisibleForTesting;
 import java.io.IOException;
-import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -163,10 +162,10 @@ public class KinesisStreamMetadataProvider implements StreamMetadataProvider {
       StreamPartitionMsgOffset newStartOffset;
       StreamPartitionMsgOffset currentEndOffset = currentPartitionGroupConsumptionStatus.getEndOffset();
       if (currentEndOffset != null) { // Segment DONE (committing/committed)
-        String endingSequenceNumber = shard.sequenceNumberRange().endingSequenceNumber();
-        if (endingSequenceNumber != null) { // Shard has ended, check if we're also done consuming it
-          ClosedShardState closedShardState = checkClosedShard(shardId, currentEndOffset,
-              currentPartitionGroupConsumptionStatus, endingSequenceNumber, probeDeadlineMs);
+        if (shard.sequenceNumberRange().endingSequenceNumber() != null) {
+          // Shard has ended, check if we're also done consuming it
+          ClosedShardState closedShardState =
+              checkClosedShard(shardId, currentEndOffset, currentPartitionGroupConsumptionStatus, probeDeadlineMs);
           if (closedShardState == ClosedShardState.CONSUMED) {
             shardsEnded.add(shardId);
             continue; // Shard ended and we're done consuming it. Skip
@@ -259,16 +258,20 @@ public class KinesisStreamMetadataProvider implements StreamMetadataProvider {
 
   /// Checks whether the closed shard was consumed to its end, i.e. whether it can be retired. In order:
   /// 1. A checkpoint is a sequence number of this shard (of the last consumed record, or the start offset if nothing
-  ///    was consumed), so one that is not a numeric Kinesis sequence number of this shard, or is past the shard's
-  ///    ending sequence number, is inconsistent with the shard, even if the server reported `endOfPartitionGroup`.
-  /// 2. The committing server reported `endOfPartitionGroup` at this checkpoint (recorded by the controller), or the
-  ///    checkpoint is the shard's ending sequence number: consumed.
+  ///    was consumed), so one that is not a numeric Kinesis sequence number of this shard is inconsistent with the
+  ///    shard, even if the server reported `endOfPartitionGroup`.
+  /// 2. The committing server reported `endOfPartitionGroup` at this checkpoint (recorded by the controller): consumed.
   /// 3. If `probeDeadlineMs`, shared by all closed shards of the metadata call, has passed: not probed.
   /// 4. Otherwise probe from the checkpoint, at most [#MAX_END_OF_SHARD_PROBES] fetches until `probeDeadlineMs`.
   ///    Records mean the shard is not consumed; an empty fetch with an exhausted iterator means it is. An empty fetch
   ///    with a live iterator may still have records ahead of it, so the shard is kept when probing is exhausted.
+  ///
+  /// The shard's `endingSequenceNumber` is intentionally not compared against the checkpoint: AWS Kinesis treats it as
+  /// an upper bound rather than an exact end-of-shard test (recommending `NextShardIterator == null`), and emulators
+  /// such as LocalStack set `endingSequenceNumber` to `Long.MAX_VALUE` while record sequence numbers are 56-digit
+  /// integers.
   private ClosedShardState checkClosedShard(String shardId, StreamPartitionMsgOffset checkpoint,
-      PartitionGroupConsumptionStatus consumptionStatus, String endingSequenceNumber, long probeDeadlineMs)
+      PartitionGroupConsumptionStatus consumptionStatus, long probeDeadlineMs)
       throws IOException, TimeoutException {
     if (!(checkpoint instanceof KinesisPartitionGroupOffset kinesisOffset)
         || !shardId.equals(kinesisOffset.getShardId())) {
@@ -278,20 +281,7 @@ public class KinesisStreamMetadataProvider implements StreamMetadataProvider {
     if (!isSequenceNumber(sequenceNumber)) {
       return inconsistentCheckpoint(consumptionStatus, shardId, checkpoint, "non-numeric sequence number");
     }
-    boolean atEndingSequenceNumber = false;
-    if (isSequenceNumber(endingSequenceNumber)) {
-      int comparison = new BigInteger(sequenceNumber).compareTo(new BigInteger(endingSequenceNumber));
-      if (comparison > 0) {
-        return inconsistentCheckpoint(consumptionStatus, shardId, checkpoint,
-            "past the ending sequence number " + endingSequenceNumber);
-      }
-      // The ending sequence number of a closed shard is an upper bound of its range, not necessarily the sequence
-      // number of its last record, but e.g. the LARGEST offset of a closed shard is exactly this. The iterator resumes
-      // AFTER the checkpoint, so nothing of this shard is left. This is an optimisation, not what retires a merged
-      // parent.
-      atEndingSequenceNumber = comparison == 0;
-    }
-    if (consumptionStatus.isEndOfPartitionGroup() || atEndingSequenceNumber) {
+    if (consumptionStatus.isEndOfPartitionGroup()) {
       return ClosedShardState.CONSUMED;
     }
     if (nowMs() >= probeDeadlineMs) {
