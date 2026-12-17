@@ -37,6 +37,7 @@ import org.apache.pinot.spi.utils.CommonConstants.Helix;
 import org.testng.annotations.Test;
 
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
@@ -130,6 +131,25 @@ public class StoredSegmentSourcePolicyTest {
     verify(accessor).getChildNames(keys.instanceConfigs());
     verify(accessor).getProperty(controllerKeys, true);
     verify(otherAccessor).getProperty(otherControllerKeys, true);
+
+    // A new controller can publish a segment before the cached origins expire.
+    InstanceConfig added = new InstanceConfig("Controller_second_9000");
+    added.addTag(Helix.CONTROLLER_INSTANCE);
+    new ExtraInstanceConfig(added).setControllerVipUrl("https://new-vip.example.test");
+    List<PropertyKey> updatedKeys = List.of(controllerKeys.get(0), keys.instanceConfig(added.getInstanceName()));
+    when(accessor.getChildNames(keys.instanceConfigs()))
+        .thenReturn(List.of(controller.getInstanceName(), added.getInstanceName()));
+    when(accessor.<InstanceConfig>getProperty(updatedKeys, true)).thenReturn(List.of(controller, added));
+    String newRoute = URIUtils.constructDownloadUrl("https://new-vip.example.test:443", "metrics", SEGMENT);
+    String unknownRoute = URIUtils.constructDownloadUrl("https://unknown.example.test", "metrics", SEGMENT);
+    assertEquals(firstPolicy.validate(newRoute, TABLE, SEGMENT), URI.create(newRoute));
+    assertEquals(secondPolicy.validate(newRoute, TABLE, SEGMENT), URI.create(newRoute));
+    verify(accessor).getProperty(updatedKeys, true);
+
+    // The first unknown origin triggers a refresh, repeated misses share its result across tables.
+    assertThrows(IllegalArgumentException.class, () -> secondPolicy.validate(unknownRoute, TABLE, SEGMENT));
+    assertThrows(IllegalArgumentException.class, () -> firstPolicy.validate(unknownRoute, TABLE, SEGMENT));
+    verify(accessor, times(3)).getChildNames(keys.instanceConfigs());
   }
 
   @Test
@@ -170,7 +190,9 @@ public class StoredSegmentSourcePolicyTest {
 
   @Test
   public void testConfiguredPrefixesAndNativeStorage() {
-    StoredSegmentSourcePolicy policy = policy(null, List.of("https://staging.example.test/uploads/"), () -> null);
+    StoredSegmentSourcePolicy policy = policy(null, List.of("https://staging.example.test/uploads/"), () -> {
+      throw new AssertionError("Only managed URLs should require controller discovery");
+    });
     String stagingSource = "https://staging.example.test/uploads/example.tar.gz?token=value";
     String nativeStorage = "s3://example-bucket/pinot/metrics/example.tar.gz";
     assertEquals(policy.validate(stagingSource, TABLE, SEGMENT), URI.create(stagingSource));

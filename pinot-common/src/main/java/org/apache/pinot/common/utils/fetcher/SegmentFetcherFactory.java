@@ -29,6 +29,7 @@ import java.util.function.Supplier;
 import javax.annotation.Nullable;
 import org.apache.pinot.common.auth.AuthConfig;
 import org.apache.pinot.common.auth.AuthProviderUtils;
+import org.apache.pinot.common.utils.URIUtils;
 import org.apache.pinot.spi.crypt.PinotCrypter;
 import org.apache.pinot.spi.crypt.PinotCrypterFactory;
 import org.apache.pinot.spi.env.PinotConfiguration;
@@ -129,7 +130,7 @@ public class SegmentFetcherFactory {
   /// HTTP(S) uploads require a built-in fetcher so the transport can enforce destination checks and disable redirects.
   public static void fetchSegmentToLocalForUpload(URI uri, File dest)
       throws Exception {
-    if (isHttpSource(uri)) {
+    if (URIUtils.isHttp(uri)) {
       getGuardedHttpFetcher(uri).fetchSegmentToLocalForUpload(uri, dest);
     } else {
       fetchSegmentToLocal(uri, dest);
@@ -140,7 +141,7 @@ public class SegmentFetcherFactory {
   public static void fetchAndDecryptStoredSegmentToLocal(URI uri, File dest, @Nullable String crypterName)
       throws Exception {
     File downloadTarget = crypterName == null ? dest : new File(dest.getPath() + ENCODED_SUFFIX);
-    if (isHttpSource(uri)) {
+    if (URIUtils.isHttp(uri)) {
       getGuardedHttpFetcher(uri).fetchStoredSegmentToLocal(uri, downloadTarget);
     } else {
       fetchSegmentToLocal(uri, downloadTarget);
@@ -154,17 +155,11 @@ public class SegmentFetcherFactory {
   public static File fetchAndStreamUntarStoredSegmentToLocal(URI uri, File dest, long maxStreamRateInByte,
       AtomicInteger attempts)
       throws Exception {
-    if (isHttpSource(uri)) {
+    if (URIUtils.isHttp(uri)) {
       return getGuardedHttpFetcher(uri)
           .fetchAndStreamUntarStoredSegmentToLocal(uri, dest, maxStreamRateInByte, attempts);
     }
     return fetchAndStreamUntarToLocal(uri, dest, maxStreamRateInByte, attempts);
-  }
-
-  private static boolean isHttpSource(URI uri) {
-    String scheme = uri.getScheme();
-    return CommonConstants.HTTP_PROTOCOL.equalsIgnoreCase(scheme)
-        || CommonConstants.HTTPS_PROTOCOL.equalsIgnoreCase(scheme);
   }
 
   private static HttpSegmentFetcher getGuardedHttpFetcher(URI uri) {

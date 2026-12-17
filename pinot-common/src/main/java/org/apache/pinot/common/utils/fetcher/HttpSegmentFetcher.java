@@ -24,7 +24,8 @@ import java.io.File;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.URI;
-import java.util.LinkedList;
+import java.net.URISyntaxException;
+import java.net.UnknownHostException;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -50,6 +51,15 @@ public class HttpSegmentFetcher extends BaseSegmentFetcher {
   public static final String SOCKET_TIMEOUT_CONFIG_KEY = "http.request.socketTimeoutMs";
   private int _connectionRequestTimeoutMs;
   private int _socketTimeoutMs;
+
+  /// Upload and stored downloads validate resolved addresses, disable redirects and only log the source host.
+  private enum FetchMode {
+    NORMAL, UPLOAD, STORED;
+
+    boolean isGuarded() {
+      return this != NORMAL;
+    }
+  }
 
   @VisibleForTesting
   void setHttpClient(FileUploadDownloadClient httpClient) {
@@ -80,47 +90,33 @@ public class HttpSegmentFetcher extends BaseSegmentFetcher {
   @Override
   public void fetchSegmentToLocal(URI downloadURI, File dest)
       throws Exception {
-    fetchSegmentToLocal(downloadURI, dest, false, false);
+    fetchSegmentToLocal(downloadURI, dest, FetchMode.NORMAL);
   }
 
   void fetchSegmentToLocalForUpload(URI downloadURI, File dest)
       throws Exception {
-    fetchSegmentToLocal(downloadURI, dest, true, false);
+    fetchSegmentToLocal(downloadURI, dest, FetchMode.UPLOAD);
   }
 
   void fetchStoredSegmentToLocal(URI downloadURI, File dest)
       throws Exception {
-    fetchSegmentToLocal(downloadURI, dest, true, true);
+    fetchSegmentToLocal(downloadURI, dest, FetchMode.STORED);
   }
 
-  private void fetchSegmentToLocal(URI downloadURI, File dest, boolean guarded, boolean trustedStoredOrigin)
+  private void fetchSegmentToLocal(URI downloadURI, File dest, FetchMode mode)
       throws Exception {
-    // Create a RoundRobinURIProvider to round robin IP addresses when retry uploading. Otherwise may always try to
-    // download from a same broken host as: 1) DNS may not RR the IP addresses 2) OS cache the DNS resolution result.
-    RoundRobinURIProvider uriProvider = new RoundRobinURIProvider(List.of(downloadURI), true);
-    if (guarded) {
-      validateAddresses(downloadURI.getHost(), uriProvider, trustedStoredOrigin);
-    }
-
+    RoundRobinURIProvider uriProvider = createUriProvider(downloadURI, mode);
+    List<Header> httpHeaders = getHostHeaders(downloadURI);
     int retryCount = getRetryCount(uriProvider);
 
     _logger.info("Retry downloading for {} times. retryCount from pinot server config: {}, number of IP addresses for "
         + "download source {}", retryCount, _retryCount, uriProvider.numAddresses(),
-        guarded ? downloadURI.getHost() : downloadURI);
+        mode.isGuarded() ? downloadURI.getHost() : downloadURI);
     RetryPolicies.exponentialBackoffRetryPolicy(retryCount, _retryWaitMs, _retryDelayScaleFactor).attempt(() -> {
       URI uri = uriProvider.next();
-      Object source = guarded ? downloadURI.getHost() : uri;
+      Object source = mode.isGuarded() ? downloadURI.getHost() : uri;
       try {
-        String hostName = downloadURI.getHost();
-        int port = downloadURI.getPort();
-        // If the original download address is specified as host name, need add a "HOST" HTTP header to the HTTP
-        // request. Otherwise, if the download address is a LB address, when the LB be configured as "disallow direct
-        // access by IP address", downloading will fail.
-        List<Header> httpHeaders = new LinkedList<>();
-        if (!InetAddresses.isInetAddress(hostName)) {
-          httpHeaders.add(new BasicHeader(HttpHeaders.HOST, hostName + ":" + port));
-        }
-        int statusCode = guarded
+        int statusCode = mode.isGuarded()
             ? _httpClient.downloadFileWithoutRedirects(uri, dest, _authProvider, httpHeaders,
                 _connectionRequestTimeoutMs, _socketTimeoutMs)
             : _httpClient.downloadFile(uri, dest, _authProvider, httpHeaders, _connectionRequestTimeoutMs,
@@ -144,7 +140,7 @@ public class HttpSegmentFetcher extends BaseSegmentFetcher {
           throw e;
         }
       } catch (Exception e) {
-        if (guarded) {
+        if (mode.isGuarded()) {
           _logger.warn("Could not download segment from {}: {}", source, e.getClass().getSimpleName());
         } else {
           _logger.warn("Caught exception while downloading segment from: {} to: {}", source, dest, e);
@@ -152,6 +148,26 @@ public class HttpSegmentFetcher extends BaseSegmentFetcher {
         return false;
       }
     });
+  }
+
+  private static RoundRobinURIProvider createUriProvider(URI downloadURI, FetchMode mode)
+      throws UnknownHostException, URISyntaxException {
+    // Resolve once and rotate through the same addresses on retries, even when DNS results are cached.
+    RoundRobinURIProvider uriProvider = new RoundRobinURIProvider(List.of(downloadURI), true);
+    if (mode.isGuarded()) {
+      validateAddresses(downloadURI.getHost(), uriProvider, mode == FetchMode.STORED);
+    }
+    return uriProvider;
+  }
+
+  private static List<Header> getHostHeaders(URI originalURI) {
+    // Preserve the original hostname for load balancers that reject requests addressed directly to an IP.
+    String host = originalURI.getHost();
+    if (InetAddresses.isInetAddress(host)) {
+      return List.of();
+    }
+    int port = originalURI.getPort();
+    return List.of(new BasicHeader(HttpHeaders.HOST, port == -1 ? host : host + ":" + port));
   }
 
   @VisibleForTesting
@@ -185,49 +201,34 @@ public class HttpSegmentFetcher extends BaseSegmentFetcher {
   public File fetchUntarSegmentToLocalStreamed(URI downloadURI, File dest, long maxStreamRateInByte,
       AtomicInteger attempts)
       throws Exception {
-    return fetchUntarSegmentToLocalStreamed(downloadURI, dest, maxStreamRateInByte, attempts, false);
+    return fetchUntarSegmentToLocalStreamed(downloadURI, dest, maxStreamRateInByte, attempts, FetchMode.NORMAL);
   }
 
   File fetchAndStreamUntarStoredSegmentToLocal(URI downloadURI, File dest, long maxStreamRateInByte,
       AtomicInteger attempts)
       throws Exception {
-    return fetchUntarSegmentToLocalStreamed(downloadURI, dest, maxStreamRateInByte, attempts, true);
+    return fetchUntarSegmentToLocalStreamed(downloadURI, dest, maxStreamRateInByte, attempts, FetchMode.STORED);
   }
 
   private File fetchUntarSegmentToLocalStreamed(URI downloadURI, File dest, long maxStreamRateInByte,
-      AtomicInteger attempts, boolean guarded)
+      AtomicInteger attempts, FetchMode mode)
       throws Exception {
-    // Create a RoundRobinURIProvider to round robin IP addresses when retry uploading. Otherwise, may always try to
-    // download from a same broken host as: 1) DNS may not RR the IP addresses 2) OS cache the DNS resolution result.
-    RoundRobinURIProvider uriProvider = new RoundRobinURIProvider(List.of(downloadURI), true);
-    if (guarded) {
-      validateAddresses(downloadURI.getHost(), uriProvider, true);
-    }
-
+    RoundRobinURIProvider uriProvider = createUriProvider(downloadURI, mode);
+    List<Header> httpHeaders = getHostHeaders(downloadURI);
     int retryCount = getRetryCount(uriProvider);
 
     AtomicReference<File> ret = new AtomicReference<>(); // return the untared segment directory
     _logger.info("Retry downloading for {} times. retryCount from pinot server config: {}, number of IP addresses for "
         + "download source {}", retryCount, _retryCount, uriProvider.numAddresses(),
-        guarded ? downloadURI.getHost() : downloadURI);
+        mode.isGuarded() ? downloadURI.getHost() : downloadURI);
     int tries;
     try {
       tries =
           RetryPolicies.exponentialBackoffRetryPolicy(retryCount, _retryWaitMs, _retryDelayScaleFactor).attempt(() -> {
             URI uri = uriProvider.next();
-            Object source = guarded ? downloadURI.getHost() : uri;
+            Object source = mode.isGuarded() ? downloadURI.getHost() : uri;
             try {
-              String hostName = downloadURI.getHost();
-              int port = downloadURI.getPort();
-              // If the original download address is specified as host name, need add a "HOST" HTTP header to the HTTP
-              // request. Otherwise, if the download address is a LB address, when the LB be configured as "disallow
-              // direct
-              // access by IP address", downloading will fail.
-              List<Header> httpHeaders = new LinkedList<>();
-              if (!InetAddresses.isInetAddress(hostName)) {
-                httpHeaders.add(new BasicHeader(HttpHeaders.HOST, hostName + ":" + port));
-              }
-              ret.set(guarded
+              ret.set(mode.isGuarded()
                   ? _httpClient.downloadUntarFileStreamedWithoutRedirects(uri, dest, _authProvider, httpHeaders,
                       maxStreamRateInByte, _connectionRequestTimeoutMs, _socketTimeoutMs)
                   : _httpClient.downloadUntarFileStreamed(uri, dest, _authProvider, httpHeaders, maxStreamRateInByte,
@@ -251,7 +252,7 @@ public class HttpSegmentFetcher extends BaseSegmentFetcher {
                 throw e;
               }
             } catch (Exception e) {
-              if (guarded) {
+              if (mode.isGuarded()) {
                 _logger.warn("Could not stream segment from {}: {}", source, e.getClass().getSimpleName());
               } else {
                 _logger.warn("Caught exception while downloading segment from: {} to: {}", source, dest, e);
@@ -273,16 +274,7 @@ public class HttpSegmentFetcher extends BaseSegmentFetcher {
   @Override
   protected File fetchUntarSegmentToLocalWithoutRetry(URI uri, File dest, long maxStreamRateInByte)
       throws Exception {
-    String hostName = uri.getHost();
-    int port = uri.getPort();
-    // If the original download address is specified as host name, need add a "HOST" HTTP header to the HTTP
-    // request. Otherwise, if the download address is a LB address, when the LB be configured as "disallow direct
-    // access by IP address", downloading will fail.
-    List<Header> httpHeaders = new LinkedList<>();
-    if (!InetAddresses.isInetAddress(hostName)) {
-      httpHeaders.add(new BasicHeader(HttpHeaders.HOST, hostName + ":" + port));
-    }
-    return _httpClient.downloadUntarFileStreamed(uri, dest, _authProvider, httpHeaders, maxStreamRateInByte,
+    return _httpClient.downloadUntarFileStreamed(uri, dest, _authProvider, getHostHeaders(uri), maxStreamRateInByte,
         _connectionRequestTimeoutMs, _socketTimeoutMs);
   }
 
