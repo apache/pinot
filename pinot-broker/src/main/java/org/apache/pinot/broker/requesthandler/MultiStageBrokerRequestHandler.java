@@ -149,6 +149,7 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
   private static final Marker MSE_STATS_MARKER = MarkerFactory.getMarker("MSE_STATS_MARKER");
 
   private static final int NUM_UNAVAILABLE_SEGMENTS_TO_LOG = 10;
+  private static final String REFRESH_NOT_AUTHORIZED = "Materialized-view refresh is not authorized";
   // Extra column of the EXPLAIN response with the IdSet subqueries as a JSON array. EXPLAIN does not run them: the plan
   // uses the empty IdSet in their place.
   private static final String EXPLAIN_ID_SET_SUBQUERIES_FIELD = "ID_SET_SUBQUERIES_NOT_RUN";
@@ -509,6 +510,9 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
             httpHeaders, queryTimer)) {
       validatePhysicalTablesWithMultiClusterRouting(compiledQuery.getTableNames(), compiledQuery.getOptions());
       boolean rlsFiltersApplied = checkAuthorization(requesterIdentity, requestContext, httpHeaders, compiledQuery);
+      if (refreshValidator != null && rlsFiltersApplied) {
+        throw QueryErrorCode.QUERY_VALIDATION.asException(REFRESH_NOT_AUTHORIZED);
+      }
       Predicate<String> lookupRowFilterCheck = _enableRowColumnLevelAuth
           ? tableName -> _accessControlFactory.create().hasLookupTableRowFilters(requesterIdentity, tableName)
           : null;
@@ -527,7 +531,8 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
     }
   }
 
-  private MaterializedViewRefreshValidator validateMaterializedViewRefresh(RequesterIdentity identity, String query,
+  @VisibleForTesting
+  MaterializedViewRefreshValidator validateMaterializedViewRefresh(RequesterIdentity identity, String query,
       SqlNodeAndOptions sqlNodeAndOptions) {
     String view = GrpcRequesterIdentity.getMaterializedViewRefreshTableName(identity);
     if (view == null || view.isBlank() || sqlNodeAndOptions.getSqlType() != PinotSqlType.DQL
@@ -559,7 +564,7 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
   private static void requireRefreshAccess(AccessControl accessControl, RequesterIdentity identity, String view,
       Set<String> tables) {
     if (!accessControl.canRefreshMaterializedView(identity, view, tables)) {
-      throw QueryErrorCode.QUERY_VALIDATION.asException("Materialized-view refresh requires unrestricted table reads");
+      throw QueryErrorCode.QUERY_VALIDATION.asException(REFRESH_NOT_AUTHORIZED);
     }
   }
 
