@@ -103,6 +103,15 @@ public class QueryDispatcherTest extends QueryTestSet {
             Duration.ofSeconds(1));
   }
 
+  @Test
+  public void testMandatoryStatsUseRemainingQueryBudget() {
+    assertEquals(QueryDispatcher.statsWaitMs(1000, 0, true), 1000L);
+    assertEquals(QueryDispatcher.statsWaitMs(1000, 0, false), 0L);
+    assertEquals(QueryDispatcher.statsWaitMs(10, 50, false), 10L);
+    assertEquals(QueryDispatcher.statsWaitMs(-1, 50, true), 0L);
+  }
+
+
   /// The proto segment list encoding ships disabled and is turned on by an operator through cluster config, which has
   /// to reach the broker without a restart, and off again the same way.
   @Test

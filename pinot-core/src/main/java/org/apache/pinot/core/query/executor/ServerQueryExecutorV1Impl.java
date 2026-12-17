@@ -639,7 +639,7 @@ public class ServerQueryExecutorV1Impl implements QueryExecutor {
       Preconditions.checkState(subqueryExpression.getType() == ExpressionContext.Type.LITERAL,
           "Second argument of IN_PARTITIONED_SUBQUERY must be a literal (subquery)");
       QueryContext subquery =
-          QueryContextConverterUtils.getQueryContext(subqueryExpression.getLiteral().getStringValue());
+          QueryContextConverterUtils.getSubqueryContext(subqueryExpression.getLiteral().getStringValue(), queryContext);
       // Subquery should be an ID_SET aggregation only query
       //noinspection rawtypes
       AggregationFunction[] aggregationFunctions = subquery.getAggregationFunctions();
@@ -649,7 +649,6 @@ public class ServerQueryExecutorV1Impl implements QueryExecutor {
           "Subquery in IN_PARTITIONED_SUBQUERY should be an ID_SET aggregation only query, found: %s",
           subqueryExpression.toString());
       // Execute the subquery
-      subquery.setEndTimeMs(queryContext.getEndTimeMs());
       // Make a clone of indexSegments because the method might modify the list
       InstanceResponseBlock instanceResponse =
           executeInternal(executionInfo, subquery, timerContext, executorService, null, false, null);

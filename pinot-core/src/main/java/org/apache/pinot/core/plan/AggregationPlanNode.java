@@ -43,6 +43,7 @@ import org.apache.pinot.segment.spi.SegmentContext;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.datasource.OpenStructDataSource;
 import org.apache.pinot.segment.spi.index.reader.NullValueVectorReader;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
 
 import static org.apache.pinot.segment.spi.AggregationFunctionType.*;
@@ -55,10 +56,10 @@ public class AggregationPlanNode implements PlanNode {
   private static final EnumSet<AggregationFunctionType> DICTIONARY_BASED_FUNCTIONS =
       EnumSet.of(MIN, MINMV, MINLONG, MINSTRING, MAX, MAXMV, MAXLONG, MAXSTRING, MINMAXRANGE, MINMAXRANGEMV,
           DISTINCTCOUNT, DISTINCTCOUNTMV, DISTINCTSUM, DISTINCTSUMMV, DISTINCTAVG, DISTINCTAVGMV, DISTINCTCOUNTOFFHEAP,
-          DISTINCTCOUNTHLL, DISTINCTCOUNTHLLMV, DISTINCTCOUNTRAWHLL, DISTINCTCOUNTRAWHLLMV, DISTINCTCOUNTHLLPLUS,
-          DISTINCTCOUNTHLLPLUSMV, DISTINCTCOUNTRAWHLLPLUS, DISTINCTCOUNTRAWHLLPLUSMV, DISTINCTCOUNTULL,
-          DISTINCTCOUNTRAWULL, SEGMENTPARTITIONEDDISTINCTCOUNT, DISTINCTCOUNTSMARTHLL, DISTINCTCOUNTSMARTHLLPLUS,
-          DISTINCTCOUNTSMARTULL);
+          DISTINCTCOUNTBITMAP, DISTINCTCOUNTBITMAPMV, DISTINCTCOUNTHLL, DISTINCTCOUNTHLLMV, DISTINCTCOUNTRAWHLL,
+          DISTINCTCOUNTRAWHLLMV, DISTINCTCOUNTHLLPLUS, DISTINCTCOUNTHLLPLUSMV, DISTINCTCOUNTRAWHLLPLUS,
+          DISTINCTCOUNTRAWHLLPLUSMV, DISTINCTCOUNTULL, DISTINCTCOUNTRAWULL, SEGMENTPARTITIONEDDISTINCTCOUNT,
+          DISTINCTCOUNTSMARTHLL, DISTINCTCOUNTSMARTHLLPLUS, DISTINCTCOUNTSMARTULL);
 
   // DISTINCTCOUNT excluded because consuming segment metadata contains unknown cardinality when there is no dictionary
   // MINSTRING / MAXSTRING excluded because of string column metadata issues (see discussion in
@@ -274,6 +275,18 @@ public class AggregationPlanNode implements PlanNode {
     // columns. Non-numeric columns (e.g. BYTES) store min/max as raw values that cannot be parsed as numbers.
     if (NUMERIC_METADATA_FUNCTIONS.contains(functionType)
         && !dataSource.getDataSourceMetadata().getDataType().getStoredType().isNumeric()) {
+      return false;
+    }
+
+    // The dictionary/metadata resolver supports MINLONG/MAXLONG only on INT/LONG columns (it throws for e.g. DOUBLE)
+    // and MINSTRING/MAXSTRING only on STRING columns (it would return the raw dictionary value for e.g. INT). Leave
+    // other types to the scan, which converts numeric input for MINLONG/MAXLONG and rejects it for MINSTRING/MAXSTRING.
+    DataType storedType = dataSource.getDataSourceMetadata().getDataType().getStoredType();
+    if ((functionType == MINLONG || functionType == MAXLONG) && storedType != DataType.INT
+        && storedType != DataType.LONG) {
+      return false;
+    }
+    if ((functionType == MINSTRING || functionType == MAXSTRING) && storedType != DataType.STRING) {
       return false;
     }
 
