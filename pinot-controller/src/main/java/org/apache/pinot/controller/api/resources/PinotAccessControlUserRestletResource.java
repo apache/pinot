@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.controller.api.resources;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.swagger.annotations.Api;
 import io.swagger.annotations.ApiKeyAuthDefinition;
 import io.swagger.annotations.ApiOperation;
@@ -97,12 +98,14 @@ public class PinotAccessControlUserRestletResource {
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/users")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_USER)
-  @ApiOperation(value = "List all uses in cluster", notes = "List all users in cluster")
+  @ApiOperation(value = "List users in the cluster", notes = "User responses omit passwords.")
   public String listUsers() {
     try {
       ZkHelixPropertyStore<ZNRecord> propertyStore = _pinotHelixResourceManager.getPropertyStore();
       Map<String, UserConfig> allUserInfo = ZKMetadataProvider.getAllUserInfo(propertyStore);
-      return JsonUtils.newObjectNode().set("users", JsonUtils.objectToJsonNode(allUserInfo)).toString();
+      ObjectNode users = JsonUtils.newObjectNode();
+      allUserInfo.forEach((name, user) -> users.set(name, userResponse(user)));
+      return JsonUtils.newObjectNode().set("users", users).toString();
     } catch (Exception e) {
       throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.BAD_REQUEST, e);
     }
@@ -112,7 +115,7 @@ public class PinotAccessControlUserRestletResource {
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/users/{username}")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_USER)
-  @ApiOperation(value = "Get an user in cluster", notes = "Get an user in cluster")
+  @ApiOperation(value = "Get a user in the cluster", notes = "User responses omit passwords.")
   public String getUser(@PathParam("username") String username,
       @ApiParam(value = "CONTROLLER|SERVER|BROKER") @QueryParam("component") String componentTypeStr) {
     try {
@@ -121,10 +124,15 @@ public class PinotAccessControlUserRestletResource {
       String usernameWithType = username + "_" + componentType.name();
 
       UserConfig userConfig = ZKMetadataProvider.getUserConfig(propertyStore, usernameWithType);
-      return JsonUtils.newObjectNode().set(usernameWithType, JsonUtils.objectToJsonNode(userConfig)).toString();
+      return JsonUtils.newObjectNode().set(usernameWithType, userConfig != null ? userResponse(userConfig) : null)
+          .toString();
     } catch (Exception e) {
       throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.BAD_REQUEST, e);
     }
+  }
+
+  private static ObjectNode userResponse(UserConfig userConfig) {
+    return ((ObjectNode) userConfig.toJsonNode()).without(UserConfig.PASSWORD_KEY);
   }
 
   @POST
@@ -197,15 +205,24 @@ public class PinotAccessControlUserRestletResource {
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.UPDATE_USER)
   @Authenticate(AccessType.UPDATE)
   @Produces(MediaType.APPLICATION_JSON)
-  @ApiOperation(value = "Update user config for a user", notes = "Update user config for user")
+  @ApiOperation(value = "Update a user", notes = "The stored password is preserved unless passwordChanged is true.")
   public SuccessResponse updateUserConfig(@PathParam("username") String username,
       @ApiParam(value = "CONTROLLER|SERVER|BROKER") @QueryParam("component") String componentTypeStr,
       @QueryParam("passwordChanged") boolean passwordChanged, String userConfigString) {
 
-    UserConfig userConfig;
-    String usernameWithComponentType = username + "_" + componentTypeStr;
     try {
-      userConfig = JsonUtils.stringToObject(userConfigString, UserConfig.class);
+      String usernameWithComponentType = username + "_" + ComponentType.valueOf(componentTypeStr);
+      String path = ZKMetadataProvider.constructPropertyStorePathForUserConfig(usernameWithComponentType);
+      ZNRecord current = ZKMetadataProvider.getZnRecord(_pinotHelixResourceManager.getPropertyStore(), path);
+      if (current == null) {
+        throw new ControllerApplicationException(LOGGER,
+            "Request user " + usernameWithComponentType + " does not exist", Response.Status.NOT_FOUND);
+      }
+      ObjectNode request = JsonUtils.stringToObject(userConfigString, ObjectNode.class);
+      if (!passwordChanged) {
+        request.put(UserConfig.PASSWORD_KEY, current.getSimpleField(UserConfig.PASSWORD_KEY));
+      }
+      UserConfig userConfig = JsonUtils.jsonNodeToObject(request, UserConfig.class);
       if (passwordChanged) {
         userConfig.setPassword(BcryptUtils.encrypt(userConfig.getPassword()));
       }
@@ -215,14 +232,16 @@ public class PinotAccessControlUserRestletResource {
             "Request user " + usernameWithComponentType + " does not match " + usernameWithComponentTypeFromUserConfig
                 + " in the Request body", Response.Status.BAD_REQUEST);
       }
-      if (!_pinotHelixResourceManager.hasUser(username, componentTypeStr)) {
+      // A concurrent password change must not be undone by a role or permission edit.
+      if (!_pinotHelixResourceManager.updateUserConfig(userConfig, current.getVersion())) {
         throw new ControllerApplicationException(LOGGER,
-            "Request user " + usernameWithComponentType + " does not exist", Response.Status.NOT_FOUND);
+            "Could not update user " + usernameWithComponentType + ". Reload and retry.", Response.Status.CONFLICT);
       }
-      _pinotHelixResourceManager.updateUserConfig(userConfig);
+      return new SuccessResponse("User config update for " + usernameWithComponentType);
+    } catch (ControllerApplicationException e) {
+      throw e;
     } catch (Exception e) {
       throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.BAD_REQUEST, e);
     }
-    return new SuccessResponse("User config update for " + usernameWithComponentType);
   }
 }
