@@ -89,6 +89,46 @@ public class QueryNamePlannerTest {
         .isPrePartitioned());
   }
 
+  /// Same with the physical optimizer, which takes the partition column from the table's partition info: grouping by
+  /// the query name of the partition column needs no exchange between the scan and the aggregation, while grouping by
+  /// the other swapped name does
+  @Test
+  public void testPhysicalOptimizerPartitionColumnIsAPhysicalColumn() {
+    String options = "SET usePhysicalOptimizer=true; ";
+    int partitionedStages =
+        _queryEnvironment.planQuery(options + "SELECT col1, COUNT(*) FROM a GROUP BY col1").getQueryStages().size();
+    int shuffledStages =
+        _queryEnvironment.planQuery(options + "SELECT col2, COUNT(*) FROM a GROUP BY col2").getQueryStages().size();
+    assertTrue(partitionedStages < shuffledStages, partitionedStages + " stages, shuffled: " + shuffledStages);
+  }
+
+  /// Calcite's type cache treats row types with equal type strings as the same type, so the row types of two versions
+  /// of a table whose aliases are swapped must differ in their type string. With the same fields (sorted by display
+  /// name, of the same type), a hash of the query names could be equal: here it was for `a` and `e`.
+  @Test
+  public void testRowTypesOfSwappedAliasesDiffer() {
+    Schema before = QueryEnvironmentTestBase.getSchemaBuilder("t").setColumnNameMode(ColumnNameMode.ALIASES_OVERRIDE)
+        .build();
+    before.getFieldSpecFor("col1").setAliases(List.of("a"));
+    before.getFieldSpecFor("col2").setAliases(List.of("e"));
+    Schema after = QueryEnvironmentTestBase.getSchemaBuilder("t").setColumnNameMode(ColumnNameMode.ALIASES_OVERRIDE)
+        .build();
+    after.getFieldSpecFor("col1").setAliases(List.of("e"));
+    after.getFieldSpecFor("col2").setAliases(List.of("a"));
+    RelDataType beforeRowType = new PinotTable(before, false, ColumnNameResolver.create(before, true))
+        .getRowType(TypeFactory.INSTANCE);
+    RelDataType afterRowType = new PinotTable(after, false, ColumnNameResolver.create(after, true))
+        .getRowType(TypeFactory.INSTANCE);
+    assertEquals(beforeRowType.getFieldList(), afterRowType.getFieldList());
+    assertNotEquals(beforeRowType.getFullTypeString(), afterRowType.getFullTypeString());
+    assertNotEquals(beforeRowType, afterRowType);
+    assertEquals(((QueryNameRecordType) afterRowType).getFieldByQueryName("a").getName(), "a");
+    assertEquals(((QueryNameRecordType) afterRowType).getPhysicalColumnName("a"), "col2");
+    // The same schema gives the same type string
+    assertEquals(new PinotTable(after, false, ColumnNameResolver.create(after, true)).getRowType(TypeFactory.INSTANCE)
+        .getFullTypeString(), afterRowType.getFullTypeString());
+  }
+
   @Test
   public void testRowTypeIsNotAPlainRecordType() {
     Schema schema = QueryEnvironmentTestBase.getSchemaBuilder("t").setColumnNameMode(ColumnNameMode.NAME_AND_ALIASES)

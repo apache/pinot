@@ -21,11 +21,13 @@ package org.apache.pinot.common.catalog;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import javax.annotation.Nullable;
 import org.apache.calcite.rel.type.RelDataTypeField;
 import org.apache.calcite.rel.type.RelRecordType;
 import org.apache.calcite.rel.type.StructKind;
 import org.apache.pinot.common.config.provider.ColumnNameResolver;
+import org.apache.pinot.spi.data.ColumnNameMode;
 
 
 /// Row type of a table whose schema resolves aliases (see [org.apache.pinot.spi.data.ColumnNameMode]).
@@ -35,8 +37,9 @@ import org.apache.pinot.common.config.provider.ColumnNameResolver;
 /// this row type with [#getFieldByQueryName], so every query name of a column, not only its display name, resolves to
 /// the column's field, following the same rules as the single-stage engine.
 ///
-/// The type string includes the table name and the query names, so Calcite's type cache never substitutes a plain row
-/// type with the same fields for this one, or this one for a plain row type.
+/// The type string includes the table name and every query name with its column, so Calcite's type cache, which treats
+/// types with equal type strings as the same type, never substitutes a plain row type with the same fields for this
+/// one, this one for a plain row type, or one built from an older schema of the table for this one.
 ///
 /// Immutable and thread-safe.
 public class QueryNameRecordType extends RelRecordType {
@@ -44,14 +47,22 @@ public class QueryNameRecordType extends RelRecordType {
   private final ColumnNameResolver _resolver;
   // Field keyed by physical column name
   private final Map<String, RelDataTypeField> _fieldByPhysicalColumnName;
-  private final int _queryNamesHash;
+  // Every query name with its physical column, sorted by query name, for the type string
+  private final String _queryNames;
 
   /// @param fields the fields of the columns, named after their display names
   public QueryNameRecordType(String tableName, ColumnNameResolver resolver, List<RelDataTypeField> fields) {
     super(StructKind.FULLY_QUALIFIED, fields, false);
     _tableName = tableName;
     _resolver = resolver;
-    _queryNamesHash = resolver.getQueryNameMap().hashCode();
+    StringBuilder queryNames = new StringBuilder();
+    for (Map.Entry<String, String> entry : new TreeMap<>(resolver.getQueryNameMap()).entrySet()) {
+      if (queryNames.length() > 0) {
+        queryNames.append(", ");
+      }
+      queryNames.append(entry.getKey()).append("->").append(entry.getValue());
+    }
+    _queryNames = queryNames.toString();
     _fieldByPhysicalColumnName = new HashMap<>();
     for (RelDataTypeField field : fields) {
       String physicalColumnName = resolver.resolve(field.getName());
@@ -61,6 +72,14 @@ public class QueryNameRecordType extends RelRecordType {
     }
     // The constructor of the parent class computed the digest before the fields above were set
     computeDigest();
+  }
+
+  public String getTableName() {
+    return _tableName;
+  }
+
+  public ColumnNameMode getColumnNameMode() {
+    return _resolver.getColumnNameMode();
   }
 
   /// Returns the field of the column the given query name refers to, or `null` if no column of this row type has that
@@ -92,7 +111,7 @@ public class QueryNameRecordType extends RelRecordType {
     // Null while the constructor of the parent class computes the first digest
     if (_resolver != null) {
       sb.append(" QUERY_NAMES(").append(_tableName).append(':').append(_resolver.getColumnNameMode()).append(':')
-          .append(Integer.toHexString(_queryNamesHash)).append(')');
+          .append(_queryNames).append(')');
     }
   }
 }
