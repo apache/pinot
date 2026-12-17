@@ -23,7 +23,9 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import java.util.Map;
 import org.apache.pinot.common.evaluator.GroovyFunctionEvaluator;
 import org.apache.pinot.common.evaluator.GroovyStaticAnalyzerConfig;
+import org.apache.pinot.common.request.DataSource;
 import org.apache.pinot.common.request.PinotQuery;
+import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.core.query.utils.rewriter.ParentAggregationResultRewriter;
 import org.apache.pinot.core.query.utils.rewriter.ResultRewriterFactory;
 import org.apache.pinot.spi.exception.BadQueryRequestException;
@@ -128,15 +130,34 @@ public class QueryValidationTest {
   }
 
   @Test
+  public void testNestedQueryValidation() {
+    String projection = "SELECT groovy('{\"returnType\":\"INT\",\"isSingleValue\":true}', 'arg0 + 1', colA) FROM foo";
+    PinotQuery query = CalciteSqlParser.compileToPinotQuery("SELECT colA FROM foo");
+    query.setFilterExpression(RequestUtils.getFunctionExpression("In_Partitioned_Subquery",
+        RequestUtils.getIdentifierExpression("colA"), RequestUtils.getLiteralExpression(projection)));
+    assertQueryGroovyPolicy(query);
+
+    PinotQuery outer = CalciteSqlParser.compileToPinotQuery("SELECT * FROM foo");
+    DataSource source = new DataSource();
+    source.setSubquery(CalciteSqlParser.compileToPinotQuery(projection));
+    outer.setDataSource(source);
+    assertQueryGroovyPolicy(outer);
+  }
+
+  private static void assertQueryGroovyPolicy(PinotQuery query) {
+    BaseSingleStageBrokerRequestHandler.validateGroovyScript(query, false);
+    assertEquals(expectThrows(BadQueryRequestException.class,
+        () -> BaseSingleStageBrokerRequestHandler.validateGroovyScript(query, true)).getMessage(),
+        "Groovy transform functions are disabled for queries");
+  }
+
+  @Test
   public void testQueryGroovyPolicyIsIndependentOfIngestion() {
     PinotQuery query = CalciteSqlParser.compileToPinotQuery(
         "SELECT groovy('{\"returnType\":\"INT\",\"isSingleValue\":true}', 'arg0 + 1', colA) FROM foo");
     GroovyFunctionEvaluator.setIngestionGroovyDisabled(true);
     try {
-      BaseSingleStageBrokerRequestHandler.validateGroovyScript(query, false);
-      assertEquals(expectThrows(BadQueryRequestException.class,
-          () -> BaseSingleStageBrokerRequestHandler.validateGroovyScript(query, true)).getMessage(),
-          "Groovy transform functions are disabled for queries");
+      assertQueryGroovyPolicy(query);
     } finally {
       GroovyFunctionEvaluator.setIngestionGroovyDisabled(false);
     }

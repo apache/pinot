@@ -519,9 +519,10 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     boolean getCursor = requestOptions != null && QueryOptionsUtils.isGetCursor(requestOptions);
     // Compile the request into PinotQuery
     long compilationStartTimeNs = System.nanoTime();
+    PartitionedSubqueries subqueries = new PartitionedSubqueries();
     CompileResult compileResult =
         compileRequest(requestId, query, sqlNodeAndOptions, request, requesterIdentity, requestContext, httpHeaders,
-            accessControl, materializedViewRefresh, getCursor);
+            accessControl, materializedViewRefresh, getCursor, subqueries);
 
     if (compileResult._errorOrLiteralOnlyBrokerResponse != null) {
       /*
@@ -608,7 +609,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
             transportSupportsGroovy ? GroovyPolicy.fromDisableFlag(disableGroovy) : GroovyPolicy.DISABLED_FOR_GRPC;
         try {
           rlsFiltersApplied = applyLogicalTableRlsFilters(accessControl, requesterIdentity, rawTableName,
-              physicalTableNames, serverPinotQuery, groovyPolicy);
+              physicalTableNames, serverPinotQuery, groovyPolicy, subqueries);
         } catch (ForbiddenException e) {
           throwAccessDeniedError(requestId, query, requestContext, tableName,
               new BasicAuthorizationResultImpl(false, e.getMessage()));
@@ -793,7 +794,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     HandlerContext handlerContext =
         getHandlerContext(offlineTableQueryConfig, realtimeTableQueryConfig, pinotQuery.getQueryOptions());
     if (transportSupportsGroovy) {
-      validateGroovyScript(serverPinotQuery, handlerContext._disableGroovy);
+      validateGroovyScript(serverPinotQuery, GroovyPolicy.fromDisableFlag(handlerContext._disableGroovy), subqueries);
     }
     if (handlerContext._useApproximateFunction) {
       handleApproximateFunctionOverride(serverPinotQuery, handlerContext._distinctCountParams,
@@ -899,17 +900,18 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     // These rewrites can introduce expressions that were absent from the user's compiled query.
     if (offlineOverrides != null || realtimeOverrides != null || materializedViewContext.isFullRewrite()) {
       authorizeRewrittenLookups(new BrokerRequest[]{offlineBrokerRequest, realtimeBrokerRequest}, lookupTableNames,
-          requestId, query, requestContext, userTableName, requesterIdentity, httpHeaders, accessControl, getCursor);
+          requestId, query, requestContext, userTableName, requesterIdentity, httpHeaders, accessControl, getCursor,
+          subqueries);
     }
 
     // Validate the actual server requests, including expressions introduced by table rewrites.
     if (!transportSupportsGroovy) {
       try {
         if (offlineBrokerRequest != null) {
-          validateGroovyScript(offlineBrokerRequest.getPinotQuery(), GroovyPolicy.DISABLED_FOR_GRPC);
+          validateGroovyScript(offlineBrokerRequest.getPinotQuery(), GroovyPolicy.DISABLED_FOR_GRPC, subqueries);
         }
         if (realtimeBrokerRequest != null) {
-          validateGroovyScript(realtimeBrokerRequest.getPinotQuery(), GroovyPolicy.DISABLED_FOR_GRPC);
+          validateGroovyScript(realtimeBrokerRequest.getPinotQuery(), GroovyPolicy.DISABLED_FOR_GRPC, subqueries);
         }
       } catch (BadQueryRequestException e) {
         requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
@@ -1115,7 +1117,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
           routeInfo, remainingTimeMs, errorMsgs, numPrunedSegmentsTotal, database, tableName, userRawTableName,
           rlsFiltersApplied, serverStats, selectedRoutingManager, routeProvider, queryWasLogged,
           requests -> authorizeRewrittenLookups(requests, lookupTableNames, requestId, query,
-              requestContext, userTableName, requesterIdentity, httpHeaders, accessControl, getCursor));
+              requestContext, userTableName, requesterIdentity, httpHeaders, accessControl, getCursor, subqueries));
       if (viewSplitResponse != null) {
         return viewSplitResponse;
       }
@@ -1281,7 +1283,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
   private CompileResult compileRequest(long requestId, String query, SqlNodeAndOptions sqlNodeAndOptions,
       JsonNode request, @Nullable RequesterIdentity requesterIdentity, RequestContext requestContext,
       @Nullable HttpHeaders httpHeaders, AccessControl accessControl, boolean materializedViewRefresh,
-      boolean getCursor) {
+      boolean getCursor, PartitionedSubqueries subqueries) {
     PinotQuery pinotQuery;
     try {
       pinotQuery = CalciteSqlParser.compileToPinotQuery(sqlNodeAndOptions);
@@ -1409,10 +1411,10 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     // the data source. Collect it here so that `doHandleRequest` can authorize it alongside the queried table.
     Set<String> lookupTableNames;
     try {
-      lookupTableNames = extractLookupTableNames(serverPinotQuery);
+      lookupTableNames = extractLookupTableNames(serverPinotQuery, subqueries);
       if (serverPinotQuery != pinotQuery) {
         // For a gapfill query the two differ, and only the stripped one was walked above
-        lookupTableNames.addAll(extractLookupTableNames(pinotQuery));
+        lookupTableNames.addAll(extractLookupTableNames(pinotQuery, subqueries));
       }
     } catch (BadQueryRequestException e) {
       requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
@@ -1641,7 +1643,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
   /// Sends the logical policy separately so backing-table expression overrides only affect backing policies.
   private static boolean applyLogicalTableRlsFilters(AccessControl accessControl,
       @Nullable RequesterIdentity requesterIdentity, String logicalTableName, Set<String> physicalTableNames,
-      PinotQuery serverPinotQuery, GroovyPolicy groovyPolicy) {
+      PinotQuery serverPinotQuery, GroovyPolicy groovyPolicy, PartitionedSubqueries subqueries) {
     List<String> logicalFilters = getRowFiltersForLogicalScan(accessControl, requesterIdentity, logicalTableName);
     Map<String, String> policies = new HashMap<>();
     if (!logicalFilters.isEmpty()) {
@@ -1665,7 +1667,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     // Equivalent policy text uses the same Groovy setting throughout the request. Validate it once, but keep
     // the key of every table that requires it.
     for (String policy : new HashSet<>(policies.values())) {
-      validateGroovyScript(RlsFiltersRewriter.compileRowFilter(policy), groovyPolicy);
+      validateGroovyScript(RlsFiltersRewriter.compileRowFilter(policy), groovyPolicy, subqueries);
     }
     if (groovyPolicy != GroovyPolicy.ALLOWED) {
       policies.put(RlsUtils.LOGICAL_TABLE_RLS_DISABLE_GROOVY_KEY, "true");
@@ -1722,14 +1724,14 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
   private void authorizeRewrittenLookups(BrokerRequest[] requests, Set<String> authorizedLookupTableNames,
       long requestId, String query, RequestContext requestContext, String tableName,
       @Nullable RequesterIdentity requesterIdentity, @Nullable HttpHeaders httpHeaders, AccessControl accessControl,
-      boolean getCursor) {
+      boolean getCursor, PartitionedSubqueries subqueries) {
     Set<String> lookupTableNames = new HashSet<>();
     for (BrokerRequest request : requests) {
       if (request == null) {
         continue;
       }
       PinotQuery rewrittenQuery = request.getPinotQuery();
-      lookupTableNames.addAll(extractLookupTableNames(rewrittenQuery));
+      lookupTableNames.addAll(extractLookupTableNames(rewrittenQuery, subqueries));
     }
     lookupTableNames.removeAll(authorizedLookupTableNames);
     authorizeLookupTables(lookupTableNames, requestId, query, requestContext, tableName, requesterIdentity, httpHeaders,
@@ -2258,42 +2260,44 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
   /// Verifies that no Groovy is present in the PinotQuery when disabled.
   @VisibleForTesting
   static void validateGroovyScript(PinotQuery pinotQuery, boolean disableGroovy) {
-    validateGroovyScript(pinotQuery, GroovyPolicy.fromDisableFlag(disableGroovy));
+    validateGroovyScript(pinotQuery, GroovyPolicy.fromDisableFlag(disableGroovy), new PartitionedSubqueries());
   }
 
-  private static void validateGroovyScript(PinotQuery pinotQuery, GroovyPolicy policy) {
+  private static void validateGroovyScript(PinotQuery pinotQuery, GroovyPolicy policy,
+      PartitionedSubqueries subqueries) {
     List<Expression> selectList = pinotQuery.getSelectList();
     for (Expression expression : selectList) {
-      validateGroovyScript(expression, policy);
+      validateGroovyScript(expression, policy, subqueries);
     }
     List<Expression> orderByList = pinotQuery.getOrderByList();
     if (orderByList != null) {
       for (Expression expression : orderByList) {
         // NOTE: Order-by is always a Function with the ordering of the Expression
-        validateGroovyScript(expression.getFunctionCall().getOperands().get(0), policy);
+        validateGroovyScript(expression.getFunctionCall().getOperands().get(0), policy, subqueries);
       }
     }
     Expression havingExpression = pinotQuery.getHavingExpression();
     if (havingExpression != null) {
-      validateGroovyScript(havingExpression, policy);
+      validateGroovyScript(havingExpression, policy, subqueries);
     }
     Expression filterExpression = pinotQuery.getFilterExpression();
     if (filterExpression != null) {
-      validateGroovyScript(filterExpression, policy);
+      validateGroovyScript(filterExpression, policy, subqueries);
     }
     List<Expression> groupByList = pinotQuery.getGroupByList();
     if (groupByList != null) {
       for (Expression expression : groupByList) {
-        validateGroovyScript(expression, policy);
+        validateGroovyScript(expression, policy, subqueries);
       }
     }
     DataSource dataSource = pinotQuery.getDataSource();
-    if (policy == GroovyPolicy.DISABLED_FOR_GRPC && dataSource != null && dataSource.isSetSubquery()) {
-      validateGroovyScript(dataSource.getSubquery(), policy);
+    if (dataSource != null && dataSource.isSetSubquery()) {
+      validateGroovyScript(dataSource.getSubquery(), policy, subqueries);
     }
   }
 
-  private static void validateGroovyScript(Expression expression, GroovyPolicy policy) {
+  private static void validateGroovyScript(Expression expression, GroovyPolicy policy,
+      PartitionedSubqueries subqueries) {
     Function function = expression.getFunctionCall();
     if (function == null) {
       return;
@@ -2303,13 +2307,12 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
         throw new BadQueryRequestException(policy._disabledReason);
       }
       groovySecureAnalysis(function);
-    } else if (policy == GroovyPolicy.DISABLED_FOR_GRPC
-        && RequestUtils.classifyCrossTableFunction(function.getOperator())
-            == CrossTableFunction.IN_PARTITIONED_SUBQUERY) {
-      validateGroovyScript(compilePartitionedSubquery(function.getOperands()), policy);
+    } else if (RequestUtils.classifyCrossTableFunction(function.getOperator())
+        == CrossTableFunction.IN_PARTITIONED_SUBQUERY) {
+      validateGroovyScript(subqueries.compile(function.getOperands()), policy, subqueries);
     }
     for (Expression operandExpression : function.getOperands()) {
-      validateGroovyScript(operandExpression, policy);
+      validateGroovyScript(operandExpression, policy, subqueries);
     }
   }
 
@@ -2572,16 +2575,20 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
   /// it. Resolve the name the same way as the server, including the physical OFFLINE suffix.
   @VisibleForTesting
   static Set<String> extractLookupTableNames(PinotQuery pinotQuery) {
+    return extractLookupTableNames(pinotQuery, new PartitionedSubqueries());
+  }
+
+  private static Set<String> extractLookupTableNames(PinotQuery pinotQuery, PartitionedSubqueries subqueries) {
     Set<String> lookupTableNames = new HashSet<>();
     Deque<PinotQuery> pendingQueries = new ArrayDeque<>();
     pendingQueries.addLast(pinotQuery);
     while (!pendingQueries.isEmpty()) {
       PinotQuery query = pendingQueries.removeLast();
-      collectLookupTableNames(query.getSelectList(), lookupTableNames, pendingQueries);
-      collectLookupTableNames(query.getFilterExpression(), lookupTableNames, pendingQueries);
-      collectLookupTableNames(query.getHavingExpression(), lookupTableNames, pendingQueries);
-      collectLookupTableNames(query.getGroupByList(), lookupTableNames, pendingQueries);
-      collectLookupTableNames(query.getOrderByList(), lookupTableNames, pendingQueries);
+      collectLookupTableNames(query.getSelectList(), lookupTableNames, pendingQueries, subqueries);
+      collectLookupTableNames(query.getFilterExpression(), lookupTableNames, pendingQueries, subqueries);
+      collectLookupTableNames(query.getHavingExpression(), lookupTableNames, pendingQueries, subqueries);
+      collectLookupTableNames(query.getGroupByList(), lookupTableNames, pendingQueries, subqueries);
+      collectLookupTableNames(query.getOrderByList(), lookupTableNames, pendingQueries, subqueries);
       DataSource dataSource = query.getDataSource();
       if (dataSource != null && dataSource.isSetSubquery()) {
         pendingQueries.addLast(dataSource.getSubquery());
@@ -2591,16 +2598,16 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
   }
 
   private static void collectLookupTableNames(@Nullable List<Expression> expressions, Set<String> lookupTableNames,
-      Deque<PinotQuery> pendingQueries) {
+      Deque<PinotQuery> pendingQueries, PartitionedSubqueries subqueries) {
     if (expressions != null) {
       for (Expression expression : expressions) {
-        collectLookupTableNames(expression, lookupTableNames, pendingQueries);
+        collectLookupTableNames(expression, lookupTableNames, pendingQueries, subqueries);
       }
     }
   }
 
   private static void collectLookupTableNames(@Nullable Expression expression, Set<String> lookupTableNames,
-      Deque<PinotQuery> pendingQueries) {
+      Deque<PinotQuery> pendingQueries, PartitionedSubqueries subqueries) {
     if (expression == null || expression.getType() != ExpressionType.FUNCTION) {
       return;
     }
@@ -2615,7 +2622,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
         String name = new LiteralContext(tableName).getStringValue();
         lookupTableNames.add(TableNameBuilder.OFFLINE.tableNameWithType(name));
       }
-      case IN_PARTITIONED_SUBQUERY -> pendingQueries.addLast(compilePartitionedSubquery(operands));
+      case IN_PARTITIONED_SUBQUERY -> pendingQueries.addLast(subqueries.compile(operands));
       case IN_SUBQUERY -> {
         // The separately executed broker request authorizes its own tables.
       }
@@ -2624,18 +2631,33 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       }
     }
     // Recurse regardless, so that a lookup() nested inside another lookup()'s join value is collected too
-    collectLookupTableNames(operands, lookupTableNames, pendingQueries);
+    collectLookupTableNames(operands, lookupTableNames, pendingQueries, subqueries);
   }
 
-  private static PinotQuery compilePartitionedSubquery(List<Expression> operands) {
-    Literal sql = operands.size() == 2 ? operands.get(1).getLiteral() : null;
-    if (sql == null || !sql.isSetStringValue()) {
-      throw new BadQueryRequestException("IN_PARTITIONED_SUBQUERY requires a literal SQL subquery");
+  /// Compiles each SQL string once per request. Dependency collection and expression validation only read the
+  /// resulting query trees. Confined to the request thread.
+  private static final class PartitionedSubqueries {
+    @Nullable
+    private Map<String, PinotQuery> _queries;
+
+    PinotQuery compile(List<Expression> operands) {
+      Literal sql = operands.size() == 2 ? operands.get(1).getLiteral() : null;
+      if (sql == null || !sql.isSetStringValue()) {
+        throw new BadQueryRequestException("IN_PARTITIONED_SUBQUERY requires a literal SQL subquery");
+      }
+      if (_queries == null) {
+        _queries = new HashMap<>();
+      }
+      return _queries.computeIfAbsent(sql.getStringValue(),
+          BaseSingleStageBrokerRequestHandler::compilePartitionedSubquery);
     }
+  }
+
+  private static PinotQuery compilePartitionedSubquery(String sql) {
     QueryThreadContext.checkTerminationAndSampleUsage("Partitioned subquery compilation");
     PinotQuery subquery;
     try {
-      subquery = CalciteSqlParser.compileToPinotQuery(sql.getStringValue());
+      subquery = CalciteSqlParser.compileToPinotQuery(sql);
     } catch (RuntimeException e) {
       throw new BadQueryRequestException("Cannot compile partitioned subquery", e);
     }
