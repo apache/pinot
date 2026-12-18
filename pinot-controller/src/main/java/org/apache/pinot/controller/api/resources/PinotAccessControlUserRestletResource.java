@@ -41,6 +41,7 @@ import javax.ws.rs.QueryParam;
 import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.MediaType;
 import javax.ws.rs.core.Response;
+import org.apache.helix.AccessOption;
 import org.apache.helix.store.zk.ZkHelixPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.pinot.common.metadata.ZKMetadataProvider;
@@ -56,6 +57,7 @@ import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.spi.config.user.ComponentType;
 import org.apache.pinot.spi.config.user.UserConfig;
 import org.apache.pinot.spi.utils.JsonUtils;
+import org.apache.zookeeper.data.Stat;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -87,12 +89,17 @@ public class PinotAccessControlUserRestletResource {
   /// ```
   ///
   ///  - "/users/{username}", "/users/{username}/"
-  ///  PUT Request body example : same as POST Request Body
+  ///  For a role-only edit, submit the user object from the GET response with the new role.
+  ///  Include a password only for an explicit change with `passwordChanged=true`.
   /// {@inheritDoc}
   public static final Logger LOGGER = LoggerFactory.getLogger(PinotAccessControlUserRestletResource.class);
 
+  private final PinotHelixResourceManager _pinotHelixResourceManager;
+
   @Inject
-  PinotHelixResourceManager _pinotHelixResourceManager;
+  public PinotAccessControlUserRestletResource(PinotHelixResourceManager pinotHelixResourceManager) {
+    _pinotHelixResourceManager = pinotHelixResourceManager;
+  }
 
   @GET
   @Produces(MediaType.APPLICATION_JSON)
@@ -210,14 +217,47 @@ public class PinotAccessControlUserRestletResource {
       @ApiParam(value = "CONTROLLER|SERVER|BROKER") @QueryParam("component") String componentTypeStr,
       @QueryParam("passwordChanged") boolean passwordChanged, String userConfigString) {
 
+    ComponentType componentType = Constants.validateComponentType(componentTypeStr);
+    if (componentType == null) {
+      throw new ControllerApplicationException(LOGGER, "Missing user component", Response.Status.BAD_REQUEST);
+    }
+    String usernameWithComponentType = username + "_" + componentType.name();
+    String path = ZKMetadataProvider.constructPropertyStorePathForUserConfig(usernameWithComponentType);
     try {
-      String usernameWithComponentType = username + "_" + ComponentType.valueOf(componentTypeStr);
-      String path = ZKMetadataProvider.constructPropertyStorePathForUserConfig(usernameWithComponentType);
-      ZNRecord current = ZKMetadataProvider.getZnRecord(_pinotHelixResourceManager.getPropertyStore(), path);
+      ZkHelixPropertyStore<ZNRecord> propertyStore = _pinotHelixResourceManager.getPropertyStore();
+      ZNRecord current = ZKMetadataProvider.getZnRecord(propertyStore, path);
       if (current == null) {
         throw new ControllerApplicationException(LOGGER,
             "Request user " + usernameWithComponentType + " does not exist", Response.Status.NOT_FOUND);
       }
+      UserConfig userConfig = parseUserUpdate(userConfigString, current, passwordChanged);
+      if (!usernameWithComponentType.equals(userConfig.getUsernameWithComponent())) {
+        throw new ControllerApplicationException(LOGGER,
+            "Request user " + usernameWithComponentType + " does not match " + userConfig.getUsernameWithComponent()
+                + " in the Request body", Response.Status.BAD_REQUEST);
+      }
+      // Helix returns false for both a stale version and a failed write.
+      int expectedVersion = current.getVersion();
+      if (!_pinotHelixResourceManager.updateUserConfig(userConfig, expectedVersion)) {
+        Stat latest = propertyStore.getStat(path, AccessOption.PERSISTENT);
+        if (latest != null && latest.getVersion() != expectedVersion) {
+          throw new ControllerApplicationException(LOGGER,
+              "User " + usernameWithComponentType + " changed. Reload and retry.", Response.Status.CONFLICT);
+        }
+        throw new ControllerApplicationException(LOGGER, "Could not update user " + usernameWithComponentType,
+            Response.Status.INTERNAL_SERVER_ERROR);
+      }
+      return new SuccessResponse("User config update for " + usernameWithComponentType);
+    } catch (ControllerApplicationException e) {
+      throw e;
+    } catch (Exception e) {
+      throw new ControllerApplicationException(LOGGER, "Could not update user " + usernameWithComponentType,
+          Response.Status.INTERNAL_SERVER_ERROR, e);
+    }
+  }
+
+  private static UserConfig parseUserUpdate(String userConfigString, ZNRecord current, boolean passwordChanged) {
+    try {
       ObjectNode request = JsonUtils.stringToObject(userConfigString, ObjectNode.class);
       if (!passwordChanged) {
         request.put(UserConfig.PASSWORD_KEY, current.getSimpleField(UserConfig.PASSWORD_KEY));
@@ -226,20 +266,7 @@ public class PinotAccessControlUserRestletResource {
       if (passwordChanged) {
         userConfig.setPassword(BcryptUtils.encrypt(userConfig.getPassword()));
       }
-      String usernameWithComponentTypeFromUserConfig = userConfig.getUsernameWithComponent();
-      if (!usernameWithComponentType.equals(usernameWithComponentTypeFromUserConfig)) {
-        throw new ControllerApplicationException(LOGGER,
-            "Request user " + usernameWithComponentType + " does not match " + usernameWithComponentTypeFromUserConfig
-                + " in the Request body", Response.Status.BAD_REQUEST);
-      }
-      // A concurrent password change must not be undone by a role or permission edit.
-      if (!_pinotHelixResourceManager.updateUserConfig(userConfig, current.getVersion())) {
-        throw new ControllerApplicationException(LOGGER,
-            "Could not update user " + usernameWithComponentType + ". Reload and retry.", Response.Status.CONFLICT);
-      }
-      return new SuccessResponse("User config update for " + usernameWithComponentType);
-    } catch (ControllerApplicationException e) {
-      throw e;
+      return userConfig;
     } catch (Exception e) {
       throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.BAD_REQUEST, e);
     }
