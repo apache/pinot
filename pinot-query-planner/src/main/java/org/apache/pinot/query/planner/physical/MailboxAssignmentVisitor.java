@@ -90,16 +90,20 @@ public class MailboxAssignmentVisitor extends DefaultPostOrderTraversalVisitor<V
                 MailboxInfo::ofSenders);
           } else if (sendNode.getExchangeType() == PinotRelExchangeType.PIPELINE_BREAKER
               && sendNode.getKeys().isEmpty()
-              && DispatchablePlanMetadata.UNKNOWN_PARTITION_FUNCTION.equals(senderMetadata.getPartitionFunction())) {
-            // The build side of a dynamic broadcast join from a stage whose rows follow no partitioning: its worker ids
-            // pair with those of no other stage. Send the values to every receiver, which filters the same rows as long
-            // as each row of the receiver is on one worker. A replicated table is on every worker, so each worker
-            // would keep the same rows of the table, unless there is only one.
+              && (DispatchablePlanMetadata.UNKNOWN_PARTITION_FUNCTION.equals(senderMetadata.getPartitionFunction())
+                  || ((hasServerWorkerIds(senderMetadata) || hasServerWorkerIds(receiverMetadata))
+                      && !senderServerMap.equals(receiverServerMap)))) {
+            // The build side of a dynamic broadcast join whose worker ids do not pair with those of the receiver: the
+            // rows of the sender follow no partitioning, or the worker ids of one of the stages stand for its servers
+            // and the stages have different workers, which broker pruning can leave them with. Send the values to
+            // every receiver instead, which filters the same rows as long as each row of the receiver is on one
+            // worker. A replicated table is on every worker, and its plan counts on the values to leave each of its
+            // rows on one of them, which only a single worker does.
             Preconditions.checkState(receiverMetadata.getReplicatedSegments() == null || numReceivers == 1,
-                "Cannot send the values of the dynamic broadcast join in stage: %s LOCAL from stage: %s: the rows of "
-                    + "the sender follow no partitioning, so its workers cannot be paired with those of the receiver, "
-                    + "and broadcasting the values would repeat the rows of table: %s hinted is_replicated='true' on "
-                    + "each of its %s workers",
+                "Cannot send the values of the dynamic broadcast join in stage: %s LOCAL from stage: %s: the workers "
+                    + "of the two stages do not stand for the same rows, so they cannot be paired, and broadcasting "
+                    + "the values would repeat the rows of table: %s hinted is_replicated='true' on each of its %s "
+                    + "workers. Use right_distribution_type='broadcast' for that join",
                 receiverStageId, senderStageId, receiverMetadata.getScannedTables(), numReceivers);
             sendNode.setDistributionType(RelDistribution.Type.BROADCAST_DISTRIBUTED);
             connectWorkers(receiverStageId, receiverServerMap, senderMailboxesMap, numSenders,
@@ -155,6 +159,14 @@ public class MailboxAssignmentVisitor extends DefaultPostOrderTraversalVisitor<V
     return null;
   }
 
+  /// Returns whether the worker ids of the stage stand for its servers rather than for partitions: it scans a table
+  /// without a `partition_key` hint, or takes its workers from such a stage. A stage that scans a replicated table
+  /// has the partition function of the stage whose workers it takes when its worker ids keep standing for the
+  /// partitions of that stage, and none otherwise.
+  private static boolean hasServerWorkerIds(DispatchablePlanMetadata metadata) {
+    return metadata.getPartitionFunction() == null;
+  }
+
   /// Returns whether worker `k` of the sender of a local exchange pairs with worker `k` of the receiver, or with its
   /// `k`-th range of workers: the receiver pairs its worker ids with those of its local exchange inputs, or the sender
   /// scans a replicated table with the same rows on every worker, which pairs with any worker of the receiver.
@@ -198,7 +210,7 @@ public class MailboxAssignmentVisitor extends DefaultPostOrderTraversalVisitor<V
   ///
   /// They are not guaranteed to be co-located, so this does not assert it. A colocated semi-join is the exception:
   /// `PinotJoinToDynamicBroadcastRule` emits a SINGLETON `PIPELINE_BREAKER` exchange on the build side purely from the
-  /// `is_colocated_by_join_keys` hint, and the build (sender) leaf and join (receiver) leaf are routed independently
+  /// join hints, and the build (sender) leaf and join (receiver) leaf are routed independently
   /// per table. During a rolling restart some segments are temporarily not queryable, so each side may reroute a
   /// partition to a different replica, leaving worker `i` on different servers. Rather than failing the query, we fall
   /// back to a cross-server send: the exchange stays correct because worker id still maps to the same partition on both

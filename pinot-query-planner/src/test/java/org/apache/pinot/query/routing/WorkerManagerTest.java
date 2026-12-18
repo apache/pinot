@@ -27,8 +27,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.stream.IntStream;
 import javax.annotation.Nullable;
+import org.apache.calcite.rel.RelDistribution;
 import org.apache.helix.model.InstanceConfig;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
+import org.apache.pinot.calcite.rel.logical.PinotRelExchangeType;
 import org.apache.pinot.common.config.provider.TableCache;
 import org.apache.pinot.common.request.BrokerRequest;
 import org.apache.pinot.common.request.Expression;
@@ -48,7 +50,9 @@ import org.apache.pinot.query.planner.physical.DispatchablePlanContext;
 import org.apache.pinot.query.planner.physical.DispatchablePlanFragment;
 import org.apache.pinot.query.planner.physical.DispatchablePlanMetadata;
 import org.apache.pinot.query.planner.physical.DispatchableSubPlan;
+import org.apache.pinot.query.planner.plannode.MailboxReceiveNode;
 import org.apache.pinot.query.planner.plannode.MailboxSendNode;
+import org.apache.pinot.query.planner.plannode.PlanNode;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.FieldSpec;
@@ -3679,6 +3683,163 @@ public class WorkerManagerTest {
       segmentsByType.values().forEach(segmentsToQuery -> segments.addAll(segmentsToQuery.getSegments()));
     }
     return segments;
+  }
+
+  /// The values of a dynamic broadcast join that are sent `local` between tables without partitions pair the workers
+  /// of the two scans by worker id. When the scans do not have the same workers, as broker pruning can leave them, or
+  /// the values come from a `UNION ALL` of scans on different servers, the values go to every worker instead. A
+  /// replicated table cannot take them that way, because every worker would then keep the same rows of it, so the
+  /// query fails.
+  @Test
+  public void testLocalDynamicBroadcastJoinWithDifferentWorkers() {
+    QueryEnvironment queryEnvironment = newScansOnDifferentServersQueryEnvironment();
+    String localFilter = "/*+ joinOptions(join_strategy='dynamic_broadcast', right_distribution_type='local') */";
+    String query = "SELECT " + localFilter + " col1 FROM fact WHERE col1 IN (SELECT col1 FROM %s)";
+    assertEquals(pipelineBreakerDistributionType(queryEnvironment.planQuery(String.format(query, "fact"))),
+        RelDistribution.Type.SINGLETON);
+    assertEquals(pipelineBreakerDistributionType(queryEnvironment.planQuery(String.format(query, "other"))),
+        RelDistribution.Type.BROADCAST_DISTRIBUTED);
+    String unionAll = String.format(query, "fact WHERE col2 = 'x' UNION ALL SELECT col1 FROM other");
+    assertEquals(pipelineBreakerDistributionType(queryEnvironment.planQuery(unionAll)),
+        RelDistribution.Type.BROADCAST_DISTRIBUTED);
+
+    // The replicated table has the workers of the fact table it is joined with
+    String replicatedQuery =
+        "SELECT /*+ joinOptions(left_distribution_type='local', right_distribution_type='local') */ fact.col1 "
+            + "FROM fact JOIN (SELECT " + localFilter + " col1 FROM dim /*+ tableOptions(is_replicated='true') */ "
+            + "WHERE col1 IN (SELECT col1 FROM %s)) d ON fact.col1 = d.col1";
+    assertEquals(pipelineBreakerDistributionType(queryEnvironment.planQuery(String.format(replicatedQuery, "fact"))),
+        RelDistribution.Type.SINGLETON);
+    RuntimeException e = expectThrows(RuntimeException.class,
+        () -> queryEnvironment.planQuery(String.format(replicatedQuery, "other")));
+    Throwable cause = e.getCause();
+    assertTrue(cause instanceof IllegalStateException, String.valueOf(cause));
+    assertTrue(cause.getMessage().startsWith("Cannot send the values of the dynamic broadcast join"),
+        cause.getMessage());
+  }
+
+  /// A replicated table that takes the workers of a scan without partitions has worker ids that stand for servers. The
+  /// values of a dynamic broadcast join that come `local` from a partitioned scan pair with them when the two stages
+  /// have the same workers on the same servers. Otherwise the query fails.
+  @Test
+  public void testLocalDynamicBroadcastJoinIntoReplicatedTableWithWorkersOfScanWithoutPartitions() {
+    String query = "SELECT /*+ joinOptions(left_distribution_type='local', right_distribution_type='local') */ a.col2, "
+        + "r.col2 FROM " + COLOCATED_TABLE_A + " a JOIN (SELECT /*+ joinOptions(join_strategy='dynamic_broadcast', "
+        + "right_distribution_type='local') */ col1, col2 FROM " + COLOCATED_TABLE_B + " /*+ tableOptions("
+        + "is_replicated='true') */ WHERE col1 IN (SELECT col1 FROM " + COLOCATED_TABLE_A + " " + colocatedTableHint(2)
+        + ")) r ON a.col1 = r.col1";
+    List<String> segmentsA = List.of("a_seg0", "a_seg1");
+    // Partition p is on server p, like the segment of partition p that the scan without partitions reads
+    QueryEnvironment sameServers = newColocatedJoinQueryEnvironment(
+        new ColocatedTableSpec(2, false).survivingSegments(segmentsA), new ColocatedTableSpec(4, false));
+    assertEquals(pipelineBreakerDistributionType(sameServers.planQuery(query)), RelDistribution.Type.SINGLETON);
+
+    // Partition 0 is on server 1, and partition 1 on server 0
+    QueryEnvironment swappedServers = newColocatedJoinQueryEnvironment(new ColocatedTableSpec(2, false)
+        .partitionServerIndexes(Map.of(0, Set.of(1), 1, Set.of(0))).survivingSegments(segmentsA),
+        new ColocatedTableSpec(4, false));
+    RuntimeException e = expectThrows(RuntimeException.class, () -> swappedServers.planQuery(query));
+    Throwable cause = e.getCause();
+    assertTrue(cause instanceof IllegalStateException, String.valueOf(cause));
+    assertTrue(cause.getMessage().startsWith("Cannot send the values of the dynamic broadcast join"),
+        cause.getMessage());
+  }
+
+  /// A spool shares the values of a dynamic broadcast join between the scans that they filter. Each scan gets them as
+  /// it does without the spool: from the worker with the same id when it has the workers of the scan that sends them,
+  /// and from every worker when it does not.
+  @Test
+  public void testLocalDynamicBroadcastJoinValuesSharedBySpool() {
+    QueryEnvironment queryEnvironment = newScansOnDifferentServersQueryEnvironment();
+    String filtered = "SELECT /*+ joinOptions(join_strategy='dynamic_broadcast', right_distribution_type='local') */ "
+        + "col1 FROM %s WHERE col1 IN (SELECT col1 FROM fact)";
+    String query = String.format(filtered, "fact") + " UNION ALL " + String.format(filtered, "other");
+    for (boolean useSpools : new boolean[]{false, true}) {
+      DispatchableSubPlan dispatchableSubPlan = queryEnvironment.planQuery("SET useSpools=" + useSpools + "; " + query);
+      assertEquals(numPipelineBreakers(dispatchableSubPlan), useSpools ? 1 : 2);
+      assertEquals(valueSenderWorkerIds(dispatchableSubPlan, "fact"), List.of(List.of(0), List.of(1)));
+      assertEquals(valueSenderWorkerIds(dispatchableSubPlan, "other"), List.of(List.of(0, 1), List.of(0, 1)));
+    }
+  }
+
+  /// Returns an environment with the tables `fact` on servers 1 and 2, `other` on servers 2 and 3 and `dim` on all
+  /// three, none of them with partitions.
+  private static QueryEnvironment newScansOnDifferentServersQueryEnvironment() {
+    MockRoutingManagerFactory factory = new MockRoutingManagerFactory(1, 2, 3);
+    factory.registerTable(getSchemaBuilder("fact").build(), "fact_OFFLINE");
+    factory.registerSegment(1, "fact_OFFLINE", "fact_1");
+    factory.registerSegment(2, "fact_OFFLINE", "fact_2");
+    factory.registerTable(getSchemaBuilder("other").build(), "other_OFFLINE");
+    factory.registerSegment(2, "other_OFFLINE", "other_1");
+    factory.registerSegment(3, "other_OFFLINE", "other_2");
+    factory.registerTable(getSchemaBuilder("dim").build(), "dim_OFFLINE");
+    for (int port = 1; port <= 3; port++) {
+      factory.registerSegment(port, "dim_OFFLINE", "dim_0");
+    }
+    return new QueryEnvironment(CommonConstants.DEFAULT_DATABASE, factory.buildTableCache(),
+        new WorkerManager("Broker_localhost", "localhost", 4, factory.buildRoutingManager(null)));
+  }
+
+  /// Returns the number of pipeline breaker exchanges of the plan.
+  private static int numPipelineBreakers(DispatchableSubPlan dispatchableSubPlan) {
+    int numPipelineBreakers = 0;
+    for (DispatchablePlanFragment fragment : dispatchableSubPlan.getQueryStageMap().values()) {
+      if (fragment.getPlanFragment().getFragmentRoot() instanceof MailboxSendNode sendNode
+          && sendNode.getExchangeType() == PinotRelExchangeType.PIPELINE_BREAKER) {
+        numPipelineBreakers++;
+      }
+    }
+    return numPipelineBreakers;
+  }
+
+  /// Returns, for each worker of the stage that filters the given table by the values of a dynamic broadcast join, the
+  /// ids of the workers that send it the values.
+  private static List<List<Integer>> valueSenderWorkerIds(DispatchableSubPlan dispatchableSubPlan, String tableName) {
+    for (DispatchablePlanFragment fragment : dispatchableSubPlan.getQueryStageMap().values()) {
+      MailboxReceiveNode receiveNode = pipelineBreakerReceive(fragment.getPlanFragment().getFragmentRoot());
+      if (receiveNode == null || !fragment.getTableName().startsWith(tableName)) {
+        continue;
+      }
+      List<List<Integer>> senderWorkerIds = new ArrayList<>();
+      for (WorkerMetadata workerMetadata : fragment.getWorkerMetadataList()) {
+        MailboxInfos mailboxInfos = workerMetadata.getMailboxInfosMap().get(receiveNode.getSenderStageId());
+        List<Integer> workerIds = new ArrayList<>();
+        for (MailboxInfo mailboxInfo : mailboxInfos.getMailboxInfos()) {
+          workerIds.addAll(mailboxInfo.getWorkerIds());
+        }
+        workerIds.sort(null);
+        senderWorkerIds.add(workerIds);
+      }
+      return senderWorkerIds;
+    }
+    throw new AssertionError("Found no stage that filters table: " + tableName + " by the values of a join");
+  }
+
+  /// Returns the pipeline breaker receive node of the stage that the given node belongs to, looking at the node and
+  /// below it, or `null` if there is none.
+  @Nullable
+  private static MailboxReceiveNode pipelineBreakerReceive(PlanNode node) {
+    if (node instanceof MailboxReceiveNode receiveNode) {
+      return receiveNode.getExchangeType() == PinotRelExchangeType.PIPELINE_BREAKER ? receiveNode : null;
+    }
+    for (PlanNode input : node.getInputs()) {
+      MailboxReceiveNode receiveNode = pipelineBreakerReceive(input);
+      if (receiveNode != null) {
+        return receiveNode;
+      }
+    }
+    return null;
+  }
+
+  /// Returns the distribution type of the only pipeline breaker exchange of the plan.
+  private static RelDistribution.Type pipelineBreakerDistributionType(DispatchableSubPlan dispatchableSubPlan) {
+    for (DispatchablePlanFragment fragment : dispatchableSubPlan.getQueryStageMap().values()) {
+      if (fragment.getPlanFragment().getFragmentRoot() instanceof MailboxSendNode sendNode
+          && sendNode.getExchangeType() == PinotRelExchangeType.PIPELINE_BREAKER) {
+        return sendNode.getDistributionType();
+      }
+    }
+    throw new AssertionError("Found no pipeline breaker in: " + dispatchableSubPlan.getQueryStageMap().keySet());
   }
 
   /// Tests that literal-only stages (e.g. UNION ALL of constant values) are assigned to the same
