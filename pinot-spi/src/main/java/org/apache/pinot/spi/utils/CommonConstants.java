@@ -1163,7 +1163,9 @@ public class CommonConstants {
         public static final String MULTI_STAGE_LEAF_LIMIT = "multiStageLeafLimit";
 
         // TODO: Apply this to SSE as well
-        /// Throw an exception on reaching num_groups_limit instead of just setting a flag.
+        /// Throw an exception on reaching num_groups_limit instead of just setting a flag. In the multi-stage engine,
+        /// it applies both to the leaf stage, which runs the group-by in the single-stage engine, and to the
+        /// intermediate stage.
         public static final String ERROR_ON_NUM_GROUPS_LIMIT = "errorOnNumGroupsLimit";
 
         public static final String NUM_GROUPS_LIMIT = "numGroupsLimit";

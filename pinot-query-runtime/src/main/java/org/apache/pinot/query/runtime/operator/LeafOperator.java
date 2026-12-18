@@ -56,7 +56,9 @@ import org.apache.pinot.core.query.executor.ResultsBlockStreamer;
 import org.apache.pinot.core.query.logger.ServerQueryLogger;
 import org.apache.pinot.core.query.request.ServerQueryRequest;
 import org.apache.pinot.core.query.request.context.QueryContext;
+import org.apache.pinot.query.planner.plannode.AggregateNode;
 import org.apache.pinot.query.planner.plannode.ExplainedNode;
+import org.apache.pinot.query.planner.plannode.MvAggregateNode;
 import org.apache.pinot.query.planner.plannode.PlanNode;
 import org.apache.pinot.query.runtime.blocks.ErrorMseBlock;
 import org.apache.pinot.query.runtime.blocks.MseBlock;
@@ -65,6 +67,7 @@ import org.apache.pinot.query.runtime.blocks.SuccessMseBlock;
 import org.apache.pinot.query.runtime.operator.utils.TypeUtils;
 import org.apache.pinot.query.runtime.plan.MultiStageQueryStats;
 import org.apache.pinot.query.runtime.plan.OpChainExecutionContext;
+import org.apache.pinot.query.runtime.plan.server.ServerPlanRequestContext;
 import org.apache.pinot.spi.exception.EarlyTerminationException;
 import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.exception.TerminationException;
@@ -98,6 +101,9 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
   private final StatMap<StatKey> _statMap = new StatMap<>(StatKey.class);
   private final AtomicReference<ErrorMseBlock> _errorBlock = new AtomicReference<>();
   private final ResultsBlockStreamer _resultsBlockStreamer = this::addResultsBlock;
+  /// Whether to fail when the single-stage group-by of this leaf reaches `numGroupsLimit`. See
+  /// [#isErrorOnNumGroupsLimit(OpChainExecutionContext)].
+  private final boolean _errorOnNumGroupsLimit;
   @Nullable
   private final MultiStageQueryStats _pipelineBreakerStats;
 
@@ -135,6 +141,22 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
     _blockingQueue = new ArrayBlockingQueue<>(maxStreamingPendingBlocks != null ? maxStreamingPendingBlocks
         : QueryOptionValue.DEFAULT_MAX_STREAMING_PENDING_BLOCKS);
     _pipelineBreakerStats = pipelineBreakerStats;
+    _errorOnNumGroupsLimit = isErrorOnNumGroupsLimit(context);
+  }
+
+  /// Whether this leaf fails when its single-stage group-by reaches `numGroupsLimit`, as `errorOnNumGroupsLimit` asks.
+  ///
+  /// The intermediate [AggregateOperator] cannot detect a leaf that dropped groups: it checks only its own groups, and
+  /// when the hash exchange spreads them over workers that each stay under the limit, none of them fails. So the leaf
+  /// checks too. It resolves the option like [AggregateOperator], from the aggregate at the leaf-stage boundary. A
+  /// leaf without an aggregate has no group limit.
+  private static boolean isErrorOnNumGroupsLimit(OpChainExecutionContext context) {
+    ServerPlanRequestContext leafStageContext = context.getLeafStageContext();
+    PlanNode boundaryNode = leafStageContext != null ? leafStageContext.getLeafStageBoundaryNode() : null;
+    if (!(boundaryNode instanceof AggregateNode) && !(boundaryNode instanceof MvAggregateNode)) {
+      return false;
+    }
+    return AggregateOperator.getErrorOnNumGroupsLimit(boundaryNode.getNodeHint(), context.getOpChainMetadata());
   }
 
   public List<ServerQueryRequest> getRequests() {
@@ -588,6 +610,12 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
       if (onException != null) {
         onException.run();
       }
+    } else if (_errorOnNumGroupsLimit && _statMap.getBoolean(StatKey.NUM_GROUPS_LIMIT_REACHED)) {
+      // Checked after the exceptions, so that the limit error does not hide a more specific one
+      setErrorBlock(numGroupsLimitErrorBlock());
+      if (onException != null) {
+        onException.run();
+      }
     } else {
       // NOTE: Instance response block might contain data (not metadata only) when all the segments are pruned.
       //       Add the results block if it contains data.
@@ -614,10 +642,29 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
     if (_terminated) {
       throw new EarlyTerminationException("Query has been terminated");
     }
+    // A streaming group-by flushes partial blocks that already carry the flag: fail without waiting for the SSE to
+    // finish. The block is still queued, so that the opchain thread wakes up and returns the error block. That
+    // thread then terminates the operator, and the next block the SSE sends throws EarlyTerminationException.
+    if (_errorOnNumGroupsLimit && resultsBlock instanceof GroupByResultsBlock
+        && ((GroupByResultsBlock) resultsBlock).isNumGroupsLimitReached()) {
+      setErrorBlock(numGroupsLimitErrorBlock());
+    }
     if (!_blockingQueue.offer(resultsBlock, _context.getPassiveDeadlineMs() - System.currentTimeMillis(),
         TimeUnit.MILLISECONDS)) {
       throw new TimeoutException("Timed out waiting to add results block");
     }
+  }
+
+  /// The message names the limit of the leaf and how to raise it. The leaf takes its limit from the `numGroupsLimit`
+  /// query option or the server config, never from the `num_groups_limit` hint, which only the intermediate stage
+  /// reads. So a query that raised the limit with the hint can still fail here.
+  private ErrorMseBlock numGroupsLimitErrorBlock() {
+    Integer numGroupsLimit = QueryOptionsUtils.getNumGroupsLimit(_context.getOpChainMetadata());
+    String limit = numGroupsLimit != null ? numGroupsLimit + " groups" : "the server default number of groups";
+    return ErrorMseBlock.fromError(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED,
+        AggregateOperator.numGroupsLimitReachedMessage(_operatorId) + ". The leaf stage stops at " + limit
+            + " per segment. Raise it with the numGroupsLimit query option: the num_groups_limit hint only applies "
+            + "to the intermediate stage");
   }
 
   private void terminateAndClearResultsBlocks() {
