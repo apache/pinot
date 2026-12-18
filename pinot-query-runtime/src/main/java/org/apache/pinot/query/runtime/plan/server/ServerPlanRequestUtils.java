@@ -170,12 +170,14 @@ public class ServerPlanRequestUtils {
       SegmentsToQuery offlineSegments = tableSegmentsMap.get(TableType.OFFLINE.name());
       SegmentsToQuery realtimeSegments = tableSegmentsMap.get(TableType.REALTIME.name());
       assert offlineSegments != null && realtimeSegments != null;
-      // NOTE: Make a deep copy of PinotQuery for OFFLINE request.
+      // NOTE: Compile each request on its own deep copy of PinotQuery. The compilation adds the table type and the
+      //       request's side of the time boundary to the query, and the given query must not keep them: a caller can
+      //       build the requests from it again, and the OFFLINE request would then get both sides of the boundary.
       return List.of(
           compileInstanceRequest(executionContext, new PinotQuery(pinotQuery), timeBoundary, TableType.OFFLINE,
               rawTableName, offlineSegments, instanceDataManager),
-          compileInstanceRequest(executionContext, pinotQuery, timeBoundary, TableType.REALTIME, rawTableName,
-              realtimeSegments, instanceDataManager));
+          compileInstanceRequest(executionContext, new PinotQuery(pinotQuery), timeBoundary, TableType.REALTIME,
+              rawTableName, realtimeSegments, instanceDataManager));
     }
   }
 
