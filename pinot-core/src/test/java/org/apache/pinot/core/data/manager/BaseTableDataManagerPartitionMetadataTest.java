@@ -83,7 +83,7 @@ public class BaseTableDataManagerPartitionMetadataTest {
   @Test(dataProvider = "initializationFailure")
   public void testNewUpsertSegmentReadyOnlyAfterMetadataLoads(boolean failInitialization) {
     PartitionUpsertMetadataManager partition = mock(PartitionUpsertMetadataManager.class);
-    BaseTableDataManager table = createTableManager(partition);
+    HookRecordingTableDataManager table = createTableManager(partition);
     ImmutableSegment segment = createSegment();
     IllegalStateException failure = new IllegalStateException("Metadata initialization failed");
     doAnswer(invocation -> {
@@ -108,6 +108,7 @@ public class BaseTableDataManagerPartitionMetadataTest {
     }
     verify(segment).onSegmentAdded();
     verify(partition).addSegment(segment);
+    assertEquals(table._numUpsertSegmentAddedCalls, failInitialization ? 0 : 1);
   }
 
   @DataProvider
@@ -234,7 +235,7 @@ public class BaseTableDataManagerPartitionMetadataTest {
   public void testUpsertPreloadReadyBeforePublication(boolean failInitialization) {
     PartitionUpsertMetadataManager partition = mock(PartitionUpsertMetadataManager.class);
     when(partition.isPreloading()).thenReturn(true);
-    BaseTableDataManager table = createTableManager(partition);
+    HookRecordingTableDataManager table = createTableManager(partition);
     ImmutableSegment segment = createSegment();
     IllegalStateException failure = new IllegalStateException("Metadata preload failed");
     doAnswer(invocation -> {
@@ -259,6 +260,8 @@ public class BaseTableDataManagerPartitionMetadataTest {
       verify(segment).onSegmentAdded();
     }
     verify(partition).preloadSegment(segment);
+    // Preloaded segments come with their snapshot, so the hook doesn't run
+    assertEquals(table._numUpsertSegmentAddedCalls, 0);
   }
 
   @DataProvider
@@ -359,14 +362,30 @@ public class BaseTableDataManagerPartitionMetadataTest {
     verify(committedSegment, never()).destroy();
   }
 
-  private static BaseTableDataManager createTableManager(PartitionUpsertMetadataManager partition) {
-    return createTableManager(TableType.OFFLINE, partition);
+  @Test
+  public void testUpsertReplacementCallsSegmentAddedHook() {
+    PartitionUpsertMetadataManager partition = mock(PartitionUpsertMetadataManager.class);
+    HookRecordingTableDataManager table = createTableManager(partition);
+    UpsertContext context = mock(UpsertContext.class);
+    when(context.getConsistencyMode()).thenReturn(ConsistencyMode.NONE);
+    when(table._tableUpsertMetadataManager.getContext()).thenReturn(context);
+    ImmutableSegment oldSegment = createSegment();
+    table.registerSegment(SEGMENT_NAME, new ImmutableSegmentDataManager(oldSegment));
+
+    ImmutableSegment replacement = createSegment();
+    table.addSegment(replacement, null);
+    verify(partition).replaceSegment(replacement, oldSegment);
+    assertEquals(table._numUpsertSegmentAddedCalls, 1);
+  }
+
+  private static HookRecordingTableDataManager createTableManager(PartitionUpsertMetadataManager partition) {
+    return (HookRecordingTableDataManager) createTableManager(TableType.OFFLINE, partition);
   }
 
   private static BaseTableDataManager createTableManager(TableType tableType,
       PartitionUpsertMetadataManager partition) {
     BaseTableDataManager table = tableType == TableType.OFFLINE
-        ? new OfflineTableDataManager()
+        ? new HookRecordingTableDataManager()
         : new RealtimeTableDataManager(null);
     // A realtime table name lets the partition id come from the LLC segment name, without ZK, for both table types
     table._tableNameWithType = "testTable_REALTIME";
@@ -431,6 +450,17 @@ public class BaseTableDataManagerPartitionMetadataTest {
     @Override
     protected void doDestroy() {
       _segment.destroy();
+    }
+  }
+
+  /// Counts the upsert segment-added hook calls. The hook runs after a segment is added to or replaced in its
+  /// partition, and not when that fails or the segment is preloaded.
+  private static class HookRecordingTableDataManager extends OfflineTableDataManager {
+    int _numUpsertSegmentAddedCalls;
+
+    @Override
+    protected void onUpsertSegmentAdded(int partitionId, PartitionUpsertMetadataManager partitionManager) {
+      _numUpsertSegmentAddedCalls++;
     }
   }
 }

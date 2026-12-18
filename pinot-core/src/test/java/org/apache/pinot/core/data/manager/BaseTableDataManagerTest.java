@@ -794,6 +794,7 @@ public class BaseTableDataManagerTest {
     TableUpsertMetadataManager tableUpsertMetadataManager = mock(TableUpsertMetadataManager.class);
     when(tableUpsertMetadataManager.getContext()).thenReturn(upsertContext);
     PartitionUpsertMetadataManager partitionUpsertMetadataManager = mock(PartitionUpsertMetadataManager.class);
+    when(partitionUpsertMetadataManager.getContext()).thenReturn(upsertContext);
     when(tableUpsertMetadataManager.getOrCreatePartitionManager(0)).thenReturn(partitionUpsertMetadataManager);
     tableDataManager._tableUpsertMetadataManager = tableUpsertMetadataManager;
     // The add of the segment failed, so its upsert metadata is not initialized, and an earlier load left a snapshot
