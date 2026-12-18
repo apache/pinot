@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.segment.local.segment.index.loader;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.annotations.VisibleForTesting;
 import java.util.Collections;
 import java.util.HashMap;
@@ -26,17 +27,21 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import javax.annotation.Nullable;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pinot.segment.local.segment.index.loader.columnminmaxvalue.ColumnMinMaxValueGeneratorMode;
 import org.apache.pinot.segment.local.utils.TableConfigUtils;
-import org.apache.pinot.segment.spi.ColumnMetadata;
 import org.apache.pinot.segment.spi.creator.SegmentVersion;
 import org.apache.pinot.segment.spi.index.FieldIndexConfigs;
 import org.apache.pinot.segment.spi.index.FieldIndexConfigsUtil;
+import org.apache.pinot.segment.spi.index.ForwardIndexConfig;
 import org.apache.pinot.segment.spi.index.StandardIndexes;
+import org.apache.pinot.segment.spi.index.creator.VectorIndexConfig;
 import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
 import org.apache.pinot.segment.spi.loader.SegmentDirectoryLoaderRegistry;
+import org.apache.pinot.segment.spi.store.SegmentDirectory;
 import org.apache.pinot.spi.config.instance.InstanceDataManagerConfig;
 import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.config.table.IndexConfig;
@@ -51,12 +56,17 @@ import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.OpenStructNaming;
 import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.env.PinotConfiguration;
+import org.apache.pinot.spi.utils.JsonUtils;
 import org.apache.pinot.spi.utils.ReadMode;
 import org.apache.pinot.spi.utils.TimestampIndexUtils;
 
 
 /// Index loading config with shared table-level state and segment-local mutable overrides.
 public class IndexLoadingConfig {
+  /// Instance config key, relative to `pinot.server.instance`, that enables mapped (file-backed)
+  /// serving metadata. Disabled by default.
+  public static final String MAPPED_SEGMENT_METADATA_ENABLED = "segment.metadata.mmap.enabled";
   private static final int DEFAULT_REALTIME_AVG_MULTI_VALUE_COUNT = 2;
   public static final String READ_MODE_KEY = "readMode";
 
@@ -73,6 +83,29 @@ public class IndexLoadingConfig {
   private boolean _errorOnColumnBuildFailure;
   private boolean _forwardIndexOnly;
   private ResolvedIndexState _resolvedIndexState;
+  // Owned: index state resolved per tier for the tier copies made from this config, created on first use. Only used
+  // with a schema, where the state depends on the immutable state, the tier and the static forward index defaults.
+  @Nullable
+  private volatile ConcurrentMap<String, TierResolvedIndexState> _ownedResolvedIndexStateByTier;
+  // Borrowed: on a tier copy, the per-tier map of the config it was copied from, which it reads and fills. Cleared by
+  // any override that changes what the copy resolves (see invalidateResolvedIndexState).
+  @Nullable
+  private ConcurrentMap<String, TierResolvedIndexState> _borrowedResolvedIndexStateByTier;
+
+  /// A resolved index state shared by tier copies, with the default forward index config it was resolved under. The
+  /// resolved forward index configs capture static defaults (such as the raw index writer version) that can change at
+  /// runtime; [ForwardIndexConfig#getDefault] never returns an instance from before such a change, so the same instance
+  /// means the state is current. A different instance may also come from concurrent callers when nothing changed, which
+  /// only costs resolving the state again.
+  private static final class TierResolvedIndexState {
+    private final ResolvedIndexState _state;
+    private final ForwardIndexConfig _forwardIndexDefault;
+
+    private TierResolvedIndexState(ResolvedIndexState state, ForwardIndexConfig forwardIndexDefault) {
+      _state = state;
+      _forwardIndexDefault = forwardIndexDefault;
+    }
+  }
 
   /// Immutable table-level state shared by derived segment configs.
   private static final class ImmutableState {
@@ -99,12 +132,17 @@ public class IndexLoadingConfig {
     private final List<String> _sortedColumns;
     private final ColumnMinMaxValueGeneratorMode _columnMinMaxValueGeneratorMode;
     private final boolean _hasOpenStructColumns;
+    private final boolean _mappedSegmentMetadataEnabled;
 
     private ImmutableState(@Nullable InstanceDataManagerConfig instanceDataManagerConfig,
         @Nullable TableConfig tableConfig, @Nullable Schema schema) {
       _instanceDataManagerConfig = instanceDataManagerConfig;
       _tableConfig = tableConfig;
       _schema = schema;
+      PinotConfiguration instanceConfig =
+          instanceDataManagerConfig != null ? instanceDataManagerConfig.getConfig() : null;
+      _mappedSegmentMetadataEnabled =
+          instanceConfig != null && instanceConfig.getProperty(MAPPED_SEGMENT_METADATA_ENABLED, false);
 
       String instanceId = null;
       boolean isRealtimeOffHeapAllocation = false;
@@ -261,6 +299,10 @@ public class IndexLoadingConfig {
     return _immutableState._instanceDataManagerConfig;
   }
 
+  public boolean isMappedSegmentMetadataEnabled() {
+    return _immutableState._mappedSegmentMetadataEnabled;
+  }
+
   @Nullable
   public TableConfig getTableConfig() {
     return _immutableState._tableConfig;
@@ -292,9 +334,29 @@ public class IndexLoadingConfig {
 
   private ResolvedIndexState getResolvedIndexState() {
     if (_resolvedIndexState == null) {
-      refreshIndexConfigs();
+      ConcurrentMap<String, TierResolvedIndexState> shared = _borrowedResolvedIndexStateByTier;
+      if (shared != null) {
+        // Read before resolving: if the defaults change in between, the entry is marked stale and resolved again
+        ForwardIndexConfig forwardIndexDefault = ForwardIndexConfig.getDefault(FieldConfig.EncodingType.DICTIONARY);
+        TierResolvedIndexState cached = shared.get(_segmentTier);
+        if (cached != null && cached._forwardIndexDefault == forwardIndexDefault) {
+          _resolvedIndexState = cached._state;
+        } else {
+          refreshIndexConfigs();
+          shared.put(_segmentTier, new TierResolvedIndexState(_resolvedIndexState, forwardIndexDefault));
+        }
+      } else {
+        refreshIndexConfigs();
+      }
     }
     return _resolvedIndexState;
+  }
+
+  /// Drops the resolved index state after an override that changes it, and stops sharing it with other tier copies.
+  /// Every override that affects what [#refreshIndexConfigs()] resolves must call this.
+  private void invalidateResolvedIndexState() {
+    _resolvedIndexState = null;
+    _borrowedResolvedIndexStateByTier = null;
   }
 
   private TableConfig getTableConfigWithTierOverwrites() {
@@ -391,7 +453,7 @@ public class IndexLoadingConfig {
       return;
     }
     _segmentTier = segmentTier;
-    _resolvedIndexState = null;
+    invalidateResolvedIndexState();
   }
 
   public IndexLoadingConfig withSegmentTier(@Nullable String segmentTier) {
@@ -403,10 +465,75 @@ public class IndexLoadingConfig {
 
   /// Creates a segment-local mutable wrapper with the given tier. This always creates a wrapper, even when the tier is
   /// unchanged, so callers can safely apply additional segment-specific overrides.
+  ///
+  /// Copies to the same tier share the index state resolved for it, so resolving tier overrides for every segment of
+  /// a tier (e.g. on each reload check) happens once per tier rather than once per segment. A copy of an unmodified
+  /// tier copy shares with the same copies.
+  ///
+  /// Thread safety: this config may be shared and copied concurrently (the per-tier state is shared through a
+  /// concurrent map), but each copy is meant to be used by one thread. Overrides on a copy, such as
+  /// [#setSegmentTier] or [#addKnownColumns], stop it sharing.
   public IndexLoadingConfig copyWithSegmentTier(@Nullable String segmentTier) {
     IndexLoadingConfig derived = new IndexLoadingConfig(this);
     derived.setSegmentTier(segmentTier);
+    if (derived._resolvedIndexState == null && segmentTier != null && _immutableState._schema != null) {
+      ConcurrentMap<String, TierResolvedIndexState> borrowed = _borrowedResolvedIndexStateByTier;
+      derived._borrowedResolvedIndexStateByTier = borrowed != null ? borrowed : getOwnedResolvedIndexStateByTier();
+    }
     return derived;
+  }
+
+  /// Preserves the vector entries served by a remote directory when staging a copy for the same tier. Extracting
+  /// them to sidecars would make them unreadable after upload. Only carry over existing entries: packing a new
+  /// index under the default configuration can break older replicas sharing that tier during a rolling upgrade.
+  /// Enable storeInSegmentFile on the target tier to opt into packing new indexes once all replicas can read them.
+  public IndexLoadingConfig withStagedVectorIndexes(SegmentDirectory source, @Nullable String targetTier) {
+    if (!Objects.equals(_segmentTier, targetTier) || source.getSegmentMetadata().getIndexDir() != null
+        || source.getSegmentMetadata().getVersion() != SegmentVersion.v3) {
+      return this;
+    }
+    Map<String, FieldIndexConfigs> updatedConfigs = null;
+    for (String column : source.getColumnsWithIndex(StandardIndexes.vector())) {
+      FieldIndexConfigs fieldConfigs = getFieldIndexConfig(column);
+      if (fieldConfigs == null) {
+        continue;
+      }
+      VectorIndexConfig vectorConfig = fieldConfigs.getConfig(StandardIndexes.vector());
+      if (vectorConfig.isDisabled() || vectorConfig.isStoreInSegmentFile()) {
+        continue;
+      }
+      Map<String, String> properties =
+          vectorConfig.getProperties() != null ? new HashMap<>(vectorConfig.getProperties()) : new HashMap<>();
+      properties.put(VectorIndexConfig.STORE_IN_SEGMENT_FILE, "true");
+      VectorIndexConfig packed = new VectorIndexConfig(false, vectorConfig.getVectorIndexType(),
+          vectorConfig.getVectorDimension(), vectorConfig.getVersion(), vectorConfig.getVectorDistanceFunction(),
+          properties);
+      if (updatedConfigs == null) {
+        updatedConfigs = new HashMap<>(getFieldIndexConfigByColName());
+      }
+      updatedConfigs.put(column, new FieldIndexConfigs.Builder(fieldConfigs).add(StandardIndexes.vector(), packed)
+          .build());
+    }
+    if (updatedConfigs == null) {
+      return this;
+    }
+    IndexLoadingConfig derived = new IndexLoadingConfig(this);
+    derived._resolvedIndexState = getResolvedIndexState().withIndexConfigsByColName(updatedConfigs);
+    return derived;
+  }
+
+  private ConcurrentMap<String, TierResolvedIndexState> getOwnedResolvedIndexStateByTier() {
+    ConcurrentMap<String, TierResolvedIndexState> stateByTier = _ownedResolvedIndexStateByTier;
+    if (stateByTier == null) {
+      synchronized (this) {
+        stateByTier = _ownedResolvedIndexStateByTier;
+        if (stateByTier == null) {
+          stateByTier = new ConcurrentHashMap<>();
+          _ownedResolvedIndexStateByTier = stateByTier;
+        }
+      }
+    }
+    return stateByTier;
   }
 
   public String getTableDataDir() {
@@ -490,12 +617,8 @@ public class IndexLoadingConfig {
     ResolvedIndexState resolvedIndexState = getResolvedIndexState();
     Map<String, FieldIndexConfigs> indexConfigsByColName = resolvedIndexState._indexConfigsByColName;
     Map<String, FieldIndexConfigs> updatedConfigs = null;
-    for (Map.Entry<String, ColumnMetadata> entry : segmentMetadata.getColumnMetadataMap().entrySet()) {
-      String childColumn = entry.getKey();
+    for (String childColumn : segmentMetadata.getPhysicalColumnNames()) {
       if (!childColumn.contains(OpenStructNaming.SEPARATOR) || indexConfigsByColName.containsKey(childColumn)) {
-        continue;
-      }
-      if (OpenStructNaming.isSparseColumn(childColumn)) {
         continue;
       }
       String parentColumn = OpenStructNaming.parseParentColumn(childColumn);
@@ -508,12 +631,23 @@ public class IndexLoadingConfig {
         continue;
       }
       OpenStructIndexConfig openStructConfig = (OpenStructIndexConfig) osConfig;
+      if (OpenStructNaming.isSparseColumn(childColumn)) {
+        FieldIndexConfigs blobConfigs = sparseChildConfigs(openStructConfig,
+            segmentMetadata.getColumnMetadataFor(childColumn).getFieldSpec());
+        if (blobConfigs != null) {
+          if (updatedConfigs == null) {
+            updatedConfigs = new HashMap<>(indexConfigsByColName);
+          }
+          updatedConfigs.put(childColumn, blobConfigs);
+        }
+        continue;
+      }
       String key = OpenStructNaming.parseKey(childColumn);
       FieldConfig keyFieldConfig = openStructConfig.getValueFieldConfig(key);
       if (keyFieldConfig == null) {
         keyFieldConfig = openStructConfig.getDefaultValueFieldConfig();
       }
-      FieldSpec childFieldSpec = entry.getValue().getFieldSpec();
+      FieldSpec childFieldSpec = segmentMetadata.getColumnMetadataFor(childColumn).getFieldSpec();
       boolean enableInverted = openStructConfig.shouldEnableInvertedIndexForKey(key);
       FieldIndexConfigs childConfigs = new FieldIndexConfigs.Builder(
           FieldIndexConfigsUtil.fromFieldConfig(keyFieldConfig, childFieldSpec))
@@ -536,6 +670,36 @@ public class IndexLoadingConfig {
     _resolvedIndexState = withOpenStructChildConfigs(segmentMetadata)._resolvedIndexState;
   }
 
+  /// Index configs for the shared blob column, or null when the table asked for nothing on it.
+  ///
+  /// The blob is an ordinary single-value STRING column holding each row's document as JSON, so an index that
+  /// reads JSON out of a STRING column applies to it unchanged -- a JSON index, or any other registered index
+  /// type named under `sparseFieldConfig.indexes`. What it must never get is a dictionary: the values are whole
+  /// documents, nearly all distinct, and a forward index of dict ids over them costs more than it saves. So the
+  /// encoding is forced RAW here rather than taken from the config.
+  @Nullable
+  private static FieldIndexConfigs sparseChildConfigs(OpenStructIndexConfig openStructConfig,
+      FieldSpec blobFieldSpec) {
+    FieldConfig sparseFieldConfig = openStructConfig.getSparseFieldConfig();
+    boolean legacyJsonIndex = openStructConfig.isSparseJsonIndex();
+    if (sparseFieldConfig == null && !legacyJsonIndex) {
+      return null;
+    }
+    FieldConfig.Builder builder = sparseFieldConfig != null
+        ? new FieldConfig.Builder(sparseFieldConfig) : new FieldConfig.Builder(blobFieldSpec.getName());
+    builder.withEncodingType(FieldConfig.EncodingType.RAW);
+    if (legacyJsonIndex) {
+      // `sparseJsonIndex: true` predates sparseFieldConfig and means exactly one thing: a JSON index on the blob.
+      ObjectNode indexes = sparseFieldConfig != null && sparseFieldConfig.getIndexes() instanceof ObjectNode existing
+          ? existing.deepCopy() : JsonUtils.newObjectNode();
+      if (!indexes.has(StandardIndexes.json().getPrettyName())) {
+        indexes.set(StandardIndexes.json().getPrettyName(), JsonUtils.newObjectNode());
+      }
+      builder.withIndexes(indexes);
+    }
+    return FieldIndexConfigsUtil.fromFieldConfig(builder.build(), blobFieldSpec);
+  }
+
   public IndexLoadingConfig withKnownColumns(Set<String> columns) {
     if (_knownColumns != null && _knownColumns.containsAll(columns)) {
       return this;
@@ -552,6 +716,6 @@ public class IndexLoadingConfig {
     Set<String> knownColumns = _knownColumns != null ? new HashSet<>(_knownColumns) : new HashSet<>();
     knownColumns.addAll(columns);
     _knownColumns = knownColumns;
-    _resolvedIndexState = null;
+    invalidateResolvedIndexState();
   }
 }

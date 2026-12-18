@@ -25,6 +25,7 @@ import java.util.function.Consumer;
 import org.apache.pinot.common.utils.config.QueryOptionsUtils.SqlOptionsMode;
 import org.apache.pinot.common.utils.config.QueryOptionsUtils.SqlQueryOptionValidationMode;
 import org.apache.pinot.spi.config.provider.PinotClusterConfigChangeListener;
+import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants.Broker;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -35,12 +36,39 @@ import org.slf4j.LoggerFactory;
 /// [Broker#CONFIG_OF_BROKER_QUERY_OPTION_LEGACY_SYNTAX_MODE]. Changes apply live, and a removed key restores the
 /// default unless the broker instance config pins the value. An invalid value is logged and the current mode kept,
 /// so that a typo can neither break query parsing nor the other listeners.
+///
+/// The broker applies both configs with [#QueryOptionConfigListener()]. The controller applies the legacy syntax
+/// mode only, with [#legacySyntaxModeOnly()]: the broker validates every query the controller forwards, and the
+/// `REJECT` validation mode checks the option keys against an allowlist that is per JVM (broker plugins register
+/// their keys with `QueryOptionsUtils.registerSqlQueryOptionKey` in the broker, not in the controller), so applying
+/// it in the controller would reject the options of queries the broker accepts.
+///
+/// Thread-safe: it holds no mutable state.
 public class QueryOptionConfigListener implements PinotClusterConfigChangeListener {
   private static final Logger LOGGER = LoggerFactory.getLogger(QueryOptionConfigListener.class);
 
+  private final boolean _applyValidationMode;
+
+  /// A listener that applies both the validation mode and the legacy syntax mode.
+  public QueryOptionConfigListener() {
+    this(true);
+  }
+
+  private QueryOptionConfigListener(boolean applyValidationMode) {
+    _applyValidationMode = applyValidationMode;
+  }
+
+  /// A listener that applies [Broker#CONFIG_OF_BROKER_QUERY_OPTION_LEGACY_SYNTAX_MODE] only and ignores
+  /// [Broker#CONFIG_OF_BROKER_QUERY_OPTION_VALIDATION_MODE], for the controller: the statements it executes itself
+  /// (e.g. `DELETE`) need the legacy syntax mode, while the broker validates the query options of every query it
+  /// forwards.
+  public static QueryOptionConfigListener legacySyntaxModeOnly() {
+    return new QueryOptionConfigListener(false);
+  }
+
   @Override
   public void onChange(Set<String> changedConfigs, Map<String, String> clusterConfigs) {
-    if (changedConfigs.contains(Broker.CONFIG_OF_BROKER_QUERY_OPTION_VALIDATION_MODE)) {
+    if (_applyValidationMode && changedConfigs.contains(Broker.CONFIG_OF_BROKER_QUERY_OPTION_VALIDATION_MODE)) {
       applyValidationMode(clusterConfigs);
     }
     if (changedConfigs.contains(Broker.CONFIG_OF_BROKER_QUERY_OPTION_LEGACY_SYNTAX_MODE)) {
@@ -62,12 +90,16 @@ public class QueryOptionConfigListener implements PinotClusterConfigChangeListen
 
   private static <E extends Enum<E>> void apply(Map<String, String> clusterConfigs, String key, String defaultValue,
       Class<E> enumClass, E currentValue, Consumer<E> setter) {
-    String value = clusterConfigs.getOrDefault(key, defaultValue);
+    String rawValue = clusterConfigs.getOrDefault(key, defaultValue);
     E newValue;
     try {
+      // Resolve interpolation only inside this typed consumer. The callback snapshot and invalid-value logs retain
+      // the raw expression, so an external property cannot be exposed to unrelated listeners or error logs.
+      String value = rawValue.contains("${")
+          ? new PinotConfiguration(Map.of(key, rawValue)).getProperty(key) : rawValue;
       newValue = Enum.valueOf(enumClass, value.trim().toUpperCase(Locale.ROOT));
-    } catch (IllegalArgumentException e) {
-      LOGGER.error("Ignoring invalid value '{}' for cluster config: {}, keeping: {}", value, key, currentValue);
+    } catch (RuntimeException e) {
+      LOGGER.error("Ignoring invalid value '{}' for cluster config: {}, keeping: {}", rawValue, key, currentValue);
       return;
     }
     if (newValue != currentValue) {

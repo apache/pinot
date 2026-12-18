@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.tools.admin.command;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Joiner;
 import com.google.common.base.Preconditions;
 import java.io.File;
@@ -55,6 +56,9 @@ public class LaunchSparkDataIngestionJobCommand extends AbstractBaseAdminCommand
   public static final String BASEDIR = "basedir";
   public static final String LOCAL_FILE_PREFIX = "local://";
   public static final String PINOT_MAIN_JAR_PREFIX = "pinot-all";
+  /// The shared dependency store and the per-plugin index of a thin-plugins distribution. See [#resolveDepsJars].
+  private static final String SHARED_PLUGIN_LIBS_DIR = "plugin-libs";
+  private static final String PLUGIN_CLASSPATH_INDEX = "pinot-plugin.classpath";
 
   @CommandLine.Option(names = {"-jobSpecFile", "-jobSpec"}, required = true, description = "Ingestion job spec file")
   private String _jobSpecFile;
@@ -68,10 +72,8 @@ public class LaunchSparkDataIngestionJobCommand extends AbstractBaseAdminCommand
       + "of plugin name separated by : to load at runtime. e.g. pinto-s3:pinot-parquet")
   private List<String> _pluginsToLoad;
 
-  // Kafka plugins need to be excluded as they contain scala dependencies which cause
-  // NoSuchMethodErrors with runtime spark.
-  // It is also fine to exclude Kafka plugins as they are not going to be used in batch ingestion in any case
-  @CommandLine.Option(names = {"-pluginsToExclude"}, defaultValue = "pinot-kafka-3.0", required =
+  // Kafka plugins are not used in batch ingestion; exclude their dependencies from the Spark classpath.
+  @CommandLine.Option(names = {"-pluginsToExclude"}, defaultValue = "pinot-kafka-4.0", required =
       false, arity = "1..*", split = ":", description =
       "List " + "of plugin name separated by : to not load at runtime. e.g. pinto-s3:pinot-parquet")
   private List<String> _pluginsToExclude;
@@ -118,6 +120,21 @@ public class LaunchSparkDataIngestionJobCommand extends AbstractBaseAdminCommand
 
   public void setPropertyFile(String propertyFile) {
     _propertyFile = propertyFile;
+  }
+
+  @VisibleForTesting
+  void setSparkVersion(SparkType sparkVersion) {
+    _sparkVersion = sparkVersion;
+  }
+
+  @VisibleForTesting
+  void setPluginsToLoad(List<String> pluginsToLoad) {
+    _pluginsToLoad = pluginsToLoad;
+  }
+
+  @VisibleForTesting
+  void setPluginsToExclude(List<String> pluginsToExclude) {
+    _pluginsToExclude = pluginsToExclude;
   }
 
   public void setAuthProvider(AuthProvider authProvider) {
@@ -246,33 +263,62 @@ public class LaunchSparkDataIngestionJobCommand extends AbstractBaseAdminCommand
 
   private void addDepsJarToDistributedCache(SparkLauncher sparkLauncher, String depsJarDir, List<String> extraClassPath)
       throws IOException {
-    if (depsJarDir != null) {
-      URI depsJarDirURI = URI.create(depsJarDir);
-      if (depsJarDirURI.getScheme() == null) {
-        depsJarDirURI = new File(depsJarDir).toURI();
-      }
-      PinotFS pinotFS = PinotFSFactory.create(depsJarDirURI.getScheme());
-      String[] files = pinotFS.listFiles(depsJarDirURI, true);
-      for (String file : files) {
-        if (!pinotFS.isDirectory(URI.create(file))) {
-          if (file.endsWith(".jar")) {
-            String parentDir = FilenameUtils.getName(file.substring(0, file.lastIndexOf('/')));
-
-            if (shouldLoadPlugin(parentDir)) {
-              addJarFilePath(sparkLauncher, extraClassPath, file);
-            }
-          }
-        }
-      }
+    for (String jar : resolveDepsJars(depsJarDir)) {
+      addJarFilePath(sparkLauncher, extraClassPath, jar);
     }
   }
 
-  private boolean shouldLoadPlugin(String parentDir) {
-    boolean shouldLoadPlugin = _pluginsToLoad == null && !_pluginsToExclude.contains(parentDir)
-        && !parentDir.contains("spark");
-    shouldLoadPlugin = shouldLoadPlugin || (_pluginsToLoad != null && _pluginsToLoad.contains(parentDir));
-    shouldLoadPlugin = shouldLoadPlugin || _sparkVersion.getPluginName().contentEquals(parentDir);
-    return shouldLoadPlugin;
+  /// The plugin jars under the Pinot installation to ship to the executors, honouring [#shouldLoadPlugin]. A plugin is
+  /// identified by the directory its jar sits in.
+  ///
+  /// Fails on a distribution built with the thin-plugins profile, that is, one with a shared `plugin-libs/` store or
+  /// a `pinot-plugin.classpath` index. The Spark ingestion jar relocates Jackson and Guava, and links against the
+  /// relocated copies in the `pinot-all` jar of the default distribution. The thin `pinot-all` does not relocate
+  /// them, so the job would fail with linkage errors on the executors. The check reads the listing that selects the
+  /// jars, so it covers local and remote (`s3://`, `hdfs://`) installations.
+  @VisibleForTesting
+  List<String> resolveDepsJars(String depsJarDir)
+      throws IOException {
+    List<String> jars = new ArrayList<>();
+    if (depsJarDir == null) {
+      return jars;
+    }
+    URI depsJarDirURI = URI.create(depsJarDir);
+    if (depsJarDirURI.getScheme() == null) {
+      depsJarDirURI = new File(depsJarDir).toURI();
+    }
+    PinotFS pinotFS = PinotFSFactory.create(depsJarDirURI.getScheme());
+    for (String file : pinotFS.listFiles(depsJarDirURI, true)) {
+      if (pinotFS.isDirectory(URI.create(file))) {
+        continue;
+      }
+      String parentDir = FilenameUtils.getName(file.substring(0, file.lastIndexOf('/')));
+      if (SHARED_PLUGIN_LIBS_DIR.equals(parentDir) || PLUGIN_CLASSPATH_INDEX.equals(FilenameUtils.getName(file))) {
+        throw new UnsupportedOperationException("Spark ingestion is not supported from a Pinot distribution built "
+            + "with the thin-plugins profile (" + depsJarDir + " contains " + file + "). Use a distribution built "
+            + "with the default profile.");
+      }
+      if (file.endsWith(".jar") && shouldLoadPlugin(parentDir)) {
+        jars.add(file);
+      }
+    }
+    return jars;
+  }
+
+  @VisibleForTesting
+  boolean shouldLoadPlugin(String parentDir) {
+    if (_sparkVersion.getPluginName().equals(parentDir)) {
+      return true;
+    }
+    if (_pluginsToLoad != null) {
+      return containsPlugin(_pluginsToLoad, parentDir);
+    }
+    return !parentDir.contains("spark") && !containsPlugin(_pluginsToExclude, parentDir);
+  }
+
+  private static boolean containsPlugin(List<String> plugins, String pluginName) {
+    return plugins.contains(pluginName) || (pluginName.equals("pinot-kafka-4.0")
+        && (plugins.contains("pinot-kafka-2.0") || plugins.contains("pinot-kafka-3.0")));
   }
 
   private void addJarFilePath(SparkLauncher sparkLauncher, List<String> extraClassPath, String file) {

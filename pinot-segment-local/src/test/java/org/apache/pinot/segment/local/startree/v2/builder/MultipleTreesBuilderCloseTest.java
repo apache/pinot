@@ -24,7 +24,7 @@ import java.util.List;
 import org.apache.commons.configuration2.PropertiesConfiguration;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.startree.StarTreeBuilderUtils;
 import org.apache.pinot.segment.spi.ImmutableSegment;
@@ -120,8 +120,7 @@ public class MultipleTreesBuilderCloseTest {
         createRow("C", 3L)
     );
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(rows));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, new GenericRowRecordReader(rows));
     driver.build();
   }
 
@@ -143,7 +142,7 @@ public class MultipleTreesBuilderCloseTest {
     );
 
     // Load the segment to get metadata
-    File segmentDir = INDEX_DIR.listFiles()[0];
+    File segmentDir = INDEX_DIR.listFiles(File::isDirectory)[0];
     ImmutableSegment segment = ImmutableSegmentLoader.load(segmentDir, ReadMode.mmap);
     try {
       return StarTreeBuilderUtils.generateBuilderConfigs(
@@ -168,7 +167,7 @@ public class MultipleTreesBuilderCloseTest {
     );
 
     // Load the segment to get metadata
-    File segmentDir = INDEX_DIR.listFiles()[0];
+    File segmentDir = INDEX_DIR.listFiles(File::isDirectory)[0];
     ImmutableSegment segment = ImmutableSegmentLoader.load(segmentDir, ReadMode.mmap);
     try {
       return StarTreeBuilderUtils.generateBuilderConfigs(

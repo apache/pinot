@@ -24,7 +24,9 @@ import java.util.concurrent.atomic.AtomicLong;
 import javax.annotation.Nullable;
 import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.Response;
+import org.apache.helix.AccessOption;
 import org.apache.pinot.common.exception.TableNotFoundException;
+import org.apache.pinot.common.metadata.ZKMetadataProvider;
 import org.apache.pinot.common.metrics.ControllerGauge;
 import org.apache.pinot.common.metrics.ControllerMeter;
 import org.apache.pinot.common.metrics.ControllerMetrics;
@@ -36,7 +38,9 @@ import org.apache.pinot.controller.api.access.AccessType;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
 import org.apache.pinot.core.auth.TargetType;
+import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.glassfish.grizzly.http.server.Request;
 import org.slf4j.Logger;
 
@@ -87,6 +91,37 @@ public class ResourceUtils {
     AccessControlUtils.validatePermission(typeName, accessType, httpHeaders, endpointUrl, accessControl);
     if (!accessControl.hasAccess(httpHeaders, TargetType.TABLE, typeName, action)) {
       throw new ControllerApplicationException(logger, "Permission denied", Response.Status.FORBIDDEN);
+    }
+  }
+
+  /// Checks publication authority for the resolved physical destination of a segment mutation.
+  static void checkMaterializedViewWrite(String tableNameWithType, HttpHeaders headers,
+      PinotHelixResourceManager resourceManager, AccessControlFactory accessControlFactory, Logger logger) {
+    checkMaterializedViewWrite(tableNameWithType, null, headers, resourceManager, accessControlFactory, logger);
+  }
+
+  static void checkMaterializedViewWrite(String tableNameWithType, @Nullable TableConfig tableConfig,
+      HttpHeaders headers, PinotHelixResourceManager resourceManager, AccessControlFactory accessControlFactory,
+      Logger logger) {
+    // Both table types store segments under the raw table name.
+    String offlineTableName = tableNameWithType;
+    if (TableNameBuilder.isRealtimeTableResource(tableNameWithType)) {
+      offlineTableName = TableNameBuilder.extractRawTableName(tableNameWithType) + "_" + TableType.OFFLINE;
+    } else if (!TableNameBuilder.isOfflineTableResource(tableNameWithType)) {
+      return;
+    }
+    TableConfig offlineTableConfig = tableConfig != null && offlineTableName.equals(tableNameWithType)
+        ? tableConfig : resourceManager.getTableConfig(offlineTableName);
+    // Protect views both before the scheduler persists a definition and while a definition can serve rewrites.
+    boolean materializedView = offlineTableConfig != null && offlineTableConfig.isMaterializedView();
+    if (!materializedView) {
+      String definitionPath = ZKMetadataProvider.constructPropertyStorePathForMaterializedViewDefinition(
+          offlineTableName);
+      materializedView = resourceManager.getPropertyStore().exists(definitionPath, AccessOption.PERSISTENT);
+    }
+    if (materializedView && !accessControlFactory.create().canWriteMaterializedView(headers, offlineTableName)) {
+      throw new ControllerApplicationException(logger, "Managed materialized view write permission required",
+          Response.Status.FORBIDDEN);
     }
   }
 

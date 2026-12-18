@@ -668,6 +668,7 @@ public final class DdlCompiler {
       // MV name — Calcite needs SOME database to resolve `FROM src` against, and the
       // header's intent ("operate on database X") matches where the MV will be created.
       String databaseForLookup = name._databaseName != null ? name._databaseName : ctx.requestDatabase();
+      ctx.authorizeMaterializedViewInference(definedSql, databaseForLookup);
       MaterializedViewInferenceInput inferInput = new MaterializedViewInferenceInput(
           definedSql, databaseForLookup, name._tableName, properties, ctx.tableCache());
       try {

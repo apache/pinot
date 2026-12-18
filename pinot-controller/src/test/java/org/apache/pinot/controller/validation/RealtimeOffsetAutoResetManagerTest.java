@@ -74,6 +74,8 @@ public class RealtimeOffsetAutoResetManagerTest {
   @Mock
   private RealtimeOffsetAutoResetHandler _mockHandler;
 
+  private static boolean _unrelatedHandlerTypeInitialized;
+
   private AutoCloseable _mocks;
   private RealtimeOffsetAutoResetManager _realtimeOffsetAutoResetManager;
   private ControllerConf _controllerConf;
@@ -176,6 +178,20 @@ public class RealtimeOffsetAutoResetManagerTest {
     verify(_pinotHelixResourceManager).getTableConfig(REALTIME_TABLE_NAME);
     RealtimeOffsetAutoResetHandler handler = _realtimeOffsetAutoResetManager.getTableHandler(REALTIME_TABLE_NAME);
     Assert.assertNull(handler);
+  }
+
+  @Test
+  public void testRejectsAnUnrelatedHandlerTypeBeforeInitialization() {
+    TableConfig tableConfig = createTableConfigWithoutHandlerClass();
+    tableConfig.getIngestionConfig().getStreamIngestionConfig()
+        .setRealtimeOffsetAutoResetHandlerClass(UnrelatedHandlerType.class.getName());
+    when(_pinotHelixResourceManager.getTableConfig(REALTIME_TABLE_NAME)).thenReturn(tableConfig);
+
+    _realtimeOffsetAutoResetManager.processTable(REALTIME_TABLE_NAME,
+        _realtimeOffsetAutoResetManager.preprocess(new Properties()));
+
+    Assert.assertNull(_realtimeOffsetAutoResetManager.getTableHandler(REALTIME_TABLE_NAME));
+    Assert.assertFalse(_unrelatedHandlerTypeInitialized);
   }
 
   @Test
@@ -330,6 +346,13 @@ public class RealtimeOffsetAutoResetManagerTest {
     ingestionConfig.setStreamIngestionConfig(streamIngestionConfig);
     tableConfig.setIngestionConfig(ingestionConfig);
     return tableConfig;
+  }
+
+  /// Records initialization without implementing the handler interface.
+  private static class UnrelatedHandlerType {
+    static {
+      _unrelatedHandlerTypeInitialized = true;
+    }
   }
 
   /// Test implementation of RealtimeOffsetAutoResetHandler for testing purposes

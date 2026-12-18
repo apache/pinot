@@ -49,6 +49,19 @@ import static org.testng.Assert.*;
 @SuppressWarnings("rawtypes")
 public class BrokerRequestToQueryContextConverterTest {
 
+  @Test
+  public void testPartitionedSubqueryInheritsExecutionRestrictions() {
+    PinotQuery query = CalciteSqlParser.compileToPinotQuery("SELECT * FROM testTable");
+    for (boolean disableGroovy : List.of(true, false)) {
+      QueryContext parent = QueryContextConverterUtils.getQueryContext(query, disableGroovy);
+      parent.setEndTimeMs(12345L);
+
+      QueryContext child = QueryContextConverterUtils.getSubqueryContext("SELECT idSet(col) FROM testTable", parent);
+      assertEquals(child.isGroovyDisabled(), disableGroovy);
+      assertEquals(child.getEndTimeMs(), parent.getEndTimeMs());
+    }
+  }
+
   private int getAliasCount(List<String> aliasList) {
     int count = 0;
     for (String alias : aliasList) {

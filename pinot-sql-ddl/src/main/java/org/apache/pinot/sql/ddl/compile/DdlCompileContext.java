@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.sql.ddl.compile;
 
+import java.util.function.BiConsumer;
 import javax.annotation.Nullable;
 import org.apache.pinot.common.config.provider.TableCache;
 
@@ -45,14 +46,24 @@ public final class DdlCompileContext {
   private final TableCache _tableCache;
   @Nullable
   private final String _requestDatabase;
+  @Nullable
+  private final BiConsumer<String, String> _authorizeMaterializedViewInference;
 
   public DdlCompileContext(@Nullable TableCache tableCache) {
     this(tableCache, null);
   }
 
   public DdlCompileContext(@Nullable TableCache tableCache, @Nullable String requestDatabase) {
+    this(tableCache, requestDatabase, null);
+  }
+
+  /// The optional authorization callback receives the view's query and the nullable inference database
+  /// before the compiler reads the source catalog.
+  public DdlCompileContext(@Nullable TableCache tableCache, @Nullable String requestDatabase,
+      @Nullable BiConsumer<String, String> authorizeMaterializedViewInference) {
     _tableCache = tableCache;
     _requestDatabase = requestDatabase;
+    _authorizeMaterializedViewInference = authorizeMaterializedViewInference;
   }
 
   /// Returns the [TableCache] backing Calcite's catalog, or `null` if this
@@ -67,5 +78,11 @@ public final class DdlCompileContext {
   @Nullable
   public String requestDatabase() {
     return _requestDatabase;
+  }
+
+  void authorizeMaterializedViewInference(String definedSql, @Nullable String database) {
+    if (_authorizeMaterializedViewInference != null) {
+      _authorizeMaterializedViewInference.accept(definedSql, database);
+    }
   }
 }

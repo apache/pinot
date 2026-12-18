@@ -81,7 +81,17 @@ public interface ValueAggregator<R, A> {
   boolean isAggregatedValueFixedSize();
 
   /// Returns the maximum size in bytes of the aggregated values seen so far.
+  ///
+  /// When [#isMaxAggregatedValueByteSizeDerivedFromSerialization] is true, the size is complete only once every value
+  /// has been serialized through [#serializeAggregatedValue], so a builder must serialize all values before consuming
+  /// it.
   int getMaxAggregatedValueByteSize();
+
+  /// Returns whether [#getMaxAggregatedValueByteSize] is derived from the values serialized so far rather than
+  /// tracked as values are aggregated.
+  default boolean isMaxAggregatedValueByteSizeDerivedFromSerialization() {
+    return false;
+  }
 
   /// Serializes an aggregated value into a byte array.
   byte[] serializeAggregatedValue(A value);

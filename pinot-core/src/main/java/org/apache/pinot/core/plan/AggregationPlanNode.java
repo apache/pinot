@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.core.plan;
 
+import com.google.common.base.Preconditions;
 import java.util.EnumSet;
 import java.util.List;
 import javax.annotation.Nullable;
@@ -42,6 +43,7 @@ import org.apache.pinot.segment.spi.SegmentContext;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.datasource.OpenStructDataSource;
 import org.apache.pinot.segment.spi.index.reader.NullValueVectorReader;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
 
 import static org.apache.pinot.segment.spi.AggregationFunctionType.*;
@@ -54,10 +56,10 @@ public class AggregationPlanNode implements PlanNode {
   private static final EnumSet<AggregationFunctionType> DICTIONARY_BASED_FUNCTIONS =
       EnumSet.of(MIN, MINMV, MINLONG, MINSTRING, MAX, MAXMV, MAXLONG, MAXSTRING, MINMAXRANGE, MINMAXRANGEMV,
           DISTINCTCOUNT, DISTINCTCOUNTMV, DISTINCTSUM, DISTINCTSUMMV, DISTINCTAVG, DISTINCTAVGMV, DISTINCTCOUNTOFFHEAP,
-          DISTINCTCOUNTHLL, DISTINCTCOUNTHLLMV, DISTINCTCOUNTRAWHLL, DISTINCTCOUNTRAWHLLMV, DISTINCTCOUNTHLLPLUS,
-          DISTINCTCOUNTHLLPLUSMV, DISTINCTCOUNTRAWHLLPLUS, DISTINCTCOUNTRAWHLLPLUSMV, DISTINCTCOUNTULL,
-          DISTINCTCOUNTRAWULL, SEGMENTPARTITIONEDDISTINCTCOUNT, DISTINCTCOUNTSMARTHLL, DISTINCTCOUNTSMARTHLLPLUS,
-          DISTINCTCOUNTSMARTULL);
+          DISTINCTCOUNTBITMAP, DISTINCTCOUNTBITMAPMV, DISTINCTCOUNTHLL, DISTINCTCOUNTHLLMV, DISTINCTCOUNTRAWHLL,
+          DISTINCTCOUNTRAWHLLMV, DISTINCTCOUNTHLLPLUS, DISTINCTCOUNTHLLPLUSMV, DISTINCTCOUNTRAWHLLPLUS,
+          DISTINCTCOUNTRAWHLLPLUSMV, DISTINCTCOUNTULL, DISTINCTCOUNTRAWULL, SEGMENTPARTITIONEDDISTINCTCOUNT,
+          DISTINCTCOUNTSMARTHLL, DISTINCTCOUNTSMARTHLLPLUS, DISTINCTCOUNTSMARTULL);
 
   // DISTINCTCOUNT excluded because consuming segment metadata contains unknown cardinality when there is no dictionary
   // MINSTRING / MAXSTRING excluded because of string column metadata issues (see discussion in
@@ -89,7 +91,48 @@ public class AggregationPlanNode implements PlanNode {
       return new EmptyAggregationOperator(_queryContext, _indexSegment.getSegmentMetadata().getTotalDocs());
     }
 
+    Operator<AggregationResultsBlock> textScoreStatsOperator = buildTextScoreStatsOperator();
+    if (textScoreStatsOperator != null) {
+      return textScoreStatsOperator;
+    }
+
     return _queryContext.hasFilteredAggregations() ? buildFilteredAggOperator() : buildNonFilteredAggOperator();
+  }
+
+  /// `TEXT_SCORE_STATS` reads corpus statistics straight from the text index, without scanning documents. The
+  /// statistics describe the whole segment (the filter is not applied, like Elasticsearch's DFS phase), so the query is
+  /// answered by the non-scan operator. That includes filters Pinot adds itself, such as the hybrid-table time
+  /// boundary and upsert valid-doc filtering (see `TextScoreStatsAggregationFunction`). Returns `null` when the query
+  /// has no `TEXT_SCORE_STATS`.
+  ///
+  /// @throws IllegalArgumentException if `TEXT_SCORE_STATS` is mixed with other aggregation functions
+  @Nullable
+  private Operator<AggregationResultsBlock> buildTextScoreStatsOperator() {
+    AggregationFunction[] aggregationFunctions = _queryContext.getAggregationFunctions();
+    assert aggregationFunctions != null;
+    int numTextScoreStats = 0;
+    for (AggregationFunction<?, ?> aggregationFunction : aggregationFunctions) {
+      if (aggregationFunction.getType() == TEXTSCORESTATS) {
+        numTextScoreStats++;
+      }
+    }
+    if (numTextScoreStats == 0) {
+      return null;
+    }
+    Preconditions.checkArgument(numTextScoreStats == aggregationFunctions.length,
+        "TEXT_SCORE_STATS cannot be combined with other aggregation functions");
+    // Corpus statistics include every indexed document. They cannot be restricted to rows visible to this caller.
+    Preconditions.checkArgument(!_queryContext.hasRowFilter(),
+        "TEXT_SCORE_STATS is not supported when row-level security filters apply");
+    // The statistics describe the whole segment, so a FILTER clause would be silently ignored
+    Preconditions.checkArgument(!_queryContext.hasFilteredAggregations(),
+        "TEXT_SCORE_STATS does not support a FILTER clause");
+    DataSource[] dataSources = new DataSource[aggregationFunctions.length];
+    for (int i = 0; i < aggregationFunctions.length; i++) {
+      dataSources[i] = getDataSourceForAggregationFunction(aggregationFunctions[i]);
+    }
+    return new NonScanBasedAggregationOperator(_queryContext, dataSources,
+        _indexSegment.getSegmentMetadata().getTotalDocs());
   }
 
   /// Build the operator to be used for filtered aggregations
@@ -125,12 +168,16 @@ public class AggregationPlanNode implements PlanNode {
       // and reused for both the fully non-scan path (all functions resolvable) and
       // the partial path (some functions resolvable).
       if (filterOperator.isResultMatchingAll()) {
+        // Resolve COUNT from the filter instead of `numTotalDocs`, so that it covers the same documents as the scanned
+        // functions: on a consuming segment, more documents can be indexed before the filter is planned.
+        int numMatchingDocs = filterOperator.getNumMatchingDocs();
+        boolean canUseColumnMetadata = filterPlanNode.canUseColumnMetadata(filterOperator);
         boolean[] nonScanResolvable = new boolean[aggregationFunctions.length];
         DataSource[] dataSources = new DataSource[aggregationFunctions.length];
         int numResolved = 0;
         for (int i = 0; i < aggregationFunctions.length; i++) {
           DataSource dataSource = getDataSourceForAggregationFunction(aggregationFunctions[i]);
-          if (isFitForNonScanBasedPlan(aggregationFunctions[i], dataSource)) {
+          if (isFitForNonScanBasedPlan(aggregationFunctions[i], dataSource, canUseColumnMetadata)) {
             nonScanResolvable[i] = true;
             dataSources[i] = dataSource;
             numResolved++;
@@ -139,7 +186,7 @@ public class AggregationPlanNode implements PlanNode {
 
         if (numResolved == aggregationFunctions.length) {
           // Priority 2: all functions can be resolved from dictionary/metadata -> fully non-scan based execution
-          return new NonScanBasedAggregationOperator(_queryContext, dataSources, numTotalDocs);
+          return new NonScanBasedAggregationOperator(_queryContext, dataSources, numMatchingDocs);
         }
         if (numResolved > 0) {
           // Some functions are resolved from dictionary/metadata; the rest are scanned by the AggregationOperator.
@@ -153,7 +200,8 @@ public class AggregationPlanNode implements PlanNode {
           }
           aggregationInfo = AggregationFunctionUtils.buildAggregationInfoWithoutStarTree(_segmentContext, _queryContext,
               aggregationFunctions, scannedFunctions, filterOperator);
-          return new AggregationOperator(_queryContext, aggregationInfo, numTotalDocs, nonScanResolvable, dataSources);
+          return new AggregationOperator(_queryContext, aggregationInfo, numMatchingDocs, nonScanResolvable,
+              dataSources);
         }
       }
 
@@ -208,18 +256,25 @@ public class AggregationPlanNode implements PlanNode {
     return false;
   }
 
-  /// Returns {@code true} if the given aggregation function can be resolved from the column dictionary or metadata
-  /// (without scanning the segment), {@code false} otherwise. {@code COUNT} is always eligible. Functions whose result
-  /// is derived numerically from the column min/max (e.g. MIN, MAX, MINMAXRANGE) are only eligible for numeric columns,
-  /// since non-numeric columns (e.g. BYTES) store min/max as raw values that cannot be parsed as numbers.
+  /// Returns `true` if the given aggregation function can be resolved from the column dictionary or metadata (without
+  /// scanning the segment), `false` otherwise. `COUNT` is always eligible, since it only needs the number of documents.
+  /// Functions whose result is derived numerically from the column min/max (e.g. MIN, MAX, MINMAXRANGE) are only
+  /// eligible for numeric columns, since non-numeric columns (e.g. BYTES) store min/max as raw values that cannot be
+  /// parsed as numbers.
   ///
   /// @param aggregationFunction aggregation function to test
-  /// @param dataSource the function argument's data source (see {@link #getDataSourceForAggregationFunction})
+  /// @param dataSource the function argument's data source (see [#getDataSourceForAggregationFunction])
+  /// @param canUseColumnMetadata whether the filter allows the column dictionary and metadata to be used (see
+  ///                             [FilterPlanNode#canUseColumnMetadata])
   private boolean isFitForNonScanBasedPlan(AggregationFunction<?, ?> aggregationFunction,
-      @Nullable DataSource dataSource) {
+      @Nullable DataSource dataSource, boolean canUseColumnMetadata) {
     AggregationFunctionType functionType = aggregationFunction.getType();
     if (functionType == COUNT) {
       return true;
+    }
+
+    if (!canUseColumnMetadata) {
+      return false;
     }
 
     if (dataSource == null) {
@@ -232,6 +287,18 @@ public class AggregationPlanNode implements PlanNode {
     // columns. Non-numeric columns (e.g. BYTES) store min/max as raw values that cannot be parsed as numbers.
     if (NUMERIC_METADATA_FUNCTIONS.contains(functionType)
         && !dataSource.getDataSourceMetadata().getDataType().getStoredType().isNumeric()) {
+      return false;
+    }
+
+    // The dictionary/metadata resolver supports MINLONG/MAXLONG only on INT/LONG columns (it throws for e.g. DOUBLE)
+    // and MINSTRING/MAXSTRING only on STRING columns (it would return the raw dictionary value for e.g. INT). Leave
+    // other types to the scan, which converts numeric input for MINLONG/MAXLONG and rejects it for MINSTRING/MAXSTRING.
+    DataType storedType = dataSource.getDataSourceMetadata().getDataType().getStoredType();
+    if ((functionType == MINLONG || functionType == MAXLONG) && storedType != DataType.INT
+        && storedType != DataType.LONG) {
+      return false;
+    }
+    if ((functionType == MINSTRING || functionType == MAXSTRING) && storedType != DataType.STRING) {
       return false;
     }
 

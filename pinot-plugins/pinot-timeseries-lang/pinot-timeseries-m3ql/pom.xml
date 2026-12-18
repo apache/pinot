@@ -24,7 +24,7 @@
   <parent>
     <groupId>org.apache.pinot</groupId>
     <artifactId>pinot-timeseries-lang</artifactId>
-    <version>1.6.0-SNAPSHOT</version>
+    <version>1.7.0-SNAPSHOT</version>
   </parent>
 
   <artifactId>pinot-timeseries-m3ql</artifactId>
@@ -86,7 +86,7 @@
         </property>
       </activation>
       <properties>
-        <shade.phase.prop>package</shade.phase.prop>
+        <shade.phase.prop>${plugin.shade.phase}</shade.phase.prop>
       </properties>
     </profile>
     <profile>

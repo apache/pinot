@@ -23,8 +23,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.TimeUnit;
+import org.apache.pinot.common.datatable.DataTable.MetadataKey;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.common.utils.HashUtil;
 import org.apache.pinot.core.common.Operator;
@@ -41,6 +42,7 @@ import org.apache.pinot.core.query.aggregation.groupby.AggregationGroupByResult;
 import org.apache.pinot.core.query.aggregation.groupby.GroupKeyGenerator;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.core.query.scheduler.resources.ResourceManager;
+import org.apache.pinot.core.util.GroupByUtils;
 import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.query.QueryThreadContext;
 
@@ -117,7 +119,8 @@ public class StreamingGroupByCombineOperator extends BaseStreamingCombineOperato
   /// Polls per-segment result blocks from worker threads, merges them into a SimpleIndexedTable, and flushes
   /// when the table reaches the flush threshold. Returns one block per call:
   /// - A GroupByResultsBlock when flushing accumulated groups
-  /// - A MetadataResultsBlock when all operators are done and remaining data has been flushed
+  /// - A MetadataResultsBlock when all operators are done and remaining data has been flushed. It carries the
+  ///   execution stats and the group flags (groups trimmed, group limits reached) of all the segments
   /// - An ExceptionResultsBlock on error or timeout
   @Override
   protected BaseResultsBlock getNextBlock() {
@@ -125,8 +128,7 @@ public class StreamingGroupByCombineOperator extends BaseStreamingCombineOperato
     try {
       while (_numOperatorsFinished < _numOperators) {
         QueryThreadContext.checkTermination(this::getExplainName);
-        BaseResultsBlock resultsBlock =
-            _blockingQueue.poll(endTimeMs - System.currentTimeMillis(), TimeUnit.MILLISECONDS);
+        BaseResultsBlock resultsBlock = pollResultsBlock(_blockingQueue, endTimeMs);
         if (resultsBlock == null) {
           throw QueryErrorCode.EXECUTION_TIMEOUT.asException("Timed out while streaming group-by results");
         }
@@ -149,8 +151,10 @@ public class StreamingGroupByCombineOperator extends BaseStreamingCombineOperato
     if (_indexedTable != null && _indexedTable.size() > 0) {
       return flushTable();
     }
-    // Return final metadata block
-    return attachExecutionStats(new MetadataResultsBlock());
+    // Return the final metadata block. It carries the group flags, because the final block is the only one whose
+    // metadata reaches the instance response (see BaseStreamingCombineOperator).
+    return attachExecutionStats(
+        new GroupByMetadataResultsBlock(_groupsTrimmed, _numGroupsLimitReached, _numGroupsWarningLimitReached));
   }
 
   /// Detaches a per-segment group-by result from the worker thread's reused thread-local group-key state.
@@ -168,6 +172,7 @@ public class StreamingGroupByCombineOperator extends BaseStreamingCombineOperato
   /// returned unchanged.
   @Override
   protected GroupByResultsBlock detachFromWorkerThreadState(GroupByResultsBlock resultsBlock) {
+    GroupByUtils.validateFullGroupingSetsLayout(resultsBlock, _queryContext);
     AggregationGroupByResult aggregationGroupByResult = resultsBlock.getAggregationGroupByResult();
     if (aggregationGroupByResult == null || resultsBlock.getIntermediateRecords() != null) {
       return resultsBlock;
@@ -236,6 +241,36 @@ public class StreamingGroupByCombineOperator extends BaseStreamingCombineOperato
     block.setNumGroupsWarningLimitReached(_numGroupsWarningLimitReached);
     _indexedTable = createNewIndexedTable();
     return block;
+  }
+
+  /// The final metadata-only block of a streaming group-by. Besides the execution stats, it reports whether any
+  /// segment trimmed groups or reached the group limits, so that the stats of the leaf include these flags.
+  private static class GroupByMetadataResultsBlock extends MetadataResultsBlock {
+    private final boolean _groupsTrimmed;
+    private final boolean _numGroupsLimitReached;
+    private final boolean _numGroupsWarningLimitReached;
+
+    GroupByMetadataResultsBlock(boolean groupsTrimmed, boolean numGroupsLimitReached,
+        boolean numGroupsWarningLimitReached) {
+      _groupsTrimmed = groupsTrimmed;
+      _numGroupsLimitReached = numGroupsLimitReached;
+      _numGroupsWarningLimitReached = numGroupsWarningLimitReached;
+    }
+
+    @Override
+    public Map<String, String> getResultsMetadata() {
+      Map<String, String> metadata = super.getResultsMetadata();
+      if (_groupsTrimmed) {
+        metadata.put(MetadataKey.GROUPS_TRIMMED.getName(), "true");
+      }
+      if (_numGroupsLimitReached) {
+        metadata.put(MetadataKey.NUM_GROUPS_LIMIT_REACHED.getName(), "true");
+      }
+      if (_numGroupsWarningLimitReached) {
+        metadata.put(MetadataKey.NUM_GROUPS_WARNING_LIMIT_REACHED.getName(), "true");
+      }
+      return metadata;
+    }
   }
 
   private SimpleIndexedTable createNewIndexedTable() {
