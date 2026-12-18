@@ -147,7 +147,7 @@ public class ConfluentSchemaRegistrySourceErrorClassificationTest {
     Throwable pkix = new SerializationException("Error retrieving Avro value schema for id 1",
         new SSLHandshakeException("PKIX path building failed",
             new CertificateException("unable to find valid certification path to requested target")));
-    assertThat(classify(pkix).getCategory()).isEqualTo(IngestionSourceErrorCategory.SOURCE_READ);
+    assertNotClassified(pkix);
     assertNotClassified(new NoClassDefFoundError(
         "org/apache/kafka/common/security/oauthbearer/JwtRetriever"));
   }

@@ -154,8 +154,7 @@ final class IngestionSourceErrorRules {
 
   private static boolean isNetworkFailure(Throwable throwable) {
     return throwable instanceof UnknownHostException || throwable instanceof SocketException
-        || throwable instanceof SocketTimeoutException || throwable instanceof HttpTimeoutException
-        || throwable instanceof SSLException;
+        || throwable instanceof SocketTimeoutException || throwable instanceof HttpTimeoutException;
   }
 
   private static final String AWS_SERVICE_EXCEPTION = "software.amazon.awssdk.awscore.exception.AwsServiceException";
@@ -328,8 +327,7 @@ final class IngestionSourceErrorRules {
     }
     for (Throwable cause : below) {
       if (cause instanceof SSLException) {
-        IngestionSourceErrorVerdict refused = tlsAlert(cause, TARGET_BROKER);
-        return refused != null ? refused : sourceRead(code, TARGET_BROKER);
+        return tlsAlert(cause, TARGET_BROKER);
       }
     }
     return null;

@@ -120,14 +120,20 @@ public class IngestionSourceErrorClassifierTest {
     assertThat(rejected.getCategory()).isEqualTo(IngestionSourceErrorCategory.AUTH);
     assertThat(categoryOf(new RuntimeException(new SSLHandshakeException("Received fatal alert: access_denied"))))
         .contains(IngestionSourceErrorCategory.AUTH);
+  }
+
+  @Test
+  public void unrecognizedHandshakeIsInconclusive() {
     assertThat(categoryOf(new RuntimeException(new SSLHandshakeException("Received fatal alert: handshake_failure"))))
-        .contains(IngestionSourceErrorCategory.SOURCE_READ);
+        .isEmpty();
+    SSLHandshakeException prefixed =
+        new SSLHandshakeException("(certificate_required) Received fatal alert: certificate_required");
+    assertThat(categoryOf(prefixed)).isEmpty();
   }
 
   @Test
   public void embeddedAlertIsNotAPeerRejection() {
-    assertThat(categoryOf(new SSLHandshakeException("nested: Received fatal alert: bad_certificate")))
-        .contains(IngestionSourceErrorCategory.SOURCE_READ);
+    assertThat(categoryOf(new SSLHandshakeException("nested: Received fatal alert: bad_certificate"))).isEmpty();
   }
 
   @Test

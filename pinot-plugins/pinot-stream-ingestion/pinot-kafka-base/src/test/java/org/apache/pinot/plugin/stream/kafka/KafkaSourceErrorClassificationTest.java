@@ -146,7 +146,9 @@ public class KafkaSourceErrorClassificationTest {
 
     Throwable otherHandshakeFailure = new SslAuthenticationException("SSL handshake failed",
         new SSLHandshakeException("Received fatal alert: handshake_failure"));
-    assertSourceRead(otherHandshakeFailure, TARGET_BROKER);
+    assertNotClassified(otherHandshakeFailure);
+    assertNotClassified(new SslAuthenticationException("SSL handshake failed",
+        new SSLHandshakeException("(certificate_required) Received fatal alert: certificate_required")));
   }
 
   @Test

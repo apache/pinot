@@ -262,8 +262,8 @@ public class GoogleCloudSourceErrorClassificationTest {
   public void peerRejectingOurCertificateBeneathUnavailable() {
     assertAuth(Status.UNAVAILABLE.withCause(new SSLHandshakeException("Received fatal alert: bad_certificate"))
         .asRuntimeException(), null);
-    assertSourceRead(Status.UNAVAILABLE.withCause(new SSLHandshakeException("Received fatal alert: handshake_failure"))
-        .asRuntimeException(), null);
+    assertNotClassified(Status.UNAVAILABLE
+        .withCause(new SSLHandshakeException("Received fatal alert: handshake_failure")).asRuntimeException());
   }
 
   @Test
