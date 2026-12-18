@@ -50,6 +50,7 @@ import org.apache.pinot.broker.broker.AllowAllAccessControlFactory;
 import org.apache.pinot.broker.grpc.GrpcRequesterIdentity;
 import org.apache.pinot.broker.queryquota.QueryQuotaManager;
 import org.apache.pinot.broker.routing.manager.BrokerRoutingManager;
+import org.apache.pinot.common.config.provider.ColumnNameResolver;
 import org.apache.pinot.common.config.provider.TableCache;
 import org.apache.pinot.common.failuredetector.FailureDetector;
 import org.apache.pinot.common.metrics.BrokerMeter;
@@ -3132,5 +3133,209 @@ public class BaseSingleStageBrokerRequestHandlerTest {
 
   private static Set<String> extractLookupTableNames(String sql) {
     return BaseSingleStageBrokerRequestHandler.extractLookupTableNames(CalciteSqlParser.compileToPinotQuery(sql));
+  }
+
+  @Test
+  public void testQueryNamesResolvedBeforeRouting()
+      throws Exception {
+    AtomicReference<BrokerRequest> serverRequest = new AtomicReference<>();
+    BaseSingleStageBrokerRequestHandler handler = createQueryNameHandler(serverRequest, null);
+
+    BrokerResponseNative response = handleRequest(handler,
+        "SELECT col1 AS col2, amount FROM swapped WHERE col2 > 1 ORDER BY col2", null);
+    assertTrue(response.getExceptions().isEmpty(), response.getExceptions().toString());
+    // The user alias `col2` is applied to ORDER BY at parse time, so ORDER BY reads the selected column, not the column
+    // queried as `col2`
+    PinotQuery serverQuery = serverRequest.get().getPinotQuery();
+    assertEquals(serverQuery.getSelectList(), List.of(
+        RequestUtils.getFunctionExpression("as", RequestUtils.getIdentifierExpression("col2"),
+            RequestUtils.getIdentifierExpression("col2")),
+        RequestUtils.getFunctionExpression("as", RequestUtils.getIdentifierExpression("col3"),
+            RequestUtils.getIdentifierExpression("amount"))));
+    PinotQuery expected = CalciteSqlParser.compileToPinotQuery("SELECT col2 FROM swapped WHERE col1 > 1 ORDER BY col2");
+    assertEquals(serverQuery.getFilterExpression(), expected.getFilterExpression());
+    assertEquals(serverQuery.getOrderByList(), expected.getOrderByList());
+  }
+
+  @Test
+  public void testGapfillRejectedOnTableResolvingQueryNames()
+      throws Exception {
+    AtomicReference<BrokerRequest> serverRequest = new AtomicReference<>();
+    BaseSingleStageBrokerRequestHandler handler = createQueryNameHandler(serverRequest, null);
+
+    BrokerResponseNative response = handleRequest(handler, "SELECT time_col, amount FROM ("
+        + "SELECT GAPFILL(DATETIMECONVERT(ts, '1:MILLISECONDS:EPOCH', '1:MILLISECONDS:EPOCH', '1:HOURS'), "
+        + "'1:MILLISECONDS:EPOCH', '0', '86400000', '1:HOURS', FILL(amount, 'FILL_PREVIOUS_VALUE'), "
+        + "TIMESERIESON(col1)) AS time_col, amount, col1 FROM swapped LIMIT 100) LIMIT 100", null);
+    assertSingleException(response, QueryErrorCode.QUERY_VALIDATION,
+        "Nested queries (GAPFILL) are not supported on table: swapped with column name mode: ALIASES_OVERRIDE");
+    assertNull(serverRequest.get());
+  }
+
+  /// Servers parse the filter arguments of the theta sketch functions against physical column names, so with the swap
+  /// `col1 = 1` would filter on the column queried as `col2`
+  @Test
+  public void testThetaSketchRejectedOnTableResolvingQueryNames()
+      throws Exception {
+    AtomicReference<BrokerRequest> serverRequest = new AtomicReference<>();
+    BaseSingleStageBrokerRequestHandler handler = createQueryNameHandler(serverRequest, null);
+    for (String function : List.of("DISTINCTCOUNTTHETASKETCH", "DISTINCTCOUNTRAWTHETASKETCH")) {
+      BrokerResponseNative response = handleRequest(handler,
+          "SELECT " + function + "(col2, '', 'col1 = 1', 'SET_UNION($1)') FROM swapped", null);
+      assertSingleException(response, QueryErrorCode.QUERY_VALIDATION,
+          function + " is not supported on table: swapped with column name mode: ALIASES_OVERRIDE");
+      assertNull(serverRequest.get());
+    }
+    // Still allowed in the default mode
+    handler = createQueryNameHandler(serverRequest, null, null, false);
+    BrokerResponseNative response = handleRequest(handler,
+        "SELECT DISTINCTCOUNTTHETASKETCH(col2, '', 'col1 = 1', 'SET_UNION($1)') FROM swapped", null);
+    assertTrue(response.getExceptions().isEmpty(), response.getExceptions().toString());
+  }
+
+  /// A mode this broker does not know would resolve as the default mode, which reads the other column when aliases
+  /// swap two names
+  @Test
+  public void testUnrecognizedColumnNameModeRejected()
+      throws Exception {
+    AtomicReference<BrokerRequest> serverRequest = new AtomicReference<>();
+    BaseSingleStageBrokerRequestHandler handler =
+        createQueryNameHandler(serverRequest, null, "SOME_FUTURE_MODE", false);
+    BrokerResponseNative response = handleRequest(handler, "SELECT col1 FROM swapped", null);
+    assertSingleException(response, QueryErrorCode.QUERY_VALIDATION,
+        "Unrecognized column name mode: SOME_FUTURE_MODE of table: swapped, which needs a newer broker");
+    assertNull(serverRequest.get());
+  }
+
+  @Test
+  public void testMaterializedViewRewriteSkippedOnTableResolvingQueryNames()
+      throws Exception {
+    // The engine would rewrite the query to the MV if it were asked
+    MaterializedViewQueryRewriteEngine materializedViewEngine = mock(MaterializedViewQueryRewriteEngine.class);
+    when(materializedViewEngine.tryRewrite(any(PinotQuery.class), anyString())).thenReturn(
+        new MaterializedViewRewritePlan("mv_swapped_OFFLINE", MatchType.EXACT, ExecutionMode.FULL_REWRITE,
+            CalciteSqlParser.compileToPinotQuery("SELECT col1, SUM(col3) FROM mv_swapped_OFFLINE GROUP BY col1"),
+            1.0));
+    AtomicReference<BrokerRequest> serverRequest = new AtomicReference<>();
+    BaseSingleStageBrokerRequestHandler handler =
+        createQueryNameHandler(serverRequest, new DefaultMaterializedViewHandler(materializedViewEngine));
+
+    BrokerResponseNative response =
+        handleRequest(handler, "SELECT col2, SUM(amount) FROM swapped GROUP BY col2", null);
+    assertTrue(response.getExceptions().isEmpty(), response.getExceptions().toString());
+    verify(materializedViewEngine, never()).tryRewrite(any(PinotQuery.class), anyString());
+    assertEquals(serverRequest.get().getPinotQuery().getDataSource().getTableName(), "swapped_OFFLINE");
+    assertNull(response.getMaterializedViewQueried());
+  }
+
+  /// A schema that has aliases but no `columnNameMode` is in the default mode: the broker ignores the aliases and
+  /// fixes column names exactly as before the mode existed, with either case setting.
+  @Test
+  public void testDefaultModeIgnoresAliases()
+      throws Exception {
+    for (boolean ignoreCase : new boolean[]{false, true}) {
+      String sql = "SELECT col1 AS col2, col3, ts FROM swapped WHERE col2 > 1 ORDER BY col2, ts";
+      String spelledSql = ignoreCase ? sql.toUpperCase().replace("SWAPPED", "swapped") : sql;
+      AtomicReference<BrokerRequest> serverRequest = new AtomicReference<>();
+      MaterializedViewQueryRewriteEngine materializedViewEngine = mock(MaterializedViewQueryRewriteEngine.class);
+      BaseSingleStageBrokerRequestHandler handler = createQueryNameHandler(serverRequest,
+          new DefaultMaterializedViewHandler(materializedViewEngine), null, ignoreCase);
+
+      BrokerResponseNative response = handleRequest(handler, spelledSql, null);
+      assertTrue(response.getExceptions().isEmpty(), response.getExceptions().toString());
+      // Same as the legacy column name fix, with no alias added for headers
+      PinotQuery expected = CalciteSqlParser.compileToPinotQuery(spelledSql);
+      BaseSingleStageBrokerRequestHandler.updateColumnNames("swapped", expected, ignoreCase,
+          Map.of("col1", "col1", "col2", "col2", "col3", "col3", "ts", "ts"));
+      PinotQuery serverQuery = serverRequest.get().getPinotQuery();
+      assertEquals(serverQuery.getSelectList(), expected.getSelectList());
+      assertEquals(serverQuery.getFilterExpression(), expected.getFilterExpression());
+      assertEquals(serverQuery.getGroupByList(), expected.getGroupByList());
+      assertEquals(serverQuery.getOrderByList(), expected.getOrderByList());
+      // The materialized view rewrite is still tried
+      verify(materializedViewEngine).tryRewrite(any(PinotQuery.class), anyString());
+
+      // An alias is not a column name
+      serverRequest.set(null);
+      assertSingleException(handleRequest(handler, "SELECT amount FROM swapped", null), QueryErrorCode.UNKNOWN_COLUMN,
+          "Unknown columnName 'amount' found in the query");
+      assertNull(serverRequest.get());
+    }
+  }
+
+  /// Creates a handler for the OFFLINE table `swapped`, in column name mode `ALIASES_OVERRIDE`, whose columns `col1`
+  /// and `col2` are queried by each other's names, `col3` is queried as `amount`, and `ts`, without aliases, as `ts`.
+  private static BaseSingleStageBrokerRequestHandler createQueryNameHandler(
+      AtomicReference<BrokerRequest> serverRequest, @Nullable MaterializedViewHandler materializedViewHandler)
+      throws IOException {
+    return createQueryNameHandler(serverRequest, materializedViewHandler, "ALIASES_OVERRIDE", false);
+  }
+
+  /// Same as above with the given column name mode, or none, and case setting
+  private static BaseSingleStageBrokerRequestHandler createQueryNameHandler(
+      AtomicReference<BrokerRequest> serverRequest, @Nullable MaterializedViewHandler materializedViewHandler,
+      @Nullable String columnNameMode, boolean ignoreCase)
+      throws IOException {
+    Schema schema = Schema.fromString("{\"schemaName\":\"swapped\","
+        + (columnNameMode != null ? "\"columnNameMode\":\"" + columnNameMode + "\"," : "")
+        + "\"dimensionFieldSpecs\":[{\"name\":\"col1\",\"dataType\":\"INT\",\"aliases\":[\"col2\"]},"
+        + "{\"name\":\"col2\",\"dataType\":\"INT\",\"aliases\":[\"col1\"]}],"
+        + "\"metricFieldSpecs\":[{\"name\":\"col3\",\"dataType\":\"DOUBLE\",\"aliases\":[\"amount\"]}],"
+        + "\"dateTimeFieldSpecs\":[{\"name\":\"ts\",\"dataType\":\"LONG\",\"format\":\"1:MILLISECONDS:EPOCH\","
+        + "\"granularity\":\"1:MILLISECONDS\"}]}");
+    ColumnNameResolver resolver = ColumnNameResolver.create(schema, ignoreCase);
+    TableCache tableCache = mock(TableCache.class);
+    when(tableCache.isIgnoreCase()).thenReturn(ignoreCase);
+    when(tableCache.getActualTableName("swapped")).thenReturn("swapped");
+    when(tableCache.getSchema("swapped")).thenReturn(schema);
+    when(tableCache.getColumnNameResolver("swapped")).thenReturn(resolver);
+    when(tableCache.getColumnNameMap("swapped")).thenReturn(resolver.getColumnNameMap());
+    TableConfig tableConfig = mock(TableConfig.class);
+    when(tableConfig.getTenantConfig()).thenReturn(new TenantConfig("t_BROKER", "t_SERVER", null));
+    when(tableCache.getTableConfig("swapped_OFFLINE")).thenReturn(tableConfig);
+
+    BrokerRoutingManager routingManager = mock(BrokerRoutingManager.class);
+    when(routingManager.routingExists("swapped_OFFLINE")).thenReturn(true);
+    when(routingManager.getQueryTimeoutMs(anyString())).thenReturn(10000L);
+    RoutingTable routingTable = mock(RoutingTable.class);
+    when(routingTable.getServerInstanceToSegmentsMap()).thenReturn(Map.of(
+        new ServerInstance(new InstanceConfig("server01_9000")), new SegmentsToQuery(List.of("seg01"), List.of())));
+    when(routingManager.getRoutingTable(any(), anyLong())).thenReturn(routingTable);
+
+    QueryQuotaManager quotaManager = mock(QueryQuotaManager.class);
+    when(quotaManager.acquire(anyString())).thenReturn(true);
+    when(quotaManager.acquireDatabase(anyString())).thenReturn(true);
+    when(quotaManager.acquireApplication(anyString())).thenReturn(true);
+
+    BrokerMetrics.register(mock(BrokerMetrics.class));
+    PinotConfiguration config = new PinotConfiguration();
+    BrokerQueryEventListenerFactory.init(config);
+    return new BaseSingleStageBrokerRequestHandler(config, "broker1", new BrokerRequestIdGenerator(), routingManager,
+        new AllowAllAccessControlFactory(), quotaManager, tableCache, ThreadAccountantUtils.getNoOpAccountant(), null,
+        materializedViewHandler) {
+      @Override
+      public void start() {
+      }
+
+      @Override
+      public void shutDown() {
+      }
+
+      @Override
+      protected BrokerResponseNative processBrokerRequest(long requestId, BrokerRequest originalBrokerRequest,
+          BrokerRequest serverBrokerRequest, TableRouteInfo route, long timeoutMs, ServerStats serverStats,
+          RequestContext requestContext) {
+        serverRequest.set(serverBrokerRequest);
+        return BrokerResponseNative.empty();
+      }
+
+      @Override
+      protected BrokerResponseNative processMaterializedViewSplitBrokerRequest(long requestId,
+          long materializedViewRequestId, BrokerRequest originalBrokerRequest, TableRouteInfo baseRoute,
+          TableRouteInfo materializedViewRoute, long timeoutMs, ServerStats serverStats,
+          RequestContext requestContext) {
+        throw new UnsupportedOperationException("Not reached for a table resolving query names");
+      }
+    };
   }
 }

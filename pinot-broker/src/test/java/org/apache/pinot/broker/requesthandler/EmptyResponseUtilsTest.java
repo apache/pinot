@@ -18,16 +18,28 @@
  */
 package org.apache.pinot.broker.requesthandler;
 
+import java.util.Arrays;
 import java.util.List;
+import org.apache.pinot.common.config.provider.StaticTableCache;
+import org.apache.pinot.common.request.PinotQuery;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
 import org.apache.pinot.common.response.broker.ResultTable;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
+import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.data.ColumnNameMode;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
+import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
+import org.apache.pinot.sql.parsers.CalciteSqlParser;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
@@ -264,5 +276,67 @@ public class EmptyResponseUtilsTest {
     } catch (Exception e) {
       throw new AssertionError("Failed to serialize BrokerResponseNative to JSON: " + e.getMessage(), e);
     }
+  }
+
+  /// The multi-stage fill is skipped for tables whose schema resolves aliases until the multi-stage catalog resolves
+  /// query names and its `SELECT *` columns match the single-stage engine (see the TODO on
+  /// `EmptyResponseUtils.useMseToFillSchema`).
+  @Test
+  public void testMseFillSkippedForAliasModes() {
+    for (ColumnNameMode mode : ColumnNameMode.values()) {
+      Schema schema = new Schema.SchemaBuilder().setSchemaName("t_" + mode).setColumnNameMode(mode)
+          .addSingleValueDimension("a", DataType.INT).build();
+      StaticTableCache tableCache = new StaticTableCache(List.of(), List.of(schema), null, true);
+      assertEquals(EmptyResponseUtils.useMseToFillSchema(true, tableCache, schema), !mode.usesAliases(),
+          mode.name());
+      assertFalse(EmptyResponseUtils.useMseToFillSchema(false, tableCache, schema), mode.name());
+    }
+  }
+
+  /// Without rows, a result column takes the type of the column its select item reads, not of the column its header
+  /// names: a select alias can name another column, and with swapped aliases a header is the other column's physical
+  /// name
+  @Test
+  public void testFillEmptyResponseSchemaTakesTypesFromSelectItems()
+      throws Exception {
+    // `a` is queried as `b` and `b` as `a`, with different types
+    Schema swapped = Schema.fromString("{\"schemaName\":\"t\",\"columnNameMode\":\"ALIASES_OVERRIDE\","
+        + "\"dimensionFieldSpecs\":[{\"name\":\"a\",\"dataType\":\"INT\",\"aliases\":[\"b\"]},"
+        + "{\"name\":\"b\",\"dataType\":\"STRING\",\"aliases\":[\"a\"]}]}");
+    // Both headers are `a`: the first item reads the column queried as `b`, physical `a`, an INT
+    assertFilledTypes(swapped, "SELECT b AS a, a FROM t", List.of("a", "a"),
+        List.of(ColumnDataType.INT, ColumnDataType.STRING));
+
+    // Same in the default mode: the header `b` of an expression is not the column `b`
+    Schema defaultMode = Schema.fromString("{\"schemaName\":\"t\",\"dimensionFieldSpecs\":["
+        + "{\"name\":\"a\",\"dataType\":\"INT\"},{\"name\":\"b\",\"dataType\":\"LONG\"}]}");
+    assertFilledTypes(defaultMode, "SELECT a + 1 AS b, b FROM t", List.of("b", "b"),
+        List.of(ColumnDataType.STRING, ColumnDataType.LONG));
+    // `*`, which servers expand, is matched by header
+    assertFilledTypes(defaultMode, "SELECT * FROM t", List.of("a", "b"),
+        List.of(ColumnDataType.INT, ColumnDataType.LONG));
+    // DISTINCT items are matched by position as well
+    assertFilledTypes(swapped, "SELECT DISTINCT b AS a, a FROM t", List.of("a", "a"),
+        List.of(ColumnDataType.INT, ColumnDataType.STRING));
+  }
+
+  /// Rewrites the query as the broker does, and fills an empty response whose columns all have the placeholder type
+  /// STRING
+  private static void assertFilledTypes(Schema schema, String query, List<String> headers,
+      List<ColumnDataType> expectedTypes) {
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName("t").build();
+    StaticTableCache tableCache = new StaticTableCache(List.of(tableConfig), List.of(schema), null, false);
+    PinotQuery pinotQuery = CalciteSqlParser.compileToPinotQuery(query);
+    if (schema.getColumnNameMode().usesAliases()) {
+      QueryNameRewriter.rewrite("t", pinotQuery, tableCache.getColumnNameResolver("t"));
+    }
+    ColumnDataType[] placeholderTypes = new ColumnDataType[headers.size()];
+    Arrays.fill(placeholderTypes, ColumnDataType.STRING);
+    BrokerResponseNative response = new BrokerResponseNative();
+    response.setResultTable(
+        new ResultTable(new DataSchema(headers.toArray(new String[0]), placeholderTypes), List.of()));
+    EmptyResponseUtils.fillEmptyResponseSchema(false, response, tableCache, schema, CommonConstants.DEFAULT_DATABASE,
+        query, pinotQuery.getSelectList());
+    assertEquals(List.of(response.getResultTable().getDataSchema().getColumnDataTypes()), expectedTypes, query);
   }
 }

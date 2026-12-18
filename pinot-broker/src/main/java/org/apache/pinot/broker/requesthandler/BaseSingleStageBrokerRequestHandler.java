@@ -60,6 +60,7 @@ import org.apache.pinot.broker.grpc.GrpcRequesterIdentity;
 import org.apache.pinot.broker.querylog.QueryLogger;
 import org.apache.pinot.broker.queryquota.QueryQuotaManager;
 import org.apache.pinot.common.auth.AuthProviderUtils;
+import org.apache.pinot.common.config.provider.ColumnNameResolver;
 import org.apache.pinot.common.config.provider.TableCache;
 import org.apache.pinot.common.evaluator.GroovyFunctionEvaluator;
 import org.apache.pinot.common.http.MultiHttpRequest;
@@ -1419,10 +1420,41 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       return new CompileResult(new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION, e.getMessage()));
     }
 
+    ColumnNameResolver columnNameResolver = _tableCache.getColumnNameResolver(rawTableName);
+    // A mode this broker does not know resolves as NAME, which reads the other column when aliases swap two names
+    if (columnNameResolver != null && columnNameResolver.getUnrecognizedColumnNameMode() != null) {
+      requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
+      return new CompileResult(new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION,
+          "Unrecognized column name mode: " + columnNameResolver.getUnrecognizedColumnNameMode() + " of table: "
+              + rawTableName + ", which needs a newer broker"));
+    }
+    boolean resolvesAliases = columnNameResolver != null && columnNameResolver.getColumnNameMode().usesAliases();
+    String functionWithColumnNamesInLiterals =
+        resolvesAliases ? QueryNameRewriter.getFunctionWithColumnNamesInLiterals(serverPinotQuery) : null;
+    if (functionWithColumnNamesInLiterals != null) {
+      requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
+      return new CompileResult(new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION,
+          functionWithColumnNamesInLiterals + " is not supported on table: " + rawTableName + " with column name mode: "
+              + columnNameResolver.getColumnNameMode()));
+    }
+    // Only a nested query, which is supported for gapfill only, is sent to servers as a different query than the
+    // user's. The broker gapfills the server results with the user's query, which keeps query names while the server
+    // results carry physical names, so it could match the wrong column.
+    // TODO: support it by resolving the names of the user's query as well
+    if (resolvesAliases && serverPinotQuery != pinotQuery) {
+      requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
+      return new CompileResult(new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION,
+          "Nested queries (GAPFILL) are not supported on table: " + rawTableName + " with column name mode: "
+              + columnNameResolver.getColumnNameMode()));
+    }
     try {
-      Map<String, String> columnNameMap = _tableCache.getColumnNameMap(rawTableName);
-      if (columnNameMap != null) {
-        updateColumnNames(rawTableName, serverPinotQuery, ignoreCase, columnNameMap);
+      if (resolvesAliases) {
+        QueryNameRewriter.rewrite(rawTableName, serverPinotQuery, columnNameResolver);
+      } else {
+        Map<String, String> columnNameMap = _tableCache.getColumnNameMap(rawTableName);
+        if (columnNameMap != null) {
+          updateColumnNames(rawTableName, serverPinotQuery, ignoreCase, columnNameMap);
+        }
       }
     } catch (Exception e) {
       // Throw exceptions with column in-existence error.
@@ -1433,6 +1465,15 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
         _brokerMetrics.addMeteredTableValue(rawTableName, BrokerMeter.UNKNOWN_COLUMN_EXCEPTIONS, 1);
         return new CompileResult(
             new BrokerResponseNative(QueryErrorCode.UNKNOWN_COLUMN, e.getMessage()));
+      }
+      if (resolvesAliases) {
+        // A partly rewritten query could carry names that were never checked, such as the `name` of a column renamed
+        // by its aliases, so it must not run
+        LOGGER.warn("Caught exception while resolving query names in request {}: {}", requestId,
+            _queryLogger.redactQuery(query, requestContext.getQueryFingerprint()), e);
+        requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
+        return new CompileResult(new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION,
+            "Failed to resolve the column names of the query: " + e.getMessage()));
       }
       LOGGER.warn("Caught exception while updating column names in request {}: {}, {}", requestId,
           _queryLogger.redactQuery(query, requestContext.getQueryFingerprint()), e.getMessage());
@@ -1512,6 +1553,16 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     Map<String, String> serverQueryOptionsForMcRouting = serverPinotQuery.getQueryOptions();
     if (serverQueryOptionsForMcRouting != null
         && QueryOptionsUtils.isMultiClusterRoutingEnabled(serverQueryOptionsForMcRouting, false)) {
+      return new MaterializedViewCompileOutcome(
+          serverPinotQuery, tableName, rawTableName, schema, MaterializedViewContext.empty());
+    }
+
+    /// Skip rewrite when the table's schema resolves aliases (see `ColumnNameMode`): the query already carries the
+    /// physical column names and the aliases that keep its result headers, and the rewrite to the MV query does not
+    /// resolve query names. The base-table query returns the same result.
+    // TODO: support the MV rewrite for those tables
+    ColumnNameResolver columnNameResolver = _tableCache.getColumnNameResolver(rawTableName);
+    if (columnNameResolver != null && columnNameResolver.getColumnNameMode().usesAliases()) {
       return new MaterializedViewCompileOutcome(
           serverPinotQuery, tableName, rawTableName, schema, MaterializedViewContext.empty());
     }
@@ -1828,7 +1879,9 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     if (brokerResponse.getNumRowsResultSet() == 0) {
       boolean useMSE =
           QueryOptionsUtils.isUseMSEToFillEmptySchema(pinotQuery.getQueryOptions(), _useMSEToFillEmptyResponseSchema);
-      EmptyResponseUtils.fillEmptyResponseSchema(useMSE, brokerResponse, _tableCache, schema, database, query);
+      // The select list has physical column names, resolved by the time the response is filled
+      EmptyResponseUtils.fillEmptyResponseSchema(useMSE, brokerResponse, _tableCache, schema, database, query,
+          pinotQuery.getSelectList());
     }
   }
 
@@ -2728,7 +2781,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     throw new BadQueryRequestException("Unknown columnName '" + columnName + "' found in the query");
   }
 
-  private static String trimTableName(String rawTableName, String columnName, boolean ignoreCase) {
+  static String trimTableName(String rawTableName, String columnName, boolean ignoreCase) {
     int columnNameLength = columnName.length();
     int rawTableNameLength = rawTableName.length();
     if (columnNameLength > rawTableNameLength && columnName.charAt(rawTableNameLength) == '.'
