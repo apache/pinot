@@ -37,7 +37,7 @@ import java.util.TreeSet;
 import javax.annotation.Nullable;
 import org.apache.calcite.rel.RelDistribution;
 import org.apache.commons.collections4.MapUtils;
-import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.Strings;
 import org.apache.pinot.calcite.rel.logical.PinotRelExchangeType;
 import org.apache.pinot.calcite.rel.rules.ImmutableTableOptions;
 import org.apache.pinot.calcite.rel.rules.TableOptions;
@@ -222,6 +222,7 @@ public class WorkerManager {
       // is the same union taken over the segments the filter leaves, and is a subset of it.
       boolean[] populatedClasses = null;
       boolean[] matchingClasses = null;
+      boolean memberDropsClassOnItsOwn = false;
       boolean reducible = true;
       for (PlanFragment fragment : memberFragments) {
         DispatchablePlanMetadata metadata = metadataMap.get(fragment.getFragmentId());
@@ -269,7 +270,15 @@ public class WorkerManager {
             "Failed to find any segment in any partition for table: %s, which is required for a partitioned worker "
                 + "assignment", tableName);
         if (prunedSegments != null) {
-          markClassesWithMatchingData(partitionInfoMap, numWorkers, prunedSegments, matchingClasses);
+          boolean[] memberMatchingClasses = new boolean[numWorkers];
+          markClassesWithMatchingData(partitionInfoMap, numWorkers, prunedSegments, memberMatchingClasses);
+          for (int classId = 0; classId < numWorkers; classId++) {
+            matchingClasses[classId] |= memberMatchingClasses[classId];
+          }
+          // A pre-partitioned leaf never prunes on its own (see computePartitionsToKeep)
+          if (!metadata.isPrePartitioned() && dropsClassOnItsOwn(classServers, memberMatchingClasses)) {
+            memberDropsClassOnItsOwn = true;
+          }
         }
         memberClassServers.add(classServers);
         memberPartitionInfoMaps.add(partitionInfoMap);
@@ -289,12 +298,14 @@ public class WorkerManager {
       int[] partitionClassIds = toClassIds(survivingClasses);
       Map<Integer, Map<Integer, Set<String>>> padding =
           computePadding(memberFragmentIds, memberClassServers, partitionClassIds);
-      if (padding.isEmpty() && partitionClassIds.length == numWorkers) {
+      boolean membersWouldDisagree = group._pairsWorkersById && memberDropsClassOnItsOwn;
+      if (padding.isEmpty() && partitionClassIds.length == numWorkers && !membersWouldDisagree) {
         // Worker k already stands for class k on every member: nothing to reduce, nothing to pad. Leaving the group
         // unmarked also keeps leaf-level broker pruning on for the members that are eligible for it (see
         // computePartitionsToKeep), which prunes at partition rather than class granularity. A group that needs
         // padding is marked even when it keeps every class, because a padded worker's id is its index in the class
-        // list.
+        // list. So is a group with a member whose own pruning would drop a class, and with it a worker that the other
+        // members keep, unless the group only feeds a UNION ALL (see ColocationGroup#_pairsWorkersById).
         continue;
       }
       // Report what the filter cost, not what the class reduction did: a class no member holds data in is empty
@@ -359,6 +370,24 @@ public class WorkerManager {
         }
       }
     }
+  }
+
+  /// Returns whether a leaf that prunes on its own (see [#computePartitionsToKeep]) drops the worker of a class it
+  /// holds data in, because its filter excludes every segment of the class. A leaf whose filter excludes every segment
+  /// of the table keeps them all.
+  ///
+  /// @param classServers the servers of each class of the leaf, `null` for a class it holds no segment in
+  /// @param matchingClasses the classes in which the leaf holds a segment that its filter does not exclude
+  private static boolean dropsClassOnItsOwn(List<Set<String>> classServers, boolean[] matchingClasses) {
+    if (!anyTrue(matchingClasses)) {
+      return false;
+    }
+    for (int classId = 0; classId < matchingClasses.length; classId++) {
+      if (classServers.get(classId) != null && !matchingClasses[classId]) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static boolean anyTrue(boolean[] flags) {
@@ -528,11 +557,12 @@ public class WorkerManager {
     }
     metadata.setWorkerIdToServerInstanceMap(workerIdToServerInstanceMap);
     if (inheritPartitioning) {
+      metadata.setPairedWithLocalExchangeInputs(true);
       metadata.setPartitionFunction(childMetadata.getPartitionFunction());
       // The worker map comes from the child, so the worker ids stand for the same partition classes as the child's.
       metadata.setPartitionClassIds(childMetadata.getPartitionClassIds());
     } else {
-      metadata.setPartitionFunction(DEFAULT_SHUFFLE_PARTITION_FUNCTION);
+      metadata.setPartitionFunction(getUnpairedPartitionFunction(fragment, context));
     }
     // Fake a segments map so that the worker can be correctly identified as leaf stage. The OFFLINE key with no
     // segments is only a placeholder: the join reads the dimension table from memory, not from segments.
@@ -593,16 +623,24 @@ public class WorkerManager {
     return true;
   }
 
-  /// Whether the partition descriptor inherited from the first local exchange child describes ALL of them. When it
-  /// does not, the stage still keeps their worker assignment -- a UNION ALL only concatenates, so placement is free
-  /// -- but it must not advertise a descriptor that only some of its rows satisfy, because exchanges above it read
-  /// it (see [MailboxAssignmentVisitor#isDirectExchangeCompatible]) to decide whether they may skip a shuffle.
+  /// Returns whether the worker ids of the children that a stage reads through local or pre-partitioned exchanges all
+  /// stand for the same rows: the children share one known partitioning, also when there is only one of them, and when
+  /// their worker ids stand for servers (they have no partition function), they run on the same servers. Only then does
+  /// the stage pair their worker ids with its own and take their partitioning. Otherwise a stage over local exchange
+  /// children still keeps their worker assignment, but advertises that its rows follow no known partitioning (see
+  /// [#getUnpairedPartitionFunction]), which exchanges above it read (see
+  /// [MailboxAssignmentVisitor#isDirectExchangeCompatible]) to decide whether they may skip a shuffle.
   private static boolean shareOnePartitioning(List<DispatchablePlanMetadata> children) {
     DispatchablePlanMetadata first = children.get(0);
+    if (DispatchablePlanMetadata.UNKNOWN_PARTITION_FUNCTION.equals(first.getPartitionFunction())) {
+      return false;
+    }
     for (int i = 1; i < children.size(); i++) {
       DispatchablePlanMetadata other = children.get(i);
       if (!Arrays.equals(first.getPartitionClassIds(), other.getPartitionClassIds())
-          || !StringUtils.equalsIgnoreCase(first.getPartitionFunction(), other.getPartitionFunction())) {
+          || !Strings.CI.equals(first.getPartitionFunction(), other.getPartitionFunction())
+          || (first.getPartitionFunction() == null
+              && !first.getWorkerIdToServerInstanceMap().equals(other.getWorkerIdToServerInstanceMap()))) {
         return false;
       }
     }
@@ -640,7 +678,10 @@ public class WorkerManager {
 
   /// Assigns the workers of an intermediate (non table scanning) fragment. An override must copy the partition class
   /// list of the child it derives its worker map from (see [DispatchablePlanMetadata#getPartitionClassIds()]); not
-  /// copying it costs the colocation of the exchange (the data is shuffled) but never correctness.
+  /// copying it costs the colocation of the exchange (the data is shuffled) but never correctness. Likewise, it marks
+  /// the stage when the worker ids of its local exchange inputs pair with its own (see
+  /// [DispatchablePlanMetadata#isPairedWithLocalExchangeInputs()]); otherwise the keyed local exchanges into the stage
+  /// are shuffled.
   protected void assignWorkersToIntermediateFragment(PlanFragment fragment, DispatchablePlanContext context) {
     List<PlanFragment> children = fragment.getChildren();
     Map<Integer, DispatchablePlanMetadata> metadataMap = context.getDispatchablePlanMetadataMap();
@@ -670,6 +711,7 @@ public class WorkerManager {
       // If all the children are pre-partitioned the same way, use local exchange.
       DispatchablePlanMetadata firstChildMetadata = metadataMap.get(children.get(0).getFragmentId());
       metadata.setWorkerIdToServerInstanceMap(assignWorkersForLocalExchange(firstChildMetadata));
+      metadata.setPairedWithLocalExchangeInputs(true);
       metadata.setPartitionFunction(firstChildMetadata.getPartitionFunction());
       // isPrePartitionAssignment verified that the children all agree on the classes their worker ids stand for.
       metadata.setPartitionClassIds(firstChildMetadata.getPartitionClassIds());
@@ -697,6 +739,7 @@ public class WorkerManager {
       localExchangeChildMetadata = localExchangeChildren.get(0);
       workerIdToServerInstanceMap = assignWorkersForLocalExchange(localExchangeChildMetadata);
       inheritPartitioning = shareOnePartitioning(localExchangeChildren);
+      metadata.setPairedWithLocalExchangeInputs(inheritPartitioning);
     }
 
     // If there is no local exchange, assign workers to the servers hosting the tables
@@ -768,8 +811,28 @@ public class WorkerManager {
       metadata.setPartitionFunction(localExchangeChildMetadata.getPartitionFunction());
       metadata.setPartitionClassIds(localExchangeChildMetadata.getPartitionClassIds());
     } else {
-      metadata.setPartitionFunction(DEFAULT_SHUFFLE_PARTITION_FUNCTION);
+      metadata.setPartitionFunction(getUnpairedPartitionFunction(fragment, context));
     }
+  }
+
+  /// Returns the partition function of a stage whose worker ids do not pair with those of its local exchange inputs:
+  /// the shuffle's, unless an input sends its rows to random workers, is pre-partitioned, or is a local exchange other
+  /// than from a replicated table with the same rows on every worker. Then the stage does not keep the partitioning
+  /// that the input asked for, and its rows follow no known partitioning: a local exchange input either keeps its
+  /// wiring or hashes its rows on the keys of the stage, and a pre-partitioned input is shuffled on the keys of the
+  /// stage, which are not always those that its table is partitioned on.
+  private String getUnpairedPartitionFunction(PlanFragment fragment, DispatchablePlanContext context) {
+    for (PlanFragment child : fragment.getChildren()) {
+      MailboxSendNode sendNode = (MailboxSendNode) child.getFragmentRoot();
+      if (sendNode.getDistributionType() == RelDistribution.Type.RANDOM_DISTRIBUTED
+          || sendNode.isPrePartitioned()
+          || isLocalExchange(child, context)
+          || (sendNode.getDistributionType() == RelDistribution.Type.SINGLETON
+              && context.getDispatchablePlanMetadataMap().get(child.getFragmentId()).isReplicaSplitAcrossWorkers())) {
+        return DispatchablePlanMetadata.UNKNOWN_PARTITION_FUNCTION;
+      }
+    }
+    return DEFAULT_SHUFFLE_PARTITION_FUNCTION;
   }
 
   private boolean isPrePartitionAssignment(List<PlanFragment> children,
@@ -781,22 +844,11 @@ public class WorkerManager {
     // TODO:
     //   1. When partition function is allowed to be configured in exchange we can relax this condition
     //   2. Pick the most colocate assignment instead of picking the first children
-    String partitionFunction = null;
     int partitionCount = 0;
-    // The children are wired 1-to-1 to this stage, so they must also agree on the class each worker id stands for. A
-    // mismatch means the plan does not form one colocated group; shuffle rather than mispair the classes.
-    int[] partitionClassIds = metadataMap.get(children.get(0).getFragmentId()).getPartitionClassIds();
+    List<DispatchablePlanMetadata> childMetadataList = new ArrayList<>(children.size());
     for (PlanFragment child : children) {
       DispatchablePlanMetadata childMetadata = metadataMap.get(child.getFragmentId());
       if (!childMetadata.isPrePartitioned()) {
-        return false;
-      }
-      if (!Arrays.equals(partitionClassIds, childMetadata.getPartitionClassIds())) {
-        return false;
-      }
-      if (partitionFunction == null) {
-        partitionFunction = childMetadata.getPartitionFunction();
-      } else if (!partitionFunction.equalsIgnoreCase(childMetadata.getPartitionFunction())) {
         return false;
       }
       Map<Integer, QueryServerInstance> workerIdToServerInstanceMap = childMetadata.getWorkerIdToServerInstanceMap();
@@ -809,8 +861,11 @@ public class WorkerManager {
       } else if (childComputedPartitionCount != partitionCount) {
         return false;
       }
+      childMetadataList.add(childMetadata);
     }
-    return true;
+    // The children are wired 1-to-1 to this stage, so their worker ids must stand for the same rows. Otherwise shuffle
+    // rather than mispair them.
+    return shareOnePartitioning(childMetadataList);
   }
 
   /// Returns the servers serving any segment of the tables in the query.
@@ -920,6 +975,8 @@ public class WorkerManager {
     if (tableOptions != null) {
       if (LeafPartitionHints.isReplicated(tableOptions)) {
         setSegmentsForReplicatedLeafFragment(metadata, context);
+        metadata.setReplicaSplitAcrossWorkers(
+            isReplicaSplitAcrossWorkers(fragment, context.getDispatchablePlanMetadataMap()));
         return;
       }
 
@@ -1350,6 +1407,22 @@ public class WorkerManager {
     filterReplicatedLeafStageSegments(context, metadata);
   }
 
+  /// Returns whether the workers of the given replicated leaf fragment hold different rows of the table, see
+  /// [DispatchablePlanMetadata#isReplicaSplitAcrossWorkers()]. A replicated leaf fragment it reads values from is a
+  /// leaf fragment too, so it is assigned before.
+  private static boolean isReplicaSplitAcrossWorkers(PlanFragment fragment,
+      Map<Integer, DispatchablePlanMetadata> metadataMap) {
+    for (PlanFragment child : fragment.getChildren()) {
+      if (((MailboxSendNode) child.getFragmentRoot()).getDistributionType() == RelDistribution.Type.SINGLETON) {
+        DispatchablePlanMetadata childMetadata = metadataMap.get(child.getFragmentId());
+        if (childMetadata.getReplicatedSegments() == null || childMetadata.isReplicaSplitAcrossWorkers()) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   /// Extension point to filter the non-replicated leaf-stage per-worker segment assignment; no-op by default. Both
   /// planner paths call it: [#assignWorkers] as it assigns the leaf stages, and [#applyLeafStageSegmentFilter] for a
   /// plan whose workers the physical optimizer assigned.
@@ -1621,8 +1694,9 @@ public class WorkerManager {
   ///   partition class list. Both get their verdict from the group instead, in `assignPartitionClasses`, because it is
   ///   the only place that sees every member before any of them is assigned: a leaf deciding on its own would drop a
   ///   class its peer keeps, and the two would stop agreeing on what a worker id stands for. A non-pre-partitioned,
-  ///   unmarked leaf is shuffled via `connectWorkers`, which re-hashes across any worker count, so it can decide alone
-  ///   -- and at partition rather than class granularity;
+  ///   unmarked leaf is shuffled via `connectWorkers`, which re-hashes across any worker count, or it is in a group
+  ///   that stays unmarked: no member drops a class on its own, or the group only feeds a UNION ALL, which does not
+  ///   pair its inputs by worker id. So it can decide alone -- and at partition rather than class granularity;
   /// - every partition would be pruned -- an empty worker map would break exchanges in a multi-leaf plan (the
   ///   all-leaves-empty short-circuit does not fire for a partially-empty plan), and the server-side filter still
   ///   yields the correct empty result unpruned.

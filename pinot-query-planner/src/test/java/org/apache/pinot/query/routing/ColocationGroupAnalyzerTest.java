@@ -148,21 +148,21 @@ public class ColocationGroupAnalyzerTest {
     assertTrue(ColocationGroupAnalyzer.findReducibleGroups(twoLeafPlan(), metadataMap).isEmpty());
   }
 
-  /// An omitted partition function hint is not resolved to the default here, so it does not match an explicit one.
-  @Test
-  public void testGroupWithOnlyOneLeafHintingAPartitionFunctionIsNotReducible() {
-    Map<Integer, DispatchablePlanMetadata> metadataMap = metadataMap(true);
-    metadataMap.put(3, partitionedLeafMetadata("tableB", true, "4", null, "Murmur"));
-
-    assertTrue(ColocationGroupAnalyzer.findReducibleGroups(twoLeafPlan(), metadataMap).isEmpty());
-  }
-
-  /// The control for the two tests above: function names are compared case-insensitively, as elsewhere in the engine.
+  /// The control for the test above: function names are compared case-insensitively, as elsewhere in the engine.
   @Test
   public void testGroupWithMatchingPartitionFunctionIsReducible() {
     Map<Integer, DispatchablePlanMetadata> metadataMap = metadataMap(true);
     metadataMap.put(2, partitionedLeafMetadata("tableA", true, "4", null, "Murmur"));
     metadataMap.put(3, partitionedLeafMetadata("tableB", true, "4", null, "murmur"));
+
+    assertEquals(ColocationGroupAnalyzer.findReducibleGroups(twoLeafPlan(), metadataMap).size(), 1);
+  }
+
+  /// A leaf without a `partition_function` hint uses `Murmur`, so it matches a leaf that names it.
+  @Test
+  public void testGroupWithOnlyOneLeafHintingTheDefaultPartitionFunctionIsReducible() {
+    Map<Integer, DispatchablePlanMetadata> metadataMap = metadataMap(true);
+    metadataMap.put(3, partitionedLeafMetadata("tableB", true, "4", null, "Murmur"));
 
     assertEquals(ColocationGroupAnalyzer.findReducibleGroups(twoLeafPlan(), metadataMap).size(), 1);
   }

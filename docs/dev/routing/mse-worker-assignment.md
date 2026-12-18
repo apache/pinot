@@ -123,12 +123,20 @@ A scan gets a partition hint in one of two ways:
 - `inferPartitionHint` is on. Then `PinotImplicitTableHintRule` reads the partition config of the table with
   `WorkerManager.inferTableOptions`, and adds the hint.
 
+A hint without `partition_function` uses `Murmur`.
+
 `assignWorkersToPartitionedLeafFragment` handles these scans:
 
 1. It reads `TablePartitionReplicatedServersInfo` from the routing manager.
    For each partition, this gives the segments and the **fully replicated servers**: the servers that hold all segments of the partition.
 2. It makes sure that the hint matches the table config (key, function, and number of partitions).
 3. Broker pruning removes the partitions in which all segments are pruned.
+   A colocated group decides this for all its members together when it drops or pads whole classes, or when the filter
+   of one member excludes a class that another member keeps. Otherwise that member would drop a worker that the other
+   one keeps, and their worker ids would stop standing for the same classes.
+   A group whose members only feed a `UNION ALL` is the exception: a `UNION ALL` does not pair its inputs by worker
+   id, so each member drops the classes that its own filter excludes. So is a group whose `UNION ALL` feeds a partial
+   aggregate, whose results are merged after another exchange.
 4. For each remaining partition, `pickEnabledServer` picks one fully replicated server.
    The index is `(requestId + partitionId) % numCandidates`, over the candidates sorted by name.
    Two scans of colocated tables pick the same server for the same partition.
@@ -140,6 +148,10 @@ The hint `tableOptions(is_replicated='true')` marks a table that every server ho
 The leaf stage gets no workers of its own.
 The parent stage gives it the workers of a local exchange peer, or its own workers.
 Each worker then scans the whole table locally.
+When the leaf stage is the probe side of a dynamic broadcast semi-join that reads its values through a local exchange
+from a stage with workers of its own, each worker keeps the rows that match the values of its own sender worker.
+The workers then hold different rows.
+So do the workers of a replicated leaf stage that reads its values that way from such a leaf stage.
 
 ### Lookup join
 
@@ -161,9 +173,9 @@ Then it gives one worker to each server, with the segments of all physical table
 | Rule | Condition | Workers |
 |---|---|---|
 | No tables | The query scans no table (for example, `SELECT 1`) | One worker on a random routable server. |
-| Pre-partitioned | All children have the same partitioning, and the exchange keeps it | The workers of the first child. |
+| Pre-partitioned | All children come through pre-partitioned exchanges, and their worker ids stand for the same rows (see [Worker ids and determinism](#worker-ids-and-determinism)) | The workers of the first child. |
 | Singleton | The stage needs one worker | One worker on a random candidate server. |
-| Local exchange | A child has a local exchange | The workers of that child. |
+| Local exchange | The children with a local exchange all have the same number of workers, and it is not 0 | The workers of the first of them. |
 | Default | Other cases | `stageParallelism` workers on each candidate server, sorted by instance id. |
 
 A stage needs a single worker for:
@@ -184,7 +196,26 @@ The **candidate servers** come from `getCandidateServers`:
 Worker ids are significant.
 In a direct exchange (a local exchange, or a pre-partitioned exchange), worker *k* of the sender stage sends to worker *k*
 of the receiver stage.
-With `partition_parallelism` greater than 1, sender worker *k* sends to a contiguous range of receiver workers.
+With `partition_parallelism` greater than 1, sender worker *k* sends to a contiguous range of receiver workers, also
+when they run on another server.
+A local exchange is direct only into a stage whose local exchange inputs have worker ids that stand for the same rows,
+or from a replicated leaf stage whose workers all hold the same rows into the stage that gave it its workers.
+The worker ids of the inputs stand for the same rows when the inputs have the same number of workers and one known
+partitioning, and, when their worker ids stand for servers, the same servers.
+Into any other stage, each keyed local exchange shuffles its rows over all the workers of the stage by hash, except into
+a `UNION ALL`, which pairs no rows.
+The rows of such a stage follow no known partitioning: a local exchange into it either keeps its wiring or hashes its
+rows on the keys of the stage, instead of keeping the partitioning that it asked for.
+Nor do the rows of a stage that takes its own workers and reads an input through a `random` exchange, or through a
+pre-partitioned exchange, which then shuffles its rows on the keys of the stage, not always those that its table is
+partitioned on.
+The worker ids of these stages stand for the same rows as those of no other stage.
+A stage does not pair with one of them, also when it is its only local exchange input, and a pre-partitioned exchange
+from one of them is not direct.
+When one of them sends the values of a dynamic broadcast semi-join `local`, they go to every worker of the stage that
+receives them.
+A stage that scans a replicated table on more than one worker cannot take them that way, and the query fails: each of
+its workers would keep the same rows.
 
 The requirement is partition alignment: worker *k* must stand for the same partition class in both stages.
 Before it uses a direct exchange, `MailboxAssignmentVisitor` checks that both stages agree on the partition classes.
