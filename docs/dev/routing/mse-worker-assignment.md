@@ -152,6 +152,12 @@ When the leaf stage is the probe side of a dynamic broadcast semi-join that read
 from a stage with workers of its own, each worker keeps the rows that match the values of its own sender worker.
 The workers then hold different rows.
 So do the workers of a replicated leaf stage that reads its values that way from such a leaf stage.
+If the parent or the local exchange peer runs on instances that cannot scan segments,
+`getCandidateServersForReplicatedLeaf` returns other instances.
+The leaf stage then keeps the workers of the peer, on those instances.
+Without a peer, a join reading through a local exchange gives each of its workers a leaf stage worker of its own,
+unless the workers of the leaf stage hold different rows.
+Otherwise the leaf stage gets one worker per returned instance.
 
 ### Lookup join
 
