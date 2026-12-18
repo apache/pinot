@@ -253,12 +253,87 @@
         "outputs": [],
         "expectedException": ".*cannot determine primary key columns: \\[currency\\].*",
         "ignoreLiteMode": true
+      }
+    ]
+  },
+  "lookup_join_residual_join_keys": {
+    "comment": "Covers equi-join keys that the lookup key has no place for: a join key on a dimension column that is not part of the primary key, and a second join key on a primary key column. The lookup runs on the primary key and these keys run as equality filters after it. Before they were rejected, such a join key was dropped and the join returned rows that do not match it.",
+    "tables": {
+      "fact_tbl": {
+        "schema": [
+          {"name": "currency", "type": "STRING"},
+          {"name": "rate_start_date", "type": "LONG"},
+          {"name": "amount", "type": "INT"},
+          {"name": "alt_currency", "type": "STRING"}
+        ],
+        "inputs": [
+          ["gbp", 1, 125, "gbp"],
+          ["usd", 1, 99, "gbp"],
+          ["gbp", 2, 130, "eur"],
+          ["eur", 1, 0, "eur"]
+        ]
+      },
+      "dim_tbl": {
+        "schema": [
+          {"name": "currency", "type": "STRING"},
+          {"name": "rate_start_date", "type": "LONG"},
+          {"name": "rate", "type": "INT"}
+        ],
+        "inputs": [
+          ["gbp", 1, 125],
+          ["usd", 1, 100],
+          ["gbp", 2, 130]
+        ],
+        "replicated": true,
+        "isDimTable": true,
+        "primaryKeyColumns": ["currency", "rate_start_date"]
+      }
+    },
+    "queries": [
+      {
+        "description": "Inner join with a join key on a dimension column that is not part of the primary key",
+        "sql": "SELECT /*+ joinOptions(join_strategy='lookup') */ {fact_tbl}.currency, {fact_tbl}.rate_start_date, {dim_tbl}.rate FROM {fact_tbl} JOIN {dim_tbl} ON {dim_tbl}.currency = {fact_tbl}.currency AND {dim_tbl}.rate_start_date = {fact_tbl}.rate_start_date AND {dim_tbl}.rate = {fact_tbl}.amount",
+        "outputs": [
+          ["gbp", 1, 125],
+          ["gbp", 2, 130]
+        ],
+        "ignoreLiteMode": true
       },
       {
-        "description": "A join key on a dimension column that is not part of the primary key. Before the fix this condition was dropped and the join returned rows that do not match it.",
-        "sql": "SELECT /*+ joinOptions(join_strategy='lookup') */ {fact_tbl}.amount, {dim_tbl}.rate FROM {fact_tbl} JOIN {dim_tbl} ON {dim_tbl}.currency = {fact_tbl}.currency AND {dim_tbl}.rate_start_date = {fact_tbl}.rate_start_date AND {dim_tbl}.rate = {fact_tbl}.amount",
+        "description": "Left join with a join key on a dimension column that is not part of the primary key. The usd row finds its dimension row, but the rate does not match the amount, so it is null-padded.",
+        "sql": "SELECT /*+ joinOptions(join_strategy='lookup') */ {fact_tbl}.currency, {fact_tbl}.rate_start_date, {dim_tbl}.rate FROM {fact_tbl} LEFT JOIN {dim_tbl} ON {dim_tbl}.currency = {fact_tbl}.currency AND {dim_tbl}.rate_start_date = {fact_tbl}.rate_start_date AND {dim_tbl}.rate = {fact_tbl}.amount",
+        "outputs": [
+          ["gbp", 1, 125],
+          ["usd", 1, null],
+          ["gbp", 2, 130],
+          ["eur", 1, null]
+        ],
+        "ignoreLiteMode": true
+      },
+      {
+        "description": "Inner join with two join keys on the same primary key column",
+        "sql": "SELECT /*+ joinOptions(join_strategy='lookup') */ {fact_tbl}.currency, {fact_tbl}.rate_start_date, {dim_tbl}.rate FROM {fact_tbl} JOIN {dim_tbl} ON {dim_tbl}.currency = {fact_tbl}.currency AND {dim_tbl}.rate_start_date = {fact_tbl}.rate_start_date AND {dim_tbl}.currency = {fact_tbl}.alt_currency",
+        "outputs": [
+          ["gbp", 1, 125]
+        ],
+        "ignoreLiteMode": true
+      },
+      {
+        "description": "Left join with two join keys on the same primary key column. The usd and the second gbp rows find their dimension rows, but alt_currency does not match, so they are null-padded.",
+        "sql": "SELECT /*+ joinOptions(join_strategy='lookup') */ {fact_tbl}.currency, {fact_tbl}.rate_start_date, {dim_tbl}.rate FROM {fact_tbl} LEFT JOIN {dim_tbl} ON {dim_tbl}.currency = {fact_tbl}.currency AND {dim_tbl}.rate_start_date = {fact_tbl}.rate_start_date AND {dim_tbl}.currency = {fact_tbl}.alt_currency",
+        "outputs": [
+          ["gbp", 1, 125],
+          ["usd", 1, null],
+          ["gbp", 2, null],
+          ["eur", 1, null]
+        ],
+        "ignoreLiteMode": true
+      },
+      {
+        "description": "A join key on a column that is not part of the primary key does not give a value for a primary key column",
+        "sql": "SELECT /*+ joinOptions(join_strategy='lookup') */ {fact_tbl}.amount, {dim_tbl}.rate FROM {fact_tbl} JOIN {dim_tbl} ON {dim_tbl}.rate_start_date = {fact_tbl}.rate_start_date AND {dim_tbl}.rate = {fact_tbl}.amount",
         "outputs": [],
-        "expectedException": ".*join key on column: rate, which is not a primary key column.*",
+        "expectedException": ".*cannot determine primary key columns: \\[currency\\].*",
         "ignoreLiteMode": true
       }
     ]
