@@ -159,6 +159,58 @@ public class PinotDispatchPlannerTest extends QueryEnvironmentTestBase {
     }
   }
 
+  /// Two joins read the same scan of c. The first join pairs c with a partitioned table (4 workers) and the second one
+  /// with d (2 workers). A replicated leaf takes its workers from the stage that receives its rows, so it cannot feed
+  /// both joins: with 2 workers, the joins read duplicate or missing rows. No mode may share a replicated leaf. The
+  /// same query without the replicated hint must still share the scan of c.
+  @Test
+  public void testReplicatedLeafStagesAreNotShared() {
+    String query = "SELECT /*+ joinOptions(left_distribution_type='local', right_distribution_type='local') */ "
+        + "a.col1, x.col2 FROM a /*+ tableOptions(partition_function='hashcode', partition_key='col2', "
+        + "partition_size='4') */ JOIN c %1$s AS x ON a.col2 = x.col2 "
+        + "UNION ALL SELECT /*+ joinOptions(left_distribution_type='local', right_distribution_type='local') */ "
+        + "d.col1, y.col2 FROM d JOIN c %1$s AS y ON d.col2 = y.col2";
+    String notReplicated = String.format(query, "");
+    assertEquals(countMultiReceiverSends(_queryEnvironment.planQuery("SET useSpools='on'; " + notReplicated)), 1,
+        "Expected the query to share the scan of c, otherwise this test does not exercise the check");
+    String replicated = String.format(query, "/*+ tableOptions(is_replicated='true') */");
+    for (String mode : List.of("on", "auto")) {
+      DispatchableSubPlan subPlan = _queryEnvironment.planQuery("SET useSpools='" + mode + "'; " + replicated);
+      assertEquals(countMultiReceiverSends(subPlan), 0, "Mode " + mode + " shared a replicated leaf stage");
+      assertEquals(assertReplicatedLeavesMatchTheirReceiver(subPlan, "c"), 2);
+    }
+  }
+
+  /// The stage that joins a with the replicated table c is read twice, through a common table expression. Sharing that
+  /// stage is correct, because the replicated leaf below it keeps a single receiver. Only the replicated leaf itself
+  /// must not be shared.
+  @Test
+  public void testStagesAboveAReplicatedLeafAreShared() {
+    String query = "SET useSpools='on'; WITH j AS (SELECT a.col1, SUM(a.col3) AS s FROM a "
+        + "JOIN c /*+ tableOptions(is_replicated='true') */ AS x ON a.col2 = x.col2 GROUP BY a.col1) "
+        + "SELECT 1 FROM j AS j1 JOIN b ON j1.col1 = b.col1 JOIN j AS j2 ON j2.col1 = b.col1";
+    DispatchableSubPlan subPlan = _queryEnvironment.planQuery(query);
+    assertTrue(hasMultiReceiverSend(subPlan), "The stages above the replicated leaf were not shared");
+    assertEquals(assertReplicatedLeavesMatchTheirReceiver(subPlan, "c"), 1);
+  }
+
+  /// Asserts that every stage that scans `tableName` sends to a single receiver with the same number of workers, and
+  /// returns the number of these stages.
+  private static int assertReplicatedLeavesMatchTheirReceiver(DispatchableSubPlan subPlan, String tableName) {
+    int numLeaves = 0;
+    for (DispatchablePlanFragment fragment : subPlan.getQueryStageMap().values()) {
+      if (tableName.equals(fragment.getTableName())) {
+        MailboxSendNode root = (MailboxSendNode) fragment.getPlanFragment().getFragmentRoot();
+        assertFalse(root.isMultiSend(), "A replicated leaf sends to more than one stage");
+        DispatchablePlanFragment receiver = subPlan.getQueryStageMap().get(root.getReceiverStageId());
+        assertEquals(fragment.getWorkerMetadataList().size(), receiver.getWorkerMetadataList().size(),
+            "The replicated leaf and its receiver must have the same number of workers");
+        numLeaves++;
+      }
+    }
+    return numLeaves;
+  }
+
   private static int countMultiReceiverSends(DispatchableSubPlan subPlan) {
     int count = 0;
     for (DispatchablePlanFragment fragment : subPlan.getQueryStageMap().values()) {

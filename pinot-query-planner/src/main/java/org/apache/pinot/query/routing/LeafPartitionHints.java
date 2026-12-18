@@ -68,7 +68,7 @@ class LeafPartitionHints {
   /// Returns whether the given table hint options declare the table replicated across all workers. Such a leaf holds
   /// every segment on every worker and takes its worker map from its peer, so no partition hint applies to it.
   static boolean isReplicated(Map<String, String> tableOptions) {
-    return Boolean.parseBoolean(tableOptions.get(TableHintOptions.IS_REPLICATED));
+    return TableHintOptions.isReplicated(tableOptions);
   }
 
   /// Returns the hinted partition key, or `null` when the leaf is not partitioned, in which case the partition size and
