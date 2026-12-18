@@ -38,8 +38,10 @@ import org.apache.pinot.core.auth.BasicAuthPrincipal;
 import org.apache.pinot.core.auth.BasicAuthPrincipalUtils;
 import org.apache.pinot.core.auth.ZkBasicAuthPrincipal;
 import org.apache.pinot.spi.auth.AuthorizationResult;
+import org.apache.pinot.spi.auth.BasicAuthorizationResultImpl;
 import org.apache.pinot.spi.auth.TableAuthorizationResult;
 import org.apache.pinot.spi.auth.broker.RequesterIdentity;
+import org.apache.pinot.spi.config.user.AccessType;
 import org.apache.pinot.spi.config.user.UserConfig;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
@@ -134,6 +136,14 @@ public class ZkBasicAuthAccessControlFactory extends AccessControlFactory {
         return TableAuthorizationResult.success();
       }
       return new TableAuthorizationResult(failedTables);
+    }
+
+    @Override
+    public AuthorizationResult authorizeCatalogRead(RequesterIdentity requesterIdentity, HttpHeaders httpHeaders) {
+      ZkBasicAuthPrincipal principal = getPrincipalAuth(requesterIdentity)
+          .orElseThrow(() -> new NotAuthorizedException("Basic"));
+      return new BasicAuthorizationResultImpl(
+          principal.hasUnrestrictedTableAccess() && principal.hasPermission(AccessType.READ.name()));
     }
 
     @Override
