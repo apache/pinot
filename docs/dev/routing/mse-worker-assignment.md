@@ -146,6 +146,12 @@ The hint `tableOptions(is_replicated='true')` marks a table that every server ho
 The leaf stage gets no workers of its own.
 The parent stage gives it the workers of a local exchange peer, or its own workers.
 Each worker then scans the whole table locally.
+If the parent or the local exchange peer runs on instances that cannot scan segments,
+`getCandidateServersForReplicatedLeaf` returns other instances.
+The leaf stage then keeps the workers of the peer, on those instances.
+Without a peer, a join reading through a local exchange gives each of its workers a leaf stage worker of its own,
+unless the leaf stage itself reads values through a local exchange (a dynamic broadcast semi-join filters it).
+Otherwise the leaf stage gets one worker per returned instance.
 
 ### Lookup join
 

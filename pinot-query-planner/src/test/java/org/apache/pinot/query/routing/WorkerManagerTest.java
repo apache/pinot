@@ -2313,6 +2313,31 @@ public class WorkerManagerTest {
     }
   }
 
+  @Test
+  public void testMovedReplicatedLeafFilteredByColocatedInKeepsWorkersOfPeer() {
+    // The replicated table, moved to the first server of its peer, keeps one worker per partition class. So the
+    // colocated scan that sends it the values of the IN filter, one worker to the worker with the same id, lines up
+    // with it, and each of its workers sends to the range of join workers of its class.
+    QueryEnvironment queryEnvironment = newColocatedJoinQueryEnvironment(new ColocatedTableSpec(4, false),
+        new ColocatedTableSpec(4, false), TableType.OFFLINE, false, false, true);
+    String tableHint = colocatedTableHint(4, 2);
+    DispatchableSubPlan plan = queryEnvironment.planQuery("SELECT /*+ joinOptions(left_distribution_type='local', "
+        + "right_distribution_type='local') */ t1.col2, t2.col2 FROM " + COLOCATED_TABLE_A + " " + tableHint
+        + "t1 JOIN (SELECT /*+ joinOptions(join_strategy='dynamic_broadcast', is_colocated_by_join_keys='true') */ "
+        + "col1, col2 FROM " + COLOCATED_TABLE_B + " /*+ tableOptions(is_replicated='true') */ WHERE col1 IN "
+        + "(SELECT col1 FROM " + COLOCATED_TABLE_A + " " + tableHint + ")) t2 ON t1.col1 = t2.col1");
+    DispatchablePlanFragment leafB = leafFragmentForTable(plan, COLOCATED_TABLE_B);
+    Map<Integer, String> bWorkers = workerIdToServer(leafB);
+    assertEquals(bWorkers.keySet(), Set.of(0, 1, 2, 3));
+    assertEquals(new HashSet<>(bWorkers.values()).size(), 1);
+    DispatchablePlanFragment joinFragment = joinFragment(plan);
+    assertEquals(joinFragment.getWorkerMetadataList().size(), 8);
+    int joinFragmentId = joinFragment.getPlanFragment().getFragmentId();
+    for (int workerId = 0; workerId < 4; workerId++) {
+      assertEquals(receiverWorkerIds(leafB, workerId, joinFragmentId), List.of(2 * workerId, 2 * workerId + 1));
+    }
+  }
+
   /// The `local` inputs of a join that have different numbers of workers do not give the join their workers, so their
   /// worker ids say nothing about those of the join. Each of them shuffles its rows over all the join workers by hash,
   /// also the one with as many workers as the join, so the rows that share a key meet.
@@ -2763,6 +2788,16 @@ public class WorkerManagerTest {
   /// whether a replicated leaf sends its new segments as optional segments.
   private static QueryEnvironment newColocatedJoinQueryEnvironment(ColocatedTableSpec specA, ColocatedTableSpec specB,
       TableType tableType, boolean throwOnRouting, boolean enableReplicatedLeafOptionalSegments) {
+    return newColocatedJoinQueryEnvironment(specA, specB, tableType, throwOnRouting,
+        enableReplicatedLeafOptionalSegments, false);
+  }
+
+  /// Same as [#newColocatedJoinQueryEnvironment(ColocatedTableSpec, ColocatedTableSpec, TableType, boolean, boolean)],
+  /// with whether every replicated leaf stage runs on the first instance it is given, see
+  /// [FirstInstanceReplicatedLeafWorkerManager].
+  private static QueryEnvironment newColocatedJoinQueryEnvironment(ColocatedTableSpec specA, ColocatedTableSpec specB,
+      TableType tableType, boolean throwOnRouting, boolean enableReplicatedLeafOptionalSegments,
+      boolean replicatedLeafOnFirstInstance) {
     int numServers = 4;
     ServerInstance[] servers = new ServerInstance[numServers];
     Map<String, ServerInstance> enabledServers = new HashMap<>();
@@ -2801,7 +2836,9 @@ public class WorkerManagerTest {
         inv -> getSchemaBuilder(inv.getArgument(0, String.class)).build());
     when(tableCache.getTableConfig(anyString())).thenReturn(mock(TableConfig.class));
 
-    WorkerManager workerManager = new WorkerManager("Broker_localhost", "localhost", 5, routingManager);
+    WorkerManager workerManager = replicatedLeafOnFirstInstance
+        ? new FirstInstanceReplicatedLeafWorkerManager(5, routingManager)
+        : new WorkerManager("Broker_localhost", "localhost", 5, routingManager);
     return new QueryEnvironment(QueryEnvironment.configBuilder()
         .requestId(-1L)
         .database(CommonConstants.DEFAULT_DATABASE)
@@ -2994,12 +3031,134 @@ public class WorkerManagerTest {
     assertEquals(workerIdToServer(dim1Join), workerIdToServer(factLeaf));
   }
 
+  @DataProvider
+  public static Object[][] replicatedLeafJoinsOnNonServerWorker() {
+    String replicatedDim = "dim1 /*+ tableOptions(is_replicated='true') */";
+    return new Object[][]{
+        {"SELECT /*+ joinOptions(left_distribution_type='hash', right_distribution_type='local') */ fact.col1, "
+            + "dim1.col2 FROM fact JOIN " + replicatedDim + " ON fact.col1 = dim1.col1"},
+        // The other side of the join is an intermediate stage, which the replicated leaf stage pairs its workers with
+        {"SELECT /*+ joinOptions(left_distribution_type='local', right_distribution_type='local') */ f.col1, f.cnt, "
+            + "dim1.col2 FROM (SELECT col1, COUNT(*) AS cnt FROM fact GROUP BY col1) f JOIN " + replicatedDim
+            + " ON f.col1 = dim1.col1"}
+    };
+  }
+
+  /// When the join runs on an instance that cannot scan segments, like a broker, a replicated leaf stage gets one
+  /// worker for each worker of the join, on a server from [WorkerManager#getCandidateServersForReplicatedLeaf]. So
+  /// each worker of the join gets the table once.
+  @Test(dataProvider = "replicatedLeafJoinsOnNonServerWorker")
+  public void testReplicatedLeafGetsOneWorkerPerNonServerJoinWorker(String query) {
+    QueryServerInstance broker = new QueryServerInstance("Broker_localhost_9", "localhost", 9, 9);
+    DispatchableSubPlan plan = newLookupJoinQueryEnvironment(broker).planQuery(query);
+    assertEquals(workerIdToServer(joinFragment(plan)), Map.of(0, broker.getInstanceId()));
+    Map<Integer, String> dimWorkers = workerIdToServer(leafFragmentForTable(plan, "dim1"));
+    assertEquals(dimWorkers.keySet(), Set.of(0));
+    assertTrue(workerIdToServer(leafFragmentForTable(plan, "fact")).containsValue(dimWorkers.get(0)));
+  }
+
+  /// When the replicated leaf stage is moved off the instances of its local exchange peer, it keeps the workers of the
+  /// peer. With a partition parallelism on the peer, each of them sends to its own range of join workers, as the
+  /// worker of the peer with the same id does.
+  @Test
+  public void testMovedReplicatedLeafKeepsWorkersOfPeerWithPartitionParallelism() {
+    DispatchableSubPlan plan = newFirstInstanceReplicatedLeafQueryEnvironment().planQuery(
+        "SELECT /*+ joinOptions(left_distribution_type='local', right_distribution_type='local') */ fact.col1, "
+            + "dim1.col2 FROM fact /*+ tableOptions(partition_parallelism='2') */ "
+            + "JOIN dim1 /*+ tableOptions(is_replicated='true') */ ON fact.col1 = dim1.col1");
+    DispatchablePlanFragment factLeaf = leafFragmentForTable(plan, "fact");
+    DispatchablePlanFragment dimLeaf = leafFragmentForTable(plan, "dim1");
+    Map<Integer, String> factWorkers = workerIdToServer(factLeaf);
+    assertEquals(factWorkers.keySet(), Set.of(0, 1));
+    String movedTo = factWorkers.get(0);
+    assertEquals(workerIdToServer(dimLeaf), Map.of(0, movedTo, 1, movedTo));
+    DispatchablePlanFragment joinFragment = joinFragment(plan);
+    assertEquals(workerIdToServer(joinFragment).keySet(), Set.of(0, 1, 2, 3));
+    int joinFragmentId = joinFragment.getPlanFragment().getFragmentId();
+    for (int workerId = 0; workerId < 2; workerId++) {
+      List<Integer> range = List.of(2 * workerId, 2 * workerId + 1);
+      assertEquals(receiverWorkerIds(factLeaf, workerId, joinFragmentId), range);
+      assertEquals(receiverWorkerIds(dimLeaf, workerId, joinFragmentId), range);
+    }
+  }
+
+  /// A replicated leaf stage that is moved off the instances of the join that reads it, and reads the values of a
+  /// dynamic broadcast join through a local exchange, keeps one worker per returned instance: the stage that sends it
+  /// the values pairs its workers with those of the replicated leaf stage. The join gets the rows of that worker over
+  /// all its workers.
+  @Test
+  public void testMovedReplicatedLeafFilteredThroughLocalExchangeKeepsOneWorkerPerInstance() {
+    // The table that sends the values has one partition, on another server than the moved replicated leaf stage
+    QueryEnvironment queryEnvironment = newColocatedJoinQueryEnvironment(
+        new ColocatedTableSpec(1, false).partitionServerIndexes(Map.of(0, Set.of(1)))
+            .survivingSegments(List.of("a_seg0")),
+        new ColocatedTableSpec(4, false), TableType.OFFLINE, false, false, true);
+    DispatchableSubPlan plan = queryEnvironment.planQuery(
+        "SELECT /*+ joinOptions(left_distribution_type='broadcast', right_distribution_type='local') */ f.col2, "
+            + "r.col2 FROM " + COLOCATED_TABLE_A + " f JOIN (SELECT /*+ joinOptions(join_strategy="
+            + "'dynamic_broadcast', is_colocated_by_join_keys='true') */ col1, col2 FROM " + COLOCATED_TABLE_B
+            + " /*+ tableOptions(is_replicated='true') */ WHERE col1 IN (SELECT col1 FROM " + COLOCATED_TABLE_A + " "
+            + colocatedTableHint(1) + ")) r ON f.col1 = r.col1");
+    DispatchablePlanFragment leafB = leafFragmentForTable(plan, COLOCATED_TABLE_B);
+    assertEquals(workerIdToServer(leafB).size(), 1);
+    DispatchablePlanFragment valueSender = inputFragment(plan, leafB);
+    assertNotEquals(workerIdToServer(valueSender).get(0), workerIdToServer(leafB).get(0));
+    assertEquals(receiverWorkerIds(valueSender, 0, leafB.getPlanFragment().getFragmentId()), List.of(0));
+    DispatchablePlanFragment joinFragment = joinFragment(plan);
+    assertEquals(joinFragment.getWorkerMetadataList().size(), 4);
+    assertEquals(receiverWorkerIds(leafB, 0, joinFragment.getPlanFragment().getFragmentId()), List.of(0, 1, 2, 3));
+  }
+
+  @DataProvider
+  public static Object[][] replicatedLeafReadersWithoutPeer() {
+    String dim1 = "dim1 /*+ tableOptions(is_replicated='true') */";
+    String unionAll = "SELECT col1 FROM " + dim1 + " UNION ALL SELECT col1 FROM dim2 "
+        + "/*+ tableOptions(is_replicated='true') */";
+    return new Object[][]{
+        {"SELECT /*+ joinOptions(left_distribution_type='hash', right_distribution_type='local') */ fact.col1, "
+            + "dim1.col2 FROM fact JOIN " + dim1 + " ON fact.col1 = dim1.col1", 2},
+        {"SELECT fact.col1, dim1.col2 FROM fact JOIN " + dim1 + " ON fact.col1 = dim1.col1", 1},
+        {unionAll, 1},
+        {"SET stageParallelism=2; " + unionAll, 1}
+    };
+  }
+
+  /// When the replicated leaf stage is moved off the instances of the stage that reads it, and has no local exchange
+  /// peer, a join that reads it through a local exchange gives each of its workers a worker of the replicated leaf
+  /// stage. Any other stage gets the rows of every worker of the replicated leaf stage, so it gets one worker per
+  /// returned instance.
+  @Test(dataProvider = "replicatedLeafReadersWithoutPeer")
+  public void testMovedReplicatedLeafWithoutPeerGetsWorkersForItsReader(String query, int numDimWorkers) {
+    DispatchableSubPlan plan = newFirstInstanceReplicatedLeafQueryEnvironment().planQuery(query);
+    Map<Integer, String> dimWorkers = workerIdToServer(leafFragmentForTable(plan, "dim1"));
+    assertEquals(dimWorkers.size(), numDimWorkers);
+    assertEquals(new HashSet<>(dimWorkers.values()).size(), 1);
+  }
+
   /// Builds a QueryEnvironment over the offline table "fact", with one segment on each of 2 servers, and the offline
   /// tables "dim1" and "dim2", with one segment on both servers like dimension tables.
   ///
   /// @param intermediateStageWorker when set, every intermediate stage runs on this instance, see
   ///        [NonServerIntermediateStageWorkerManager]
   private static QueryEnvironment newLookupJoinQueryEnvironment(@Nullable QueryServerInstance intermediateStageWorker) {
+    MockRoutingManagerFactory factory = newLookupJoinRoutingManagerFactory();
+    RoutingManager routingManager = factory.buildRoutingManager(null);
+    WorkerManager workerManager = intermediateStageWorker == null
+        ? new WorkerManager("Broker_localhost", "localhost", 3, routingManager)
+        : new NonServerIntermediateStageWorkerManager(routingManager, intermediateStageWorker);
+    return new QueryEnvironment(CommonConstants.DEFAULT_DATABASE, factory.buildTableCache(), workerManager);
+  }
+
+  /// Same as [#newLookupJoinQueryEnvironment(QueryServerInstance)] with no intermediate stage worker, where every
+  /// replicated leaf stage runs on the first instance it is given, see [FirstInstanceReplicatedLeafWorkerManager].
+  private static QueryEnvironment newFirstInstanceReplicatedLeafQueryEnvironment() {
+    MockRoutingManagerFactory factory = newLookupJoinRoutingManagerFactory();
+    WorkerManager workerManager = new FirstInstanceReplicatedLeafWorkerManager(3, factory.buildRoutingManager(null));
+    return new QueryEnvironment(CommonConstants.DEFAULT_DATABASE, factory.buildTableCache(), workerManager);
+  }
+
+  /// Registers the tables of [#newLookupJoinQueryEnvironment].
+  private static MockRoutingManagerFactory newLookupJoinRoutingManagerFactory() {
     MockRoutingManagerFactory factory = new MockRoutingManagerFactory(1, 2);
     factory.registerTable(getSchemaBuilder("fact").build(), "fact_OFFLINE");
     factory.registerSegment(1, "fact_OFFLINE", "fact_1");
@@ -3010,11 +3169,7 @@ public class WorkerManagerTest {
       factory.registerSegment(1, dimTableNameWithType, dimTableName + "_0");
       factory.registerSegment(2, dimTableNameWithType, dimTableName + "_0");
     }
-    RoutingManager routingManager = factory.buildRoutingManager(null);
-    WorkerManager workerManager = intermediateStageWorker == null
-        ? new WorkerManager("Broker_localhost", "localhost", 3, routingManager)
-        : new NonServerIntermediateStageWorkerManager(routingManager, intermediateStageWorker);
-    return new QueryEnvironment(CommonConstants.DEFAULT_DATABASE, factory.buildTableCache(), workerManager);
+    return factory;
   }
 
   /// Runs every intermediate stage on one instance that cannot scan segments, like a broker. So it runs the replicated
@@ -3038,6 +3193,20 @@ public class WorkerManagerTest {
     protected List<QueryServerInstance> getCandidateServersForReplicatedLeaf(DispatchablePlanContext context,
         List<QueryServerInstance> intermediateStageWorkers) {
       return getCandidateServersPerTables(context);
+    }
+  }
+
+  /// Runs every replicated leaf stage on the first of the instances it is given, as a worker manager does that moves
+  /// the replicated leaf stages off instances that cannot scan segments.
+  private static class FirstInstanceReplicatedLeafWorkerManager extends WorkerManager {
+    FirstInstanceReplicatedLeafWorkerManager(int port, RoutingManager routingManager) {
+      super("Broker_localhost", "localhost", port, routingManager);
+    }
+
+    @Override
+    protected List<QueryServerInstance> getCandidateServersForReplicatedLeaf(DispatchablePlanContext context,
+        List<QueryServerInstance> intermediateStageWorkers) {
+      return List.of(intermediateStageWorkers.get(0));
     }
   }
 

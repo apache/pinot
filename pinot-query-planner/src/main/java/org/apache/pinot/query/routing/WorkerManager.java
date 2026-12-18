@@ -58,6 +58,8 @@ import org.apache.pinot.query.planner.logical.RexExpression;
 import org.apache.pinot.query.planner.physical.DispatchablePlanContext;
 import org.apache.pinot.query.planner.physical.DispatchablePlanMetadata;
 import org.apache.pinot.query.planner.physical.MailboxAssignmentVisitor;
+import org.apache.pinot.query.planner.plannode.JoinNode;
+import org.apache.pinot.query.planner.plannode.MailboxReceiveNode;
 import org.apache.pinot.query.planner.plannode.MailboxSendNode;
 import org.apache.pinot.query.planner.plannode.PlanNode;
 import org.apache.pinot.query.planner.plannode.ProjectNode;
@@ -779,7 +781,8 @@ public class WorkerManager {
         Map<Integer, QueryServerInstance> childWorkerIdToServerInstanceMap;
         Map<Integer, Map<String, SegmentsToQuery>> childWorkerIdToSegmentsMap;
         if (localExchangeChildMetadata != null) {
-          childWorkerIdToServerInstanceMap = localExchangeChildMetadata.getWorkerIdToServerInstanceMap();
+          childWorkerIdToServerInstanceMap =
+              getWorkersForReplicatedLeaf(context, localExchangeChildMetadata.getWorkerIdToServerInstanceMap());
           childWorkerIdToSegmentsMap = Maps.newHashMapWithExpectedSize(childWorkerIdToServerInstanceMap.size());
           for (Integer workerId : childWorkerIdToServerInstanceMap.keySet()) {
             childWorkerIdToSegmentsMap.put(workerId, replicatedSegments);
@@ -787,18 +790,27 @@ public class WorkerManager {
         } else {
           List<QueryServerInstance> replicatedLeafServers =
               getCandidateServersForReplicatedLeaf(context, candidateServers);
-          int numWorkers = replicatedLeafServers.size();
+          // Off the servers of this stage, a join that reads the table through a local exchange needs a worker of the
+          // replicated leaf stage for each of its workers, so that each of them gets the whole table exactly once. Any
+          // other stage gets the rows of every worker of the replicated leaf stage, so one worker per server is enough.
+          // So does a replicated leaf stage that reads values through a local exchange: the stage that sends them
+          // pairs its workers with those of the replicated leaf stage, and knows nothing of the join.
+          boolean oneWorkerPerJoinWorker = !replicatedLeafServers.equals(candidateServers)
+              && isLocalJoinInput(fragment, child)
+              && !hasLocalExchangeInput(child);
+          int numWorkers = oneWorkerPerJoinWorker ? workerIdToServerInstanceMap.size() : replicatedLeafServers.size();
+          int numServers = replicatedLeafServers.size();
           childWorkerIdToServerInstanceMap = Maps.newHashMapWithExpectedSize(numWorkers);
           childWorkerIdToSegmentsMap = Maps.newHashMapWithExpectedSize(numWorkers);
           for (int workerId = 0; workerId < numWorkers; workerId++) {
-            childWorkerIdToServerInstanceMap.put(workerId, replicatedLeafServers.get(workerId));
+            childWorkerIdToServerInstanceMap.put(workerId, replicatedLeafServers.get(workerId % numServers));
             childWorkerIdToSegmentsMap.put(workerId, replicatedSegments);
           }
         }
         childMetadata.setWorkerIdToServerInstanceMap(childWorkerIdToServerInstanceMap);
         childMetadata.setWorkerIdToSegmentsMap(childWorkerIdToSegmentsMap);
-        // With a local exchange peer the worker map is copied from it, so the classes come along; without one it comes
-        // from the candidate servers, whose worker ids are not classes at all.
+        // With a local exchange peer the worker ids are those of the peer, so the classes come along; without one they
+        // come from the candidate servers, whose worker ids are not classes at all.
         childMetadata.setPartitionClassIds(
             inheritPartitioning ? localExchangeChildMetadata.getPartitionClassIds() : null);
       }
@@ -827,6 +839,59 @@ public class WorkerManager {
       }
     }
     return DEFAULT_SHUFFLE_PARTITION_FUNCTION;
+  }
+
+  /// Returns the workers of a replicated leaf stage that pairs with the given workers of its local exchange peer: the
+  /// same workers, unless [#getCandidateServersForReplicatedLeaf] moves them off instances that cannot scan segments.
+  /// Then each worker of the peer gets a worker with the same id on one of the returned instances, so that the stage
+  /// that reads the two wires them the same way.
+  private Map<Integer, QueryServerInstance> getWorkersForReplicatedLeaf(DispatchablePlanContext context,
+      Map<Integer, QueryServerInstance> peerWorkerIdToServerInstanceMap) {
+    int numPeerWorkers = peerWorkerIdToServerInstanceMap.size();
+    List<QueryServerInstance> peerInstances = new ArrayList<>(numPeerWorkers);
+    for (int workerId = 0; workerId < numPeerWorkers; workerId++) {
+      peerInstances.add(peerWorkerIdToServerInstanceMap.get(workerId));
+    }
+    List<QueryServerInstance> servers = getCandidateServersForReplicatedLeaf(context, peerInstances);
+    if (servers.equals(peerInstances)) {
+      return peerWorkerIdToServerInstanceMap;
+    }
+    int numServers = servers.size();
+    Map<Integer, QueryServerInstance> workerIdToServerInstanceMap = Maps.newHashMapWithExpectedSize(numPeerWorkers);
+    for (int workerId = 0; workerId < numPeerWorkers; workerId++) {
+      workerIdToServerInstanceMap.put(workerId, servers.get(workerId % numServers));
+    }
+    return workerIdToServerInstanceMap;
+  }
+
+  /// Returns whether the given child stage is an input of a join of the given stage through a local exchange.
+  private static boolean isLocalJoinInput(PlanFragment fragment, PlanFragment child) {
+    return ((MailboxSendNode) child.getFragmentRoot()).getDistributionType() == RelDistribution.Type.SINGLETON
+        && hasJoinInputFrom(fragment.getFragmentRoot(), child.getFragmentId());
+  }
+
+  /// Returns whether the given fragment reads one of its inputs through a local exchange.
+  private static boolean hasLocalExchangeInput(PlanFragment fragment) {
+    for (PlanFragment child : fragment.getChildren()) {
+      if (((MailboxSendNode) child.getFragmentRoot()).getDistributionType() == RelDistribution.Type.SINGLETON) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean hasJoinInputFrom(PlanNode node, int senderStageId) {
+    for (PlanNode input : node.getInputs()) {
+      if (node instanceof JoinNode
+          && input instanceof MailboxReceiveNode receiveNode
+          && receiveNode.getSenderStageId() == senderStageId) {
+        return true;
+      }
+      if (hasJoinInputFrom(input, senderStageId)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private boolean isPrePartitionAssignment(List<PlanFragment> children,
@@ -954,11 +1019,15 @@ public class WorkerManager {
     return candidateServers;
   }
 
-  /// Returns the instances to assign to replicated leaf stage children when there is no local exchange peer. By
-  /// default, uses the same candidates as the intermediate stage. Also returns the instances to assign to a lookup join
-  /// stage over an intermediate input, which are by default the workers of that input. Return that list unchanged, in
-  /// the same order, to keep the exchange local and the input's partitioning. Any other list makes the exchange
-  /// redistribute the rows.
+  /// Returns the instances to assign to replicated leaf stage children. They are given the candidates of the
+  /// intermediate stage, or the workers of the local exchange peer when there is one, and by default returned as is.
+  /// With any other list, a replicated leaf stage with a peer keeps the number of workers of the peer, on the returned
+  /// instances. Without a peer it gets one worker per returned instance, or one worker per worker of the intermediate
+  /// stage when that stage joins it through a local exchange, so that each worker of the join gets the table once.
+  ///
+  /// Also returns the instances to assign to a lookup join stage over an intermediate input, which are by default the
+  /// workers of that input. Return that list unchanged, in the same order, to keep the exchange local and the input's
+  /// partitioning. Any other list makes the exchange redistribute the rows.
   ///
   /// Subclasses can override to use different instances for replicated leaf stages (e.g., when intermediate stages
   /// run on non-server instances that cannot scan segments).
