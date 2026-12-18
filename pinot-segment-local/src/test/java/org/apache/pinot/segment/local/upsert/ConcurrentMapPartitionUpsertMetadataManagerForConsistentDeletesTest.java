@@ -1088,14 +1088,58 @@ public class ConcurrentMapPartitionUpsertMetadataManagerForConsistentDeletesTest
 
     // segment1: 0 -> {0, 100}, 1 -> {1, 120}
     // segment2: 3 -> {0, 100}, 2 -> {1, 150}
+    // The out-of-order record for key 2 reached addRecord(), so it was written to segment2 (the consuming segment
+    // drops out-of-order records before writing them) and counts segment2. The in-order record then counts segment2
+    // again: the count overstates by one, the same as without dropOutOfOrderRecord, which only delays TTL cleanup.
     checkRecordLocation(recordLocationMap, 0, segment1, 0, 100, 1, hashFunction);
     checkRecordLocation(recordLocationMap, 1, segment1, 1, 120, 1, hashFunction);
-    checkRecordLocation(recordLocationMap, 2, segment2, 1, 150, 2, hashFunction);
+    checkRecordLocation(recordLocationMap, 2, segment2, 1, 150, 3, hashFunction);
     checkRecordLocation(recordLocationMap, 3, segment2, 0, 100, 1, hashFunction);
     assertEquals(validDocIds1.getMutableRoaringBitmap().toArray(), new int[]{0, 1});
     assertEquals(validDocIds2.getMutableRoaringBitmap().toArray(), new int[]{0, 1});
 
     // Close the metadata manager
+    upsertMetadataManager.stop();
+    upsertMetadataManager.close();
+  }
+
+  /// With dropOutOfOrderRecord, the consuming segment drops records that fail the out-of-order precheck. A record that
+  /// passes it but loses to a newer tombstone loaded before addRecord() is already written, so its segment must count
+  /// toward distinctSegmentCount, or TTL cleanup would drop the tombstone while the older record still exists.
+  @Test
+  public void testOutOfOrderRecordAfterPrecheckCountsSegment()
+      throws IOException {
+    ConcurrentMapPartitionUpsertMetadataManagerForConsistentDeletes upsertMetadataManager =
+        new ConcurrentMapPartitionUpsertMetadataManagerForConsistentDeletes(REALTIME_TABLE_NAME, 0,
+            _contextBuilder.setDropOutOfOrderRecord(true).build());
+    Map<Object, ConcurrentMapPartitionUpsertMetadataManagerForConsistentDeletes.RecordLocation> recordLocationMap =
+        upsertMetadataManager._primaryKeyToRecordLocationMap;
+
+    // segment1 holds the tombstone A@10
+    ThreadSafeMutableRoaringBitmap validDocIds1 = new ThreadSafeMutableRoaringBitmap();
+    ThreadSafeMutableRoaringBitmap queryableDocIds1 = new ThreadSafeMutableRoaringBitmap();
+    ImmutableSegmentImpl segment1 =
+        mockImmutableSegment(1, validDocIds1, queryableDocIds1, List.of(makePrimaryKey(0)));
+    upsertMetadataManager.addSegment(segment1, validDocIds1, queryableDocIds1,
+        List.of(new RecordInfo(makePrimaryKey(0), 0, 10, true)).iterator());
+    checkRecordLocation(recordLocationMap, 0, segment1, 0, 10, 1, HashFunction.NONE);
+
+    // A@5 was written to the consuming segment before the tombstone loaded
+    ThreadSafeMutableRoaringBitmap validDocIds2 = new ThreadSafeMutableRoaringBitmap();
+    ThreadSafeMutableRoaringBitmap queryableDocIds2 = new ThreadSafeMutableRoaringBitmap();
+    MutableSegment segment2 = mockMutableSegment(2, validDocIds2, queryableDocIds2);
+    assertFalse(upsertMetadataManager.addRecord(segment2, new RecordInfo(makePrimaryKey(0), 0, 5, false)));
+    checkRecordLocation(recordLocationMap, 0, segment1, 0, 10, 2, HashFunction.NONE);
+    assertTrue(validDocIds2.getMutableRoaringBitmap().isEmpty());
+
+    // Move the largest comparison value past the TTL (20) for the tombstone, then run TTL cleanup
+    assertTrue(upsertMetadataManager.addRecord(segment2, new RecordInfo(makePrimaryKey(1), 1, 100, false)));
+    upsertMetadataManager.removeExpiredPrimaryKeys();
+
+    // The tombstone survives because A@5 still exists in segment2
+    checkRecordLocation(recordLocationMap, 0, segment1, 0, 10, 2, HashFunction.NONE);
+    assertEquals(validDocIds1.getMutableRoaringBitmap().toArray(), new int[]{0});
+
     upsertMetadataManager.stop();
     upsertMetadataManager.close();
   }

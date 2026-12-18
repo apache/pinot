@@ -33,11 +33,13 @@ import org.apache.pinot.segment.local.realtime.impl.RealtimeSegmentConfig;
 import org.apache.pinot.segment.local.realtime.impl.RealtimeSegmentStatsHistory;
 import org.apache.pinot.segment.local.upsert.PartitionUpsertMetadataManager;
 import org.apache.pinot.segment.spi.index.DictionaryIndexConfig;
+import org.apache.pinot.segment.spi.index.IndexType;
 import org.apache.pinot.segment.spi.index.StandardIndexes;
 import org.apache.pinot.segment.spi.index.creator.VectorIndexConfig;
 import org.apache.pinot.segment.spi.partition.PartitionFunction;
 import org.apache.pinot.spi.config.table.IndexConfig;
 import org.apache.pinot.spi.config.table.JsonIndexConfig;
+import org.apache.pinot.spi.config.table.MultiColumnTextIndexConfig;
 import org.apache.pinot.spi.config.table.ingestion.AggregationConfig;
 import org.apache.pinot.spi.data.Schema;
 
@@ -55,6 +57,21 @@ public class MutableSegmentImplTestUtils {
   private static final String STREAM_NAME = "testStream";
   private static final File TEMP_DIR = new File(FileUtils.getTempDirectory(), "MutableSegmentImplTestUtils");
 
+  /// Fails the next physical forward write for the given column, then lets recovery write the default.
+  public static void failNextForwardIndexWrite(MutableSegmentImpl segment, String column) {
+    failNextIndexWrite(segment, column, StandardIndexes.forward());
+  }
+
+  /// Fails the next write of the given mutable index type for the given column. Later writes go through.
+  public static void failNextIndexWrite(MutableSegmentImpl segment, String column, IndexType<?, ?, ?> failedType) {
+    segment._indexWriteInterceptor = (writingColumn, indexType, value, docId) -> {
+      if (column.equals(writingColumn) && indexType.equals(failedType)) {
+        segment._indexWriteInterceptor = null;
+        throw new IllegalStateException("Injected " + failedType.getId() + " failure for column " + column);
+      }
+    };
+  }
+
   public static MutableSegmentImpl createMutableSegmentImpl(Schema schema) {
     return createMutableSegmentImpl(schema, Set.of(), Set.of(), Set.of(), false);
   }
@@ -63,13 +80,27 @@ public class MutableSegmentImplTestUtils {
       Set<String> varLengthDictionaryColumns, Set<String> invertedIndexColumns,
       @Nullable List<AggregationConfig> preAggregationConfigs) {
     return createMutableSegmentImpl(schema, noDictionaryColumns, varLengthDictionaryColumns, invertedIndexColumns,
-        Map.of(), false, preAggregationConfigs, false, null, null, null, null);
+        preAggregationConfigs, false);
+  }
+
+  public static MutableSegmentImpl createMutableSegmentImpl(Schema schema, Set<String> noDictionaryColumns,
+      Set<String> varLengthDictionaryColumns, Set<String> invertedIndexColumns,
+      @Nullable List<AggregationConfig> preAggregationConfigs, boolean continueOnError) {
+    return createMutableSegmentImpl(schema, noDictionaryColumns, varLengthDictionaryColumns, invertedIndexColumns,
+        Map.of(), Map.of(), false, preAggregationConfigs, false, null, null, null, null, continueOnError);
   }
 
   public static MutableSegmentImpl createMutableSegmentImpl(Schema schema, Set<String> noDictionaryColumns,
       Set<String> varLengthDictionaryColumns, Set<String> invertedIndexColumns, boolean aggregateMetrics) {
     return createMutableSegmentImpl(schema, noDictionaryColumns, varLengthDictionaryColumns, invertedIndexColumns,
         aggregateMetrics, false);
+  }
+
+  public static MutableSegmentImpl createMutableSegmentImpl(Schema schema, Set<String> noDictionaryColumns,
+      Set<String> varLengthDictionaryColumns, Set<String> invertedIndexColumns, boolean aggregateMetrics,
+      boolean nullHandlingEnabled, boolean continueOnError) {
+    return createMutableSegmentImpl(schema, noDictionaryColumns, varLengthDictionaryColumns, invertedIndexColumns,
+        Map.of(), Map.of(), aggregateMetrics, null, nullHandlingEnabled, null, null, null, null, continueOnError);
   }
 
   public static MutableSegmentImpl createMutableSegmentImpl(Schema schema, Set<String> noDictionaryColumns,
@@ -100,7 +131,14 @@ public class MutableSegmentImplTestUtils {
       Set<String> varLengthDictionaryColumns, Set<String> invertedIndexColumns,
       Map<String, JsonIndexConfig> jsonIndexConfigs, @Nullable ServerMetrics serverMetrics) {
     return createMutableSegmentImpl(schema, noDictionaryColumns, varLengthDictionaryColumns, invertedIndexColumns,
-        jsonIndexConfigs, Map.of(), false, null, true, null, null, null, serverMetrics);
+        jsonIndexConfigs, serverMetrics, false);
+  }
+
+  public static MutableSegmentImpl createMutableSegmentImpl(Schema schema, Set<String> noDictionaryColumns,
+      Set<String> varLengthDictionaryColumns, Set<String> invertedIndexColumns,
+      Map<String, JsonIndexConfig> jsonIndexConfigs, @Nullable ServerMetrics serverMetrics, boolean continueOnError) {
+    return createMutableSegmentImpl(schema, noDictionaryColumns, varLengthDictionaryColumns, invertedIndexColumns,
+        jsonIndexConfigs, Map.of(), false, null, true, null, null, null, serverMetrics, continueOnError);
   }
 
   public static MutableSegmentImpl createMutableSegmentImplWithVectorIndexConfigs(Schema schema,
@@ -119,7 +157,7 @@ public class MutableSegmentImplTestUtils {
       @Nullable PartitionDedupMetadataManager partitionDedupMetadataManager, @Nullable ServerMetrics serverMetrics) {
     return createMutableSegmentImpl(schema, noDictionaryColumns, varLengthDictionaryColumns, invertedIndexColumns,
         jsonIndexConfigs, Map.of(), aggregateMetrics, aggregationConfigs, nullHandlingEnabled, timeColumnName,
-        partitionUpsertMetadataManager, partitionDedupMetadataManager, serverMetrics);
+        partitionUpsertMetadataManager, partitionDedupMetadataManager, serverMetrics, false);
   }
 
   public static MutableSegmentImpl createMutableSegmentImpl(Schema schema, Set<String> noDictionaryColumns,
@@ -128,6 +166,18 @@ public class MutableSegmentImplTestUtils {
       boolean aggregateMetrics, @Nullable List<AggregationConfig> aggregationConfigs, boolean nullHandlingEnabled,
       @Nullable String timeColumnName, @Nullable PartitionUpsertMetadataManager partitionUpsertMetadataManager,
       @Nullable PartitionDedupMetadataManager partitionDedupMetadataManager, @Nullable ServerMetrics serverMetrics) {
+    return createMutableSegmentImpl(schema, noDictionaryColumns, varLengthDictionaryColumns, invertedIndexColumns,
+        jsonIndexConfigs, vectorIndexConfigs, aggregateMetrics, aggregationConfigs, nullHandlingEnabled,
+        timeColumnName, partitionUpsertMetadataManager, partitionDedupMetadataManager, serverMetrics, false);
+  }
+
+  public static MutableSegmentImpl createMutableSegmentImpl(Schema schema, Set<String> noDictionaryColumns,
+      Set<String> varLengthDictionaryColumns, Set<String> invertedIndexColumns,
+      Map<String, JsonIndexConfig> jsonIndexConfigs, Map<String, VectorIndexConfig> vectorIndexConfigs,
+      boolean aggregateMetrics, @Nullable List<AggregationConfig> aggregationConfigs, boolean nullHandlingEnabled,
+      @Nullable String timeColumnName, @Nullable PartitionUpsertMetadataManager partitionUpsertMetadataManager,
+      @Nullable PartitionDedupMetadataManager partitionDedupMetadataManager, @Nullable ServerMetrics serverMetrics,
+      boolean continueOnError) {
 
     RealtimeSegmentStatsHistory statsHistory = mock(RealtimeSegmentStatsHistory.class);
     when(statsHistory.getEstimatedCardinality(anyString())).thenReturn(200);
@@ -154,6 +204,7 @@ public class MutableSegmentImplTestUtils {
         .setDefaultNullHandlingEnabled(nullHandlingEnabled)
         .setPartitionUpsertMetadataManager(partitionUpsertMetadataManager)
         .setPartitionDedupMetadataManager(partitionDedupMetadataManager)
+        .setContinueOnError(continueOnError)
         .setConsumerDir(TEMP_DIR.getAbsolutePath() + "/" + UUID.randomUUID() + "/consumerDir");
 
     for (Map.Entry<String, JsonIndexConfig> entry : jsonIndexConfigs.entrySet()) {
@@ -164,6 +215,33 @@ public class MutableSegmentImplTestUtils {
     }
 
     RealtimeSegmentConfig realtimeSegmentConfig = segmentConfBuilder.build();
+    return new MutableSegmentImpl(realtimeSegmentConfig, serverMetrics);
+  }
+
+  public static MutableSegmentImpl createMutableSegmentImplWithTextIndex(Schema schema,
+      Set<String> noDictionaryColumns, Set<String> invertedIndexColumns,
+      MultiColumnTextIndexConfig textIndexConfig, @Nullable ServerMetrics serverMetrics, boolean continueOnError) {
+    RealtimeSegmentStatsHistory statsHistory = mock(RealtimeSegmentStatsHistory.class);
+    when(statsHistory.getEstimatedCardinality(anyString())).thenReturn(200);
+    when(statsHistory.getEstimatedAvgColSize(anyString())).thenReturn(32);
+
+    RealtimeSegmentConfig realtimeSegmentConfig = new RealtimeSegmentConfig.Builder()
+        .setTableNameWithType(TABLE_NAME_WITH_TYPE)
+        .setSegmentName(SEGMENT_NAME)
+        .setStreamName(STREAM_NAME)
+        .setSchema(schema)
+        .setCapacity(100000)
+        .setAvgNumMultiValues(2)
+        .setIndex(noDictionaryColumns, StandardIndexes.dictionary(), DictionaryIndexConfig.DISABLED)
+        .setIndex(invertedIndexColumns, StandardIndexes.inverted(), IndexConfig.ENABLED)
+        .setSegmentZKMetadata(new SegmentZKMetadata(SEGMENT_NAME))
+        .setMemoryManager(new DirectMemoryManager(SEGMENT_NAME))
+        .setStatsHistory(statsHistory)
+        .setDefaultNullHandlingEnabled(true)
+        .setTextIndexConfig(textIndexConfig)
+        .setContinueOnError(continueOnError)
+        .setConsumerDir(TEMP_DIR.getAbsolutePath() + "/" + UUID.randomUUID() + "/consumerDir")
+        .build();
     return new MutableSegmentImpl(realtimeSegmentConfig, serverMetrics);
   }
 
