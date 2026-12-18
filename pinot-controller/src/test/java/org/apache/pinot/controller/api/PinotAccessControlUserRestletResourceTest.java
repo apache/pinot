@@ -23,7 +23,10 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.apache.pinot.client.admin.UserAdminClient;
 import org.apache.pinot.common.metadata.ZKMetadataProvider;
 import org.apache.pinot.common.utils.BcryptUtils;
+import org.apache.pinot.controller.api.exception.ControllerApplicationException;
+import org.apache.pinot.controller.api.resources.PinotAccessControlUserRestletResource;
 import org.apache.pinot.controller.helix.ControllerTest;
+import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
 import org.apache.pinot.spi.config.user.ComponentType;
 import org.apache.pinot.spi.config.user.RoleType;
 import org.apache.pinot.spi.config.user.UserConfig;
@@ -32,9 +35,15 @@ import org.apache.pinot.spi.utils.builder.UserConfigBuilder;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.spy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 
 public class PinotAccessControlUserRestletResourceTest {
@@ -76,6 +85,49 @@ public class PinotAccessControlUserRestletResourceTest {
     assertTrue(response.has("status"));
     stored = ZKMetadataProvider.getUserConfig(TEST_INSTANCE.getPropertyStore(), key);
     assertTrue(BcryptUtils.checkpw("654321", stored.getPassword()));
+  }
+
+  @Test
+  public void testConcurrentUserUpdate()
+      throws Exception {
+    String username = "concurrentEdit";
+    UserConfig config = _userConfigBuilder.setUsername(username).setComponentType(ComponentType.CONTROLLER).build();
+    String key = config.getUsernameWithComponent();
+    UserAdminClient client = TEST_INSTANCE.getOrCreateAdminClient().getUserClient();
+    client.createUser(config.toJsonString());
+    ObjectNode roleEdit = (ObjectNode) JsonUtils.stringToJsonNode(client.getUser(username, "CONTROLLER")).get(key);
+    roleEdit.put("role", "ADMIN");
+
+    // Commit the second edit after the first has read its version, immediately before its real ZooKeeper write.
+    PinotHelixResourceManager manager = spy(TEST_INSTANCE.getHelixResourceManager());
+    doAnswer(invocation -> {
+      config.setPassword("654321");
+      client.updateUser(username, "CONTROLLER", true, config.toJsonString());
+      return invocation.callRealMethod();
+    }).when(manager).updateUserConfig(any(UserConfig.class), anyInt());
+
+    PinotAccessControlUserRestletResource resource = new PinotAccessControlUserRestletResource(manager);
+    ControllerApplicationException conflict = expectThrows(ControllerApplicationException.class,
+        () -> resource.updateUserConfig(username, "CONTROLLER", false, roleEdit.toString()));
+    assertEquals(conflict.getResponse().getStatus(), 409);
+    UserConfig stored = ZKMetadataProvider.getUserConfig(TEST_INSTANCE.getPropertyStore(), key);
+    assertEquals(stored.getRoleType(), RoleType.USER);
+    assertTrue(BcryptUtils.checkpw("654321", stored.getPassword()));
+  }
+
+  @Test
+  public void testFailedUserWriteWithUnchangedVersion()
+      throws Exception {
+    String username = "failedEdit";
+    UserConfig config = _userConfigBuilder.setUsername(username).setComponentType(ComponentType.CONTROLLER).build();
+    TEST_INSTANCE.getHelixResourceManager().addUser(config);
+    config.setRole("ADMIN");
+    PinotHelixResourceManager manager = spy(TEST_INSTANCE.getHelixResourceManager());
+    doReturn(false).when(manager).updateUserConfig(any(UserConfig.class), anyInt());
+    PinotAccessControlUserRestletResource resource = new PinotAccessControlUserRestletResource(manager);
+    ControllerApplicationException failure = expectThrows(ControllerApplicationException.class,
+        () -> resource.updateUserConfig(username, "CONTROLLER", false, config.toJsonString()));
+    assertEquals(failure.getResponse().getStatus(), 500);
   }
 
   @Test

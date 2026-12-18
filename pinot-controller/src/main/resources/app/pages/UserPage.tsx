@@ -28,8 +28,9 @@ import AddUser from "../components/User/AddUser";
 import UpdateUser from "../components/User/UpdateUser";
 import * as _ from "lodash";
 import AppLoader from "../components/AppLoader";
+import type { CreateUserRequest, UpdateUserRequest, UserResponse } from 'Models';
 
-const initialUser = {
+const initialUser: CreateUserRequest = {
     username: "",
     password: "",
     component: "",
@@ -46,19 +47,18 @@ const columns = [
     { id: 'Tables', label: 'Tables'},
     { id: 'Actions', label: 'Actions'}
 ];
-let oldPassword = "";
 const UserPage = () => {
-    const [userList, setUserList] = useState([]);
+    const [userList, setUserList] = useState<UserResponse[]>([]);
     const [addUserPanel, setAddUserPanel] = useState(false);
     const [deleteUserPanel, setDeleteUserPanel] = useState(false);
-    const [updateUserPanel, setUpdateUserPanel] = useState(false);
+    const [editedUser, setEditedUser] = useState<UpdateUserRequest | null>(null);
     const [tableList, setTableList] = useState([]);
     const [userInfo, updateUserInfo] = useState(initialUser);
     const [errorTip, setErrorTip] = useState(null);
     const [showError, setShowError] = useState(false);
     const [successTip, setSuccessTip] = useState(null);
     const [showSuccess, setShowSuccess] = useState(false);
-    const [checkedUser, setCheckedUser] = useState(initialUser);
+    const [checkedUser, setCheckedUser] = useState<UserResponse>(initialUser);
     const [fetching, setFetching] = useState(false);
     const getUserList = async () => {
         setFetching(true);
@@ -74,25 +74,15 @@ const UserPage = () => {
         })
         setTableList(tableList);
         const userListResponse = await PinotMethodUtils.getUserList();
-        let userObj = userListResponse.users;
-        let userData = [];
-        for (let key in userObj) {
-            if(userObj.hasOwnProperty(key)){
-                userData.push(userObj[key]);
-            }
-        }
-        userData = userData.map(item => {
-            return {
-                component: item.component,
-                role: item.role,
-                username: item.username,
-                usernameWithComponent: item.usernameWithComponent,
-                tables: item.tables ? item.tables: ["ALL"],
-                permissions: item.permissions ? item.permissions : PERMISSIONS,
-                fineGrainedPermissions: item.fineGrainedPermissions,
-                password: item.password
-            }
-        })
+        const userData = Object.values(userListResponse.users ?? {}).map(item => ({
+            component: item.component,
+            role: item.role,
+            username: item.username,
+            tables: item.tables ?? ["ALL"],
+            excludeTables: item.excludeTables,
+            fineGrainedPermissions: item.fineGrainedPermissions,
+            permissions: item.permissions ?? PERMISSIONS
+        }));
         userData.sort((prev, next)=>{
             let prevUser = prev.username.toUpperCase();
             let nextUser = next.username.toUpperCase();
@@ -118,7 +108,7 @@ const UserPage = () => {
 
     const submitAddUser = async()=>{
         let addUserParam = _.cloneDeep(userInfo);
-        if(addUserParam.tables.includes('ALL')){
+        if(addUserParam.tables?.includes('ALL')){
             delete addUserParam.tables
         }
         const addUserResponse = await PinotMethodUtils.addUser(addUserParam);
@@ -150,33 +140,30 @@ const UserPage = () => {
         }
     }
 
-    const clickDeleteUser = (row)=>{
+    const clickDeleteUser = (row: UserResponse)=>{
         setCheckedUser(row);
         setDeleteUserPanel(true);
     }
 
-    const clickEditUser = (row)=>{
-        oldPassword = row.password;
-        updateUserInfo(row);
-        setUpdateUserPanel(true);
-    }
-
     const closeUpdateUserPanel = ()=>{
-        setUpdateUserPanel(false);
+        setEditedUser(null);
     }
 
     const submitUpdateUser = async()=>{
-        let updateUserParam = _.cloneDeep(userInfo);
-        if(updateUserParam.tables.includes('ALL')){
+        if (!editedUser) {
+            return;
+        }
+        const updateUserParam = _.cloneDeep(editedUser);
+        if(updateUserParam.tables?.includes('ALL')){
             delete updateUserParam.tables
         }
-        const passwordChanged = updateUserParam.password !== oldPassword ? true: false;
+        const passwordChanged = updateUserParam.password !== undefined;
         const updateUserResponse = await PinotMethodUtils.updateUser(updateUserParam, passwordChanged);
         if(updateUserResponse.code && updateUserResponse.code !== 200){
             setShowError(true);
             setErrorTip(updateUserResponse.error);
         }else{
-            setUpdateUserPanel(false);
+            closeUpdateUserPanel();
             setShowSuccess(true);
             setSuccessTip("Update user success");
             getUserList();
@@ -225,7 +212,7 @@ const UserPage = () => {
                     </TableHead>
                     <TableBody className={classes.tableBody}>
                         {userList.map((row) => (
-                            <TableRow key={row.usernameWithComponent}>
+                            <TableRow key={`${row.username}_${row.component}`}>
                                 <TableCell component="th" scope="row">
                                     {row.username}
                                 </TableCell>
@@ -242,7 +229,7 @@ const UserPage = () => {
                                     })}
                                 </TableCell>
                                 <TableCell align="justify" style={{minWidth: '200px'}}>
-                                    <Button variant="outlined" size="small" style={{marginRight: '10px', borderRadius: '16px'}} onClick={()=>clickEditUser(row)}>Edit</Button>&nbsp;
+                                    <Button variant="outlined" size="small" style={{marginRight: '10px', borderRadius: '16px'}} onClick={()=>setEditedUser(row)}>Edit</Button>&nbsp;
                                     <Button variant="outlined" onClick={()=>clickDeleteUser(row)} size="small" className={classes.delButton}>Delete</Button>
                                 </TableCell>
                             </TableRow>
@@ -252,15 +239,15 @@ const UserPage = () => {
             </TableContainer>}
             <Dialog open={addUserPanel} onClose={closeAddUserPanel}>
                 <DialogTitle>Add User</DialogTitle>
-                <AddUser tableList={tableList} userProp={userInfo} setUserInfo={(userInfo) =>{updateUserInfo(userInfo)}}/>
+                <AddUser tableList={tableList} userProp={userInfo} setUserInfo={updateUserInfo}/>
                 <DialogActions>
                     <Button onClick={closeAddUserPanel} size="small">Cancel</Button>
                     <Button onClick={submitAddUser} size="small">Submit</Button>
                 </DialogActions>
             </Dialog>
-            <Dialog open={updateUserPanel} onClose={closeUpdateUserPanel}>
+            <Dialog open={!!editedUser} onClose={closeUpdateUserPanel}>
                 <DialogTitle>Edit User</DialogTitle>
-                <UpdateUser tableList={tableList} userProp={userInfo} setUserInfo={(userInfo) =>{updateUserInfo(userInfo)}}/>
+                {editedUser && <UpdateUser tableList={tableList} userProp={editedUser} setUserInfo={setEditedUser}/>}
                 <DialogActions>
                     <Button onClick={closeUpdateUserPanel} size="small">Cancel</Button>
                     <Button onClick={submitUpdateUser} size="small">Submit</Button>

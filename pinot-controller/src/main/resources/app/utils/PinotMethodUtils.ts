@@ -31,6 +31,9 @@ import {
   SqlException,
   SQLResult,
   TaskType,
+  CreateUserRequest,
+  UpdateUserRequest,
+  UserResponse,
 } from 'Models';
 import moment from 'moment';
 import {
@@ -1471,19 +1474,19 @@ const getUserList = ()=>{
   })
 };
 
-const addUser = (userObject)=>{
+const addUser = (userObject: CreateUserRequest)=>{
   return requestAddUser(userObject).then(response=>{
     return response.data;
   })
 };
 
-const deleteUser = (userObject)=>{
+const deleteUser = (userObject: UserResponse)=>{
   return requestDeleteUser(userObject).then(response=>{
     return response.data;
   })
 };
 
-const updateUser = (userObject, passwordChanged) =>{
+const updateUser = (userObject: UpdateUserRequest, passwordChanged: boolean) =>{
   return requestUpdateUser(userObject, passwordChanged).then(response=>{
     return response.data;
   })
