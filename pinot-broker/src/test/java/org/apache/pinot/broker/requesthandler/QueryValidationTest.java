@@ -20,6 +20,7 @@
 package org.apache.pinot.broker.requesthandler;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import java.util.List;
 import java.util.Map;
 import org.apache.pinot.common.evaluator.GroovyFunctionEvaluator;
 import org.apache.pinot.common.evaluator.GroovyStaticAnalyzerConfig;
@@ -32,6 +33,7 @@ import org.apache.pinot.spi.exception.BadQueryRequestException;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
 import org.apache.pinot.sql.parsers.rewriter.ExprMinMaxRewriter;
 import org.apache.pinot.sql.parsers.rewriter.QueryRewriterFactory;
+import org.codehaus.groovy.control.CompilationFailedException;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.Test;
@@ -130,18 +132,31 @@ public class QueryValidationTest {
   }
 
   @Test
-  public void testNestedQueryValidation() {
-    String projection = "SELECT groovy('{\"returnType\":\"INT\",\"isSingleValue\":true}', 'arg0 + 1', colA) FROM foo";
+  public void testNestedQueryValidation()
+      throws JsonProcessingException {
+    String innerSql = "SELECT ID_SET(colA) FROM foo WHERE groovy('{\"returnType\":\"INT\",\"isSingleValue\":true}', "
+        + "'def increment(x) { x + 1 }; increment(arg0)', colA) > 0";
     PinotQuery query = CalciteSqlParser.compileToPinotQuery("SELECT colA FROM foo");
     query.setFilterExpression(RequestUtils.getFunctionExpression("In_Partitioned_Subquery",
-        RequestUtils.getIdentifierExpression("colA"), RequestUtils.getLiteralExpression(projection)));
+        RequestUtils.getIdentifierExpression("colA"), RequestUtils.getLiteralExpression(innerSql)));
     assertQueryGroovyPolicy(query);
 
     PinotQuery outer = CalciteSqlParser.compileToPinotQuery("SELECT * FROM foo");
     DataSource source = new DataSource();
-    source.setSubquery(CalciteSqlParser.compileToPinotQuery(projection));
+    source.setSubquery(CalciteSqlParser.compileToPinotQuery(innerSql));
     outer.setDataSource(source);
     assertQueryGroovyPolicy(outer);
+
+    GroovyFunctionEvaluator.setGroovyStaticAnalyzerConfig(GroovyStaticAnalyzerConfig.createDefault());
+    try {
+      for (PinotQuery nested : List.of(query, outer)) {
+        CompilationFailedException error = expectThrows(CompilationFailedException.class,
+            () -> BaseSingleStageBrokerRequestHandler.validateGroovyScript(nested, false));
+        assertTrue(error.getMessage().contains("Method definitions are not allowed"), error.getMessage());
+      }
+    } finally {
+      GroovyFunctionEvaluator.setGroovyStaticAnalyzerConfig(null);
+    }
   }
 
   private static void assertQueryGroovyPolicy(PinotQuery query) {

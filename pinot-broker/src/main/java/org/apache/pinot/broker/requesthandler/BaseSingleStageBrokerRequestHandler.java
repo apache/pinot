@@ -153,6 +153,7 @@ import org.apache.pinot.sql.parsers.rewriter.ExprMinMaxRewriter;
 import org.apache.pinot.sql.parsers.rewriter.OrderByGroupKeysRewriter;
 import org.apache.pinot.sql.parsers.rewriter.RlsFiltersRewriter;
 import org.apache.pinot.sql.parsers.rewriter.RlsUtils;
+import org.codehaus.groovy.control.CompilationFailedException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -794,7 +795,15 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     HandlerContext handlerContext =
         getHandlerContext(offlineTableQueryConfig, realtimeTableQueryConfig, pinotQuery.getQueryOptions());
     if (transportSupportsGroovy) {
-      validateGroovyScript(serverPinotQuery, GroovyPolicy.fromDisableFlag(handlerContext._disableGroovy), subqueries);
+      try {
+        validateGroovyScript(serverPinotQuery, GroovyPolicy.fromDisableFlag(handlerContext._disableGroovy), subqueries);
+      } catch (BadQueryRequestException | CompilationFailedException e) {
+        requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
+        _brokerMetrics.addMeteredTableValue(rawTableName, BrokerMeter.QUERY_VALIDATION_EXCEPTIONS, 1);
+        // Compiler diagnostics can include the script and a stack trace.
+        return new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION,
+            e instanceof BadQueryRequestException ? e.getMessage() : "Invalid Groovy script");
+      }
     }
     if (handlerContext._useApproximateFunction) {
       handleApproximateFunctionOverride(serverPinotQuery, handlerContext._distinctCountParams,
@@ -2321,9 +2330,11 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     if (operands == null || operands.size() < 2) {
       throw new BadQueryRequestException("Groovy transform function must have at least 2 argument");
     }
-    // second argument in the groovy function is groovy script
-    String script = operands.get(1).getLiteral().getStringValue();
-    GroovyFunctionEvaluator.parseGroovyScriptForQuery(String.format("groovy({%s})", script));
+    Literal script = operands.get(1).getLiteral();
+    if (script == null || !script.isSetStringValue()) {
+      throw new BadQueryRequestException("Second argument of GROOVY must be a string literal");
+    }
+    GroovyFunctionEvaluator.parseGroovyScriptForQuery(String.format("groovy({%s})", script.getStringValue()));
   }
 
   /// Rewrites potential expensive functions to their approximation counterparts.
@@ -2648,13 +2659,13 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       if (_queries == null) {
         _queries = new HashMap<>();
       }
+      QueryThreadContext.checkTerminationAndSampleUsage("Partitioned subquery compilation");
       return _queries.computeIfAbsent(sql.getStringValue(),
           BaseSingleStageBrokerRequestHandler::compilePartitionedSubquery);
     }
   }
 
   private static PinotQuery compilePartitionedSubquery(String sql) {
-    QueryThreadContext.checkTerminationAndSampleUsage("Partitioned subquery compilation");
     PinotQuery subquery;
     try {
       subquery = CalciteSqlParser.compileToPinotQuery(sql);
