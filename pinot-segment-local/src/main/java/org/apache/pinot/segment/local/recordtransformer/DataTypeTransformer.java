@@ -25,7 +25,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.UUID;
 import javax.annotation.Nullable;
 import org.apache.pinot.common.utils.ThrottledLogger;
 import org.apache.pinot.segment.local.utils.DataTypeTransformerUtils;
@@ -163,10 +162,6 @@ public class DataTypeTransformer implements RecordTransformer {
       String column = entry.getKey();
       try {
         Object value = record.getValue(column);
-        if (_upsertUuidPrimaryKeyColumns != null && _upsertUuidPrimaryKeyColumns.contains(column)
-            && value instanceof CharSequence) {
-          validateCanonicalUuidPrimaryKey(column, value.toString());
-        }
         // For a JSON column with a JSON index, cache the parsed value so the index flattens it directly instead of
         // re-parsing the string the value is serialized into for the forward index. The parsed value is cached AFTER
         // the forward value is written (below), because putValue invalidates the parsed-JSON cache: a later transformer
@@ -194,6 +189,8 @@ public class DataTypeTransformer implements RecordTransformer {
           } else {
             value = DataTypeTransformerUtils.transformValue(column, value, entry.getValue());
           }
+        } else if (_upsertUuidPrimaryKeyColumns != null && _upsertUuidPrimaryKeyColumns.contains(column)) {
+          value = DataTypeTransformerUtils.transformUuidPrimaryKeyValue(column, value, entry.getValue());
         } else {
           value = DataTypeTransformerUtils.transformValue(column, value, entry.getValue());
         }
@@ -209,41 +206,6 @@ public class DataTypeTransformer implements RecordTransformer {
         record.putValue(column, null);
         record.markIncomplete();
       }
-    }
-  }
-
-  /// Validates that a UUID primary key string value is in canonical lowercase RFC 4122 form.
-  ///
-  /// UUID primary keys in upsert/dedup realtime tables must be canonical because Kafka partition routing
-  /// is determined by the raw string value that the producer sends. If the producer sends the same logical
-  /// UUID with different casing (e.g. uppercase vs lowercase), Kafka will hash the strings differently
-  /// and the messages may land on different partitions. Pinot then normalises them to the same bytes
-  /// inside each consuming segment, so within-segment dedup works, but cross-partition dedup never
-  /// fires - producing duplicate or stale rows silently.
-  ///
-  /// By rejecting any non-canonical UUID here (before bytes conversion loses the original string),
-  /// we ensure that a producer-side inconsistency surfaces as an ingestion error rather than a silent
-  /// correctness failure. This covers not only casing but also the dash-less 32-hex form and
-  /// whitespace-padded values: `UuidUtils.toBytes(String)` (used by the downstream conversion)
-  /// accepts those and would normalise them to the same bytes as the canonical string, so they must be
-  /// rejected here too. Producers must canonicalise UUID primary keys to lowercase RFC 4122 form before
-  /// publishing to Kafka.
-  private static void validateCanonicalUuidPrimaryKey(String column, String uuidStr) {
-    String canonical = null;
-    try {
-      canonical = UUID.fromString(uuidStr).toString();
-    } catch (IllegalArgumentException e) {
-      // Not parseable as a dashed RFC 4122 UUID (e.g. dash-less 32-hex or whitespace-padded). Reject below rather
-      // than defer to DataTypeTransformerUtils.transformValue, whose UuidUtils.toBytes would accept it as a
-      // non-canonical value and defeat the Kafka partition-routing guarantee.
-    }
-    if (!uuidStr.equals(canonical)) {
-      throw new IllegalArgumentException(
-          "Non-canonical UUID primary key value '" + uuidStr + "' in upsert/dedup column '" + column + "'. "
-              + "Expected canonical lowercase RFC 4122 form"
-              + (canonical != null ? ": '" + canonical + "'" : " (8-4-4-4-12 dashed lowercase)") + ". "
-              + "UUID primary keys must be in canonical lowercase form to ensure consistent Kafka partition "
-              + "routing. Non-canonical values cause silent dedup failures in multi-partition realtime tables.");
     }
   }
 
