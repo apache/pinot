@@ -18,21 +18,29 @@
  */
 package org.apache.pinot.common.utils;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.Random;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.helix.HelixManager;
 import org.apache.helix.model.ExternalView;
 import org.apache.helix.model.IdealState;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
+import org.apache.pinot.util.TestUtils;
 import org.mockito.Mockito;
 import org.testng.Assert;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertThrows;
+import static org.testng.Assert.assertTrue;
 
 
 /// Test for the service status.
@@ -120,6 +128,146 @@ public class ServiceStatusTest {
             List.of(ALWAYS_GOOD, ALWAYS_STARTING, ALWAYS_BAD));
 
     assertEquals(goodStartingAndBad.getServiceStatus(), ServiceStatus.Status.STARTING);
+  }
+
+  /// The consuming segments counter can block on the stream, so it must run on the check executor: asking for the
+  /// status only schedules one check at a time and returns the status known so far.
+  @Test
+  public void testRealtimeConsumptionCatchupChecksOffTheCallingThread() {
+    Queue<Runnable> scheduledChecks = new ArrayDeque<>();
+    AtomicInteger numChecks = new AtomicInteger();
+    AtomicInteger numSegmentsNotCaughtUp = new AtomicInteger(2);
+    ServiceStatus.RealtimeConsumptionCatchupServiceStatusCallback callback =
+        new ServiceStatus.RealtimeConsumptionCatchupServiceStatusCallback(null, "cluster", INSTANCE_NAME, 600_000L,
+            () -> {
+              numChecks.incrementAndGet();
+              return numSegmentsNotCaughtUp.get();
+            }, scheduledChecks::add);
+    assertEquals(callback.getStatusDescription(), ServiceStatus.STATUS_DESCRIPTION_INIT);
+
+    // The check is scheduled, not run by the caller, and no second check is scheduled while one is pending
+    for (int i = 0; i < 3; i++) {
+      assertEquals(callback.getServiceStatus(), ServiceStatus.Status.STARTING);
+    }
+    assertEquals(scheduledChecks.size(), 1);
+    assertEquals(numChecks.get(), 0);
+    assertTrue(callback.getStatusDescription().contains("numConsumingSegmentsNotCaughtUp=-1"),
+        callback.getStatusDescription());
+
+    // The result of the finished check is reported, and the next call schedules a new check
+    scheduledChecks.remove().run();
+    assertEquals(numChecks.get(), 1);
+    assertEquals(callback.getServiceStatus(), ServiceStatus.Status.STARTING);
+    assertTrue(callback.getStatusDescription().contains("numConsumingSegmentsNotCaughtUp=2"),
+        callback.getStatusDescription());
+    assertEquals(scheduledChecks.size(), 1);
+
+    // Once all consuming segments have caught up the status is GOOD, and no more checks are scheduled
+    numSegmentsNotCaughtUp.set(0);
+    scheduledChecks.remove().run();
+    assertEquals(numChecks.get(), 2);
+    numSegmentsNotCaughtUp.set(1);
+    for (int i = 0; i < 3; i++) {
+      assertEquals(callback.getServiceStatus(), ServiceStatus.Status.GOOD);
+    }
+    assertTrue(callback.getStatusDescription().contains("all consuming segments have reached the latest offset"),
+        callback.getStatusDescription());
+    assertTrue(scheduledChecks.isEmpty());
+    assertEquals(numChecks.get(), 2);
+  }
+
+  @Test
+  public void testRealtimeConsumptionCatchupDoesNotCheckAfterWaitTime() {
+    Queue<Runnable> scheduledChecks = new ArrayDeque<>();
+    AtomicInteger numChecks = new AtomicInteger();
+    ServiceStatus.RealtimeConsumptionCatchupServiceStatusCallback callback =
+        new ServiceStatus.RealtimeConsumptionCatchupServiceStatusCallback(null, "cluster", INSTANCE_NAME, 0L, () -> {
+          numChecks.incrementAndGet();
+          return 1;
+        }, scheduledChecks::add);
+
+    assertEquals(callback.getServiceStatus(), ServiceStatus.Status.GOOD);
+    assertEquals(callback.getServiceStatus(), ServiceStatus.Status.GOOD);
+    assertTrue(callback.getStatusDescription().startsWith("Consuming segments status GOOD since"),
+        callback.getStatusDescription());
+    assertTrue(scheduledChecks.isEmpty());
+    assertEquals(numChecks.get(), 0);
+  }
+
+  @Test
+  public void testRealtimeConsumptionCatchupWithoutConsumingSegmentsCounter() {
+    Queue<Runnable> scheduledChecks = new ArrayDeque<>();
+    ServiceStatus.RealtimeConsumptionCatchupServiceStatusCallback waiting =
+        new ServiceStatus.RealtimeConsumptionCatchupServiceStatusCallback(null, "cluster", INSTANCE_NAME, 600_000L,
+            null, scheduledChecks::add);
+    assertEquals(waiting.getServiceStatus(), ServiceStatus.Status.STARTING);
+    assertTrue(waiting.getStatusDescription().contains("numConsumingSegmentsNotCaughtUp=-1"),
+        waiting.getStatusDescription());
+
+    ServiceStatus.RealtimeConsumptionCatchupServiceStatusCallback waitTimeOver =
+        new ServiceStatus.RealtimeConsumptionCatchupServiceStatusCallback(null, "cluster", INSTANCE_NAME, 0L, null,
+            scheduledChecks::add);
+    assertEquals(waitTimeOver.getServiceStatus(), ServiceStatus.Status.GOOD);
+    assertTrue(scheduledChecks.isEmpty());
+  }
+
+  @Test
+  public void testRealtimeConsumptionCatchupChecksAgainAfterFailure() {
+    Queue<Runnable> scheduledChecks = new ArrayDeque<>();
+    AtomicInteger numChecks = new AtomicInteger();
+    ServiceStatus.RealtimeConsumptionCatchupServiceStatusCallback callback =
+        new ServiceStatus.RealtimeConsumptionCatchupServiceStatusCallback(null, "cluster", INSTANCE_NAME, 600_000L,
+            () -> {
+              if (numChecks.incrementAndGet() == 1) {
+                throw new IllegalStateException("Failed to check the consuming segments");
+              }
+              return 0;
+            }, check -> {
+              if (numChecks.get() == 1) {
+                throw new RejectedExecutionException("Failed to schedule the check");
+              }
+              scheduledChecks.add(check);
+            });
+
+    // A failed check keeps the status STARTING
+    assertEquals(callback.getServiceStatus(), ServiceStatus.Status.STARTING);
+    scheduledChecks.remove().run();
+    assertEquals(numChecks.get(), 1);
+    // A check that cannot be scheduled is reported to the caller, and does not prevent later checks
+    assertThrows(RejectedExecutionException.class, callback::getServiceStatus);
+    numChecks.incrementAndGet();
+    assertEquals(callback.getServiceStatus(), ServiceStatus.Status.STARTING);
+    scheduledChecks.remove().run();
+    assertEquals(callback.getServiceStatus(), ServiceStatus.Status.GOOD);
+  }
+
+  /// Regression test for a readiness check that blocked the calling thread (and every other caller behind it) while
+  /// the consuming segments counter was waiting for the stream.
+  @Test
+  public void testRealtimeConsumptionCatchupDoesNotBlockOnSlowCheck()
+      throws InterruptedException {
+    CountDownLatch checkStarted = new CountDownLatch(1);
+    CountDownLatch streamReachable = new CountDownLatch(1);
+    ServiceStatus.RealtimeConsumptionCatchupServiceStatusCallback callback =
+        new ServiceStatus.RealtimeConsumptionCatchupServiceStatusCallback(null, "cluster", INSTANCE_NAME, 600_000L,
+            () -> {
+              checkStarted.countDown();
+              try {
+                streamReachable.await();
+              } catch (InterruptedException e) {
+                throw new IllegalStateException(e);
+              }
+              return 0;
+            });
+
+    // The status is returned while the check is still blocked
+    assertEquals(callback.getServiceStatus(), ServiceStatus.Status.STARTING);
+    checkStarted.await();
+    assertEquals(callback.getServiceStatus(), ServiceStatus.Status.STARTING);
+
+    streamReachable.countDown();
+    TestUtils.waitForCondition(aVoid -> callback.getServiceStatus() == ServiceStatus.Status.GOOD, 10_000L,
+        "Failed to get GOOD status after the check finished");
   }
 
   @Test
