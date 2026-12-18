@@ -29,6 +29,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.LongSupplier;
 import org.apache.pinot.common.metrics.AbstractMetrics;
 import org.apache.pinot.common.metrics.BrokerGauge;
 import org.apache.pinot.common.metrics.BrokerMeter;
@@ -70,6 +71,8 @@ public class QueryResourceAggregator implements ResourceAggregator {
   private final boolean _memorySamplingEnabled;
   private final AtomicReference<QueryMonitorConfig> _queryMonitorConfig;
 
+  private final LongSupplier _heapUsed;
+  private final PostKillReclaimer _reclaimer;
   private volatile long _usedBytes;
   private int _sleepTime;
   // Key is query id.
@@ -100,6 +103,16 @@ public class QueryResourceAggregator implements ResourceAggregator {
 
   public QueryResourceAggregator(String instanceId, InstanceType instanceType, boolean cpuSamplingEnabled,
       boolean memorySamplingEnabled, AtomicReference<QueryMonitorConfig> queryMonitorConfig) {
+    this(instanceId, instanceType, cpuSamplingEnabled, memorySamplingEnabled, queryMonitorConfig,
+        ResourceUsageUtils::getUsedHeapSize, new PostKillReclaimer());
+  }
+
+  @VisibleForTesting
+  QueryResourceAggregator(String instanceId, InstanceType instanceType, boolean cpuSamplingEnabled,
+      boolean memorySamplingEnabled, AtomicReference<QueryMonitorConfig> queryMonitorConfig, LongSupplier heapUsed,
+      PostKillReclaimer reclaimer) {
+    _heapUsed = heapUsed;
+    _reclaimer = reclaimer;
     _instanceId = instanceId;
     _instanceType = instanceType;
     _cpuSamplingEnabled = cpuSamplingEnabled;
@@ -151,6 +164,7 @@ public class QueryResourceAggregator implements ResourceAggregator {
     _queryResourceUsages = null;
     _previousTriggeringLevel = _triggeringLevel;
     collectTriggerMetrics();
+    _reclaimer.onSample(config, _usedBytes, threadTrackers);
     evalTriggers();
     // Prioritize the panic check
     if (_triggeringLevel == TriggeringLevel.HeapMemoryPanic) {
@@ -170,7 +184,9 @@ public class QueryResourceAggregator implements ResourceAggregator {
         // Pause-on-panic disabled, or already been through a pause cycle — kill immediately
         killAllQueries(threadTrackers);
       }
-      return;
+      if (_triggeringLevel == TriggeringLevel.HeapMemoryPanic) {
+        return;
+      }
     }
     // If heap recovered below critical while an OOM pause is active, clear it
     if (_pauseActive && _triggeringLevel.ordinal() < TriggeringLevel.HeapMemoryCritical.ordinal()) {
@@ -244,7 +260,7 @@ public class QueryResourceAggregator implements ResourceAggregator {
   }
 
   private void collectTriggerMetrics() {
-    _usedBytes = ResourceUsageUtils.getUsedHeapSize();
+    _usedBytes = _heapUsed.getAsLong();
     LOGGER.debug("Heap used bytes {}", _usedBytes);
   }
 
@@ -377,8 +393,20 @@ public class QueryResourceAggregator implements ResourceAggregator {
       QueryThreadContext threadContext = threadTracker.getThreadContext();
       if (threadContext != null) {
         QueryExecutionContext executionContext = threadContext.getExecutionContext();
+        if (config.getPostKillReclaimIntervalMs() > 0 && recovered(config.getPanicLevel())) {
+          // GC can finish while the watcher is visiting victims. Continue at the newly observed protection level.
+          break;
+        }
+        String cid = executionContext.getCid();
         if (executionContext.terminate(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED, errorMessage)) {
-          killedQueries.add(executionContext.getCid());
+          killedQueries.add(cid);
+        }
+        if (config.getPostKillReclaimIntervalMs() > 0 && killedQueries.contains(cid)) {
+          // A completed-task total or any one live thread's sample is a lower bound. Avoid building an
+          // allocation map while the process is already in panic.
+          LongLongMutablePair finished = _untrackedCpuMemUsage.get(cid);
+          long bytes = Math.max(threadTracker.getAllocatedBytes(), finished == null ? 0L : finished.rightLong());
+          _reclaimer.onKill(config, cid, bytes);
         }
       }
     }
@@ -386,6 +414,16 @@ public class QueryResourceAggregator implements ResourceAggregator {
     if (config.isQueryKilledMetricEnabled()) {
       _metrics.addMeteredGlobalValue(_queryKilledMeter, killedQueries.size());
     }
+  }
+
+  private boolean recovered(long threshold) {
+    long current = _heapUsed.getAsLong();
+    if (current > threshold) {
+      return false;
+    }
+    _usedBytes = current;
+    evalTriggers();
+    return true;
   }
 
   /// Kill the query with the highest cost (memory footprint/cpu time/...)
@@ -408,7 +446,12 @@ public class QueryResourceAggregator implements ResourceAggregator {
           if (config.isOomKillQueryEnabled()) {
             String errorMessage = "OOM killed on " + _instanceType + ": " + _instanceId
                 + " as the most expensive query with allocated bytes: " + allocatedBytes;
-            executionContext.terminate(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED, errorMessage);
+            if (config.getPostKillReclaimIntervalMs() > 0 && recovered(config.getCriticalLevel())) {
+              return;
+            }
+            if (executionContext.terminate(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED, errorMessage)) {
+              _reclaimer.onKill(config, queryId, allocatedBytes);
+            }
             if (config.isQueryKilledMetricEnabled()) {
               _metrics.addMeteredGlobalValue(_queryKilledMeter, 1);
             }
