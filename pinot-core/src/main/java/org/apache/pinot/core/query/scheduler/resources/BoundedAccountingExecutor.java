@@ -21,7 +21,9 @@ package org.apache.pinot.core.query.scheduler.resources;
 import com.google.common.base.Preconditions;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import org.apache.pinot.core.query.scheduler.SchedulerGroupAccountant;
+import org.apache.pinot.spi.query.QueryThreadContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -36,6 +38,8 @@ import org.slf4j.LoggerFactory;
 /// any changes to client code which continue to use ExecutorService interface.
 public class BoundedAccountingExecutor extends QueryExecutorService {
   private static final Logger LOGGER = LoggerFactory.getLogger(BoundedAccountingExecutor.class);
+
+  private static final long TERMINATION_CHECK_INTERVAL_MS = 100L;
 
   private final Executor _delegateExecutor;
   private final int _bounds;
@@ -69,7 +73,22 @@ public class BoundedAccountingExecutor extends QueryExecutorService {
 
   private void acquirePermits(int permits) {
     try {
-      _semaphore.acquire(permits);
+      if (_semaphore.tryAcquire(permits, 0L, TimeUnit.MILLISECONDS)) {
+        return;
+      }
+      QueryThreadContext context = QueryThreadContext.getIfAvailable();
+      if (context == null) {
+        _semaphore.acquire(permits);
+        return;
+      }
+      // A queued accounting wrapper holds its permit even if its inner future is cancelled. The submitting
+      // thread is not interrupted by query cancellation, so check termination while waiting for another phase.
+      long deadlineMs = context.getExecutionContext().getActiveDeadlineMs();
+      long waitMs;
+      do {
+        QueryThreadContext.checkTermination(() -> "waiting for a query worker permit");
+        waitMs = Math.min(TERMINATION_CHECK_INTERVAL_MS, deadlineMs - System.currentTimeMillis());
+      } while (!_semaphore.tryAcquire(permits, waitMs, TimeUnit.MILLISECONDS));
     } catch (InterruptedException e) {
       LOGGER.error("Thread interrupted while waiting for semaphore", e);
       throw new RuntimeException(e);

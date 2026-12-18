@@ -19,6 +19,7 @@
 package org.apache.pinot.core.operator.query;
 
 import com.google.common.base.CaseFormat;
+import com.google.common.base.Preconditions;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -51,6 +52,8 @@ import org.apache.pinot.core.query.selection.SelectionOperatorUtils;
 import org.apache.pinot.core.query.utils.OrderByComparatorFactory;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.datasource.DataSource;
+import org.apache.pinot.segment.spi.datasource.DataSourceMetadata;
+import org.apache.pinot.segment.spi.datasource.OpenStructDataSource;
 import org.apache.pinot.spi.query.QueryScanCostContext;
 import org.roaringbitmap.RoaringBitmap;
 
@@ -83,6 +86,7 @@ public class SelectionOrderByOperator extends BaseOperator<SelectionResultsBlock
   private final Comparator<Object[]> _comparator;
   private final PriorityQueue<Object[]> _rows;
 
+  private boolean _deferTextScoreProjection;
   private int _numDocsScanned = 0;
   private long _numEntriesScannedPostFilter = 0;
 
@@ -257,13 +261,58 @@ public class SelectionOrderByOperator extends BaseOperator<SelectionResultsBlock
     }
     _numEntriesScannedPostFilter = (long) _numDocsScanned * numColumnsProjected;
 
-    // Copy the rows (shallow copy so that any modification will also be reflected to the priority queue) into a list,
-    // and store the document ids into a bitmap
-    int numRows = _rows.size();
-    List<Object[]> rowList = new ArrayList<>(numRows);
+    if (_deferTextScoreProjection) {
+      DataSchema schema = deferredSchema();
+      List<Object[]> rows = getSortedRows();
+      for (Object[] row : rows) {
+        row[1] = new TextScoreProjection.Candidate(this, (int) row[1]);
+      }
+      return new SelectionResultsBlock(schema, rows, _comparator, _queryContext);
+    }
+    DataSchema schema = projectRows(new ArrayList<>(_rows));
+    return new SelectionResultsBlock(schema, getSortedRows(), _comparator, _queryContext);
+  }
+
+  boolean canDeferTextScoreProjection() {
+    return _orderByExpressions.size() == 1 && _expressions.size() > 1
+        && _expressions.subList(1, _expressions.size()).stream()
+            .allMatch(expression -> expression.getType() == ExpressionContext.Type.IDENTIFIER);
+  }
+
+  void deferTextScoreProjection() {
+    _deferTextScoreProjection = true;
+  }
+
+  /// All payload expressions are identifiers. Keep schema checks on losing segments without constructing a
+  /// projection, opening dictionary readers, allocating MV buffers or triggering a custom projection's prefetch.
+  private DataSchema deferredSchema() {
+    int size = _expressions.size();
+    String[] names = new String[size];
+    DataSchema.ColumnDataType[] types = new DataSchema.ColumnDataType[size];
+    names[0] = _expressions.get(0).toString();
+    ColumnContext score = _orderByColumnContexts[0];
+    types[0] = DataSchema.ColumnDataType.fromDataType(score.getDataType(), score.isSingleValue());
+    for (int i = 1; i < size; i++) {
+      ExpressionContext expression = _expressions.get(i);
+      String column = expression.getIdentifier();
+      DataSource source = _indexSegment.getDataSource(column, _queryContext.getSchema());
+      // Match DataFetcher's validation, including virtual OPEN_STRUCT parents that have no forward reader.
+      Preconditions.checkState(source instanceof OpenStructDataSource || source.getForwardIndex() != null,
+          "Forward index disabled for column: %s, cannot create DataFetcher!", column);
+      DataSourceMetadata metadata = source.getDataSourceMetadata();
+      names[i] = expression.toString();
+      types[i] = DataSchema.ColumnDataType.fromDataType(metadata.getDataType(), metadata.isSingleValue());
+    }
+    return new DataSchema(names, types);
+  }
+
+  /// Sort a shallow copy by document ID. Writes to the shared row arrays preserve their original rank order.
+  DataSchema projectRows(List<Object[]> rowList) {
+    int numExpressions = _expressions.size();
+    int numOrderByExpressions = _orderByExpressions.size();
+    int numRows = rowList.size();
     RoaringBitmap docIds = new RoaringBitmap();
-    for (Object[] row : _rows) {
-      rowList.add(row);
+    for (Object[] row : rowList) {
       int docId = (int) row[numOrderByExpressions];
       docIds.add(docId);
     }
@@ -291,7 +340,8 @@ public class SelectionOrderByOperator extends BaseOperator<SelectionResultsBlock
 
       // Fill the non-order-by expression values
       int numNonOrderByExpressions = nonOrderByExpressions.size();
-      blockValSets = new BlockValSet[numNonOrderByExpressions];
+      BlockValSet[] blockValSets = new BlockValSet[numNonOrderByExpressions];
+      ValueBlock valueBlock;
       int rowBaseId = 0;
       while ((valueBlock = transformOperator.nextBlock()) != null) {
         for (int i = 0; i < numNonOrderByExpressions; i++) {
@@ -318,9 +368,16 @@ public class SelectionOrderByOperator extends BaseOperator<SelectionResultsBlock
             }
           }
         }
-        _numEntriesScannedPostFilter += (long) numDocsFetched * numColumns;
+        // Charge the same physical payload reads to execution statistics and the live scan limit in both modes.
+        long entries = (long) numDocsFetched * numColumns;
+        _numEntriesScannedPostFilter += entries;
+        QueryScanCostContext scanCost = getScanCostContext();
+        if (scanCost != null) {
+          scanCost.addEntriesScannedPostFilter(entries);
+        }
         rowBaseId += numDocsFetched;
       }
+      Preconditions.checkState(rowBaseId == numRows, "Expected %s projected rows, got %s", numRows, rowBaseId);
 
       // Create the data schema
       String[] columnNames = new String[numExpressions];
@@ -337,9 +394,7 @@ public class SelectionOrderByOperator extends BaseOperator<SelectionResultsBlock
         columnDataTypes[numOrderByExpressions + i] =
             DataSchema.ColumnDataType.fromDataType(columnContext.getDataType(), columnContext.isSingleValue());
       }
-      DataSchema dataSchema = new DataSchema(columnNames, columnDataTypes);
-
-      return new SelectionResultsBlock(dataSchema, getSortedRows(), _comparator, _queryContext);
+      return new DataSchema(columnNames, columnDataTypes);
     }
   }
 

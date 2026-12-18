@@ -147,7 +147,10 @@ public class OperatorScanCostTrackingTest {
 
       long docsScanned = scanCost.getNumDocsScanned();
       assertTrue(docsScanned > 0, "Should have scanned some docs");
-      assertEquals(scanCost.getNumEntriesScannedPostFilter(), docsScanned * numColumnsProjected);
+      // The second pass reads stringCol for the ten winners.
+      assertEquals(scanCost.getNumEntriesScannedPostFilter(), docsScanned * numColumnsProjected + 10);
+      assertEquals(scanCost.getNumEntriesScannedPostFilter(),
+          operator.getExecutionStatistics().getNumEntriesScannedPostFilter());
     }
   }
 

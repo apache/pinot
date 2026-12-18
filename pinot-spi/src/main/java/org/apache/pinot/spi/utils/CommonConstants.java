@@ -1065,6 +1065,11 @@ public class CommonConstants {
         /// there is no such stage and the client would observe duplicate rows across flush windows.
         public static final String STREAMING_DISTINCT_FLUSH_THRESHOLD = "streamingDistinctFlushThreshold";
 
+        /// Opt in to projecting plain output columns after the non-streaming server merges its top TEXT_SCORE
+        /// results. Defaults to false. The extra projection phase is useful when many segments have matches and
+        /// retrieving the projected values is expensive.
+        public static final String USE_LATE_TEXT_SCORE_PROJECTION = "useLateTextScoreProjection";
+
         /// Selects the streaming k-way-merge selection ORDER BY combine over sorted segments. One of
         /// [Server.SortedSelectionMergeMode] (case-insensitive); defaults to
         /// [Server#DEFAULT_SORTED_SELECTION_MERGE_MODE]. [Server.SortedSelectionMergeMode#ON] and

@@ -19,11 +19,22 @@
 package org.apache.pinot.core.query.scheduler.resources;
 
 import java.util.concurrent.BrokenBarrierException;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.pinot.core.query.scheduler.SchedulerGroupAccountant;
+import org.apache.pinot.spi.accounting.ThreadAccountantUtils;
+import org.apache.pinot.spi.exception.QueryErrorCode;
+import org.apache.pinot.spi.exception.TerminationException;
+import org.apache.pinot.spi.query.QueryExecutionContext;
+import org.apache.pinot.spi.query.QueryThreadContext;
 import org.apache.pinot.util.TestUtils;
 import org.testng.annotations.Test;
 
@@ -32,6 +43,8 @@ import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 
 public class BoundedAccountingExecutorTest {
@@ -40,6 +53,37 @@ public class BoundedAccountingExecutorTest {
   private class Syncer {
     CyclicBarrier _validationBarrier;
     CyclicBarrier _startupBarrier;
+  }
+
+  @Test(timeOut = 10_000)
+  public void testCancellationReleasesSubmitterWithQueuedWorker()
+      throws Exception {
+    AtomicReference<Runnable> queued = new AtomicReference<>();
+    BoundedAccountingExecutor executor =
+        new BoundedAccountingExecutor(queued::set, 1, mock(SchedulerGroupAccountant.class));
+    // Cancelling the queued future does not run its accounting wrapper. It still owns the only permit.
+    executor.submit(() -> {
+    }).cancel(true);
+    QueryExecutionContext execution = QueryExecutionContext.forSseTest();
+    CountDownLatch submitting = new CountDownLatch(1);
+    try (ExecutorService submitter = Executors.newSingleThreadExecutor()) {
+      Future<?> blocked = submitter.submit(() -> {
+        try (QueryThreadContext ignored =
+            QueryThreadContext.open(execution, ThreadAccountantUtils.getNoOpAccountant())) {
+          submitting.countDown();
+          executor.execute(() -> {
+          });
+        }
+      });
+      try {
+        assertTrue(submitting.await(3, TimeUnit.SECONDS));
+        execution.terminate(QueryErrorCode.QUERY_CANCELLATION, "cancel blocked query");
+        ExecutionException error = expectThrows(ExecutionException.class, () -> blocked.get(3, TimeUnit.SECONDS));
+        assertTrue(error.getCause() instanceof TerminationException);
+      } finally {
+        queued.get().run();
+      }
+    }
   }
 
   // Created bounded executor with limit 3 and add 5 jobs. Only 3 can be running at a time
