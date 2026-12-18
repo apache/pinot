@@ -123,6 +123,7 @@ public interface IndexCreationContext extends ColumnShape {
     private int _lengthOfShortestElement;
     private int _lengthOfLongestElement;
     private boolean _isAscii;
+    private int _cardinality;
     private int _totalNumberOfEntries;
     private int _maxNumberOfMultiValues;
     private int _maxRowLengthInBytes;
@@ -178,6 +179,7 @@ public interface IndexCreationContext extends ColumnShape {
       _lengthOfShortestElement = columnShape.getLengthOfShortestElement();
       _lengthOfLongestElement = columnShape.getLengthOfLongestElement();
       _isAscii = columnShape.isAscii();
+      _cardinality = columnShape.getCardinality();
       _totalNumberOfEntries = columnShape.getTotalNumberOfEntries();
       _maxNumberOfMultiValues = columnShape.getMaxNumberOfMultiValues();
       _maxRowLengthInBytes = columnShape.getMaxRowLengthInBytes();
@@ -209,6 +211,11 @@ public interface IndexCreationContext extends ColumnShape {
 
     public Builder withAscii(boolean isAscii) {
       _isAscii = isAscii;
+      return this;
+    }
+
+    public Builder withCardinality(int cardinality) {
+      _cardinality = cardinality;
       return this;
     }
 
@@ -315,6 +322,7 @@ public interface IndexCreationContext extends ColumnShape {
     private final int _lengthOfShortestElement;
     private final int _lengthOfLongestElement;
     private final boolean _isAscii;
+    private final int _cardinality;
     private final int _totalNumberOfEntries;
     private final int _maxNumberOfMultiValues;
     private final int _maxRowLengthInBytes;
@@ -348,6 +356,7 @@ public interface IndexCreationContext extends ColumnShape {
       _lengthOfShortestElement = builder._lengthOfShortestElement;
       _lengthOfLongestElement = builder._lengthOfLongestElement;
       _isAscii = builder._isAscii;
+      _cardinality = builder._cardinality;
       _totalNumberOfEntries = builder._totalNumberOfEntries;
       _maxNumberOfMultiValues = builder._maxNumberOfMultiValues;
       _maxRowLengthInBytes = builder._maxRowLengthInBytes;
@@ -403,7 +412,7 @@ public interface IndexCreationContext extends ColumnShape {
 
     @Override
     public int getCardinality() {
-      return _columnShape.getCardinality();
+      return _cardinality;
     }
 
     @Override
