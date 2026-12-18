@@ -291,6 +291,60 @@ public class LuceneMutableTextIndexTest {
     }
   }
 
+  /// Every hit maps to its own Pinot doc id, across enough documents to span many stored-field blocks.
+  @Test
+  public void testHitsMapToPinotDocIdsAcrossManyDocuments()
+      throws IOException {
+    TextIndexConfig config = new TextIndexConfigBuilder().withUseANDForMultiTermQueries(false).build();
+    RealtimeLuceneTextIndex index = new RealtimeLuceneTextIndex(TEXT_COLUMN_NAME, INDEX_DIR,
+        "table__0__" + SEGMENT_NAME_SUFFIX_COUNTER.getAndIncrement() + "__20240601T1818Z", config);
+    try {
+      MutableRoaringBitmap expected = new MutableRoaringBitmap();
+      for (int docId = 0; docId < 5000; docId++) {
+        boolean hit = docId % 7 == 3;
+        index.add(hit ? "common needle " + docId : "common hay " + docId);
+        if (hit) {
+          expected.add(docId);
+        }
+      }
+      index.getSearcherManager().maybeRefreshBlocking();
+      assertEquals(index.getDocIds("needle"), expected);
+    } finally {
+      index.close();
+    }
+  }
+
+  /// The multi-column realtime index maps hits to Pinot doc ids for each column.
+  @Test
+  public void testMultiColumnHitsMapToPinotDocIdsAcrossManyDocuments()
+      throws IOException {
+    List<String> columns = List.of("title", "body");
+    MultiColumnRealtimeLuceneTextIndex index = new MultiColumnRealtimeLuceneTextIndex(columns,
+        new BooleanArrayList(new boolean[]{true, true}), INDEX_DIR,
+        "table__0__" + SEGMENT_NAME_SUFFIX_COUNTER.getAndIncrement() + "__20240601T1818Z",
+        new MultiColumnTextIndexConfig(columns));
+    try {
+      MutableRoaringBitmap expectedTitle = new MutableRoaringBitmap();
+      MutableRoaringBitmap expectedBody = new MutableRoaringBitmap();
+      for (int docId = 0; docId < 5000; docId++) {
+        boolean titleHit = docId % 5 == 1;
+        boolean bodyHit = docId % 11 == 4;
+        index.add(List.of(titleHit ? "needle " + docId : "hay " + docId, bodyHit ? "needle " + docId : "hay " + docId));
+        if (titleHit) {
+          expectedTitle.add(docId);
+        }
+        if (bodyHit) {
+          expectedBody.add(docId);
+        }
+      }
+      index.getSearcherManager().maybeRefreshBlocking();
+      assertEquals(index.getDocIds("title", "needle"), expectedTitle);
+      assertEquals(index.getDocIds("body", "needle"), expectedBody);
+    } finally {
+      index.close();
+    }
+  }
+
   @Test
   public void testGetDocScores()
       throws IOException {
