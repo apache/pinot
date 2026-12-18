@@ -73,12 +73,15 @@ public class PinotJoinExchangeNodeInsertRule extends RelOptRule {
     Map<String, String> joinHintOptions = PinotHintOptions.JoinHintOptions.getJoinHintOptions(join);
     PinotHintOptions.DistributionType leftDistributionType;
     PinotHintOptions.DistributionType rightDistributionType;
+    boolean skipValidation;
     if (joinHintOptions != null) {
       leftDistributionType = PinotHintOptions.JoinHintOptions.getLeftDistributionType(joinHintOptions);
       rightDistributionType = PinotHintOptions.JoinHintOptions.getRightDistributionType(joinHintOptions);
+      skipValidation = PinotHintOptions.JoinHintOptions.isSkipDistributionTypeValidation(joinHintOptions);
     } else {
       leftDistributionType = null;
       rightDistributionType = null;
+      skipValidation = false;
     }
     RelNode newLeft;
     RelNode newRight;
@@ -108,8 +111,10 @@ public class PinotJoinExchangeNodeInsertRule extends RelOptRule {
       if (rightDistributionType == null) {
         rightDistributionType = inferRightDistributionType(joinInfo, join.getJoinType());
       }
-      validateDistributionTypes(leftDistributionType, rightDistributionType, isReplicatedTableScan(left),
-          isReplicatedTableScan(right), joinInfo, join.getJoinType());
+      if (!skipValidation) {
+        validateDistributionTypes(leftDistributionType, rightDistributionType, isReplicatedTableScan(left),
+            isReplicatedTableScan(right), joinInfo, join.getJoinType());
+      }
       boolean fuseProbe = join.getJoinType() == JoinRelType.INNER && prePartitioned == null
           && !joinInfo.leftKeys.isEmpty() && joinInfo.isEqui()
           && leftDistributionType == PinotHintOptions.DistributionType.RANDOM
@@ -296,17 +301,29 @@ public class PinotJoinExchangeNodeInsertRule extends RelOptRule {
   }
 
   /// Whether `input` is a scan of a table hinted `is_replicated='true'`, reached only through projects, filters and
-  /// calcs.
+  /// calcs, and through the left input of the dynamic broadcast joins that filter it by the same values on every
+  /// worker.
   /// Anything else in between (an exchange, an aggregate, another join) is not assumed to keep the whole table.
   private static boolean isReplicatedTableScan(RelNode input) {
     RelNode node = PinotRuleUtils.unboxRel(input);
     // A Sort is not unwrapped: with a LIMIT or OFFSET it no longer keeps the whole table
-    while (node instanceof Project || node instanceof Filter || node instanceof Calc) {
+    while (node instanceof Project
+        || node instanceof Filter
+        || node instanceof Calc
+        || filtersByBroadcastValues(node)) {
       node = PinotRuleUtils.unboxRel(node.getInput(0));
     }
     return node instanceof TableScan && Boolean.parseBoolean(
         PinotHintStrategyTable.getHintOption(((TableScan) node).getHints(), PinotHintOptions.TABLE_HINT_OPTIONS,
             PinotHintOptions.TableHintOptions.IS_REPLICATED));
+  }
+
+  /// Whether `node` is a dynamic broadcast join whose right rows are broadcast, so that every worker filters its left
+  /// rows by the same values. Sent any other way, each worker gets values of its own and keeps other left rows.
+  private static boolean filtersByBroadcastValues(RelNode node) {
+    return PinotJoinToDynamicBroadcastRule.isDynamicBroadcastJoin(node)
+        && PinotRuleUtils.unboxRel(((Join) node).getRight()) instanceof PinotLogicalExchange exchange
+        && exchange.getDistribution().getType() == Type.BROADCAST_DISTRIBUTED;
   }
 
   /// For non-equi RIGHT JOINs (no equi keys), the default RANDOM(left)+BROADCAST(right) is incorrect because each

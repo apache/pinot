@@ -154,6 +154,11 @@
         "ignoreV2Optimizer": true
       },
       {
+        "description": "skip_distribution_type_validation runs the join with both sides broadcast: every worker emits each joined row, and the GROUP BY collapses the repeats",
+        "sql": "SELECT /*+ joinOptions(left_distribution_type = 'broadcast', right_distribution_type = 'broadcast', skip_distribution_type_validation = 'true') */ {tbl1}.num, {tbl2}.val FROM {tbl1} JOIN {tbl2} ON {tbl1}.num = {tbl2}.num GROUP BY {tbl1}.num, {tbl2}.val",
+        "ignoreV2Optimizer": true
+      },
+      {
         "description": "Join without equi keys and no broadcast side cannot bring matching rows together",
         "sql": "SELECT /*+ joinOptions(left_distribution_type = 'local', right_distribution_type = 'local') */ {tbl1}.num, {tbl1}.name, {tbl2}.num, {tbl2}.val FROM {tbl1} JOIN {tbl2} ON {tbl1}.num > {tbl2}.num",
         "expectedException": ".*requires one side to be broadcast.*",
@@ -181,6 +186,16 @@
         "description": "SEMI join broadcasting the left side emits a left row once per worker holding a match",
         "sql": "SELECT /*+ joinOptions(join_strategy = 'hash', left_distribution_type = 'broadcast', right_distribution_type = 'local') */ {tbl1}.num, {tbl1}.name FROM {tbl1} WHERE {tbl1}.num IN (SELECT {tbl2}.num FROM {tbl2})",
         "expectedException": ".*SEMI join requires every right row on each worker.*",
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Dynamic broadcast SEMI join sending the right side locally: tbl1 and tbl2 are partitioned by num the same way",
+        "sql": "SELECT /*+ joinOptions(join_strategy = 'dynamic_broadcast', right_distribution_type = 'local') */ {tbl1}.num, {tbl1}.name FROM {tbl1} WHERE {tbl1}.num IN (SELECT {tbl2}.num FROM {tbl2})",
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Dynamic broadcast SEMI join sending the right side locally from a scan with a partition hint to a scan without one: their workers do not pair, so the right side goes to every worker",
+        "sql": "SELECT /*+ joinOptions(join_strategy = 'dynamic_broadcast', right_distribution_type = 'local') */ {tbl1}.num, {tbl1}.name FROM {tbl1} WHERE {tbl1}.num IN (SELECT {tbl2}.num FROM {tbl2} /*+ tableOptions(partition_function='hashcode', partition_key='num', partition_size='4') */)",
         "ignoreV2Optimizer": true
       },
       {
@@ -808,6 +823,32 @@
       "description": "Local scan of a replicated left table and a broadcast right side repeats the join result once per worker",
       "sql": "SELECT /*+ joinOptions(left_distribution_type = 'local', right_distribution_type = 'broadcast') */ {tbl1}.num, {tbl1}.name, {tbl2}.num, {tbl2}.val FROM {tbl1} /*+ tableOptions(is_replicated='true') */ JOIN {tbl2} ON {tbl1}.num = {tbl2}.num",
       "expectedException": ".*Cannot give every worker the whole of both sides of the join.*",
+      "ignoreV2Optimizer": true
+    },
+    {
+      "description": "Local JOIN over a local dynamic broadcast SEMI join: each worker of the replicated table keeps the rows matched by the tbl1 rows of the same worker",
+      "sql": "SELECT /*+ joinOptions(left_distribution_type = 'local', right_distribution_type = 'local') */ {tbl1}.num, {tbl1}.name FROM {tbl1} JOIN (SELECT /*+ joinOptions(join_strategy = 'dynamic_broadcast', right_distribution_type = 'local') */ {tbl2}.num FROM {tbl2} /*+ tableOptions(is_replicated='true') */ WHERE {tbl2}.num IN (SELECT {tbl1}.num FROM {tbl1} WHERE {tbl1}.name <> 'z')) r ON {tbl1}.num = r.num",
+      "ignoreV2Optimizer": true
+    },
+    {
+      "description": "Local JOIN over a local dynamic broadcast SEMI join on distinct values: the aggregate hint keeps the distinct values on the worker that scans them",
+      "sql": "SELECT /*+ joinOptions(left_distribution_type = 'local', right_distribution_type = 'local') */ {tbl1}.num, {tbl1}.name FROM {tbl1} JOIN (SELECT /*+ joinOptions(join_strategy = 'dynamic_broadcast', right_distribution_type = 'local'), aggOptions(is_partitioned_by_group_by_keys='true') */ {tbl2}.num FROM {tbl2} /*+ tableOptions(is_replicated='true') */ WHERE {tbl2}.num IN (SELECT DISTINCT {tbl1}.num FROM {tbl1} WHERE {tbl1}.name <> 'z')) r ON {tbl1}.num = r.num",
+      "ignoreV2Optimizer": true
+    },
+    {
+      "description": "Local distribution types on a JOIN do not apply to the dynamic broadcast SEMI join below it: it broadcasts its right side, so every worker of the replicated table keeps the same rows",
+      "sql": "SELECT /*+ joinOptions(left_distribution_type = 'local', right_distribution_type = 'local') */ {tbl1}.num, {tbl1}.name FROM {tbl1} JOIN (SELECT {tbl2}.num FROM {tbl2} /*+ tableOptions(is_replicated='true') */ WHERE {tbl2}.num IN (SELECT {tbl1}.num FROM {tbl1} WHERE {tbl1}.name <> 'z')) r ON {tbl1}.num = r.num",
+      "ignoreV2Optimizer": true
+    },
+    {
+      "description": "RIGHT JOIN reading locally a replicated table filtered by a dynamic broadcast SEMI join that broadcasts its right side: every worker keeps the same rows of the table and would emit the unmatched ones",
+      "sql": "SELECT /*+ joinOptions(left_distribution_type = 'local', right_distribution_type = 'local') */ {tbl1}.num, r.num FROM {tbl1} RIGHT JOIN (SELECT {tbl2}.num FROM {tbl2} /*+ tableOptions(is_replicated='true') */ WHERE {tbl2}.num IN (SELECT {tbl1}.num FROM {tbl1} WHERE {tbl1}.name <> 'z')) r ON {tbl1}.num = r.num",
+      "expectedException": ".*RIGHT join requires every left row on each worker.*",
+      "ignoreV2Optimizer": true
+    },
+    {
+      "description": "Local distribution types on a JOIN do not apply to the dynamic broadcast SEMI join of a table that is not replicated: the tbl1 row with num 6 matches a value from another partition",
+      "sql": "SELECT /*+ joinOptions(left_distribution_type = 'local', right_distribution_type = 'local') */ r.num, r.name, {tbl2}.val FROM (SELECT {tbl1}.num, {tbl1}.name FROM {tbl1} WHERE {tbl1}.name IN (SELECT t.name FROM {tbl1} t WHERE t.num = 4)) r JOIN {tbl2} /*+ tableOptions(is_replicated='true') */ ON r.num = {tbl2}.num",
       "ignoreV2Optimizer": true
     },
     {

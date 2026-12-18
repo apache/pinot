@@ -23,10 +23,13 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.BiFunction;
 import org.apache.calcite.rel.RelDistribution;
+import org.apache.pinot.calcite.rel.logical.PinotRelExchangeType;
 import org.apache.pinot.query.planner.plannode.DefaultPostOrderTraversalVisitor;
 import org.apache.pinot.query.planner.plannode.MailboxSendNode;
 import org.apache.pinot.query.planner.plannode.PlanNode;
@@ -36,8 +39,22 @@ import org.apache.pinot.query.routing.QueryServerInstance;
 import org.apache.pinot.query.routing.SharedMailboxInfos;
 
 
+/// Assigns the mailboxes between the workers of each stage and the workers of the stages it sends to.
+///
+/// An instance handles one plan, and each send node of it once: with spools a send node serves several receiver
+/// stages, and is reached from each of them. Not thread-safe.
 public class MailboxAssignmentVisitor extends DefaultPostOrderTraversalVisitor<Void, DispatchablePlanContext> {
-  public static final MailboxAssignmentVisitor INSTANCE = new MailboxAssignmentVisitor();
+  private final Set<Integer> _visitedSenderStageIds = new HashSet<>();
+
+  /// Visits a send node only the first time it is reached. Assigning its mailboxes can change its distribution type,
+  /// so assigning them again would not give the same mailboxes.
+  @Override
+  public Void visitMailboxSend(MailboxSendNode node, DispatchablePlanContext context) {
+    if (!_visitedSenderStageIds.add(node.getStageId())) {
+      return null;
+    }
+    return super.visitMailboxSend(node, context);
+  }
 
   @Override
   public Void process(PlanNode node, DispatchablePlanContext context) {
@@ -64,6 +81,27 @@ public class MailboxAssignmentVisitor extends DefaultPostOrderTraversalVisitor<V
           //       number of workers, otherwise each sender fans out to the parallel receivers on its OWN server.
           if (numSenders == 0) {
             // A fully pruned sender stage has nothing to wire, and the parallelism below would divide by zero.
+            connectWorkers(receiverStageId, receiverServerMap, senderMailboxesMap, numSenders,
+                MailboxInfo::ofReceivers);
+            connectWorkers(senderStageId, senderServerMap, receiverMailboxesMap, numReceivers,
+                MailboxInfo::ofSenders);
+          } else if (sendNode.getExchangeType() == PinotRelExchangeType.PIPELINE_BREAKER
+              && sendNode.getKeys().isEmpty()
+              && (hasServerWorkerIds(senderMetadata) || hasServerWorkerIds(receiverMetadata))
+              && !senderServerMap.equals(receiverServerMap)) {
+            // The build side of a dynamic broadcast join, to or from a stage whose worker ids stand for its servers:
+            // they pair with those of the other stage only when both stages have the same workers, which broker
+            // pruning does not guarantee. Otherwise send the values to every receiver, which filters the same rows as
+            // long as each row of the receiver is on one worker. A replicated table is on every worker, and its plan
+            // counts on the values to leave each of its rows on one of them, which only a single worker does.
+            Preconditions.checkState(receiverMetadata.getReplicatedSegments() == null || numReceivers == 1,
+                "Cannot send the values of the dynamic broadcast join in stage: %s LOCAL from stage: %s: the stages "
+                    + "run on different servers and their workers do not stand for the same partitions, so they "
+                    + "cannot be paired, and broadcasting the values would repeat the rows of table: %s hinted "
+                    + "is_replicated='true' on each of its %s workers. Use right_distribution_type='broadcast' for "
+                    + "that join",
+                receiverStageId, senderStageId, receiverMetadata.getScannedTables(), numReceivers);
+            sendNode.setDistributionType(RelDistribution.Type.BROADCAST_DISTRIBUTED);
             connectWorkers(receiverStageId, receiverServerMap, senderMailboxesMap, numSenders,
                 MailboxInfo::ofReceivers);
             connectWorkers(senderStageId, senderServerMap, receiverMailboxesMap, numReceivers,
@@ -112,6 +150,14 @@ public class MailboxAssignmentVisitor extends DefaultPostOrderTraversalVisitor<V
     return null;
   }
 
+  /// Returns whether the worker ids of the stage stand for its servers rather than for partitions: it scans a table
+  /// without a `partition_key` hint, or takes its workers from such a stage. A stage that scans a replicated table
+  /// has the partition function of the stage whose workers it takes when its worker ids keep standing for the
+  /// partitions of that stage, and none otherwise.
+  private static boolean hasServerWorkerIds(DispatchablePlanMetadata metadata) {
+    return metadata.getPartitionFunction() == null;
+  }
+
   /// Wires the mailboxes for a direct exchange where sender worker `i` sends to receiver worker `i` (or, with
   /// `parallelism` > 1, fans out to a contiguous range of `parallelism` receiver workers). Shared by the SINGLETON
   /// (local exchange) and pre-partitioned exchange paths.
@@ -122,7 +168,7 @@ public class MailboxAssignmentVisitor extends DefaultPostOrderTraversalVisitor<V
   ///
   /// They are not guaranteed to be co-located, so this does not assert it. A colocated semi-join is the exception:
   /// `PinotJoinToDynamicBroadcastRule` emits a SINGLETON `PIPELINE_BREAKER` exchange on the build side purely from the
-  /// `is_colocated_by_join_keys` hint, and the build (sender) leaf and join (receiver) leaf are routed independently
+  /// join hints, and the build (sender) leaf and join (receiver) leaf are routed independently
   /// per table. During a rolling restart some segments are temporarily not queryable, so each side may reroute a
   /// partition to a different replica, leaving worker `i` on different servers. Rather than failing the query, we fall
   /// back to a cross-server send: the exchange stays correct because worker id still maps to the same partition on both
