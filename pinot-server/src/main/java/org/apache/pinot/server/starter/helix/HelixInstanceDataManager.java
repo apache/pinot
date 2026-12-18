@@ -42,6 +42,7 @@ import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.tuple.Pair;
+import org.apache.helix.AccessOption;
 import org.apache.helix.HelixManager;
 import org.apache.helix.store.zk.ZkHelixPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
@@ -396,27 +397,37 @@ public class HelixInstanceDataManager implements InstanceDataManager {
   @VisibleForTesting
   TableDataManager createTableDataManager(String tableNameWithType) {
     LOGGER.info("Creating table data manager for table: {}", tableNameWithType);
-    TableConfig tableConfig;
     Long tableDeleteTimeMs = _recentlyDeletedTables.getIfPresent(tableNameWithType);
+    Stat recreatedTableStat = null;
     if (tableDeleteTimeMs != null) {
       long currentTimeMs = System.currentTimeMillis();
       LOGGER.info("Table: {} was recently deleted (deleted {}ms ago), checking table config creation timestamp",
           tableNameWithType, currentTimeMs - tableDeleteTimeMs);
-      Pair<TableConfig, Stat> tableConfigAndStat =
-          ZKMetadataProvider.getTableConfigWithStat(_propertyStore, tableNameWithType);
-      Preconditions.checkState(tableConfigAndStat != null, "Failed to find table config for table: %s",
+      recreatedTableStat = _propertyStore.getStat(
+          ZKMetadataProvider.constructPropertyStorePathForResourceConfig(tableNameWithType), AccessOption.PERSISTENT);
+      Preconditions.checkState(recreatedTableStat != null, "Failed to find table config for table: %s",
           tableNameWithType);
-      tableConfig = tableConfigAndStat.getLeft();
-      long tableCreationTimeMs = tableConfigAndStat.getRight().getCtime();
+      long tableCreationTimeMs = recreatedTableStat.getCtime();
       Preconditions.checkState(tableCreationTimeMs > tableDeleteTimeMs,
           "Table: %s was recently deleted (deleted %sms ago) but the table config was created before that (created "
               + "%sms ago)", tableNameWithType, currentTimeMs - tableDeleteTimeMs, currentTimeMs - tableCreationTimeMs);
+    }
+    // Read schema before config so a concurrent migration cannot remove transforms from both views.
+    Schema schema = ZKMetadataProvider.getTableSchema(_propertyStore, tableNameWithType);
+    Preconditions.checkState(schema != null, "Failed to find schema for table: %s", tableNameWithType);
+    TableConfig tableConfig;
+    if (recreatedTableStat != null) {
+      Pair<TableConfig, Stat> tableConfigAndStat =
+          ZKMetadataProvider.getTableConfigWithStat(_propertyStore, tableNameWithType);
+      Preconditions.checkState(tableConfigAndStat != null
+              && tableConfigAndStat.getRight().getCzxid() == recreatedTableStat.getCzxid()
+              && tableConfigAndStat.getRight().getCtime() == recreatedTableStat.getCtime(),
+          "Table: %s was deleted or recreated while reading its schema", tableNameWithType);
+      tableConfig = tableConfigAndStat.getLeft();
     } else {
       tableConfig = ZKMetadataProvider.getTableConfig(_propertyStore, tableNameWithType);
       Preconditions.checkState(tableConfig != null, "Failed to find table config for table: %s", tableNameWithType);
     }
-    Schema schema = ZKMetadataProvider.getTableSchema(_propertyStore, tableNameWithType);
-    Preconditions.checkState(schema != null, "Failed to find schema for table: %s", tableNameWithType);
     TimestampIndexUtils.applyTimestampIndex(tableConfig, schema);
     TableDataManager tableDataManager =
         _tableDataManagerProvider.getTableDataManager(tableConfig, schema, _segmentReloadSemaphore,

@@ -21,16 +21,19 @@ package org.apache.pinot.controller.api.resources;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import java.util.Arrays;
+import java.util.ConcurrentModificationException;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 import javax.annotation.Nullable;
 import javax.ws.rs.core.Response;
+import org.apache.commons.lang3.tuple.Pair;
 import org.apache.helix.model.InstanceConfig;
 import org.apache.pinot.common.assignment.InstanceAssignmentConfigUtils;
 import org.apache.pinot.common.assignment.InstancePartitions;
 import org.apache.pinot.common.assignment.InstancePartitionsUtils;
 import org.apache.pinot.common.evaluator.GroovyFunctionEvaluator;
+import org.apache.pinot.common.metadata.ZKMetadataProvider;
 import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
@@ -99,6 +102,16 @@ public final class TableConfigValidationUtils {
         }
       }
     }
+  }
+
+  /// Captures the current version only if the schema used to validate a create or update still matches storage.
+  static int getValidatedSchemaVersion(PinotHelixResourceManager resourceManager, Schema validatedSchema) {
+    Pair<Schema, Integer> schemaAndVersion = ZKMetadataProvider.getSchemaWithVersion(resourceManager.getPropertyStore(),
+        validatedSchema.getSchemaName());
+    if (schemaAndVersion == null || !validatedSchema.equals(schemaAndVersion.getLeft())) {
+      throw new ConcurrentModificationException("Schema changed after validation; retry the request");
+    }
+    return schemaAndVersion.getRight();
   }
 
   /// Validates a table config against the given schema and controller configuration.

@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.Response;
+import org.apache.commons.lang3.tuple.ImmutablePair;
 import org.apache.helix.task.TaskState;
 import org.apache.pinot.common.metadata.ZKMetadataProvider;
 import org.apache.pinot.controller.api.access.AccessControl;
@@ -37,6 +38,8 @@ import org.apache.pinot.controller.helix.core.minion.PinotTaskManager;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableTaskConfig;
 import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
+import org.apache.pinot.spi.config.table.ingestion.TransformConfig;
 import org.apache.pinot.spi.data.DateTimeFieldSpec;
 import org.apache.pinot.spi.data.DimensionFieldSpec;
 import org.apache.pinot.spi.data.FieldSpec;
@@ -139,6 +142,8 @@ public class PinotDdlRestletResourceUnitTest {
     try (MockedStatic<ZKMetadataProvider> metadataProvider = Mockito.mockStatic(ZKMetadataProvider.class)) {
       metadataProvider.when(() -> ZKMetadataProvider.getAllLogicalTableConfigs(Mockito.any()))
           .thenReturn(List.of());
+      metadataProvider.when(() -> ZKMetadataProvider.getTableConfigWithVersion(null, "events_OFFLINE"))
+          .thenReturn(ImmutablePair.of(tableConfig, 5));
 
       ControllerApplicationException e = expectThrows(ControllerApplicationException.class,
           () -> resource.executeDdl(new DdlExecutionRequest("DROP TABLE events TYPE OFFLINE"), false,
@@ -147,10 +152,58 @@ public class PinotDdlRestletResourceUnitTest {
       assertTrue(e.getMessage().contains("active running tasks"), e.getMessage());
     }
 
-    verify(resource._pinotHelixResourceManager, never()).updateTableConfig(tableConfig);
+    verify(resource._pinotHelixResourceManager, never()).updateTableConfigAtVersion(tableConfig, false, 5, 0);
     verify(resource._pinotHelixResourceManager, never()).deleteTable("events", TableType.OFFLINE, null);
     assertEquals(tableConfig.getTaskConfig().getTaskTypeConfigsMap()
         .get("SegmentRefreshTask").get(PinotTaskManager.SCHEDULE_KEY), "0 0 * * * ?");
+  }
+
+  @Test
+  public void dropScheduleRestorePreservesConcurrentMigration()
+      throws Exception {
+    PinotDdlRestletResource resource = new PinotDdlRestletResource();
+    resource._pinotHelixResourceManager = mock(PinotHelixResourceManager.class);
+    resource._pinotHelixTaskResourceManager = mock(PinotHelixTaskResourceManager.class);
+    resource._accessControlFactory = mock(AccessControlFactory.class);
+    when(resource._accessControlFactory.create()).thenReturn(new AccessControl() {
+    });
+    when(resource._pinotHelixResourceManager.hasTable("events_OFFLINE")).thenReturn(true);
+
+    String schedule = "0 0 * * * ?";
+    TableConfig original = new TableConfigBuilder(TableType.OFFLINE).setTableName("events")
+        .setTaskConfig(new TableTaskConfig(new HashMap<>(Map.of("SegmentRefreshTask",
+            new HashMap<>(Map.of(PinotTaskManager.SCHEDULE_KEY, schedule)))))).build();
+    TableConfig migrated = new TableConfigBuilder(TableType.OFFLINE).setTableName("events")
+        .setTaskConfig(new TableTaskConfig(new HashMap<>(Map.of("SegmentRefreshTask", new HashMap<>())))).build();
+    IngestionConfig ingestion = new IngestionConfig();
+    ingestion.setTransformConfigs(List.of(new TransformConfig("derived", "lower(raw)")));
+    migrated.setIngestionConfig(ingestion);
+    when(resource._pinotHelixResourceManager.getTableConfig("events_OFFLINE")).thenReturn(original);
+    PinotHelixTaskResourceManager.TaskCount taskCount = mock(PinotHelixTaskResourceManager.TaskCount.class);
+    when(taskCount.getRunning()).thenReturn(1);
+    when(resource._pinotHelixTaskResourceManager.getTaskCount("task_0")).thenReturn(taskCount);
+    when(resource._pinotHelixTaskResourceManager.getTaskStatesByTable("SegmentRefreshTask", "events_OFFLINE"))
+        .thenReturn(Map.of(), Map.of(), Map.of("task_0", TaskState.IN_PROGRESS));
+    Request request = mock(Request.class);
+    when(request.getRequestURL()).thenReturn(new StringBuilder("http://localhost/sql/ddl"));
+
+    try (MockedStatic<ZKMetadataProvider> metadataProvider = Mockito.mockStatic(ZKMetadataProvider.class)) {
+      metadataProvider.when(() -> ZKMetadataProvider.getAllLogicalTableConfigs(Mockito.any())).thenReturn(List.of());
+      metadataProvider.when(() -> ZKMetadataProvider.getTableConfigWithVersion(null, "events_OFFLINE"))
+          .thenReturn(ImmutablePair.of(original, 5), ImmutablePair.of(migrated, 7));
+
+      ControllerApplicationException failure = expectThrows(ControllerApplicationException.class,
+          () -> resource.executeDdl(new DdlExecutionRequest("DROP TABLE events TYPE OFFLINE"), false,
+              mock(HttpHeaders.class), request));
+      assertEquals(failure.getResponse().getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
+    }
+
+    verify(resource._pinotHelixResourceManager).updateTableConfigAtVersion(original, false, 5, 0);
+    verify(resource._pinotHelixResourceManager).updateTableConfigAtVersion(migrated, false, 7, 0);
+    assertEquals(migrated.getIngestionConfig().getTransformConfigs().get(0).getTransformFunction(), "lower(raw)");
+    assertEquals(migrated.getTaskConfig().getTaskTypeConfigsMap().get("SegmentRefreshTask")
+        .get(PinotTaskManager.SCHEDULE_KEY), schedule);
+    verify(resource._pinotHelixResourceManager, never()).deleteTable("events", TableType.OFFLINE, null);
   }
 
   // -------------------------------------------------------------------------------------------
