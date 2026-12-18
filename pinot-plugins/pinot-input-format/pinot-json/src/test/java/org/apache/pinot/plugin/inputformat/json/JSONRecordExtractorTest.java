@@ -75,6 +75,26 @@ public class JSONRecordExtractorTest {
   }
 
   @Test
+  public void testBigDecimalPreserved() {
+    BigDecimal value = new BigDecimal("12345678901234567890.12345678901234567890");
+    Object result = extract(value);
+    assertEquals(result, value);
+  }
+
+  /// The extractor passes every `BigDecimal` through, whatever its scale: the `Double` fallback for an extreme
+  /// exponent belongs to the text JSON parsers (see `TextJsonDecimalsTest`), so a native Smile / CBOR decimal such as
+  /// `1E-10001` keeps its exact value.
+  @Test
+  public void testBigDecimalWithLargeScalePreserved() {
+    BigDecimal tiny = new BigDecimal("1E-10001");
+    BigDecimal huge = new BigDecimal("1E+999999999");
+    assertEquals(extract(tiny), tiny);
+    assertEquals(extract(huge), huge);
+    assertEquals(extract(List.of(tiny, new BigDecimal("1.5"))), new Object[]{tiny, new BigDecimal("1.5")});
+    assertEquals(extract(Map.of("x", tiny)), Map.of("x", tiny));
+  }
+
+  @Test
   public void testStringPreserved() {
     Object result = extract("hello");
     assertEquals(result, "hello");
