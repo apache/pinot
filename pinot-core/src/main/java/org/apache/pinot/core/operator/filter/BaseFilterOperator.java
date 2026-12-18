@@ -26,6 +26,7 @@ import org.apache.pinot.core.common.BlockDocIdSet;
 import org.apache.pinot.core.operator.BaseOperator;
 import org.apache.pinot.core.operator.blocks.FilterBlock;
 import org.apache.pinot.core.operator.docidsets.AndDocIdSet;
+import org.apache.pinot.core.operator.docidsets.AndRestrictionPushdown;
 import org.apache.pinot.core.operator.docidsets.EmptyDocIdSet;
 import org.apache.pinot.core.operator.docidsets.MatchAllDocIdSet;
 import org.apache.pinot.core.operator.docidsets.NotDocIdSet;
@@ -109,6 +110,10 @@ public abstract class BaseFilterOperator extends BaseOperator<FilterBlock> {
 
   /// Returns the exact filtered docIds for the operator. Implementations that cannot produce a bitmap directly are
   /// materialized once through the filter operator itself so callers can reuse the same primitive.
+  ///
+  /// The docIds are always below the number of documents the operator was created with, and match-all stands for all
+  /// the documents below it, which [#getNumMatchingDocs] counts. The docIds from [#getBitmaps] and from the blocks of
+  /// the operator can include documents added to a consuming segment after that.
   public FilteredDocIds getFilteredDocIds() {
     if (_filteredDocIds != null) {
       return _filteredDocIds;
@@ -119,7 +124,7 @@ public abstract class BaseFilterOperator extends BaseOperator<FilterBlock> {
     } else if (isResultEmpty()) {
       _filteredDocIds = new FilteredDocIds(new MutableRoaringBitmap(), 0L);
     } else if (canProduceBitmaps()) {
-      _filteredDocIds = new FilteredDocIds(getBitmaps().reduce(), 0L);
+      _filteredDocIds = new FilteredDocIds(boundDocIds(getBitmaps().reduce()), 0L);
     } else {
       FilterBlock filterBlock = nextBlock();
       BlockDocIdSet blockDocIdSet = filterBlock.getBlockDocIdSet();
@@ -132,9 +137,18 @@ public abstract class BaseFilterOperator extends BaseOperator<FilterBlock> {
       }
       // Compact the materialized bitmap so repeated downstream set operations remain efficient.
       bitmap.runOptimize();
-      _filteredDocIds = new FilteredDocIds(bitmap, blockDocIdSet.getNumEntriesScannedInFilter());
+      _filteredDocIds = new FilteredDocIds(boundDocIds(bitmap), blockDocIdSet.getNumEntriesScannedInFilter());
     }
     return _filteredDocIds;
+  }
+
+  private ImmutableRoaringBitmap boundDocIds(ImmutableRoaringBitmap docIds) {
+    if (docIds.isEmpty() || docIds.last() < _numDocs) {
+      return docIds;
+    }
+    MutableRoaringBitmap boundedDocIds = docIds.toMutableRoaringBitmap();
+    boundedDocIds.remove(_numDocs, docIds.last() + 1L);
+    return boundedDocIds;
   }
 
   @Override
@@ -170,7 +184,12 @@ public abstract class BaseFilterOperator extends BaseOperator<FilterBlock> {
   ///
   /// Only for operators that override [#getNotFalses]. The default [#getNotFalses] reads [#getNulls], so an operator
   /// that keeps it would recurse; a leaf returns its UNKNOWN documents directly instead.
-  protected BlockDocIdSet deriveNulls(@Nullable Map<String, String> queryOptions) {
+  ///
+  /// `restrictionPushdown` is the AND restriction push-down for the AND of the not-false and the not-true
+  /// documents. Without the push-down, a composite child of that AND (for example the NOT of an OR over a scan)
+  /// evaluates its scans on the whole segment.
+  protected BlockDocIdSet deriveNulls(@Nullable Map<String, String> queryOptions,
+      AndRestrictionPushdown restrictionPushdown) {
     BlockDocIdSet notFalses = getNotFalses();
     if (notFalses instanceof EmptyDocIdSet) {
       return EmptyDocIdSet.unscanned();
@@ -184,7 +203,7 @@ public abstract class BaseFilterOperator extends BaseOperator<FilterBlock> {
     }
     BlockDocIdSet notTrues = new NotDocIdSet(trues, _numDocs);
     return notFalses instanceof MatchAllDocIdSet ? notTrues
-        : new AndDocIdSet(List.of(notFalses, notTrues), queryOptions);
+        : new AndDocIdSet(List.of(notFalses, notTrues), queryOptions, restrictionPushdown);
   }
 
   /// @return document IDs in which the predicate evaluates to false.

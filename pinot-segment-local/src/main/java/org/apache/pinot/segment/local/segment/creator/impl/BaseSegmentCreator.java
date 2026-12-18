@@ -75,6 +75,7 @@ import org.apache.pinot.segment.spi.loader.SegmentDirectoryLoaderRegistry;
 import org.apache.pinot.segment.spi.partition.PartitionFunction;
 import org.apache.pinot.segment.spi.store.SegmentDirectory;
 import org.apache.pinot.segment.spi.store.SegmentDirectoryPaths;
+import org.apache.pinot.segment.spi.utils.SegmentMetadataUtils;
 import org.apache.pinot.spi.config.instance.InstanceType;
 import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.config.table.IndexConfig;
@@ -161,6 +162,17 @@ public abstract class BaseSegmentCreator implements SegmentCreator {
     FieldIndexConfigs originalConfig = _config.getIndexConfigsByColName().get(columnName);
     ColumnStatistics columnStatistics = _columnStatisticsMap.get(columnName);
     Preconditions.checkNotNull(columnStatistics, "Missing column statistics for column: %s", columnName);
+
+    // Consuming segments have already used the effective limit, which can be set by a consuming tier override.
+    if (!_config.isRealtimeConversion() && !fieldSpec.isSingleValueField()) {
+      Integer maxNumMultiValues = originalConfig.getConfig(StandardIndexes.forward()).getMaxNumMultiValues();
+      if (maxNumMultiValues != null && !originalConfig.getConfig(StandardIndexes.vector()).isEnabled()) {
+        int numValues = columnStatistics.getMaxNumberOfMultiValues();
+        Preconditions.checkState(numValues <= maxNumMultiValues,
+            "Number of values: %s in MV column: %s exceeds the maximum allowed: %s", numValues, columnName,
+            maxNumMultiValues);
+      }
+    }
 
     boolean dictEnabledColumn = createDictionaryForColumn(columnStatistics, _config, fieldSpec);
     if (originalConfig.getConfig(StandardIndexes.inverted()).isEnabled()) {
@@ -609,8 +621,8 @@ public abstract class BaseSegmentCreator implements SegmentCreator {
 
     SegmentZKPropsConfig segmentZKPropsConfig = _config.getSegmentZKPropsConfig();
     if (segmentZKPropsConfig != null) {
-      properties.setProperty(Realtime.START_OFFSET, segmentZKPropsConfig.getStartOffset());
-      properties.setProperty(Realtime.END_OFFSET, segmentZKPropsConfig.getEndOffset());
+      SegmentMetadataUtils.setStreamOffset(properties, Realtime.START_OFFSET, segmentZKPropsConfig.getStartOffset());
+      SegmentMetadataUtils.setStreamOffset(properties, Realtime.END_OFFSET, segmentZKPropsConfig.getEndOffset());
     }
     CommonsConfigurationUtils.saveToFile(properties, metadataFile);
   }

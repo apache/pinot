@@ -40,7 +40,7 @@ import org.apache.pinot.core.operator.filter.MatchAllFilterOperator;
 import org.apache.pinot.core.plan.DocIdSetPlanNode;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
@@ -136,9 +136,9 @@ public class ClpTransformFunctionsTest {
     }
 
     // Build a segment
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
     try {
-      driver.init(_segmentGenConfig, new GenericRowRecordReader(rows));
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(_segmentGenConfig,
+          new GenericRowRecordReader(rows));
       driver.build();
 
       IndexSegment indexSegment = ImmutableSegmentLoader.load(new File(INDEX_DIR_PATH, SEGMENT_NAME), ReadMode.heap);

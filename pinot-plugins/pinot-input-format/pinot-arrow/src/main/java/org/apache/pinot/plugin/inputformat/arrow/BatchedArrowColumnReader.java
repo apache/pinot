@@ -19,6 +19,7 @@
 package org.apache.pinot.plugin.inputformat.arrow;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.math.BigDecimal;
 import javax.annotation.Nullable;
 import org.apache.arrow.vector.FieldVector;
@@ -35,29 +36,27 @@ import org.apache.pinot.spi.utils.PinotDataType;
 /// peak resident memory is one batch (see [BatchedArrowFileSource]).
 ///
 /// Random access (`getXxx(docId)`) seeks to the owning batch and reads it. The value type is derived from the column's
-/// (decoded) Arrow [Field], so it needs no batch load. The column-major segment build consumes each column to
-/// completion (by ascending docId), one column at a time.
+/// (decoded) Arrow [Field], so it needs no batch load.
 ///
 /// The per-batch delegate is invalidated when the shared source moves to another batch (whether this reader advanced
 /// it or a different one did); [#delegate(int)] documents why and rebuilds it. Interleaving readers therefore stays
-/// correct (it just re-loads batches); the build never interleaves.
+/// correct even across batch scans.
 ///
 /// This class is not thread-safe.
 public class BatchedArrowColumnReader implements ColumnReader {
   private final BatchedArrowFileSource _source;
   private final String _columnName;
   private final boolean _extractRawTimeValues;
-  private final int _totalDocs;
   private final Field _effectiveField;
 
   private int _delegateBatchIdx = -1;
+  private long _delegateGeneration;
   private ArrowColumnReader _delegate;
 
   BatchedArrowColumnReader(BatchedArrowFileSource source, String columnName) {
     _source = source;
     _columnName = columnName;
     _extractRawTimeValues = source.extractRawTimeValues();
-    _totalDocs = source.getTotalDocs();
     _effectiveField = source.effectiveField(columnName);
   }
 
@@ -76,19 +75,20 @@ public class BatchedArrowColumnReader implements ColumnReader {
 
   @Override
   public int getTotalDocs() {
-    return _totalDocs;
+    try {
+      return _source.getTotalDocs();
+    } catch (IOException e) {
+      throw new UncheckedIOException("Failed reading row count for column " + _columnName, e);
+    }
   }
 
   // Random access seeks to the owning batch and reads it.
   @Override
-  public boolean isNull(int docId) {
+  public boolean isNull(int docId)
+      throws IOException {
     checkBounds(docId);
     int batchIdx = _source.batchIndexForDoc(docId);
-    try {
-      return delegate(batchIdx).isNull(localRow(docId, batchIdx));
-    } catch (IOException e) {
-      throw new RuntimeException("Failed reading column " + _columnName + " at doc " + docId, e);
-    }
+    return delegate(batchIdx).isNull(localRow(docId, batchIdx));
   }
 
   @Override
@@ -222,10 +222,11 @@ public class BatchedArrowColumnReader implements ColumnReader {
     // source has since been moved to a different batch (another reader advanced the cursor) — the
     // delegate wraps the source's current-batch vector, which is refilled (raw) or released
     // (decoded) once the source loads a different batch.
-    if (_delegate == null || _delegateBatchIdx != batchIdx || _source.loadedBatchIdx() != batchIdx) {
+    if (_delegate == null || _delegateBatchIdx != batchIdx || _delegateGeneration != _source.batchGeneration()) {
       FieldVector vector = _source.columnVector(_columnName, batchIdx);
       _delegate = new ArrowColumnReader(_columnName, vector, _extractRawTimeValues);
       _delegateBatchIdx = batchIdx;
+      _delegateGeneration = _source.batchGeneration();
     }
     return _delegate;
   }
@@ -234,10 +235,12 @@ public class BatchedArrowColumnReader implements ColumnReader {
     return docId - _source.batchStartDoc(batchIdx);
   }
 
-  private void checkBounds(int docId) {
-    if (docId < 0 || docId >= _totalDocs) {
+  private void checkBounds(int docId)
+      throws IOException {
+    int totalDocs = _source.getTotalDocs();
+    if (docId < 0 || docId >= totalDocs) {
       throw new IndexOutOfBoundsException(
-          "docId " + docId + " is out of range [0, " + _totalDocs + ") for column " + _columnName);
+          "docId " + docId + " is out of range [0, " + totalDocs + ") for column " + _columnName);
     }
   }
 

@@ -22,6 +22,7 @@ import java.io.File;
 import java.net.URL;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import org.apache.commons.io.FileUtils;
@@ -31,24 +32,28 @@ import org.apache.pinot.core.operator.BaseProjectOperator;
 import org.apache.pinot.core.operator.ExecutionStatistics;
 import org.apache.pinot.core.operator.blocks.results.AggregationResultsBlock;
 import org.apache.pinot.core.operator.query.AggregationOperator;
+import org.apache.pinot.core.operator.query.DictionaryBasedDistinctOperator;
+import org.apache.pinot.core.operator.query.DistinctOperator;
 import org.apache.pinot.core.operator.query.FastFilteredCountOperator;
 import org.apache.pinot.core.operator.query.GroupByOperator;
 import org.apache.pinot.core.operator.query.NonScanBasedAggregationOperator;
 import org.apache.pinot.core.operator.query.SelectionOnlyOperator;
 import org.apache.pinot.core.query.request.context.QueryContext;
+import org.apache.pinot.core.query.request.context.QueryContext.SegmentRowFilter;
 import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
 import org.apache.pinot.segment.local.data.manager.TableDataManager;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentImpl;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImplTestUtils;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.upsert.ConcurrentMapPartitionUpsertMetadataManager;
 import org.apache.pinot.segment.local.upsert.UpsertContext;
 import org.apache.pinot.segment.local.upsert.UpsertUtils;
 import org.apache.pinot.segment.spi.IndexSegment;
+import org.apache.pinot.segment.spi.MutableSegment;
 import org.apache.pinot.segment.spi.SegmentContext;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
-import org.apache.pinot.segment.spi.creator.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.index.mutable.ThreadSafeMutableRoaringBitmap;
 import org.apache.pinot.segment.spi.index.reader.Dictionary;
@@ -63,6 +68,7 @@ import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.exception.BadQueryRequestException;
 import org.apache.pinot.spi.utils.ReadMode;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
+import org.roaringbitmap.buffer.MutableRoaringBitmap;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.AfterTest;
 import org.testng.annotations.BeforeClass;
@@ -73,6 +79,7 @@ import org.testng.annotations.Test;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -94,6 +101,10 @@ public class MetadataAndDictionaryAggregationPlanMakerTest {
   private static final File INDEX_DIR =
       new File(FileUtils.getTempDirectory(), "MetadataAndDictionaryAggregationPlanMakerTest");
   private static final InstancePlanMakerImplV2 PLAN_MAKER = new InstancePlanMakerImplV2();
+  private static final Schema CONSUMING_SCHEMA = new Schema.SchemaBuilder()
+      .setSchemaName("consumingTable")
+      .addSingleValueDimension("intCol", DataType.INT)
+      .build();
 
   private IndexSegment _indexSegment;
   private IndexSegment _upsertIndexSegment;
@@ -141,21 +152,22 @@ public class MetadataAndDictionaryAggregationPlanMakerTest {
     segmentGeneratorConfig.setOutDir(INDEX_DIR.getAbsolutePath());
 
     // Build the index segment.
-    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriverImpl();
-    driver.init(segmentGeneratorConfig);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig);
     driver.build();
 
     buildPredictableSegment();
   }
 
   /// Builds a segment with fully predictable data so that aggregation results can be asserted exactly. It contains the
-  /// 10 rows where row {@code i} (for {@code i = 1..10}) has {@code metricCol = i}, {@code intCol = i + 10} and
-  /// {@code bytesCol = new byte[]{(byte) i}}, and every row is duplicated (20 rows total).
+  /// 10 rows where row {@code i} (for {@code i = 1..10}) has {@code metricCol = i}, {@code intCol = i + 10},
+  /// {@code doubleCol = i + 0.5} and {@code bytesCol = new byte[]{(byte) i}}, and every row is duplicated (20 rows
+  /// total).
   private void buildPredictableSegment()
       throws Exception {
     Schema schema = new Schema.SchemaBuilder().setSchemaName(PREDICTABLE_TABLE_NAME)
         .addMetric("metricCol", FieldSpec.DataType.INT)
         .addMetric("intCol", FieldSpec.DataType.INT)
+        .addMetric("doubleCol", FieldSpec.DataType.DOUBLE)
         .addSingleValueDimension("bytesCol", FieldSpec.DataType.BYTES)
         .build();
     TableConfig tableConfig =
@@ -168,6 +180,7 @@ public class MetadataAndDictionaryAggregationPlanMakerTest {
         GenericRow record = new GenericRow();
         record.putValue("metricCol", i);
         record.putValue("intCol", i + 10);
+        record.putValue("doubleCol", i + 0.5);
         record.putValue("bytesCol", new byte[]{(byte) i});
         records.add(record);
       }
@@ -178,8 +191,8 @@ public class MetadataAndDictionaryAggregationPlanMakerTest {
     segmentGeneratorConfig.setSegmentName(PREDICTABLE_SEGMENT_NAME);
     segmentGeneratorConfig.setOutDir(INDEX_DIR.getAbsolutePath());
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(segmentGeneratorConfig, new GenericRowRecordReader(records));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig,
+        new GenericRowRecordReader(records));
     driver.build();
   }
 
@@ -229,6 +242,12 @@ public class MetadataAndDictionaryAggregationPlanMakerTest {
     segmentContext.setDocIdsSnapshot(UpsertUtils.getQueryableDocIdsSnapshotFromSegment(_upsertIndexSegment));
     Operator<?> upsertOperator = PLAN_MAKER.makeSegmentPlanNode(segmentContext, queryContext).run();
     assertTrue(upsertOperatorClass.isInstance(upsertOperator));
+
+    // When every document is valid, the segment is planned like one without upsert
+    segmentContext.setDocIdsSnapshot(
+        MutableRoaringBitmap.bitmapOfRange(0, _upsertIndexSegment.getSegmentMetadata().getTotalDocs()));
+    Operator<?> allValidOperator = PLAN_MAKER.makeSegmentPlanNode(segmentContext, queryContext).run();
+    assertTrue(operatorClass.isInstance(allValidOperator));
   }
 
   /// Verifies the partial metadata-based aggregation path. When a query mixes a metadata-eligible function (MAX) with a
@@ -353,6 +372,76 @@ public class MetadataAndDictionaryAggregationPlanMakerTest {
     }
   }
 
+  /// MINLONG/MAXLONG only accept integer columns and MINSTRING/MAXSTRING only accept STRING columns. A dictionary on
+  /// a column of any other type must not make them resolvable from the dictionary: the resolver would either throw
+  /// (MINLONG over DOUBLE) or return the raw dictionary value (MINSTRING over INT). They must fall back to the scan.
+  @Test(dataProvider = "typedMinMaxOnWrongColumnType")
+  public void testTypedMinMaxOnWrongColumnTypeFallsToScan(String query) {
+    QueryContext queryContext = QueryContextConverterUtils.getQueryContext(query);
+    Operator<?> operator =
+        PLAN_MAKER.makeSegmentPlanNode(new SegmentContext(_predictableSegment), queryContext).run();
+    assertTrue(operator instanceof AggregationOperator, query);
+    assertFalse(operator instanceof NonScanBasedAggregationOperator, query);
+  }
+
+  @DataProvider(name = "typedMinMaxOnWrongColumnType")
+  public Object[][] typedMinMaxOnWrongColumnType() {
+    return new Object[][]{
+        {"select minLong(doubleCol) from " + PREDICTABLE_TABLE_NAME},
+        {"select maxLong(doubleCol) from " + PREDICTABLE_TABLE_NAME},
+        {"select minLong(doubleCol), sum(intCol) from " + PREDICTABLE_TABLE_NAME},
+        {"select minString(intCol) from " + PREDICTABLE_TABLE_NAME},
+        {"select maxString(intCol) from " + PREDICTABLE_TABLE_NAME},
+        {"select minString(intCol), sum(intCol) from " + PREDICTABLE_TABLE_NAME}
+    };
+  }
+
+  /// With a scanned aggregation present, the metadata-eligible functions are still resolved by the partial path.
+  /// MINLONG over a DOUBLE column used to throw there because it was treated as eligible; it must now be scanned.
+  @Test
+  public void testMinLongOnDoubleColumnWithScannedAggregationExecutes() {
+    QueryContext queryContext = QueryContextConverterUtils.getQueryContext(
+        "select minLong(doubleCol), sum(intCol) from " + PREDICTABLE_TABLE_NAME);
+    Operator<?> operator =
+        PLAN_MAKER.makeSegmentPlanNode(new SegmentContext(_predictableSegment), queryContext).run();
+    List<Object> results = ((AggregationResultsBlock) operator.nextBlock()).getResults();
+    assertNotNull(results);
+    // minLong(doubleCol) scans 1.5 as 1
+    assertEquals(results.get(0), 1L);
+    // sum(intCol) = (11 + ... + 20) over the two row copies
+    assertEquals(((Number) results.get(1)).doubleValue(), 310.0);
+  }
+
+  /// With a scanned aggregation present, MINSTRING/MAXSTRING over a numeric column used to be resolved from the
+  /// numeric dictionary by the partial path. They must be scanned now, which rejects the numeric input.
+  @Test(dataProvider = "stringMinMaxOnIntColumnWithScannedAggregation")
+  public void testStringMinMaxOnIntColumnWithScannedAggregationIsRejected(String query) {
+    QueryContext queryContext = QueryContextConverterUtils.getQueryContext(query);
+    Operator<?> operator =
+        PLAN_MAKER.makeSegmentPlanNode(new SegmentContext(_predictableSegment), queryContext).run();
+    expectThrows(BadQueryRequestException.class, operator::nextBlock);
+  }
+
+  @DataProvider(name = "stringMinMaxOnIntColumnWithScannedAggregation")
+  public Object[][] stringMinMaxOnIntColumnWithScannedAggregation() {
+    return new Object[][]{
+        {"select minString(intCol), sum(intCol) from " + PREDICTABLE_TABLE_NAME},
+        {"select maxString(intCol), sum(intCol) from " + PREDICTABLE_TABLE_NAME}
+    };
+  }
+
+  /// MINLONG/MAXLONG over an integer column are still resolved from the dictionary.
+  @Test
+  public void testMinMaxLongOnIntegerColumnStillResolvedFromDictionary() {
+    QueryContext queryContext = QueryContextConverterUtils.getQueryContext(
+        "select minLong(intCol), maxLong(intCol) from " + PREDICTABLE_TABLE_NAME);
+    Operator<?> operator =
+        PLAN_MAKER.makeSegmentPlanNode(new SegmentContext(_predictableSegment), queryContext).run();
+    assertTrue(operator instanceof NonScanBasedAggregationOperator);
+    List<Object> results = ((AggregationResultsBlock) operator.nextBlock()).getResults();
+    assertEquals(results, List.of(11L, 20L));
+  }
+
   /// Verifies that a column aggregation resolved by metadata is excluded from the scan projection,
   /// so the partial path only reads the columns needed by the scanned aggregations. The reduced projection is also
   /// reflected in numEntriesScannedPostFilter (20 docs * 1 column instead of 40).
@@ -383,6 +472,114 @@ public class MetadataAndDictionaryAggregationPlanMakerTest {
     // With metricCol excluded, only 1 column is projected, so entries scanned post-filter is 20 docs * 1 column = 20
     // (it would be 40 if the resolved-only metricCol were still projected).
     assertEquals(operator.getExecutionStatistics().getNumEntriesScannedPostFilter(), 20);
+  }
+
+  /// Without a filter, a consuming segment answers from the dictionary like a sealed one. With a filter that matches
+  /// every document, only COUNT is answered without a scan.
+  @Test(dataProvider = "consumingSegmentPlans")
+  public void testConsumingSegmentPlan(String query, Class<?> expectedOperatorClass)
+      throws Exception {
+    MutableSegment segment = createConsumingSegment();
+    try {
+      QueryContext queryContext = QueryContextConverterUtils.getQueryContext(query);
+      Operator<?> operator = PLAN_MAKER.makeSegmentPlanNode(new SegmentContext(segment), queryContext).run();
+      assertTrue(expectedOperatorClass.isInstance(operator), query);
+    } finally {
+      segment.destroy();
+    }
+  }
+
+  @DataProvider(name = "consumingSegmentPlans")
+  public Object[][] consumingSegmentPlans() {
+    return new Object[][]{
+        {"select max(intCol) from consumingTable", NonScanBasedAggregationOperator.class},
+        {"select max(intCol) from consumingTable where intCol between 1 and 10", AggregationOperator.class},
+        {"select count(*) from consumingTable where intCol between 1 and 10", NonScanBasedAggregationOperator.class},
+        {"select distinct intCol from consumingTable", DictionaryBasedDistinctOperator.class},
+        {"select distinct intCol from consumingTable where intCol between 1 and 10", DistinctOperator.class}
+    };
+  }
+
+  /// The filter, or the row-level security policy, matches every document of the consuming segment when the query is
+  /// planned. It does not match the rows indexed after that, so they must stay out of the result.
+  @Test(dataProvider = "trueFalse")
+  public void testConsumingSegmentExcludesRowsIndexedAfterPlanning(boolean useRowFilter)
+      throws Exception {
+    MutableSegment segment = createConsumingSegment();
+    try {
+      String select = "select count(*), min(intCol), max(intCol), distinctcount(intCol) from consumingTable";
+      QueryContext filteredQueryContext =
+          QueryContextConverterUtils.getQueryContext(select + " where intCol between 1 and 10");
+      QueryContext queryContext;
+      if (useRowFilter) {
+        queryContext = QueryContextConverterUtils.getQueryContext(select);
+        queryContext.setSegmentRowFilters(
+            Map.of(segment, new SegmentRowFilter(filteredQueryContext.getFilter(), CONSUMING_SCHEMA)));
+      } else {
+        queryContext = filteredQueryContext;
+      }
+      Operator<?> operator = PLAN_MAKER.makeSegmentPlanNode(new SegmentContext(segment), queryContext).run();
+      indexIntCol(segment, 0);
+      indexIntCol(segment, 11);
+
+      List<Object> results = ((AggregationResultsBlock) operator.nextBlock()).getResults();
+      assertNotNull(results);
+      assertEquals(results.get(0), 10L);
+      assertEquals(((Number) results.get(1)).doubleValue(), 1.0);
+      assertEquals(((Number) results.get(2)).doubleValue(), 10.0);
+      assertEquals(results.get(3), Set.of(1, 2, 3, 4, 5, 6, 7, 8, 9, 10));
+    } finally {
+      segment.destroy();
+    }
+  }
+
+  @DataProvider(name = "trueFalse")
+  public Object[][] trueFalse() {
+    return new Object[][]{{true}, {false}};
+  }
+
+  /// COUNT is answered without a scan and DISTINCTCOUNT is scanned. Every row holds a different value, so both return
+  /// the same number when they cover the same documents, even when rows are indexed while the query is planned.
+  @Test
+  public void testConsumingSegmentCountCoversScannedDocs()
+      throws Exception {
+    MutableSegment segment = createConsumingSegment();
+    try {
+      // Indexes another row each time the number of documents is about to be read
+      MutableSegment growingSegment = mock(MutableSegment.class, delegatesTo(segment));
+      doAnswer(invocation -> {
+        indexIntCol(segment, segment.getSegmentMetadata().getTotalDocs() + 1);
+        return segment.getSegmentMetadata();
+      }).when(growingSegment).getSegmentMetadata();
+      QueryContext queryContext = QueryContextConverterUtils.getQueryContext(
+          "select count(*), distinctcount(intCol) from consumingTable where intCol > 0");
+      Operator<?> operator = PLAN_MAKER.makeSegmentPlanNode(new SegmentContext(growingSegment), queryContext).run();
+      assertTrue(operator instanceof AggregationOperator);
+
+      List<Object> results = ((AggregationResultsBlock) operator.nextBlock()).getResults();
+      assertNotNull(results);
+      assertEquals(results.get(0), (long) ((Set<?>) results.get(1)).size());
+    } finally {
+      segment.destroy();
+    }
+  }
+
+  /// Creates a consuming segment holding the 10 rows `intCol = i` for `i = 1..10`.
+  private MutableSegment createConsumingSegment()
+      throws Exception {
+    MutableSegment segment =
+        MutableSegmentImplTestUtils.createMutableSegmentImpl(CONSUMING_SCHEMA, Set.of(), Set.of(), Set.of(), false);
+    for (int i = 1; i <= 10; i++) {
+      indexIntCol(segment, i);
+    }
+    return segment;
+  }
+
+  private void indexIntCol(MutableSegment segment, int value)
+      throws Exception {
+    GenericRow row = new GenericRow();
+    row.putValue("intCol", value);
+    segment.index(row, null);
   }
 
   /// Verifies numDocsScanned and numEntriesScannedPostFilter across the three routing paths: partial metadata
@@ -504,6 +701,15 @@ public class MetadataAndDictionaryAggregationPlanMakerTest {
     entries.add(new Object[]{
         "select count(*),min(daysSinceEpoch) from testTable group by daysSinceEpoch", GroupByOperator.class,
         GroupByOperator.class
+    });
+    // DISTINCT from dictionary
+    entries.add(new Object[]{
+        "select distinct column6 from testTable", DictionaryBasedDistinctOperator.class, DistinctOperator.class
+    });
+    // DISTINCT from dictionary with match all filter
+    entries.add(new Object[]{
+        "select distinct column6 from testTable where column1 > 10", DictionaryBasedDistinctOperator.class,
+        DistinctOperator.class
     });
 
     return entries.toArray(new Object[entries.size()][]);

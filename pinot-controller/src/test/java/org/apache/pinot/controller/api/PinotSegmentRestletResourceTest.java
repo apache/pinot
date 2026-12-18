@@ -20,14 +20,17 @@ package org.apache.pinot.controller.api;
 
 import java.net.URI;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 import org.apache.hc.core5.http.HttpHeaders;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
+import org.apache.helix.zookeeper.util.ZNRecordUtil;
 import org.apache.pinot.client.admin.PinotAdminClient;
 import org.apache.pinot.common.lineage.SegmentLineage;
 import org.apache.pinot.common.lineage.SegmentLineageAccessHelper;
@@ -247,7 +250,9 @@ public class PinotSegmentRestletResourceTest {
         Map.of(HttpHeaders.IF_MATCH, Long.toString(originalCrc + 1)));
     assertEquals(response.getStatusCode(), 412);
 
-    response = ControllerTest.getHttpClient().sendJsonPutRequest(URI.create(endpoint + "-missing"), modifier,
+    URI missing = FileUploadDownloadClient.getUpdateSegmentZKMetadataURI(
+        URI.create(TEST_INSTANCE.getControllerBaseApiUrl()), offlineTableName, segmentName + "-missing");
+    response = ControllerTest.getHttpClient().sendJsonPutRequest(missing, modifier,
         Map.of(HttpHeaders.IF_MATCH, Long.toString(originalCrc)));
     assertEquals(response.getStatusCode(), 404);
 
@@ -276,6 +281,31 @@ public class PinotSegmentRestletResourceTest {
       assertTrue(resourceManager.updateZkMetadataWithoutDataChange(offlineTableName, unlockedMetadata,
           lockedRecord.getVersion()));
     }
+
+    // Seed a record just below the actual Helix limit. Use deterministic random data so compression cannot
+    // shrink the payload enough for the next modification to fit.
+    ZNRecord record = resourceManager.getSegmentMetadataZnRecord(offlineTableName, segmentName);
+    int limit = ZNRecordUtil.getSerializerWriteSizeLimit();
+    int payloadSize = limit - 32 * 1024;
+    byte[] payload = new byte[ZNRecordUtil.shouldCompress(record, limit + 1) ? payloadSize : payloadSize * 3 / 4];
+    Random random = new Random(10458);
+    random.nextBytes(payload);
+    SegmentZKMetadata large = new SegmentZKMetadata(record);
+    large.getSimpleFields().put("padding", Base64.getEncoder().encodeToString(payload));
+    assertTrue(resourceManager.updateZkMetadataWithoutDataChange(offlineTableName, large, record.getVersion()));
+    response = ControllerTest.getHttpClient().sendJsonPutRequest(endpoint, modifier,
+        Map.of(HttpHeaders.IF_MATCH, Long.toString(originalCrc)));
+    assertEquals(response.getStatusCode(), 200);
+    int version = resourceManager.getSegmentMetadataZnRecord(offlineTableName, segmentName).getVersion();
+    byte[] extra = new byte[45 * 1024];
+    random.nextBytes(extra);
+    String growth = new SegmentZKMetadataCustomMapModifier(SegmentZKMetadataCustomMapModifier.ModifyMode.UPDATE,
+        Map.of("extra", Base64.getEncoder().encodeToString(extra))).toJsonString();
+    assertTrue(growth.length() < 64 * 1024);
+    response = ControllerTest.getHttpClient().sendJsonPutRequest(endpoint, growth,
+        Map.of(HttpHeaders.IF_MATCH, Long.toString(originalCrc)));
+    assertEquals(response.getStatusCode(), 413);
+    assertEquals(resourceManager.getSegmentMetadataZnRecord(offlineTableName, segmentName).getVersion(), version);
   }
 
   @Test

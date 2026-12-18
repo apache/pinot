@@ -56,6 +56,7 @@ import org.apache.pinot.spi.query.QueryThreadContext;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.roaringbitmap.RoaringBitmap;
 import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
+import org.roaringbitmap.buffer.MutableRoaringBitmap;
 
 
 /// Distinct operator for `jsonExtractIndex(column, path, type[, defaultValue[, filterJsonExpression]])`.
@@ -69,6 +70,9 @@ import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 ///    `JsonExtractIndexTransformFunction`'s convention).
 /// 2. Convert matching flattened doc ids back to segment doc ids.
 /// 3. Apply any remaining row-level WHERE filter and materialize DISTINCT results, including missing-path handling.
+///
+/// The result holds the values of the docs matched by the filter operator, and nothing else. On a consuming segment,
+/// the values of docs indexed after the filter was planned are left out.
 public class JsonIndexDistinctOperator extends BaseOperator<DistinctResultsBlock> {
   private static final String EXPLAIN_NAME = "DISTINCT_JSON_INDEX";
   private static final String FUNCTION_NAME = "jsonExtractIndex";
@@ -249,6 +253,11 @@ public class JsonIndexDistinctOperator extends BaseOperator<DistinctResultsBlock
     // Evaluate the filter first so we can skip the (potentially expensive) index map when no docs match.
     BaseFilterOperator.FilteredDocIds filteredDocIds = _filterOperator.getFilteredDocIds();
     ImmutableRoaringBitmap docIds = filteredDocIds.getDocIds();
+    // Match-all means that every value in the JSON index is present, except on a consuming segment, where the index can
+    // hold values of docs indexed after the filter was planned.
+    if (docIds == null && _indexSegment.getSegmentMetadata().isMutableSegment()) {
+      docIds = MutableRoaringBitmap.bitmapOfRange(0, _filterOperator.getNumMatchingDocs());
+    }
     _numDocsScanned = docIds != null ? docIds.getCardinality() : _totalDocs;
     _numEntriesScannedInFilter = filteredDocIds.getNumEntriesScannedInFilter();
     if (_numDocsScanned == 0) {

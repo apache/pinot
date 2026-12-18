@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.query.service.dispatch.streaming;
 
+import com.google.common.collect.ImmutableSetMultimap;
 import com.google.protobuf.ByteString;
 import io.grpc.stub.StreamObserver;
 import java.io.ByteArrayOutputStream;
@@ -75,6 +76,22 @@ public class StreamingDispatchObserverTest {
     observer.onNext(Worker.ServerToBroker.newBuilder().setDone(Worker.ServerDone.getDefaultInstance()).build());
     StreamingQuerySession.Coverage coverage = session.snapshotCoverage();
     Assert.assertEquals((int) coverage.getRespondedByStage().get(1), 2);
+  }
+
+  @Test
+  public void testVerifiedCoverageWaitsForDistinctAssignedWorkers()
+      throws Exception {
+    StreamingQuerySession session = new StreamingQuerySession(1L, 2, ImmutableSetMultimap.of(1, 0, 1, 1));
+    StreamingDispatchObserver observer = new StreamingDispatchObserver(mockServer(), session, 2, (resp, err) -> { });
+    Worker.ServerToBroker first = Worker.ServerToBroker.newBuilder().setOpchain(buildOpChainComplete(1, 0, 5)).build();
+    observer.onNext(first);
+    observer.onNext(first);
+    observer.onNext(Worker.ServerToBroker.newBuilder().setOpchain(buildOpChainComplete(1, 42, 7)).build());
+    Assert.assertFalse(session.awaitCompletion(0, TimeUnit.MILLISECONDS),
+        "duplicate and unassigned workers must not consume the remaining report");
+    observer.onNext(Worker.ServerToBroker.newBuilder().setOpchain(buildOpChainComplete(1, 1, 7)).build());
+    Assert.assertTrue(session.awaitCompletion(0, TimeUnit.MILLISECONDS));
+    Assert.assertEquals((int) session.snapshotCoverage().getRespondedByStage().get(1), 2);
   }
 
   /// onError before submit_ack: ack callback receives the error (so the dispatcher's ack-await doesn't hang) and the

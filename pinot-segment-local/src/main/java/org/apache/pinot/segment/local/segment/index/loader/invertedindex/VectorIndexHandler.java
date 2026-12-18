@@ -23,6 +23,7 @@ import com.google.common.base.Preconditions;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.nio.ByteOrder;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
@@ -32,6 +33,7 @@ import org.apache.pinot.segment.local.segment.creator.impl.vector.lucene99.HnswV
 import org.apache.pinot.segment.local.segment.index.loader.BaseIndexHandler;
 import org.apache.pinot.segment.local.segment.index.loader.LoaderUtils;
 import org.apache.pinot.segment.local.segment.store.VectorIndexUtils;
+import org.apache.pinot.segment.local.utils.LuceneIndexCompatibilityUtils;
 import org.apache.pinot.segment.spi.ColumnMetadata;
 import org.apache.pinot.segment.spi.creator.IndexCreationContext;
 import org.apache.pinot.segment.spi.creator.SegmentVersion;
@@ -81,7 +83,12 @@ public class VectorIndexHandler extends BaseIndexHandler {
       }
       VectorIndexConfig desiredConfig = _vectorConfigs.get(column);
       VectorBackendType desiredBackend = desiredConfig.resolveBackendType();
-      VectorBackendType existingBackend = VectorIndexUtils.detectVectorIndexBackend(indexDir, column);
+      if (desiredBackend == VectorBackendType.HNSW && needsHnswRecovery(segmentReader, column)) {
+        LOGGER.info("Need to rebuild incompatible or interrupted HNSW index for segment: {}, column: {}", segmentName,
+            column);
+        return true;
+      }
+      VectorBackendType existingBackend = detectSidecarBackend(indexDir, column);
       // Both detectVectorIndexBackend and the consolidated sniff report the STORAGE format
       // (IVF_ON_DISK payloads/files register as IVF_FLAT), so compare against the desired
       // backend's storage format — a raw enum comparison would flag a valid IVF_ON_DISK column
@@ -118,6 +125,10 @@ public class VectorIndexHandler extends BaseIndexHandler {
       // {@code SingleFileIndexDirectory._columnEntries}) but no sidecar file is on disk.
       if (!desiredConfig.isStoreInSegmentFile()
           && _segmentDirectory.getSegmentMetadata().getVersion() == SegmentVersion.v3
+          // The sidecar is written into the local directory. A segment without one (e.g. on a remote tier) keeps the
+          // consolidated entry, which the reader opens whatever the flag when no sidecar exists. Reporting the
+          // migration would only have the staged copy's index extracted to a sidecar a remote tier cannot read.
+          && indexDir != null
           && existingBackend == null
           && !hasCombinedFile(indexDir, column, desiredBackend)) {
         LOGGER.info("Need to extract Vector consolidated entry to sidecar file for segment: {}, column: {}",
@@ -134,6 +145,96 @@ public class VectorIndexHandler extends BaseIndexHandler {
       }
     }
     return false;
+  }
+
+  /// Checks recovery sources before other handlers can reconstruct a missing forward index. A multi-value forward
+  /// index regenerated from dictionary/inverted indexes does not retain vector coordinate order or duplicates.
+  public void validateRecoverySources(SegmentDirectory.Reader segmentReader)
+      throws IOException {
+    for (Map.Entry<String, VectorIndexConfig> entry : _vectorConfigs.entrySet()) {
+      String column = entry.getKey();
+      if (entry.getValue().resolveBackendType() == VectorBackendType.HNSW
+          && needsHnswRecovery(segmentReader, column)) {
+        requireVectorRecoverySource(segmentReader, column);
+      }
+    }
+  }
+
+  private boolean needsHnswRecovery(SegmentDirectory.Reader segmentReader, String column)
+      throws IOException {
+    // An interrupted creator can leave a readable but incomplete Lucene commit, or no commit at all. Its build markers
+    // are in the segment's local directory: a SegmentDirectory not backed by one (e.g. a segment on a remote tier)
+    // reports a null index dir and has none.
+    return (_segmentDirectory.getSegmentMetadata().getIndexDir() != null && hasHnswRecoveryMarker(column))
+        || isIncompatibleHnswIndex(segmentReader, column);
+  }
+
+  /// The backend of the column's on-disk sidecar file, or `null` when it has none. A SegmentDirectory without a local
+  /// index dir has no sidecar files: its vector payload, if any, is the consolidated entry in `columns.psf`.
+  @Nullable
+  private static VectorBackendType detectSidecarBackend(@Nullable File indexDir, String column) {
+    return indexDir == null ? null : VectorIndexUtils.detectVectorIndexBackend(indexDir, column);
+  }
+
+  private boolean hasHnswRecoveryMarker(String column) {
+    File segmentDirectory = SegmentDirectoryPaths.segmentDirectoryFor(
+        _segmentDirectory.getSegmentMetadata().getIndexDir(), _segmentDirectory.getSegmentMetadata().getVersion());
+    return new File(segmentDirectory,
+        column + VectorIndexUtils.getIndexFileExtension(VectorBackendType.HNSW, false) + ".inprogress").exists()
+        || new File(segmentDirectory,
+        column + VectorIndexUtils.getIndexFileExtension(VectorBackendType.HNSW, true) + ".inprogress").exists();
+  }
+
+  private static void requireVectorRecoverySource(SegmentDirectory.Reader segmentReader, String column)
+      throws IOException {
+    if (!segmentReader.hasIndexFor(column, StandardIndexes.forward())) {
+      throw new IOException("Cannot rebuild incompatible or interrupted HNSW index for column: " + column
+          + " without the original forward index. Vector coordinate order cannot be recovered from dictionary and "
+          + "inverted indexes; refresh the segment from source data.");
+    }
+  }
+
+  private boolean isIncompatibleHnswIndex(SegmentDirectory.Reader segmentReader, String column)
+      throws IOException {
+    File indexDir = _segmentDirectory.getSegmentMetadata().getIndexDir();
+    VectorBackendType existingBackend = detectSidecarBackend(indexDir, column);
+    if (existingBackend != null && existingBackend != VectorBackendType.HNSW) {
+      return false;
+    }
+    // Lucene files exist only in a local index dir. Without one, the consolidated entry checked below is read through
+    // the SegmentDirectory.Reader.
+    File indexFile =
+        indexDir != null ? SegmentDirectoryPaths.findVectorIndexIndexFile(indexDir, column, VectorBackendType.HNSW)
+            : null;
+    if (indexFile != null) {
+      if (indexFile.isDirectory()) {
+        if (LuceneIndexCompatibilityUtils.isIncompatible(indexFile)) {
+          return true;
+        }
+        // Absorption prefers a combined sibling over the legacy directory when both survived a previous load.
+        File combinedFile = new File(indexFile.getParentFile(),
+            column + VectorIndexUtils.getIndexFileExtension(VectorBackendType.HNSW, true));
+        if (combinedFile.exists() && isIncompatibleCombinedHnsw(combinedFile, column)) {
+          return true;
+        }
+      } else if (isIncompatibleCombinedHnsw(indexFile, column)) {
+        return true;
+      }
+    }
+    if (_segmentDirectory.getSegmentMetadata().getVersion() == SegmentVersion.v3
+        && VectorIndexUtils.detectConsolidatedVectorBackend(segmentReader, column) == VectorBackendType.HNSW) {
+      PinotDataBuffer buffer = VectorIndexUtils.getConsolidatedVectorEntry(segmentReader, column);
+      return buffer != null && LuceneIndexCompatibilityUtils.isIncompatible(buffer, column);
+    }
+    return false;
+  }
+
+  private static boolean isIncompatibleCombinedHnsw(File indexFile, String column)
+      throws IOException {
+    try (PinotDataBuffer buffer = PinotDataBuffer.mapFile(indexFile, true, 0, indexFile.length(),
+        ByteOrder.LITTLE_ENDIAN, "HNSW compatibility: " + column)) {
+      return LuceneIndexCompatibilityUtils.isIncompatible(buffer, column);
+    }
   }
 
   /// Returns the consolidated payload's backend when it drifts from the desired backend's storage
@@ -463,7 +564,10 @@ public class VectorIndexHandler extends BaseIndexHandler {
   /// For HNSW, the "sidecar" is either a Lucene directory (`.vector.v912.hnsw.index/`)
   /// or the combined packed file (`.vector.hnsw.combined.index`). Either form is absorb-able.
   /// For IVF, the legacy or combined-extension single files are checked.
-  private boolean hasCombinedFile(File indexDir, String column, VectorBackendType backendType) {
+  private boolean hasCombinedFile(@Nullable File indexDir, String column, VectorBackendType backendType) {
+    if (indexDir == null) {
+      return false;
+    }
     File v3Dir = SegmentDirectoryPaths.segmentDirectoryFor(indexDir,
         _segmentDirectory.getSegmentMetadata().getVersion());
     if (backendType == VectorBackendType.HNSW) {
@@ -494,7 +598,16 @@ public class VectorIndexHandler extends BaseIndexHandler {
       }
       VectorIndexConfig desiredConfig = _vectorConfigs.get(column);
       VectorBackendType desiredBackend = desiredConfig.resolveBackendType();
-      VectorBackendType existingBackend = VectorIndexUtils.detectVectorIndexBackend(indexDir, column);
+      // Check before the storage migrations below: neither absorption nor extraction makes Lucene formats readable.
+      if (desiredBackend == VectorBackendType.HNSW && needsHnswRecovery(segmentWriter, column)) {
+        requireVectorRecoverySource(segmentWriter, column);
+        LOGGER.info("Rebuilding incompatible or interrupted HNSW index for segment: {}, column: {}", segmentName,
+            column);
+        segmentWriter.removeIndex(column, StandardIndexes.vector());
+        columnsToAddIdx.add(column);
+        continue;
+      }
+      VectorBackendType existingBackend = detectSidecarBackend(indexDir, column);
       // Storage-format comparison — see the twin check in needUpdateIndices.
       if (existingBackend != null && existingBackend != VectorIndexUtils.storageFormatOf(desiredBackend)) {
         LOGGER.info("Rebuilding Vector index for segment: {}, column: {} (backend changed from {} to {})",
@@ -532,6 +645,8 @@ public class VectorIndexHandler extends BaseIndexHandler {
       // into a sidecar file, then drop the consolidated entry. Preserves the bytes (no rebuild).
       if (!desiredConfig.isStoreInSegmentFile()
           && _segmentDirectory.getSegmentMetadata().getVersion() == SegmentVersion.v3
+          // The sidecar is written into the local directory: a segment without one keeps its consolidated entry.
+          && indexDir != null
           && existingBackend == null
           && !hasCombinedFile(indexDir, column, desiredBackend)) {
         extractConsolidatedToLegacyFile(segmentWriter, column, desiredBackend, indexDir);
@@ -591,6 +706,9 @@ public class VectorIndexHandler extends BaseIndexHandler {
     String columnName = columnMetadata.getColumnName();
     VectorIndexConfig config = _fieldIndexConfigs.get(columnName).getConfig(StandardIndexes.vector());
     VectorBackendType backendType = config.resolveBackendType();
+    if (backendType == VectorBackendType.HNSW && hasHnswRecoveryMarker(columnName)) {
+      requireVectorRecoverySource(segmentWriter, columnName);
+    }
     // Resolve the on-disk extension (or directory name) that the creator writes to. When
     // storeInSegmentFile=true the creator produces the combined-form directly; when false it writes
     // the legacy form (a Lucene directory for HNSW, a flat file for IVF). The .inprogress marker
@@ -637,7 +755,7 @@ public class VectorIndexHandler extends BaseIndexHandler {
     }
 
     // Delete the marker file.
-    FileUtils.deleteQuietly(inProgress);
+    FileUtils.forceDelete(inProgress);
 
     LOGGER.info("Created Vector index for segment: {}, column: {}", segmentName, columnName);
   }

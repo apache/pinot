@@ -51,13 +51,18 @@ import org.apache.calcite.sql.parser.SqlParserPos;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.sql.validate.SqlNameMatchers;
 import org.apache.calcite.tools.RelBuilder;
+import org.apache.calcite.util.DateString;
 import org.apache.calcite.util.NlsString;
 import org.apache.calcite.util.Sarg;
+import org.apache.calcite.util.TimeString;
 import org.apache.calcite.util.TimestampString;
 import org.apache.pinot.calcite.rex.PinotSealedSearchOperator;
 import org.apache.pinot.calcite.sql.fun.PinotOperatorTable;
+import org.apache.pinot.common.function.FunctionRegistry;
+import org.apache.pinot.common.function.TransformFunctionType;
 import org.apache.pinot.common.function.scalar.arithmetic.NegateScalarFunction;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
+import org.apache.pinot.query.type.OpenStructSqlType;
 import org.apache.pinot.spi.utils.BooleanUtils;
 import org.apache.pinot.spi.utils.ByteArray;
 import org.apache.pinot.spi.utils.UuidUtils;
@@ -117,6 +122,10 @@ public class RexExpressionUtils {
       return builder.getRexBuilder().makeCast(type, operand);
     }
 
+    // The third ITEM operand is the leaf's planned output type. SQL ITEM itself takes two operands.
+    if (operator.kind == SqlKind.ITEM && operands.size() == 3) {
+      return builder.call(operator, operands.subList(0, 2));
+    }
     return builder.call(operator, operands);
   }
 
@@ -313,6 +322,22 @@ public class RexExpressionUtils {
       return handleSearch(rexCall.operands.get(0), ((PinotSealedSearchOperator) rexCall.op).getSargLiteral());
     }
     switch (rexCall.op.kind) {
+      case ITEM: {
+        ColumnDataType resultType = RelToPlanNodeConverter.convertToColumnDataType(rexCall.type);
+        RexNode column = rexCall.operands.get(0);
+        if (!(column.getType() instanceof OpenStructSqlType)) {
+          return new RexExpression.FunctionCall(resultType, SqlKind.ITEM.name(), fromRexNodes(rexCall.operands));
+        }
+        RexNode key = rexCall.operands.get(1);
+        if (RexLiteral.isNullLiteral(key)) {
+          return new RexExpression.Literal(resultType, null);
+        }
+        Preconditions.checkArgument(column instanceof RexInputRef,
+            "OPEN_STRUCT key lookup requires a column reference");
+        // A segment may have inferred a different type or shape. Carry the planned type into pushed-down expressions.
+        return new RexExpression.FunctionCall(resultType, SqlKind.ITEM.name(), List.of(fromRexNode(column),
+            fromRexNode(key), new RexExpression.Literal(ColumnDataType.STRING, resultType.name())));
+      }
       case CAST:
         return handleCast(rexCall);
       case REINTERPRET:
@@ -329,8 +354,52 @@ public class RexExpressionUtils {
         return new RexExpression.FunctionCall(RelToPlanNodeConverter.convertToColumnDataType(rexCall.type),
             NegateScalarFunction.FUNCTION_NAME, fromRexNodes(rexCall.operands));
       default:
+        String functionName = getFunctionName(rexCall.op);
+        List<RexExpression> operands = fromRexNodes(rexCall.operands);
+        if (TransformFunctionType.isJsonExtractScalar(FunctionRegistry.canonicalize(functionName))
+            && rexCall.operands.size() == 4
+            && rexCall.operands.get(3) instanceof RexLiteral) {
+          operands.set(3, fromJsonExtractScalarDefaultLiteral((RexLiteral) rexCall.operands.get(3)));
+        }
         return new RexExpression.FunctionCall(RelToPlanNodeConverter.convertToColumnDataType(rexCall.type),
-            getFunctionName(rexCall.op), fromRexNodes(rexCall.operands));
+            functionName, operands);
+    }
+  }
+
+  /// Converts a `jsonExtractScalar` default to the representation produced by `RequestUtils#getLiteral(SqlLiteral)`.
+  /// The single-stage parser keeps temporal and UUID literals as their canonical source text rather than their
+  /// internal epoch/byte representations. Numeric literals retain the parser's historical narrowing and overflow
+  /// behavior. Both constant folding and runtime Rex serialization must use this bridge to stay engine-compatible.
+  public static RexExpression.Literal fromJsonExtractScalarDefaultLiteral(RexLiteral rexLiteral) {
+    if (rexLiteral.isNull()) {
+      return fromRexLiteral(rexLiteral);
+    }
+    switch (rexLiteral.getTypeName()) {
+      case DATE:
+        return new RexExpression.Literal(ColumnDataType.STRING,
+            Preconditions.checkNotNull(rexLiteral.getValueAs(DateString.class)).toString());
+      case TIME:
+        return new RexExpression.Literal(ColumnDataType.STRING,
+            Preconditions.checkNotNull(rexLiteral.getValueAs(TimeString.class)).toString());
+      case TIMESTAMP:
+        return new RexExpression.Literal(ColumnDataType.STRING,
+            Preconditions.checkNotNull(rexLiteral.getValueAs(TimestampString.class)).toString());
+      case UUID:
+        return new RexExpression.Literal(ColumnDataType.STRING,
+            Preconditions.checkNotNull(rexLiteral.getValueAs(UUID.class)).toString());
+      case DECIMAL:
+        // Exact integers narrow through longValue() (including its historical overflow behavior), while exact
+        // non-integers become DOUBLE.
+        BigDecimal decimalValue = (BigDecimal) rexLiteral.getValue();
+        if (rexLiteral.getType().getScale() == 0) {
+          long longValue = decimalValue.longValue();
+          return longValue <= Integer.MAX_VALUE && longValue >= Integer.MIN_VALUE
+              ? new RexExpression.Literal(ColumnDataType.INT, (int) longValue)
+              : new RexExpression.Literal(ColumnDataType.LONG, longValue);
+        }
+        return new RexExpression.Literal(ColumnDataType.DOUBLE, decimalValue.doubleValue());
+      default:
+        return fromRexLiteral(rexLiteral);
     }
   }
 

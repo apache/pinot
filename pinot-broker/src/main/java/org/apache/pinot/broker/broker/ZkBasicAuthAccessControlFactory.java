@@ -20,11 +20,12 @@ package org.apache.pinot.broker.broker;
 
 import java.util.Collection;
 import java.util.HashSet;
-import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.stream.Collectors;
+import java.util.function.BiPredicate;
+import javax.annotation.Nullable;
 import javax.ws.rs.NotAuthorizedException;
+import javax.ws.rs.core.HttpHeaders;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.helix.store.zk.ZkHelixPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
@@ -39,6 +40,7 @@ import org.apache.pinot.core.auth.ZkBasicAuthPrincipal;
 import org.apache.pinot.spi.auth.AuthorizationResult;
 import org.apache.pinot.spi.auth.TableAuthorizationResult;
 import org.apache.pinot.spi.auth.broker.RequesterIdentity;
+import org.apache.pinot.spi.config.user.UserConfig;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 
@@ -49,6 +51,10 @@ import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 /// number of tables/password etc.) or add/delete user without restarting your Pinot clusters,
 /// and these changes happen immediately.
 /// Users Configuration store in Helix Zookeeper and encrypted user password via Bcrypt Encryption Algorithm.
+///
+/// Users query the tables they have access to, matched by raw table name. Deleting rows with a SQL `DELETE` also
+/// requires the `DELETE` permission, granted explicitly: unlike on the controller, where a user without permissions
+/// has them all, a user without permissions does not delete rows through the broker.
 public class ZkBasicAuthAccessControlFactory extends AccessControlFactory {
 
   private AccessControl _accessControl;
@@ -69,7 +75,6 @@ public class ZkBasicAuthAccessControlFactory extends AccessControlFactory {
 
   /// Access Control using header-based basic http authentication
   private static class BasicAuthAccessControl implements AccessControl {
-    private Map<String, ZkBasicAuthPrincipal> _name2principal;
     private final AccessControlUserCache _userCache;
 
     public BasicAuthAccessControl(AccessControlUserCache userCache) {
@@ -85,8 +90,7 @@ public class ZkBasicAuthAccessControlFactory extends AccessControlFactory {
     public AuthorizationResult authorize(RequesterIdentity requesterIdentity, BrokerRequest brokerRequest) {
       if (brokerRequest == null || !brokerRequest.isSetQuerySource() || !brokerRequest.getQuerySource()
           .isSetTableName()) {
-        // no table restrictions? accept
-        return TableAuthorizationResult.success();
+        return authorize(requesterIdentity, Set.of());
       }
 
       return authorize(requesterIdentity, Set.of(brokerRequest.getQuerySource().getTableName()));
@@ -94,6 +98,23 @@ public class ZkBasicAuthAccessControlFactory extends AccessControlFactory {
 
     @Override
     public TableAuthorizationResult authorize(RequesterIdentity requesterIdentity, Set<String> tables) {
+      return authorizeTables(requesterIdentity, tables,
+          (principal, table) -> principal.hasTable(TableNameBuilder.extractRawTableName(table)));
+    }
+
+    @Override
+    public TableAuthorizationResult authorizePhysicalTables(RequesterIdentity requesterIdentity, Set<String> tables) {
+      return authorizeTables(requesterIdentity, tables, BasicAuthPrincipal::hasPhysicalTable);
+    }
+
+    @Override
+    public boolean hasAccessToSqlRouting(RequesterIdentity requesterIdentity, HttpHeaders httpHeaders,
+        String tableName) {
+      return authorizePhysicalTables(requesterIdentity, Set.of(tableName)).hasAccess();
+    }
+
+    private TableAuthorizationResult authorizeTables(RequesterIdentity requesterIdentity, Set<String> tables,
+        BiPredicate<BasicAuthPrincipal, String> hasTableAccess) {
       Optional<ZkBasicAuthPrincipal> principalOpt = getPrincipalAuth(requesterIdentity);
       if (!principalOpt.isPresent()) {
         throw new NotAuthorizedException("Basic");
@@ -105,7 +126,7 @@ public class ZkBasicAuthAccessControlFactory extends AccessControlFactory {
       ZkBasicAuthPrincipal principal = principalOpt.get();
       Set<String> failedTables = new HashSet<>();
       for (String table : tables) {
-        if (!principal.hasTable(TableNameBuilder.extractRawTableName(table))) {
+        if (!hasTableAccess.test(principal, table)) {
           failedTables.add(table);
         }
       }
@@ -115,15 +136,20 @@ public class ZkBasicAuthAccessControlFactory extends AccessControlFactory {
       return new TableAuthorizationResult(failedTables);
     }
 
+    @Override
+    public AuthorizationResult authorizeDeleteRows(RequesterIdentity requesterIdentity,
+        @Nullable HttpHeaders httpHeaders, String tableName) {
+      ZkBasicAuthPrincipal principal = getPrincipalAuth(requesterIdentity).orElse(null);
+      // The table is matched by raw name, as for queries
+      return BasicAuthPrincipalUtils.authorizeDeleteRows(principal, tableName,
+          principal != null && principal.hasTable(TableNameBuilder.extractRawTableName(tableName)));
+    }
+
     private Optional<ZkBasicAuthPrincipal> getPrincipalAuth(RequesterIdentity requesterIdentity) {
       Collection<String> tokens = extractAuthorizationTokens(requesterIdentity);
       if (tokens == null || tokens.isEmpty()) {
         return Optional.empty();
       }
-
-      Map<String, ZkBasicAuthPrincipal> name2principal =
-          BasicAuthPrincipalUtils.extractBasicAuthPrincipals(_userCache.getAllBrokerUserConfig()).stream()
-              .collect(Collectors.toMap(BasicAuthPrincipal::getName, p -> p));
 
       for (String token : tokens) {
         String username = BasicAuthTokenUtils.extractUsername(token);
@@ -133,12 +159,14 @@ public class ZkBasicAuthAccessControlFactory extends AccessControlFactory {
           continue;
         }
 
-        ZkBasicAuthPrincipal principal = name2principal.get(username);
-        if (principal == null) {
+        UserConfig userConfig = _userCache.getBrokerUserConfigForUsername(username);
+        if (userConfig == null) {
           continue;
         }
 
-        if (passwordMatches(principal, password)) {
+        ZkBasicAuthPrincipal principal = BasicAuthPrincipalUtils.extractBasicAuthPrincipal(userConfig);
+        // A user config can change while credentials are being verified.
+        if (passwordMatches(principal, password) && _userCache.getBrokerUserConfigForUsername(username) == userConfig) {
           return Optional.of(principal);
         }
       }

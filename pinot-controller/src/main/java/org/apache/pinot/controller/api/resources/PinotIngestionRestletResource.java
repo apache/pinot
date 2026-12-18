@@ -19,6 +19,7 @@
 package org.apache.pinot.controller.api.resources;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import io.swagger.annotations.Api;
 import io.swagger.annotations.ApiKeyAuthDefinition;
@@ -46,6 +47,7 @@ import javax.ws.rs.core.Response;
 import org.apache.pinot.common.auth.AuthProviderUtils;
 import org.apache.pinot.common.utils.DatabaseUtils;
 import org.apache.pinot.controller.ControllerConf;
+import org.apache.pinot.controller.api.access.AccessControlFactory;
 import org.apache.pinot.controller.api.access.AccessType;
 import org.apache.pinot.controller.api.access.Authenticate;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
@@ -56,6 +58,7 @@ import org.apache.pinot.controller.util.FileIngestionHelper.DataPayload;
 import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.Authorize;
 import org.apache.pinot.core.auth.TargetType;
+import org.apache.pinot.segment.local.segment.creator.RecordProcessingException;
 import org.apache.pinot.spi.auth.AuthProvider;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
@@ -112,6 +115,9 @@ public class PinotIngestionRestletResource {
   @Inject
   ControllerConf _controllerConf;
 
+  @Inject
+  AccessControlFactory _accessControlFactory;
+
   /// API to upload a file and ingest it into a Pinot table.
   /// This call will copy the file locally, create a segment and push the segment to Pinot.
   /// A response will be returned after the completion of all of the above steps.
@@ -131,7 +137,8 @@ public class PinotIngestionRestletResource {
   @Produces(MediaType.APPLICATION_JSON)
   @Consumes(MediaType.MULTIPART_FORM_DATA)
   @Path("/ingestFromFile")
-  @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.INGEST_FILE)
+  @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.INGEST_FILE,
+      tableScopeParam = "tableNameWithType")
   @Authenticate(AccessType.CREATE)
   @ApiOperation(value = "Ingest a file", notes = "Creates a segment using given file and pushes it to Pinot. "
       + "\n All steps happen on the controller. This API is NOT meant for production environments/large input files. "
@@ -147,15 +154,17 @@ public class PinotIngestionRestletResource {
       FormDataMultiPart fileUpload, @Suspended final AsyncResponse asyncResponse, @Context HttpHeaders headers) {
     tableNameWithType = DatabaseUtils.translateTableName(tableNameWithType, headers);
     try {
-      asyncResponse.resume(ingestData(tableNameWithType, batchConfigMapStr, new DataPayload(fileUpload)));
+      asyncResponse.resume(ingestData(tableNameWithType, batchConfigMapStr, new DataPayload(fileUpload), headers));
+    } catch (ControllerApplicationException e) {
+      asyncResponse.resume(e);
     } catch (IllegalArgumentException e) {
-      asyncResponse.resume(new ControllerApplicationException(LOGGER, String
-          .format("Got illegal argument when ingesting file into table: %s. %s", tableNameWithType, e.getMessage()),
-          Response.Status.BAD_REQUEST, e));
+      asyncResponse.resume(newIngestFromFileException(
+          String.format("Got illegal argument when ingesting file into table: %s. %s", tableNameWithType,
+              e.getMessage()), Response.Status.BAD_REQUEST, e));
     } catch (Exception e) {
-      asyncResponse.resume(new ControllerApplicationException(LOGGER,
-          String.format("Caught exception when ingesting file into table: %s. %s", tableNameWithType, e.getMessage()),
-          Response.Status.INTERNAL_SERVER_ERROR, e));
+      asyncResponse.resume(newIngestFromFileException(
+          String.format("Caught exception when ingesting file into table: %s. %s", tableNameWithType,
+              e.getMessage()), Response.Status.INTERNAL_SERVER_ERROR, e));
     }
   }
 
@@ -176,7 +185,8 @@ public class PinotIngestionRestletResource {
   @Produces(MediaType.APPLICATION_JSON)
   @Consumes(MediaType.MULTIPART_FORM_DATA)
   @Path("/ingestFromURI")
-  @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.INGEST_FILE)
+  @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.INGEST_FILE,
+      tableScopeParam = "tableNameWithType")
   @Authenticate(AccessType.CREATE)
   @ApiOperation(value = "Ingest from the given URI", notes =
       "Creates a segment using file at the given URI and pushes it to Pinot. "
@@ -200,7 +210,10 @@ public class PinotIngestionRestletResource {
       @Suspended final AsyncResponse asyncResponse, @Context HttpHeaders headers) {
     tableNameWithType = DatabaseUtils.translateTableName(tableNameWithType, headers);
     try {
-      asyncResponse.resume(ingestData(tableNameWithType, batchConfigMapStr, new DataPayload(new URI(sourceURIStr))));
+      asyncResponse.resume(
+          ingestData(tableNameWithType, batchConfigMapStr, new DataPayload(new URI(sourceURIStr)), headers));
+    } catch (ControllerApplicationException e) {
+      asyncResponse.resume(e);
     } catch (IllegalArgumentException | URISyntaxException e) {
       asyncResponse.resume(new ControllerApplicationException(LOGGER, "Invalid ingestFromURI request",
           Response.Status.BAD_REQUEST, e, ExceptionLogMode.TYPE_ONLY));
@@ -210,7 +223,8 @@ public class PinotIngestionRestletResource {
     }
   }
 
-  private SuccessResponse ingestData(String tableNameWithType, String batchConfigMapStr, DataPayload payload)
+  private SuccessResponse ingestData(String tableNameWithType, String batchConfigMapStr, DataPayload payload,
+      HttpHeaders headers)
       throws Exception {
     TableType tableType = TableNameBuilder.getTableTypeFromTableName(tableNameWithType);
     Preconditions
@@ -219,6 +233,8 @@ public class PinotIngestionRestletResource {
         .checkState(TableType.REALTIME != tableType, "Cannot ingest file into REALTIME table: %s", tableNameWithType);
     TableConfig tableConfig = _pinotHelixResourceManager.getTableConfig(tableNameWithType);
     Preconditions.checkState(tableConfig != null, "Table: %s not found", tableNameWithType);
+    ResourceUtils.checkMaterializedViewWrite(tableNameWithType, tableConfig, headers, _pinotHelixResourceManager,
+        _accessControlFactory, LOGGER);
     Map<String, String> batchConfigMap =
         JsonUtils.stringToObject(batchConfigMapStr, new TypeReference<Map<String, String>>() {
         });
@@ -232,6 +248,19 @@ public class PinotIngestionRestletResource {
             new File(_controllerConf.getLocalTempDir(), INGESTION_DIR), authProvider,
             _controllerConf.isIngestFromUriLocalFileSystemAllowed());
     return fileIngestionHelper.buildSegmentAndPush(payload);
+  }
+
+  /// A record failure returns the causes from its [RecordProcessingException] down, which describe the uploaded data.
+  /// Wrappers above it and other failures don't: they can involve files on the controller that the batch config names.
+  @VisibleForTesting
+  static ControllerApplicationException newIngestFromFileException(String message, Response.Status status,
+      Exception e) {
+    RecordProcessingException recordFailure =
+        org.apache.commons.lang3.exception.ExceptionUtils.throwableOfType(e, RecordProcessingException.class);
+    if (recordFailure != null) {
+      return ControllerApplicationException.withCausesInResponse(LOGGER, message, status, recordFailure);
+    }
+    return new ControllerApplicationException(LOGGER, message, status, e);
   }
 
   private URI getControllerUri() {

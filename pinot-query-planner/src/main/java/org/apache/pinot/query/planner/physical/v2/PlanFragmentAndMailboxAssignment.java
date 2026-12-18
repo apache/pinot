@@ -25,12 +25,14 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.BiFunction;
 import javax.annotation.Nullable;
 import org.apache.calcite.rel.RelDistribution;
 import org.apache.calcite.rel.core.TableScan;
 import org.apache.pinot.calcite.rel.hint.PinotHintOptions;
 import org.apache.pinot.calcite.rel.logical.PinotRelExchangeType;
 import org.apache.pinot.common.utils.DataSchema;
+import org.apache.pinot.core.routing.SegmentsToQuery;
 import org.apache.pinot.query.context.PhysicalPlannerContext;
 import org.apache.pinot.query.planner.PlanFragment;
 import org.apache.pinot.query.planner.physical.DispatchablePlanMetadata;
@@ -76,12 +78,13 @@ public class PlanFragmentAndMailboxAssignment {
     Result result = new Result();
     result._fragmentMetadataMap = context._fragmentMetadataMap;
     result._planFragmentMap = context._planFragmentMap;
+    result._lookupDimensionMetadataMap = context._lookupDimensionMetadataMap;
     return result;
   }
 
   private void process(PRelNode pRelNode, @Nullable PlanNode parent, int currentFragmentId, Context context) {
     if (pRelNode.unwrap() instanceof TableScan) {
-      processTableScan((PhysicalTableScan) pRelNode.unwrap(), currentFragmentId, context);
+      processTableScan((PhysicalTableScan) pRelNode.unwrap(), context._fragmentMetadataMap.get(currentFragmentId));
     }
     if (pRelNode.unwrap() instanceof PhysicalExchange) {
       PhysicalExchange physicalExchange = (PhysicalExchange) pRelNode.unwrap();
@@ -147,8 +150,8 @@ public class PlanFragmentAndMailboxAssignment {
     }
   }
 
-  private void processTableScan(PhysicalTableScan tableScan, int currentFragmentId, Context context) {
-    DispatchablePlanMetadata fragmentMetadata = context._fragmentMetadataMap.get(currentFragmentId);
+  /// Fills in the given metadata of a leaf stage from the table scan it runs.
+  private void processTableScan(PhysicalTableScan tableScan, DispatchablePlanMetadata fragmentMetadata) {
     TableScanMetadata tableScanMetadata = Objects.requireNonNull(tableScan.getTableScanMetadata(),
         "No metadata in table scan PRelNode");
     String tableName = tableScanMetadata.getScannedTables().stream().findFirst().orElseThrow();
@@ -160,8 +163,10 @@ public class PlanFragmentAndMailboxAssignment {
 
     // Handle logical tables vs physical tables differently
     if (tableScanMetadata.isLogicalTable()) {
-      // For logical tables, use workerIdToTableSegmentsMap (physicalTableName -> segments)
+      // For logical tables, use workerIdToTableSegmentsMap (physicalTableName -> segments), and carry the route info
+      // that marks the stage as the scan of a logical table, as the default planner path does
       fragmentMetadata.setWorkerIdToTableSegmentsMap(tableScanMetadata.getWorkerIdToLogicalTableSegmentsMap());
+      fragmentMetadata.setLogicalTableRouteInfo(tableScanMetadata.getLogicalTableRouteInfo());
     } else {
       // For physical tables, use workerIdToSegmentsMap (tableType -> segments)
       fragmentMetadata.setWorkerIdToSegmentsMap(tableScanMetadata.getWorkedIdToSegmentsMap());
@@ -187,9 +192,8 @@ public class PlanFragmentAndMailboxAssignment {
   private void processLookupLocalExchange(PRelNode pRelNode, @Nullable PlanNode parent, int currentFragmentId,
       Context context) {
     // Find the dim table scan in the exchange's children and register it with empty segments.
-    DispatchablePlanMetadata fragmentMetadata = context._fragmentMetadataMap.get(currentFragmentId);
     for (PRelNode child : pRelNode.getPRelInputs()) {
-      registerDimTableInFragment(child, fragmentMetadata);
+      registerDimTableInFragment(child, currentFragmentId, context);
     }
     // Process children in the same fragment (no MailboxSend/Receive), but skip processTableScan
     // by converting PRelNodes to PlanNodes directly. The right side of a lookup join is always
@@ -212,7 +216,11 @@ public class PlanFragmentAndMailboxAssignment {
   /// Recursively find TableScan nodes and register the dim table name in the fragment metadata with
   /// fake empty segments per worker, matching V1's `WorkerManager.assignWorkersToNonRootFragment`
   /// behavior for lookup joins.
-  private void registerDimTableInFragment(PRelNode pRelNode, DispatchablePlanMetadata fragmentMetadata) {
+  ///
+  /// The scan of the dim table is kept apart as the leaf stage it would be without the lookup join, with the segments
+  /// that routing selected for it, see [Result#_lookupDimensionMetadataMap].
+  private void registerDimTableInFragment(PRelNode pRelNode, int fragmentId, Context context) {
+    DispatchablePlanMetadata fragmentMetadata = context._fragmentMetadataMap.get(fragmentId);
     if (pRelNode.unwrap() instanceof TableScan) {
       PhysicalTableScan tableScan = (PhysicalTableScan) pRelNode.unwrap();
       TableScanMetadata tableScanMetadata = Objects.requireNonNull(tableScan.getTableScanMetadata(),
@@ -224,20 +232,26 @@ public class PlanFragmentAndMailboxAssignment {
       // Use putIfAbsent rather than overwrite to be defensive if called multiple times.
       Map<Integer, QueryServerInstance> workers = fragmentMetadata.getWorkerIdToServerInstanceMap();
       if (workers != null) {
-        Map<Integer, Map<String, List<String>>> existing = fragmentMetadata.getWorkerIdToSegmentsMap();
-        Map<Integer, Map<String, List<String>>> fakeSegmentsMap =
+        Map<Integer, Map<String, SegmentsToQuery>> existing = fragmentMetadata.getWorkerIdToSegmentsMap();
+        Map<Integer, Map<String, SegmentsToQuery>> fakeSegmentsMap =
             existing != null ? new HashMap<>(existing) : new HashMap<>();
+        Map<String, SegmentsToQuery> noSegments = Map.of(TableType.OFFLINE.name(), new SegmentsToQuery(List.of()));
         for (Integer workerId : workers.keySet()) {
-          fakeSegmentsMap.putIfAbsent(workerId, Map.of(TableType.OFFLINE.name(), List.of()));
+          fakeSegmentsMap.putIfAbsent(workerId, noSegments);
         }
         fragmentMetadata.setWorkerIdToSegmentsMap(fakeSegmentsMap);
       }
       NodeHint nodeHint = NodeHint.fromRelHints(tableScan.getHints());
       fragmentMetadata.setTableOptions(nodeHint.getHintOptions().get(PinotHintOptions.TABLE_HINT_OPTIONS));
+      DispatchablePlanMetadata dimensionMetadata = new DispatchablePlanMetadata();
+      dimensionMetadata.setWorkerIdToServerInstanceMap(
+          createWorkerMap(pRelNode.getPinotDataDistributionOrThrow().getWorkers(), context));
+      processTableScan(tableScan, dimensionMetadata);
+      context._lookupDimensionMetadataMap.put(fragmentId, dimensionMetadata);
       return;
     }
     for (PRelNode child : pRelNode.getPRelInputs()) {
-      registerDimTableInFragment(child, fragmentMetadata);
+      registerDimTableInFragment(child, fragmentId, context);
     }
   }
 
@@ -286,10 +300,10 @@ public class PlanFragmentAndMailboxAssignment {
         for (int workerId = 0; workerId < senderWorkers.size(); workerId++) {
           QueryServerInstance senderWorker = senderWorkers.get(workerId);
           QueryServerInstance receiverWorker = receiverWorkers.get(workerId);
-          MailboxInfos mailboxInfosForSender = new SharedMailboxInfos(new MailboxInfo(receiverWorker.getHostname(),
-              receiverWorker.getQueryMailboxPort(), List.of(workerId)));
-          MailboxInfos mailboxInfosForReceiver = new SharedMailboxInfos(new MailboxInfo(senderWorker.getHostname(),
-              senderWorker.getQueryMailboxPort(), List.of(workerId)));
+          MailboxInfos mailboxInfosForSender =
+              new SharedMailboxInfos(MailboxInfo.ofReceivers(receiverWorker, List.of(workerId)));
+          MailboxInfos mailboxInfosForReceiver =
+              new SharedMailboxInfos(MailboxInfo.ofSenders(senderWorker, List.of(workerId)));
           senderMailboxMap.computeIfAbsent(workerId, (x) -> new HashMap<>()).put(receiverStageId,
               mailboxInfosForSender);
           receiverMailboxMap.computeIfAbsent(workerId, (x) -> new HashMap<>()).put(
@@ -299,13 +313,13 @@ public class PlanFragmentAndMailboxAssignment {
       case SINGLETON_EXCHANGE: {
         Preconditions.checkState(receiverWorkers.size() == 1, "Singleton expects single instance in receiver");
         QueryServerInstance receiverWorker = receiverWorkers.get(0);
-        MailboxInfos mailboxInfosForSender = new SharedMailboxInfos(
-            new MailboxInfo(receiverWorker.getHostname(), receiverWorker.getQueryMailboxPort(), List.of(0)));
+        MailboxInfos mailboxInfosForSender =
+            new SharedMailboxInfos(MailboxInfo.ofReceivers(receiverWorker, List.of(0)));
         for (int workerId = 0; workerId < senderWorkers.size(); workerId++) {
           senderMailboxMap.computeIfAbsent(workerId, (x) -> new HashMap<>())
               .put(receiverStageId, mailboxInfosForSender);
         }
-        List<MailboxInfo> mailboxInfoListForReceiver = createMailboxInfo(senderWorkers);
+        List<MailboxInfo> mailboxInfoListForReceiver = createMailboxInfo(senderWorkers, MailboxInfo::ofSenders);
         receiverMailboxMap.computeIfAbsent(0, (x) -> new HashMap<>())
             .put(senderStageId, new SharedMailboxInfos(mailboxInfoListForReceiver));
         break;
@@ -313,8 +327,10 @@ public class PlanFragmentAndMailboxAssignment {
       case RANDOM_EXCHANGE:
       case PARTITIONING_EXCHANGE:
       case BROADCAST_EXCHANGE: {
-        MailboxInfos mailboxInfoListForSender = new MailboxInfos(createMailboxInfo(receiverWorkers));
-        MailboxInfos mailboxInfoListForReceiver = new MailboxInfos(createMailboxInfo(senderWorkers));
+        MailboxInfos mailboxInfoListForSender =
+            new MailboxInfos(createMailboxInfo(receiverWorkers, MailboxInfo::ofReceivers));
+        MailboxInfos mailboxInfoListForReceiver =
+            new MailboxInfos(createMailboxInfo(senderWorkers, MailboxInfo::ofSenders));
         for (int receiverWorkerId = 0; receiverWorkerId < receiverWorkers.size(); receiverWorkerId++) {
           receiverMailboxMap.computeIfAbsent(receiverWorkerId, (x) -> new HashMap<>()).put(senderStageId,
               mailboxInfoListForReceiver);
@@ -333,14 +349,15 @@ public class PlanFragmentAndMailboxAssignment {
     }
   }
 
-  private static List<MailboxInfo> createMailboxInfo(Map<Integer, QueryServerInstance> workers) {
+  private static List<MailboxInfo> createMailboxInfo(Map<Integer, QueryServerInstance> workers,
+      BiFunction<QueryServerInstance, List<Integer>, MailboxInfo> mailboxInfoFactory) {
     Map<QueryServerInstance, List<Integer>> workersByUniqueHostPort = new HashMap<>();
     for (var entry : workers.entrySet()) {
       workersByUniqueHostPort.computeIfAbsent(entry.getValue(), (x) -> new ArrayList<>()).add(entry.getKey());
     }
     List<MailboxInfo> result = new ArrayList<>();
     for (var entry : workersByUniqueHostPort.entrySet()) {
-      result.add(new MailboxInfo(entry.getKey().getHostname(), entry.getKey().getQueryMailboxPort(), entry.getValue()));
+      result.add(mailboxInfoFactory.apply(entry.getKey(), entry.getValue()));
     }
     // IMP: Return mailbox info sorted by workerIds. This is because SendingMailbox are created in this order, and
     // record assignment for hash exchange follows modulo arithmetic. e.g. if we have sending mailbox in order:
@@ -357,6 +374,7 @@ public class PlanFragmentAndMailboxAssignment {
     final PhysicalPlannerContext _physicalPlannerContext;
     Map<Integer, PlanFragment> _planFragmentMap = new HashMap<>();
     Map<Integer, DispatchablePlanMetadata> _fragmentMetadataMap = new HashMap<>();
+    Map<Integer, DispatchablePlanMetadata> _lookupDimensionMetadataMap = new HashMap<>();
 
     public Context(PhysicalPlannerContext physicalPlannerContext) {
       _physicalPlannerContext = physicalPlannerContext;
@@ -366,5 +384,9 @@ public class PlanFragmentAndMailboxAssignment {
   public static class Result {
     public Map<Integer, PlanFragment> _planFragmentMap;
     public Map<Integer, DispatchablePlanMetadata> _fragmentMetadataMap;
+    /// By the id of each lookup join fragment, the scan of its dimension table as the leaf stage it would be without
+    /// the lookup join: its workers and the segments that routing selected for them. The fragment itself carries
+    /// empty segment lists for the dimension table, which the join reads in full from the server.
+    public Map<Integer, DispatchablePlanMetadata> _lookupDimensionMetadataMap;
   }
 }

@@ -18,7 +18,13 @@
  */
 package org.apache.pinot.controller.api.resources;
 
+import com.google.common.collect.BiMap;
+import com.google.common.collect.HashBiMap;
+import com.sun.net.httpserver.HttpServer;
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -26,26 +32,34 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
+import javax.ws.rs.core.HttpHeaders;
+import javax.ws.rs.core.Response;
+import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager;
 import org.apache.helix.model.IdealState;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
-import org.apache.helix.zookeeper.zkclient.exception.ZkMarshallingError;
 import org.apache.pinot.common.exception.TableNotFoundException;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadataCustomMapModifier;
 import org.apache.pinot.common.utils.LLCSegmentName;
+import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
 import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.spi.utils.JsonUtils;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anySet;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -289,30 +303,31 @@ public class PinotSegmentRestletResourceTest {
     verify(_pinotHelixResourceManager, never()).getSegmentMetadataZnRecord(any(), any());
   }
 
-  @Test
-  public void testUpdateSegmentZKMetadataCustomMapDecodesPathComponent() {
+  @DataProvider
+  public Object[][] pathComponents() {
+    return new Object[][]{
+        {"segment+plus", "segment+plus"}, {"segment%2Bplus", "segment+plus"},
+        {"segment%20space", "segment space"}, {"segment%25percent", "segment%percent"}
+    };
+  }
+
+  @Test(dataProvider = "pathComponents")
+  public void testUpdateSegmentZKMetadataCustomMapDecodesPathComponent(String encoded, String decoded) {
     String tableNameWithType = "testTable_OFFLINE";
     String modifier = new SegmentZKMetadataCustomMapModifier(
         SegmentZKMetadataCustomMapModifier.ModifyMode.UPDATE, Map.of("key", "value")).toJsonString();
-    Map<String, String> encodedToDecoded = Map.of(
-        "segment+plus", "segment+plus", "segment%2Bplus", "segment+plus",
-        "segment%20space", "segment space", "segment%25percent", "segment%percent");
-    for (Map.Entry<String, String> entry : encodedToDecoded.entrySet()) {
-      SegmentZKMetadata metadata = new SegmentZKMetadata(entry.getValue());
-      metadata.setCrc(123L);
-      ZNRecord record = metadata.toZNRecord();
-      record.setVersion(7);
-      when(_pinotHelixResourceManager.getSegmentMetadataZnRecord(tableNameWithType, entry.getValue()))
-          .thenReturn(record);
-      when(_pinotHelixResourceManager.updateZkMetadataWithoutDataChange(eq(tableNameWithType), any(), eq(7)))
-          .thenReturn(true);
+    SegmentZKMetadata metadata = new SegmentZKMetadata(decoded);
+    metadata.setCrc(123L);
+    ZNRecord record = metadata.toZNRecord();
+    record.setVersion(7);
+    when(_pinotHelixResourceManager.getSegmentMetadataZnRecord(tableNameWithType, decoded)).thenReturn(record);
+    when(_pinotHelixResourceManager.updateZkMetadataWithoutDataChange(eq(tableNameWithType), any(), eq(7)))
+        .thenReturn(true);
 
-      _pinotSegmentRestletResource.updateSegmentZKMetadataCustomMap(tableNameWithType, entry.getKey(), "123",
-          new ByteArrayInputStream(modifier.getBytes(StandardCharsets.UTF_8)), null);
+    _pinotSegmentRestletResource.updateSegmentZKMetadataCustomMap(tableNameWithType, encoded, "123",
+        new ByteArrayInputStream(modifier.getBytes(StandardCharsets.UTF_8)), null);
 
-      verify(_pinotHelixResourceManager).getSegmentMetadataZnRecord(tableNameWithType, entry.getValue());
-      clearInvocations(_pinotHelixResourceManager);
-    }
+    verify(_pinotHelixResourceManager).getSegmentMetadataZnRecord(tableNameWithType, decoded);
   }
 
   @Test
@@ -354,51 +369,90 @@ public class PinotSegmentRestletResourceTest {
     verify(_pinotHelixResourceManager).updateZkMetadataWithoutDataChange(eq(tableNameWithType), any(), eq(7));
   }
 
+  /// 1 segment x 3 replicas without columns is 3 entries. Every case is rejected before any server is contacted.
   @Test
-  public void testUpdateSegmentZKMetadataCustomMapDoesNotAddRecordSizeLimit() {
-    String tableNameWithType = "testTable_OFFLINE";
-    String segmentName = "testSegment";
-    SegmentZKMetadata segmentZKMetadata = new SegmentZKMetadata(segmentName);
-    segmentZKMetadata.setCrc(123L);
-    segmentZKMetadata.getSimpleFields().put("oversized", "x".repeat(950_000));
-    ZNRecord segmentMetadataRecord = segmentZKMetadata.toZNRecord();
-    segmentMetadataRecord.setVersion(7);
-    when(_pinotHelixResourceManager.getSegmentMetadataZnRecord(tableNameWithType, segmentName))
-        .thenReturn(segmentMetadataRecord);
-    when(_pinotHelixResourceManager.updateZkMetadataWithoutDataChange(eq(tableNameWithType), any(), eq(7)))
-        .thenReturn(true);
-    String modifier = new SegmentZKMetadataCustomMapModifier(
-        SegmentZKMetadataCustomMapModifier.ModifyMode.UPDATE, Map.of("task.lastProcessedTime", "1234"))
-        .toJsonString();
+  public void testGetServerMetadataEntryLimits()
+      throws Exception {
+    ControllerConf controllerConf = new ControllerConf();
+    controllerConf.setProperty(ControllerConf.SEGMENT_METADATA_DEFAULT_ENTRY_LIMIT, 2);
+    controllerConf.setProperty(ControllerConf.SEGMENT_METADATA_MAX_ENTRY_LIMIT, 10);
+    _pinotSegmentRestletResource._controllerConf = controllerConf;
+    when(_pinotHelixResourceManager.getExistingTableNamesWithType(eq("testTable"), any()))
+        .thenReturn(List.of("testTable_OFFLINE"));
+    when(_pinotHelixResourceManager.getServerToSegmentsMap("testTable_OFFLINE"))
+        .thenReturn(Map.of("server0", List.of("seg0"), "server1", List.of("seg0"), "server2", List.of("seg0")));
 
-    _pinotSegmentRestletResource.updateSegmentZKMetadataCustomMap(tableNameWithType, segmentName, "123",
-        new ByteArrayInputStream(modifier.getBytes(StandardCharsets.UTF_8)), null);
-
-    verify(_pinotHelixResourceManager).updateZkMetadataWithoutDataChange(eq(tableNameWithType), any(), eq(7));
+    // Omitted: the configured default applies
+    assertServerMetadataRejected(null, "above the limit of 2");
+    // Explicit: overrides the default, so a smaller value applies too
+    assertServerMetadataRejected(1, "above the limit of 1");
+    // Explicit: must be positive and at most the configured max
+    assertServerMetadataRejected(0, ControllerConf.SEGMENT_METADATA_MAX_ENTRY_LIMIT);
+    assertServerMetadataRejected(11, ControllerConf.SEGMENT_METADATA_MAX_ENTRY_LIMIT);
+    verify(_pinotHelixResourceManager, never()).getDataInstanceAdminEndpoints(anySet());
   }
 
+  /// 1 segment x 3 replicas without columns is 3 entries. An explicit maxEntries above the configured default and
+  /// equal to the configured max is accepted, so the max is inclusive.
   @Test
-  public void testUpdateSegmentZKMetadataCustomMapMapsSerializerLimitToPayloadTooLarge() {
-    String tableNameWithType = "testTable_OFFLINE";
-    String segmentName = "testSegment";
-    SegmentZKMetadata segmentZKMetadata = new SegmentZKMetadata(segmentName);
-    segmentZKMetadata.setCrc(123L);
-    ZNRecord segmentMetadataRecord = segmentZKMetadata.toZNRecord();
-    segmentMetadataRecord.setVersion(7);
-    when(_pinotHelixResourceManager.getSegmentMetadataZnRecord(tableNameWithType, segmentName))
-        .thenReturn(segmentMetadataRecord);
-    when(_pinotHelixResourceManager.updateZkMetadataWithoutDataChange(eq(tableNameWithType), any(), eq(7)))
-        .thenThrow(new ZkMarshallingError("ZNRecord exceeds the serializer write limit"));
-    String modifier = new SegmentZKMetadataCustomMapModifier(
-        SegmentZKMetadataCustomMapModifier.ModifyMode.UPDATE, Map.of("task.lastProcessedTime", "1234"))
-        .toJsonString();
+  public void testGetServerMetadataAtMaxEntryLimit()
+      throws Exception {
+    ControllerConf controllerConf = new ControllerConf();
+    controllerConf.setProperty(ControllerConf.SEGMENT_METADATA_DEFAULT_ENTRY_LIMIT, 2);
+    controllerConf.setProperty(ControllerConf.SEGMENT_METADATA_MAX_ENTRY_LIMIT, 3);
+    _pinotSegmentRestletResource._controllerConf = controllerConf;
+    ExecutorService executor = Executors.newFixedThreadPool(3);
+    PoolingHttpClientConnectionManager connectionManager = new PoolingHttpClientConnectionManager();
+    _pinotSegmentRestletResource._executor = executor;
+    _pinotSegmentRestletResource._connectionManager = connectionManager;
+    List<HttpServer> httpServers = new ArrayList<>();
+    try {
+      BiMap<String, String> serverToEndpoint = HashBiMap.create();
+      for (String server : List.of("server0", "server1", "server2")) {
+        HttpServer httpServer = startServer("seg0");
+        httpServers.add(httpServer);
+        serverToEndpoint.put(server, "http://localhost:" + httpServer.getAddress().getPort());
+      }
+      when(_pinotHelixResourceManager.getExistingTableNamesWithType(eq("testTable"), any()))
+          .thenReturn(List.of("testTable_OFFLINE"));
+      when(_pinotHelixResourceManager.getServerToSegmentsMap("testTable_OFFLINE"))
+          .thenReturn(Map.of("server0", List.of("seg0"), "server1", List.of("seg0"), "server2", List.of("seg0")));
+      when(_pinotHelixResourceManager.getDataInstanceAdminEndpoints(anySet())).thenReturn(serverToEndpoint);
 
-    ControllerApplicationException exception = expectThrows(ControllerApplicationException.class,
-        () -> _pinotSegmentRestletResource.updateSegmentZKMetadataCustomMap(tableNameWithType, segmentName, "123",
-            new ByteArrayInputStream(modifier.getBytes(StandardCharsets.UTF_8)), null));
+      String metadata = _pinotSegmentRestletResource.getServerMetadata("testTable", "OFFLINE", List.of(), List.of(),
+          3, mock(HttpHeaders.class));
 
-    assertEquals(exception.getResponse().getStatus(), 413);
-    verify(_pinotHelixResourceManager).updateZkMetadataWithoutDataChange(eq(tableNameWithType), any(), eq(7));
+      assertEquals(JsonUtils.stringToJsonNode(metadata).get("seg0").get("segmentName").asText(), "seg0");
+    } finally {
+      httpServers.forEach(server -> server.stop(0));
+      executor.shutdownNow();
+      connectionManager.close();
+    }
+  }
+
+  /// Starts a fake server whose table-level metadata endpoint returns metadata for the given segment.
+  private static HttpServer startServer(String segment)
+      throws IOException {
+    byte[] body = JsonUtils.objectToString(
+            JsonUtils.newObjectNode().set(segment, JsonUtils.newObjectNode().put("segmentName", segment)))
+        .getBytes(StandardCharsets.UTF_8);
+    HttpServer httpServer = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
+    httpServer.createContext("/tables/testTable_OFFLINE/segments/metadata", exchange -> {
+      exchange.sendResponseHeaders(200, body.length);
+      try (OutputStream out = exchange.getResponseBody()) {
+        out.write(body);
+      }
+    });
+    httpServer.start();
+    return httpServer;
+  }
+
+  private void assertServerMetadataRejected(@Nullable Integer maxEntries, String expectedMessage) {
+    ControllerApplicationException e = expectThrows(ControllerApplicationException.class,
+        () -> _pinotSegmentRestletResource.getServerMetadata("testTable", "OFFLINE", List.of(), List.of(), maxEntries,
+            mock(HttpHeaders.class)));
+    assertEquals(e.getResponse().getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
+    assertTrue(e.getMessage().contains(expectedMessage), e.getMessage());
   }
 
   private List<String> getSegmentForPartition(String tableName, int partitionID, int sequenceNumberOffset,

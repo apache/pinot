@@ -42,6 +42,7 @@ import org.apache.pinot.core.operator.transform.function.TransformFunctionFactor
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.datasource.DataSource;
+import org.apache.pinot.spi.data.Schema;
 
 
 public class ExpressionFilterOperator extends BaseFilterOperator {
@@ -54,6 +55,11 @@ public class ExpressionFilterOperator extends BaseFilterOperator {
   private final PredicateEvaluator _predicateEvaluator;
 
   public ExpressionFilterOperator(IndexSegment segment, QueryContext queryContext, Predicate predicate, int numDocs) {
+    this(segment, queryContext, predicate, numDocs, queryContext.getSchema());
+  }
+
+  public ExpressionFilterOperator(IndexSegment segment, QueryContext queryContext, Predicate predicate, int numDocs,
+      Schema schema) {
     super(numDocs, queryContext.isNullHandlingEnabled());
     _queryContext = queryContext;
 
@@ -64,7 +70,7 @@ public class ExpressionFilterOperator extends BaseFilterOperator {
     _dataSourceMap = new HashMap<>(mapCapacity);
     Map<String, ColumnContext> columnContextMap = new HashMap<>(mapCapacity);
     columns.forEach(column -> {
-      DataSource dataSource = segment.getDataSource(column, queryContext.getSchema());
+      DataSource dataSource = segment.getDataSource(column, schema);
       _dataSourceMap.put(column, dataSource);
       columnContextMap.put(column, ColumnContext.fromDataSource(dataSource));
     });

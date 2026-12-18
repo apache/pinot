@@ -43,4 +43,9 @@ public class MutableNullValueVector implements NullValueVectorReader {
   public ImmutableRoaringBitmap getNullBitmap() {
     return _nullBitmap.getMutableRoaringBitmap();
   }
+
+  @Override
+  public boolean isNonNull() {
+    return _nullBitmap.isEmpty();
+  }
 }

@@ -33,6 +33,7 @@ import java.util.concurrent.Phaser;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.pinot.segment.local.realtime.impl.invertedindex.RealtimeLuceneTextIndexSearcherPool;
 import org.apache.pinot.segment.spi.index.creator.VectorIndexConfig;
@@ -42,6 +43,9 @@ import org.testng.Assert;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
+
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertThrows;
 
 
 public class MutableVectorIndexTest {
@@ -115,6 +119,7 @@ public class MutableVectorIndexTest {
   private static MutableVectorIndex create2DIndex(long commitDocs, int docIdOffset) {
     Map<String, String> properties = new HashMap<>();
     properties.put("commitDocs", String.valueOf(commitDocs));
+    properties.put("commitIntervalMs", String.valueOf(TimeUnit.DAYS.toMillis(1)));
     properties.put("vectorIndexType", "HNSW");
     properties.put("vectorDimension", "2");
     VectorIndexConfig config = new VectorIndexConfig(false, "HNSW", 2, 1,
@@ -238,9 +243,56 @@ public class MutableVectorIndexTest {
   }
 
   @Test
+  public void testUnfilteredSearchSeesEachCommitButNotUncommittedDocs() {
+    // commitDocs=4 commits on the 4th and 8th adds
+    MutableVectorIndex index = create2DIndex(4, 0);
+    try {
+      float[] query = {1.0F, 0.0F};
+      Assert.assertEquals(index.getDocIds(query, 10).toArray(), new int[]{0, 1, 2, 3});
+
+      // The 5th and 6th adds are not committed, so the unfiltered committed view must not see them yet
+      addVector(index, new float[]{0.5F, 0.5F}, 4);
+      addVector(index, new float[]{-1.0F, 0.0F}, 5);
+      Assert.assertEquals(index.getDocIds(query, 10).toArray(), new int[]{0, 1, 2, 3});
+
+      // The 8th add commits, and the reused searcher must be refreshed to that commit
+      addVector(index, new float[]{0.5F, -0.5F}, 6);
+      addVector(index, new float[]{-0.5F, 0.5F}, 7);
+      Assert.assertEquals(index.getDocIds(query, 10).toArray(), new int[]{0, 1, 2, 3, 4, 5, 6, 7});
+    } finally {
+      index.close();
+    }
+  }
+
+  @Test
+  public void testUnfilteredSearchRetriesFailedCommittedReopen() {
+    AtomicInteger reopenAttempts = new AtomicInteger();
+    VectorIndexConfig config = new VectorIndexConfig(false, "HNSW", 2, 1,
+        VectorIndexConfig.VectorDistanceFunction.EUCLIDEAN, Map.of("commitDocs", "1"));
+    try (MutableVectorIndex index =
+        new MutableVectorIndex("mutableVectorIndexCommitRetryTest_" + System.nanoTime(), COLUMN_NAME, config) {
+          @Override
+          void doCommittedReopen()
+              throws IOException {
+            if (reopenAttempts.incrementAndGet() <= 2) {
+              throw new IOException("injected committed reopen failure");
+            }
+            super.doCommittedReopen();
+          }
+        }) {
+      float[] vector = {1.0F, 0.0F};
+      addVector(index, vector, 10);
+      assertEquals(reopenAttempts.get(), 1);
+      assertThrows(RuntimeException.class, () -> index.getDocIds(vector, 1));
+      assertEquals(index.getDocIds(vector, 1), bitmapOf(10));
+      assertEquals(index.getDocIds(vector, 1), bitmapOf(10));
+      assertEquals(reopenAttempts.get(), 3, "Queries should reuse the recovered searcher until the next commit");
+    }
+  }
+
+  @Test
   public void testFilteredSearchSeesUncommittedDocs() {
-    // commitDocs is far larger than the number of added docs and commitIntervalMs defaults to 10s, so no
-    // commit has happened: NRT visibility is what makes the filtered search see the rows at all
+    // No commit has occurred, so only the NRT reader can see the rows.
     MutableVectorIndex index = create2DIndex(1_000_000, 0);
     try {
       ImmutableRoaringBitmap filtered =
