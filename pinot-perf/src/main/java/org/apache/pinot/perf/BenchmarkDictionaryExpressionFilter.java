@@ -34,7 +34,7 @@ import org.apache.commons.io.FileUtils;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
 import org.apache.pinot.queries.BaseQueriesTest;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
@@ -443,10 +443,8 @@ public class BenchmarkDictionaryExpressionFilter extends BaseQueriesTest {
     config.setTableName(TABLE_NAME);
     config.setSegmentName(segmentName);
     config.setDefaultNullHandlingEnabled(true);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
     try (RecordReader recordReader = new GeneratedDataRecordReader(rows)) {
-      driver.init(config, recordReader);
-      driver.build();
+      new SegmentIndexCreationDriver(config, recordReader).build();
     }
   }
 
