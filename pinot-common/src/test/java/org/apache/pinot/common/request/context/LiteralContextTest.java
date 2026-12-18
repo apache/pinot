@@ -281,6 +281,15 @@ public class LiteralContextTest {
   }
 
   @Test
+  public void testArrayLiteralToStringIsComputedOnce() {
+    LiteralContext literalContext = new LiteralContext(DataType.FLOAT, new float[]{0.5f, -1.25f});
+
+    String first = literalContext.toString();
+    assertEquals(first, "'[0.5, -1.25]'");
+    assertSame(literalContext.toString(), first);
+  }
+
+  @Test
   public void testUuidLiteral() {
     UUID uuid = UUID.fromString("550e8400-e29b-41d4-a716-446655440000");
     LiteralContext literalContext = new LiteralContext(DataType.UUID, uuid);
