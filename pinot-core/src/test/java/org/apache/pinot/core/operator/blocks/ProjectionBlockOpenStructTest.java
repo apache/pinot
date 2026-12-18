@@ -29,6 +29,10 @@ import org.apache.commons.io.FileUtils;
 import org.apache.pinot.core.common.BlockValSet;
 import org.apache.pinot.core.common.DataBlockCache;
 import org.apache.pinot.core.common.DataFetcher;
+import org.apache.pinot.core.operator.ColumnContext;
+import org.apache.pinot.core.operator.transform.function.IdentifierTransformFunction;
+import org.apache.pinot.core.operator.transform.function.ItemTransformFunction;
+import org.apache.pinot.core.operator.transform.function.LiteralTransformFunction;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.segment.readers.PinotSegmentUtil;
@@ -50,6 +54,9 @@ import org.apache.pinot.spi.utils.ReadMode;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.testng.annotations.Test;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -127,6 +134,54 @@ public class ProjectionBlockOpenStructTest {
 
     ProjectionBlock projectionBlock = new ProjectionBlock(dataSourceMap, dataBlockCache);
     assertNotNull(projectionBlock.getBlockValueSet(new String[]{OPEN_STRUCT_COLUMN, KEY}));
+  }
+
+  /// Two expressions over the same STRING key in one projection, read as INT: `CAST(m['k'] AS INT)` and
+  /// `CAST(m['k'] AS INT) > 0`. The first bulk read throws on the padded `" 100 "` and falls back to the conversion,
+  /// which trims. The cache had marked the column loaded before the fetch, so the partly filled array it kept was
+  /// handed to the second expression, which read `[0, 0]` and got the comparison wrong.
+  @Test
+  public void testAFailedNumericReadIsNotCachedForTheNextExpression() {
+    String[] values = {" 100 ", "1"};
+    ForwardIndexReader<?> forwardIndex = mock(ForwardIndexReader.class);
+    when(forwardIndex.isDictionaryEncoded()).thenReturn(false);
+    when(forwardIndex.isSingleValue()).thenReturn(true);
+    when(forwardIndex.getStoredType()).thenReturn(DataType.STRING);
+    when(forwardIndex.getString(anyInt(), any())).thenAnswer(invocation -> values[invocation.<Integer>getArgument(0)]);
+    doCallRealMethod().when(forwardIndex).readValuesSV(any(int[].class), anyInt(), any(int[].class), any());
+    doCallRealMethod().when(forwardIndex).readValuesSV(any(int[].class), anyInt(), any(String[].class), any());
+    DataSource keyDataSource = mock(DataSource.class);
+    doReturn(forwardIndex).when(keyDataSource).getForwardIndex();
+    DataSourceMetadata metadata = mock(DataSourceMetadata.class);
+    when(metadata.isSingleValue()).thenReturn(true);
+    when(metadata.getDataType()).thenReturn(DataType.STRING);
+    when(keyDataSource.getDataSourceMetadata()).thenReturn(metadata);
+    OpenStructDataSource openStructDataSource = mockOpenStructDataSource();
+    when(openStructDataSource.getDataSource(KEY)).thenReturn(keyDataSource);
+    Map<String, DataSource> dataSourceMap = new HashMap<>();
+    dataSourceMap.put(OPEN_STRUCT_COLUMN, openStructDataSource);
+    DataBlockCache dataBlockCache = new DataBlockCache(new DataFetcher(dataSourceMap, Map.of()));
+    dataBlockCache.initNewBlock(new int[]{0, 1}, 2);
+    ProjectionBlock projectionBlock = new ProjectionBlock(dataSourceMap, dataBlockCache);
+
+    // Planned as STRING, as the multi-stage engine plans a key the segment stores as STRING.
+    assertEquals(stringKeyReadAsInt(openStructDataSource).transformToIntValuesSV(projectionBlock), new int[]{100, 1});
+    assertEquals(stringKeyReadAsInt(openStructDataSource).transformToIntValuesSV(projectionBlock), new int[]{100, 1},
+        "the second expression over the key in this block");
+  }
+
+  private static ItemTransformFunction stringKeyReadAsInt(OpenStructDataSource openStructDataSource) {
+    IdentifierTransformFunction column = mock(IdentifierTransformFunction.class);
+    when(column.getColumnName()).thenReturn(OPEN_STRUCT_COLUMN);
+    LiteralTransformFunction key = mock(LiteralTransformFunction.class);
+    when(key.getStringLiteral()).thenReturn(KEY);
+    LiteralTransformFunction plannedType = mock(LiteralTransformFunction.class);
+    when(plannedType.getStringLiteral()).thenReturn("STRING");
+    ColumnContext columnContext = mock(ColumnContext.class);
+    when(columnContext.getDataSource()).thenReturn(openStructDataSource);
+    ItemTransformFunction function = new ItemTransformFunction();
+    function.init(List.of(column, key, plannedType), Map.of(OPEN_STRUCT_COLUMN, columnContext));
+    return function;
   }
 
   /// ProjectionBlock re-resolves the per-key source on every block. Registration must be idempotent, otherwise each
