@@ -23,6 +23,7 @@ import com.google.common.base.Preconditions;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -40,7 +41,6 @@ import org.apache.helix.HelixConstants.ChangeType;
 import org.apache.helix.HelixDataAccessor;
 import org.apache.helix.HelixManager;
 import org.apache.helix.HelixManagerFactory;
-import org.apache.helix.InstanceType;
 import org.apache.helix.SystemPropertyKeys;
 import org.apache.helix.model.IdealState;
 import org.apache.helix.model.InstanceConfig;
@@ -90,6 +90,7 @@ import org.apache.pinot.common.utils.config.QueryOptionConfigListener;
 import org.apache.pinot.common.utils.config.QueryWorkloadConfigUtils;
 import org.apache.pinot.common.utils.config.TagNameUtils;
 import org.apache.pinot.common.utils.helix.HelixHelper;
+import org.apache.pinot.common.utils.helix.InstanceCapability;
 import org.apache.pinot.common.utils.tls.PinotInsecureMode;
 import org.apache.pinot.common.utils.tls.RenewableTlsUtils;
 import org.apache.pinot.common.utils.tls.TlsUtils;
@@ -113,6 +114,7 @@ import org.apache.pinot.spi.accounting.ThreadAccountant;
 import org.apache.pinot.spi.accounting.ThreadAccountantUtils;
 import org.apache.pinot.spi.accounting.ThreadResourceUsageProvider;
 import org.apache.pinot.spi.accounting.WorkloadBudgetManagerFactory;
+import org.apache.pinot.spi.config.instance.InstanceType;
 import org.apache.pinot.spi.config.provider.PinotClusterConfigChangeListener;
 import org.apache.pinot.spi.cursors.ResponseStoreService;
 import org.apache.pinot.spi.env.PinotConfiguration;
@@ -169,6 +171,8 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
   private volatile boolean _isStarting = false;
   private volatile boolean _isShuttingDown = false;
   // Dedicated handler for listening to cluster config changes
+  @Nullable
+  private ContinuousJfrStarter _continuousJfrStarter;
   protected final DefaultClusterConfigChangeHandler _clusterConfigChangeHandler =
       new DefaultClusterConfigChangeHandler();
 
@@ -231,6 +235,14 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
     // Remove all white-spaces from the list of zkServers (if any).
     _zkServers = brokerConf.getProperty(Helix.CONFIG_OF_ZOOKEEPER_SERVER).replaceAll("\\s+", "");
     _clusterName = brokerConf.getProperty(Helix.CONFIG_OF_CLUSTER_NAME);
+    // Keep the component fallback separate from cluster values: the live listeners apply the cluster override and
+    // must restore this value when that override is removed, including when it was already present at startup.
+    _brokerConf.setProperty(Broker.CONFIG_OF_BROKER_ENABLE_QUERY_FINGERPRINTING,
+        _brokerConf.getProperty(Broker.CONFIG_OF_BROKER_ENABLE_QUERY_FINGERPRINTING,
+            Broker.DEFAULT_BROKER_ENABLE_QUERY_FINGERPRINTING));
+    _brokerConf.setProperty(Broker.CONFIG_OF_BROKER_QUERY_INFER_ANY_VALUE_TYPE,
+        _brokerConf.getProperty(Broker.CONFIG_OF_BROKER_QUERY_INFER_ANY_VALUE_TYPE,
+            Broker.DEFAULT_BROKER_QUERY_INFER_ANY_VALUE_TYPE));
     ServiceStartableUtils.applyClusterConfig(_brokerConf, _zkServers, _clusterName, ServiceRole.BROKER);
     applyCustomConfigs(brokerConf);
     TableSamplerFactory.init(_brokerConf.subset(CommonConstants.Broker.TABLE_SAMPLER_CONFIG_PREFIX));
@@ -286,7 +298,9 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
     return DefaultQueryOperatorFactoryProvider.INSTANCE;
   }
 
-  /// Override to customize the [WorkerManager] used for multi-stage query engine worker assignment.
+  /// Override to customize the [WorkerManager] used for multi-stage query engine worker assignment. The worker manager
+  /// must use `brokerId` as its instance id: plans address this broker by that id, and the mailbox server of the broker
+  /// rejects the streams of a plan that addresses another instance.
   protected WorkerManager createWorkerManager(String brokerId, String hostname, int port,
       RoutingManager routingManager) {
     return new WorkerManager(brokerId, hostname, port, routingManager);
@@ -337,6 +351,17 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
         accessControlFactory, queryQuotaManager, tableCache, multiStageQueryThrottler, failureDetector,
         threadAccountant, multiClusterRoutingContext, workerManager, multiClusterWorkerManager,
         serverRoutingStatsManager);
+  }
+
+  /// Override to supply a custom [TimeSeriesRequestHandler], e.g. one built with a
+  /// `TimeSeriesRoutingCustomizer` that adjusts how each time-series leaf is routed.
+  /// The default implementation routes every leaf exactly as the routing manager chooses.
+  protected TimeSeriesRequestHandler createTimeSeriesRequestHandler(PinotConfiguration config, String brokerId,
+      BrokerRequestIdGenerator requestIdGenerator, BrokerRoutingManager routingManager,
+      AccessControlFactory accessControlFactory, QueryQuotaManager queryQuotaManager, TableCache tableCache,
+      ThreadAccountant threadAccountant, MultiClusterRoutingContext multiClusterRoutingContext) {
+    return new TimeSeriesRequestHandler(config, brokerId, requestIdGenerator, routingManager, accessControlFactory,
+        queryQuotaManager, tableCache, threadAccountant, multiClusterRoutingContext);
   }
 
   private void setupHelixSystemProperties() {
@@ -440,6 +465,7 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
     _serverRoutingStatsManager = new ServerRoutingStatsManager(_brokerConf, _brokerMetrics);
     _serverRoutingStatsManager.init();
     initRoutingManager();
+    _clusterConfigChangeHandler.registerClusterConfigChangeListener(_routingManager);
 
     final PinotConfiguration factoryConf = _brokerConf.subset(Broker.ACCESS_CONTROL_CONFIG_PREFIX);
     // Adding cluster name to the config so that it can be used by the AccessControlFactory
@@ -481,10 +507,10 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
     // Initialize workload budget manager and thread resource usage accountant. Workload budget manager must be
     // initialized first because it might be used by the accountant.
     PinotConfiguration accountingConfig = ThreadAccountantUtils.extractAccountingConfig(_brokerConf,
-        org.apache.pinot.spi.config.instance.InstanceType.BROKER);
+        InstanceType.BROKER);
     WorkloadBudgetManagerFactory.register(accountingConfig);
     _threadAccountant = ThreadAccountantUtils.createAccountant(accountingConfig, _instanceId,
-        org.apache.pinot.spi.config.instance.InstanceType.BROKER);
+        InstanceType.BROKER);
     _threadAccountant.startWatcherTask();
     // Get all workload budgets this instance should support
     QueryWorkloadConfigUtils.getAndUpdateWorkloadBudgets(_instanceId, _spectatorHelixManager,
@@ -559,6 +585,10 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
               _serverRoutingStatsManager, _failureDetector, _threadAccountant, multiClusterRoutingContext,
               materializedViewHandler);
     }
+    // A server that becomes enabled has most likely been restarted: let the handler drop the connections it cached to
+    // a previous process, so the next query reconnects instead of writing into a half-open socket.
+    _routingManager.addServerEnabledCallback(singleStageBrokerRequestHandler::onServerEnabled);
+    _routingManager.addServerRemovedCallback(singleStageBrokerRequestHandler::onServerRemoved);
 
     MultiStageBrokerRequestHandler multiStageBrokerRequestHandler = null;
     if (_brokerConf.getProperty(Helix.CONFIG_OF_MULTI_STAGE_ENGINE_ENABLED, Helix.DEFAULT_MULTI_STAGE_ENGINE_ENABLED)) {
@@ -584,8 +614,8 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
               _threadAccountant, multiClusterRoutingContext, workerManager, multiClusterWorkerManager,
               _serverRoutingStatsManager);
       MultiStageBrokerRequestHandler finalHandler = multiStageBrokerRequestHandler;
-      _routingManager.setServerReenableCallback(
-          serverInstance -> finalHandler.getQueryDispatcher().resetClientConnectionBackoff(serverInstance));
+      _routingManager.addServerEnabledCallback(
+          serverInstance -> finalHandler.getQueryDispatcher().onServerEnabled(serverInstance));
       // Lets an operator turn the proto segment list encoding on and off through cluster config, without a restart.
       _clusterConfigChangeHandler.registerClusterConfigChangeListener(
           multiStageBrokerRequestHandler.getQueryDispatcher());
@@ -593,7 +623,7 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
     TimeSeriesRequestHandler timeSeriesRequestHandler = null;
     if (StringUtils.isNotBlank(_brokerConf.getProperty(PinotTimeSeriesConfiguration.getEnabledLanguagesConfigKey()))) {
       timeSeriesRequestHandler =
-          new TimeSeriesRequestHandler(_brokerConf, brokerId, requestIdGenerator, _routingManager,
+          createTimeSeriesRequestHandler(_brokerConf, brokerId, requestIdGenerator, _routingManager,
               _accessControlFactory, _queryQuotaManager, _tableCache, _threadAccountant,
               multiClusterRoutingContext);
     }
@@ -655,29 +685,32 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
     _brokerRequestHandler =
         new BrokerRequestHandlerDelegate(singleStageBrokerRequestHandler, multiStageBrokerRequestHandler,
             timeSeriesRequestHandler, _responseStore);
-    // Lets the approximate-function rewrite defaults be changed from the cluster config without a broker restart.
+    // Lets the approximate-function rewrite and inferAnyValueType defaults be changed from the cluster config without a
+    // broker restart.
     // Registering here is a no-op in itself, because the cluster config handler is not wired to Helix yet, so the
     // snapshot it hands the listener is empty. The real values arrive from that handler's first Helix callback,
     // which is set up below and still runs before the broker starts serving traffic.
     _clusterConfigChangeHandler.registerClusterConfigChangeListener(
         singleStageBrokerRequestHandler.getApproximateFunctionOverrideProvider());
+    _clusterConfigChangeHandler.registerClusterConfigChangeListener(singleStageBrokerRequestHandler);
+    _clusterConfigChangeHandler.registerClusterConfigChangeListener(
+        singleStageBrokerRequestHandler.getInferAnyValueTypeProvider());
     if (multiStageBrokerRequestHandler != null) {
       _clusterConfigChangeHandler.registerClusterConfigChangeListener(
           multiStageBrokerRequestHandler.getApproximateFunctionOverrideProvider());
+      _clusterConfigChangeHandler.registerClusterConfigChangeListener(multiStageBrokerRequestHandler);
+      _clusterConfigChangeHandler.registerClusterConfigChangeListener(
+          multiStageBrokerRequestHandler.getInferAnyValueTypeProvider());
     }
     _brokerRequestHandler.start();
 
-    String controllerUrl = _brokerConf.getProperty(Broker.CONTROLLER_URL);
-    if (controllerUrl != null) {
-      _sqlQueryExecutor = new SqlQueryExecutor(controllerUrl);
-    } else {
-      _sqlQueryExecutor = new SqlQueryExecutor(_spectatorHelixManager);
-    }
+    _sqlQueryExecutor = createSqlQueryExecutor();
 
     LOGGER.info("Wiring up cluster config change handler with helix");
     _spectatorHelixManager.addClusterfigChangeListener(_clusterConfigChangeHandler);
     // Registered before the query endpoints start so that the cluster configs are applied before the first query
-    _clusterConfigChangeHandler.registerClusterConfigChangeListener(ContinuousJfrStarter.INSTANCE);
+    _continuousJfrStarter = new ContinuousJfrStarter(_instanceId);
+    _clusterConfigChangeHandler.registerClusterConfigChangeListener(_continuousJfrStarter);
     _clusterConfigChangeHandler.registerClusterConfigChangeListener(_serverRoutingStatsManager);
     _clusterConfigChangeHandler.registerClusterConfigChangeListener(new QueryOptionConfigListener());
 
@@ -698,7 +731,8 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
 
     LOGGER.info("Connecting participant Helix manager");
     _participantHelixManager =
-      HelixManagerFactory.getZKHelixManager(_clusterName, _instanceId, InstanceType.PARTICIPANT, _zkServers);
+      HelixManagerFactory.getZKHelixManager(_clusterName, _instanceId,
+          org.apache.helix.InstanceType.PARTICIPANT, _zkServers);
     // Register state model factory
     _participantHelixManager.getStateMachineEngine()
         .registerStateModelFactory(BrokerResourceOnlineOfflineStateModelFactory.getStateModelDef(),
@@ -815,7 +849,8 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
 
   protected void initSpectatorHelixManager() throws Exception {
     _spectatorHelixManager =
-      HelixManagerFactory.getZKHelixManager(_clusterName, _instanceId, InstanceType.SPECTATOR, _zkServers);
+        CompactAssignmentZkHelixManager.createSpectatorHelixManager(_brokerConf, _clusterName, _instanceId,
+            _zkServers);
     _spectatorHelixManager.connect();
     _helixAdmin = _spectatorHelixManager.getClusterManagmentTool();
     _propertyStore = _spectatorHelixManager.getHelixPropertyStore();
@@ -833,6 +868,12 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
   /// components.
   /// @param brokerAdminApplication is the application
   protected void registerExtraComponents(BrokerAdminApiApplication brokerAdminApplication) {
+  }
+
+  /// The capabilities that this broker advertises in its instance config at startup, see [InstanceCapability]. A
+  /// distribution or a plugin built on Pinot overrides it to add its own capabilities to [InstanceCapability#values()].
+  protected Collection<InstanceCapability> getInstanceCapabilities() {
+    return InstanceCapability.values();
   }
 
   private void updateInstanceConfigAndBrokerResourceIfNeeded() {
@@ -895,7 +936,8 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
       instanceTags = instanceConfig.getTags();
       updated = true;
     }
-    updated |= HelixHelper.updatePinotVersion(instanceConfig);
+    // Also writes the simple field pinotVersion.
+    updated |= HelixHelper.updateCapabilities(instanceConfig, InstanceType.BROKER, getInstanceCapabilities());
     if (updated) {
       HelixHelper.updateInstanceConfig(_participantHelixManager, instanceConfig);
     }
@@ -1158,6 +1200,9 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
   public void stop() {
     LOGGER.info("Shutting down Pinot broker");
     _isShuttingDown = true;
+    if (_continuousJfrStarter != null) {
+      _continuousJfrStarter.close();
+    }
     stopWarmup();
     stopPreConnect();
 
@@ -1267,11 +1312,23 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
     return _threadAccountant;
   }
 
+  /// Creates the executor of the DML statements sent to the broker. Override it to execute the statements that Pinot
+  /// parses but does not execute itself, e.g. `DELETE` (see `SqlQueryExecutor#executeDelete`).
+  ///
+  /// The controller `/sql` endpoint executes these statements in-process with its own executor, created by
+  /// `BaseControllerStarter#createSqlQueryExecutor`: override both for consistent behavior across the broker and
+  /// controller SQL endpoints, e.g. so that a `DELETE` typed into the query console of the controller UI is executed
+  /// like one sent to the broker.
+  protected SqlQueryExecutor createSqlQueryExecutor() {
+    String controllerUrl = _brokerConf.getProperty(Broker.CONTROLLER_URL);
+    return controllerUrl != null ? new SqlQueryExecutor(controllerUrl) : new SqlQueryExecutor(_spectatorHelixManager);
+  }
+
   protected BrokerAdminApiApplication createBrokerAdminApp() {
     BrokerAdminApiApplication brokerAdminApiApplication =
         new BrokerAdminApiApplication(_routingManager, _brokerRequestHandler, _brokerMetrics, _brokerConf,
             _sqlQueryExecutor, _serverRoutingStatsManager, _accessControlFactory, _spectatorHelixManager,
-            _queryQuotaManager, _threadAccountant, _responseStore);
+            _queryQuotaManager, _threadAccountant, _responseStore, _tableCache);
     brokerAdminApiApplication.register(
         new AuditServiceBinder(_clusterConfigChangeHandler, getServiceRole(), _brokerMetrics));
     registerExtraComponents(brokerAdminApiApplication);

@@ -21,16 +21,17 @@ package org.apache.pinot.controller.helix.core;
 import java.io.IOException;
 import java.net.URI;
 import java.net.URISyntaxException;
-import java.text.SimpleDateFormat;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Date;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.TimeZone;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
@@ -57,6 +58,7 @@ import org.apache.pinot.materializedview.consistency.MaterializedViewConsistency
 import org.apache.pinot.segment.local.utils.SegmentPushUtils;
 import org.apache.pinot.spi.config.table.SegmentsValidationAndRetentionConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.filesystem.FileMetadata;
 import org.apache.pinot.spi.filesystem.PinotFS;
 import org.apache.pinot.spi.filesystem.PinotFSFactory;
@@ -77,18 +79,19 @@ public class SegmentDeletionManager {
   // file will be permanently deleted after Feb 2nd 2022 12PM.
   public static final String DELETED_SEGMENTS = "Deleted_Segments";
   private static final String RETENTION_UNTIL_SEPARATOR = "__RETENTION_UNTIL__";
-  private static final String RETENTION_DATE_FORMAT_STR = "yyyyMMddHHmm";
-  private static final SimpleDateFormat RETENTION_DATE_FORMAT;
+  // Retained sidecars live in a separate root, <dataDir>/Deleted_Segments_Metadata/<table>/<enc(seg)><retentionSuffix>,
+  // so they never share a directory with archived segments (any name inside Deleted_Segments/<table>/ can equal some
+  // segment ID).
+  public static final String DELETED_SEGMENTS_METADATA = "Deleted_Segments_Metadata";
+  // DateTimeFormatter is immutable and thread-safe; this is shared by the deletion executor, table deletion and the
+  // RetentionManager sweep.
+  private static final DateTimeFormatter RETENTION_DATE_FORMAT =
+      DateTimeFormatter.ofPattern("yyyyMMddHHmm").withZone(ZoneOffset.UTC);
   private static final String DELIMITER = "/";
 
   public static final int NUM_AGED_SEGMENTS_TO_DELETE_PER_ATTEMPT = 1000;
   private static final int OBJECT_DELETION_TIMEOUT = 5;
   private static final int MAX_BATCH_DELETION_TIMEOUT_SECONDS = 600; // 10 minutes
-
-  static {
-    RETENTION_DATE_FORMAT = new SimpleDateFormat(RETENTION_DATE_FORMAT_STR);
-    RETENTION_DATE_FORMAT.setTimeZone(TimeZone.getTimeZone("UTC"));
-  }
 
   private final ScheduledExecutorService _executorService;
   private final String _dataDir;
@@ -96,10 +99,17 @@ public class SegmentDeletionManager {
   private final HelixAdmin _helixAdmin;
   private final ZkHelixPropertyStore<ZNRecord> _propertyStore;
   private final long _defaultDeletedSegmentsRetentionMs;
+  private final boolean _preserveDeletedSegmentMetadata;
   private volatile MaterializedViewConsistencyManager _materializedViewConsistencyManager;
 
   public SegmentDeletionManager(String dataDir, HelixAdmin helixAdmin, String helixClusterName,
       ZkHelixPropertyStore<ZNRecord> propertyStore, int deletedSegmentsRetentionInDays) {
+    this(dataDir, helixAdmin, helixClusterName, propertyStore, deletedSegmentsRetentionInDays, false);
+  }
+
+  public SegmentDeletionManager(String dataDir, HelixAdmin helixAdmin, String helixClusterName,
+      ZkHelixPropertyStore<ZNRecord> propertyStore, int deletedSegmentsRetentionInDays,
+      boolean preserveDeletedSegmentMetadata) {
     _dataDir = dataDir;
     _helixAdmin = helixAdmin;
     _helixClusterName = helixClusterName;
@@ -114,6 +124,7 @@ public class SegmentDeletionManager {
         return thread;
       }
     });
+    _preserveDeletedSegmentMetadata = preserveDeletedSegmentMetadata;
   }
 
   public void stop() {
@@ -303,28 +314,55 @@ public class SegmentDeletionManager {
     long retentionMs =
         (deletedSegmentsRetentionMs == null) ? _defaultDeletedSegmentsRetentionMs : deletedSegmentsRetentionMs;
     String rawTableName = TableNameBuilder.extractRawTableName(tableNameWithType);
+    String sharedView = null;
+    if (!segments.isEmpty() && TableNameBuilder.isRealtimeTableResource(tableNameWithType)) {
+      // Legacy REALTIME tables can share the raw-name storage directory with an OFFLINE view.
+      String offlineTableName = rawTableName + "_" + TableType.OFFLINE;
+      TableConfig offlineConfig = ZKMetadataProvider.getTableConfig(_propertyStore, offlineTableName, false, false);
+      if ((offlineConfig != null && offlineConfig.isMaterializedView())
+          || _propertyStore.exists(
+              ZKMetadataProvider.constructPropertyStorePathForMaterializedViewDefinition(offlineTableName),
+              AccessOption.PERSISTENT)) {
+        sharedView = offlineTableName;
+      }
+    }
 
     List<URI> filesToDelete = new ArrayList<>();
     List<URI> metadataFilesToDelete = new ArrayList<>();
 
     PinotFS pinotFS = PinotFSFactory.create(URIUtils.getUri(_dataDir).getScheme());
 
+    boolean preserveMetadata = _preserveDeletedSegmentMetadata && retentionMs > 0;
+    if (preserveMetadata && isRootNameOfLiveTable(DELETED_SEGMENTS_METADATA)) {
+      LOGGER.warn("A live table is named {}, so that directory cannot also be the segment metadata archive root; "
+          + "deleting the metadata of table: {} instead of archiving it", DELETED_SEGMENTS_METADATA, rawTableName);
+      preserveMetadata = false;
+    }
+
     for (String segmentId : segments) {
+      if (sharedView != null && ZKMetadataProvider.isSegmentExisted(_propertyStore, sharedView, segmentId)) {
+        LOGGER.debug("Preserving segment {} still referenced by materialized view {}", segmentId, sharedView);
+        continue;
+      }
       URI fileToDeleteURI = getFileToDeleteURI(rawTableName, segmentId);
       if (fileToDeleteURI == null) {
         continue;
       }
-      try {
-        URI segmentMetadataUri = SegmentPushUtils.generateSegmentMetadataURI(fileToDeleteURI.toString(), segmentId);
-        metadataFilesToDelete.add(segmentMetadataUri);
-      } catch (URISyntaxException e) {
-        LOGGER.warn("Could not generate segment metadata URI for segment: {}", segmentId, e);
-      }
-
       if (retentionMs <= 0) {
         filesToDelete.add(fileToDeleteURI);
       } else {
-        moveSegmentsToDeletedDir(segmentId, deletedSegmentsRetentionMs, rawTableName, pinotFS, fileToDeleteURI);
+        moveSegmentsToDeletedDir(segmentId, deletedSegmentsRetentionMs, rawTableName, pinotFS, fileToDeleteURI,
+            preserveMetadata);
+      }
+      // Segment metadata in deep store is an optimization, to avoid downloading the segment to parse its metadata.
+      // With retention > 0 and preservation enabled it is kept together with the segment (see
+      // moveSegmentsToDeletedDir); otherwise it is deleted.
+      if (!preserveMetadata) {
+        try {
+          metadataFilesToDelete.add(SegmentPushUtils.generateSegmentMetadataURI(fileToDeleteURI.toString(), segmentId));
+        } catch (URISyntaxException e) {
+          LOGGER.warn("Could not generate segment metadata URI for segment: {}", segmentId, e);
+        }
       }
     }
 
@@ -344,10 +382,12 @@ public class SegmentDeletionManager {
 
   private void moveSegmentsToDeletedDir(String segmentId, Long deletedSegmentsRetentionMs, String rawTableName,
       PinotFS pinotFS,
-      URI fileToDeleteURI) {
+      URI fileToDeleteURI, boolean preserveMetadata) {
     // move the segment file to deleted segments first and let retention manager handler the deletion
-    String deletedFileName = deletedSegmentsRetentionMs == null ? URIUtils.encode(segmentId)
-        : getDeletedSegmentFileName(URIUtils.encode(segmentId), deletedSegmentsRetentionMs);
+    // The retention suffix is computed once (it is minute granular) so the segment and its metadata expire in the same
+    // sweep. No suffix when deletedSegmentsRetentionMs is null: expiry then falls back to lastModified.
+    String retentionSuffix = deletedSegmentsRetentionMs == null ? "" : getRetentionSuffix(deletedSegmentsRetentionMs);
+    String deletedFileName = URIUtils.encode(segmentId) + retentionSuffix;
     URI deletedSegmentMoveDestURI = URIUtils.getUri(_dataDir, DELETED_SEGMENTS, rawTableName, deletedFileName);
     try {
       if (pinotFS.exists(fileToDeleteURI)) {
@@ -368,6 +408,34 @@ public class SegmentDeletionManager {
     } catch (IOException e) {
       LOGGER.warn("Could not move segment {} from {} to {}", segmentId, fileToDeleteURI.toString(),
           deletedSegmentMoveDestURI.toString(), e);
+    }
+    if (preserveMetadata) {
+      // Even if the segment object vanished after it was located, so no orphan sidecar is left in the live directory.
+      moveSegmentMetadataToDeletedDir(pinotFS, fileToDeleteURI, segmentId, rawTableName, retentionSuffix);
+    }
+  }
+
+  private void moveSegmentMetadataToDeletedDir(PinotFS pinotFS, URI segmentFileUri, String segmentId,
+      String rawTableName, String retentionSuffix) {
+    // Same retention suffix as the archived segment so both expire together; the separate root cannot collide with it.
+    try {
+      URI segmentMetadataUri = SegmentPushUtils.generateSegmentMetadataURI(segmentFileUri.toString(), segmentId);
+      if (!pinotFS.exists(segmentMetadataUri)) {
+        return;
+      }
+      URI deletedMetadataUri = URIUtils.getUri(_dataDir, DELETED_SEGMENTS_METADATA, rawTableName,
+          URIUtils.encode(segmentId) + retentionSuffix);
+      if (pinotFS.move(segmentMetadataUri, deletedMetadataUri, true)) {
+        pinotFS.touch(deletedMetadataUri);
+        LOGGER.info("Moved segment metadata {} from {} to {}", segmentId, segmentMetadataUri, deletedMetadataUri);
+      } else {
+        LOGGER.warn("Failed to move segment metadata {} from {} to {}", segmentId, segmentMetadataUri,
+            deletedMetadataUri);
+      }
+    } catch (IOException e) {
+      LOGGER.warn("Could not move segment metadata {} from {}", segmentId, segmentFileUri, e);
+    } catch (URISyntaxException e) {
+      LOGGER.warn("Could not parse segment uri {}", segmentFileUri, e);
     }
   }
 
@@ -423,114 +491,153 @@ public class SegmentDeletionManager {
   public void removeAgedDeletedSegments(LeadControllerManager leadControllerManager,
       int agedSegmentsDeletionBatchSize) {
     if (_dataDir != null) {
-      URI deletedDirURI = URIUtils.getUri(_dataDir, DELETED_SEGMENTS);
-      PinotFS pinotFS = PinotFSFactory.create(deletedDirURI.getScheme());
-
-      try {
-        // Directly return when the deleted directory does not exist (no segment deleted yet)
-        if (!pinotFS.exists(deletedDirURI)) {
-          return;
-        }
-
-        if (!pinotFS.isDirectory(deletedDirURI)) {
-          LOGGER.warn("Deleted segments URI: {} is not a directory", deletedDirURI);
-          return;
-        }
-
-        String[] tableNameDirs = pinotFS.listFiles(deletedDirURI, false);
-        if (tableNameDirs == null) {
-          LOGGER.warn("Failed to list files from the deleted segments directory: {}", deletedDirURI);
-          return;
-        }
-
-        // Clean the array of tableNameDirs by removing trailing slashes
-        // This is crucial to fetch the right tableName from the uri
-        for (int i = 0; i < tableNameDirs.length; i++) {
-          if (tableNameDirs[i].endsWith(DELIMITER)) {
-            tableNameDirs[i] = tableNameDirs[i].substring(0, tableNameDirs[i].length() - 1);
-          }
-        }
-
-        for (String tableNameDir : tableNameDirs) {
-          String tableName = URIUtils.getLastPart(tableNameDir);
-          if (leadControllerManager.isLeaderForTable(tableName)) {
-            URI tableNameURI = URIUtils.getUri(deletedDirURI.toString(), URIUtils.encode(tableName));
-            // Get files that are aged
-            final List<FileMetadata> targetFiles = pinotFS.listFilesWithMetadata(tableNameURI, false);
-
-            if (targetFiles.isEmpty()) {
-              LOGGER.info("Deleting empty deleted segments directory: {} for table: {}", tableNameURI, tableName);
-              try {
-                if (!pinotFS.delete(tableNameURI, false)) {
-                  LOGGER.info("Could not delete deleted segments directory: {} for table: {}", tableNameURI, tableName);
-                } else {
-                  LOGGER.info("Successfully deleted deleted segments directory: {} for table: {}", tableNameURI,
-                      tableName);
-                }
-              } catch (Exception e) {
-                LOGGER.error("Exception occurred while deleting deleted segments directory: {} for table: {}",
-                    tableNameURI, tableName, e);
-              }
-              continue;
-            }
-            int numFilesScheduledForDeletion = 0;
-            URI targetURI = null;
-            List<URI> targetURIs = new ArrayList<>();
-            for (FileMetadata targetFile : targetFiles) {
-              // Some file system implementations also return the current table directory
-              // we do not want to delete the table directory
-              if (targetFile.isDirectory()) {
-                continue;
-              }
-
-              targetURI =
-                  URIUtils.getUri(tableNameURI.toString(),
-                      URIUtils.encode(URIUtils.getLastPart(targetFile.getFilePath())));
-              long deletionTimeMs = getDeletionTimeMsFromFile(targetURI.toString(), targetFile.getLastModifiedTime());
-              if (System.currentTimeMillis() >= deletionTimeMs) {
-                numFilesScheduledForDeletion++;
-                targetURIs.add(targetURI);
-                if (numFilesScheduledForDeletion == agedSegmentsDeletionBatchSize) {
-                  LOGGER.info(
-                      "Reached threshold of max aged segments to schedule for deletion per attempt. Scheduling "
-                          + "deletion of: {} segment files "
-                          + "from directory: {}", numFilesScheduledForDeletion, tableNameDir);
-                  break;
-                }
-              }
-            }
-            try {
-              if (numFilesScheduledForDeletion > 0) {
-                LOGGER.info("Submitting request to delete: {} segment files from directory: {}",
-                    numFilesScheduledForDeletion, tableNameDir);
-                _executorService.submit(() -> {
-                  try {
-                    long timeoutSeconds = Math.min(MAX_BATCH_DELETION_TIMEOUT_SECONDS,
-                        (long) OBJECT_DELETION_TIMEOUT * targetURIs.size());
-                    if (!deleteBatchWithTimeout(pinotFS, targetURIs, false, timeoutSeconds, TimeUnit.SECONDS)) {
-                      LOGGER.warn("Failed to delete aged segment files from table: {}", tableName);
-                    } else {
-                      LOGGER.info("Successfully deleted {} aged segment files from table: {}",
-                          targetURIs.size(),
-                          tableName);
-                    }
-                  } catch (Exception e) {
-                    LOGGER.error("Exception occurred while deleting aged segments for table: {} from path: {}",
-                        tableName, tableNameURI, e);
-                  }
-                });
-              }
-            } catch (Exception e) {
-              LOGGER.warn("Failed to submit deletion task for segments in table: {} from path: {}", tableName,
-                  tableNameURI, e);
-            }
-          }
-        }
-      } catch (IOException e) {
-        LOGGER.error("Had trouble deleting directories: {}", deletedDirURI.toString(), e);
-      }
+      // Each root is swept independently.
+      removeAgedDeletedFiles(leadControllerManager, agedSegmentsDeletionBatchSize, DELETED_SEGMENTS);
+      removeAgedDeletedFiles(leadControllerManager, agedSegmentsDeletionBatchSize, DELETED_SEGMENTS_METADATA);
     } else {
       LOGGER.info("dataDir is not configured, won't delete any expired segments from deleted directory.");
+    }
+  }
+
+  private void removeAgedDeletedFiles(LeadControllerManager leadControllerManager, int agedSegmentsDeletionBatchSize,
+      String rootName) {
+    URI deletedDirURI = URIUtils.getUri(_dataDir, rootName);
+    PinotFS pinotFS = PinotFSFactory.create(deletedDirURI.getScheme());
+
+    try {
+      // Directly return when the deleted directory does not exist (nothing deleted yet)
+      if (!pinotFS.exists(deletedDirURI)) {
+        return;
+      }
+
+      if (!pinotFS.isDirectory(deletedDirURI)) {
+        LOGGER.warn("Deleted segments URI: {} is not a directory", deletedDirURI);
+        return;
+      }
+
+      // A live table named like the root owns this directory: its entries are live segments, not archived tables.
+      if (isRootNameOfLiveTable(rootName)) {
+        LOGGER.warn("A live table is named {}, skipping the sweep of {}", rootName, deletedDirURI);
+        return;
+      }
+
+      String[] tableNameDirs = pinotFS.listFiles(deletedDirURI, false);
+      if (tableNameDirs == null) {
+        LOGGER.warn("Failed to list files from the deleted segments directory: {}", deletedDirURI);
+        return;
+      }
+
+      // Clean the array of tableNameDirs by removing trailing slashes
+      // This is crucial to fetch the right tableName from the uri
+      for (int i = 0; i < tableNameDirs.length; i++) {
+        if (tableNameDirs[i].endsWith(DELIMITER)) {
+          tableNameDirs[i] = tableNameDirs[i].substring(0, tableNameDirs[i].length() - 1);
+        }
+      }
+
+      for (String tableNameDir : tableNameDirs) {
+        String tableName = URIUtils.getLastPart(tableNameDir);
+        if (leadControllerManager.isLeaderForTable(tableName)) {
+          // A failure on one table must not skip the tables after it.
+          try {
+            URI tableNameURI = URIUtils.getUri(deletedDirURI.toString(), URIUtils.encode(tableName));
+            // Object stores list a plain file as an empty directory, which the empty-directory cleanup would delete.
+            if (!pinotFS.isDirectory(tableNameURI)) {
+              LOGGER.warn("Skipping non-directory entry: {} under: {}", tableNameURI, deletedDirURI);
+              continue;
+            }
+            removeAgedFiles(pinotFS, tableNameURI, tableName, agedSegmentsDeletionBatchSize, true);
+          } catch (Exception e) {
+            LOGGER.error("Failed to remove aged deleted segments for table: {}", tableName, e);
+          }
+        }
+      }
+    } catch (IOException e) {
+      LOGGER.error("Had trouble deleting directories: {}", deletedDirURI.toString(), e);
+    }
+  }
+
+  /// Whether a live table's raw name equals `rootName`, which makes that archive root the table's own deep-store
+  /// directory. Assumes a collision when the table config cannot be read, so nothing is swept or archived on a guess.
+  private boolean isRootNameOfLiveTable(String rootName) {
+    try {
+      for (TableType tableType : TableType.values()) {
+        String tableNameWithType = TableNameBuilder.forType(tableType).tableNameWithType(rootName);
+        if (_propertyStore.exists(ZKMetadataProvider.constructPropertyStorePathForResourceConfig(tableNameWithType),
+            AccessOption.PERSISTENT)) {
+          return true;
+        }
+      }
+      return false;
+    } catch (Exception e) {
+      LOGGER.warn("Failed to check whether a live table is named {}, assuming it is", rootName, e);
+      return true;
+    }
+  }
+
+  /// Deletes the files in `dirURI` whose retention has passed (at most `batchSize` per directory per call,
+  /// asynchronously), or the directory itself when it is empty and `deleteIfEmpty` is set.
+  private void removeAgedFiles(PinotFS pinotFS, URI dirURI, String tableName, int batchSize, boolean deleteIfEmpty)
+      throws IOException {
+    List<FileMetadata> targetFiles = pinotFS.listFilesWithMetadata(dirURI, false);
+    if (targetFiles.isEmpty()) {
+      if (!deleteIfEmpty) {
+        return;
+      }
+      LOGGER.info("Deleting empty deleted segments directory: {} for table: {}", dirURI, tableName);
+      try {
+        if (!pinotFS.delete(dirURI, false)) {
+          LOGGER.info("Could not delete deleted segments directory: {} for table: {}", dirURI, tableName);
+        } else {
+          LOGGER.info("Successfully deleted deleted segments directory: {} for table: {}", dirURI, tableName);
+        }
+      } catch (Exception e) {
+        LOGGER.error("Exception occurred while deleting deleted segments directory: {} for table: {}", dirURI,
+            tableName, e);
+      }
+      return;
+    }
+    int numFilesScheduledForDeletion = 0;
+    List<URI> targetURIs = new ArrayList<>();
+    for (FileMetadata targetFile : targetFiles) {
+      // Some file system implementations also return the current directory itself; it must not be deleted here.
+      if (targetFile.isDirectory()) {
+        continue;
+      }
+      URI targetURI =
+          URIUtils.getUri(dirURI.toString(), URIUtils.encode(URIUtils.getLastPart(targetFile.getFilePath())));
+      long deletionTimeMs = getDeletionTimeMsFromFile(targetURI.toString(), targetFile.getLastModifiedTime());
+      if (System.currentTimeMillis() >= deletionTimeMs) {
+        numFilesScheduledForDeletion++;
+        targetURIs.add(targetURI);
+        if (numFilesScheduledForDeletion == batchSize) {
+          LOGGER.info("Reached threshold of max aged segments to schedule for deletion per attempt. Scheduling "
+              + "deletion of: {} segment files from directory: {}", numFilesScheduledForDeletion, dirURI);
+          break;
+        }
+      }
+    }
+    try {
+      if (numFilesScheduledForDeletion > 0) {
+        LOGGER.info("Submitting request to delete: {} segment files from directory: {}", numFilesScheduledForDeletion,
+            dirURI);
+        _executorService.submit(() -> {
+          try {
+            long timeoutSeconds =
+                Math.min(MAX_BATCH_DELETION_TIMEOUT_SECONDS, (long) OBJECT_DELETION_TIMEOUT * targetURIs.size());
+            if (!deleteBatchWithTimeout(pinotFS, targetURIs, false, timeoutSeconds, TimeUnit.SECONDS)) {
+              LOGGER.warn("Failed to delete aged segment files from table: {}", tableName);
+            } else {
+              LOGGER.info("Successfully deleted {} aged segment files from table: {}", targetURIs.size(), tableName);
+            }
+          } catch (Exception e) {
+            LOGGER.error("Exception occurred while deleting aged segments for table: {} from path: {}", tableName,
+                dirURI, e);
+          }
+        });
+      }
+    } catch (Exception e) {
+      LOGGER.warn("Failed to submit deletion task for segments in table: {} from path: {}", tableName, dirURI, e);
     }
   }
 
@@ -561,16 +668,16 @@ public class SegmentDeletionManager {
   }
 
 
-  private String getDeletedSegmentFileName(String fileName, long deletedSegmentsRetentionMs) {
-    return fileName + RETENTION_UNTIL_SEPARATOR + RETENTION_DATE_FORMAT.format(new Date(
-        System.currentTimeMillis() + deletedSegmentsRetentionMs));
+  private String getRetentionSuffix(long deletedSegmentsRetentionMs) {
+    return RETENTION_UNTIL_SEPARATOR + RETENTION_DATE_FORMAT.format(
+        Instant.ofEpochMilli(System.currentTimeMillis() + deletedSegmentsRetentionMs));
   }
 
   private long getDeletionTimeMsFromFile(String targetFile, long lastModifiedTime) {
     String[] split = StringUtils.splitByWholeSeparator(targetFile, RETENTION_UNTIL_SEPARATOR);
     if (split.length == 2) {
       try {
-        return RETENTION_DATE_FORMAT.parse(split[1]).getTime();
+        return LocalDateTime.parse(split[1], RETENTION_DATE_FORMAT).toInstant(ZoneOffset.UTC).toEpochMilli();
       } catch (Exception e) {
         LOGGER.warn("No retention suffix found for file: {}", targetFile);
       }

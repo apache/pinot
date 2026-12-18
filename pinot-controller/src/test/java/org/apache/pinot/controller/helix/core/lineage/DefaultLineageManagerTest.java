@@ -29,6 +29,7 @@ import java.util.UUID;
 import org.apache.pinot.common.lineage.LineageEntry;
 import org.apache.pinot.common.lineage.LineageEntryState;
 import org.apache.pinot.common.lineage.SegmentLineage;
+import org.apache.pinot.common.lineage.SegmentLineageUtils;
 import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
@@ -403,6 +404,73 @@ public class DefaultLineageManagerTest {
           "Expired REVERTED entry must be removed after its shared destination is protected");
       assertTrue(lineage.getLineageEntries().containsKey("completed"));
     }
+  }
+
+  @Test
+  public void testRecentRevertedSharedDestinationDoesNotMaskCompletedRoutingAcrossPasses() {
+    TableConfig tableConfig = appendTableBuilder().build();
+    long now = System.currentTimeMillis();
+    SegmentLineage lineage = new SegmentLineage("testTable_OFFLINE");
+    lineage.addLineageEntry("reverted",
+        new LineageEntry(List.of("src1"), List.of("dst1"), LineageEntryState.REVERTED, now));
+    lineage.addLineageEntry("completed",
+        new LineageEntry(List.of("src1"), List.of("dst1"), LineageEntryState.COMPLETED,
+            now - 5 * 60 * 60 * 1000L));
+
+    List<String> firstDeletes = new ArrayList<>();
+    _lineageManager.updateLineageForRetention(tableConfig, lineage, List.of("src1", "dst1"), firstDeletes, Set.of());
+    assertFalse(lineage.getLineageEntries().containsKey("reverted"));
+    assertEquals(firstDeletes, List.of("src1"));
+    Set<String> routed = new HashSet<>(List.of("src1", "dst1"));
+    SegmentLineageUtils.filterSegmentsBasedOnLineageInPlace(routed, lineage);
+    assertEquals(routed, Set.of("dst1"));
+
+    List<String> secondDeletes = new ArrayList<>();
+    _lineageManager.updateLineageForRetention(tableConfig, lineage, List.of("dst1"), secondDeletes, Set.of());
+    assertFalse(lineage.getLineageEntries().containsKey("completed"));
+    assertTrue(secondDeletes.isEmpty());
+    routed = new HashSet<>(List.of("dst1"));
+    SegmentLineageUtils.filterSegmentsBasedOnLineageInPlace(routed, lineage);
+    assertEquals(routed, Set.of("dst1"));
+  }
+
+  @Test
+  public void testRecentRevertedEntryRetainsOnlyUnsharedDestinations() {
+    TableConfig tableConfig = refreshTableBuilder().build();
+    SegmentLineage lineage = new SegmentLineage("testTable_OFFLINE");
+    lineage.addLineageEntry("reverted",
+        new LineageEntry(List.of("src1"), List.of("live", "orphan"), LineageEntryState.REVERTED,
+            System.currentTimeMillis()));
+    lineage.addLineageEntry("completed",
+        new LineageEntry(List.of("src1"), List.of("live"), LineageEntryState.COMPLETED,
+            System.currentTimeMillis()));
+
+    List<String> segmentsToDelete = new ArrayList<>();
+    _lineageManager.updateLineageForRetention(tableConfig, lineage, List.of("src1", "live", "orphan"),
+        segmentsToDelete, Set.of());
+    assertEquals(lineage.getLineageEntry("reverted").getSegmentsTo(), List.of("orphan"));
+    assertTrue(segmentsToDelete.isEmpty());
+    Set<String> routed = new HashSet<>(List.of("src1", "live", "orphan"));
+    SegmentLineageUtils.filterSegmentsBasedOnLineageInPlace(routed, lineage);
+    assertEquals(routed, Set.of("live"));
+  }
+
+  @Test
+  public void testCompletingReplacementImmediatelyRetiresSharedRevertedDestination() {
+    TableConfig tableConfig = refreshTableBuilder().build();
+    SegmentLineage lineage = new SegmentLineage("testTable_OFFLINE");
+    long now = System.currentTimeMillis();
+    lineage.addLineageEntry("reverted",
+        new LineageEntry(List.of("src1"), List.of("live", "orphan"), LineageEntryState.REVERTED, now));
+    lineage.addLineageEntry("completed",
+        new LineageEntry(List.of("src1"), List.of("live"), LineageEntryState.COMPLETED, now));
+
+    _lineageManager.updateLineageForEndReplaceSegments(tableConfig, "completed", null, lineage);
+
+    assertEquals(lineage.getLineageEntry("reverted").getSegmentsTo(), List.of("orphan"));
+    Set<String> routed = new HashSet<>(List.of("src1", "live", "orphan"));
+    SegmentLineageUtils.filterSegmentsBasedOnLineageInPlace(routed, lineage);
+    assertEquals(routed, Set.of("live"));
   }
 
   @Test

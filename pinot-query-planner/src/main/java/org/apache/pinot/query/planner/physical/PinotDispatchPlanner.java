@@ -27,13 +27,16 @@ import java.util.Map;
 import java.util.Set;
 import org.apache.pinot.common.config.provider.TableCache;
 import org.apache.pinot.core.routing.MultiClusterRoutingContext;
+import org.apache.pinot.core.routing.SegmentsToQuery;
 import org.apache.pinot.query.context.PlannerContext;
 import org.apache.pinot.query.planner.PlanFragment;
 import org.apache.pinot.query.planner.SubPlan;
+import org.apache.pinot.query.planner.logical.RexExpression;
 import org.apache.pinot.query.planner.physical.v2.PlanFragmentAndMailboxAssignment;
 import org.apache.pinot.query.planner.plannode.MailboxReceiveNode;
 import org.apache.pinot.query.planner.plannode.MailboxSendNode;
 import org.apache.pinot.query.planner.plannode.PlanNode;
+import org.apache.pinot.query.planner.plannode.ProjectNode;
 import org.apache.pinot.query.planner.plannode.TableScanNode;
 import org.apache.pinot.query.planner.plannode.ValueNode;
 import org.apache.pinot.query.planner.validation.ArrayToMvValidationVisitor;
@@ -77,7 +80,7 @@ public class PinotDispatchPlanner {
     // 4. compute the mailbox assignment for each stage.
     rootNode.visit(MailboxAssignmentVisitor.INSTANCE, context);
     // 5. Run validations
-    runValidations(rootFragment, context);
+    runValidations(rootFragment, context, ArrayToMvValidationVisitor.hasMvAggregate(rootFragment));
     // 6. convert it into query plan.
     return finalizeDispatchableSubPlan(rootFragment, context);
   }
@@ -107,8 +110,11 @@ public class PinotDispatchPlanner {
     for (var entry : result._planFragmentMap.entrySet()) {
       context.getDispatchablePlanStageRootMap().put(entry.getKey(), entry.getValue().getFragmentRoot());
     }
+    // The physical optimizer assigns the leaf stage segments on its own, so the leaf-stage segment filter of the
+    // worker manager is applied here.
+    _workerManager.applyLeafStageSegmentFilter(context, result._lookupDimensionMetadataMap);
     trackEmptyLeafStages(context);
-    runValidations(rootFragment, context);
+    runValidations(rootFragment, context, ArrayToMvValidationVisitor.hasMvAggregate(rootFragment));
     return finalizeDispatchableSubPlan(rootFragment, context);
   }
 
@@ -153,13 +159,13 @@ public class PinotDispatchPlanner {
   }
 
   /// Run validations on the plan. Since there is only one validator right now, don't try to over-engineer it.
-  private void runValidations(PlanFragment planFragment, DispatchablePlanContext context) {
+  private void runValidations(PlanFragment planFragment, DispatchablePlanContext context, boolean planHasMvAggregate) {
     PlanNode rootPlanNode = planFragment.getFragmentRoot();
-    boolean isIntermediateStage =
-        context.getDispatchablePlanMetadataMap().get(rootPlanNode.getStageId()).getScannedTables().isEmpty();
-    rootPlanNode.visit(ArrayToMvValidationVisitor.INSTANCE, isIntermediateStage);
+    boolean scansTables =
+        !context.getDispatchablePlanMetadataMap().get(rootPlanNode.getStageId()).getScannedTables().isEmpty();
+    ArrayToMvValidationVisitor.validate(rootPlanNode, scansTables, planHasMvAggregate);
     for (PlanFragment child : planFragment.getChildren()) {
-      runValidations(child, context);
+      runValidations(child, context, planHasMvAggregate);
     }
   }
 
@@ -188,12 +194,12 @@ public class PinotDispatchPlanner {
 
   static boolean hasNonEmptyReplicatedLeaf(Map<Integer, DispatchablePlanMetadata> metadataMap) {
     for (DispatchablePlanMetadata metadata : metadataMap.values()) {
-      Map<String, List<String>> replicatedSegments = metadata.getReplicatedSegments();
+      Map<String, SegmentsToQuery> replicatedSegments = metadata.getReplicatedSegments();
       if (replicatedSegments == null) {
         continue;
       }
-      for (List<String> segments : replicatedSegments.values()) {
-        if (segments != null && !segments.isEmpty()) {
+      for (SegmentsToQuery segmentsToQuery : replicatedSegments.values()) {
+        if (!segmentsToQuery.getSegments().isEmpty() || !segmentsToQuery.getOptionalSegments().isEmpty()) {
           return true;
         }
       }
@@ -233,7 +239,19 @@ public class PinotDispatchPlanner {
       List<PlanNode> senderInputs = sender.getInputs();
       Preconditions.checkState(!senderInputs.isEmpty(),
           "MailboxSendNode (stageId=%s) has no inputs", sender.getStageId());
-      return inlineAllLeafStagesEmptyInputs(senderInputs.get(0));
+      PlanNode inlined = inlineAllLeafStagesEmptyInputs(senderInputs.get(0));
+      // A spool can send more columns than this receiver reads, see ReceiverSpec. Keep the columns that the nodes
+      // above the receive expect.
+      List<Integer> columnMask = sender.getReceiverSpec(mailboxReceiveNode.getStageId()).columnMask();
+      if (columnMask == null) {
+        return inlined;
+      }
+      List<RexExpression> projects = new ArrayList<>(columnMask.size());
+      for (int column : columnMask) {
+        projects.add(new RexExpression.InputRef(column));
+      }
+      return new ProjectNode(mailboxReceiveNode.getStageId(), mailboxReceiveNode.getDataSchema(),
+          mailboxReceiveNode.getNodeHint(), List.of(inlined), projects);
     }
     List<PlanNode> inputs = node.getInputs();
     if (inputs.isEmpty()) {

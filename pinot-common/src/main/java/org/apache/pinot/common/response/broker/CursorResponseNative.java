@@ -19,23 +19,25 @@
 package org.apache.pinot.common.response.broker;
 
 import com.fasterxml.jackson.annotation.JsonPropertyOrder;
+import java.util.Set;
+import javax.annotation.Nullable;
 import org.apache.pinot.common.response.BrokerResponse;
 import org.apache.pinot.common.response.CursorResponse;
 
 
 @JsonPropertyOrder({
     "resultTable", "numRowsResultSet", "partialResult", "exceptions", "numGroupsLimitReached",
-    "numGroupsWarningLimitReached", "timeUsedMs", "requestId", "brokerId",
-    "numDocsScanned", "totalDocs",
+    "numGroupsWarningLimitReached", "timeUsedMs", "requestId", "brokerId", "numDocsScanned", "totalDocs",
     "numEntriesScannedInFilter", "numEntriesScannedPostFilter", "numServersQueried", "numServersResponded",
     "numSegmentsQueried", "numSegmentsProcessed", "numSegmentsMatched", "numConsumingSegmentsQueried",
     "numConsumingSegmentsProcessed", "numConsumingSegmentsMatched", "minConsumingFreshnessTimeMs",
     "numSegmentsPrunedByBroker", "numSegmentsPrunedByServer", "numSegmentsPrunedInvalid", "numSegmentsPrunedByLimit",
-    "numSegmentsPrunedByValue", "brokerReduceTimeMs", "offlineThreadCpuTimeNs", "realtimeThreadCpuTimeNs",
+    "numSegmentsPrunedByValue", "numRemoteAccesses", "remoteAccessBytes", "numDirectRemoteAccesses",
+    "directRemoteAccessBytes", "brokerReduceTimeMs", "offlineThreadCpuTimeNs", "realtimeThreadCpuTimeNs",
     "offlineSystemActivitiesCpuTimeNs", "realtimeSystemActivitiesCpuTimeNs", "offlineResponseSerializationCpuTimeNs",
     "realtimeResponseSerializationCpuTimeNs", "offlineTotalCpuTimeNs", "realtimeTotalCpuTimeNs",
     "explainPlanNumEmptyFilterSegments", "explainPlanNumMatchAllFilterSegments", "traceInfo", "tableQueries",
-    "groupsTrimmed", "approximateFunctionApplied",
+    "groupsTrimmed", "approximatedResult",
     // Fields specific to CursorResponse
     "offset", "numRows", "cursorResultWriteTimeMs", "cursorFetchTimeMs", "submissionTimeMs", "expirationTimeMs",
     "brokerHost", "brokerPort", "bytesWritten"
@@ -50,6 +52,7 @@ public class CursorResponseNative extends BrokerResponseNative implements Cursor
   private String _brokerHost;
   private int _brokerPort;
   private long _bytesWritten;
+  private Set<String> _authorizedLookupTables;
 
   public CursorResponseNative() {
   }
@@ -60,6 +63,7 @@ public class CursorResponseNative extends BrokerResponseNative implements Cursor
     setNumRowsResultSet(response.getNumRowsResultSet());
     setExceptions(response.getExceptions());
     setGroupsTrimmed(response.isGroupsTrimmed());
+    setApproximatedResult(response.isApproximatedResult());
     setNumGroupsLimitReached(response.isNumGroupsLimitReached());
     setNumGroupsWarningLimitReached(response.isNumGroupsWarningLimitReached());
     setTimeUsedMs(response.getTimeUsedMs());
@@ -83,6 +87,10 @@ public class CursorResponseNative extends BrokerResponseNative implements Cursor
     setNumSegmentsPrunedInvalid(response.getNumSegmentsPrunedInvalid());
     setNumSegmentsPrunedByLimit(response.getNumSegmentsPrunedByLimit());
     setNumSegmentsPrunedByValue(response.getNumSegmentsPrunedByValue());
+    setNumRemoteAccesses(response.getNumRemoteAccesses());
+    setRemoteAccessBytes(response.getRemoteAccessBytes());
+    setNumDirectRemoteAccesses(response.getNumDirectRemoteAccesses());
+    setDirectRemoteAccessBytes(response.getDirectRemoteAccessBytes());
     setBrokerReduceTimeMs(response.getBrokerReduceTimeMs());
     setOfflineThreadCpuTimeNs(response.getOfflineThreadCpuTimeNs());
     setRealtimeThreadCpuTimeNs(response.getRealtimeThreadCpuTimeNs());
@@ -94,6 +102,19 @@ public class CursorResponseNative extends BrokerResponseNative implements Cursor
     setExplainPlanNumMatchAllFilterSegments(response.getExplainPlanNumMatchAllFilterSegments());
     setTraceInfo(response.getTraceInfo());
     setTablesQueried(response.getTablesQueried());
+    if (response instanceof CursorResponse) {
+      setAuthorizedLookupTables(((CursorResponse) response).getAuthorizedLookupTables());
+    }
+  }
+
+  @Nullable
+  @Override
+  public Set<String> getAuthorizedLookupTables() {
+    return _authorizedLookupTables;
+  }
+
+  public void setAuthorizedLookupTables(@Nullable Set<String> tableNames) {
+    _authorizedLookupTables = tableNames != null ? Set.copyOf(tableNames) : null;
   }
 
   @Override

@@ -20,10 +20,15 @@ package org.apache.pinot.controller.helix.core.lineage;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.apache.commons.lang3.reflect.FieldUtils;
+import org.apache.helix.HelixDataAccessor;
+import org.apache.helix.PropertyKey;
 import org.apache.pinot.common.lineage.LineageEntry;
 import org.apache.pinot.common.lineage.LineageEntryState;
 import org.apache.pinot.common.lineage.SegmentLineage;
 import org.apache.pinot.common.lineage.SegmentLineageAccessHelper;
+import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.controller.helix.ControllerTest;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
 import org.apache.pinot.controller.helix.core.PinotResourceManagerResponse;
@@ -37,6 +42,10 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.spy;
+import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 
@@ -184,6 +193,101 @@ public class LineageDeleteExclusionTest {
 
     assertFalse(response.isSuccessful());
     assertTrue(_resourceManager.getSegmentsFor(OFFLINE_TABLE_NAME, false).contains("fenceB1"));
+  }
+
+  @Test
+  public void testLineageCleanupRejectsNewAssignmentOfOrphanName()
+      throws IllegalAccessException {
+    addSegments("orphanSource");
+    writeLineageEntry("reverted", List.of("orphanSource"), List.of("orphanReused"), LineageEntryState.REVERTED);
+    int lineageVersion = SegmentLineageAccessHelper.getSegmentLineageZNRecord(_resourceManager.getPropertyStore(),
+        OFFLINE_TABLE_NAME).getVersion();
+    HelixDataAccessor accessor = (HelixDataAccessor) FieldUtils.readField(_resourceManager, "_helixDataAccessor", true);
+    HelixDataAccessor racingAccessor = spy(accessor);
+    AtomicBoolean assigned = new AtomicBoolean();
+    doAnswer(invocation -> {
+      Object oldIdealState = invocation.callRealMethod();
+      if (assigned.compareAndSet(false, true)) {
+        addSegments("orphanReused");
+      }
+      return oldIdealState;
+    }).when(racingAccessor).getProperty(any(PropertyKey.class));
+    PinotHelixResourceManager racingManager = spy(_resourceManager);
+    FieldUtils.writeField(racingManager, "_helixDataAccessor", racingAccessor, true);
+
+    PinotResourceManagerResponse response = racingManager.deleteSegmentsForLineageCleanup(OFFLINE_TABLE_NAME,
+        List.of("orphanReused"), lineageVersion);
+
+    assertTrue(assigned.get());
+    assertFalse(response.isSuccessful(), response.getMessage());
+    assertTrue(_resourceManager.getSegmentsFor(OFFLINE_TABLE_NAME, false).contains("orphanReused"));
+  }
+
+  @Test
+  public void testLineageCleanupRejectsMetadataOnlyUploadOfOrphanName()
+      throws IllegalAccessException {
+    addSegments("metadataOnlySource");
+    writeLineageEntry("reverted", List.of("metadataOnlySource"), List.of("metadataOnlyDestination"),
+        LineageEntryState.REVERTED);
+    int lineageVersion = SegmentLineageAccessHelper.getSegmentLineageZNRecord(_resourceManager.getPropertyStore(),
+        OFFLINE_TABLE_NAME).getVersion();
+    int idealStateVersion = _resourceManager.getTableIdealState(OFFLINE_TABLE_NAME).getRecord().getVersion();
+    HelixDataAccessor accessor = (HelixDataAccessor) FieldUtils.readField(_resourceManager, "_helixDataAccessor", true);
+    HelixDataAccessor racingAccessor = spy(accessor);
+    AtomicBoolean metadataCreated = new AtomicBoolean();
+    doAnswer(invocation -> {
+      Object oldIdealState = invocation.callRealMethod();
+      if (metadataCreated.compareAndSet(false, true)) {
+        // New uploads create segment metadata before assigning IdealState. This name still looks orphaned to the
+        // lineage cleanup transaction even though it now belongs to a different upload incarnation.
+        SegmentZKMetadata metadata = new SegmentZKMetadata("metadataOnlyDestination");
+        metadata.setCrc(42L);
+        metadata.setSegmentUploadStartTime(System.currentTimeMillis());
+        assertTrue(_resourceManager.createSegmentZkMetadata(OFFLINE_TABLE_NAME, metadata));
+      }
+      return oldIdealState;
+    }).when(racingAccessor).getProperty(any(PropertyKey.class));
+    PinotHelixResourceManager racingManager = spy(_resourceManager);
+    FieldUtils.writeField(racingManager, "_helixDataAccessor", racingAccessor, true);
+
+    PinotResourceManagerResponse response = racingManager.deleteSegmentsForLineageCleanup(OFFLINE_TABLE_NAME,
+        List.of("metadataOnlyDestination"), lineageVersion);
+
+    assertTrue(metadataCreated.get());
+    assertFalse(response.isSuccessful(), response.getMessage());
+    assertEquals(_resourceManager.getTableIdealState(OFFLINE_TABLE_NAME).getRecord().getVersion(), idealStateVersion);
+  }
+
+  @Test
+  public void testLineageCleanupDoesNotRetryAfterSegmentMetadataChanges()
+      throws IllegalAccessException {
+    addSegments("sameNameCandidate");
+    writeLineageEntry("reverted", List.of(), List.of("sameNameCandidate"), LineageEntryState.REVERTED);
+    int lineageVersion = SegmentLineageAccessHelper.getSegmentLineageZNRecord(_resourceManager.getPropertyStore(),
+        OFFLINE_TABLE_NAME).getVersion();
+    HelixDataAccessor accessor = (HelixDataAccessor) FieldUtils.readField(_resourceManager, "_helixDataAccessor", true);
+    HelixDataAccessor racingAccessor = spy(accessor);
+    AtomicBoolean replaced = new AtomicBoolean();
+    doAnswer(invocation -> {
+      Object oldIdealState = invocation.callRealMethod();
+      if (replaced.compareAndSet(false, true)) {
+        SegmentZKMetadata metadata = _resourceManager.getSegmentZKMetadata(OFFLINE_TABLE_NAME, "sameNameCandidate");
+        metadata.setCrc(metadata.getCrc() + 1);
+        assertTrue(_resourceManager.updateZkMetadata(OFFLINE_TABLE_NAME, metadata));
+        addSegments("sameNameConcurrentUpload");
+      }
+      return oldIdealState;
+    }).when(racingAccessor).getProperty(any(PropertyKey.class));
+    PinotHelixResourceManager racingManager = spy(_resourceManager);
+    FieldUtils.writeField(racingManager, "_helixDataAccessor", racingAccessor, true);
+
+    PinotResourceManagerResponse response = racingManager.deleteSegmentsForLineageCleanup(OFFLINE_TABLE_NAME,
+        List.of("sameNameCandidate"), lineageVersion);
+
+    assertTrue(replaced.get());
+    assertFalse(response.isSuccessful(), response.getMessage());
+    assertTrue(_resourceManager.getSegmentsFor(OFFLINE_TABLE_NAME, false).contains("sameNameCandidate"));
+    assertTrue(_resourceManager.getSegmentsFor(OFFLINE_TABLE_NAME, false).contains("sameNameConcurrentUpload"));
   }
 
   @Test

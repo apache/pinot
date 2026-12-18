@@ -24,6 +24,7 @@ import java.io.IOException;
 import java.net.URL;
 import java.nio.file.Files;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.jar.JarEntry;
@@ -33,11 +34,18 @@ import javax.tools.ToolProvider;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.data.readers.RecordReader;
+import org.apache.pinot.spi.stream.StreamConsumerFactory;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
+
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertSame;
+import static org.testng.Assert.assertThrows;
+import static org.testng.Assert.expectThrows;
+import static org.testng.Assert.fail;
 
 public class PluginManagerTest {
 
@@ -110,6 +118,67 @@ public class PluginManagerTest {
   }
 
   @Test
+  public void testLegacyKafkaPluginIncludes()
+      throws IOException {
+    File pluginJar = new File(_tempDir, "kafka-plugins/pinot-kafka-4.0/kafka.jar");
+    FileUtils.touch(pluginJar);
+    for (String oldName : List.of("pinot-kafka-2.0", "pinot-kafka-3.0")) {
+      assertEquals(PluginManager.get().getPluginsToLoad(pluginJar.getParentFile().getParent(), oldName),
+          Map.of("pinot-kafka-4.0", pluginJar.getParentFile()));
+    }
+  }
+
+  @Test
+  public void testLatePluginAliasRegistration()
+      throws Exception {
+    File pluginJar = new File(_tempDir, "renamed-plugins/current-plugin/plugin.jar");
+    FileUtils.touch(pluginJar);
+    String oldDirectories = System.getProperty(PluginManager.PLUGINS_DIR_PROPERTY_NAME);
+    String oldIncludes = System.getProperty(PluginManager.PLUGINS_INCLUDE_PROPERTY_NAME);
+    PluginManager manager;
+    try {
+      System.setProperty(PluginManager.PLUGINS_DIR_PROPERTY_NAME, pluginJar.getParentFile().getParent());
+      System.setProperty(PluginManager.PLUGINS_INCLUDE_PROPERTY_NAME, "legacy-plugin");
+      manager = new PluginManager();
+    } finally {
+      restoreProperty(PluginManager.PLUGINS_DIR_PROPERTY_NAME, oldDirectories);
+      restoreProperty(PluginManager.PLUGINS_INCLUDE_PROPERTY_NAME, oldIncludes);
+    }
+    assertThrows(RuntimeException.class, () -> manager.loadClass("current-plugin", String.class.getName()));
+    manager.registerBackwardCompatiblePluginName("legacy-plugin", "current-plugin");
+    manager.registerBackwardCompatiblePluginName("legacy-plugin", "current-plugin");
+    assertSame(manager.loadClass("legacy-plugin", String.class.getName()), String.class);
+    assertEquals(manager.<String>createInstance("legacy-plugin:" + String.class.getName()), "");
+    assertEquals(manager.createTypedInstance("legacy-plugin:" + String.class.getName(), CharSequence.class), "");
+  }
+
+  @Test
+  public void testTypedCreationChecksTypeBeforeInitialization()
+      throws Exception {
+    PluginManager manager = PluginManager.get();
+    String className = UnrelatedPlugin.class.getName();
+    ClassCastException error = expectThrows(ClassCastException.class,
+        () -> manager.createTypedInstance(className, CharSequence.class));
+    assertEquals(error.getMessage(), className + " is not assignable to java.lang.CharSequence");
+    assertEquals(manager.createTypedInstance(String.class.getName(), CharSequence.class), "");
+  }
+
+  /// A class that must be rejected without running its initializer.
+  public static class UnrelatedPlugin {
+    static {
+      fail("An unrelated plugin must not be initialized");
+    }
+  }
+
+  private static void restoreProperty(String name, String value) {
+    if (value == null) {
+      System.clearProperty(name);
+    } else {
+      System.setProperty(name, value);
+    }
+  }
+
+  @Test
   public void testSimple()
       throws Exception {
 
@@ -146,6 +215,39 @@ public class PluginManagerTest {
         Assert.assertEquals(count, 10);
       }
     }
+  }
+
+  /// A thin plugin's index names shared-store jars relative to the distribution root, which is an ancestor of the
+  /// plugin directory at any depth. Entries are separated by ':' or newlines; a missing entry is skipped.
+  @Test
+  public void testIndexedJars()
+      throws IOException {
+    File dist = new File(_tempDir, "thin-dist");
+    File store = new File(dist, "plugin-libs");
+    store.mkdirs();
+    File depA = new File(store, "a-1.0.jar");
+    File depB = new File(store, "b-2.0.jar");
+    Files.write(depA.toPath(), new byte[0]);
+    Files.write(depB.toPath(), new byte[0]);
+    File nested = new File(dist, "plugins/pinot-input-format/pinot-x");
+    nested.mkdirs();
+    Files.writeString(new File(nested, PluginManager.PLUGIN_CLASSPATH_INDEX_FILE_NAME).toPath(),
+        "plugin-libs/a-1.0.jar:plugin-libs/missing.jar\nplugin-libs/b-2.0.jar\n");
+    assertEquals(PluginManager.indexedJars(nested), List.of(depA.getAbsoluteFile(), depB.getAbsoluteFile()));
+
+    File flat = new File(dist, "plugins/pinot-y");
+    flat.mkdirs();
+    Files.writeString(new File(flat, PluginManager.PLUGIN_CLASSPATH_INDEX_FILE_NAME).toPath(), "plugin-libs/b-2.0.jar");
+    assertEquals(PluginManager.indexedJars(flat), List.of(depB.getAbsoluteFile()));
+
+    // A relative plugins.dir, as in -Dplugins.dir=plugins with the distribution root as working directory.
+    File relative = new File(new File(System.getProperty("user.dir")).getAbsoluteFile().toPath()
+        .relativize(nested.getAbsoluteFile().toPath()).toString());
+    assertEquals(PluginManager.indexedJars(relative), List.of(depA.getAbsoluteFile(), depB.getAbsoluteFile()));
+
+    File fat = new File(dist, "plugins/pinot-z");
+    fat.mkdirs();
+    assertEquals(PluginManager.indexedJars(fat), List.of());
   }
 
   @Test
@@ -194,10 +296,10 @@ public class PluginManagerTest {
     // StreamConsumerFactory
     Assert.assertEquals(PluginManager
             .loadClassWithBackwardCompatibleCheck("org.apache.pinot.core.realtime.impl.kafka2.KafkaConsumerFactory"),
-        "org.apache.pinot.plugin.stream.kafka30.KafkaConsumerFactory");
+        "org.apache.pinot.plugin.stream.kafka40.KafkaConsumerFactory");
     Assert.assertEquals(PluginManager
             .loadClassWithBackwardCompatibleCheck("org.apache.pinot.plugin.stream.kafka20.KafkaConsumerFactory"),
-        "org.apache.pinot.plugin.stream.kafka30.KafkaConsumerFactory");
+        "org.apache.pinot.plugin.stream.kafka40.KafkaConsumerFactory");
   }
 
   @DataProvider(name = "recordReaderClassNames")
@@ -358,8 +460,16 @@ public class PluginManagerTest {
     File newStyleDir = new File(_tempDir, "new-style-plugin-for-cl-test");
     newStyleDir.mkdirs();
     Files.createFile(newStyleDir.toPath().resolve("pinot-plugin.properties"));
+    String className = "UnrelatedRealmPlugin";
+    File source = new File(_tempDir, className + ".java");
+    Files.writeString(source.toPath(), "public class " + className + " {"
+        + " static { if (true) throw new AssertionError(\"Unrelated plugin was initialized\"); } }");
+    assertEquals(ToolProvider.getSystemJavaCompiler().run(null, null, null, "-d", _tempDir.getAbsolutePath(),
+        source.getAbsolutePath()), 0, "Failed to compile the realm test fixture");
     try (JarOutputStream jos = new JarOutputStream(new FileOutputStream(new File(newStyleDir, "dummy.jar")))) {
-      // intentionally empty JAR
+      jos.putNextEntry(new JarEntry(className + ".class"));
+      Files.copy(_tempDir.toPath().resolve(className + ".class"), jos);
+      jos.closeEntry();
     }
     File oldStyleDir = new File(_tempDir, "old-style-plugin-for-cl-test");
     oldStyleDir.mkdirs();
@@ -378,6 +488,13 @@ public class PluginManagerTest {
     Set<ClassLoader> loaders = pm.getPluginClassLoaders();
     Assert.assertEquals(loaders.size(), 1,
         "New-style plugin must appear in getPluginClassLoaders()");
+    assertEquals(
+        pm.createTypedInstance("new-style-plugin-for-cl-test:" + String.class.getName(), CharSequence.class), "");
+    String qualifiedName = "new-style-plugin-for-cl-test:" + className;
+    assertSame(pm.loadClass(qualifiedName).getClassLoader(), loaders.iterator().next());
+    ClassCastException error = expectThrows(ClassCastException.class,
+        () -> pm.createTypedInstance(qualifiedName, StreamConsumerFactory.class));
+    assertEquals(error.getMessage(), className + " is not assignable to " + StreamConsumerFactory.class.getName());
   }
 
   @Test

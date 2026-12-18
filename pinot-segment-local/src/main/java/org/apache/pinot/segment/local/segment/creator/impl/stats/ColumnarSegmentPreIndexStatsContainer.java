@@ -21,9 +21,11 @@ package org.apache.pinot.segment.local.segment.creator.impl.stats;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Maps;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.Collection;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BiConsumer;
 import org.apache.pinot.segment.local.segment.creator.impl.ColumnarValueNormalizer;
 import org.apache.pinot.segment.spi.creator.ColumnStatistics;
 import org.apache.pinot.segment.spi.creator.SegmentPreIndexStatsContainer;
@@ -33,16 +35,13 @@ import org.apache.pinot.segment.spi.index.FieldIndexConfigsUtil;
 import org.apache.pinot.segment.spi.partition.PartitionFunction;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.data.readers.BatchColumnReaderFactory;
 import org.apache.pinot.spi.data.readers.ColumnReader;
 import org.apache.pinot.spi.utils.PinotDataType;
 
 
-/// [SegmentPreIndexStatsContainer] that collects column statistics directly from [ColumnReader] instances — one column
-/// at a time via the reader's sequential (rewind + next)
-/// contract — rather than row by row. For a columnar source this keeps peak working memory to a single
-/// column (or, for a batch-bounded reader, a single batch) instead of holding the whole row set, at
-/// the cost of re-reading the source once per column. The values feed the same underlying collectors
-/// as the row-based `SegmentPreIndexStatsCollectorImpl`.
+/// Collects statistics directly from [ColumnReader]s, either one whole column at a time or all columns
+/// of a resident batch before advancing the source. Both traversals use the same per-column collectors.
 ///
 /// Handles columns present in the source, new columns materialized from their defaults, and the
 /// type coercion schema evolution requires (applied per value via [ColumnarValueNormalizer]).
@@ -60,7 +59,36 @@ public class ColumnarSegmentPreIndexStatsContainer implements SegmentPreIndexSta
     if (_totalDocCount == 0) {
       buildEmptyStatistics(statsCollectorConfig, fieldSpecs);
     } else {
-      collectColumnStatistics(statsCollectorConfig, schema, fieldSpecs, columnReaders);
+      forEachCollector(statsCollectorConfig, (name, collector) -> {
+        ColumnReader reader = columnReaders.get(name);
+        Preconditions.checkState(reader != null, "Failed to find column reader for column: %s", name);
+        collectColumn(reader, collector);
+        collector.seal();
+        _columnStatisticsMap.put(name, collector);
+      });
+    }
+  }
+
+  /// Collect into the same profiles across batches; seal only after the last batch.
+  public ColumnarSegmentPreIndexStatsContainer(StatsCollectorConfig config, BatchColumnReaderFactory factory) {
+    Collection<FieldSpec> fieldSpecs = config.getSchema().getAllFieldSpecs();
+    Map<String, AbstractColumnStatisticsCollector> collectors = Maps.newHashMapWithExpectedSize(fieldSpecs.size());
+    try {
+      _totalDocCount = factory.scanBatches(config.getSchema().getPhysicalColumnNames(), (startDocId, reader) -> {
+        if (collectors.isEmpty()) {
+          forEachCollector(config, collectors::put);
+        }
+        collectColumn(reader, collectors.get(reader.getColumnName()));
+      });
+    } catch (IOException e) {
+      throw new UncheckedIOException("Failed reading column batches for segment statistics", e);
+    }
+    _columnStatisticsMap = Maps.newHashMapWithExpectedSize(fieldSpecs.size());
+    if (_totalDocCount == 0) {
+      buildEmptyStatistics(config, fieldSpecs);
+    } else {
+      collectors.values().forEach(AbstractColumnStatisticsCollector::seal);
+      _columnStatisticsMap.putAll(collectors);
     }
   }
 
@@ -92,11 +120,12 @@ public class ColumnarSegmentPreIndexStatsContainer implements SegmentPreIndexSta
     }
   }
 
-  private void collectColumnStatistics(StatsCollectorConfig statsCollectorConfig, Schema schema,
-      Collection<FieldSpec> fieldSpecs, Map<String, ColumnReader> columnReaders) {
+  private static void forEachCollector(StatsCollectorConfig statsCollectorConfig,
+      BiConsumer<String, AbstractColumnStatisticsCollector> consumer) {
+    Schema schema = statsCollectorConfig.getSchema();
     Map<String, FieldIndexConfigs> indexConfigsByCol =
         FieldIndexConfigsUtil.createIndexConfigsByColName(statsCollectorConfig.getTableConfig(), schema);
-    for (FieldSpec fieldSpec : fieldSpecs) {
+    for (FieldSpec fieldSpec : schema.getAllFieldSpecs()) {
       if (fieldSpec.isVirtualColumn()) {
         continue;
       }
@@ -104,11 +133,7 @@ public class ColumnarSegmentPreIndexStatsContainer implements SegmentPreIndexSta
       AbstractColumnStatisticsCollector statsCollector =
           StatsCollectorUtil.createStatsCollector(columnName, fieldSpec, indexConfigsByCol.get(columnName),
               statsCollectorConfig);
-      ColumnReader columnReader = columnReaders.get(columnName);
-      Preconditions.checkState(columnReader != null, "Failed to find column reader for column: %s", columnName);
-      collectColumn(columnName, fieldSpec, columnReader, statsCollector);
-      statsCollector.seal();
-      _columnStatisticsMap.put(columnName, statsCollector);
+      consumer.accept(columnName, statsCollector);
     }
   }
 
@@ -122,8 +147,9 @@ public class ColumnarSegmentPreIndexStatsContainer implements SegmentPreIndexSta
   /// cast convention and NPEs / ClassCastExceptions. Shared with the index-write path via [ColumnarValueNormalizer] ;
   /// closes the null/type-handling gap in `buildColumnar()`
   /// (apache/pinot#18629).
-  private static void collectColumn(String columnName, FieldSpec fieldSpec, ColumnReader columnReader,
-      AbstractColumnStatisticsCollector statsCollector) {
+  private static void collectColumn(ColumnReader columnReader, AbstractColumnStatisticsCollector statsCollector) {
+    FieldSpec fieldSpec = statsCollector.getFieldSpec();
+    String columnName = fieldSpec.getName();
     PinotDataType destDataType = PinotDataType.getPinotDataTypeForIngestion(fieldSpec);
     try {
       int numDocs = columnReader.getTotalDocs();

@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.controller.helix.core.lineage;
 
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
@@ -61,6 +62,16 @@ public class DefaultLineageManager implements LineageManager {
   @Override
   public void updateLineageForEndReplaceSegments(TableConfig tableConfig, String lineageEntryId,
       Map<String, String> customMap, SegmentLineage lineage) {
+    // A newly completed replacement can reuse a destination still referenced by a recent reverted entry.
+    // Retire that obsolete reference in the same lineage write so brokers never filter out the live destination.
+    Set<String> protectedSegments = new HashSet<>();
+    for (LineageEntry entry : lineage.getLineageEntries().values()) {
+      protectedSegments.addAll(entry.getSegmentsFrom());
+      if (entry.getState() != LineageEntryState.REVERTED) {
+        protectedSegments.addAll(entry.getSegmentsTo());
+      }
+    }
+    retireSharedRevertedDestinations(lineage, protectedSegments);
   }
 
   @Override
@@ -93,19 +104,21 @@ public class DefaultLineageManager implements LineageManager {
         defaultReplacedSegmentsRetentionMs, tableNameWithType, "replacedSegmentsRetentionPeriod");
     Set<String> segmentsForTable = new HashSet<>(allSegments);
 
-    // Cleanup owns only the references it retires in this pass. Protect all source segments and every destination
-    // referenced by an entry that will survive, so an expired zombie entry cannot delete a segment reused by another
-    // replacement. Build the set before mutating lineage to keep the result independent of HashMap iteration order.
+    // Cleanup owns only the references it retires in this pass. Protect all source segments and destinations of
+    // active or completed entries, so an expired zombie cannot delete a segment reused by another replacement.
+    // Build the set before mutating lineage to keep the result independent of HashMap iteration order.
     Set<String> protectedSegments = new HashSet<>();
     for (LineageEntry lineageEntry : lineage.getLineageEntries().values()) {
       // Zombie cleanup only owns destination segments. Source segments must remain available for a retry even when
       // their own lineage entry has also expired.
       protectedSegments.addAll(lineageEntry.getSegmentsFrom());
-      if (!isZombieEntryEligibleForCleanup(lineageEntry, lineageCleanupThresholdMs)) {
+      if (lineageEntry.getState() != LineageEntryState.REVERTED
+          && !isZombieEntryEligibleForCleanup(lineageEntry, lineageCleanupThresholdMs)) {
         protectedSegments.addAll(lineageEntry.getSegmentsTo());
       }
     }
 
+    retireSharedRevertedDestinations(lineage, protectedSegments);
     Iterator<LineageEntry> lineageEntryIterator = lineage.getLineageEntries().values().iterator();
     while (lineageEntryIterator.hasNext()) {
       LineageEntry lineageEntry = lineageEntryIterator.next();
@@ -131,19 +144,38 @@ public class DefaultLineageManager implements LineageManager {
         liveDestinationSegments.retainAll(segmentsForTable);
         if (liveDestinationSegments.isEmpty()) {
           // If the lineage state is 'IN_PROGRESS or REVERTED' and the destination segments are no longer in the
-          // ideal state, it is safe to clean up the lineage entry. Deleting lineage will allow the task scheduler
-          // to re-schedule the source segments to be merged again.
-          // A destination segment may still have a znode lingering in the property store even though it never
-          // reached (or has already left) the ideal state — e.g. a crash between creating the destination metadata
-          // and the ideal-state update. Schedule the destination segments for deletion so such orphans are reaped
-          // along with the lineage entry. Names protected by another lineage entry have already been removed, and
-          // names that have no znode are a no-op in the deletion path.
+          // ideal state or segment metadata, it is safe to clean up the lineage entry. Deleting lineage allows the
+          // task scheduler to re-schedule the source segments to be merged again.
+          // The retention caller includes orphan segment metadata in allSegments, so any remaining metadata keeps
+          // the entry and its cleanup intent for a later pass. Names with no znode are no-ops in the delete path.
           segmentsToDelete.addAll(destinationSegments);
           lineageEntryIterator.remove();
         } else {
           // Keep the lineage entry until its unprotected live destination segments have been deleted.
           segmentsToDelete.addAll(liveDestinationSegments);
         }
+      }
+    }
+  }
+
+  private static void retireSharedRevertedDestinations(SegmentLineage lineage, Set<String> protectedSegments) {
+    Iterator<Map.Entry<String, LineageEntry>> entries = lineage.getLineageEntries().entrySet().iterator();
+    while (entries.hasNext()) {
+      Map.Entry<String, LineageEntry> entry = entries.next();
+      LineageEntry reverted = entry.getValue();
+      if (reverted.getState() != LineageEntryState.REVERTED) {
+        continue;
+      }
+      List<String> unprotectedDestinations = new ArrayList<>(reverted.getSegmentsTo());
+      unprotectedDestinations.removeIf(protectedSegments::contains);
+      if (unprotectedDestinations.size() == reverted.getSegmentsTo().size()) {
+        continue;
+      }
+      if (unprotectedDestinations.isEmpty()) {
+        entries.remove();
+      } else {
+        entry.setValue(new LineageEntry(reverted.getSegmentsFrom(), unprotectedDestinations,
+            LineageEntryState.REVERTED, reverted.getTimestamp(), reverted.isAutoCompleteLineageEntry()));
       }
     }
   }

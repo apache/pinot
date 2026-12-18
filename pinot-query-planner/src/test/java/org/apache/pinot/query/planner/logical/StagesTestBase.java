@@ -20,6 +20,7 @@ package org.apache.pinot.query.planner.logical;
 
 import com.google.common.base.Function;
 import com.google.common.base.Preconditions;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
@@ -35,12 +36,17 @@ import org.apache.pinot.calcite.rel.logical.PinotRelExchangeType;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.query.planner.partitioning.KeySelector;
 import org.apache.pinot.query.planner.plannode.AggregateNode;
+import org.apache.pinot.query.planner.plannode.FilterNode;
 import org.apache.pinot.query.planner.plannode.JoinNode;
 import org.apache.pinot.query.planner.plannode.MailboxReceiveNode;
 import org.apache.pinot.query.planner.plannode.MailboxSendNode;
 import org.apache.pinot.query.planner.plannode.PlanNode;
 import org.apache.pinot.query.planner.plannode.PlanNodeVisitor;
+import org.apache.pinot.query.planner.plannode.ProjectNode;
+import org.apache.pinot.query.planner.plannode.SetOpNode;
+import org.apache.pinot.query.planner.plannode.SortNode;
 import org.apache.pinot.query.planner.plannode.TableScanNode;
+import org.apache.pinot.query.planner.plannode.UnnestNode;
 import org.apache.pinot.query.planner.plannode.WindowNode;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
@@ -87,8 +93,7 @@ public class StagesTestBase {
     return (stageId, mySchema, myHints) -> {
       MailboxSendNode mailbox = childBuilder.build(stageId);
       int nextStageId = mailbox.getStageId();
-      return new MailboxReceiveNode(stageId, mySchema, nextStageId, null, null, null, null, false, false,
-          mailbox);
+      return new MailboxReceiveNode(stageId, mySchema, nextStageId, null, null, null, null, false, false, mailbox);
     };
   }
 
@@ -97,14 +102,13 @@ public class StagesTestBase {
   /// The join type will be [JoinRelType#FULL], the join strategy will be [JoinNode.JoinStrategy#HASH] and
   /// there will be no conditions. If custom joins are needed feel free to add more builder methods or create your own
   /// instance of [SimpleChildBuilder].
-  public SimpleChildBuilder<JoinNode> join(
-      SimpleChildBuilder<? extends PlanNode> leftBuilder,
+  public SimpleChildBuilder<JoinNode> join(SimpleChildBuilder<? extends PlanNode> leftBuilder,
       SimpleChildBuilder<? extends PlanNode> rightBuilder) {
     return (stageId, mySchema, myHints) -> {
       PlanNode left = leftBuilder.build(stageId);
       PlanNode right = rightBuilder.build(stageId);
-      return new JoinNode(stageId, mySchema, myHints, List.of(left, right), JoinRelType.FULL,
-          List.of(), List.of(), List.of(), JoinNode.JoinStrategy.HASH);
+      return new JoinNode(stageId, mySchema, myHints, List.of(left, right), JoinRelType.FULL, List.of(), List.of(),
+          List.of(), JoinNode.JoinStrategy.HASH);
     };
   }
 
@@ -114,22 +118,16 @@ public class StagesTestBase {
   ///
   /// Although there are builder methods to create send and receive mailboxes separately, this method is recommended
   /// because it deals with the stageId management and creates tests that are easier to read.
-  public ExchangeBuilder exchange(
-      int nextStageId, SimpleChildBuilder<? extends PlanNode> childBuilder) {
-    return new ExchangeBuilder() {
-      @Override
-      public MailboxReceiveNode build(int stageId, DataSchema dataSchema, PlanNode.NodeHint hints,
-          PinotRelExchangeType exchangeType, RelDistribution.Type distribution, List<Integer> keys,
-          boolean prePartitioned, List<RelFieldCollation> collations, boolean sort, boolean sortedOnSender) {
-        PlanNode input = childBuilder.build(nextStageId);
-        MailboxSendNode mailboxSendNode = new MailboxSendNode(nextStageId, input.getDataSchema(), List.of(input),
-            stageId, exchangeType, distribution, keys, prePartitioned, collations, sort,
-            KeySelector.DEFAULT_HASH_ALGORITHM);
-        MailboxSendNode old = _stageRoots.put(nextStageId, mailboxSendNode);
-        Preconditions.checkState(old == null, "Mailbox already exists for stageId: %s", nextStageId);
-        return new MailboxReceiveNode(stageId, input.getDataSchema(), nextStageId, exchangeType, distribution, keys,
-            collations, sort, sortedOnSender, mailboxSendNode);
-      }
+  public ExchangeBuilder exchange(int nextStageId, SimpleChildBuilder<? extends PlanNode> childBuilder) {
+    return (stageId, _, _, exchangeType, distribution, keys, prePartitioned, collations, sort, sortedOnSender) -> {
+      PlanNode input = childBuilder.build(nextStageId);
+      MailboxSendNode mailboxSendNode =
+          new MailboxSendNode(nextStageId, input.getDataSchema(), List.of(input), stageId, exchangeType, distribution,
+              keys, prePartitioned, collations, sort, KeySelector.DEFAULT_HASH_ALGORITHM);
+      MailboxSendNode old = _stageRoots.put(nextStageId, mailboxSendNode);
+      Preconditions.checkState(old == null, "Mailbox already exists for stageId: %s", nextStageId);
+      return new MailboxReceiveNode(stageId, input.getDataSchema(), nextStageId, exchangeType, distribution, keys,
+          collations, sort, sortedOnSender, mailboxSendNode);
     };
   }
 
@@ -142,12 +140,64 @@ public class StagesTestBase {
       return build(stageId, null, null, null, null, null, false, null, false, false);
     }
 
-    default ExchangeBuilder withDistributionType(RelDistribution.Type distribution) {
-      return (stageId, dataSchema, hints, exchangeType, distribution1, keys, prePartitioned, collations, sort,
-          sortedOnSender) ->
-        build(stageId, dataSchema, hints, exchangeType, distribution, keys, prePartitioned, collations, sort,
-            sortedOnSender);
+    /// Returns a builder whose receive and send nodes use the [PinotRelExchangeType#PIPELINE_BREAKER] exchange type.
+    default ExchangeBuilder asPipelineBreaker() {
+      return (stageId, dataSchema, hints, _, distribution, keys, prePartitioned, collations, sort, sortedOnSender) ->
+          build(stageId, dataSchema, hints, PinotRelExchangeType.PIPELINE_BREAKER, distribution, keys, prePartitioned,
+              collations, sort, sortedOnSender);
     }
+
+    default ExchangeBuilder withKeys(List<Integer> keys) {
+      return (stageId, dataSchema, hints, exchangeType, distribution, _, prePartitioned, collations, sort,
+          sortedOnSender) -> build(stageId, dataSchema, hints, exchangeType, distribution, keys, prePartitioned,
+          collations, sort, sortedOnSender);
+    }
+
+    default ExchangeBuilder withDistributionType(RelDistribution.Type distribution) {
+      return (stageId, dataSchema, hints, exchangeType, _, keys, prePartitioned, collations, sort, sortedOnSender) ->
+          build(stageId, dataSchema, hints, exchangeType, distribution, keys, prePartitioned, collations, sort,
+          sortedOnSender);
+    }
+  }
+
+  /// Creates a set operation node of the given type over the given inputs, with `all` set to true.
+  public SimpleChildBuilder<SetOpNode> setOp(SetOpNode.SetOpType setOpType,
+      List<SimpleChildBuilder<? extends PlanNode>> inputBuilders) {
+    return (stageId, mySchema, myHints) -> {
+      List<PlanNode> inputs = new ArrayList<>(inputBuilders.size());
+      for (SimpleChildBuilder<? extends PlanNode> inputBuilder : inputBuilders) {
+        inputs.add(inputBuilder.build(stageId));
+      }
+      return new SetOpNode(stageId, mySchema, myHints, inputs, setOpType, true);
+    };
+  }
+
+  /// Creates a filter node with the given condition over the given child.
+  public SimpleChildBuilder<FilterNode> filter(SimpleChildBuilder<? extends PlanNode> childBuilder,
+      RexExpression condition) {
+    return (stageId, mySchema, myHints) -> {
+      PlanNode input = childBuilder.build(stageId);
+      DataSchema schema = mySchema != null ? mySchema : input.getDataSchema();
+      return new FilterNode(stageId, schema, myHints, List.of(input), condition);
+    };
+  }
+
+  /// Creates a sort node that orders by the first column, without a limit.
+  public SimpleChildBuilder<SortNode> sort(SimpleChildBuilder<? extends PlanNode> childBuilder) {
+    return (stageId, mySchema, myHints) -> {
+      PlanNode input = childBuilder.build(stageId);
+      DataSchema schema = mySchema != null ? mySchema : input.getDataSchema();
+      return new SortNode(stageId, schema, myHints, List.of(input), List.of(new RelFieldCollation(0)), -1, 0);
+    };
+  }
+
+  /// Creates a sort node with the given limit and no collations.
+  public SimpleChildBuilder<SortNode> limit(SimpleChildBuilder<? extends PlanNode> childBuilder, int fetch) {
+    return (stageId, mySchema, myHints) -> {
+      PlanNode input = childBuilder.build(stageId);
+      DataSchema schema = mySchema != null ? mySchema : input.getDataSchema();
+      return new SortNode(stageId, schema, myHints, List.of(input), List.of(), fetch, 0);
+    };
   }
 
   /// Creates a table scan node with the given table name.
@@ -157,10 +207,8 @@ public class StagesTestBase {
   }
 
   /// Creates an ASOF join node whose whole comparison lives in the match condition, as ASOF joins require.
-  public SimpleChildBuilder<JoinNode> asofJoin(
-      SimpleChildBuilder<? extends PlanNode> leftBuilder,
-      SimpleChildBuilder<? extends PlanNode> rightBuilder,
-      RexExpression matchCondition) {
+  public SimpleChildBuilder<JoinNode> asofJoin(SimpleChildBuilder<? extends PlanNode> leftBuilder,
+      SimpleChildBuilder<? extends PlanNode> rightBuilder, RexExpression matchCondition) {
     return (stageId, mySchema, myHints) -> {
       PlanNode left = leftBuilder.build(stageId);
       PlanNode right = rightBuilder.build(stageId);
@@ -202,6 +250,26 @@ public class StagesTestBase {
     };
   }
 
+  /// Creates an unnest node over the given child with the given table function context.
+  ///
+  /// The unnested expression is always the first input column. Tests vary the context, because that is what the
+  /// equivalence check compares.
+  public SimpleChildBuilder<UnnestNode> unnest(SimpleChildBuilder<? extends PlanNode> childBuilder,
+      UnnestNode.TableFunctionContext tableFunctionContext) {
+    return (stageId, mySchema, myHints) -> {
+      PlanNode input = childBuilder.build(stageId);
+      DataSchema schema = mySchema != null ? mySchema : input.getDataSchema();
+      return new UnnestNode(stageId, schema, myHints, List.of(input), List.of(new RexExpression.InputRef(0)),
+          tableFunctionContext);
+    };
+  }
+
+  /// Creates a table function context that unnests one column, varying only the passthrough fields.
+  public static UnnestNode.TableFunctionContext passthrough(List<Integer> passthroughInputIndexes,
+      boolean prunedPassthrough) {
+    return new UnnestNode.TableFunctionContext(false, List.of(0), -1, passthroughInputIndexes, prunedPassthrough);
+  }
+
   /// Creates a `LAST_VALUE` window aggregate call over the first input column that respects nulls.
   public static RexExpression.FunctionCall lastValueRespectingNulls() {
     return lastValue(false);
@@ -219,6 +287,55 @@ public class StagesTestBase {
 
   /// Looks for the mailbox that corresponds to the given stageId.
   /// @throws IllegalStateException if the mailbox is not found.
+  /// Creates a table scan node that reads the given columns of the table. Each column is named `type:name`, for
+  /// example `INT:col1`, and the data schema of the scan follows the columns.
+  public SimpleChildBuilder<TableScanNode> tableScan(String tableName, String... typedColumns) {
+    String[] names = new String[typedColumns.length];
+    DataSchema.ColumnDataType[] types = new DataSchema.ColumnDataType[typedColumns.length];
+    for (int i = 0; i < typedColumns.length; i++) {
+      String[] parts = typedColumns[i].split(":", 2);
+      types[i] = DataSchema.ColumnDataType.valueOf(parts[0]);
+      names[i] = parts[1];
+    }
+    DataSchema dataSchema = new DataSchema(names, types);
+    return (stageId, mySchema, myHints) -> new TableScanNode(stageId, dataSchema, myHints, List.of(), tableName,
+        List.of(names));
+  }
+
+  /// Creates a project node that reads the given columns of its input, in the given order.
+  public SimpleChildBuilder<ProjectNode> project(SimpleChildBuilder<? extends PlanNode> childBuilder,
+      int... inputColumns) {
+    return (stageId, mySchema, myHints) -> {
+      PlanNode input = childBuilder.build(stageId);
+      DataSchema inputSchema = input.getDataSchema();
+      String[] names = new String[inputColumns.length];
+      DataSchema.ColumnDataType[] types = new DataSchema.ColumnDataType[inputColumns.length];
+      List<RexExpression> projects = new ArrayList<>(inputColumns.length);
+      for (int i = 0; i < inputColumns.length; i++) {
+        names[i] = inputSchema.getColumnName(inputColumns[i]);
+        types[i] = inputSchema.getColumnDataType(inputColumns[i]);
+        projects.add(new RexExpression.InputRef(inputColumns[i]));
+      }
+      DataSchema schema = mySchema != null ? mySchema : new DataSchema(names, types);
+      return new ProjectNode(stageId, schema, myHints, List.of(input), projects);
+    };
+  }
+
+  /// Creates a project node with the given expressions over its input. All the columns are named `expr<i>` and use
+  /// the given types.
+  public SimpleChildBuilder<ProjectNode> project(SimpleChildBuilder<? extends PlanNode> childBuilder,
+      List<RexExpression> projects, DataSchema.ColumnDataType... types) {
+    return (stageId, mySchema, myHints) -> {
+      PlanNode input = childBuilder.build(stageId);
+      String[] names = new String[projects.size()];
+      for (int i = 0; i < names.length; i++) {
+        names[i] = "expr" + i;
+      }
+      DataSchema schema = mySchema != null ? mySchema : new DataSchema(names, types);
+      return new ProjectNode(stageId, schema, myHints, List.of(input), projects);
+    };
+  }
+
   public MailboxSendNode stage(int stageId) {
     MailboxSendNode result = _stageRoots.get(stageId);
     Preconditions.checkState(result != null, "Mailbox not found for stageId: %s", stageId);
@@ -231,12 +348,13 @@ public class StagesTestBase {
   ///
   /// It is usually recommended to use [#exchange(int, SimpleChildBuilder)] instead of this method, given that
   /// `exchange` creates a pair of send and receive mailboxes and deals with the stageId management.
-  public SimpleChildBuilder<MailboxSendNode> sendMailbox(
-      int newStageId, SimpleChildBuilder<? extends PlanNode> childBuilder) {
-    return (stageId, mySchema, myHints) -> {
+  public SimpleChildBuilder<MailboxSendNode> sendMailbox(int newStageId,
+      SimpleChildBuilder<? extends PlanNode> childBuilder) {
+    return (stageId, mySchema, _) -> {
       PlanNode input = childBuilder.build(stageId);
-      MailboxSendNode mailboxSendNode = new MailboxSendNode(newStageId, mySchema, List.of(input), stageId, null,
-          null, null, false, null, false, KeySelector.DEFAULT_HASH_ALGORITHM);
+      MailboxSendNode mailboxSendNode =
+          new MailboxSendNode(newStageId, mySchema, List.of(input), stageId, null, null, null, false, null, false,
+              KeySelector.DEFAULT_HASH_ALGORITHM);
       MailboxSendNode old = _stageRoots.put(stageId, mailboxSendNode);
       Preconditions.checkState(old == null, "Mailbox already exists for stageId: %s", stageId);
       return mailboxSendNode;
@@ -263,7 +381,7 @@ public class StagesTestBase {
     /// );
     /// ```
     default SimpleChildBuilder<P> withDataSchema(DataSchema dataSchema) {
-      return (stageId, dataSchema1, hints) -> build(stageId, dataSchema, hints);
+      return (stageId, _, hints) -> build(stageId, dataSchema, hints);
     }
 
     /// This can be used to set the hints for the node being built in a fluent way.
@@ -277,10 +395,9 @@ public class StagesTestBase {
     /// );
     /// ```
     default SimpleChildBuilder<P> withHints(String key, Map<String, String> values) {
-      return (stageId, dataSchema, hints1) -> {
-        PlanNode.NodeHint myHints = hints1 == null
-            ? new PlanNode.NodeHint(Map.of(key, values))
-            : hints1.with(key, values);
+      return (stageId, dataSchema, hints) -> {
+        PlanNode.NodeHint myHints =
+            hints == null ? new PlanNode.NodeHint(Map.of(key, values)) : hints.with(key, values);
         return build(stageId, dataSchema, myHints);
       };
     }
@@ -383,7 +500,6 @@ public class StagesTestBase {
       return spoolReceiverBuilder;
     }
 
-
     /// Creates a new receiver builder that can be used to create a new receiver for this spool.
     ///
     /// This method is similar to other builder methods (like [#tableScan(String)] or
@@ -403,8 +519,8 @@ public class StagesTestBase {
 
       PlanNode input = _childBuilder.build(_senderStageId);
       DataSchema mySchema = input.getDataSchema();
-      _sender = new MailboxSendNode(_senderStageId, mySchema, List.of(input), 0, null,
-          null, null, false, null, false, KeySelector.DEFAULT_HASH_ALGORITHM);
+      _sender = new MailboxSendNode(_senderStageId, mySchema, List.of(input), 0, null, null, null, false, null, false,
+          KeySelector.DEFAULT_HASH_ALGORITHM);
     }
 
     /// This is the internal class returned as a result of the [#newReceiver(Function)] method.
@@ -436,8 +552,8 @@ public class StagesTestBase {
           _receiver = receiveBuilder.build(stageId);
           _sender.addReceiver(_receiver);
         }
-        Preconditions.checkState(_receiver.getStageId() == stageId, "Receiver stageId mismatch. "
-                + "Expected %s, received %s", _receiver.getStageId(), stageId);
+        Preconditions.checkState(_receiver.getStageId() == stageId,
+            "Receiver stageId mismatch. " + "Expected %s, received %s", _receiver.getStageId(), stageId);
         assert _receiver != null;
         return _receiver;
       }
@@ -478,11 +594,7 @@ public class StagesTestBase {
       for (int i = 0; i < _indent; i++) {
         _builder.append("  ");
       }
-      _builder.append('[')
-          .append(stageId)
-          .append("]: ")
-          .append(node.explain())
-          .append('\n');
+      _builder.append('[').append(stageId).append("]: ").append(node.explain()).append('\n');
       _indent++;
       return null;
     }

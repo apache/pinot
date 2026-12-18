@@ -44,6 +44,11 @@ message PlanNode {
     // serialized by an older-version broker can still be deserialized. No current broker sets this field.
     EnrichedJoinNode enrichedJoinNode = 17 [deprecated = true];
     UnnestNode unnestNode = 18;
+    // Rolling upgrade: a server that predates this field reads it as NODE_NOT_SET and throws
+    // "Unsupported PlanNode type". A broker emits it only for GROUP BY ARRAY_TO_MV(expr) when the aggregate cannot
+    // run in the leaf stage, for example above a join. An aggregate that reads a table scan keeps the
+    // AggregateNode, which an old server runs.
+    MvAggregateNode mvAggregateNode = 19;
   }
 }
 
@@ -91,6 +96,15 @@ message AggregateNode {
   // collapsed/wrong results (missing subtotal/grand-total rows). Upgrade all servers before issuing grouping-set
   // queries.
   repeated GroupingSet groupingSets = 8;
+}
+
+// An aggregate that groups each row by every element of its multi-value group keys (single-stage engine
+// semantics: one group per element, cartesian product across several multi-value keys).
+message MvAggregateNode {
+  // Everything but the multi-value keys. Grouping sets are not supported and must be empty.
+  AggregateNode aggregate = 1;
+  // Positions in aggregate.groupKeys of the multi-value keys, ascending.
+  repeated int32 mvKeyIndexes = 2;
 }
 
 message FilterNode {
@@ -169,6 +183,10 @@ enum DistributionType {
   ROUND_ROBIN_DISTRIBUTED = 4;
   BROADCAST_DISTRIBUTED = 5;
   ANY = 6;
+  // Only in MailboxSendNode.distributionType, when the receivers of the node do not all read the same data. The
+  // distribution of the node is then in MailboxSendNode.defaultDistributionType. Servers that do not know
+  // receiverSpecs fail on this value instead of sending wrong data.
+  PER_RECEIVER = 7;
 }
 
 enum Direction {
@@ -212,6 +230,26 @@ message MailboxSendNode {
   bool sort = 7;
   repeated int32 receiverStageIds = 8;
   string hashFunction = 9;
+  // How the node sends to some of its receivers. A receiver without an entry uses the distribution of the node, keys
+  // and every column. When this list is not empty, distributionType is PER_RECEIVER, so that servers that do not know
+  // this field fail instead of sending the same data to every receiver.
+  repeated ReceiverSpec receiverSpecs = 10;
+  // The distribution of the node when distributionType is PER_RECEIVER. Not set otherwise.
+  DistributionType defaultDistributionType = 11;
+}
+
+message ReceiverSpec {
+  int32 receiverStageId = 1;
+  DistributionType distributionType = 2;
+  // Ordinals of the columns of the sender that compute the hash.
+  repeated int32 keys = 3;
+  // When set, the ordinals of the columns of the sender that the receiver reads, in the order that it expects. When
+  // not set, the receiver reads every column. A message keeps "every column" apart from "no column".
+  ColumnMask columnMask = 4;
+}
+
+message ColumnMask {
+  repeated int32 columns = 1;
 }
 
 message ProjectNode {

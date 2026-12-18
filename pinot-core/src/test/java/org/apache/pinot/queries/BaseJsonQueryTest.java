@@ -25,7 +25,7 @@ import java.util.List;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.ImmutableSegment;
@@ -61,26 +61,6 @@ public abstract class BaseJsonQueryTest extends BaseQueriesTest {
         {JSON_COLUMN},
         {RAW_JSON_COLUMN},
         {JSON_COLUMN_WITHOUT_INDEX},
-        {RAW_BYTES_COLUMN},
-        {DICTIONARY_BYTES_COLUMN},
-        {RAW_STRING_COLUMN},
-        {DICTIONARY_STRING_COLUMN},
-    };
-  }
-
-  @DataProvider
-  public static Object[][] nativeJsonColumns() {
-    return new Object[][]{
-        {JSON_COLUMN},
-        {RAW_JSON_COLUMN},
-        {JSON_COLUMN_WITHOUT_INDEX},
-    };
-  }
-
-  @DataProvider
-  public static Object[][] nonNativeJsonColumns() {
-    // columns where we should be able to extract JSON with a function, but can't use all the literal features
-    return new Object[][]{
         {RAW_BYTES_COLUMN},
         {DICTIONARY_BYTES_COLUMN},
         {RAW_STRING_COLUMN},
@@ -154,8 +134,8 @@ public abstract class BaseJsonQueryTest extends BaseQueriesTest {
     segmentGeneratorConfig.setSegmentName(SEGMENT_NAME);
     segmentGeneratorConfig.setOutDir(indexDir.getPath());
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(segmentGeneratorConfig, new GenericRowRecordReader(records));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig,
+        new GenericRowRecordReader(records));
     driver.build();
 
     IndexLoadingConfig indexLoadingConfig = new IndexLoadingConfig(tableConfig, schema);

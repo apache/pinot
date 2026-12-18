@@ -104,13 +104,9 @@ public enum BrokerGauge implements AbstractMetrics.Gauge {
   MAILBOX_CLIENT_USED_DIRECT_MEMORY("bytes", true),
   MAILBOX_CLIENT_USED_HEAP_MEMORY("bytes", true),
 
-  /// Exports the max amount of direct memory that can be allocated by the shaded Netty code used by gRPC
-  /// It is basically an adaptor for io.grpc.netty.shaded.io.netty.util.internal.PlatformDependent.maxDirectMemory()
-  ///
-  /// This value can be changed by setting the JVM option -Dio.grpc.netty.shaded.io.netty.maxDirectMemory
+  /// Exports the process-wide Netty direct memory limit shared by gRPC.
   GRPC_TOTAL_MAX_DIRECT_MEMORY("bytes", true),
-  /// Exports the total amount of direct memory allocated by the shaded Netty code used by gRPC
-  /// It is basically an adaptor for io.grpc.netty.shaded.io.netty.util.internal.PlatformDependent.usedDirectMemory()
+  /// Exports the process-wide Netty direct memory usage shared by gRPC.
   GRPC_TOTAL_USED_DIRECT_MEMORY("bytes", true),
   /// Number of MV definition+runtime entries the broker currently holds in
   /// `MaterializedViewMetadataCache`.  Operators monitor this to confirm the cache is not
@@ -141,7 +137,11 @@ public enum BrokerGauge implements AbstractMetrics.Gauge {
   /// Number of the table's measured segments that are replicated as poorly as [#PERCENT_OF_REPLICAS] reports,
   /// i.e. how many segments that percentage speaks for. The same populations are excluded, so this reads `0`
   /// exactly when the table has nothing to measure.
-  SEGMENTS_AT_MIN_PERCENT_OF_REPLICAS("segments", false);
+  SEGMENTS_AT_MIN_PERCENT_OF_REPLICAS("segments", false),
+
+  /// Number of the table's segments that the routing of this broker tracks: the online segments of the ideal state
+  /// that the segment pre-selector keeps. Updated on every routing build and every ideal state or external view change.
+  ROUTING_TABLE_SEGMENTS("segments", false);
 
   private final String _brokerGaugeName;
   private final String _unit;

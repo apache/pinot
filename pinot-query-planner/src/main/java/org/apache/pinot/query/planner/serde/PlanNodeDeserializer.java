@@ -40,8 +40,10 @@ import org.apache.pinot.query.planner.plannode.FilterNode;
 import org.apache.pinot.query.planner.plannode.JoinNode;
 import org.apache.pinot.query.planner.plannode.MailboxReceiveNode;
 import org.apache.pinot.query.planner.plannode.MailboxSendNode;
+import org.apache.pinot.query.planner.plannode.MvAggregateNode;
 import org.apache.pinot.query.planner.plannode.PlanNode;
 import org.apache.pinot.query.planner.plannode.ProjectNode;
+import org.apache.pinot.query.planner.plannode.ReceiverSpec;
 import org.apache.pinot.query.planner.plannode.SetOpNode;
 import org.apache.pinot.query.planner.plannode.SortNode;
 import org.apache.pinot.query.planner.plannode.TableScanNode;
@@ -87,6 +89,8 @@ public class PlanNodeDeserializer {
         return deserializeEnrichedJoinNode(protoNode);
       case UNNESTNODE:
         return deserializeUnnestNode(protoNode);
+      case MVAGGREGATENODE:
+        return deserializeMvAggregateNode(protoNode);
       default:
         throw new IllegalStateException("Unsupported PlanNode type: " + protoNode.getNodeCase());
     }
@@ -179,9 +183,29 @@ public class PlanNodeDeserializer {
 
     return new MailboxSendNode(protoNode.getStageId(), extractDataSchema(protoNode), extractInputs(protoNode),
         receiverIds, convertExchangeType(protoMailboxSendNode.getExchangeType()),
-        convertDistributionType(protoMailboxSendNode.getDistributionType()), protoMailboxSendNode.getKeysList(),
+        convertNodeDistributionType(protoMailboxSendNode), protoMailboxSendNode.getKeysList(),
         protoMailboxSendNode.getPrePartitioned(), convertCollations(protoMailboxSendNode.getCollationsList()),
-        protoMailboxSendNode.getSort(), hashFunction);
+        protoMailboxSendNode.getSort(), hashFunction, convertReceiverSpecs(protoMailboxSendNode));
+  }
+
+  /// The distribution of the node. When its receivers do not all read the same data, the legacy field holds
+  /// `PER_RECEIVER` and the distribution of the node is in `defaultDistributionType`.
+  private static RelDistribution.Type convertNodeDistributionType(Plan.MailboxSendNode protoMailboxSendNode) {
+    Plan.DistributionType distributionType = protoMailboxSendNode.getDistributionType();
+    if (distributionType == Plan.DistributionType.PER_RECEIVER) {
+      return convertDistributionType(protoMailboxSendNode.getDefaultDistributionType());
+    }
+    return convertDistributionType(distributionType);
+  }
+
+  private static List<ReceiverSpec> convertReceiverSpecs(Plan.MailboxSendNode protoMailboxSendNode) {
+    List<ReceiverSpec> result = new ArrayList<>(protoMailboxSendNode.getReceiverSpecsCount());
+    for (Plan.ReceiverSpec protoSpec : protoMailboxSendNode.getReceiverSpecsList()) {
+      result.add(new ReceiverSpec(protoSpec.getReceiverStageId(),
+          convertDistributionType(protoSpec.getDistributionType()), protoSpec.getKeysList(),
+          protoSpec.hasColumnMask() ? protoSpec.getColumnMask().getColumnsList() : null));
+    }
+    return result;
   }
 
   private static ProjectNode deserializeProjectNode(Plan.PlanNode protoNode) {
@@ -229,6 +253,20 @@ public class PlanNodeDeserializer {
     Plan.ExplainNode protoExplainNode = protoNode.getExplainNode();
     return new ExplainedNode(protoNode.getStageId(), extractDataSchema(protoNode), extractNodeHint(protoNode),
         extractInputs(protoNode), protoExplainNode.getTitle(), protoExplainNode.getAttributesMap());
+  }
+
+  private static MvAggregateNode deserializeMvAggregateNode(Plan.PlanNode protoNode) {
+    Plan.MvAggregateNode protoMvAggregateNode = protoNode.getMvAggregateNode();
+    Plan.AggregateNode protoAggregateNode = protoMvAggregateNode.getAggregate();
+    Preconditions.checkState(protoAggregateNode.getGroupingSetsCount() == 0,
+        "Grouping sets are not supported in MvAggregateNode");
+    // The MvAggregateNode constructor validates the MV key indexes
+    return new MvAggregateNode(protoNode.getStageId(), extractDataSchema(protoNode), extractNodeHint(protoNode),
+        extractInputs(protoNode), convertFunctionCalls(protoAggregateNode.getAggCallsList()),
+        protoAggregateNode.getFilterArgsList(), protoAggregateNode.getGroupKeysList(),
+        convertAggType(protoAggregateNode.getAggType()), protoAggregateNode.getLeafReturnFinalResult(),
+        convertCollations(protoAggregateNode.getCollationsList()), protoAggregateNode.getLimit(),
+        protoMvAggregateNode.getMvKeyIndexesList());
   }
 
   private static UnnestNode deserializeUnnestNode(Plan.PlanNode protoNode) {

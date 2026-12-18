@@ -42,7 +42,7 @@ import org.apache.pinot.core.startree.StarTreeUtils;
 import org.apache.pinot.core.startree.plan.StarTreeFilterPlanNode;
 import org.apache.pinot.segment.local.aggregator.ValueAggregator;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.segment.readers.PinotSegmentColumnReader;
 import org.apache.pinot.segment.local.startree.v2.builder.MultipleTreesBuilder;
@@ -167,11 +167,11 @@ abstract class BaseStarTreeV2Test<R, A> {
       segmentRecords.add(segmentRecord);
     }
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
     SegmentGeneratorConfig segmentGeneratorConfig = new SegmentGeneratorConfig(tableConfig, schema);
     segmentGeneratorConfig.setOutDir(TEMP_DIR.getPath());
     segmentGeneratorConfig.setSegmentName(SEGMENT_NAME);
-    driver.init(segmentGeneratorConfig, new GenericRowRecordReader(segmentRecords));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig,
+        new GenericRowRecordReader(segmentRecords));
     driver.build();
 
     StarTreeIndexConfig starTreeIndexConfig = new StarTreeIndexConfig(getDimensionsSplitOrder(), null, null,
@@ -179,11 +179,8 @@ abstract class BaseStarTreeV2Test<R, A> {
                 _valueAggregator.getAggregationType().getName(), null, getCompressionCodec(),
                 true, getIndexVersion(), null, null)), MAX_LEAF_RECORDS);
     File indexDir = new File(TEMP_DIR, SEGMENT_NAME);
-    // Randomly build star-tree using on-heap or off-heap mode
-    MultipleTreesBuilder.BuildMode buildMode =
-        RANDOM.nextBoolean() ? MultipleTreesBuilder.BuildMode.ON_HEAP : MultipleTreesBuilder.BuildMode.OFF_HEAP;
     try (MultipleTreesBuilder builder = new MultipleTreesBuilder(List.of(starTreeIndexConfig), false,
-        indexDir, buildMode)) {
+        indexDir, getBuildMode())) {
       builder.build();
     }
 
@@ -492,6 +489,12 @@ abstract class BaseStarTreeV2Test<R, A> {
     CompressionCodec[] compressionCodecs = CompressionCodec.values();
     CompressionCodec compressionCodec = compressionCodecs[RANDOM.nextInt(compressionCodecs.length)];
     return compressionCodec.isApplicableToRawIndex() ? compressionCodec : null;
+  }
+
+  /// Star-tree build mode. Randomized by default so both builders are exercised over time; tests that need a
+  /// specific builder override this.
+  MultipleTreesBuilder.BuildMode getBuildMode() {
+    return RANDOM.nextBoolean() ? MultipleTreesBuilder.BuildMode.ON_HEAP : MultipleTreesBuilder.BuildMode.OFF_HEAP;
   }
 
   /// Can be overridden to force the index version.

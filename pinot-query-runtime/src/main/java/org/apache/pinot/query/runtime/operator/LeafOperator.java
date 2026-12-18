@@ -22,7 +22,6 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -44,9 +43,11 @@ import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.common.utils.config.QueryOptionsUtils;
 import org.apache.pinot.core.operator.blocks.InstanceResponseBlock;
+import org.apache.pinot.core.operator.blocks.results.AggregationResultsBlock;
 import org.apache.pinot.core.operator.blocks.results.BaseResultsBlock;
 import org.apache.pinot.core.operator.blocks.results.BaseResultsBlock.EarlyTerminationReason;
 import org.apache.pinot.core.operator.blocks.results.ExplainV2ResultBlock;
+import org.apache.pinot.core.operator.blocks.results.GroupByResultsBlock;
 import org.apache.pinot.core.operator.blocks.results.MetadataResultsBlock;
 import org.apache.pinot.core.operator.blocks.results.SelectionResultsBlock;
 import org.apache.pinot.core.plan.ExplainInfo;
@@ -55,7 +56,9 @@ import org.apache.pinot.core.query.executor.ResultsBlockStreamer;
 import org.apache.pinot.core.query.logger.ServerQueryLogger;
 import org.apache.pinot.core.query.request.ServerQueryRequest;
 import org.apache.pinot.core.query.request.context.QueryContext;
+import org.apache.pinot.query.planner.plannode.AggregateNode;
 import org.apache.pinot.query.planner.plannode.ExplainedNode;
+import org.apache.pinot.query.planner.plannode.MvAggregateNode;
 import org.apache.pinot.query.planner.plannode.PlanNode;
 import org.apache.pinot.query.runtime.blocks.ErrorMseBlock;
 import org.apache.pinot.query.runtime.blocks.MseBlock;
@@ -64,6 +67,7 @@ import org.apache.pinot.query.runtime.blocks.SuccessMseBlock;
 import org.apache.pinot.query.runtime.operator.utils.TypeUtils;
 import org.apache.pinot.query.runtime.plan.MultiStageQueryStats;
 import org.apache.pinot.query.runtime.plan.OpChainExecutionContext;
+import org.apache.pinot.query.runtime.plan.server.ServerPlanRequestContext;
 import org.apache.pinot.spi.exception.EarlyTerminationException;
 import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.exception.TerminationException;
@@ -97,6 +101,9 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
   private final StatMap<StatKey> _statMap = new StatMap<>(StatKey.class);
   private final AtomicReference<ErrorMseBlock> _errorBlock = new AtomicReference<>();
   private final ResultsBlockStreamer _resultsBlockStreamer = this::addResultsBlock;
+  /// Whether to fail when the single-stage group-by of this leaf reaches `numGroupsLimit`. See
+  /// [#isErrorOnNumGroupsLimit(OpChainExecutionContext)].
+  private final boolean _errorOnNumGroupsLimit;
   @Nullable
   private final MultiStageQueryStats _pipelineBreakerStats;
 
@@ -134,6 +141,22 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
     _blockingQueue = new ArrayBlockingQueue<>(maxStreamingPendingBlocks != null ? maxStreamingPendingBlocks
         : QueryOptionValue.DEFAULT_MAX_STREAMING_PENDING_BLOCKS);
     _pipelineBreakerStats = pipelineBreakerStats;
+    _errorOnNumGroupsLimit = isErrorOnNumGroupsLimit(context);
+  }
+
+  /// Whether this leaf fails when its single-stage group-by reaches `numGroupsLimit`, as `errorOnNumGroupsLimit` asks.
+  ///
+  /// The intermediate [AggregateOperator] cannot detect a leaf that dropped groups: it checks only its own groups, and
+  /// when the hash exchange spreads them over workers that each stay under the limit, none of them fails. So the leaf
+  /// checks too. It resolves the option like [AggregateOperator], from the aggregate at the leaf-stage boundary. A
+  /// leaf without an aggregate has no group limit.
+  private static boolean isErrorOnNumGroupsLimit(OpChainExecutionContext context) {
+    ServerPlanRequestContext leafStageContext = context.getLeafStageContext();
+    PlanNode boundaryNode = leafStageContext != null ? leafStageContext.getLeafStageBoundaryNode() : null;
+    if (!(boundaryNode instanceof AggregateNode) && !(boundaryNode instanceof MvAggregateNode)) {
+      return false;
+    }
+    return AggregateOperator.getErrorOnNumGroupsLimit(boundaryNode.getNodeHint(), context.getOpChainMetadata());
   }
 
   public List<ServerQueryRequest> getRequests() {
@@ -394,6 +417,9 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
         case LITE_MODE_LEAF_STAGE_LIMIT_REACHED:
           _statMap.merge(StatKey.LITE_MODE_LEAF_STAGE_LIMIT_REACHED, Boolean.parseBoolean(entry.getValue()));
           break;
+        case APPROXIMATED_RESULT:
+          _statMap.merge(StatKey.APPROXIMATED_RESULT, Boolean.parseBoolean(entry.getValue()));
+          break;
         case TIME_USED_MS:
           _statMap.merge(StatKey.SSE_EXECUTION_TIME_MS, Long.parseLong(entry.getValue()));
           break;
@@ -435,6 +461,18 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
           break;
         case NUM_SEGMENTS_PRUNED_BY_VALUE:
           _statMap.merge(StatKey.NUM_SEGMENTS_PRUNED_BY_VALUE, Integer.parseInt(entry.getValue()));
+          break;
+        case NUM_REMOTE_ACCESSES:
+          _statMap.merge(StatKey.NUM_REMOTE_ACCESSES, Long.parseLong(entry.getValue()));
+          break;
+        case REMOTE_ACCESS_BYTES:
+          _statMap.merge(StatKey.REMOTE_ACCESS_BYTES, Long.parseLong(entry.getValue()));
+          break;
+        case NUM_DIRECT_REMOTE_ACCESSES:
+          _statMap.merge(StatKey.NUM_DIRECT_REMOTE_ACCESSES, Long.parseLong(entry.getValue()));
+          break;
+        case DIRECT_REMOTE_ACCESS_BYTES:
+          _statMap.merge(StatKey.DIRECT_REMOTE_ACCESS_BYTES, Long.parseLong(entry.getValue()));
           break;
         case EXPLAIN_PLAN_NUM_EMPTY_FILTER_SEGMENTS:
           LOGGER.debug("Skipping empty filter segments: {}", entry.getValue());
@@ -572,6 +610,12 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
       if (onException != null) {
         onException.run();
       }
+    } else if (_errorOnNumGroupsLimit && _statMap.getBoolean(StatKey.NUM_GROUPS_LIMIT_REACHED)) {
+      // Checked after the exceptions, so that the limit error does not hide a more specific one
+      setErrorBlock(numGroupsLimitErrorBlock());
+      if (onException != null) {
+        onException.run();
+      }
     } else {
       // NOTE: Instance response block might contain data (not metadata only) when all the segments are pruned.
       //       Add the results block if it contains data.
@@ -598,10 +642,29 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
     if (_terminated) {
       throw new EarlyTerminationException("Query has been terminated");
     }
+    // A streaming group-by flushes partial blocks that already carry the flag: fail without waiting for the SSE to
+    // finish. The block is still queued, so that the opchain thread wakes up and returns the error block. That
+    // thread then terminates the operator, and the next block the SSE sends throws EarlyTerminationException.
+    if (_errorOnNumGroupsLimit && resultsBlock instanceof GroupByResultsBlock
+        && ((GroupByResultsBlock) resultsBlock).isNumGroupsLimitReached()) {
+      setErrorBlock(numGroupsLimitErrorBlock());
+    }
     if (!_blockingQueue.offer(resultsBlock, _context.getPassiveDeadlineMs() - System.currentTimeMillis(),
         TimeUnit.MILLISECONDS)) {
       throw new TimeoutException("Timed out waiting to add results block");
     }
+  }
+
+  /// The message names the limit of the leaf and how to raise it. The leaf takes its limit from the `numGroupsLimit`
+  /// query option or the server config, never from the `num_groups_limit` hint, which only the intermediate stage
+  /// reads. So a query that raised the limit with the hint can still fail here.
+  private ErrorMseBlock numGroupsLimitErrorBlock() {
+    Integer numGroupsLimit = QueryOptionsUtils.getNumGroupsLimit(_context.getOpChainMetadata());
+    String limit = numGroupsLimit != null ? numGroupsLimit + " groups" : "the server default number of groups";
+    return ErrorMseBlock.fromError(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED,
+        AggregateOperator.numGroupsLimitReachedMessage(_operatorId) + ". The leaf stage stops at " + limit
+            + " per segment. Raise it with the numGroupsLimit query option: the num_groups_limit hint only applies "
+            + "to the intermediate stage");
   }
 
   private void terminateAndClearResultsBlocks() {
@@ -717,22 +780,44 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
     assert resultRows != null && inputDataSchema != null;
     ColumnDataType[] inputStoredTypes = inputDataSchema.getStoredColumnDataTypes();
     ColumnDataType[] outputStoredTypes = _dataSchema.getStoredColumnDataTypes();
-    if (!Arrays.equals(inputStoredTypes, outputStoredTypes)) {
-      for (Object[] row : resultRows) {
-        convertRow(row, inputStoredTypes, outputStoredTypes);
+    QueryContext queryContext = _requests.get(0).getQueryContext();
+    // Convert the columns whose stored types differ, and the STRING final aggregation results, which can be objects
+    // stored as their strings, e.g. raw sketches
+    int numColumns = outputStoredTypes.length;
+    int firstFinalResultColId = getFirstFinalResultColId(block, queryContext, numColumns);
+    int[] colIdsToConvert = new int[numColumns];
+    int numColumnsToConvert = 0;
+    for (int colId = 0; colId < numColumns; colId++) {
+      if (inputStoredTypes[colId] != outputStoredTypes[colId]
+          || (colId >= firstFinalResultColId && outputStoredTypes[colId] == ColumnDataType.STRING)) {
+        colIdsToConvert[numColumnsToConvert++] = colId;
       }
     }
-    return new RowHeapDataBlock(resultRows, _dataSchema, _requests.get(0).getQueryContext().getAggregationFunctions());
+    if (numColumnsToConvert > 0) {
+      for (Object[] row : resultRows) {
+        for (int i = 0; i < numColumnsToConvert; i++) {
+          int colId = colIdsToConvert[i];
+          Object value = row[colId];
+          if (value != null) {
+            row[colId] = TypeUtils.convert(value, outputStoredTypes[colId]);
+          }
+        }
+      }
+    }
+    return new RowHeapDataBlock(resultRows, _dataSchema, queryContext.getAggregationFunctions());
   }
 
-  public static void convertRow(Object[] row, ColumnDataType[] inputStoredTypes, ColumnDataType[] outputStoredTypes) {
-    int numColumns = row.length;
-    for (int colId = 0; colId < numColumns; colId++) {
-      Object value = row[colId];
-      if (value != null && inputStoredTypes[colId] != outputStoredTypes[colId]) {
-        row[colId] = TypeUtils.convert(value, outputStoredTypes[colId]);
-      }
+  /// Returns the index of the first final aggregation result column of the block, or `numColumns` when the block does
+  /// not hold final aggregation results, which the server returns when the query asks for them.
+  private static int getFirstFinalResultColId(BaseResultsBlock block, QueryContext queryContext, int numColumns) {
+    if (block instanceof AggregationResultsBlock && queryContext.isServerReturnFinalResult()) {
+      return 0;
     }
+    if (block instanceof GroupByResultsBlock && (queryContext.isServerReturnFinalResult()
+        || queryContext.isServerReturnFinalResultKeyUnpartitioned())) {
+      return queryContext.getNumGroupByKeyColumns();
+    }
+    return numColumns;
   }
 
   public enum StatKey implements StatMap.Key {
@@ -798,7 +883,18 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
     /// given something to read, which is the common case. A worker with no segment was given no work at all, which
     /// is different from a worker that read segments and produced nothing: compare this against the `parallelism`
     /// the stats tree renders on this node, and against what the operators above it report.
-    NON_ACTIVE_WORKERS(StatMap.Type.INT, null);
+    NON_ACTIVE_WORKERS(StatMap.Type.INT, null),
+    /// Number of remote accesses (local cache misses) made to read segment data from a remote storage tier.
+    NUM_REMOTE_ACCESSES(StatMap.Type.LONG),
+    /// Number of bytes read by the remote accesses.
+    REMOTE_ACCESS_BYTES(StatMap.Type.LONG),
+    /// Number of remote accesses made directly, i.e. outside the buffers fetched for the query.
+    NUM_DIRECT_REMOTE_ACCESSES(StatMap.Type.LONG),
+    /// Number of bytes read by the direct remote accesses.
+    DIRECT_REMOTE_ACCESS_BYTES(StatMap.Type.LONG),
+    /// Whether a function that can answer exactly returned an approximate final result, when the leaf returns final
+    /// results.
+    APPROXIMATED_RESULT(StatMap.Type.BOOLEAN);
     // IMPORTANT: When adding new StatKeys, make sure to either create the same key in BrokerResponseNativeV2.StatKey or
     //  call the constructor that accepts a String as last argument and set it to null.
     //  Otherwise the constructor will fail with an IllegalArgumentException which will not be caught and will
