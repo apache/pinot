@@ -54,7 +54,7 @@ final class IngestionSourceErrorRules {
 
   @Nullable
   static IngestionSourceErrorVerdict matchEvidence(IngestionSourceErrorEvidence evidence) {
-    String code = evidence.getCode();
+    String code = evidence.getExactCode();
     if (IngestionSourceErrorEvidence.UNREACHABLE.equals(code)) {
       return sourceRead(code, evidence.getTarget());
     }

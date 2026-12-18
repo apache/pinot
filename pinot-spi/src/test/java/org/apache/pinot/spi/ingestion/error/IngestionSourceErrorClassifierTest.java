@@ -493,6 +493,21 @@ public class IngestionSourceErrorClassifierTest {
   }
 
   @Test
+  public void sanitizedCodeCannotEstablishAuthentication() {
+    Throwable failure = IngestionSourceErrorEvidence.attach(new IOException(),
+        new IngestionSourceErrorEvidence().setEvidence(0, "local+precheck"));
+    assertThat(IngestionSourceErrorEvidence.of(failure).getCode()).isEqualTo("local_precheck");
+    assertThat(categoryOf(failure)).isEmpty();
+  }
+
+  @Test
+  public void sanitizedCodeCannotEstablishABrokerReadFailure() {
+    Throwable failure = IngestionSourceErrorEvidence.attach(new IOException(),
+        new IngestionSourceErrorEvidence().setEvidence(0, "UNKNOWN+TOPIC_OR_PARTITION"));
+    assertThat(categoryOf(failure)).isEmpty();
+  }
+
+  @Test
   public void recordedEvidenceDecidesAndIsNeverAFailureOfItsOwn() {
     Throwable unreachable = IngestionSourceErrorEvidence.attach(new RuntimeException("connect failed"),
         new IngestionSourceErrorEvidence().setEvidence(0, IngestionSourceErrorEvidence.UNREACHABLE));

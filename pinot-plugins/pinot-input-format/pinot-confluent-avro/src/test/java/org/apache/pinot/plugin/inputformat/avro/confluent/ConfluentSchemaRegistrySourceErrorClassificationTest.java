@@ -77,8 +77,8 @@ public class ConfluentSchemaRegistrySourceErrorClassificationTest {
   @Test
   public void networkPolicyInFrontOfTheRegistryDenies()
       throws Exception {
-    assertAuth(decodeFailure(registryAnswering(403, "<html><body>Forbidden</body></html>"), payload(1, new byte[]{2})),
-        TARGET_SCHEMA_REGISTRY);
+    String registry = registryAnswering(403, "<html><body>Forbidden</body></html>", "text/html");
+    assertAuth(decodeFailure(registry, payload(1, new byte[]{2})), TARGET_SCHEMA_REGISTRY);
   }
 
   @Test
@@ -97,7 +97,7 @@ public class ConfluentSchemaRegistrySourceErrorClassificationTest {
     assertSourceRead(decodeFailure(registryAnswering(404, subjectNotFound), payload(1, new byte[]{2})),
         TARGET_SCHEMA_REGISTRY);
     stopRegistry();
-    assertSourceRead(decodeFailure(registryAnswering(404, "<html><body>Not Found</body></html>"),
+    assertSourceRead(decodeFailure(registryAnswering(404, "<html><body>Not Found</body></html>", "text/html"),
         payload(1, new byte[]{2})), TARGET_SCHEMA_REGISTRY);
     stopRegistry();
     assertSourceRead(decodeFailure(registryAnswering(422, "{\"error_code\":42201,\"message\":\"Invalid schema\"}"),
@@ -154,11 +154,15 @@ public class ConfluentSchemaRegistrySourceErrorClassificationTest {
 
   private String registryAnswering(int status, String body)
       throws Exception {
+    return registryAnswering(status, body, "application/vnd.schemaregistry.v1+json");
+  }
+
+  private String registryAnswering(int status, String body, String contentType)
+      throws Exception {
     _registry = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
     _registry.createContext("/", exchange -> {
       byte[] response = body.getBytes(StandardCharsets.UTF_8);
-      exchange.getResponseHeaders().add("Content-Type",
-          body.startsWith("<") ? "text/html" : "application/vnd.schemaregistry.v1+json");
+      exchange.getResponseHeaders().add("Content-Type", contentType);
       exchange.sendResponseHeaders(status, response.length);
       exchange.getResponseBody().write(response);
       exchange.close();

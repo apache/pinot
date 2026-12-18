@@ -43,6 +43,7 @@ public final class IngestionSourceErrorEvidence extends RuntimeException {
   private int _status;
   @Nullable
   private String _code;
+  private boolean _exactCode;
   @Nullable
   private String _resource;
   private boolean _boundary;
@@ -99,14 +100,21 @@ public final class IngestionSourceErrorEvidence extends RuntimeException {
     return _status;
   }
 
+  /// A bounded diagnostic label. Sanitization can map distinct source codes to the same label.
   @Nullable
   public String getCode() {
     return _code;
   }
 
+  @Nullable
+  String getExactCode() {
+    return _exactCode ? _code : null;
+  }
+
   public IngestionSourceErrorEvidence setEvidence(int status, @Nullable String code) {
     _status = status;
     _code = IngestionSourceErrorVerdict.token(code);
+    _exactCode = code != null && code.equals(_code);
     return this;
   }
 
@@ -130,8 +138,10 @@ public final class IngestionSourceErrorEvidence extends RuntimeException {
   }
 
   private IngestionSourceErrorEvidence copy() {
-    IngestionSourceErrorEvidence copy = new IngestionSourceErrorEvidence().setTarget(_target)
-        .setEvidence(_status, _code).setBoundary(_boundary);
+    IngestionSourceErrorEvidence copy = new IngestionSourceErrorEvidence().setTarget(_target).setBoundary(_boundary);
+    copy._status = _status;
+    copy._code = _code;
+    copy._exactCode = _exactCode;
     copy._resource = _resource;
     return copy;
   }
