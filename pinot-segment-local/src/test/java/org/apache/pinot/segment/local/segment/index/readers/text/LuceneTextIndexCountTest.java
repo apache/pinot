@@ -48,6 +48,7 @@ import org.apache.pinot.spi.accounting.ThreadAccountantUtils;
 import org.apache.pinot.spi.query.QueryExecutionContext;
 import org.apache.pinot.spi.query.QueryThreadContext;
 import org.apache.pinot.spi.utils.CommonConstants.Accounting;
+import org.apache.pinot.spi.utils.JsonUtils;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
@@ -109,6 +110,64 @@ public class LuceneTextIndexCountTest {
         document.add(new TextField(COLUMN, doc, Field.Store.NO));
         writer.addDocument(document);
         writer.commit();
+      }
+    }
+  }
+
+  @Test
+  public void testBoundedTermPostingsAgainstStoredLuceneIndex()
+      throws IOException {
+    File path = new File(TEMP_DIR, "term-postings");
+    FileUtils.forceMkdir(path);
+    TextIndexConfig stock = new TextIndexConfigBuilder().build();
+    TextIndexConfig accelerated = new TextIndexConfigBuilder().withTermPostingsCacheBytes(131072).build();
+    assertEquals(new TextIndexConfigBuilder(accelerated).build(), accelerated);
+    assertEquals(JsonUtils.stringToObject("{\"termPostingsCacheBytes\":131072}",
+        TextIndexConfig.class).getTermPostingsCacheBytes(), 131072);
+    expectThrows(IllegalArgumentException.class,
+        () -> new TextIndexConfigBuilder().withTermPostingsCacheBytes(-1).build());
+    int numDocs = DOCS.length * 64;
+    try (LuceneTextIndexCreator creator = new LuceneTextIndexCreator(COLUMN, path, true, false, null, null, stock)) {
+      for (int row = 0; row < numDocs; row++) {
+        creator.add(DOCS[row % DOCS.length]);
+      }
+      creator.seal();
+    }
+    try (LuceneTextIndexReader standard = new LuceneTextIndexReader(COLUMN, path, numDocs, stock);
+        LuceneTextIndexReader fast = new LuceneTextIndexReader(COLUMN, path, numDocs, accelerated)) {
+      for (int pass = 0; pass < 2; pass++) {
+        for (String query : new String[]{"failed", "failed AND order", "failed OR order", "failed AND NOT cache",
+            "failed OR (connection AND NOT cache)", "failed OR connection OR cache OR order", "+failed order",
+            "missing OR failed", "conn*", "/conn.*/",
+            "\"failed to charge\"", "ordr~1"}) {
+          assertEquals(fast.getNumMatchingDocs(query, null), standard.getNumMatchingDocs(query, null), query);
+          assertEquals(fast.getDocIds(query, null).toArray(), standard.getDocIds(query, null).toArray(), query);
+        }
+        // Downstream bitmap operators own their results and can freely mutate them.
+        fast.getDocIds("failed", null).clear();
+        assertEquals(fast.getDocIds("failed", null).getCardinality(), 128);
+      }
+    }
+  }
+
+  @Test
+  public void testCustomQueryRewritesSurvivePostingsCache()
+      throws IOException {
+    File path = new File(TEMP_DIR, "custom-parser");
+    FileUtils.forceMkdir(path);
+    var stock = new TextIndexConfigBuilder().withLuceneQueryParserClass(AliasQueryParser.class.getName()).build();
+    var accelerated = new TextIndexConfigBuilder(stock).withTermPostingsCacheBytes(131072).build();
+    try (var creator = new LuceneTextIndexCreator(COLUMN, path, true, false, null, null, stock)) {
+      creator.add("order shipped");
+      creator.add("mail bounced");
+      creator.seal();
+    }
+    try (var standard = new LuceneTextIndexReader(COLUMN, path, 2, stock);
+        var fast = new LuceneTextIndexReader(COLUMN, path, 2, accelerated)) {
+      assertEquals(standard.getDocIds("alias", null).toArray(), new int[]{0});
+      for (String query : new String[]{"alias", "alias OR mail", "alias AND shipped"}) {
+        assertEquals(fast.getNumMatchingDocs(query, null), standard.getNumMatchingDocs(query, null), query);
+        assertEquals(fast.getDocIds(query, null).toArray(), standard.getDocIds(query, null).toArray(), query);
       }
     }
   }

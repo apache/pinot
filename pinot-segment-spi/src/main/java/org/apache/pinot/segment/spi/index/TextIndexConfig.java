@@ -50,7 +50,7 @@ public class TextIndexConfig extends IndexConfig {
       "luceneUseCompoundFile", "luceneMaxBufferSizeMB", "luceneAnalyzerClass", "luceneAnalyzerClassArgs",
       "luceneAnalyzerClassArgTypes", "luceneQueryParserClass", "enablePrefixSuffixMatchingInPhraseQueries",
       "reuseMutableIndex", "luceneNRTCachingDirectoryMaxBufferSizeMB", "useLogByteSizeMergePolicy",
-      "docIdTranslatorMode", "caseSensitive", "storeInSegmentFile", "buildOnDictionary"
+      "docIdTranslatorMode", "caseSensitive", "storeInSegmentFile", "buildOnDictionary", "termPostingsCacheBytes"
   );
 
   public static final TextIndexConfig DISABLED =
@@ -79,6 +79,7 @@ public class TextIndexConfig extends IndexConfig {
   private final boolean _caseSensitive;
   private final boolean _storeInSegmentFile;
   private final boolean _buildOnDictionary;
+  private final int _termPostingsCacheBytes;
 
   public enum DocIdTranslatorMode {
     /// Keep load-time and reused-mutable mappings. Fresh immutable indexes still drop verified identity mappings.
@@ -158,6 +159,34 @@ public class TextIndexConfig extends IndexConfig {
         caseSensitive, storeInSegmentFile, LUCENE_INDEX_DEFAULT_BUILD_ON_DICTIONARY);
   }
 
+  /// Retained for callers compiled against the configuration without a postings budget.
+  public TextIndexConfig(Boolean disabled,
+      @Nullable Object rawValueForTextIndex,
+      boolean enableQueryCache,
+      boolean useANDForMultiTermQueries,
+      List<String> stopWordsInclude,
+      List<String> stopWordsExclude,
+      Boolean luceneUseCompoundFile,
+      Integer luceneMaxBufferSizeMB,
+      String luceneAnalyzerClass,
+      Object luceneAnalyzerClassArgs,
+      Object luceneAnalyzerClassArgTypes,
+      String luceneQueryParserClass,
+      Boolean enablePrefixSuffixMatchingInPhraseQueries,
+      Boolean reuseMutableIndex,
+      Integer luceneNRTCachingDirectoryMaxBufferSizeMB,
+      Boolean useLogByteSizeMergePolicy,
+      DocIdTranslatorMode docIdTranslatorMode,
+      Boolean caseSensitive,
+      Boolean storeInSegmentFile,
+      Boolean buildOnDictionary) {
+    this(disabled, rawValueForTextIndex, enableQueryCache, useANDForMultiTermQueries, stopWordsInclude,
+        stopWordsExclude, luceneUseCompoundFile, luceneMaxBufferSizeMB, luceneAnalyzerClass,
+        luceneAnalyzerClassArgs, luceneAnalyzerClassArgTypes, luceneQueryParserClass,
+        enablePrefixSuffixMatchingInPhraseQueries, reuseMutableIndex, luceneNRTCachingDirectoryMaxBufferSizeMB,
+        useLogByteSizeMergePolicy, docIdTranslatorMode, caseSensitive, storeInSegmentFile, buildOnDictionary, 0);
+  }
+
   @JsonCreator
   public TextIndexConfig(@JsonProperty("disabled") Boolean disabled,
       @JsonProperty("rawValue") @Nullable Object rawValueForTextIndex,
@@ -178,7 +207,8 @@ public class TextIndexConfig extends IndexConfig {
       @JsonProperty("docIdTranslatorMode") DocIdTranslatorMode docIdTranslatorMode,
       @JsonProperty("caseSensitive") Boolean caseSensitive,
       @JsonProperty("storeInSegmentFile") Boolean storeInSegmentFile,
-      @JsonProperty("buildOnDictionary") Boolean buildOnDictionary) {
+      @JsonProperty("buildOnDictionary") Boolean buildOnDictionary,
+      @JsonProperty("termPostingsCacheBytes") int termPostingsCacheBytes) {
     super(disabled);
     _rawValueForTextIndex = rawValueForTextIndex;
     _enableQueryCache = enableQueryCache;
@@ -213,6 +243,10 @@ public class TextIndexConfig extends IndexConfig {
     _docIdTranslatorMode = docIdTranslatorMode == null ? LUCENE_TRANSLATOR_MODE : docIdTranslatorMode;
     _caseSensitive = caseSensitive == null ? LUCENE_INDEX_DEFAULT_CASE_SENSITIVE_INDEX : caseSensitive;
     _storeInSegmentFile = storeInSegmentFile == null ? LUCENE_INDEX_DEFAULT_STORE_IN_SEGMENT_FILE : storeInSegmentFile;
+    if (termPostingsCacheBytes < 0) {
+      throw new IllegalArgumentException("termPostingsCacheBytes must be nonnegative");
+    }
+    _termPostingsCacheBytes = termPostingsCacheBytes;
     _buildOnDictionary = buildOnDictionary == null ? LUCENE_INDEX_DEFAULT_BUILD_ON_DICTIONARY : buildOnDictionary;
   }
 
@@ -339,6 +373,12 @@ public class TextIndexConfig extends IndexConfig {
     return _storeInSegmentFile;
   }
 
+  /// Maximum bytes of immutable, single-term postings retained per segment and field.
+  /// A zero budget uses the original Lucene path.
+  public int getTermPostingsCacheBytes() {
+    return _termPostingsCacheBytes;
+  }
+
   /// Whether the Lucene text index is built over the column's dictionary (one document per distinct value)
   /// instead of one document per row. Lucene document ids are translated to dictionary ids. `TEXT_MATCH` returns
   /// matching dictIds that are resolved to docIds through the dictionary-based filter operators. Requires a
@@ -375,6 +415,7 @@ public class TextIndexConfig extends IndexConfig {
     protected DocIdTranslatorMode _docIdTranslatorMode = LUCENE_TRANSLATOR_MODE;
     protected boolean _caseSensitive = LUCENE_INDEX_DEFAULT_CASE_SENSITIVE_INDEX;
     protected boolean _storeInSegmentFile = LUCENE_INDEX_DEFAULT_STORE_IN_SEGMENT_FILE;
+    protected int _termPostingsCacheBytes;
     protected boolean _buildOnDictionary = LUCENE_INDEX_DEFAULT_BUILD_ON_DICTIONARY;
 
     public AbstractBuilder() {
@@ -401,6 +442,7 @@ public class TextIndexConfig extends IndexConfig {
       _caseSensitive = other._caseSensitive;
       _storeInSegmentFile = other._storeInSegmentFile;
       _buildOnDictionary = other._buildOnDictionary;
+      _termPostingsCacheBytes = other._termPostingsCacheBytes;
     }
 
     public TextIndexConfig build() {
@@ -410,7 +452,12 @@ public class TextIndexConfig extends IndexConfig {
           CsvParser.serialize(_luceneAnalyzerClassArgTypes, true, false),
           _luceneQueryParserClass, _enablePrefixSuffixMatchingInPhraseQueries, _reuseMutableIndex,
           _luceneNRTCachingDirectoryMaxBufferSizeMB, _useLogByteSizeMergePolicy, _docIdTranslatorMode, _caseSensitive,
-          _storeInSegmentFile, _buildOnDictionary);
+          _storeInSegmentFile, _buildOnDictionary, _termPostingsCacheBytes);
+    }
+
+    public AbstractBuilder withTermPostingsCacheBytes(int bytes) {
+      _termPostingsCacheBytes = bytes;
+      return this;
     }
 
     public abstract AbstractBuilder withProperties(@Nullable Map<String, String> textIndexProperties);
@@ -546,7 +593,7 @@ public class TextIndexConfig extends IndexConfig {
         && Objects.equals(_luceneAnalyzerClassArgTypes, that._luceneAnalyzerClassArgTypes)
         && Objects.equals(_luceneQueryParserClass, that._luceneQueryParserClass)
         && _caseSensitive == that._caseSensitive && _storeInSegmentFile == that._storeInSegmentFile
-        && _buildOnDictionary == that._buildOnDictionary;
+        && _buildOnDictionary == that._buildOnDictionary && _termPostingsCacheBytes == that._termPostingsCacheBytes;
   }
 
   @Override
@@ -556,7 +603,7 @@ public class TextIndexConfig extends IndexConfig {
         _luceneMaxBufferSizeMB, _luceneAnalyzerClass, _luceneAnalyzerClassArgs, _luceneAnalyzerClassArgTypes,
         _luceneQueryParserClass, _enablePrefixSuffixMatchingInPhraseQueries, _reuseMutableIndex,
         _luceneNRTCachingDirectoryMaxBufferSizeMB, _useLogByteSizeMergePolicy, _docIdTranslatorMode, _caseSensitive,
-        _storeInSegmentFile, _buildOnDictionary);
+        _storeInSegmentFile, _buildOnDictionary, _termPostingsCacheBytes);
   }
 
   public static boolean isProperty(String prop) {

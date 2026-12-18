@@ -94,6 +94,10 @@ public class TextIndexConfigBuilder extends TextIndexConfig.AbstractBuilder {
             Integer.parseInt(textIndexProperties.get(FieldConfig.TEXT_INDEX_LUCENE_NRT_CACHING_DIRECTORY_BUFFER_SIZE));
       }
 
+      if (textIndexProperties.containsKey("termPostingsCacheBytes")) {
+        withTermPostingsCacheBytes(Integer.parseInt(textIndexProperties.get("termPostingsCacheBytes")));
+      }
+
       if (textIndexProperties.get("storeInSegmentFile") != null) {
         withStoreInSegmentFile(Boolean.parseBoolean(textIndexProperties.get("storeInSegmentFile")));
       }
