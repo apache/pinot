@@ -18,8 +18,10 @@
  */
 package org.apache.pinot.query.planner.serde;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
+import javax.annotation.Nullable;
 import org.apache.calcite.rel.RelFieldCollation;
 import org.apache.calcite.rel.core.JoinRelType;
 import org.apache.calcite.sql.SqlKind;
@@ -37,6 +39,7 @@ import org.apache.pinot.query.planner.plannode.MvAggregateNode;
 import org.apache.pinot.query.planner.plannode.PlanNode;
 import org.apache.pinot.query.planner.plannode.UnnestNode;
 import org.apache.pinot.query.planner.plannode.WindowNode;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
@@ -55,23 +58,47 @@ public class PlanNodeSerDeTest extends QueryEnvironmentTestBase {
     }
   }
 
-  @Test
-  public void testRangeOffsetWindowNodeSerDe() {
-    // Round-trips the value-based RANGE offset frame wire fields (lowerBoundOffset / upperBoundOffset). The int bounds
-    // are sign discriminators (-1 PRECEDING, +1 FOLLOWING) and the value distances are carried by the Literal fields.
+  /// The offset literals of a RANGE frame, with the types that the planner gives them: LONG for an integer in the long
+  /// range, BIG_DECIMAL for another exact value, DOUBLE for an approximate value. An offset is null for a bound that is
+  /// UNBOUNDED or CURRENT ROW.
+  @DataProvider
+  public Object[][] rangeOffsets() {
+    return new Object[][]{
+        {
+            -1, 1, new RexExpression.Literal(ColumnDataType.LONG, 5L),
+            new RexExpression.Literal(ColumnDataType.LONG, 10L)
+        },
+        {-1, 0, new RexExpression.Literal(ColumnDataType.LONG, Long.MAX_VALUE), null},
+        {0, 1, null, new RexExpression.Literal(ColumnDataType.BIG_DECIMAL, new BigDecimal("1.5"))},
+        {
+            -1, 1, new RexExpression.Literal(ColumnDataType.BIG_DECIMAL, new BigDecimal("100000000000000000000")),
+            new RexExpression.Literal(ColumnDataType.BIG_DECIMAL, new BigDecimal("9223372036854775808"))
+        },
+        {
+            -1, -1, new RexExpression.Literal(ColumnDataType.DOUBLE, 1e19),
+            new RexExpression.Literal(ColumnDataType.DOUBLE, 2.5)
+        },
+        {Integer.MIN_VALUE, 1, null, new RexExpression.Literal(ColumnDataType.LONG, 0L)}
+    };
+  }
+
+  /// For an offset bound of a RANGE frame, the int bound only gives the direction (-1 PRECEDING, 1 FOLLOWING). The
+  /// distance is in the offset literal, which must round-trip with its exact type and value.
+  @Test(dataProvider = "rangeOffsets")
+  public void testRangeOffsetWindowNodeSerDe(int lowerBound, int upperBound,
+      @Nullable RexExpression.Literal lowerOffset, @Nullable RexExpression.Literal upperOffset) {
     DataSchema dataSchema = new DataSchema(new String[]{"key", "value", "sum"},
         new ColumnDataType[]{ColumnDataType.INT, ColumnDataType.INT, ColumnDataType.DOUBLE});
     RexExpression.FunctionCall sum =
         new RexExpression.FunctionCall(ColumnDataType.INT, SqlKind.SUM.name(), List.of(new RexExpression.InputRef(1)));
     WindowNode node = new WindowNode(1, dataSchema, PlanNode.NodeHint.EMPTY, new ArrayList<>(), List.of(),
-        List.of(new RelFieldCollation(0)), List.of(sum), WindowNode.WindowFrameType.RANGE, -1, 1,
-        WindowNode.WindowExclusion.NO_OTHERS, new RexExpression.Literal(ColumnDataType.INT, 5),
-        new RexExpression.Literal(ColumnDataType.INT, 10), List.of());
+        List.of(new RelFieldCollation(0)), List.of(sum), WindowNode.WindowFrameType.RANGE, lowerBound, upperBound,
+        WindowNode.WindowExclusion.NO_OTHERS, lowerOffset, upperOffset, List.of());
 
     WindowNode deserialized = (WindowNode) PlanNodeDeserializer.process(PlanNodeSerializer.process(node));
     assertEquals(deserialized, node);
-    assertEquals(deserialized.getLowerBoundOffset(), new RexExpression.Literal(ColumnDataType.INT, 5));
-    assertEquals(deserialized.getUpperBoundOffset(), new RexExpression.Literal(ColumnDataType.INT, 10));
+    assertEquals(deserialized.getLowerBoundOffset(), lowerOffset);
+    assertEquals(deserialized.getUpperBoundOffset(), upperOffset);
   }
 
   @Test

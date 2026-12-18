@@ -19,7 +19,9 @@
 package org.apache.pinot.query.runtime.operator;
 
 import com.google.common.base.Throwables;
+import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -3413,27 +3415,58 @@ public class WindowAggregateOperatorTest {
       int collationFieldIndex, boolean ascending, int lowerBoundSign, int upperBoundSign,
       RexExpression.Literal lowerOffset, RexExpression.Literal upperOffset, RexExpression.FunctionCall functionCall,
       Object[][] rows) {
+    return prepareRangeOffsetData(inputSchemaCols, inputSchemaColTypes, new ColumnDataType[]{outputType},
+        partitionKeys, collationFieldIndex, ascending, lowerBoundSign, upperBoundSign, lowerOffset, upperOffset,
+        List.of(functionCall), rows);
+  }
+
+  /// Same as above for several window functions (with the same frame) partitioned on column 0.
+  private WindowAggregateOperator prepareRangeOffsetData(String[] inputSchemaCols,
+      ColumnDataType[] inputSchemaColTypes, ColumnDataType[] outputTypes, int collationFieldIndex, boolean ascending,
+      int lowerBoundSign, int upperBoundSign, RexExpression.Literal lowerOffset, RexExpression.Literal upperOffset,
+      List<RexExpression.FunctionCall> functionCalls, Object[][] rows) {
+    return prepareRangeOffsetData(inputSchemaCols, inputSchemaColTypes, outputTypes, List.of(0), collationFieldIndex,
+        ascending, lowerBoundSign, upperBoundSign, lowerOffset, upperOffset, functionCalls, rows);
+  }
+
+  private WindowAggregateOperator prepareRangeOffsetData(String[] inputSchemaCols,
+      ColumnDataType[] inputSchemaColTypes, ColumnDataType[] outputTypes, List<Integer> partitionKeys,
+      int collationFieldIndex, boolean ascending, int lowerBoundSign, int upperBoundSign,
+      RexExpression.Literal lowerOffset, RexExpression.Literal upperOffset,
+      List<RexExpression.FunctionCall> functionCalls, Object[][] rows) {
+    return prepareRangeOffsetData(inputSchemaCols, inputSchemaColTypes, outputTypes, partitionKeys,
+        collationFieldIndex, ascending, lowerBoundSign, upperBoundSign, lowerOffset, upperOffset,
+        WindowNode.WindowExclusion.NO_OTHERS, functionCalls, rows);
+  }
+
+  private WindowAggregateOperator prepareRangeOffsetData(String[] inputSchemaCols,
+      ColumnDataType[] inputSchemaColTypes, ColumnDataType[] outputTypes, List<Integer> partitionKeys,
+      int collationFieldIndex, boolean ascending, int lowerBoundSign, int upperBoundSign,
+      RexExpression.Literal lowerOffset, RexExpression.Literal upperOffset, WindowNode.WindowExclusion exclude,
+      List<RexExpression.FunctionCall> functionCalls, Object[][] rows) {
     DataSchema inputSchema = new DataSchema(inputSchemaCols, inputSchemaColTypes);
     MultiStageOperator input = new BlockListMultiStageOperator.Builder(inputSchema)
         .addBlock(OperatorTestUtil.block(inputSchema, rows))
         .buildWithEos();
 
-    String[] outputSchemaCols = new String[inputSchemaCols.length + 1];
-    System.arraycopy(inputSchemaCols, 0, outputSchemaCols, 0, inputSchemaCols.length);
-    outputSchemaCols[inputSchemaCols.length] = functionCall.getFunctionName().toLowerCase();
-
-    ColumnDataType[] outputSchemaColTypes = new ColumnDataType[inputSchemaColTypes.length + 1];
-    System.arraycopy(inputSchemaColTypes, 0, outputSchemaColTypes, 0, inputSchemaColTypes.length);
-    outputSchemaColTypes[inputSchemaCols.length] = outputType;
+    int numInputCols = inputSchemaCols.length;
+    int numFunctions = functionCalls.size();
+    String[] outputSchemaCols = new String[numInputCols + numFunctions];
+    System.arraycopy(inputSchemaCols, 0, outputSchemaCols, 0, numInputCols);
+    ColumnDataType[] outputSchemaColTypes = new ColumnDataType[numInputCols + numFunctions];
+    System.arraycopy(inputSchemaColTypes, 0, outputSchemaColTypes, 0, numInputCols);
+    for (int i = 0; i < numFunctions; i++) {
+      outputSchemaCols[numInputCols + i] = functionCalls.get(i).getFunctionName().toLowerCase();
+      outputSchemaColTypes[numInputCols + i] = outputTypes[i];
+    }
 
     DataSchema resultSchema = new DataSchema(outputSchemaCols, outputSchemaColTypes);
-    List<RexExpression.FunctionCall> aggCalls = List.of(functionCall);
     RelFieldCollation.Direction direction =
         ascending ? RelFieldCollation.Direction.ASCENDING : RelFieldCollation.Direction.DESCENDING;
     List<RelFieldCollation> collations = List.of(new RelFieldCollation(collationFieldIndex, direction));
     WindowNode node = new WindowNode(-1, resultSchema, PlanNode.NodeHint.EMPTY, List.of(), partitionKeys, collations,
-        aggCalls, WindowNode.WindowFrameType.RANGE, lowerBoundSign, upperBoundSign,
-        WindowNode.WindowExclusion.NO_OTHERS, lowerOffset, upperOffset, List.of());
+        functionCalls, WindowNode.WindowFrameType.RANGE, lowerBoundSign, upperBoundSign, exclude, lowerOffset,
+        upperOffset, List.of());
     return new WindowAggregateOperator(OperatorTestUtil.getTracingContext(), input, inputSchema, node);
   }
 
@@ -3673,6 +3706,221 @@ public class WindowAggregateOperatorTest {
             new Object[]{"A", null, 7, 30}       // keys 5, 7 -> last non-null = 30
         )));
     assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+  }
+
+  @Test
+  public void testFunctionsShareRangeOffsetFrameBeforeCurrentRow() {
+    // MIN, MAX, SUM, FIRST_VALUE and LAST_VALUE of value
+    // OVER (PARTITION BY name ORDER BY key RANGE BETWEEN 10 PRECEDING AND 5 PRECEDING).
+    // The frame never has the current row, and all the functions use the frames that the operator computes once.
+    RexExpression.InputRef value = new RexExpression.InputRef(1);
+    WindowAggregateOperator operator = prepareRangeOffsetData(new String[]{"name", "value", "key"},
+        new ColumnDataType[]{STRING, INT, INT}, new ColumnDataType[]{INT, INT, DOUBLE, INT, INT}, 2, true, -1, -1,
+        new RexExpression.Literal(LONG, 10L), new RexExpression.Literal(LONG, 5L),
+        List.of(getMin(value), getMax(value), getSum(value), getFirstValue(value), getLastValue(value)),
+        new Object[][]{
+            new Object[]{"A", 5, 1},
+            new Object[]{"A", 3, 4},
+            new Object[]{"A", 8, 6},
+            new Object[]{"A", 1, 9},
+            new Object[]{"A", 7, 12},
+            new Object[]{"A", 2, 20}
+        });
+
+    List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
+
+    verifyResultRows(resultRows, List.of(0), Map.of(
+        "A", List.of(
+            new Object[]{"A", 5, 1, null, null, null, null, null},   // keys within [-9, -4]: none
+            new Object[]{"A", 3, 4, null, null, null, null, null},   // keys within [-6, -1]: none
+            new Object[]{"A", 8, 6, 5, 5, 5.0, 5, 5},                // keys within [-4, 1]: key 1 -> 5
+            new Object[]{"A", 1, 9, 3, 5, 8.0, 5, 3},                // keys within [-1, 4]: keys 1, 4 -> 5, 3
+            new Object[]{"A", 7, 12, 3, 8, 11.0, 3, 8},              // keys within [2, 7]: keys 4, 6 -> 3, 8
+            new Object[]{"A", 2, 20, 7, 7, 7.0, 7, 7}                // keys within [10, 15]: key 12 -> 7
+        )));
+    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+  }
+
+  /// Rows of one partition, sorted on the key, with peer groups of three rows, two rows and one row.
+  private static Object[][] rangeOffsetPeerRows() {
+    return new Object[][]{
+        new Object[]{"A", 10, 1},
+        new Object[]{"A", 20, 1},
+        new Object[]{"A", 30, 1},
+        new Object[]{"A", 40, 2},
+        new Object[]{"A", 50, 2},
+        new Object[]{"A", 60, 5}
+    };
+  }
+
+  /// The expected MIN, MAX and SUM of value for each row of [#rangeOffsetPeerRows], for
+  /// `RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING` and each EXCLUDE clause. The base frame of the rows with key 1 or 2
+  /// is the rows with key 1 or 2 (values 10 to 50, sum 150). The base frame of the row with key 5 is that row.
+  @DataProvider(name = "rangeOffsetExclusions")
+  public Object[][] rangeOffsetExclusions() {
+    Object[][] excludeCurrentRow = {
+        {20, 50, 140.0}, {10, 50, 130.0}, {10, 50, 120.0}, {10, 50, 110.0}, {10, 40, 100.0}, {null, null, null}
+    };
+    // The rows with key 1 lose the values 10, 20 and 30. The rows with key 2 lose the values 40 and 50.
+    Object[][] excludeGroup = {
+        {40, 50, 90.0}, {40, 50, 90.0}, {40, 50, 90.0}, {10, 30, 60.0}, {10, 30, 60.0}, {null, null, null}
+    };
+    // Same as EXCLUDE GROUP, but each row keeps its own value
+    Object[][] excludeTies = {
+        {10, 50, 100.0}, {20, 50, 110.0}, {30, 50, 120.0}, {10, 40, 100.0}, {10, 50, 110.0}, {60, 60, 60.0}
+    };
+    return new Object[][]{
+        {WindowNode.WindowExclusion.CURRENT_ROW, excludeCurrentRow},
+        {WindowNode.WindowExclusion.GROUP, excludeGroup},
+        {WindowNode.WindowExclusion.TIES, excludeTies}
+    };
+  }
+
+  @Test(dataProvider = "rangeOffsetExclusions")
+  public void testRangeOffsetFrameWithExcludeAndPeerGroups(WindowNode.WindowExclusion exclude, Object[][] expected) {
+    // MIN, MAX and SUM of value
+    // OVER (PARTITION BY name ORDER BY key RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE ...).
+    // The peer groups have several rows, and MIN / MAX must handle the removal of any value.
+    RexExpression.InputRef value = new RexExpression.InputRef(1);
+    Object[][] rows = rangeOffsetPeerRows();
+    WindowAggregateOperator operator = prepareRangeOffsetData(new String[]{"name", "value", "key"},
+        new ColumnDataType[]{STRING, INT, INT}, new ColumnDataType[]{INT, INT, DOUBLE}, List.of(0), 2, true, -1, 1,
+        new RexExpression.Literal(LONG, 1L), new RexExpression.Literal(LONG, 1L), exclude,
+        List.of(getMin(value), getMax(value), getSum(value)), rows);
+
+    List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
+
+    verifyResultRows(resultRows, List.of(0), Map.of("A", withWindowValues(rows, expected)));
+    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+  }
+
+  @Test
+  public void testRangeOffsetFrameBeforeCurrentRowWithExclude() {
+    // MIN, MAX and SUM of value
+    // OVER (PARTITION BY name ORDER BY key RANGE BETWEEN 2 PRECEDING AND 1 PRECEDING EXCLUDE ...).
+    // The frame never has the current row or its peers, so no EXCLUDE clause changes the result. Only the rows with
+    // key 2 have a frame that is not empty: the rows with key 1.
+    Object[][] expected = {
+        {null, null, null}, {null, null, null}, {null, null, null}, {10, 30, 60.0}, {10, 30, 60.0}, {null, null, null}
+    };
+    RexExpression.InputRef value = new RexExpression.InputRef(1);
+    for (WindowNode.WindowExclusion exclude : List.of(WindowNode.WindowExclusion.CURRENT_ROW,
+        WindowNode.WindowExclusion.GROUP, WindowNode.WindowExclusion.TIES)) {
+      Object[][] rows = rangeOffsetPeerRows();
+      WindowAggregateOperator operator = prepareRangeOffsetData(new String[]{"name", "value", "key"},
+          new ColumnDataType[]{STRING, INT, INT}, new ColumnDataType[]{INT, INT, DOUBLE}, List.of(0), 2, true, -1, -1,
+          new RexExpression.Literal(LONG, 2L), new RexExpression.Literal(LONG, 1L), exclude,
+          List.of(getMin(value), getMax(value), getSum(value)), rows);
+
+      List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
+
+      verifyResultRows(resultRows, List.of(0), Map.of("A", withWindowValues(rows, expected)));
+      assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    }
+  }
+
+  /// Appends the window function values of each row to the input row.
+  private static List<Object[]> withWindowValues(Object[][] inputRows, Object[][] windowValues) {
+    List<Object[]> rows = new ArrayList<>(inputRows.length);
+    for (int i = 0; i < inputRows.length; i++) {
+      Object[] row = Arrays.copyOf(inputRows[i], inputRows[i].length + windowValues[i].length);
+      System.arraycopy(windowValues[i], 0, row, inputRows[i].length, windowValues[i].length);
+      rows.add(row);
+    }
+    return rows;
+  }
+
+  @Test
+  public void testMinAndMaxWithRangeOffsetFrameAfterCurrentRowDescending() {
+    // MIN and MAX of value OVER (PARTITION BY name ORDER BY key DESC RANGE BETWEEN 5 FOLLOWING AND 10 FOLLOWING).
+    // FOLLOWING is towards the smaller keys for a descending sort.
+    RexExpression.InputRef value = new RexExpression.InputRef(1);
+    WindowAggregateOperator operator = prepareRangeOffsetData(new String[]{"name", "value", "key"},
+        new ColumnDataType[]{STRING, INT, INT}, new ColumnDataType[]{INT, INT}, 2, false, 1, 1,
+        new RexExpression.Literal(LONG, 5L), new RexExpression.Literal(LONG, 10L),
+        List.of(getMin(value), getMax(value)),
+        new Object[][]{
+            new Object[]{"A", 2, 20},
+            new Object[]{"A", 7, 12},
+            new Object[]{"A", 1, 9},
+            new Object[]{"A", 8, 6},
+            new Object[]{"A", 3, 4},
+            new Object[]{"A", 5, 1}
+        });
+
+    List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
+
+    verifyResultRows(resultRows, List.of(0), Map.of(
+        "A", List.of(
+            new Object[]{"A", 2, 20, 7, 7},        // keys within [10, 15]: key 12 -> 7
+            new Object[]{"A", 7, 12, 3, 8},        // keys within [2, 7]: keys 6, 4 -> 8, 3
+            new Object[]{"A", 1, 9, 3, 5},         // keys within [-1, 4]: keys 4, 1 -> 3, 5
+            new Object[]{"A", 8, 6, 5, 5},         // keys within [-4, 1]: key 1 -> 5
+            new Object[]{"A", 3, 4, null, null},   // keys within [-6, -1]: none
+            new Object[]{"A", 5, 1, null, null}    // keys within [-9, -4]: none
+        )));
+    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+  }
+
+  @Test
+  public void testSumWithRangeOffsetAndNaNOrderKey() {
+    // SUM(value) OVER (PARTITION BY name ORDER BY key RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING).
+    // NaN sorts after every other value. The frame of a NaN row is the NaN rows, and no other frame has them.
+    WindowAggregateOperator operator = prepareRangeOffsetData(new String[]{"name", "value", "key"},
+        new ColumnDataType[]{STRING, INT, DOUBLE}, DOUBLE, List.of(0), 2, true, -1, 1,
+        new RexExpression.Literal(LONG, 1L), new RexExpression.Literal(LONG, 1L),
+        getSum(new RexExpression.InputRef(1)),
+        new Object[][]{
+            new Object[]{"A", 10, 1.0},
+            new Object[]{"A", 20, 2.0},
+            new Object[]{"A", 30, Double.NaN},
+            new Object[]{"A", 40, Double.NaN}
+        });
+
+    List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
+
+    verifyResultRows(resultRows, List.of(0), Map.of(
+        "A", List.of(
+            new Object[]{"A", 10, 1.0, 30.0},
+            new Object[]{"A", 20, 2.0, 30.0},
+            new Object[]{"A", 30, Double.NaN, 70.0},
+            new Object[]{"A", 40, Double.NaN, 70.0}
+        )));
+    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+  }
+
+  @Test
+  public void testSumWithRangeOffsetLargerThanLongRange() {
+    // SUM(value) OVER (PARTITION BY name ORDER BY key RANGE BETWEEN 100000000000000000000 PRECEDING AND CURRENT ROW).
+    // The offset is out of the long range. It must not wrap around: every earlier row is in the frame.
+    WindowAggregateOperator operator = prepareRangeOffsetData(new String[]{"name", "value", "key"},
+        new ColumnDataType[]{STRING, INT, LONG}, DOUBLE, List.of(0), 2, true, -1, 0,
+        new RexExpression.Literal(BIG_DECIMAL, new BigDecimal("100000000000000000000")), null,
+        getSum(new RexExpression.InputRef(1)),
+        new Object[][]{
+            new Object[]{"A", 1, Long.MIN_VALUE},
+            new Object[]{"A", 2, 0L},
+            new Object[]{"A", 4, Long.MAX_VALUE}
+        });
+
+    List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
+
+    verifyResultRows(resultRows, List.of(0), Map.of(
+        "A", List.of(
+            new Object[]{"A", 1, Long.MIN_VALUE, 1.0},
+            new Object[]{"A", 2, 0L, 3.0},
+            new Object[]{"A", 4, Long.MAX_VALUE, 7.0}
+        )));
+    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+  }
+
+  @Test
+  public void testShouldThrowOnNegativeRangeOffset() {
+    IllegalArgumentException e = expectThrows(IllegalArgumentException.class,
+        () -> prepareRangeOffsetData(new String[]{"name", "value", "key"}, new ColumnDataType[]{STRING, INT, INT},
+            DOUBLE, List.of(0), 2, true, -1, 0, new RexExpression.Literal(LONG, -2L), null,
+            getSum(new RexExpression.InputRef(1)), new Object[][]{new Object[]{"A", 10, 1}}));
+    assertEquals(e.getMessage(), "RANGE window frame offset must be a finite number that is not negative, got: -2");
   }
 
   @Test

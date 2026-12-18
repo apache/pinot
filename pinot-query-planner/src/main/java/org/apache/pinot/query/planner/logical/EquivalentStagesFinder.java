@@ -331,6 +331,10 @@ public class EquivalentStagesFinder {
             // The frame exclusion changes which rows feed the window function, so two windows that only differ on it
             // compute different values and must not be spooled together.
             && node1.getExclude() == that.getExclude()
+            // For an offset bound of a RANGE frame, the int bound only gives the direction (PRECEDING / FOLLOWING).
+            // The distance is in the offset, so two windows that only differ on it have different frames.
+            && Objects.equals(node1.getLowerBoundOffset(), that.getLowerBoundOffset())
+            && Objects.equals(node1.getUpperBoundOffset(), that.getUpperBoundOffset())
             && Objects.equals(node1.getConstants(), that.getConstants());
       }
 

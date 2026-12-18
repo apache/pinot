@@ -74,6 +74,8 @@ import org.slf4j.LoggerFactory;
 @SuppressWarnings({"rawtypes", "unchecked"})
 public class RexExpressionUtils {
   public static final Logger LOGGER = LoggerFactory.getLogger(RexExpressionUtils.class);
+  private static final BigDecimal MIN_LONG = BigDecimal.valueOf(Long.MIN_VALUE);
+  private static final BigDecimal MAX_LONG = BigDecimal.valueOf(Long.MAX_VALUE);
 
   private RexExpressionUtils() {
   }
@@ -724,11 +726,10 @@ public class RexExpressionUtils {
 
   /// Converts a Calcite window frame [RexWindowBound] into Pinot's [WindowFrameBound] representation.
   ///
-  /// For ROWS frames and for RANGE bounds that are UNBOUNDED / CURRENT ROW, the offset is a physical row count and
-  /// only the int bound is meaningful ([WindowFrameBound#getRangeOffset()] is null). For a RANGE offset
-  /// PRECEDING / FOLLOWING bound the offset is a value distance on the single ORDER BY key rather than a row count, so
-  /// the int bound is only a sign discriminator (`-1` for PRECEDING, `+1` for FOLLOWING) and the actual
-  /// value distance is returned as a [RexExpression.Literal].
+  /// The offset of a ROWS bound is a row count, and it goes in the int bound. The offset of a RANGE bound is a distance
+  /// on the value of the single ORDER BY key, not a row count. It is returned as a [RexExpression.Literal], and the int
+  /// bound only gives the direction: `-1` for PRECEDING and `+1` for FOLLOWING. A bound that is UNBOUNDED or CURRENT
+  /// ROW has no offset for both frame types.
   ///
   /// The offset [RexLiteral] is expected to already be inlined by
   /// `PinotRuleUtils.WindowUtils.updateLiteralArgumentsInWindowGroup` (it is originally a reference into the
@@ -753,13 +754,32 @@ public class RexExpressionUtils {
           : (preceding ? -1 * getValueAsInt(offset) : getValueAsInt(offset));
       return new WindowFrameBound(rowOffset, null);
     }
-    // RANGE offset: carry the typed value distance; the int bound is only a sign discriminator.
     Preconditions.checkState(offset != null, "RANGE window frame offset bound must have a literal offset value");
-    return new WindowFrameBound(preceding ? -1 : 1, fromRexLiteral(offset));
+    return new WindowFrameBound(preceding ? -1 : 1, fromRangeOffsetLiteral(offset));
   }
 
-  /// Pinot representation of a single window frame bound: an int bound (physical row offset for ROWS, or a sentinel /
-  /// sign discriminator for RANGE) plus, for RANGE offset bounds, the typed value distance.
+  /// Converts the offset literal of a RANGE frame bound, keeping its exact value: an integer in the long range becomes
+  /// a LONG, any other exact number becomes a BIG_DECIMAL, and an approximate number becomes a DOUBLE.
+  ///
+  /// [#fromRexLiteral] cannot be used here. It narrows a DECIMAL literal to the column type that Pinot uses for its
+  /// SQL type, which changes the value: `100000000000000000000` is a DECIMAL(21, 0) that wraps around as a LONG, and a
+  /// decimal with a fraction is rounded to a DOUBLE.
+  private static RexExpression.Literal fromRangeOffsetLiteral(RexLiteral offset) {
+    Comparable<?> value = offset.getValue();
+    Preconditions.checkState(value instanceof Number, "RANGE window frame offset must be a number, got: %s", offset);
+    if (value instanceof BigDecimal) {
+      BigDecimal decimal = (BigDecimal) value;
+      if (decimal.stripTrailingZeros().scale() <= 0 && decimal.compareTo(MIN_LONG) >= 0
+          && decimal.compareTo(MAX_LONG) <= 0) {
+        return new RexExpression.Literal(ColumnDataType.LONG, decimal.longValueExact());
+      }
+      return new RexExpression.Literal(ColumnDataType.BIG_DECIMAL, decimal);
+    }
+    return new RexExpression.Literal(ColumnDataType.DOUBLE, ((Number) value).doubleValue());
+  }
+
+  /// Pinot representation of a single window frame bound: the int bound (see [#convertWindowFrameBound]) and, for an
+  /// offset bound of a RANGE frame, the distance on the value of the ORDER BY key.
   public static class WindowFrameBound {
     private final int _bound;
     @Nullable

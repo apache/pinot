@@ -23,12 +23,14 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import javax.annotation.Nullable;
 import org.apache.calcite.rel.RelFieldCollation;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.core.data.table.Key;
 import org.apache.pinot.query.planner.logical.RexExpression;
 import org.apache.pinot.query.planner.plannode.WindowNode;
 import org.apache.pinot.query.runtime.operator.utils.AggregationUtils;
+import org.apache.pinot.query.runtime.operator.window.RangeWindowFrameBounds;
 import org.apache.pinot.query.runtime.operator.window.WindowFrame;
 import org.apache.pinot.query.runtime.operator.window.WindowFunction;
 
@@ -43,7 +45,7 @@ public class AggregateWindowFunction extends WindowFunction {
     _functionName = aggCall.getFunctionName();
     // Removal support is required for sliding ROWS frames and whenever an EXCLUDE clause forces per-row corrections.
     boolean nonDefaultExclude = !windowFrame.isExcludeNoOthers();
-    // Removal is also required for value-based RANGE offset frames, which slide over the ORDER BY value.
+    // Removal is also required for a RANGE frame with an offset bound, which slides over the ORDER BY value.
     boolean supportRemoval = nonDefaultExclude || windowFrame.isRangeOffsetFrame() || (windowFrame.isRowType() && !(
         windowFrame.isUnboundedPreceding() && windowFrame.isUnboundedFollowing()));
     _windowValueAggregator = WindowValueAggregatorFactory.getWindowValueAggregator(_functionName, _dataType,
@@ -51,8 +53,12 @@ public class AggregateWindowFunction extends WindowFunction {
   }
 
   @Override
-  public final List<Object> processRows(List<Object[]> rows) {
+  public final List<Object> processRows(List<Object[]> rows, @Nullable RangeWindowFrameBounds.Frames rangeFrames) {
     _windowValueAggregator.clear();
+    if (_windowFrame.isRangeOffsetFrame()) {
+      return _windowFrame.isExcludeNoOthers() ? processRangeOffsetWindow(rows, rangeFrames)
+          : processRangeOffsetWindowWithExclude(rows, rangeFrames);
+    }
     if (_windowFrame.isExcludeNoOthers()) {
       return _windowFrame.isRowType() ? processRowsWindow(rows) : processRangeWindow(rows);
     }
@@ -111,9 +117,9 @@ public class AggregateWindowFunction extends WindowFunction {
   }
 
   private List<Object> processRangeWindow(List<Object[]> rows) {
-    // We don't currently support RANGE windows with offset FOLLOWING / PRECEDING and this is validated during planning
-    // so we can safely assume that the lower bound is either UNBOUNDED PRECEDING or CURRENT ROW and the upper bound
-    // is either UNBOUNDED FOLLOWING or CURRENT ROW.
+    // A RANGE frame with an offset PRECEDING / FOLLOWING bound is handled by processRangeOffsetWindow, so here the
+    // lower bound is either UNBOUNDED PRECEDING or CURRENT ROW and the upper bound is either UNBOUNDED FOLLOWING or
+    // CURRENT ROW.
 
     if (_windowFrame.isUnboundedPreceding() && _windowFrame.isUnboundedFollowing()) {
       return processUnboundedPrecedingAndFollowingWindow(rows);
@@ -172,19 +178,17 @@ public class AggregateWindowFunction extends WindowFunction {
       }
       return results;
     } else {
-      // Value-based RANGE offset frame (e.g. RANGE BETWEEN 5 PRECEDING AND 5 FOLLOWING) without an EXCLUDE clause.
-      return processRangeOffsetWindow(rows);
+      throw new IllegalStateException("Unexpected RANGE window frame: " + _windowFrame);
     }
   }
 
-  /// Processes a value-based RANGE offset frame by sliding an incremental aggregator over the base frame bounds
-  /// computed from the ORDER BY value. Both frame endpoints advance monotonically, so this is O(n) per partition (with
-  /// O(1) / amortized-O(1) incremental aggregator updates).
-  private List<Object> processRangeOffsetWindow(List<Object[]> rows) {
+  /// RANGE frame with an offset PRECEDING / FOLLOWING bound (e.g. `RANGE BETWEEN 5 PRECEDING AND 5 FOLLOWING`). Slides
+  /// the aggregator over the base frames. Both ends of the frame only move forward from one row to the next, so each
+  /// row is added and removed at most once: O(n) aggregator updates per partition.
+  private List<Object> processRangeOffsetWindow(List<Object[]> rows, RangeWindowFrameBounds.Frames rangeFrames) {
     int numRows = rows.size();
-    int[][] frameBounds = computeRangeFrameBounds(rows);
-    int[] starts = frameBounds[0];
-    int[] ends = frameBounds[1];
+    int[] starts = rangeFrames.getStarts();
+    int[] ends = rangeFrames.getEnds();
 
     List<Object> result = new ArrayList<>(numRows);
     // The aggregator currently holds the rows in [curLeft, curRight - 1]. Both pointers only move forward.
@@ -197,11 +201,10 @@ public class AggregateWindowFunction extends WindowFunction {
         _windowValueAggregator.addValue(extractValueFromRow(rows.get(curRight)));
         curRight++;
       }
-      // Advance past rows before 'start'. Only remove rows that were actually added (guards against empty-frame gaps).
+      // The start is at most one row after the end (see RangeWindowFrameBounds.Frames), so every row before the start
+      // is in the aggregator at this point.
       while (curLeft < start) {
-        if (curLeft < curRight) {
-          _windowValueAggregator.removeValue(extractValueFromRow(rows.get(curLeft)));
-        }
+        _windowValueAggregator.removeValue(extractValueFromRow(rows.get(curLeft)));
         curLeft++;
       }
       // When the frame is empty (start > end) the aggregator holds no values and returns the identity (NULL for
@@ -351,51 +354,77 @@ public class AggregateWindowFunction extends WindowFunction {
       return result;
     }
 
-    // Value-based RANGE offset frame (e.g. RANGE BETWEEN 5 PRECEDING AND 5 FOLLOWING) with a non-default EXCLUDE.
-    return processRangeOffsetWindowWithExclude(rows);
+    throw new IllegalStateException("Unexpected RANGE window frame: " + _windowFrame);
   }
 
-  /// Value-based RANGE offset frame with a non-default EXCLUDE clause. Slides the aggregator over the base frame bounds
-  /// computed from the ORDER BY value (like [#processRangeOffsetWindow]) and applies the per-row EXCLUDE
-  /// corrections on top of that base frame. The aggregator supports arbitrary removal (MIN / MAX use a sorted multiset)
-  /// since EXCLUDE re-adds previously removed values.
-  private List<Object> processRangeOffsetWindowWithExclude(List<Object[]> rows) {
+  /// RANGE frame with an offset PRECEDING / FOLLOWING bound and a non-default EXCLUDE clause. Slides the aggregator
+  /// over the base frames like [#processRangeOffsetWindow] and applies the EXCLUDE clause on top. The aggregator
+  /// supports arbitrary removal (MIN / MAX use a sorted multiset) since EXCLUDE re-adds removed values.
+  ///
+  /// Peers have the same ORDER BY key, so they have the same base frame. For EXCLUDE GROUP / TIES, the peer group is
+  /// thus removed from the aggregator once per group and not once per row. The number of aggregator updates stays
+  /// linear in the number of rows for peer groups of any size.
+  private List<Object> processRangeOffsetWindowWithExclude(List<Object[]> rows,
+      RangeWindowFrameBounds.Frames rangeFrames) {
     int numRows = rows.size();
-    int[][] frameBounds = computeRangeFrameBounds(rows);
-    int[] starts = frameBounds[0];
-    int[] ends = frameBounds[1];
+    int[] starts = rangeFrames.getStarts();
+    int[] ends = rangeFrames.getEnds();
     WindowNode.WindowExclusion exclude = _windowFrame.getExclude();
-    int[] peerStart = null;
+    // EXCLUDE CURRENT ROW needs no peer groups: each row is handled as a group of one row
     int[] peerEnd = null;
     if (needsPeerBoundaries(exclude)) {
-      peerStart = new int[numRows];
       peerEnd = new int[numRows];
-      computePeerBoundaries(rows, peerStart, peerEnd);
+      computePeerBoundaries(rows, new int[numRows], peerEnd);
     }
 
     List<Object> result = new ArrayList<>(numRows);
     // The aggregator holds the base frame [curLeft, curRight - 1]; both pointers only move forward.
     int curLeft = 0;
     int curRight = 0;
-    for (int i = 0; i < numRows; i++) {
-      int start = starts[i];
-      int end = ends[i];
+    int groupStart = 0;
+    while (groupStart < numRows) {
+      int groupEnd = peerEnd != null ? peerEnd[groupStart] : groupStart;
+      int start = starts[groupStart];
+      int end = ends[groupStart];
       while (curRight <= end) {
         _windowValueAggregator.addValue(extractValueFromRow(rows.get(curRight)));
         curRight++;
       }
       while (curLeft < start) {
-        if (curLeft < curRight) {
-          _windowValueAggregator.removeValue(extractValueFromRow(rows.get(curLeft)));
-        }
+        _windowValueAggregator.removeValue(extractValueFromRow(rows.get(curLeft)));
         curLeft++;
       }
-      int pStart = peerStart != null ? peerStart[i] : i;
-      int pEnd = peerEnd != null ? peerEnd[i] : i;
-      // Remove the EXCLUDE set from the base frame [start, end], read the result, then re-add it for the next row.
-      applyExclude(rows, i, start, end, pStart, pEnd, exclude, true);
-      result.add(_windowValueAggregator.getCurrentAggregatedValue());
-      applyExclude(rows, i, start, end, pStart, pEnd, exclude, false);
+
+      // Remove the rows of the group that are in the base frame (all of them or none of them, since they have the
+      // same key), compute the result of each row of the group, then re-add them for the next group.
+      int from = Math.max(groupStart, start);
+      int to = Math.min(groupEnd, end);
+      for (int i = from; i <= to; i++) {
+        _windowValueAggregator.removeValue(extractValueFromRow(rows.get(i)));
+      }
+      if (exclude == WindowNode.WindowExclusion.TIES) {
+        // Each row keeps itself in its frame
+        for (int i = groupStart; i <= groupEnd; i++) {
+          if (i >= from && i <= to) {
+            Object value = extractValueFromRow(rows.get(i));
+            _windowValueAggregator.addValue(value);
+            result.add(_windowValueAggregator.getCurrentAggregatedValue());
+            _windowValueAggregator.removeValue(value);
+          } else {
+            result.add(_windowValueAggregator.getCurrentAggregatedValue());
+          }
+        }
+      } else {
+        // EXCLUDE CURRENT ROW or GROUP: all the rows of the group have the same result
+        Object value = _windowValueAggregator.getCurrentAggregatedValue();
+        for (int i = groupStart; i <= groupEnd; i++) {
+          result.add(value);
+        }
+      }
+      for (int i = from; i <= to; i++) {
+        _windowValueAggregator.addValue(extractValueFromRow(rows.get(i)));
+      }
+      groupStart = groupEnd + 1;
     }
     return result;
   }

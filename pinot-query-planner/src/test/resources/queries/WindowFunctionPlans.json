@@ -3676,10 +3676,11 @@
           "Execution Plan",
           "\nLogicalProject(EXPR$0=[$2])",
           "\n  LogicalWindow(window#0=[window(partition {0} order by [1] range between 5 PRECEDING and 10 FOLLOWING aggs [AVG($1)])], constants=[[5, 10]])",
-          "\n    PinotLogicalSortExchange(distribution=[hash[0]], collation=[[1]], isSortOnSender=[false], isSortOnReceiver=[true])",
-          "\n      LogicalProject(col1=[$0], col3=[$2])",
-          "\n        LogicalFilter(condition=[>=($2, 0)])",
-          "\n          PinotLogicalTableScan(table=[[default, a]])",
+          "\n    LogicalSort(sort0=[$1], dir0=[ASC])",
+          "\n      PinotLogicalSortExchange(distribution=[hash[0]], collation=[[1]], isSortOnSender=[false], isSortOnReceiver=[false])",
+          "\n        LogicalProject(col1=[$0], col3=[$2])",
+          "\n          LogicalFilter(condition=[>=($2, 0)])",
+          "\n            PinotLogicalTableScan(table=[[default, a]])",
           "\n"
         ]
       },
