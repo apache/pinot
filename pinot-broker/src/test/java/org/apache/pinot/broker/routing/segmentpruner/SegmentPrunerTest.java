@@ -27,6 +27,7 @@ import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import javax.annotation.Nullable;
 import org.apache.helix.manager.zk.ZkBaseDataAccessor;
 import org.apache.helix.model.ExternalView;
 import org.apache.helix.model.IdealState;
@@ -55,6 +56,7 @@ import org.apache.pinot.spi.data.DateTimeFormatSpec;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.stream.StreamConfigProperties;
+import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.apache.pinot.sql.parsers.CalciteSqlCompiler;
 import org.mockito.Mockito;
@@ -842,6 +844,55 @@ public class SegmentPrunerTest extends ControllerTest {
     BrokerRequest brokerRequest =
         CalciteSqlCompiler.compileToBrokerRequest("SELECT * FROM testTable WHERE " + filter);
     return segmentPruner.prune(brokerRequest, Set.of("segment")).contains("segment");
+  }
+
+  /// A segment whose reader serves 0 for a null time keeps the start time of its data and records 0 as its pruning
+  /// start time, so the pruner keeps it for the times that only the null rows match.
+  @Test
+  public void testTimeSegmentPrunerKeepsTimesFromThePruningStartTime() {
+    TableConfig tableConfig =
+        new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME).setTimeColumnName(TIME_COLUMN).build();
+    DateTimeFieldSpec timeFieldSpec =
+        new DateTimeFieldSpec(TIME_COLUMN, DataType.LONG, "1:MILLISECONDS:EPOCH", "1:MILLISECONDS");
+    TimeSegmentPruner segmentPruner = new TimeSegmentPruner(tableConfig, timeFieldSpec);
+    long jan2 = 1767312000000L;
+    // Each segment holds one time, January 2, 2026
+    List<String> segments = List.of("placeholder", "plain", "invalid", "later");
+    segmentPruner.init(null, null, segments,
+        List.of(timeRecord("placeholder", jan2, "0"), timeRecord("plain", jan2, null), timeRecord("invalid", jan2, "x"),
+            timeRecord("later", jan2, Long.toString(jan2 + 1))));
+    Set<String> input = Set.copyOf(segments);
+
+    // An invalid pruning start time keeps the segment for every time, and one after the start time changes nothing
+    assertEquals(pruneTime(segmentPruner, "timeColumn = 0", input), Set.of("placeholder", "invalid"));
+    assertEquals(pruneTime(segmentPruner, "timeColumn <= 0", input), Set.of("placeholder", "invalid"));
+    assertEquals(pruneTime(segmentPruner, "timeColumn < " + jan2, input), Set.of("placeholder", "invalid"));
+    assertEquals(pruneTime(segmentPruner, "NOT timeColumn >= " + jan2, input), Set.of("placeholder", "invalid"));
+    assertEquals(pruneTime(segmentPruner, "timeColumn = " + jan2, input), input);
+    // The end time still prunes
+    assertEquals(pruneTime(segmentPruner, "timeColumn > " + jan2, input), Set.of("invalid"));
+
+    // A refresh replaces the pruning start time with the new segment's
+    segmentPruner.refreshSegment("placeholder", timeRecord("placeholder", jan2, null));
+    segmentPruner.refreshSegment("plain", timeRecord("plain", jan2, "0"));
+    assertEquals(pruneTime(segmentPruner, "timeColumn = 0", input), Set.of("plain", "invalid"));
+  }
+
+  /// The ZK metadata of a segment that holds only `timeMs`, with `pruningStartTimeMs` in its custom map if not null.
+  private static ZNRecord timeRecord(String segment, long timeMs, @Nullable String pruningStartTimeMs) {
+    SegmentZKMetadata segmentZKMetadata = new SegmentZKMetadata(segment);
+    segmentZKMetadata.setStartTime(timeMs);
+    segmentZKMetadata.setEndTime(timeMs);
+    segmentZKMetadata.setTimeUnit(TimeUnit.MILLISECONDS);
+    if (pruningStartTimeMs != null) {
+      segmentZKMetadata.setCustomMap(Map.of(CommonConstants.Segment.PRUNING_START_TIME_MS, pruningStartTimeMs));
+    }
+    return segmentZKMetadata.toZNRecord();
+  }
+
+  private static Set<String> pruneTime(TimeSegmentPruner segmentPruner, String filter, Set<String> segments) {
+    return segmentPruner.prune(CalciteSqlCompiler.compileToBrokerRequest("SELECT * FROM testTable WHERE " + filter),
+        segments);
   }
 
   @Test
