@@ -113,7 +113,7 @@ spec:
           successThreshold: {{ .Values.controller.probes.startup.successThreshold | default .Values.probes.successThreshold }}
           timeoutSeconds: {{ .Values.controller.probes.startup.timeoutSeconds | default .Values.probes.timeoutSeconds }}
           httpGet:
-            path: {{ .Values.controller.probes.endpoint }}
+            path: {{ .Values.controller.probes.startup.endpoint | default .Values.controller.probes.endpoint }}
             port: {{ .Values.controller.service.port }}
         {{- end }}
         volumeMounts:
