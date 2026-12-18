@@ -126,6 +126,42 @@ public class PinotSegmentUploadAuthorizationTest extends ControllerTest {
   }
 
   @Test
+  public void testMetadataReferencesRequireApprovedStaging()
+      throws Exception {
+    String segmentName = "stagingValidationSegment";
+    File segmentTar = buildSegment(TABLE_A, segmentName, segmentName, 1);
+    File separateStaging = Files.createTempFile("segment-staging-fixture", ".tar.gz").toFile();
+    try (FileUploadDownloadClient client = new FileUploadDownloadClient()) {
+      FileUtils.copyFile(segmentTar, separateStaging);
+      String source = separateStaging.toURI().toString();
+      File batchMetadataTar = createBatchMetadataTar(segmentTar, segmentName, source);
+      Header metadataMode = new BasicHeader(FileUploadDownloadClient.CustomHeaders.UPLOAD_TYPE, "METADATA");
+      List<Header> referenceHeaders = List.of(metadataMode,
+          new BasicHeader(FileUploadDownloadClient.CustomHeaders.DOWNLOAD_URI, source));
+      String base = getControllerBaseApiUrl();
+      HttpErrorStatusException referenceError = assertHttpStatus(Response.Status.BAD_REQUEST,
+          () -> client.uploadSegmentMetadata(URI.create(base + "/segments"), segmentTar.getName(), segmentTar,
+              referenceHeaders, uploadParameters(TABLE_A), HttpClient.DEFAULT_SOCKET_TIMEOUT_MS));
+      assertStagingValidationError(referenceError, source);
+      assertNoSegmentState(TABLE_A, TABLE_A_WITH_TYPE, segmentName);
+
+      HttpErrorStatusException batchError = assertHttpStatus(Response.Status.BAD_REQUEST,
+          () -> client.uploadSegmentMetadata(URI.create(base + "/segments/batchUpload"),
+              batchMetadataTar.getName(), batchMetadataTar, List.of(metadataMode), uploadParameters(TABLE_A),
+              HttpClient.DEFAULT_SOCKET_TIMEOUT_MS));
+      assertStagingValidationError(batchError, source);
+      assertNoSegmentState(TABLE_A, TABLE_A_WITH_TYPE, segmentName);
+    } finally {
+      FileUtils.deleteQuietly(separateStaging);
+    }
+  }
+
+  private static void assertStagingValidationError(HttpErrorStatusException error, String source) {
+    Assert.assertTrue(error.getMessage().contains(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES));
+    Assert.assertFalse(error.getMessage().contains(source));
+  }
+
+  @Test
   public void testDestinationAuthorizationForSegmentUploads()
       throws Exception {
     URI uploadUri = URI.create(getControllerBaseApiUrl() + "/segments");

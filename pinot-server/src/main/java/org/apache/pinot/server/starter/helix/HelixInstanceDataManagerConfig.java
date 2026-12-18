@@ -241,6 +241,11 @@ public class HelixInstanceDataManagerConfig implements InstanceDataManagerConfig
   }
 
   @Override
+  public List<String> getSegmentDownloadAllowedSources() {
+    return _serverConfig.getCommaSeparatedList(SEGMENT_DOWNLOAD_ALLOWED_SOURCES, List.of());
+  }
+
+  @Override
   public ReadMode getReadMode() {
     return ReadMode.valueOf(_serverConfig.getProperty(READ_MODE, DEFAULT_READ_MODE));
   }
