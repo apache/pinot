@@ -160,8 +160,13 @@ public class FsResponseStoreTest {
 
     Set<String> lookupTables = Set.of("inventory_OFFLINE");
     response.setAuthorizedLookupTables(lookupTables);
+    response.setTablesQueried(Set.of("events"));
+    response.setAuthorizedQueryTables(Set.of("events_OFFLINE"));
     _store.writeResponse("with-lookup", response);
-    Assert.assertEquals(_store.readResponse("with-lookup").getAuthorizedLookupTables(), lookupTables);
+    CursorResponse stored = _store.readResponse("with-lookup");
+    Assert.assertEquals(stored.getAuthorizedLookupTables(), lookupTables);
+    Assert.assertEquals(stored.getAuthorizedQueryTables(), Set.of("events_OFFLINE"));
+    Assert.assertEquals(stored.getTablesQueried(), Set.of("events"));
   }
 
   @Test

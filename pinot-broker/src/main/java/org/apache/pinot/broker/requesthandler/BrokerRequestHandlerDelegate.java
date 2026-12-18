@@ -20,6 +20,7 @@ package org.apache.pinot.broker.requesthandler;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.OptionalLong;
 import java.util.Set;
@@ -153,12 +154,13 @@ public class BrokerRequestHandlerDelegate implements BrokerRequestHandler {
 
     boolean getCursor = QueryOptionsUtils.isGetCursor(sqlNodeAndOptions.getOptions());
     try (CursorDependencyTracker tracker = getCursor && (requestContext.getAuthorizedLookupTables() == null
-        || requestContext.getCursorSubqueryTables() == null) ? CursorDependencyTracker.open(requestContext) : null) {
+        || requestContext.getCursorSubqueryTables() == null || requestContext.getAuthorizedQueryTables() == null)
+        ? CursorDependencyTracker.open(requestContext) : null) {
       BrokerResponse response = requestHandler.handleRequest(request, sqlNodeAndOptions, requesterIdentity,
           requestContext, httpHeaders);
       if (getCursor && response.getExceptionsSize() == 0) {
         return getCursorResponse(QueryOptionsUtils.getCursorNumRows(sqlNodeAndOptions.getOptions()), response,
-            requestContext);
+            requestContext, requestHandler, requesterIdentity, httpHeaders);
       }
       return response;
     }
@@ -229,7 +231,8 @@ public class BrokerRequestHandlerDelegate implements BrokerRequestHandler {
     return _singleStageBrokerRequestHandler.getRequestIdByClientId(clientQueryId);
   }
 
-  private CursorResponse getCursorResponse(Integer numRows, BrokerResponse response, RequestContext requestContext)
+  private BrokerResponse getCursorResponse(Integer numRows, BrokerResponse response, RequestContext requestContext,
+      BaseBrokerRequestHandler requestHandler, @Nullable RequesterIdentity requester, @Nullable HttpHeaders headers)
       throws Exception {
     if (numRows == null) {
       throw new RuntimeException(
@@ -240,8 +243,24 @@ public class BrokerRequestHandlerDelegate implements BrokerRequestHandler {
     if (authorizedLookupTables == null || subqueryTables == null) {
       throw QueryErrorCode.QUERY_VALIDATION.asException("Cursor authorization scope is unavailable");
     }
+    Set<String> queryTables;
+    if (requestHandler == _multiStageBrokerRequestHandler) {
+      // The multi-stage response already uses the authorized plan names.
+      queryTables = new HashSet<>(response.getTablesQueried());
+      queryTables.addAll(subqueryTables);
+    } else {
+      queryTables = requestContext.getAuthorizedQueryTables();
+      if (queryTables == null || (queryTables.isEmpty() && !response.getTablesQueried().isEmpty())) {
+        throw QueryErrorCode.QUERY_VALIDATION.asException("Cursor authorization scope is unavailable");
+      }
+    }
+    if (response.getRLSFiltersApplied() || !requestHandler.canStoreCursor(requester, headers, queryTables)) {
+      requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
+      return new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION,
+          "Cursor pagination is unavailable for this query. Run a regular query without a cursor.");
+    }
     long cursorStoreStartTimeMs = System.currentTimeMillis();
-    _responseStore.storeResponse(response, authorizedLookupTables, subqueryTables);
+    _responseStore.storeResponse(response, authorizedLookupTables, subqueryTables, queryTables);
     long cursorStoreTimeMs = System.currentTimeMillis() - cursorStoreStartTimeMs;
     CursorResponse cursorResponse = _responseStore.handleCursorRequest(response.getRequestId(), 0, numRows);
     cursorResponse.setCursorResultWriteTimeMs(cursorStoreTimeMs);

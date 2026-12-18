@@ -108,6 +108,21 @@ public interface RequestContext {
 
   List<String> getTableNames();
 
+  /// Records the exact table name used for a single-stage cursor query, including nested queries.
+  default void addAuthorizedQueryTable(String table) {
+    CursorDependencyTracker tracker = CursorDependencyTracker.get(this);
+    if (tracker != null) {
+      tracker.authorizedQueryTables().add(table);
+    }
+  }
+
+  /// Returns the resolved single-stage cursor dependencies, or null when they were not tracked.
+  @Nullable
+  default Set<String> getAuthorizedQueryTables() {
+    CursorDependencyTracker tracker = CursorDependencyTracker.get(this);
+    return tracker != null ? Set.copyOf(tracker.authorizedQueryTables()) : null;
+  }
+
   /// Records ordinary tables read by a completed broker subquery.
   default void addCursorSubqueryTables(Set<String> tables) {
     CursorDependencyTracker tracker = CursorDependencyTracker.get(this);

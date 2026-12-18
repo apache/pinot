@@ -297,6 +297,11 @@ public abstract class BaseBrokerRequestHandler implements BrokerRequestHandler, 
       @Nullable HttpHeaders httpHeaders, AccessControl accessControl)
       throws Exception;
 
+  boolean canStoreCursor(@Nullable RequesterIdentity requester, @Nullable HttpHeaders headers, Set<String> tables) {
+    return AccessControl.authorizeCursorTables(_accessControlFactory.create(), requester, headers, tables,
+        _enableRowColumnLevelAuth).hasAccess();
+  }
+
   /// Validates whether the requester has access to all the tables.
   protected TableAuthorizationResult hasTableAccess(RequesterIdentity requesterIdentity, Set<String> tableNames,
       RequestContext requestContext, HttpHeaders httpHeaders) {

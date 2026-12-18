@@ -1092,6 +1092,8 @@ public class BaseSingleStageBrokerRequestHandlerTest {
         BrokerResponse response = handler.handleRequest(JsonUtils.newObjectNode().put(Broker.Request.SQL, sql),
             null, null, scope, null);
         assertEquals(response.getExceptionsSize(), 0, response.toString());
+        assertEquals(response.getTablesQueried(), Set.of("myTable"));
+        assertEquals(scope.getAuthorizedQueryTables(), getCursor ? Set.of(tableName) : Set.of());
         assertEquals(scope.getCursorSubqueryTables(), getCursor ? Set.of("myTable") : Set.of());
         assertEquals(scope.getAuthorizedLookupTables(), getCursor ? Set.of("dimTable_OFFLINE") : Set.of());
       }

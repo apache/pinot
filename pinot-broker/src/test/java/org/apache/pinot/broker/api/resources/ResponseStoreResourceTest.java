@@ -30,8 +30,11 @@ import org.apache.pinot.common.cursors.AbstractResponseStore;
 import org.apache.pinot.common.response.broker.CursorResponseNative;
 import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.TargetType;
+import org.apache.pinot.spi.auth.AuthorizationResult;
+import org.apache.pinot.spi.auth.BasicAuthorizationResultImpl;
 import org.apache.pinot.spi.auth.TableAuthorizationResult;
 import org.apache.pinot.spi.auth.TableRowColAccessResultImpl;
+import org.apache.pinot.spi.auth.broker.RequesterIdentity;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.JsonUtils;
@@ -159,6 +162,7 @@ public class ResponseStoreResourceTest {
         .thenReturn(true);
     assertSame(_resource.getSqlQueryMetadata("cursor", _request, _httpHeaders), response);
     assertFalse(JsonUtils.objectToJsonNode(response).has("authorizedLookupTables"));
+    assertFalse(JsonUtils.objectToJsonNode(response).has("authorizedQueryTables"));
   }
 
   @Test
@@ -167,6 +171,7 @@ public class ResponseStoreResourceTest {
     CursorResponseNative response = new CursorResponseNative();
     Set<String> tables = Set.of("events", "categories");
     response.setTablesQueried(tables);
+    response.setAuthorizedQueryTables(tables);
     response.setAuthorizedLookupTables(Set.of());
     when(_responseStore.exists("cursor")).thenReturn(true);
     when(_responseStore.readResponse("cursor")).thenReturn(response);
@@ -175,6 +180,10 @@ public class ResponseStoreResourceTest {
     when(_accessControlFactory.create()).thenReturn(_accessControl);
     when(_accessControl.authorize(any(), eq(tables)))
         .thenReturn(new TableAuthorizationResult(Set.of("categories")));
+    for (String table : tables) {
+      when(_accessControl.hasAccess(_httpHeaders, TargetType.TABLE, table, Actions.Table.QUERY)).thenReturn(true);
+      when(_accessControl.authorize(_httpHeaders, TargetType.TABLE, table, Actions.Table.QUERY)).thenCallRealMethod();
+    }
 
     assertCursorReadDenied();
   }
@@ -187,11 +196,35 @@ public class ResponseStoreResourceTest {
   }
 
   @Test
-  public void testCursorRequiresQueryPermission()
+  public void testRejectsCursorWithoutResolvedQueryScope()
       throws Exception {
-    mockStoredCursor().setAuthorizedLookupTables(Set.of());
-    when(_accessControl.hasAccess(_httpHeaders, TargetType.TABLE, "analytics.events", Actions.Table.QUERY))
-        .thenReturn(false);
+    CursorResponseNative response = mockStoredCursor();
+    response.setAuthorizedLookupTables(Set.of());
+    response.setAuthorizedQueryTables(null);
+    assertCursorReadDenied();
+  }
+
+  @Test
+  public void testCursorUsesResolvedTableForQueryAction()
+      throws Exception {
+    CursorResponseNative response = mockStoredCursor();
+    response.setAuthorizedLookupTables(Set.of());
+    response.setAuthorizedQueryTables(Set.of("analytics.events_OFFLINE"));
+    // This provider only overrides authorize for actions. The default hasAccess allows every action.
+    when(_accessControlFactory.create()).thenReturn(new AccessControl() {
+      @Override
+      public TableAuthorizationResult authorize(RequesterIdentity requester, Set<String> tables) {
+        assertEquals(tables, Set.of("analytics.events_OFFLINE"));
+        return TableAuthorizationResult.success();
+      }
+
+      @Override
+      public AuthorizationResult authorize(HttpHeaders headers, TargetType type, String table, String action) {
+        assertEquals(type, TargetType.TABLE);
+        assertEquals(action, Actions.Table.QUERY);
+        return new BasicAuthorizationResultImpl(table.equals("analytics.events"));
+      }
+    });
     assertCursorReadDenied();
   }
 
@@ -228,14 +261,15 @@ public class ResponseStoreResourceTest {
     CursorResponseNative response = new CursorResponseNative();
     Set<String> tables = Set.of("analytics.events");
     response.setTablesQueried(tables);
+    response.setAuthorizedQueryTables(tables);
     when(_responseStore.exists("cursor")).thenReturn(true);
     when(_responseStore.readResponse("cursor")).thenReturn(response);
     when(_request.getHeaderNames()).thenReturn(List.of());
     when(_request.getRequestURL()).thenReturn(new StringBuilder("http://localhost/responseStore/cursor"));
     when(_accessControlFactory.create()).thenReturn(_accessControl);
     when(_accessControl.authorize(any(), eq(tables))).thenReturn(TableAuthorizationResult.success());
-    when(_accessControl.hasAccess(_httpHeaders, TargetType.TABLE, "analytics.events", Actions.Table.QUERY))
-        .thenReturn(true);
+    when(_accessControl.authorize(_httpHeaders, TargetType.TABLE, "analytics.events", Actions.Table.QUERY))
+        .thenReturn(BasicAuthorizationResultImpl.success());
     return response;
   }
 }

@@ -1405,6 +1405,11 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       throwAccessDeniedError(requestId, query, requestContext, tableName, authorizationResult);
     }
 
+    if (getCursor) {
+      // Keep the resolved name before routing and rewrites. The public tablesQueried field uses raw names.
+      requestContext.addAuthorizedQueryTable(tableName);
+    }
+
     // A `lookup()` dimension table is named by a literal argument rather than by the FROM clause, so it is absent from
     // the data source. Collect it here so that `doHandleRequest` can authorize it alongside the queried table.
     Set<String> lookupTableNames;
