@@ -851,7 +851,7 @@ public class DistinctCountHLLAggregationFunction extends BaseSingleInputAggregat
     HyperLogLog hyperLogLog = new HyperLogLog(_log2m);
     Dictionary dictionary = wrapper._dictionary;
     for (int dictId : wrapper._dictIdBitmap) {
-      hyperLogLog.offer(dictionary.get(dictId));
+      offerDictionaryValue(hyperLogLog, dictionary, dictId);
     }
     return hyperLogLog;
   }
@@ -862,9 +862,13 @@ public class DistinctCountHLLAggregationFunction extends BaseSingleInputAggregat
     Dictionary dictionary = dictIdsWrapper._dictionary;
     BitSet bitSet = dictIdsWrapper._bitSet;
     for (int dictId = bitSet.nextSetBit(0); dictId >= 0; dictId = bitSet.nextSetBit(dictId + 1)) {
-      hyperLogLog.offer(dictionary.get(dictId));
+      offerDictionaryValue(hyperLogLog, dictionary, dictId);
     }
     return hyperLogLog;
+  }
+
+  protected void offerDictionaryValue(HyperLogLog hyperLogLog, Dictionary dictionary, int dictId) {
+    hyperLogLog.offer(dictionary.get(dictId));
   }
 
   /// Wraps a [Dictionary] with a [BitSet] to collect and deduplicate dictionary IDs before offering

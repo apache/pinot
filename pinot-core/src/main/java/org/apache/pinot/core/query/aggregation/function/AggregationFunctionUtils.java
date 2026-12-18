@@ -682,6 +682,10 @@ public class AggregationFunctionUtils {
       case DISTINCTCOUNTBITMAPMV:
         result = getDistinctCountBitmapResult(dataSource, explainPlanName);
         break;
+      case DISTINCTCOUNTHLLXXH3128:
+        result = ((DistinctCountHLLXXH3AggregationFunction) aggregationFunction).extractDictionaryResult(
+            Objects.requireNonNull(dataSource.getDictionary()), explainPlanName);
+        break;
       case DISTINCTCOUNTHLL:
       case DISTINCTCOUNTHLLMV:
         result = getDistinctCountHLLResult(dataSource,
