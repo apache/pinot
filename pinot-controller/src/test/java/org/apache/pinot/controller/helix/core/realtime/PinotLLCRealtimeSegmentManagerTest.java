@@ -72,6 +72,7 @@ import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.metrics.ControllerGauge;
 import org.apache.pinot.common.metrics.ControllerMeter;
 import org.apache.pinot.common.metrics.ControllerMetrics;
+import org.apache.pinot.common.protocols.SegmentCompletionProtocol;
 import org.apache.pinot.common.restlet.resources.BatchConfig;
 import org.apache.pinot.common.restlet.resources.PauseStatusDetails;
 import org.apache.pinot.common.restlet.resources.TableLLCSegmentUploadResponse;
@@ -1772,6 +1773,126 @@ public class PinotLLCRealtimeSegmentManagerTest {
 
     segmentZKMetadata = segmentManager.getSegmentZKMetadata(REALTIME_TABLE_NAME, committingSegment, null);
     Assert.assertEquals(segmentZKMetadata.getDownloadUrl(), "");
+  }
+
+  @DataProvider(name = "terminalCommitModes")
+  public Object[][] terminalCommitModes() {
+    return new Object[][]{{false}, {true}};
+  }
+
+  /// Returns a segment manager whose stream drops the partitions whose latest segment carries the end of partition
+  /// group marker, i.e. a provider that cannot verify the end of a closed partition itself but honours the marker.
+  private static FakePinotLLCRealtimeSegmentManager newSegmentManagerHonoringEndOfPartitionMarker() {
+    return new FakePinotLLCRealtimeSegmentManager() {
+      @Override
+      List<StreamMetadata> getNewStreamMetadataList(List<StreamConfig> streamConfigs,
+          List<PartitionGroupConsumptionStatus> statuses, IdealState idealState) {
+        if (statuses.isEmpty()) {
+          return super.getNewStreamMetadataList(streamConfigs, statuses, idealState);
+        }
+        List<PartitionGroupMetadata> partitions = statuses.stream().filter(status -> !status.isEndOfPartitionGroup())
+            .map(status -> new PartitionGroupMetadata(status.getPartitionGroupId(), PARTITION_OFFSET)).toList();
+        return List.of(new StreamMetadata(streamConfigs.get(0), partitions.size(), partitions));
+      }
+    };
+  }
+
+  private static void commitSegment(FakePinotLLCRealtimeSegmentManager segmentManager,
+      CommittingSegmentDescriptor committingSegmentDescriptor, boolean pauseless) {
+    if (pauseless) {
+      segmentManager.commitSegmentMetadataToCommitting(REALTIME_TABLE_NAME, committingSegmentDescriptor);
+      segmentManager.commitSegmentMetadataToDone(REALTIME_TABLE_NAME, committingSegmentDescriptor);
+    } else {
+      segmentManager.commitSegmentMetadata(REALTIME_TABLE_NAME, committingSegmentDescriptor);
+    }
+  }
+
+  @Test(dataProvider = "terminalCommitModes")
+  public void testCommittedEndOfPartitionStopsEmptySuccessorCommits(boolean pauseless) {
+    FakePinotLLCRealtimeSegmentManager segmentManager = newSegmentManagerHonoringEndOfPartitionMarker();
+    setUpNewTable(segmentManager, 2, 5, 2);
+    segmentManager._streamMetadataList = List.of();
+    String terminalSegment = new LLCSegmentName(RAW_TABLE_NAME, 0, 0, CURRENT_TIME_MS).getSegmentName();
+    String otherSegment = new LLCSegmentName(RAW_TABLE_NAME, 1, 0, CURRENT_TIME_MS).getSegmentName();
+    CommittingSegmentDescriptor terminalCommit = createCommittingSegmentDescriptor(terminalSegment);
+    terminalCommit.setStopReason(SegmentCompletionProtocol.REASON_END_OF_PARTITION_GROUP);
+    String terminalSuccessor = new LLCSegmentName(RAW_TABLE_NAME, 0, 1, CURRENT_TIME_MS).getSegmentName();
+    if (pauseless) {
+      segmentManager.commitSegmentMetadataToCommitting(REALTIME_TABLE_NAME, terminalCommit);
+      assertFalse(segmentManager._segmentZKMetadataMap.containsKey(terminalSuccessor));
+      // A retry or an older sender may omit the reason from commit end. The recorded offset still supplies it.
+      terminalCommit.setStopReason(null);
+      segmentManager.commitSegmentMetadataToDone(REALTIME_TABLE_NAME, terminalCommit);
+    } else {
+      segmentManager.commitSegmentMetadata(REALTIME_TABLE_NAME, terminalCommit);
+    }
+    segmentManager.commitSegmentMetadata(REALTIME_TABLE_NAME, createCommittingSegmentDescriptor(otherSegment));
+
+    String otherSuccessor = new LLCSegmentName(RAW_TABLE_NAME, 1, 1, CURRENT_TIME_MS).getSegmentName();
+    assertFalse(segmentManager._segmentZKMetadataMap.containsKey(terminalSuccessor));
+    assertTrue(segmentManager._segmentZKMetadataMap.containsKey(otherSuccessor));
+    SegmentZKMetadata persisted = segmentManager._segmentZKMetadataMap.get(terminalSegment);
+    List<PartitionGroupConsumptionStatus> recovered = segmentManager.buildPartitionGroupConsumptionStatusFromZKMetadata(
+        Map.of(0, new SegmentZKMetadata(persisted.toZNRecord())), segmentManager._streamConfigs);
+    assertTrue(recovered.get(0).isEndOfPartitionGroup());
+    assertEquals(recovered.get(0).getEndOffset().toString(), terminalCommit.getNextOffset());
+  }
+
+  /// The server can stop the last segment of a closed partition for the time or row limit, which take precedence over
+  /// endOfPartitionGroup, and then the commit carries no marker. One more segment is created; it reaches the end of
+  /// the partition at once, and its commit carries the marker and ends the partition.
+  @Test(dataProvider = "terminalCommitModes")
+  public void testTerminalCommitWithoutEndOfPartitionReasonCreatesOneSuccessorThenStops(boolean pauseless) {
+    FakePinotLLCRealtimeSegmentManager segmentManager = newSegmentManagerHonoringEndOfPartitionMarker();
+    setUpNewTable(segmentManager, 2, 5, 2);
+    segmentManager._streamMetadataList = List.of();
+    String lastSegmentWithRecords = new LLCSegmentName(RAW_TABLE_NAME, 0, 0, CURRENT_TIME_MS).getSegmentName();
+    String emptySuccessor = new LLCSegmentName(RAW_TABLE_NAME, 0, 1, CURRENT_TIME_MS).getSegmentName();
+    String secondSuccessor = new LLCSegmentName(RAW_TABLE_NAME, 0, 2, CURRENT_TIME_MS).getSegmentName();
+
+    CommittingSegmentDescriptor timeLimitCommit = createCommittingSegmentDescriptor(lastSegmentWithRecords);
+    timeLimitCommit.setStopReason(SegmentCompletionProtocol.REASON_TIME_LIMIT);
+    commitSegment(segmentManager, timeLimitCommit, pauseless);
+    assertFalse(segmentManager._segmentZKMetadataMap.get(lastSegmentWithRecords)
+        .isEndOffsetConfirmedEndOfPartitionGroup());
+    assertTrue(segmentManager._segmentZKMetadataMap.containsKey(emptySuccessor));
+
+    // The successor starts at the end of the closed partition, so it commits with no records at the same offset
+    CommittingSegmentDescriptor endOfPartitionCommit =
+        createCommittingSegmentDescriptor(emptySuccessor, timeLimitCommit.getNextOffset());
+    endOfPartitionCommit.setStopReason(SegmentCompletionProtocol.REASON_END_OF_PARTITION_GROUP);
+    commitSegment(segmentManager, endOfPartitionCommit, pauseless);
+    assertTrue(segmentManager._segmentZKMetadataMap.get(emptySuccessor).isEndOffsetConfirmedEndOfPartitionGroup());
+    assertFalse(segmentManager._segmentZKMetadataMap.containsKey(secondSuccessor));
+    assertFalse(segmentManager._idealState.getRecord().getMapFields().containsKey(secondSuccessor));
+  }
+
+  @DataProvider(name = "nonTerminalStopReasons")
+  public Object[][] nonTerminalStopReasons() {
+    return new Object[][]{
+        {SegmentCompletionProtocol.REASON_ROW_LIMIT, false}, {SegmentCompletionProtocol.REASON_ROW_LIMIT, true},
+        {null, false}, {null, true}
+    };
+  }
+
+  @Test(dataProvider = "nonTerminalStopReasons")
+  public void testEndOfPartitionMarkerIgnoredForOtherStopReasons(@Nullable String stopReason, boolean pauseless) {
+    FakePinotLLCRealtimeSegmentManager segmentManager = newSegmentManagerHonoringEndOfPartitionMarker();
+    setUpNewTable(segmentManager, 2, 5, 2);
+    segmentManager._streamMetadataList = List.of();
+    String committingSegment = new LLCSegmentName(RAW_TABLE_NAME, 0, 0, CURRENT_TIME_MS).getSegmentName();
+    CommittingSegmentDescriptor committingSegmentDescriptor = createCommittingSegmentDescriptor(committingSegment);
+    committingSegmentDescriptor.setStopReason(stopReason);
+    commitSegment(segmentManager, committingSegmentDescriptor, pauseless);
+
+    SegmentZKMetadata committedSegmentZKMetadata = segmentManager._segmentZKMetadataMap.get(committingSegment);
+    assertEquals(committedSegmentZKMetadata.getStatus(), Status.DONE);
+    assertFalse(committedSegmentZKMetadata.toZNRecord().getSimpleFields()
+        .containsKey(CommonConstants.Segment.Realtime.END_OF_PARTITION_GROUP_OFFSET));
+    assertFalse(committedSegmentZKMetadata.isEndOffsetConfirmedEndOfPartitionGroup());
+    // Without the marker the partition keeps consuming
+    assertTrue(segmentManager._segmentZKMetadataMap.containsKey(
+        new LLCSegmentName(RAW_TABLE_NAME, 0, 1, CURRENT_TIME_MS).getSegmentName()));
   }
 
   @Test
