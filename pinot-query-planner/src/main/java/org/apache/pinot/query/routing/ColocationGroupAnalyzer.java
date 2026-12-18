@@ -91,10 +91,10 @@ class ColocationGroupAnalyzer {
       }
       if (prePartitioned && distributionType != RelDistribution.Type.SINGLETON
           && distributionType != RelDistribution.Type.HASH_DISTRIBUTED) {
-        // A pre-partitioned BROADCAST (or RANDOM) send is wired 1-to-1 whenever the worker counts happen to line up,
-        // which is wrong for BROADCAST: the receiver would see one sender's slice instead of every row. Today an empty
-        // partition aborts such a plan, so leave the whole group alone rather than making that path reachable by
-        // reducing the worker count into a match.
+        // A pre-partitioned RANDOM send is wired 1-to-1 only when the worker counts happen to line up, and a
+        // pre-partitioned BROADCAST send goes to every worker. Today an empty partition aborts such a plan, so leave
+        // the whole group alone rather than changing how the RANDOM send is wired by reducing the worker count into
+        // a match.
         fragmentsWithUnsafePrePartitionedSend.add(senderFragmentId);
       }
       for (int receiverFragmentId : sendNode.getReceiverStageIds()) {

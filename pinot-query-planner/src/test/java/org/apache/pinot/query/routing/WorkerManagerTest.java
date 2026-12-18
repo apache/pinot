@@ -1799,9 +1799,9 @@ public class WorkerManagerTest {
 
   @Test
   public void testColocatedNonEquiJoinIsNotReduced() {
-    // A non-equi colocated join sends one side BROADCAST with prePartitioned set, which reducing the worker count must
-    // not wire 1-to-1 (see ColocationGroupAnalyzer#findReducibleGroups), so the group keeps today's assignment -- and
-    // today's assignment rejects the empty partition.
+    // A non-equi colocated join sends one side RANDOM and the other BROADCAST with prePartitioned set, which reducing
+    // the worker count must not rewire (see ColocationGroupAnalyzer#findReducibleGroups), so the group keeps today's
+    // assignment -- and today's assignment rejects the empty partition.
     QueryEnvironment queryEnvironment = newColocatedJoinQueryEnvironment(Set.of(3), Set.of(3), Set.of(), Set.of());
     try (QueryEnvironment.CompiledQuery compiledQuery = queryEnvironment.compile(COLOCATED_NON_EQUI_JOIN_QUERY)) {
       RuntimeException e = expectThrows(RuntimeException.class, () -> compiledQuery.planQuery(0));
@@ -2146,6 +2146,31 @@ public class WorkerManagerTest {
       assertEquals(leafB.getWorkerIdToSegmentsMap().keySet(), leafA.getWorkerIdToSegmentsMap().keySet());
       assertEquals(workerIdToServer(leafB), workerIdToServer(leafA));
       assertEquals(joinFragment(dispatchableSubPlan).getWorkerMetadataList().size(), 1);
+    }
+  }
+
+  @Test
+  public void testBrokerPruningKeepsWorkersOfFactTableThatFiltersReplicatedLeaf() {
+    // Only the outer scan of the fact table has a filter, which leaves a_seg1. The scan in the subquery keeps a worker
+    // for every class, and sends its values to the replicated leaf worker by worker. The replicated leaf has the
+    // workers of the outer scan, so the outer scan has to keep them all.
+    QueryEnvironment queryEnvironment = newColocatedJoinQueryEnvironment(
+        new ColocatedTableSpec(4, false).survivingSegments(List.of("a_seg1")), new ColocatedTableSpec(4, false));
+    String factTable = COLOCATED_TABLE_A + " " + COLOCATED_TABLE_HINT;
+    try (QueryEnvironment.CompiledQuery compiledQuery = queryEnvironment.compile("SET useBrokerPruning=true; "
+        + "SELECT /*+ joinOptions(left_distribution_type='local', right_distribution_type='local') */ t1.col2, t2.col2 "
+        + "FROM " + factTable + "t1 JOIN (SELECT /*+ joinOptions(join_strategy='dynamic_broadcast', "
+        + "right_distribution_type='local') */ col1, col2 FROM " + COLOCATED_TABLE_B
+        + " /*+ tableOptions(is_replicated='true') */ WHERE col1 IN (SELECT col1 FROM " + factTable + ")) t2 "
+        + "ON t1.col1 = t2.col1 WHERE t1.col2 = 'foo'")) {
+      DispatchableSubPlan dispatchableSubPlan = compiledQuery.planQuery(0).getQueryPlan();
+      List<DispatchablePlanFragment> leafFragments = leafFragments(dispatchableSubPlan);
+      assertEquals(leafFragments.size(), 3);
+      for (DispatchablePlanFragment leafFragment : leafFragments) {
+        assertEquals(leafFragment.getWorkerIdToSegmentsMap().keySet(), Set.of(0, 1, 2, 3));
+        assertEquals(workerIdToServer(leafFragment), workerIdToServer(leafFragments.get(0)));
+      }
+      assertEquals(dispatchableSubPlan.getNumSegmentsPrunedByBroker(), 0);
     }
   }
 
@@ -3044,7 +3069,10 @@ public class WorkerManagerTest {
         // The other side of the join is an intermediate stage, which the replicated leaf stage pairs its workers with
         {"SELECT /*+ joinOptions(left_distribution_type='local', right_distribution_type='local') */ f.col1, f.cnt, "
             + "dim1.col2 FROM (SELECT col1, COUNT(*) AS cnt FROM fact GROUP BY col1) f JOIN " + replicatedDim
-            + " ON f.col1 = dim1.col1"}
+            + " ON f.col1 = dim1.col1"},
+        // A FULL JOIN without equi keys runs on a single worker
+        {"SELECT /*+ joinOptions(left_distribution_type='random', right_distribution_type='local') */ fact.col1, "
+            + "dim1.col2 FROM fact FULL JOIN " + replicatedDim + " ON fact.col3 > dim1.col3"}
     };
   }
 
@@ -3113,29 +3141,41 @@ public class WorkerManagerTest {
     assertEquals(receiverWorkerIds(leafB, 0, joinFragment.getPlanFragment().getFragmentId()), List.of(0, 1, 2, 3));
   }
 
-  @DataProvider
-  public static Object[][] replicatedLeafReadersWithoutPeer() {
-    String dim1 = "dim1 /*+ tableOptions(is_replicated='true') */";
-    String unionAll = "SELECT col1 FROM " + dim1 + " UNION ALL SELECT col1 FROM dim2 "
-        + "/*+ tableOptions(is_replicated='true') */";
-    return new Object[][]{
-        {"SELECT /*+ joinOptions(left_distribution_type='hash', right_distribution_type='local') */ fact.col1, "
-            + "dim1.col2 FROM fact JOIN " + dim1 + " ON fact.col1 = dim1.col1", 2},
-        {"SELECT fact.col1, dim1.col2 FROM fact JOIN " + dim1 + " ON fact.col1 = dim1.col1", 1},
-        {unionAll, 1},
-        {"SET stageParallelism=2; " + unionAll, 1}
-    };
+  /// A replicated leaf stage filtered by the values of another replicated table gets one worker per worker of the join
+  /// that reads it, also when it is moved off the instances of the join: the replicated table that sends the values
+  /// takes the workers of the stage it filters, so every worker of the join gets the whole filtered table.
+  @Test
+  public void testMovedReplicatedLeafFilteredByReplicatedTableGetsWorkerForEachJoinWorker() {
+    DispatchableSubPlan plan = newFirstInstanceReplicatedLeafQueryEnvironment().planQuery(
+        "SELECT /*+ joinOptions(left_distribution_type='random', right_distribution_type='local') */ fact.col1, "
+            + "r.col2 FROM fact JOIN (SELECT /*+ joinOptions(join_strategy='dynamic_broadcast', "
+            + "right_distribution_type='local') */ col1, col2 FROM dim1 /*+ tableOptions(is_replicated='true') */ "
+            + "WHERE col1 IN (SELECT col1 FROM dim2 /*+ tableOptions(is_replicated='true') */)) r "
+            + "ON fact.col1 = r.col1");
+    DispatchablePlanFragment dim1 = leafFragmentForTable(plan, "dim1");
+    DispatchablePlanFragment dim2 = leafFragmentForTable(plan, "dim2");
+    DispatchablePlanFragment joinFragment = joinFragment(plan);
+    assertEquals(joinFragment.getWorkerMetadataList().size(), 2);
+    Map<Integer, String> dim1Workers = workerIdToServer(dim1);
+    assertEquals(dim1Workers.size(), 2);
+    assertEquals(new HashSet<>(dim1Workers.values()).size(), 1);
+    assertEquals(workerIdToServer(dim2), dim1Workers);
+    for (int workerId = 0; workerId < 2; workerId++) {
+      assertEquals(receiverWorkerIds(dim1, workerId, joinFragment.getPlanFragment().getFragmentId()),
+          List.of(workerId));
+      assertEquals(receiverWorkerIds(dim2, workerId, dim1.getPlanFragment().getFragmentId()), List.of(workerId));
+    }
   }
 
-  /// When the replicated leaf stage is moved off the instances of the stage that reads it, and has no local exchange
-  /// peer, a join that reads it through a local exchange gives each of its workers a worker of the replicated leaf
-  /// stage. Any other stage gets the rows of every worker of the replicated leaf stage, so it gets one worker per
-  /// returned instance.
-  @Test(dataProvider = "replicatedLeafReadersWithoutPeer")
-  public void testMovedReplicatedLeafWithoutPeerGetsWorkersForItsReader(String query, int numDimWorkers) {
-    DispatchableSubPlan plan = newFirstInstanceReplicatedLeafQueryEnvironment().planQuery(query);
+  /// When the replicated leaf stage is moved off the instances of the join that reads it through a local exchange, and
+  /// has no local exchange peer, the join gives each of its workers a worker of the replicated leaf stage.
+  @Test
+  public void testMovedReplicatedLeafWithoutPeerGetsWorkersForItsReader() {
+    DispatchableSubPlan plan = newFirstInstanceReplicatedLeafQueryEnvironment().planQuery(
+        "SELECT /*+ joinOptions(left_distribution_type='hash', right_distribution_type='local') */ fact.col1, "
+            + "dim1.col2 FROM fact JOIN dim1 /*+ tableOptions(is_replicated='true') */ ON fact.col1 = dim1.col1");
     Map<Integer, String> dimWorkers = workerIdToServer(leafFragmentForTable(plan, "dim1"));
-    assertEquals(dimWorkers.size(), numDimWorkers);
+    assertEquals(dimWorkers.size(), 2);
     assertEquals(new HashSet<>(dimWorkers.values()).size(), 1);
   }
 

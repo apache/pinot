@@ -203,7 +203,8 @@ public class PinotDispatchPlannerTest extends QueryEnvironmentTestBase {
   /// must not be shared.
   @Test
   public void testStagesAboveAReplicatedLeafAreShared() {
-    String query = "SET useSpools='on'; WITH j AS (SELECT a.col1, SUM(a.col3) AS s FROM a "
+    String query = "SET useSpools='on'; WITH j AS (SELECT /*+ joinOptions(left_distribution_type='local', "
+        + "right_distribution_type='local') */ a.col1, SUM(a.col3) AS s FROM a "
         + "JOIN c /*+ tableOptions(is_replicated='true') */ AS x ON a.col2 = x.col2 GROUP BY a.col1) "
         + "SELECT 1 FROM j AS j1 JOIN b ON j1.col1 = b.col1 JOIN j AS j2 ON j2.col1 = b.col1";
     DispatchableSubPlan subPlan = _queryEnvironment.planQuery(query);

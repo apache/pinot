@@ -266,6 +266,21 @@ public class MailboxAssignmentVisitorTest extends QueryEnvironmentTestBase {
     assertEquals(expandedWorkerIds(receiver.getWorkerIdToMailboxesMap(), 1, SENDER_STAGE), List.of(1));
   }
 
+  /// A BROADCAST send goes to every receiver, also from a pre-partitioned sender whose workers line up with the
+  /// receiver's: every receiver needs every row.
+  @Test
+  public void testPrePartitionedBroadcastSendGoesToEveryReceiver() {
+    DispatchablePlanMetadata sender = prePartitionedSender();
+    sender.setPartitionClassIds(new int[]{0, 2});
+    DispatchablePlanMetadata receiver = metadata(Map.of(0, server("A"), 1, server("B")));
+    receiver.setPartitionClassIds(new int[]{0, 2});
+    receiver.setPartitionFunction("absHashCodeSum");
+    process(broadcastSendNode(), sender, receiver);
+
+    assertEquals(expandedWorkerIds(receiver.getWorkerIdToMailboxesMap(), 0, SENDER_STAGE), List.of(0, 1));
+    assertEquals(expandedWorkerIds(receiver.getWorkerIdToMailboxesMap(), 1, SENDER_STAGE), List.of(0, 1));
+  }
+
   /// A receiver stage with no worker at all (an empty or fully pruned leaf, while another leaf of the plan is not) must
   /// still leave every sender worker an entry holding an empty mailbox list, or the sender's `WorkerMetadata` carries a
   /// null mailbox map and fails while the dispatch request is serialized.
@@ -403,6 +418,12 @@ public class MailboxAssignmentVisitorTest extends QueryEnvironmentTestBase {
     DataSchema dataSchema = new DataSchema(new String[]{"col"}, new ColumnDataType[]{ColumnDataType.INT});
     return new MailboxSendNode(SENDER_STAGE, dataSchema, List.of(), RECEIVER_STAGE, PinotRelExchangeType.STREAMING,
         RelDistribution.Type.HASH_DISTRIBUTED, List.of(0), false, null, false, "absHashCode");
+  }
+
+  private static MailboxSendNode broadcastSendNode() {
+    DataSchema dataSchema = new DataSchema(new String[]{"col"}, new ColumnDataType[]{ColumnDataType.INT});
+    return new MailboxSendNode(SENDER_STAGE, dataSchema, List.of(), RECEIVER_STAGE, PinotRelExchangeType.STREAMING,
+        RelDistribution.Type.BROADCAST_DISTRIBUTED, List.of(), false, null, false, "absHashCode");
   }
 
   /// The sender worker ids the given receiver worker reads from, in mailbox order.

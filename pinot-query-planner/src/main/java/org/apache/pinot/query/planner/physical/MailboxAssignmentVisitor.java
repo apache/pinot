@@ -140,10 +140,13 @@ public class MailboxAssignmentVisitor extends DefaultPostOrderTraversalVisitor<V
                   MailboxInfo::ofSenders);
             }
           }
-        } else if (senderMetadata.isPrePartitioned() && isDirectExchangeCompatible(senderMetadata, receiverMetadata)) {
+        } else if (originalDistributionType != RelDistribution.Type.BROADCAST_DISTRIBUTED
+            && senderMetadata.isPrePartitioned()
+            && isDirectExchangeCompatible(senderMetadata, receiverMetadata)) {
           // Direct exchange: the data is already pre-partitioned, so send it 1-to-1 to the worker with the same worker
           // id (with parallelism, fan out each sender worker to a contiguous range of receiver workers). The
-          // co-location handling is the same as SINGLETON, see computeDirectExchange.
+          // co-location handling is the same as SINGLETON, see computeDirectExchange. A broadcast is never direct:
+          // every receiver needs every row, however the rows are partitioned.
           int parallelism = numReceivers / numSenders;
           computeDirectExchange(senderMailboxesMap, receiverMailboxesMap, senderStageId, receiverStageId,
               senderServerMap, receiverServerMap, numSenders, parallelism, senderMetadata, receiverMetadata);
