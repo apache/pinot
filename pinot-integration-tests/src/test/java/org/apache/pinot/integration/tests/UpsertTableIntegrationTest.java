@@ -117,8 +117,8 @@ public class UpsertTableIntegrationTest extends BaseClusterIntegrationTest {
 
     // Wait for all documents loaded
     waitForAllDocsLoaded(600_000L);
-    assertRows(UpsertDedupTestFixtures.gameScoresRowsQuery(getTableName()),
-        UpsertDedupTestFixtures.GAME_SCORES_WINNERS);
+    waitForRows(UpsertDedupTestFixtures.gameScoresRowsQuery(getTableName()),
+        UpsertDedupTestFixtures.GAME_SCORES_WINNERS, 30_000L);
 
     // Create partial upsert table schema
     Schema partialUpsertSchema = createSchema(PARTIAL_UPSERT_TABLE_SCHEMA);
@@ -249,8 +249,8 @@ public class UpsertTableIntegrationTest extends BaseClusterIntegrationTest {
     waitForAllDocsLoaded(tableName, 600_000L, 12);
 
     // pk 101 - not deleted - only record available
-    assertRows(UpsertDedupTestFixtures.gameScoresRowsQuery(tableName),
-        List.of(UpsertDedupTestFixtures.GAME_SCORES_WINNERS.get(1)));
+    waitForRows(UpsertDedupTestFixtures.gameScoresRowsQuery(tableName),
+        List.of(UpsertDedupTestFixtures.GAME_SCORES_WINNERS.get(1)), 30_000L);
 
     // Validate deleted records
     assertRows("SELECT " + UpsertDedupTestFixtures.GAME_SCORES_COLUMNS + " FROM " + tableName
@@ -266,9 +266,9 @@ public class UpsertTableIntegrationTest extends BaseClusterIntegrationTest {
     waitForAllDocsLoaded(tableName, 600_000L, 13);
 
     // Validate: pk is queryable and all columns are overwritten with new value
-    assertRows(UpsertDedupTestFixtures.gameScoresRowsQuery(tableName),
+    waitForRows(UpsertDedupTestFixtures.gameScoresRowsQuery(tableName),
         List.of(List.of(100, "Zook-New", "null", 0.0, 1684707335000L, false),
-            UpsertDedupTestFixtures.GAME_SCORES_WINNERS.get(1)));
+            UpsertDedupTestFixtures.GAME_SCORES_WINNERS.get(1)), 30_000L);
 
     // Validate: pk lineage still exists - the 3 fixture rows, the delete and the revive
     assertRows("SELECT " + UpsertDedupTestFixtures.GAME_SCORES_COLUMNS + " FROM " + tableName
@@ -357,8 +357,8 @@ public class UpsertTableIntegrationTest extends BaseClusterIntegrationTest {
     pushCsvIntoKafka(records, kafkaTopicName, 0);
     waitForAllDocsLoaded(tableName, 600_000L, records.size());
 
-    assertRows("SELECT id, score, bonus, total, " + TIME_COL_NAME + " FROM " + tableName + " ORDER BY id LIMIT 100",
-        List.of(List.of(1, 5.0, 10.0, 15.0, 2000L)));
+    waitForRows("SELECT id, score, bonus, total, " + TIME_COL_NAME + " FROM " + tableName + " ORDER BY id LIMIT 100",
+        List.of(List.of(1, 5.0, 10.0, 15.0, 2000L)), 30_000L);
     dropRealtimeTable(tableName);
   }
 
@@ -392,7 +392,7 @@ public class UpsertTableIntegrationTest extends BaseClusterIntegrationTest {
     // pk 101 - not deleted - only record available. Its score is the INCREMENT of the in-order rows
     // (8038 + 9722 + 10311 + 12500.2); the out-of-order row at 1571036407201 is not merged.
     List<Object> mergedRow101 = List.of(101, "Suess", List.of("counter-strike"), 40571.2, 1681258290000L, false);
-    assertRows(UpsertDedupTestFixtures.gameScoresRowsQuery(tableName), List.of(mergedRow101));
+    waitForRows(UpsertDedupTestFixtures.gameScoresRowsQuery(tableName), List.of(mergedRow101), 30_000L);
 
     // Validate deleted records
     assertRows("SELECT playerId, timestampInEpoch FROM " + tableName
@@ -407,8 +407,8 @@ public class UpsertTableIntegrationTest extends BaseClusterIntegrationTest {
     waitForAllDocsLoaded(tableName, 600_000L, 13);
 
     // Validate: pk is queryable and is not merged with the deleted row
-    assertRows(UpsertDedupTestFixtures.gameScoresRowsQuery(tableName),
-        List.of(List.of(100, "Zook", List.of("null"), 0.0, 1684707335000L, false), mergedRow101));
+    waitForRows(UpsertDedupTestFixtures.gameScoresRowsQuery(tableName),
+        List.of(List.of(100, "Zook", List.of("null"), 0.0, 1684707335000L, false), mergedRow101), 30_000L);
 
     // Validate: pk lineage still exists - the 3 fixture rows, the delete and the revive
     assertRows("SELECT timestampInEpoch, deleted FROM " + tableName
@@ -481,7 +481,7 @@ public class UpsertTableIntegrationTest extends BaseClusterIntegrationTest {
     updateTableConfig(tableConfig);
 
     waitForAllDocsLoaded(tableName, 600_000L, 1000);
-    assertRows(UpsertDedupTestFixtures.gameScoresRowsQuery(tableName), LARGE_FIXTURE_WINNERS);
+    waitForRows(UpsertDedupTestFixtures.gameScoresRowsQuery(tableName), LARGE_FIXTURE_WINNERS, 30_000L);
     waitForNumQueriedSegmentsToConverge(tableName, 10_000L, 3, 2);
 
     // NOTE:
@@ -505,7 +505,7 @@ public class UpsertTableIntegrationTest extends BaseClusterIntegrationTest {
     waitForTaskToComplete();
     // 2 segments should be compacted (351 rows -> 1 row; 500 rows -> 2 rows), 1 segment (149 rows) should be deleted
     waitForAllDocsLoaded(tableName, 600_000L, 3);
-    assertRows(UpsertDedupTestFixtures.gameScoresRowsQuery(tableName), LARGE_FIXTURE_WINNERS);
+    waitForRows(UpsertDedupTestFixtures.gameScoresRowsQuery(tableName), LARGE_FIXTURE_WINNERS, 30_000L);
     // Only the winners are left after compaction
     assertRows(rawRowsQuery(tableName), LARGE_FIXTURE_WINNERS);
     waitForNumQueriedSegmentsToConverge(tableName, 10_000L, 4, 2);
@@ -528,7 +528,7 @@ public class UpsertTableIntegrationTest extends BaseClusterIntegrationTest {
     updateTableConfig(tableConfig);
 
     waitForAllDocsLoaded(tableName, 600_000L, 1000);
-    assertRows(UpsertDedupTestFixtures.gameScoresRowsQuery(tableName), LARGE_FIXTURE_WINNERS);
+    waitForRows(UpsertDedupTestFixtures.gameScoresRowsQuery(tableName), LARGE_FIXTURE_WINNERS, 30_000L);
     waitForNumQueriedSegmentsToConverge(tableName, 10_000L, 3);
 
     // NOTE: When in-memory valid doc ids are used, no need to pause/resume consumption to trigger the snapshot.
@@ -540,7 +540,7 @@ public class UpsertTableIntegrationTest extends BaseClusterIntegrationTest {
     waitForTaskToComplete();
     // 1 segment should be compacted (500 rows -> 2 rows)
     waitForAllDocsLoaded(tableName, 600_000L, 502);
-    assertRows(UpsertDedupTestFixtures.gameScoresRowsQuery(tableName), LARGE_FIXTURE_WINNERS);
+    waitForRows(UpsertDedupTestFixtures.gameScoresRowsQuery(tableName), LARGE_FIXTURE_WINNERS, 30_000L);
     waitForNumQueriedSegmentsToConverge(tableName, 10_000L, 3);
   }
 
@@ -561,7 +561,7 @@ public class UpsertTableIntegrationTest extends BaseClusterIntegrationTest {
     updateTableConfig(tableConfig);
 
     waitForAllDocsLoaded(tableName, 600_000L, 1000);
-    assertRows(UpsertDedupTestFixtures.gameScoresRowsQuery(tableName), LARGE_FIXTURE_WINNERS);
+    waitForRows(UpsertDedupTestFixtures.gameScoresRowsQuery(tableName), LARGE_FIXTURE_WINNERS, 30_000L);
     waitForNumQueriedSegmentsToConverge(tableName, 10_000L, 3);
 
     // Push data to delete 2 rows
@@ -569,7 +569,7 @@ public class UpsertTableIntegrationTest extends BaseClusterIntegrationTest {
         "100,Zook,counter-strike,2050,1681377200000,true");
     pushCsvIntoKafka(deleteRecords, kafkaTopicName, 0);
     waitForAllDocsLoaded(tableName, 600_000L, 1002);
-    assertRows(UpsertDedupTestFixtures.gameScoresRowsQuery(tableName), List.of(LARGE_FIXTURE_WINNER_101));
+    waitForRows(UpsertDedupTestFixtures.gameScoresRowsQuery(tableName), List.of(LARGE_FIXTURE_WINNER_101), 30_000L);
 
     // Force commit the segments to ensure the deleting rows are part of the committed segments
     getOrCreateAdminClient().getTableClient().forceCommit(tableName);
@@ -583,7 +583,7 @@ public class UpsertTableIntegrationTest extends BaseClusterIntegrationTest {
     waitForTaskToComplete();
     // 1 segment should be compacted (351 rows -> 1 rows), 2 segments (500 rows, 151 rows) should be deleted
     waitForAllDocsLoaded(tableName, 600_000L, 1);
-    assertRows(UpsertDedupTestFixtures.gameScoresRowsQuery(tableName), List.of(LARGE_FIXTURE_WINNER_101));
+    waitForRows(UpsertDedupTestFixtures.gameScoresRowsQuery(tableName), List.of(LARGE_FIXTURE_WINNER_101), 30_000L);
     // Only the winner is left after compaction, and none of the delete rows
     assertRows(rawRowsQuery(tableName), List.of(LARGE_FIXTURE_WINNER_101));
     waitForNumQueriedSegmentsToConverge(tableName, 10_000L, 3, 2);

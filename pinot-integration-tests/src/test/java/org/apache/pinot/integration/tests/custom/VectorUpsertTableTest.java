@@ -188,8 +188,9 @@ public class VectorUpsertTableTest extends CustomDataQueryClusterIntegrationTest
     waitForTableState(SEALED_TABLE_NAME, NUM_PHYSICAL_RECORDS, NUM_CURRENT_RECORDS, 2, 1, effectiveTimeoutMs);
     for (String tableName : List.of(CONSUMING_TABLE_NAME, SEALED_TABLE_NAME)) {
       // The current corpus is the new A versions and the B records; every version stays physically present
-      assertRows(String.format("SELECT %s, %s, %s FROM %s ORDER BY %s LIMIT 100", ENTITY_ID_COLUMN,
-          TIMESTAMP_COLUMN, VECTOR_COLUMN, tableName, ENTITY_ID_COLUMN), toRows(List.of(A1_V2, A2_V2, B1, B2)));
+      waitForRows(String.format("SELECT %s, %s, %s FROM %s ORDER BY %s LIMIT 100", ENTITY_ID_COLUMN,
+          TIMESTAMP_COLUMN, VECTOR_COLUMN, tableName, ENTITY_ID_COLUMN), toRows(List.of(A1_V2, A2_V2, B1, B2)),
+          30_000L);
       assertRows(String.format("SELECT %s, %s, %s FROM %s ORDER BY %s, %s LIMIT 100 OPTION(skipUpsert=true)",
               ENTITY_ID_COLUMN, TIMESTAMP_COLUMN, VECTOR_COLUMN, tableName, ENTITY_ID_COLUMN, TIMESTAMP_COLUMN),
           toRows(List.of(A1_V1, A1_V2, A2_V1, A2_V2, B1, B2)));

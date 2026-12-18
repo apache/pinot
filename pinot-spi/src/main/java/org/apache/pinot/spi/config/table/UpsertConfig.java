@@ -113,8 +113,11 @@ public class UpsertConfig extends BaseJsonConfig {
   @JsonPropertyDescription("Whether to enable compaction during segment commit time to remove invalid records")
   private boolean _enableCommitTimeCompaction;
 
-  @JsonPropertyDescription("Configure the way to provide consistent view for upsert table")
-  private ConsistencyMode _consistencyMode = ConsistencyMode.NONE;
+  /// When not set, [#getConsistencyMode()] picks the default: SNAPSHOT, or NONE for configs that only work in NONE.
+  @JsonPropertyDescription("Configure the way to provide consistent view for upsert table. Defaults to SNAPSHOT, or "
+      + "NONE when dropOutOfOrderRecord, outOfOrderRecordColumn or a non-positive newSegmentTrackingTimeMs is set")
+  @Nullable
+  private ConsistencyMode _consistencyMode;
 
   @JsonPropertyDescription("Refresh interval when using the snapshot consistency mode")
   private long _upsertViewRefreshIntervalMs = 3000;
@@ -309,8 +312,15 @@ public class UpsertConfig extends BaseJsonConfig {
     _enableCommitTimeCompaction = enableCommitTimeCompaction;
   }
 
+  /// Returns the configured consistency mode. When it is not set, returns SNAPSHOT, except NONE when the config uses
+  /// an option that SYNC and SNAPSHOT do not support: `dropOutOfOrderRecord`, `outOfOrderRecordColumn`, or a
+  /// non-positive `newSegmentTrackingTimeMs`.
   public ConsistencyMode getConsistencyMode() {
-    return _consistencyMode;
+    if (_consistencyMode != null) {
+      return _consistencyMode;
+    }
+    return _dropOutOfOrderRecord || _outOfOrderRecordColumn != null || _newSegmentTrackingTimeMs <= 0
+        ? ConsistencyMode.NONE : ConsistencyMode.SNAPSHOT;
   }
 
   public void setConsistencyMode(ConsistencyMode consistencyMode) {
