@@ -19,6 +19,7 @@
 package org.apache.pinot.client;
 
 import java.util.concurrent.CompletableFuture;
+import org.apache.pinot.client.utils.PreparedStatementUtils;
 
 
 /// A prepared statement, which is used to escape query parameters sent to Pinot.
@@ -30,25 +31,11 @@ public class PreparedStatement {
   PreparedStatement(Connection connection, String query) {
     _connection = connection;
     _statement = query;
-    _parameters = new String[getQuestionMarkCount(query)];
-  }
-
-  private int getQuestionMarkCount(String query) {
-    int questionMarkCount = 0;
-    int index = query.indexOf('?');
-    while (index != -1) {
-      questionMarkCount++;
-      index = query.indexOf('?', index + 1);
-    }
-    return questionMarkCount;
+    _parameters = new String[PreparedStatementUtils.getParameterCount(query)];
   }
 
   private String fillStatementWithParameters() {
-    String statement = _statement;
-    for (String parameter : _parameters) {
-      statement = statement.replaceFirst("\\?", parameter);
-    }
-    return statement;
+    return PreparedStatementUtils.fillStatementWithParameters(_statement, _parameters);
   }
 
   /// Executes this prepared statement.
