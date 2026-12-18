@@ -99,6 +99,7 @@ import org.apache.pinot.common.assignment.InstancePartitions;
 import org.apache.pinot.common.assignment.InstancePartitionsUtils;
 import org.apache.pinot.common.assignment.PartitionAssignmentUtils;
 import org.apache.pinot.common.auth.AuthProviderUtils;
+import org.apache.pinot.common.config.provider.ColumnNameResolver;
 import org.apache.pinot.common.config.provider.TableCache;
 import org.apache.pinot.common.config.provider.ZkTableCache;
 import org.apache.pinot.common.exception.InvalidConfigException;
@@ -1807,7 +1808,10 @@ public class PinotHelixResourceManager {
       return;
     }
 
-    boolean isBackwardCompatible = schema.isBackwardCompatibleWith(oldSchema);
+    // Query names that stop resolving, or resolve to another column, break queries as dropping a column does
+    List<String> changedQueryNames =
+        ColumnNameResolver.getChangedQueryNames(oldSchema, schema, getTableCache().isIgnoreCase());
+    boolean isBackwardCompatible = schema.isBackwardCompatibleWith(oldSchema) && changedQueryNames.isEmpty();
     if (!isBackwardCompatible) {
       if (forceTableSchemaUpdate) {
         LOGGER.warn("Force updated schema: {} which is backward incompatible with the existing schema", oldSchema);
@@ -1865,11 +1869,18 @@ public class PinotHelixResourceManager {
           errorMsg.append("\n- Incompatible field specifications: ").append(incompatibleFields);
         }
 
+        if (!changedQueryNames.isEmpty()) {
+          errorMsg.append("\n- Query names that no longer resolve to the same column (column name mode: ")
+              .append(oldSchema.getColumnNameMode()).append(" -> ").append(schema.getColumnNameMode()).append("): ")
+              .append(changedQueryNames);
+        }
+
         // Add suggestions
         errorMsg.append("\n\nSuggestions to fix:");
         errorMsg.append("\n1. Ensure all columns from the existing schema are retained in the new schema");
         errorMsg.append("\n2. Do not change the data type or field type of existing columns");
-        errorMsg.append("\n3. Do not change primary key columns");
+        errorMsg.append("\n3. Do not change primary key columns, and do not remove or move aliases used as query "
+            + "names");
         errorMsg.append("\n4. New columns should be added as optional fields with default values");
         errorMsg.append("\n5. If you must make breaking changes, consider creating a new schema version or use "
             + "force=true (use with caution)");
