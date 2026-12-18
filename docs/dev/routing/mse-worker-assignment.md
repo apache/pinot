@@ -217,6 +217,17 @@ Process locality is not a requirement:
 - If they are on different servers, the exchange sends the data over the network.
   This occurs, for example, when a rolling restart moves a partition of one table to another replica.
 
+A leaf stage without partitions has one worker per server, so its worker ids stand for servers, not for partitions.
+So do the worker ids of a stage that takes its workers from it, and those of a replicated leaf stage without a local
+exchange peer.
+A dynamic broadcast semi-join can send its values `local` from or to such a stage, when the join hint asks for it.
+Worker *k* then sends to worker *k* only if both stages have the same workers on the same servers.
+Broker pruning can remove different servers from the two stages. In that case, the values go to every worker.
+A stage that scans a replicated table cannot take them that way: every worker would keep the same rows of the table,
+and the plan counts on the values to leave each row on one worker. `MailboxAssignmentVisitor` fails such a query,
+unless the stage has a single worker.
+Use `right_distribution_type='broadcast'` for that join.
+
 The code sorts the servers by instance id before it gives out worker ids, so that worker ids are deterministic.
 
 | Decision | Source of the choice |

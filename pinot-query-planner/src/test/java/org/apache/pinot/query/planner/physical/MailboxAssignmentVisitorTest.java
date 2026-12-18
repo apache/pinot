@@ -87,13 +87,15 @@ public class MailboxAssignmentVisitorTest extends QueryEnvironmentTestBase {
   private static final int RECEIVER_STAGE = 0;
 
   /// A SINGLETON local exchange where sender worker `i` and receiver worker `i` land on different servers (as can
-  /// happen for a colocated semi-join during a rolling restart) must not fail: it falls back to a cross-server send
-  /// for the diverged worker while keeping the co-located worker local.
+  /// happen for a colocated semi-join between partitioned tables during a rolling restart) must not fail: it falls
+  /// back to a cross-server send for the diverged worker while keeping the co-located worker local.
   @Test
   public void testSingletonFallsBackToCrossServerWhenWorkersDiverge() {
     // Worker 0 co-located on A; worker 1 diverged (sender on B, receiver on C).
     DispatchablePlanMetadata sender = metadata(Map.of(0, server("A"), 1, server("B")));
+    sender.setPartitionFunction("absHashCodeSum");
     DispatchablePlanMetadata receiver = metadata(Map.of(0, server("A"), 1, server("C")));
+    receiver.setPartitionFunction("absHashCodeSum");
     process(singletonSendNode(List.of()), sender, receiver);
 
     Map<Integer, Map<Integer, MailboxInfos>> senderMailboxes = sender.getWorkerIdToMailboxesMap();
@@ -172,15 +174,17 @@ public class MailboxAssignmentVisitorTest extends QueryEnvironmentTestBase {
     assertOnlyReceiversCarryInstanceIdHash(sender, receiver);
   }
 
-  /// A KEYLESS local exchange must still fail loudly when the workers do not line up. This is the colocated
-  /// dynamic-broadcast semi-join build side: every receiver needs the WHOLE build side to build its filter
-  /// (the non-colocated variant broadcasts for exactly that reason), so redistributing it would silently
+  /// A KEYLESS local exchange between partitioned stages must still fail loudly when the workers do not line up. This
+  /// is the colocated dynamic-broadcast semi-join build side: every receiver needs the WHOLE build side to build its
+  /// filter (the non-colocated variant broadcasts for exactly that reason), so redistributing it would silently
   /// drop matches. A UNION ALL input never reaches here because it carries the projected columns as keys.
   @Test(expectedExceptions = IllegalStateException.class,
       expectedExceptionsMessageRegExp = ".*requires keys.*")
   public void testKeylessSingletonWithUnequalWorkersStillFails() {
     DispatchablePlanMetadata sender = metadata(Map.of(0, server("A"), 1, server("B")));
+    sender.setPartitionFunction("absHashCodeSum");
     DispatchablePlanMetadata receiver = metadata(Map.of(0, server("A"), 1, server("B"), 2, server("C")));
+    receiver.setPartitionFunction("absHashCodeSum");
     process(singletonSendNode(List.of()), sender, receiver);
   }
 
