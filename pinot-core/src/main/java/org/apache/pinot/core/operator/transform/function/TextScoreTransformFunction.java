@@ -26,8 +26,10 @@ import org.apache.pinot.core.operator.ColumnContext;
 import org.apache.pinot.core.operator.blocks.ValueBlock;
 import org.apache.pinot.core.operator.transform.TransformResultMetadata;
 import org.apache.pinot.core.query.request.context.QueryContext;
+import org.apache.pinot.segment.local.segment.index.readers.text.LuceneTextIndexReader;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.index.reader.MultiColumnTextIndexReader;
+import org.apache.pinot.segment.spi.index.reader.QueryScopedCache;
 import org.apache.pinot.segment.spi.index.reader.TextIndexReader;
 import org.apache.pinot.segment.spi.index.reader.TextScoreStats;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
@@ -150,6 +152,18 @@ public class TextScoreTransformFunction extends BaseTransformFunction {
       _doubleValuesSV[i] = scores.getOrDefault(docIds[i], 0f);
     }
     return _doubleValuesSV;
+  }
+
+  /// Restricts this transform to the output of the corresponding top-K document source. The caller must ensure
+  /// that no other document can reach this instance.
+  public Int2FloatMap collectTopDocScores(LuceneTextIndexReader reader, String filter, @Nullable String filterOptions,
+      int limit, QueryScopedCache cache, float minCompetitiveScore) {
+    if (reader != _textIndexReader) {
+      throw new IllegalArgumentException("Text filter and scoring function must use the same index");
+    }
+    _scores = reader.getTopDocScores(_searchQuery, _options, _globalStats, filter, filterOptions, limit, cache,
+        minCompetitiveScore);
+    return _scores;
   }
 
   private Int2FloatMap getScores() {

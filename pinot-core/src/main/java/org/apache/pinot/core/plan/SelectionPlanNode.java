@@ -20,6 +20,7 @@ package org.apache.pinot.core.plan;
 
 import java.util.List;
 import java.util.Map;
+import javax.annotation.Nullable;
 import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.request.context.OrderByExpressionContext;
 import org.apache.pinot.common.utils.config.QueryOptionsUtils;
@@ -34,6 +35,8 @@ import org.apache.pinot.core.operator.query.SelectionOrderByOperator;
 import org.apache.pinot.core.operator.query.SelectionPartiallyOrderedByDescOperation;
 import org.apache.pinot.core.operator.query.SelectionPartiallyOrderedByLinearOperator;
 import org.apache.pinot.core.operator.query.StreamingSelectionOrderByOperator;
+import org.apache.pinot.core.operator.transform.TextScoreCandidateAdmission;
+import org.apache.pinot.core.operator.transform.TextScoreTopKProject;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.core.query.selection.SelectionOperatorUtils;
 import org.apache.pinot.segment.spi.ColumnMetadata;
@@ -48,6 +51,14 @@ public class SelectionPlanNode implements PlanNode {
   private final IndexSegment _indexSegment;
   private final SegmentContext _segmentContext;
   private final QueryContext _queryContext;
+
+  @Nullable
+  private TextScoreCandidateAdmission _textScoreAdmission;
+
+  /// Called during the construction of a single non-streaming server combine, before any segment operator runs.
+  public void setTextScoreAdmission(TextScoreCandidateAdmission admission) {
+    _textScoreAdmission = admission;
+  }
 
   public SelectionPlanNode(SegmentContext segmentContext, QueryContext queryContext) {
     _indexSegment = segmentContext.getIndexSegment();
@@ -138,6 +149,10 @@ public class SelectionPlanNode implements PlanNode {
         return new SelectionPartiallyOrderedByDescOperation(_indexSegment, _queryContext, expressions, projectOperator,
             sortedColumnsPrefixSize);
       }
+    }
+    BaseProjectOperator<?> topK = TextScoreTopKProject.tryCreate(_segmentContext, _queryContext, _textScoreAdmission);
+    if (topK != null) {
+      return new SelectionOrderByOperator(_indexSegment, _queryContext, expressions, topK);
     }
     BaseProjectOperator<?> projectOperator = new ProjectPlanNode(_segmentContext, _queryContext, expressionsToProject,
         DocIdSetPlanNode.MAX_DOC_PER_CALL).run();
