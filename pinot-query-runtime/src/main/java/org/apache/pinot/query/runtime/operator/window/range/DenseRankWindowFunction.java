@@ -20,9 +20,11 @@ package org.apache.pinot.query.runtime.operator.window.range;
 
 import java.util.ArrayList;
 import java.util.List;
+import javax.annotation.Nullable;
 import org.apache.calcite.rel.RelFieldCollation;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.query.planner.logical.RexExpression;
+import org.apache.pinot.query.runtime.operator.window.RangeWindowFrameBounds;
 import org.apache.pinot.query.runtime.operator.window.WindowFrame;
 
 
@@ -34,7 +36,7 @@ public class DenseRankWindowFunction extends RankBasedWindowFunction {
   }
 
   @Override
-  public List<Object> processRows(List<Object[]> rows) {
+  public List<Object> processRows(List<Object[]> rows, @Nullable RangeWindowFrameBounds.Frames rangeFrames) {
     List<Object> result = new ArrayList<>(rows.size());
     Object[] prevRow = null;
     int rank = 1;

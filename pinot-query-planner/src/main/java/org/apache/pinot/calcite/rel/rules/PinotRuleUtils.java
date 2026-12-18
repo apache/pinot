@@ -20,6 +20,7 @@ package org.apache.pinot.calcite.rel.rules;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
@@ -330,6 +331,40 @@ public class PinotRuleUtils {
       Preconditions.checkState(SqlTypeName.NUMERIC_TYPES.contains(orderKeyTypeName),
           "RANGE window frame with offset PRECEDING / FOLLOWING is only supported for numeric ORDER BY keys, got: %s",
           orderKeyTypeName);
+
+      // The offsets are still references to the constants of the window here (see updateLiteralArgumentsInWindowGroup)
+      RelNode input = unboxRel(window.getInput());
+      int numInputFields = input.getRowType().getFieldCount();
+      List<RexNode> projects = input instanceof Project ? ((Project) input).getProjects() : null;
+      if (lowerIsOffset) {
+        validateRangeOffset(getLiteral(lowerBound.getOffset(), numInputFields, window.constants, projects));
+      }
+      if (upperIsOffset) {
+        validateRangeOffset(getLiteral(upperBound.getOffset(), numInputFields, window.constants, projects));
+      }
+    }
+
+    /// Rejects an offset of a RANGE frame bound that is negative or not finite. The offset is a distance in the
+    /// PRECEDING / FOLLOWING direction, so a negative one is an error in standard SQL, but Calcite accepts it (e.g.
+    /// `RANGE BETWEEN -5 PRECEDING AND CURRENT ROW`).
+    private static void validateRangeOffset(@Nullable RexLiteral offset) {
+      if (offset == null) {
+        // The offset is not a literal, which updateLiteralArgumentsInWindowGroup rejects
+        return;
+      }
+      Comparable<?> value = offset.getValue();
+      boolean valid;
+      if (value instanceof BigDecimal) {
+        valid = ((BigDecimal) value).signum() >= 0;
+      } else if (value instanceof Number) {
+        double doubleValue = ((Number) value).doubleValue();
+        // NaN fails both comparisons
+        valid = doubleValue >= 0 && doubleValue < Double.POSITIVE_INFINITY;
+      } else {
+        valid = false;
+      }
+      Preconditions.checkState(valid,
+          "RANGE window frame offset must be a finite number that is not negative, got: %s", offset);
     }
 
     @Nullable

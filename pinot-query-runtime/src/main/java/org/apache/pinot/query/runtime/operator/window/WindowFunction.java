@@ -23,7 +23,6 @@ import java.util.Objects;
 import javax.annotation.Nullable;
 import org.apache.calcite.rel.RelFieldCollation;
 import org.apache.pinot.common.utils.DataSchema;
-import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.query.planner.logical.RexExpression;
 import org.apache.pinot.query.planner.plannode.WindowNode;
 import org.apache.pinot.query.runtime.operator.WindowAggregateOperator;
@@ -36,11 +35,6 @@ public abstract class WindowFunction extends AggregationUtils.Accumulator {
   protected final int[] _orderKeys;
   protected final int[] _inputRefs;
   protected final WindowFrame _windowFrame;
-  // Metadata for the single ORDER BY key, needed to evaluate value-based RANGE offset frames. For RANGE offset frames
-  // Calcite guarantees exactly one ORDER BY key, so these describe that key. Null / default when there is no ORDER BY.
-  @Nullable
-  protected final ColumnDataType _orderKeyStoredType;
-  protected final boolean _orderKeyAscending;
 
   public WindowFunction(RexExpression.FunctionCall aggCall, DataSchema inputSchema, List<RelFieldCollation> collations,
       WindowFrame windowFrame) {
@@ -51,26 +45,11 @@ public abstract class WindowFunction extends AggregationUtils.Accumulator {
       _orderKeys[i] = collations.get(i).getFieldIndex();
     }
     _windowFrame = windowFrame;
-    if (numOrderKeys > 0) {
-      RelFieldCollation firstCollation = collations.get(0);
-      _orderKeyStoredType = inputSchema.getColumnDataType(firstCollation.getFieldIndex()).getStoredType();
-      _orderKeyAscending = !firstCollation.getDirection().isDescending();
-    } else {
-      _orderKeyStoredType = null;
-      _orderKeyAscending = true;
-    }
     if (WindowAggregateOperator.RANKING_FUNCTION_NAMES.contains(aggCall.getFunctionName())) {
       _inputRefs = _orderKeys;
     } else {
       _inputRefs = new int[]{_inputRef};
     }
-  }
-
-  /// Computes the inclusive base frame bounds `{starts, ends}` for a value-based RANGE offset frame over the given
-  /// partition rows, via an O(n) two-pointer sweep. Only valid for RANGE offset frames with a single numeric ORDER BY
-  /// key. See [RangeWindowFrameBounds]. Any EXCLUDE clause is applied on top of these base bounds by the caller.
-  protected int[][] computeRangeFrameBounds(List<Object[]> rows) {
-    return RangeWindowFrameBounds.compute(rows, _orderKeys[0], _orderKeyStoredType, _orderKeyAscending, _windowFrame);
   }
 
   /// Batch processing API for Window functions.
@@ -79,8 +58,10 @@ public abstract class WindowFunction extends AggregationUtils.Accumulator {
   /// Note, the input and output list size should be the same.
   ///
   /// @param rows List of rows to process
+  /// @param rangeFrames The base frame of each row when the frame is a RANGE frame with an offset bound, null for any
+  ///                    other frame. The operator computes it once per partition for all its window functions.
   /// @return List of rows with the window function applied
-  public abstract List<Object> processRows(List<Object[]> rows);
+  public abstract List<Object> processRows(List<Object[]> rows, @Nullable RangeWindowFrameBounds.Frames rangeFrames);
 
   @Nullable
   protected Object extractValueFromRow(Object[] row) {
@@ -157,7 +138,8 @@ public abstract class WindowFunction extends AggregationUtils.Accumulator {
   }
 
   /// Returns the inclusive lower index of the base frame for the row at index `i` given its peer group
-  /// `[pStart, pEnd]` and the total `numRows` in the partition.
+  /// `[pStart, pEnd]` and the total `numRows` in the partition. Not valid for a RANGE frame with an offset bound, whose
+  /// base frames come from [RangeWindowFrameBounds].
   protected int frameStartForRow(int i, int pStart, int numRows) {
     if (_windowFrame.isRowType()) {
       int lb = _windowFrame.getLowerBound();
@@ -167,7 +149,8 @@ public abstract class WindowFunction extends AggregationUtils.Accumulator {
   }
 
   /// Returns the inclusive upper index of the base frame for the row at index `i` given its peer group
-  /// `[pStart, pEnd]` and the total `numRows` in the partition.
+  /// `[pStart, pEnd]` and the total `numRows` in the partition. Not valid for a RANGE frame with an offset bound, whose
+  /// base frames come from [RangeWindowFrameBounds].
   protected int frameEndForRow(int i, int pEnd, int numRows) {
     if (_windowFrame.isRowType()) {
       int ub = _windowFrame.getUpperBound();

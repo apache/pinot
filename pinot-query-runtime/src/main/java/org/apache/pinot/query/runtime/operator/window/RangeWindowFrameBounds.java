@@ -18,135 +18,72 @@
  */
 package org.apache.pinot.query.runtime.operator.window;
 
+import com.google.common.base.Preconditions;
 import java.math.BigDecimal;
 import java.util.List;
 import javax.annotation.Nullable;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 
 
-/// Computes, for each row of a partition, the inclusive index range `[start, end]` of a value-based RANGE window
-/// frame with an offset PRECEDING / FOLLOWING bound (e.g. `RANGE BETWEEN 5 PRECEDING AND 5 FOLLOWING`).
+/// Computes the base frame of each row of a partition for a value-based RANGE window frame, i.e. a RANGE frame with an
+/// offset PRECEDING / FOLLOWING bound (e.g. `RANGE BETWEEN 5 PRECEDING AND 5 FOLLOWING`).
 ///
-/// Unlike a ROWS frame whose bounds are physical row counts, a RANGE frame is defined over the value of the single
-/// ORDER BY key: a row `R` belongs to the frame of the current row `C` iff `R`'s order-key value lies
-/// in the value interval `[lo, hi]` derived from `C`'s value and the offsets. The interval endpoints and the
-/// inequalities flip depending on the sort direction (ASC vs DESC).
+/// A ROWS frame counts physical rows. A RANGE frame is defined on the value of the single ORDER BY key instead: row `R`
+/// is in the frame of the current row `C` iff the key of `R` is within the offsets of the key of `C`. PRECEDING and
+/// FOLLOWING follow the sort direction, so `5 PRECEDING` means "at most 5 less" for an ascending key and "at most 5
+/// more" for a descending one.
 ///
-/// The rows are assumed to be already sorted by the single ORDER BY key (the multi-stage window operator receives
-/// rows sorted by the collation, and RANGE offset frames require an ORDER BY clause). Because both endpoints move
-/// monotonically as the current row advances, the bounds for the whole partition are computed with a two-pointer sweep
-/// in `O(n)` time.
+/// The rows must be sorted on the ORDER BY key (the window operator receives them sorted). Then both ends of the frame
+/// only move forward as the current row advances, and a two-pointer sweep computes the frames of the whole partition
+/// in O(n).
 ///
-/// NULL order-key values form their own peer group. A NULL current row's frame is the NULL peer group, extended to
-/// the partition start / end when the corresponding bound is UNBOUNDED (matching PostgreSQL semantics). A non-NULL
-/// current row never includes NULL rows in its frame.
-public final class RangeWindowFrameBounds {
-  private RangeWindowFrameBounds() {
+/// Some keys have no distance to other keys and match only themselves: NULL, and NaN for a FLOAT / DOUBLE key (the
+/// sort places NaN after every other value). The frame of such a row is its peer group, and no other row has it in its
+/// frame. An UNBOUNDED bound is a position, not a value, so it extends the frame of every row to the partition start /
+/// end, across these rows too. This matches PostgreSQL.
+///
+/// An instance holds the frame definition. The window operator creates it once, calls [#compute] once per partition,
+/// and shares the result across its window functions (they all have the same frame and ORDER BY key). Instances are
+/// immutable and thread-safe.
+public abstract class RangeWindowFrameBounds {
+  private static final BigDecimal MIN_LONG = BigDecimal.valueOf(Long.MIN_VALUE);
+  private static final BigDecimal MAX_LONG = BigDecimal.valueOf(Long.MAX_VALUE);
+
+  protected final int _orderKeyIndex;
+  protected final boolean _ascending;
+  protected final boolean _unboundedPreceding;
+  protected final boolean _unboundedFollowing;
+
+  private RangeWindowFrameBounds(WindowFrame frame, int orderKeyIndex, boolean ascending) {
+    _orderKeyIndex = orderKeyIndex;
+    _ascending = ascending;
+    _unboundedPreceding = frame.isUnboundedPreceding();
+    _unboundedFollowing = frame.isUnboundedFollowing();
   }
 
-  /// Computes the inclusive frame bounds for every row.
-  ///
-  /// @param rows the partition rows, sorted by the single ORDER BY key
+  /// @param frame the window frame, which must be a RANGE frame with at least one offset bound
   /// @param orderKeyIndex the column index of the single ORDER BY key
-  /// @param orderKeyStoredType the stored type of the ORDER BY key column (must be numeric)
-  /// @param ascending whether the ORDER BY key is sorted ascending
-  /// @param frame the window frame
-  /// @return a two-element array `{starts, ends}`; for row `i` the frame is `rows[starts[i]..ends[i]]`
-  ///         inclusive, and the frame is empty when `ends[i] < starts[i]`
-  public static int[][] compute(List<Object[]> rows, int orderKeyIndex, ColumnDataType orderKeyStoredType,
-      boolean ascending, WindowFrame frame) {
-    int numRows = rows.size();
-    int[] starts = new int[numRows];
-    int[] ends = new int[numRows];
-
-    // Identify the (contiguous) NULL and non-NULL regions. NULLs are grouped at one end of the partition since there is
-    // a single ORDER BY key with a single null direction.
-    int nonNullLo = -1;
-    int nonNullHi = -1;
-    int nullLo = -1;
-    int nullHi = -1;
-    for (int i = 0; i < numRows; i++) {
-      if (rows.get(i)[orderKeyIndex] == null) {
-        if (nullLo < 0) {
-          nullLo = i;
-        }
-        nullHi = i;
-      } else {
-        if (nonNullLo < 0) {
-          nonNullLo = i;
-        }
-        nonNullHi = i;
-      }
-    }
-
-    // UNBOUNDED PRECEDING / FOLLOWING refer to position in the collation order, so they extend the frame to the
-    // partition start (index 0) / end (numRows - 1) and thus DO include leading / trailing NULL rows. CURRENT ROW and
-    // value-offset bounds are value comparisons that a NULL never satisfies, so they exclude NULL rows.
-    boolean unboundedPreceding = frame.isUnboundedPreceding();
-    boolean unboundedFollowing = frame.isUnboundedFollowing();
-
-    // NULL current rows: their (NULL) peer group, extended to the partition start / end for UNBOUNDED bounds.
-    if (nullLo >= 0) {
-      int nullStart = unboundedPreceding ? 0 : nullLo;
-      int nullEnd = unboundedFollowing ? numRows - 1 : nullHi;
-      for (int i = nullLo; i <= nullHi; i++) {
-        starts[i] = nullStart;
-        ends[i] = nullEnd;
-      }
-    }
-
-    if (nonNullLo < 0) {
-      // All rows have a NULL order key.
-      return new int[][]{starts, ends};
-    }
-
-    // Non-NULL current rows: two-pointer sweep of the value-based bounds over the non-NULL region. An UNBOUNDED side
-    // instead extends to the partition edge (index 0 / numRows - 1) to include any leading / trailing NULL rows.
-    ValueBounds bounds = createValueBounds(rows, orderKeyIndex, orderKeyStoredType, ascending, frame);
-    int start = nonNullLo;
-    int end = nonNullLo - 1;
-    for (int i = nonNullLo; i <= nonNullHi; i++) {
-      if (ascending) {
-        // Values increase with index: extend the end while rows stay within the upper value edge, then advance the
-        // start past rows below the lower value edge.
-        while (end + 1 <= nonNullHi && bounds.withinUpper(end + 1, i)) {
-          end++;
-        }
-        while (start <= end && !bounds.withinLower(start, i)) {
-          start++;
-        }
-      } else {
-        // Values decrease with index: extend the end while rows stay within the lower value edge, then advance the
-        // start past rows above the upper value edge.
-        while (end + 1 <= nonNullHi && bounds.withinLower(end + 1, i)) {
-          end++;
-        }
-        while (start <= end && !bounds.withinUpper(start, i)) {
-          start++;
-        }
-      }
-      starts[i] = unboundedPreceding ? 0 : start;
-      ends[i] = unboundedFollowing ? numRows - 1 : end;
-    }
-    return new int[][]{starts, ends};
-  }
-
-  private static ValueBounds createValueBounds(List<Object[]> rows, int orderKeyIndex,
-      ColumnDataType orderKeyStoredType, boolean ascending, WindowFrame frame) {
+  /// @param orderKeyStoredType the stored type of the ORDER BY key, which must be numeric
+  /// @param ascending whether the ORDER BY key is sorted in ascending order
+  public static RangeWindowFrameBounds create(WindowFrame frame, int orderKeyIndex, ColumnDataType orderKeyStoredType,
+      boolean ascending) {
+    Preconditions.checkArgument(frame.isRangeOffsetFrame(), "Not a RANGE window frame with an offset bound: %s", frame);
+    checkOffset(frame.getLowerRangeOffset());
+    checkOffset(frame.getUpperRangeOffset());
     switch (orderKeyStoredType) {
       case INT:
       case LONG:
-        // Fast path: exact integer arithmetic with no per-row allocation. Falls back to BigDecimal for the (unusual)
-        // case of a non-integral offset on an integer order key.
-        if (isIntegral(frame.getLowerRangeOffset()) && isIntegral(frame.getUpperRangeOffset())) {
-          return new LongValueBounds(rows, orderKeyIndex, ascending, frame);
+        // An offset that is not a long (it has a fraction, or it is out of the long range) needs exact decimal
+        // arithmetic. Converting it to a long would silently change the frame.
+        if (isLong(frame.getLowerRangeOffset()) && isLong(frame.getUpperRangeOffset())) {
+          return new LongKeys(frame, orderKeyIndex, ascending);
         }
-        return new BigDecimalValueBounds(rows, orderKeyIndex, ascending, frame);
-      case BIG_DECIMAL:
-        return new BigDecimalValueBounds(rows, orderKeyIndex, ascending, frame);
+        return new BigDecimalKeys(frame, orderKeyIndex, ascending);
       case FLOAT:
       case DOUBLE:
-        return new DoubleValueBounds(rows, orderKeyIndex, ascending, frame);
+        return new DoubleKeys(frame, orderKeyIndex, ascending);
+      case BIG_DECIMAL:
+        return new BigDecimalKeys(frame, orderKeyIndex, ascending);
       default:
         throw new IllegalStateException(
             "RANGE window frame with offset PRECEDING / FOLLOWING is not supported for ORDER BY key stored type: "
@@ -154,172 +91,284 @@ public final class RangeWindowFrameBounds {
     }
   }
 
-  /// Whether the offset is null (not an offset bound) or an integral value.
-  private static boolean isIntegral(@Nullable Number offset) {
-    if (offset == null || offset instanceof Integer || offset instanceof Long) {
+  /// Computes the base frame of each row of a partition. An EXCLUDE clause is not applied here: the window functions
+  /// apply it on top of the base frame.
+  ///
+  /// @param rows the rows of the partition, sorted on the ORDER BY key
+  public final Frames compute(List<Object[]> rows) {
+    int numRows = rows.size();
+    int[] starts = new int[numRows];
+    int[] ends = new int[numRows];
+    // There is a single ORDER BY key, so the sort places all the NULL keys together at one end of the partition
+    int firstNonNull = 0;
+    while (firstNonNull < numRows && rows.get(firstNonNull)[_orderKeyIndex] == null) {
+      firstNonNull++;
+    }
+    int lastNonNull = numRows - 1;
+    while (lastNonNull >= firstNonNull && rows.get(lastNonNull)[_orderKeyIndex] == null) {
+      lastNonNull--;
+    }
+    fillPeerGroup(starts, ends, 0, firstNonNull - 1);
+    fillPeerGroup(starts, ends, lastNonNull + 1, numRows - 1);
+    if (firstNonNull <= lastNonNull) {
+      computeNonNull(rows, firstNonNull, lastNonNull, starts, ends);
+    }
+    return new Frames(starts, ends);
+  }
+
+  /// Computes the frames of the rows in `[from, to]`, which are all the rows with a non-NULL key.
+  protected abstract void computeNonNull(List<Object[]> rows, int from, int to, int[] starts, int[] ends);
+
+  /// Sets the frame of each row in `[from, to]` to these rows, extended to the partition start / end for an UNBOUNDED
+  /// bound. This is the frame of rows whose key matches only itself (NULL or NaN).
+  protected final void fillPeerGroup(int[] starts, int[] ends, int from, int to) {
+    int start = _unboundedPreceding ? 0 : from;
+    int end = _unboundedFollowing ? ends.length - 1 : to;
+    for (int i = from; i <= to; i++) {
+      starts[i] = start;
+      ends[i] = end;
+    }
+  }
+
+  /// Planning rejects an offset that is negative or not finite. The sweeps rely on that, so check it again for a plan
+  /// that comes from somewhere else.
+  private static void checkOffset(@Nullable Number offset) {
+    if (offset == null) {
+      return;
+    }
+    boolean valid;
+    if (offset instanceof BigDecimal) {
+      valid = ((BigDecimal) offset).signum() >= 0;
+    } else {
+      double value = offset.doubleValue();
+      // NaN fails both comparisons
+      valid = value >= 0 && value < Double.POSITIVE_INFINITY;
+    }
+    Preconditions.checkArgument(valid,
+        "RANGE window frame offset must be a finite number that is not negative, got: %s", offset);
+  }
+
+  /// Returns whether the offset is absent (the bound is not an offset bound) or an integer in the long range.
+  private static boolean isLong(@Nullable Number offset) {
+    if (offset == null || offset instanceof Long || offset instanceof Integer) {
       return true;
     }
     if (offset instanceof BigDecimal) {
-      return ((BigDecimal) offset).stripTrailingZeros().scale() <= 0;
+      BigDecimal decimal = (BigDecimal) offset;
+      return decimal.stripTrailingZeros().scale() <= 0 && decimal.compareTo(MIN_LONG) >= 0
+          && decimal.compareTo(MAX_LONG) <= 0;
     }
     double value = offset.doubleValue();
-    return !Double.isInfinite(value) && value == Math.floor(value);
+    // 2^63 is out of the long range, and a cast to long would clamp it to Long.MAX_VALUE
+    return value == Math.rint(value) && value >= -0x1p63 && value < 0x1p63;
   }
 
-  /// Adds two longs, saturating at [Long#MIN_VALUE] / [Long#MAX_VALUE] instead of overflowing.
-  private static long saturatingAdd(long a, long b) {
-    long result = a + b;
-    // Overflow occurred iff a and b share a sign that differs from the result's sign.
-    if (((a ^ result) & (b ^ result)) < 0) {
-      return b < 0 ? Long.MIN_VALUE : Long.MAX_VALUE;
+  private static BigDecimal toBigDecimal(Number value) {
+    if (value instanceof BigDecimal) {
+      return (BigDecimal) value;
     }
-    return result;
+    if (value instanceof Long || value instanceof Integer) {
+      return BigDecimal.valueOf(value.longValue());
+    }
+    // Only an offset can be a double here. A double that is an integer has that exact value, which its shortest
+    // decimal form (BigDecimal.valueOf) rounds when it is larger than 2^53. A double with a fraction keeps the
+    // shortest decimal form, so that the offset 0.3 is the decimal 0.3.
+    double doubleValue = value.doubleValue();
+    return doubleValue == Math.rint(doubleValue) ? new BigDecimal(doubleValue) : BigDecimal.valueOf(doubleValue);
   }
 
-  /// Evaluates whether the order-key value at a given row index falls within the lower / upper value edge of the frame
-  /// defined by the current row. The value edges are `lo = value(cur) + loDelta` and `hi = value(cur) + hiDelta`
-  /// (unless the corresponding side is UNBOUNDED, in which case that edge is always satisfied).
-  private interface ValueBounds {
-    boolean withinLower(int index, int currentRow);
+  /// The base frames of the rows of one partition. The frame of row `i` is the rows `[getStarts()[i], getEnds()[i]]`,
+  /// both inclusive. It is empty when the start is after the end.
+  ///
+  /// From one row to the next, the start and the end never move back, and the start is never more than one row after
+  /// the end. A window function can thus slide over the frames and visit each row once.
+  public static final class Frames {
+    private final int[] _starts;
+    private final int[] _ends;
 
-    boolean withinUpper(int index, int currentRow);
-  }
-
-  private static final class LongValueBounds implements ValueBounds {
-    private final long[] _values;
-    private final boolean _lowerUnbounded;
-    private final boolean _upperUnbounded;
-    private final long _loDelta;
-    private final long _hiDelta;
-
-    private LongValueBounds(List<Object[]> rows, int orderKeyIndex, boolean ascending, WindowFrame frame) {
-      int numRows = rows.size();
-      _values = new long[numRows];
-      for (int i = 0; i < numRows; i++) {
-        Object value = rows.get(i)[orderKeyIndex];
-        _values[i] = value == null ? 0L : ((Number) value).longValue();
-      }
-      long lowerOffset = frame.isLowerBoundRangeOffset() ? frame.getLowerRangeOffset().longValue() : 0L;
-      long upperOffset = frame.isUpperBoundRangeOffset() ? frame.getUpperRangeOffset().longValue() : 0L;
-      long signedLower = frame.isLowerRangeOffsetPreceding() ? -lowerOffset : lowerOffset;
-      long signedUpper = frame.isUpperRangeOffsetFollowing() ? upperOffset : -upperOffset;
-      if (ascending) {
-        _lowerUnbounded = frame.isUnboundedPreceding();
-        _loDelta = frame.isLowerBoundCurrentRow() ? 0L : signedLower;
-        _upperUnbounded = frame.isUnboundedFollowing();
-        _hiDelta = frame.isUpperBoundCurrentRow() ? 0L : signedUpper;
-      } else {
-        _lowerUnbounded = frame.isUnboundedFollowing();
-        _loDelta = frame.isUpperBoundCurrentRow() ? 0L : -signedUpper;
-        _upperUnbounded = frame.isUnboundedPreceding();
-        _hiDelta = frame.isLowerBoundCurrentRow() ? 0L : -signedLower;
-      }
+    public Frames(int[] starts, int[] ends) {
+      _starts = starts;
+      _ends = ends;
     }
 
-    @Override
-    public boolean withinLower(int index, int currentRow) {
-      return _lowerUnbounded || _values[index] >= saturatingAdd(_values[currentRow], _loDelta);
+    public int[] getStarts() {
+      return _starts;
     }
 
-    @Override
-    public boolean withinUpper(int index, int currentRow) {
-      return _upperUnbounded || _values[index] <= saturatingAdd(_values[currentRow], _hiDelta);
+    public int[] getEnds() {
+      return _ends;
     }
   }
 
-  private static final class DoubleValueBounds implements ValueBounds {
-    private final double[] _values;
-    private final boolean _lowerUnbounded;
-    private final boolean _upperUnbounded;
-    private final double _loDelta;
-    private final double _hiDelta;
+  // The implementations below differ only in the type of the key arithmetic. Each one reads the keys into an array in
+  // ascending order: the keys of a descending sort are reversed with a function that keeps the distance between two
+  // keys (negation, or bitwise NOT for a long, which is negation minus one and so cannot overflow). For both sort
+  // directions, the frame of a row is then the rows whose key is in [key + startDelta, key + endDelta], where a delta
+  // is the signed offset of the bound: negative for PRECEDING, positive for FOLLOWING and zero for CURRENT ROW.
 
-    private DoubleValueBounds(List<Object[]> rows, int orderKeyIndex, boolean ascending, WindowFrame frame) {
-      int numRows = rows.size();
-      _values = new double[numRows];
-      for (int i = 0; i < numRows; i++) {
-        Object value = rows.get(i)[orderKeyIndex];
-        _values[i] = value == null ? 0.0 : ((Number) value).doubleValue();
-      }
-      double lowerOffset = frame.isLowerBoundRangeOffset() ? frame.getLowerRangeOffset().doubleValue() : 0.0;
-      double upperOffset = frame.isUpperBoundRangeOffset() ? frame.getUpperRangeOffset().doubleValue() : 0.0;
-      double signedLower = frame.isLowerRangeOffsetPreceding() ? -lowerOffset : lowerOffset;
-      double signedUpper = frame.isUpperRangeOffsetFollowing() ? upperOffset : -upperOffset;
-      if (ascending) {
-        _lowerUnbounded = frame.isUnboundedPreceding();
-        _loDelta = frame.isLowerBoundCurrentRow() ? 0.0 : signedLower;
-        _upperUnbounded = frame.isUnboundedFollowing();
-        _hiDelta = frame.isUpperBoundCurrentRow() ? 0.0 : signedUpper;
-      } else {
-        _lowerUnbounded = frame.isUnboundedFollowing();
-        _loDelta = frame.isUpperBoundCurrentRow() ? 0.0 : -signedUpper;
-        _upperUnbounded = frame.isUnboundedPreceding();
-        _hiDelta = frame.isLowerBoundCurrentRow() ? 0.0 : -signedLower;
-      }
+  private static final class LongKeys extends RangeWindowFrameBounds {
+    private final long _startDelta;
+    private final long _endDelta;
+    // Used for a partition where the long arithmetic can overflow
+    private final BigDecimalKeys _exact;
+
+    LongKeys(WindowFrame frame, int orderKeyIndex, boolean ascending) {
+      super(frame, orderKeyIndex, ascending);
+      Number lowerOffset = frame.getLowerRangeOffset();
+      Number upperOffset = frame.getUpperRangeOffset();
+      // An offset is never negative, so the negation cannot overflow
+      _startDelta = lowerOffset == null ? 0
+          : frame.isLowerRangeOffsetPreceding() ? -lowerOffset.longValue() : lowerOffset.longValue();
+      _endDelta = upperOffset == null ? 0
+          : frame.isUpperRangeOffsetFollowing() ? upperOffset.longValue() : -upperOffset.longValue();
+      _exact = new BigDecimalKeys(frame, orderKeyIndex, ascending);
     }
 
     @Override
-    public boolean withinLower(int index, int currentRow) {
-      return _lowerUnbounded || _values[index] >= _values[currentRow] + _loDelta;
+    protected void computeNonNull(List<Object[]> rows, int from, int to, int[] starts, int[] ends) {
+      long[] keys = new long[to + 1];
+      for (int i = from; i <= to; i++) {
+        long key = ((Number) rows.get(i)[_orderKeyIndex]).longValue();
+        keys[i] = _ascending ? key : ~key;
+      }
+      // The keys are sorted, so if no sum overflows for the first and the last key, no sum overflows. Checking this
+      // once keeps the overflow handling out of the sweep.
+      if (overflows(keys[from], keys[to], _startDelta) || overflows(keys[from], keys[to], _endDelta)) {
+        _exact.computeNonNull(rows, from, to, starts, ends);
+        return;
+      }
+      int numRows = starts.length;
+      int start = from;
+      int end = _unboundedFollowing ? to : from - 1;
+      for (int i = from; i <= to; i++) {
+        long key = keys[i];
+        if (!_unboundedFollowing) {
+          long endKey = key + _endDelta;
+          while (end < to && keys[end + 1] <= endKey) {
+            end++;
+          }
+        }
+        if (!_unboundedPreceding) {
+          long startKey = key + _startDelta;
+          while (start <= end && keys[start] < startKey) {
+            start++;
+          }
+        }
+        starts[i] = _unboundedPreceding ? 0 : start;
+        ends[i] = _unboundedFollowing ? numRows - 1 : end;
+      }
     }
 
-    @Override
-    public boolean withinUpper(int index, int currentRow) {
-      return _upperUnbounded || _values[index] <= _values[currentRow] + _hiDelta;
+    /// Returns whether `key + delta` overflows for some key in `[minKey, maxKey]`.
+    private static boolean overflows(long minKey, long maxKey, long delta) {
+      return delta < 0 ? minKey < Long.MIN_VALUE - delta : maxKey > Long.MAX_VALUE - delta;
     }
   }
 
-  private static final class BigDecimalValueBounds implements ValueBounds {
-    private final BigDecimal[] _values;
-    private final boolean _lowerUnbounded;
-    private final boolean _upperUnbounded;
-    private final BigDecimal _loDelta;
-    private final BigDecimal _hiDelta;
+  private static final class DoubleKeys extends RangeWindowFrameBounds {
+    private final double _startDelta;
+    private final double _endDelta;
 
-    private BigDecimalValueBounds(List<Object[]> rows, int orderKeyIndex, boolean ascending, WindowFrame frame) {
-      int numRows = rows.size();
-      _values = new BigDecimal[numRows];
-      for (int i = 0; i < numRows; i++) {
-        Object value = rows.get(i)[orderKeyIndex];
-        _values[i] = value == null ? null : toBigDecimal((Number) value);
-      }
-      BigDecimal lowerOffset =
-          frame.isLowerBoundRangeOffset() ? toBigDecimal(frame.getLowerRangeOffset()) : BigDecimal.ZERO;
-      BigDecimal upperOffset =
-          frame.isUpperBoundRangeOffset() ? toBigDecimal(frame.getUpperRangeOffset()) : BigDecimal.ZERO;
-      BigDecimal signedLower = frame.isLowerRangeOffsetPreceding() ? lowerOffset.negate() : lowerOffset;
-      BigDecimal signedUpper = frame.isUpperRangeOffsetFollowing() ? upperOffset : upperOffset.negate();
-      if (ascending) {
-        _lowerUnbounded = frame.isUnboundedPreceding();
-        _loDelta = frame.isLowerBoundCurrentRow() ? BigDecimal.ZERO : signedLower;
-        _upperUnbounded = frame.isUnboundedFollowing();
-        _hiDelta = frame.isUpperBoundCurrentRow() ? BigDecimal.ZERO : signedUpper;
-      } else {
-        _lowerUnbounded = frame.isUnboundedFollowing();
-        _loDelta = frame.isUpperBoundCurrentRow() ? BigDecimal.ZERO : signedUpper.negate();
-        _upperUnbounded = frame.isUnboundedPreceding();
-        _hiDelta = frame.isLowerBoundCurrentRow() ? BigDecimal.ZERO : signedLower.negate();
-      }
+    DoubleKeys(WindowFrame frame, int orderKeyIndex, boolean ascending) {
+      super(frame, orderKeyIndex, ascending);
+      Number lowerOffset = frame.getLowerRangeOffset();
+      Number upperOffset = frame.getUpperRangeOffset();
+      _startDelta = lowerOffset == null ? 0
+          : frame.isLowerRangeOffsetPreceding() ? -lowerOffset.doubleValue() : lowerOffset.doubleValue();
+      _endDelta = upperOffset == null ? 0
+          : frame.isUpperRangeOffsetFollowing() ? upperOffset.doubleValue() : -upperOffset.doubleValue();
+      // A decimal offset can be too large for a double. The sum of an infinite key and an infinite delta can be NaN,
+      // which the sweep cannot compare.
+      Preconditions.checkArgument(Double.isFinite(_startDelta) && Double.isFinite(_endDelta),
+          "RANGE window frame offset is out of range for a floating point ORDER BY key: %s", frame);
     }
 
     @Override
-    public boolean withinLower(int index, int currentRow) {
-      return _lowerUnbounded || _values[index].compareTo(_values[currentRow].add(_loDelta)) >= 0;
+    protected void computeNonNull(List<Object[]> rows, int from, int to, int[] starts, int[] ends) {
+      double[] keys = new double[to + 1];
+      for (int i = from; i <= to; i++) {
+        double key = ((Number) rows.get(i)[_orderKeyIndex]).doubleValue();
+        keys[i] = _ascending ? key : -key;
+      }
+      // Every comparison with NaN is false, so the sweep cannot handle the NaN keys. The sort places all of them
+      // together at one end of the non-NULL keys.
+      int first = from;
+      while (first <= to && Double.isNaN(keys[first])) {
+        first++;
+      }
+      int last = to;
+      while (last >= first && Double.isNaN(keys[last])) {
+        last--;
+      }
+      fillPeerGroup(starts, ends, from, first - 1);
+      fillPeerGroup(starts, ends, last + 1, to);
+
+      // An infinite key needs no special handling: its sum with a delta (always finite) is the same infinity, so its
+      // frame is the rows with that infinity. A sum that overflows to an infinity also compares correctly.
+      int numRows = starts.length;
+      int start = first;
+      int end = _unboundedFollowing ? last : first - 1;
+      for (int i = first; i <= last; i++) {
+        double key = keys[i];
+        if (!_unboundedFollowing) {
+          double endKey = key + _endDelta;
+          while (end < last && keys[end + 1] <= endKey) {
+            end++;
+          }
+        }
+        if (!_unboundedPreceding) {
+          double startKey = key + _startDelta;
+          while (start <= end && keys[start] < startKey) {
+            start++;
+          }
+        }
+        starts[i] = _unboundedPreceding ? 0 : start;
+        ends[i] = _unboundedFollowing ? numRows - 1 : end;
+      }
+    }
+  }
+
+  private static final class BigDecimalKeys extends RangeWindowFrameBounds {
+    private final BigDecimal _startDelta;
+    private final BigDecimal _endDelta;
+
+    BigDecimalKeys(WindowFrame frame, int orderKeyIndex, boolean ascending) {
+      super(frame, orderKeyIndex, ascending);
+      Number lowerOffset = frame.getLowerRangeOffset();
+      Number upperOffset = frame.getUpperRangeOffset();
+      _startDelta = lowerOffset == null ? BigDecimal.ZERO
+          : frame.isLowerRangeOffsetPreceding() ? toBigDecimal(lowerOffset).negate() : toBigDecimal(lowerOffset);
+      _endDelta = upperOffset == null ? BigDecimal.ZERO
+          : frame.isUpperRangeOffsetFollowing() ? toBigDecimal(upperOffset) : toBigDecimal(upperOffset).negate();
     }
 
     @Override
-    public boolean withinUpper(int index, int currentRow) {
-      return _upperUnbounded || _values[index].compareTo(_values[currentRow].add(_hiDelta)) <= 0;
-    }
-
-    private static BigDecimal toBigDecimal(Number value) {
-      if (value instanceof BigDecimal) {
-        return (BigDecimal) value;
+    protected void computeNonNull(List<Object[]> rows, int from, int to, int[] starts, int[] ends) {
+      BigDecimal[] keys = new BigDecimal[to + 1];
+      for (int i = from; i <= to; i++) {
+        BigDecimal key = toBigDecimal((Number) rows.get(i)[_orderKeyIndex]);
+        keys[i] = _ascending ? key : key.negate();
       }
-      if (value instanceof Integer || value instanceof Long) {
-        return BigDecimal.valueOf(value.longValue());
+      int numRows = starts.length;
+      int start = from;
+      int end = _unboundedFollowing ? to : from - 1;
+      for (int i = from; i <= to; i++) {
+        BigDecimal key = keys[i];
+        if (!_unboundedFollowing) {
+          BigDecimal endKey = key.add(_endDelta);
+          while (end < to && keys[end + 1].compareTo(endKey) <= 0) {
+            end++;
+          }
+        }
+        if (!_unboundedPreceding) {
+          BigDecimal startKey = key.add(_startDelta);
+          while (start <= end && keys[start].compareTo(startKey) < 0) {
+            start++;
+          }
+        }
+        starts[i] = _unboundedPreceding ? 0 : start;
+        ends[i] = _unboundedFollowing ? numRows - 1 : end;
       }
-      return BigDecimal.valueOf(value.doubleValue());
     }
   }
 }

@@ -20,9 +20,11 @@ package org.apache.pinot.query.runtime.operator.window.value;
 
 import java.util.Arrays;
 import java.util.List;
+import javax.annotation.Nullable;
 import org.apache.calcite.rel.RelFieldCollation;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.query.planner.logical.RexExpression;
+import org.apache.pinot.query.runtime.operator.window.RangeWindowFrameBounds;
 import org.apache.pinot.query.runtime.operator.window.WindowFrame;
 
 
@@ -37,7 +39,7 @@ public class LagValueWindowFunction extends OffsetValueWindowFunction {
   }
 
   @Override
-  public List<Object> processRows(List<Object[]> rows) {
+  public List<Object> processRows(List<Object[]> rows, @Nullable RangeWindowFrameBounds.Frames rangeFrames) {
     if (_ignoreNulls && _offset > 0) {
       // Iterate front-to-back so the sliding window holds the preceding non-null values.
       return processRowsIgnoreNulls(rows, true);

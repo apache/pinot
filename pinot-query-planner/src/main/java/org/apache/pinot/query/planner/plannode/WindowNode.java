@@ -42,7 +42,9 @@ public class WindowNode extends BasePlanNode {
   private final int _upperBound;
   private final WindowExclusion _exclude;
   // Value-based RANGE frame offsets. Non-null only for a RANGE frame bound that is an offset PRECEDING / FOLLOWING
-  // bound; null for ROWS frames and for RANGE bounds that are UNBOUNDED / CURRENT ROW.
+  // bound; null for ROWS frames and for RANGE bounds that are UNBOUNDED / CURRENT ROW. The literal has the exact value
+  // of the offset, which is not negative: a LONG, a BIG_DECIMAL (out of the long range, or with a fraction) or a
+  // DOUBLE.
   @Nullable
   private final RexExpression.Literal _lowerBoundOffset;
   @Nullable

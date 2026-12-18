@@ -5954,7 +5954,7 @@
         "sql": "SELECT nullable_int_col, SUM(int_col) OVER(PARTITION BY string_col ORDER BY nullable_int_col NULLS FIRST RANGE BETWEEN 2 PRECEDING AND 2 FOLLOWING) FROM {tbl}"
       },
       {
-        "description": "SUM with RANGE offset over a nullable order key, UNBOUNDED PRECEDING (NULLS LAST) - includes preceding NULLs",
+        "description": "SUM with RANGE offset over a nullable order key, UNBOUNDED PRECEDING (NULLS FIRST) - includes preceding NULLs",
         "sql": "SELECT nullable_int_col, SUM(int_col) OVER(PARTITION BY string_col ORDER BY nullable_int_col NULLS FIRST RANGE BETWEEN UNBOUNDED PRECEDING AND 2 FOLLOWING) FROM {tbl}"
       },
       {
@@ -6000,6 +6000,106 @@
       {
         "description": "LAST_VALUE with RANGE offset frame and EXCLUDE GROUP over unique order keys",
         "sql": "SELECT int_col, LAST_VALUE(nullable_int_col) OVER(PARTITION BY string_col ORDER BY int_col RANGE BETWEEN 100 PRECEDING AND 100 FOLLOWING EXCLUDE GROUP) FROM {tbl} WHERE string_col = 'c'"
+      },
+      {
+        "description": "MIN with a RANGE frame that is before the current row (10 PRECEDING AND 5 PRECEDING)",
+        "sql": "SELECT string_col, int_col, MIN(int_col) OVER(PARTITION BY string_col ORDER BY int_col RANGE BETWEEN 10 PRECEDING AND 5 PRECEDING) FROM {tbl}"
+      },
+      {
+        "description": "MIN and MAX with a RANGE frame that is before the current row",
+        "sql": "SELECT string_col, int_col, MIN(double_col) OVER(PARTITION BY string_col ORDER BY int_col RANGE BETWEEN 60 PRECEDING AND 1 PRECEDING), MAX(double_col) OVER(PARTITION BY string_col ORDER BY int_col RANGE BETWEEN 60 PRECEDING AND 1 PRECEDING) FROM {tbl}"
+      },
+      {
+        "description": "MIN and MAX with a RANGE frame that is after the current row",
+        "sql": "SELECT string_col, int_col, MIN(double_col) OVER(PARTITION BY string_col ORDER BY int_col RANGE BETWEEN 1 FOLLOWING AND 60 FOLLOWING), MAX(double_col) OVER(PARTITION BY string_col ORDER BY int_col RANGE BETWEEN 1 FOLLOWING AND 60 FOLLOWING) FROM {tbl}"
+      },
+      {
+        "description": "MIN and MAX with a RANGE frame that is before the current row and DESC ordering",
+        "sql": "SELECT string_col, int_col, MIN(double_col) OVER(PARTITION BY string_col ORDER BY int_col DESC RANGE BETWEEN 60 PRECEDING AND 1 PRECEDING), MAX(double_col) OVER(PARTITION BY string_col ORDER BY int_col DESC RANGE BETWEEN 60 PRECEDING AND 1 PRECEDING) FROM {tbl}"
+      },
+      {
+        "description": "MIN and MAX with a RANGE frame that is after the current row, over a DOUBLE order key",
+        "sql": "SELECT string_col, double_col, MIN(int_col) OVER(PARTITION BY string_col ORDER BY double_col RANGE BETWEEN 0.5 FOLLOWING AND 300 FOLLOWING), MAX(int_col) OVER(PARTITION BY string_col ORDER BY double_col RANGE BETWEEN 0.5 FOLLOWING AND 300 FOLLOWING) FROM {tbl}"
+      },
+      {
+        "description": "Several window functions with the same RANGE offset frame",
+        "sql": "SELECT string_col, int_col, SUM(double_col) OVER(PARTITION BY string_col ORDER BY int_col RANGE BETWEEN 60 PRECEDING AND 1 FOLLOWING), COUNT(*) OVER(PARTITION BY string_col ORDER BY int_col RANGE BETWEEN 60 PRECEDING AND 1 FOLLOWING), MIN(double_col) OVER(PARTITION BY string_col ORDER BY int_col RANGE BETWEEN 60 PRECEDING AND 1 FOLLOWING), MAX(nullable_int_col) OVER(PARTITION BY string_col ORDER BY int_col RANGE BETWEEN 60 PRECEDING AND 1 FOLLOWING) FROM {tbl}"
+      },
+      {
+        "description": "RANGE offset out of the long range (the offset must not wrap around)",
+        "sql": "SELECT string_col, int_col, SUM(int_col) OVER(PARTITION BY string_col ORDER BY int_col RANGE BETWEEN 100000000000000000000 PRECEDING AND CURRENT ROW) FROM {tbl}"
+      },
+      {
+        "description": "RANGE offset out of the long range with DESC ordering",
+        "sql": "SELECT string_col, int_col, COUNT(*) OVER(PARTITION BY string_col ORDER BY int_col DESC RANGE BETWEEN 9223372036854775808 PRECEDING AND 9223372036854775808 FOLLOWING) FROM {tbl}"
+      },
+      {
+        "description": "A negative RANGE offset is not valid",
+        "sql": "SELECT string_col, int_col, SUM(int_col) OVER(PARTITION BY string_col ORDER BY int_col RANGE BETWEEN -5 PRECEDING AND CURRENT ROW) FROM {tbl}",
+        "expectedException": ".*RANGE window frame offset must be a finite number that is not negative.*"
+      },
+      {
+        "description": "A negative RANGE offset is not valid (FOLLOWING)",
+        "sql": "SELECT string_col, int_col, SUM(int_col) OVER(PARTITION BY string_col ORDER BY int_col RANGE BETWEEN CURRENT ROW AND -0.5 FOLLOWING) FROM {tbl}",
+        "expectedException": ".*RANGE window frame offset must be a finite number that is not negative.*"
+      }
+    ]
+  }
+  ,
+  "range_offset_window_function_fractional_offsets": {
+    "comment": "RANGE offset with a fraction over an INT order key. The offset is exact: it is not rounded to the type of the order key. H2 rounds it, so these queries have explicit outputs.",
+    "tables": {
+      "tbl": {
+        "schema": [
+          {"name": "int_col", "type": "INT"},
+          {"name": "string_col", "type": "STRING"}
+        ],
+        "inputs": [
+          [1, "a"],
+          [2, "a"],
+          [3, "a"],
+          [5, "a"],
+          [2, "b"],
+          [4, "b"]
+        ]
+      }
+    },
+    "queries": [
+      {
+        "description": "Only a key that is exactly 1 more is in [key + 0.5, key + 1.5]",
+        "sql": "SELECT string_col, int_col, COUNT(*) OVER(PARTITION BY string_col ORDER BY int_col RANGE BETWEEN 0.5 FOLLOWING AND 1.5 FOLLOWING) FROM {tbl}",
+        "outputs": [
+          ["a", 1, 1],
+          ["a", 2, 1],
+          ["a", 3, 0],
+          ["a", 5, 0],
+          ["b", 2, 0],
+          ["b", 4, 0]
+        ]
+      },
+      {
+        "description": "Only a key that is exactly 1 less is in [key - 1.5, key - 0.5]",
+        "sql": "SELECT string_col, int_col, SUM(int_col) OVER(PARTITION BY string_col ORDER BY int_col RANGE BETWEEN 1.5 PRECEDING AND 0.5 PRECEDING) FROM {tbl}",
+        "outputs": [
+          ["a", 1, null],
+          ["a", 2, 1],
+          ["a", 3, 2],
+          ["a", 5, null],
+          ["b", 2, null],
+          ["b", 4, null]
+        ]
+      },
+      {
+        "description": "Keys within 1.5 of the current key, with DESC ordering",
+        "sql": "SELECT string_col, int_col, COUNT(*) OVER(PARTITION BY string_col ORDER BY int_col DESC RANGE BETWEEN 1.5 PRECEDING AND 1.5 FOLLOWING) FROM {tbl}",
+        "outputs": [
+          ["a", 5, 1],
+          ["a", 3, 2],
+          ["a", 2, 3],
+          ["a", 1, 2],
+          ["b", 4, 1],
+          ["b", 2, 1]
+        ]
       }
     ]
   }
