@@ -77,7 +77,8 @@ public class DefaultColumnStatistics implements ColumnStatistics {
         _valueSet = new ByteArray[]{byteArrayValue};
         length = byteArrayValue.length();
         break;
-      // TODO: Support MAP
+      // MAP has no dictionary, so BaseDefaultColumnHandler builds a default MAP column without these statistics. Adding
+      // a column of another complex type (LIST, STRUCT, OPEN_STRUCT) to an existing segment is not supported.
       default:
         throw new IllegalStateException("Unsupported stored type: " + storedType);
     }
