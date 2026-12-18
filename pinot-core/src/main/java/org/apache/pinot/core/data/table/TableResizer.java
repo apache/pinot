@@ -74,6 +74,12 @@ public class TableResizer {
   }
 
   public TableResizer(DataSchema dataSchema, boolean hasFinalInput, QueryContext queryContext) {
+    this(dataSchema, hasFinalInput, queryContext, queryContext.getAggregationFunctions());
+  }
+
+  /// Segment trimming must extract group holders with the same functions that populated them.
+  public TableResizer(DataSchema dataSchema, boolean hasFinalInput, QueryContext queryContext,
+      AggregationFunction[] aggregationFunctions) {
     _dataSchema = dataSchema;
     _hasFinalInput = hasFinalInput;
 
@@ -89,7 +95,7 @@ public class TableResizer {
       _groupByExpressionIndexMap.put(groupByExpressions.get(i), i);
     }
 
-    _aggregationFunctions = queryContext.getAggregationFunctions();
+    _aggregationFunctions = aggregationFunctions;
     assert _aggregationFunctions != null;
     // Derive the key-column count from the schema (total columns minus aggregation columns) so it always matches
     // the record layout being resized, exactly like IndexedTable. Using queryContext.getNumGroupByKeyColumns()
