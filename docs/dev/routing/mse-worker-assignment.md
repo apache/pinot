@@ -129,6 +129,12 @@ A scan gets a partition hint in one of two ways:
    For each partition, this gives the segments and the **fully replicated servers**: the servers that hold all segments of the partition.
 2. It makes sure that the hint matches the table config (key, function, and number of partitions).
 3. Broker pruning removes the partitions in which all segments are pruned.
+   A colocated group decides this for all its members together when it drops or pads whole classes, or when the filter
+   of one member excludes a class that another member keeps. Otherwise that member would drop a worker that the other
+   one keeps, and their worker ids would stop standing for the same classes.
+   A group whose members only feed a `UNION ALL` is the exception: a `UNION ALL` does not pair its inputs by worker
+   id, so each member drops the classes that its own filter excludes. So is a group whose `UNION ALL` feeds a partial
+   aggregate, whose results are merged after another exchange.
 4. For each remaining partition, `pickEnabledServer` picks one fully replicated server.
    The index is `(requestId + partitionId) % numCandidates`, over the candidates sorted by name.
    Two scans of colocated tables pick the same server for the same partition.
@@ -163,7 +169,7 @@ Then it gives one worker to each server, with the segments of all physical table
 | No tables | The query scans no table (for example, `SELECT 1`) | One worker on a random routable server. |
 | Pre-partitioned | All children have the same partitioning, and the exchange keeps it | The workers of the first child. |
 | Singleton | The stage needs one worker | One worker on a random candidate server. |
-| Local exchange | A child has a local exchange | The workers of that child. |
+| Local exchange | The children with a local exchange all have the same number of workers, and it is not 0 | The workers of the first of them. |
 | Default | Other cases | `stageParallelism` workers on each candidate server, sorted by instance id. |
 
 A stage needs a single worker for:
@@ -184,7 +190,18 @@ The **candidate servers** come from `getCandidateServers`:
 Worker ids are significant.
 In a direct exchange (a local exchange, or a pre-partitioned exchange), worker *k* of the sender stage sends to worker *k*
 of the receiver stage.
-With `partition_parallelism` greater than 1, sender worker *k* sends to a contiguous range of receiver workers.
+With `partition_parallelism` greater than 1, sender worker *k* sends to a contiguous range of receiver workers, also
+when they run on another server.
+A local exchange is direct only into a stage whose local exchange inputs have worker ids that stand for the same rows,
+or from a replicated leaf stage into the stage that gave it its workers.
+The worker ids of the inputs stand for the same rows when the inputs have the same number of workers and one
+partitioning, and, when their worker ids stand for servers, the same servers.
+Into any other stage, each keyed local exchange shuffles its rows over all the workers of the stage by hash, except into
+a `UNION ALL`, which pairs no rows.
+The rows of such a `UNION ALL` stage follow no partitioning, nor do the rows of a stage that takes its own workers and
+reads an input through a `random` exchange.
+The worker ids of either stand for the same rows as those of no other stage, and a pre-partitioned exchange from it is
+not direct.
 
 The requirement is partition alignment: worker *k* must stand for the same partition class in both stages.
 Before it uses a direct exchange, `MailboxAssignmentVisitor` checks that both stages agree on the partition classes.
