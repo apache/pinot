@@ -250,8 +250,8 @@ public abstract class BaseControllerStarter implements ServiceStartable {
   public void init(PinotConfiguration pinotConfiguration)
       throws Exception {
     _config = new ControllerConf(pinotConfiguration.toMap());
-    _clusterConfigChangeHandler = new DefaultClusterConfigChangeHandler();
-    _clusterConfigChangeHandler.registerClusterConfigChangeListener((changedConfigs, clusterConfigs) -> {
+    _clusterConfigChangeHandler = new DefaultClusterConfigChangeHandler(_config, ServiceRole.CONTROLLER);
+    _clusterConfigChangeHandler.registerClusterPolicyListener((changedConfigs, clusterConfigs) -> {
       boolean disabled = CommonConstants.Groovy.isControllerIngestionGroovyDisabled(clusterConfigs);
       TableConfigUtils.setDisableGroovy(disabled);
       _config.setClusterIngestionGroovyDisabled(disabled);
@@ -267,7 +267,9 @@ public abstract class BaseControllerStarter implements ServiceStartable {
     // Preserve the authoritative cluster policy across custom instance configuration hooks.
     boolean ingestionGroovyDisabled = _config.getProperty(ControllerConf.DISABLE_GROOVY,
         ControllerConf.DEFAULT_DISABLE_GROOVY);
+    PinotConfiguration beforeCustomConfigs = _config.clone();
     applyCustomConfigs(_config);
+    _clusterConfigChangeHandler.initializeEffectiveConfigs(beforeCustomConfigs, _config);
     _config.validateSegmentMetadataEntryLimits();
     _config.validateSegmentUploadArchiveLimits();
     SegmentUploadSourcePolicy.validateConfiguredSources(_config);

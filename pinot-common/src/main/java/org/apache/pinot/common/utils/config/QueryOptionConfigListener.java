@@ -25,6 +25,7 @@ import java.util.function.Consumer;
 import org.apache.pinot.common.utils.config.QueryOptionsUtils.SqlOptionsMode;
 import org.apache.pinot.common.utils.config.QueryOptionsUtils.SqlQueryOptionValidationMode;
 import org.apache.pinot.spi.config.provider.PinotClusterConfigChangeListener;
+import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants.Broker;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -33,8 +34,8 @@ import org.slf4j.LoggerFactory;
 /// Applies the `pinot.broker.query.option.*` cluster configs to the process-wide SQL query option policies held by
 /// [QueryOptionsUtils]: [Broker#CONFIG_OF_BROKER_QUERY_OPTION_VALIDATION_MODE] and
 /// [Broker#CONFIG_OF_BROKER_QUERY_OPTION_LEGACY_SYNTAX_MODE]. Changes apply live, and a removed key restores the
-/// default; the broker instance config is not consulted. An invalid value is logged and the current mode kept, so
-/// that a typo can neither break query parsing nor the other listeners.
+/// default unless the broker instance config pins the value. An invalid value is logged and the current mode kept,
+/// so that a typo can neither break query parsing nor the other listeners.
 ///
 /// The broker applies both configs with [#QueryOptionConfigListener()]. The controller applies the legacy syntax
 /// mode only, with [#legacySyntaxModeOnly()]: the broker validates every query the controller forwards, and the
@@ -89,12 +90,16 @@ public class QueryOptionConfigListener implements PinotClusterConfigChangeListen
 
   private static <E extends Enum<E>> void apply(Map<String, String> clusterConfigs, String key, String defaultValue,
       Class<E> enumClass, E currentValue, Consumer<E> setter) {
-    String value = clusterConfigs.getOrDefault(key, defaultValue);
+    String rawValue = clusterConfigs.getOrDefault(key, defaultValue);
     E newValue;
     try {
+      // Resolve interpolation only inside this typed consumer. The callback snapshot and invalid-value logs retain
+      // the raw expression, so an external property cannot be exposed to unrelated listeners or error logs.
+      String value = rawValue.contains("${")
+          ? new PinotConfiguration(Map.of(key, rawValue)).getProperty(key) : rawValue;
       newValue = Enum.valueOf(enumClass, value.trim().toUpperCase(Locale.ROOT));
-    } catch (IllegalArgumentException e) {
-      LOGGER.error("Ignoring invalid value '{}' for cluster config: {}, keeping: {}", value, key, currentValue);
+    } catch (RuntimeException e) {
+      LOGGER.error("Ignoring invalid value '{}' for cluster config: {}, keeping: {}", rawValue, key, currentValue);
       return;
     }
     if (newValue != currentValue) {

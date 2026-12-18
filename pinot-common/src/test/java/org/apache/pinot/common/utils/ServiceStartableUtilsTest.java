@@ -18,10 +18,14 @@
  */
 package org.apache.pinot.common.utils;
 
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import org.apache.pinot.segment.spi.compression.ChunkCompressionType;
 import org.apache.pinot.segment.spi.index.ForwardIndexConfig;
 import org.apache.pinot.spi.config.table.FieldConfig.CompressionCodec;
 import org.apache.pinot.spi.env.PinotConfiguration;
+import org.apache.pinot.spi.services.ServiceRole;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
@@ -148,5 +152,34 @@ public class ServiceStartableUtilsTest {
     ServiceStartableUtils.setDefaultCompressionCodec("DELTA");
 
     assertEquals(ForwardIndexConfig.getDefaultCompressionType(), ChunkCompressionType.ZSTANDARD);
+  }
+
+  @Test
+  public void testRoleSpecificClusterConfigWinsRegardlessOfZkMapOrder() {
+    String roleKey = "pinot.server.test.value";
+    String sharedKey = "pinot.all.test.value";
+    Map<String, String> sharedFirst = new LinkedHashMap<>();
+    sharedFirst.put(sharedKey, "shared");
+    sharedFirst.put(roleKey, "server");
+    Map<String, String> roleFirst = new LinkedHashMap<>();
+    roleFirst.put(roleKey, "server");
+    roleFirst.put(sharedKey, "shared");
+
+    for (Map<String, String> clusterConfigs : List.of(sharedFirst, roleFirst)) {
+      PinotConfiguration serverConfig = new PinotConfiguration();
+      ServiceStartableUtils.applyClusterConfigs(serverConfig, clusterConfigs, ServiceRole.SERVER);
+      assertEquals(serverConfig.getProperty(roleKey), "server");
+    }
+  }
+
+  @Test
+  public void testInstanceConfigWinsOverBothClusterKeys() {
+    String roleKey = "pinot.server.test.value";
+    PinotConfiguration serverConfig = new PinotConfiguration(Map.of(roleKey, "instance"));
+
+    ServiceStartableUtils.applyClusterConfigs(serverConfig,
+        Map.of(roleKey, "server", "pinot.all.test.value", "shared"), ServiceRole.SERVER);
+
+    assertEquals(serverConfig.getProperty(roleKey), "instance");
   }
 }

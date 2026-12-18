@@ -87,20 +87,7 @@ public class ServiceStartableUtils {
 
       Map<String, String> clusterConfigs = clusterConfigZNRecord.getSimpleFields();
       applyIngestionGroovyConfig(instanceConfig, serviceRole, clusterConfigs);
-      String instanceConfigKeyPrefix =
-          String.format(PINOT_INSTANCE_CONFIG_KEY_PREFIX_TEMPLATE, serviceRole.name().toLowerCase());
-      for (Map.Entry<String, String> entry : clusterConfigs.entrySet()) {
-        String key = entry.getKey();
-        String value = entry.getValue();
-        if (key.startsWith(PINOT_ALL_CONFIG_KEY_PREFIX)) {
-          String instanceConfigKey = instanceConfigKeyPrefix + key.substring(PINOT_ALL_CONFIG_KEY_PREFIX.length());
-          addConfigIfNotExists(instanceConfig, instanceConfigKey, value);
-        } else {
-          // TODO: Currently it puts all keys to the instance config. Consider standardizing instance config keys and
-          //       only put keys with the instance config key prefix.
-          addConfigIfNotExists(instanceConfig, key, value);
-        }
-      }
+      applyClusterConfigs(instanceConfig, clusterConfigs, serviceRole);
     } finally {
       ZkStarter.closeAsync(zkClient);
     }
@@ -117,6 +104,29 @@ public class ServiceStartableUtils {
           CommonConstants.Groovy.isControllerIngestionGroovyDisabled(clusterConfigs));
     } else if (serviceRole == ServiceRole.SERVER || serviceRole == ServiceRole.MINION) {
       IngestionGroovyConfigListener.applyClusterConfig(clusterConfigs);
+    }
+  }
+
+  static void applyClusterConfigs(PinotConfiguration instanceConfig, Map<String, String> clusterConfigs,
+      ServiceRole serviceRole) {
+    String instanceConfigKeyPrefix =
+        String.format(PINOT_INSTANCE_CONFIG_KEY_PREFIX_TEMPLATE, serviceRole.name().toLowerCase(Locale.ROOT));
+    // Apply role-specific keys first. A shared pinot.all.* default must not win just because it appeared first in
+    // the ZK map, and the dynamic config handler uses the same role-specific precedence.
+    for (Map.Entry<String, String> entry : clusterConfigs.entrySet()) {
+      String key = entry.getKey();
+      if (!key.startsWith(PINOT_ALL_CONFIG_KEY_PREFIX)) {
+        // TODO: Currently it puts all keys to the instance config. Consider standardizing instance config keys and
+        //       only put keys with the instance config key prefix.
+        addConfigIfNotExists(instanceConfig, key, entry.getValue());
+      }
+    }
+    for (Map.Entry<String, String> entry : clusterConfigs.entrySet()) {
+      String key = entry.getKey();
+      if (key.startsWith(PINOT_ALL_CONFIG_KEY_PREFIX)) {
+        String instanceConfigKey = instanceConfigKeyPrefix + key.substring(PINOT_ALL_CONFIG_KEY_PREFIX.length());
+        addConfigIfNotExists(instanceConfig, instanceConfigKey, entry.getValue());
+      }
     }
   }
 

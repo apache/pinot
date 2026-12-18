@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.apache.pinot.spi.config.instance.InstanceType;
+import org.apache.pinot.spi.env.LocalConfigReferenceResolver;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.query.QueryThreadContext;
 import org.apache.pinot.spi.utils.CommonConstants.Accounting;
@@ -71,7 +72,8 @@ public class ThreadAccountantUtils {
 
   /// Filtered and normalized cluster config change payload used by accounting listeners. Keys are stripped to the
   /// accounting-local form (e.g. `oom.enable.killing.query`, matching [Accounting.Keys]). Values from the role-specific
-  /// prefix take precedence over values from the legacy shared prefix.
+  /// prefix take precedence over values from the legacy shared prefix and are resolved in the accounting-local
+  /// interpolation context.
   public static class AccountingConfigChange {
     private final Set<String> _changedConfigs;
     private final Map<String, String> _clusterConfigs;
@@ -111,21 +113,67 @@ public class ThreadAccountantUtils {
       }
     }
 
-    Map<String, String> filteredClusterConfigs = new HashMap<>();
-    // Legacy values first, then role-specific values overwrite on conflict.
+    Map<String, String> legacyConfigs = new HashMap<>();
+    Map<String, String> roleConfigs = new HashMap<>();
     for (Map.Entry<String, String> entry : clusterConfigs.entrySet()) {
       String key = entry.getKey();
       if (key.startsWith(legacyPrefixDot)) {
-        filteredClusterConfigs.put(key.substring(legacyPrefixDot.length()), entry.getValue());
+        legacyConfigs.put(key.substring(legacyPrefixDot.length()), entry.getValue());
       }
     }
     for (Map.Entry<String, String> entry : clusterConfigs.entrySet()) {
       String key = entry.getKey();
       if (key.startsWith(rolePrefixDot)) {
-        filteredClusterConfigs.put(key.substring(rolePrefixDot.length()), entry.getValue());
+        roleConfigs.put(key.substring(rolePrefixDot.length()), entry.getValue());
       }
     }
-    return new AccountingConfigChange(filteredChanged, filteredClusterConfigs);
+    if (filteredChanged.isEmpty()) {
+      return new AccountingConfigChange(filteredChanged, Map.of());
+    }
+
+    // extractAccountingConfig() first materializes each subset, then overlays the role-specific subset and resolves
+    // the merged result. Preserve that order: a reference in the legacy subset can refer to a legacy value even when
+    // the same key is overridden by the role-specific subset.
+    Map<String, String> mergedConfigs = resolveAccountingValues(legacyConfigs, false);
+    mergedConfigs.putAll(resolveAccountingValues(roleConfigs, false));
+    Map<String, String> resolvedConfigs = resolveAccountingValues(mergedConfigs, true);
+    // A source key change can alter another setting that references it without changing that setting's raw value.
+    Map<String, String> rawConfigs = new HashMap<>(legacyConfigs);
+    rawConfigs.putAll(roleConfigs);
+    int previousSize;
+    do {
+      previousSize = filteredChanged.size();
+      for (Map.Entry<String, String> entry : rawConfigs.entrySet()) {
+        String sourceKey = LocalConfigReferenceResolver.getLocalReferenceKey(entry.getValue());
+        if (sourceKey != null && filteredChanged.contains(sourceKey)) {
+          filteredChanged.add(entry.getKey());
+        }
+      }
+    } while (filteredChanged.size() != previousSize);
+    // Startup may have resolved an external expression within a typed accounting subset. Callback payloads keep
+    // those expressions opaque; leaving them marked changed would incorrectly reset the typed value to its default.
+    // Missing local references still stay changed so they restore the default when their source is removed.
+    filteredChanged.removeIf(key -> {
+      String value = mergedConfigs.get(key);
+      if (value == null || resolvedConfigs.containsKey(key)) {
+        return false;
+      }
+      String unresolved = LocalConfigReferenceResolver.resolve(value, mergedConfigs);
+      return LocalConfigReferenceResolver.getLocalReferenceKey(unresolved) == null;
+    });
+    return new AccountingConfigChange(filteredChanged, resolvedConfigs);
+  }
+
+  private static Map<String, String> resolveAccountingValues(Map<String, String> configs, boolean omitUnresolved) {
+    Map<String, String> resolved = new HashMap<>();
+    for (Map.Entry<String, String> entry : configs.entrySet()) {
+      String value = LocalConfigReferenceResolver.resolve(entry.getValue(), configs);
+      // On deletion, unresolved typed values must restore their defaults instead of breaking a Helix callback.
+      if (value != null && (!omitUnresolved || !value.contains("${"))) {
+        resolved.put(entry.getKey(), value);
+      }
+    }
+    return resolved;
   }
 
   /// Creates a thread accountant based on the factory class name in the config. If no factory class name is specified,
