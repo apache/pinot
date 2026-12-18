@@ -42,6 +42,7 @@ import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexUnknownAs;
+import org.apache.calcite.rex.RexWindowBound;
 import org.apache.calcite.sql.SqlAggFunction;
 import org.apache.calcite.sql.SqlIdentifier;
 import org.apache.calcite.sql.SqlKind;
@@ -73,6 +74,8 @@ import org.slf4j.LoggerFactory;
 @SuppressWarnings({"rawtypes", "unchecked"})
 public class RexExpressionUtils {
   public static final Logger LOGGER = LoggerFactory.getLogger(RexExpressionUtils.class);
+  private static final BigDecimal MIN_LONG = BigDecimal.valueOf(Long.MIN_VALUE);
+  private static final BigDecimal MAX_LONG = BigDecimal.valueOf(Long.MAX_VALUE);
 
   private RexExpressionUtils() {
   }
@@ -719,5 +722,81 @@ public class RexExpressionUtils {
     Preconditions.checkArgument(in instanceof RexLiteral, "expected literal, got " + in);
     RexLiteral literal = (RexLiteral) in;
     return literal.getValueAs(Integer.class);
+  }
+
+  /// Converts a Calcite window frame [RexWindowBound] into Pinot's [WindowFrameBound] representation.
+  ///
+  /// The offset of a ROWS bound is a row count, and it goes in the int bound. The offset of a RANGE bound is a distance
+  /// on the value of the single ORDER BY key, not a row count. It is returned as a [RexExpression.Literal], and the int
+  /// bound only gives the direction: `-1` for PRECEDING and `+1` for FOLLOWING. A bound that is UNBOUNDED or CURRENT
+  /// ROW has no offset for both frame types.
+  ///
+  /// The offset [RexLiteral] is expected to already be inlined by
+  /// `PinotRuleUtils.WindowUtils.updateLiteralArgumentsInWindowGroup` (it is originally a reference into the
+  /// window's constants pool).
+  ///
+  /// @param bound the Calcite window frame bound
+  /// @param isRows whether the frame is a ROWS frame (vs a RANGE frame)
+  /// @param isLowerBound whether this is the lower (start) bound; controls the UNBOUNDED sentinel
+  public static WindowFrameBound convertWindowFrameBound(RexWindowBound bound, boolean isRows, boolean isLowerBound) {
+    if (bound.isUnbounded()) {
+      // Lower bound can only be UNBOUNDED PRECEDING and upper bound only UNBOUNDED FOLLOWING (ensured by Calcite)
+      return new WindowFrameBound(isLowerBound ? Integer.MIN_VALUE : Integer.MAX_VALUE, null);
+    }
+    if (bound.isCurrentRow()) {
+      return new WindowFrameBound(0, null);
+    }
+    RexLiteral offset = (RexLiteral) bound.getOffset();
+    boolean preceding = bound.isPreceding();
+    if (isRows) {
+      // ROWS offset: the value is a physical row count. Preserve the historical signed-int representation.
+      int rowOffset = offset == null ? (isLowerBound ? Integer.MIN_VALUE : Integer.MAX_VALUE)
+          : (preceding ? -1 * getValueAsInt(offset) : getValueAsInt(offset));
+      return new WindowFrameBound(rowOffset, null);
+    }
+    Preconditions.checkState(offset != null, "RANGE window frame offset bound must have a literal offset value");
+    return new WindowFrameBound(preceding ? -1 : 1, fromRangeOffsetLiteral(offset));
+  }
+
+  /// Converts the offset literal of a RANGE frame bound, keeping its exact value: an integer in the long range becomes
+  /// a LONG, any other exact number becomes a BIG_DECIMAL, and an approximate number becomes a DOUBLE.
+  ///
+  /// [#fromRexLiteral] cannot be used here. It narrows a DECIMAL literal to the column type that Pinot uses for its
+  /// SQL type, which changes the value: `100000000000000000000` is a DECIMAL(21, 0) that wraps around as a LONG, and a
+  /// decimal with a fraction is rounded to a DOUBLE.
+  private static RexExpression.Literal fromRangeOffsetLiteral(RexLiteral offset) {
+    Comparable<?> value = offset.getValue();
+    Preconditions.checkState(value instanceof Number, "RANGE window frame offset must be a number, got: %s", offset);
+    if (value instanceof BigDecimal) {
+      BigDecimal decimal = (BigDecimal) value;
+      if (decimal.stripTrailingZeros().scale() <= 0 && decimal.compareTo(MIN_LONG) >= 0
+          && decimal.compareTo(MAX_LONG) <= 0) {
+        return new RexExpression.Literal(ColumnDataType.LONG, decimal.longValueExact());
+      }
+      return new RexExpression.Literal(ColumnDataType.BIG_DECIMAL, decimal);
+    }
+    return new RexExpression.Literal(ColumnDataType.DOUBLE, ((Number) value).doubleValue());
+  }
+
+  /// Pinot representation of a single window frame bound: the int bound (see [#convertWindowFrameBound]) and, for an
+  /// offset bound of a RANGE frame, the distance on the value of the ORDER BY key.
+  public static class WindowFrameBound {
+    private final int _bound;
+    @Nullable
+    private final RexExpression.Literal _rangeOffset;
+
+    public WindowFrameBound(int bound, @Nullable RexExpression.Literal rangeOffset) {
+      _bound = bound;
+      _rangeOffset = rangeOffset;
+    }
+
+    public int getBound() {
+      return _bound;
+    }
+
+    @Nullable
+    public RexExpression.Literal getRangeOffset() {
+      return _rangeOffset;
+    }
   }
 }

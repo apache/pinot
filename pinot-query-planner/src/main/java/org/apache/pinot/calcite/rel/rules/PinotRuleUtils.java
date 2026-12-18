@@ -20,6 +20,7 @@ package org.apache.pinot.calcite.rel.rules;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
@@ -28,6 +29,7 @@ import javax.annotation.Nullable;
 import org.apache.calcite.plan.Contexts;
 import org.apache.calcite.plan.RelTraitSet;
 import org.apache.calcite.plan.hep.HepRelVertex;
+import org.apache.calcite.rel.RelFieldCollation;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.Aggregate;
 import org.apache.calcite.rel.core.Exchange;
@@ -40,6 +42,7 @@ import org.apache.calcite.rel.core.Window;
 import org.apache.calcite.rel.logical.LogicalAsofJoin;
 import org.apache.calcite.rel.logical.LogicalJoin;
 import org.apache.calcite.rel.logical.LogicalProject;
+import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexInputRef;
@@ -51,6 +54,7 @@ import org.apache.calcite.rex.RexWindowBounds;
 import org.apache.calcite.sql.SqlAggFunction;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlOperator;
+import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.sql2rel.SqlToRelConverter;
 import org.apache.calcite.tools.RelBuilder;
 import org.apache.calcite.tools.RelBuilderFactory;
@@ -226,7 +230,7 @@ public class PinotRuleUtils {
       validateWindowAggCallsSupported(windowGroup);
 
       // Validate the frame
-      validateWindowFrames(windowGroup);
+      validateWindowFrames(window, windowGroup);
     }
 
     /// Replaces the reference to literal arguments in the window group with the actual literal values.
@@ -298,16 +302,69 @@ public class PinotRuleUtils {
       }
     }
 
-    private static void validateWindowFrames(Window.Group windowGroup) {
+    private static void validateWindowFrames(Window window, Window.Group windowGroup) {
+      if (windowGroup.isRows) {
+        // ROWS frames support any (physical row count) offset bounds.
+        return;
+      }
+
       RexWindowBound lowerBound = windowGroup.lowerBound;
       RexWindowBound upperBound = windowGroup.upperBound;
-
-      boolean hasOffset = (lowerBound.isPreceding() && !lowerBound.isUnbounded()) || (upperBound.isFollowing()
-          && !upperBound.isUnbounded());
-
-      if (!windowGroup.isRows) {
-        Preconditions.checkState(!hasOffset, "RANGE window frame with offset PRECEDING / FOLLOWING is not supported");
+      boolean lowerIsOffset = !lowerBound.isUnbounded() && !lowerBound.isCurrentRow();
+      boolean upperIsOffset = !upperBound.isUnbounded() && !upperBound.isCurrentRow();
+      if (!lowerIsOffset && !upperIsOffset) {
+        // RANGE frame with only UNBOUNDED / CURRENT ROW bounds is always supported.
+        return;
       }
+
+      // Value-based RANGE offset frame (e.g. RANGE BETWEEN 5 PRECEDING AND 5 FOLLOWING). Calcite already guarantees a
+      // single ORDER BY key and an offset type compatible with the key's type family for RANGE offset frames, but we
+      // re-assert the single-key requirement and additionally restrict support to numeric ORDER BY keys (temporal /
+      // INTERVAL offsets are not yet supported by the runtime).
+      List<RelFieldCollation> orderKeys = windowGroup.orderKeys.getFieldCollations();
+      Preconditions.checkState(orderKeys.size() == 1,
+          "RANGE window frame with offset PRECEDING / FOLLOWING requires exactly one ORDER BY key, got %s order keys",
+          orderKeys.size());
+      int orderKeyIndex = orderKeys.get(0).getFieldIndex();
+      RelDataType orderKeyType = window.getInput().getRowType().getFieldList().get(orderKeyIndex).getType();
+      SqlTypeName orderKeyTypeName = orderKeyType.getSqlTypeName();
+      Preconditions.checkState(SqlTypeName.NUMERIC_TYPES.contains(orderKeyTypeName),
+          "RANGE window frame with offset PRECEDING / FOLLOWING is only supported for numeric ORDER BY keys, got: %s",
+          orderKeyTypeName);
+
+      // The offsets are still references to the constants of the window here (see updateLiteralArgumentsInWindowGroup)
+      RelNode input = unboxRel(window.getInput());
+      int numInputFields = input.getRowType().getFieldCount();
+      List<RexNode> projects = input instanceof Project ? ((Project) input).getProjects() : null;
+      if (lowerIsOffset) {
+        validateRangeOffset(getLiteral(lowerBound.getOffset(), numInputFields, window.constants, projects));
+      }
+      if (upperIsOffset) {
+        validateRangeOffset(getLiteral(upperBound.getOffset(), numInputFields, window.constants, projects));
+      }
+    }
+
+    /// Rejects an offset of a RANGE frame bound that is negative or not finite. The offset is a distance in the
+    /// PRECEDING / FOLLOWING direction, so a negative one is an error in standard SQL, but Calcite accepts it (e.g.
+    /// `RANGE BETWEEN -5 PRECEDING AND CURRENT ROW`).
+    private static void validateRangeOffset(@Nullable RexLiteral offset) {
+      if (offset == null) {
+        // The offset is not a literal, which updateLiteralArgumentsInWindowGroup rejects
+        return;
+      }
+      Comparable<?> value = offset.getValue();
+      boolean valid;
+      if (value instanceof BigDecimal) {
+        valid = ((BigDecimal) value).signum() >= 0;
+      } else if (value instanceof Number) {
+        double doubleValue = ((Number) value).doubleValue();
+        // NaN fails both comparisons
+        valid = doubleValue >= 0 && doubleValue < Double.POSITIVE_INFINITY;
+      } else {
+        valid = false;
+      }
+      Preconditions.checkState(valid,
+          "RANGE window frame offset must be a finite number that is not negative, got: %s", offset);
     }
 
     @Nullable

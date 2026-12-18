@@ -243,6 +243,23 @@ public class StagesTestBase {
     };
   }
 
+  /// Creates a window node over the given child with a single aggregate call and the frame
+  /// `RANGE BETWEEN <lowerOffset> PRECEDING AND <upperOffset> FOLLOWING`, ordered on the first column.
+  ///
+  /// The int bounds of such a frame only give the direction of the offsets, so two of these nodes only differ on the
+  /// offsets.
+  public SimpleChildBuilder<WindowNode> rangeOffsetWindow(SimpleChildBuilder<? extends PlanNode> childBuilder,
+      RexExpression.FunctionCall aggCall, long lowerOffset, long upperOffset) {
+    return (stageId, mySchema, myHints) -> {
+      PlanNode input = childBuilder.build(stageId);
+      DataSchema schema = mySchema != null ? mySchema : input.getDataSchema();
+      return new WindowNode(stageId, schema, myHints, List.of(input), List.of(), List.of(new RelFieldCollation(0)),
+          List.of(aggCall), WindowNode.WindowFrameType.RANGE, -1, 1, WindowNode.WindowExclusion.NO_OTHERS,
+          new RexExpression.Literal(DataSchema.ColumnDataType.LONG, lowerOffset),
+          new RexExpression.Literal(DataSchema.ColumnDataType.LONG, upperOffset), List.of());
+    };
+  }
+
   /// Creates an unnest node over the given child with the given table function context.
   ///
   /// The unnested expression is always the first input column. Tests vary the context, because that is what the
