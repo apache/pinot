@@ -153,6 +153,11 @@ public class ServerPlanRequestUtils {
   }
 
   /// Entry point to construct a list of [InstanceRequest]s for executing leaf-stage v1 runner.
+  ///
+  /// Each request is compiled on its own deep copy of the given [PinotQuery], so the given query does not change. The
+  /// compilation adds the table type and the request's side of the time boundary to the query. A caller can build the
+  /// requests from the same query again, and a query that kept them would get the boundary twice: the OFFLINE request
+  /// of a hybrid table would then hold both sides of it and match no row.
   public static List<InstanceRequest> constructServerQueryRequests(OpChainExecutionContext executionContext,
       PinotQuery pinotQuery, InstanceDataManager instanceDataManager) {
     StageMetadata stageMetadata = executionContext.getStageMetadata();
@@ -163,16 +168,13 @@ public class ServerPlanRequestUtils {
     int numRequests = tableSegmentsMap.size();
     if (numRequests == 1) {
       Map.Entry<String, SegmentsToQuery> entry = tableSegmentsMap.entrySet().iterator().next();
-      return List.of(compileInstanceRequest(executionContext, pinotQuery, timeBoundary,
+      return List.of(compileInstanceRequest(executionContext, new PinotQuery(pinotQuery), timeBoundary,
           TableType.valueOf(entry.getKey()), rawTableName, entry.getValue(), instanceDataManager));
     } else {
       assert numRequests == 2;
       SegmentsToQuery offlineSegments = tableSegmentsMap.get(TableType.OFFLINE.name());
       SegmentsToQuery realtimeSegments = tableSegmentsMap.get(TableType.REALTIME.name());
       assert offlineSegments != null && realtimeSegments != null;
-      // NOTE: Compile each request on its own deep copy of PinotQuery. The compilation adds the table type and the
-      //       request's side of the time boundary to the query, and the given query must not keep them: a caller can
-      //       build the requests from it again, and the OFFLINE request would then get both sides of the boundary.
       return List.of(
           compileInstanceRequest(executionContext, new PinotQuery(pinotQuery), timeBoundary, TableType.OFFLINE,
               rawTableName, offlineSegments, instanceDataManager),
