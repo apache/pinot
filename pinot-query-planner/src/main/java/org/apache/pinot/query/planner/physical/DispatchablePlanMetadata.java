@@ -82,6 +82,8 @@ public class DispatchablePlanMetadata implements Serializable {
   private transient Map<Integer, Set<String>> _paddedClassCandidates;
   // Broker-local, never serialized: see isPairedWithLocalExchangeInputs()
   private transient boolean _pairedWithLocalExchangeInputs;
+  // Broker-local, never serialized: see getWorkerIdToPairedServerInstanceMap()
+  private transient Map<Integer, QueryServerInstance> _workerIdToPairedServerInstanceMap;
   // Broker-local, never serialized: see isReplicaSplitAcrossWorkers()
   private transient boolean _replicaSplitAcrossWorkers;
 
@@ -120,6 +122,20 @@ public class DispatchablePlanMetadata implements Serializable {
 
   public void setWorkerIdToServerInstanceMap(Map<Integer, QueryServerInstance> workerIdToServerInstanceMap) {
     _workerIdToServerInstanceMap = workerIdToServerInstanceMap;
+  }
+
+  /// Returns the servers that the worker ids of this stage stand for: those of its own workers, unless the stage scans
+  /// a replicated table. Such a stage takes its worker ids from another stage and may run them on other instances (see
+  /// `WorkerManager#getCandidateServersForReplicatedLeaf`), so they stand for the servers of that stage.
+  public Map<Integer, QueryServerInstance> getWorkerIdToPairedServerInstanceMap() {
+    return _workerIdToPairedServerInstanceMap != null
+        ? _workerIdToPairedServerInstanceMap
+        : _workerIdToServerInstanceMap;
+  }
+
+  public void setWorkerIdToPairedServerInstanceMap(
+      Map<Integer, QueryServerInstance> workerIdToPairedServerInstanceMap) {
+    _workerIdToPairedServerInstanceMap = workerIdToPairedServerInstanceMap;
   }
 
   /// Returns the segments each worker of a leaf stage scans, keyed by table type. A [SegmentsToQuery] holds the

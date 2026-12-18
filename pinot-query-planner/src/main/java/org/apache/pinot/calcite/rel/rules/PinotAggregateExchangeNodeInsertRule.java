@@ -40,6 +40,7 @@ import org.apache.calcite.rel.logical.LogicalAggregate;
 import org.apache.calcite.rel.logical.LogicalProject;
 import org.apache.calcite.rel.logical.LogicalSort;
 import org.apache.calcite.rel.type.RelDataType;
+import org.apache.calcite.rel.type.RelDataTypeField;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexLiteral;
@@ -64,11 +65,14 @@ import org.apache.pinot.calcite.rel.logical.PinotLogicalAggregate;
 import org.apache.pinot.calcite.rel.logical.PinotLogicalExchange;
 import org.apache.pinot.calcite.rel.logical.PinotLogicalMvAggregate;
 import org.apache.pinot.calcite.rel.logical.PinotLogicalSortExchange;
+import org.apache.pinot.common.config.provider.TableCache;
 import org.apache.pinot.common.function.sql.PinotSqlAggFunction;
 import org.apache.pinot.query.QueryEnvironment;
+import org.apache.pinot.query.planner.logical.RelToPlanNodeConverter;
 import org.apache.pinot.query.planner.plannode.AggregateNode.AggType;
 import org.apache.pinot.segment.spi.AggregationFunctionType;
 import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -292,8 +296,9 @@ public class PinotAggregateExchangeNodeInsertRule {
     if (withinGroupCollation != null || (hasGroupBy && Boolean.parseBoolean(
         hintOptions.get(PinotHintOptions.AggregateOptions.IS_SKIP_LEAF_STAGE_GROUP_BY)))) {
       return createPlanWithExchangeDirectAggregation(call, aggRel, withinGroupCollation, collations, limit);
-    } else if (hasGroupBy && Boolean.parseBoolean(
-        hintOptions.get(PinotHintOptions.AggregateOptions.IS_PARTITIONED_BY_GROUP_BY_KEYS))) {
+    } else if (hasGroupBy
+        && (Boolean.parseBoolean(hintOptions.get(PinotHintOptions.AggregateOptions.IS_PARTITIONED_BY_GROUP_BY_KEYS))
+        || computesAllGroupsOnEachWorker(call, aggRel))) {
       return new PinotLogicalAggregate(aggRel, aggRel.getInput(), buildAggCalls(aggRel, AggType.DIRECT, false),
           AggType.DIRECT, false, collations, limit);
     } else {
@@ -301,6 +306,43 @@ public class PinotAggregateExchangeNodeInsertRule {
           Boolean.parseBoolean(hintOptions.get(PinotHintOptions.AggregateOptions.IS_LEAF_RETURN_FINAL_RESULT));
       return createPlanWithLeafExchangeFinalAggregate(aggRel, leafReturnFinalResult, collations, limit);
     }
+  }
+
+  /// Returns whether each worker that scans the table under `aggRel` can compute all the groups alone, because it reads
+  /// the whole of a replicated table. A hybrid table does not qualify: a worker queries its OFFLINE and REALTIME parts
+  /// separately, so it would return a group once for each part.
+  ///
+  /// @throws UnsupportedOperationException if the workers can, and a group key is an array: the leaf stage would group
+  ///         by each value of a multi-value column, while the type of the key stays an array
+  private static boolean computesAllGroupsOnEachWorker(RelOptRuleCall call, Aggregate aggRel) {
+    Context context = call.getPlanner().getContext();
+    QueryEnvironment.Config config = context != null ? context.unwrap(QueryEnvironment.Config.class) : null;
+    ReplicatedScan replicatedScan = ReplicatedScan.find(aggRel.getInput());
+    if (config == null || replicatedScan == null || replicatedScan.rows() != ReplicatedScan.Rows.SAME) {
+      return false;
+    }
+    TableCache tableCache = config.getTableCache();
+    // The case of the name in the scan can differ from the actual table name. A logical table has no actual table name.
+    String tableName =
+        tableCache.getActualTableName(RelToPlanNodeConverter.getTableNameFromTableScan(replicatedScan.scan()));
+    if (tableName == null) {
+      return false;
+    }
+    boolean hasOfflineTable = tableCache.getTableConfig(TableNameBuilder.OFFLINE.tableNameWithType(tableName)) != null;
+    boolean hasRealtimeTable =
+        tableCache.getTableConfig(TableNameBuilder.REALTIME.tableNameWithType(tableName)) != null;
+    if (hasOfflineTable == hasRealtimeTable) {
+      return false;
+    }
+    List<RelDataTypeField> inputFields = aggRel.getInput().getRowType().getFieldList();
+    for (int groupKey : aggRel.getGroupSet()) {
+      if (inputFields.get(groupKey).getType().getComponentType() != null) {
+        throw new UnsupportedOperationException(
+            "Multi-valued column found as a grouping key in AGGREGATE over a table hinted is_replicated='true'. Use "
+                + "ARRAY_TO_MV() to group by multi-value column");
+      }
+    }
+    return true;
   }
 
   /// Splits a `GROUP BY ARRAY_TO_MV(expr)` aggregate into LEAF [PinotLogicalMvAggregate] + EXCHANGE + FINAL:
