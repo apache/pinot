@@ -142,6 +142,10 @@ public class HelixInstanceDataManagerConfig implements InstanceDataManagerConfig
   private static final boolean DEFAULT_CHECK_CRC_ON_SEGMENT_LOAD = true;
   private static final String CHECK_CRC_ON_SEGMENT_LOAD = "check.crc.on.segment.load";
 
+  // Whether to sync segments written on the load path (download, reload, reprocess, tier move, predownload) to disk
+  private static final String SYNC_SEGMENT_ON_LOAD = "sync.segment.on.load";
+  private static final boolean DEFAULT_SYNC_SEGMENT_ON_LOAD = true;
+
   private final PinotConfiguration _serverConfig;
   private final PinotConfiguration _upsertConfig;
   private final PinotConfiguration _dedupConfig;
@@ -366,6 +370,11 @@ public class HelixInstanceDataManagerConfig implements InstanceDataManagerConfig
   @Override
   public boolean shouldCheckCRCOnSegmentLoad() {
     return _serverConfig.getProperty(CHECK_CRC_ON_SEGMENT_LOAD, DEFAULT_CHECK_CRC_ON_SEGMENT_LOAD);
+  }
+
+  @Override
+  public boolean shouldSyncSegmentOnLoad() {
+    return _serverConfig.getProperty(SYNC_SEGMENT_ON_LOAD, DEFAULT_SYNC_SEGMENT_ON_LOAD);
   }
 
   @Override
