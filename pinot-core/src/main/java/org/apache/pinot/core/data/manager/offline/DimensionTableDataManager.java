@@ -138,8 +138,9 @@ public class DimensionTableDataManager extends OfflineTableDataManager {
   }
 
   @Override
-  protected void doAddSegment(ImmutableSegment immutableSegment, @Nullable SegmentZKMetadata zkMetadata) {
-    super.doAddSegment(immutableSegment, zkMetadata);
+  protected void doAddSegment(ImmutableSegment immutableSegment, @Nullable SegmentZKMetadata zkMetadata,
+      boolean forceDownload) {
+    super.doAddSegment(immutableSegment, zkMetadata, forceDownload);
     String segmentName = immutableSegment.getSegmentName();
     if (loadLookupTable()) {
       _logger.info("Successfully loaded lookup table after adding segment: {}", segmentName);

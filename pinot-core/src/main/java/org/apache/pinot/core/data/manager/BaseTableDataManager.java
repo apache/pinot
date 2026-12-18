@@ -393,6 +393,13 @@ public abstract class BaseTableDataManager implements TableDataManager {
   /// @param immutableSegment Immutable segment to add
   @Override
   public void addSegment(ImmutableSegment immutableSegment, @Nullable SegmentZKMetadata zkMetadata) {
+    addSegment(immutableSegment, zkMetadata, false);
+  }
+
+  /// Adds or replaces an immutable segment. `forceDownload` is true when the segment comes from a reload that forced a
+  /// download, so an upsert table rebuilds its metadata from the rows instead of keeping the old copy's state.
+  protected void addSegment(ImmutableSegment immutableSegment, @Nullable SegmentZKMetadata zkMetadata,
+      boolean forceDownload) {
     boolean admitted;
     synchronized (_segmentDataManagerMap) {
       admitted = !_shutDown;
@@ -407,7 +414,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
           + immutableSegment.getSegmentName() + " to table: " + _tableNameWithType);
     }
     try {
-      doAddSegment(immutableSegment, zkMetadata);
+      doAddSegment(immutableSegment, zkMetadata, forceDownload);
     } finally {
       _immutableSegmentAdds.arriveAndDeregister();
     }
@@ -415,7 +422,8 @@ public abstract class BaseTableDataManager implements TableDataManager {
 
   /// Adds an admitted immutable segment, including its metadata and replacement cleanup. Shutdown waits for this
   /// operation to finish before stopping partition managers and draining registered segments.
-  protected void doAddSegment(ImmutableSegment immutableSegment, @Nullable SegmentZKMetadata zkMetadata) {
+  protected void doAddSegment(ImmutableSegment immutableSegment, @Nullable SegmentZKMetadata zkMetadata,
+      boolean forceDownload) {
     String segmentName = immutableSegment.getSegmentName();
     _logger.info("Adding immutable segment: {}", segmentName);
     _serverMetrics.addValueToTableGauge(_tableNameWithType, ServerGauge.DOCUMENT_COUNT,
@@ -1039,7 +1047,8 @@ public abstract class BaseTableDataManager implements TableDataManager {
     partitionManager.preloadSegments(indexLoadingConfig);
   }
 
-  protected void handleUpsert(ImmutableSegment immutableSegment, @Nullable SegmentZKMetadata zkMetadata) {
+  protected void handleUpsert(ImmutableSegment immutableSegment, @Nullable SegmentZKMetadata zkMetadata,
+      boolean forceDownload) {
     String segmentName = immutableSegment.getSegmentName();
     _logger.info("Adding immutable segment: {} with upsert enabled", segmentName);
     Integer partitionId;
@@ -1095,7 +1104,8 @@ public abstract class BaseTableDataManager implements TableDataManager {
         // while the replacement moves keys from other segments to it.
         partitionUpsertMetadataManager.trackNewlyAddedSegment(segmentName);
       }
-      replaceUpsertSegment(segmentName, oldSegmentManager, newSegmentManager, partitionUpsertMetadataManager);
+      replaceUpsertSegment(segmentName, oldSegmentManager, newSegmentManager, partitionUpsertMetadataManager,
+          forceDownload);
     }
   }
 
@@ -1109,10 +1119,26 @@ public abstract class BaseTableDataManager implements TableDataManager {
   /// moved to the new segment are then not served until the transition replaces the old segment. Otherwise, under SYNC
   /// and SNAPSHOT, the `DuoSegmentDataManager` stays registered and keeps serving both segments.
   protected void replaceUpsertSegment(String segmentName, SegmentDataManager oldSegmentManager,
-      ImmutableSegmentDataManager newSegmentManager, PartitionUpsertMetadataManager partitionUpsertMetadataManager) {
+      ImmutableSegmentDataManager newSegmentManager, PartitionUpsertMetadataManager partitionUpsertMetadataManager,
+      boolean forceDownload) {
     IndexSegment oldSegment = oldSegmentManager.getSegment();
     ImmutableSegment immutableSegment = newSegmentManager.getSegment();
     UpsertConfig.ConsistencyMode consistencyMode = _tableUpsertMetadataManager.getContext().getConsistencyMode();
+    // A new copy of the same data, such as a reload that kept the local files, can take over the old copy's upsert
+    // state without a replay. The two copies then share their valid docs, so the new copy replaces the old one in a
+    // single registration, without the window below where queries can see both. A forced download always replays,
+    // because it is how an operator repairs the upsert state that the in place path would keep. A segment whose add
+    // failed always replays too, because its old copy holds partial valid docs that the replay must rebuild.
+    if (!forceDownload && !hasUninitializedUpsertMetadata(oldSegmentManager)
+        && partitionUpsertMetadataManager.tryReplaceSegmentInPlace(immutableSegment, oldSegment)) {
+      newSegmentManager.markPartitionMetadataInitialized();
+      registerSegment(segmentName, newSegmentManager, partitionUpsertMetadataManager);
+      _logger.info("Replaced immutable segment: {} in place with upsert enabled and consistency mode: {}", segmentName,
+          consistencyMode);
+      oldSegmentManager.offload();
+      releaseSegment(oldSegmentManager);
+      return;
+    }
     SegmentDataManager duoSegmentDataManager = null;
     if (consistencyMode != UpsertConfig.ConsistencyMode.NONE) {
       // For consistency modes, keep both old and new segments visible to queries during replacement so that queries
@@ -1496,7 +1522,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
             TierConfigUtils.normalizeTierName(zkMetadata.getTier()));
         ImmutableSegment segment = ImmutableSegmentLoader.load(indexDir, indexLoadingConfig,
             _segmentOperationsThrottlerSet, zkMetadata);
-        addSegment(segment, zkMetadata);
+        addSegment(segment, zkMetadata, forceDownload);
 
         // Remove backup directory to mark the completion of segment reloading.
         removeBackup(indexDir);

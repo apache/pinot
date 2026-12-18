@@ -844,9 +844,10 @@ public class RealtimeTableDataManager extends BaseTableDataManager {
   }
 
   @Override
-  protected void doAddSegment(ImmutableSegment immutableSegment, @Nullable SegmentZKMetadata zkMetadata) {
+  protected void doAddSegment(ImmutableSegment immutableSegment, @Nullable SegmentZKMetadata zkMetadata,
+      boolean forceDownload) {
     if (isUpsertEnabled()) {
-      handleUpsert(immutableSegment, zkMetadata);
+      handleUpsert(immutableSegment, zkMetadata, forceDownload);
       return;
     }
 
@@ -855,7 +856,7 @@ public class RealtimeTableDataManager extends BaseTableDataManager {
       handleDedup((ImmutableSegmentImpl) immutableSegment);
     }
 
-    super.doAddSegment(immutableSegment, zkMetadata);
+    super.doAddSegment(immutableSegment, zkMetadata, forceDownload);
   }
 
   private void handleDedup(ImmutableSegmentImpl immutableSegment) {

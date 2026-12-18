@@ -61,6 +61,7 @@ import org.apache.pinot.segment.local.upsert.DocIdsSnapshot.DocIdsType;
 import org.apache.pinot.segment.local.utils.HashUtils;
 import org.apache.pinot.segment.local.utils.SegmentPreloadUtils;
 import org.apache.pinot.segment.local.utils.WatermarkUtils;
+import org.apache.pinot.segment.spi.ColumnMetadata;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.MutableSegment;
@@ -106,9 +107,8 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
   protected final ServerMetrics _serverMetrics;
   protected final Logger _logger;
 
-  // Tracks all the segments managed by this manager, excluding EmptySegment and segments out of metadata TTL.
-  // Basically, it's possible that some segments in the table partition are not tracked here, as their upsert metadata
-  // is not managed by the manager currently.
+  // Tracks all the segments managed by this manager, excluding EmptySegment. A segment added or preloaded out of
+  // metadata TTL is tracked too, with the valid docs of its snapshot, or with null valid docs when it has no snapshot.
   protected final Set<IndexSegment> _trackedSegments = ConcurrentHashMap.newKeySet();
   // Track all the immutable segments where changes took place since last snapshot was taken, along with their maximum
   // comparison values. The value must remain readable if a segment is destroyed while the snapshot pass is capping
@@ -646,6 +646,113 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
       finishSegmentOperation();
       finishOperation();
     }
+  }
+
+  /// Runs the checks every manager shares, then [#doReplaceSegmentInPlace] for the manager's own state. The old copy
+  /// must be a tracked immutable segment, since a segment whose add failed partway is never tracked and must be
+  /// rebuilt by a replay. Both copies must hold the same file (same CRC and doc count), read the primary key,
+  /// comparison and delete columns from stored data rather than generated defaults, and carry the same tie time. The
+  /// old copy can still have null valid docs, as a segment added out of metadata TTL with no snapshot does.
+  @Override
+  public boolean tryReplaceSegmentInPlace(ImmutableSegment segment, IndexSegment oldSegment) {
+    if (!(segment instanceof ImmutableSegmentImpl newSegment)
+        || !(oldSegment instanceof ImmutableSegmentImpl oldImmutableSegment)) {
+      return false;
+    }
+    if (!startOperation()) {
+      return false;
+    }
+    startSegmentOperation();
+    try {
+      String segmentName = segment.getSegmentName();
+      if (!_trackedSegments.contains(oldImmutableSegment)) {
+        _logger.info("Replaying segment: {} on replace because the old copy is not tracked", segmentName);
+        return false;
+      }
+      String differingInput = getDifferingUpsertInput(newSegment, oldImmutableSegment);
+      if (differingInput != null) {
+        _logger.info("Replaying segment: {} on replace because its {}", segmentName, differingInput);
+        return false;
+      }
+      long startTimeMs = System.currentTimeMillis();
+      if (_upsertViewManager != null) {
+        _upsertViewManager.trackInPlaceReplacement(oldImmutableSegment, newSegment);
+      }
+      // A manager that throws may already have moved state that writers now resolve, so only a clean decline drops
+      // the view pairing. The pairing goes when either copy is untracked.
+      if (!doReplaceSegmentInPlace(newSegment, oldImmutableSegment)) {
+        if (_upsertViewManager != null) {
+          _upsertViewManager.untrackInPlaceReplacement(oldImmutableSegment, newSegment);
+        }
+        return false;
+      }
+      // Writers keep updating the old copy's bitmap objects through locations that still name it, so the new copy must
+      // hold the very same objects. A manager that breaks this fails the reload, and the old copy stays registered.
+      Preconditions.checkState(newSegment.getValidDocIds() == oldImmutableSegment.getValidDocIds(),
+          "Manager replaced segment: %s in place without handing over the old copy's valid docs, table: %s",
+          segmentName, _tableNameWithType);
+      _trackedSegments.add(newSegment);
+      trackSegmentForSnapshot(newSegment);
+      // Not untrackSegment(): a manager may release state there, such as a segment id, that the new copy now owns
+      removeFromTrackingSets(oldImmutableSegment);
+      _logger.info("Replaced segment: {} in place, keeping its {} valid docs, in {}ms", segmentName,
+          newSegment.getValidDocIds() != null ? newSegment.getValidDocIds().getMutableRoaringBitmap().getCardinality()
+              : 0, System.currentTimeMillis() - startTimeMs);
+      return true;
+    } finally {
+      finishSegmentOperation();
+      finishOperation();
+    }
+  }
+
+  /// Returns the first upsert input the two copies differ in, or null when they hold the same rows for every one: the
+  /// same file, upsert columns read from stored data in both, and the same tie time.
+  @Nullable
+  private String getDifferingUpsertInput(ImmutableSegmentImpl segment, ImmutableSegmentImpl oldSegment) {
+    SegmentMetadata metadata = segment.getSegmentMetadata();
+    SegmentMetadata oldMetadata = oldSegment.getSegmentMetadata();
+    // The CRC covers every data and metadata file, so a same-name upload with different rows, such as an upsert
+    // compaction or another minion rewrite, never matches. An unknown CRC proves nothing and sends the replace to the
+    // replay.
+    if (metadata.getCrc() == Long.MIN_VALUE || metadata.getCrc() != oldMetadata.getCrc()) {
+      return "CRC changed or is unknown";
+    }
+    if (metadata.getTotalDocs() != oldMetadata.getTotalDocs()) {
+      return "doc count changed";
+    }
+    if (getAuthoritativeUpdateOrCreationTime(segment) != getAuthoritativeUpdateOrCreationTime(oldSegment)) {
+      return "tie time changed";
+    }
+    List<String> upsertColumns = new ArrayList<>(_primaryKeyColumns);
+    upsertColumns.addAll(_comparisonColumns);
+    if (_deleteRecordColumn != null) {
+      upsertColumns.add(_deleteRecordColumn);
+    }
+    for (String column : upsertColumns) {
+      // A generated column takes the schema default, which a reload may change without changing the CRC
+      ColumnMetadata columnMetadata = metadata.getColumnMetadataFor(column);
+      ColumnMetadata oldColumnMetadata = oldMetadata.getColumnMetadataFor(column);
+      if (columnMetadata == null || oldColumnMetadata == null || columnMetadata.isAutoGenerated()
+          || oldColumnMetadata.isAutoGenerated()) {
+        return "upsert column: " + column + " is missing or generated";
+      }
+    }
+    return null;
+  }
+
+  /// Moves the manager's own upsert state from `oldSegment` to `segment`, such as record locations that refer to the
+  /// old copy, and enables upsert on `segment` with the old copy's bitmap objects. Returns `false`, having changed
+  /// nothing, when the state cannot be moved safely. It must not throw once it has moved any state, because the caller
+  /// can undo nothing and drops the view pairing only on a clean `false`. The default supports no in place replace.
+  ///
+  /// Before it returns `true`, every writer that resolved a record to the old copy must have finished its bitmap
+  /// update and its snapshot and view marks, because the caller then marks only the new copy for the next snapshot
+  /// and refreshes the view of the new copy once. Those writers are the consuming segment's ingestion, replays of
+  /// other segments of the partition, the metadataTTL and deletedKeysTTL sweeps that remove doc ids, partial upsert
+  /// reads of the old copy's previous row, and a consuming segment's revert and remove. The base holds nothing they
+  /// take, so the manager must wait for every holder of its per-key locks itself.
+  protected boolean doReplaceSegmentInPlace(ImmutableSegmentImpl segment, ImmutableSegmentImpl oldSegment) {
+    return false;
   }
 
   protected void doReplaceSegment(ImmutableSegment segment, IndexSegment oldSegment) {
@@ -1503,6 +1610,10 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
   /// Removes the segment from all the tracking sets. The segment is removed eagerly instead of waiting for the next
   /// snapshot round to clean it up, to not keep stale segment object references around.
   protected void untrackSegment(IndexSegment segment) {
+    removeFromTrackingSets(segment);
+  }
+
+  private void removeFromTrackingSets(IndexSegment segment) {
     _trackedSegments.remove(segment);
     _updatedSegmentsSinceLastSnapshot.remove(segment);
     _segmentsWithSnapshot.remove(segment);
