@@ -19,6 +19,7 @@
 package org.apache.pinot.segment.local.segment.store;
 
 import java.io.File;
+import java.io.IOException;
 import java.lang.reflect.Constructor;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -29,25 +30,41 @@ import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
+import org.apache.commons.configuration2.Configuration;
+import org.apache.commons.configuration2.MapConfiguration;
 import org.apache.commons.configuration2.PropertiesConfiguration;
 import org.apache.commons.configuration2.ex.ConfigurationException;
 import org.apache.commons.io.FileUtils;
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.CharArraySet;
 import org.apache.lucene.analysis.standard.StandardAnalyzer;
+import org.apache.lucene.index.FieldInfo;
+import org.apache.lucene.index.IndexReader;
+import org.apache.lucene.index.MultiDocValues;
+import org.apache.lucene.index.NumericDocValues;
+import org.apache.lucene.index.StoredFieldVisitor;
+import org.apache.lucene.index.StoredFields;
+import org.apache.lucene.queryparser.classic.QueryParser;
 import org.apache.lucene.queryparser.classic.QueryParserBase;
+import org.apache.lucene.queryparser.complexPhrase.ComplexPhraseQueryParser;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.pinot.segment.local.segment.creator.impl.text.LuceneTextIndexCreator;
+import org.apache.pinot.segment.local.segment.index.readers.text.LuceneTextIndexBufferReader;
 import org.apache.pinot.segment.local.segment.index.readers.text.MultiColumnLuceneTextIndexReader;
 import org.apache.pinot.segment.local.segment.index.text.CaseAwareStandardAnalyzer;
 import org.apache.pinot.segment.local.segment.index.text.TextIndexConfigBuilder;
+import org.apache.pinot.segment.local.segment.index.text.lucene.parsers.BoundedRegexpQueryParser;
 import org.apache.pinot.segment.spi.V1Constants;
 import org.apache.pinot.segment.spi.V1Constants.Indexes;
+import org.apache.pinot.segment.spi.index.StandardIndexes;
 import org.apache.pinot.segment.spi.index.TextIndexConfig;
+import org.apache.pinot.segment.spi.memory.PinotDataBuffer;
+import org.apache.pinot.segment.spi.store.SegmentDirectory;
 import org.apache.pinot.spi.config.provider.PinotClusterConfigChangeListener;
 import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.env.CommonsConfigurationUtils;
 import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.spi.utils.PinotReflectionUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -85,6 +102,77 @@ public class TextIndexUtils {
     }
   }
 
+  /// Reads the actual Pinot ids after Lucene merges and sorting, optionally remapping mutable ids during conversion.
+  /// Doc values avoid stored-field decompression. Mutable indexes contain only the stored field; older immutable
+  /// indexes and documents without doc values also use the per-document stored-field fallback.
+  /// Returns whether the final mapping is the identity mapping.
+  public static boolean fillDocIdMapping(IndexReader indexReader, PinotDataBuffer buffer, int numDocs,
+      @Nullable int[] mutableToImmutableDocIdMap)
+      throws IOException {
+    NumericDocValues pinotDocIdValues =
+        MultiDocValues.getNumericValues(indexReader, LuceneTextIndexCreator.PINOT_DOC_ID_DOC_VALUES_FIELD_NAME);
+    if (pinotDocIdValues == null) {
+      // A TEXT column named PinotDocID uses the alternate numeric field to avoid a field-schema collision.
+      pinotDocIdValues =
+          MultiDocValues.getNumericValues(indexReader, LuceneTextIndexCreator.PINOT_DOC_ID_STORED_FIELD_NAME);
+    }
+    StoredPinotDocIdReader storedDocIds = null;
+    boolean isIdentityMapping = true;
+    for (int luceneDocId = 0; luceneDocId < numDocs; luceneDocId++) {
+      int pinotDocId;
+      if (pinotDocIdValues != null && pinotDocIdValues.advanceExact(luceneDocId)) {
+        pinotDocId = Math.toIntExact(pinotDocIdValues.longValue());
+      } else {
+        if (storedDocIds == null) {
+          storedDocIds = new StoredPinotDocIdReader(indexReader.storedFields());
+        }
+        pinotDocId = storedDocIds.getPinotDocId(luceneDocId);
+      }
+      if (mutableToImmutableDocIdMap != null) {
+        // Conversion can reorder Pinot rows independently of Lucene's own document order.
+        pinotDocId = mutableToImmutableDocIdMap[pinotDocId];
+      }
+      isIdentityMapping &= luceneDocId == pinotDocId;
+      buffer.putInt((long) luceneDocId * Integer.BYTES, pinotDocId);
+    }
+    return isIdentityMapping;
+  }
+
+  /// Reads only the stored Pinot document id. Each search thread owns its reader and visitor state.
+  public static final class StoredPinotDocIdReader extends StoredFieldVisitor {
+    private final StoredFields _storedFields;
+    private int _pinotDocId;
+
+    public StoredPinotDocIdReader(StoredFields storedFields) {
+      _storedFields = storedFields;
+    }
+
+    public int getPinotDocId(int luceneDocId)
+        throws IOException {
+      _pinotDocId = Integer.MIN_VALUE;
+      _storedFields.document(luceneDocId, this);
+      if (_pinotDocId == Integer.MIN_VALUE) {
+        throw new IOException("Missing Pinot document id for Lucene document: " + luceneDocId);
+      }
+      return _pinotDocId;
+    }
+
+    @Override
+    public Status needsField(FieldInfo fieldInfo) {
+      return LuceneTextIndexCreator.PINOT_DOC_ID_STORED_FIELD_NAME.equals(fieldInfo.name) ? Status.YES : Status.NO;
+    }
+
+    @Override
+    public void intField(FieldInfo fieldInfo, int value) {
+      _pinotDocId = value;
+    }
+
+    @Override
+    public void stringField(FieldInfo fieldInfo, String value) {
+      _pinotDocId = Integer.parseInt(value);
+    }
+  }
+
   public static void cleanupTextIndex(File segDir, String column) {
     // Remove the lucene index file and potentially the docId mapping file.
     File luceneIndexFile = new File(segDir, column + Indexes.LUCENE_TEXT_INDEX_FILE_EXTENSION);
@@ -114,6 +202,22 @@ public class TextIndexUtils {
     //@formatter:on
   }
 
+  /// Returns a v3 packed text entry, or null only when the store reports that the entry is absent.
+  /// Other store failures propagate. The returned buffer remains owned by the segment directory.
+  @Nullable
+  public static PinotDataBuffer getConsolidatedTextEntry(SegmentDirectory.Reader reader, String column)
+      throws IOException {
+    try {
+      return reader.getIndexFor(column, StandardIndexes.text());
+    } catch (RuntimeException e) {
+      String message = e.getMessage();
+      if (message != null && message.startsWith(SingleFileIndexDirectory.INDEX_NOT_FOUND_MESSAGE_PREFIX)) {
+        return null;
+      }
+      throw e;
+    }
+  }
+
   /// Bulk form of [#hasTextIndex]: which of `columns` have a Lucene text index in `segDir`.
   ///
   /// Prefer this over calling [#hasTextIndex] in a loop over a segment's columns. It lists the
@@ -126,17 +230,9 @@ public class TextIndexUtils {
     if (segDir == null) {
       return Set.of();
     }
-    Set<String> entries = listEntryNames(segDir);
-    Set<String> columnsWithIndex = new HashSet<>();
-    for (String column : columns) {
-      if (entries.contains(column + Indexes.LUCENE_TEXT_INDEX_FILE_EXTENSION)
-          || entries.contains(column + Indexes.LUCENE_V9_TEXT_INDEX_FILE_EXTENSION)
-          || entries.contains(column + Indexes.LUCENE_V99_TEXT_INDEX_FILE_EXTENSION)
-          || entries.contains(column + Indexes.LUCENE_V912_TEXT_INDEX_FILE_EXTENSION)) {
-        columnsWithIndex.add(column);
-      }
-    }
-    return columnsWithIndex;
+    return SidecarFileUtils.getColumnsWithEntrySuffix(segDir, columns, Indexes.LUCENE_TEXT_INDEX_FILE_EXTENSION,
+        Indexes.LUCENE_V9_TEXT_INDEX_FILE_EXTENSION, Indexes.LUCENE_V99_TEXT_INDEX_FILE_EXTENSION,
+        Indexes.LUCENE_V912_TEXT_INDEX_FILE_EXTENSION);
   }
 
   /// Which of `columns` still have a deprecated native text index file in `segDir`.
@@ -150,21 +246,8 @@ public class TextIndexUtils {
     if (segDir == null) {
       return Set.of();
     }
-    Set<String> entries = listEntryNames(segDir);
-    Set<String> columnsWithIndex = new HashSet<>();
-    for (String column : columns) {
-      if (entries.contains(column + Indexes.DEPRECATED_NATIVE_TEXT_INDEX_FILE_EXTENSION)) {
-        columnsWithIndex.add(column);
-      }
-    }
-    return columnsWithIndex;
-  }
-
-  /// Names of the entries directly inside `dir`, files and directories alike (a Lucene text index is
-  /// a directory), or empty when it cannot be listed.
-  private static Set<String> listEntryNames(File dir) {
-    String[] names = dir.list();
-    return names == null ? Set.of() : new HashSet<>(Arrays.asList(names));
+    return SidecarFileUtils.getColumnsWithEntrySuffix(segDir, columns,
+        Indexes.DEPRECATED_NATIVE_TEXT_INDEX_FILE_EXTENSION);
   }
 
   public static List<String> extractStopWordsInclude(String colName,
@@ -278,16 +361,17 @@ public class TextIndexUtils {
       argValues.add(parseSupportedTypeValues(luceneAnalyzerClassArgs.get(i), argClasses.get(i)));
     }
 
-    // Initialize the custom analyzer class with custom analyzer args
-    Class<?> luceneAnalyzerClass = Class.forName(luceneAnalyzerClassName);
-    if (!Analyzer.class.isAssignableFrom(luceneAnalyzerClass)) {
+    Class<? extends Analyzer> luceneAnalyzerClass;
+    try {
+      luceneAnalyzerClass = PinotReflectionUtils.loadClassWithoutInitializing(luceneAnalyzerClassName, Analyzer.class,
+          TextIndexUtils.class.getClassLoader());
+    } catch (ClassCastException e) {
       String exceptionMessage = "Custom analyzer must be a child of " + Analyzer.class.getCanonicalName();
       LOGGER.error(exceptionMessage);
-      throw new ReflectiveOperationException(exceptionMessage);
+      throw new ReflectiveOperationException(exceptionMessage, e);
     }
 
-    // Return a new instance of custom lucene analyzer class
-    return (Analyzer) luceneAnalyzerClass.getConstructor(argClasses.toArray(new Class<?>[0]))
+    return luceneAnalyzerClass.getConstructor(argClasses.toArray(new Class<?>[0]))
         .newInstance(argValues.toArray(new Object[0]));
   }
 
@@ -299,38 +383,31 @@ public class TextIndexUtils {
     return v2;
   }
 
-  /// Parse the Java value type specified in the type string
-  /// @param valueTypeString FQCN of the value type class or the name of the primitive value type
-  /// @return Class object of the value type
+  /// Resolves the supported analyzer constructor argument type names.
+  /// @param valueTypeString Fully qualified class name for String or a boxed primitive, or a primitive's TYPE name
   /// @throws ClassNotFoundException when the value type is not supported
   public static Class<?> parseSupportedTypes(String valueTypeString)
       throws ClassNotFoundException {
-    try {
-      // Support both primitive types + class
-      switch (valueTypeString) {
-        case "java.lang.Byte.TYPE":
-          return Byte.TYPE;
-        case "java.lang.Short.TYPE":
-          return Short.TYPE;
-        case "java.lang.Integer.TYPE":
-          return Integer.TYPE;
-        case "java.lang.Long.TYPE":
-          return Long.TYPE;
-        case "java.lang.Float.TYPE":
-          return Float.TYPE;
-        case "java.lang.Double.TYPE":
-          return Double.TYPE;
-        case "java.lang.Boolean.TYPE":
-          return Boolean.TYPE;
-        case "java.lang.Character.TYPE":
-          return Character.TYPE;
-        default:
-          return Class.forName(valueTypeString);
-      }
-    } catch (ClassNotFoundException ex) {
-      LOGGER.error("Analyzer argument class type not found: " + valueTypeString);
-      throw ex;
-    }
+    return switch (valueTypeString) {
+      case "java.lang.String" -> String.class;
+      case "java.lang.Byte" -> Byte.class;
+      case "java.lang.Short" -> Short.class;
+      case "java.lang.Integer" -> Integer.class;
+      case "java.lang.Long" -> Long.class;
+      case "java.lang.Float" -> Float.class;
+      case "java.lang.Double" -> Double.class;
+      case "java.lang.Boolean" -> Boolean.class;
+      case "java.lang.Character" -> Character.class;
+      case "java.lang.Byte.TYPE" -> byte.class;
+      case "java.lang.Short.TYPE" -> short.class;
+      case "java.lang.Integer.TYPE" -> int.class;
+      case "java.lang.Long.TYPE" -> long.class;
+      case "java.lang.Float.TYPE" -> float.class;
+      case "java.lang.Double.TYPE" -> double.class;
+      case "java.lang.Boolean.TYPE" -> boolean.class;
+      case "java.lang.Character.TYPE" -> char.class;
+      default -> throw new ClassNotFoundException("Unsupported analyzer argument type: " + valueTypeString);
+    };
   }
 
   /// Attempt to coerce string into supported value type
@@ -403,7 +480,12 @@ public class TextIndexUtils {
       String queryParserClassName)
       throws ReflectiveOperationException {
     // Fail-fast if the query parser is specified class is not QueryParseBase class
-    final Class<?> queryParserClass = Class.forName(queryParserClassName);
+    Class<?> queryParserClass = Class.forName(queryParserClassName, false, TextIndexUtils.class.getClassLoader());
+    if (queryParserClass == QueryParser.class) {
+      queryParserClass = BoundedRegexpQueryParser.class;
+    } else if (queryParserClass == ComplexPhraseQueryParser.class) {
+      queryParserClass = BoundedRegexpQueryParser.ComplexPhrase.class;
+    }
     if (!QueryParserBase.class.isAssignableFrom(queryParserClass)) {
       throw new ReflectiveOperationException(
           "The specified lucene query parser class " + queryParserClassName + " is not assignable from "
@@ -442,6 +524,9 @@ public class TextIndexUtils {
     properties.setProperty(FieldConfig.TEXT_INDEX_LUCENE_ANALYZER_CLASS_ARG_TYPES, escapedLuceneAnalyzerClassArgTypes);
     properties.setProperty(FieldConfig.TEXT_INDEX_LUCENE_QUERY_PARSER_CLASS, config.getLuceneQueryParserClass());
     properties.setProperty(FieldConfig.TEXT_INDEX_LUCENE_DOC_ID_TRANSLATOR_MODE, config.getDocIdTranslatorMode());
+    // Persist the build mode so the reader self-describes (a table may hold a mix of dictionary-based and per-row
+    // text segments; reads must not depend on the live table config).
+    properties.setProperty(FieldConfig.TEXT_INDEX_BUILD_ON_DICTIONARY, config.isBuildOnDictionary());
 
     File propertiesFile = new File(indexDir, V1Constants.Indexes.LUCENE_TEXT_INDEX_PROPERTIES_FILE);
     CommonsConfigurationUtils.saveToFile(properties, propertiesFile);
@@ -456,7 +541,7 @@ public class TextIndexUtils {
   /// @return updated TextIndexConfig
   public static TextIndexConfig getUpdatedConfigFromPropertiesFile(File file, TextIndexConfig config)
       throws ConfigurationException {
-    PropertiesConfiguration properties = CommonsConfigurationUtils.fromFile(file);
+    Configuration properties = readTextIndexProperties(file);
     List<String> luceneAnalyzerClassArgs =
         properties.getList(String.class, FieldConfig.TEXT_INDEX_LUCENE_ANALYZER_CLASS_ARGS);
     List<String> luceneAnalyzerClassArgTypes =
@@ -478,6 +563,27 @@ public class TextIndexUtils {
         .withLuceneAnalyzerClassArgTypes(recoveredLuceneAnalyzerClassArgTypes)
         .withLuceneQueryParserClass(properties.getString(FieldConfig.TEXT_INDEX_LUCENE_QUERY_PARSER_CLASS))
         .withDocIdTranslatorMode(properties.getString(FieldConfig.TEXT_INDEX_LUCENE_DOC_ID_TRANSLATOR_MODE))
+        // The build mode is intrinsic to the segment: default to false when the property is absent (segments written
+        // before this feature are always per-row). Must NOT fall back to the live table config, otherwise a per-row
+        // segment could be misread as dictionary-based after the flag is flipped on.
+        .withBuildOnDictionary(isBuildOnDictionary(properties))
         .build();
+  }
+
+  /// Reads persisted properties from a directory-based text index's properties file.
+  public static Configuration readTextIndexProperties(File propertiesFile)
+      throws ConfigurationException {
+    return CommonsConfigurationUtils.fromFile(propertiesFile);
+  }
+
+  /// Reads persisted properties from a packed text index. The caller retains ownership of the buffer.
+  public static Configuration readTextIndexProperties(PinotDataBuffer buffer, String column)
+      throws IOException {
+    return new MapConfiguration(LuceneTextIndexBufferReader.extractProperties(buffer, column));
+  }
+
+  /// The persisted build mode defaults to per-row for indexes written before the property existed.
+  public static boolean isBuildOnDictionary(Configuration properties) {
+    return properties.getBoolean(FieldConfig.TEXT_INDEX_BUILD_ON_DICTIONARY, false);
   }
 }

@@ -32,6 +32,7 @@ public class MutableNullValueVectorTest {
 
   @Test
   public void testMutableNullValueVector() {
+    Assert.assertTrue(_nullValueVector.isNonNull());
     int[] docIds = new int[NUM_DOCS];
     for (int i = 0; i < NUM_DOCS; i++) {
       int docId = RANDOM.nextInt(MAX_DOC_ID);
@@ -41,5 +42,6 @@ public class MutableNullValueVectorTest {
     for (int i = 0; i < NUM_DOCS; i++) {
       Assert.assertTrue(_nullValueVector.isNull(docIds[i]));
     }
+    Assert.assertFalse(_nullValueVector.isNonNull());
   }
 }

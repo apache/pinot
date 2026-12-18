@@ -54,9 +54,11 @@ public class DistinctPlanNode implements PlanNode {
   @Override
   public Operator<DistinctResultsBlock> run() {
     List<ExpressionContext> expressions = _queryContext.getSelectExpressions();
+    FilterPlanNode filterPlanNode = new FilterPlanNode(_segmentContext, _queryContext);
+    BaseFilterOperator filterOperator = filterPlanNode.run();
 
     // Use dictionary to solve the query if possible
-    if (_queryContext.getFilter() == null && expressions.size() == 1) {
+    if (expressions.size() == 1 && filterPlanNode.canUseColumnMetadata(filterOperator)) {
       String column = expressions.get(0).getIdentifier();
       if (column != null) {
         DataSource dataSource = _indexSegment.getDataSource(column, _queryContext.getSchema());
@@ -77,13 +79,14 @@ public class DistinctPlanNode implements PlanNode {
       }
     }
 
-    // Use index-based distinct operators when opted in via query option
-    if (expressions.size() == 1 && QueryOptionsUtils.isUseIndexBasedDistinctOperator(_queryContext.getQueryOptions())) {
+    // Use index-based distinct operators when opted in via query option, or when there is no forward index to scan
+    if (expressions.size() == 1) {
       ExpressionContext expr = expressions.get(0);
+      boolean useIndexBasedDistinctOperator =
+          QueryOptionsUtils.isUseIndexBasedDistinctOperator(_queryContext.getQueryOptions());
 
       // JSON index path
-      if (JsonIndexDistinctOperator.canUseJsonIndexDistinct(expr)) {
-        BaseFilterOperator filterOperator = new FilterPlanNode(_segmentContext, _queryContext).run();
+      if (useIndexBasedDistinctOperator && JsonIndexDistinctOperator.canUseJsonIndexDistinct(expr)) {
         return new JsonIndexDistinctOperator(_indexSegment, _queryContext, filterOperator);
       }
 
@@ -93,12 +96,13 @@ public class DistinctPlanNode implements PlanNode {
       if (column != null) {
         DataSource dataSource = _indexSegment.getDataSource(column, _queryContext.getSchema());
         InvertedIndexReader<?> invertedIndexReader = dataSource.getInvertedIndex();
-        if (dataSource.getDictionary() != null && invertedIndexReader != null) {
+        if ((useIndexBasedDistinctOperator || dataSource.getForwardIndex() == null)
+            && dataSource.getDictionary() != null
+            && invertedIndexReader != null) {
           FieldConfig.IndexType indexType =
               invertedIndexReader instanceof SortedIndexReader ? FieldConfig.IndexType.SORTED
                   : FieldConfig.IndexType.INVERTED;
           if (_queryContext.isIndexUseAllowed(column, indexType)) {
-            BaseFilterOperator filterOperator = new FilterPlanNode(_segmentContext, _queryContext).run();
             return new InvertedIndexDistinctOperator(_indexSegment, _segmentContext, _queryContext, filterOperator,
                 dataSource);
           }
@@ -107,7 +111,8 @@ public class DistinctPlanNode implements PlanNode {
     }
 
     BaseProjectOperator<?> projectOperator =
-        new ProjectPlanNode(_segmentContext, _queryContext, expressions, DocIdSetPlanNode.MAX_DOC_PER_CALL).run();
+        new ProjectPlanNode(_segmentContext, _queryContext, expressions, DocIdSetPlanNode.MAX_DOC_PER_CALL,
+            filterOperator).run();
     return new DistinctOperator(_indexSegment, _queryContext, projectOperator);
   }
 }

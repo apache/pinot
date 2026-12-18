@@ -27,7 +27,7 @@ import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import org.apache.commons.lang3.RandomStringUtils;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.data.DateTimeFieldSpec;
@@ -78,8 +78,7 @@ public class PinotSegmentUtil {
     segmentGeneratorConfig.setOutDir(segmentOutputDir);
     segmentGeneratorConfig.setSegmentName(segmentName);
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(segmentGeneratorConfig, recordReader);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig, recordReader);
     driver.build();
     File segmentIndexDir = new File(segmentOutputDir, segmentName);
 
@@ -113,6 +112,10 @@ public class PinotSegmentUtil {
           return Math.abs(random.nextDouble());
         case STRING:
           return RandomStringUtils.secure().nextAlphabetic(DEFAULT_STRING_VALUE_LENGTH);
+        case BYTES:
+          byte[] randomBytes = new byte[16];
+          random.nextBytes(randomBytes);
+          return randomBytes;
         default:
           throw new IllegalStateException("Unsupported data type: " + storedType);
       }

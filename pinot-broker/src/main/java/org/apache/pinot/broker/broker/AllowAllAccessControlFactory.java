@@ -19,6 +19,8 @@
 package org.apache.pinot.broker.broker;
 
 import java.util.Set;
+import javax.annotation.Nullable;
+import javax.ws.rs.core.HttpHeaders;
 import org.apache.pinot.broker.api.AccessControl;
 import org.apache.pinot.common.request.BrokerRequest;
 import org.apache.pinot.spi.auth.AuthorizationResult;
@@ -44,6 +46,11 @@ public class AllowAllAccessControlFactory extends AccessControlFactory {
 
   private static class AllowAllAccessControl implements AccessControl {
     @Override
+    public boolean allowsUnrestrictedTableReads(Set<String> tableNames) {
+      return true;
+    }
+
+    @Override
     public AuthorizationResult authorize(RequesterIdentity requesterIdentity, BrokerRequest brokerRequest) {
       return BasicAuthorizationResultImpl.success();
     }
@@ -51,6 +58,12 @@ public class AllowAllAccessControlFactory extends AccessControlFactory {
     @Override
     public TableAuthorizationResult authorize(RequesterIdentity requesterIdentity, Set<String> tables) {
       return TableAuthorizationResult.success();
+    }
+
+    @Override
+    public AuthorizationResult authorizeDeleteRows(RequesterIdentity requesterIdentity,
+        @Nullable HttpHeaders httpHeaders, String tableName) {
+      return BasicAuthorizationResultImpl.success();
     }
   }
 }

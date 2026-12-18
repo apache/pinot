@@ -31,6 +31,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import org.apache.commons.io.FileUtils;
+import org.apache.pinot.segment.local.segment.creator.impl.vector.HnswVectorIndexCreator;
 import org.apache.pinot.segment.local.segment.creator.impl.vector.lucene99.HnswVectorIndexCombined;
 import org.apache.pinot.segment.spi.V1Constants;
 import org.apache.pinot.segment.spi.creator.SegmentVersion;
@@ -44,6 +45,7 @@ import org.apache.pinot.segment.spi.store.SegmentDirectory;
 import org.apache.pinot.segment.spi.store.SegmentDirectoryPaths;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.data.Schema;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.mockito.ArgumentMatchers.any;
@@ -96,6 +98,45 @@ public class VectorIndexHandlerTest {
     } finally {
       FileUtils.deleteQuietly(indexDir);
     }
+  }
+
+  @DataProvider(name = "storeInSegmentFile")
+  public static Object[][] storeInSegmentFile() {
+    return new Object[][]{{true}, {false}};
+  }
+
+  /// A segment served from a [SegmentDirectory] that is not backed by a local directory (e.g. one on a remote tier)
+  /// reports a null index dir, and its vector index can only be the consolidated entry in `columns.psf`. The
+  /// handler must not look for Lucene files, build markers or sidecars in that case: there are none, and resolving
+  /// them against a null dir used to throw a `NullPointerException` and fail every reload of the segment. With
+  /// `storeInSegmentFile` false the index stays consolidated too: there is nowhere to extract a sidecar to, and the
+  /// reader opens the consolidated entry when no sidecar exists.
+  @Test(dataProvider = "storeInSegmentFile")
+  public void testNeedUpdateIndicesWithoutLocalIndexDir(boolean storeInSegmentFile)
+      throws Exception {
+    SegmentDirectory segmentDirectory = mockSegmentDirectory(null, SegmentVersion.v3);
+    SegmentDirectory.Reader reader = mock(SegmentDirectory.Reader.class);
+    when(reader.toSegmentDirectory()).thenReturn(segmentDirectory);
+
+    VectorIndexHandler handler =
+        createHandler(segmentDirectory, vectorIndexConfigWithConsolidation("HNSW", storeInSegmentFile));
+
+    handler.validateRecoverySources(reader);
+    assertFalse(handler.needUpdateIndices(reader));
+  }
+
+  @Test(dataProvider = "storeInSegmentFile")
+  public void testUpdateIndicesWithoutLocalIndexDirKeepsTheIndex(boolean storeInSegmentFile)
+      throws Exception {
+    SegmentDirectory segmentDirectory = mockSegmentDirectory(null, SegmentVersion.v3);
+    SegmentDirectory.Writer writer = mock(SegmentDirectory.Writer.class);
+    when(writer.toSegmentDirectory()).thenReturn(segmentDirectory);
+
+    VectorIndexHandler handler =
+        createHandler(segmentDirectory, vectorIndexConfigWithConsolidation("HNSW", storeInSegmentFile));
+    handler.updateIndices(writer);
+
+    verify(writer, never()).removeIndex(any(), any());
   }
 
   private static VectorIndexHandler createHandler(SegmentDirectory segmentDirectory,
@@ -268,12 +309,12 @@ public class VectorIndexHandlerTest {
     File indexDir = createEmptyV3SegmentDir();
     try {
       File v3Dir = new File(indexDir, SegmentDirectoryPaths.V3_SUBDIRECTORY_NAME);
-      // Build a real combined HNSW payload from a fake source dir (the extract copies bytes; it does
-      // not need a valid Lucene index for this test). Capture the bytes, then drop the scratch files.
-      File srcDir = new File(v3Dir, "src-hnsw");
-      assertTrue(srcDir.mkdirs());
-      Files.write(new File(srcDir, "_0.cfe").toPath(), "lucene-file-one".getBytes(StandardCharsets.UTF_8));
-      Files.write(new File(srcDir, "segments_1").toPath(), "lucene-file-two".getBytes(StandardCharsets.UTF_8));
+      // Use a readable HNSW index so the format check permits extraction without a rebuild.
+      File srcDir = new File(v3Dir, COLUMN + V1Constants.Indexes.VECTOR_V912_HNSW_INDEX_FILE_EXTENSION);
+      try (HnswVectorIndexCreator creator = new HnswVectorIndexCreator(COLUMN, v3Dir, vectorIndexConfig("HNSW"))) {
+        creator.add(new float[]{1, 0, 0, 0});
+        creator.seal();
+      }
       File scratchCombined = new File(v3Dir, COLUMN + ".vector.hnsw.scratch");
       HnswVectorIndexCombined.combineHnswIndexFiles(srcDir, scratchCombined.getAbsolutePath(), null, null);
       byte[] combinedBytes = Files.readAllBytes(scratchCombined.toPath());

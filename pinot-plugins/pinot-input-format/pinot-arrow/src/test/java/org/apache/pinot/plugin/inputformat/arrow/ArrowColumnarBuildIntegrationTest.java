@@ -28,8 +28,11 @@ import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.BitVector;
@@ -41,6 +44,7 @@ import org.apache.arrow.vector.complex.ListVector;
 import org.apache.arrow.vector.complex.impl.UnionListWriter;
 import org.apache.arrow.vector.dictionary.Dictionary;
 import org.apache.arrow.vector.dictionary.DictionaryProvider;
+import org.apache.arrow.vector.ipc.ArrowFileReader;
 import org.apache.arrow.vector.ipc.ArrowFileWriter;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.apache.arrow.vector.ipc.ArrowStreamWriter;
@@ -51,19 +55,24 @@ import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
-import org.apache.pinot.segment.local.utils.CrcUtils;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
+import org.apache.pinot.segment.local.segment.readers.DefaultValueColumnReader;
 import org.apache.pinot.segment.spi.ColumnMetadata;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.SegmentMetadata;
+import org.apache.pinot.segment.spi.V1Constants;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
+import org.apache.pinot.segment.spi.datasource.DataSource;
+import org.apache.pinot.segment.spi.store.SegmentDirectoryPaths;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.DimensionFieldSpec;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
+import org.apache.pinot.spi.data.readers.ColumnReader;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.utils.ReadMode;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
+import org.roaringbitmap.buffer.MutableRoaringBitmap;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
@@ -78,10 +87,10 @@ import static org.testng.Assert.assertTrue;
 ///
 /// Paths exercised:
 ///
-/// - Row-major: [ArrowRecordReader] → `driver.init(config, recordReader)` →
+/// - Row-major: [ArrowRecordReader] → `new SegmentIndexCreationDriver(config, recordReader)` →
 ///      `driver.build()`
 /// - Column-major (file): [ArrowFileColumnReaderFactory] →
-///      `driver.init(config, columnReaderFactory)` → `driver.build()` →
+///      `new SegmentIndexCreationDriver(config, columnReaderFactory)` → `driver.build()` →
 ///      `buildColumnar()`
 /// - Column-major (in-memory, disk-free): [ArrowColumnReaderFactory] over an
 ///      [ArrowStreamReader] backed by a [ByteArrayInputStream] → same driver path.
@@ -163,8 +172,7 @@ public class ArrowColumnarBuildIntegrationTest {
       SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
       config.setOutDir(rowMajorDir.getAbsolutePath());
       config.setSegmentName("rmTyped");
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(config, reader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, reader);
       driver.build();
     }
 
@@ -173,8 +181,7 @@ public class ArrowColumnarBuildIntegrationTest {
       SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
       config.setOutDir(columnarDir.getAbsolutePath());
       config.setSegmentName("colTyped");
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(config, factory);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, factory);
       driver.build();
     }
 
@@ -293,8 +300,7 @@ public class ArrowColumnarBuildIntegrationTest {
       SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
       config.setOutDir(rowMajorDir.getAbsolutePath());
       config.setSegmentName("rmMismatch");
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(config, reader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, reader);
       driver.build();
     }
 
@@ -303,8 +309,7 @@ public class ArrowColumnarBuildIntegrationTest {
       SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
       config.setOutDir(columnarDir.getAbsolutePath());
       config.setSegmentName("colMismatch");
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(config, factory);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, factory);
       driver.build();
     }
 
@@ -358,14 +363,11 @@ public class ArrowColumnarBuildIntegrationTest {
   }
 
   /// Guardrail for any change that processes the Arrow source one record batch at a time: a segment
-  /// built from a multi-batch file must be byte-identical (same-path data CRC) and per-docId equal to
+  /// built from a multi-batch file must have byte-identical indexes and be per-docId equal to
   /// one built from a single-batch file carrying the same logical rows, and the naturally-ascending
   /// column must stay sorted across the batch boundary. A batch-boundary ordering bug would change
   /// `isSorted`, the inverted index on `category`, or the per-doc values. Also cross-checks
   /// the multi-batch columnar segment against the row-major segment from the same file.
-  ///
-  /// Passes on the current materialize-all build; its purpose is to fail loudly if a future
-  /// batch-bounded reader misorders docs across a boundary.
   @Test
   public void testMultiBatchColumnarEquivalence()
       throws Exception {
@@ -377,9 +379,8 @@ public class ArrowColumnarBuildIntegrationTest {
     File multiColSeg = buildGuardrailSegment(multiBatchFile, "guardMultiCol", true);
     File multiRowSeg = buildGuardrailSegment(multiBatchFile, "guardMultiRow", false);
 
-    // Same logical data, different batching -> byte-identical data files and per-doc values.
-    assertEquals(CrcUtils.computeDataCrc(multiColSeg), CrcUtils.computeDataCrc(singleColSeg),
-        "Multi-batch and single-batch columnar segments must have identical data CRC");
+    // Same logical data, different batching -> byte-identical indexes and per-doc values.
+    assertIndexPayloadEquivalence(singleColSeg, multiColSeg);
     assertPerDocRecordEquivalence(singleColSeg, multiColSeg, columns);
     // Cross-path: multi-batch columnar == row-major.
     assertPerDocRecordEquivalence(multiRowSeg, multiColSeg, columns);
@@ -410,16 +411,15 @@ public class ArrowColumnarBuildIntegrationTest {
     SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
     config.setOutDir(outDir.getAbsolutePath());
     config.setSegmentName(segmentName);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
     if (columnar) {
       try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(arrowFile)) {
-        driver.init(config, factory);
+        SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, factory);
         driver.build();
       }
     } else {
       try (ArrowRecordReader reader = new ArrowRecordReader()) {
         reader.init(arrowFile, null, null);
-        driver.init(config, reader);
+        SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, reader);
         driver.build();
       }
     }
@@ -476,7 +476,7 @@ public class ArrowColumnarBuildIntegrationTest {
   @Test
   public void testRichMultiBatchEquivalence()
       throws Exception {
-    File arrowFile = writeRichMultiBatchArrowFile("rich-multi.arrow", 3, 10); // 30 docs, nulls at 0,5,10,...
+    File arrowFile = writeRichMultiBatchArrowFile("rich-multi.arrow", 7, 0, 12, 11);
     String[] columns = {"id", "color", "score", "flag", "ts"};
 
     org.apache.pinot.spi.data.Schema schema = new org.apache.pinot.spi.data.Schema();
@@ -487,11 +487,32 @@ public class ArrowColumnarBuildIntegrationTest {
     schema.addField(new DimensionFieldSpec("flag", DataType.BOOLEAN, true));
     schema.addField(new DimensionFieldSpec("ts", DataType.TIMESTAMP, true));
     TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME)
-        .setNullHandlingEnabled(true).build();
+        .setNullHandlingEnabled(true).setInvertedIndexColumns(List.of("color")).build();
 
     File rowMajorSeg = buildSegment(arrowFile, "richRow", schema, tableConfig, false);
-    File columnarSeg = buildSegment(arrowFile, "richCol", schema, tableConfig, true);
+    SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
+    config.setOutDir(_tempDir.toString());
+    config.setSegmentName("richCol");
+    SegmentIndexCreationDriver driver;
+    long initBytes;
+    long bytesPerPass;
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+        FileChannel channel = FileChannel.open(arrowFile.toPath());
+        ArrowFileReader reader = new ArrowFileReader(channel, allocator)) {
+      bytesPerPass = reader.getRecordBlocks().stream()
+          .mapToLong(block -> block.getMetadataLength() + block.getBodyLength()).sum();
+      initBytes = reader.bytesRead(); // footer and dictionary, no record batches
+    }
+    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(arrowFile)) {
+      driver = new SegmentIndexCreationDriver(config, factory);
+      assertEquals(factory.bytesRead(), initBytes, "Initialization must not scan record batches");
+      driver.build();
+      assertEquals(factory.bytesRead(), initBytes + 2 * bytesPerPass,
+          "Stats and indexing must each load every record batch just once");
+    }
+    File columnarSeg = driver.getOutputDirectory();
 
+    assertIndexPayloadEquivalence(rowMajorSeg, columnarSeg);
     assertSegmentMetadataEquivalence(rowMajorSeg, columnarSeg);
     assertPerDocRecordEquivalence(rowMajorSeg, columnarSeg, columns);
 
@@ -499,8 +520,75 @@ public class ArrowColumnarBuildIntegrationTest {
     try {
       assertTrue(seg.getSegmentMetadata().getColumnMetadataFor("id").isSorted(),
           "id must be sorted across batches");
+      assertEquals(seg.getDataSource("score").getNullValueVector().getNullBitmap().toArray(),
+          new int[]{0, 5, 10, 15, 20, 25});
+      assertEquals(seg.getDataSource("flag").getNullValueVector().getNullBitmap().toArray(), new int[]{7, 19});
+      DataSource color = seg.getDataSource("color");
+      assertEquals(color.getInvertedIndex().getDocIds(color.getDictionary().indexOf("green")),
+          MutableRoaringBitmap.bitmapOf(1, 4, 7, 10, 13, 16, 19, 22, 25, 28));
     } finally {
       seg.destroy();
+    }
+  }
+
+  @Test
+  public void testFileFactorySubclassUsesItsWholeColumnReaders()
+      throws Exception {
+    File file = writeGuardrailArrowFile("custom-readers.arrow", 2, 3);
+    var schema = new org.apache.pinot.spi.data.Schema.SchemaBuilder().setSchemaName(TABLE_NAME)
+        .addSingleValueDimension("id", DataType.INT).addSingleValueDimension("category", DataType.INT).build();
+    SegmentGeneratorConfig config =
+        new SegmentGeneratorConfig(new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME).build(), schema);
+    config.setOutDir(_tempDir.toString());
+    config.setSegmentName("customReaders");
+
+    int replacement = 42;
+    SegmentIndexCreationDriver driver;
+    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(file) {
+      @Override
+      public Map<String, ColumnReader> getAllColumnReaders() {
+        Map<String, ColumnReader> readers = super.getAllColumnReaders();
+        ColumnReader category = new DefaultValueColumnReader("category", readers.get("category").getTotalDocs(),
+            new DimensionFieldSpec("category", DataType.INT, true, replacement));
+        return Map.of("id", readers.get("id"), "category", category);
+      }
+    }) {
+      driver = new SegmentIndexCreationDriver(config, factory);
+      driver.build();
+    }
+
+    IndexSegment segment = ImmutableSegmentLoader.load(driver.getOutputDirectory(), ReadMode.heap);
+    try {
+      ColumnMetadata category = segment.getSegmentMetadata().getColumnMetadataFor("category");
+      assertEquals(category.getMinValue(), replacement);
+      assertEquals(category.getMaxValue(), replacement);
+      assertEquals(segment.getSegmentMetadata().getTotalDocs(), 6);
+      for (int docId = 0; docId < 6; docId++) {
+        GenericRow row = segment.getRecord(docId, new GenericRow());
+        assertEquals(row.getValue("id"), docId);
+        assertEquals(row.getValue("category"), replacement);
+      }
+    } finally {
+      segment.destroy();
+    }
+  }
+
+  @Test
+  public void testRandomAccessAfterDictionaryBatchScan()
+      throws IOException {
+    File file = writeRichMultiBatchArrowFile("dictionary-scan.arrow", 2, 4);
+    org.apache.pinot.spi.data.Schema schema = new org.apache.pinot.spi.data.Schema.SchemaBuilder()
+        .setSchemaName(TABLE_NAME).addSingleValueDimension("color", DataType.STRING).build();
+    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(file)) {
+      factory.init(schema);
+      ColumnReader color = factory.getColumnReader("color");
+      assertEquals(color.getString(5), "blue");
+      List<String> firstValuePerBatch = new ArrayList<>();
+      assertEquals(factory.scanBatches(Set.of("color"),
+          (startDocId, reader) -> firstValuePerBatch.add(reader.getString(0))), 6);
+      assertEquals(firstValuePerBatch, List.of("red", "blue"));
+      // The cursor is back on the same batch, but the original dictionary-decoded vector was released.
+      assertEquals(color.getString(5), "blue");
     }
   }
 
@@ -579,23 +667,22 @@ public class ArrowColumnarBuildIntegrationTest {
     SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
     config.setOutDir(outDir.getAbsolutePath());
     config.setSegmentName(segmentName);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
     if (columnar) {
       try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(arrowFile)) {
-        driver.init(config, factory);
+        SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, factory);
         driver.build();
       }
     } else {
       try (ArrowRecordReader reader = new ArrowRecordReader()) {
         reader.init(arrowFile, null, null);
-        driver.init(config, reader);
+        SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, reader);
         driver.build();
       }
     }
     return new File(outDir, segmentName);
   }
 
-  private File writeRichMultiBatchArrowFile(String fileName, int batchCount, int rowsPerBatch)
+  private File writeRichMultiBatchArrowFile(String fileName, int... batchSizes)
       throws IOException {
     String[] palette = {"red", "green", "blue"};
     DictionaryEncoding encoding = new DictionaryEncoding(1L, false, new ArrowType.Int(32, true));
@@ -632,7 +719,7 @@ public class ArrowColumnarBuildIntegrationTest {
 
           writer.start();
           int g = 0;
-          for (int b = 0; b < batchCount; b++) {
+          for (int rowsPerBatch : batchSizes) {
             idVec.allocateNew(rowsPerBatch);
             colorVec.allocateNew(rowsPerBatch);
             scoreVec.allocateNew(rowsPerBatch);
@@ -646,7 +733,11 @@ public class ArrowColumnarBuildIntegrationTest {
               } else {
                 scoreVec.set(i, g * 7);
               }
-              flagVec.set(i, g % 2);
+              if (g % 12 == 7) {
+                flagVec.setNull(i);
+              } else {
+                flagVec.set(i, g % 2);
+              }
               tsVec.set(i, 1_700_000_000_000L + g);
               g++;
             }
@@ -665,6 +756,15 @@ public class ArrowColumnarBuildIntegrationTest {
       }
     }
     return out;
+  }
+
+  private static void assertIndexPayloadEquivalence(File expected, File actual)
+      throws IOException {
+    Path expectedIndexes = SegmentDirectoryPaths.findSegmentDirectory(expected).toPath()
+        .resolve(V1Constants.INDEX_FILE_NAME);
+    Path actualIndexes = SegmentDirectoryPaths.findSegmentDirectory(actual).toPath()
+        .resolve(V1Constants.INDEX_FILE_NAME);
+    assertEquals(Files.mismatch(expectedIndexes, actualIndexes), -1L, "Packed index payloads differ");
   }
 
   private void assertSegmentMetadataEquivalence(File rowMajorSegmentDir, File columnarSegmentDir)
@@ -711,8 +811,7 @@ public class ArrowColumnarBuildIntegrationTest {
     SegmentGeneratorConfig config = newSegmentConfig(outputDir, segmentName);
     try (ArrowRecordReader recordReader = new ArrowRecordReader()) {
       recordReader.init(arrowFile, null, null);
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(config, recordReader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, recordReader);
       driver.build();
     }
     return new File(outputDir, segmentName);
@@ -723,8 +822,7 @@ public class ArrowColumnarBuildIntegrationTest {
     File outputDir = _tempDir.resolve("col-file-out-" + segmentName).toFile();
     SegmentGeneratorConfig config = newSegmentConfig(outputDir, segmentName);
     try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(arrowFile)) {
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(config, factory);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, factory);
       driver.build();
     }
     return new File(outputDir, segmentName);
@@ -740,8 +838,7 @@ public class ArrowColumnarBuildIntegrationTest {
             Channels.newChannel(new ByteArrayInputStream(streamBytes)), callerAllocator);
         ArrowColumnReaderFactory factory =
             new ArrowColumnReaderFactory(streamReader, callerAllocator)) {
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(config, factory);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, factory);
       driver.build();
     }
     return new File(outputDir, segmentName);

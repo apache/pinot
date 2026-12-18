@@ -20,12 +20,14 @@ package org.apache.pinot.query.service.dispatch;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
+import com.google.common.collect.HashMultimap;
 import com.google.common.collect.Maps;
+import com.google.common.collect.SetMultimap;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import io.grpc.ConnectivityState;
 import io.grpc.Deadline;
-import io.grpc.netty.shaded.io.netty.handler.ssl.SslContext;
+import io.netty.handler.ssl.SslContext;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -65,6 +67,7 @@ import org.apache.pinot.core.transport.server.routing.stats.ServerRoutingStatsMa
 import org.apache.pinot.core.util.DataBlockExtractUtils;
 import org.apache.pinot.core.util.trace.TracedThreadFactory;
 import org.apache.pinot.query.grpc.GrpcKeepAliveConfig;
+import org.apache.pinot.query.grpc.ReceiverIdentity;
 import org.apache.pinot.query.mailbox.MailboxService;
 import org.apache.pinot.query.planner.PlanFragment;
 import org.apache.pinot.query.planner.physical.DispatchablePlanFragment;
@@ -124,6 +127,14 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
   private final MailboxService _mailboxService;
   private final ExecutorService _executorService;
   private final Map<String, DispatchClient> _dispatchClientMap = new ConcurrentHashMap<>();
+  /// Last known dispatch address of each instance, by instance id. [#onServerEnabled] sets it for the servers of the
+  /// routing manager, and uses it to retire the dispatch client of an address a server has left. Each dispatch sets it
+  /// too, so that [#checkConnectivityToInstance(String)] can check instances that no routing manager knows.
+  ///
+  /// Entries are never removed. There is one for each instance id that a query was dispatched to, or that
+  /// [#onServerEnabled] saw, so the number of instances bounds the size as long as instance ids are stable, as Helix
+  /// instance ids are. [#onServerEnabled] scans the values, but it runs only when a server is enabled.
+  private final Map<String, String> _dispatchAddressByInstanceId = new ConcurrentHashMap<>();
   @Nullable
   private final TlsConfig _tlsConfig;
   @Nullable
@@ -132,6 +143,9 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
   private final int _dispatchMaxInboundMessageSizeBytes;
   // maps broker-generated query id to the set of servers that the query was dispatched to
   private final Map<Long, Set<QueryServerInstance>> _serversByQuery;
+  /// Maps broker-generated query id to the session of a stream-mode query, so that [#cancel(long)] can mark it. Set
+  /// together with [#_serversByQuery].
+  private final Map<Long, StreamingQuerySession> _streamSessionsByQuery;
   private final FailureDetector _failureDetector;
   private final Duration _cancelTimeout;
   /// Cluster-level default for stream-stats mode. Used as the fallback in [#submitAndReduce] when the query
@@ -205,8 +219,10 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
 
     if (enableCancellation) {
       _serversByQuery = new ConcurrentHashMap<>();
+      _streamSessionsByQuery = new ConcurrentHashMap<>();
     } else {
       _serversByQuery = null;
+      _streamSessionsByQuery = null;
     }
   }
 
@@ -243,8 +259,17 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
   public QueryResult submitAndReduce(RequestContext context, DispatchableSubPlan dispatchableSubPlan, long timeoutMs,
       Map<String, String> queryOptions, @Nullable ServerRoutingStatsManager statsManager)
       throws Exception {
-    if (QueryOptionsUtils.isStreamStats(queryOptions, _streamStatsDefault)) {
-      return submitAndReduceWithStream(context, dispatchableSubPlan, timeoutMs, queryOptions, statsManager);
+    return submitAndReduce(context, dispatchableSubPlan, timeoutMs, queryOptions, statsManager, false);
+  }
+
+  /// With `requireCompleteStats`, use streaming dispatch and verify the stats payload for each assigned worker.
+  /// The caller must check the returned per-stage coverage before accepting the result for materialization.
+  public QueryResult submitAndReduce(RequestContext context, DispatchableSubPlan dispatchableSubPlan, long timeoutMs,
+      Map<String, String> queryOptions, @Nullable ServerRoutingStatsManager statsManager, boolean requireCompleteStats)
+      throws Exception {
+    if (requireCompleteStats || QueryOptionsUtils.isStreamStats(queryOptions, _streamStatsDefault)) {
+      return submitAndReduceWithStream(context, dispatchableSubPlan, timeoutMs, queryOptions, statsManager,
+          requireCompleteStats);
     }
     long requestId = context.getRequestId();
     Set<QueryServerInstance> servers = new HashSet<>();
@@ -305,7 +330,8 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
   /// transport error during dispatch, [#submitWithStream] surfaces the throwable through the ack queue,
   /// [#processResults] throws, and this method fans out cancel via the session before propagating the failure.
   private QueryResult submitAndReduceWithStream(RequestContext context, DispatchableSubPlan dispatchableSubPlan,
-      long timeoutMs, Map<String, String> queryOptions, @Nullable ServerRoutingStatsManager statsManager)
+      long timeoutMs, Map<String, String> queryOptions, @Nullable ServerRoutingStatsManager statsManager,
+      boolean requireCompleteStats)
       throws Exception {
     long requestId = context.getRequestId();
     long deadlineMs = System.currentTimeMillis() + timeoutMs;
@@ -319,16 +345,20 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
     Set<DispatchablePlanFragment> stagePlansWithoutRoot = dispatchableSubPlan.getQueryStagesWithoutRoot();
     int totalExpected = 0;
     Map<Integer, Integer> expectedByStage = new HashMap<>();
+    SetMultimap<Integer, Integer> expectedWorkers = requireCompleteStats ? HashMultimap.create() : null;
     for (DispatchablePlanFragment stagePlan : stagePlansWithoutRoot) {
       int stageId = stagePlan.getPlanFragment().getFragmentId();
       int stageCount = 0;
       for (List<Integer> workerIds : stagePlan.getServerInstanceToWorkerIdMap().values()) {
         stageCount += workerIds.size();
+        if (expectedWorkers != null) {
+          expectedWorkers.putAll(stageId, workerIds);
+        }
       }
       totalExpected += stageCount;
       expectedByStage.put(stageId, stageCount);
     }
-    StreamingQuerySession session = new StreamingQuerySession(requestId, totalExpected);
+    StreamingQuerySession session = new StreamingQuerySession(requestId, totalExpected, expectedWorkers);
 
     try {
       submitWithStream(requestId, dispatchableSubPlan, timeoutMs, servers, queryOptions, session);
@@ -349,9 +379,10 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
         session.fanOutCancel();
       }
 
-      // Receiving mailbox finished — data is ready. Wait for stats on a best-effort basis; cap at
-      // _statsDrainMs so a single slow opchain cannot delay the client response.
-      long statsWaitMs = Math.min(_statsDrainMs, Math.max(0, deadlineMs - System.currentTimeMillis()));
+      // A successful refresh needs every worker's stats and can use the remaining query budget.
+      // Other queries (and refreshes that already failed) collect stats on a best-effort basis.
+      long statsWaitMs = statsWaitMs(deadlineMs - System.currentTimeMillis(), _statsDrainMs,
+          requireCompleteStats && brokerResult.getProcessingException() == null);
       boolean fullCoverage = session.awaitCompletion(statsWaitMs, TimeUnit.MILLISECONDS);
       if (!fullCoverage) {
         LOGGER.warn("Stream-mode request {} timed out waiting for stats after mailbox EOS; coverage may be partial",
@@ -371,8 +402,14 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
       }
       if (isQueryCancellationEnabled()) {
         _serversByQuery.remove(requestId);
+        _streamSessionsByQuery.remove(requestId);
       }
     }
+  }
+
+  @VisibleForTesting
+  static long statsWaitMs(long remainingQueryMs, long statsDrainMs, boolean requireCompleteStats) {
+    return Math.max(0, requireCompleteStats ? remainingQueryMs : Math.min(remainingQueryMs, statsDrainMs));
   }
 
   /// Streaming variant of [#submit]: opens one `SubmitWithStream` bidi RPC per server, registers each
@@ -408,6 +445,7 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
           expectedForServer += workerIds.size();
         }
       }
+      recordDispatchAddress(server);
       DispatchClient client = getOrCreateDispatchClient(server);
       try {
         client.submitWithStream(request, server, deadline, session, expectedForServer,
@@ -432,6 +470,8 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
     }, deadline, ackQueue);
 
     if (isQueryCancellationEnabled()) {
+      // Session first: a cancel that finds the servers must also find the session
+      _streamSessionsByQuery.put(requestId, session);
       _serversByQuery.put(requestId, serversOut);
     }
   }
@@ -488,8 +528,32 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
       // Stage 0 is broker-local and not tracked by the session; leave its entry null.
       stageCoverage.add(expected == 0 ? null : new QueryResult.StageCoverage(responded, mergeFailed, missing));
     }
-    return new QueryResult(brokerResult.getResultTable(), brokerResult.getProcessingException(), merged,
+    QueryProcessingException processingException =
+        resolveStreamModeError(brokerResult.getProcessingException(), session.getFanOutCause());
+    return new QueryResult(brokerResult.getResultTable(), processingException, merged,
         brokerResult.getBrokerReduceTimeMs(), stageCoverage, accumulator);
+  }
+
+  /// Returns the error to report for a stream-mode query that failed with `error`.
+  ///
+  /// In stream mode the broker cancels every opchain as soon as one of them fails (see
+  /// [StreamingQuerySession#recordOpChainComplete]). The servers then end their opchains with `QUERY_CANCELLATION`
+  /// ("Cancelled on: <server>"), and these errors race the real error through the mailboxes. When the real error waits
+  /// behind a blocking operator, for example a hash join that still builds from its other input, a cancellation error
+  /// can reach stage 0 first. That cancellation only hides the failure that caused it, so this method returns that
+  /// failure instead, with the message of the server, which names where it occurred. It keeps `error` when the cause
+  /// is itself a cancellation, or when the server did not send an error code (servers older than
+  /// `OpChainComplete.error_code`).
+  @VisibleForTesting
+  @Nullable
+  static QueryProcessingException resolveStreamModeError(@Nullable QueryProcessingException error,
+      @Nullable StreamingQuerySession.OpChainFailure fanOutCause) {
+    int cancellation = QueryErrorCode.QUERY_CANCELLATION.getId();
+    if (error == null || error.getErrorCode() != cancellation || fanOutCause == null || fanOutCause.errorCode() <= 0
+        || fanOutCause.errorCode() == cancellation) {
+      return error;
+    }
+    return new QueryProcessingException(fanOutCause.errorCode(), fanOutCause.errorMessage());
   }
 
   /// Tries to recover from an exception thrown during legacy (non-streaming) query dispatching.
@@ -559,7 +623,7 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
     session.fanOutCancel();
     // Cap the wait: the query result is already determined, so we collect stats on a best-effort basis only.
     // Using the full remaining timeout here would regress error-path latency to the query deadline.
-    long statsWaitMs = Math.min(_statsDrainMs, Math.max(0, deadlineMs - System.currentTimeMillis()));
+    long statsWaitMs = statsWaitMs(deadlineMs - System.currentTimeMillis(), _statsDrainMs, false);
     try {
       session.awaitCompletion(statsWaitMs, TimeUnit.MILLISECONDS);
     } catch (InterruptedException ie) {
@@ -631,24 +695,42 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
     }
   }
 
+  /// Checks the dispatch channel to a server, at its current address in a routing manager.
   public FailureDetector.ServerState checkConnectivityToInstance(ServerInstance serverInstance) {
-    String hostname = serverInstance.getHostname();
-    int port = serverInstance.getQueryServicePort();
+    return checkConnectivity(serverInstance.getInstanceId(),
+        toHostnamePortKey(serverInstance.getHostname(), serverInstance.getQueryServicePort()));
+  }
 
-    DispatchClient client = _dispatchClientMap.get(toHostnamePortKey(hostname, port));
+  /// Checks the dispatch channel to an instance, at the address where a query was last dispatched to it, or where
+  /// [#onServerEnabled] last found it. The failure detector uses this for instances that no routing manager knows, for
+  /// example workers that a custom worker manager picks. Returns [FailureDetector.ServerState#UNKNOWN] if there is no
+  /// dispatch channel to that address, for example because no query was dispatched to the instance.
+  ///
+  /// Use [#checkConnectivityToInstance(ServerInstance)] when the current address of the instance is known. This address
+  /// goes stale when the instance moves to another port, until the next dispatch or [#onServerEnabled] call for it.
+  public FailureDetector.ServerState checkConnectivityToInstance(String instanceId) {
+    String hostnamePortKey = _dispatchAddressByInstanceId.get(instanceId);
+    if (hostnamePortKey == null) {
+      LOGGER.debug("No dispatch address found for instance: {}", instanceId);
+      return FailureDetector.ServerState.UNKNOWN;
+    }
+    return checkConnectivity(instanceId, hostnamePortKey);
+  }
+
+  private FailureDetector.ServerState checkConnectivity(String instanceId, String hostnamePortKey) {
+    DispatchClient client = _dispatchClientMap.get(hostnamePortKey);
     // Could occur if the cluster is only serving single-stage queries
     if (client == null) {
-      LOGGER.debug("No DispatchClient found for server with instanceId: {}", serverInstance.getInstanceId());
+      LOGGER.debug("No DispatchClient found for server with instanceId: {}", instanceId);
       return FailureDetector.ServerState.UNKNOWN;
     }
 
     ConnectivityState connectivityState = client.getChannel().getState(true);
     if (connectivityState == ConnectivityState.READY) {
-      LOGGER.info("Successfully connected to server: {}", serverInstance.getInstanceId());
+      LOGGER.info("Successfully connected to server: {}", instanceId);
       return FailureDetector.ServerState.HEALTHY;
     } else {
-      LOGGER.info("Still can't connect to server: {}, current state: {}", serverInstance.getInstanceId(),
-          connectivityState);
+      LOGGER.info("Still can't connect to server: {}, current state: {}", instanceId, connectivityState);
       return FailureDetector.ServerState.UNHEALTHY;
     }
   }
@@ -691,6 +773,7 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
         }
       };
       R request = requestBuilder.apply(serverInstance);
+      recordDispatchAddress(serverInstance);
       DispatchClient dispatchClient = getOrCreateDispatchClient(serverInstance);
 
       try {
@@ -704,7 +787,8 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
     return dispatchCallbacks;
   }
 
-  private <E> void processResults(long requestId, int numServers, BiConsumer<E, QueryServerInstance> resultConsumer,
+  @VisibleForTesting
+  <E> void processResults(long requestId, int numServers, BiConsumer<E, QueryServerInstance> resultConsumer,
       Deadline deadline, BlockingQueue<AsyncResponse<E>> dispatchCallbacks)
       throws InterruptedException, TimeoutException {
     int numSuccessCalls = 0;
@@ -714,6 +798,16 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
           dispatchCallbacks.poll(Math.max(1, deadline.timeRemaining(TimeUnit.MILLISECONDS)), TimeUnit.MILLISECONDS);
       if (resp != null) {
         if (resp.getThrowable() != null) {
+          String misroutedTo = ReceiverIdentity.getMisroutedTo(resp.getThrowable());
+          if (misroutedTo != null) {
+            // The server is fine, but the connection of the broker to it leads to another instance. The dispatch
+            // client has already reset the connection, so the next query reaches the server. Do not mark the server
+            // unhealthy.
+            throw new QueryException(QueryErrorCode.SERVER_NOT_RESPONDING, String.format(
+                "Query: %d was sent to server: %s but reached %s, because the connection of the broker to that "
+                    + "server is stale. The broker reset the connection. Retry the query.", requestId,
+                resp.getServerInstance().getInstanceId(), misroutedTo));
+          }
           // If it's a connectivity issue between the broker and the server, mark the server as unhealthy to prevent
           // subsequent query failures
           if (getOrCreateDispatchClient(resp.getServerInstance()).getChannel().getState(false)
@@ -863,6 +957,12 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
 
   public boolean cancel(long requestId) {
     if (isQueryCancellationEnabled()) {
+      // Mark a stream-mode query before its opchains see this cancel, so that a failure the cancel causes does not
+      // replace the cancellation in the response (see #resolveStreamModeError)
+      StreamingQuerySession session = _streamSessionsByQuery.remove(requestId);
+      if (session != null) {
+        session.markCancelStarted();
+      }
       return cancel(requestId, _serversByQuery.remove(requestId));
     } else {
       return false;
@@ -876,7 +976,7 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
     }
     for (QueryServerInstance queryServerInstance : servers) {
       try {
-        getOrCreateDispatchClient(queryServerInstance).cancelAsync(requestId);
+        getOrCreateDispatchClient(queryServerInstance).cancelAsync(requestId, queryServerInstance);
       } catch (Throwable t) {
         LOGGER.warn("Caught exception while cancelling query: {} on server: {}", requestId, queryServerInstance, t);
       }
@@ -896,16 +996,45 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
             _dispatchMaxInboundMessageSizeBytes));
   }
 
-  /// Reset the connection backoff for a server. When the GRPC channel enters a TRANSIENT_FAILURE state from
-  /// connection failures, it will fast fail requests and reconnect with exponential backoff. This method
-  /// resets the backoff so servers that have recovered can be reconnected to immediately.
-  public void resetClientConnectionBackoff(ServerInstance serverInstance) {
-    String hostname = serverInstance.getHostname();
-    int port = serverInstance.getQueryServicePort();
-    DispatchClient dispatchClient = _dispatchClientMap.get(toHostnamePortKey(hostname, port));
+  /// Records the address of an instance that a query is dispatched to, as its last known address, see
+  /// [#checkConnectivityToInstance(String)]. Only dispatches record it: a cancel can still go to an address that the
+  /// instance has left.
+  @VisibleForTesting
+  void recordDispatchAddress(QueryServerInstance queryServerInstance) {
+    String instanceId = queryServerInstance.getInstanceId();
+    String hostnamePortKey =
+        toHostnamePortKey(queryServerInstance.getHostname(), queryServerInstance.getQueryServicePort());
+    // Read first, so that a dispatch to an instance that did not move does not write the map
+    if (!hostnamePortKey.equals(_dispatchAddressByInstanceId.get(instanceId))) {
+      _dispatchAddressByInstanceId.put(instanceId, hostnamePortKey);
+    }
+  }
+
+  /// Called when a server becomes routable, which it does when it starts and when it is enabled again after it was
+  /// disabled or excluded. The server may have restarted at a new address, so:
+  ///
+  /// - the channel to its address resolves the hostname again before the next request, and connects without
+  ///   reconnect backoff. A channel resolves only when a connection fails or is lost, and the last time was likely
+  ///   when the server went away, while DNS could still have the old IP address. Reconnecting to that address could
+  ///   reach another server that took it over.
+  /// - the channel to its previous address, if the server moved to another port, is shut down, since nothing uses it
+  ///   again.
+  public void onServerEnabled(ServerInstance serverInstance) {
+    String hostnamePortKey = toHostnamePortKey(serverInstance.getHostname(), serverInstance.getQueryServicePort());
+    String previousKey = _dispatchAddressByInstanceId.put(serverInstance.getInstanceId(), hostnamePortKey);
+    if (previousKey != null && !previousKey.equals(hostnamePortKey)
+        && !_dispatchAddressByInstanceId.containsValue(previousKey)) {
+      DispatchClient previousClient = _dispatchClientMap.remove(previousKey);
+      if (previousClient != null) {
+        LOGGER.info("Server: {} moved from {} to {}, shutting down the dispatch channel to the old address",
+            serverInstance.getInstanceId(), previousKey, hostnamePortKey);
+        previousClient.getChannel().shutdown();
+      }
+    }
+    DispatchClient dispatchClient = _dispatchClientMap.get(hostnamePortKey);
     if (dispatchClient != null) {
-      LOGGER.info("Resetting connection backoff for server: {}", serverInstance.getInstanceId());
-      dispatchClient.getChannel().resetConnectBackoff();
+      LOGGER.info("Server: {} is enabled, refreshing the dispatch channel to it", serverInstance.getInstanceId());
+      dispatchClient.refreshChannel();
     }
   }
 

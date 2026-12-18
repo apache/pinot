@@ -23,11 +23,14 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -36,9 +39,14 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantLock;
 import org.apache.commons.io.FileUtils;
 import org.apache.helix.HelixManager;
 import org.apache.pinot.common.metadata.ZKMetadataProvider;
+import org.apache.pinot.common.metadata.segment.SegmentPartitionMetadata;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.metrics.ServerGauge;
 import org.apache.pinot.common.metrics.ServerMetrics;
@@ -49,11 +57,17 @@ import org.apache.pinot.common.utils.fetcher.SegmentFetcherFactory;
 import org.apache.pinot.common.utils.helix.FakePropertyStore;
 import org.apache.pinot.core.data.manager.offline.ImmutableSegmentDataManager;
 import org.apache.pinot.core.data.manager.offline.OfflineTableDataManager;
+import org.apache.pinot.core.data.manager.realtime.RealtimeSegmentDataManager;
 import org.apache.pinot.segment.local.data.manager.SegmentDataManager;
 import org.apache.pinot.segment.local.indexsegment.immutable.EmptyIndexSegment;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentImpl;
+import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
+import org.apache.pinot.segment.local.upsert.PartitionUpsertMetadataManager;
+import org.apache.pinot.segment.local.upsert.TableUpsertMetadataManager;
+import org.apache.pinot.segment.local.upsert.UpsertContext;
 import org.apache.pinot.segment.local.utils.SegmentLocks;
 import org.apache.pinot.segment.local.utils.SegmentOperationsThrottler;
 import org.apache.pinot.segment.local.utils.SegmentOperationsThrottlerSet;
@@ -66,6 +80,10 @@ import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.segment.spi.creator.SegmentVersion;
 import org.apache.pinot.segment.spi.index.StandardIndexes;
 import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
+import org.apache.pinot.segment.spi.loader.SegmentDirectoryLoader;
+import org.apache.pinot.segment.spi.loader.SegmentDirectoryLoaderContext;
+import org.apache.pinot.segment.spi.loader.SegmentDirectoryLoaderRegistry;
+import org.apache.pinot.segment.spi.partition.metadata.ColumnPartitionMetadata;
 import org.apache.pinot.segment.spi.store.SegmentDirectory;
 import org.apache.pinot.segment.spi.store.SegmentDirectoryPaths;
 import org.apache.pinot.spi.config.instance.InstanceDataManagerConfig;
@@ -75,6 +93,7 @@ import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.config.table.TierConfig;
 import org.apache.pinot.spi.config.table.TimestampConfig;
 import org.apache.pinot.spi.config.table.TimestampIndexGranularity;
+import org.apache.pinot.spi.config.table.UpsertConfig;
 import org.apache.pinot.spi.crypt.PinotCrypter;
 import org.apache.pinot.spi.crypt.PinotCrypterFactory;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
@@ -82,23 +101,31 @@ import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.spi.utils.ReadMode;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.spi.utils.retry.AttemptsExceededException;
 import org.apache.pinot.util.TestUtils;
+import org.mockito.MockedStatic;
+import org.slf4j.Logger;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
@@ -181,6 +208,33 @@ public class BaseTableDataManagerTest {
     // Setup crypter
     properties.put("class.fakePinotCrypter", BaseTableDataManagerTest.FakePinotCrypter.class.getName());
     PinotCrypterFactory.init(new PinotConfiguration(properties));
+  }
+
+  @Test
+  public void testReleaseAndRemoveAllSegmentsFinishesOffloadsWhenInterrupted()
+      throws Exception {
+    BaseTableDataManager table = createTableManager();
+    int numSegments = 3;
+    CountDownLatch offloaded = new CountDownLatch(numSegments);
+    for (int i = 0; i < numSegments; i++) {
+      SegmentDataManager segmentDataManager = mock(SegmentDataManager.class);
+      doAnswer(invocation -> {
+        Thread.sleep(200);
+        offloaded.countDown();
+        return null;
+      }).when(segmentDataManager).offload();
+      table.registerSegment(SEGMENT_NAME + i, segmentDataManager);
+    }
+
+    Thread.currentThread().interrupt();
+    try {
+      table.releaseAndRemoveAllSegments();
+      assertTrue(Thread.currentThread().isInterrupted());
+      assertEquals(offloaded.getCount(), 0L);
+      assertEquals(table.getNumSegments(), 0);
+    } finally {
+      Thread.interrupted();
+    }
   }
 
   @Test
@@ -366,6 +420,54 @@ public class BaseTableDataManagerTest {
   }
 
   @Test
+  public void testMappedMetadataOnExistingSegmentLoadAndDirectoryReuseReload()
+      throws Exception {
+    File indexDir = createSegment(SegmentVersion.v3, 5);
+    SegmentZKMetadata zkMetadata = new SegmentZKMetadata(SEGMENT_NAME);
+    zkMetadata.setCrc(getCRC(indexDir));
+    InstanceDataManagerConfig instanceConfig = createDefaultInstanceDataManagerConfig();
+    when(instanceConfig.getConfig()).thenReturn(new PinotConfiguration(
+        Map.of(IndexLoadingConfig.MAPPED_SEGMENT_METADATA_ENABLED, true)));
+    IndexLoadingConfig indexLoadingConfig = new IndexLoadingConfig(instanceConfig, DEFAULT_TABLE_CONFIG, SCHEMA);
+    BaseTableDataManager tableDataManager = spy(createTableManager(instanceConfig));
+    seedZKMetadata(tableDataManager, SEGMENT_NAME, zkMetadata);
+    doReturn(indexLoadingConfig).when(tableDataManager).fetchIndexLoadingConfig();
+    SegmentDirectoryLoader defaultLoader = SegmentDirectoryLoaderRegistry.getDefaultSegmentDirectoryLoader();
+    AtomicInteger markedLoads = new AtomicInteger();
+    SegmentDirectoryLoader checkingLoader = (uri, context) -> {
+      assertTrue(context.isMappedMetadataEnabled());
+      markedLoads.incrementAndGet();
+      return defaultLoader.load(uri, context);
+    };
+    try (MockedStatic<SegmentDirectoryLoaderRegistry> registry =
+        mockStatic(SegmentDirectoryLoaderRegistry.class, CALLS_REAL_METHODS)) {
+      registry.when(() -> SegmentDirectoryLoaderRegistry.getSegmentDirectoryLoader(
+          SegmentDirectoryLoaderRegistry.DEFAULT_SEGMENT_DIRECTORY_LOADER_NAME))
+          .thenReturn(checkingLoader);
+
+      File sidecar = new File(indexDir, "segment_metadata.bin");
+      assertFalse(sidecar.exists());
+      tableDataManager.addNewOnlineSegment(zkMetadata, indexLoadingConfig);
+      assertTrue(((SegmentMetadataImpl) tableDataManager.getSegmentDataManager(SEGMENT_NAME).getSegment()
+          .getSegmentMetadata()).isMapped());
+      assertTrue(sidecar.exists());
+      int startupLoads = markedLoads.get();
+      assertTrue(startupLoads > 0);
+
+      File properties = SegmentDirectoryPaths.findMetadataFile(indexDir);
+      Files.writeString(properties.toPath(), "\ncustom.serverReload = fresh\n", StandardCharsets.UTF_8,
+          StandardOpenOption.APPEND);
+      tableDataManager.reloadSegment(SEGMENT_NAME, false, null);
+      verify(tableDataManager, never()).createBackup(indexDir);
+      SegmentMetadataImpl reloaded = (SegmentMetadataImpl) tableDataManager.getSegmentDataManager(SEGMENT_NAME)
+          .getSegment().getSegmentMetadata();
+      assertTrue(reloaded.isMapped());
+      assertEquals(reloaded.getCustomMap().get("serverReload"), "fresh");
+      assertEquals(markedLoads.get(), startupLoads + 1);
+    }
+  }
+
+  @Test
   public void testReloadSegmentUseLocalCopyNewTier()
       throws Exception {
     File indexDir = createSegment(SegmentVersion.v1, 5);
@@ -400,6 +502,152 @@ public class BaseTableDataManagerTest {
     assertTrue(tierDataDir.exists());
     assertFalse(indexDir.exists());
     assertEquals(new SegmentMetadataImpl(tierDataDir).getTotalDocs(), 5);
+  }
+
+  /// A reload that moves the segment to another tier loads the directory [BaseTableDataManager
+  /// #getReusableDirectoryForReload] returns for that tier, instead of copying the local segment over, and removes the
+  /// local copy on the current tier so that no later load finds it.
+  @Test
+  public void testReloadSegmentNewTierLoadsReusableDirectory()
+      throws Exception {
+    File indexDir = createSegment(SegmentVersion.v3, 5);
+    long crc = getCRC(indexDir);
+    File preparedDir = new File(new File(TEMP_DIR, "prepared"), SEGMENT_NAME);
+    FileUtils.copyDirectory(indexDir, preparedDir);
+    SegmentZKMetadata zkMetadata = new SegmentZKMetadata(SEGMENT_NAME);
+    zkMetadata.setCrc(crc);
+    zkMetadata.setTier(TIER_NAME);
+
+    BaseTableDataManager tableDataManager = spy(createTableManager());
+    tableDataManager.registerSegment(SEGMENT_NAME, createImmutableSegmentDataManager(SEGMENT_NAME, crc));
+    seedZKMetadata(tableDataManager, SEGMENT_NAME, zkMetadata);
+    doAnswer(invocation -> createTierIndexLoadingConfig(TIER_TABLE_CONFIG))
+        .when(tableDataManager).fetchIndexLoadingConfig();
+    SegmentDirectory preparedDirectory = loadSegmentDirectory(preparedDir, TIER_NAME);
+    doAnswer(invocation -> {
+      SegmentDirectory reusableDirectory = (SegmentDirectory) invocation.callRealMethod();
+      assertNull(reusableDirectory, "The default must not reuse the current-tier directory across tiers");
+      return preparedDirectory;
+    }).when(tableDataManager).getReusableDirectoryForReload(any(), any(), any(), any());
+
+    tableDataManager.reloadSegment(SEGMENT_NAME, false, null);
+    ImmutableSegment segment = (ImmutableSegment) tableDataManager.getSegmentDataManager(SEGMENT_NAME).getSegment();
+    assertEquals(segment.getTier(), TIER_NAME);
+    assertEquals(segment.getSegmentMetadata().getIndexDir(), preparedDir);
+    assertFalse(indexDir.exists());
+    assertFalse(tableDataManager.getSegmentDataDir(SEGMENT_NAME, TIER_NAME, TIER_TABLE_CONFIG).exists());
+    assertFalse(tableDataManager.getSegmentDataDir(SEGMENT_NAME + CommonConstants.Segment.SEGMENT_BACKUP_DIR_SUFFIX)
+        .exists());
+    verify(tableDataManager, never()).downloadSegment(any());
+  }
+
+  /// When the directory [BaseTableDataManager#getReusableDirectoryForReload] returns fails to load, the reload closes
+  /// it and migrates the local copy instead, as it would without that directory, so that a retry does not fail on the
+  /// same directory every time.
+  @Test
+  public void testReloadSegmentFallsBackToLocalCopyWhenReusableDirectoryFailsToLoad()
+      throws Exception {
+    File indexDir = createSegment(SegmentVersion.v3, 5);
+    long crc = getCRC(indexDir);
+    SegmentZKMetadata zkMetadata = new SegmentZKMetadata(SEGMENT_NAME);
+    zkMetadata.setCrc(crc);
+    zkMetadata.setTier(TIER_NAME);
+
+    BaseTableDataManager tableDataManager = spy(createTableManager());
+    tableDataManager.registerSegment(SEGMENT_NAME, createImmutableSegmentDataManager(SEGMENT_NAME, crc));
+    seedZKMetadata(tableDataManager, SEGMENT_NAME, zkMetadata);
+    doAnswer(invocation -> createTierIndexLoadingConfig(TIER_TABLE_CONFIG))
+        .when(tableDataManager).fetchIndexLoadingConfig();
+    SegmentDirectory brokenDirectory = mock(SegmentDirectory.class);
+    when(brokenDirectory.getSegmentMetadata()).thenThrow(new IllegalStateException("broken copy"));
+    doReturn(brokenDirectory).when(tableDataManager).getReusableDirectoryForReload(any(), any(), any(), any());
+
+    tableDataManager.reloadSegment(SEGMENT_NAME, false, null);
+    verify(brokenDirectory).close();
+    File tierDataDir = tableDataManager.getSegmentDataDir(SEGMENT_NAME, TIER_NAME, TIER_TABLE_CONFIG);
+    ImmutableSegment segment = (ImmutableSegment) tableDataManager.getSegmentDataManager(SEGMENT_NAME).getSegment();
+    assertEquals(segment.getTier(), TIER_NAME);
+    assertEquals(segment.getSegmentMetadata().getIndexDir(), tierDataDir);
+    assertEquals(new SegmentMetadataImpl(tierDataDir).getTotalDocs(), 5);
+    assertEquals(getCRC(tierDataDir), crc);
+    assertFalse(indexDir.exists());
+    assertFalse(tableDataManager.getSegmentDataDir(SEGMENT_NAME + CommonConstants.Segment.SEGMENT_BACKUP_DIR_SUFFIX)
+        .exists());
+  }
+
+  /// An interrupt while loading the directory [BaseTableDataManager#getReusableDirectoryForReload] returns is not a
+  /// load failure to recover from: the reload fails with the interrupt flag still set, and keeps the local copy.
+  @Test
+  public void testReloadSegmentStopsWhenInterruptedLoadingReusableDirectory()
+      throws Exception {
+    File indexDir = createSegment(SegmentVersion.v3, 5);
+    long crc = getCRC(indexDir);
+    SegmentZKMetadata zkMetadata = new SegmentZKMetadata(SEGMENT_NAME);
+    zkMetadata.setCrc(crc);
+    zkMetadata.setTier(TIER_NAME);
+
+    BaseTableDataManager tableDataManager = spy(createTableManager());
+    tableDataManager.registerSegment(SEGMENT_NAME, createImmutableSegmentDataManager(SEGMENT_NAME, crc));
+    seedZKMetadata(tableDataManager, SEGMENT_NAME, zkMetadata);
+    doAnswer(invocation -> createTierIndexLoadingConfig(TIER_TABLE_CONFIG))
+        .when(tableDataManager).fetchIndexLoadingConfig();
+    SegmentDirectory interruptedDirectory = mock(SegmentDirectory.class);
+    when(interruptedDirectory.getSegmentMetadata()).thenAnswer(invocation -> {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException("interrupted while reading");
+    });
+    doReturn(interruptedDirectory).when(tableDataManager).getReusableDirectoryForReload(any(), any(), any(), any());
+
+    try {
+      expectThrows(IllegalStateException.class, () -> tableDataManager.reloadSegment(SEGMENT_NAME, false, null));
+      // Thread.interrupted() also clears the flag, so it does not leak into other tests
+      assertTrue(Thread.interrupted());
+    } finally {
+      Thread.interrupted();
+    }
+    verify(interruptedDirectory).close();
+    verify(tableDataManager, never()).createBackup(any());
+    assertTrue(indexDir.exists());
+    assertEquals(getCRC(indexDir), crc);
+    assertFalse(tableDataManager.getSegmentDataDir(SEGMENT_NAME, TIER_NAME, TIER_TABLE_CONFIG).exists());
+  }
+
+  /// A table data manager that still overrides the deprecated
+  /// [BaseTableDataManager#canReuseExistingDirectoryForReload] keeps deciding whether a reload reuses the current
+  /// directory.
+  @Test
+  @SuppressWarnings("deprecation")
+  public void testReloadSegmentHonorsDeprecatedCanReuseOverride()
+      throws Exception {
+    File indexDir = createSegment(SegmentVersion.v3, 5);
+    long crc = getCRC(indexDir);
+    SegmentZKMetadata zkMetadata = new SegmentZKMetadata(SEGMENT_NAME);
+    zkMetadata.setCrc(crc);
+
+    BaseTableDataManager tableDataManager = spy(createTableManager());
+    tableDataManager.registerSegment(SEGMENT_NAME, createImmutableSegmentDataManager(SEGMENT_NAME, crc));
+    seedZKMetadata(tableDataManager, SEGMENT_NAME, zkMetadata);
+    doAnswer(invocation -> createTierIndexLoadingConfig(DEFAULT_TABLE_CONFIG))
+        .when(tableDataManager).fetchIndexLoadingConfig();
+
+    // Same tier and nothing to reprocess: the default reuses the current directory.
+    tableDataManager.reloadSegment(SEGMENT_NAME, false, null);
+    verify(tableDataManager, never()).createBackup(indexDir);
+
+    // An override that declines makes the reload copy the current directory out instead.
+    doReturn(false).when(tableDataManager).canReuseExistingDirectoryForReload(any(), any(), any(), any());
+    tableDataManager.reloadSegment(SEGMENT_NAME, false, null);
+    verify(tableDataManager).createBackup(indexDir);
+    assertEquals(getCRC(indexDir), crc);
+  }
+
+  private static SegmentDirectory loadSegmentDirectory(File indexDir, String tier)
+      throws Exception {
+    SegmentDirectory segmentDirectory = SegmentDirectoryLoaderRegistry.getDefaultSegmentDirectoryLoader().load(
+        indexDir.toURI(), new SegmentDirectoryLoaderContext.Builder().setTableConfig(DEFAULT_TABLE_CONFIG)
+            .setSchema(SCHEMA).setSegmentName(SEGMENT_NAME).setReadMode(ReadMode.mmap).build());
+    segmentDirectory.setTier(tier);
+    return segmentDirectory;
   }
 
   /// Regression test for https://github.com/apache/pinot/issues/18164: the table-level config passed into reload is
@@ -515,6 +763,385 @@ public class BaseTableDataManagerTest {
     assertEquals(segmentMetadata.getTotalDocs(), 5);
   }
 
+  @DataProvider
+  public Object[][] crcChanged() {
+    return new Object[][]{{false}, {true}};
+  }
+
+  @Test(dataProvider = "crcChanged")
+  public void testReloadUninitializedUpsertSegmentIgnoresValidDocIdsSnapshot(boolean crcChanged)
+      throws Exception {
+    SegmentZKMetadata zkMetadata;
+    File indexDir;
+    if (crcChanged) {
+      zkMetadata = createRawSegment(SegmentVersion.v3, 4);
+      zkMetadata.setStatus(CommonConstants.Segment.Realtime.Status.UPLOADED);
+      indexDir = createSegment(SegmentVersion.v3, 5);
+    } else {
+      indexDir = createSegment(SegmentVersion.v3, 5);
+      zkMetadata = new SegmentZKMetadata(SEGMENT_NAME);
+      zkMetadata.setCrc(getCRC(indexDir));
+    }
+    zkMetadata.setPartitionMetadata(new SegmentPartitionMetadata(
+        Map.of(STRING_COLUMN, new ColumnPartitionMetadata("Modulo", 1, Set.of(0), null))));
+
+    // An upsert table with metadata TTL and snapshots
+    BaseTableDataManager tableDataManager = createTableManager();
+    UpsertContext upsertContext = mock(UpsertContext.class);
+    when(upsertContext.isSnapshotEnabled()).thenReturn(true);
+    when(upsertContext.getMetadataTTL()).thenReturn(100.0);
+    when(upsertContext.getConsistencyMode()).thenReturn(UpsertConfig.ConsistencyMode.NONE);
+    TableUpsertMetadataManager tableUpsertMetadataManager = mock(TableUpsertMetadataManager.class);
+    when(tableUpsertMetadataManager.getContext()).thenReturn(upsertContext);
+    PartitionUpsertMetadataManager partitionUpsertMetadataManager = mock(PartitionUpsertMetadataManager.class);
+    when(tableUpsertMetadataManager.getOrCreatePartitionManager(0)).thenReturn(partitionUpsertMetadataManager);
+    tableDataManager._tableUpsertMetadataManager = tableUpsertMetadataManager;
+    // The add of the segment failed, so its upsert metadata is not initialized, and an earlier load left a snapshot
+    ImmutableSegmentImpl segment = (ImmutableSegmentImpl) ImmutableSegmentLoader.load(indexDir,
+        new IndexLoadingConfig(DEFAULT_TABLE_CONFIG, SCHEMA));
+    FileUtils.writeByteArrayToFile(new File(SegmentDirectoryPaths.findSegmentDirectory(indexDir),
+        V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME), new byte[]{1});
+    tableDataManager.registerSegment(SEGMENT_NAME, new ImmutableSegmentDataManager(segment));
+    doAnswer(invocation -> {
+      ImmutableSegmentImpl reloadedSegment = invocation.getArgument(0);
+      assertFalse(reloadedSegment.hasSnapshotFile(V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME));
+      return null;
+    }).when(partitionUpsertMetadataManager).replaceSegment(any(), eq(segment));
+
+    tableDataManager.reloadSegment(SEGMENT_NAME, new IndexLoadingConfig(), zkMetadata, segment.getSegmentMetadata(),
+        false);
+
+    verify(partitionUpsertMetadataManager).replaceSegment(any(), eq(segment));
+    ImmutableSegmentDataManager segmentDataManager =
+        (ImmutableSegmentDataManager) tableDataManager.getSegmentDataManager(SEGMENT_NAME);
+    assertTrue(segmentDataManager.isPartitionMetadataInitialized());
+    assertEquals(segmentDataManager.getSegment().getSegmentMetadata().getCrc(), zkMetadata.getCrc());
+  }
+
+  @Test
+  public void testReloadSegmentAcquiresSegmentLockBeforeSemaphore()
+      throws Exception {
+    TestSegmentReloadSemaphore reloadSemaphore = new TestSegmentReloadSemaphore(1);
+    BaseTableDataManager tableDataManager = createTableManager(reloadSemaphore);
+
+    Lock segmentLock = tableDataManager.getSegmentLock(SEGMENT_NAME);
+    segmentLock.lock();
+    ExecutorService executor = Executors.newCachedThreadPool();
+    Thread reloadThread = new Thread(() -> {
+      try {
+        tableDataManager.reloadSegment(SEGMENT_NAME, new IndexLoadingConfig(), mock(SegmentZKMetadata.class),
+            mock(SegmentMetadata.class), false);
+      } catch (Exception e) {
+        throw new RuntimeException(e);
+      }
+    }, "test-reload-thread");
+
+    try {
+      reloadThread.start();
+      TestUtils.waitForCondition(aVoid -> ((ReentrantLock) segmentLock).hasQueuedThread(reloadThread), 10, 5000,
+          "Reload thread did not wait on segment lock");
+
+      // Verify lock acquisition ordering:
+      // In refresh (doReplaceSegment), segmentLock is acquired first, then the reload semaphore.
+      // To avoid AB-BA deadlock between refresh and reload on the same segment, reloadSegment must also acquire
+      // segmentLock before acquiring the reload semaphore.
+      // Under unpatched code (the bug), reloadSegment acquires the semaphore before waiting on segmentLock,
+      // exhausting permits (availablePermits == 0) and deadlocking any concurrent refresh.
+      // Under patched code, reloadSegment blocks on segmentLock first, leaving the semaphore available (1 permit).
+      assertEquals(reloadSemaphore.availablePermits(), 1,
+          "Reload thread must not acquire the reload semaphore before acquiring segment lock");
+
+      // Verify that another operation (simulating refresh holding segmentLock) can acquire the semaphore
+      // without deadlocking.
+      Future<Boolean> refreshSemaphoreAcquire = executor.submit(() -> {
+        reloadSemaphore.acquire(SEGMENT_NAME, tableDataManager.getLogger());
+        reloadSemaphore.release();
+        return true;
+      });
+      assertTrue(refreshSemaphoreAcquire.get(2, TimeUnit.SECONDS),
+          "Thread holding segment lock must be able to acquire reload semaphore without deadlocking");
+    } finally {
+      segmentLock.unlock();
+      reloadThread.join(5000);
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  public void testReloadSegmentInterruptedDuringSemaphoreAcquire()
+      throws Exception {
+    TestSegmentReloadSemaphore reloadSemaphore = new TestSegmentReloadSemaphore(1);
+    BaseTableDataManager tableDataManager = createTableManager(reloadSemaphore);
+    // Pre-capture segmentLock to keep strong reference and prevent weak-value GC eviction (Issue #19611).
+    Lock segmentLock = tableDataManager.getSegmentLock(SEGMENT_NAME);
+
+    // Acquire the only permit so that reloadSegment blocks when attempting to acquire the semaphore.
+    reloadSemaphore.acquire("otherSegment", tableDataManager.getLogger());
+    assertEquals(reloadSemaphore.availablePermits(), 0);
+
+    AtomicBoolean caughtInterruptedException = new AtomicBoolean(false);
+    Thread reloadThread = new Thread(() -> {
+      try {
+        tableDataManager.reloadSegment(SEGMENT_NAME, new IndexLoadingConfig(), mock(SegmentZKMetadata.class),
+            mock(SegmentMetadata.class), false);
+      } catch (InterruptedException e) {
+        caughtInterruptedException.set(true);
+      } catch (Exception e) {
+        if (e.getCause() instanceof InterruptedException) {
+          caughtInterruptedException.set(true);
+        }
+      }
+    }, "test-reload-interrupted-thread");
+
+    try {
+      reloadThread.start();
+      // Wait until reloadThread is blocked waiting to acquire the semaphore.
+      TestUtils.waitForCondition(
+          aVoid -> reloadThread.getState() == Thread.State.WAITING && reloadSemaphore.isAcquireAttempted(), 10, 5000,
+          "Reload thread did not wait on reload semaphore");
+
+      // Interrupt reloadThread while it is waiting in acquire()
+      reloadThread.interrupt();
+      reloadThread.join(5000);
+      assertTrue(caughtInterruptedException.get(), "Reload thread should have caught InterruptedException");
+
+      // Verify exception safety:
+      // 1. segmentLock must NOT be leaked (must be unlocked)
+      assertFalse(((ReentrantLock) segmentLock).isLocked(), "Segment lock must be released when interrupted");
+      assertTrue(segmentLock.tryLock(), "Segment lock should be acquirable after thread was interrupted");
+      segmentLock.unlock();
+
+      // 2. No semaphore permit must be leaked: release the permit held by the test, and verify 1 permit remains
+      reloadSemaphore.release();
+      assertEquals(reloadSemaphore.availablePermits(), 1, "Semaphore permit count must remain balanced");
+    } finally {
+      if (reloadThread.isAlive()) {
+        reloadThread.interrupt();
+        reloadThread.join(5000);
+      }
+      if (reloadSemaphore.availablePermits() == 0) {
+        reloadSemaphore.release();
+      }
+    }
+  }
+
+  @Test
+  public void testBatchReloadRecordsFailureAndContinuesOtherSegments()
+      throws Exception {
+    BaseTableDataManager tableDataManager = spy(createTableManager());
+    SegmentDataManager failingSegment = mock(SegmentDataManager.class);
+    SegmentDataManager successfulSegment = mock(SegmentDataManager.class);
+    when(failingSegment.getSegmentName()).thenReturn("failedSegment");
+    when(successfulSegment.getSegmentName()).thenReturn("successfulSegment");
+    IndexLoadingConfig indexLoadingConfig = new IndexLoadingConfig(DEFAULT_TABLE_CONFIG, SCHEMA);
+    IOException failure = new IOException("reload failed");
+    doThrow(failure).when(tableDataManager).reloadSegment(failingSegment, indexLoadingConfig, false);
+    doAnswer(invocation -> null).when(tableDataManager).reloadSegment(successfulSegment, indexLoadingConfig, false);
+
+    try {
+      RuntimeException exception = expectThrows(RuntimeException.class, () -> tableDataManager.reloadSegments(
+          List.of(failingSegment, successfulSegment), indexLoadingConfig, false, "reloadJob"));
+      assertSame(exception.getCause(), failure);
+      assertTrue(exception.getMessage().contains("1/2"), exception.getMessage());
+      assertTrue(exception.getMessage().contains("failedSegment"), exception.getMessage());
+      verify(tableDataManager).reloadSegment(successfulSegment, indexLoadingConfig, false);
+      verify(tableDataManager._reloadJobStatusCache).recordFailure("reloadJob", "failedSegment", failure);
+      verify(tableDataManager._reloadJobStatusCache, never()).recordFailure(eq("reloadJob"), eq("successfulSegment"),
+          any());
+    } finally {
+      tableDataManager._segmentReloadExecutor.shutdownNow();
+      assertTrue(tableDataManager._segmentReloadExecutor.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
+  public void testReloadOnlyIfNeededSkipsUpToDateSegment()
+      throws Exception {
+    File indexDir = createSegment(SegmentVersion.v3, 5);
+    SegmentZKMetadata zkMetadata = new SegmentZKMetadata(SEGMENT_NAME);
+    zkMetadata.setCrc(getCRC(indexDir));
+
+    BaseTableDataManager tableDataManager = spy(createTableManager());
+    ImmutableSegmentDataManager segmentDataManager = loadSegmentDataManager(indexDir);
+    tableDataManager.registerSegment(SEGMENT_NAME, segmentDataManager);
+    seedZKMetadata(tableDataManager, SEGMENT_NAME, zkMetadata);
+    doAnswer(invocation -> new IndexLoadingConfig(DEFAULT_TABLE_CONFIG, SCHEMA)).when(tableDataManager)
+        .fetchIndexLoadingConfig();
+
+    tableDataManager.reloadSegments(List.of(SEGMENT_NAME), false, true, "job");
+    assertSame(tableDataManager.getSegmentDataManager(SEGMENT_NAME), segmentDataManager);
+    verify(tableDataManager, never()).reloadSegment(any(SegmentDataManager.class), any(IndexLoadingConfig.class),
+        anyBoolean());
+    verify(tableDataManager._reloadJobStatusCache).recordSkipped("job", List.of(SEGMENT_NAME));
+
+    tableDataManager.reloadSegment(SEGMENT_NAME, false, true, "job2");
+    assertSame(tableDataManager.getSegmentDataManager(SEGMENT_NAME), segmentDataManager);
+    verify(tableDataManager._reloadJobStatusCache).recordSkipped("job2", List.of(SEGMENT_NAME));
+
+    // Without onlyIfNeeded the same segment goes through the regular reload path. Use the single-segment API, which
+    // reloads synchronously in every implementation (batch reloads may complete asynchronously in subclasses).
+    tableDataManager.reloadSegment(SEGMENT_NAME, false, false, "job3");
+    assertNotSame(tableDataManager.getSegmentDataManager(SEGMENT_NAME), segmentDataManager);
+  }
+
+  @Test
+  public void testReloadOnlyIfNeededReloadsSegmentNeedingPreprocess()
+      throws Exception {
+    File indexDir = createSegment(SegmentVersion.v3, 5);
+    assertFalse(hasInvertedIndex(indexDir, STRING_COLUMN));
+    SegmentZKMetadata zkMetadata = new SegmentZKMetadata(SEGMENT_NAME);
+    zkMetadata.setCrc(getCRC(indexDir));
+
+    BaseTableDataManager tableDataManager = spy(createTableManager());
+    ImmutableSegmentDataManager segmentDataManager = loadSegmentDataManager(indexDir);
+    tableDataManager.registerSegment(SEGMENT_NAME, segmentDataManager);
+    seedZKMetadata(tableDataManager, SEGMENT_NAME, zkMetadata);
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME)
+        .setInvertedIndexColumns(List.of(STRING_COLUMN)).build();
+    doAnswer(invocation -> new IndexLoadingConfig(tableConfig, SCHEMA)).when(tableDataManager)
+        .fetchIndexLoadingConfig();
+
+    // Single-segment API so the reload has completed when it returns (see testReloadOnlyIfNeededSkipsUpToDateSegment)
+    tableDataManager.reloadSegment(SEGMENT_NAME, false, true, "job");
+    assertNotSame(tableDataManager.getSegmentDataManager(SEGMENT_NAME), segmentDataManager);
+    assertTrue(hasInvertedIndex(indexDir, STRING_COLUMN));
+    verify(tableDataManager._reloadJobStatusCache, never()).recordSkipped(any(), any());
+  }
+
+  @Test
+  public void testReloadForceDownloadTakesPrecedenceOverOnlyIfNeeded()
+      throws Exception {
+    // The segment is up to date, so onlyIfNeeded alone would skip it; forceDownload must still re-download it
+    File indexDir = createSegment(SegmentVersion.v3, 5);
+    SegmentZKMetadata zkMetadata =
+        makeRawSegment(indexDir, new File(TEMP_DIR, SEGMENT_NAME + TarCompressionUtils.TAR_COMPRESSED_FILE_EXTENSION),
+            false);
+
+    BaseTableDataManager tableDataManager = spy(createTableManager());
+    ImmutableSegmentDataManager segmentDataManager = loadSegmentDataManager(indexDir);
+    tableDataManager.registerSegment(SEGMENT_NAME, segmentDataManager);
+    seedZKMetadata(tableDataManager, SEGMENT_NAME, zkMetadata);
+    doAnswer(invocation -> new IndexLoadingConfig(DEFAULT_TABLE_CONFIG, SCHEMA)).when(tableDataManager)
+        .fetchIndexLoadingConfig();
+
+    tableDataManager.reloadSegment(SEGMENT_NAME, true, true, "job");
+    assertNotSame(tableDataManager.getSegmentDataManager(SEGMENT_NAME), segmentDataManager);
+    verify(tableDataManager._reloadJobStatusCache, never()).recordSkipped(any(), any());
+  }
+
+  @Test
+  public void testIsReloadNeeded()
+      throws Exception {
+    File indexDir = createSegment(SegmentVersion.v3, 5);
+    long crc = getCRC(indexDir);
+    BaseTableDataManager tableDataManager = spy(createTableManager());
+    ImmutableSegmentDataManager segmentDataManager = loadSegmentDataManager(indexDir);
+    tableDataManager.registerSegment(SEGMENT_NAME, segmentDataManager);
+    IndexLoadingConfig indexLoadingConfig = new IndexLoadingConfig(DEFAULT_TABLE_CONFIG, SCHEMA);
+
+    // Up to date
+    SegmentZKMetadata zkMetadata = new SegmentZKMetadata(SEGMENT_NAME);
+    zkMetadata.setCrc(crc);
+    seedZKMetadata(tableDataManager, SEGMENT_NAME, zkMetadata);
+    assertFalse(tableDataManager.isReloadNeeded(segmentDataManager, indexLoadingConfig));
+
+    // CRC changed on a completed segment, so the reload path would download it
+    zkMetadata.setCrc(crc + 1);
+    assertTrue(tableDataManager.isReloadNeeded(segmentDataManager, indexLoadingConfig));
+
+    // CRC changed but the segment is not completed yet, so the reload path would keep the local copy
+    zkMetadata.setStatus(CommonConstants.Segment.Realtime.Status.IN_PROGRESS);
+    assertFalse(tableDataManager.isReloadNeeded(segmentDataManager, indexLoadingConfig));
+
+    // Target tier differs from the current one
+    SegmentZKMetadata tierZkMetadata = new SegmentZKMetadata(SEGMENT_NAME);
+    tierZkMetadata.setCrc(crc);
+    tierZkMetadata.setTier(TIER_NAME);
+    seedZKMetadata(tableDataManager, SEGMENT_NAME, tierZkMetadata);
+    assertTrue(tableDataManager.isReloadNeeded(segmentDataManager,
+        createTierIndexLoadingConfig(TIER_TABLE_CONFIG)));
+
+    // Consuming segments are never reloaded in this mode, and unknown segment types always are
+    assertFalse(tableDataManager.isReloadNeeded(mock(RealtimeSegmentDataManager.class), indexLoadingConfig));
+    assertTrue(tableDataManager.isReloadNeeded(createImmutableSegmentDataManager(SEGMENT_NAME, crc),
+        indexLoadingConfig));
+  }
+
+  @Test
+  public void testIsReloadNeededForEmptySegment()
+      throws Exception {
+    File indexDir = createSegment(SegmentVersion.v3, 0);
+    long crc = getCRC(indexDir);
+    BaseTableDataManager tableDataManager = spy(createTableManager());
+    ImmutableSegmentDataManager segmentDataManager = loadSegmentDataManager(indexDir);
+    assertTrue(segmentDataManager.getSegment() instanceof EmptyIndexSegment);
+    tableDataManager.registerSegment(SEGMENT_NAME, segmentDataManager);
+    SegmentZKMetadata zkMetadata = new SegmentZKMetadata(SEGMENT_NAME);
+    zkMetadata.setCrc(crc);
+    seedZKMetadata(tableDataManager, SEGMENT_NAME, zkMetadata);
+
+    // A new index does not apply to an empty segment, so a reload would not change it
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME)
+        .setInvertedIndexColumns(List.of(STRING_COLUMN)).build();
+    assertFalse(tableDataManager.isReloadNeeded(segmentDataManager, new IndexLoadingConfig(tableConfig, SCHEMA)));
+
+    // A changed CRC still needs a download
+    zkMetadata.setCrc(crc + 1);
+    assertTrue(tableDataManager.isReloadNeeded(segmentDataManager, new IndexLoadingConfig(tableConfig, SCHEMA)));
+  }
+
+  @Test
+  public void testNeedReloadSegmentsUsesReloadCheck()
+      throws Exception {
+    File indexDir = createSegment(SegmentVersion.v3, 5);
+    long crc = getCRC(indexDir);
+    BaseTableDataManager tableDataManager = spy(createTableManager());
+    tableDataManager.registerSegment(SEGMENT_NAME, loadSegmentDataManager(indexDir));
+    SegmentZKMetadata zkMetadata = new SegmentZKMetadata(SEGMENT_NAME);
+    zkMetadata.setCrc(crc);
+    seedZKMetadata(tableDataManager, SEGMENT_NAME, zkMetadata);
+    doAnswer(invocation -> new IndexLoadingConfig(DEFAULT_TABLE_CONFIG, SCHEMA)).when(tableDataManager)
+        .fetchIndexLoadingConfig();
+    assertFalse(tableDataManager.needReloadSegments());
+
+    // A CRC change is reported, which the preprocessing-only check used to miss
+    zkMetadata.setCrc(crc + 1);
+    assertTrue(tableDataManager.needReloadSegments());
+
+    // A segment whose check fails is reported as needing reload
+    zkMetadata.setCrc(crc);
+    assertFalse(tableDataManager.needReloadSegments());
+    doThrow(new RuntimeException("injected")).when(tableDataManager).isReloadNeeded(any(), any());
+    assertTrue(tableDataManager.needReloadSegments());
+  }
+
+  @Test
+  public void testSelectSegmentsNeedingReloadKeepsSegmentsThatCannotBeChecked()
+      throws Exception {
+    BaseTableDataManager tableDataManager = spy(createTableManager());
+    IndexLoadingConfig indexLoadingConfig = new IndexLoadingConfig(DEFAULT_TABLE_CONFIG, SCHEMA);
+
+    SegmentDataManager failingCheck = mock(SegmentDataManager.class);
+    when(failingCheck.getSegmentName()).thenReturn("failingCheck");
+    when(failingCheck.increaseReferenceCount()).thenReturn(true);
+    doThrow(new RuntimeException("injected")).when(tableDataManager).isReloadNeeded(eq(failingCheck), any());
+
+    SegmentDataManager destroyed = mock(SegmentDataManager.class);
+    when(destroyed.getSegmentName()).thenReturn("destroyed");
+    when(destroyed.increaseReferenceCount()).thenReturn(false);
+
+    SegmentDataManager upToDate = mock(SegmentDataManager.class);
+    when(upToDate.getSegmentName()).thenReturn("upToDate");
+    when(upToDate.increaseReferenceCount()).thenReturn(true);
+    doReturn(false).when(tableDataManager).isReloadNeeded(eq(upToDate), any());
+
+    List<SegmentDataManager> selected = tableDataManager.selectSegmentsNeedingReload(
+        List.of(failingCheck, destroyed, upToDate), indexLoadingConfig, "job");
+    assertEquals(selected, List.of(failingCheck, destroyed));
+    verify(tableDataManager, never()).isReloadNeeded(eq(destroyed), any());
+    verify(tableDataManager._reloadJobStatusCache).recordSkipped("job", List.of("upToDate"));
+  }
+
   @Test
   public void testReplaceSegmentNewData()
       throws Exception {
@@ -578,6 +1205,24 @@ public class BaseTableDataManagerTest {
     tableDataManager.replaceSegmentIfCrcMismatch(segmentDataManager, zkMetadata, new IndexLoadingConfig());
     // As CRC is same, the index dir is left as is, so not get created by the test.
     assertFalse(tableDataManager.getSegmentDataDir(segmentName).exists());
+  }
+
+  @Test
+  public void testReplaceSegmentSkippedWhenCrcCheckDisabled()
+      throws Exception {
+    SegmentZKMetadata zkMetadata = createRawSegment(SegmentVersion.v3, 5);
+    InstanceDataManagerConfig instanceDataManagerConfig = createDefaultInstanceDataManagerConfig();
+    when(instanceDataManagerConfig.shouldCheckCRCOnSegmentLoad()).thenReturn(false);
+
+    BaseTableDataManager tableDataManager = createTableManager(instanceDataManagerConfig);
+    File indexDir = createSegment(SegmentVersion.v3, 3);
+    tableDataManager.addNewOnlineSegment(zkMetadata, new IndexLoadingConfig());
+    assertEquals(new SegmentMetadataImpl(indexDir).getTotalDocs(), 3);
+
+    ImmutableSegmentDataManager segmentDataManager = createImmutableSegmentDataManager(SEGMENT_NAME, 0);
+    tableDataManager.replaceSegmentIfCrcMismatch(segmentDataManager, zkMetadata, new IndexLoadingConfig());
+    // CRC check disabled: local copy is kept even though CRCs differ.
+    assertEquals(new SegmentMetadataImpl(indexDir).getTotalDocs(), 3);
   }
 
   @Test
@@ -1376,6 +2021,14 @@ public class BaseTableDataManagerTest {
     return tableDataManager;
   }
 
+  protected BaseTableDataManager createTableManager(SegmentReloadSemaphore segmentReloadSemaphore) {
+    BaseTableDataManager tableDataManager = newTableDataManager();
+    tableDataManager.init(createDefaultInstanceDataManagerConfig(), createHelixManagerMock(), new SegmentLocks(),
+        DEFAULT_TABLE_CONFIG, SCHEMA, segmentReloadSemaphore, Executors.newSingleThreadExecutor(), null, null,
+        SEGMENT_OPERATIONS_THROTTLER, false, mock(ServerReloadJobStatusCache.class));
+    return tableDataManager;
+  }
+
   protected BaseTableDataManager createTableManagerWithAsyncSegmentRefreshEnabled(
       InstanceDataManagerConfig instanceDataManagerConfig) {
     BaseTableDataManager tableDataManager = newTableDataManager();
@@ -1426,8 +2079,7 @@ public class BaseTableDataManagerTest {
       row.putValue(LONG_COLUMN, LONG_VALUES[i]);
       rows.add(row);
     }
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(rows));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, new GenericRowRecordReader(rows));
     driver.build();
     return new File(TABLE_DATA_DIR, SEGMENT_NAME);
   }
@@ -1471,6 +2123,12 @@ public class BaseTableDataManagerTest {
     return indexLoadingConfig;
   }
 
+  private static ImmutableSegmentDataManager loadSegmentDataManager(File indexDir)
+      throws Exception {
+    return new ImmutableSegmentDataManager(
+        ImmutableSegmentLoader.load(indexDir, new IndexLoadingConfig(DEFAULT_TABLE_CONFIG, SCHEMA)));
+  }
+
   protected ImmutableSegmentDataManager createImmutableSegmentDataManager(String segmentName, long crc) {
     SegmentMetadata segmentMetadata = mock(SegmentMetadata.class);
     when(segmentMetadata.getCrc()).thenReturn(crc);
@@ -1492,5 +2150,37 @@ public class BaseTableDataManagerTest {
     File indexMapFile =
         new File(new File(indexDir, SegmentDirectoryPaths.V3_SUBDIRECTORY_NAME), V1Constants.INDEX_MAP_FILE_NAME);
     return FileUtils.readFileToString(indexMapFile, StandardCharsets.UTF_8).contains(columnName + ".inverted_index");
+  }
+
+  private static class TestSegmentReloadSemaphore extends SegmentReloadSemaphore {
+    private final AtomicInteger _availablePermits;
+    private final AtomicBoolean _acquireAttempted = new AtomicBoolean(false);
+
+    public TestSegmentReloadSemaphore(int permits) {
+      super(permits);
+      _availablePermits = new AtomicInteger(permits);
+    }
+
+    @Override
+    public void acquire(String segmentName, Logger logger)
+        throws InterruptedException {
+      _acquireAttempted.set(true);
+      super.acquire(segmentName, logger);
+      _availablePermits.decrementAndGet();
+    }
+
+    @Override
+    public void release() {
+      _availablePermits.incrementAndGet();
+      super.release();
+    }
+
+    public int availablePermits() {
+      return _availablePermits.get();
+    }
+
+    public boolean isAcquireAttempted() {
+      return _acquireAttempted.get();
+    }
   }
 }

@@ -18,26 +18,34 @@
  */
 package org.apache.pinot.server.starter.helix;
 
+import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.hc.core5.http.Header;
 import org.apache.helix.HelixAdmin;
+import org.apache.helix.HelixDataAccessor;
 import org.apache.helix.HelixManager;
+import org.apache.helix.PropertyKey;
 import org.apache.helix.model.ExternalView;
 import org.apache.helix.model.InstanceConfig;
 import org.apache.pinot.common.auth.NullAuthProvider;
 import org.apache.pinot.common.utils.SimpleHttpResponse;
+import org.apache.pinot.common.utils.http.HttpClient;
+import org.apache.pinot.common.utils.http.HttpClientConfig;
 import org.apache.pinot.spi.auth.AuthProvider;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.testng.annotations.Test;
@@ -57,17 +65,132 @@ public class BrokerRoutingReadyCheckerTest {
   private static final String SECOND_BROKER_INSTANCE = "Broker_localhost_8100";
 
   @Test
+  public void testDiscoversLiveBrokerWithoutTableAssignments() throws Exception {
+    HelixManager helixManager = mock(HelixManager.class);
+    HelixAdmin helixAdmin = mock(HelixAdmin.class);
+    HelixDataAccessor accessor = mock(HelixDataAccessor.class);
+    PropertyKey.Builder keyBuilder = mock(PropertyKey.Builder.class);
+    PropertyKey liveInstancesKey = mock(PropertyKey.class);
+    when(helixManager.getClusterManagmentTool()).thenReturn(helixAdmin);
+    when(helixManager.getHelixDataAccessor()).thenReturn(accessor);
+    when(helixManager.getClusterName()).thenReturn("testCluster");
+    when(helixManager.getInstanceName()).thenReturn(SERVER_INSTANCE);
+    when(accessor.keyBuilder()).thenReturn(keyBuilder);
+    when(keyBuilder.liveInstances()).thenReturn(liveInstancesKey);
+    when(accessor.getChildNames(liveInstancesKey)).thenReturn(List.of(BROKER_INSTANCE, SERVER_INSTANCE));
+    when(helixAdmin.getResourceExternalView("testCluster", CommonConstants.Helix.BROKER_RESOURCE_INSTANCE))
+        .thenReturn(new ExternalView(CommonConstants.Helix.BROKER_RESOURCE_INSTANCE));
+    when(helixAdmin.getInstanceConfig("testCluster", BROKER_INSTANCE))
+        .thenReturn(createBrokerInstanceConfig(BROKER_INSTANCE, "8099"));
+    AtomicInteger requests = new AtomicInteger();
+    BrokerRoutingReadyChecker.RoutingStatusClient routingStatusClient = (uri, authHeaders) -> {
+      requests.incrementAndGet();
+      return new SimpleHttpResponse(200, CommonConstants.Broker.SERVER_ROUTING_READY_RESPONSE);
+    };
+
+    try (BrokerRoutingReadyChecker checker = new BrokerRoutingReadyChecker(helixManager, 5_000L, false,
+        new NullAuthProvider(), routingStatusClient)) {
+      checker.check();
+      assertTrue(checker.isReady());
+    }
+    assertEquals(requests.get(), 1);
+  }
+
+  @Test
+  public void testMissingLiveBrokerDiscoveryFailsClosed() {
+    HelixManager helixManager = mock(HelixManager.class);
+    HelixAdmin helixAdmin = mock(HelixAdmin.class);
+    when(helixManager.getClusterManagmentTool()).thenReturn(helixAdmin);
+    when(helixManager.getClusterName()).thenReturn("testCluster");
+    when(helixManager.getInstanceName()).thenReturn(SERVER_INSTANCE);
+    mockLiveBrokers(helixManager, null);
+    AtomicInteger requests = new AtomicInteger();
+    BrokerRoutingReadyChecker.RoutingStatusClient routingStatusClient = (uri, authHeaders) -> {
+      requests.incrementAndGet();
+      return new SimpleHttpResponse(200, CommonConstants.Broker.SERVER_ROUTING_READY_RESPONSE);
+    };
+
+    try (BrokerRoutingReadyChecker checker = new BrokerRoutingReadyChecker(helixManager, 5_000L, false,
+        new NullAuthProvider(), routingStatusClient)) {
+      checker.check();
+      assertFalse(checker.isReady());
+    }
+    assertEquals(requests.get(), 0);
+  }
+
+  @Test
+  public void testPollingRequestDeadlineAllowsNextBrokerRequest() throws Exception {
+    CountDownLatch firstByteSent = new CountDownLatch(1);
+    CountDownLatch releaseSlowBody = new CountDownLatch(1);
+    HttpServer server = HttpServer.create(new InetSocketAddress(0), 0);
+    ExecutorService serverWorkers = Executors.newCachedThreadPool();
+    server.setExecutor(serverWorkers);
+    server.createContext("/slow", exchange -> {
+      exchange.sendResponseHeaders(200, 0);
+      try {
+        for (int i = 0; i < 200 && releaseSlowBody.getCount() != 0; i++) {
+          exchange.getResponseBody().write('x');
+          exchange.getResponseBody().flush();
+          firstByteSent.countDown();
+          if (releaseSlowBody.await(25, TimeUnit.MILLISECONDS)) {
+            break;
+          }
+        }
+        releaseSlowBody.await(5, TimeUnit.SECONDS);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      } catch (IOException ignored) {
+        // A cancelled client closes the connection while the handler is still writing.
+      } finally {
+        exchange.close();
+      }
+    });
+    server.createContext("/ready", exchange -> {
+      byte[] body = "ready".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+      exchange.sendResponseHeaders(200, body.length);
+      exchange.getResponseBody().write(body);
+      exchange.close();
+    });
+    server.start();
+
+    ScheduledExecutorService deadlineExecutor = Executors.newSingleThreadScheduledExecutor();
+    ExecutorService requests = Executors.newSingleThreadExecutor();
+    HttpClientConfig config = HttpClientConfig.newBuilder().withMaxConns(1).withMaxConnsPerRoute(1)
+        .withFollowRedirects(false).withAutomaticRetries(false).build();
+    BrokerRoutingReadyChecker.HttpRoutingStatusClient client =
+        new BrokerRoutingReadyChecker.HttpRoutingStatusClient(new HttpClient(config, null), deadlineExecutor, 2_000L);
+    String baseUrl = "http://localhost:" + server.getAddress().getPort();
+    Future<SimpleHttpResponse> slow = requests.submit(() -> client.get(URI.create(baseUrl + "/slow"), List.of()));
+    try {
+      assertTrue(firstByteSent.await(5, TimeUnit.SECONDS));
+      try {
+        SimpleHttpResponse response = slow.get(3, TimeUnit.SECONDS);
+        assertFalse("ready".equals(response.getResponse()));
+      } catch (ExecutionException e) {
+        assertTrue(e.getCause() instanceof IOException, "Expected a cancelled HTTP request: " + e.getCause());
+      }
+      Future<SimpleHttpResponse> ready = requests.submit(() -> client.get(URI.create(baseUrl + "/ready"), List.of()));
+      assertEquals(ready.get(2, TimeUnit.SECONDS).getResponse(), "ready");
+    } finally {
+      releaseSlowBody.countDown();
+      slow.cancel(true);
+      client.close();
+      deadlineExecutor.shutdownNow();
+      requests.shutdownNow();
+      server.stop(0);
+      serverWorkers.shutdownNow();
+    }
+  }
+
+  @Test
   public void testBrokerRequestUsesAuthProvider() throws Exception {
     HelixManager helixManager = mock(HelixManager.class);
     HelixAdmin helixAdmin = mock(HelixAdmin.class);
     when(helixManager.getClusterManagmentTool()).thenReturn(helixAdmin);
     when(helixManager.getClusterName()).thenReturn("testCluster");
     when(helixManager.getInstanceName()).thenReturn(SERVER_INSTANCE);
+    mockLiveBrokers(helixManager, List.of(BROKER_INSTANCE));
 
-    ExternalView brokerResource = new ExternalView(CommonConstants.Helix.BROKER_RESOURCE_INSTANCE);
-    brokerResource.setStateMap("0", Map.of(BROKER_INSTANCE, "ONLINE"));
-    when(helixAdmin.getResourceExternalView("testCluster", CommonConstants.Helix.BROKER_RESOURCE_INSTANCE))
-        .thenReturn(brokerResource);
     InstanceConfig instanceConfig = new InstanceConfig(BROKER_INSTANCE);
     instanceConfig.setHostName("localhost");
     instanceConfig.setPort("8099");
@@ -160,10 +283,7 @@ public class BrokerRoutingReadyCheckerTest {
     when(helixManager.getClusterManagmentTool()).thenReturn(helixAdmin);
     when(helixManager.getClusterName()).thenReturn("testCluster");
     when(helixManager.getInstanceName()).thenReturn(SERVER_INSTANCE);
-    ExternalView brokerResource = new ExternalView(CommonConstants.Helix.BROKER_RESOURCE_INSTANCE);
-    brokerResource.setStateMap("0", Map.of(BROKER_INSTANCE, "ONLINE", SECOND_BROKER_INSTANCE, "ONLINE"));
-    when(helixAdmin.getResourceExternalView("testCluster", CommonConstants.Helix.BROKER_RESOURCE_INSTANCE))
-        .thenReturn(brokerResource);
+    mockLiveBrokers(helixManager, List.of(BROKER_INSTANCE, SECOND_BROKER_INSTANCE));
     when(helixAdmin.getInstanceConfig("testCluster", BROKER_INSTANCE))
         .thenReturn(createBrokerInstanceConfig(BROKER_INSTANCE, "8099"));
     when(helixAdmin.getInstanceConfig("testCluster", SECOND_BROKER_INSTANCE))
@@ -281,10 +401,7 @@ public class BrokerRoutingReadyCheckerTest {
     when(helixManager.getClusterManagmentTool()).thenReturn(helixAdmin);
     when(helixManager.getClusterName()).thenReturn("testCluster");
     when(helixManager.getInstanceName()).thenReturn(SERVER_INSTANCE);
-    ExternalView brokerResource = new ExternalView(CommonConstants.Helix.BROKER_RESOURCE_INSTANCE);
-    brokerResource.setStateMap("0", Map.of(BROKER_INSTANCE, "ONLINE"));
-    when(helixAdmin.getResourceExternalView("testCluster", CommonConstants.Helix.BROKER_RESOURCE_INSTANCE))
-        .thenReturn(brokerResource);
+    mockLiveBrokers(helixManager, List.of(BROKER_INSTANCE));
     InstanceConfig instanceConfig = new InstanceConfig(BROKER_INSTANCE);
     instanceConfig.setHostName("localhost");
     instanceConfig.setPort("8099");
@@ -378,10 +495,7 @@ public class BrokerRoutingReadyCheckerTest {
     when(helixManager.getClusterManagmentTool()).thenReturn(helixAdmin);
     when(helixManager.getClusterName()).thenReturn("testCluster");
     when(helixManager.getInstanceName()).thenReturn(SERVER_INSTANCE);
-    ExternalView brokerResource = new ExternalView(CommonConstants.Helix.BROKER_RESOURCE_INSTANCE);
-    brokerResource.setStateMap("0", Map.of(BROKER_INSTANCE, "ONLINE"));
-    when(helixAdmin.getResourceExternalView("testCluster", CommonConstants.Helix.BROKER_RESOURCE_INSTANCE))
-        .thenReturn(brokerResource);
+    mockLiveBrokers(helixManager, List.of(BROKER_INSTANCE));
     InstanceConfig instanceConfig = new InstanceConfig(BROKER_INSTANCE);
     instanceConfig.setHostName("localhost");
     instanceConfig.setPort("8099");
@@ -397,5 +511,15 @@ public class BrokerRoutingReadyCheckerTest {
     instanceConfig.setHostName("localhost");
     instanceConfig.setPort(port);
     return instanceConfig;
+  }
+
+  private void mockLiveBrokers(HelixManager helixManager, List<String> liveInstances) {
+    HelixDataAccessor accessor = mock(HelixDataAccessor.class);
+    PropertyKey.Builder keyBuilder = mock(PropertyKey.Builder.class);
+    PropertyKey liveInstancesKey = mock(PropertyKey.class);
+    when(helixManager.getHelixDataAccessor()).thenReturn(accessor);
+    when(accessor.keyBuilder()).thenReturn(keyBuilder);
+    when(keyBuilder.liveInstances()).thenReturn(liveInstancesKey);
+    when(accessor.getChildNames(liveInstancesKey)).thenReturn(liveInstances);
   }
 }

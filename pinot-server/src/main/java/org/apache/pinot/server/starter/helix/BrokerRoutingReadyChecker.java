@@ -25,8 +25,9 @@ import java.net.URI;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
@@ -34,29 +35,33 @@ import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
+import org.apache.hc.client5.http.classic.methods.HttpGet;
+import org.apache.hc.client5.http.config.RequestConfig;
 import org.apache.hc.core5.http.Header;
+import org.apache.hc.core5.util.Timeout;
 import org.apache.helix.HelixAdmin;
+import org.apache.helix.HelixDataAccessor;
 import org.apache.helix.HelixManager;
-import org.apache.helix.model.ExternalView;
 import org.apache.helix.model.InstanceConfig;
 import org.apache.pinot.common.auth.AuthProviderUtils;
 import org.apache.pinot.common.auth.NullAuthProvider;
 import org.apache.pinot.common.utils.SimpleHttpResponse;
 import org.apache.pinot.common.utils.config.InstanceUtils;
-import org.apache.pinot.common.utils.helix.HelixHelper;
 import org.apache.pinot.common.utils.http.HttpClient;
 import org.apache.pinot.common.utils.http.HttpClientConfig;
 import org.apache.pinot.common.utils.tls.TlsUtils;
 import org.apache.pinot.spi.auth.AuthProvider;
 import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.spi.utils.InstanceTypeUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 
 /// Checks broker routing state while a server starts. A single background thread polls every online broker until all
 /// of them report the server as routable, then caches success. Readiness requests only read the cached state and never
-/// perform network I/O. Broker requests are sequential and have bounded connect, pool-checkout and response timeouts,
-/// so an unavailable broker cannot create unbounded tasks or threads.
+/// perform network I/O. Broker requests are sequential and have bounded connect, pool-checkout, response, and absolute
+/// request timeouts. A second daemon worker cancels a trickling request at its deadline, so an unavailable broker
+/// cannot hold the polling worker indefinitely or create unbounded tasks or threads.
 public class BrokerRoutingReadyChecker implements AutoCloseable {
   private static final Logger LOGGER = LoggerFactory.getLogger(BrokerRoutingReadyChecker.class);
   private static final long CHECK_INTERVAL_MS = 1_000L;
@@ -211,11 +216,14 @@ public class BrokerRoutingReadyChecker implements AutoCloseable {
         .withMaxConnsPerRoute(1)
         .withConnectionTimeoutMs((int) REQUEST_TIMEOUT_MS)
         .withFollowRedirects(false)
+        .withAutomaticRetries(false)
         .build();
-    RoutingStatusClient routingStatusClient = new SecureRoutingStatusClient(
-        new HttpRoutingStatusClient(new HttpClient(httpClientConfig, TlsUtils.getSslContext(), true)));
-    ScheduledExecutorService checkExecutor = Executors.newSingleThreadScheduledExecutor(
+    ScheduledThreadPoolExecutor checkExecutor = new ScheduledThreadPoolExecutor(2,
         new ThreadFactoryBuilder().setNameFormat("broker-routing-ready-check-%d").setDaemon(true).build());
+    checkExecutor.setRemoveOnCancelPolicy(true);
+    RoutingStatusClient routingStatusClient = new SecureRoutingStatusClient(
+        new HttpRoutingStatusClient(new HttpClient(httpClientConfig, TlsUtils.getSslContext(), true), checkExecutor,
+            REQUEST_TIMEOUT_MS));
     return createContext(helixManager, routingStatusClient, checkExecutor, authProvider);
   }
 
@@ -225,9 +233,18 @@ public class BrokerRoutingReadyChecker implements AutoCloseable {
     HelixAdmin helixAdmin = helixManager.getClusterManagmentTool();
     String clusterName = helixManager.getClusterName();
     Supplier<Set<String>> onlineBrokersSupplier = () -> {
-      ExternalView brokerResource = helixAdmin.getResourceExternalView(clusterName,
-          CommonConstants.Helix.BROKER_RESOURCE_INSTANCE);
-      return HelixHelper.getOnlineInstanceFromExternalView(brokerResource);
+      HelixDataAccessor accessor = helixManager.getHelixDataAccessor();
+      List<String> liveInstances = accessor.getChildNames(accessor.keyBuilder().liveInstances());
+      if (liveInstances == null) {
+        return Set.of();
+      }
+      Set<String> liveBrokers = new HashSet<>();
+      for (String instance : liveInstances) {
+        if (InstanceTypeUtils.isBroker(instance)) {
+          liveBrokers.add(instance);
+        }
+      }
+      return liveBrokers;
     };
     RoutingStatusClient secureRoutingStatusClient =
         routingStatusClient instanceof SecureRoutingStatusClient ? routingStatusClient
@@ -305,17 +322,34 @@ public class BrokerRoutingReadyChecker implements AutoCloseable {
     boolean test(Set<String> brokers, BooleanSupplier shouldStop);
   }
 
-  private static class HttpRoutingStatusClient implements RoutingStatusClient {
+  static class HttpRoutingStatusClient implements RoutingStatusClient {
     private final HttpClient _httpClient;
+    private final ScheduledExecutorService _checkExecutor;
+    private final long _requestTimeoutMs;
 
-    private HttpRoutingStatusClient(HttpClient httpClient) {
+    HttpRoutingStatusClient(HttpClient httpClient, ScheduledExecutorService checkExecutor, long requestTimeoutMs) {
       _httpClient = httpClient;
+      _checkExecutor = checkExecutor;
+      _requestTimeoutMs = requestTimeoutMs;
     }
 
     @Override
     public SimpleHttpResponse get(URI uri, List<Header> authHeaders) throws IOException {
-      return _httpClient.sendGetRequest(uri, authHeaders, REQUEST_TIMEOUT_MS, REQUEST_TIMEOUT_MS,
-          MAX_RESPONSE_LENGTH);
+      HttpGet request = new HttpGet(uri);
+      authHeaders.forEach(request::addHeader);
+      // The request-level config overrides the context config in Apache HttpClient; retain both existing timeouts.
+      request.setConfig(RequestConfig.custom()
+          .setResponseTimeout(Timeout.ofMilliseconds(_requestTimeoutMs))
+          .setConnectionRequestTimeout(Timeout.ofMilliseconds(_requestTimeoutMs))
+          .setHardCancellationEnabled(true)
+          .build());
+      ScheduledFuture<?> deadline = _checkExecutor.schedule(request::cancel, _requestTimeoutMs,
+          TimeUnit.MILLISECONDS);
+      try {
+        return _httpClient.sendRequest(request, _requestTimeoutMs, _requestTimeoutMs, MAX_RESPONSE_LENGTH);
+      } finally {
+        deadline.cancel(false);
+      }
     }
 
     @Override

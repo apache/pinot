@@ -45,5 +45,7 @@ public class HttpClientConfigTest {
     Assert.assertTrue(defaultConfig.getMaxConnPerRoute() < 0, "default value should be < 0");
     Assert.assertTrue(defaultConfig.getConnectionTimeoutMs() < 0, "default value should be < 0");
     Assert.assertFalse(defaultConfig.isDisableDefaultUserAgent(), "Default user agent should be enabled by default");
+    Assert.assertTrue(defaultConfig.isAutomaticRetries(), "Automatic retries should remain enabled by default");
+    Assert.assertFalse(HttpClientConfig.newBuilder().withAutomaticRetries(false).build().isAutomaticRetries());
   }
 }

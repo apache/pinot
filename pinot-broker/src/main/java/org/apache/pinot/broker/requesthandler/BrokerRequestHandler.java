@@ -29,6 +29,7 @@ import javax.annotation.concurrent.ThreadSafe;
 import javax.ws.rs.core.HttpHeaders;
 import org.apache.hc.client5.http.io.HttpClientConnectionManager;
 import org.apache.pinot.common.response.BrokerResponse;
+import org.apache.pinot.core.transport.ServerInstance;
 import org.apache.pinot.spi.auth.broker.RequesterIdentity;
 import org.apache.pinot.spi.exception.QueryException;
 import org.apache.pinot.spi.trace.RequestContext;
@@ -84,6 +85,22 @@ public interface BrokerRequestHandler {
     return 0;
   }
 
+  /// Called when the routing manager enables a server: when it first appears, and when it is enabled again after it
+  /// was disabled (as while it restarts) or excluded. A handler that caches connections to the server must assume they
+  /// point at a previous process and drop them, so the next query reconnects instead of writing into a half-open
+  /// socket. The default is a no-op; invoked on the Helix callback thread under the routing manager's lock, so it must
+  /// be quick and must not block.
+  default void onServerEnabled(ServerInstance serverInstance) {
+  }
+
+  /// Called when the routing manager sees a server removed from the cluster altogether (its instance config is
+  /// gone), and with the instance at the previous address when a server is back under the same id at a different
+  /// address. A handler that caches connections to that instance drops them: nothing will be routed there any more,
+  /// and a server later added back under the same id, or moved back to that address, is a new process. Same contract
+  /// as [#onServerEnabled].
+  default void onServerRemoved(ServerInstance serverInstance) {
+  }
+
   BrokerResponse handleRequest(JsonNode request, @Nullable SqlNodeAndOptions sqlNodeAndOptions,
       @Nullable RequesterIdentity requesterIdentity, RequestContext requestContext, @Nullable HttpHeaders httpHeaders)
       throws Exception;
@@ -106,10 +123,16 @@ public interface BrokerRequestHandler {
     throw new UnsupportedOperationException("Handler does not support Time Series requests");
   }
 
-  /// Handle an explain request for time-series queries.
-  /// Returns a BrokerResponse containing the logical explain plan.
+  /// @deprecated Implement the overload accepting the requester identity and headers.
+  @Deprecated
   default BrokerResponse handleExplainTimeSeriesRequest(String lang, String rawQueryParamString,
       Map<String, String> queryParams) {
+    throw new UnsupportedOperationException("Handler does not support Time Series explain requests");
+  }
+
+  /// Returns the logical explain plan after authorizing the requester.
+  default BrokerResponse handleExplainTimeSeriesRequest(String lang, String rawQueryParamString,
+      Map<String, String> queryParams, @Nullable RequesterIdentity requesterIdentity, HttpHeaders httpHeaders) {
     throw new UnsupportedOperationException("Handler does not support Time Series explain requests");
   }
 

@@ -569,9 +569,10 @@ public class ForwardIndexHandler extends BaseIndexHandler {
         "Legacy raw forward index for column=%s returned null ChunkCompressionType", column);
     ChunkCompressionType newCompressionType = newConfig.getChunkCompressionType();
 
-    // Note that default compression type (PASS_THROUGH for metric and LZ4 for dimension) is not considered if the
-    // compressionType is not explicitly provided in tableConfig. This is to avoid incorrectly rewriting all the
-    // forward indexes during segmentReload when the default compressionType changes.
+    // Note that the default compression type (PASS_THROUGH for metric, and otherwise whatever
+    // ForwardIndexConfig#getDefaultCompressionType() is set to) is not considered if the compressionType is not
+    // explicitly provided in tableConfig. This is to avoid incorrectly rewriting all the forward indexes during
+    // segmentReload when the default compressionType changes.
     return newCompressionType != null && existingCompressionType != newCompressionType;
   }
 
@@ -1118,6 +1119,13 @@ public class ForwardIndexHandler extends BaseIndexHandler {
     metadataProperties.put(getKeyFor(column, CARDINALITY), String.valueOf(cardinality));
     metadataProperties.put(getKeyFor(column, BITS_PER_ELEMENT),
         String.valueOf(PinotDataBitSet.getNumBitsPerValue(cardinality - 1)));
+    if (!fieldSpec.isSingleValueField()) {
+      // The new forward index is sized by the number of values just scanned, and its reader locates values from this
+      // metadata. Realtime segments sealed before #20448 recorded the number of docs here for a raw multi-value
+      // column, so write the scanned count instead of trusting the stored one.
+      metadataProperties.put(getKeyFor(column, TOTAL_NUMBER_OF_ENTRIES),
+          String.valueOf(statsCollector.getTotalNumberOfEntries()));
+    }
     CompressionStatsMetadata compressionMetadata = CompressionStatsMetadata.unavailable();
     if (_tableConfig.getIndexingConfig().isCompressionStatsEnabled()) {
       DataType storedType = fieldSpec.getDataType().getStoredType();
@@ -1423,12 +1431,12 @@ public class ForwardIndexHandler extends BaseIndexHandler {
           case STRING:
             if (singleValue) {
               String value = forwardIndex.getString(docId, context);
-              rowLength = Utf8Utils.encodedLengthWithReplacement(value);
+              rowLength = Utf8Utils.encodedLength(value);
               stats.addElement(rowLength, isAscii(value));
             } else {
               int numValues = forwardIndex.getStringMV(docId, stringBuffer, context);
               for (int i = 0; i < numValues; i++) {
-                int valueLength = Utf8Utils.encodedLengthWithReplacement(stringBuffer[i]);
+                int valueLength = Utf8Utils.encodedLength(stringBuffer[i]);
                 rowLength += valueLength;
                 stats.addElement(valueLength, isAscii(stringBuffer[i]));
               }

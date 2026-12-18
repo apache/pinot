@@ -205,4 +205,68 @@ public class HttpClientTest {
       server.stop(0);
     }
   }
+
+  @Test
+  public void testBoundedRetryableResponseDoesNotDrainChunkedRemainder() throws Exception {
+    for (int status : List.of(429, 503)) {
+      CountDownLatch releaseRemainder = new CountDownLatch(1);
+      HttpServer server = HttpServer.create(new InetSocketAddress(0), 0);
+      server.createContext("/slow", exchange -> {
+        exchange.sendResponseHeaders(status, 0);
+        exchange.getResponseBody().write("x".repeat(64).getBytes(UTF_8));
+        exchange.getResponseBody().flush();
+        try {
+          releaseRemainder.await(10, TimeUnit.SECONDS);
+          exchange.getResponseBody().write("y".repeat(64).getBytes(UTF_8));
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        } finally {
+          exchange.close();
+        }
+      });
+      server.start();
+      ExecutorService executor = Executors.newSingleThreadExecutor();
+      HttpClientConfig config = HttpClientConfig.newBuilder().withFollowRedirects(false).withAutomaticRetries(false)
+          .build();
+      try (HttpClient client = new HttpClient(config, null)) {
+        URI uri = URI.create("http://localhost:" + server.getAddress().getPort() + "/slow");
+        Future<SimpleHttpResponse> response = executor.submit(
+            () -> client.sendGetRequest(uri, List.of(), 5_000L, 5_000L, 32));
+        SimpleHttpResponse result = response.get(2, TimeUnit.SECONDS);
+        assertEquals(result.getStatusCode(), status);
+        assertTrue(result.getResponse().contains("x".repeat(32)));
+        assertFalse(result.getResponse().contains("x".repeat(33)));
+      } finally {
+        releaseRemainder.countDown();
+        executor.shutdownNow();
+        server.stop(0);
+      }
+    }
+  }
+
+  @Test
+  public void testRetryAfterDoesNotDelayBoundedPollingResponse() throws Exception {
+    AtomicInteger requests = new AtomicInteger();
+    HttpServer server = HttpServer.create(new InetSocketAddress(0), 0);
+    server.createContext("/retry-after", exchange -> {
+      requests.incrementAndGet();
+      exchange.getResponseHeaders().add("Retry-After", "4");
+      exchange.sendResponseHeaders(503, -1);
+      exchange.close();
+    });
+    server.start();
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    HttpClientConfig config = HttpClientConfig.newBuilder().withFollowRedirects(false).withAutomaticRetries(false)
+        .build();
+    try (HttpClient client = new HttpClient(config, null)) {
+      URI uri = URI.create("http://localhost:" + server.getAddress().getPort() + "/retry-after");
+      Future<SimpleHttpResponse> response = executor.submit(
+          () -> client.sendGetRequest(uri, List.of(), 5_000L, 5_000L, 32));
+      assertEquals(response.get(2, TimeUnit.SECONDS).getStatusCode(), 503);
+      assertEquals(requests.get(), 1);
+    } finally {
+      executor.shutdownNow();
+      server.stop(0);
+    }
+  }
 }
