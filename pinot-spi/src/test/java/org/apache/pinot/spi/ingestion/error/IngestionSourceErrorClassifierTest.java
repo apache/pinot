@@ -30,6 +30,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.net.ssl.SSLHandshakeException;
 import javax.security.auth.login.LoginException;
@@ -45,11 +48,6 @@ import org.testng.annotations.AfterMethod;
 import org.testng.annotations.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertSame;
-import static org.testng.Assert.assertTrue;
 
 
 public class IngestionSourceErrorClassifierTest {
@@ -111,60 +109,65 @@ public class IngestionSourceErrorClassifierTest {
   public void networkFailureUnderWrappersIsSourceRead() {
     Throwable failure = new RuntimeException("Pinot wrapper", new IllegalStateException(new ConnectException("x")));
     IngestionSourceErrorClassification classification = IngestionSourceErrorClassifier.classify(failure).get();
-    assertEquals(classification.getCategory(), IngestionSourceErrorCategory.SOURCE_READ);
-    assertEquals(classification.getExceptionClass(), ConnectException.class.getName());
+    assertThat(classification.getCategory()).isEqualTo(IngestionSourceErrorCategory.SOURCE_READ);
+    assertThat(classification.getExceptionClass()).isEqualTo(ConnectException.class.getName());
   }
 
   @Test
   public void peerRejectingOurCertificateIsAuthOverAnyTransport() {
     IngestionSourceErrorClassification rejected = IngestionSourceErrorClassifier.classify(new RuntimeException(
         "Error retrieving Avro schema", new SSLHandshakeException("Received fatal alert: bad_certificate"))).get();
-    assertEquals(rejected.getCategory(), IngestionSourceErrorCategory.AUTH);
-    assertEquals(categoryOf(new RuntimeException(new SSLHandshakeException("Received fatal alert: access_denied"))),
-        Optional.of(IngestionSourceErrorCategory.AUTH));
-    assertEquals(categoryOf(new RuntimeException(new SSLHandshakeException("Received fatal alert: handshake_failure"))),
-        Optional.of(IngestionSourceErrorCategory.SOURCE_READ));
+    assertThat(rejected.getCategory()).isEqualTo(IngestionSourceErrorCategory.AUTH);
+    assertThat(categoryOf(new RuntimeException(new SSLHandshakeException("Received fatal alert: access_denied"))))
+        .contains(IngestionSourceErrorCategory.AUTH);
+    assertThat(categoryOf(new RuntimeException(new SSLHandshakeException("Received fatal alert: handshake_failure"))))
+        .contains(IngestionSourceErrorCategory.SOURCE_READ);
+  }
+
+  @Test
+  public void embeddedAlertIsNotAPeerRejection() {
+    assertThat(categoryOf(new SSLHandshakeException("nested: Received fatal alert: bad_certificate")))
+        .contains(IngestionSourceErrorCategory.SOURCE_READ);
   }
 
   @Test
   public void anyNetworkFailureIsSourceReadWhoeverOwnsTheEndpoint() {
-    assertEquals(categoryOf(new RuntimeException(
-        new ConnectException("Connect to 169.254.169.254:80 [/169.254.169.254] failed: Connection refused"))),
-        Optional.of(IngestionSourceErrorCategory.SOURCE_READ));
-    assertEquals(categoryOf(new RuntimeException(new BindException("Cannot assign requested address"))),
-        Optional.of(IngestionSourceErrorCategory.SOURCE_READ));
-    assertEquals(categoryOf(new RuntimeException(new SocketException("Too many open files"))),
-        Optional.of(IngestionSourceErrorCategory.SOURCE_READ));
-    assertEquals(categoryOf(new RuntimeException(new SocketException("Connection reset"))),
-        Optional.of(IngestionSourceErrorCategory.SOURCE_READ));
+    assertThat(categoryOf(new RuntimeException(
+        new ConnectException("Connect to 169.254.169.254:80 [/169.254.169.254] failed: Connection refused"))))
+        .contains(IngestionSourceErrorCategory.SOURCE_READ);
+    assertThat(categoryOf(new RuntimeException(new BindException("Cannot assign requested address"))))
+        .contains(IngestionSourceErrorCategory.SOURCE_READ);
+    assertThat(categoryOf(new RuntimeException(new SocketException("Too many open files"))))
+        .contains(IngestionSourceErrorCategory.SOURCE_READ);
+    assertThat(categoryOf(new RuntimeException(new SocketException("Connection reset"))))
+        .contains(IngestionSourceErrorCategory.SOURCE_READ);
   }
 
   @Test
   public void socketTimeoutIsSourceReadThoughItExtendsInterruptedIOException() {
-    assertEquals(categoryOf(new RuntimeException(new SocketTimeoutException("Read timed out"))),
-        Optional.of(IngestionSourceErrorCategory.SOURCE_READ));
-    assertEquals(categoryOf(new RuntimeException(new InterruptedIOException())), Optional.empty());
+    assertThat(categoryOf(new RuntimeException(new SocketTimeoutException("Read timed out"))))
+        .contains(IngestionSourceErrorCategory.SOURCE_READ);
+    assertThat(categoryOf(new RuntimeException(new InterruptedIOException()))).isEmpty();
   }
 
   @Test
   public void unrelatedFailureIsNotClassified() {
-    assertEquals(categoryOf(new IllegalArgumentException("bad config")), Optional.empty());
-    assertEquals(categoryOf(new RuntimeException(new InterruptedException())), Optional.empty());
+    assertThat(categoryOf(new IllegalArgumentException("bad config"))).isEmpty();
+    assertThat(categoryOf(new RuntimeException(new InterruptedException()))).isEmpty();
   }
 
   @Test
   public void exclusionBeneathADecidingSourceExceptionWins() {
     register(TEST_RULES);
-    assertEquals(categoryOf(new RefusedException(new OurFailureException())), Optional.empty());
-    assertEquals(categoryOf(new RuntimeException(new OurFailureException().initCause(new RefusedException(null)))),
-        Optional.of(IngestionSourceErrorCategory.AUTH));
+    assertThat(categoryOf(new RefusedException(new OurFailureException()))).isEmpty();
+    assertThat(categoryOf(new RuntimeException(new OurFailureException().initCause(new RefusedException(null)))))
+        .contains(IngestionSourceErrorCategory.AUTH);
   }
 
   @Test
   public void sourceRuleBeatsGenericNetworkRule() {
     register(TEST_RULES);
-    assertEquals(categoryOf(new RefusedException(new ConnectException("x"))),
-        Optional.of(IngestionSourceErrorCategory.AUTH));
+    assertThat(categoryOf(new RefusedException(new ConnectException("x")))).contains(IngestionSourceErrorCategory.AUTH);
   }
 
   @Test
@@ -172,7 +175,7 @@ public class IngestionSourceErrorClassifierTest {
     register(TEST_RULES);
     Throwable failure = new MissingException();
     failure.addSuppressed(new RuntimeException("cleanup failed", new RefusedException(null)));
-    assertEquals(categoryOf(failure), Optional.of(IngestionSourceErrorCategory.AUTH));
+    assertThat(categoryOf(failure)).contains(IngestionSourceErrorCategory.AUTH);
   }
 
   @Test
@@ -189,7 +192,7 @@ public class IngestionSourceErrorClassifierTest {
     for (List<Throwable> branches : List.of(List.of(cancelled, refused), List.of(refused, cancelled))) {
       Throwable failure = new RuntimeException("all attempts failed");
       branches.forEach(failure::addSuppressed);
-      assertEquals(categoryOf(failure), Optional.of(IngestionSourceErrorCategory.AUTH));
+      assertThat(categoryOf(failure)).contains(IngestionSourceErrorCategory.AUTH);
     }
   }
 
@@ -200,12 +203,12 @@ public class IngestionSourceErrorClassifierTest {
     IngestionSourceErrorClassifier.registerGenericRule(remoteFileMissing);
     try {
       register(TEST_RULES);
-      assertEquals(categoryOf(new RuntimeException(new FileNotFoundException("s3://bucket/input"))),
-          Optional.of(IngestionSourceErrorCategory.SOURCE_READ));
-      assertEquals(categoryOf(new RefusedException(new FileNotFoundException("s3://bucket/input"))),
-          Optional.of(IngestionSourceErrorCategory.AUTH));
-      assertEquals(categoryOf(new OurFailureException().initCause(new FileNotFoundException("s3://bucket/input"))),
-          Optional.empty());
+      assertThat(categoryOf(new RuntimeException(new FileNotFoundException("s3://bucket/input"))))
+          .contains(IngestionSourceErrorCategory.SOURCE_READ);
+      assertThat(categoryOf(new RefusedException(new FileNotFoundException("s3://bucket/input"))))
+          .contains(IngestionSourceErrorCategory.AUTH);
+      assertThat(categoryOf(new OurFailureException().initCause(new FileNotFoundException("s3://bucket/input"))))
+          .isEmpty();
     } finally {
       IngestionSourceErrorClassifier.unregisterGenericRule(remoteFileMissing);
     }
@@ -226,17 +229,50 @@ public class IngestionSourceErrorClassifierTest {
     List<IngestionSourceErrorRule> rules = List.of(failing, missingIsRead, missingIsAuth, connectIsAuth);
     rules.forEach(IngestionSourceErrorClassifier::registerGenericRule);
     try {
-      assertEquals(categoryOf(new RuntimeException(new FileNotFoundException("s3://bucket/input"))),
-          Optional.of(IngestionSourceErrorCategory.AUTH));
-      assertEquals(categoryOf(new RuntimeException(new ConnectException("refused"))),
-          Optional.of(IngestionSourceErrorCategory.SOURCE_READ));
+      assertThat(categoryOf(new RuntimeException(new FileNotFoundException("s3://bucket/input"))))
+          .contains(IngestionSourceErrorCategory.AUTH);
+      assertThat(categoryOf(new RuntimeException(new ConnectException("refused"))))
+          .contains(IngestionSourceErrorCategory.SOURCE_READ);
       Throwable failure = new RuntimeException("task failed");
       failure.addSuppressed(sourceCall(new RuntimeException("source read failed", new IllegalStateException())));
       failure.addSuppressed(new RuntimeException("deep store read failed", new FileNotFoundException("/segments/a")));
-      assertEquals(categoryOf(failure), Optional.empty());
+      assertThat(categoryOf(failure)).isEmpty();
     } finally {
       rules.forEach(IngestionSourceErrorClassifier::unregisterGenericRule);
     }
+  }
+
+  @Test(timeOut = 10_000)
+  public void registrationDuringClassificationIsVisibleToLaterCalls()
+      throws Exception {
+    CountDownLatch entered = new CountDownLatch(1);
+    CountDownLatch resume = new CountDownLatch(1);
+    register((node, below, evidence) -> {
+      entered.countDown();
+      try {
+        resume.await();
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+      return null;
+    });
+    register(TEST_RULES);
+    FutureTask<Optional<IngestionSourceErrorCategory>> first =
+        new FutureTask<>(() -> categoryOf(new MissingException()));
+    Thread worker = new Thread(first);
+    worker.start();
+    try {
+      assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+      register((node, below, evidence) -> node instanceof MissingException
+          ? IngestionSourceErrorVerdict.auth("denied", null) : null);
+    } finally {
+      resume.countDown();
+      worker.join(5_000);
+    }
+    assertThat(first.get(5, TimeUnit.SECONDS)).isPresent();
+    assertThat(categoryOf(new MissingException())).contains(IngestionSourceErrorCategory.AUTH);
+    unregister();
+    assertThat(categoryOf(new MissingException())).isEmpty();
   }
 
   @Test
@@ -250,14 +286,14 @@ public class IngestionSourceErrorClassifierTest {
 
     register(readRule);
     register(authRule);
-    assertEquals(categoryOf(new MissingException()), Optional.of(IngestionSourceErrorCategory.AUTH));
+    assertThat(categoryOf(new MissingException())).contains(IngestionSourceErrorCategory.AUTH);
     unregister();
     register(authRule);
     register(readRule);
-    assertEquals(categoryOf(new MissingException()), Optional.of(IngestionSourceErrorCategory.AUTH));
+    assertThat(categoryOf(new MissingException())).contains(IngestionSourceErrorCategory.AUTH);
 
     register(noneRule);
-    assertEquals(categoryOf(new MissingException()), Optional.empty());
+    assertThat(categoryOf(new MissingException())).isEmpty();
   }
 
   @Test
@@ -278,14 +314,14 @@ public class IngestionSourceErrorClassifierTest {
   private static void assertLowestCodeWins() {
     IngestionSourceErrorClassification classification =
         IngestionSourceErrorClassifier.classify(new MissingException()).orElseThrow();
-    assertEquals(classification.getCode(), "a");
-    assertEquals(classification.getTarget(), "broker");
+    assertThat(classification.getCode()).isEqualTo("a");
+    assertThat(classification.getTarget()).isEqualTo("broker");
   }
 
   @Test
   public void registeredRuleNeverOverridesABuiltInDecision() {
     register((node, below, evidence) -> IngestionSourceErrorVerdict.auth("any", null));
-    assertEquals(categoryOf(new RuntimeException("wrapper", new InterruptedException())), Optional.empty());
+    assertThat(categoryOf(new RuntimeException("wrapper", new InterruptedException()))).isEmpty();
   }
 
   @Test
@@ -300,7 +336,7 @@ public class IngestionSourceErrorClassifierTest {
       throw new Error("plain error");
     });
     register(TEST_RULES);
-    assertEquals(categoryOf(new MissingException()), Optional.of(IngestionSourceErrorCategory.SOURCE_READ));
+    assertThat(categoryOf(new MissingException())).contains(IngestionSourceErrorCategory.SOURCE_READ);
   }
 
   @Test
@@ -311,15 +347,15 @@ public class IngestionSourceErrorClassifierTest {
         throw new IllegalStateException("getMessage fails");
       }
     };
-    assertEquals(categoryOf(new RuntimeException("wrapper", hostileNetwork)), Optional.of(
-        IngestionSourceErrorCategory.SOURCE_READ));
+    assertThat(categoryOf(new RuntimeException("wrapper", hostileNetwork)))
+        .contains(IngestionSourceErrorCategory.SOURCE_READ);
     Throwable hostileLogin = new LoginException() {
       @Override
       public String getMessage() {
         throw new IllegalStateException("getMessage fails");
       }
     };
-    assertEquals(categoryOf(new RuntimeException("wrapper", hostileLogin)), Optional.empty());
+    assertThat(categoryOf(new RuntimeException("wrapper", hostileLogin))).isEmpty();
 
     register((node, below, evidence) -> {
       throw IngestionSourceErrorClassifierTest.<RuntimeException>sneaky(new IOException("checked"));
@@ -327,20 +363,20 @@ public class IngestionSourceErrorClassifierTest {
     register((node, below, evidence) -> {
       throw new StackOverflowError();
     });
-    assertEquals(categoryOf(new ConnectException("refused")), Optional.of(IngestionSourceErrorCategory.SOURCE_READ));
+    assertThat(categoryOf(new ConnectException("refused"))).contains(IngestionSourceErrorCategory.SOURCE_READ);
     Throwable hostileCause = new RuntimeException("wrapper") {
       @Override
       public synchronized Throwable getCause() {
         throw new IllegalStateException("getCause fails");
       }
     };
-    assertEquals(categoryOf(hostileCause), Optional.empty());
+    assertThat(categoryOf(hostileCause)).isEmpty();
 
     RuntimeException a = new RuntimeException("a");
     RuntimeException b = new RuntimeException("b", a);
     a.initCause(b);
     a.addSuppressed(b);
-    assertEquals(categoryOf(a), Optional.empty());
+    assertThat(categoryOf(a)).isEmpty();
   }
 
   @Test
@@ -356,21 +392,20 @@ public class IngestionSourceErrorClassifierTest {
     WarnCapture warnings = WarnCapture.attachTo(IngestionSourceErrorClassifier.class.getName());
     try {
       for (int i = 0; i < 1_000; i++) {
-        assertEquals(categoryOf(new ConnectException(marker)), Optional.of(IngestionSourceErrorCategory.SOURCE_READ));
+        assertThat(categoryOf(new ConnectException(marker))).contains(IngestionSourceErrorCategory.SOURCE_READ);
       }
-      assertEquals(warnings._rendered.size(), 1, warnings._rendered.toString());
+      assertThat(warnings._rendered).hasSize(1);
       String ruleWarning = warnings._rendered.get(0);
-      assertTrue(ruleWarning.startsWith("Ingestion source error rule: " + brokenRule.getClass().getName() + " failed"),
-          ruleWarning);
-      assertTrue(ruleWarning.contains(IllegalStateException.class.getName()), ruleWarning);
-      assertFalse(ruleWarning.contains(marker), ruleWarning);
+      assertThat(ruleWarning).startsWith("Ingestion source error rule: " + brokenRule.getClass().getName() + " failed");
+      assertThat(ruleWarning).contains(IllegalStateException.class.getName());
+      assertThat(ruleWarning).doesNotContain(marker);
 
       IngestionSourceErrorClassifier.LAST_FAILURE_LOG_MS.set(System.currentTimeMillis() - 50_000);
       categoryOf(new ConnectException(marker));
-      assertEquals(warnings._rendered.size(), 1, warnings._rendered.toString());
+      assertThat(warnings._rendered).hasSize(1);
       IngestionSourceErrorClassifier.LAST_FAILURE_LOG_MS.set(System.currentTimeMillis() - 70_000);
       categoryOf(new ConnectException(marker));
-      assertEquals(warnings._rendered.size(), 2, warnings._rendered.toString());
+      assertThat(warnings._rendered).hasSize(2);
 
       IngestionSourceErrorClassifier.LAST_FAILURE_LOG_MS.set(0);
       Throwable hostileCause = new RuntimeException(marker) {
@@ -379,15 +414,15 @@ public class IngestionSourceErrorClassifierTest {
           throw new IllegalStateException(marker);
         }
       };
-      assertEquals(categoryOf(hostileCause), Optional.empty());
-      assertEquals(warnings._rendered.size(), 3, warnings._rendered.toString());
+      assertThat(categoryOf(hostileCause)).isEmpty();
+      assertThat(warnings._rendered).hasSize(3);
       String walkWarning = warnings._rendered.get(2);
-      assertTrue(walkWarning.startsWith(
-          "Failed to classify an ingestion source failure: " + hostileCause.getClass().getName()), walkWarning);
-      assertFalse(walkWarning.contains(marker), walkWarning);
+      assertThat(walkWarning).startsWith(
+          "Failed to classify an ingestion source failure: " + hostileCause.getClass().getName());
+      assertThat(walkWarning).doesNotContain(marker);
       IngestionSourceErrorClassifier.LAST_FAILURE_LOG_MS.set(0);
-      assertEquals(IngestionSourceErrorClassifier.classify(null), Optional.empty());
-      assertEquals(warnings._rendered.size(), 4, warnings._rendered.toString());
+      assertThat(IngestionSourceErrorClassifier.classify(null)).isEmpty();
+      assertThat(warnings._rendered).hasSize(4);
     } finally {
       warnings.detach();
     }
@@ -455,27 +490,27 @@ public class IngestionSourceErrorClassifierTest {
   public void recordedEvidenceDecidesAndIsNeverAFailureOfItsOwn() {
     Throwable unreachable = IngestionSourceErrorEvidence.attach(new RuntimeException("connect failed"),
         new IngestionSourceErrorEvidence().setEvidence(0, IngestionSourceErrorEvidence.UNREACHABLE));
-    assertEquals(categoryOf(new RuntimeException("wrapper", unreachable)),
-        Optional.of(IngestionSourceErrorCategory.SOURCE_READ));
+    assertThat(categoryOf(new RuntimeException("wrapper", unreachable)))
+        .contains(IngestionSourceErrorCategory.SOURCE_READ);
 
     Throwable missingTopic = IngestionSourceErrorEvidence.attach(new RuntimeException("Topic does not exist"),
         new IngestionSourceErrorEvidence().setEvidence(0, IngestionSourceErrorEvidence.UNKNOWN_TOPIC_OR_PARTITION));
     IngestionSourceErrorClassification classification = IngestionSourceErrorClassifier.classify(missingTopic).get();
-    assertEquals(classification.getCategory(), IngestionSourceErrorCategory.SOURCE_READ);
-    assertEquals(classification.getTarget(), IngestionSourceErrorVerdict.TARGET_BROKER);
+    assertThat(classification.getCategory()).isEqualTo(IngestionSourceErrorCategory.SOURCE_READ);
+    assertThat(classification.getTarget()).isEqualTo(IngestionSourceErrorVerdict.TARGET_BROKER);
 
     Throwable badKey = IngestionSourceErrorEvidence.attach(new IOException("Invalid PKCS#8 data."),
         new IngestionSourceErrorEvidence().setEvidence(0, IngestionSourceErrorEvidence.LOCAL_PRECHECK));
-    assertEquals(categoryOf(badKey), Optional.of(IngestionSourceErrorCategory.AUTH));
+    assertThat(categoryOf(badKey)).contains(IngestionSourceErrorCategory.AUTH);
 
     Throwable unknownCode = IngestionSourceErrorEvidence.attach(new IOException("trust store unreadable"),
         new IngestionSourceErrorEvidence().setEvidence(0, "some_plugin_code"));
-    assertEquals(categoryOf(new ConnectException().initCause(unknownCode)),
-        Optional.of(IngestionSourceErrorCategory.SOURCE_READ));
+    assertThat(categoryOf(new ConnectException().initCause(unknownCode)))
+        .contains(IngestionSourceErrorCategory.SOURCE_READ);
 
     Throwable targetOnly = IngestionSourceErrorEvidence.attach(new IllegalStateException(),
         new IngestionSourceErrorEvidence().setTarget(IngestionSourceErrorVerdict.TARGET_BROKER));
-    assertEquals(categoryOf(targetOnly), Optional.empty());
+    assertThat(categoryOf(targetOnly)).isEmpty();
   }
 
   @Test
@@ -484,10 +519,11 @@ public class IngestionSourceErrorClassifierTest {
     };
     IngestionSourceErrorEvidence evidence =
         new IngestionSourceErrorEvidence().setEvidence(0, IngestionSourceErrorEvidence.UNREACHABLE);
-    assertSame(IngestionSourceErrorEvidence.attach(unsuppressible, evidence), unsuppressible);
-    assertEquals(unsuppressible.getSuppressed().length, 0);
-    assertEquals(IngestionSourceErrorEvidence.of(unsuppressible).getCode(), IngestionSourceErrorEvidence.UNREACHABLE);
-    assertEquals(categoryOf(unsuppressible), Optional.of(IngestionSourceErrorCategory.SOURCE_READ));
+    assertThat(IngestionSourceErrorEvidence.attach(unsuppressible, evidence)).isSameAs(unsuppressible);
+    assertThat(unsuppressible.getSuppressed().length).isEqualTo(0);
+    assertThat(IngestionSourceErrorEvidence.of(unsuppressible).getCode())
+        .isEqualTo(IngestionSourceErrorEvidence.UNREACHABLE);
+    assertThat(categoryOf(unsuppressible)).contains(IngestionSourceErrorCategory.SOURCE_READ);
   }
 
   private static <T extends Throwable> T sourceCall(T failure) {
@@ -517,14 +553,14 @@ public class IngestionSourceErrorClassifierTest {
     Throwable failure = new RuntimeException("task failed");
     failure.addSuppressed(sourceCall(new RuntimeException("source read failed", new MissingException())));
     failure.addSuppressed(new RuntimeException("deep store read failed", new RefusedException(null)));
-    assertEquals(categoryOf(failure), Optional.of(IngestionSourceErrorCategory.SOURCE_READ));
+    assertThat(categoryOf(failure)).contains(IngestionSourceErrorCategory.SOURCE_READ);
 
     Throwable sourceFailure = sourceCall(new RuntimeException("source call failed", new IllegalStateException()));
     sourceFailure.addSuppressed(new RuntimeException("close failed", new ConnectException("refused")));
-    assertEquals(categoryOf(sourceFailure), Optional.empty());
+    assertThat(categoryOf(sourceFailure)).isEmpty();
     Throwable unmarked = new RuntimeException("source call failed", new IllegalStateException());
     unmarked.addSuppressed(new RuntimeException("close failed", new ConnectException("refused")));
-    assertEquals(categoryOf(unmarked), Optional.of(IngestionSourceErrorCategory.SOURCE_READ));
+    assertThat(categoryOf(unmarked)).contains(IngestionSourceErrorCategory.SOURCE_READ);
   }
 
   @Test
@@ -535,8 +571,8 @@ public class IngestionSourceErrorClassifierTest {
         new IngestionSourceErrorEvidence().setResource("https://broker.example.com:9093");
     IngestionSourceErrorClassification classification = IngestionSourceErrorClassifier.classify(
         IngestionSourceErrorEvidence.attach(new RuntimeException("wrapper", refusal), evidence)).get();
-    assertSame(classification.getException(), refusal);
-    assertEquals(classification.getEvidence().getResource(), "https://broker.example.com:9093");
+    assertThat(classification.getException()).isSameAs(refusal);
+    assertThat(classification.getEvidence().getResource()).isEqualTo("https://broker.example.com:9093");
   }
 
   @Test
@@ -552,8 +588,9 @@ public class IngestionSourceErrorClassifierTest {
         new IngestionSourceErrorEvidence().setTarget(IngestionSourceErrorVerdict.TARGET_BROKER));
     IngestionSourceErrorEvidence.attach(failure,
         new IngestionSourceErrorEvidence().setTarget(IngestionSourceErrorVerdict.TARGET_IDP));
-    assertEquals(IngestionSourceErrorEvidence.of(failure).getTarget(), IngestionSourceErrorVerdict.TARGET_BROKER);
-    assertEquals(failure.getSuppressed().length, 1);
+    assertThat(IngestionSourceErrorEvidence.of(failure).getTarget())
+        .isEqualTo(IngestionSourceErrorVerdict.TARGET_BROKER);
+    assertThat(failure.getSuppressed().length).isEqualTo(1);
   }
 
   @Test
@@ -562,20 +599,19 @@ public class IngestionSourceErrorClassifierTest {
         .setResource("https://fixture-user:fixture-secret@registry.example.com:8081/subjects?token=fixture-token")
         .setEvidence(403, "denied\nforged log line" + "x".repeat(200))
         .setTarget("schema registry");
-    assertEquals(evidence.getResource(), "https://registry.example.com:8081");
-    assertEquals(evidence.getTarget(), "schema_registry");
+    assertThat(evidence.getResource()).isEqualTo("https://registry.example.com:8081");
+    assertThat(evidence.getTarget()).isEqualTo("schema_registry");
     String code = evidence.getCode();
-    assertTrue(code.length() <= 64, code);
-    assertFalse(code.contains("\n"), code);
-    assertEquals(new IngestionSourceErrorEvidence().setResource("broker-1:9092 SASL_SSL").getResource(), "unknown");
-    assertEquals(IngestionSourceErrorVerdict.token("a😀b\uD83D c"), "a_b__c");
-    assertEquals(IngestionSourceErrorVerdict.token("😀".repeat(100_000)), "_".repeat(64));
+    assertThat(code).hasSizeLessThanOrEqualTo(64);
+    assertThat(code).doesNotContain("\n");
+    assertThat(new IngestionSourceErrorEvidence().setResource("broker-1:9092 SASL_SSL").getResource())
+        .isEqualTo("unknown");
+    assertThat(IngestionSourceErrorVerdict.token("a😀b\uD83D c")).isEqualTo("a_b__c");
+    assertThat(IngestionSourceErrorVerdict.token("😀".repeat(100_000))).isEqualTo("_".repeat(64));
 
     Throwable failure = IngestionSourceErrorEvidence.attach(new RuntimeException(), evidence);
     String printed = IngestionSourceErrorEvidence.of(failure).getMessage();
-    assertFalse(printed.contains("fixture-secret"), printed);
-    assertFalse(printed.contains("fixture-token"), printed);
-    assertFalse(printed.contains("fixture-user"), printed);
-    assertNull(IngestionSourceErrorEvidence.of(new RuntimeException()));
+    assertThat(printed).doesNotContain("fixture-secret", "fixture-token", "fixture-user");
+    assertThat(IngestionSourceErrorEvidence.of(new RuntimeException())).isNull();
   }
 }

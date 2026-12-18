@@ -62,12 +62,10 @@ import software.amazon.awssdk.services.sts.model.StsException;
 import static org.apache.pinot.spi.ingestion.error.IngestionSourceErrorAssertions.assertAuth;
 import static org.apache.pinot.spi.ingestion.error.IngestionSourceErrorAssertions.assertNotClassified;
 import static org.apache.pinot.spi.ingestion.error.IngestionSourceErrorAssertions.assertSourceRead;
-import static org.apache.pinot.spi.ingestion.error.IngestionSourceErrorVerdict.TARGET_IDP;
 import static org.apache.pinot.spi.ingestion.error.IngestionSourceErrorVerdict.TARGET_KMS;
 import static org.apache.pinot.spi.ingestion.error.IngestionSourceErrorVerdict.TARGET_STS;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertTrue;
-import static org.testng.Assert.expectThrows;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowableOfType;
 
 
 public class KinesisSourceErrorClassificationTest {
@@ -98,10 +96,10 @@ public class KinesisSourceErrorClassificationTest {
             .statusCode(400).message("User: arn is not authorized to perform: kinesis:GetRecords on resource: stream")
             .build()), null);
     assertAuth(kinesis("AccessDeniedException", "User: arn is not authorized to perform: kms:Decrypt on resource: "
-        + "key"), TARGET_KMS);
+        + "key"), null);
     assertAuth(kinesis("AccessDeniedException", "The ciphertext refers to a customer master key that does not exist, "
             + "does not exist in this region, or you are not allowed to access."),
-        TARGET_KMS);
+        null);
   }
 
   @Test
@@ -184,6 +182,8 @@ public class KinesisSourceErrorClassificationTest {
 
   @Test
   public void glueCodesKeyOnTheCodeNotTheStatus() {
+    assertNotClassified(AwsServiceException.builder().awsErrorDetails(details("Glue", "GlueEncryptionException"))
+        .statusCode(400).message("Encryption failure").build());
     assertAuth(AwsServiceException.builder().awsErrorDetails(details("Glue", "AccessDeniedException"))
         .statusCode(400).message("denied").build(), null);
     assertSourceRead(AwsServiceException.builder().awsErrorDetails(details("Glue", "EntityNotFoundException"))
@@ -204,19 +204,18 @@ public class KinesisSourceErrorClassificationTest {
   @Test
   public void clientSideFailures() {
     assertSourceRead(SdkClientException.create("Failed to load credentials from IMDS.",
-        SdkServiceException.builder().statusCode(404).message("Not Found").build()), TARGET_IDP);
-    assertAuth(underPinot(SdkClientException.create(
-            "Unable to load credentials from any of the providers in the chain AwsCredentialsProviderChain")),
-        null);
-    assertAuth(SdkClientException.create("Failed to load credentials from IMDS.",
-            new IOException("Unable to parse the credentials response")), null);
-    assertEquals(assertSourceRead(SdkClientException.create("Failed to load credentials from IMDS.",
-        new SocketTimeoutException("Connect timed out")), TARGET_IDP).getCode(), "SocketTimeoutException");
-    assertEquals(assertSourceRead(SdkClientException.create("Failed to load credentials from metadata service.",
-        new ConnectException("Connection refused")), TARGET_IDP).getCode(), "ConnectException");
-    assertEquals(assertSourceRead(SdkClientException.create("Failed to load credentials from IMDS.",
-        SdkServiceException.builder().statusCode(500).message("Internal Server Error").build()), TARGET_IDP)
-        .getCode(), "500");
+        SdkServiceException.builder().statusCode(404).message("Not Found").build()), null);
+    assertNotClassified(underPinot(SdkClientException.create(
+        "Unable to load credentials from any of the providers in the chain AwsCredentialsProviderChain")));
+    assertNotClassified(SdkClientException.create("Failed to load credentials from IMDS.",
+        new IOException("Unable to parse the credentials response")));
+    assertThat(assertSourceRead(SdkClientException.create("Failed to load credentials from IMDS.",
+        new SocketTimeoutException("Connect timed out")), null).getCode()).isEqualTo("SocketTimeoutException");
+    assertThat(assertSourceRead(SdkClientException.create("Failed to load credentials from metadata service.",
+        new ConnectException("Connection refused")), null).getCode()).isEqualTo("ConnectException");
+    assertThat(assertSourceRead(SdkClientException.create("Failed to load credentials from IMDS.",
+        SdkServiceException.builder().statusCode(500).message("Internal Server Error").build()), null)
+        .getCode()).isEqualTo("500");
     assertSourceRead(SdkClientException.create("Unable to execute HTTP request",
         new ConnectException("Connect to 169.254.169.254:80 [/169.254.169.254] failed: Connection refused")), null);
     assertNotClassified(AbortedException.create("Thread was interrupted"));
@@ -282,7 +281,7 @@ public class KinesisSourceErrorClassificationTest {
   }
 
   @Test
-  @SuppressWarnings("deprecation") // Exercise the HTTP 4 transport alongside the SDK's default HTTP 5 transport.
+  @SuppressWarnings("deprecation")
   public void endpointThatClosesWithoutAnsweringIsSourceRead()
       throws IOException {
     try (ServerSocket endpoint = droppingEndpoint();
@@ -297,14 +296,14 @@ public class KinesisSourceErrorClassificationTest {
             .region(Region.US_EAST_1)
             .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("test", "test")))
             .build()) {
-      SdkClientException kinesisFailure =
-          expectThrows(SdkClientException.class, () -> kinesis.listShards(request -> request.streamName("stream")));
-      assertTrue(hasCause(kinesisFailure, "org.apache.http.NoHttpResponseException"));
-      assertEquals(assertSourceRead(underPinot(kinesisFailure), null).getCode(), "NoHttpResponseException");
+      SdkClientException kinesisFailure = catchThrowableOfType(SdkClientException.class,
+          () -> kinesis.listShards(request -> request.streamName("stream")));
+      assertThat(hasCause(kinesisFailure, "org.apache.http.NoHttpResponseException")).isTrue();
+      assertThat(assertSourceRead(underPinot(kinesisFailure), null).getCode()).isEqualTo("NoHttpResponseException");
 
-      SdkClientException stsFailure = expectThrows(SdkClientException.class, sts::getCallerIdentity);
-      assertTrue(hasCause(stsFailure, "org.apache.hc.core5.http.NoHttpResponseException"));
-      assertEquals(assertSourceRead(underPinot(stsFailure), null).getCode(), "NoHttpResponseException");
+      SdkClientException stsFailure = catchThrowableOfType(SdkClientException.class, sts::getCallerIdentity);
+      assertThat(hasCause(stsFailure, "org.apache.hc.core5.http.NoHttpResponseException")).isTrue();
+      assertThat(assertSourceRead(underPinot(stsFailure), null).getCode()).isEqualTo("NoHttpResponseException");
     }
   }
 

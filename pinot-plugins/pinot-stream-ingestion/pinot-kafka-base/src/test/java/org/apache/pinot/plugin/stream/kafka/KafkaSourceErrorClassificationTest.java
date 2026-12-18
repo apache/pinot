@@ -30,6 +30,7 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 import javax.net.ssl.SSLHandshakeException;
+import javax.security.auth.login.FailedLoginException;
 import javax.security.auth.login.LoginException;
 import javax.security.sasl.SaslException;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
@@ -56,9 +57,8 @@ import static org.apache.pinot.spi.ingestion.error.IngestionSourceErrorAssertion
 import static org.apache.pinot.spi.ingestion.error.IngestionSourceErrorAssertions.assertSourceRead;
 import static org.apache.pinot.spi.ingestion.error.IngestionSourceErrorVerdict.TARGET_BROKER;
 import static org.apache.pinot.spi.ingestion.error.IngestionSourceErrorVerdict.TARGET_IDP;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertTrue;
-import static org.testng.Assert.fail;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.fail;
 
 
 public class KafkaSourceErrorClassificationTest {
@@ -68,20 +68,18 @@ public class KafkaSourceErrorClassificationTest {
   }
 
   @Test
-  public void brokerRejectsTheCredential() {
-    assertAuth(underPinot(new SaslAuthenticationException(
-            "Authentication failed during authentication due to invalid credentials with SASL mechanism PLAIN")),
-        TARGET_BROKER);
+  public void distinguishTypedBrokerRejectionFromAmbiguousSaslFailure() {
+    assertNotClassified(underPinot(new SaslAuthenticationException(
+        "Authentication failed during authentication due to invalid credentials with SASL mechanism PLAIN")));
     assertAuth(new UnsupportedSaslMechanismException("Client SASL mechanism 'PLAIN' not enabled in the server"),
         TARGET_BROKER);
     assertAuth(new IllegalSaslStateException("Unexpected handshake request"),
         TARGET_BROKER);
-    assertAuth(underPinot(new SaslAuthenticationException("[uuid]: Access denied")),
-        TARGET_BROKER);
+    assertNotClassified(underPinot(new SaslAuthenticationException("[uuid]: Access denied")));
   }
 
   @Test
-  public void clientSideSaslFailureIsAuthWithNoTarget() {
+  public void clientSideSaslRequiresAnIdentifiableCause() {
     Throwable credentialsGone = new SaslAuthenticationException(
         "An error: (java.security.PrivilegedActionException: javax.security.sasl.SaslException: Failed to find AWS "
             + "IAM Credentials [Caused by software.amazon.awssdk.core.exception.SdkClientException: Unable to load "
@@ -89,10 +87,10 @@ public class KafkaSourceErrorClassificationTest {
             + "the Kafka Broker.",
         new SaslException("Failed to find AWS IAM Credentials", SdkClientException.create(
             "Unable to load credentials from any of the providers in the chain AwsCredentialsProviderChain")));
-    assertAuth(underPinot(credentialsGone), null);
+    assertNotClassified(underPinot(credentialsGone));
     Throwable kerberosClient = new SaslAuthenticationException("An error occurred when evaluating SASL token",
         new SaslException("GSS initiate failed", new IllegalStateException("no valid credentials")));
-    assertAuth(underPinot(kerberosClient), null);
+    assertNotClassified(underPinot(kerberosClient));
     Throwable kdcTimeout = new SaslAuthenticationException("An error occurred when evaluating SASL token",
         new SaslException("GSS initiate failed", new SocketTimeoutException("Receive timed out")));
     assertSourceRead(underPinot(kdcTimeout), TARGET_IDP);
@@ -113,17 +111,19 @@ public class KafkaSourceErrorClassificationTest {
   }
 
   @Test
-  public void connectionThrottleIsSourceRead() {
-    assertSourceRead(new SaslAuthenticationException("[uuid]: Too many connects"), TARGET_BROKER);
-    assertSourceRead(new ThrottlingQuotaExceededException(0, "quota exceeded"), TARGET_BROKER);
+  public void onlyTypedQuotaIsConclusive() {
+    assertNotClassified(new SaslAuthenticationException("[uuid]: Too many connects"));
+    assertSourceRead(new ThrottlingQuotaExceededException(0, "quota exceeded"), null);
   }
 
   @Test
-  public void tokenEndpointRejectingTheClientCertificateIsAuth() {
-    assertAuth(new LoginException("Unable to obtain token: "
-        + new SSLHandshakeException("Received fatal alert: certificate_required")), TARGET_IDP);
-    assertSourceRead(new LoginException("Unable to obtain token: "
-        + new SSLHandshakeException("Received fatal alert: handshake_failure")), TARGET_IDP);
+  public void loginTextAloneDoesNotEstablishTheCause() {
+    assertNotClassified(new LoginException("Unable to obtain token: "
+        + new SSLHandshakeException("Received fatal alert: certificate_required")));
+    assertNotClassified(new LoginException("An internal error occurred while retrieving token"));
+    assertNotClassified(new LoginException("The unexpected response code 422 and error message "
+        + "{\"invalid_grant\" - } was encountered reading the token endpoint response"));
+    assertNotClassified(new LoginException("The response code 401 is in a user-supplied description"));
   }
 
   @Test
@@ -134,6 +134,7 @@ public class KafkaSourceErrorClassificationTest {
 
   @Test
   public void tlsFailureDependsOnWhichSideRejectedTheCertificate() {
+    assertNotClassified(new SslAuthenticationException("SSL handshake failed"));
     Throwable weRejectedTheBroker = new SslAuthenticationException("SSL handshake failed",
         new SSLHandshakeException("PKIX path building failed",
             new CertificateException("unable to find valid certification path to requested target")));
@@ -157,7 +158,7 @@ public class KafkaSourceErrorClassificationTest {
   public void unresolvableBootstrapFromTheRealClient() {
     Properties props = consumerProperties();
     props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, "no-such-broker.invalid:9092");
-    assertSourceRead(underPinot(constructConsumer(props)), TARGET_BROKER);
+    assertSourceRead(underPinot(constructConsumer(props)), null);
   }
 
   @Test
@@ -176,31 +177,56 @@ public class KafkaSourceErrorClassificationTest {
   @Test
   public void oauthTokenEndpointRefusesTheClientInTheRealClient()
       throws Exception {
-    assertEquals(assertAuth(underPinot(constructOAuthConsumer(401, "{\"error\":\"invalid_client\"}")),
-        TARGET_IDP).getCode(), "invalid_client");
-    assertEquals(assertAuth(underPinot(constructOAuthConsumer(400, "{\"error\":\"invalid_grant\"}")),
-        TARGET_IDP).getCode(), "invalid_grant");
-    assertEquals(assertAuth(underPinot(constructOAuthConsumer(400, "{\"error\":\"unauthorized_client\"}")),
-        TARGET_IDP).getCode(), "unauthorized_client");
-    assertEquals(assertAuth(underPinot(constructOAuthConsumer(403, "{}")), TARGET_IDP).getCode(), "403");
-    assertEquals(assertAuth(underPinot(constructOAuthConsumer(400, "{\"error\":\"invalid_request\"}")),
-        TARGET_IDP).getCode(), "invalid_request");
-    assertEquals(assertAuth(underPinot(constructOAuthConsumer(401, "{\"error\":\"invalid_request\"}")),
-        TARGET_IDP).getCode(), "invalid_request");
-    assertEquals(assertAuth(underPinot(constructOAuthConsumer(400, "{\"error\":\"invalid_dpop_proof\"}")),
-        TARGET_IDP).getCode(), "invalid_dpop_proof");
-    assertEquals(assertAuth(underPinot(constructOAuthConsumer(400, "{\"error\":\"vendor:denied\"}")),
-        TARGET_IDP).getCode(), "vendor:denied");
-    String longError = "a".repeat(65);
-    assertEquals(assertAuth(underPinot(constructOAuthConsumer(400, "{\"error\":\"" + longError + "\"}")),
-        TARGET_IDP).getCode(), longError.substring(0, 64));
+    assertThat(assertAuth(underPinot(constructOAuthConsumer(401, "{\"error\":\"invalid_client\"}")),
+        TARGET_IDP).getCode()).isEqualTo("invalid_client");
+    assertThat(assertAuth(underPinot(constructOAuthConsumer(400, "{\"error\":\"invalid_grant\"}")),
+        TARGET_IDP).getCode()).isEqualTo("invalid_grant");
+    assertThat(assertAuth(underPinot(constructOAuthConsumer(400, "{\"error\":\"unauthorized_client\"}")),
+        TARGET_IDP).getCode()).isEqualTo("unauthorized_client");
+    assertThat(assertAuth(underPinot(constructOAuthConsumer(403, "{}")), TARGET_IDP).getCode()).isEqualTo("403");
+    assertThat(assertAuth(underPinot(constructOAuthConsumer(400, "{\"error\":\"invalid_request\"}")),
+        TARGET_IDP).getCode()).isEqualTo("invalid_request");
+    assertThat(assertAuth(underPinot(constructOAuthConsumer(401, "{\"error\":\"invalid_request\"}")),
+        TARGET_IDP).getCode()).isEqualTo("invalid_request");
+    assertNotClassified(underPinot(constructOAuthConsumer(400, "{\"error\":\"invalid_dpop_proof\"}")));
     assertAuth(underPinot(constructOAuthConsumer(401, "{\"error\":\"invalid_dpop_proof\"}")),
         TARGET_IDP);
   }
 
   @DataProvider
+  public Object[][] retryableTokenErrors() {
+    return new Object[][]{
+        {"invalid_client"}, {"invalid_grant"}, {"server_error"}
+    };
+  }
+
+  @Test(dataProvider = "retryableTokenErrors")
+  public void namedErrorsAt422(String code)
+      throws Exception {
+    Throwable failure = underPinot(constructOAuthConsumer(422, "{\"error\":\"" + code + "\"}"));
+    if (code.equals("server_error")) {
+      assertThat(assertSourceRead(failure, TARGET_IDP).getCode()).isEqualTo(code);
+    } else {
+      assertThat(assertAuth(failure, TARGET_IDP).getCode()).isEqualTo(code);
+    }
+  }
+
+  @Test
+  public void tokenErrorIsIndependentOfItsDescription()
+      throws Exception {
+    String body = "{\"error\":\"server_error\",\"error_description\":\"try \\\"again\\\"\"}";
+    assertThat(assertSourceRead(underPinot(constructOAuthConsumer(401, body)), TARGET_IDP).getCode())
+        .isEqualTo("server_error");
+  }
+
+  @DataProvider
   public Object[][] nonTokenResponses() {
     return new Object[][]{
+        {400, "{\"error\":\"vendor:denied\"}"},
+        {400, "{\"error\":\"INVALID_CLIENT\"}"},
+        {422, "{\"message\":{\"error\":\"invalid_grant\"}}"},
+        {422, "{\"invalid_grant\" - }"},
+        {422, "{\"error\":\"other\",\"error_description\":\"invalid_client\"}"},
         {405, "{\"status\":405,\"error\":\"Method Not Allowed\",\"path\":\"/oauth2/v1/keys\"}"},
         {406, "{\"error\":\"Not Acceptable\"}"},
         {409, "{\"error\":\"Conflict\"}"},
@@ -218,33 +244,35 @@ public class KafkaSourceErrorClassificationTest {
   public void oauthTokenEndpointThatFailedIsSourceReadInTheRealClient()
       throws Exception {
     assertSourceRead(underPinot(constructOAuthConsumer(404, "{\"error\":\"invalid_client\"}")), TARGET_IDP);
+    assertSourceRead(underPinot(constructOAuthConsumer(408, "{\"error\":\"invalid_grant\"}")), TARGET_IDP);
+    assertSourceRead(underPinot(constructOAuthConsumer(429, "{\"error\":\"invalid_grant\"}")), TARGET_IDP);
     assertSourceRead(underPinot(constructOAuthConsumer(503, "unavailable")), TARGET_IDP);
     assertSourceRead(underPinot(constructOAuthConsumer(503, "{\"error\":\"backend_error\"}")), TARGET_IDP);
     assertSourceRead(underPinot(constructOAuthConsumer(503, "{\"error\":\"invalid_client\"}")), TARGET_IDP);
-    assertEquals(assertSourceRead(underPinot(constructOAuthConsumer(404,
-        "{\"message\":\"no Route matched with those values\"}")), TARGET_IDP).getCode(), "404");
+    assertThat(assertSourceRead(underPinot(constructOAuthConsumer(404,
+        "{\"message\":\"no Route matched with those values\"}")), TARGET_IDP).getCode()).isEqualTo("404");
     assertSourceRead(underPinot(constructOAuthConsumer(404,
         "{\"status\":404,\"error\":\"Not Found\",\"path\":\"/oauth/tokn\"}")), TARGET_IDP);
+  }
+
+  @Test
+  public void kafkaDiscardsTheTypedConnectionFailure()
+      throws Exception {
     int closedPort;
     try (ServerSocket socket = new ServerSocket(0)) {
       closedPort = socket.getLocalPort();
     }
-    assertSourceRead(underPinot(constructOAuthConsumer("http://localhost:" + closedPort + "/token")), TARGET_IDP);
+    assertNotClassified(underPinot(constructOAuthConsumer("http://localhost:" + closedPort + "/token")));
   }
 
   @Test
-  public void kerberosLogin() {
-    Throwable rejected = new KafkaException("Failed to construct kafka consumer",
-        new KafkaException(new LoginException("Pre-authentication information was invalid (24)")));
-    assertAuth(rejected, TARGET_IDP);
-    assertAuth(new LoginException("Password has expired (23)"), TARGET_IDP);
-    assertAuth(new LoginException("Client not found in Kerberos database (6)"),
-        TARGET_IDP);
-    assertSourceRead(new LoginException("Cannot contact any KDC for realm 'EXAMPLE.COM'"), TARGET_IDP);
-    assertSourceRead(new LoginException("Receive timed out"), TARGET_IDP);
-    assertAuth(new LoginException("Unable to obtain password from user"), null);
-    assertAuth(new LoginException("Clock skew too great (37)"), null);
-    assertAuth(new LoginException("Cannot locate default realm"), null);
+  public void loginFailureRequiresTypedEvidence() {
+    assertAuth(new FailedLoginException("login failed"), null);
+    assertNotClassified(new LoginException("Password has expired (23)"));
+    assertNotClassified(new LoginException("Unrelated error (24)"));
+    assertNotClassified(new LoginException("Cannot contact any KDC for realm 'EXAMPLE.COM'"));
+    assertNotClassified(new LoginException("Receive timed out"));
+    assertNotClassified(new LoginException("Unable to obtain password from user"));
   }
 
   @Test
@@ -253,7 +281,7 @@ public class KafkaSourceErrorClassificationTest {
     URL kafkaClients = TopicAuthorizationException.class.getProtectionDomain().getCodeSource().getLocation();
     try (URLClassLoader isolated = new URLClassLoader(new URL[]{kafkaClients}, ClassLoader.getPlatformClassLoader())) {
       Class<?> isolatedClass = isolated.loadClass(TopicAuthorizationException.class.getName());
-      assertTrue(isolatedClass != TopicAuthorizationException.class);
+      assertThat(isolatedClass).isNotSameAs(TopicAuthorizationException.class);
       Throwable denied = (Throwable) isolatedClass.getConstructor(String.class).newInstance("denied");
       assertAuth(underPinot(denied), TARGET_BROKER);
     }

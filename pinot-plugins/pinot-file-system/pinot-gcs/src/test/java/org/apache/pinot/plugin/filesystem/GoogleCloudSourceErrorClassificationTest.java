@@ -33,11 +33,16 @@ import com.google.auth.oauth2.ImpersonatedCredentials;
 import com.google.auth.oauth2.ServiceAccountCredentials;
 import io.grpc.Attributes;
 import io.grpc.CallCredentials;
+import io.grpc.CallOptions;
+import io.grpc.ManagedChannel;
 import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
 import io.grpc.SecurityLevel;
 import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import io.grpc.auth.MoreCallCredentials;
+import io.grpc.inprocess.InProcessChannelBuilder;
+import io.grpc.stub.ClientCalls;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.ConnectException;
@@ -54,8 +59,8 @@ import static org.apache.pinot.spi.ingestion.error.IngestionSourceErrorAssertion
 import static org.apache.pinot.spi.ingestion.error.IngestionSourceErrorAssertions.assertNotClassified;
 import static org.apache.pinot.spi.ingestion.error.IngestionSourceErrorAssertions.assertSourceRead;
 import static org.apache.pinot.spi.ingestion.error.IngestionSourceErrorVerdict.TARGET_IDP;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertNotNull;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowableOfType;
 
 
 public class GoogleCloudSourceErrorClassificationTest {
@@ -80,11 +85,12 @@ public class GoogleCloudSourceErrorClassificationTest {
       throw new UnsupportedOperationException();
     }
   };
+  private static final MethodDescriptor<Object, Object> METHOD = MethodDescriptor.newBuilder(UNUSED, UNUSED)
+      .setType(MethodDescriptor.MethodType.UNARY).setFullMethodName("google.pubsub.v1.Subscriber/Pull").build();
   private static final CallCredentials.RequestInfo PULL = new CallCredentials.RequestInfo() {
     @Override
     public MethodDescriptor<?, ?> getMethodDescriptor() {
-      return MethodDescriptor.newBuilder(UNUSED, UNUSED).setType(MethodDescriptor.MethodType.UNARY)
-          .setFullMethodName("google.pubsub.v1.Subscriber/Pull").build();
+      return METHOD;
     }
 
     @Override
@@ -115,14 +121,18 @@ public class GoogleCloudSourceErrorClassificationTest {
 
   private static Throwable tokenRefreshFailure(HttpTransport tokenEndpoint)
       throws Exception {
-    ServiceAccountCredentials credentials = ServiceAccountCredentials.newBuilder()
+    return callFailure(serviceAccount(tokenEndpoint));
+  }
+
+  private static ServiceAccountCredentials serviceAccount(HttpTransport tokenEndpoint)
+      throws Exception {
+    return ServiceAccountCredentials.newBuilder()
         .setClientEmail("fixture@fixture-project.iam.gserviceaccount.com").setPrivateKeyId("fixture")
         .setPrivateKey(KeyPairGenerator.getInstance("RSA").generateKeyPair().getPrivate())
         .setScopes(List.of("https://www.googleapis.com/auth/pubsub"))
         .setHttpTransportFactory(() -> tokenEndpoint)
         .setDefaultRetriesEnabled(false)
         .build();
-    return callFailure(credentials);
   }
 
   private static Throwable impersonationFailure(int status)
@@ -150,14 +160,41 @@ public class GoogleCloudSourceErrorClassificationTest {
             failed.set(status);
           }
         });
-    assertNotNull(failed.get(), "Expected the token refresh to fail");
+    assertThat(failed.get()).as("Expected the token refresh to fail").isNotNull();
     return failed.get().asRuntimeException();
+  }
+
+  @Test
+  public void directRefreshPreservesTheRejection()
+      throws Exception {
+    ServiceAccountCredentials credentials = serviceAccount(tokenEndpoint(400, KEY_REVOKED));
+    IOException failure = catchThrowableOfType(IOException.class, credentials::refreshAccessToken);
+    assertThat(assertAuth(failure, null).getCode()).isEqualTo("invalid_grant");
+  }
+
+  @DataProvider
+  public Object[][] ambiguousTokenErrors() {
+    return new Object[][]{
+        {"<html>invalid_grant</html>"},
+        {"{\"error\":\"INVALID_GRANT\"}"},
+        {"{\"error\":\"vendor_error\"}"},
+        {"{\"error\":\"invalid_grant\",\"error\":\"server_error\"}"},
+        {KEY_REVOKED + " trailing"}
+    };
+  }
+
+  @Test(dataProvider = "ambiguousTokenErrors")
+  public void ambiguousRefreshIsNotARejection(String body)
+      throws Exception {
+    ServiceAccountCredentials credentials = serviceAccount(tokenEndpoint(400, body));
+    assertNotClassified(catchThrowableOfType(IOException.class, credentials::refreshAccessToken));
+    assertNotClassified(tokenRefreshFailure(tokenEndpoint(400, body)));
   }
 
   @Test
   public void rejectedTokenIsAuth()
       throws Exception {
-    assertAuth(tokenRefreshFailure(KEY_REVOKED), null);
+    assertThat(assertAuth(tokenRefreshFailure(KEY_REVOKED), null).getCode()).isEqualTo("invalid_grant");
     assertAuth(tokenRefreshFailure(CLOCK_SKEW), null);
   }
 
@@ -176,6 +213,8 @@ public class GoogleCloudSourceErrorClassificationTest {
   @Test(dataProvider = "unavailableTokenEndpoint")
   public void tokenRefreshAppliesEndpointStatusAndOAuthError(int status, String body)
       throws Exception {
+    ServiceAccountCredentials credentials = serviceAccount(tokenEndpoint(status, body));
+    assertSourceRead(catchThrowableOfType(IOException.class, credentials::refreshAccessToken), TARGET_IDP);
     assertSourceRead(tokenRefreshFailure(tokenEndpoint(status, body)), TARGET_IDP);
   }
 
@@ -196,7 +235,7 @@ public class GoogleCloudSourceErrorClassificationTest {
     };
     assertSourceRead(tokenRefreshFailure(unreachable), null);
     assertSourceRead(impersonationFailure(404), TARGET_IDP);
-    assertEquals(assertSourceRead(impersonationFailure(503), TARGET_IDP).getCode(), "503");
+    assertThat(assertSourceRead(impersonationFailure(503), TARGET_IDP).getCode()).isEqualTo("503");
     assertAuth(impersonationFailure(403), null);
     assertSourceRead(Status.UNAUTHENTICATED.withCause(new IOException(
         "ComputeEngineCredentials cannot find the metadata server.", new UnknownHostException(
@@ -229,19 +268,30 @@ public class GoogleCloudSourceErrorClassificationTest {
 
   @Test
   public void missingOrDeniedProject() {
-    assertAuth(gax(Status.Code.NOT_FOUND, "Requested project not found or user does not have access to it."),
-        null);
+    assertNotClassified(gax(Status.Code.NOT_FOUND, "Requested project not found or user does not have access to it."));
   }
 
   @Test
   public void sourceCannotServeUs() {
-    assertSourceRead(gax(Status.Code.NOT_FOUND, "Resource not found (resource=events)."), null);
+    assertNotClassified(gax(Status.Code.NOT_FOUND, "Resource not found (resource=events)."));
     assertSourceRead(gax(Status.Code.FAILED_PRECONDITION, "The resulting snapshot would expire in less than 1 hour"),
         null);
     assertSourceRead(gax(Status.Code.RESOURCE_EXHAUSTED, "Quota exceeded"), null);
-    assertSourceRead(Status.UNAVAILABLE.withDescription("io exception").asRuntimeException(), null);
+    assertSourceRead(Status.UNAVAILABLE.withCause(new ConnectException()).asRuntimeException(), null);
     assertSourceRead(gax(Status.Code.DEADLINE_EXCEEDED, "Deadline exceeded"), null);
     assertSourceRead(gax(Status.Code.INVALID_ARGUMENT, "Invalid resource name"), null);
+  }
+
+  @Test
+  public void unavailableCannotDistinguishLocalShutdownFromAnOutage() {
+    ManagedChannel channel = InProcessChannelBuilder.forName("closed").directExecutor().build();
+    channel.shutdown();
+    StatusRuntimeException failure = catchThrowableOfType(StatusRuntimeException.class,
+        () -> ClientCalls.blockingUnaryCall(channel, METHOD, CallOptions.DEFAULT, new Object()));
+    assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+    assertNotClassified(failure);
+    assertNotClassified(Status.UNAVAILABLE.withDescription(failure.getStatus().getDescription()).asException());
+    assertNotClassified(gax(Status.Code.UNAVAILABLE, "io exception"));
   }
 
   @Test

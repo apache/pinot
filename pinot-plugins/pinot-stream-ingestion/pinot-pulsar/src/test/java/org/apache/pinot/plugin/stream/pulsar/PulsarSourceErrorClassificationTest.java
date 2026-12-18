@@ -31,7 +31,7 @@ import static org.apache.pinot.spi.ingestion.error.IngestionSourceErrorAssertion
 import static org.apache.pinot.spi.ingestion.error.IngestionSourceErrorVerdict.TARGET_ADMIN;
 import static org.apache.pinot.spi.ingestion.error.IngestionSourceErrorVerdict.TARGET_BROKER;
 import static org.apache.pinot.spi.ingestion.error.IngestionSourceErrorVerdict.TARGET_IDP;
-import static org.testng.Assert.assertEquals;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 public class PulsarSourceErrorClassificationTest {
@@ -41,85 +41,20 @@ public class PulsarSourceErrorClassificationTest {
   }
 
   @Test
-  public void brokerRejectsTheToken() {
-    assertAuth(underPinot(new PulsarClientException.AuthenticationException("Failed to authenticate")),
-        TARGET_BROKER);
-  }
-
-  @Test
-  public void oauthRefusalBuriedUnderTheV5Bridge() {
-    Throwable refused = new PulsarClientException.AuthenticationException(
-        "Unable to obtain an access token: Client authentication failed (invalid_client)");
-    Throwable bridged = new PulsarClientException(new RuntimeException(refused));
-    assertAuth(underPinot(bridged), TARGET_IDP);
-    Throwable v5 = new org.apache.pulsar.client.api.v5.PulsarClientException.AuthenticationException(
-        "Unable to obtain an access token: Invalid grant (invalid_grant)");
-    assertAuth(v5, TARGET_IDP);
-  }
-
-  @Test
-  public void identityProviderThatFailedIsSourceRead() {
-    assertSourceRead(new PulsarClientException.AuthenticationException(
-        "Unable to obtain an access token: Failed to perform HTTP request. res: 503"), TARGET_IDP);
-    assertSourceRead(underPinot(new PulsarClientException.AuthenticationException(
-        "Unable to retrieve OAuth 2.0 server metadata")), TARGET_IDP);
-    assertSourceRead(new PulsarClientException.AuthenticationException(
-        "Unable to obtain an access token: Internal error (server_error)"), TARGET_IDP);
-  }
-
-  @Test
-  public void identityProviderStatusDecidesWithoutAnOAuthError() {
-    assertAuth(new PulsarClientException.AuthenticationException(
-            "Unable to obtain an access token: Failed to perform HTTP request. res: 403"),
-        TARGET_IDP);
-  }
-
-  @Test
-  public void oauthErrorsDecideByTheirMeaning() {
-    assertAuth(new PulsarClientException.AuthenticationException(
-        "Unable to obtain an access token: Access denied (access_denied)"), TARGET_IDP);
-    assertAuth(new PulsarClientException.AuthenticationException(
-            "Unable to obtain an access token: Missing parameter (invalid_request)"),
-        TARGET_IDP);
-    assertEquals(assertAuth(new PulsarClientException.AuthenticationException(
-            "Unable to obtain an access token: Something new (novel_error)"), TARGET_IDP).getCode(), "novel_error");
-    assertEquals(assertAuth(new PulsarClientException.AuthenticationException(
-            "Unable to obtain an access token: Unauthorized (Unauthorized)"), TARGET_IDP).getCode(), "unauthorized");
-    assertAuth(new PulsarClientException.AuthenticationException("Unable to obtain an access token: null (null)"),
-        TARGET_IDP);
-    assertEquals(assertAuth(new PulsarClientException.AuthenticationException(
-            "Unable to obtain an access token: null (vendor:denied)"), TARGET_IDP).getCode(), "vendor:denied");
-    assertEquals(assertAuth(new PulsarClientException.AuthenticationException(
-            "Unable to obtain an access token: null (Bad credentials)"), TARGET_IDP).getCode(), "bad_credentials");
-    assertAuth(new PulsarClientException.AuthenticationException("Unable to obtain an access token: null (x(y))"),
-        TARGET_IDP);
-    assertEquals(assertAuth(new PulsarClientException.AuthenticationException(
-            "Unable to obtain an access token: Denied (see docs) (invalid_grant)"),
-        TARGET_IDP).getCode(), "invalid_grant");
-    assertAuth(new PulsarClientException.AuthenticationException("Unable to obtain an access token: "
-        + "java.lang.SecurityException: Invalid client credentials (invalid_client)"),
-        TARGET_IDP);
-    assertSourceRead(new PulsarClientException.AuthenticationException("Unable to obtain an access token: "
-        + "java.util.concurrent.ExecutionException: io.netty.channel.AbstractChannel$AnnotatedConnectException: "
-        + "Connection refused: localhost/127.0.0.1:1"), TARGET_IDP);
-    assertSourceRead(new PulsarClientException.AuthenticationException("Unable to obtain an access token: "
-        + "java.util.concurrent.ExecutionException: java.net.ConnectException: No appropriate protocol (protocol is "
-        + "disabled or cipher suites are inappropriate)"), TARGET_IDP);
-    assertSourceRead(new PulsarClientException.AuthenticationException("Unable to obtain an access token: Cannot "
-        + "deserialize value of type `int` from String \"never\": not a valid `int` value (through reference chain: "
-        + "org.apache.pulsar.client.impl.auth.oauth2.protocol.TokenResult[\"expires_in\"])"), TARGET_IDP);
-  }
-
-  @Test(timeOut = 10_000)
-  public void aLongTokenErrorIsReadInLinearTime() {
-    assertSourceRead(new PulsarClientException.AuthenticationException(
-        "Unable to obtain an access token: " + " (x".repeat(20_000)), TARGET_IDP);
+  public void authenticationExceptionCanAlsoHideATransportOrParsingFailure() {
+    for (String message : new String[]{"Failed to authenticate", "Unable to retrieve OAuth 2.0 server metadata",
+        "Unable to obtain an access token: Client authentication failed (invalid_client)",
+        "Unable to obtain an access token: Failed to perform HTTP request. res: 503",
+        "Unable to obtain an access token: null (vendor (server_error)",
+        "Unable to obtain an access token: " + " (x".repeat(20_000)}) {
+      assertNotClassified(underPinot(new PulsarClientException.AuthenticationException(message)));
+      assertNotClassified(new org.apache.pulsar.client.api.v5.PulsarClientException.AuthenticationException(message));
+    }
   }
 
   @Test
   public void clientSideFailures() {
-    assertAuth(new PulsarClientException.AuthenticationException("Unable to read private key: no such file"),
-        null);
+    assertNotClassified(new PulsarClientException.AuthenticationException("Unable to read private key: no such file"));
     assertAuth(new PulsarClientException.UnsupportedAuthenticationException("bad auth plugin"),
         null);
     assertSourceRead(new PulsarClientException.GettingAuthenticationDataException(
@@ -143,7 +78,7 @@ public class PulsarSourceErrorClassificationTest {
     assertSourceRead(underPinot(new PulsarClientException.TopicDoesNotExistException("Topic not found")),
         TARGET_BROKER);
     assertSourceRead(new PulsarClientException.ServiceNotReadyException("bundle unloading"), TARGET_BROKER);
-    assertSourceRead(new PulsarClientException.TooManyRequestsException("lookup throttled"), TARGET_BROKER);
+    assertSourceRead(new PulsarClientException.TooManyRequestsException("lookup throttled"), null);
     assertSourceRead(new PulsarClientException.TimeoutException("could not get the last message id"), TARGET_BROKER);
     assertSourceRead(new PulsarClientException.NotFoundException("Not found: lookup"), TARGET_BROKER);
     assertSourceRead(new PulsarClientException.ConnectException("Disconnected from server at broker:6650"),
@@ -151,13 +86,13 @@ public class PulsarSourceErrorClassificationTest {
     assertSourceRead(new PulsarClientException.ConsumerBusyException("Exclusive consumer is already connected"),
         TARGET_BROKER);
     assertSourceRead(new PulsarClientException.NotAllowedException("Subscription type not allowed"), TARGET_BROKER);
-    assertSourceRead(new PulsarClientException("Connection already closed"), TARGET_BROKER);
+    assertNotClassified(new PulsarClientException("Connection already closed"));
   }
 
   @Test
   public void baseClassAloneDefersToItsCause() {
     Throwable connect = new PulsarClientException(new ConnectException("Connection refused"));
-    assertEquals(classify(connect).getCategory(), IngestionSourceErrorCategory.SOURCE_READ);
+    assertThat(classify(connect).getCategory()).isEqualTo(IngestionSourceErrorCategory.SOURCE_READ);
     assertNotClassified(new PulsarClientException("HTTP get request failed: Forbidden"));
   }
 

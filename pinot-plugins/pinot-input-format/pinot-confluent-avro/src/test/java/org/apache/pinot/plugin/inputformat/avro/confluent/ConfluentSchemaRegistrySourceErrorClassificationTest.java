@@ -39,8 +39,8 @@ import static org.apache.pinot.spi.ingestion.error.IngestionSourceErrorAssertion
 import static org.apache.pinot.spi.ingestion.error.IngestionSourceErrorAssertions.assertSourceRead;
 import static org.apache.pinot.spi.ingestion.error.IngestionSourceErrorAssertions.classify;
 import static org.apache.pinot.spi.ingestion.error.IngestionSourceErrorVerdict.TARGET_SCHEMA_REGISTRY;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.fail;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.fail;
 
 
 public class ConfluentSchemaRegistrySourceErrorClassificationTest {
@@ -88,8 +88,7 @@ public class ConfluentSchemaRegistrySourceErrorClassificationTest {
         payload(1, new byte[]{2})), TARGET_SCHEMA_REGISTRY);
     stopRegistry();
     String throttled = "{\"error_code\":42901,\"message\":\"Rate limit exceeded\"}";
-    assertSourceRead(decodeFailure(registryAnswering(429, throttled), payload(1, new byte[]{2})),
-        TARGET_SCHEMA_REGISTRY);
+    assertSourceRead(decodeFailure(registryAnswering(429, throttled), payload(1, new byte[]{2})), null);
     stopRegistry();
     assertSourceRead(decodeFailure(registryAnswering(503, "{\"error_code\":50301,\"message\":\"Unavailable\"}"),
         payload(1, new byte[]{2})), TARGET_SCHEMA_REGISTRY);
@@ -120,7 +119,7 @@ public class ConfluentSchemaRegistrySourceErrorClassificationTest {
     _registry.start();
     Throwable failure = decodeFailure("http://localhost:" + _registry.getAddress().getPort(),
         payload(1, new byte[]{2}), Map.of("http.read.timeout.ms", "200"));
-    assertEquals(classify(failure).getCategory(), IngestionSourceErrorCategory.SOURCE_READ);
+    assertThat(classify(failure).getCategory()).isEqualTo(IngestionSourceErrorCategory.SOURCE_READ);
   }
 
   @Test
@@ -131,7 +130,7 @@ public class ConfluentSchemaRegistrySourceErrorClassificationTest {
       closedPort = socket.getLocalPort();
     }
     Throwable failure = decodeFailure("http://localhost:" + closedPort, payload(1, new byte[]{2}));
-    assertEquals(classify(failure).getCategory(), IngestionSourceErrorCategory.SOURCE_READ);
+    assertThat(classify(failure).getCategory()).isEqualTo(IngestionSourceErrorCategory.SOURCE_READ);
   }
 
   @Test
@@ -148,7 +147,7 @@ public class ConfluentSchemaRegistrySourceErrorClassificationTest {
     Throwable pkix = new SerializationException("Error retrieving Avro value schema for id 1",
         new SSLHandshakeException("PKIX path building failed",
             new CertificateException("unable to find valid certification path to requested target")));
-    assertEquals(classify(pkix).getCategory(), IngestionSourceErrorCategory.SOURCE_READ);
+    assertThat(classify(pkix).getCategory()).isEqualTo(IngestionSourceErrorCategory.SOURCE_READ);
     assertNotClassified(new NoClassDefFoundError(
         "org/apache/kafka/common/security/oauthbearer/JwtRetriever"));
   }

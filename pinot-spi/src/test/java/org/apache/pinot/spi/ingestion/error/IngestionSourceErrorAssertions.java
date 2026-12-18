@@ -22,8 +22,7 @@ import java.util.Optional;
 import javax.annotation.Nullable;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertTrue;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 public final class IngestionSourceErrorAssertions {
@@ -38,22 +37,23 @@ public final class IngestionSourceErrorAssertions {
   public static IngestionSourceErrorClassification assertAuth(Throwable failure, @Nullable String target) {
     IngestionSourceErrorClassification classification = classify(failure);
     String description = describe(failure);
-    assertEquals(classification.getCategory(), IngestionSourceErrorCategory.AUTH, description);
-    assertEquals(classification.getTarget(), target, description);
+    assertThat(classification.getCategory()).as("%s", description).isEqualTo(IngestionSourceErrorCategory.AUTH);
+    assertThat(classification.getTarget()).as("%s", description).isEqualTo(target);
     return classification;
   }
 
   public static IngestionSourceErrorClassification assertSourceRead(Throwable failure, @Nullable String target) {
     IngestionSourceErrorClassification classification = classify(failure);
     String description = describe(failure);
-    assertEquals(classification.getCategory(), IngestionSourceErrorCategory.SOURCE_READ, description);
-    assertEquals(classification.getTarget(), target, description);
+    assertThat(classification.getCategory()).as("%s", description).isEqualTo(IngestionSourceErrorCategory.SOURCE_READ);
+    assertThat(classification.getTarget()).as("%s", description).isEqualTo(target);
     return classification;
   }
 
   public static void assertNotClassified(Throwable failure) {
+    assertThat(failure).isNotNull();
     Optional<IngestionSourceErrorClassification> classification = IngestionSourceErrorClassifier.classify(failure);
-    assertTrue(classification.isEmpty(), classification + " for " + describe(failure));
+    assertThat(classification).as("%s", describe(failure)).isEmpty();
   }
 
   private static String describe(Throwable failure) {
