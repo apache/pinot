@@ -33,6 +33,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import javax.annotation.Nullable;
 import org.apache.helix.HelixManager;
+import org.apache.pinot.common.auth.AuthProviderUtils;
 import org.apache.pinot.common.metrics.ServerMeter;
 import org.apache.pinot.common.metrics.ServerMetrics;
 import org.apache.pinot.common.request.InstanceRequest;
@@ -45,6 +46,7 @@ import org.apache.pinot.core.query.scheduler.QueryScheduler;
 import org.apache.pinot.segment.local.data.manager.SegmentDataManager;
 import org.apache.pinot.segment.local.data.manager.TableDataManager;
 import org.apache.pinot.segment.spi.memory.DataBuffer;
+import org.apache.pinot.spi.auth.AuthProvider;
 import org.apache.pinot.spi.config.table.PageCacheWarmupConfig;
 import org.apache.pinot.spi.config.table.QuotaConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
@@ -95,6 +97,7 @@ public class PageCacheWarmupServerQueryExecutor {
   private final double _refreshWarmupQpsRateLimit;
   private final ServerMetrics _serverMetrics;
   private final HelixManager _helixManager;
+  private final AuthProvider _authProvider;
 
   public PageCacheWarmupServerQueryExecutor(InstanceDataManager instanceDataManager, QueryScheduler queryScheduler,
                                             PinotConfiguration config, HelixManager helixManager) {
@@ -106,6 +109,8 @@ public class PageCacheWarmupServerQueryExecutor {
         CommonConstants.Server.DEFAULT_MAX_PAGECACHE_REFRESH_WARMUP_QPS_RATE);
     _serverMetrics = ServerMetrics.get();
     _helixManager = helixManager;
+    _authProvider = AuthProviderUtils.extractAuthProvider(
+        config.subset(CommonConstants.Server.INSTANCE_DATA_MANAGER_CONFIG_PREFIX), CommonConstants.KEY_OF_AUTH);
   }
 
   public void startWarmupOnRestart() {
@@ -209,7 +214,7 @@ public class PageCacheWarmupServerQueryExecutor {
         LOGGER.warn("No live controller found to fetch warmup queries for table: {}", tableNameWithType);
         return;
       }
-      queries = PageCacheWarmupQueryUtils.getWarmupQueries(tableNameWithType, new URI(controllerUrl));
+      queries = PageCacheWarmupQueryUtils.getWarmupQueries(tableNameWithType, new URI(controllerUrl), _authProvider);
       if (queries == null || queries.isEmpty()) {
         LOGGER.warn("No warmup queries found for table: {}", tableNameWithType);
         return;

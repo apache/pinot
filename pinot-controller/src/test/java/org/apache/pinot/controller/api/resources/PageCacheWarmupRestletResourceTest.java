@@ -25,6 +25,7 @@ import java.util.Map;
 import javax.ws.rs.core.HttpHeaders;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.controller.ControllerConf;
+import org.apache.pinot.controller.api.exception.ControllerApplicationException;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.testng.annotations.Test;
 
@@ -32,6 +33,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.expectThrows;
 
 
 /// Tests warmup query management with a separate local directory per invocation.
@@ -48,6 +50,8 @@ public class PageCacheWarmupRestletResourceTest {
       when(headers.getHeaderString(CommonConstants.DATABASE)).thenReturn("analytics");
 
       resource.storeWarmupQueries("events", "OFFLINE", null, null, "[\"SELECT COUNT(*) FROM events\"]");
+      assertEquals(resource.getWarmupQueries("default.events", "OFFLINE", null, null).getEntity(),
+          List.of("SELECT COUNT(*) FROM events"));
       resource.storeWarmupQueries("events", "OFFLINE", null, headers, "[\"SELECT MAX(ts) FROM events\"]");
       assertEquals(resource.getWarmupQueries("events", "OFFLINE", null, headers).getEntity(),
           List.of("SELECT MAX(ts) FROM events"));
@@ -61,5 +65,19 @@ public class PageCacheWarmupRestletResourceTest {
     } finally {
       FileUtils.deleteDirectory(dataDir.toFile());
     }
+  }
+
+  @Test
+  public void testInvalidDatabaseName() {
+    PageCacheWarmupRestletResource resource = new PageCacheWarmupRestletResource(new ControllerConf());
+    HttpHeaders headers = mock(HttpHeaders.class);
+    when(headers.getHeaderString(CommonConstants.DATABASE)).thenReturn("sales/archive");
+
+    assertEquals(expectThrows(ControllerApplicationException.class,
+        () -> resource.getWarmupQueries("events", "OFFLINE", null, headers)).getResponse().getStatus(), 403);
+    assertEquals(expectThrows(ControllerApplicationException.class,
+        () -> resource.storeWarmupQueries("events", "OFFLINE", null, headers, "[]")).getResponse().getStatus(), 403);
+    assertEquals(expectThrows(ControllerApplicationException.class,
+        () -> resource.deleteWarmupQueries("events", "OFFLINE", null, headers)).getResponse().getStatus(), 403);
   }
 }

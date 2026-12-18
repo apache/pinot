@@ -70,6 +70,9 @@ import static org.apache.pinot.spi.utils.CommonConstants.SWAGGER_AUTHORIZATION_K
 /// files stored under {@code controllerConf.pageCacheWarmupDataDir}. Pinot servers
 /// read these files on startup to pre‑warm the OS page cache.</p>
 ///
+/// An explicit `default.` prefix uses the same directory as an unqualified table name.
+/// When upgrading, move files from `default.events_OFFLINE/` to `events_OFFLINE/`, for example,
+/// reconciling any duplicate file names first.
 @Api(tags = Constants.PAGE_CACHE_WARMUP_TAG, authorizations = {@Authorization(value = SWAGGER_AUTHORIZATION_KEY),
     @Authorization(value = DATABASE)})
 @SwaggerDefinition(securityDefinition = @SecurityDefinition(apiKeyAuthDefinitions = {
@@ -301,6 +304,8 @@ public class PageCacheWarmupRestletResource {
           + " and file: %s", tableName, tableType, queryFileName);
       LOGGER.info(responseString);
       return Response.ok(responseString).build();
+    } catch (ControllerApplicationException e) {
+      throw e;
     } catch (Exception e) {
       LOGGER.error("Unexpected error occurred while deleting warmup queries for tableName: {}, tableType: {}",
           tableName, tableType, e);

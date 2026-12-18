@@ -18,13 +18,21 @@
  */
 package org.apache.pinot.server.warmup;
 
+import com.google.common.util.concurrent.Futures;
+import com.sun.net.httpserver.HttpServer;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
+import java.util.UUID;
 import org.apache.commons.lang3.tuple.Pair;
+import org.apache.hc.core5.http.HttpHeaders;
 import org.apache.helix.HelixManager;
 import org.apache.pinot.common.metrics.ServerMeter;
 import org.apache.pinot.common.metrics.ServerMetrics;
+import org.apache.pinot.common.utils.helix.HelixHelper;
 import org.apache.pinot.core.data.manager.InstanceDataManager;
 import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
 import org.apache.pinot.core.query.scheduler.QueryScheduler;
@@ -118,6 +126,49 @@ public class PageCacheWarmupServerQueryExecutorTest {
         "Refresh QPS should be (maxQPS / replication) * rateLimit (1.0)");
   }
 
+  @Test
+  public void testRestartFetchesQueriesWithServerAuth()
+      throws Exception {
+    String table = "analytics.events_OFFLINE";
+    String token = UUID.randomUUID().toString();
+    PinotConfiguration config = new PinotConfiguration();
+    config.setProperty("pinot.server.instance.auth.token", token);
+    TableConfig tableConfig = mock(TableConfig.class);
+    when(tableConfig.getPageCacheWarmupConfig()).thenReturn(
+        new PageCacheWarmupConfig(new PageCacheWarmupConfig.Spec(true, null, 1, null), null));
+    when(_instanceMgr.getAllTables()).thenReturn(Set.of(table));
+    when(_instanceMgr.getTableDataManager(table)).thenReturn(_tableMgr);
+    when(_tableMgr.getCachedTableConfigAndSchema()).thenReturn(Pair.of(tableConfig, null));
+    SegmentDataManager segment = mock(SegmentDataManager.class, RETURNS_DEEP_STUBS);
+    when(segment.getSegment().getSegmentName()).thenReturn("segA");
+    when(_tableMgr.acquireAllSegments()).thenReturn(List.of(segment));
+    QueryScheduler scheduler = mock(QueryScheduler.class);
+    when(scheduler.submitResponse(any())).thenReturn(Futures.immediateFuture(PinotByteBuffer.wrap(new byte[0])));
+
+    HelixManager helixManager = mock(HelixManager.class);
+    HttpServer controller = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    try (MockedStatic<HelixHelper> helix = mockStatic(HelixHelper.class)) {
+      controller.createContext("/pagecache/queries/analytics.events", exchange -> {
+        try (exchange) {
+          if (!("Basic " + token).equals(exchange.getRequestHeaders().getFirst(HttpHeaders.AUTHORIZATION))) {
+            exchange.sendResponseHeaders(401, -1);
+            return;
+          }
+          byte[] queries = "[\"SELECT COUNT(*) FROM analytics.events\"]".getBytes(StandardCharsets.UTF_8);
+          exchange.sendResponseHeaders(200, queries.length);
+          exchange.getResponseBody().write(queries);
+        }
+      });
+      controller.start();
+      helix.when(() -> HelixHelper.getControllerUrl(helixManager))
+          .thenReturn("http://127.0.0.1:" + controller.getAddress().getPort());
+      new PageCacheWarmupServerQueryExecutor(_instanceMgr, scheduler, config, helixManager).startWarmupOnRestart();
+      verify(scheduler).submitResponse(any());
+    } finally {
+      controller.stop(0);
+    }
+  }
+
   /// warmupTable() completes within the configured timeout.
   @Test
   public void testRateLimiterCompletesWithinTimeout() throws Exception {
@@ -125,7 +176,7 @@ public class PageCacheWarmupServerQueryExecutorTest {
 
     // Mock QueryScheduler to return an already‑completed future
     when(_queryScheduler.submitResponse(any())).thenAnswer(inv ->
-        com.google.common.util.concurrent.Futures.immediateFuture(PinotByteBuffer.wrap(new byte[0])));
+        Futures.immediateFuture(PinotByteBuffer.wrap(new byte[0])));
 
     PageCacheWarmupConfig.Spec warmSpec = new PageCacheWarmupConfig.Spec(true, 2, null, null);
 
@@ -140,7 +191,7 @@ public class PageCacheWarmupServerQueryExecutorTest {
     doNothing().when(_tableMgr).releaseSegment(any());
 
     // Build a short query list
-    java.util.List<String> queries = java.util.Arrays.asList(
+    List<String> queries = java.util.Arrays.asList(
         "SELECT * FROM testTable LIMIT 1",
         "SELECT COUNT(*) FROM testTable"
     );
