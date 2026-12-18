@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.common.utils;
 
+import com.google.common.annotations.VisibleForTesting;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
@@ -43,10 +44,10 @@ import org.slf4j.LoggerFactory;
 
 
 public class ClientSSLContextGenerator {
+  public static final String CONFIG_OF_ENABLE_SERVER_VERIFICATION = "server.enable-verification";
   private static final String CONFIG_OF_SERVER_CA_CERT = "server.ca-cert";
   private static final String CONFIG_OF_CLIENT_PKCS12_FILE = "client.pkcs12.file";
   private static final String CONFIG_OF_CLIENT_PKCS12_PASSWORD = "client.pkcs12.password";
-  private static final String CONFIG_OF_ENABLE_SERVER_VERIFICATION = "server.enable-verification";
   private static final String CONFIG_OF_SSL_PROTOCOL = "ssl.protocol";
   private static final String CONFIG_OF_KEYSTORE_TYPE = "client.keystore.type";
   private static final String CONFIG_OF_KEY_MANAGER_ALGORITHM = "ssl.keymanager.algorithm";
@@ -60,6 +61,7 @@ public class ClientSSLContextGenerator {
   private final String _keyStoreType;
   private final String _keyManagerAlgorithm;
   private final String _trustManagerAlgorithm;
+  private final boolean _enableServerVerification;
   private final String _serverCACertFile;
   private final String _keyStoreFile;
   private final String _keyStorePassword;
@@ -69,12 +71,8 @@ public class ClientSSLContextGenerator {
   }
 
   public ClientSSLContextGenerator(PinotConfiguration sslConfig) {
-    if (sslConfig.getProperty(CONFIG_OF_ENABLE_SERVER_VERIFICATION, true)) {
-      _serverCACertFile = sslConfig.getProperty(CONFIG_OF_SERVER_CA_CERT);
-    } else {
-      _serverCACertFile = null;
-      LOGGER.warn("Https Server CA file not configured.. All servers will be trusted!");
-    }
+    _enableServerVerification = sslConfig.getProperty(CONFIG_OF_ENABLE_SERVER_VERIFICATION, true);
+    _serverCACertFile = sslConfig.getProperty(CONFIG_OF_SERVER_CA_CERT);
     _keyStoreFile = sslConfig.getProperty(CONFIG_OF_CLIENT_PKCS12_FILE);
     _keyStorePassword = sslConfig.getProperty(CONFIG_OF_CLIENT_PKCS12_PASSWORD);
     if ((_keyStorePassword == null && _keyStoreFile != null) || (_keyStorePassword != null && _keyStoreFile == null)) {
@@ -103,11 +101,16 @@ public class ClientSSLContextGenerator {
     return sslContext;
   }
 
-  private TrustManager[] setupTrustManagers()
+  @VisibleForTesting
+  TrustManager[] setupTrustManagers()
       throws CertificateException, KeyStoreException, IOException, NoSuchAlgorithmException {
-    // This is the cert authority that validates server's cert, so we need to put it in our
-    // trustStore.
-    if (_serverCACertFile != null) {
+    if (_enableServerVerification) {
+      TrustManagerFactory tmf = TrustManagerFactory.getInstance(_trustManagerAlgorithm);
+      if (_serverCACertFile == null) {
+        // A null KeyStore selects the JVM's default trust store.
+        tmf.init((KeyStore) null);
+        return tmf.getTrustManagers();
+      }
       LOGGER.info("Initializing trust store from {}", _serverCACertFile);
       KeyStore trustStore = KeyStore.getInstance(KeyStore.getDefaultType());
       trustStore.load(null);
@@ -129,12 +132,11 @@ public class ClientSSLContextGenerator {
         }
       }
 
-      TrustManagerFactory tmf = TrustManagerFactory.getInstance(_trustManagerAlgorithm);
       tmf.init(trustStore);
       LOGGER.info("Successfully initialized trust store using {}", _trustManagerAlgorithm);
       return tmf.getTrustManagers();
     }
-    // Server verification disabled. Trust all servers
+    LOGGER.warn("Server certificate verification is disabled. All servers will be trusted!");
     TrustManager[] trustAllCerts = new TrustManager[]{
         new X509TrustManager() {
           @Override
