@@ -48,9 +48,11 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertThrows;
 
 
@@ -226,8 +228,8 @@ public class ItemTransformFunctionScalarTypeTest {
     assertEquals(fn.transformToStringValuesSV(_projectionBlock), new String[]{"100", "null"});
   }
 
-  /// A numeric read of a STRING key converts per row in every block, with or without missing rows, so a value parses
-  /// the same way whichever rows share its block.
+  /// A padded number fails the bulk read of a block where every row has the key, which then converts per row as a
+  /// block with missing rows does, so a value parses the same way whichever rows share its block.
   @Test
   public void testStringSegmentNumericReadParsesTheSameInEveryBlock() {
     when(_keyMetadata.getDataType()).thenReturn(DataType.STRING);
@@ -247,6 +249,57 @@ public class ItemTransformFunctionScalarTypeTest {
     when(_perKeyBlockValSet.getNullBitmap()).thenReturn(RoaringBitmap.bitmapOf(1));
     when(_perKeyBlockValSet.getStringValuesSV()).thenReturn(new String[]{" 100 ", "null"});
     assertEquals(fn.transformToIntValuesSV(_projectionBlock), new int[]{100, Integer.MIN_VALUE});
+  }
+
+  /// A numeric read of a STRING key keeps the bulk read for a block where every row has the key, and converts per row
+  /// only in a block with a row without the key.
+  @Test
+  public void testStringSegmentNumericReadStaysBulkWhenEveryRowHasTheKey() {
+    when(_keyMetadata.getDataType()).thenReturn(DataType.STRING);
+    when(_columnContext.getDataSource()).thenReturn(_openStructDataSource);
+    when(_perKeyBlockValSet.getValueType()).thenReturn(DataType.STRING);
+    when(_perKeyBlockValSet.isSingleValue()).thenReturn(true);
+    int[] bulk = {100, 7};
+    when(_perKeyBlockValSet.getIntValuesSV()).thenReturn(bulk);
+    when(_projectionBlock.getNumDocs()).thenReturn(2);
+    LiteralTransformFunction target = mock(LiteralTransformFunction.class);
+    when(target.getStringLiteral()).thenReturn("STRING");
+    ItemTransformFunction fn = new ItemTransformFunction();
+    fn.init(List.of(_identifierArg, _literalArg, target), Map.of(COLUMN, _columnContext));
+
+    // No null bitmap, or an empty one: the bulk values come back as they are, without reading the strings.
+    when(_perKeyBlockValSet.getNullBitmap()).thenReturn(null);
+    assertSame(fn.transformToIntValuesSV(_projectionBlock), bulk);
+    when(_perKeyBlockValSet.getNullBitmap()).thenReturn(new RoaringBitmap());
+    assertSame(fn.transformToIntValuesSV(_projectionBlock), bulk);
+    verify(_perKeyBlockValSet, never()).getStringValuesSV();
+
+    // A block with a missing row converts per row and never parses its placeholder.
+    when(_perKeyBlockValSet.getNullBitmap()).thenReturn(RoaringBitmap.bitmapOf(1));
+    when(_perKeyBlockValSet.getStringValuesSV()).thenReturn(new String[]{"100", "null"});
+    assertEquals(fn.transformToIntValuesSV(_projectionBlock), new int[]{100, Integer.MIN_VALUE});
+    verify(_perKeyBlockValSet, times(2)).getIntValuesSV();
+  }
+
+  /// The multi-value form: a STRING_ARRAY key read as INT_ARRAY keeps the bulk read when every row has the key.
+  @Test
+  public void testStringArraySegmentNumericReadStaysBulkWhenEveryRowHasTheKey() {
+    when(_keyMetadata.getDataType()).thenReturn(DataType.STRING);
+    when(_keyMetadata.isSingleValue()).thenReturn(false);
+    when(_columnContext.getDataSource()).thenReturn(_openStructDataSource);
+    when(_perKeyBlockValSet.getValueType()).thenReturn(DataType.STRING);
+    when(_perKeyBlockValSet.isSingleValue()).thenReturn(false);
+    int[][] bulk = {{1, 2}, {3}};
+    when(_perKeyBlockValSet.getIntValuesMV()).thenReturn(bulk);
+    when(_perKeyBlockValSet.getNullBitmap()).thenReturn(new RoaringBitmap());
+    when(_projectionBlock.getNumDocs()).thenReturn(2);
+    LiteralTransformFunction target = mock(LiteralTransformFunction.class);
+    when(target.getStringLiteral()).thenReturn("STRING_ARRAY");
+
+    ItemTransformFunction fn = new ItemTransformFunction();
+    fn.init(List.of(_identifierArg, _literalArg, target), Map.of(COLUMN, _columnContext));
+    assertSame(fn.transformToIntValuesMV(_projectionBlock), bulk);
+    verify(_perKeyBlockValSet, never()).getStringValuesMV();
   }
 
   /// With null handling enabled, a row without the key reads the INT null placeholder instead of parsing "null".
