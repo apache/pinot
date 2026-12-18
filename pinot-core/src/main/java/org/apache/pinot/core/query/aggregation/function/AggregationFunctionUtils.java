@@ -492,14 +492,57 @@ public class AggregationFunctionUtils {
   }
 
 
+  /// One segment's filter operators and their predicate evaluators. A rejected shared projection must reuse both
+  /// on fallback, since planning a filter can itself scan an entire dictionary. The null key denotes WHERE, which
+  /// can include a row policy even when its SQL expression is identical to a FILTER clause.
+  public static final class FilteredAggregationPlan {
+    private final SegmentContext _segmentContext;
+    private final QueryContext _queryContext;
+    @Nullable
+    private Map<FilterContext, PlannedFilter> _filters;
+
+    public FilteredAggregationPlan(SegmentContext segmentContext, QueryContext queryContext) {
+      _segmentContext = segmentContext;
+      _queryContext = queryContext;
+    }
+
+    public BaseFilterOperator getFilter(@Nullable FilterContext filter) {
+      if (_filters == null) {
+        _filters = new HashMap<>();
+      }
+      return _filters.computeIfAbsent(filter, this::planFilter).operator();
+    }
+
+    private PlannedFilter planFilter(@Nullable FilterContext filter) {
+      FilterPlanNode node = new FilterPlanNode(_segmentContext, _queryContext, filter);
+      return new PlannedFilter(node.run(), node.getPredicateEvaluators());
+    }
+
+    private PlannedFilter getOrPlan(@Nullable FilterContext filter) {
+      // Independent projections already group by FILTER, so there is no need to cache a miss.
+      PlannedFilter planned = _filters != null ? _filters.get(filter) : null;
+      return planned != null ? planned : planFilter(filter);
+    }
+
+    private record PlannedFilter(BaseFilterOperator operator, List<Pair<Predicate, PredicateEvaluator>> evaluators) {
+    }
+  }
+
   /// Builds swim-lanes (list of {@link AggregationInfo}) for filtered aggregations.
   public static List<AggregationInfo> buildFilteredAggregationInfos(SegmentContext segmentContext,
       QueryContext queryContext) {
+    return buildFilteredAggregationInfos(new FilteredAggregationPlan(segmentContext, queryContext));
+  }
+
+  /// Builds independent projections, reusing any filters already planned for this segment.
+  public static List<AggregationInfo> buildFilteredAggregationInfos(FilteredAggregationPlan plan) {
+    SegmentContext segmentContext = plan._segmentContext;
+    QueryContext queryContext = plan._queryContext;
     assert queryContext.getAggregationFunctions() != null && queryContext.getFilteredAggregationFunctions() != null;
 
-    FilterPlanNode mainFilterPlan = new FilterPlanNode(segmentContext, queryContext);
-    BaseFilterOperator mainFilterOperator = mainFilterPlan.run();
-    List<Pair<Predicate, PredicateEvaluator>> mainPredicateEvaluators = mainFilterPlan.getPredicateEvaluators();
+    var mainFilterPlan = plan.getOrPlan(null);
+    BaseFilterOperator mainFilterOperator = mainFilterPlan.operator();
+    List<Pair<Predicate, PredicateEvaluator>> mainPredicateEvaluators = mainFilterPlan.evaluators();
 
     // No need to process sub-filters when main filter has empty result
     if (mainFilterOperator.isResultEmpty()) {
@@ -529,8 +572,8 @@ public class AggregationFunctionUtils {
             combinedFilter = FilterContext.forAnd(List.of(mainFilter, filter));
           }
 
-          FilterPlanNode subFilterPlan = new FilterPlanNode(segmentContext, queryContext, filter);
-          BaseFilterOperator subFilterOperator = subFilterPlan.run();
+          var subFilterPlan = plan.getOrPlan(filter);
+          BaseFilterOperator subFilterOperator = subFilterPlan.operator();
           BaseFilterOperator combinedFilterOperator;
           if (mainFilterOperator.isResultMatchingAll() || subFilterOperator.isResultEmpty()) {
             combinedFilterOperator = subFilterOperator;
@@ -542,7 +585,7 @@ public class AggregationFunctionUtils {
                     queryContext.getAndRestrictionPushdown());
           }
 
-          List<Pair<Predicate, PredicateEvaluator>> subPredicateEvaluators = subFilterPlan.getPredicateEvaluators();
+          List<Pair<Predicate, PredicateEvaluator>> subPredicateEvaluators = subFilterPlan.evaluators();
           List<Pair<Predicate, PredicateEvaluator>> combinedPredicateEvaluators =
               new ArrayList<>(mainPredicateEvaluators.size() + subPredicateEvaluators.size());
           combinedPredicateEvaluators.addAll(mainPredicateEvaluators);
