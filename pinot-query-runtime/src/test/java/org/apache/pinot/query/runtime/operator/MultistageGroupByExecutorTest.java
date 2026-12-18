@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.query.runtime.operator;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -27,10 +28,14 @@ import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.core.query.aggregation.function.AggregationFunction;
+import org.apache.pinot.core.query.aggregation.function.AnyValueAggregationFunction;
 import org.apache.pinot.core.query.aggregation.function.AvgAggregationFunction;
 import org.apache.pinot.core.query.aggregation.function.CountAggregationFunction;
+import org.apache.pinot.core.query.aggregation.function.SumAggregationFunction;
 import org.apache.pinot.query.planner.plannode.AggregateNode.AggType;
+import org.apache.pinot.query.planner.plannode.PlanNode;
 import org.apache.pinot.query.runtime.blocks.MseBlock;
+import org.apache.pinot.query.runtime.blocks.RowHeapDataBlock;
 import org.apache.pinot.segment.local.customobject.AvgPair;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 import org.testng.annotations.DataProvider;
@@ -46,6 +51,98 @@ import static org.testng.Assert.assertTrue;
 public class MultistageGroupByExecutorTest {
   private static final DataSchema INPUT_SCHEMA = new DataSchema(new String[]{"weight", "count", "tv", "tag"},
       new ColumnDataType[]{ColumnDataType.DOUBLE, ColumnDataType.LONG, ColumnDataType.INT, ColumnDataType.STRING});
+
+  @Test
+  public void testIntermediateStateRoundTrip() {
+    DataSchema inputSchema = new DataSchema(new String[]{"value", "key"},
+        new ColumnDataType[]{ColumnDataType.DOUBLE, ColumnDataType.STRING});
+    // The exported layout differs from the original input: keys precede intermediate values.
+    DataSchema intermediateSchema = new DataSchema(new String[]{"key", "sum", "avg", "any"},
+        new ColumnDataType[]{ColumnDataType.STRING, ColumnDataType.DOUBLE, ColumnDataType.OBJECT,
+            ColumnDataType.OBJECT});
+    DataSchema resultSchema = new DataSchema(intermediateSchema.getColumnNames(),
+        new ColumnDataType[]{ColumnDataType.STRING, ColumnDataType.DOUBLE, ColumnDataType.DOUBLE,
+            ColumnDataType.DOUBLE});
+    AggregationFunction<?, ?>[] mergeFunctions = stateFunctions();
+    MultistageGroupByExecutor merger = new MultistageGroupByExecutor(new int[]{0}, mergeFunctions,
+        new int[]{-1, -1, -1}, -1, AggType.FINAL, false, resultSchema, Map.of(), PlanNode.NodeHint.EMPTY);
+
+    for (MseBlock.Data block : List.of(
+        OperatorTestUtil.block(inputSchema, new Object[]{2.0, "a"}, new Object[]{10.0, "b"}),
+        OperatorTestUtil.block(inputSchema, new Object[]{4.0, "a"}))) {
+      AggregationFunction<?, ?>[] inputFunctions = stateFunctions();
+      MultistageGroupByExecutor input = new MultistageGroupByExecutor(new int[]{1}, inputFunctions,
+          new int[]{-1, -1, -1}, -1, AggType.LEAF, false, intermediateSchema, Map.of(), PlanNode.NodeHint.EMPTY);
+      input.processBlock(block);
+      merger.processSpillBlock(exportStates(input, merger.getSpillSchema(), inputFunctions).asSerialized());
+    }
+    List<Object[]> rows = merger.getResult(10);
+    rows.sort((left, right) -> ((String) left[0]).compareTo((String) right[0]));
+    assertEquals(rows.size(), 2);
+    assertEquals(rows.get(0), new Object[]{"a", 6.0, 3.0, 2.0});
+    assertEquals(rows.get(1), new Object[]{"b", 10.0, 10.0, 10.0});
+  }
+
+  @Test
+  public void testArrayKeysRetainIdentityAcrossSerialization() {
+    DataSchema inputSchema = new DataSchema(new String[]{"key"}, new ColumnDataType[]{ColumnDataType.STRING_ARRAY});
+    DataSchema intermediateSchema = new DataSchema(new String[]{"key", "count"},
+        new ColumnDataType[]{ColumnDataType.STRING_ARRAY, ColumnDataType.LONG});
+    AggregationFunction<?, ?>[] functions =
+        {new CountAggregationFunction(List.of(ExpressionContext.forIdentifier("*")), false)};
+    MultistageGroupByExecutor input = new MultistageGroupByExecutor(new int[]{0}, functions,
+        new int[]{-1}, -1, AggType.LEAF, false, intermediateSchema, Map.of(), PlanNode.NodeHint.EMPTY);
+    input.processBlock(OperatorTestUtil.block(inputSchema, new Object[]{new String[]{"a", "b"}},
+        new Object[]{new String[]{"a", "b"}}));
+    MultistageGroupByExecutor merger = new MultistageGroupByExecutor(new int[]{0}, functions,
+        new int[]{-1}, -1, AggType.FINAL, false, intermediateSchema, Map.of(), PlanNode.NodeHint.EMPTY);
+    MseBlock.Data exported = exportStates(input, intermediateSchema, functions);
+    merger.processSpillBlock(exported);
+    merger.processSpillBlock(exported.asSerialized());
+    List<Object[]> rows = merger.getResult(10);
+    assertEquals(rows.size(), 1);
+    assertEquals(rows.get(0)[0], new String[]{"a", "b"});
+    assertEquals(rows.get(0)[1], 4L);
+  }
+
+  @Test
+  public void testCompositeArrayKeysRetainIdentityAcrossSerialization() {
+    DataSchema inputSchema = new DataSchema(new String[]{"array", "tag"},
+        new ColumnDataType[]{ColumnDataType.INT_ARRAY, ColumnDataType.STRING});
+    DataSchema intermediateSchema = new DataSchema(new String[]{"array", "tag", "count"},
+        new ColumnDataType[]{ColumnDataType.INT_ARRAY, ColumnDataType.STRING, ColumnDataType.LONG});
+    AggregationFunction<?, ?>[] functions =
+        {new CountAggregationFunction(List.of(ExpressionContext.forIdentifier("*")), false)};
+    Map<String, String> options = Map.of(QueryOptionKey.NUM_GROUPS_LIMIT, "2");
+    MultistageGroupByExecutor input = new MultistageGroupByExecutor(new int[]{0, 1}, functions,
+        new int[]{-1}, -1, AggType.LEAF, false, intermediateSchema, options, PlanNode.NodeHint.EMPTY);
+    input.processBlock(OperatorTestUtil.block(inputSchema, new Object[]{new int[]{1, 2}, null},
+        new Object[]{new int[]{3}, "x"}, new Object[]{new int[]{1, 2}, null}));
+    MultistageGroupByExecutor merger = new MultistageGroupByExecutor(new int[]{0, 1}, functions,
+        new int[]{-1}, -1, AggType.FINAL, false, intermediateSchema, options, PlanNode.NodeHint.EMPTY);
+    MseBlock.Data exported = exportStates(input, intermediateSchema, functions).asSerialized();
+    merger.processSpillBlock(exported);
+    merger.processSpillBlock(exported);
+
+    List<Object[]> rows = merger.getResult(10);
+    rows.sort((left, right) -> Integer.compare(((int[]) left[0])[0], ((int[]) right[0])[0]));
+    assertEquals(rows.size(), 2);
+    assertEquals(rows.get(0), new Object[]{new int[]{1, 2}, null, 4L});
+    assertEquals(rows.get(1), new Object[]{new int[]{3}, "x", 2L});
+  }
+
+  private static AggregationFunction<?, ?>[] stateFunctions() {
+    List<ExpressionContext> arguments = List.of(ExpressionContext.forIdentifier("$0"));
+    return new AggregationFunction<?, ?>[]{new SumAggregationFunction(arguments, true),
+        new AvgAggregationFunction(arguments, true), new AnyValueAggregationFunction(arguments, true)};
+  }
+
+  private static MseBlock.Data exportStates(MultistageGroupByExecutor executor, DataSchema schema,
+      AggregationFunction<?, ?>[] functions) {
+    List<Object[]> rows = new ArrayList<>();
+    executor.getIntermediateResultIterator().forEachRemaining(rows::add);
+    return new RowHeapDataBlock(rows, schema, functions);
+  }
 
   @DataProvider
   public Object[][] mergeModes() {
