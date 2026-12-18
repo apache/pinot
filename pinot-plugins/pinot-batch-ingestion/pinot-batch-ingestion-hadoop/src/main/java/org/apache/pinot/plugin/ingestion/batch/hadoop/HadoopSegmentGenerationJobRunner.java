@@ -205,6 +205,7 @@ public class HadoopSegmentGenerationJobRunner extends Configured implements Inge
         createInputFileUriAndSeqIdFile(inputFileURI, outputDirFS, stagingInputDir, i);
       }
     }
+    boolean retainStaging = false;
     try {
       // Set up the job
       Job job = Job.getInstance(getConf());
@@ -275,13 +276,26 @@ public class HadoopSegmentGenerationJobRunner extends Configured implements Inge
         throw new RuntimeException("Job failed: " + job);
       }
 
-      LOGGER.info("Moving segment tars from staging directory [{}] to output directory [{}]", stagingDirURI,
-          outputDirURI);
+      int stagingCopyParallelism = SegmentGenerationJobUtils.getStagingCopyParallelism(
+          _spec.getExecutionFrameworkSpec().getExtraConfigs());
+      LOGGER.info("Moving segment tars from staging directory [{}] to output directory [{}] with parallelism {}",
+          stagingDirURI, outputDirURI, stagingCopyParallelism);
+      // An overwrite that fails may already have deleted the old output, leaving the staged segment as the only
+      // copy, so the staging directory is kept unless every move succeeded, whatever was thrown.
+      retainStaging = true;
       SegmentGenerationJobUtils.moveFiles(outputDirFS, new Path(stagingDir, SEGMENT_TAR_SUBDIR_NAME).toUri(),
-          outputDirURI, _spec.isOverwriteOutput());
+          outputDirURI, _spec.isOverwriteOutput(), stagingCopyParallelism);
+      retainStaging = false;
     } finally {
-      LOGGER.info("Trying to clean up staging directory: [{}]", stagingDirURI);
-      outputDirFS.delete(stagingDirURI, true);
+      if (retainStaging) {
+        LOGGER.error("Failed to move segment tars from staging directory [{}] to output directory [{}]. Keeping the "
+            + "staging directory: the segments that were not moved are still in [{}]. Move them to the output "
+            + "directory, or run the job again, which clears the staging directory first.", stagingDirURI,
+            outputDirURI, stagingSegmentTarUri);
+      } else {
+        LOGGER.info("Trying to clean up staging directory: [{}]", stagingDirURI);
+        outputDirFS.delete(stagingDirURI, true);
+      }
     }
   }
 

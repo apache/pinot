@@ -21,6 +21,8 @@ package org.apache.pinot.plugin.ingestion.batch.hadoop;
 import com.google.common.collect.Lists;
 import com.google.gson.Gson;
 import java.io.File;
+import java.io.IOException;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.HashMap;
@@ -35,7 +37,9 @@ import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.Schema.SchemaBuilder;
+import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.filesystem.LocalPinotFS;
+import org.apache.pinot.spi.filesystem.PinotFSFactory;
 import org.apache.pinot.spi.ingestion.batch.spec.ExecutionFrameworkSpec;
 import org.apache.pinot.spi.ingestion.batch.spec.PinotFSSpec;
 import org.apache.pinot.spi.ingestion.batch.spec.RecordReaderSpec;
@@ -169,5 +173,30 @@ public class HadoopSegmentGenerationJobRunnerTest {
     Assert.assertTrue(newSegmentFile.length() > 0);
 
     // FUTURE - validate contents of file?
+
+    // Now make the final move from staging fail. The overwrite deletes the old output first, so the staging directory
+    // holds the only copy of the new segment and has to be kept.
+    PinotFSSpec failingFSSpec = new PinotFSSpec();
+    failingFSSpec.setScheme("file");
+    failingFSSpec.setClassName(FailingMoveLocalPinotFS.class.getName());
+    jobSpec.setPinotFSSpecs(List.of(failingFSSpec));
+    try {
+      HadoopSegmentGenerationJobRunner failingJobRunner = new HadoopSegmentGenerationJobRunner(jobSpec);
+      Assert.expectThrows(IOException.class, failingJobRunner::run);
+    } finally {
+      PinotFSFactory.register("file", LocalPinotFS.class.getName(), new PinotConfiguration());
+    }
+    Assert.assertFalse(newSegmentFile.exists());
+    Assert.assertTrue(new File(stagingDir, "segmentTar/" + outputFilename).length() > 0);
+  }
+
+  /// Fails every move, like a deep store that breaks during the final move from staging. The mappers only copy files
+  /// into staging, so only that final move is affected.
+  public static class FailingMoveLocalPinotFS extends LocalPinotFS {
+    @Override
+    public boolean doMove(URI srcUri, URI dstUri)
+        throws IOException {
+      throw new IOException("Injected failure moving " + srcUri);
+    }
   }
 }
