@@ -25,10 +25,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.apache.pinot.segment.spi.ColumnMetadata;
+import org.apache.pinot.segment.spi.creator.SegmentVersion;
 import org.apache.pinot.segment.spi.index.FieldIndexConfigs;
 import org.apache.pinot.segment.spi.index.ForwardIndexConfig;
 import org.apache.pinot.segment.spi.index.StandardIndexes;
+import org.apache.pinot.segment.spi.index.creator.VectorIndexConfig;
 import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
+import org.apache.pinot.segment.spi.store.SegmentDirectory;
 import org.apache.pinot.spi.config.instance.InstanceDataManagerConfig;
 import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.config.table.StarTreeIndexConfig;
@@ -234,6 +237,131 @@ public class IndexLoadingConfigTest {
     derived = schemaLess.withKnownColumns(Set.of("segmentColumn"));
     assertNotNull(derived.getFieldIndexConfig("segmentColumn"));
     assertNull(schemaLess.getFieldIndexConfig("segmentColumn"));
+  }
+
+  @Test
+  public void testTierCopiesShareResolvedIndexConfigs()
+      throws IOException {
+    InstanceDataManagerConfig idmCfg = mock(InstanceDataManagerConfig.class);
+    when(idmCfg.getConfig()).thenReturn(new PinotConfiguration());
+    IndexLoadingConfig base = new IndexLoadingConfig(idmCfg, tierTableConfig(), singleColumnSchema());
+
+    // Copies to the same tier resolve the tier once and share the result
+    IndexLoadingConfig first = base.copyWithSegmentTier("preprocessed");
+    IndexLoadingConfig second = base.copyWithSegmentTier("preprocessed");
+    assertNotSame(second, first);
+    assertFalse(first.isSkipSegmentPreprocess());
+    assertFalse(second.isSkipSegmentPreprocess());
+    assertSame(second.getFieldIndexConfig("col1"), first.getFieldIndexConfig("col1"));
+
+    // A copy to another tier resolves its own
+    IndexLoadingConfig other = base.copyWithSegmentTier("otherTier");
+    assertTrue(other.isSkipSegmentPreprocess());
+    assertNotSame(other.getFieldIndexConfig("col1"), first.getFieldIndexConfig("col1"));
+    assertTrue(base.isSkipSegmentPreprocess());
+
+    // A copy whose tier is changed afterwards resolves for its new tier, not the one it was copied with
+    IndexLoadingConfig moved = base.copyWithSegmentTier("preprocessed");
+    moved.setSegmentTier(null);
+    assertTrue(moved.isSkipSegmentPreprocess());
+    moved.setSegmentTier("preprocessed");
+    assertFalse(moved.isSkipSegmentPreprocess());
+
+    // A copy with more known columns still resolves correctly
+    IndexLoadingConfig withColumns = base.copyWithSegmentTier("preprocessed");
+    withColumns.addKnownColumns(Set.of("col1"));
+    assertFalse(withColumns.isSkipSegmentPreprocess());
+
+    // A tier copy of an unmodified tier copy shares with the same copies
+    IndexLoadingConfig copyOfCopy = base.copyWithSegmentTier("otherTier").copyWithSegmentTier("preprocessed");
+    assertSame(copyOfCopy.getFieldIndexConfig("col1"), first.getFieldIndexConfig("col1"));
+  }
+
+  @Test
+  public void testTierCopiesFollowChangedForwardIndexDefaults()
+      throws IOException {
+    InstanceDataManagerConfig idmCfg = mock(InstanceDataManagerConfig.class);
+    when(idmCfg.getConfig()).thenReturn(new PinotConfiguration());
+    IndexLoadingConfig base = new IndexLoadingConfig(idmCfg, tierTableConfig(), singleColumnSchema());
+    int writerVersion = ForwardIndexConfig.getDefaultRawWriterVersion();
+    assertEquals(forwardConfig(base.copyWithSegmentTier("preprocessed")).getRawIndexWriterVersion(), writerVersion);
+    try {
+      // A runtime change of a default the resolved forward index configs capture must reach later tier copies
+      ForwardIndexConfig.setDefaultRawIndexWriterVersion(writerVersion + 1);
+      assertEquals(forwardConfig(base.copyWithSegmentTier("preprocessed")).getRawIndexWriterVersion(),
+          writerVersion + 1);
+    } finally {
+      ForwardIndexConfig.setDefaultRawIndexWriterVersion(writerVersion);
+    }
+    assertEquals(forwardConfig(base.copyWithSegmentTier("preprocessed")).getRawIndexWriterVersion(), writerVersion);
+  }
+
+  /// Staging packed vector indexes for a remote copy is a segment-local override: it must not reach the state that
+  /// other copies to the same tier share.
+  @Test
+  public void testStagedVectorIndexesStayOutOfSharedTierState() {
+    VectorIndexConfig vectorConfig = new VectorIndexConfig(false, "HNSW", 4, 1,
+        VectorIndexConfig.VectorDistanceFunction.EUCLIDEAN, Map.of(VectorIndexConfig.STORE_IN_SEGMENT_FILE, "false"));
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME)
+        .setFieldConfigList(List.of(new FieldConfig.Builder("vec").withEncodingType(FieldConfig.EncodingType.RAW)
+            .withIndexes(JsonUtils.objectToJsonNode(Map.of("vector", vectorConfig))).build()))
+        .build();
+    Schema schema =
+        new Schema.SchemaBuilder().setSchemaName(TABLE_NAME).addMultiValueDimension("vec", DataType.FLOAT).build();
+    IndexLoadingConfig base = new IndexLoadingConfig(tableConfig, schema);
+
+    // A v3 segment served from a remote directory, with a packed vector index
+    SegmentMetadataImpl metadata = mock(SegmentMetadataImpl.class);
+    when(metadata.getVersion()).thenReturn(SegmentVersion.v3);
+    SegmentDirectory remote = mock(SegmentDirectory.class);
+    when(remote.getSegmentMetadata()).thenReturn(metadata);
+    when(remote.getColumnsWithIndex(StandardIndexes.vector())).thenReturn(Set.of("vec"));
+
+    IndexLoadingConfig first = base.copyWithSegmentTier("remote");
+    IndexLoadingConfig staged = first.withStagedVectorIndexes(remote, "remote");
+    assertNotSame(staged, first);
+    assertTrue(vectorConfig(staged).isStoreInSegmentFile());
+    assertFalse(vectorConfig(first).isStoreInSegmentFile());
+
+    IndexLoadingConfig second = base.copyWithSegmentTier("remote");
+    assertFalse(vectorConfig(second).isStoreInSegmentFile());
+    assertSame(second.getFieldIndexConfig("vec"), first.getFieldIndexConfig("vec"));
+  }
+
+  private static VectorIndexConfig vectorConfig(IndexLoadingConfig config) {
+    return config.getFieldIndexConfig("vec").getConfig(StandardIndexes.vector());
+  }
+
+  private static ForwardIndexConfig forwardConfig(IndexLoadingConfig config) {
+    return config.getFieldIndexConfig("col1").getConfig(StandardIndexes.forward());
+  }
+
+  private static Schema singleColumnSchema() {
+    return new Schema.SchemaBuilder().setSchemaName(TABLE_NAME).addSingleValueDimension("col1", DataType.INT).build();
+  }
+
+  /// Table-level skipSegmentPreprocess=true, overridden to false on the "preprocessed" tier.
+  private static TableConfig tierTableConfig()
+      throws IOException {
+    return new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME)
+        .setSkipSegmentPreprocess(true)
+        .setTierOverwrites(JsonUtils.stringToJsonNode("{\"preprocessed\": {\"skipSegmentPreprocess\": false}}"))
+        .build();
+  }
+
+  @Test
+  public void testSchemaLessTierCopiesDoNotShareResolvedIndexConfigs() {
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME).build();
+    IndexLoadingConfig base = new IndexLoadingConfig(tableConfig, null);
+    base.addKnownColumns(Set.of("a"));
+    // Without a schema the resolved configs depend on the known columns, which the source can gain after a copy
+    IndexLoadingConfig first = base.copyWithSegmentTier("tier");
+    assertNotNull(first.getFieldIndexConfig("a"));
+    assertNull(first.getFieldIndexConfig("b"));
+    base.addKnownColumns(Set.of("b"));
+    IndexLoadingConfig second = base.copyWithSegmentTier("tier");
+    assertNotNull(second.getFieldIndexConfig("a"));
+    assertNotNull(second.getFieldIndexConfig("b"));
   }
 
   @Test
