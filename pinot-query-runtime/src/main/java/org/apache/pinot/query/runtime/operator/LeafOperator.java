@@ -573,7 +573,7 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
             // Drain the latch when receiving exception block and not wait for the other thread to finish
             executeOneRequest(request, latch::countDown);
           } catch (Throwable t) {
-            setErrorBlock(toExecutionErrorBlock(t, "executing leaf stage on hybrid table"));
+            setErrorBlock(toExecutionErrorBlock(t, "executing leaf stage on " + request.getTableNameWithType()));
             // Drain the latch, as on an exception block, so the other table does not delay the error
             latch.countDown();
           } finally {
