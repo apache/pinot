@@ -1,0 +1,656 @@
+{
+  "arraytomv_in_subquery": {
+    "comment": "ARRAY_TO_MV(expr) IN (subquery) runs as a dynamic-filter semi-join in the leaf stage: the leaf query gets the filter expr IN (values of the subquery). A row matches when any element of expr is in the subquery result, and it appears once, as for the literal form ARRAY_TO_MV(expr) IN ('a', 'b'). NULLs in the subquery result match nothing. An empty array (d5, read back as null), a JSON object without the path (d6), and a null JSON value (d7) match nothing. The physical optimizer plans no dynamic-filter semi-join and rejects the query, so the positive cases set ignoreV2Optimizer. Every query has explicit outputs, because H2 cannot hold JSON or MV columns.",
+    "extraProps": {
+      "enableColumnBasedNullHandling": true
+    },
+    "tables": {
+      "docs": {
+        "schema": [
+          {"name": "pk", "type": "STRING"},
+          {"name": "grp", "type": "STRING"},
+          {"name": "payload", "type": "JSON"},
+          {"name": "tags", "type": "STRING", "isSingleValue": false},
+          {"name": "nums", "type": "INT", "isSingleValue": false},
+          {"name": "bigs", "type": "LONG", "isSingleValue": false},
+          {"name": "csv", "type": "STRING"}
+        ],
+        "inputs": [
+          ["d1", "g1", "[{\"id\": \"r1\", \"v\": 1}, {\"id\": \"r2\", \"v\": 2}]", ["a", "b"], [1, 2], [10, 20], "a,b"],
+          ["d2", "g1", "[{\"id\": \"r1\", \"v\": 1}]", ["a"], [1], [10], "a"],
+          ["d3", "g2", "[{\"id\": \"r3\", \"v\": 3}, {\"id\": \"r1\", \"v\": 1}, {\"id\": \"r1\", \"v\": 1}]", ["c", "a", "a"], [3, 1, 1], [30, 10, 10], "c,a"],
+          ["d4", "g2", "[{\"id\": \"r9\", \"v\": 9}]", ["z"], [9], [90], "z"],
+          ["d5", "g2", "[]", [], [], [], null],
+          ["d6", "g1", "[{\"other\": \"x\"}]", ["b"], [2], [20], "b"],
+          ["d7", "g3", null, ["y"], [7], [70], "y"],
+          ["d8", "g3", "[{\"id\": \"r2\", \"v\": 2}]", ["b", "z"], [2, 9], [20, 90], "b,z"]
+        ]
+      },
+      "pdocs": {
+        "schema": [
+          {"name": "pk", "type": "STRING"},
+          {"name": "grp", "type": "STRING"},
+          {"name": "tags", "type": "STRING", "isSingleValue": false},
+          {"name": "nums", "type": "INT", "isSingleValue": false}
+        ],
+        "inputs": [
+          ["d1", "g1", ["a", "b"], [1, 2]],
+          ["d2", "g1", ["a"], [1]],
+          ["d3", "g2", ["c", "a", "a"], [3, 1, 1]],
+          ["d4", "g2", ["z"], [9]],
+          ["d6", "g1", ["b"], [2]],
+          ["d7", "g3", ["y"], [7]],
+          ["d8", "g3", ["b", "z"], [2, 9]]
+        ],
+        "partitionColumns": ["pk"],
+        "partitionCount": 4
+      },
+      "refs": {
+        "schema": [
+          {"name": "id", "type": "STRING"},
+          {"name": "kind", "type": "STRING"},
+          {"name": "n", "type": "INT"},
+          {"name": "l", "type": "LONG"}
+        ],
+        "inputs": [
+          ["r1", "kA", 1, 10],
+          ["r2", "kB", 2, 20],
+          ["r3", "kA", 3, 30],
+          ["a", "kA", 1, 10],
+          ["b", "kB", 2, 20],
+          [null, "kN", null, null],
+          ["20", "kL", 20, 20]
+        ]
+      },
+      "picks": {
+        "schema": [
+          {"name": "pk", "type": "STRING"}
+        ],
+        "inputs": [
+          ["d1"],
+          ["d6"]
+        ]
+      }
+    },
+    "queries": [
+      {
+        "description": "JSON STRING_ARRAY key: d3 has r1 twice and appears once; d5 (empty array), d6 (no path) and d7 (null JSON) match nothing",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(JSON_EXTRACT_SCALAR(payload, '$[*].id', 'STRING_ARRAY')) IN (SELECT id FROM {refs} WHERE kind = 'kA')",
+        "outputs": [["d1"], ["d2"], ["d3"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "JSON STRING_ARRAY key with null handling",
+        "sql": "SET enableNullHandling=true; SELECT pk FROM {docs} WHERE ARRAY_TO_MV(JSON_EXTRACT_SCALAR(payload, '$[*].id', 'STRING_ARRAY')) IN (SELECT id FROM {refs} WHERE kind = 'kA')",
+        "outputs": [["d1"], ["d2"], ["d3"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "JSON STRING_ARRAY key against every id, including the NULL id",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(JSON_EXTRACT_SCALAR(payload, '$[*].id', 'STRING_ARRAY')) IN (SELECT id FROM {refs})",
+        "outputs": [["d1"], ["d2"], ["d3"], ["d8"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "JSON STRING_ARRAY key against every id, with null handling",
+        "sql": "SET enableNullHandling=true; SELECT pk FROM {docs} WHERE ARRAY_TO_MV(JSON_EXTRACT_SCALAR(payload, '$[*].id', 'STRING_ARRAY')) IN (SELECT id FROM {refs})",
+        "outputs": [["d1"], ["d2"], ["d3"], ["d8"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "JSON INT_ARRAY key",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(JSON_EXTRACT_SCALAR(payload, '$[*].v', 'INT_ARRAY')) IN (SELECT n FROM {refs} WHERE kind = 'kA')",
+        "outputs": [["d1"], ["d2"], ["d3"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "STRING MV key",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE kind = 'kB')",
+        "outputs": [["d1"], ["d6"], ["d8"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "STRING MV key with null handling",
+        "sql": "SET enableNullHandling=true; SELECT pk FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE kind = 'kB')",
+        "outputs": [["d1"], ["d6"], ["d8"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "The literal form with the values of the subquery above gives the same rows",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(tags) IN ('r2', 'b')",
+        "outputs": [["d1"], ["d6"], ["d8"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "STRING MV key: d3 has a twice and appears once",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE id = 'a')",
+        "outputs": [["d1"], ["d2"], ["d3"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "INT MV key",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(nums) IN (SELECT n FROM {refs} WHERE kind = 'kA')",
+        "outputs": [["d1"], ["d2"], ["d3"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "INT MV key with null handling",
+        "sql": "SET enableNullHandling=true; SELECT pk FROM {docs} WHERE ARRAY_TO_MV(nums) IN (SELECT n FROM {refs} WHERE kind = 'kA')",
+        "outputs": [["d1"], ["d2"], ["d3"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "LONG MV key",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(bigs) IN (SELECT l FROM {refs} WHERE kind = 'kB')",
+        "outputs": [["d1"], ["d6"], ["d8"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "LONG MV key with null handling",
+        "sql": "SET enableNullHandling=true; SELECT pk FROM {docs} WHERE ARRAY_TO_MV(bigs) IN (SELECT l FROM {refs} WHERE kind = 'kB')",
+        "outputs": [["d1"], ["d6"], ["d8"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Array expression from SPLIT; d5 has a null csv",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(SPLIT(csv, ',')) IN (SELECT id FROM {refs} WHERE kind = 'kB')",
+        "outputs": [["d1"], ["d6"], ["d8"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "STRING MV key, the subquery result has a NULL",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE kind IN ('kN', 'kA'))",
+        "outputs": [["d1"], ["d2"], ["d3"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "STRING MV key, the subquery result has a NULL, with null handling",
+        "sql": "SET enableNullHandling=true; SELECT pk FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE kind IN ('kN', 'kA'))",
+        "outputs": [["d1"], ["d2"], ["d3"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "INT MV key, the subquery result has a NULL",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(nums) IN (SELECT n FROM {refs} WHERE kind IN ('kN', 'kA'))",
+        "outputs": [["d1"], ["d2"], ["d3"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "INT MV key, the subquery result has a NULL, with null handling",
+        "sql": "SET enableNullHandling=true; SELECT pk FROM {docs} WHERE ARRAY_TO_MV(nums) IN (SELECT n FROM {refs} WHERE kind IN ('kN', 'kA'))",
+        "outputs": [["d1"], ["d2"], ["d3"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "The subquery result is only a NULL",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE kind = 'kN')",
+        "outputs": [],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "The subquery result is only a NULL, with null handling",
+        "sql": "SET enableNullHandling=true; SELECT pk FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE kind = 'kN')",
+        "outputs": [],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Empty subquery result",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE kind = 'kX')",
+        "outputs": [],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Empty subquery result with LIMIT",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE kind = 'kX') LIMIT 5",
+        "outputs": [],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "LIMIT inside the subquery: only r3",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(JSON_EXTRACT_SCALAR(payload, '$[*].id', 'STRING_ARRAY')) IN (SELECT id FROM {refs} WHERE kind = 'kA' ORDER BY id DESC LIMIT 1)",
+        "outputs": [["d3"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "LIMIT",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(JSON_EXTRACT_SCALAR(payload, '$[*].id', 'STRING_ARRAY')) IN (SELECT id FROM {refs} WHERE kind = 'kA') LIMIT 10",
+        "outputs": [["d1"], ["d2"], ["d3"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "ORDER BY and LIMIT",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(JSON_EXTRACT_SCALAR(payload, '$[*].id', 'STRING_ARRAY')) IN (SELECT id FROM {refs} WHERE kind = 'kA') ORDER BY pk LIMIT 2",
+        "outputs": [["d1"], ["d2"]],
+        "keepOutputRowOrder": true,
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "ORDER BY, LIMIT and OFFSET",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(JSON_EXTRACT_SCALAR(payload, '$[*].id', 'STRING_ARRAY')) IN (SELECT id FROM {refs} WHERE kind = 'kA') ORDER BY pk LIMIT 2 OFFSET 1",
+        "outputs": [["d2"], ["d3"]],
+        "keepOutputRowOrder": true,
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Another WHERE condition on a scalar column",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE kind = 'kB') AND grp = 'g1'",
+        "outputs": [["d1"], ["d6"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Another WHERE condition on the same MV column: each condition matches any element on its own",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE kind = 'kB') AND ARRAY_TO_MV(tags) = 'z'",
+        "outputs": [["d8"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Two IN subqueries on two MV keys",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE kind = 'kB') AND ARRAY_TO_MV(JSON_EXTRACT_SCALAR(payload, '$[*].id', 'STRING_ARRAY')) IN (SELECT id FROM {refs} WHERE kind = 'kA')",
+        "outputs": [["d1"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Two IN subqueries on two MV keys, in the other order",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(JSON_EXTRACT_SCALAR(payload, '$[*].id', 'STRING_ARRAY')) IN (SELECT id FROM {refs} WHERE kind = 'kA') AND ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE kind = 'kB')",
+        "outputs": [["d1"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Two IN subqueries: an MV key and a scalar key",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE kind = 'kB') AND pk IN (SELECT pk FROM {picks})",
+        "outputs": [["d1"], ["d6"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Two IN subqueries: a scalar key and an MV key",
+        "sql": "SELECT pk FROM {docs} WHERE pk IN (SELECT pk FROM {picks}) AND ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE kind = 'kB')",
+        "outputs": [["d1"], ["d6"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Two IN subqueries on the same expression, each written out: each IN matches any element on its own",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE id = 'a') AND ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE kind = 'kB')",
+        "outputs": [["d1"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Two IN subqueries on the same expression, each written out, in the other order",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE kind = 'kB') AND ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE id = 'a')",
+        "outputs": [["d1"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "One IN on an alias of ARRAY_TO_MV that is not selected",
+        "sql": "SELECT p FROM (SELECT pk AS p, ARRAY_TO_MV(tags) AS m FROM {docs}) WHERE m IN (SELECT id FROM {refs} WHERE kind = 'kB')",
+        "outputs": [["d1"], ["d6"], ["d8"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "A literal filter and one IN on an alias of ARRAY_TO_MV",
+        "sql": "SELECT p FROM (SELECT pk AS p, ARRAY_TO_MV(tags) AS m FROM {docs}) WHERE m = 'a' AND m IN (SELECT id FROM {refs} WHERE kind = 'kB')",
+        "outputs": [["d1"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "A literal filter and one IN with an equality filter in the subquery, on an alias of ARRAY_TO_MV",
+        "sql": "SELECT p FROM (SELECT pk AS p, ARRAY_TO_MV(tags) AS m FROM {docs}) WHERE m = 'b' AND m IN (SELECT id FROM {refs} WHERE id = 'a')",
+        "outputs": [["d1"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "One IN with an equality filter in the subquery and a literal filter, on an alias, in the other order",
+        "sql": "SELECT p FROM (SELECT pk AS p, ARRAY_TO_MV(tags) AS m FROM {docs}) WHERE m IN (SELECT id FROM {refs} WHERE id = 'a') AND m = 'b'",
+        "outputs": [["d1"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "The subquery reads the same table",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT csv FROM {docs} WHERE pk = 'd6')",
+        "outputs": [["d1"], ["d6"], ["d8"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Cast on the right side: LONG MV and an INT expression",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(bigs) IN (SELECT n * 10 FROM {refs} WHERE kind = 'kB')",
+        "outputs": [["d1"], ["d6"], ["d8"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Cast on the right side: LONG MV and an INT column",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(bigs) IN (SELECT n FROM {refs} WHERE kind = 'kL')",
+        "outputs": [["d1"], ["d6"], ["d8"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Cast on the right side: LONG MV and a VARCHAR column with a numeric string",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(bigs) IN (SELECT id FROM {refs} WHERE kind = 'kL')",
+        "outputs": [["d1"], ["d6"], ["d8"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Cast on the right side: JSON DOUBLE_ARRAY and an INT column",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(JSON_EXTRACT_SCALAR(payload, '$[*].v', 'DOUBLE_ARRAY')) IN (SELECT n FROM {refs} WHERE kind = 'kA')",
+        "outputs": [["d1"], ["d2"], ["d3"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Subquery with GROUP BY and HAVING: the values 1 and 2",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(nums) IN (SELECT n FROM {refs} GROUP BY n HAVING COUNT(*) > 1)",
+        "outputs": [["d1"], ["d2"], ["d3"], ["d6"], ["d8"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "VALUES on the right side",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(tags) IN (VALUES ('z'), ('y'))",
+        "outputs": [["d4"], ["d7"], ["d8"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Constant subquery on the right side",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT 'c' FROM {refs})",
+        "outputs": [["d3"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Nested IN inside the subquery",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE n IN (SELECT n FROM {refs} WHERE id = 'b'))",
+        "outputs": [["d1"], ["d6"], ["d8"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "ARRAY_TO_MV IN inside the subquery of another IN",
+        "sql": "SELECT pk FROM {picks} WHERE pk IN (SELECT pk FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE kind = 'kA'))",
+        "outputs": [["d1"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Join above",
+        "sql": "SELECT t.pk, t.grp FROM (SELECT pk, grp FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE kind = 'kB')) t JOIN {picks} p ON t.pk = p.pk",
+        "outputs": [["d1", "g1"], ["d6", "g1"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Window function above",
+        "sql": "SELECT pk, COUNT(*) OVER (PARTITION BY grp) FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE kind = 'kB')",
+        "outputs": [["d1", 2], ["d6", 2], ["d8", 1]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "UNION ALL above",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE kind = 'kB') UNION ALL SELECT pk FROM {picks}",
+        "outputs": [["d1"], ["d6"], ["d8"], ["d1"], ["d6"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Raw MV columns in the SELECT list are returned as arrays",
+        "sql": "SELECT pk, tags, nums FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE kind = 'kB')",
+        "outputs": [["d1", ["a", "b"], [1, 2]], ["d6", ["b"], [2]], ["d8", ["b", "z"], [2, 9]]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "SELECT * over a derived table with MV columns (every test table also has a column ts with the load time)",
+        "sql": "SELECT * FROM (SELECT pk, grp, tags, nums FROM {pdocs}) WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE kind = 'kB')",
+        "outputs": [["d1", "g1", ["a", "b"], [1, 2]], ["d6", "g1", ["b"], [2]], ["d8", "g3", ["b", "z"], [2, 9]]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Partitioned left table with the inferred partition hint",
+        "sql": "SET inferPartitionHint=true; SELECT pk FROM {pdocs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE kind = 'kB')",
+        "outputs": [["d1"], ["d6"], ["d8"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Partitioned left table with the inferred partition hint, and a join on the partition column above",
+        "sql": "SET inferPartitionHint=true; SELECT t.pk, u.grp FROM (SELECT pk FROM {pdocs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE kind = 'kB')) t JOIN {pdocs} u ON t.pk = u.pk",
+        "outputs": [["d1", "g1"], ["d6", "g1"], ["d8", "g3"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Partitioned left table with the inferred partition hint, and GROUP BY the partition column",
+        "sql": "SET inferPartitionHint=true; SELECT pk, COUNT(*) FROM {pdocs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE kind = 'kB') GROUP BY pk",
+        "outputs": [["d1", 1], ["d6", 1], ["d8", 1]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Spools: one CTE is the subquery of two IN in two leaf stages",
+        "sql": "SET useSpools=true; WITH s AS (SELECT id FROM {refs} WHERE kind = 'kB') SELECT pk FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM s) UNION ALL SELECT pk FROM {docs} WHERE ARRAY_TO_MV(SPLIT(csv, ',')) IN (SELECT id FROM s)",
+        "outputs": [["d1"], ["d6"], ["d8"], ["d1"], ["d6"], ["d8"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "No change: GROUP BY a scalar column (the leaf aggregate stops the validation)",
+        "sql": "SELECT grp, COUNT(*) FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE kind = 'kB') GROUP BY grp",
+        "outputs": [["g1", 2], ["g3", 1]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "No change: DISTINCT",
+        "sql": "SELECT DISTINCT grp FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE kind = 'kB')",
+        "outputs": [["g1"], ["g3"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "No change: GROUP BY ARRAY_TO_MV, one group per element of the matching rows",
+        "sql": "SELECT ARRAY_TO_MV(tags), COUNT(*) FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE kind = 'kB') GROUP BY ARRAY_TO_MV(tags)",
+        "outputs": [["a", 1], ["b", 3], ["z", 1]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "No change: GROUP BY ARRAY_TO_MV with an equality filter in the subquery; d3 has a twice",
+        "sql": "SELECT ARRAY_TO_MV(tags), COUNT(*) FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE id = 'a') GROUP BY ARRAY_TO_MV(tags)",
+        "outputs": [["a", 4], ["b", 1], ["c", 1]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "GROUP BY over two IN subqueries on one alias: the equality filter of the first subquery must not reach the second one",
+        "sql": "SELECT grp, COUNT(*) FROM (SELECT grp, ARRAY_TO_MV(tags) AS m FROM {docs}) WHERE m IN (SELECT id FROM {refs} WHERE id = 'a') AND m IN (SELECT id FROM {refs} WHERE kind = 'kB') GROUP BY grp",
+        "outputs": [["g1", 1]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "GROUP BY over two IN subqueries on one alias, in the other order",
+        "sql": "SELECT grp, COUNT(*) FROM (SELECT grp, ARRAY_TO_MV(tags) AS m FROM {docs}) WHERE m IN (SELECT id FROM {refs} WHERE kind = 'kB') AND m IN (SELECT id FROM {refs} WHERE id = 'a') GROUP BY grp",
+        "outputs": [["g1", 1]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "GROUP BY over two IN subqueries on one alias, with a range filter in the first subquery",
+        "sql": "SELECT grp, COUNT(*) FROM (SELECT grp, ARRAY_TO_MV(tags) AS m FROM {docs}) WHERE m IN (SELECT id FROM {refs} WHERE id < 'b') AND m IN (SELECT id FROM {refs} WHERE kind = 'kB') GROUP BY grp",
+        "outputs": [["g1", 1]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "GROUP BY over a literal filter and one IN with an equality filter in the subquery, on an alias",
+        "sql": "SELECT grp, COUNT(*) FROM (SELECT grp, ARRAY_TO_MV(tags) AS m FROM {docs}) WHERE m = 'b' AND m IN (SELECT id FROM {refs} WHERE id = 'a') GROUP BY grp",
+        "outputs": [["g1", 1]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "An inequality filter in the subquery: the leaf stage matches ARRAY_TO_MV(tags) <> 'a' only when no element is a, so the planner must not add it to the scan; d1 matches through b",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE id <> 'a')",
+        "outputs": [["d1"], ["d6"], ["d8"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "An inequality filter in the subquery, with GROUP BY",
+        "sql": "SELECT grp, COUNT(*) FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE id <> 'a') GROUP BY grp",
+        "outputs": [["g1", 2], ["g3", 1]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "A NOT IN filter in the subquery: the subquery result has a, so d1 matches through a although it also has b",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE id NOT IN ('b', 'r2'))",
+        "outputs": [["d1"], ["d2"], ["d3"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "A NOT IN filter in the subquery, with GROUP BY",
+        "sql": "SELECT grp, COUNT(*) FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE id NOT IN ('b', 'r2')) GROUP BY grp",
+        "outputs": [["g1", 2], ["g2", 1]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "A NOT LIKE filter in the subquery: the subquery result has b, so d1 matches through b although it also has a",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE id NOT LIKE 'a%')",
+        "outputs": [["d1"], ["d6"], ["d8"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "A NOT LIKE filter in the subquery, with GROUP BY",
+        "sql": "SELECT grp, COUNT(*) FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE id NOT LIKE 'a%') GROUP BY grp",
+        "outputs": [["g1", 2], ["g3", 1]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "GROUP BY an alias of ARRAY_TO_MV over one IN with an equality filter in the subquery: the semi-join gives m = 'a', but the group key keeps one group for each element of the matching rows; d3 has a twice",
+        "sql": "SELECT grp, m, COUNT(*) FROM (SELECT grp, ARRAY_TO_MV(tags) AS m FROM {docs}) WHERE m IN (SELECT id FROM {refs} WHERE id = 'a') GROUP BY grp, m",
+        "outputs": [["g1", "a", 2], ["g1", "b", 1], ["g2", "a", 2], ["g2", "c", 1]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "DISTINCT over an alias of ARRAY_TO_MV and one IN with a constant subquery",
+        "sql": "SELECT DISTINCT grp, m FROM (SELECT grp, ARRAY_TO_MV(tags) AS m FROM {docs}) WHERE m IN (SELECT 'a' FROM {refs})",
+        "outputs": [["g1", "a"], ["g1", "b"], ["g2", "a"], ["g2", "c"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "One IN with an equality filter in the subquery and a LIKE filter, on an alias: each matches any element on its own",
+        "sql": "SELECT pk FROM (SELECT pk, ARRAY_TO_MV(tags) AS m FROM {docs}) WHERE m IN (SELECT id FROM {refs} WHERE id = 'a') AND m LIKE 'b%'",
+        "outputs": [["d1"]],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "One IN with an equality filter in the subquery and an inequality filter, on an alias: the IN needs an element a, and <> matches only rows with no element a",
+        "sql": "SELECT pk FROM (SELECT pk, ARRAY_TO_MV(tags) AS m FROM {docs}) WHERE m IN (SELECT id FROM {refs} WHERE id = 'a') AND m <> 'a'",
+        "outputs": [],
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Two IN subqueries on one alias",
+        "sql": "SELECT p FROM (SELECT pk AS p, ARRAY_TO_MV(tags) AS m FROM {docs}) WHERE m IN (SELECT id FROM {refs} WHERE id = 'a') AND m IN (SELECT id FROM {refs} WHERE kind = 'kB')",
+        "outputs": [],
+        "expectedException": ".*One ARRAY_TO_MV column is the left side of more than one IN subquery.*ARRAY_TO_MV is supported only.*",
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Two IN subqueries on one alias, with a range filter in the first subquery",
+        "sql": "SELECT p FROM (SELECT pk AS p, ARRAY_TO_MV(tags) AS m FROM {docs}) WHERE m IN (SELECT id FROM {refs} WHERE id < 'b') AND m IN (SELECT id FROM {refs} WHERE kind = 'kB')",
+        "outputs": [],
+        "expectedException": ".*One ARRAY_TO_MV column is the left side of more than one IN subquery.*ARRAY_TO_MV is supported only.*",
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Two IN subqueries on one alias, in the other order",
+        "sql": "SELECT p FROM (SELECT pk AS p, ARRAY_TO_MV(tags) AS m FROM {docs}) WHERE m IN (SELECT id FROM {refs} WHERE kind = 'kB') AND m IN (SELECT id FROM {refs} WHERE id = 'a')",
+        "outputs": [],
+        "expectedException": ".*One ARRAY_TO_MV column is the left side of more than one IN subquery.*ARRAY_TO_MV is supported only.*",
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Two IN subqueries on one CTE column",
+        "sql": "WITH t AS (SELECT pk AS p, ARRAY_TO_MV(tags) AS m FROM {docs}) SELECT p FROM t WHERE m IN (SELECT id FROM {refs} WHERE id = 'a') AND m IN (SELECT id FROM {refs} WHERE kind = 'kB')",
+        "outputs": [],
+        "expectedException": ".*One ARRAY_TO_MV column is the left side of more than one IN subquery.*ARRAY_TO_MV is supported only.*",
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "The key is selected through an alias, so it would leave the leaf stage",
+        "sql": "SELECT p, m FROM (SELECT pk AS p, ARRAY_TO_MV(tags) AS m FROM {docs}) WHERE m IN (SELECT id FROM {refs} WHERE kind = 'kB')",
+        "outputs": [],
+        "expectedException": ".*ARRAY_TO_MV found in PROJECT in the leaf stage. In ARRAY_TO_MV.expr. IN .subquery., the left side must be exactly ARRAY_TO_MV.expr.*must not be selected or used outside the IN.*ARRAY_TO_MV is supported only.*",
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "A function on the left side",
+        "sql": "SELECT pk FROM {docs} WHERE LOWER(ARRAY_TO_MV(tags)) IN (SELECT id FROM {refs} WHERE kind = 'kB')",
+        "outputs": [],
+        "expectedException": ".*ARRAY_TO_MV found in PROJECT in the leaf stage. In ARRAY_TO_MV.expr. IN .subquery., the left side must be exactly ARRAY_TO_MV.expr.*ARRAY_TO_MV is supported only.*",
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "An implicit cast on the left side: STRING MV and an INT subquery column",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT n FROM {refs})",
+        "outputs": [],
+        "expectedException": ".*ARRAY_TO_MV found in PROJECT in the leaf stage. In ARRAY_TO_MV.expr. IN .subquery., the left side must be exactly ARRAY_TO_MV.expr.*ARRAY_TO_MV is supported only.*",
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "The colocated hint: each worker would receive only a part of the subquery result",
+        "sql": "SELECT /*+ joinOptions(is_colocated_by_join_keys='true') */ pk FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE kind = 'kB')",
+        "outputs": [],
+        "expectedException": ".*ARRAY_TO_MV found in PROJECT in the leaf stage. In ARRAY_TO_MV.expr. IN .subquery., the IN must be ANDed with the other WHERE conditions on one table scan.*ARRAY_TO_MV is supported only.*",
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "GROUP BY an alias of ARRAY_TO_MV with the aggregate above the leaf stage: the key leaves the leaf stage",
+        "sql": "SELECT /*+ aggOptions(is_skip_leaf_stage_group_by='true') */ grp, m, COUNT(*) FROM (SELECT grp, ARRAY_TO_MV(tags) AS m FROM {docs}) WHERE m IN (SELECT id FROM {refs} WHERE id = 'a') GROUP BY grp, m",
+        "outputs": [],
+        "expectedException": ".*ARRAY_TO_MV found in PROJECT in the leaf stage. In ARRAY_TO_MV.expr. IN .subquery., the left side must be exactly ARRAY_TO_MV.expr.*must not be selected or used outside the IN.*ARRAY_TO_MV is supported only.*",
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "DISTINCT over an alias of ARRAY_TO_MV with the aggregate above the leaf stage: the key leaves the leaf stage",
+        "sql": "SELECT /*+ aggOptions(is_skip_leaf_stage_group_by='true') */ DISTINCT grp, m FROM (SELECT grp, ARRAY_TO_MV(tags) AS m FROM {docs}) WHERE m IN (SELECT 'a' FROM {refs})",
+        "outputs": [],
+        "expectedException": ".*ARRAY_TO_MV found in PROJECT in the leaf stage. In ARRAY_TO_MV.expr. IN .subquery., the left side must be exactly ARRAY_TO_MV.expr.*must not be selected or used outside the IN.*ARRAY_TO_MV is supported only.*",
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "NOT IN",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(tags) NOT IN (SELECT id FROM {refs} WHERE kind = 'kB')",
+        "outputs": [],
+        "expectedException": ".*ARRAY_TO_MV found in PROJECT.*ARRAY_TO_MV is supported only.*"
+      },
+      {
+        "description": "NOT IN with null handling",
+        "sql": "SET enableNullHandling=true; SELECT pk FROM {docs} WHERE ARRAY_TO_MV(tags) NOT IN (SELECT id FROM {refs} WHERE kind = 'kB')",
+        "outputs": [],
+        "expectedException": ".*ARRAY_TO_MV found in PROJECT.*ARRAY_TO_MV is supported only.*"
+      },
+      {
+        "description": "NOT EXISTS",
+        "sql": "SELECT d.pk FROM {docs} d WHERE NOT EXISTS (SELECT 1 FROM {refs} r WHERE r.id = ARRAY_TO_MV(d.tags))",
+        "outputs": [],
+        "expectedException": ".*ARRAY_TO_MV found in PROJECT.*ARRAY_TO_MV is supported only.*"
+      },
+      {
+        "description": "Correlated EXISTS",
+        "sql": "SELECT d.pk FROM {docs} d WHERE EXISTS (SELECT 1 FROM {refs} r WHERE r.id = ARRAY_TO_MV(d.tags) AND r.kind = 'kB')",
+        "outputs": [],
+        "expectedException": ".*ARRAY_TO_MV found in PROJECT.*ARRAY_TO_MV is supported only.*"
+      },
+      {
+        "description": "IN OR another condition",
+        "sql": "SELECT pk FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE kind = 'kB') OR grp = 'g2'",
+        "outputs": [],
+        "expectedException": ".*ARRAY_TO_MV found in PROJECT.*ARRAY_TO_MV is supported only.*"
+      },
+      {
+        "description": "COUNT(*) without GROUP BY: the IN becomes an inner join",
+        "sql": "SELECT COUNT(*) FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE kind = 'kB')",
+        "outputs": [],
+        "expectedException": ".*ARRAY_TO_MV found in PROJECT.*ARRAY_TO_MV is supported only.*"
+      },
+      {
+        "description": "The hash join strategy",
+        "sql": "SELECT /*+ joinOptions(join_strategy='hash') */ pk FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE kind = 'kB')",
+        "outputs": [],
+        "expectedException": ".*ARRAY_TO_MV found in PROJECT.*ARRAY_TO_MV is supported only.*"
+      },
+      {
+        "description": "The physical optimizer plans no dynamic-filter semi-join",
+        "sql": "SET usePhysicalOptimizer=true; SELECT pk FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE kind = 'kB')",
+        "outputs": [],
+        "expectedException": ".*ARRAY_TO_MV found in PROJECT.*ARRAY_TO_MV is supported only.*",
+        "ignoreV2Optimizer": true
+      },
+      {
+        "description": "Lite mode plans no dynamic-filter semi-join",
+        "sql": "SET usePhysicalOptimizer=true; SET useLiteMode=true; SELECT pk FROM {docs} WHERE ARRAY_TO_MV(tags) IN (SELECT id FROM {refs} WHERE kind = 'kB')",
+        "outputs": [],
+        "expectedException": ".*ARRAY_TO_MV found in PROJECT.*ARRAY_TO_MV is supported only.*",
+        "ignoreV2Optimizer": true
+      }
+    ]
+  }
+}
