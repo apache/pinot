@@ -83,7 +83,6 @@ import org.apache.pinot.common.metrics.BrokerMeter;
 import org.apache.pinot.common.metrics.BrokerMetrics;
 import org.apache.pinot.common.metrics.BrokerTimer;
 import org.apache.pinot.common.metrics.MseMetrics;
-import org.apache.pinot.common.system.events.SystemEventProcessor;
 import org.apache.pinot.common.utils.PinotAppConfigs;
 import org.apache.pinot.common.utils.ServiceStartableUtils;
 import org.apache.pinot.common.utils.ServiceStatus;
@@ -228,9 +227,6 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
   private boolean _preConnectEnabled;
   private long _preConnectTimeoutMs;
 
-  /// processor that handles system events
-  private SystemEventProcessor<RequestContext> _systemEventProcessor;
-
   @Override
   public void init(PinotConfiguration brokerConf)
       throws Exception {
@@ -291,13 +287,6 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
 
     NettyInspector.logAllChecks();
 
-    //if brokersystemevents is enabled; initialize the queue, consumer, event transformer and
-    //the system event publisher interface with whatever the chosen mode of publishing is.
-    //Basebrokerstarter handles the lifecycle of the system event publisher.
-    if (_brokerConf.getProperty(CommonConstants.SystemEvents.Broker.ENABLE_BROKER_SYSTEM_EVENTS,
-        CommonConstants.SystemEvents.Broker.DEFAULT_ENABLE_BROKER_SYSTEM_EVENTS)) {
-      initializeSystemEvents();
-    }
   }
 
   /// Can be overridden to apply custom configs to the broker conf.
@@ -497,8 +486,7 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
     _tableCache = new ZkTableCache(_propertyStore, caseInsensitive);
 
     LOGGER.info("Initializing Broker Event Listener Factory");
-    BrokerQueryEventListenerFactory.init(_brokerConf.subset(Broker.EVENT_LISTENER_CONFIG_PREFIX),
-        _systemEventProcessor::submitEvent);
+    BrokerQueryEventListenerFactory.init(_brokerConf.subset(Broker.EVENT_LISTENER_CONFIG_PREFIX));
 
     // Initialize the failure detector that removes servers from the broker routing table if they are not healthy
     _failureDetector = FailureDetectorFactory.getFailureDetector(_brokerConf, _brokerMetrics);
@@ -1146,7 +1134,7 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
 
   /// Interrupts an in-flight warmup so a broker stopped mid-warmup does not keep issuing probe queries
   /// against a request handler being torn down, then joins briefly so an in-flight probe unwinds before the
-  /// handler is shut down (avoiding a probe racing a closing QueryRouter). Bounded: the thread is a daemon
+  /// handler is shut down (avoiding a probe racing a closing [QueryRouter]). Bounded: the thread is a daemon
   /// whose `finally` opens the gate regardless, so shutdown never waits on it beyond the short join.
   private void stopWarmup() {
     interruptAndJoin(_warmupThread, "broker warmup");
