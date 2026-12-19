@@ -48,7 +48,7 @@ public class BrokerQueryEventListenerFactory {
   }
 
   /// Initializes BrokerQueryEventListener with event-listener configurations.
-  /// @param config The subset of the configuration containing the event-listener-related keys
+  /// @param config        The subset of the configuration containing the event-listener-related keys
   private static void initializeBrokerQueryEventListener(PinotConfiguration config) {
     String brokerQueryEventListenerClassName =
         config.getProperty(CONFIG_OF_BROKER_EVENT_LISTENER_CLASS_NAME, DEFAULT_BROKER_EVENT_LISTENER_CLASS_NAME);

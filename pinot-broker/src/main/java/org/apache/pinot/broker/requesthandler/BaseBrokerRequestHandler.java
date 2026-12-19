@@ -241,6 +241,8 @@ public abstract class BaseBrokerRequestHandler implements BrokerRequestHandler, 
       // Do not log or emit metric here because it is pure user error
       QueryErrorCode errorCode = QueryErrorCode.fromThrowable(e, QueryErrorCode.SQL_PARSING);
       requestContext.setErrorCode(errorCode);
+      //emit event here
+      _brokerQueryEventListener.onQueryCompletion(requestContext);
       return new BrokerResponseNative(errorCode, e.getMessage());
     }
 
@@ -251,6 +253,7 @@ public abstract class BaseBrokerRequestHandler implements BrokerRequestHandler, 
           "Request " + requestId + ": " + query + " exceeds query quota for application: " + application;
       LOGGER.info(errorMessage);
       requestContext.setErrorCode(QueryErrorCode.TOO_MANY_REQUESTS);
+      _brokerQueryEventListener.onQueryCompletion(requestContext);
       return new BrokerResponseNative(QueryErrorCode.TOO_MANY_REQUESTS, errorMessage);
     }
 
