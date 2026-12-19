@@ -23,6 +23,10 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import org.apache.pinot.spi.config.table.assignment.InstanceAssignmentConfig;
+import org.apache.pinot.spi.config.table.assignment.InstanceReplicaGroupPartitionConfig;
+import org.apache.pinot.spi.config.table.assignment.InstanceTagPoolConfig;
+import org.apache.pinot.spi.config.table.assignment.SegmentAssignmentConfig;
 import org.apache.pinot.spi.config.table.ingestion.BatchIngestionConfig;
 import org.apache.pinot.spi.config.table.ingestion.ComplexTypeConfig;
 import org.apache.pinot.spi.config.table.ingestion.EnrichmentConfig;
@@ -99,6 +103,38 @@ public class TableConfigRedactionUtilsTest {
     assertEquals(redacted.getIngestionConfig().toJsonNode(), ingestion.toJsonNode());
     assertEquals(redacted.getCustomConfig().getCustomConfigs().get("input.fs.prop.jsonKey"), MARKER);
     TableConfigRedactionUtils.rejectRedactedValues(stored);
+  }
+
+  @Test
+  public void testTierIdentifiersAreNotPropertyNames() {
+    String tier = "archive_token";
+    InstanceAssignmentConfig instanceAssignment = new InstanceAssignmentConfig(
+        new InstanceTagPoolConfig("Archive_OFFLINE", false, 0, null), null,
+        new InstanceReplicaGroupPartitionConfig(true, 0, 2, 2, 1, 1, false, null), null, true);
+    SegmentAssignmentConfig segmentAssignment = new SegmentAssignmentConfig("replicagroup", "device");
+    TableConfig stored = new TableConfigBuilder(TableType.OFFLINE).setTableName("tierMaps")
+        .setInstanceAssignmentConfigMap(Map.of(tier, instanceAssignment))
+        .setSegmentAssignmentConfigMap(Map.of(tier, segmentAssignment))
+        .build();
+    stored.getIndexingConfig().setTierOverwrites(JsonUtils.objectToJsonNode(Map.of(tier, Map.of(
+        "loadMode", "MMAP", "streamConfigs", Map.of(STREAM_PASSWORD_KEY, "synthetic-stream-value")))));
+    stored.setFieldConfigList(List.of(new FieldConfig.Builder("device")
+        .withTierOverwrites(JsonUtils.objectToJsonNode(Map.of(tier, Map.of(
+            "encodingType", "DICTIONARY", "properties", Map.of("password", "synthetic-field-value")))))
+        .build()));
+
+    TableConfig redacted = TableConfigRedactionUtils.redact(stored);
+    assertEquals(redacted.getInstanceAssignmentConfigMap(), stored.getInstanceAssignmentConfigMap());
+    assertEquals(redacted.getSegmentAssignmentConfigMap(), stored.getSegmentAssignmentConfigMap());
+    JsonNode indexingOverride = redacted.getIndexingConfig().getTierOverwrites().path(tier);
+    assertEquals(indexingOverride.path("loadMode").asText(), "MMAP");
+    assertEquals(indexingOverride.path("streamConfigs").path(STREAM_PASSWORD_KEY).asText(), MARKER);
+    JsonNode fieldOverride = redacted.getFieldConfigList().get(0).getTierOverwrites().path(tier);
+    assertEquals(fieldOverride.path("encodingType").asText(), "DICTIONARY");
+    assertEquals(fieldOverride.path("properties").path("password").asText(), MARKER);
+    TableConfigRedactionUtils.rejectRedactedValues(stored);
+    assertThrows(TableConfigRedactionUtils.UnresolvedCredentialException.class,
+        () -> TableConfigRedactionUtils.rejectRedactedValues(redacted));
   }
 
   @Test

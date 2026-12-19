@@ -21,6 +21,7 @@ package org.apache.pinot.spi.config.table;
 import com.fasterxml.jackson.core.JsonPointer;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.MissingNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.node.TextNode;
@@ -30,13 +31,11 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.function.UnaryOperator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.annotation.Nullable;
@@ -70,7 +69,7 @@ import org.apache.pinot.spi.utils.JsonUtils;
 public final class TableConfigRedactionUtils {
   public static final String REDACTION_MARKER = "*****";
 
-  // These map keys name columns, field prefixes or expressions. Each value still uses its own redaction policy.
+  // These map keys name columns, field prefixes, expressions or tiers. Values are still inspected for credentials.
   private static final JsonPointer EXPRESSION_OVERRIDES = JsonPointer.compile("/query/expressionOverrideMap");
   private static final JsonPointer FILTER_CONFIG = JsonPointer.compile("/ingestionConfig/filterConfig");
   private static final JsonPointer TRANSFORM_CONFIGS = JsonPointer.compile("/ingestionConfig/transformConfigs");
@@ -84,6 +83,9 @@ public final class TableConfigRedactionUtils {
       JsonPointer.compile("/tableIndexConfig/segmentPartitionConfig/columnPartitionMap"),
       JsonPointer.compile("/tableIndexConfig/noDictionaryConfig"),
       JsonPointer.compile("/tableIndexConfig/multiColumnTextIndexConfig/perColumnProperties"),
+      JsonPointer.compile("/" + TableConfig.INDEXING_CONFIG_KEY + "/" + TableConfig.TIER_OVERWRITES_KEY),
+      JsonPointer.compile("/" + TableConfig.INSTANCE_ASSIGNMENT_CONFIG_MAP_KEY),
+      JsonPointer.compile("/" + TableConfig.SEGMENT_ASSIGNMENT_CONFIG_MAP_KEY),
       JsonPointer.compile("/upsertConfig/partialUpsertStrategies"),
       EXPRESSION_OVERRIDES,
       JsonPointer.compile("/ingestionConfig/complexTypeConfig/prefixesToRename"),
@@ -127,7 +129,7 @@ public final class TableConfigRedactionUtils {
   /// Returns a deep-copied table config with displayable credentials replaced by [#REDACTION_MARKER].
   public static TableConfig redact(TableConfig tableConfig) {
     Objects.requireNonNull(tableConfig, "tableConfig must not be null");
-    JsonNode redacted = transformTableConfig(tableConfig, node -> redactNode(node, null, false));
+    JsonNode redacted = redactNode(tableConfigTree(tableConfig), null, false);
     return toTableConfig(redacted, "Unable to create redacted table config");
   }
 
@@ -192,34 +194,37 @@ public final class TableConfigRedactionUtils {
   /// @throws UnresolvedCredentialException if a credential is still represented by a marker
   public static void rejectRedactedValues(TableConfig tableConfig) {
     Objects.requireNonNull(tableConfig, "tableConfig must not be null");
-    transformTableConfig(tableConfig, node -> {
-      if (containsRestorableMarker(node, null, false)) {
-        throw new UnresolvedCredentialException();
-      }
-      return node;
-    });
+    if (containsRestorableMarker(tableConfigTree(tableConfig), null, false)) {
+      throw new UnresolvedCredentialException();
+    }
   }
 
-  private static JsonNode transformTableConfig(TableConfig input, UnaryOperator<JsonNode> transform) {
-    JsonNode config = input.toJsonNode();
+  private static JsonNode tableConfigTree(TableConfig tableConfig) {
+    JsonNode config = tableConfig.toJsonNode();
     markTableExpressions(config);
-    Map<JsonPointer, ObjectNode> semanticMaps = new HashMap<>();
+    markSemanticKeyMaps(config);
+    return config;
+  }
+
+  private static void markSemanticKeyMaps(JsonNode config) {
     for (JsonPointer path : SEMANTIC_KEY_MAPS) {
-      JsonNode columns = config.at(path);
-      if (!columns.isObject()) {
-        continue;
-      }
-      ObjectNode transformed = JsonUtils.newObjectNode();
-      for (Map.Entry<String, JsonNode> column : columns.properties()) {
-        transformed.set(column.getKey(), transform.apply(column.getValue()));
-      }
-      semanticMaps.put(path, transformed);
-      ((ObjectNode) config.at(path.head())).remove(path.last().getMatchingProperty());
+      markSemanticKeyMap(config.at(path.head()), path.last().getMatchingProperty());
     }
-    JsonNode result = transform.apply(config);
-    semanticMaps.forEach((path, columns) ->
-        ((ObjectNode) result.at(path.head())).set(path.last().getMatchingProperty(), columns));
-    return result;
+    for (JsonNode fieldConfig : config.path(TableConfig.FIELD_CONFIG_LIST_KEY)) {
+      markSemanticKeyMap(fieldConfig, TableConfig.TIER_OVERWRITES_KEY);
+    }
+  }
+
+  private static void markSemanticKeyMap(JsonNode parent, String fieldName) {
+    JsonNode map = parent.path(fieldName);
+    if (map.isObject()) {
+      ((ObjectNode) parent).set(fieldName, new SemanticKeyMapNode((ObjectNode) map));
+    }
+  }
+
+  @Nullable
+  private static String credentialPropertyName(JsonNode parent, String fieldName) {
+    return parent instanceof SemanticKeyMapNode ? null : fieldName;
   }
 
   private static void markTableExpressions(JsonNode config) {
@@ -267,9 +272,7 @@ public final class TableConfigRedactionUtils {
     }
     String redacted = redactStructuredCredentials(diagnostic);
     List<String> literalCredentials = new ArrayList<>();
-    JsonNode config = tableConfig.toJsonNode();
-    markTableExpressions(config);
-    collectLiteralCredentials(config, null, false, literalCredentials);
+    collectLiteralCredentials(tableConfigTree(tableConfig), null, false, literalCredentials);
     literalCredentials.sort(Comparator.comparingInt(String::length).reversed());
     for (String credential : literalCredentials) {
       if (!credential.isEmpty() && !isPlaceholder(credential)) {
@@ -314,7 +317,8 @@ public final class TableConfigRedactionUtils {
     boolean sensitive = parentSensitive || isSensitiveKey(fieldName);
     if (node.isObject()) {
       for (Map.Entry<String, JsonNode> field : node.properties()) {
-        collectLiteralCredentials(field.getValue(), field.getKey(), sensitive, credentials);
+        collectLiteralCredentials(field.getValue(), credentialPropertyName(node, field.getKey()), sensitive,
+            credentials);
       }
       return;
     }
@@ -413,7 +417,7 @@ public final class TableConfigRedactionUtils {
     if (node.isObject()) {
       ObjectNode copy = JsonUtils.newObjectNode();
       for (Map.Entry<String, JsonNode> field : node.properties()) {
-        copy.set(field.getKey(), redactNode(field.getValue(), field.getKey(), sensitive));
+        copy.set(field.getKey(), redactNode(field.getValue(), credentialPropertyName(node, field.getKey()), sensitive));
       }
       return copy;
     }
@@ -441,7 +445,7 @@ public final class TableConfigRedactionUtils {
     boolean sensitive = parentSensitive || isSensitiveKey(fieldName);
     if (node.isObject()) {
       for (Map.Entry<String, JsonNode> field : node.properties()) {
-        if (containsRestorableMarker(field.getValue(), field.getKey(), sensitive)) {
+        if (containsRestorableMarker(field.getValue(), credentialPropertyName(node, field.getKey()), sensitive)) {
           return true;
         }
       }
@@ -1334,6 +1338,16 @@ public final class TableConfigRedactionUtils {
     private String rebuild(@Nullable String userInfo, @Nullable String query, String fragment) {
       return _prefix + (userInfo != null ? userInfo + "@" : "") + _resource
           + (query != null ? query : "") + fragment;
+    }
+  }
+
+  /// A table config map whose keys are identifiers rather than property names.
+  private static final class SemanticKeyMapNode extends ObjectNode {
+    private static final long serialVersionUID = 1L;
+
+    private SemanticKeyMapNode(ObjectNode object) {
+      super(JsonNodeFactory.instance);
+      setAll(object);
     }
   }
 
