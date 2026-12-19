@@ -39,6 +39,7 @@ import org.apache.pinot.client.admin.TableAdminClient;
 import org.apache.pinot.client.admin.TaskAdminClient;
 import org.apache.pinot.client.admin.ZookeeperAdminClient;
 import org.apache.pinot.common.restlet.resources.RebalanceResult;
+import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.helix.ControllerTest;
 import org.apache.pinot.controller.helix.core.minion.ClusterInfoAccessor;
 import org.apache.pinot.controller.helix.core.minion.PinotHelixTaskResourceManager;
@@ -79,6 +80,7 @@ import org.testng.annotations.Test;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
@@ -527,6 +529,47 @@ public class PinotTableRestletResourceTest extends ControllerTest {
       updateTable("noSuchTable", tableConfigJson.toString());
     } catch (Exception e) {
       assertTrue(e instanceof IOException);
+    }
+  }
+
+  @Test
+  public void testCreateAndUpdatePersistPreviewedFieldConfigMigration()
+      throws Exception {
+    String tableName = "previewedFieldConfigMigration";
+    DEFAULT_INSTANCE.addDummySchema(tableName);
+    ObjectNode tableConfig = (ObjectNode) getOfflineTableBuilder(tableName).build().toJsonNode();
+    // Submit the same legacy text config as the table wizard during a rolling upgrade.
+    ObjectNode legacyField = tableConfig.putArray(TableConfig.FIELD_CONFIG_LIST_KEY).addObject()
+        .put("name", "dimA").put("encodingType", "RAW").put("indexType", "TEXT");
+
+    ControllerConf controllerConf = DEFAULT_INSTANCE.getControllerConfig();
+    String migrationKey = ControllerConf.AUTO_MIGRATE_LEGACY_FIELD_CONFIGS_ENABLED;
+    Object original = controllerConf.getProperty(migrationKey);
+    controllerConf.setProperty(migrationKey, true);
+    try {
+      String createPayload = tableConfig.toString();
+      JsonNode createPreview = JsonUtils.stringToJsonNode(tableClient().validateTableConfig(createPayload))
+          .path("OFFLINE").path(TableConfig.FIELD_CONFIG_LIST_KEY);
+      assertFalse(createPreview.path(0).has("encodingType"));
+      assertEquals(createPreview.at("/0/indexes/forward/encodingType").asText(), "RAW");
+      createTable(createPayload);
+      assertEquals((Object) getTableConfig(tableName, "OFFLINE").toJsonNode().get(TableConfig.FIELD_CONFIG_LIST_KEY),
+          createPreview);
+
+      legacyField.put("compressionCodec", "SNAPPY");
+      String updatePayload = tableConfig.toString();
+      JsonNode updatePreview = JsonUtils.stringToJsonNode(tableClient().validateTableConfig(updatePayload))
+          .path("OFFLINE").path(TableConfig.FIELD_CONFIG_LIST_KEY);
+      assertEquals(updatePreview.at("/0/indexes/forward/compressionCodec").asText(), "SNAPPY");
+      updateTable(tableName, updatePayload);
+      assertEquals((Object) getTableConfig(tableName, "OFFLINE").toJsonNode().get(TableConfig.FIELD_CONFIG_LIST_KEY),
+          updatePreview);
+    } finally {
+      if (original == null) {
+        controllerConf.clearProperty(migrationKey);
+      } else {
+        controllerConf.setProperty(migrationKey, original);
+      }
     }
   }
 

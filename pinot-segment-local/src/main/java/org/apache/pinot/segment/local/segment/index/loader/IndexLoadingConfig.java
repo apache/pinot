@@ -34,6 +34,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.pinot.segment.local.segment.index.loader.columnminmaxvalue.ColumnMinMaxValueGeneratorMode;
 import org.apache.pinot.segment.local.utils.TableConfigUtils;
 import org.apache.pinot.segment.spi.creator.SegmentVersion;
+import org.apache.pinot.segment.spi.index.DictionaryIndexConfig;
 import org.apache.pinot.segment.spi.index.FieldIndexConfigs;
 import org.apache.pinot.segment.spi.index.FieldIndexConfigsUtil;
 import org.apache.pinot.segment.spi.index.ForwardIndexConfig;
@@ -674,9 +675,8 @@ public class IndexLoadingConfig {
   ///
   /// The blob is an ordinary single-value STRING column holding each row's document as JSON, so an index that
   /// reads JSON out of a STRING column applies to it unchanged -- a JSON index, or any other registered index
-  /// type named under `sparseFieldConfig.indexes`. What it must never get is a dictionary: the values are whole
-  /// documents, nearly all distinct, and a forward index of dict ids over them costs more than it saves. So the
-  /// encoding is forced RAW here rather than taken from the config.
+  /// type named under `sparseFieldConfig.indexes`. The sparse key reader reads JSON strings directly from the
+  /// forward index, so force RAW encoding and disable the dictionary after resolving the field config.
   @Nullable
   private static FieldIndexConfigs sparseChildConfigs(OpenStructIndexConfig openStructConfig,
       FieldSpec blobFieldSpec) {
@@ -687,7 +687,6 @@ public class IndexLoadingConfig {
     }
     FieldConfig.Builder builder = sparseFieldConfig != null
         ? new FieldConfig.Builder(sparseFieldConfig) : new FieldConfig.Builder(blobFieldSpec.getName());
-    builder.withEncodingType(FieldConfig.EncodingType.RAW);
     if (legacyJsonIndex) {
       // `sparseJsonIndex: true` predates sparseFieldConfig and means exactly one thing: a JSON index on the blob.
       ObjectNode indexes = sparseFieldConfig != null && sparseFieldConfig.getIndexes() instanceof ObjectNode existing
@@ -697,7 +696,13 @@ public class IndexLoadingConfig {
       }
       builder.withIndexes(indexes);
     }
-    return FieldIndexConfigsUtil.fromFieldConfig(builder.build(), blobFieldSpec);
+    FieldIndexConfigs configs = FieldIndexConfigsUtil.fromFieldConfig(builder.build(), blobFieldSpec);
+    ForwardIndexConfig forwardConfig = configs.getConfig(StandardIndexes.forward());
+    return new FieldIndexConfigs.Builder(configs)
+        .add(StandardIndexes.dictionary(), DictionaryIndexConfig.DISABLED)
+        .add(StandardIndexes.forward(), new ForwardIndexConfig.Builder(forwardConfig, FieldConfig.EncodingType.RAW)
+            .build())
+        .build();
   }
 
   public IndexLoadingConfig withKnownColumns(Set<String> columns) {

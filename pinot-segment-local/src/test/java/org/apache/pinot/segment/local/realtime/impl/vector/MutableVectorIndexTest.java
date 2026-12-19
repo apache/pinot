@@ -46,6 +46,7 @@ import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertThrows;
+import static org.testng.Assert.assertTrue;
 
 
 public class MutableVectorIndexTest {
@@ -56,6 +57,16 @@ public class MutableVectorIndexTest {
   @BeforeClass
   public void setUpSearcherPool() {
     RealtimeLuceneTextIndexSearcherPool.init(SEARCHER_POOL_SIZE);
+  }
+
+  @Test
+  public void testUsesDefaultTuningWhenPropertiesAreOmitted() {
+    VectorIndexConfig config = new VectorIndexConfig(false, "HNSW", 5, 1,
+        VectorIndexConfig.VectorDistanceFunction.EUCLIDEAN, null);
+    try (MutableVectorIndex index =
+        new MutableVectorIndex("mutableVectorIndexDefaultsTest_" + System.nanoTime(), COLUMN_NAME, config)) {
+      assertTrue(index.supportsPreFilter());
+    }
   }
 
   @Test

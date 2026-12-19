@@ -20,10 +20,12 @@ package org.apache.pinot.segment.local.segment.creator.impl.stats;
 
 import java.util.List;
 import org.apache.pinot.segment.spi.creator.StatsCollectorConfig;
+import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
-import org.apache.pinot.spi.data.FieldSpec;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.utils.JsonUtils;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.testng.annotations.Test;
 
@@ -37,7 +39,7 @@ public class SegmentPreIndexStatsCollectorImplTest {
 
   @Test
   public void testNoDictCollector() {
-    Schema schema = new Schema.SchemaBuilder().addSingleValueDimension("c1", FieldSpec.DataType.STRING).build();
+    Schema schema = new Schema.SchemaBuilder().addSingleValueDimension("c1", DataType.STRING).build();
     TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE)
         .setTableName("t").setNoDictionaryColumns(List.of("c1")).build();
     SegmentPreIndexStatsCollectorImpl impl = new SegmentPreIndexStatsCollectorImpl(newConfig(schema, tableConfig));
@@ -47,7 +49,7 @@ public class SegmentPreIndexStatsCollectorImplTest {
 
   @Test
   public void testNoDictCollectorDisabled() {
-    Schema schema = new Schema.SchemaBuilder().addSingleValueDimension("c1", FieldSpec.DataType.STRING).build();
+    Schema schema = new Schema.SchemaBuilder().addSingleValueDimension("c1", DataType.STRING).build();
     TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE)
         .setTableName("t").setNoDictionaryColumns(List.of("c1"))
         .setOptimizeNoDictStatsCollection(true).build();
@@ -58,11 +60,25 @@ public class SegmentPreIndexStatsCollectorImplTest {
 
   @Test
   public void testDictCollector() {
-    Schema schema = new Schema.SchemaBuilder().addSingleValueDimension("c1", FieldSpec.DataType.STRING).build();
+    Schema schema = new Schema.SchemaBuilder().addSingleValueDimension("c1", DataType.STRING).build();
     TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE)
         .setTableName("t").build();
     SegmentPreIndexStatsCollectorImpl impl = new SegmentPreIndexStatsCollectorImpl(newConfig(schema, tableConfig));
     impl.init();
     assertTrue(impl.getColumnProfileFor("c1") instanceof StringColumnPreIndexStatsCollector);
+  }
+
+  @Test
+  public void testDisabledForwardIndexIgnoresNestedCodec()
+      throws Exception {
+    Schema schema = new Schema.SchemaBuilder().addSingleValueDimension("c", DataType.STRING).build();
+    FieldConfig fieldConfig = JsonUtils.stringToObject(
+        "{\"name\":\"c\",\"properties\":{\"forwardIndexDisabled\":\"true\"},"
+            + "\"indexes\":{\"forward\":{\"compressionCodec\":\"invalid\"}}}", FieldConfig.class);
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName("t")
+        .setFieldConfigList(List.of(fieldConfig)).build();
+    SegmentPreIndexStatsCollectorImpl collector = new SegmentPreIndexStatsCollectorImpl(newConfig(schema, tableConfig));
+    collector.init();
+    assertTrue(collector.getColumnProfileFor("c") instanceof StringColumnPreIndexStatsCollector);
   }
 }
