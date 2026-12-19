@@ -30,6 +30,7 @@ import org.apache.commons.io.IOUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pinot.controller.recommender.io.metadata.SchemaWithMetaData;
 import org.apache.pinot.controller.recommender.realtime.provisioning.MemoryEstimator;
+import org.apache.pinot.controller.recommender.realtime.provisioning.RealtimeProvisioningWarnings;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.utils.DataSizeUtils;
@@ -98,8 +99,9 @@ public class RealtimeProvisioningHelperCommand extends AbstractBaseAdminCommand 
   private int _ingestionRate;
 
   @CommandLine.Option(names = {"-maxUsableHostMemory"}, required = false,
-      description = "Maximum memory per host that can be used for pinot data (e.g. 250G, 100M). Default 48g")
-  private String _maxUsableHostMemory = "48G";
+      description = "Optional. Memory per host available for pinot data (e.g. 250G, 100M). The estimates do not depend"
+          + " on it. When set, combinations whose active memory exceeds it are marked * and a warning is printed")
+  private String _maxUsableHostMemory;
 
   public RealtimeProvisioningHelperCommand setTableConfigFile(String tableConfigFile) {
     _tableConfigFile = tableConfigFile;
@@ -162,10 +164,11 @@ public class RealtimeProvisioningHelperCommand extends AbstractBaseAdminCommand 
         _sampleCompletedSegmentDir != null
             ? " -schemaFile " + _schemaFile + " -sampleCompletedSegmentDir " + _sampleCompletedSegmentDir
             : " -schemaWithMetadataFile " + _schemaWithMetadataFile + " -numRows " + _numRows;
+    String maxUsableHostMemoryStr =
+        _maxUsableHostMemory != null ? " -maxUsableHostMemory " + _maxUsableHostMemory : "";
     return "RealtimeProvisioningHelper -tableConfigFile " + _tableConfigFile + " -numPartitions " + _numPartitions
         + " -pushFrequency " + _pushFrequency + " -numHosts " + _numHosts + " -numHours " + _numHours + segmentStr
-        + " -ingestionRate " + _ingestionRate + " -maxUsableHostMemory " + _maxUsableHostMemory + " -retentionHours "
-        + _retentionHours;
+        + " -ingestionRate " + _ingestionRate + maxUsableHostMemoryStr + " -retentionHours " + _retentionHours;
   }
 
   @Override
@@ -196,7 +199,7 @@ public class RealtimeProvisioningHelperCommand extends AbstractBaseAdminCommand 
                 + "that in -retentionHours").append(
             "\nDoing so will let this program assume that you are willing to take a page hit when querying older data")
         .append("\nand optimize memory and number of hosts accordingly.")
-        .append("\n See https://docs.pinot.apache.org/operators/operating-pinot/tuning/realtime for details");
+        .append("\n See ").append(RealtimeProvisioningWarnings.REALTIME_TUNING_DOCS_URL).append(" for details");
     System.out.println(builder);
   }
 
@@ -260,7 +263,9 @@ public class RealtimeProvisioningHelperCommand extends AbstractBaseAdminCommand 
     // numHoursConsumed) to calculate totalDocs for our numHours
     // Completed: Use multiple (completedSize,numHours) data points to calculate completed size for our numHours
 
-    long maxUsableHostMemBytes = DataSizeUtils.toBytes(_maxUsableHostMemory);
+    // Optional: only used to mark over-limit cells and warn; the estimates do not depend on it.
+    long maxUsableHostMemBytes = _maxUsableHostMemory != null ? DataSizeUtils.toBytes(_maxUsableHostMemory)
+        : MemoryEstimator.NO_HOST_MEMORY_LIMIT;
 
     File workingDir = Files.createTempDirectory("pinot-provisioning-").toFile();
     Schema schema = extractSchema();
@@ -285,7 +290,7 @@ public class RealtimeProvisioningHelperCommand extends AbstractBaseAdminCommand 
     memoryEstimator
         .estimateMemoryUsed(sampleStatsHistory, numHosts, numHours, totalConsumingPartitions, _retentionHours);
 
-    note.append("\n* See https://docs.pinot.apache.org/operators/operating-pinot/tuning/realtime");
+    note.append("\n* See ").append(RealtimeProvisioningWarnings.REALTIME_TUNING_DOCS_URL);
     // TODO: Make a recommendation of what config to choose by considering more inputs such as qps
     displayOutputHeader(note);
     LOGGER.info("\nMemory used per host (Active/Mapped)");
@@ -296,6 +301,9 @@ public class RealtimeProvisioningHelperCommand extends AbstractBaseAdminCommand 
     displayResults(memoryEstimator.getConsumingMemoryPerHost(), numHosts, numHours);
     LOGGER.info("\nTotal number of segments queried per host (for all partitions)");
     displayResults(memoryEstimator.getNumSegmentsQueriedPerHost(), numHosts, numHours);
+
+    // Prints nothing when there are no warnings.
+    System.out.print(RealtimeProvisioningWarnings.formatForDisplay(memoryEstimator.getWarnings()));
     return true;
   }
 

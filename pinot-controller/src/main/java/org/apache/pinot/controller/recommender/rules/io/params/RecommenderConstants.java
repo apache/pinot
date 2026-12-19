@@ -102,7 +102,6 @@ public class RecommenderConstants {
 
   public static class RealtimeProvisioningRule {
     public static final int DEFAULT_REAL_TIME_TABLE_RETENTION_HOURS = 72;
-    public static final String DEFAULT_MAX_USABLE_HOST_MEMORY = "48G";
     public static final int[] DEFAULT_NUM_HOURS = {2, 4, 6, 8, 10, 12};
     public static final int[] DEFAULT_NUM_HOSTS = {3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
   }
