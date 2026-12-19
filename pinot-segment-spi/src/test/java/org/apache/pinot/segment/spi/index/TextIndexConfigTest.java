@@ -227,12 +227,12 @@ public class TextIndexConfigTest {
   }
 
   @Test
-  public void testLegacySerializedPropertyNames()
+  public void testLegacySerializedPropertyNamesRemainIgnored()
       throws JsonProcessingException {
     TextIndexConfig config = JsonUtils.stringToObject(
         "{\"rawValueForTextIndex\":\"placeholder\",\"enableQueryCache\":true}", TextIndexConfig.class);
-    assertEquals(config.getRawValueForTextIndex(), "placeholder");
-    assertTrue(config.isEnableQueryCache());
+    assertNull(config.getRawValueForTextIndex());
+    assertFalse(config.isEnableQueryCache());
   }
 
   @Test

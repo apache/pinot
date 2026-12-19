@@ -26,6 +26,7 @@ import com.yscope.clp.compressorfrontend.MessageEncoder;
 import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.Map;
 import java.util.Set;
 import javax.annotation.Nullable;
 import org.apache.pinot.segment.spi.creator.StatsCollectorConfig;
@@ -68,6 +69,11 @@ public class StringColumnPreIndexStatsCollector extends AbstractColumnStatistics
   private static CompressionCodec getCompressionCodec(@Nullable FieldConfig fieldConfig) {
     if (fieldConfig == null) {
       return null;
+    }
+    Map<String, String> properties = fieldConfig.getProperties();
+    if (properties != null && Boolean.parseBoolean(properties.get(FieldConfig.FORWARD_INDEX_DISABLED))) {
+      // The legacy disable flag takes precedence over settings in the forward block.
+      return fieldConfig.getCompressionCodec();
     }
     JsonNode forward = fieldConfig.getIndexes().get("forward");
     JsonNode codec = forward != null ? forward.get("compressionCodec") : null;

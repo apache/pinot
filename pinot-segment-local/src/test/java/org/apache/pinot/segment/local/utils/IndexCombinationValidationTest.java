@@ -563,6 +563,17 @@ public class IndexCombinationValidationTest {
     assertValid(tc);
   }
 
+  @Test
+  public void testLegacyForwardIndexDisabledIgnoresNestedRawEncoding() {
+    FieldConfig fieldConfig = new FieldConfig(STR_COL, null, null, null, null, null,
+        withForwardEncoding(null, EncodingType.RAW), Map.of(FieldConfig.FORWARD_INDEX_DISABLED, "true"), null);
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME)
+        .setInvertedIndexColumns(List.of(STR_COL))
+        .setFieldConfigList(List.of(fieldConfig))
+        .build();
+    assertValid(tableConfig);
+  }
+
   // ============================================================
   // 9. Compression codec validation
   // ============================================================

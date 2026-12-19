@@ -36,10 +36,12 @@ import org.apache.pinot.segment.spi.AggregationFunctionType;
 import org.apache.pinot.segment.spi.Constants;
 import org.apache.pinot.segment.spi.index.FieldIndexConfigs;
 import org.apache.pinot.segment.spi.index.FieldIndexConfigsUtil;
+import org.apache.pinot.segment.spi.index.ForwardIndexConfig;
 import org.apache.pinot.segment.spi.index.IndexService;
 import org.apache.pinot.segment.spi.index.IndexType;
 import org.apache.pinot.segment.spi.index.StandardIndexes;
 import org.apache.pinot.segment.spi.index.startree.AggregationFunctionColumnPair;
+import org.apache.pinot.spi.config.ConfigUtils;
 import org.apache.pinot.spi.config.table.BloomFilterConfig;
 import org.apache.pinot.spi.config.table.ColumnPartitionConfig;
 import org.apache.pinot.spi.config.table.DedupConfig;
@@ -1563,6 +1565,33 @@ public class TableConfigUtilsTest {
     TableConfigUtils.validate(table, schema, null, null, true);
     assertEquals(table.getFieldConfigList(), List.of(disabled));
     assertTrue(StandardIndexes.forward().getConfig(table, schema).get("untouched").isDisabled());
+  }
+
+  @Test
+  // Exercise properties from legacy configs that are resolved when read from storage.
+  @SuppressWarnings("removal")
+  public void testMigrationPreservesLegacyPropertyTemplates() {
+    Schema schema = new Schema.SchemaBuilder().setSchemaName(TABLE_NAME)
+        .addSingleValueDimension("disabled", DataType.STRING).addSingleValueDimension("derive", DataType.STRING)
+        .build();
+    FieldConfig disabled = new FieldConfig.Builder("disabled")
+        .withProperties(Map.of(FieldConfig.FORWARD_INDEX_DISABLED, "${DISABLED:true}")).build();
+    FieldConfig derive = new FieldConfig.Builder("derive").withEncodingType(FieldConfig.EncodingType.RAW)
+        .withProperties(Map.of(FieldConfig.DERIVE_NUM_DOCS_PER_CHUNK_RAW_INDEX_KEY, "${DERIVE:true}")).build();
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME)
+        .setFieldConfigList(List.of(disabled, derive)).build();
+    TableConfig migrated = new TableConfig(tableConfig);
+    TableConfigUtils.validate(migrated, schema, null, null, true);
+    for (boolean enabled : List.of(true, false)) {
+      Map<String, String> overrides = enabled ? Map.of() : Map.of("DISABLED", "false", "DERIVE", "false");
+      Map<String, ForwardIndexConfig> before = StandardIndexes.forward().getConfig(
+          ConfigUtils.applyConfigWithEnvVariablesAndSystemProperties(overrides, tableConfig), schema);
+      Map<String, ForwardIndexConfig> after = StandardIndexes.forward().getConfig(
+          ConfigUtils.applyConfigWithEnvVariablesAndSystemProperties(overrides, migrated), schema);
+      assertEquals(after, before);
+      assertEquals(after.get("disabled").isDisabled(), enabled);
+      assertEquals(after.get("derive").isDeriveNumDocsPerChunk(), enabled);
+    }
   }
 
   @Test

@@ -128,7 +128,8 @@ public final class TableConfigValidationUtils {
       ControllerConf controllerConf, @Nullable PinotTaskManager taskManager,
       @Nullable TableConfig existingTableConfig, boolean checkStoredHybridConfig) {
     validateEnvironmentVariables(tableConfig);
-    TableConfigUtils.validate(tableConfig, schema, skipTypes, existingTableConfig);
+    TableConfigUtils.validate(tableConfig, schema, skipTypes, existingTableConfig,
+        controllerConf.isAutoMigrateLegacyFieldConfigsEnabled());
     TableConfigUtils.validateTableName(tableConfig);
     TableConfigUtils.ensureMinReplicas(tableConfig, controllerConf.getDefaultTableMinReplicas());
     TableConfigUtils.ensureStorageQuotaConstraints(tableConfig, controllerConf.getDimTableMaxSize());
