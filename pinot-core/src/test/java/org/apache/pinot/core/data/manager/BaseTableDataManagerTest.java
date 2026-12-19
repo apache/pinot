@@ -62,6 +62,7 @@ import org.apache.pinot.segment.local.data.manager.SegmentDataManager;
 import org.apache.pinot.segment.local.indexsegment.immutable.EmptyIndexSegment;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentImpl;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
+import org.apache.pinot.segment.local.loader.TierBasedSegmentDirectoryLoader;
 import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
@@ -851,6 +852,75 @@ public class BaseTableDataManagerTest {
     assertEquals(new SegmentMetadataImpl(indexDir).getTotalDocs(), 5);
     assertFalse(hasInvertedIndex(indexDir, STRING_COLUMN));
     assertFalse(hasInvertedIndex(indexDir, LONG_COLUMN));
+  }
+
+  @DataProvider
+  public Object[][] failingTierSyncCaller() {
+    // The class and method whose sync of the segment on the tier fails: the tier loader syncing the download after it
+    // moves it onto the tier, or the reload syncing the loaded segment before it removes the backup.
+    return new Object[][]{
+        {TierBasedSegmentDirectoryLoader.class.getName(), "load"},
+        {BaseTableDataManager.class.getName(), "syncLoadedSegmentDirectory"}
+    };
+  }
+
+  /// A force-download reload of a segment on a non-default tier backs up the segment on that tier, but the download
+  /// lands on the default tier before the loader moves it back. A sync failure after the download must still restore
+  /// the backup on the original tier.
+  @Test(dataProvider = "failingTierSyncCaller")
+  public void testReloadSegmentOnTierForceDownloadSyncFailureRestoresBackup(String failingClass, String failingMethod)
+      throws Exception {
+    File defaultDataDir = createSegment(SegmentVersion.v3, 5);
+    SegmentZKMetadata zkMetadata = makeRawSegment(defaultDataDir,
+        new File(TEMP_DIR, SEGMENT_NAME + TarCompressionUtils.TAR_COMPRESSED_FILE_EXTENSION), false);
+    zkMetadata.setTier(TIER_NAME);
+
+    BaseTableDataManager tableDataManager = spy(createTableManager());
+    File tierDataDir = tableDataManager.getSegmentDataDir(SEGMENT_NAME, TIER_NAME, TIER_TABLE_CONFIG);
+    FileUtils.moveDirectory(defaultDataDir, tierDataDir);
+    // A server-local file that the deep-store copy does not have, to tell the original copy from the download.
+    File localOnlyFile = new File(tierDataDir, "local-only");
+    FileUtils.touch(localOnlyFile);
+
+    ImmutableSegmentDataManager segmentDataManager =
+        createImmutableSegmentDataManager(SEGMENT_NAME, zkMetadata.getCrc());
+    when(((ImmutableSegment) segmentDataManager.getSegment()).getTier()).thenReturn(TIER_NAME);
+    tableDataManager.registerSegment(SEGMENT_NAME, segmentDataManager);
+    seedZKMetadata(tableDataManager, SEGMENT_NAME, zkMetadata);
+    doAnswer(invocation -> createTierIndexLoadingConfig(TIER_TABLE_CONFIG))
+        .when(tableDataManager).fetchIndexLoadingConfig();
+
+    File tierDataDirCanonical = tierDataDir.getCanonicalFile();
+    AtomicBoolean syncFailed = new AtomicBoolean();
+    try (MockedStatic<org.apache.pinot.common.utils.FileUtils> fileUtils =
+        mockStatic(org.apache.pinot.common.utils.FileUtils.class, CALLS_REAL_METHODS)) {
+      fileUtils.when(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(any(File.class)))
+          .thenAnswer(invocation -> {
+            File dir = invocation.getArgument(0);
+            if (dir.getCanonicalFile().equals(tierDataDirCanonical) && StackWalker.getInstance().walk(
+                frames -> frames.anyMatch(
+                    f -> f.getClassName().equals(failingClass) && f.getMethodName().equals(failingMethod)))) {
+              syncFailed.set(true);
+              throw new IOException("sync failed");
+            }
+            return invocation.callRealMethod();
+          });
+      try {
+        tableDataManager.reloadSegment(SEGMENT_NAME, true, null);
+        fail("Expected the reload to fail when the reloaded segment cannot be synced");
+      } catch (IOException e) {
+        assertEquals(e.getMessage(), "sync failed");
+      }
+    }
+    assertTrue(syncFailed.get());
+
+    // The original copy, including its local-only file, is back on the tier, and no backup or download is left over.
+    File backupDir =
+        new File(tierDataDir.getParentFile(), SEGMENT_NAME + CommonConstants.Segment.SEGMENT_BACKUP_DIR_SUFFIX);
+    assertFalse(backupDir.exists());
+    assertTrue(localOnlyFile.exists());
+    assertEquals(new SegmentMetadataImpl(tierDataDir).getTotalDocs(), 5);
+    assertFalse(defaultDataDir.exists());
   }
 
   @Test

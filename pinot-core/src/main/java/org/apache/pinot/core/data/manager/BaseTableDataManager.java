@@ -1363,6 +1363,8 @@ public abstract class BaseTableDataManager implements TableDataManager {
     String segmentTier = getSegmentCurrentTier(segmentName);
     indexLoadingConfig = indexLoadingConfig.copyWithSegmentTier(segmentTier);
     indexLoadingConfig.setTableDataDir(_tableDataDir);
+    // The segment's directory on its current tier. The backup is created next to it, so failure recovery and backup
+    // removal must use this path even when the reload loads the segment from somewhere else (see loadDir below).
     File indexDir = getSegmentDataDir(segmentName, segmentTier, indexLoadingConfig.getTableConfig());
     // Acquire segmentLock first, then _segmentReloadSemaphore second to prevent AB-BA deadlock with
     // replaceSegmentInternal/doReplaceSegment which acquires them in the same order (Issue #19611).
@@ -1428,6 +1430,9 @@ public abstract class BaseTableDataManager implements TableDataManager {
                   + "snapshot from the new segment.", segmentName, _tableNameWithType, localMetadata.getCrc(),
               zkMetadata.getCrc()));
         }
+        // The directory the reloaded segment is loaded from: indexDir, unless the segment is downloaded, which places
+        // it on the default tier. The loader may then move it to the segment's target tier.
+        File loadDir = indexDir;
         if (shouldDownload) {
           // Create backup directory to handle failure of segment reloading.
           createBackup(indexDir);
@@ -1444,10 +1449,10 @@ public abstract class BaseTableDataManager implements TableDataManager {
             _logger.info("Downloading segment: {} because its CRC has changed from: {} to: {}", segmentName,
                 localMetadata.getCrc(), zkMetadata.getCrc());
           }
-          indexDir = downloadSegment(zkMetadata);
+          loadDir = downloadSegment(zkMetadata);
           if (backupValidDocIdsOnDiskBitmapFile != null && backupValidDocIdsOnDiskBitmapFile.exists()) {
             FileUtils.copyFile(backupValidDocIdsOnDiskBitmapFile, new File(
-                SegmentDirectoryPaths.findSegmentDirectory(indexDir),
+                SegmentDirectoryPaths.findSegmentDirectory(loadDir),
                 V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME));
           }
         } else {
@@ -1493,12 +1498,12 @@ public abstract class BaseTableDataManager implements TableDataManager {
           }
         }
 
-        // Load from indexDir and replace the old segment in memory. What's inside indexDir
+        // Load from loadDir and replace the old segment in memory. What's inside loadDir
         // may come from SegmentDirectory.copyTo() or the segment downloaded from deep store.
         indexLoadingConfig.setSegmentTier(zkMetadata.getTier());
-        _logger.info("Loading segment: {} from indexDir: {} to tier: {}", segmentName, indexDir,
+        _logger.info("Loading segment: {} from indexDir: {} to tier: {}", segmentName, loadDir,
             TierConfigUtils.normalizeTierName(zkMetadata.getTier()));
-        ImmutableSegment segment = ImmutableSegmentLoader.load(indexDir, indexLoadingConfig,
+        ImmutableSegment segment = ImmutableSegmentLoader.load(loadDir, indexLoadingConfig,
             _segmentOperationsThrottlerSet, zkMetadata);
         // removeBackup() below deletes the only other copy, so make the reloaded (copied or downloaded, possibly
         // reprocessed or moved to another tier) segment durable first.
