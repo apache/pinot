@@ -379,8 +379,8 @@ export type UserResponse = {
   usernameWithComponent?: string;
   component: string;
   role: string;
-  tables?: string[];
-  excludeTables?: string[];
+  tables?: (string | null)[];
+  excludeTables?: (string | null)[];
   permissions?: string[];
   fineGrainedPermissions?: string[];
 };
