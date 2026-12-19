@@ -108,7 +108,7 @@ public interface RequestContext {
 
   List<String> getTableNames();
 
-  /// Records the exact table name used for a single-stage cursor query, including nested queries.
+  /// Records the exact table name used for a cursor query, including nested queries.
   default void addAuthorizedQueryTable(String table) {
     CursorDependencyTracker tracker = CursorDependencyTracker.get(this);
     if (tracker != null) {
@@ -116,11 +116,26 @@ public interface RequestContext {
     }
   }
 
-  /// Returns the resolved single-stage cursor dependencies, or null when they were not tracked.
+  /// Returns the resolved query tables, or null when they were not tracked.
   @Nullable
   default Set<String> getAuthorizedQueryTables() {
     CursorDependencyTracker tracker = CursorDependencyTracker.get(this);
     return tracker != null ? Set.copyOf(tracker.authorizedQueryTables()) : null;
+  }
+
+  /// Records the physical sources authorized for a logical table, including nested queries.
+  default void addAuthorizedPhysicalTables(Set<String> tables) {
+    CursorDependencyTracker tracker = CursorDependencyTracker.get(this);
+    if (tracker != null) {
+      tracker.physicalTables().addAll(tables);
+    }
+  }
+
+  /// Returns the original physical sources, or null when they were not tracked.
+  @Nullable
+  default Set<String> getAuthorizedPhysicalTables() {
+    CursorDependencyTracker tracker = CursorDependencyTracker.get(this);
+    return tracker != null ? Set.copyOf(tracker.physicalTables()) : null;
   }
 
   /// Records ordinary tables read by a completed broker subquery.

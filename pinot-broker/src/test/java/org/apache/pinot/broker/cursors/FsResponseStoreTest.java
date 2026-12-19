@@ -148,7 +148,7 @@ public class FsResponseStoreTest {
   }
 
   @Test
-  public void testCursorMetadataPreservesLookupScope()
+  public void testCursorMetadataPreservesTableScopes()
       throws Exception {
     CursorResponseNative response = new CursorResponseNative();
     _store.writeResponse("legacy", response);
@@ -159,14 +159,19 @@ public class FsResponseStoreTest {
     Assert.assertEquals(_store.readResponse("no-lookups").getAuthorizedLookupTables(), Set.of());
 
     Set<String> lookupTables = Set.of("inventory_OFFLINE");
-    response.setAuthorizedLookupTables(lookupTables);
+    Set<String> queryTables = Set.of("events_OFFLINE", "orders");
+    Set<String> physicalTables = Set.of("archive_OFFLINE");
+    response.setRequestId("with-lookup");
     response.setTablesQueried(Set.of("events"));
-    response.setAuthorizedQueryTables(Set.of("events_OFFLINE"));
-    _store.writeResponse("with-lookup", response);
+    DataSchema schema =
+        new DataSchema(new String[]{"id"}, new DataSchema.ColumnDataType[]{DataSchema.ColumnDataType.INT});
+    response.setResultTable(new ResultTable(schema, List.<Object[]>of(new Object[]{1})));
+    _store.storeResponse(response, lookupTables, Set.of("orders"), queryTables, physicalTables);
     CursorResponse stored = _store.readResponse("with-lookup");
     Assert.assertEquals(stored.getAuthorizedLookupTables(), lookupTables);
-    Assert.assertEquals(stored.getAuthorizedQueryTables(), Set.of("events_OFFLINE"));
-    Assert.assertEquals(stored.getTablesQueried(), Set.of("events"));
+    Assert.assertEquals(stored.getAuthorizedQueryTables(), queryTables);
+    Assert.assertEquals(stored.getAuthorizedPhysicalTables(), physicalTables);
+    Assert.assertEquals(stored.getTablesQueried(), Set.of("events", "orders"));
   }
 
   @Test

@@ -215,16 +215,17 @@ public class ResponseStoreResource {
     AccessControl accessControl = _accessControlFactory.create();
     HttpRequesterIdentity requester = PinotClientRequest.makeHttpIdentity(requestContext);
     Set<String> tables = response.getAuthorizedQueryTables();
+    Set<String> physicalTables = response.getAuthorizedPhysicalTables();
     Set<String> lookupTables = response.getAuthorizedLookupTables();
-    if (tables == null || lookupTables == null) {
+    if (tables == null || physicalTables == null || lookupTables == null) {
       throw new WebApplicationException("Cursor permission scope is unavailable. Run the query again.",
           Response.Status.FORBIDDEN);
     }
     boolean rowFiltersEnabled = _brokerConf.getProperty(
         CommonConstants.Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH,
         CommonConstants.Broker.DEFAULT_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH);
-    AuthorizationResult result =
-        AccessControl.authorizeCursorTables(accessControl, requester, headers, tables, rowFiltersEnabled);
+    AuthorizationResult result = AccessControl.authorizeCursorTables(accessControl, requester, headers, tables,
+        physicalTables, rowFiltersEnabled);
     if (!result.hasAccess()) {
       throw new WebApplicationException(
           Response.status(Response.Status.FORBIDDEN).entity(result.getFailureMessage()).build());

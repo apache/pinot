@@ -582,6 +582,9 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       if (!authorizationResult.hasAccess()) {
         throwAccessDeniedError(requestId, query, requestContext, tableName, authorizationResult);
       }
+      if (getCursor) {
+        requestContext.addAuthorizedPhysicalTables(physicalTableNames);
+      }
 
       // Validate QPS
       if (!_queryQuotaManager.acquireDatabase(database)) {

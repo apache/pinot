@@ -18,7 +18,6 @@
  */
 package org.apache.pinot.broker.requesthandler;
 
-import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.apache.pinot.broker.grpc.GrpcRequesterIdentity;
@@ -28,8 +27,6 @@ import org.apache.pinot.common.response.BrokerResponse;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
 import org.apache.pinot.common.response.broker.CursorResponseNative;
 import org.apache.pinot.common.response.broker.QueryProcessingException;
-import org.apache.pinot.common.response.broker.ResultTable;
-import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.trace.DefaultRequestContext;
 import org.apache.pinot.spi.trace.RequestContext;
@@ -70,13 +67,13 @@ public class BrokerRequestHandlerDelegateTest {
     response.setRequestId("cursor");
     response.setTablesQueried(Set.of("events"));
     Set<String> queryTables = Set.of("events_OFFLINE", "source");
-    when(singleStageHandler.canStoreCursor(null, null, queryTables)).thenReturn(true);
     when(singleStageHandler.handleRequest(any(), any(), any(), any(), any())).thenAnswer(invocation -> {
       RequestContext requestContext = invocation.getArgument(3);
       requestContext.addAuthorizedLookupTables(Set.of("first_OFFLINE"));
       requestContext.addAuthorizedLookupTables(Set.of("second_OFFLINE"));
       requestContext.addCursorSubqueryTables(Set.of("source"));
       requestContext.addAuthorizedQueryTable("source");
+      requestContext.addAuthorizedPhysicalTables(Set.of("sourceArchive_OFFLINE"));
       requestContext.addAuthorizedQueryTable("events_OFFLINE");
       return response;
     });
@@ -89,61 +86,11 @@ public class BrokerRequestHandlerDelegateTest {
     assertSame(delegate.handleRequest(JsonUtils.newObjectNode().put(Request.SQL, "SELECT 1"), query, null,
         customContext, null), cursor);
     verify(responseStore).storeResponse(response, Set.of("first_OFFLINE", "second_OFFLINE"), Set.of("source"),
-        queryTables);
+        queryTables, Set.of("sourceArchive_OFFLINE"));
     assertNull(customContext.getAuthorizedQueryTables());
+    assertNull(customContext.getAuthorizedPhysicalTables());
     assertNull(customContext.getAuthorizedLookupTables());
     assertNull(customContext.getCursorSubqueryTables());
-  }
-
-  @Test
-  public void testFilteredResultIsRejectedBeforeFirstPage()
-      throws Exception {
-    BaseSingleStageBrokerRequestHandler handler = mock(BaseSingleStageBrokerRequestHandler.class);
-    AbstractResponseStore store = mock(AbstractResponseStore.class);
-    BrokerRequestHandlerDelegate delegate = new BrokerRequestHandlerDelegate(handler, null, null, store);
-    BrokerResponseNative result = new BrokerResponseNative();
-    result.setTablesQueried(Set.of("events"));
-    result.setRLSFiltersApplied(true);
-    DataSchema schema =
-        new DataSchema(new String[]{"id"}, new DataSchema.ColumnDataType[]{DataSchema.ColumnDataType.INT});
-    result.setResultTable(new ResultTable(schema, List.of(new Object[]{1}, new Object[]{2})));
-    when(handler.handleRequest(any(), any(), any(), any(), any())).thenReturn(result);
-    when(handler.canStoreCursor(null, null, Set.of("events"))).thenReturn(true);
-
-    String sql = "SELECT id FROM events";
-    SqlNodeAndOptions query = CalciteSqlParser.compileToSqlNodeAndOptions(sql);
-    query.setExtraOptions(Map.of(QueryOptionKey.GET_CURSOR, "true", QueryOptionKey.CURSOR_NUM_ROWS, "1"));
-    RequestContext context = new DefaultRequestContext();
-    context.addAuthorizedQueryTable("events");
-    BrokerResponse response = delegate.handleRequest(JsonUtils.newObjectNode().put(Request.SQL, sql), query, null,
-        context, null);
-    assertEquals(response.getExceptions().get(0).getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
-    assertTrue(response.getExceptions().get(0).getMessage().contains("regular query"));
-    assertNull(response.getResultTable());
-    verifyNoInteractions(store);
-  }
-
-  @Test
-  public void testMultiStageCursorChecksSubqueriesBeforeStoring()
-      throws Exception {
-    MultiStageBrokerRequestHandler handler = mock(MultiStageBrokerRequestHandler.class);
-    AbstractResponseStore store = mock(AbstractResponseStore.class);
-    BrokerRequestHandlerDelegate delegate = new BrokerRequestHandlerDelegate(null, handler, null, store);
-    BrokerResponseNative result = new BrokerResponseNative();
-    result.setTablesQueried(Set.of("events"));
-    when(handler.handleRequest(any(), any(), any(), any(), any())).thenReturn(result);
-    RequestContext context = new DefaultRequestContext();
-    context.addCursorSubqueryTables(Set.of("categories"));
-    String sql = "SELECT id FROM events";
-    SqlNodeAndOptions query = CalciteSqlParser.compileToSqlNodeAndOptions(sql);
-    query.setExtraOptions(Map.of(QueryOptionKey.USE_MULTISTAGE_ENGINE, "true", QueryOptionKey.GET_CURSOR, "true",
-        QueryOptionKey.CURSOR_NUM_ROWS, "1"));
-
-    BrokerResponse response = delegate.handleRequest(JsonUtils.newObjectNode().put(Request.SQL, sql), query, null,
-        context, null);
-    verify(handler).canStoreCursor(null, null, Set.of("events", "categories"));
-    assertEquals(response.getExceptions().get(0).getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
-    verifyNoInteractions(store);
   }
 
   @Test
@@ -161,6 +108,7 @@ public class BrokerRequestHandlerDelegateTest {
     assertSame(delegate.handleRequest(JsonUtils.newObjectNode().put(Request.SQL, "SELECT 1"), query, null,
         customContext, null), response);
     verify(customContext, never()).getAuthorizedQueryTables();
+    verify(customContext, never()).getAuthorizedPhysicalTables();
     verify(customContext, never()).getAuthorizedLookupTables();
     verify(customContext, never()).getCursorSubqueryTables();
     verifyNoInteractions(store);

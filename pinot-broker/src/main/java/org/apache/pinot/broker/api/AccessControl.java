@@ -210,7 +210,7 @@ public interface AccessControl extends FineGrainedAccessControl {
   /// Applies the same table and action checks before storing a cursor and on subsequent reads.
   /// Stored results cannot be rewritten with the current requester's row filters.
   static AuthorizationResult authorizeCursorTables(AccessControl accessControl, @Nullable RequesterIdentity requester,
-      @Nullable HttpHeaders headers, Set<String> tables, boolean rowFiltersEnabled) {
+      @Nullable HttpHeaders headers, Set<String> tables, Set<String> physicalTables, boolean rowFiltersEnabled) {
     TableAuthorizationResult result = accessControl.authorize(requester, tables);
     if (!result.hasAccess()) {
       return result;
@@ -219,6 +219,18 @@ public interface AccessControl extends FineGrainedAccessControl {
       if (!accessControl.authorize(headers, TargetType.TABLE, table, Actions.Table.QUERY).hasAccess()
           || (rowFiltersEnabled && hasRowFilters(accessControl, requester, table))) {
         return new BasicAuthorizationResultImpl(false, "Permission denied.");
+      }
+    }
+    if (!physicalTables.isEmpty()) {
+      result = accessControl.authorizePhysicalTables(requester, physicalTables);
+      if (!result.hasAccess()) {
+        return result;
+      }
+      for (String table : physicalTables) {
+        if (!accessControl.authorize(headers, TargetType.TABLE, table, Actions.Table.QUERY).hasAccess()
+            || (rowFiltersEnabled && accessControl.hasPhysicalTableRowFilters(requester, table))) {
+          return new BasicAuthorizationResultImpl(false, "Permission denied.");
+        }
       }
     }
     return result;

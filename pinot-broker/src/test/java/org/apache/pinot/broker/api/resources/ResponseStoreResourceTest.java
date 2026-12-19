@@ -163,6 +163,38 @@ public class ResponseStoreResourceTest {
     assertSame(_resource.getSqlQueryMetadata("cursor", _request, _httpHeaders), response);
     assertFalse(JsonUtils.objectToJsonNode(response).has("authorizedLookupTables"));
     assertFalse(JsonUtils.objectToJsonNode(response).has("authorizedQueryTables"));
+    assertFalse(JsonUtils.objectToJsonNode(response).has("authorizedPhysicalTables"));
+  }
+
+  @Test
+  public void testCursorRequiresOriginalPhysicalSources()
+      throws Exception {
+    CursorResponseNative response = mockStoredCursor();
+    response.setAuthorizedLookupTables(Set.of());
+    Set<String> sources = Set.of("analytics.archive_OFFLINE", "analytics.current_REALTIME");
+    response.setAuthorizedPhysicalTables(sources);
+    when(_accessControl.authorizePhysicalTables(any(), eq(sources))).thenReturn(new TableAuthorizationResult(sources));
+    assertCursorReadDenied();
+  }
+
+  @Test
+  public void testCursorRechecksPhysicalSourceFilters()
+      throws Exception {
+    CursorResponseNative response = mockStoredCursor();
+    response.setAuthorizedLookupTables(Set.of());
+    String source = "analytics.archive_OFFLINE";
+    response.setAuthorizedPhysicalTables(Set.of(source));
+    when(_accessControl.authorizePhysicalTables(any(), eq(Set.of(source))))
+        .thenReturn(TableAuthorizationResult.success());
+    when(_accessControl.authorize(_httpHeaders, TargetType.TABLE, source, Actions.Table.QUERY))
+        .thenReturn(BasicAuthorizationResultImpl.success());
+    when(_brokerConf.getProperty(CommonConstants.Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH,
+        CommonConstants.Broker.DEFAULT_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH)).thenReturn(true);
+    when(_accessControl.getRowColFilters(any(), eq("analytics.events")))
+        .thenReturn(TableRowColAccessResultImpl.unrestricted());
+    assertSame(_resource.getSqlQueryMetadata("cursor", _request, _httpHeaders), response);
+    when(_accessControl.hasPhysicalTableRowFilters(any(), eq(source))).thenReturn(true);
+    assertCursorReadDenied();
   }
 
   @Test
@@ -172,6 +204,7 @@ public class ResponseStoreResourceTest {
     Set<String> tables = Set.of("events", "categories");
     response.setTablesQueried(tables);
     response.setAuthorizedQueryTables(tables);
+    response.setAuthorizedPhysicalTables(Set.of());
     response.setAuthorizedLookupTables(Set.of());
     when(_responseStore.exists("cursor")).thenReturn(true);
     when(_responseStore.readResponse("cursor")).thenReturn(response);
@@ -262,6 +295,7 @@ public class ResponseStoreResourceTest {
     Set<String> tables = Set.of("analytics.events");
     response.setTablesQueried(tables);
     response.setAuthorizedQueryTables(tables);
+    response.setAuthorizedPhysicalTables(Set.of());
     when(_responseStore.exists("cursor")).thenReturn(true);
     when(_responseStore.readResponse("cursor")).thenReturn(response);
     when(_request.getHeaderNames()).thenReturn(List.of());
