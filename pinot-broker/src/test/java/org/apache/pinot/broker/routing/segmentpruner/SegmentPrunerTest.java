@@ -849,43 +849,62 @@ public class SegmentPrunerTest extends ControllerTest {
   /// A segment whose reader serves 0 for a null time keeps the start time of its data and records 0 as its pruning
   /// start time, so the pruner keeps it for the times that only the null rows match.
   @Test
-  public void testTimeSegmentPrunerKeepsTimesFromThePruningStartTime() {
+  public void testTimeSegmentPrunerKeepsTimesWithinThePruningTimes() {
     TableConfig tableConfig =
         new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME).setTimeColumnName(TIME_COLUMN).build();
     DateTimeFieldSpec timeFieldSpec =
         new DateTimeFieldSpec(TIME_COLUMN, DataType.LONG, "1:MILLISECONDS:EPOCH", "1:MILLISECONDS");
     TimeSegmentPruner segmentPruner = new TimeSegmentPruner(tableConfig, timeFieldSpec);
     long jan2 = 1767312000000L;
+    long jan3 = jan2 + TimeUnit.DAYS.toMillis(1);
     // Each segment holds one time, January 2, 2026
-    List<String> segments = List.of("placeholder", "plain", "invalid", "later");
+    List<String> segments = List.of("placeholder", "plain", "invalid", "later", "latePlaceholder", "invalidEnd",
+        "earlier");
     segmentPruner.init(null, null, segments,
-        List.of(timeRecord("placeholder", jan2, "0"), timeRecord("plain", jan2, null), timeRecord("invalid", jan2, "x"),
-            timeRecord("later", jan2, Long.toString(jan2 + 1))));
+        List.of(timeRecord("placeholder", jan2, "0", null), timeRecord("plain", jan2, null, null),
+            timeRecord("invalid", jan2, "x", null), timeRecord("later", jan2, Long.toString(jan2 + 1), null),
+            timeRecord("latePlaceholder", jan2, null, Long.toString(jan3)), timeRecord("invalidEnd", jan2, null, "y"),
+            timeRecord("earlier", jan2, null, Long.toString(jan2 - 1))));
     Set<String> input = Set.copyOf(segments);
 
-    // An invalid pruning start time keeps the segment for every time, and one after the start time changes nothing
-    assertEquals(pruneTime(segmentPruner, "timeColumn = 0", input), Set.of("placeholder", "invalid"));
-    assertEquals(pruneTime(segmentPruner, "timeColumn <= 0", input), Set.of("placeholder", "invalid"));
-    assertEquals(pruneTime(segmentPruner, "timeColumn < " + jan2, input), Set.of("placeholder", "invalid"));
-    assertEquals(pruneTime(segmentPruner, "NOT timeColumn >= " + jan2, input), Set.of("placeholder", "invalid"));
+    // An invalid pruning time keeps the segment for every time, and one inside the segment's times changes nothing
+    Set<String> fromZero = Set.of("placeholder", "invalid", "invalidEnd");
+    assertEquals(pruneTime(segmentPruner, "timeColumn = 0", input), fromZero);
+    assertEquals(pruneTime(segmentPruner, "timeColumn <= 0", input), fromZero);
+    assertEquals(pruneTime(segmentPruner, "timeColumn < " + jan2, input), fromZero);
+    assertEquals(pruneTime(segmentPruner, "NOT timeColumn >= " + jan2, input), fromZero);
     assertEquals(pruneTime(segmentPruner, "timeColumn = " + jan2, input), input);
-    // The end time still prunes
-    assertEquals(pruneTime(segmentPruner, "timeColumn > " + jan2, input), Set.of("invalid"));
+    Set<String> toJan3 = Set.of("latePlaceholder", "invalid", "invalidEnd");
+    assertEquals(pruneTime(segmentPruner, "timeColumn > " + jan2, input), toJan3);
+    assertEquals(pruneTime(segmentPruner, "timeColumn = " + jan3, input), toJan3);
+    // Times past the pruning end time still prune
+    assertEquals(pruneTime(segmentPruner, "timeColumn > " + jan3, input), Set.of("invalid", "invalidEnd"));
 
-    // A refresh replaces the pruning start time with the new segment's
-    segmentPruner.refreshSegment("placeholder", timeRecord("placeholder", jan2, null));
-    segmentPruner.refreshSegment("plain", timeRecord("plain", jan2, "0"));
-    assertEquals(pruneTime(segmentPruner, "timeColumn = 0", input), Set.of("plain", "invalid"));
+    // A refresh replaces the pruning times with the new segment's
+    segmentPruner.refreshSegment("placeholder", timeRecord("placeholder", jan2, null, null));
+    segmentPruner.refreshSegment("plain", timeRecord("plain", jan2, "0", Long.toString(jan3)));
+    segmentPruner.refreshSegment("latePlaceholder", timeRecord("latePlaceholder", jan2, null, null));
+    assertEquals(pruneTime(segmentPruner, "timeColumn = 0", input), Set.of("plain", "invalid", "invalidEnd"));
+    assertEquals(pruneTime(segmentPruner, "timeColumn = " + jan3, input), Set.of("plain", "invalid", "invalidEnd"));
   }
 
-  /// The ZK metadata of a segment that holds only `timeMs`, with `pruningStartTimeMs` in its custom map if not null.
-  private static ZNRecord timeRecord(String segment, long timeMs, @Nullable String pruningStartTimeMs) {
+  /// The ZK metadata of a segment that holds only `timeMs`, with the pruning start and end times in its custom map if
+  /// not null.
+  private static ZNRecord timeRecord(String segment, long timeMs, @Nullable String pruningStartTimeMs,
+      @Nullable String pruningEndTimeMs) {
     SegmentZKMetadata segmentZKMetadata = new SegmentZKMetadata(segment);
     segmentZKMetadata.setStartTime(timeMs);
     segmentZKMetadata.setEndTime(timeMs);
     segmentZKMetadata.setTimeUnit(TimeUnit.MILLISECONDS);
+    Map<String, String> customMap = new HashMap<>();
     if (pruningStartTimeMs != null) {
-      segmentZKMetadata.setCustomMap(Map.of(CommonConstants.Segment.PRUNING_START_TIME_MS, pruningStartTimeMs));
+      customMap.put(CommonConstants.Segment.PRUNING_START_TIME_MS, pruningStartTimeMs);
+    }
+    if (pruningEndTimeMs != null) {
+      customMap.put(CommonConstants.Segment.PRUNING_END_TIME_MS, pruningEndTimeMs);
+    }
+    if (!customMap.isEmpty()) {
+      segmentZKMetadata.setCustomMap(customMap);
     }
     return segmentZKMetadata.toZNRecord();
   }

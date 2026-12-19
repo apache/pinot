@@ -57,9 +57,10 @@ import org.slf4j.LoggerFactory;
 /// A range predicate prunes only when the values sort as the times they name (see [#valuesSortAsTimes]), and an
 /// exclusive bound or a NOT moves by a millisecond only when no two values share one (see [#isExactInMillis]).
 ///
-/// A segment whose custom map holds [CommonConstants.Segment#PRUNING_START_TIME_MS] is kept for times from that
-/// value, when it is earlier than the segment's start time, so the start time can describe the segment's data while
-/// the segment still serves an earlier placeholder.
+/// A segment whose custom map holds [CommonConstants.Segment#PRUNING_START_TIME_MS] is also kept for times from that
+/// value, when it is earlier than the segment's start time, and one that holds
+/// [CommonConstants.Segment#PRUNING_END_TIME_MS] for times up to that value, when it is later than the end time. The
+/// start and end times can then describe the segment's data while the segment still serves a placeholder outside them.
 public class TimeSegmentPruner implements SegmentPruner {
   private static final Logger LOGGER = LoggerFactory.getLogger(TimeSegmentPruner.class);
   private static final long MIN_START_TIME = 0;
@@ -228,19 +229,26 @@ public class TimeSegmentPruner implements SegmentPruner {
 
     TimeUnit timeUnit = znRecord.getEnumField(CommonConstants.Segment.TIME_UNIT, TimeUnit.class, TimeUnit.DAYS);
     long startTimeMs = timeUnit.toMillis(startTime);
-    // A segment may serve times before its start time, such as a placeholder for a null time
+    long endTimeMs = timeUnit.toMillis(endTime);
+    // A segment may serve times outside its start and end times, such as a placeholder for a null time
     Map<String, String> customMap = znRecord.getMapField(CommonConstants.Segment.CUSTOM_MAP);
-    String pruningStartTime = customMap != null ? customMap.get(CommonConstants.Segment.PRUNING_START_TIME_MS) : null;
-    if (pruningStartTime != null) {
+    if (customMap != null) {
+      String pruningStartTime = customMap.get(CommonConstants.Segment.PRUNING_START_TIME_MS);
+      String pruningEndTime = customMap.get(CommonConstants.Segment.PRUNING_END_TIME_MS);
       try {
-        startTimeMs = Math.min(startTimeMs, Long.parseLong(pruningStartTime));
+        if (pruningStartTime != null) {
+          startTimeMs = Math.min(startTimeMs, Long.parseLong(pruningStartTime));
+        }
+        if (pruningEndTime != null) {
+          endTimeMs = Math.max(endTimeMs, Long.parseLong(pruningEndTime));
+        }
       } catch (NumberFormatException e) {
-        LOGGER.warn("Invalid {}: {} for segment: {}, table: {}", CommonConstants.Segment.PRUNING_START_TIME_MS,
-            pruningStartTime, segment, _tableNameWithType);
+        LOGGER.warn("Invalid pruning start time: {} or end time: {} for segment: {}, table: {}", pruningStartTime,
+            pruningEndTime, segment, _tableNameWithType);
         return DEFAULT_INTERVAL;
       }
     }
-    return new Interval(startTimeMs, timeUnit.toMillis(endTime));
+    return new Interval(startTimeMs, endTimeMs);
   }
 
   @Override
