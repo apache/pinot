@@ -133,10 +133,10 @@ public class ArithmeticFunctions {
   // but it is not possible because of existing DateTimeFunction with same name.
   @ScalarFunction
   public static double roundDecimal(double a) {
-    if (Double.isNaN(a) || Double.isInfinite(a)) {
-      // Math.round has special handling for NaN and +/- Inf:
-      // NaN -> 0, -Inf -> Long.MIN_VALUE, +Inf -> Long.MAX_VALUE
-      // Follow standard PostgreSQL behavior where NaN and +/- Inf are returned as is
+    if (Double.isNaN(a) || Math.abs(a) >= 0x1p52) {
+      // Follow standard PostgreSQL behavior where NaN and +/- Inf are returned as is.
+      // Every double with a magnitude of at least 2^52 is already a whole number, while Math.round would map NaN to 0
+      // and clamp the values outside the long range (including +/- Inf) to Long.MIN_VALUE / Long.MAX_VALUE.
       return a;
     }
     return Math.round(a);
