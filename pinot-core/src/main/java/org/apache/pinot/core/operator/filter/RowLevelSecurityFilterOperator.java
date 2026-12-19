@@ -88,7 +88,7 @@ public class RowLevelSecurityFilterOperator extends BaseFilterOperator {
     // The cost of the RLS filter is not reported in the numEntriesScannedInFilter of the response: without an index
     // it is the number of documents of the segment, which shows the size of the table to the user. See
     // getRowFilterDocIds() for where it goes instead.
-    BlockDocIdSet rowFilterDocIdSet = BitmapDocIdSet.create(rowFilterDocIds, _numDocs);
+    BlockDocIdSet rowFilterDocIdSet = BitmapDocIdSet.create(rowFilterDocIds);
     if (_userFilterOperator.isResultMatchingAll()) {
       return rowFilterDocIdSet;
     }

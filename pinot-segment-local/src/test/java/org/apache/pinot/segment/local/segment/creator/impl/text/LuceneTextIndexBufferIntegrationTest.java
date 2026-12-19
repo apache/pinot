@@ -169,7 +169,7 @@ public class LuceneTextIndexBufferIntegrationTest {
     try {
       System.out.println("Testing query: '" + query + "' - " + description);
 
-      ImmutableRoaringBitmap results = reader.getDocIds(query);
+      ImmutableRoaringBitmap results = reader.getDocIds(query, NUM_DOCS);
       assertNotNull(results, "Search results should not be null");
 
       int resultCount = results.getCardinality();

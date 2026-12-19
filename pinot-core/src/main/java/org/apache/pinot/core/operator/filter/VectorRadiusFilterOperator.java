@@ -104,7 +104,7 @@ public class VectorRadiusFilterOperator extends BaseFilterOperator {
     if (_matches == null) {
       _matches = executeSearch();
     }
-    return BitmapDocIdSet.create(_matches, _numDocs);
+    return BitmapDocIdSet.create(_matches);
   }
 
   @Override
@@ -187,9 +187,9 @@ public class VectorRadiusFilterOperator extends BaseFilterOperator {
     if (_useApproximateRadiusPath) {
       candidates =
           ((ApproximateRadiusVectorIndexReader) _vectorIndexReader).getDocIdsWithinApproximateRadius(queryVector,
-              threshold, internalLimit);
+              threshold, internalLimit, _numDocs);
     } else {
-      candidates = _vectorIndexReader.getDocIds(queryVector, internalLimit);
+      candidates = _vectorIndexReader.getDocIds(queryVector, internalLimit, _numDocs);
     }
 
     int candidateCount = candidates.getCardinality();

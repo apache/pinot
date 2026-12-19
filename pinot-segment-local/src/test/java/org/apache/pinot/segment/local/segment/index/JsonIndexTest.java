@@ -33,6 +33,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.common.metrics.ServerMeter;
@@ -130,7 +131,8 @@ public class JsonIndexTest implements PinotBuffersAfterMethodCheckRule {
       }
       for (String filter : new String[]{
           "name='adam'", "name='bob'", "name='carol'", "age='20'", "age='30'", "active='true'", "name='nobody'"}) {
-        assertEquals(fromParsed.getMatchingDocIds(filter), fromString.getMatchingDocIds(filter), "filter: " + filter);
+        assertEquals(fromParsed.getMatchingDocIds(filter, docs.length),
+            fromString.getMatchingDocIds(filter, docs.length), "filter: " + filter);
       }
     }
   }
@@ -172,9 +174,9 @@ public class JsonIndexTest implements PinotBuffersAfterMethodCheckRule {
             "a='123456789012345678900'", ids(1), "\"a.b\"='2'", ids(2), "\"a.b\"='1'", empty(),
             "\"nested.a.b\"='2'", ids(3), "\"nested.a.b\"='1'", empty());
         for (Map.Entry<String, int[]> entry : expected.entrySet()) {
-          assertDocIds(fromString, entry.getKey(), entry.getValue());
-          assertEquals(fromParsed.getMatchingDocIds(entry.getKey()), fromString.getMatchingDocIds(entry.getKey()),
-              "filter: " + entry.getKey());
+          assertDocIds(fromString, entry.getKey(), docs.size(), entry.getValue());
+          assertEquals(fromParsed.getMatchingDocIds(entry.getKey(), docs.size()),
+              fromString.getMatchingDocIds(entry.getKey(), docs.size()), "filter: " + entry.getKey());
         }
       }
     }
@@ -220,13 +222,14 @@ public class JsonIndexTest implements PinotBuffersAfterMethodCheckRule {
       File indexFile = new File(INDEX_DIR, ON_HEAP_COLUMN_NAME + V1Constants.Indexes.JSON_INDEX_FILE_EXTENSION);
       try (PinotDataBuffer buffer = PinotDataBuffer.mapReadOnlyBigEndianFile(indexFile);
           JsonIndexReader sealed = new ImmutableJsonIndexReader(buffer, docs.size())) {
-        assertDocIds(sealed, "ok='v'", ids(4));
+        assertDocIds(sealed, "ok='v'", docs.size(), ids(4));
         for (String filter : new String[]{"ok='v'", "n='" + longInteger + "'"}) {
-          assertEquals(consuming.getMatchingDocIds(filter), sealed.getMatchingDocIds(filter), "filter: " + filter);
+          assertEquals(consuming.getMatchingDocIds(filter, docs.size()), sealed.getMatchingDocIds(filter, docs.size()),
+              "filter: " + filter);
         }
-        Map<String, RoaringBitmap> skipped = getMatchingDocsMap(sealed, "$");
+        Map<String, RoaringBitmap> skipped = getMatchingDocsMap(sealed, "$", docs.size());
         assertEquals(skipped, Map.of(JsonUtils.SKIPPED_VALUE_REPLACEMENT, RoaringBitmap.bitmapOf(0, 1, 2, 3)));
-        assertEquals(consuming.getMatchingFlattenedDocsMap("$", null), skipped);
+        assertEquals(consuming.getMatchingFlattenedDocsMap("$", null, docs.size()), skipped);
       }
     }
   }
@@ -253,7 +256,8 @@ public class JsonIndexTest implements PinotBuffersAfterMethodCheckRule {
       }
       for (String filter : new String[]{
           "name='adam'", "name='bob'", "name='carol'", "age='20'", "score='98.6'", "active='true'", "name='nobody'"}) {
-        assertEquals(fromParsed.getMatchingDocIds(filter), fromString.getMatchingDocIds(filter), "filter: " + filter);
+        assertEquals(fromParsed.getMatchingDocIds(filter, docs.length),
+            fromString.getMatchingDocIds(filter, docs.length), "filter: " + filter);
       }
     }
   }
@@ -268,9 +272,35 @@ public class JsonIndexTest implements PinotBuffersAfterMethodCheckRule {
       mutableJsonIndex.add("{\"name\":\"" + '\uD800' + "\"}");
       mutableJsonIndex.add("{\"name\":\"third\"}");
 
-      assertDocIds(mutableJsonIndex, "name='first'", ids(0));
-      assertDocIds(mutableJsonIndex, "name='" + '\uD800' + "'", ids(1));
-      assertDocIds(mutableJsonIndex, "name='third'", ids(2));
+      assertDocIds(mutableJsonIndex, "name='first'", 3, ids(0));
+      assertDocIds(mutableJsonIndex, "name='" + '\uD800' + "'", 3, ids(1));
+      assertDocIds(mutableJsonIndex, "name='third'", 3, ids(2));
+    }
+  }
+
+  @Test
+  public void testMutableJsonIndexLeavesOutDocsPastNumDocs()
+      throws IOException {
+    try (MutableJsonIndexImpl mutableJsonIndex = new MutableJsonIndexImpl(getIndexConfig(), "table__0__1", "col")) {
+      // Each doc with skills has several flattened docs, so the flattened doc ids differ from the doc ids
+      mutableJsonIndex.add("{\"name\":\"adam\",\"skills\":[\"english\",\"programming\"]}");
+      mutableJsonIndex.add("{\"age\":20}");
+      mutableJsonIndex.add("{\"name\":\"adam\",\"skills\":[\"english\",\"programming\"]}");
+
+      assertDocIds(mutableJsonIndex, "name='adam'", 3, ids(0, 2));
+      assertDocIds(mutableJsonIndex, "name='adam'", 2, ids(0));
+      assertDocIds(mutableJsonIndex, "age IS NULL", 3, ids(0, 2));
+      assertDocIds(mutableJsonIndex, "age IS NULL", 2, ids(0));
+
+      Map<String, RoaringBitmap> nameToDocIds = mutableJsonIndex.getMatchingFlattenedDocsMap("$.name", null, 3);
+      mutableJsonIndex.convertFlattenedDocIdsToDocIds(nameToDocIds);
+      assertEquals(nameToDocIds, Map.of("adam", RoaringBitmap.bitmapOf(0, 2)));
+      nameToDocIds = mutableJsonIndex.getMatchingFlattenedDocsMap("$.name", null, 2);
+      mutableJsonIndex.convertFlattenedDocIdsToDocIds(nameToDocIds);
+      assertEquals(nameToDocIds, Map.of("adam", RoaringBitmap.bitmapOf(0)));
+      // A value that only docs past the count hold is left out
+      assertEquals(mutableJsonIndex.getMatchingDistinctValues("$.age", null, 2), Set.of("20"));
+      assertEquals(mutableJsonIndex.getMatchingDistinctValues("$.age", null, 1), Set.of());
     }
   }
 
@@ -342,94 +372,95 @@ public class JsonIndexTest implements PinotBuffersAfterMethodCheckRule {
       for (String record : records) {
         mutableJsonIndex.add(record);
       }
+      int numDocs = records.length;
       JsonIndexReader[] indexReaders = new JsonIndexReader[]{onHeapReader, offHeapReader, mutableJsonIndex};
       for (JsonIndexReader reader : indexReaders) {
 
-        assertDocIds(reader, "name='bob'", ids(1));
+        assertDocIds(reader, "name='bob'", numDocs, ids(1));
 
-        assertDocIds(reader, "\"addresses[*].street\" = 'street-21'", ids(2));
+        assertDocIds(reader, "\"addresses[*].street\" = 'street-21'", numDocs, ids(2));
 
-        assertDocIds(reader, "REGEXP_LIKE(\"addresses[*].street\", 'street-2.*')", ids(2));
+        assertDocIds(reader, "REGEXP_LIKE(\"addresses[*].street\", 'street-2.*')", numDocs, ids(2));
 
-        assertDocIds(reader, "\"age\" > 25", ids(2, 3));
+        assertDocIds(reader, "\"age\" > 25", numDocs, ids(2, 3));
 
-        assertDocIds(reader, "\"age\" >= 25", ids(1, 2, 3));
+        assertDocIds(reader, "\"age\" >= 25", numDocs, ids(1, 2, 3));
 
-        assertDocIds(reader, "\"age\" < 25", ids(0));
+        assertDocIds(reader, "\"age\" < 25", numDocs, ids(0));
 
-        assertDocIds(reader, "\"age\" <= 25", ids(0, 1));
+        assertDocIds(reader, "\"age\" <= 25", numDocs, ids(0, 1));
 
-        assertDocIds(reader, "\"name\" > 'adam'", ids(1, 2, 3));
+        assertDocIds(reader, "\"name\" > 'adam'", numDocs, ids(1, 2, 3));
 
-        assertDocIds(reader, "\"name\" > 'a'", ids(0, 1, 2, 3));
+        assertDocIds(reader, "\"name\" > 'a'", numDocs, ids(0, 1, 2, 3));
 
-        assertDocIds(reader, "\"score\" > 1", ids(0, 1));
+        assertDocIds(reader, "\"score\" > 1", numDocs, ids(0, 1));
 
-        assertDocIds(reader, "\"score\" > 1.0", ids(0, 1));
+        assertDocIds(reader, "\"score\" > 1.0", numDocs, ids(0, 1));
 
-        assertDocIds(reader, "\"score\" > 0.99", ids(0, 1, 3));
+        assertDocIds(reader, "\"score\" > 0.99", numDocs, ids(0, 1, 3));
 
-        assertDocIds(reader, "REGEXP_LIKE(\"score\", '[0-1]\\.[6-9].*')", ids(1, 2, 3));
+        assertDocIds(reader, "REGEXP_LIKE(\"score\", '[0-1]\\.[6-9].*')", numDocs, ids(1, 2, 3));
 
-        assertDocIds(reader, "\"addresses[*].street\" NOT IN ('street-10', 'street-22')",
+        assertDocIds(reader, "\"addresses[*].street\" NOT IN ('street-10', 'street-22')", numDocs,
             ids(0, 1, 2, 3));
 
-        assertDocIds(reader, "\"addresses[*].country\" != 'ca'", ids(0, 1, 2));
+        assertDocIds(reader, "\"addresses[*].country\" != 'ca'", numDocs, ids(0, 1, 2));
 
-        assertDocIds(reader, "\"skills[*]\" NOT IN ('english', 'japanese')", ids(0, 2));
+        assertDocIds(reader, "\"skills[*]\" NOT IN ('english', 'japanese')", numDocs, ids(0, 2));
 
-        assertDocIds(reader, "\"addresses[0].country\" IN ('ca', 'us')", ids(0, 1, 3));
+        assertDocIds(reader, "\"addresses[0].country\" IN ('ca', 'us')", numDocs, ids(0, 1, 3));
 
-        assertDocIds(reader, "\"addresses[0].country\" NOT IN ('ca', 'us')", ids(2));
+        assertDocIds(reader, "\"addresses[0].country\" NOT IN ('ca', 'us')", numDocs, ids(2));
 
-        assertDocIds(reader, "\"addresses[*].types[1]\" = 'office'", ids(3));
+        assertDocIds(reader, "\"addresses[*].types[1]\" = 'office'", numDocs, ids(3));
 
-        assertDocIds(reader, "\"addresses[0].types[0]\" = 'home'", ids(3));
+        assertDocIds(reader, "\"addresses[0].types[0]\" = 'home'", numDocs, ids(3));
 
-        assertDocIds(reader, "\"addresses[1].types[*]\" = 'home'", empty());
+        assertDocIds(reader, "\"addresses[1].types[*]\" = 'home'", numDocs, empty());
 
-        assertDocIds(reader, "\"addresses[*].types[*]\" IS NULL", ids(0, 1, 2));
+        assertDocIds(reader, "\"addresses[*].types[*]\" IS NULL", numDocs, ids(0, 1, 2));
 
-        assertDocIds(reader, "\"addresses[*].types[*]\" IS NOT NULL", ids(3));
+        assertDocIds(reader, "\"addresses[*].types[*]\" IS NOT NULL", numDocs, ids(3));
 
-        assertDocIds(reader, "\"addresses[1].types[*]\" IS NOT NULL", empty());
+        assertDocIds(reader, "\"addresses[1].types[*]\" IS NOT NULL", numDocs, empty());
 
-        assertDocIds(reader, "abc IS NULL", ids(0, 1, 2, 3));
+        assertDocIds(reader, "abc IS NULL", numDocs, ids(0, 1, 2, 3));
 
-        assertDocIds(reader, "\"skills[*]\" IS NOT NULL", ids(0, 2));
+        assertDocIds(reader, "\"skills[*]\" IS NOT NULL", numDocs, ids(0, 2));
 
-        assertDocIds(reader, "\"addresses[*].country\" = 'ca' AND \"skills[*]\" IS NOT NULL", ids(0));
+        assertDocIds(reader, "\"addresses[*].country\" = 'ca' AND \"skills[*]\" IS NOT NULL", numDocs, ids(0));
 
-        assertDocIds(reader, "\"addresses[*].country\" = 'us' OR \"skills[*]\" IS NOT NULL",
+        assertDocIds(reader, "\"addresses[*].country\" = 'us' OR \"skills[*]\" IS NOT NULL", numDocs,
             ids(0, 1, 2));
 
         // Nested exclusive predicates
 
-        assertDocIds(reader, "\"addresses[0].street\" = 'street-00' AND \"addresses[0].country\" != 'ca'",
+        assertDocIds(reader, "\"addresses[0].street\" = 'street-00' AND \"addresses[0].country\" != 'ca'", numDocs,
             ids(0));
 
-        assertDocIds(reader, "\"age\" = '20' AND \"addresses[*].country\" NOT IN ('us')", ids(0));
+        assertDocIds(reader, "\"age\" = '20' AND \"addresses[*].country\" NOT IN ('us')", numDocs, ids(0));
 
-        assertDocIds(reader, "\"age\" = '20' AND \"addresses[*].country\" NOT IN ('us', 'ca')", empty());
+        assertDocIds(reader, "\"age\" = '20' AND \"addresses[*].country\" NOT IN ('us', 'ca')", numDocs, empty());
 
-        assertDocIds(reader, "\"addresses[*].street\" = 'street-21' AND \"addresses[*].country\" != 'kr'",
+        assertDocIds(reader, "\"addresses[*].street\" = 'street-21' AND \"addresses[*].country\" != 'kr'", numDocs,
             empty());
 
-        assertDocIds(reader, "\"addresses[*].street\" = 'street-21' AND \"addresses[*].country\" != 'us'",
+        assertDocIds(reader, "\"addresses[*].street\" = 'street-21' AND \"addresses[*].country\" != 'us'", numDocs,
             ids(2));
 
         assertDocIds(reader,
-            "\"addresses[*].street\" = 'street-30' AND \"addresses[*].country\" NOT IN ('us', 'kr')", ids(3));
+            "\"addresses[*].street\" = 'street-30' AND \"addresses[*].country\" NOT IN ('us', 'kr')", numDocs, ids(3));
 
         assertDocIds(reader,
             "REGEXP_LIKE(\"addresses[*].street\", 'street-0.*') AND \"addresses[*].country\" NOT IN ('us', 'ca')",
-            empty());
+            numDocs, empty());
 
         assertDocIds(reader,
-            "REGEXP_LIKE(\"addresses[*].street\", 'street-3.*') AND \"addresses[*].country\" != 'us'", ids(3));
+            "REGEXP_LIKE(\"addresses[*].street\", 'street-3.*') AND \"addresses[*].country\" != 'us'", numDocs, ids(3));
 
         // A single matching flattened doc ID will result in the overall doc being matched
-        assertDocIds(reader, "\"addresses[*].street\" = 'street-21' AND \"skills[*]\" != 'japanese'",
+        assertDocIds(reader, "\"addresses[*].street\" = 'street-21' AND \"skills[*]\" != 'japanese'", numDocs,
             ids(2));
       }
     }
@@ -443,8 +474,8 @@ public class JsonIndexTest implements PinotBuffersAfterMethodCheckRule {
     return ids;
   }
 
-  private void assertDocIds(JsonIndexReader indexReader, String filter, int[] expected) {
-    ImmutableRoaringBitmap matchingDocIds = getMatchingDocIds(indexReader, filter);
+  private void assertDocIds(JsonIndexReader indexReader, String filter, int numDocs, int[] expected) {
+    ImmutableRoaringBitmap matchingDocIds = getMatchingDocIds(indexReader, filter, numDocs);
     try {
       assertEquals(matchingDocIds.toArray(), expected);
     } catch (AssertionError ae) {
@@ -484,19 +515,20 @@ public class JsonIndexTest implements PinotBuffersAfterMethodCheckRule {
       JsonIndexReader[] indexReaders = new JsonIndexReader[]{onHeapReader, offHeapReader, mutableJsonIndex};
 
       for (JsonIndexReader reader : indexReaders) {
-        assertDocIds(reader, "name = 'adam-123'", ids(123));
+        assertDocIds(reader, "name = 'adam-123'", numRecords, ids(123));
 
-        assertDocIds(reader, "\"addresses[*].street\" = 'us-456'", ids(456));
-        assertDocIds(reader, "\"addresses[1].street\" = 'us-456'", empty());
-        assertDocIds(reader, "\"addresses[*].street\" = 'us-456' AND \"addresses[*].country\" = 'ca'", empty());
+        assertDocIds(reader, "\"addresses[*].street\" = 'us-456'", numRecords, ids(456));
+        assertDocIds(reader, "\"addresses[1].street\" = 'us-456'", numRecords, empty());
+        assertDocIds(reader, "\"addresses[*].street\" = 'us-456' AND \"addresses[*].country\" = 'ca'", numRecords,
+            empty());
 
         assertDocIds(reader,
             "name = 'adam-100000' AND \"addresses[*].street\" = 'us-100000' AND \"addresses[*].country\" = 'us'",
-            ids(100000));
+            numRecords, ids(100000));
 
-        assertDocIds(reader, "name = 'adam-100000' AND \"addresses[*].street\" = 'us-100001'", empty());
+        assertDocIds(reader, "name = 'adam-100000' AND \"addresses[*].street\" = 'us-100001'", numRecords, empty());
 
-        ImmutableRoaringBitmap matchingDocIds = getMatchingDocIds(reader, "name != 'adam-100000'");
+        ImmutableRoaringBitmap matchingDocIds = getMatchingDocIds(reader, "name != 'adam-100000'", numRecords);
         try {
           assertEquals(matchingDocIds.getCardinality(), 123_455);
         } catch (AssertionError ae) {
@@ -535,29 +567,29 @@ public class JsonIndexTest implements PinotBuffersAfterMethodCheckRule {
 
       JsonIndexReader[] indexReaders = new JsonIndexReader[]{onHeapReader, offHeapReader, mutableIndex};
       for (JsonIndexReader reader : indexReaders) {
-        ImmutableRoaringBitmap docIds = getMatchingDocIds(reader, "key1='value1'");
+        ImmutableRoaringBitmap docIds = getMatchingDocIds(reader, "key1='value1'", records.length);
         assertEquals(docIds.toArray(), ids(0));
 
-        docIds = getMatchingDocIds(reader, "key2='longValue2'");
+        docIds = getMatchingDocIds(reader, "key2='longValue2'", records.length);
         assertTrue(docIds.isEmpty());
-        docIds = getMatchingDocIds(reader, "key2='" + JsonUtils.SKIPPED_VALUE_REPLACEMENT + "'");
+        docIds = getMatchingDocIds(reader, "key2='" + JsonUtils.SKIPPED_VALUE_REPLACEMENT + "'", records.length);
         assertEquals(docIds.toArray(), ids(0));
 
-        docIds = getMatchingDocIds(reader, "nestedKey3.key4='longValue4'");
+        docIds = getMatchingDocIds(reader, "nestedKey3.key4='longValue4'", records.length);
         assertTrue(docIds.isEmpty());
         docIds =
-            getMatchingDocIds(reader, "nestedKey3.key4='" + JsonUtils.SKIPPED_VALUE_REPLACEMENT + "'");
+            getMatchingDocIds(reader, "nestedKey3.key4='" + JsonUtils.SKIPPED_VALUE_REPLACEMENT + "'", records.length);
         assertEquals(docIds.toArray(), ids(0));
 
-        docIds = getMatchingDocIds(reader, "key5='longValue5'");
+        docIds = getMatchingDocIds(reader, "key5='longValue5'", records.length);
         assertTrue(docIds.isEmpty());
-        docIds = getMatchingDocIds(reader, "key5='" + JsonUtils.SKIPPED_VALUE_REPLACEMENT + "'");
+        docIds = getMatchingDocIds(reader, "key5='" + JsonUtils.SKIPPED_VALUE_REPLACEMENT + "'", records.length);
         assertEquals(ids(1), docIds.toArray());
 
-        docIds = getMatchingDocIds(reader, "key6='value6'");
+        docIds = getMatchingDocIds(reader, "key6='value6'", records.length);
         assertEquals(ids(1), docIds.toArray());
 
-        docIds = getMatchingDocIds(reader, "nestedKey7.key8='value8'");
+        docIds = getMatchingDocIds(reader, "nestedKey7.key8='value8'", records.length);
         assertEquals(ids(1), docIds.toArray());
       }
     }
@@ -593,8 +625,8 @@ public class JsonIndexTest implements PinotBuffersAfterMethodCheckRule {
     }
   }
 
-  private ImmutableRoaringBitmap getMatchingDocIds(JsonIndexReader indexReader, String filter) {
-    return indexReader.getMatchingDocIds(filter);
+  private ImmutableRoaringBitmap getMatchingDocIds(JsonIndexReader indexReader, String filter, int numDocs) {
+    return indexReader.getMatchingDocIds(filter, numDocs);
   }
 
   @Test
@@ -667,14 +699,14 @@ public class JsonIndexTest implements PinotBuffersAfterMethodCheckRule {
         };
         for (int i = 0; i < testKeys.length; i++) {
           Map<String, RoaringBitmap> context =
-              offHeapReader.getMatchingFlattenedDocsMap(testKeys[i][0], testKeys[i][1]);
+              offHeapReader.getMatchingFlattenedDocsMap(testKeys[i][0], testKeys[i][1], records.length);
           String[][] actual = offHeapReader.getValuesMV(docMask, docIdValidLength, context);
 
           for (int j = 0; j < docIdValidLength; j++) {
             assertArrayEquals(actual[j], expected[i][j]);
           }
 
-          context = mutableIndex.getMatchingFlattenedDocsMap(testKeys[i][0], testKeys[i][1]);
+          context = mutableIndex.getMatchingFlattenedDocsMap(testKeys[i][0], testKeys[i][1], records.length);
           actual = mutableIndex.getValuesMV(docMask, docIdValidLength, context);
           assertEquals(actual, expected[i]);
         }
@@ -736,7 +768,8 @@ public class JsonIndexTest implements PinotBuffersAfterMethodCheckRule {
         };
 
         for (int i = 0; i < testKeys.length; i++) {
-          Map<String, RoaringBitmap> context = offHeapReader.getMatchingFlattenedDocsMap(testKeys[i], null);
+          Map<String, RoaringBitmap> context =
+              offHeapReader.getMatchingFlattenedDocsMap(testKeys[i], null, records.length);
           String[] values = offHeapReader.getValuesSV(docMask, docMask.length, context, true);
           assertEquals(values, expected[i]);
 
@@ -744,7 +777,7 @@ public class JsonIndexTest implements PinotBuffersAfterMethodCheckRule {
           values = offHeapReader.getValuesSV(docMask, docMask.length, context, false);
           assertEquals(values, expected[i]);
 
-          context = mutableIndex.getMatchingFlattenedDocsMap(testKeys[i], null);
+          context = mutableIndex.getMatchingFlattenedDocsMap(testKeys[i], null, records.length);
           values = mutableIndex.getValuesSV(docMask, docMask.length, context, true);
           assertEquals(values, expected[i]);
 
@@ -757,7 +790,8 @@ public class JsonIndexTest implements PinotBuffersAfterMethodCheckRule {
         docMask = ids(1, 2);
         expected = new String[][]{{"value2", "value1"}, {null, "value4"}, {null, null}, {null, null}};
         for (int i = 0; i < testKeys.length; i++) {
-          Map<String, RoaringBitmap> context = offHeapReader.getMatchingFlattenedDocsMap(testKeys[i], null);
+          Map<String, RoaringBitmap> context =
+              offHeapReader.getMatchingFlattenedDocsMap(testKeys[i], null, records.length);
           String[] values = offHeapReader.getValuesSV(docMask, docMask.length, context, true);
           assertEquals(values, expected[i]);
 
@@ -765,7 +799,7 @@ public class JsonIndexTest implements PinotBuffersAfterMethodCheckRule {
           values = offHeapReader.getValuesSV(docMask, docMask.length, context, false);
           assertEquals(values, expected[i]);
 
-          context = mutableIndex.getMatchingFlattenedDocsMap(testKeys[i], null);
+          context = mutableIndex.getMatchingFlattenedDocsMap(testKeys[i], null, records.length);
           values = mutableIndex.getValuesSV(docMask, docMask.length, context, true);
           assertEquals(values, expected[i]);
 
@@ -775,7 +809,8 @@ public class JsonIndexTest implements PinotBuffersAfterMethodCheckRule {
         }
 
         // Immutable index, context is reused for the second method call
-        Map<String, RoaringBitmap> context = offHeapReader.getMatchingFlattenedDocsMap("$.field1", null);
+        Map<String, RoaringBitmap> context =
+            offHeapReader.getMatchingFlattenedDocsMap("$.field1", null, records.length);
         docMask = ids(0);
         String[] values = offHeapReader.getValuesSV(docMask, docMask.length, context, true);
         assertEquals(values, new String[]{"value1"});
@@ -792,7 +827,7 @@ public class JsonIndexTest implements PinotBuffersAfterMethodCheckRule {
         assertEquals(values, new String[]{"value2", "value1"});
 
         // Mutable index, context is reused for the second method call
-        context = mutableIndex.getMatchingFlattenedDocsMap("$.field1", null);
+        context = mutableIndex.getMatchingFlattenedDocsMap("$.field1", null, records.length);
         docMask = ids(0);
         values = mutableIndex.getValuesSV(docMask, docMask.length, context, true);
         assertEquals(values, new String[]{"value1"});
@@ -897,9 +932,9 @@ public class JsonIndexTest implements PinotBuffersAfterMethodCheckRule {
 
       String filter = "\"$.addresses[*].country\" = 'us' and \"$.skills[*]\" = 'english'";
 
-      assertEquals(onHeapIndex.getMatchingDocIds(filter), expectedBitmap);
-      assertEquals(offHeapIndex.getMatchingDocIds(filter), expectedBitmap);
-      assertEquals(mutableIndex.getMatchingDocIds(filter), expectedBitmap);
+      assertEquals(onHeapIndex.getMatchingDocIds(filter, records.length), expectedBitmap);
+      assertEquals(offHeapIndex.getMatchingDocIds(filter, records.length), expectedBitmap);
+      assertEquals(mutableIndex.getMatchingDocIds(filter, records.length), expectedBitmap);
     }
   }
 
@@ -986,22 +1021,22 @@ public class JsonIndexTest implements PinotBuffersAfterMethodCheckRule {
       Object expectedMap = Map.of(JsonUtils.SKIPPED_VALUE_REPLACEMENT, RoaringBitmap.bitmapOf(0));
 
       String key = "$.key1";
-      assertEquals(getMatchingDocsMap(onHeapIndex, key), expectedMap);
-      assertEquals(getMatchingDocsMap(offHeapIndex, key), expectedMap);
-      assertEquals(getMatchingDocsMap(mutableIndex, key), expectedMap);
+      assertEquals(getMatchingDocsMap(onHeapIndex, key, records.length), expectedMap);
+      assertEquals(getMatchingDocsMap(offHeapIndex, key, records.length), expectedMap);
+      assertEquals(getMatchingDocsMap(mutableIndex, key, records.length), expectedMap);
 
       // skipped values can be found for the key
       String filter = "\"$.key1\"='" + JsonUtils.SKIPPED_VALUE_REPLACEMENT + "'";
 
       RoaringBitmap expectedBitmap = RoaringBitmap.bitmapOf(0);
-      assertEquals(onHeapIndex.getMatchingDocIds(filter), expectedBitmap);
-      assertEquals(offHeapIndex.getMatchingDocIds(filter), expectedBitmap);
-      assertEquals(mutableIndex.getMatchingDocIds(filter), expectedBitmap);
+      assertEquals(onHeapIndex.getMatchingDocIds(filter, records.length), expectedBitmap);
+      assertEquals(offHeapIndex.getMatchingDocIds(filter, records.length), expectedBitmap);
+      assertEquals(mutableIndex.getMatchingDocIds(filter, records.length), expectedBitmap);
     }
   }
 
-  private static Map<String, RoaringBitmap> getMatchingDocsMap(JsonIndexReader reader, String key) {
-    return reader.getMatchingFlattenedDocsMap(key, null);
+  private static Map<String, RoaringBitmap> getMatchingDocsMap(JsonIndexReader reader, String key, int numDocs) {
+    return reader.getMatchingFlattenedDocsMap(key, null, numDocs);
   }
 
   @Test
@@ -1027,9 +1062,9 @@ public class JsonIndexTest implements PinotBuffersAfterMethodCheckRule {
       for (String record : records) {
         mutableJsonIndex.add(record);
       }
-      Map<String, RoaringBitmap> onHeapRes = getMatchingDocsMap(onHeapReader, "$");
-      Map<String, RoaringBitmap> offHeapRes = getMatchingDocsMap(offHeapReader, "$");
-      Map<String, RoaringBitmap> mutableRes = mutableJsonIndex.getMatchingFlattenedDocsMap("$", null);
+      Map<String, RoaringBitmap> onHeapRes = getMatchingDocsMap(onHeapReader, "$", records.length);
+      Map<String, RoaringBitmap> offHeapRes = getMatchingDocsMap(offHeapReader, "$", records.length);
+      Map<String, RoaringBitmap> mutableRes = mutableJsonIndex.getMatchingFlattenedDocsMap("$", null, records.length);
       Object expectedRes = Map.of(JsonUtils.SKIPPED_VALUE_REPLACEMENT, RoaringBitmap.bitmapOf(0));
       assertEquals(onHeapRes, expectedRes);
       assertEquals(offHeapRes, expectedRes);
@@ -1060,9 +1095,9 @@ public class JsonIndexTest implements PinotBuffersAfterMethodCheckRule {
       for (String record : records) {
         mutableJsonIndex.add(record);
       }
-      Map<String, RoaringBitmap> onHeapRes = getMatchingDocsMap(onHeapReader, "$");
-      Map<String, RoaringBitmap> offHeapRes = getMatchingDocsMap(offHeapReader, "$");
-      Map<String, RoaringBitmap> mutableRes = mutableJsonIndex.getMatchingFlattenedDocsMap("$", null);
+      Map<String, RoaringBitmap> onHeapRes = getMatchingDocsMap(onHeapReader, "$", records.length);
+      Map<String, RoaringBitmap> offHeapRes = getMatchingDocsMap(offHeapReader, "$", records.length);
+      Map<String, RoaringBitmap> mutableRes = mutableJsonIndex.getMatchingFlattenedDocsMap("$", null, records.length);
       Object expectedRes = Map.of(JsonUtils.SKIPPED_VALUE_REPLACEMENT, RoaringBitmap.bitmapOf(0));
       assertEquals(onHeapRes, expectedRes);
       assertEquals(offHeapRes, expectedRes);
@@ -1089,8 +1124,8 @@ public class JsonIndexTest implements PinotBuffersAfterMethodCheckRule {
         PinotDataBuffer offHeapBuffer = PinotDataBuffer.mapReadOnlyBigEndianFile(offHeapIndexFile);
         JsonIndexReader onHeapReader = new ImmutableJsonIndexReader(onHeapBuffer, records.length);
         JsonIndexReader offHeapReader = new ImmutableJsonIndexReader(offHeapBuffer, records.length)) {
-      Map<String, RoaringBitmap> onHeapRes = getMatchingDocsMap(onHeapReader, "$");
-      Map<String, RoaringBitmap> offHeapRes = getMatchingDocsMap(offHeapReader, "$");
+      Map<String, RoaringBitmap> onHeapRes = getMatchingDocsMap(onHeapReader, "$", records.length);
+      Map<String, RoaringBitmap> offHeapRes = getMatchingDocsMap(offHeapReader, "$", records.length);
       Object expectedRes = Map.of(JsonUtils.SKIPPED_VALUE_REPLACEMENT, RoaringBitmap.bitmapOf(0));
       assertEquals(onHeapRes, expectedRes);
       assertEquals(offHeapRes, expectedRes);
@@ -1257,11 +1292,12 @@ public class JsonIndexTest implements PinotBuffersAfterMethodCheckRule {
       }
 
       for (int i = 0; i < keys.length; i++) {
-        Map<String, RoaringBitmap> onHeapRes = onHeapReader.getMatchingFlattenedDocsMap(keys[i], null);
+        Map<String, RoaringBitmap> onHeapRes = onHeapReader.getMatchingFlattenedDocsMap(keys[i], null, records.length);
         onHeapReader.convertFlattenedDocIdsToDocIds(onHeapRes);
-        Map<String, RoaringBitmap> offHeapRes = offHeapReader.getMatchingFlattenedDocsMap(keys[i], null);
+        Map<String, RoaringBitmap> offHeapRes =
+            offHeapReader.getMatchingFlattenedDocsMap(keys[i], null, records.length);
         offHeapReader.convertFlattenedDocIdsToDocIds(offHeapRes);
-        Map<String, RoaringBitmap> mutableRes = mutableIndex.getMatchingFlattenedDocsMap(keys[i], null);
+        Map<String, RoaringBitmap> mutableRes = mutableIndex.getMatchingFlattenedDocsMap(keys[i], null, records.length);
         mutableIndex.convertFlattenedDocIdsToDocIds(mutableRes);
 
         assertEquals(expected.get(i), (Object) onHeapRes, keys[i]);

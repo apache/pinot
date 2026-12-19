@@ -48,10 +48,9 @@ public class NotDocIdIteratorTest {
     MutableRoaringBitmap bitmap4 = new MutableRoaringBitmap();
     bitmap4.add(docIds4);
     OrDocIdIterator orDocIdIterator = new OrDocIdIterator(new BlockDocIdIterator[]{
-        new RangelessBitmapDocIdIterator(bitmap1), new RangelessBitmapDocIdIterator(
-            bitmap2), new RangelessBitmapDocIdIterator(bitmap3)
+        new BitmapDocIdIterator(bitmap1), new BitmapDocIdIterator(bitmap2), new BitmapDocIdIterator(bitmap3)
     });
-    NotDocIdIterator notDocIdIterator = new NotDocIdIterator(new RangelessBitmapDocIdIterator(bitmap1), 25);
+    NotDocIdIterator notDocIdIterator = new NotDocIdIterator(new BitmapDocIdIterator(bitmap1), 25);
 
     assertEquals(notDocIdIterator.advance(1), 2);
     assertEquals(notDocIdIterator.next(), 3);
@@ -63,7 +62,7 @@ public class NotDocIdIteratorTest {
     assertEquals(notDocIdIterator.advance(21), 21);
     assertEquals(notDocIdIterator.advance(26), Constants.EOF);
 
-    notDocIdIterator = new NotDocIdIterator(new RangelessBitmapDocIdIterator(bitmap1), 25);
+    notDocIdIterator = new NotDocIdIterator(new BitmapDocIdIterator(bitmap1), 25);
     assertEquals(notDocIdIterator.next(), 0);
     assertEquals(notDocIdIterator.next(), 2);
     assertEquals(notDocIdIterator.next(), 3);
@@ -96,10 +95,10 @@ public class NotDocIdIteratorTest {
     assertEquals(notDocIdIterator.next(), 24);
     assertEquals(notDocIdIterator.next(), Constants.EOF);
 
-    notDocIdIterator = new NotDocIdIterator(new RangelessBitmapDocIdIterator(bitmap4), 6);
+    notDocIdIterator = new NotDocIdIterator(new BitmapDocIdIterator(bitmap4), 6);
     assertEquals(notDocIdIterator.next(), Constants.EOF);
 
-    notDocIdIterator = new NotDocIdIterator(new RangelessBitmapDocIdIterator(bitmap4), 9);
+    notDocIdIterator = new NotDocIdIterator(new BitmapDocIdIterator(bitmap4), 9);
     assertEquals(notDocIdIterator.next(), 6);
     assertEquals(notDocIdIterator.next(), 7);
     assertEquals(notDocIdIterator.next(), 8);

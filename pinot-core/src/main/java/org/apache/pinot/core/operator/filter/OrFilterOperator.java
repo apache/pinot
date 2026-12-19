@@ -81,7 +81,7 @@ public class OrFilterOperator extends BaseFilterOperator {
     if (blockDocIdSets.isEmpty()) {
       return new EmptyDocIdSet(totalEntriesScanned);
     }
-    return new OrDocIdSet(blockDocIdSets, _numDocs);
+    return new OrDocIdSet(blockDocIdSets);
   }
 
   /// A disjunction is not false where some child is not false: the union of the children's not-false documents.
@@ -101,7 +101,7 @@ public class OrFilterOperator extends BaseFilterOperator {
     if (notFalses.isEmpty()) {
       return EmptyDocIdSet.unscanned();
     }
-    return notFalses.size() == 1 ? notFalses.get(0) : new OrDocIdSet(notFalses, _numDocs);
+    return notFalses.size() == 1 ? notFalses.get(0) : new OrDocIdSet(notFalses);
   }
 
   @Override
@@ -175,11 +175,9 @@ public class OrFilterOperator extends BaseFilterOperator {
 
   @Override
   public boolean mayHaveNulls() {
-    if (_nullHandlingEnabled) {
-      for (BaseFilterOperator filterOperator : _filterOperators) {
-        if (filterOperator.mayHaveNulls()) {
-          return true;
-        }
+    for (BaseFilterOperator filterOperator : _filterOperators) {
+      if (filterOperator.mayHaveNulls()) {
+        return true;
       }
     }
     return false;
