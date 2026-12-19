@@ -44,7 +44,8 @@ public class CLPLogRecordExtractorConfig implements RecordExtractorConfig {
   public static final String REMOVE_PROCESSED_FIELDS_CONFIG_KEY = "removeProcessedFields";
   public static final String UNENCODABLE_FIELD_SUFFIX_CONFIG_KEY = "unencodableFieldSuffix";
   public static final String UNENCODABLE_FIELD_ERROR_CONFIG_KEY = "unencodableFieldError";
-  // Preserve the topic name as a column in each destination row. If null, the topic name will not be preserved.
+  // Preserve the topic name in this column of each destination row whose message has no value for the column. If null,
+  // the topic name will not be preserved.
   public static final String TOPIC_NAME_DESTINATION_COLUMN_CONFIG_KEY = "topicNameDestinationColumn";
 
   private static final Logger LOGGER = LoggerFactory.getLogger(CLPLogRecordExtractorConfig.class);
