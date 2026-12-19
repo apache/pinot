@@ -227,8 +227,7 @@ public class PinotAccessControlUserRestletResource {
       ZkHelixPropertyStore<ZNRecord> propertyStore = _pinotHelixResourceManager.getPropertyStore();
       ZNRecord current = ZKMetadataProvider.getZnRecord(propertyStore, path);
       if (current == null) {
-        throw new ControllerApplicationException(LOGGER,
-            "Request user " + usernameWithComponentType + " does not exist", Response.Status.NOT_FOUND);
+        throw userNotFound(usernameWithComponentType);
       }
       UserConfig userConfig = parseUserUpdate(userConfigString, current, passwordChanged);
       if (!usernameWithComponentType.equals(userConfig.getUsernameWithComponent())) {
@@ -236,11 +235,14 @@ public class PinotAccessControlUserRestletResource {
             "Request user " + usernameWithComponentType + " does not match " + userConfig.getUsernameWithComponent()
                 + " in the Request body", Response.Status.BAD_REQUEST);
       }
-      // Helix returns false for both a stale version and a failed write.
+      // Helix returns false for a deletion, a stale version or a failed write.
       int expectedVersion = current.getVersion();
       if (!_pinotHelixResourceManager.updateUserConfig(userConfig, expectedVersion)) {
         Stat latest = propertyStore.getStat(path, AccessOption.PERSISTENT);
-        if (latest != null && latest.getVersion() != expectedVersion) {
+        if (latest == null) {
+          throw userNotFound(usernameWithComponentType);
+        }
+        if (latest.getVersion() != expectedVersion) {
           throw new ControllerApplicationException(LOGGER,
               "User " + usernameWithComponentType + " changed. Reload and retry.", Response.Status.CONFLICT);
         }
@@ -254,6 +256,11 @@ public class PinotAccessControlUserRestletResource {
       throw new ControllerApplicationException(LOGGER, "Could not update user " + usernameWithComponentType,
           Response.Status.INTERNAL_SERVER_ERROR, e);
     }
+  }
+
+  private static ControllerApplicationException userNotFound(String usernameWithComponentType) {
+    return new ControllerApplicationException(LOGGER, "Request user " + usernameWithComponentType + " does not exist",
+        Response.Status.NOT_FOUND);
   }
 
   private static UserConfig parseUserUpdate(String userConfigString, ZNRecord current, boolean passwordChanged) {

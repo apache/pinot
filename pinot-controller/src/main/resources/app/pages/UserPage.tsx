@@ -27,7 +27,7 @@ import PinotMethodUtils from '../utils/PinotMethodUtils';
 import { type EditableUser, toEditableUser, toUserUpdate } from '../utils/UserEditor.mjs';
 import '../styles/styles.css';
 import AddUser from "../components/User/AddUser";
-import UpdateUser from "../components/User/UpdateUser";
+import UpdateUser, { getUserTableSelection } from "../components/User/UpdateUser";
 import * as _ from "lodash";
 import AppLoader from "../components/AppLoader";
 
@@ -213,9 +213,12 @@ const UserPage = () => {
                                     })}
                                 </TableCell>
                                 <TableCell align="justify" style={{wordWrap: "break-word"}}>
-                                    {row.tables && row.tables.length > 0 && row.tables.map(table =>{
+                                    {getUserTableSelection(row).selectedTables.map(table =>{
                                         return <span className={classes.tableColItemStyle} key={table}>{table}</span>
                                     })}
+                                    {row.excludeTables?.length > 0 && (
+                                        <div>Excluded tables: {row.excludeTables.join(', ')}</div>
+                                    )}
                                 </TableCell>
                                 <TableCell align="justify" style={{minWidth: '200px'}}>
                                     <Button variant="outlined" size="small" style={{marginRight: '10px', borderRadius: '16px'}} onClick={()=>setEditedUser(row)}>Edit</Button>&nbsp;
