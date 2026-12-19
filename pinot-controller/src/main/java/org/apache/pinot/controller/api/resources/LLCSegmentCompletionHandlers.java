@@ -42,7 +42,6 @@ import org.apache.pinot.common.metrics.ControllerGauge;
 import org.apache.pinot.common.metrics.ControllerMetrics;
 import org.apache.pinot.common.protocols.SegmentCompletionProtocol;
 import org.apache.pinot.common.utils.LLCSegmentName;
-import org.apache.pinot.common.utils.TarCompressionUtils;
 import org.apache.pinot.common.utils.URIUtils;
 import org.apache.pinot.controller.api.access.AccessType;
 import org.apache.pinot.controller.api.access.Authenticate;
@@ -66,7 +65,6 @@ import org.slf4j.LoggerFactory;
 @Path("/")
 public class LLCSegmentCompletionHandlers {
   private static final Logger LOGGER = LoggerFactory.getLogger(LLCSegmentCompletionHandlers.class);
-  private static final Object SEGMENT_UPLOAD_LOCK = new Object();
   private static final String SCHEME = "file://";
 
   @Inject
@@ -369,32 +367,6 @@ public class LLCSegmentCompletionHandlers {
       return localTempFile;
     } finally {
       form.cleanup();
-    }
-  }
-
-  /// Extracts the segment metadata from the local segment file. Use the untarred file temporary directory to store the
-  /// metadata files temporarily.
-  private static SegmentMetadataImpl extractMetadataFromLocalSegmentFile(File segmentFile)
-      throws Exception {
-    File tempIndexDir = org.apache.pinot.common.utils.FileUtils.concatAndValidateFile(
-        ControllerFilePathProvider.getInstance().getUntarredFileTempDir(), segmentFile.getName(),
-        "Invalid segment file: %s", segmentFile);
-
-    try {
-      FileUtils.forceMkdir(tempIndexDir);
-
-      // Extract metadata.properties
-      TarCompressionUtils.untarOneFile(segmentFile, V1Constants.MetadataKeys.METADATA_FILE_NAME,
-          new File(tempIndexDir, V1Constants.MetadataKeys.METADATA_FILE_NAME));
-
-      // Extract creation.meta
-      TarCompressionUtils.untarOneFile(segmentFile, V1Constants.SEGMENT_CREATION_META,
-          new File(tempIndexDir, V1Constants.SEGMENT_CREATION_META));
-
-      // Load segment metadata
-      return new SegmentMetadataImpl(tempIndexDir);
-    } finally {
-      FileUtils.deleteQuietly(tempIndexDir);
     }
   }
 
