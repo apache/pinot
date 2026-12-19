@@ -19,9 +19,12 @@
 package org.apache.pinot.server.warmup;
 
 import com.google.common.util.concurrent.Futures;
+import com.sun.net.httpserver.Headers;
+import com.sun.net.httpserver.HttpHandlers;
 import com.sun.net.httpserver.HttpServer;
 import io.grpc.Deadline;
 import java.net.InetSocketAddress;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.HashSet;
@@ -40,6 +43,7 @@ import org.apache.helix.model.InstanceConfig;
 import org.apache.pinot.common.auth.UrlAuthProvider;
 import org.apache.pinot.common.metrics.ServerMeter;
 import org.apache.pinot.common.metrics.ServerMetrics;
+import org.apache.pinot.common.utils.helix.HelixHelper;
 import org.apache.pinot.core.data.manager.InstanceDataManager;
 import org.apache.pinot.core.query.request.ServerQueryRequest;
 import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
@@ -51,6 +55,7 @@ import org.apache.pinot.spi.config.table.PageCacheWarmupConfig;
 import org.apache.pinot.spi.config.table.QuotaConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.env.PinotConfiguration;
+import org.apache.pinot.spi.query.QueryExecutionContext;
 import org.apache.pinot.sql.parsers.CalciteSqlCompiler;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
@@ -150,7 +155,9 @@ public class PageCacheWarmupServerQueryExecutorTest {
       throws Exception {
     String table = "analytics.events_OFFLINE";
     String token = UUID.randomUUID().toString();
+    long instanceTimeoutMs = 10_000L;
     PinotConfiguration config = new PinotConfiguration();
+    config.setProperty("pinot.server.max.pagecache.warmup.duration.ms", instanceTimeoutMs);
     config.setProperty("pinot.server.instance.auth.token", token);
     configureRestartTable(table, 60);
     QueryScheduler scheduler = mock(QueryScheduler.class);
@@ -175,6 +182,8 @@ public class PageCacheWarmupServerQueryExecutorTest {
       ArgumentCaptor<ServerQueryRequest> request = ArgumentCaptor.forClass(ServerQueryRequest.class);
       verify(scheduler).submitResponse(request.capture());
       assertEquals(request.getValue().getTableNameWithType(), table);
+      QueryExecutionContext context = request.getValue().toExecutionContext("server");
+      assertTrue(context.getActiveDeadlineMs() - context.getStartTimeMs() < instanceTimeoutMs);
     } finally {
       controller.stop(0);
     }
@@ -189,11 +198,13 @@ public class PageCacheWarmupServerQueryExecutorTest {
   @Test(dataProvider = "restartTimeouts")
   public void testRestartBoundsProviderLookup(int instanceTimeoutMs, int tableTimeoutSeconds)
       throws Exception {
-    configureRestartTable("analytics.events_OFFLINE", tableTimeoutSeconds);
+    String table = "analytics.events_OFFLINE";
+    configureRestartTable(table, tableTimeoutSeconds);
     HttpServer controller = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
     CountDownLatch requested = new CountDownLatch(1);
     CountDownLatch release = new CountDownLatch(1);
     try {
+      controller.createContext("/pagecache/queries/", HttpHandlers.of(200, new Headers(), "[]"));
       controller.createContext("/token", exchange -> {
         try (exchange) {
           requested.countDown();
@@ -203,13 +214,18 @@ public class PageCacheWarmupServerQueryExecutorTest {
         }
       });
       controller.start();
+      // Initialize controller discovery and the HTTP client before starting the short warmup deadline.
+      HelixManager manager = mockController(controller);
+      URI controllerUri = URI.create(HelixHelper.getControllerUrl(manager));
+      assertEquals(PageCacheWarmupQueryUtils.getWarmupQueries(table, controllerUri), List.of());
+
       PinotConfiguration config = new PinotConfiguration();
       config.setProperty("pinot.server.max.pagecache.warmup.duration.ms", instanceTimeoutMs);
       config.setProperty("pinot.server.instance.auth.provider.class", UrlAuthProvider.class.getName());
       config.setProperty("pinot.server.instance.auth.url", "http://127.0.0.1:" + controller.getAddress().getPort()
           + "/token");
       PageCacheWarmupServerQueryExecutor executor =
-          new PageCacheWarmupServerQueryExecutor(_instanceMgr, _queryScheduler, config, mockController(controller));
+          new PageCacheWarmupServerQueryExecutor(_instanceMgr, _queryScheduler, config, manager);
       FutureTask<Void> restart = new FutureTask<>(executor::startWarmupOnRestart, null);
       Thread.startVirtualThread(restart);
       assertTrue(requested.await(5, TimeUnit.SECONDS));
@@ -250,7 +266,7 @@ public class PageCacheWarmupServerQueryExecutorTest {
   /// warmupTable() completes within the configured timeout.
   @Test
   public void testRateLimiterCompletesWithinTimeout() throws Exception {
-    String table = "testTable";
+    String table = "testTable_OFFLINE";
 
     // Mock QueryScheduler to return an already‑completed future
     when(_queryScheduler.submitResponse(any())).thenAnswer(inv ->
@@ -269,25 +285,28 @@ public class PageCacheWarmupServerQueryExecutorTest {
     doNothing().when(_tableMgr).releaseSegment(any());
 
     // Build a short query list
-    List<String> queries = java.util.Arrays.asList(
-        "SELECT * FROM testTable LIMIT 1",
-        "SELECT COUNT(*) FROM testTable"
+    List<String> queries = List.of(
+        "SET timeoutMs=60000; SELECT * FROM testTable_OFFLINE LIMIT 1",
+        "SET timeoutMs=100; SELECT COUNT(*) FROM testTable_OFFLINE"
     );
 
     // Keep one-time SQL parser and compiler initialization outside the table-level warmup budget.
     for (String query : queries) {
-      QueryContextConverterUtils.getQueryContext(query);
-      CalciteSqlCompiler.compileToBrokerRequest(query);
+      QueryContextConverterUtils.getQueryContext(CalciteSqlCompiler.compileToBrokerRequest(query).getPinotQuery());
     }
 
     double warmupQps = 20.0;  // plenty of headroom (2 queries << 20 QPS)
 
     // --- Invoke the method directly ---
-    long startTimeMs = System.currentTimeMillis();
     _warmupServerQueryExecutor.warmupTable(table, warmSpec, queries, null, warmupQps);
 
-    // Submit should be called once per query
-    verify(_queryScheduler, times(queries.size())).submitResponse(any());
+    // Cap the longer query timeout at the table budget and retain the shorter timeout.
+    ArgumentCaptor<ServerQueryRequest> requests = ArgumentCaptor.forClass(ServerQueryRequest.class);
+    verify(_queryScheduler, times(queries.size())).submitResponse(requests.capture());
+    QueryExecutionContext first = requests.getAllValues().get(0).toExecutionContext("server");
+    QueryExecutionContext second = requests.getAllValues().get(1).toExecutionContext("server");
+    assertTrue(first.getActiveDeadlineMs() - first.getStartTimeMs() < 2000L);
+    assertEquals(second.getActiveDeadlineMs() - second.getStartTimeMs(), 100L);
 
     // No error metric should be recorded
     verify(ServerMetrics.get(), never())

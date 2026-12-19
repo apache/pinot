@@ -28,6 +28,7 @@ import io.grpc.Deadline;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.FutureTask;
@@ -39,11 +40,10 @@ import org.apache.pinot.common.auth.AuthProviderUtils;
 import org.apache.pinot.common.metrics.ServerMeter;
 import org.apache.pinot.common.metrics.ServerMetrics;
 import org.apache.pinot.common.request.InstanceRequest;
+import org.apache.pinot.common.utils.config.QueryOptionsUtils;
 import org.apache.pinot.common.utils.helix.HelixHelper;
 import org.apache.pinot.core.data.manager.InstanceDataManager;
 import org.apache.pinot.core.query.request.ServerQueryRequest;
-import org.apache.pinot.core.query.request.context.QueryContext;
-import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
 import org.apache.pinot.core.query.scheduler.QueryScheduler;
 import org.apache.pinot.segment.local.data.manager.SegmentDataManager;
 import org.apache.pinot.segment.local.data.manager.TableDataManager;
@@ -54,6 +54,7 @@ import org.apache.pinot.spi.config.table.QuotaConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 import org.apache.pinot.sql.parsers.CalciteSqlCompiler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -96,6 +97,7 @@ public class PageCacheWarmupServerQueryExecutor {
   private final InstanceDataManager _instanceDataManager;
   private final QueryScheduler _queryScheduler;
   private final long _maxPageCacheWarmupDurationMs;
+  private final long _defaultQueryTimeoutMs;
   private final double _refreshWarmupQpsRateLimit;
   private final ServerMetrics _serverMetrics;
   private final HelixManager _helixManager;
@@ -107,6 +109,8 @@ public class PageCacheWarmupServerQueryExecutor {
     _queryScheduler = queryScheduler;
     _maxPageCacheWarmupDurationMs = config.getProperty(CommonConstants.Server.MAX_PAGECACHE_WARMUP_DURATION_MS,
         CommonConstants.Server.DEFAULT_MAX_PAGECACHE_WARMUP_DURATION_MS);
+    _defaultQueryTimeoutMs = config.getProperty(CommonConstants.Server.CONFIG_OF_QUERY_EXECUTOR_TIMEOUT,
+        CommonConstants.Server.DEFAULT_QUERY_EXECUTOR_TIMEOUT_MS);
     _refreshWarmupQpsRateLimit = config.getProperty(CommonConstants.Server.MAX_PAGECACHE_REFRESH_WARMUP_QPS_RATE,
         CommonConstants.Server.DEFAULT_MAX_PAGECACHE_REFRESH_WARMUP_QPS_RATE);
     _serverMetrics = ServerMetrics.get();
@@ -286,28 +290,33 @@ public class PageCacheWarmupServerQueryExecutor {
           TimeUnit.NANOSECONDS)) {
         break;
       }
-      long remainingWarmupTimeMs = deadline.timeRemaining(TimeUnit.MILLISECONDS);
-      if (remainingWarmupTimeMs <= 0) {
+      if (deadline.isExpired()) {
         LOGGER.info("Skipping remaining queries as warmup duration has elapsed for table={}", tableNameWithType);
         break;
       }
 
       // Query execution logic
       try {
-        QueryContext queryContext = QueryContextConverterUtils.getQueryContext(query);
-        queryContext.setEndTimeMs(System.currentTimeMillis() + remainingWarmupTimeMs);
-
         InstanceRequest instanceRequest = new InstanceRequest(0L, CalciteSqlCompiler.compileToBrokerRequest(query));
         instanceRequest.setSearchSegments(segments);
 
-        ServerQueryRequest serverQueryRequest = new ServerQueryRequest(instanceRequest, ServerMetrics.get(),
+        ServerQueryRequest serverQueryRequest = new ServerQueryRequest(instanceRequest, _serverMetrics,
             System.currentTimeMillis());
+        // Both the scheduler and executor read the timeout from the submitted request's query options.
+        Map<String, String> queryOptions = serverQueryRequest.getQueryContext().getQueryOptions();
+        Long queryTimeoutMs = QueryOptionsUtils.getTimeoutMs(queryOptions);
+        long timeoutMs = Math.min(deadline.timeRemaining(TimeUnit.MILLISECONDS),
+            queryTimeoutMs != null ? queryTimeoutMs : _defaultQueryTimeoutMs);
+        if (timeoutMs <= 0) {
+          break;
+        }
+        queryOptions.put(QueryOptionKey.TIMEOUT_MS, Long.toString(timeoutMs));
         _serverMetrics.addMeteredGlobalValue(ServerMeter.PAGE_CACHE_WARMUP_QUERIES, 1L);
 
         // Execute query with timeout
         ListenableFuture<DataBuffer> listenableFuture = _queryScheduler.submitResponse(serverQueryRequest);
         CompletableFuture<DataBuffer> queryFuture = toCompletableFuture(listenableFuture);
-        CompletableFuture<Void> trackedFuture = queryFuture.orTimeout(remainingWarmupTimeMs, TimeUnit.MILLISECONDS)
+        CompletableFuture<Void> trackedFuture = queryFuture.orTimeout(timeoutMs, TimeUnit.MILLISECONDS)
             .thenAccept(result -> LOGGER.info("Successfully executed warmup query={}", query))
             .exceptionally(ex -> {
               if (ex instanceof TimeoutException) {
