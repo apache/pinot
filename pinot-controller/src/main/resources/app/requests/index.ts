@@ -38,8 +38,10 @@ import {
   BrokerList,
   ServerList,
   UserList,
+  UserResponse,
+  CreateUserRequest,
+  UpdateUserRequest,
   TableList,
-  UserObject,
   TaskProgressResponse,
   TableSegmentJobs,
   TaskRuntimeConfig,
@@ -410,13 +412,13 @@ export const requestTable = (): Promise<AxiosResponse<TableList>> =>
 export const requestUserList = (): Promise<AxiosResponse<UserList>> =>
     baseApi.get(`/users`);
 
-export const requestAddUser = (userObject: UserObject): Promise<AxiosResponse<any>> =>
+export const requestAddUser = (userObject: CreateUserRequest): Promise<AxiosResponse<any>> =>
     baseApi.post('/users', JSON.stringify(userObject), {headers});
 
-export const requestDeleteUser = (userObject: UserObject): Promise<AxiosResponse<any>> =>
+export const requestDeleteUser = (userObject: UserResponse): Promise<AxiosResponse<any>> =>
     baseApi.delete(`/users/${userObject.username}?component=${userObject.component}`);
 
-export const requestUpdateUser = (userObject: UserObject, passwordChanged: boolean): Promise<AxiosResponse<any>> =>
+export const requestUpdateUser = (userObject: UpdateUserRequest, passwordChanged: boolean): Promise<AxiosResponse<any>> =>
     baseApi.put(`/users/${userObject.username}?component=${userObject.component}&passwordChanged=${passwordChanged}`, JSON.stringify(userObject), {headers});
 
 // Materialized Views
