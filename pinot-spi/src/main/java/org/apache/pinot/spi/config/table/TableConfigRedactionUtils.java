@@ -611,7 +611,8 @@ public final class TableConfigRedactionUtils {
     return result.append(value, offset, value.length()).toString();
   }
 
-  private static boolean expressionContainsMarker(String value) {
+  /// Returns whether a table config expression contains a credential marker produced by the display policy.
+  public static boolean expressionContainsMarker(String value) {
     if (!value.contains(REDACTION_MARKER)) {
       return false;
     }
