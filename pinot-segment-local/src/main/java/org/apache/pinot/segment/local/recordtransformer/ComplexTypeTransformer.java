@@ -395,8 +395,9 @@ public class ComplexTypeTransformer implements RecordTransformer {
     }
   }
 
+  /// Returns the name of the field after its prefix is renamed, or `null` when no prefix to rename matches.
   @Nullable
-  private String renamePrefix(String field) {
+  String renamePrefix(String field) {
     for (Map.Entry<String, String> entry : _prefixesToRename.entrySet()) {
       String prefix = entry.getKey();
       if (field.startsWith(prefix)) {

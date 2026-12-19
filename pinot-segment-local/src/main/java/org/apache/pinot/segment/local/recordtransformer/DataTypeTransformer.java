@@ -74,43 +74,33 @@ public class DataTypeTransformer implements RecordTransformer {
   /// Creates a [DataTypeTransformer] that converts the (non-virtual) schema columns to the data types defined in the
   /// [Schema].
   public DataTypeTransformer(TableConfig tableConfig, Schema schema) {
-    this(tableConfig, extractSchemaDataTypes(schema), schema, computeJsonCacheColumns(tableConfig, schema));
+    this(tableConfig, extractSchemaDataTypes(schema),
+        DataTypeTransformerUtils.getUuidPrimaryKeyColumns(tableConfig, schema),
+        computeJsonCacheColumns(tableConfig, schema));
   }
 
   /// Creates a [DataTypeTransformer] that converts the given columns to the provided [PinotDataType]s. This is useful
   /// for fixing the data types of source fields before other transformers (such as [ExpressionTransformer]) consume
   /// them.
-  public DataTypeTransformer(TableConfig tableConfig, Map<String, PinotDataType> dataTypes) {
-    this(tableConfig, dataTypes, null, Set.of());
+  ///
+  /// `uuidPrimaryKeyFields` are the source fields whose values become the values of a UUID primary-key column of a
+  /// table that enables upsert or dedup, and whose conversion turns strings into bytes (see
+  /// [DataTypeTransformerUtils#convertsStringToBytes]). The conversion hides the original strings from the conversion
+  /// of the schema column, so it checks that they are UUIDs in canonical form (see
+  /// [DataTypeTransformerUtils#transformUuidPrimaryKeyValue]).
+  public DataTypeTransformer(TableConfig tableConfig, Map<String, PinotDataType> dataTypes,
+      Set<String> uuidPrimaryKeyFields) {
+    this(tableConfig, dataTypes, uuidPrimaryKeyFields, Set.of());
   }
 
   private DataTypeTransformer(TableConfig tableConfig, Map<String, PinotDataType> dataTypes,
-      @Nullable Schema schema, Set<String> jsonCacheColumns) {
+      Set<String> uuidPrimaryKeyColumns, Set<String> jsonCacheColumns) {
     _dataTypes = dataTypes;
     _jsonCacheColumns = jsonCacheColumns;
     IngestionConfig ingestionConfig = tableConfig.getIngestionConfig();
     _continueOnError = ingestionConfig != null && ingestionConfig.isContinueOnError();
     _throttledLogger = new ThrottledLogger(LOGGER, ingestionConfig);
-
-    // Enforce canonical-form UUID PKs only when upsert/dedup is actually enabled — a present-but-disabled config
-    // (e.g., UpsertConfig with Mode.NONE) must not reject otherwise-valid rows.
-    if (schema != null && (tableConfig.isUpsertEnabled() || tableConfig.isDedupEnabled())) {
-      List<String> primaryKeyColumns = schema.getPrimaryKeyColumns();
-      if (primaryKeyColumns != null && !primaryKeyColumns.isEmpty()) {
-        Set<String> uuidPkCols = new HashSet<>();
-        for (String col : primaryKeyColumns) {
-          FieldSpec spec = schema.getFieldSpecFor(col);
-          if (spec != null && spec.getDataType() == FieldSpec.DataType.UUID) {
-            uuidPkCols.add(col);
-          }
-        }
-        _upsertUuidPrimaryKeyColumns = uuidPkCols.isEmpty() ? null : Set.copyOf(uuidPkCols);
-      } else {
-        _upsertUuidPrimaryKeyColumns = null;
-      }
-    } else {
-      _upsertUuidPrimaryKeyColumns = null;
-    }
+    _upsertUuidPrimaryKeyColumns = !uuidPrimaryKeyColumns.isEmpty() ? uuidPrimaryKeyColumns : null;
   }
 
   private static Map<String, PinotDataType> extractSchemaDataTypes(Schema schema) {

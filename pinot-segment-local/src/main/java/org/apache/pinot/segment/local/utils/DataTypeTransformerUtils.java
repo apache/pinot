@@ -23,10 +23,17 @@ import com.google.common.base.Preconditions;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import javax.annotation.Nullable;
+import org.apache.commons.collections4.CollectionUtils;
+import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.data.FieldSpec;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
+import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.utils.PinotDataType;
 
 
@@ -62,16 +69,36 @@ public class DataTypeTransformerUtils {
   }
 
   /// Transforms a value of a UUID primary-key column of a table that enables upsert or dedup to the destination data
-  /// type, like [#transformValue], and rejects a string that is not a UUID in canonical lowercase RFC 4122 form. The
-  /// check runs on the standardized value, so a string wrapped in a single-entry Collection/Map/Object\[\] is checked
-  /// the same way as the string itself.
+  /// type, like [#transformValue], and rejects a string that is not a UUID in canonical lowercase RFC 4122 form, also
+  /// as an element of a multi-value. The check runs on the standardized value, so a string wrapped in a single-entry
+  /// Collection/Map/Object\[\] is checked the same way as the string itself.
+  ///
+  /// The destination data type converts strings to bytes (see [#convertsStringToBytes]): `UUID` for the column, or the
+  /// configured data type of a source field whose values become the values of the column.
   @Nullable
   public static Object transformUuidPrimaryKeyValue(String column, @Nullable Object value, PinotDataType destDataType) {
     value = standardize(column, value, destDataType.isSingleValue());
     if (value instanceof CharSequence) {
       validateCanonicalUuidPrimaryKey(column, value.toString());
+    } else if (value instanceof Object[]) {
+      for (Object element : (Object[]) value) {
+        if (element instanceof CharSequence) {
+          validateCanonicalUuidPrimaryKey(column, element.toString());
+        }
+      }
     }
     return convertStandardizedValue(value, destDataType);
+  }
+
+  /// Returns whether a conversion to the given data type turns strings into bytes: `UUID`, `BYTES` and their arrays.
+  /// A source field converted to such a type hides the original string of a UUID primary key from the conversion of
+  /// the schema column, so the conversion of the source field checks it (see [#transformUuidPrimaryKeyValue]). Other
+  /// conversions keep the string, or fail on it, and leave the check to the schema column.
+  public static boolean convertsStringToBytes(PinotDataType dataType) {
+    return dataType == PinotDataType.UUID
+        || dataType == PinotDataType.BYTES
+        || dataType == PinotDataType.UUID_ARRAY
+        || dataType == PinotDataType.BYTES_ARRAY;
   }
 
   /// Converts a standardized value (see [#standardize]) to the destination data type, in its internal representation.
@@ -113,6 +140,27 @@ public class DataTypeTransformerUtils {
     value = destDataType.toInternal(value);
 
     return value;
+  }
+
+  /// Returns the UUID primary-key columns of a table that enables upsert or dedup, whose values must be UUIDs in
+  /// canonical form (see [#transformUuidPrimaryKeyValue]). Returns an empty set for a table without upsert or
+  /// dedup: a present but disabled config (e.g. an `UpsertConfig` with mode `NONE`) does not constrain the values.
+  public static Set<String> getUuidPrimaryKeyColumns(TableConfig tableConfig, Schema schema) {
+    if (!tableConfig.isUpsertEnabled() && !tableConfig.isDedupEnabled()) {
+      return Set.of();
+    }
+    List<String> primaryKeyColumns = schema.getPrimaryKeyColumns();
+    if (CollectionUtils.isEmpty(primaryKeyColumns)) {
+      return Set.of();
+    }
+    Set<String> uuidPrimaryKeyColumns = new HashSet<>();
+    for (String column : primaryKeyColumns) {
+      FieldSpec fieldSpec = schema.getFieldSpecFor(column);
+      if (fieldSpec != null && fieldSpec.getDataType() == DataType.UUID) {
+        uuidPrimaryKeyColumns.add(column);
+      }
+    }
+    return Set.copyOf(uuidPrimaryKeyColumns);
   }
 
   /// Validates that a UUID primary key string value is in canonical lowercase RFC 4122 form.
