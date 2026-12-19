@@ -19,23 +19,27 @@
 package org.apache.pinot.query.runtime.blocks;
 
 import com.google.common.base.Preconditions;
+import com.google.common.collect.Iterators;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import javax.annotation.Nullable;
 import org.apache.pinot.common.CustomObject;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.core.common.datablock.DataBlockBuilder;
+import org.apache.pinot.core.data.table.Record;
+import org.apache.pinot.core.data.table.Table;
 import org.apache.pinot.core.query.aggregation.function.AggregationFunction;
 import org.apache.pinot.spi.query.QueryThreadContext;
 
 
 /// A block that contains data in row heap format.
-/// This means that the data is stored as list of rows, where each row is an array of objects and each object is a
-/// reference to the cell value.
+/// Each row is an array of objects and each object is a reference to the cell value. Rows are stored in a List
+/// or retained in an owned, finished table that can be consumed through [#getRowIterator()].
 /// This representation is expensive in terms of memory and should be avoided if possible, although it is used almost
 /// everytime a [org.apache.pinot.query.runtime.operator.MultiStageOperator] is used.
 ///
@@ -53,8 +57,11 @@ import org.apache.pinot.spi.query.QueryThreadContext;
 public class RowHeapDataBlock implements MseBlock.Data {
   private final DataSchema _dataSchema;
   /// The rows of a regular block. For a projected view, the rows that the view reads from, which have more columns
-  /// than the view.
+  /// than the view. A block created from a finished table uses [#_tableRows] instead.
+  @Nullable
   private final List<Object[]> _rows;
+  @Nullable
+  private final TableRows _tableRows;
   /// For a projected view, the column of [#_rows] for each column of this block. Null for a regular block.
   @Nullable
   private final int[] _columnMap;
@@ -101,7 +108,19 @@ public class RowHeapDataBlock implements MseBlock.Data {
       @Nullable AggregationFunction[] aggFunctions) {
     _dataSchema = dataSchema;
     _rows = sourceRows;
+    _tableRows = null;
     _columnMap = columnMap;
+    _aggFunctions = aggFunctions;
+  }
+
+  /// Takes ownership of a finished table. The producer must never update or finish the table again.
+  /// Each cursor can read the records independently, even after [#getRows()] releases the table.
+  @SuppressWarnings("rawtypes")
+  public RowHeapDataBlock(Table table, DataSchema dataSchema, @Nullable AggregationFunction[] aggFunctions) {
+    _dataSchema = dataSchema;
+    _rows = null;
+    _tableRows = new TableRows(table);
+    _columnMap = null;
     _aggFunctions = aggFunctions;
   }
 
@@ -142,14 +161,18 @@ public class RowHeapDataBlock implements MseBlock.Data {
         projectedAggFunctions[i] = aggIndex >= 0 ? _aggFunctions[aggIndex] : null;
       }
     }
-    // The rows of a view are already detached from the list of the operator that created them.
-    List<Object[]> sourceRows = _columnMap != null || _rows instanceof ArrayList ? _rows : new ArrayList<>(_rows);
+    // Keep only the result rows, so a view cannot retain a table's discarded groups or a sort buffer.
+    // A nested view reads the original rows through the composed column map.
+    List<Object[]> sourceRows = _columnMap != null ? _rows : getRows();
+    if (_columnMap == null && !(sourceRows instanceof ArrayList)) {
+      sourceRows = new ArrayList<>(sourceRows);
+    }
     return new RowHeapDataBlock(sourceRows, sourceColumnMap, projectedSchema, projectedAggFunctions);
   }
 
   @Override
   public int getNumRows() {
-    return _rows.size();
+    return _tableRows != null ? _tableRows._size : _rows.size();
   }
 
   @Override
@@ -157,12 +180,22 @@ public class RowHeapDataBlock implements MseBlock.Data {
     return _dataSchema;
   }
 
-  /// Returns the rows in the block.
+  /// Returns whether a cursor can still read the finished table directly. Once the list is cached this is false.
+  public boolean isTableBacked() {
+    return _tableRows != null && _tableRows.isTableBacked();
+  }
+
+  /// Returns a fresh cursor over this block's rows. As with [#getRows()], the arrays and their cells are shared.
+  public Iterator<Object[]> getRowIterator() {
+    return _tableRows != null ? _tableRows.iterator() : getRows().iterator();
+  }
+
+  /// Returns the rows in the block, materializing and caching a list for table-backed blocks.
   /// The returned list should be considered immutable.
   public List<Object[]> getRows() {
     int[] columnMap = _columnMap;
     if (columnMap == null) {
-      return _rows;
+      return _tableRows != null ? _tableRows.getRows() : _rows;
     }
     ProjectedRows projectedRows = _projectedRows;
     if (projectedRows == null) {
@@ -178,6 +211,48 @@ public class RowHeapDataBlock implements MseBlock.Data {
       _projectedRows = projectedRows;
     }
     return projectedRows._rows;
+  }
+
+  /// Only table-backed blocks need synchronization. Cursor creation and the switch to the cached list share
+  /// the same lock. Iteration can proceed outside the lock because the producer has finished the table.
+  private static final class TableRows {
+    private final int _size;
+    @Nullable
+    private Table _table;
+    @Nullable
+    private List<Object[]> _rows;
+
+    private TableRows(Table table) {
+      _size = table.size();
+      _table = table;
+    }
+
+    private synchronized boolean isTableBacked() {
+      return _table != null;
+    }
+
+    private synchronized Iterator<Object[]> iterator() {
+      if (_table != null) {
+        return Iterators.transform(Iterators.unmodifiableIterator(_table.iterator()), Record::getValues);
+      }
+      assert _rows != null;
+      return _rows.iterator();
+    }
+
+    private synchronized List<Object[]> getRows() {
+      if (_rows == null) {
+        assert _table != null;
+        List<Object[]> rows = new ArrayList<>(_size);
+        Iterator<Record> records = _table.iterator();
+        while (records.hasNext()) {
+          QueryThreadContext.checkTerminationAndSampleUsagePeriodically(rows.size(), "RowHeapDataBlock#getRows");
+          rows.add(records.next().getValues());
+        }
+        _rows = rows;
+        _table = null;
+      }
+      return _rows;
+    }
   }
 
   /// Holds the projected rows of a view in a final field, so that the rows are safely published when another thread
@@ -231,10 +306,11 @@ public class RowHeapDataBlock implements MseBlock.Data {
   public RowHeapDataBlock copyObjectColumns() {
     ColumnDataType[] storedTypes = _dataSchema.getStoredColumnDataTypes();
     int numColumns = storedTypes.length;
-    List<Object[]> rows = getRows();
-    List<Object[]> copiedRows = new ArrayList<>(rows.size());
+    List<Object[]> copiedRows = new ArrayList<>(getNumRows());
     int numCellsProcessed = 0;
-    for (Object[] row : rows) {
+    Iterator<Object[]> iterator = getRowIterator();
+    while (iterator.hasNext()) {
+      Object[] row = iterator.next();
       Object[] copiedRow = row.clone();
       for (int colId = 0; colId < numColumns; colId++) {
         Object value = copiedRow[colId];
@@ -262,7 +338,7 @@ public class RowHeapDataBlock implements MseBlock.Data {
         return new SerializedDataBlock(
             DataBlockBuilder.buildFromProjectedRows(_rows, _dataSchema, _aggFunctions, _columnMap));
       }
-      return new SerializedDataBlock(DataBlockBuilder.buildFromRows(_rows, _dataSchema, _aggFunctions));
+      return new SerializedDataBlock(DataBlockBuilder.buildFromRows(getRows(), _dataSchema, _aggFunctions));
     } catch (IOException ex) {
       throw new UncheckedIOException(ex);
     }
