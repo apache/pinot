@@ -1153,6 +1153,25 @@
       }
     ]
   },
+  "dynamic_broadcast_distribution_type_planning_tests": {
+    "queries": [
+      {
+        "description": "Dynamic broadcast join hashing the right side over the workers of a partitioned left table with the validation skipped",
+        "sql": "EXPLAIN PLAN FOR SELECT /*+ joinOptions(join_strategy = 'dynamic_broadcast', right_distribution_type = 'hash', skip_distribution_type_validation = 'true') */ col1, col2 FROM a WHERE col3 IN (SELECT col3 FROM b)",
+        "output": [
+          "Execution Plan",
+          "\nLogicalProject(col1=[$0], col2=[$1])",
+          "\n  LogicalJoin(condition=[=($2, $3)], joinType=[semi])",
+          "\n    LogicalProject(col1=[$0], col2=[$1], col3=[$2])",
+          "\n      PinotLogicalTableScan(table=[[default, a]])",
+          "\n    PinotLogicalExchange(distribution=[hash[0]], relExchangeType=[PIPELINE_BREAKER])",
+          "\n      LogicalProject(col3=[$2])",
+          "\n        PinotLogicalTableScan(table=[[default, b]])",
+          "\n"
+        ]
+      }
+    ]
+  },
   "exception_throwing_join_planning_tests": {
     "queries": [
       {
@@ -1164,6 +1183,66 @@
         "description": "Lookup join with transformation on right table joined key",
         "sql": "EXPLAIN PLAN FOR SELECT /*+ joinOptions(join_strategy = 'lookup') */ a.col1, b.col2 FROM a JOIN b ON a.col1 = upper(b.col1)",
         "expectedException": "Right input for lookup join must be an identifier.*"
+      },
+      {
+        "description": "Replicated table returned to the broker",
+        "sql": "EXPLAIN PLAN FOR SELECT col1 FROM b /*+ tableOptions(is_replicated = 'true') */",
+        "expectedException": "Cannot send the rows of table: default.b to the broker.*"
+      },
+      {
+        "description": "Aggregate without GROUP BY over a replicated table filtered by a dynamic broadcast join",
+        "sql": "EXPLAIN PLAN FOR SELECT SUM(b.col3) FROM b /*+ tableOptions(is_replicated = 'true') */ WHERE b.col2 IN (SELECT col1 FROM a)",
+        "expectedException": "Cannot send the rows of table: default.b to PinotLogicalAggregate.*"
+      },
+      {
+        "description": "Distinct values of a replicated hybrid table, which a worker cannot compute alone",
+        "sql": "EXPLAIN PLAN FOR SELECT /*+ joinOptions(left_distribution_type = 'local', right_distribution_type = 'local') */ a.col2, r.col1 FROM a JOIN (SELECT DISTINCT col1 FROM e /*+ tableOptions(is_replicated = 'true') */) r ON a.col1 = r.col1",
+        "expectedException": "Cannot send the rows of table: default.e to PinotLogicalAggregate.*"
+      },
+      {
+        "description": "Replicated table in a UNION ALL, which reads its inputs over local exchanges",
+        "sql": "EXPLAIN PLAN FOR SELECT col1 FROM a UNION ALL SELECT col1 FROM b /*+ tableOptions(is_replicated = 'true') */",
+        "expectedException": "Cannot send the rows of table: default.b to LogicalUnion.*"
+      },
+      {
+        "description": "Join with a replicated table without distribution type hints",
+        "sql": "EXPLAIN PLAN FOR SELECT a.col1, b.col2 FROM a JOIN b /*+ tableOptions(is_replicated = 'true') */ ON a.col1 = b.col1",
+        "expectedException": "Cannot send the rows of table: default.b to LogicalJoin.*"
+      },
+      {
+        "description": "Hash SEMI join broadcasting a replicated left table",
+        "sql": "EXPLAIN PLAN FOR SELECT /*+ joinOptions(join_strategy = 'hash', left_distribution_type = 'broadcast', right_distribution_type = 'local') */ b.col2 FROM b /*+ tableOptions(is_replicated = 'true') */ WHERE b.col2 IN (SELECT col1 FROM a)",
+        "expectedException": "Cannot send the rows of table: default.b to LogicalJoin.*"
+      },
+      {
+        "description": "Hash SEMI join broadcasting the left side against the unnested values of a replicated table: every worker holds both sides",
+        "sql": "EXPLAIN PLAN FOR SELECT /*+ joinOptions(join_strategy = 'hash', left_distribution_type = 'broadcast', right_distribution_type = 'local') */ a.col2 FROM a WHERE a.col1 IN (SELECT u.x FROM e /*+ tableOptions(is_replicated = 'true') */ CROSS JOIN UNNEST(e.mcol1) AS u(x))",
+        "expectedException": "Cannot give every worker the whole of both sides of the join.*"
+      },
+      {
+        "description": "Local RIGHT JOIN over a replicated right table filtered by a broadcast: every worker holds the same right rows",
+        "sql": "EXPLAIN PLAN FOR SELECT /*+ joinOptions(left_distribution_type = 'local', right_distribution_type = 'local') */ a.col1, r.col2 FROM a RIGHT JOIN (SELECT b.col1, b.col2 FROM b /*+ tableOptions(is_replicated = 'true') */ WHERE b.col2 IN (SELECT col1 FROM a WHERE a.col3 > 0)) r ON a.col1 = r.col1",
+        "expectedException": "RIGHT join requires every left row on each worker.*"
+      },
+      {
+        "description": "GROUP BY a multi-value column of a replicated table: the leaf stage would group by each of its values",
+        "sql": "EXPLAIN PLAN FOR SELECT /*+ joinOptions(left_distribution_type = 'local', right_distribution_type = 'local') */ a.col2, r.n FROM a JOIN (SELECT col1, COUNT(*) AS n FROM f /*+ tableOptions(is_replicated = 'true') */ GROUP BY col1, mcol1) r ON a.col1 = r.col1",
+        "expectedException": "Multi-valued column found as a grouping key in AGGREGATE over a table hinted is_replicated='true'.*"
+      },
+      {
+        "description": "GROUP BY over a volatile expression of a replicated table: each worker would compute its own value",
+        "sql": "EXPLAIN PLAN FOR SELECT /*+ joinOptions(left_distribution_type = 'local', right_distribution_type = 'local') */ a.col2, r.x FROM a JOIN (SELECT col1, MAX(RAND()) AS x FROM b /*+ tableOptions(is_replicated = 'true') */ GROUP BY col1) r ON a.col1 = r.col1",
+        "expectedException": "Cannot send the rows of table: default.b to PinotLogicalAggregate.*"
+      },
+      {
+        "description": "Lookup join over a replicated left table",
+        "sql": "EXPLAIN PLAN FOR SELECT /*+ joinOptions(join_strategy = 'lookup') */ b.col1, c.col2 FROM b /*+ tableOptions(is_replicated = 'true') */ JOIN c ON b.col1 = c.col1",
+        "expectedException": "Cannot send the rows of table: default.b to LogicalJoin.*"
+      },
+      {
+        "description": "Random distribution against a replicated table with several workers per server",
+        "sql": "SET stageParallelism=2; EXPLAIN PLAN FOR SELECT /*+ joinOptions(left_distribution_type = 'random', right_distribution_type = 'local') */ a.col1, b.col2 FROM a JOIN b /*+ tableOptions(is_replicated = 'true') */ ON a.col1 = b.col1",
+        "expectedException": "Cannot distribute a side of the join RANDOM against a table hinted is_replicated='true' with stageParallelism 2.*"
       },
       {
         "description": "Lookup join selecting all columns leaves no Project over the right table scan",

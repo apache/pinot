@@ -18,15 +18,18 @@
  */
 package org.apache.pinot.calcite.rel.rules;
 
+import java.util.Map;
 import org.apache.calcite.plan.RelOptRule;
 import org.apache.calcite.plan.RelOptRuleCall;
-import org.apache.calcite.plan.hep.HepRelVertex;
+import org.apache.calcite.rel.RelDistribution;
 import org.apache.calcite.rel.RelDistributions;
 import org.apache.calcite.rel.RelNode;
-import org.apache.calcite.rel.core.Exchange;
+import org.apache.calcite.rel.core.Filter;
 import org.apache.calcite.rel.core.Join;
 import org.apache.calcite.rel.core.JoinInfo;
 import org.apache.calcite.rel.core.JoinRelType;
+import org.apache.calcite.rel.core.Project;
+import org.apache.calcite.rel.core.TableScan;
 import org.apache.calcite.tools.RelBuilderFactory;
 import org.apache.pinot.calcite.rel.hint.PinotHintOptions;
 import org.apache.pinot.calcite.rel.logical.PinotLogicalExchange;
@@ -91,6 +94,9 @@ import org.apache.pinot.calcite.rel.logical.PinotRelExchangeType;
 /// - if the dynamic broadcast stage operating on a table with the same partition scheme as the left-table, then there
 ///   is not going to be any network shuffling overhead. both memory and latency overhead will be low.
 ///
+/// This rule must run before [PinotJoinExchangeNodeInsertRule], which inserts and validates the exchanges of the joins
+/// that this rule does not rewrite.
+///
 /// TODO #1: Only support SEMI-JOIN, once JOIN operator is supported by leaf-stage we should allow it to match
 ///   @see <a href="https://github.com/apache/pinot/pull/10565/>
 /// TODO #2: Only convert to dynamic broadcast from right-to-left, allow option to specify dynamic broadcast direction.
@@ -107,19 +113,13 @@ public class PinotJoinToDynamicBroadcastRule extends RelOptRule {
   @Override
   public boolean matches(RelOptRuleCall call) {
     Join join = call.rel(0);
-    if (!isDynamicBroadcastCandidate(join)) {
-      return false;
-    }
-
-    // Apply this rule if the left side can be pushed as dynamic exchange
-    RelNode left = ((HepRelVertex) join.getLeft()).getCurrentRel();
-    RelNode right = ((HepRelVertex) join.getRight()).getCurrentRel();
-    return left instanceof Exchange && right instanceof Exchange && PinotRuleUtils.canPushDynamicBroadcastToLeaf(
-        left.getInput(0));
+    // Apply this rule if the left side runs in the leaf stage
+    return !PinotRuleUtils.isExchange(join.getRight())
+        && isDynamicBroadcastCandidate(join)
+        && runsInLeafStage(join.getLeft());
   }
 
-  /// Returns whether `join` becomes a dynamic broadcast join when its left input can run in the leaf stage.
-  static boolean isDynamicBroadcastCandidate(Join join) {
+  private static boolean isDynamicBroadcastCandidate(Join join) {
     // Do not apply this rule if join strategy is explicitly set to something other than dynamic broadcast
     String joinStrategy = PinotHintOptions.JoinHintOptions.getJoinStrategyHint(join);
     if (joinStrategy != null && !joinStrategy.equals(
@@ -129,31 +129,90 @@ public class PinotJoinToDynamicBroadcastRule extends RelOptRule {
 
     // Do not apply this rule if it is not a SEMI join
     JoinInfo joinInfo = join.analyzeCondition();
-    return join.getJoinType() == JoinRelType.SEMI && joinInfo.nonEquiConditions.isEmpty()
+    return join.getJoinType() == JoinRelType.SEMI
+        && joinInfo.nonEquiConditions.isEmpty()
         && joinInfo.leftKeys.size() == 1;
+  }
+
+  /// Returns whether `node` runs in the leaf stage: it reads a table scan through `Project` and `Filter` nodes, and
+  /// through the left input of the dynamic broadcast joins this rule has created.
+  static boolean runsInLeafStage(RelNode node) {
+    node = PinotRuleUtils.unboxRel(node);
+    while (node instanceof Project || node instanceof Filter || isDynamicBroadcastJoin(node)) {
+      node = PinotRuleUtils.unboxRel(node.getInput(0));
+    }
+    return node instanceof TableScan;
+  }
+
+  /// Returns whether `node` is a dynamic broadcast join this rule has created.
+  static boolean isDynamicBroadcastJoin(RelNode node) {
+    return node instanceof Join join
+        && PinotRuleUtils.unboxRel(join.getRight()) instanceof PinotLogicalExchange exchange
+        && exchange.getExchangeType() == PinotRelExchangeType.PIPELINE_BREAKER;
   }
 
   @Override
   public void onMatch(RelOptRuleCall call) {
     Join join = call.rel(0);
-    Exchange left = (Exchange) ((HepRelVertex) join.getLeft()).getCurrentRel();
-    Exchange right = (Exchange) ((HepRelVertex) join.getRight()).getCurrentRel();
+    PinotHintOptions.DistributionType rightDistributionType = getRightDistributionType(join);
+    RelDistribution distribution;
+    Boolean prePartitioned = false;
+    switch (rightDistributionType) {
+      case LOCAL:
+        // NOTE: We use SINGLETON to represent local distribution. Do not add keys to the exchange, so that it is never
+        //       switched to HASH distribution.
+        distribution = RelDistributions.SINGLETON;
+        prePartitioned = true;
+        break;
+      case HASH:
+        distribution = RelDistributions.hash(join.analyzeCondition().rightKeys);
+        prePartitioned = PinotHintOptions.JoinHintOptions.isColocatedByJoinKeys(join);
+        break;
+      case BROADCAST:
+        distribution = RelDistributions.BROADCAST_DISTRIBUTED;
+        break;
+      case RANDOM:
+        distribution = RelDistributions.RANDOM_DISTRIBUTED;
+        break;
+      default:
+        throw new IllegalStateException("Unsupported distribution type: " + rightDistributionType);
+    }
+    PinotLogicalExchange newRight = PinotLogicalExchange.create(join.getRight(), distribution,
+        PinotRelExchangeType.PIPELINE_BREAKER, prePartitioned);
 
-    RelNode rightInput = right.getInput();
-    PinotLogicalExchange newRight;
+    call.transformTo(join.copy(join.getTraitSet(), join.getCondition(), join.getLeft(), newRight, join.getJoinType(),
+        join.isSemiJoinDone()));
+  }
+
+  /// Returns how the right rows of `join` reach the workers that scan its left rows: BROADCAST, or LOCAL when the join
+  /// is hinted as colocated by its join keys.
+  ///
+  /// The hinted distribution types only count when the same hint sets the join strategy to dynamic broadcast: a join
+  /// takes the hints of the enclosing query, so without the strategy they may be meant for another join. They are
+  /// ignored unless they fit this join: the left rows do not move, and HASH and RANDOM may send a right row to a worker
+  /// without the left rows it matches, so they need the `skip_distribution_type_validation` join hint.
+  private static PinotHintOptions.DistributionType getRightDistributionType(Join join) {
+    Map<String, String> joinHintOptions = PinotHintOptions.JoinHintOptions.getJoinHintOptions(join);
+    if (joinHintOptions != null
+        && PinotHintOptions.JoinHintOptions.DYNAMIC_BROADCAST_JOIN_STRATEGY.equals(
+            joinHintOptions.get(PinotHintOptions.JoinHintOptions.JOIN_STRATEGY))) {
+      PinotHintOptions.DistributionType leftDistributionType =
+          PinotHintOptions.JoinHintOptions.getLeftDistributionType(joinHintOptions);
+      PinotHintOptions.DistributionType rightDistributionType =
+          PinotHintOptions.JoinHintOptions.getRightDistributionType(joinHintOptions);
+      boolean leftStays =
+          leftDistributionType == null || leftDistributionType == PinotHintOptions.DistributionType.LOCAL;
+      boolean rightReachesLeft = rightDistributionType == PinotHintOptions.DistributionType.BROADCAST
+          || rightDistributionType == PinotHintOptions.DistributionType.LOCAL
+          || PinotHintOptions.JoinHintOptions.isSkipDistributionTypeValidation(joinHintOptions);
+      if (rightDistributionType != null && leftStays && rightReachesLeft) {
+        return rightDistributionType;
+      }
+    }
     // TODO: Automatically figure out table colocation. In order to do that, distribution trait must be propagated
     //       before applying this rule.
-    boolean colocatedByJoinKeys = Boolean.TRUE.equals(PinotHintOptions.JoinHintOptions.isColocatedByJoinKeys(join));
-    if (colocatedByJoinKeys) {
-      newRight =
-          PinotLogicalExchange.create(rightInput, RelDistributions.SINGLETON, PinotRelExchangeType.PIPELINE_BREAKER,
-              true);
-    } else {
-      newRight = PinotLogicalExchange.create(rightInput, RelDistributions.BROADCAST_DISTRIBUTED,
-          PinotRelExchangeType.PIPELINE_BREAKER, false);
-    }
-
-    call.transformTo(join.copy(join.getTraitSet(), join.getCondition(), left.getInput(), newRight, join.getJoinType(),
-        join.isSemiJoinDone()));
+    return Boolean.TRUE.equals(PinotHintOptions.JoinHintOptions.isColocatedByJoinKeys(join))
+        ? PinotHintOptions.DistributionType.LOCAL
+        : PinotHintOptions.DistributionType.BROADCAST;
   }
 }

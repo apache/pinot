@@ -29,18 +29,14 @@ import org.apache.calcite.plan.RelOptRuleCall;
 import org.apache.calcite.rel.RelDistribution.Type;
 import org.apache.calcite.rel.RelDistributions;
 import org.apache.calcite.rel.RelNode;
-import org.apache.calcite.rel.core.Calc;
-import org.apache.calcite.rel.core.Filter;
 import org.apache.calcite.rel.core.Join;
 import org.apache.calcite.rel.core.JoinInfo;
 import org.apache.calcite.rel.core.JoinRelType;
 import org.apache.calcite.rel.core.Project;
-import org.apache.calcite.rel.core.TableScan;
 import org.apache.calcite.rel.logical.LogicalAsofJoin;
 import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.tools.RelBuilderFactory;
 import org.apache.pinot.calcite.rel.hint.PinotHintOptions;
-import org.apache.pinot.calcite.rel.hint.PinotHintStrategyTable;
 import org.apache.pinot.calcite.rel.logical.PinotLogicalExchange;
 import org.apache.pinot.calcite.rel.logical.PinotRelExchangeType;
 import org.apache.pinot.query.context.PlannerContext;
@@ -73,12 +69,15 @@ public class PinotJoinExchangeNodeInsertRule extends RelOptRule {
     Map<String, String> joinHintOptions = PinotHintOptions.JoinHintOptions.getJoinHintOptions(join);
     PinotHintOptions.DistributionType leftDistributionType;
     PinotHintOptions.DistributionType rightDistributionType;
+    boolean skipValidation;
     if (joinHintOptions != null) {
       leftDistributionType = PinotHintOptions.JoinHintOptions.getLeftDistributionType(joinHintOptions);
       rightDistributionType = PinotHintOptions.JoinHintOptions.getRightDistributionType(joinHintOptions);
+      skipValidation = PinotHintOptions.JoinHintOptions.isSkipDistributionTypeValidation(joinHintOptions);
     } else {
       leftDistributionType = null;
       rightDistributionType = null;
+      skipValidation = false;
     }
     RelNode newLeft;
     RelNode newRight;
@@ -108,8 +107,19 @@ public class PinotJoinExchangeNodeInsertRule extends RelOptRule {
       if (rightDistributionType == null) {
         rightDistributionType = inferRightDistributionType(joinInfo, join.getJoinType());
       }
-      validateDistributionTypes(leftDistributionType, rightDistributionType, isReplicatedTableScan(left),
-          isReplicatedTableScan(right), joinInfo, join.getJoinType());
+      if (!skipValidation) {
+        boolean leftReplicated = ReplicatedScan.isSameOnEveryWorker(left);
+        boolean rightReplicated = ReplicatedScan.isSameOnEveryWorker(right);
+        validateDistributionTypes(leftDistributionType, rightDistributionType, leftReplicated, rightReplicated,
+            joinInfo, join.getJoinType());
+        // A FULL join without equi keys runs on a single worker, whatever the stage parallelism
+        boolean runsOnSingleWorker = join.getJoinType() == JoinRelType.FULL && joinInfo.leftKeys.isEmpty();
+        if (!runsOnSingleWorker
+            && ((leftReplicated && rightDistributionType == PinotHintOptions.DistributionType.RANDOM)
+                || (rightReplicated && leftDistributionType == PinotHintOptions.DistributionType.RANDOM))) {
+          validateRandomAgainstReplicatedTable(call);
+        }
+      }
       boolean fuseProbe = join.getJoinType() == JoinRelType.INNER && prePartitioned == null
           && !joinInfo.leftKeys.isEmpty() && joinInfo.isEqui()
           && leftDistributionType == PinotHintOptions.DistributionType.RANDOM
@@ -129,6 +139,22 @@ public class PinotJoinExchangeNodeInsertRule extends RelOptRule {
       call.transformTo(join.copy(join.getTraitSet(), join.getCondition(), newLeft, newRight, join.getJoinType(),
           join.isSemiJoinDone()));
     }
+  }
+
+  /// Rejects a side distributed RANDOM against a replicated table when the join runs several workers per server. A
+  /// server scans the table once, and splits it by the join keys across its workers. A HASH side follows that split,
+  /// but a RANDOM row may reach a worker without the rows it matches.
+  private static void validateRandomAgainstReplicatedTable(RelOptRuleCall call) {
+    Context context = call.getPlanner().getContext();
+    PlannerContext planner = context != null ? context.unwrap(PlannerContext.class) : null;
+    int stageParallelism = planner != null
+        ? Integer.parseInt(planner.getOptions().getOrDefault(QueryOptionKey.STAGE_PARALLELISM, "1"))
+        : 1;
+    Preconditions.checkArgument(stageParallelism == 1,
+        "Cannot distribute a side of the join RANDOM against a table hinted is_replicated='true' with stageParallelism "
+            + "%s: each server splits the table by the join keys across its workers, so a RANDOM row may reach a "
+            + "worker without the rows it matches. Distribute that side by HASH, or use stageParallelism 1",
+        stageParallelism);
   }
 
   private static boolean fusionEnabled(RelOptRuleCall call, @Nullable Map<String, String> hint) {
@@ -207,21 +233,23 @@ public class PinotJoinExchangeNodeInsertRule extends RelOptRule {
   /// A join that decides a left row's output from the right rows it saw -- LEFT emits the left rows that matched
   /// nothing, SEMI and ANTI emit a left row on the presence or absence of a match, and ASOF / LEFT_ASOF pick the
   /// closest match -- can only decide on a worker that holds every right row. So the broadcast side must be the right
-  /// one; RIGHT is the mirror image. SEMI is the exception when the right side is hashed on the join keys: every right
-  /// row sharing a left row's key is on the one worker that key hashes to, so only that worker can emit the left row,
-  /// and it does exactly when a match exists. ANTI and LEFT get no such exception, since every other worker would emit
-  /// the left row as unmatched. A FULL join emits the unmatched rows of both sides, so with keys it cannot use a
-  /// broadcast side at all, and without keys it runs on a single worker, where only an exchange that delivers every
-  /// row there (RANDOM or BROADCAST) is workable.
+  /// one; RIGHT is the mirror image. SEMI with equi keys is the exception when all the right rows sharing a key are on
+  /// one worker: only that worker can emit the left rows with the key. Hashing the right side on the join keys
+  /// guarantees that, and LOCAL is accepted on the user's word. RANDOM may spread a key over several workers. ANTI and
+  /// LEFT get no such exception, since every other worker would emit the left row as unmatched. A FULL join emits the
+  /// unmatched rows of both sides, so with keys it cannot use a broadcast side at all, and without keys it runs on a
+  /// single worker, where only an exchange that delivers every row there (RANDOM, or a whole side) is workable.
   @VisibleForTesting
   static void validateDistributionTypes(PinotHintOptions.DistributionType leftDistributionType,
       PinotHintOptions.DistributionType rightDistributionType, boolean leftReplicated, boolean rightReplicated,
       JoinInfo joinInfo, JoinRelType joinType) {
     if (joinType == JoinRelType.FULL && joinInfo.leftKeys.isEmpty()) {
       // DispatchablePlanVisitor gives a FULL join without equi keys a single worker, so every row reaches it once.
-      Preconditions.checkArgument(isSingletonFeed(leftDistributionType) && isSingletonFeed(rightDistributionType),
+      Preconditions.checkArgument(isSingletonFeed(leftDistributionType, leftReplicated)
+              && isSingletonFeed(rightDistributionType, rightReplicated),
           "FULL join without equi keys runs on a single worker, so each side must be distributed RANDOM or BROADCAST "
-              + "to reach it, got left: %s, right: %s", leftDistributionType, rightDistributionType);
+              + "to reach it, or be a replicated table read locally, got left: %s, right: %s", leftDistributionType,
+          rightDistributionType);
       return;
     }
     boolean leftWhole = holdsWholeSide(leftDistributionType, leftReplicated);
@@ -234,14 +262,13 @@ public class PinotJoinExchangeNodeInsertRule extends RelOptRule {
     if (leftWhole || rightWhole) {
       switch (joinType) {
         case SEMI:
-          if (rightDistributionType == PinotHintOptions.DistributionType.HASH && !joinInfo.leftKeys.isEmpty()) {
-            // Every right row with a given key is on one worker, so a left row can only be emitted there.
-            break;
-          }
-          Preconditions.checkArgument(rightWhole,
-              "SEMI join requires every right row on each worker (broadcast the right side, read a replicated right "
-                  + "table locally, or hash the right side on the join keys): a worker decides each left row from "
-                  + "the right rows it holds, got left: %s, right: %s", leftDistributionType, rightDistributionType);
+          boolean rightKeysTogether = !joinInfo.leftKeys.isEmpty()
+              && rightDistributionType != PinotHintOptions.DistributionType.RANDOM;
+          Preconditions.checkArgument(rightWhole || rightKeysTogether,
+              "SEMI join requires every right row on each worker (broadcast the right side, or read a replicated right "
+                  + "table locally), or all the right rows that share an equi key on one worker (hash the right side, "
+                  + "or send it locally when it is partitioned on the key): a worker decides each left row from the "
+                  + "right rows it holds, got left: %s, right: %s", leftDistributionType, rightDistributionType);
           break;
         case LEFT:
         case ANTI:
@@ -289,24 +316,9 @@ public class PinotJoinExchangeNodeInsertRule extends RelOptRule {
         || (replicated && distributionType == PinotHintOptions.DistributionType.LOCAL);
   }
 
-  /// Whether this exchange delivers every row of its side to a single receiving worker.
-  private static boolean isSingletonFeed(PinotHintOptions.DistributionType distributionType) {
-    return distributionType == PinotHintOptions.DistributionType.RANDOM
-        || distributionType == PinotHintOptions.DistributionType.BROADCAST;
-  }
-
-  /// Whether `input` is a scan of a table hinted `is_replicated='true'`, reached only through projects, filters and
-  /// calcs.
-  /// Anything else in between (an exchange, an aggregate, another join) is not assumed to keep the whole table.
-  private static boolean isReplicatedTableScan(RelNode input) {
-    RelNode node = PinotRuleUtils.unboxRel(input);
-    // A Sort is not unwrapped: with a LIMIT or OFFSET it no longer keeps the whole table
-    while (node instanceof Project || node instanceof Filter || node instanceof Calc) {
-      node = PinotRuleUtils.unboxRel(node.getInput(0));
-    }
-    return node instanceof TableScan && Boolean.parseBoolean(
-        PinotHintStrategyTable.getHintOption(((TableScan) node).getHints(), PinotHintOptions.TABLE_HINT_OPTIONS,
-            PinotHintOptions.TableHintOptions.IS_REPLICATED));
+  /// Whether a single receiving worker gets every row of this side once.
+  private static boolean isSingletonFeed(PinotHintOptions.DistributionType distributionType, boolean replicated) {
+    return distributionType == PinotHintOptions.DistributionType.RANDOM || holdsWholeSide(distributionType, replicated);
   }
 
   /// For non-equi RIGHT JOINs (no equi keys), the default RANDOM(left)+BROADCAST(right) is incorrect because each

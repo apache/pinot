@@ -64,6 +64,7 @@ import org.apache.pinot.calcite.rel.rules.PinotJoinToDynamicBroadcastRule;
 import org.apache.pinot.calcite.rel.rules.PinotRelDistributionTraitRule;
 import org.apache.pinot.calcite.rel.rules.PinotRuleUtils;
 import org.apache.pinot.calcite.rel.rules.PinotSortExchangeCopyRule;
+import org.apache.pinot.calcite.rel.rules.ReplicatedTableValidator;
 import org.apache.pinot.calcite.rex.PinotRexExecutor;
 import org.apache.pinot.calcite.rex.SearchSealer;
 import org.apache.pinot.calcite.sql.fun.PinotOperatorTable;
@@ -555,7 +556,14 @@ public class QueryEnvironment {
       RelOptPlanner traitPlanner = plannerContext.getRelTraitPlanner();
       traitPlanner.setRoot(optimized);
       // Everything after optimization (EXPLAIN, plan node conversion, physical planning) sees plain SEARCH calls.
-      return plannerContext.getSearchSealer().unseal(traitPlanner.findBestExp());
+      optimized = plannerContext.getSearchSealer().unseal(traitPlanner.findBestExp());
+      // Only an environment with a worker manager dispatches the plan. One without, like a controller's, compiles the
+      // query for its table names, and may not have the config of the broker that runs it. The physical optimizer
+      // ignores the is_replicated hint.
+      if (_envConfig.getWorkerManager() != null && !plannerContext.isUsePhysicalOptimizer()) {
+        ReplicatedTableValidator.validate(optimized);
+      }
+      return optimized;
     } catch (Throwable e) {
       throw QueryErrorCode.QUERY_PLANNING.asException("Error optimizing query: " + e.getMessage(), e);
     }
