@@ -60,6 +60,7 @@ import org.apache.pinot.controller.api.access.AccessControlFactory;
 import org.apache.pinot.controller.api.access.AccessControlUtils;
 import org.apache.pinot.controller.api.access.AccessType;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
+import org.apache.pinot.controller.api.exception.ControllerApplicationException.ExceptionLogMode;
 import org.apache.pinot.controller.api.exception.TableAlreadyExistsException;
 import org.apache.pinot.controller.api.resources.ddl.DdlExecutionRequest;
 import org.apache.pinot.controller.api.resources.ddl.DdlExecutionResponse;
@@ -448,10 +449,9 @@ public class PinotDdlRestletResource {
       // Don't append a "remove via DELETE /schemas" hint here: arbitrary RuntimeException /
       // IOException from addTable can be a transient ZK or Helix blip, and pointing the
       // operator at a destructive schema-deletion command in response to a transient failure
-      // would encourage premature cleanup. Do not attach the original exception because it may
-      // have formatted values from the submitted table config.
+      // would encourage premature cleanup. Log only the exception types and source location.
       throw new ControllerApplicationException(LOGGER, "Failed to create table " + tableNameWithType,
-          Response.Status.INTERNAL_SERVER_ERROR);
+          Response.Status.INTERNAL_SERVER_ERROR, e, ExceptionLogMode.TYPE_ONLY);
     }
   }
 
@@ -491,7 +491,7 @@ public class PinotDdlRestletResource {
     } catch (Exception e) {
       throw new ControllerApplicationException(LOGGER,
           "Failed to create table " + tableNameWithType + " after concurrent schema create",
-          Response.Status.INTERNAL_SERVER_ERROR);
+          Response.Status.INTERNAL_SERVER_ERROR, e, ExceptionLogMode.TYPE_ONLY);
     }
   }
 
@@ -613,7 +613,7 @@ public class PinotDdlRestletResource {
       // a registry validator, ZK connectivity blip during validateTableTenantConfig). 400 would
       // mislead the caller into "fix your DDL"; surface as 500 so monitoring picks it up.
       throw new ControllerApplicationException(LOGGER, "Internal error during table config validation",
-          Response.Status.INTERNAL_SERVER_ERROR);
+          Response.Status.INTERNAL_SERVER_ERROR, e, ExceptionLogMode.TYPE_ONLY);
     }
   }
 
@@ -806,7 +806,7 @@ public class PinotDdlRestletResource {
       // a non-atomic orphan-check + deleteSchema would race with it. Operators can DELETE
       // stale schemas explicitly via /schemas.
       throw new ControllerApplicationException(LOGGER, "Failed to create materialized view " + tableNameWithType,
-          Response.Status.INTERNAL_SERVER_ERROR);
+          Response.Status.INTERNAL_SERVER_ERROR, e, ExceptionLogMode.TYPE_ONLY);
     }
 
     response.setMessage("Successfully created materialized view " + tableNameWithType);
@@ -849,7 +849,7 @@ public class PinotDdlRestletResource {
     } catch (Exception e) {
       throw new ControllerApplicationException(LOGGER,
           "Failed to create materialized view " + tableNameWithType + " after concurrent schema create",
-          Response.Status.INTERNAL_SERVER_ERROR);
+          Response.Status.INTERNAL_SERVER_ERROR, e, ExceptionLogMode.TYPE_ONLY);
     }
     response.setMessage("Successfully created materialized view " + tableNameWithType);
     LOGGER.info("DDL created materialized view {} after concurrent schema create", tableNameWithType);
