@@ -20,14 +20,13 @@
 package org.apache.pinot.common.system.events;
 
 import java.util.Map;
-import java.util.Objects;
 
 
 public class SystemEvent {
   //all transformers convert everything to a generic systemEvent shape.
   private final SystemEventEnvelope _eventEnvelope;
-  private final Map<String,Object> _attributes;
-  private final Map<String,Object> _promotedAttributes;
+  private final Map<String, Object> _attributes;
+  private final Map<String, Object> _promotedAttributes;
 
   public SystemEvent(SystemEventEnvelope systemEventEnvelope, Map<String, Object> attributes,
       Map<String, Object> promotedAttributes) {
@@ -35,5 +34,4 @@ public class SystemEvent {
     _attributes = attributes;
     _promotedAttributes = promotedAttributes;
   }
-
 }

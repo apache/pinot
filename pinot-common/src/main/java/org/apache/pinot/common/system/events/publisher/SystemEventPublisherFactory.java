@@ -20,16 +20,14 @@
 package org.apache.pinot.common.system.events.publisher;
 
 import org.apache.pinot.spi.env.PinotConfiguration;
-import org.apache.pinot.spi.eventlistener.query.BrokerQueryEventListener;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import static org.apache.pinot.spi.utils.CommonConstants.CONFIG_OF_BROKER_EVENT_LISTENER_CLASS_NAME;
-import static org.apache.pinot.spi.utils.CommonConstants.DEFAULT_BROKER_EVENT_LISTENER_CLASS_NAME;
 
 
 public class SystemEventPublisherFactory {
-  private SystemEventPublisherFactory() {}
+  private SystemEventPublisherFactory() {
+  }
 
   private static final Logger LOGGER = LoggerFactory.getLogger(SystemEventPublisherFactory.class);
 

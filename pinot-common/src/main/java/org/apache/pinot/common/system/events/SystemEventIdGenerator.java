@@ -18,5 +18,4 @@ public class SystemEventIdGenerator {
     long normalized = (_incrementingId.getAndIncrement() & Long.MAX_VALUE) % OFFSET;
     return _base + normalized;
   }
-
 }

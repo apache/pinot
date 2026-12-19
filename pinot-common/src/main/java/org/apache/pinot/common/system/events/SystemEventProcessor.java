@@ -20,7 +20,6 @@
 package org.apache.pinot.common.system.events;
 
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.Consumer;
 import org.apache.pinot.common.system.events.publisher.SystemEventPublisher;
 import org.jctools.queues.MpscArrayQueue;
 import org.slf4j.Logger;
@@ -44,8 +43,8 @@ public class SystemEventProcessor<E> implements AutoCloseable {
   private Thread _consumerThread;
 
 
-  public SystemEventProcessor(SystemEventComponent component, SystemEventTransformer<E> transformer
-  , SystemEventPublisher<E> publisher, int queueCapacity) {
+  public SystemEventProcessor(SystemEventComponent component, SystemEventTransformer<E> transformer,
+      SystemEventPublisher<E> publisher, int queueCapacity) {
     //here we initialize the following:
     //the bounded queue, get the column promotion configs from the controller for this component,
     //initialize the sys event transformer using them, initialize the publisher
@@ -86,7 +85,7 @@ public class SystemEventProcessor<E> implements AutoCloseable {
     }
 
     _running = true;
-    _consumerThread = new Thread(this::consume, _component + "-system-event-consumer" );
+    _consumerThread = new Thread(this::consume, _component + "-system-event-consumer");
     _consumerThread.start();
   }
 

@@ -18,8 +18,7 @@
  */
 package org.apache.pinot.common.system.events;
 
-public interface SystemEventTransformer<E>{
+public interface SystemEventTransformer<E> {
 
   SystemEvent transformEvent(E event);
-
 }
