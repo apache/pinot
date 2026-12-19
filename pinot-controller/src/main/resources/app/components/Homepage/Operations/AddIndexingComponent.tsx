@@ -148,10 +148,6 @@ export default function AddIndexingComponent({
             changeHandler = {changeHandler}
             tableDataObj = {tableDataObj}
             columnName={columnName}/>
-        {/* <MultiMetricComponent
-            key={"multiMetrix"}
-            streamConfigsObj={tableDataObj.tableIndexConfig.starTreeIndexConfigs ? {...tableDataObj.tableIndexConfig.starTreeIndexConfigs[0]} : {}}
-            changeHandler = {changeHandler}/> */}
       </Grid>
     </Grid>
   );
