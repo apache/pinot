@@ -49,13 +49,16 @@ public class ZkBasicAuthAccessFactoryTest {
       throws Exception {
     UserConfig admin = user("admin", "admin-secret", RoleType.ADMIN);
     UserConfig reader = user("reader", "reader-secret", RoleType.USER);
+    ZNRecord invalid = AccessControlUserConfigUtils.toZNRecord(user("invalid", "invalid-secret", RoleType.ADMIN));
+    invalid.setListField(UserConfig.FINE_GRAINED_PERMISSIONS_KEY, List.of(" "));
 
     @SuppressWarnings("unchecked")
     ZkHelixPropertyStore<ZNRecord> propertyStore = mock(ZkHelixPropertyStore.class);
-    when(propertyStore.getChildNames(anyString(), anyInt())).thenReturn(List.of("admin_SERVER", "reader_SERVER"));
+    when(propertyStore.getChildNames(anyString(), anyInt()))
+        .thenReturn(List.of("admin_SERVER", "reader_SERVER", "invalid_SERVER"));
     when(propertyStore.get(anyList(), isNull(), anyInt(), org.mockito.ArgumentMatchers.eq(false)))
         .thenReturn(List.of(AccessControlUserConfigUtils.toZNRecord(admin),
-            AccessControlUserConfigUtils.toZNRecord(reader)));
+            AccessControlUserConfigUtils.toZNRecord(reader), invalid));
     HelixManager helixManager = mock(HelixManager.class);
     when(helixManager.getHelixPropertyStore()).thenReturn(propertyStore);
 
@@ -65,6 +68,8 @@ public class ZkBasicAuthAccessFactoryTest {
 
     Assert.assertTrue(accessControl.authorizeAdminAccess(identity("admin", "admin-secret")).hasAccess());
     Assert.assertFalse(accessControl.authorizeAdminAccess(identity("reader", "reader-secret")).hasAccess());
+    Assert.expectThrows(NotAuthorizedException.class,
+        () -> accessControl.authorizeAdminAccess(identity("invalid", "invalid-secret")));
     Assert.expectThrows(NotAuthorizedException.class,
         () -> accessControl.authorizeAdminAccess(identity("admin", "wrong-secret")));
     Assert.expectThrows(NotAuthorizedException.class,
