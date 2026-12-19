@@ -2334,7 +2334,12 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     if (script == null || !script.isSetStringValue()) {
       throw new BadQueryRequestException("Second argument of GROOVY must be a string literal");
     }
-    GroovyFunctionEvaluator.parseGroovyScriptForQuery(String.format("groovy({%s})", script.getStringValue()));
+    try {
+      GroovyFunctionEvaluator.parseGroovyScriptForQuery(String.format("groovy({%s})", script.getStringValue()));
+    } catch (IllegalStateException e) {
+      // The evaluator includes the script in its format error.
+      throw new BadQueryRequestException("Invalid Groovy script format");
+    }
   }
 
   /// Rewrites potential expensive functions to their approximation counterparts.

@@ -713,6 +713,21 @@ public class BaseSingleStageBrokerRequestHandlerTest {
   }
 
   @Test
+  public void testPartitionedSubqueryWithMultilineScript()
+      throws Exception {
+    PinotConfiguration config = new PinotConfiguration();
+    config.setProperty(Broker.DISABLE_GROOVY, false);
+    BaseSingleStageBrokerRequestHandler handler = createHybridHandlerWithTimeBoundary(new AtomicReference<>(), config);
+    String innerSql = "SELECT ID_SET(created_15min) FROM myTable WHERE "
+        + "groovy('{\"returnType\":\"INT\",\"isSingleValue\":true}', 'arg0 +\n1', created_15min) > 0";
+    String sql = "SELECT COUNT(*) FROM myTable WHERE IN_PARTITIONED_SUBQUERY(created_15min, '"
+        + innerSql.replace("'", "''") + "') = 1";
+    BrokerResponseNative response = handleRequest(handler, sql, null);
+    assertSingleException(response, QueryErrorCode.QUERY_VALIDATION, "Invalid Groovy script format");
+    assertFalse(response.getExceptions().get(0).getMessage().contains("arg0"));
+  }
+
+  @Test
   public void testGrpcBrokerRejectsGroovyBeforeRouting()
       throws Exception {
     String tableName = "myTable_OFFLINE";
