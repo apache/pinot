@@ -20,6 +20,7 @@
 package org.apache.pinot.common.system.events;
 
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import org.apache.pinot.common.system.events.publisher.SystemEventPublisher;
 import org.jctools.queues.MpscArrayQueue;
 import org.slf4j.Logger;
@@ -29,7 +30,7 @@ import org.slf4j.LoggerFactory;
 //core class that handles the entire processing pipeline.
 //listener captures an event, pushes it to a queue, consumer pulls it, transformer promotes cols
 //and then hands it off to the relevant publisher which pushes it
-public class SystemEventProcessor<E> implements AutoCloseable {
+public class SystemEventProcessor<E> implements AutoCloseable, Consumer<E> {
 
   private static final Logger LOGGER = LoggerFactory.getLogger(SystemEventProcessor.class);
 

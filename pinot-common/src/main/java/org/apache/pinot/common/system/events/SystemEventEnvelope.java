@@ -20,19 +20,19 @@
 package org.apache.pinot.common.system.events;
 
 public class SystemEventEnvelope {
-  private final String _eventId;
+  private final long _eventId;
   private final long _timestamp;
   private final String _eventType;
-  private final int _schemaVersion;
+  private final String _schemaVersion;
 
-  public SystemEventEnvelope(String eventId, long timestamp, String eventType, int schemaVersion) {
+  public SystemEventEnvelope(long eventId, long timestamp, String eventType, String schemaVersion) {
     _eventId = eventId;
     _timestamp = timestamp;
     _eventType = eventType;
     _schemaVersion = schemaVersion;
   }
 
-  public String getEventId() {
+  public long getEventId() {
     return _eventId;
   }
 
@@ -44,7 +44,7 @@ public class SystemEventEnvelope {
     return _eventType;
   }
 
-  public int getSchemaVersion() {
+  public String getSchemaVersion() {
     return _schemaVersion;
   }
 }

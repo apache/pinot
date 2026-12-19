@@ -65,7 +65,6 @@ import org.apache.pinot.broker.requesthandler.SingleConnectionBrokerRequestHandl
 import org.apache.pinot.broker.requesthandler.TimeSeriesRequestHandler;
 import org.apache.pinot.broker.routing.manager.BrokerRoutingManager;
 import org.apache.pinot.broker.routing.tablesampler.TableSamplerFactory;
-import org.apache.pinot.broker.system.event.transformer.BrokerQueryEventTransformer;
 import org.apache.pinot.common.Utils;
 import org.apache.pinot.common.audit.AuditServiceBinder;
 import org.apache.pinot.common.config.DefaultClusterConfigChangeHandler;
@@ -84,12 +83,7 @@ import org.apache.pinot.common.metrics.BrokerMeter;
 import org.apache.pinot.common.metrics.BrokerMetrics;
 import org.apache.pinot.common.metrics.BrokerTimer;
 import org.apache.pinot.common.metrics.MseMetrics;
-import org.apache.pinot.common.system.events.SystemEvent;
-import org.apache.pinot.common.system.events.SystemEventComponent;
 import org.apache.pinot.common.system.events.SystemEventProcessor;
-import org.apache.pinot.common.system.events.publisher.SystemEventPublisher;
-import org.apache.pinot.common.system.events.SystemEventTransformer;
-import org.apache.pinot.common.system.events.publisher.SystemEventPublisherFactory;
 import org.apache.pinot.common.utils.PinotAppConfigs;
 import org.apache.pinot.common.utils.ServiceStartableUtils;
 import org.apache.pinot.common.utils.ServiceStatus;
@@ -1349,20 +1343,4 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
     return brokerAdminApiApplication;
   }
 
-  private void initializeSystemEvents() {
-    //initialize the system events processor for the broker.
-
-    int queueCapacity = Integer.getInteger(_brokerConf.getProperty(CommonConstants.SystemEvents.Broker.QUEUE_CAPACITY));
-
-    //instantiate brokerquerytransformer
-    SystemEventTransformer<RequestContext> transformer = new
-        BrokerQueryEventTransformer(SystemEventComponent.BROKER);
-    //create a publisher based on the publisher that the user wants
-    //this is done so that the publisher is extensible and generic.
-    SystemEventPublisher publisher =
-        SystemEventPublisherFactory.init(_brokerConf);
-    _systemEventProcessor = new SystemEventProcessor(SystemEventComponent.BROKER, transformer, publisher, queueCapacity);
-
-    _systemEventProcessor.start();
-  }
 }

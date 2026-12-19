@@ -26,8 +26,5 @@ import org.apache.pinot.spi.trace.RequestContext;
 public interface BrokerQueryEventListener {
 
   void init(PinotConfiguration eventListenerConfiguration);
-  default void init(PinotConfiguration config, Consumer<RequestContext> eventConsumer) {
-    init(config);
-  }
   void onQueryCompletion(RequestContext requestContext);
 }

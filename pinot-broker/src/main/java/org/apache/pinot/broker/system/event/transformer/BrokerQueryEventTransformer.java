@@ -5,16 +5,22 @@ import java.util.Map;
 import java.util.Set;
 import org.apache.pinot.common.system.events.SystemEvent;
 import org.apache.pinot.common.system.events.SystemEventComponent;
+import org.apache.pinot.common.system.events.SystemEventEnvelope;
+import org.apache.pinot.common.system.events.SystemEventIdGenerator;
 import org.apache.pinot.common.system.events.SystemEventTransformer;
+import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.trace.RequestContext;
 
 
 public class BrokerQueryEventTransformer implements SystemEventTransformer<RequestContext> {
 
   private final SystemEventComponent _component;
+  private final SystemEventIdGenerator _idGenerator;
 
-  public BrokerQueryEventTransformer(SystemEventComponent component) {
+  public BrokerQueryEventTransformer(SystemEventComponent component,
+      SystemEventIdGenerator idGenerator) {
     _component = component;
+    _idGenerator = idGenerator;
   }
 
   private String getComponentKey(String key) {
@@ -56,13 +62,49 @@ public class BrokerQueryEventTransformer implements SystemEventTransformer<Reque
 
 
     //generate eventID
+    long eventId = _idGenerator.get();
+
     //inject event type.
+    //do plumbing of the event type here based on the error codes in the request context
+    //there can also be cases where this is injected from earlier in the base broker request
+    //handler.
+    String eventType = inferEventType(requestContext);
 
-    return new SystemEvent(
+    promotedAttributes.put("eventTimestamp", eventTimestamp);
+    promotedAttributes.put("eventId", eventId);
 
-        attributes,
-        promotedAttributes
-    )
+    //static for now
+    String schemaVersion = "v1";
 
+    SystemEventEnvelope systemEventEnvelope = new SystemEventEnvelope(eventId, eventTimestamp,
+        eventType, schemaVersion);
+
+    return new SystemEvent(systemEventEnvelope, attributes, promotedAttributes);
+
+  }
+
+  //for now, let it be here. Probably move it post the POC to enum.
+  private String inferEventType(RequestContext requestContext) {
+    int errorCodeId = requestContext.getErrorCode();
+    if (errorCodeId == 0) {
+      return "QUERY_COMPLETED";
+    }
+
+    QueryErrorCode errorCode = QueryErrorCode.fromErrorCode(errorCodeId);
+    switch (errorCode) {
+      //rejected due to any reason.
+      case TOO_MANY_REQUESTS:
+      case WORKLOAD_BUDGET_EXCEEDED:
+      case ACCESS_DENIED:
+        return "QUERY_REJECTED";
+
+      case BROKER_TIMEOUT:
+      case EXECUTION_TIMEOUT:
+      case QUERY_SCHEDULING_TIMEOUT:
+        return "QUERY_TIMEOUT";
+
+      default:
+        return "QUERY_FAILED";
+    }
   }
 }

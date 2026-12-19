@@ -42,19 +42,16 @@ public class BrokerQueryEventListenerFactory {
   private static Set<String> _trackedHeaders;
 
   /// Initializes BrokerQueryEventListener and tracked headers.
-  public static void init(PinotConfiguration config, Consumer<RequestContext> eventConsumer) {
+  public static void init(PinotConfiguration config) {
     // Initialize BrokerQueryEventListener
-    initializeBrokerQueryEventListener(config, eventConsumer);
+    initializeBrokerQueryEventListener(config);
     // Initialize tracked headers
     initializeTrackedHeaders(config);
   }
 
   /// Initializes BrokerQueryEventListener with event-listener configurations.
-  ///
   /// @param config        The subset of the configuration containing the event-listener-related keys
-  /// @param eventConsumer The function used to consume events.
-  private static void initializeBrokerQueryEventListener(PinotConfiguration config,
-      Consumer<RequestContext> eventConsumer) {
+  private static void initializeBrokerQueryEventListener(PinotConfiguration config) {
     String brokerQueryEventListenerClassName =
         config.getProperty(CONFIG_OF_BROKER_EVENT_LISTENER_CLASS_NAME, DEFAULT_BROKER_EVENT_LISTENER_CLASS_NAME);
     LOGGER.info("Initializing BrokerQueryEventListener with class name: {}", brokerQueryEventListenerClassName);
@@ -62,7 +59,7 @@ public class BrokerQueryEventListenerFactory {
       _brokerQueryEventListener =
           (BrokerQueryEventListener) Class.forName(brokerQueryEventListenerClassName).getDeclaredConstructor()
               .newInstance();
-      _brokerQueryEventListener.init(config, eventConsumer);
+      _brokerQueryEventListener.init(config);
     } catch (Exception e) {
       throw new RuntimeException(e);
     }
