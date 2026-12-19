@@ -71,7 +71,6 @@ public abstract class BaseLogicalTableIntegrationTest extends BaseClusterIntegra
   private static final String DEFAULT_LOGICAL_TABLE_NAME = "mytable";
   protected static final String DEFAULT_TABLE_NAME = "physicalTable";
   protected static final String EMPTY_OFFLINE_TABLE_NAME = "empty_o";
-  private static final String GROOVY_DISABLED_MESSAGE = "Groovy transform functions are disabled for queries";
   private static final long CONFIG_PROPAGATION_CHECK_INTERVAL_MS = 100L;
   private static final long CONFIG_PROPAGATION_TIMEOUT_MS = 60_000L;
   protected static BaseLogicalTableIntegrationTest _sharedClusterTestSuite = null;
@@ -568,21 +567,6 @@ public abstract class BaseLogicalTableIntegrationTest extends BaseClusterIntegra
     // Removing the query config falls back to the cluster default, which disables groovy again.
     applyQueryConfigAndAwait(logicalTableConfig, null, () -> failsWithGroovyDisabled(groovyQuery),
         "Groovy query kept succeeding after the query config was removed");
-  }
-
-  /// Returns whether `query` fails because groovy is disabled, rather than succeeding or failing for another reason.
-  ///
-  /// Returns instead of asserting so that [#applyQueryConfigAndAwait] can retry: an assertion failure is an
-  /// `AssertionError`, which the wait helper does not treat as a not-yet-satisfied condition.
-  private boolean failsWithGroovyDisabled(String query) {
-    try {
-      postQuery(query);
-      return false;
-    } catch (Exception e) {
-      // grpc and http throw different exceptions, so only check the error message.
-      String message = e.getMessage();
-      return message != null && message.contains(GROOVY_DISABLED_MESSAGE);
-    }
   }
 
   @Test
