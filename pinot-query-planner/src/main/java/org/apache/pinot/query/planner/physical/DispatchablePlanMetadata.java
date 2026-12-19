@@ -41,6 +41,8 @@ import org.apache.pinot.query.routing.QueryServerInstance;
 /// - extracted from [org.apache.pinot.query.planner.physical.DispatchablePlanVisitor]
 /// - extracted from [org.apache.pinot.query.planner.physical.PinotDispatchPlanner]
 public class DispatchablePlanMetadata implements Serializable {
+  /// The partition function of a stage whose rows follow no partitioning, see [#getPartitionFunction()].
+  public static final String UNKNOWN_PARTITION_FUNCTION = "Unknown";
 
   // --------------------------------------------------------------------------
   // Fields extracted with {@link DispatchablePlanVisitor}
@@ -78,6 +80,8 @@ public class DispatchablePlanMetadata implements Serializable {
   private transient int[] _partitionClassIds;
   // Broker-local, never serialized: see getPaddedClassCandidates()
   private transient Map<Integer, Set<String>> _paddedClassCandidates;
+  // Broker-local, never serialized: see isPairedWithLocalExchangeInputs()
+  private transient boolean _pairedWithLocalExchangeInputs;
 
   // Calculated in {@link MailboxAssignmentVisitor}
   // Map from workerId -> {planFragmentId -> mailboxes}
@@ -164,6 +168,16 @@ public class DispatchablePlanMetadata implements Serializable {
     _isPrePartitioned = isPrePartitioned;
   }
 
+  /// Returns what the worker ids of this stage stand for:
+  /// - `null`: its servers, for a scan without a `partition_key` hint, a stage with a single worker, and the stages
+  ///   that pair with them
+  /// - The function of a `partition_key` hint: the partitions of such a scan and of the stages that pair with it, see
+  ///   [#getPartitionClassIds()]
+  /// - `AbsHashCodeSum`: hash buckets, for a stage that takes its own workers when each input hashes its rows over
+  ///   them, or sends every row to each of them
+  /// - [#UNKNOWN_PARTITION_FUNCTION]: nothing, for a stage that takes its own workers when an input sends its rows to
+  ///   random workers, or a local exchange input keeps its wiring. Its worker ids never stand for the same rows as
+  ///   those of another stage.
   public String getPartitionFunction() {
     return _partitionFunction;
   }
@@ -223,6 +237,20 @@ public class DispatchablePlanMetadata implements Serializable {
 
   public void setPaddedClassCandidates(@Nullable Map<Integer, Set<String>> paddedClassCandidates) {
     _paddedClassCandidates = paddedClassCandidates;
+  }
+
+  /// Returns whether worker `k` of each local exchange input of this stage pairs with worker `k` of this stage, or with
+  /// its workers `k * p` to `k * p + p - 1` when this stage runs `p` workers for each of theirs. This stage then took
+  /// the workers of its local exchange inputs, and their worker ids all stand for the same rows: the same partitions,
+  /// or the same servers. Otherwise the worker ids of this stage say nothing about those of its local exchange inputs.
+  ///
+  /// Broker-local planning state, like [#getPartitionClassIds()].
+  public boolean isPairedWithLocalExchangeInputs() {
+    return _pairedWithLocalExchangeInputs;
+  }
+
+  public void setPairedWithLocalExchangeInputs(boolean pairedWithLocalExchangeInputs) {
+    _pairedWithLocalExchangeInputs = pairedWithLocalExchangeInputs;
   }
 
   public Map<String, Set<String>> getTableToUnavailableSegmentsMap() {
