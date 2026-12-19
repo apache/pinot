@@ -32,7 +32,7 @@ import org.apache.pinot.server.access.AdminApiAccessControlFilter;
 @Priority(Priorities.AUTHENTICATION)
 public class MinionAdminApiAccessControlFilter extends AdminApiAccessControlFilter {
   @Override
-  protected boolean isExempt(String requestMethod, Class<?> resourceClass, Method endpointMethod) {
+  protected boolean isPublic(String requestMethod, Class<?> resourceClass, Method endpointMethod) {
     return HttpMethod.GET.equals(requestMethod) && HealthCheckResource.class.equals(resourceClass)
         && endpointMethod.isAnnotationPresent(PublicAccess.class);
   }

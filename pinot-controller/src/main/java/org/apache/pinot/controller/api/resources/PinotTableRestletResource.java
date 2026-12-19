@@ -1421,6 +1421,13 @@ public class PinotTableRestletResource {
     } else {
       throw new ControllerApplicationException(LOGGER, "Unknown state '" + state + "'", Response.Status.BAD_REQUEST);
     }
+    // The filter enforces UPDATE and defaultAccess. The requested state determines the fine-grained action.
+    String action = stateType == StateType.ENABLE ? Actions.Table.ENABLE_TABLE : Actions.Table.DISABLE_TABLE;
+    String rawTableName = TableNameBuilder.extractRawTableName(tableNameWithType);
+    if (!_accessControlFactory.create().hasAccess(headers, TargetType.TABLE, rawTableName, action)) {
+      throw new ControllerApplicationException(LOGGER, "Access denied to " + action + " for table: " + rawTableName,
+          Response.Status.FORBIDDEN);
+    }
     if (!_pinotHelixResourceManager.hasTable(tableNameWithType)) {
       throw new ControllerApplicationException(LOGGER, "Table '" + tableName + "' does not exist",
           Response.Status.NOT_FOUND);

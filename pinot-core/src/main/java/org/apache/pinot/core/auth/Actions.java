@@ -42,6 +42,7 @@ public class Actions {
     public static final String DELETE_DATABASE = "DeleteDatabase";
     public static final String ESTIMATE_UPSERT_MEMORY = "EstimateUpsertMemory";
     public static final String EXECUTE_TASK = "ExecuteTask";
+    public static final String EXTRACT_TABLE_NAMES = "ExtractTableNames";
     public static final String GET_ADMIN_INFO = "GetAdminInfo";
     public static final String GET_APP_CONFIG = "GetAppConfig";
     public static final String GET_AUTH = "GetAuth";
@@ -52,7 +53,10 @@ public class Actions {
     public static final String GET_INSTANCE = "GetInstance";
     public static final String GET_LOGGER = "GetLogger";
     public static final String GET_LOG_FILE = "GetLogFile";
+    public static final String GET_METRICS = "GetMetrics";
+    public static final String GET_QUERY_FINGERPRINT = "GetQueryFingerprint";
     public static final String GET_REBALANCE_STATUS = "GetRebalanceStatus";
+    public static final String GET_REINGESTION_JOBS = "GetReingestionJobs";
     public static final String GET_RUNNING_QUERY = "GetRunningQuery";
     public static final String GET_SCHEDULER_INFO = "GetSchedulerInfo";
     public static final String GET_SCHEMA = "GetSchema";
@@ -74,10 +78,15 @@ public class Actions {
     public static final String GET_DATABASE_QUOTA = "GetDatabaseQuota";
     public static final String GET_DATABASE_QUERY_QUOTA = "GetDatabaseQueryQuota";
     public static final String INGEST_FILE = "IngestFile";
+    public static final String QUERY_TIME_SERIES = "QueryTimeSeries";
     public static final String RECOMMEND_CONFIG = "RecommendConfig";
+    public static final String REINGEST_SEGMENT = "ReingestSegment";
     public static final String RESET_SEGMENT = "ResetSegment";
     public static final String RESUME_TASK = "ResumeTask";
     public static final String STOP_TASK = "StopTask";
+    public static final String TRIGGER_PAGE_CACHE_WARMUP = "TriggerPageCacheWarmup";
+    public static final String VALIDATE_MULTI_STAGE_QUERY = "ValidateMultiStageQuery";
+    public static final String VALIDATE_SQL_SYNTAX = "ValidateSqlSyntax";
     public static final String UPDATE_BROKER_RESOURCE = "UpdateBrokerResource";
     public static final String UPDATE_CLUSTER_CONFIG = "UpdateClusterConfig";
     public static final String UPDATE_INSTANCE = "UpdateInstance";
@@ -119,14 +128,14 @@ public class Actions {
     /// actions on the table name and `DeleteRows` on its raw name, then `AccessControl#authorizeDeleteRows`, which
     /// denies by default since the fine-grained checks allow every action by default; it refuses the statement when
     /// row-level security applies to the table. The controller checks the `READ` and `DELETE` access types with the
-    /// `/sql` endpoint plus the [#QUERY] and `DeleteRows` actions, all on the raw table name: stricter than its query
-    /// path, which checks the `READ` access type alone, not equivalent to it.
+    /// `/sql` endpoint plus the [#QUERY] and `DeleteRows` actions on the raw table name and any explicit typed name.
     public static final String DELETE_ROWS = "DeleteRows";
     public static final String DELETE_SCHEMA = "DeleteSchema";
     public static final String DELETE_SEGMENT = "DeleteSegment";
     public static final String DELETE_TABLE = "DeleteTable";
     public static final String DELETE_TIME_BOUNDARY = "DeleteTimeBoundary";
     public static final String DELETE_INGESTION_METRICS = "DeleteIngestionMetrics";
+    public static final String DELETE_PAGE_CACHE_WARMUP_QUERIES = "DeletePageCacheWarmupQueries";
     public static final String DISABLE_TABLE = "DisableTable";
     public static final String DOWNLOAD_SEGMENT = "DownloadSegment";
     public static final String ENABLE_TABLE = "EnableTable";
@@ -141,6 +150,7 @@ public class Actions {
     public static final String GET_INSTANCE = "GetInstance";
     public static final String GET_INSTANCE_PARTITIONS = "GetInstancePartitions";
     public static final String GET_METADATA = "GetMetadata";
+    public static final String GET_PAGE_CACHE_WARMUP_QUERIES = "GetPageCacheWarmupQueries";
     public static final String GET_PAUSE_STATUS = "GetPauseStatus";
     public static final String GET_ROUTING_TABLE = "GetRoutingTable";
     public static final String GET_SCHEMA = "GetSchema";
@@ -165,6 +175,7 @@ public class Actions {
     public static final String RELOAD_SEGMENT = "ReloadSegment";
     public static final String REPLACE_SEGMENT = "ReplaceSegment";
     public static final String RESUME_CONSUMPTION = "ResumeConsumption";
+    public static final String STORE_PAGE_CACHE_WARMUP_QUERIES = "StorePageCacheWarmupQueries";
     public static final String UPDATE_INSTANCE_PARTITIONS = "UpdateInstancePartitions";
     public static final String UPDATE_SCHEMA = "UpdateSchema";
     public static final String UPDATE_TABLE_CONFIG = "UpdateTableConfig";

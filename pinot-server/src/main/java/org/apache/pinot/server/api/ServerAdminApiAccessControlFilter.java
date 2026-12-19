@@ -35,11 +35,13 @@ import org.apache.pinot.server.api.resources.TablesResource;
 @Priority(Priorities.AUTHENTICATION)
 public class ServerAdminApiAccessControlFilter extends AdminApiAccessControlFilter {
   @Override
-  protected boolean isExempt(String requestMethod, Class<?> resourceClass, Method endpointMethod) {
-    if (HttpMethod.GET.equals(requestMethod) && HealthCheckResource.class.equals(resourceClass)
-        && endpointMethod.isAnnotationPresent(ServerPublicAccess.class)) {
-      return true;
-    }
+  protected boolean isPublic(String requestMethod, Class<?> resourceClass, Method endpointMethod) {
+    return HttpMethod.GET.equals(requestMethod) && HealthCheckResource.class.equals(resourceClass)
+        && endpointMethod.isAnnotationPresent(ServerPublicAccess.class);
+  }
+
+  @Override
+  protected boolean checksDataAccess(Class<?> resourceClass, Method endpointMethod) {
     return TablesResource.class.equals(resourceClass) && endpointMethod.isAnnotationPresent(ServerDataAccess.class);
   }
 }

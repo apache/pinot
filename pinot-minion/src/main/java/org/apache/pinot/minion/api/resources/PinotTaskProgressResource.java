@@ -42,6 +42,9 @@ import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.MediaType;
 import javax.ws.rs.core.Response;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.pinot.core.auth.Actions;
+import org.apache.pinot.core.auth.Authorize;
+import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.minion.event.MinionEventObserver;
 import org.apache.pinot.minion.event.MinionEventObservers;
 import org.apache.pinot.minion.event.MinionTaskState;
@@ -65,6 +68,7 @@ public class PinotTaskProgressResource {
 
   @GET
   @Path("/tasks/subtask/progress")
+  @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation("Get finer grained task progress tracked in memory for the given subtasks")
   @ApiResponses(value = {
@@ -92,6 +96,7 @@ public class PinotTaskProgressResource {
 
   @GET
   @Path("/tasks/subtask/state/progress")
+  @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation("Get finer grained task progress tracked in memory for given subtasks or given state")
   @ApiResponses(value = {
@@ -145,6 +150,7 @@ public class PinotTaskProgressResource {
 
   @GET
   @Path("/tasks/subtask/progressStats")
+  @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation("Get task progress stats tracked for the given subtasks")
   @ApiResponses(value = {

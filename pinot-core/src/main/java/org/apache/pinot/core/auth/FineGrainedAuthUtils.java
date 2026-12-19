@@ -119,7 +119,8 @@ public class FineGrainedAuthUtils {
   ///    b. The targetType is [TargetType#TABLE]. In this case, the paramName field
   ///       ([Authorize#paramName()]) is mandatory, and it must be found in the path parameters or a query
   ///       parameter the method binds as `@QueryParam`.
-  /// 2. [Authorize] annotation is not present on the method. In this use the default authorization.
+  /// 2. Methods without [Authorize] use default authorization. [Authorize#checkDefaultAccess()] retains
+  ///    this check in addition to a named action for methods that previously used the default.
   ///
   /// @param endpointMethod of the API
   /// @param uriInfo of the API
@@ -127,8 +128,11 @@ public class FineGrainedAuthUtils {
   /// @param accessControl to check the fine-grained authorization
   public static void validateFineGrainedAuth(Method endpointMethod, UriInfo uriInfo, HttpHeaders httpHeaders,
       FineGrainedAccessControl accessControl) {
-    if (endpointMethod.isAnnotationPresent(Authorize.class)) {
-      final Authorize auth = endpointMethod.getAnnotation(Authorize.class);
+    Authorize auth = endpointMethod.getAnnotation(Authorize.class);
+    if ((auth == null || auth.checkDefaultAccess()) && !accessControl.defaultAccess(httpHeaders)) {
+      throw new WebApplicationException("Access denied - default authorization failed", Response.Status.FORBIDDEN);
+    }
+    if (auth != null) {
       String targetId = null;
       // Message to use in the access denied exception
       String accessDeniedMsg;
@@ -171,6 +175,8 @@ public class FineGrainedAuthUtils {
       boolean hasAccess;
       try {
         hasAccess = accessControl.hasAccess(httpHeaders, auth.targetType(), targetId, auth.action());
+      } catch (WebApplicationException e) {
+        throw e;
       } catch (Throwable t) {
         // catch and log Throwable for NoSuchMethodError which can happen when there are classpath conflicts
         // otherwise, grizzly will return a 500 without any logs or indication of what failed
@@ -184,8 +190,6 @@ public class FineGrainedAuthUtils {
       if (!hasAccess) {
         throw new WebApplicationException(accessDeniedMsg, Response.Status.FORBIDDEN);
       }
-    } else if (!accessControl.defaultAccess(httpHeaders)) {
-      throw new WebApplicationException("Access denied - default authorization failed", Response.Status.FORBIDDEN);
     }
   }
 }

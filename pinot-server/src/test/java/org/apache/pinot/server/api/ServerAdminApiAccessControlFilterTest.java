@@ -23,19 +23,26 @@ import java.lang.reflect.Method;
 import java.net.URI;
 import java.util.List;
 import javax.ws.rs.NotAuthorizedException;
+import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.container.ContainerRequestContext;
 import javax.ws.rs.container.ResourceInfo;
 import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.MultivaluedHashMap;
 import javax.ws.rs.core.Response.Status;
 import javax.ws.rs.core.UriInfo;
+import org.apache.pinot.core.auth.Actions;
+import org.apache.pinot.core.auth.FineGrainedAccessControl;
+import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.server.access.AccessControl;
 import org.apache.pinot.server.access.AccessControlFactory;
 import org.apache.pinot.server.access.AdminApiAccessControlFilter;
 import org.apache.pinot.server.access.HttpRequesterIdentity;
 import org.apache.pinot.server.api.resources.HealthCheckResource;
+import org.apache.pinot.server.api.resources.PinotServerAppConfigs;
+import org.apache.pinot.server.api.resources.TablesResource;
 import org.apache.pinot.spi.auth.BasicAuthorizationResultImpl;
 import org.apache.pinot.spi.auth.server.RequesterIdentity;
+import org.apache.pinot.spi.utils.CommonConstants;
 import org.glassfish.grizzly.http.server.HttpHandler;
 import org.glassfish.grizzly.http.server.Request;
 import org.glassfish.grizzly.http.server.Response;
@@ -44,17 +51,74 @@ import org.testng.Assert;
 import org.testng.annotations.Test;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.expectThrows;
 
 
 /// Tests the fail-closed classification and request identity supplied by the Server administrative filter.
 public class ServerAdminApiAccessControlFilterTest {
   private static final URI HEALTH_URI = URI.create("http://localhost:8098/health");
+
+  /// A per-test mock of a Server provider that also checks action grants.
+  private interface ActionAccessControl extends AccessControl, FineGrainedAccessControl {
+  }
+
+  @Test
+  public void testAdminAndActionGrantsAreBothRequired()
+      throws Exception {
+    ActionAccessControl access = mock(ActionAccessControl.class);
+    Method method = PinotServerAppConfigs.class.getMethod("getAppConfigs");
+    ServerAdminApiAccessControlFilter filter =
+        createFilter(() -> access, resourceInfo(PinotServerAppConfigs.class, method));
+    ContainerRequestContext request = request("GET", HEALTH_URI.resolve("/appconfigs"));
+    when(access.authorizeAdminAccess(any())).thenReturn(new BasicAuthorizationResultImpl(false));
+    assertForbidden(filter, request);
+    verify(access, never()).hasAccess(any(), any(), any(), any());
+
+    when(access.authorizeAdminAccess(any())).thenReturn(BasicAuthorizationResultImpl.success());
+    when(access.hasAccess(any(), eq(TargetType.CLUSTER), isNull(), eq(Actions.Cluster.GET_APP_CONFIG)))
+        .thenReturn(false, true);
+    assertForbidden(filter, request);
+    filter.filter(request);
+  }
+
+  @Test
+  public void testDataActionsUseQualifiedTableWithoutAdminGrant()
+      throws Exception {
+    for (Method method : List.of(
+        TablesResource.class.getMethod("downloadSegment", String.class, String.class, HttpHeaders.class),
+        TablesResource.class.getMethod("downloadValidDocIdsBitmap", String.class, String.class, String.class,
+            HttpHeaders.class))) {
+      ActionAccessControl access = mock(ActionAccessControl.class);
+      ServerAdminApiAccessControlFilter filter = createFilter(() -> access, resourceInfo(TablesResource.class, method));
+      HttpHeaders headers = mock(HttpHeaders.class);
+      when(headers.getHeaderString(CommonConstants.DATABASE)).thenReturn("analytics");
+      setField(filter, "_httpHeaders", headers);
+      ContainerRequestContext request = request("GET", HEALTH_URI.resolve("/segments/events_REALTIME/segment"));
+      MultivaluedHashMap<String, String> params = new MultivaluedHashMap<>();
+      params.putSingle("tableNameWithType", "events_REALTIME");
+      when(request.getUriInfo().getPathParameters()).thenReturn(params);
+      when(access.hasAccess(headers, TargetType.TABLE, "analytics.events", Actions.Table.DOWNLOAD_SEGMENT))
+          .thenReturn(false, true);
+
+      assertForbidden(filter, request);
+      filter.filter(request);
+      verify(access, never()).authorizeAdminAccess(any());
+    }
+  }
+
+  private static void assertForbidden(ServerAdminApiAccessControlFilter filter, ContainerRequestContext request) {
+    WebApplicationException denial = expectThrows(WebApplicationException.class, () -> filter.filter(request));
+    assertEquals(denial.getResponse().getStatus(), Status.FORBIDDEN.getStatusCode());
+  }
 
   @Test
   public void testOnlyAnnotatedHealthGetIsPublic()

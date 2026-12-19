@@ -19,6 +19,7 @@
 package org.apache.pinot.broker.broker;
 
 import java.util.List;
+import java.util.Map;
 import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.container.ContainerRequestContext;
 import javax.ws.rs.container.ResourceInfo;
@@ -26,6 +27,7 @@ import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.UriInfo;
 import org.apache.pinot.broker.api.AccessControl;
 import org.apache.pinot.broker.api.resources.PinotBrokerHealthCheck;
+import org.apache.pinot.broker.api.resources.QueryWorkloadConfigResource;
 import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.spi.auth.BasicAuthorizationResultImpl;
@@ -42,6 +44,39 @@ import static org.testng.Assert.expectThrows;
 
 /// Exercises the identity and action checks on the matched Broker method using request-local test doubles.
 public class BrokerAuthenticationFilterTest {
+  @Test
+  public void testWorkloadActionsRetainDefaultPolicy()
+      throws Exception {
+    AuthenticationFilter filter = new AuthenticationFilter();
+    filter._resourceInfo = mock(ResourceInfo.class);
+    filter._httpHeaders = mock(HttpHeaders.class);
+    filter._accessControlFactory = mock(AccessControlFactory.class);
+    AccessControl access = mock(AccessControl.class);
+    when(filter._accessControlFactory.create()).thenReturn(access);
+    when(access.authorize(any())).thenReturn(BasicAuthorizationResultImpl.success());
+    Request request = mock(Request.class);
+    when(request.getHeaderNames()).thenReturn(List.of());
+    when(request.getRequestURL()).thenReturn(new StringBuilder("http://localhost/queryWorkloadConfigs"));
+    filter._requestProvider = () -> request;
+    ContainerRequestContext context = mock(ContainerRequestContext.class);
+    Map<String, String> actions = Map.of(
+        "getWorkloadBudgetStats", Actions.Cluster.GET_INSTANCE_QUERY_WORKLOAD_CONFIG,
+        "refreshQueryWorkloadConfig", Actions.Cluster.UPDATE_QUERY_WORKLOAD_CONFIG,
+        "deleteQueryWorkloadConfig", Actions.Cluster.DELETE_QUERY_WORKLOAD_CONFIG);
+    for (Map.Entry<String, String> entry : actions.entrySet()) {
+      when(filter._resourceInfo.getResourceMethod())
+          .thenReturn(QueryWorkloadConfigResource.class.getMethod(entry.getKey(), String.class));
+      when(access.defaultAccess(filter._httpHeaders)).thenReturn(false, true);
+      when(access.hasAccess(filter._httpHeaders, TargetType.CLUSTER, null, entry.getValue())).thenReturn(true);
+      assertEquals(expectThrows(WebApplicationException.class, () -> filter.filter(context)).getResponse().getStatus(),
+          403);
+      filter.filter(context);
+      when(access.hasAccess(filter._httpHeaders, TargetType.CLUSTER, null, entry.getValue())).thenReturn(false);
+      assertEquals(expectThrows(WebApplicationException.class, () -> filter.filter(context)).getResponse().getStatus(),
+          403);
+    }
+  }
+
   @Test
   public void testMatchedMethodControlsPublicAccess()
       throws Exception {

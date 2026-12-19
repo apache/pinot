@@ -169,6 +169,7 @@ public class TablesResource {
 
   @GET
   @Path("/tables")
+  @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TABLE)
   @Produces(MediaType.APPLICATION_JSON)
   //swagger annotations
   @ApiOperation(value = "List tables", notes = "List all the tables on this server")
@@ -184,6 +185,7 @@ public class TablesResource {
 
   @GET
   @Path("/tables/{tableName}/segments")
+  @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_SEGMENT)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "List table segments", notes = "List segments of table hosted on this server")
   @ApiResponses(value = {
@@ -212,6 +214,7 @@ public class TablesResource {
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/tables/{tableName}/metadata")
+  @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_METADATA)
   @ApiOperation(value = "List metadata for all segments of a given table", notes = "List segments metadata of table "
       + "hosted on this server")
   @ApiResponses(value = {
@@ -336,6 +339,7 @@ public class TablesResource {
   @POST
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/tables/{tableName}/compression-stats")
+  @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_METADATA)
   @ApiOperation(value = "Read compression statistics for selected table segments", hidden = true)
   public String getCompressionStats(
       @ApiParam(value = "Table Name with type", required = true) @PathParam("tableName") String tableName,
@@ -423,6 +427,7 @@ public class TablesResource {
 
   @GET
   @Path("/tables/{tableName}/indexes")
+  @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_METADATA)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Provide index metadata", notes = "Provide index details for the table")
   @ApiResponses(value = {
@@ -469,6 +474,7 @@ public class TablesResource {
 
   @GET
   @Path("/tables/{tableName}/segments/{segmentName}/metadata")
+  @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_METADATA)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Provide segment metadata", notes = "Provide segments metadata for the segment on server")
   @ApiResponses(value = {
@@ -505,6 +511,7 @@ public class TablesResource {
 
   @GET
   @Path("/tables/{tableName}/segments/metadata")
+  @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_METADATA)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Provide segments metadata", notes = "Provide segments metadata for the segments on server")
   @ApiResponses(value = {
@@ -551,6 +558,7 @@ public class TablesResource {
 
   @GET
   @Path("/tables/{tableName}/segments/crc")
+  @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_METADATA)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Provide segment crc information", notes = "Provide crc information for the segments on server")
   @ApiResponses(value = {
@@ -640,6 +648,7 @@ public class TablesResource {
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/segments/{tableNameWithType}/{segmentName}/validDocIdsBitmap")
   @ServerDataAccess
+  @Authorize(targetType = TargetType.TABLE, paramName = "tableNameWithType", action = Actions.Table.DOWNLOAD_SEGMENT)
   @ApiOperation(value = "Download validDocIds bitmap for an REALTIME immutable segment", notes =
       "Download validDocIds for " + "an immutable segment in bitmap format.")
   public ValidDocIdsBitmapResponse downloadValidDocIdsBitmap(
@@ -697,6 +706,7 @@ public class TablesResource {
 
   @POST
   @Path("/tables/{tableNameWithType}/validDocIdsMetadata")
+  @Authorize(targetType = TargetType.TABLE, paramName = "tableNameWithType", action = Actions.Table.GET_METADATA)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Provides segment validDocIds metadata", notes = "Provides segment validDocIds metadata")
   @ApiResponses(value = {
@@ -885,6 +895,7 @@ public class TablesResource {
   @Deprecated
   @POST
   @Path("/segments/{realtimeTableName}/{segmentName}/upload")
+  @Authorize(targetType = TargetType.TABLE, paramName = "realtimeTableName", action = Actions.Table.UPLOAD_SEGMENT)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Upload a low level consumer segment to segment store and return the segment download url",
       notes = "Upload a low level consumer segment to segment store and return the segment download url")
@@ -956,6 +967,8 @@ public class TablesResource {
   @Deprecated
   @POST
   @Path("/segments/{realtimeTableNameWithType}/{segmentName}/uploadLLCSegment")
+  @Authorize(targetType = TargetType.TABLE, paramName = "realtimeTableNameWithType",
+      action = Actions.Table.UPLOAD_SEGMENT)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Upload a low level consumer segment to segment store and return the segment download url,"
       + "crc and other segment metadata",
@@ -1031,6 +1044,7 @@ public class TablesResource {
   /// @throws Exception if an error occurred during the segment upload.
   @POST
   @Path("/segments/{realtimeTableName}/{segmentName}/uploadCommittedSegment")
+  @Authorize(targetType = TargetType.TABLE, paramName = "realtimeTableName", action = Actions.Table.UPLOAD_SEGMENT)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Upload a real-time committed segment to segment store and return the segment ZK metadata",
       notes = "Upload a real-time committed segment to segment store and return the segment ZK metadata")
@@ -1145,6 +1159,8 @@ public class TablesResource {
 
   @GET
   @Path("tables/{realtimeTableName}/consumingSegmentsInfo")
+  @Authorize(targetType = TargetType.TABLE, paramName = "realtimeTableName",
+      action = Actions.Table.GET_CONSUMING_SEGMENTS)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Get the info for consumers of this REALTIME table", notes =
       "Get consumers info from the table data manager. Note that the partitionToOffsetMap has been deprecated "
@@ -1206,6 +1222,7 @@ public class TablesResource {
 
   @GET
   @Path("tables/{tableNameWithType}/allSegmentsLoaded")
+  @Authorize(targetType = TargetType.TABLE, paramName = "tableNameWithType", action = Actions.Table.GET_SEGMENT_STATUS)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Validates if the ideal state matches with the segment state on this server", notes =
       "Validates if the ideal state matches with the segment state on this server")
@@ -1272,6 +1289,7 @@ public class TablesResource {
 
   @GET
   @Path("/tables/{tableName}/segments/needReload")
+  @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_SEGMENT_STATUS)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Checks if reload is needed on any segment", notes = "Returns true if reload is required on"
       + " any segment in this server")
@@ -1296,6 +1314,7 @@ public class TablesResource {
 
   @GET
   @Path("/tables/{tableName}/segments/isStale")
+  @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_METADATA)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Get the list of segments that are stale or deviated from table config.",
       notes = "Get the list of segments that are stale or deviated from table config")
@@ -1317,6 +1336,7 @@ public class TablesResource {
 
   @DELETE
   @Path("/tables/{tableName}/ingestionMetrics")
+  @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.DELETE_INGESTION_METRICS)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Remove ingestion metrics for partition(s)", notes = "Removes ingestion-related metrics for "
       + "the given table. If no partitionId is provided, metrics for all partitions hosted by this server will be "
@@ -1381,6 +1401,8 @@ public class TablesResource {
   ///         a warm‑up is already running; 500 INTERNAL_SERVER_ERROR for unexpected failures.
   @POST
   @Path("/tables/{tableNameWithType}/triggerWarmup")
+  // The path selects the segments, but the warmup also executes SQL supplied in the request body.
+  @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.TRIGGER_PAGE_CACHE_WARMUP)
   @Consumes(MediaType.APPLICATION_JSON)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Trigger page cache warmup",

@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.minion;
 
+import io.netty.channel.ChannelHandlerContext;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -33,10 +34,16 @@ import javax.ws.rs.core.Response.Status;
 import org.apache.pinot.common.auth.BasicAuthTokenUtils;
 import org.apache.pinot.common.config.TlsConfig;
 import org.apache.pinot.common.utils.ServiceStatus;
+import org.apache.pinot.core.auth.Actions;
+import org.apache.pinot.core.auth.FineGrainedAccessControl;
+import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.core.transport.HttpServerThreadPoolConfig;
 import org.apache.pinot.core.transport.ListenerConfig;
+import org.apache.pinot.server.access.AccessControl;
 import org.apache.pinot.server.access.BasicAuthAccessFactory;
 import org.apache.pinot.server.access.ZkBasicAuthAccessFactory;
+import org.apache.pinot.spi.auth.AuthorizationResult;
+import org.apache.pinot.spi.auth.server.RequesterIdentity;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.testng.annotations.Test;
 
@@ -53,6 +60,52 @@ public class MinionAdminApiAccessControlTest {
   private static final String ADMIN = BasicAuthTokenUtils.toBasicAuthToken("admin", "admin-password");
   private static final String READER = BasicAuthTokenUtils.toBasicAuthToken("reader", "reader-password");
   private static final String INVALID = BasicAuthTokenUtils.toBasicAuthToken("admin", "wrong-password");
+
+  /// Adds a stateless action policy to the configured BasicAuth provider.
+  public static class RestrictedAdminFactory extends BasicAuthAccessFactory {
+    @Override
+    public AccessControl create() {
+      return new RestrictedAdmin(super.create());
+    }
+  }
+
+  /// Immutable wrapper. Administrative and data grants remain with the underlying provider.
+  private record RestrictedAdmin(AccessControl delegate) implements AccessControl, FineGrainedAccessControl {
+    @Override
+    public boolean isAuthorizedChannel(ChannelHandlerContext context) {
+      return delegate.isAuthorizedChannel(context);
+    }
+
+    @Override
+    public boolean hasDataAccess(RequesterIdentity identity, String tableName) {
+      return delegate.hasDataAccess(identity, tableName);
+    }
+
+    @Override
+    public AuthorizationResult authorizeAdminAccess(RequesterIdentity identity) {
+      return delegate.authorizeAdminAccess(identity);
+    }
+
+    @Override
+    public boolean hasAccess(HttpHeaders headers, TargetType targetType, String targetId, String action) {
+      return !(targetType == TargetType.CLUSTER && targetId == null && Actions.Cluster.GET_APP_CONFIG.equals(action));
+    }
+  }
+
+  @Test
+  public void testActionDenialAppliesToAuthenticatedAdmin() {
+    PinotConfiguration config = new PinotConfiguration(Map.of(
+        PREFIX + "factory.class", RestrictedAdminFactory.class.getName(),
+        PREFIX + "principals", "admin",
+        PREFIX + "principals.admin.password", "admin-password",
+        PREFIX + "principals.admin.permissions", "admin"));
+    withMinion(config, target -> {
+      assertStatus(target, GET, "/health", null, Status.OK);
+      assertStatus(target, GET, "/appconfigs", null, Status.UNAUTHORIZED);
+      assertStatus(target, GET, "/appconfigs", ADMIN, Status.FORBIDDEN);
+      assertStatus(target, GET, "/uptime", ADMIN, Status.OK);
+    });
+  }
 
   @Test
   public void testAdminAccess() {

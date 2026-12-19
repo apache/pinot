@@ -24,14 +24,21 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import javax.annotation.Nullable;
+import javax.ws.rs.HttpMethod;
+import javax.ws.rs.Path;
+import javax.ws.rs.PathParam;
+import javax.ws.rs.QueryParam;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.io.IOUtils;
 import org.apache.helix.HelixManager;
+import org.apache.pinot.broker.api.resources.PinotBrokerHealthCheck;
 import org.apache.pinot.broker.broker.helix.BaseBrokerStarter;
 import org.apache.pinot.broker.broker.helix.HelixBrokerStarter;
 import org.apache.pinot.common.auth.AuthProviderUtils;
@@ -44,12 +51,21 @@ import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.controller.BaseControllerStarter;
 import org.apache.pinot.controller.ControllerStarter;
+import org.apache.pinot.controller.api.resources.PinotTableRestletResource;
+import org.apache.pinot.core.auth.Authorize;
+import org.apache.pinot.core.auth.ManualAuthorization;
+import org.apache.pinot.core.auth.PublicAccess;
+import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.core.query.executor.sql.SqlQueryExecutor;
+import org.apache.pinot.minion.api.resources.PinotMinionAppConfigs;
 import org.apache.pinot.server.access.BasicAuthAccessFactory;
+import org.apache.pinot.server.api.ServerPublicAccess;
+import org.apache.pinot.server.api.resources.PinotServerAppConfigs;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.utils.CommonConstants.Broker;
 import org.apache.pinot.spi.utils.JsonUtils;
+import org.apache.pinot.spi.utils.PinotReflectionUtils;
 import org.apache.pinot.sql.parsers.dml.DeleteStatement;
 import org.apache.pinot.tools.BootstrapTableTool;
 import org.apache.pinot.util.TestUtils;
@@ -62,6 +78,8 @@ import static org.apache.pinot.integration.tests.BasicAuthTestUtils.AUTH_HEADER;
 import static org.apache.pinot.integration.tests.BasicAuthTestUtils.AUTH_HEADER_USER;
 import static org.apache.pinot.integration.tests.BasicAuthTestUtils.AUTH_TOKEN;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 
@@ -153,6 +171,48 @@ public class BasicAuthBatchIntegrationTest extends ClusterTest {
   @Override
   protected BaseBrokerStarter createBrokerStarter() {
     return new RecordingBrokerStarter();
+  }
+
+  @Test
+  public void testBuiltInResourceActions() {
+    for (Class<?> anchor : List.of(PinotTableRestletResource.class, PinotBrokerHealthCheck.class,
+        PinotServerAppConfigs.class, PinotMinionAppConfigs.class)) {
+      String pkg = anchor.getPackageName();
+      var service = anchor.getProtectionDomain().getCodeSource();
+      int checked = 0;
+      for (Class<?> resource : PinotReflectionUtils.getClassesThroughReflection(pkg, pkg + "[.].*", Path.class)) {
+        // Integration tests also register extension resources in these packages, outside the service artifact.
+        if (!service.equals(resource.getProtectionDomain().getCodeSource())) {
+          continue;
+        }
+        for (Method method : resource.getDeclaredMethods()) {
+          if (Arrays.stream(method.getAnnotations())
+              .noneMatch(a -> a.annotationType().isAnnotationPresent(HttpMethod.class))
+              || method.isAnnotationPresent(PublicAccess.class) || method.isAnnotationPresent(ServerPublicAccess.class)
+              || method.isAnnotationPresent(ManualAuthorization.class)) {
+            continue;
+          }
+          // The same method chooses EnableTable or DisableTable from the requested state.
+          if (resource == PinotTableRestletResource.class && method.getName().equals("toggleTableState")) {
+            continue;
+          }
+          Authorize auth = method.getAnnotation(Authorize.class);
+          assertNotNull(auth, method.toString());
+          assertFalse(auth.action().isBlank(), method.toString());
+          if (auth.targetType() == TargetType.TABLE) {
+            assertFalse(auth.paramName().isBlank(), method.toString());
+            assertTrue(Arrays.stream(method.getParameters()).anyMatch(parameter -> {
+              PathParam path = parameter.getAnnotation(PathParam.class);
+              QueryParam query = parameter.getAnnotation(QueryParam.class);
+              return (path != null && path.value().equals(auth.paramName()))
+                  || (query != null && query.value().equals(auth.paramName()));
+            }), method + " must bind " + auth.paramName());
+          }
+          checked++;
+        }
+      }
+      assertTrue(checked > 0, "No resource actions checked for " + pkg);
+    }
   }
 
   @Test

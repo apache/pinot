@@ -260,6 +260,7 @@ public class PinotInstanceRestletResource {
 
   @PUT
   @Path("/instances/{instanceName}/state")
+  @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.UPDATE_INSTANCE, checkDefaultAccess = true)
   @Authenticate(AccessType.UPDATE)
   @Produces(MediaType.APPLICATION_JSON)
   @Consumes(MediaType.TEXT_PLAIN)
@@ -562,6 +563,7 @@ public class PinotInstanceRestletResource {
   /// the issues if any.
   @POST
   @Path("/instances/updateTags/validate")
+  @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_INSTANCE, checkDefaultAccess = true)
   @Produces(MediaType.APPLICATION_JSON)
   @Authenticate(AccessType.READ)
   @ApiOperation(value = "Check if it's safe to update the tags of the given instances. If not list all the reasons.")

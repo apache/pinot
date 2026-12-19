@@ -19,14 +19,21 @@
 package org.apache.pinot.server.warmup;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.google.common.annotations.VisibleForTesting;
 import io.grpc.Deadline;
 import java.net.URI;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
+import org.apache.hc.client5.http.classic.methods.HttpGet;
+import org.apache.hc.client5.http.config.RequestConfig;
+import org.apache.hc.core5.http.Header;
 import org.apache.hc.core5.http.HttpHeaders;
 import org.apache.hc.core5.http.HttpStatus;
+import org.apache.hc.core5.http.HttpVersion;
+import org.apache.hc.core5.util.Timeout;
+import org.apache.pinot.common.auth.AuthProviderUtils;
+import org.apache.pinot.common.exception.HttpErrorStatusException;
 import org.apache.pinot.common.utils.SimpleHttpResponse;
 import org.apache.pinot.common.utils.http.HttpClient;
 import org.apache.pinot.common.utils.http.HttpClientConfig;
@@ -45,6 +52,12 @@ public class PageCacheWarmupQueryUtils {
   private static final HttpClient HTTP_CLIENT
       = new HttpClient(HttpClientConfig.DEFAULT_HTTP_CLIENT_CONFIG, TlsUtils.getSslContext());
   private static final RetryPolicy DEFAULT_RETRY_POLICY = RetryPolicies.exponentialBackoffRetryPolicy(3, 3000L, 2.0f);
+  // Keep service headers on the Controller selected by Helix. Preserve the HTTP client's timeout defaults.
+  private static final RequestConfig AUTHENTICATED_REQUEST_CONFIG = RequestConfig.custom()
+      .setRedirectsEnabled(false)
+      .setResponseTimeout(Timeout.ofMilliseconds(HttpClient.GET_REQUEST_SOCKET_TIMEOUT_MS))
+      .setConnectionRequestTimeout(Timeout.ofMilliseconds(HttpClient.DEFAULT_CONNECTION_REQUEST_TIMEOUT_MS))
+      .build();
 
   private PageCacheWarmupQueryUtils() {
   }
@@ -55,46 +68,66 @@ public class PageCacheWarmupQueryUtils {
 
   static List<String> getWarmupQueries(String tableNameWithType, URI controllerUri,
       @Nullable AuthProvider authProvider, @Nullable Deadline deadline) {
+    return getWarmupQueries(tableNameWithType, controllerUri, authProvider, deadline, HTTP_CLIENT,
+        DEFAULT_RETRY_POLICY);
+  }
+
+  @VisibleForTesting
+  static List<String> getWarmupQueries(String tableNameWithType, URI controllerUri, @Nullable AuthProvider authProvider,
+      @Nullable Deadline deadline, HttpClient client, RetryPolicy retryPolicy) {
     try {
       String tableName = TableNameBuilder.extractRawTableName(tableNameWithType);
       TableType tableType = TableNameBuilder.getTableTypeFromTableName(tableNameWithType);
       assert tableType != null : "Table type cannot be null for table: " + tableNameWithType;
-      // Construct request
       URI warmupQueriesUri = new URI(controllerUri + "/pagecache/queries/" + tableName + "?tableType=" + tableType);
-      Map<String, String> headers = Map.of(HttpHeaders.CONTENT_TYPE, HttpClient.JSON_CONTENT_TYPE);
-      LOGGER.info("Fetching warmup queries for table: {}", tableNameWithType);
-
-      // Retry logic with AtomicReference
-      AtomicReference<List<String>> queries = new AtomicReference<>(null);
-      DEFAULT_RETRY_POLICY.attempt(() -> {
+      AtomicReference<List<String>> queries = new AtomicReference<>();
+      retryPolicy.attempt(() -> {
         if (deadline != null && deadline.isExpired()) {
           return true;
         }
         try {
+          // Dynamic providers may rotate credentials between attempts.
+          List<Header> headers = AuthProviderUtils.toRequestHeaders(authProvider);
+          // A blocking provider can return after the warmup has timed out.
+          if (deadline != null && deadline.isExpired()) {
+            return true;
+          }
+          HttpGet request = new HttpGet(warmupQueriesUri);
+          request.setVersion(HttpVersion.HTTP_1_1);
+          request.setHeader(HttpHeaders.CONTENT_TYPE, HttpClient.JSON_CONTENT_TYPE);
+          if (!headers.isEmpty()) {
+            request.setConfig(AUTHENTICATED_REQUEST_CONFIG);
+            headers.forEach(request::addHeader);
+          }
           SimpleHttpResponse response = HttpClient.wrapAndThrowHttpException(
-              HTTP_CLIENT.sendGetRequest(warmupQueriesUri, headers, authProvider));
+              client.sendRequest(request, HttpClient.GET_REQUEST_SOCKET_TIMEOUT_MS));
           if (response.getStatusCode() == HttpStatus.SC_OK) {
             String responseBody = response.getResponse();
             List<String> resultQueries = JsonUtils.stringToObject(responseBody, new TypeReference<>() {
             });
             queries.set(resultQueries); // Set the value inside AtomicReference
-            LOGGER.info("Successfully got {} queries from deep store for table: {}, queries: {}",
-                resultQueries.size(), tableNameWithType, resultQueries);
+            LOGGER.info("Fetched {} warmup queries for table: {}", resultQueries.size(), tableNameWithType);
             return true;
           } else if (response.getStatusCode() == HttpStatus.SC_NOT_FOUND) {
             LOGGER.warn("No queries found in deep store for table: {}", tableNameWithType);
             queries.set(List.of()); // Set empty list if no queries found
             return true;
           } else {
-            LOGGER.error("Failed to get queries from deep store for table: {}, response: {}", tableNameWithType,
-                response);
-            return false;
+            LOGGER.error("Failed to get warmup queries for table: {}, status: {}", tableNameWithType,
+                response.getStatusCode());
+            return deadline != null && deadline.isExpired();
           }
         } catch (Exception e) {
           if (deadline != null && deadline.isExpired()) {
             return true;
           }
-          LOGGER.error("Error sending request to server for table: {}", tableNameWithType, e);
+          if (e instanceof HttpErrorStatusException httpError) {
+            LOGGER.error("Failed to get warmup queries for table: {}, status: {}", tableNameWithType,
+                httpError.getStatusCode());
+          } else {
+            LOGGER.error("Failed to get warmup queries for table: {}, cause: {}", tableNameWithType,
+                e.getClass().getSimpleName());
+          }
           return false;
         }
       });

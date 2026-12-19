@@ -20,6 +20,7 @@ package org.apache.pinot.core.auth;
 
 import java.lang.reflect.Method;
 import java.net.URI;
+import javax.ws.rs.NotAuthorizedException;
 import javax.ws.rs.QueryParam;
 import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.core.HttpHeaders;
@@ -42,6 +43,37 @@ import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
 
 public class FineGrainedAuthUtilsTest {
+  @Test
+  public void testNewActionRetainsDefaultDenial()
+      throws Exception {
+    Method method = TestResource.class.getDeclaredMethod("withDefault");
+    UriInfo uri = mock(UriInfo.class);
+    HttpHeaders headers = mock(HttpHeaders.class);
+    FineGrainedAccessControl access = mock(FineGrainedAccessControl.class);
+    when(access.hasAccess(headers, TargetType.CLUSTER, null, "newAction")).thenReturn(true);
+    WebApplicationException denied = expectThrows(WebApplicationException.class,
+        () -> FineGrainedAuthUtils.validateFineGrainedAuth(method, uri, headers, access));
+    assertEquals(denied.getResponse().getStatus(), 403);
+    verify(access, never()).hasAccess(any(), any(), any(), any());
+    when(access.defaultAccess(headers)).thenReturn(true);
+    FineGrainedAuthUtils.validateFineGrainedAuth(method, uri, headers, access);
+
+    when(access.hasAccess(headers, TargetType.CLUSTER, null, "newAction")).thenReturn(false);
+    denied = expectThrows(WebApplicationException.class,
+        () -> FineGrainedAuthUtils.validateFineGrainedAuth(method, uri, headers, access));
+    assertEquals(denied.getResponse().getStatus(), 403);
+  }
+
+  @Test
+  public void testActionCheckPreservesProviderChallenge() {
+    FineGrainedAccessControl access = mock(FineGrainedAccessControl.class);
+    when(access.hasAccess(any(), any(), any(), any())).thenThrow(new NotAuthorizedException("Basic"));
+    NotAuthorizedException exception = expectThrows(NotAuthorizedException.class,
+        () -> FineGrainedAuthUtils.validateFineGrainedAuth(getAnnotatedMethod(), mock(UriInfo.class),
+            mock(HttpHeaders.class), access));
+    assertEquals(exception.getResponse().getStatus(), 401);
+    assertEquals(exception.getResponse().getHeaderString(HttpHeaders.WWW_AUTHENTICATE), "Basic");
+  }
 
   @Test
   public void testFindRawTargetId()
@@ -211,6 +243,10 @@ public class FineGrainedAuthUtilsTest {
   }
 
   static class TestResource {
+    @Authorize(targetType = TargetType.CLUSTER, action = "newAction", checkDefaultAccess = true)
+    void withDefault() {
+    }
+
     @Authorize(targetType = TargetType.CLUSTER, action = "getCluster")
     void getCluster() {
     }

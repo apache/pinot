@@ -28,6 +28,8 @@ import javax.ws.rs.core.Context;
 import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.MediaType;
 import javax.ws.rs.core.Response;
+import org.apache.pinot.core.auth.FineGrainedAccessControl;
+import org.apache.pinot.core.auth.FineGrainedAuthUtils;
 import org.apache.pinot.spi.auth.AuthorizationResult;
 
 
@@ -48,19 +50,35 @@ public abstract class AdminApiAccessControlFilter implements ContainerRequestFil
     Method endpointMethod = _resourceInfo.getResourceMethod();
     Object originalMethod = requestContext.getProperty(RequestMethodCaptureFilter.REQUEST_METHOD_PROPERTY);
     String requestMethod = originalMethod instanceof String method ? method : requestContext.getMethod();
-    if (endpointMethod != null && isExempt(requestMethod, _resourceInfo.getResourceClass(), endpointMethod)) {
+    Class<?> resourceClass = _resourceInfo.getResourceClass();
+    if (endpointMethod != null && isPublic(requestMethod, resourceClass, endpointMethod)) {
       return;
     }
 
-    HttpRequesterIdentity requesterIdentity = new HttpRequesterIdentity(_httpHeaders);
-    requesterIdentity.setEndpointUrl(requestContext.getUriInfo().getRequestUri().toString());
-    AuthorizationResult authorizationResult = _accessControlFactory.create().authorizeAdminAccess(requesterIdentity);
-    if (!authorizationResult.hasAccess()) {
-      throw new WebApplicationException(Response.status(Response.Status.FORBIDDEN)
-          .type(MediaType.TEXT_PLAIN_TYPE).entity("Forbidden").build());
+    AccessControl accessControl = _accessControlFactory.create();
+    if (endpointMethod == null || !checksDataAccess(resourceClass, endpointMethod)) {
+      HttpRequesterIdentity requesterIdentity = new HttpRequesterIdentity(_httpHeaders);
+      requesterIdentity.setEndpointUrl(requestContext.getUriInfo().getRequestUri().toString());
+      AuthorizationResult authorizationResult = accessControl.authorizeAdminAccess(requesterIdentity);
+      if (!authorizationResult.hasAccess()) {
+        throw new WebApplicationException(Response.status(Response.Status.FORBIDDEN)
+            .type(MediaType.TEXT_PLAIN_TYPE).entity("Forbidden").build());
+      }
+    }
+    // Data handlers retain their own table permission check. The action grant is required on both paths.
+    if (accessControl instanceof FineGrainedAccessControl fineGrained) {
+      if (endpointMethod == null) {
+        throw new WebApplicationException(Response.Status.FORBIDDEN);
+      }
+      FineGrainedAuthUtils.validateFineGrainedAuth(endpointMethod, requestContext.getUriInfo(), _httpHeaders,
+          fineGrained);
     }
   }
 
-  /// Only public health probes and endpoints with their own data authorization may skip the admin check.
-  protected abstract boolean isExempt(String requestMethod, Class<?> resourceClass, Method endpointMethod);
+  protected abstract boolean isPublic(String requestMethod, Class<?> resourceClass, Method endpointMethod);
+
+  /// Only built-in data handlers that enforce table access may replace the administrative check.
+  protected boolean checksDataAccess(Class<?> resourceClass, Method endpointMethod) {
+    return false;
+  }
 }
