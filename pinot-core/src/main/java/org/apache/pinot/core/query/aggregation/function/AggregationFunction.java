@@ -438,6 +438,21 @@ public interface AggregationFunction<IntermediateResult, FinalResult> {
     return true;
   }
 
+  /// Returns whether `other` builds exactly the same intermediate result as this function from the same rows, so a
+  /// group-by can accumulate once and give `other` a copy (for example `PERCENTILETDIGEST(x, 50)` and
+  /// `PERCENTILETDIGEST(x, 99)`, which only differ in the quantile they extract). Implementations that return true
+  /// must also implement [#copySharedIntermediateResult].
+  default boolean canShareIntermediateResult(AggregationFunction<?, ?> other) {
+    return false;
+  }
+
+  /// Returns an independent copy of an intermediate result accumulated by a function that
+  /// [#canShareIntermediateResult] this one. The copy must answer exactly as the original, and later merges into either
+  /// must not affect the other.
+  default IntermediateResult copySharedIntermediateResult(IntermediateResult intermediateResult) {
+    throw new UnsupportedOperationException("Intermediate results of " + getType() + " cannot be shared");
+  }
+
   /// @return Description of this operator for Explain Plan
   String toExplainString();
 }
