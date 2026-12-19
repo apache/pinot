@@ -333,6 +333,11 @@ public class ItemTransformFunction extends BaseTransformFunction {
 
   @Override
   public byte[][] transformToBytesValuesSV(ValueBlock valueBlock) {
+    // Read the planned STRING as UTF-8, including its missing-key default, just as a STRING segment does.
+    // A cast to BYTES would instead decode present values as hex and use the BYTES default for missing keys.
+    if (_targetType == ColumnDataType.STRING && _sourceType != _targetType) {
+      return super.transformToBytesValuesSV(valueBlock);
+    }
     return read(valueBlock, ColumnDataType.BYTES, byte[][].class, BlockValSet::getBytesValuesSV);
   }
 
@@ -381,6 +386,9 @@ public class ItemTransformFunction extends BaseTransformFunction {
 
   @Override
   public byte[][][] transformToBytesValuesMV(ValueBlock valueBlock) {
+    if (_targetType == ColumnDataType.STRING_ARRAY && _sourceType != _targetType) {
+      return super.transformToBytesValuesMV(valueBlock);
+    }
     return read(valueBlock, ColumnDataType.BYTES_ARRAY, byte[][][].class, BlockValSet::getBytesValuesMV);
   }
 }

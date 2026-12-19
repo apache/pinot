@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.apache.commons.io.FileUtils;
+import org.apache.pinot.common.request.context.RequestContextUtils;
 import org.apache.pinot.core.common.BlockValSet;
 import org.apache.pinot.core.common.DataBlockCache;
 import org.apache.pinot.core.common.DataFetcher;
@@ -33,6 +34,8 @@ import org.apache.pinot.core.operator.ColumnContext;
 import org.apache.pinot.core.operator.transform.function.IdentifierTransformFunction;
 import org.apache.pinot.core.operator.transform.function.ItemTransformFunction;
 import org.apache.pinot.core.operator.transform.function.LiteralTransformFunction;
+import org.apache.pinot.core.operator.transform.function.TransformFunction;
+import org.apache.pinot.core.operator.transform.function.TransformFunctionFactory;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.segment.readers.PinotSegmentUtil;
@@ -52,6 +55,7 @@ import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.apache.pinot.spi.utils.ReadMode;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.mockito.ArgumentMatchers.any;
@@ -333,6 +337,53 @@ public class ProjectionBlockOpenStructTest {
   @Test
   public void testListValuesAreRendered() {
     assertEquals(project(Map.of("tags", List.of("a", "b"))).getStringValuesSV()[0], "{\"tags\":[\"a\",\"b\"]}");
+  }
+
+  @DataProvider
+  public Object[][] openStructKeyTypes() {
+    return new Object[][]{{22, DataType.INT, "3232"}, {"test", DataType.STRING, "74657374"}};
+  }
+
+  @Test(dataProvider = "openStructKeyTypes")
+  public void testMissingKeyReadAsBytes(Object value, DataType storedType, String expectedHex)
+      throws Exception {
+    ComplexFieldSpec parent = new ComplexFieldSpec(OPEN_STRUCT_COLUMN, DataType.OPEN_STRUCT, true, Map.of());
+    Schema schema = new Schema.SchemaBuilder().setSchemaName("bytes").addField(parent).build();
+    FieldConfig field = new FieldConfig.Builder(OPEN_STRUCT_COLUMN)
+        .withIndexes(JsonUtils.objectToJsonNode(Map.of("open_struct", Map.of("maxDenseKeys", 3)))).build();
+    TableConfig table = new TableConfigBuilder(TableType.OFFLINE).setTableName("bytes")
+        .setFieldConfigList(List.of(field)).build();
+    GenericRow present = new GenericRow();
+    present.putValue(OPEN_STRUCT_COLUMN, Map.of(KEY, value));
+    GenericRow missing = new GenericRow();
+    missing.putValue(OPEN_STRUCT_COLUMN, Map.of("other", 1));
+
+    File tempDir = Files.createTempDirectory("openStructBytes").toFile();
+    try {
+      File indexDir = PinotSegmentUtil.createSegment(table, schema, "bytes", tempDir.getAbsolutePath(),
+          new GenericRowRecordReader(List.of(present, missing)));
+      ImmutableSegment segment = ImmutableSegmentLoader.load(indexDir, ReadMode.mmap);
+      try {
+        OpenStructDataSource source = (OpenStructDataSource) segment.getDataSource(OPEN_STRUCT_COLUMN);
+        assertEquals(source.getDataSource(KEY).getDataSourceMetadata().getDataType(), storedType);
+        Map<String, DataSource> sources = new HashMap<>();
+        sources.put(OPEN_STRUCT_COLUMN, source);
+        try (DataBlockCache cache = new DataBlockCache(new DataFetcher(sources, Map.of()))) {
+          cache.initNewBlock(new int[]{0, 1}, 2);
+          // MSE plans an undeclared key as STRING even when this segment stores it as INT.
+          String expression = "bytesToHex(item(" + OPEN_STRUCT_COLUMN + ", '" + KEY + "', 'STRING'))";
+          TransformFunction function =
+              TransformFunctionFactory.get(RequestContextUtils.getExpression(expression), sources);
+          String[] hex = function.transformToStringValuesSV(new ProjectionBlock(sources, cache));
+          assertEquals(hex[1], "6e756c6c");
+          assertEquals(hex[0], expectedHex);
+        }
+      } finally {
+        segment.destroy();
+      }
+    } finally {
+      FileUtils.deleteDirectory(tempDir);
+    }
   }
 
   @Test

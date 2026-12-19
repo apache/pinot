@@ -358,6 +358,8 @@ public class ItemTransformFunctionScalarTypeTest {
     ItemTransformFunction fn = new ItemTransformFunction();
     fn.init(List.of(_identifierArg, _literalArg, target), Map.of(COLUMN, _columnContext));
     assertThrows(IllegalStateException.class, () -> fn.transformToIntValuesSV(_projectionBlock));
+    assertEquals(fn.transformToBytesValuesMV(_projectionBlock)[0],
+        new byte[][]{"null".getBytes(StandardCharsets.UTF_8)});
     // A block where no row has the key reads no values.
     verify(_perKeyBlockValSet, never()).getLongValuesMV();
   }
