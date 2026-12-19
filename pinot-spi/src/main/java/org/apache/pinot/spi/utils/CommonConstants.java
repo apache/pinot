@@ -3343,15 +3343,4 @@ public class CommonConstants {
     public static final String PROTOBUF_DESCRIPTOR_FALLBACK_ENABLED =
         "pinot.server.protobuf.descriptor.fallback.enabled";
   }
-
-  public static class SystemEvents {
-    public static class Broker {
-      public static String ENABLE_BROKER_SYSTEM_EVENTS = "pinot.broker.enable.system.events";
-      public static final boolean DEFAULT_ENABLE_BROKER_SYSTEM_EVENTS = false;
-
-      public static String QUEUE_CAPACITY = "pinot.broker.system.events.queue.capacity";
-      //each event would take up around 1 KB, if tracing is not enabled
-      public static int  DEFAULT_QUEUE_CAPACITY = 100;
-    }
-  }
 }
