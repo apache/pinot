@@ -19,7 +19,6 @@
 
 package org.apache.pinot.segment.spi.index;
 
-import com.fasterxml.jackson.annotation.JsonAlias;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import java.util.ArrayList;
@@ -161,8 +160,8 @@ public class TextIndexConfig extends IndexConfig {
 
   @JsonCreator
   public TextIndexConfig(@JsonProperty("disabled") Boolean disabled,
-      @JsonProperty("rawValue") @JsonAlias("rawValueForTextIndex") @Nullable Object rawValueForTextIndex,
-      @JsonProperty("queryCache") @JsonAlias("enableQueryCache") boolean enableQueryCache,
+      @JsonProperty("rawValue") @Nullable Object rawValueForTextIndex,
+      @JsonProperty("queryCache") boolean enableQueryCache,
       @JsonProperty("useANDForMultiTermQueries") boolean useANDForMultiTermQueries,
       @JsonProperty("stopWordsInclude") List<String> stopWordsInclude,
       @JsonProperty("stopWordsExclude") List<String> stopWordsExclude,

@@ -188,15 +188,7 @@ export default function MultiIndexingComponent({
                         outputData.bloomFilterColumns.push(i.columnName);
                     break;
                     case "Text":
-                        fieldConfigList.push({
-                            "name": i.columnName,
-                            "indexType": "TEXT",
-                            "indexes": {
-                                "forward": {
-                                    "encodingType": "RAW"
-                                }
-                            }
-                        })
+                        fieldConfigList.push({"name":i.columnName, "encodingType":"RAW", "indexType":"TEXT"})
                     break;
                 }
             })

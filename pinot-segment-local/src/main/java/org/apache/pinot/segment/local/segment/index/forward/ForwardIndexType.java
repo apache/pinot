@@ -256,7 +256,7 @@ public class ForwardIndexType extends AbstractIndexType<ForwardIndexConfig, Forw
 
           // The ingestion limit still applies when forward-index creation is disabled.
           Map<String, String> properties = fieldConfig.getProperties();
-          if (properties != null && isDisabled(properties)) {
+          if (isDisabled(properties)) {
             JsonNode codecSpecNode = forwardIndexNode != null ? forwardIndexNode.get("codecSpec") : null;
             Preconditions.checkState(codecSpecNode == null || codecSpecNode.isNull(),
                 "codecSpec cannot be configured when the forward index is disabled for column: %s", column);
@@ -327,8 +327,8 @@ public class ForwardIndexType extends AbstractIndexType<ForwardIndexConfig, Forw
     };
   }
 
-  private boolean isDisabled(Map<String, String> props) {
-    return Boolean.parseBoolean(
+  private static boolean isDisabled(@Nullable Map<String, String> props) {
+    return props != null && Boolean.parseBoolean(
         props.getOrDefault(FieldConfig.FORWARD_INDEX_DISABLED, FieldConfig.DEFAULT_FORWARD_INDEX_DISABLED));
   }
 
@@ -360,13 +360,13 @@ public class ForwardIndexType extends AbstractIndexType<ForwardIndexConfig, Forw
 
   /// Returns the canonical forward-index encoding for `fieldConfig`.
   ///
-  /// Prefer `fieldConfig.indexes.forward.encodingType` when present. Fall back to the deprecated field-level
-  /// `fieldConfig.encodingType` for legacy conversion paths that can still inspect configs before validation.
+  /// Prefer `fieldConfig.indexes.forward.encodingType` when present and legacy properties do not disable the
+  /// forward index. Otherwise retain the legacy field-level encoding that controls dictionary creation.
   // Legacy API use is required to read or convert persisted configs.
   @SuppressWarnings({"deprecation", "removal"})
   public static FieldConfig.EncodingType getForwardEncodingType(FieldConfig fieldConfig) {
     JsonNode indexes = fieldConfig.getIndexes();
-    if (indexes != null && indexes.isObject()) {
+    if (indexes != null && indexes.isObject() && !isDisabled(fieldConfig.getProperties())) {
       JsonNode forward = indexes.get(INDEX_DISPLAY_NAME);
       if (forward != null && forward.isObject()) {
         JsonNode encodingType = forward.get(ENCODING_TYPE_CONFIG_KEY);

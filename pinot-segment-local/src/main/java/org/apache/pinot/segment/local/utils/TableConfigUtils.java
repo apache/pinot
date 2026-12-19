@@ -253,8 +253,11 @@ public final class TableConfigUtils {
       for (FieldConfig.IndexType index : field.getIndexTypes()) {
         legacyPropertyIndex |= propertyIndexes.containsKey(index);
       }
-      // The legacy disabled path deliberately ignores other forward settings, including invalid latent values.
+      // Keep templates in their original representation so ConfigUtils can resolve them when the config is read.
+      // The legacy disabled path also ignores other forward settings, including invalid latent values.
       if (Boolean.parseBoolean(properties.get(FieldConfig.FORWARD_INDEX_DISABLED))
+          || properties.values().stream().anyMatch(value ->
+              value != null && value.endsWith("}") && (value.startsWith("${") || value.startsWith("$${")))
           || (!legacyForward && !legacyPropertyIndex)) {
         migrated.add(field);
         continue;
@@ -280,8 +283,8 @@ public final class TableConfigUtils {
           forward.put("compressionCodec", field.getCompressionCodec().name());
         }
         String disabled = properties.remove(FieldConfig.FORWARD_INDEX_DISABLED);
-        if (disabled != null && (Boolean.parseBoolean(disabled) || originalForward == null)) {
-          forward.put("disabled", Boolean.parseBoolean(disabled));
+        if (disabled != null && originalForward == null) {
+          forward.put("disabled", false);
         }
         // These properties were ignored by the deserializer when a modern forward block was already present.
         // Retain them in that case because sorted-column segment creation can still consume them.

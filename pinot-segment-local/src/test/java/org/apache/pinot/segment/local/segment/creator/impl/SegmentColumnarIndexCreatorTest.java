@@ -29,6 +29,7 @@ import org.apache.pinot.segment.local.PinotBuffersAfterClassCheckRule;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.segment.readers.PinotSegmentColumnReaderFactory;
+import org.apache.pinot.segment.local.segment.readers.PinotSegmentRecordReader;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.SegmentMetadata;
@@ -183,6 +184,34 @@ public class SegmentColumnarIndexCreatorTest implements PinotBuffersAfterClassCh
     modernConfig.setSegmentName("overModernLimit");
     assertEquals(expectThrows(IllegalStateException.class, () -> buildMultiValueSegment(modernConfig, 6)).getMessage(),
         "Number of values: 6 in MV column: " + COLUMN_NAME + " exceeds the maximum allowed: 5");
+  }
+
+  @Test
+  public void testTextIndexKeepsValuesWithPreviouslyIgnoredRawValueKey()
+      throws Exception {
+    String column = "c";
+    Schema schema = new Schema.SchemaBuilder().addSingleValueDimension(column, DataType.STRING).build();
+    FieldConfig fieldConfig = JsonUtils.stringToObject(
+        "{\"name\":\"c\",\"encodingType\":\"RAW\",\"indexes\":{\"text\":{\"rawValueForTextIndex\":\"n\"}}}",
+        FieldConfig.class);
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName("test")
+        .setFieldConfigList(List.of(fieldConfig)).build();
+    String segmentName = "legacyTextRawValue";
+    SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
+    config.setOutDir(TEMP_DIR.getAbsolutePath());
+    config.setSegmentName(segmentName);
+    GenericRow first = new GenericRow();
+    first.putValue(column, "us");
+    GenericRow second = new GenericRow();
+    second.putValue(column, "eu");
+    new SegmentIndexCreationDriver(config, new GenericRowRecordReader(List.of(first, second))).build();
+
+    try (PinotSegmentRecordReader reader = new PinotSegmentRecordReader()) {
+      reader.init(new File(TEMP_DIR, segmentName), null, null);
+      assertEquals(reader.next().getValue(column), "us");
+      assertEquals(reader.next().getValue(column), "eu");
+      assertFalse(reader.hasNext());
+    }
   }
 
   private static void buildMultiValueSegment(SegmentGeneratorConfig config, int numValues)

@@ -206,8 +206,8 @@ The default is `false` for rolling-upgrade compatibility. With it enabled, creat
 legacy encoding, compression, and supported forward properties into `indexes.forward`; text, H3, and vector settings
 move into their index blocks. Validation returns the converted config for inspection; an update saves it. Existing
 stored configs migrate when submitted again, without a cluster-wide rewrite. Unknown and non-index properties remain
-available. Configs with tier overrides and fields disabled through legacy forward properties retain their original
-representation to preserve inheritance and ignored settings. Skipping all validation also skips migration. Save the
+available. Configs with tier overrides and fields with templated properties or a legacy-disabled forward index
+retain their original representation. Skipping all validation also skips migration. Save the
 original configs before enabling migration: disabling the flag does not undo saved conversions, and rollback to an
 older reader requires restoring compatible configs first.
 
