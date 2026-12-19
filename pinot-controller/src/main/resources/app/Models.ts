@@ -376,11 +376,14 @@ export type TableList = {
 
 export type UserObject = {
   username: string;
+  usernameWithComponent?: string;
   password: string;
   component: string;
   role: string;
   tables: Array<string>;
+  excludeTables?: Array<string>;
   permissions: Array<string>;
+  fineGrainedPermissions?: Array<string>;
 };
 
 export type UserList = {
