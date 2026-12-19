@@ -135,8 +135,22 @@ public class PinotHintOptions {
     // "lookup" can be used when the right table is a dimension table replicated to all workers
     public static final String LOOKUP_JOIN_STRATEGY = "lookup";
 
+    /// How the rows of each side reach the workers of the join, see [DistributionType].
+    ///
+    /// The query fails unless the two types bring the rows that can match to the same worker and emit each result row
+    /// once. Only `local` is trusted: the planner cannot check that the data is laid out as the join needs it, so a
+    /// wrong hint silently returns missing or repeated rows.
+    ///
+    /// A join without its own `joinOptions` takes those of the nearest enclosing query that has them, including the
+    /// SEMI join of an `IN` subquery. A dynamic broadcast join therefore only takes the two types from a hint that
+    /// also sets [#JOIN_STRATEGY] to `dynamic_broadcast`. It ignores them unless the left type is `local` or not set,
+    /// and the right type is `broadcast` or `local`.
     public static final String LEFT_DISTRIBUTION_TYPE = "left_distribution_type";
     public static final String RIGHT_DISTRIBUTION_TYPE = "right_distribution_type";
+
+    /// Skips the check that the distribution types of the join can produce its rows, so a wrong hint silently returns
+    /// missing or repeated rows. A dynamic broadcast join then also takes `hash` and `random` as its right type.
+    public static final String SKIP_DISTRIBUTION_TYPE_VALIDATION = "skip_distribution_type_validation";
 
     /// Keep consecutive broadcast inner joins in the same stage when the probe rows are already distributed.
     public static final String FUSE_BROADCAST_JOINS = "fuse_broadcast_joins";
@@ -178,6 +192,10 @@ public class PinotHintOptions {
     @Nullable
     public static DistributionType getRightDistributionType(Map<String, String> joinHintOptions) {
       return DistributionType.fromHint(joinHintOptions.get(RIGHT_DISTRIBUTION_TYPE));
+    }
+
+    public static boolean isSkipDistributionTypeValidation(Map<String, String> joinHintOptions) {
+      return Boolean.parseBoolean(joinHintOptions.get(SKIP_DISTRIBUTION_TYPE_VALIDATION));
     }
 
     @Nullable

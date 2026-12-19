@@ -756,10 +756,12 @@ public class WorkerManager {
         }
         childMetadata.setWorkerIdToServerInstanceMap(childWorkerIdToServerInstanceMap);
         childMetadata.setWorkerIdToSegmentsMap(childWorkerIdToSegmentsMap);
-        // With a local exchange peer the worker map is copied from it, so the classes come along; without one it comes
-        // from the candidate servers, whose worker ids are not classes at all.
-        childMetadata.setPartitionClassIds(
-            inheritPartitioning ? localExchangeChildMetadata.getPartitionClassIds() : null);
+        // With a local exchange peer the worker ids are those of the peer, so its partitioning comes along; without
+        // one they come from the candidate servers, whose worker ids stand for servers.
+        if (inheritPartitioning) {
+          childMetadata.setPartitionFunction(localExchangeChildMetadata.getPartitionFunction());
+          childMetadata.setPartitionClassIds(localExchangeChildMetadata.getPartitionClassIds());
+        }
       }
     }
 
