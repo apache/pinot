@@ -965,10 +965,12 @@ public class PinotHelixResourceManager {
   /// tolerate a single broken znode without aborting.
   private boolean isMaterializedViewResource(String tableNameWithType) {
     try {
-      TableConfig tableConfig = ZKMetadataProvider.getTableConfig(_propertyStore, tableNameWithType);
+      TableConfig tableConfig =
+          ZKMetadataProvider.getTableConfig(_propertyStore, tableNameWithType, false, false);
       return tableConfig != null && tableConfig.isMaterializedView();
     } catch (Exception e) {
-      LOGGER.warn("Failed to read TableConfig for {} while filtering MVs; treating as non-MV", tableNameWithType, e);
+      LOGGER.warn("Failed to read TableConfig for {} while filtering MVs; treating as non-MV ({})",
+          tableNameWithType, e.getClass().getName());
       return false;
     }
   }
@@ -5732,7 +5734,8 @@ public class PinotHelixResourceManager {
         mvsNeedingZnodePersist.add(cfg);
         registered++;
       } catch (Exception e) {
-        LOGGER.warn("MV reverse-index backfill: failed to register {} in memory; skipping", tableNameWithType, e);
+        LOGGER.warn("MV reverse-index backfill: failed to register {} in memory; skipping ({})",
+            tableNameWithType, e.getClass().getName());
       }
     }
     LOGGER.info("MV reverse-index backfill phase 1: scanned {} MV(s), registered {} missing entries", mvRawNames.size(),
@@ -5753,8 +5756,8 @@ public class PinotHelixResourceManager {
         persistMaterializedViewDefinitionMetadataBestEffort(cfg);
         znodeAttempted++;
       } catch (Exception e) {
-        LOGGER.warn("MV reverse-index backfill: best-effort znode persist threw for {}; continuing", cfg.getTableName(),
-            e);
+        LOGGER.warn("MV reverse-index backfill: best-effort znode persist threw for {}; continuing ({})",
+            cfg.getTableName(), e.getClass().getName());
       }
     }
     LOGGER.info("MV reverse-index backfill phase 2: attempted znode persist for {} MV(s)", znodeAttempted);
@@ -5785,9 +5788,8 @@ public class PinotHelixResourceManager {
       String sourceTable = MaterializedViewAnalyzer.extractSourceTableName(definedSql);
       return List.of(sourceTable);
     } catch (Exception e) {
-      LOGGER.warn(
-          "MV reverse-index backfill: failed to extract source table from definedSQL " + "for MV table {}; skipping",
-          tableNameWithType, e);
+      LOGGER.warn("MV reverse-index backfill: failed to extract source table from definedSQL "
+          + "for MV table {}; skipping ({})", tableNameWithType, e.getClass().getName());
       return null;
     }
   }
@@ -5825,7 +5827,8 @@ public class PinotHelixResourceManager {
       String sourceTable = MaterializedViewAnalyzer.extractSourceTableName(definedSQL);
       mgr.onMaterializedViewTableCreated(tableConfig.getTableName(), List.of(sourceTable));
     } catch (Exception e) {
-      LOGGER.warn("Failed to register MV table {} with consistency manager", tableConfig.getTableName(), e);
+      LOGGER.warn("Failed to register MV table {} with consistency manager ({})",
+          tableConfig.getTableName(), e.getClass().getName());
     }
   }
 
@@ -5835,7 +5838,8 @@ public class PinotHelixResourceManager {
       return;
     }
     try {
-      TableConfig tableConfig = ZKMetadataProvider.getTableConfig(_propertyStore, tableNameWithType);
+      TableConfig tableConfig =
+          ZKMetadataProvider.getTableConfig(_propertyStore, tableNameWithType, false, false);
       if (tableConfig != null && !tableConfig.isMaterializedView()) {
         return;
       }
@@ -5870,7 +5874,8 @@ public class PinotHelixResourceManager {
             tableNameWithType);
       }
     } catch (Exception e) {
-      LOGGER.warn("Failed to unregister MV table {} from consistency manager", tableNameWithType, e);
+      LOGGER.warn("Failed to unregister MV table {} from consistency manager ({})",
+          tableNameWithType, e.getClass().getName());
     }
   }
 
