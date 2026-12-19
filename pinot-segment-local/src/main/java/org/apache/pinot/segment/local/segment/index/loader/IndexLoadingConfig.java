@@ -299,6 +299,19 @@ public class IndexLoadingConfig {
     return _immutableState._instanceDataManagerConfig;
   }
 
+  /// Whether segments written to local disk while loading (reprocessed in place, moved to another tier) are synced to
+  /// durable storage. Off without a server config, for example in minion and tools.
+  public boolean isSyncSegmentOnLoad() {
+    InstanceDataManagerConfig instanceDataManagerConfig = _immutableState._instanceDataManagerConfig;
+    return instanceDataManagerConfig != null && instanceDataManagerConfig.shouldSyncSegmentOnLoad();
+  }
+
+  /// Whether a realtime segment is synced to durable storage when it is committed. Off without a server config.
+  public boolean isSyncSegmentOnCommit() {
+    InstanceDataManagerConfig instanceDataManagerConfig = _immutableState._instanceDataManagerConfig;
+    return instanceDataManagerConfig != null && instanceDataManagerConfig.shouldSyncSegmentOnCommit();
+  }
+
   public boolean isMappedSegmentMetadataEnabled() {
     return _immutableState._mappedSegmentMetadataEnabled;
   }

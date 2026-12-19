@@ -52,6 +52,7 @@ public class RealtimeSegmentConverter {
   private final Schema _dataSchema;
   private final String _tableName;
   private final TableConfig _tableConfig;
+  private boolean _durableOutput;
   private final String _segmentName;
   private final boolean _nullHandlingEnabled;
   private final ServerMetrics _serverMetrics;
@@ -70,9 +71,15 @@ public class RealtimeSegmentConverter {
     _serverMetrics = ServerMetrics.get();
   }
 
+  /// Sets whether the built segment is synced to durable storage. Off by default.
+  public void setDurableOutput(boolean durableOutput) {
+    _durableOutput = durableOutput;
+  }
+
   public void build(@Nullable SegmentVersion segmentVersion)
       throws Exception {
     SegmentGeneratorConfig genConfig = new SegmentGeneratorConfig(_tableConfig, _dataSchema);
+    genConfig.setDurableOutput(_durableOutput);
     genConfig.setInstanceType(InstanceType.SERVER);
     genConfig.setRealtimeConversion(true);
     genConfig.setConsumerDir(_realtimeSegmentImpl.getConsumerDir());

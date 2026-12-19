@@ -89,6 +89,8 @@ import org.apache.pinot.spi.utils.ByteArray;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.apache.pinot.spi.utils.ReadMode;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 import org.roaringbitmap.buffer.MutableRoaringBitmap;
 import org.testng.annotations.AfterMethod;
@@ -96,6 +98,7 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.testng.Assert.*;
 
@@ -217,6 +220,54 @@ public class RealtimeSegmentConverterTest implements PinotBuffersAfterMethodChec
       assertEquals(segmentMetadata.getEndOffset(), "100");
     } finally {
       mutableSegmentImpl.destroy();
+    }
+  }
+
+  @Test
+  public void testDurableOutputFollowsConverterSetting()
+      throws Exception {
+    for (boolean durable : new boolean[]{false, true}) {
+      File tmpDir = new File(TMP_DIR, "tmp_durable_" + durable + "_" + System.currentTimeMillis());
+      TableConfig tableConfig =
+          new TableConfigBuilder(TableType.REALTIME).setTableName("testTable").setTimeColumnName(DATE_TIME_COLUMN)
+              .build();
+      Schema schema = new Schema.SchemaBuilder().addSingleValueDimension(STRING_COLUMN1, DataType.STRING)
+          .addDateTime(DATE_TIME_COLUMN, DataType.LONG, "1:MILLISECONDS:EPOCH", "1:MILLISECONDS").build();
+      String tableNameWithType = tableConfig.getTableName();
+      String segmentName = "testTable__0__0__123456";
+      RealtimeSegmentConfig realtimeSegmentConfig = new RealtimeSegmentConfig.Builder()
+          .setTableNameWithType(tableNameWithType)
+          .setSegmentName(segmentName)
+          .setStreamName(tableNameWithType)
+          .setSchema(schema)
+          .setTimeColumnName(DATE_TIME_COLUMN)
+          .setCapacity(1000)
+          .setAvgNumMultiValues(3)
+          .setSegmentZKMetadata(getSegmentZKMetadata(segmentName))
+          .setOffHeap(true)
+          .setMemoryManager(new DirectMemoryManager(segmentName))
+          .setStatsHistory(RealtimeSegmentStatsHistory.deserializeFrom(new File(tmpDir, "stats")))
+          .setConsumerDir(new File(tmpDir, "consumerDir").getAbsolutePath())
+          .build();
+      MutableSegmentImpl mutableSegmentImpl = new MutableSegmentImpl(realtimeSegmentConfig, null);
+      try (MockedStatic<org.apache.pinot.common.utils.FileUtils> fileUtils = Mockito.mockStatic(
+          org.apache.pinot.common.utils.FileUtils.class, Mockito.CALLS_REAL_METHODS)) {
+        File outputDir = new File(tmpDir, "outputDir");
+        SegmentZKPropsConfig segmentZKPropsConfig = new SegmentZKPropsConfig();
+        segmentZKPropsConfig.setStartOffset("1");
+        segmentZKPropsConfig.setEndOffset("100");
+        RealtimeSegmentConverter converter =
+            new RealtimeSegmentConverter(mutableSegmentImpl, segmentZKPropsConfig, outputDir.getAbsolutePath(), schema,
+                tableNameWithType, tableConfig, segmentName, false);
+        converter.setDurableOutput(durable);
+        converter.build(SegmentVersion.v3);
+
+        fileUtils.verify(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(any(File.class)),
+            durable ? Mockito.times(1) : Mockito.never());
+      } finally {
+        mutableSegmentImpl.destroy();
+        FileUtils.deleteQuietly(tmpDir);
+      }
     }
   }
 

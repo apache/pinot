@@ -303,26 +303,40 @@ public class VarByteChunkForwardIndexWriterV4 implements VarByteChunkWriter {
   @Override
   public void close()
       throws IOException {
-    flushChunk();
-    // write out where the chunks start into slot reserved at offset 12
-    _output.seek(3 * Integer.BYTES);
-    _output.writeInt(_metadataSize);
-    _output.seek(_metadataSize);
-    _dataChannel.truncate(_chunkOffset);
-    _output.setLength(_metadataSize + _chunkOffset);
-    long total = _chunkOffset;
-    long position = 0;
-    while (total > 0) {
-      long transferred = _dataChannel.transferTo(position, total, _output.getChannel());
-      total -= transferred;
-      position += transferred;
+    Throwable writeFailure = null;
+    try {
+      flushChunk();
+      // write out where the chunks start into slot reserved at offset 12
+      _output.seek(3 * Integer.BYTES);
+      _output.writeInt(_metadataSize);
+      _output.seek(_metadataSize);
+      _dataChannel.truncate(_chunkOffset);
+      _output.setLength(_metadataSize + _chunkOffset);
+      long total = _chunkOffset;
+      long position = 0;
+      while (total > 0) {
+        long transferred = _dataChannel.transferTo(position, total, _output.getChannel());
+        total -= transferred;
+        position += transferred;
+      }
+    } catch (Throwable t) {
+      writeFailure = t;
+      throw t;
+    } finally {
+      // Always release resources, keeping the write error: close the scratch channel before deleting its file.
+      try {
+        org.apache.pinot.common.utils.FileUtils.close(_dataChannel, _output, _chunkCompressor);
+      } catch (Throwable closeFailure) {
+        if (writeFailure == null) {
+          throw closeFailure;
+        }
+        writeFailure.addSuppressed(closeFailure);
+      } finally {
+        CleanerUtil.cleanQuietly(_compressionBuffer);
+        CleanerUtil.cleanQuietly(_chunkBuffer);
+        FileUtils.deleteQuietly(_dataBuffer);
+      }
     }
-    _dataChannel.close();
-    _output.close();
-    CleanerUtil.cleanQuietly(_compressionBuffer);
-    CleanerUtil.cleanQuietly(_chunkBuffer);
-    FileUtils.deleteQuietly(_dataBuffer);
-    _chunkCompressor.close();
   }
 
   /// Returns the total uncompressed size of data written so far, or `-1` when tracking is disabled.
