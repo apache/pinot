@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.common.utils.config;
 
+import java.util.Arrays;
 import java.util.List;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.pinot.spi.config.user.AccessType;
@@ -25,6 +26,7 @@ import org.apache.pinot.spi.config.user.UserConfig;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.expectThrows;
 
 
 public class AccessControlUserConfigUtilsTest {
@@ -42,5 +44,14 @@ public class AccessControlUserConfigUtilsTest {
     UserConfig deserialized = AccessControlUserConfigUtils.fromZNRecord(znRecord);
     assertEquals(deserialized.getPermissions(), List.of(AccessType.READ));
     assertEquals(deserialized.getFineGrainedPermissions(), List.of("GetZnode"));
+  }
+
+  @Test
+  public void testRejectsInvalidFineGrainedPermissionsBeforeSerialization() {
+    for (List<String> permissions : List.of(Arrays.asList("GetZnode", null), List.of(" "))) {
+      UserConfig userConfig = new UserConfig("testUser", "testPassword", "CONTROLLER", "ADMIN",
+          List.of(), List.of(), List.of(), permissions);
+      expectThrows(IllegalArgumentException.class, () -> AccessControlUserConfigUtils.toZNRecord(userConfig));
+    }
   }
 }

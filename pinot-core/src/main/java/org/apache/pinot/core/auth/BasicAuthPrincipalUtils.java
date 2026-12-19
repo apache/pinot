@@ -21,6 +21,7 @@ package org.apache.pinot.core.auth;
 import com.google.common.base.Preconditions;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -29,17 +30,21 @@ import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pinot.common.auth.BasicAuthTokenUtils;
+import org.apache.pinot.common.utils.config.AccessControlUserConfigUtils;
 import org.apache.pinot.spi.auth.AuthorizationResult;
 import org.apache.pinot.spi.auth.BasicAuthorizationResultImpl;
 import org.apache.pinot.spi.config.user.AccessType;
 import org.apache.pinot.spi.config.user.UserConfig;
 import org.apache.pinot.spi.env.PinotConfiguration;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 
 /// Utility for extracting and constructing BasicAuth principals
 /// from configuration and user metadata, including permissions,
 /// table access rules, and row-level security (RLS) filters.
 public final class BasicAuthPrincipalUtils {
+  private static final Logger LOGGER = LoggerFactory.getLogger(BasicAuthPrincipalUtils.class);
   private static final String PASSWORD = "password";
   private static final String PERMISSIONS = "permissions";
   private static final String TABLES = "tables";
@@ -127,14 +132,25 @@ public final class BasicAuthPrincipalUtils {
         .orElseGet(() -> List.of())
         .stream().map(Object::toString)
         .collect(Collectors.toSet());
-    Set<String> fineGrainedPermissions = Optional.ofNullable(user.getFineGrainedPermissions())
-        .orElseGet(() -> List.of())
-        .stream()
-        .collect(Collectors.toSet());
+    List<String> fineGrainedPermissionList = user.getFineGrainedPermissions();
+    AccessControlUserConfigUtils.validateFineGrainedPermissions(fineGrainedPermissionList);
+    Set<String> fineGrainedPermissions =
+        fineGrainedPermissionList == null ? Set.of() : new HashSet<>(fineGrainedPermissionList);
     //todo: Handle RLS filters properly
     return new ZkBasicAuthPrincipal(name,
         BasicAuthTokenUtils.toBasicAuthToken(name, password), password, component, role,
         tables, excludeTables, permissions, fineGrainedPermissions, Map.of());
+  }
+
+  /// Rejects a malformed cached account without logging its configuration or credentials.
+  public static Optional<ZkBasicAuthPrincipal> tryExtractBasicAuthPrincipal(UserConfig user) {
+    try {
+      return Optional.of(extractBasicAuthPrincipal(user));
+    } catch (RuntimeException e) {
+      LOGGER.warn("Failed to construct a BasicAuth principal from a cached user config due to {}",
+          e.getClass().getSimpleName());
+      return Optional.empty();
+    }
   }
 
   /// Authorizes a principal to delete rows from a table. Shared by the file-based and the ZooKeeper broker basic auth

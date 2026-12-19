@@ -19,10 +19,13 @@
 package org.apache.pinot.common.utils.config;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.google.common.base.Preconditions;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.pinot.spi.config.user.AccessType;
 import org.apache.pinot.spi.config.user.UserConfig;
@@ -85,6 +88,7 @@ public class AccessControlUserConfigUtils {
           userConfig.getPermissions().stream().map(e -> e.toString()).collect(Collectors.toList()));
     }
     List<String> fineGrainedPermissionList = userConfig.getFineGrainedPermissions();
+    validateFineGrainedPermissions(fineGrainedPermissionList);
     if (fineGrainedPermissionList != null) {
       listFields.put(UserConfig.FINE_GRAINED_PERMISSIONS_KEY, fineGrainedPermissionList);
     }
@@ -93,5 +97,10 @@ public class AccessControlUserConfigUtils {
     znRecord.setSimpleFields(simpleFields);
     znRecord.setListFields(listFields);
     return znRecord;
+  }
+
+  public static void validateFineGrainedPermissions(@Nullable List<String> permissions) {
+    Preconditions.checkArgument(permissions == null || permissions.stream().allMatch(StringUtils::isNotBlank),
+        "Fine-grained permissions must contain only non-blank action names");
   }
 }
