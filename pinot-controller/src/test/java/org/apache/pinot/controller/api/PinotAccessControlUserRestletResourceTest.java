@@ -42,6 +42,7 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.spy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 
@@ -113,6 +114,28 @@ public class PinotAccessControlUserRestletResourceTest {
     UserConfig stored = ZKMetadataProvider.getUserConfig(TEST_INSTANCE.getPropertyStore(), key);
     assertEquals(stored.getRoleType(), RoleType.USER);
     assertTrue(BcryptUtils.checkpw("654321", stored.getPassword()));
+  }
+
+  @Test
+  public void testConcurrentUserDeletion()
+      throws Exception {
+    String username = "concurrentDelete";
+    UserConfig config = _userConfigBuilder.setUsername(username).setComponentType(ComponentType.CONTROLLER).build();
+    String key = config.getUsernameWithComponent();
+    UserAdminClient client = TEST_INSTANCE.getOrCreateAdminClient().getUserClient();
+    client.createUser(config.toJsonString());
+    config.setRole("ADMIN");
+    PinotHelixResourceManager manager = spy(TEST_INSTANCE.getHelixResourceManager());
+    doAnswer(invocation -> {
+      client.deleteUser(username, "CONTROLLER");
+      return invocation.callRealMethod();
+    }).when(manager).updateUserConfig(any(UserConfig.class), anyInt());
+
+    PinotAccessControlUserRestletResource resource = new PinotAccessControlUserRestletResource(manager);
+    ControllerApplicationException failure = expectThrows(ControllerApplicationException.class,
+        () -> resource.updateUserConfig(username, "CONTROLLER", false, config.toJsonString()));
+    assertEquals(failure.getResponse().getStatus(), 404);
+    assertNull(ZKMetadataProvider.getUserConfig(TEST_INSTANCE.getPropertyStore(), key));
   }
 
   @Test

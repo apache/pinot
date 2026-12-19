@@ -22,6 +22,7 @@ import {
   Checkbox,
   DialogContent,
   FormControl,
+  FormHelperText,
   IconButton,
   Input, InputAdornment,
   InputLabel, ListItemText,
@@ -32,16 +33,19 @@ import {
 import Visibility from "@material-ui/icons/Visibility";
 import VisibilityOff from "@material-ui/icons/VisibilityOff";
 import {cloneDeep} from "lodash";
-import type { UpdateUserRequest } from 'Models';
+import type { UpdateUserRequest, UserResponse } from 'Models';
 
 type Props = {
-  tableList: Array<{
-    name: string,
-    checked: boolean,
-    disabled: boolean
-  }>,
+  tableList: Array<{ name: string }>,
   setUserInfo: (user: UpdateUserRequest) => void,
   userProp: UpdateUserRequest
+}
+
+// Match the controller's raw and typed table names without rewriting the stored lists on a role edit.
+export function getUserTableSelection({ tables, excludeTables }: UserResponse) {
+  const excluded = new Set(excludeTables);
+  const isExcluded = (name: string) => excluded.has(name) || excluded.has(name.replace(/_(OFFLINE|REALTIME)$/, ''));
+  return { selectedTables: (tables ?? []).filter(name => !isExcluded(name)), isExcluded };
 }
 
 export default function UpdateUser({
@@ -52,13 +56,7 @@ export default function UpdateUser({
 
   const PERMISSIONS = ["READ", "CREATE", "UPDATE", "DELETE"];
   const [user, setUser] = useState(userProp);
-  const transferTable = tableList.map(item=>{
-    return {
-        ...item,
-      checked: !!userProp.tables.includes(item.name)
-    }
-  })
-  const [tables, setTables] = useState(transferTable);
+  const { selectedTables, isExcluded } = getUserTableSelection(user);
   const [showPassword, setShowPassword] = useState(false);
   const handleClickShowPassword = () => {
     setShowPassword(!showPassword);
@@ -85,55 +83,12 @@ export default function UpdateUser({
       case 'permissions':
         userCopy.permissions = val;
         break;
+      case 'tables':
+        userCopy.tables = val.includes('ALL') ? ['ALL'] : val.filter(name => !isExcluded(name));
+        break;
     }
     setUser(userCopy);
     setUserInfo(userCopy);
-  }
-
-  const tableCheckChange = (event)=>{
-    let name = event.target.name;
-    let checked = event.target.checked;
-    if(name){
-      let table = cloneDeep(tables);
-      console.log("table: ", table);
-      if(name === 'ALL' && checked === true){
-        table = table.map(item =>{
-          return {
-            ...item,
-            checked: item.name === 'ALL',
-            disabled: item.name !== 'ALL'
-          }
-        })
-      } else if(name === 'ALL' && checked === false){
-        table = table.map(item =>{
-          return {
-            ...item,
-            checked: item.name === 'ALL' ? false: item.checked,
-            disabled: false
-          }
-        })
-      } else{
-        table = table.map(item =>{
-          return {
-            ...item,
-            checked: item.name === name ? checked: item.checked
-          }
-        })
-      }
-      setTables(table);
-      let checkedCollection = [];
-      for(let item of table){
-        if(item.checked){
-          checkedCollection.push(item.name);
-        }
-      }
-      let newUser = {
-        ...user,
-        tables: checkedCollection
-      }
-      setUser(newUser)
-      setUserInfo(newUser);
-    }
   }
 
   const menuItemStyle = {
@@ -212,18 +167,25 @@ export default function UpdateUser({
           <Select
               labelId="tables"
               id="tables"
-              value={user.tables}
+              value={selectedTables}
               multiple={true}
               renderValue={(selected: Array<String>) => selected.join(', ')}
               onChange={(e)=>changeHandler('tables', e)}
           >
-            {tables.map(table=>(
-                <MenuItem key={table.name} value={table.name} style={menuItemStyle}>
-                  <Checkbox checked={table.checked} name={table.name} disabled={table.disabled} size="small" color="primary" onChange={tableCheckChange}/>
-                  <ListItemText primary={table.name} style={{fontSize: '14px'}}/>
+            {tableList.map(({name}) => {
+              const excluded = isExcluded(name);
+              const disabled = excluded || (name !== 'ALL' && selectedTables.includes('ALL'));
+              return (
+                <MenuItem key={name} value={name} style={menuItemStyle} disabled={disabled}>
+                  <Checkbox checked={selectedTables.includes(name)} disabled={disabled} size="small" color="primary"/>
+                  <ListItemText primary={excluded ? `${name} (excluded)` : name} style={{fontSize: '14px'}}/>
                 </MenuItem>
-            ))}
+              );
+            })}
           </Select>
+          {user.excludeTables?.length > 0 && (
+            <FormHelperText>Excluded tables: {user.excludeTables.join(', ')}</FormHelperText>
+          )}
         </FormControl>
       </DialogContent>
   );
