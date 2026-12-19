@@ -566,8 +566,9 @@ class SingleFileIndexDirectory extends ColumnIndexDirectory {
         retained.add(new IndexEntry(index._key, nextOffset, index._size));
         nextOffset += index._size;
       }
-      // Force before the rename below swaps it in, so the swap can't expose a partially-written file.
-      dstCh.force(true);
+      // Not forced here: this runs while preprocessing a segment, and the loader syncs the whole segment (this file,
+      // the rename that swaps it in and the rewritten index_map) after preprocessing, unless the server config turns
+      // off syncing segments on load.
     }
     return retained;
   }
