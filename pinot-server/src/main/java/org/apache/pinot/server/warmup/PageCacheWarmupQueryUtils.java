@@ -19,6 +19,7 @@
 package org.apache.pinot.server.warmup;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import io.grpc.Deadline;
 import java.net.URI;
 import java.util.List;
 import java.util.Map;
@@ -49,11 +50,11 @@ public class PageCacheWarmupQueryUtils {
   }
 
   public static List<String> getWarmupQueries(String tableNameWithType, URI controllerUri) {
-    return getWarmupQueries(tableNameWithType, controllerUri, null);
+    return getWarmupQueries(tableNameWithType, controllerUri, null, null);
   }
 
-  public static List<String> getWarmupQueries(String tableNameWithType, URI controllerUri,
-      @Nullable AuthProvider authProvider) {
+  static List<String> getWarmupQueries(String tableNameWithType, URI controllerUri,
+      @Nullable AuthProvider authProvider, @Nullable Deadline deadline) {
     try {
       String tableName = TableNameBuilder.extractRawTableName(tableNameWithType);
       TableType tableType = TableNameBuilder.getTableTypeFromTableName(tableNameWithType);
@@ -66,6 +67,9 @@ public class PageCacheWarmupQueryUtils {
       // Retry logic with AtomicReference
       AtomicReference<List<String>> queries = new AtomicReference<>(null);
       DEFAULT_RETRY_POLICY.attempt(() -> {
+        if (deadline != null && deadline.isExpired()) {
+          return true;
+        }
         try {
           SimpleHttpResponse response = HttpClient.wrapAndThrowHttpException(
               HTTP_CLIENT.sendGetRequest(warmupQueriesUri, headers, authProvider));
@@ -87,6 +91,9 @@ public class PageCacheWarmupQueryUtils {
             return false;
           }
         } catch (Exception e) {
+          if (deadline != null && deadline.isExpired()) {
+            return true;
+          }
           LOGGER.error("Error sending request to server for table: {}", tableNameWithType, e);
           return false;
         }

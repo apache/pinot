@@ -20,6 +20,7 @@ package org.apache.pinot.server.warmup;
 
 import com.google.common.util.concurrent.Futures;
 import com.sun.net.httpserver.HttpServer;
+import io.grpc.Deadline;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
@@ -27,13 +28,20 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.hc.core5.http.HttpHeaders;
+import org.apache.helix.HelixDataAccessor;
 import org.apache.helix.HelixManager;
+import org.apache.helix.PropertyKey;
+import org.apache.helix.model.InstanceConfig;
+import org.apache.pinot.common.auth.UrlAuthProvider;
 import org.apache.pinot.common.metrics.ServerMeter;
 import org.apache.pinot.common.metrics.ServerMetrics;
-import org.apache.pinot.common.utils.helix.HelixHelper;
 import org.apache.pinot.core.data.manager.InstanceDataManager;
+import org.apache.pinot.core.query.request.ServerQueryRequest;
 import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
 import org.apache.pinot.core.query.scheduler.QueryScheduler;
 import org.apache.pinot.segment.local.data.manager.SegmentDataManager;
@@ -48,10 +56,14 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.testng.Assert;
-import org.testng.annotations.BeforeClass;
+import org.testng.annotations.AfterMethod;
+import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.mockito.Mockito.*;
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertTrue;
 
 /// Unit-tests the public entry points of {@link PageCacheWarmupServerQueryExecutor}
 /// without executing real queries.  Heavy behaviour is stubbed by spying the
@@ -63,7 +75,9 @@ public class PageCacheWarmupServerQueryExecutorTest {
   private QueryScheduler _queryScheduler;
   private PageCacheWarmupServerQueryExecutor _warmupServerQueryExecutor;
 
-  @BeforeClass
+  private MockedStatic<ServerMetrics> _metricsStatic;
+
+  @BeforeMethod
   public void setUp() {
     _instanceMgr = mock(InstanceDataManager.class);
     _tableMgr = mock(TableDataManager.class);
@@ -74,11 +88,16 @@ public class PageCacheWarmupServerQueryExecutorTest {
     cfg.setProperty("pinot.server.max.pagecache.refresh.warmup.qps.rate", 1.0);
 
     // Stub the static accessor so metrics don’t NPE in unit scope
-    MockedStatic<ServerMetrics> metricsStatic = Mockito.mockStatic(ServerMetrics.class);
-    metricsStatic.when(ServerMetrics::get).thenReturn(mock(ServerMetrics.class));
+    _metricsStatic = mockStatic(ServerMetrics.class);
+    _metricsStatic.when(ServerMetrics::get).thenReturn(mock(ServerMetrics.class));
 
     _warmupServerQueryExecutor = Mockito.spy(new PageCacheWarmupServerQueryExecutor(
         _instanceMgr, _queryScheduler, cfg, mock(HelixManager.class)));
+  }
+
+  @AfterMethod
+  public void tearDown() {
+    _metricsStatic.close();
   }
 
   /// Table enables warm‑up; verify computed per‑replica QPS for both restart and refresh.
@@ -110,7 +129,7 @@ public class PageCacheWarmupServerQueryExecutorTest {
     // --- spy the heavy private method ---
     ArgumentCaptor<Double> qps = ArgumentCaptor.forClass(Double.class);
     doNothing().when(_warmupServerQueryExecutor)
-        .warmupTable(eq(table), any(PageCacheWarmupConfig.Spec.class), isNull(), isNull(), qps.capture());
+        .warmupTable(eq(table), any(Deadline.class), isNull(), isNull(), qps.capture());
 
     _warmupServerQueryExecutor.startWarmupOnRestart();
 
@@ -133,40 +152,99 @@ public class PageCacheWarmupServerQueryExecutorTest {
     String token = UUID.randomUUID().toString();
     PinotConfiguration config = new PinotConfiguration();
     config.setProperty("pinot.server.instance.auth.token", token);
-    TableConfig tableConfig = mock(TableConfig.class);
-    when(tableConfig.getPageCacheWarmupConfig()).thenReturn(
-        new PageCacheWarmupConfig(new PageCacheWarmupConfig.Spec(true, null, 1, null), null));
-    when(_instanceMgr.getAllTables()).thenReturn(Set.of(table));
-    when(_instanceMgr.getTableDataManager(table)).thenReturn(_tableMgr);
-    when(_tableMgr.getCachedTableConfigAndSchema()).thenReturn(Pair.of(tableConfig, null));
-    SegmentDataManager segment = mock(SegmentDataManager.class, RETURNS_DEEP_STUBS);
-    when(segment.getSegment().getSegmentName()).thenReturn("segA");
-    when(_tableMgr.acquireAllSegments()).thenReturn(List.of(segment));
+    configureRestartTable(table, 60);
     QueryScheduler scheduler = mock(QueryScheduler.class);
     when(scheduler.submitResponse(any())).thenReturn(Futures.immediateFuture(PinotByteBuffer.wrap(new byte[0])));
 
-    HelixManager helixManager = mock(HelixManager.class);
     HttpServer controller = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-    try (MockedStatic<HelixHelper> helix = mockStatic(HelixHelper.class)) {
+    try {
       controller.createContext("/pagecache/queries/analytics.events", exchange -> {
         try (exchange) {
           if (!("Basic " + token).equals(exchange.getRequestHeaders().getFirst(HttpHeaders.AUTHORIZATION))) {
             exchange.sendResponseHeaders(401, -1);
             return;
           }
-          byte[] queries = "[\"SELECT COUNT(*) FROM analytics.events\"]".getBytes(StandardCharsets.UTF_8);
+          byte[] queries = "[\"SELECT COUNT(*) FROM analytics.events_OFFLINE\"]".getBytes(StandardCharsets.UTF_8);
           exchange.sendResponseHeaders(200, queries.length);
           exchange.getResponseBody().write(queries);
         }
       });
       controller.start();
-      helix.when(() -> HelixHelper.getControllerUrl(helixManager))
-          .thenReturn("http://127.0.0.1:" + controller.getAddress().getPort());
-      new PageCacheWarmupServerQueryExecutor(_instanceMgr, scheduler, config, helixManager).startWarmupOnRestart();
-      verify(scheduler).submitResponse(any());
+      new PageCacheWarmupServerQueryExecutor(_instanceMgr, scheduler, config, mockController(controller))
+          .startWarmupOnRestart();
+      ArgumentCaptor<ServerQueryRequest> request = ArgumentCaptor.forClass(ServerQueryRequest.class);
+      verify(scheduler).submitResponse(request.capture());
+      assertEquals(request.getValue().getTableNameWithType(), table);
     } finally {
       controller.stop(0);
     }
+  }
+
+  @DataProvider
+  public Object[][] restartTimeouts() {
+    // Either the instance budget (ms) or the table budget (seconds) can expire first.
+    return new Object[][]{{1000, 60}, {60_000, 1}};
+  }
+
+  @Test(dataProvider = "restartTimeouts")
+  public void testRestartBoundsProviderLookup(int instanceTimeoutMs, int tableTimeoutSeconds)
+      throws Exception {
+    configureRestartTable("analytics.events_OFFLINE", tableTimeoutSeconds);
+    HttpServer controller = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    CountDownLatch requested = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    try {
+      controller.createContext("/token", exchange -> {
+        try (exchange) {
+          requested.countDown();
+          release.await();
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      });
+      controller.start();
+      PinotConfiguration config = new PinotConfiguration();
+      config.setProperty("pinot.server.max.pagecache.warmup.duration.ms", instanceTimeoutMs);
+      config.setProperty("pinot.server.instance.auth.provider.class", UrlAuthProvider.class.getName());
+      config.setProperty("pinot.server.instance.auth.url", "http://127.0.0.1:" + controller.getAddress().getPort()
+          + "/token");
+      PageCacheWarmupServerQueryExecutor executor =
+          new PageCacheWarmupServerQueryExecutor(_instanceMgr, _queryScheduler, config, mockController(controller));
+      FutureTask<Void> restart = new FutureTask<>(executor::startWarmupOnRestart, null);
+      Thread.startVirtualThread(restart);
+      assertTrue(requested.await(5, TimeUnit.SECONDS));
+      restart.get(5, TimeUnit.SECONDS);
+      verifyNoInteractions(_queryScheduler);
+      verify(ServerMetrics.get()).addMeteredGlobalValue(ServerMeter.PAGE_CACHE_WARMUP_SERVER_ERRORS, 1L);
+    } finally {
+      release.countDown();
+      controller.stop(0);
+    }
+  }
+
+  private void configureRestartTable(String table, int tableTimeoutSeconds) {
+    TableConfig tableConfig = mock(TableConfig.class);
+    when(tableConfig.getPageCacheWarmupConfig()).thenReturn(
+        new PageCacheWarmupConfig(new PageCacheWarmupConfig.Spec(true, tableTimeoutSeconds, 1, null), null));
+    when(_instanceMgr.getAllTables()).thenReturn(Set.of(table));
+    when(_instanceMgr.getTableDataManager(table)).thenReturn(_tableMgr);
+    when(_tableMgr.getCachedTableConfigAndSchema()).thenReturn(Pair.of(tableConfig, null));
+    SegmentDataManager segment = mock(SegmentDataManager.class, RETURNS_DEEP_STUBS);
+    when(segment.getSegment().getSegmentName()).thenReturn("segA");
+    when(_tableMgr.acquireAllSegments()).thenReturn(List.of(segment));
+  }
+
+  private static HelixManager mockController(HttpServer controller) {
+    HelixManager manager = mock(HelixManager.class);
+    HelixDataAccessor accessor = mock(HelixDataAccessor.class);
+    when(manager.getHelixDataAccessor()).thenReturn(accessor);
+    when(accessor.keyBuilder()).thenReturn(new PropertyKey.Builder("testCluster"));
+    InstanceConfig instance = new InstanceConfig("Controller_test");
+    instance.setHostName("127.0.0.1");
+    instance.setPort(Integer.toString(controller.getAddress().getPort()));
+    when(accessor.getChildNames(any(PropertyKey.class))).thenReturn(List.of(instance.getInstanceName()));
+    when(accessor.getProperty(any(PropertyKey.class))).thenReturn(instance);
+    return manager;
   }
 
   /// warmupTable() completes within the configured timeout.
