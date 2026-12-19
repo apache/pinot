@@ -29,12 +29,15 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.eventlistener.query.BrokerQueryEventListener;
 import org.apache.pinot.spi.trace.RequestContext;
 import org.apache.pinot.spi.utils.CommonConstants;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import static org.apache.pinot.spi.utils.CommonConstants.SystemEvents.Broker.DEFAULT_QUEUE_CAPACITY;
 
 
 public class SystemEventBrokerQueryEventListener implements BrokerQueryEventListener {
 
+  private static final Logger LOGGER = LoggerFactory.getLogger(SystemEventBrokerQueryEventListener.class);
   private SystemEventProcessor<RequestContext> _queryEventProcessor;
 
   @Override
@@ -45,7 +48,7 @@ public class SystemEventBrokerQueryEventListener implements BrokerQueryEventList
         new BrokerQueryEventTransformer(SystemEventComponent.BROKER, new SystemEventIdGenerator());
 
     //create publisher using the factory
-    SystemEventPublisher<RequestContext> publisher = SystemEventPublisherFactory.init(config);
+    SystemEventPublisher publisher = SystemEventPublisherFactory.init(config);
 
     int queueCapacity = config.getProperty("queue.capacity", DEFAULT_QUEUE_CAPACITY);
 
@@ -60,7 +63,10 @@ public class SystemEventBrokerQueryEventListener implements BrokerQueryEventList
     // on query completion, hand the request context off to the MPSC queue.
     // Let the consumer and queue
     //handle the column promotion and passing the message to the publisher.
-    _queryEventProcessor.submitEvent(requestContext);
-
+    if (_queryEventProcessor.submitEvent(requestContext)) {
+      LOGGER.info("Submitted event to the queue");
+    } else {
+      LOGGER.info("Queue rejected the event.");
+    }
   }
 }

@@ -20,13 +20,12 @@
 package org.apache.pinot.common.system.events.publisher;
 
 import org.apache.pinot.common.system.events.SystemEvent;
+import org.apache.pinot.spi.env.PinotConfiguration;
 
 
 public interface SystemEventPublisher<E> extends AutoCloseable {
 
+  void init(PinotConfiguration eventPublisherConfiguration);
   void publishEvent(SystemEvent event);
-
-  @Override
-  void close();
-
+  void close() throws Exception;
 }

@@ -30,7 +30,7 @@ import org.slf4j.LoggerFactory;
 //core class that handles the entire processing pipeline.
 //listener captures an event, pushes it to a queue, consumer pulls it, transformer promotes cols
 //and then hands it off to the relevant publisher which pushes it
-public class SystemEventProcessor<E> implements AutoCloseable, Consumer<E> {
+public class SystemEventProcessor<E> implements AutoCloseable {
 
   private static final Logger LOGGER = LoggerFactory.getLogger(SystemEventProcessor.class);
 
@@ -92,18 +92,13 @@ public class SystemEventProcessor<E> implements AutoCloseable, Consumer<E> {
 
   private void consume() {
     LOGGER.info("Starting system event consumer for: {}", _component);
-    try {
-      while (_running || !_queue.isEmpty()) {
-        E event = _queue.poll();
-        if (event == null) {
-          //use better sleep mechanism to save from continuous spinning??
-          Thread.sleep(1000);
-        }
-        processEvent(event);
+    while (_running || !_queue.isEmpty()) {
+      E event = _queue.poll();
+      if (event == null) {
+        //use better sleep mechanism to save from continuous spinning??
+        continue;
       }
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-      LOGGER.warn("Interrupted consumer thread in : {}", _component, e);
+      processEvent(event);
     }
   }
 
