@@ -38,6 +38,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -2619,6 +2620,7 @@ public class PinotHelixResourceManager {
     Preconditions.checkArgument(!tableConfigs.isEmpty(), "At least one table config is required");
     Preconditions.checkArgument(tableConfigs.keySet().equals(expectedVersions.keySet()),
         "Expected versions must exactly match table config types");
+    Map<TableType, TableConfig> preparedTableConfigs = new EnumMap<>(TableType.class);
     for (Map.Entry<TableType, TableConfig> entry : tableConfigs.entrySet()) {
       TableConfig tableConfig = Preconditions.checkNotNull(entry.getValue());
       Preconditions.checkArgument(entry.getKey() == tableConfig.getTableType(),
@@ -2633,7 +2635,8 @@ public class PinotHelixResourceManager {
           || !expectedVersions.get(entry.getKey()).equals(storedTableConfigWithVersion.getRight())) {
         throw new TableConfigVersionMismatchException();
       }
-      validateExistingTableConfigUpdate(tableConfig, storedTableConfigWithVersion.getLeft(), force);
+      preparedTableConfigs.put(entry.getKey(),
+          prepareExistingTableConfigUpdate(tableConfig, storedTableConfigWithVersion.getLeft(), force));
     }
 
     boolean schemaChanged = false;
@@ -2660,12 +2663,10 @@ public class PinotHelixResourceManager {
         multiWrite.check(schemaPath, expectedSchemaVersion);
       }
     }
-    for (TableType tableType : TableType.values()) {
-      TableConfig tableConfig = tableConfigs.get(tableType);
-      if (tableConfig != null) {
-        multiWrite.set(ZKMetadataProvider.constructPropertyStorePathForResourceConfig(tableConfig.getTableName()),
-            TableConfigSerDeUtils.toZNRecord(tableConfig), expectedVersions.get(tableType));
-      }
+    for (Map.Entry<TableType, TableConfig> entry : preparedTableConfigs.entrySet()) {
+      TableConfig tableConfig = entry.getValue();
+      multiWrite.set(ZKMetadataProvider.constructPropertyStorePathForResourceConfig(tableConfig.getTableName()),
+          TableConfigSerDeUtils.toZNRecord(tableConfig), expectedVersions.get(entry.getKey()));
     }
     try {
       multiWrite.execute();
@@ -2674,19 +2675,16 @@ public class PinotHelixResourceManager {
     }
 
     RuntimeException sideEffectFailure = null;
-    for (TableType tableType : TableType.values()) {
-      TableConfig tableConfig = tableConfigs.get(tableType);
-      if (tableConfig != null) {
-        try {
-          applyExistingTableConfigUpdate(tableConfig);
-        } catch (RuntimeException e) {
-          LOGGER.error("Table config was stored, but post-update actions failed for table: {} ({})",
-              tableConfig.getTableName(), e.getClass().getSimpleName());
-          if (sideEffectFailure == null) {
-            sideEffectFailure = e;
-          } else {
-            sideEffectFailure.addSuppressed(e);
-          }
+    for (TableConfig tableConfig : preparedTableConfigs.values()) {
+      try {
+        applyExistingTableConfigUpdate(tableConfig);
+      } catch (RuntimeException e) {
+        LOGGER.error("Table config was stored, but post-update actions failed for table: {} ({})",
+            tableConfig.getTableName(), e.getClass().getSimpleName());
+        if (sideEffectFailure == null) {
+          sideEffectFailure = e;
+        } else {
+          sideEffectFailure.addSuppressed(e);
         }
       }
     }
@@ -2821,7 +2819,7 @@ public class PinotHelixResourceManager {
   public void setExistingTableConfig(TableConfig tableConfig, int expectedVersion, boolean force)
       throws TableConfigBackwardIncompatibleException {
     String tableNameWithType = tableConfig.getTableName();
-    validateExistingTableConfigUpdate(tableConfig, force);
+    tableConfig = prepareExistingTableConfigUpdate(tableConfig, getTableConfig(tableNameWithType), force);
 
     try {
       if (!ZKMetadataProvider.setTableConfig(_propertyStore, tableConfig, expectedVersion)) {
@@ -2837,15 +2835,8 @@ public class PinotHelixResourceManager {
     applyExistingTableConfigUpdate(tableConfig);
   }
 
-  private void validateExistingTableConfigUpdate(TableConfig tableConfig, boolean force)
-      throws TableConfigBackwardIncompatibleException {
-    String tableNameWithType = tableConfig.getTableName();
-    TableConfig existingTableConfig = getTableConfig(tableNameWithType);
-    validateExistingTableConfigUpdate(tableConfig, existingTableConfig, force);
-  }
-
-  private void validateExistingTableConfigUpdate(TableConfig tableConfig, @Nullable TableConfig existingTableConfig,
-      boolean force)
+  private TableConfig prepareExistingTableConfigUpdate(TableConfig tableConfig,
+      @Nullable TableConfig existingTableConfig, boolean force)
       throws TableConfigBackwardIncompatibleException {
     if (existingTableConfig != null) {
       if (existingTableConfig.isMaterializedView() && tableConfig.isMaterializedView()) {
@@ -2868,6 +2859,7 @@ public class PinotHelixResourceManager {
         }
       }
     }
+    return tableConfig;
   }
 
   private void applyExistingTableConfigUpdate(TableConfig tableConfig) {
