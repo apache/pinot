@@ -12,7 +12,7 @@
     "build-ci": "if [ \"$CI\" = true ]; then npm run build; else npm run build-dev; fi",
     "preview": "vite preview",
     "lint": "eslint 'app/**/*.{js,ts,tsx,jsx}' --quiet --fix",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --test"
   },
   "husky": {
     "hooks": {

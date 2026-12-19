@@ -25,7 +25,8 @@ import { makeStyles } from '@material-ui/core/styles';
 import PinotMethodUtils from '../utils/PinotMethodUtils';
 import '../styles/styles.css';
 import AddUser from "../components/User/AddUser";
-import UpdateUser, { getUserTableSelection } from "../components/User/UpdateUser";
+import UpdateUser from "../components/User/UpdateUser";
+import { getUserTableSelection } from "../components/User/UserTableSelection";
 import * as _ from "lodash";
 import AppLoader from "../components/AppLoader";
 import type { CreateUserRequest, UpdateUserRequest, UserResponse } from 'Models';
@@ -211,8 +212,9 @@ const UserPage = () => {
                         </TableRow>
                     </TableHead>
                     <TableBody className={classes.tableBody}>
-                        {userList.map((row) => (
-                            <TableRow key={`${row.username}_${row.component}`}>
+                        {userList.map((row) => {
+                            const { selectedTables, excludedTables } = getUserTableSelection(row);
+                            return <TableRow key={`${row.username}_${row.component}`}>
                                 <TableCell component="th" scope="row">
                                     {row.username}
                                 </TableCell>
@@ -224,19 +226,19 @@ const UserPage = () => {
                                     })}
                                 </TableCell>
                                 <TableCell align="justify" style={{wordWrap: "break-word"}}>
-                                    {getUserTableSelection(row).selectedTables.map(table =>{
+                                    {selectedTables.map(table =>{
                                         return <span className={classes.tableColItemStyle} key={table}>{table}</span>
                                     })}
-                                    {row.excludeTables?.length > 0 && (
-                                        <div>Excluded tables: {row.excludeTables.join(', ')}</div>
+                                    {excludedTables.length > 0 && (
+                                        <div>Excluded tables: {excludedTables.join(', ')}</div>
                                     )}
                                 </TableCell>
                                 <TableCell align="justify" style={{minWidth: '200px'}}>
                                     <Button variant="outlined" size="small" style={{marginRight: '10px', borderRadius: '16px'}} onClick={()=>setEditedUser(row)}>Edit</Button>&nbsp;
                                     <Button variant="outlined" onClick={()=>clickDeleteUser(row)} size="small" className={classes.delButton}>Delete</Button>
                                 </TableCell>
-                            </TableRow>
-                        ))}
+                            </TableRow>;
+                        })}
                     </TableBody>
                 </Table>
             </TableContainer>}

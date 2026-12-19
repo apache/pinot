@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   Checkbox,
   DialogContent,
@@ -33,19 +33,13 @@ import {
 import Visibility from "@material-ui/icons/Visibility";
 import VisibilityOff from "@material-ui/icons/VisibilityOff";
 import {cloneDeep} from "lodash";
-import type { UpdateUserRequest, UserResponse } from 'Models';
+import type { UpdateUserRequest } from 'Models';
+import { getUserTableSelection } from './UserTableSelection';
 
 type Props = {
   tableList: Array<{ name: string }>,
   setUserInfo: (user: UpdateUserRequest) => void,
   userProp: UpdateUserRequest
-}
-
-// Match the controller's raw and typed table names without rewriting the stored lists on a role edit.
-export function getUserTableSelection({ tables, excludeTables }: UserResponse) {
-  const excluded = new Set(excludeTables);
-  const isExcluded = (name: string) => excluded.has(name) || excluded.has(name.replace(/_(OFFLINE|REALTIME)$/, ''));
-  return { selectedTables: (tables ?? []).filter(name => !isExcluded(name)), isExcluded };
 }
 
 export default function UpdateUser({
@@ -56,7 +50,8 @@ export default function UpdateUser({
 
   const PERMISSIONS = ["READ", "CREATE", "UPDATE", "DELETE"];
   const [user, setUser] = useState(userProp);
-  const { selectedTables, isExcluded } = getUserTableSelection(user);
+  const originalTables = useRef(userProp.tables).current;
+  const { selectedTables, excludedTables, isExcluded, mergeSelection } = getUserTableSelection(user);
   const [showPassword, setShowPassword] = useState(false);
   const handleClickShowPassword = () => {
     setShowPassword(!showPassword);
@@ -84,7 +79,7 @@ export default function UpdateUser({
         userCopy.permissions = val;
         break;
       case 'tables':
-        userCopy.tables = val.includes('ALL') ? ['ALL'] : val.filter(name => !isExcluded(name));
+        userCopy.tables = mergeSelection(val, originalTables);
         break;
     }
     setUser(userCopy);
@@ -183,8 +178,8 @@ export default function UpdateUser({
               );
             })}
           </Select>
-          {user.excludeTables?.length > 0 && (
-            <FormHelperText>Excluded tables: {user.excludeTables.join(', ')}</FormHelperText>
+          {excludedTables.length > 0 && (
+            <FormHelperText>Excluded tables: {excludedTables.join(', ')}</FormHelperText>
           )}
         </FormControl>
       </DialogContent>
