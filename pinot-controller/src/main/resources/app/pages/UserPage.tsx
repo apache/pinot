@@ -23,6 +23,7 @@ import {Button, Paper, Table, TableBody, TableCell, TableContainer, TableHead, T
 import Alert from '@material-ui/lab/Alert';
 import { makeStyles } from '@material-ui/core/styles';
 import PinotMethodUtils from '../utils/PinotMethodUtils';
+import { toEditableUser, toUserUpdate } from '../utils/UserEditor.mjs';
 import '../styles/styles.css';
 import AddUser from "../components/User/AddUser";
 import UpdateUser from "../components/User/UpdateUser";
@@ -37,7 +38,6 @@ const initialUser = {
     tables: [],
     permissions: ['READ']
 }
-const PERMISSIONS = ["READ", "CREATE", "UPDATE", "DELETE"];
 const columns = [
     { id: 'User', label: 'User'},
     { id: 'Component', label: 'Component'},
@@ -81,18 +81,7 @@ const UserPage = () => {
                 userData.push(userObj[key]);
             }
         }
-        userData = userData.map(item => {
-            return {
-                component: item.component,
-                role: item.role,
-                username: item.username,
-                usernameWithComponent: item.usernameWithComponent,
-                tables: item.tables ? item.tables: ["ALL"],
-                permissions: item.permissions ? item.permissions : PERMISSIONS,
-                fineGrainedPermissions: item.fineGrainedPermissions,
-                password: item.password
-            }
-        })
+        userData = userData.map(toEditableUser);
         userData.sort((prev, next)=>{
             let prevUser = prev.username.toUpperCase();
             let nextUser = next.username.toUpperCase();
@@ -166,10 +155,7 @@ const UserPage = () => {
     }
 
     const submitUpdateUser = async()=>{
-        let updateUserParam = _.cloneDeep(userInfo);
-        if(updateUserParam.tables.includes('ALL')){
-            delete updateUserParam.tables
-        }
+        const updateUserParam = toUserUpdate(userInfo);
         const passwordChanged = updateUserParam.password !== oldPassword ? true: false;
         const updateUserResponse = await PinotMethodUtils.updateUser(updateUserParam, passwordChanged);
         if(updateUserResponse.code && updateUserResponse.code !== 200){
