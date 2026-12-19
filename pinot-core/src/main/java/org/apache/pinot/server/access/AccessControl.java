@@ -34,10 +34,11 @@ public interface AccessControl {
   /// @return Whether the client has access to query server
   boolean isAuthorizedChannel(ChannelHandlerContext channelHandlerContext);
 
-  /// Authorizes privileged access to non-table Server administrative operations.
+  /// Authorizes privileged access to administrative operations on the Server or Minion.
+  /// Each service initializes its own access control factory with its own configuration and principals.
   ///
   /// Implementations must throw {@link javax.ws.rs.NotAuthorizedException} when the request does not contain an
-  /// acceptable authenticated identity. An authenticated identity that lacks Server administrative authority must
+  /// acceptable authenticated identity. An authenticated identity that lacks administrative authority must
   /// return a result whose {@link AuthorizationResult#hasAccess()} is {@code false}.
   ///
   /// The default implementation denies access so that existing custom access-control implementations remain binary
@@ -45,7 +46,7 @@ public interface AccessControl {
   /// therefore receive a forbidden response until they implement this administrative authorization contract.
   ///
   /// @param requesterIdentity request identity
-  /// @return authorization result for Server administrative access
+  /// @return authorization result for administrative access
   default AuthorizationResult authorizeAdminAccess(RequesterIdentity requesterIdentity) {
     return new BasicAuthorizationResultImpl(false);
   }

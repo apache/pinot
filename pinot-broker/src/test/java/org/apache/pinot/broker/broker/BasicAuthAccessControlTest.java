@@ -26,7 +26,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import javax.ws.rs.WebApplicationException;
+import javax.ws.rs.NotAuthorizedException;
 import org.apache.pinot.broker.api.AccessControl;
 import org.apache.pinot.broker.api.HttpRequesterIdentity;
 import org.apache.pinot.common.request.BrokerRequest;
@@ -38,6 +38,7 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.expectThrows;
 
 
 public class BasicAuthAccessControlTest {
@@ -111,11 +112,9 @@ public class BasicAuthAccessControlTest {
     HttpRequesterIdentity identity = new HttpRequesterIdentity();
     identity.setHttpHeaders(headers);
 
-    try {
-      _accessControl.authorize(identity, (BrokerRequest) null);
-    } catch (WebApplicationException e) {
-      Assert.assertEquals(e.getResponse().getStatus(), 401, "must return 401");
-    }
+    NotAuthorizedException e =
+        expectThrows(NotAuthorizedException.class, () -> _accessControl.authorize(identity, (BrokerRequest) null));
+    assertEquals(e.getResponse().getStatus(), 401);
   }
 
   @Test

@@ -22,10 +22,7 @@ package org.apache.pinot.controller.api.access;
 import com.google.common.annotations.VisibleForTesting;
 import java.io.IOException;
 import java.lang.reflect.Method;
-import java.util.Arrays;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
 import javax.annotation.Nullable;
 import javax.inject.Inject;
 import javax.inject.Provider;
@@ -42,7 +39,6 @@ import javax.ws.rs.core.MultivaluedMap;
 import javax.ws.rs.core.Response;
 import javax.ws.rs.core.UriInfo;
 import org.apache.commons.lang3.StringUtils;
-import org.apache.pinot.common.auth.AuthProviderUtils;
 import org.apache.pinot.common.utils.DatabaseUtils;
 import org.apache.pinot.core.auth.Authorize;
 import org.apache.pinot.core.auth.FineGrainedAuthUtils;
@@ -51,12 +47,9 @@ import org.apache.pinot.core.auth.TargetType;
 import org.glassfish.grizzly.http.server.Request;
 
 
-/// Controller REST authentication and authorization filter. When [AccessControl#protectAnnotatedOnly()] is enabled,
-/// the filter checks endpoints annotated with [Authenticate].
+/// Authenticates the matched resource method unless it is public or performs its own authorization.
 @javax.ws.rs.ext.Provider
 public class AuthenticationFilter implements ContainerRequestFilter {
-  private static final Set<String> UNPROTECTED_PATHS =
-      new HashSet<>(Arrays.asList("", "help", "auth/info", "auth/verify", "auth/verify/v2", "health"));
   private static final String KEY_TABLE_NAME = "tableName";
   private static final String KEY_TABLE_NAME_WITH_TYPE = "tableNameWithType";
   private static final String KEY_MATERIALIZED_VIEW_TABLE_NAME = "materializedViewTableName";
@@ -80,27 +73,23 @@ public class AuthenticationFilter implements ContainerRequestFilter {
   @Override
   public void filter(ContainerRequestContext requestContext)
       throws IOException {
-    Request request = _requestProvider.get();
     Method endpointMethod = _resourceInfo.getResourceMethod();
-    AccessControl accessControl = _accessControlFactory.create();
-    String endpointUrl = request.getRequestURI().substring(request.getContextPath().length()); // extract path only
-    UriInfo uriInfo = requestContext.getUriInfo();
-
-    // exclude public/unprotected paths
-    if (isBaseFile(AuthProviderUtils.stripMatrixParams(uriInfo.getPath()))
-        || UNPROTECTED_PATHS.contains(AuthProviderUtils.stripMatrixParams(uriInfo.getPath()))) {
+    if (endpointMethod == null) {
+      throw new WebApplicationException(Response.Status.FORBIDDEN);
+    }
+    if (FineGrainedAuthUtils.isPublicEndpoint(endpointMethod)
+        || endpointMethod.isAnnotationPresent(ManualAuthorization.class)) {
       return;
     }
 
+    AccessControl accessControl = _accessControlFactory.create();
     if (accessControl.protectAnnotatedOnly() && !endpointMethod.isAnnotationPresent(Authenticate.class)) {
       return;
     }
 
-    // check if the method's authorization is disabled (i.e. performed manually within method)
-    if (endpointMethod.isAnnotationPresent(ManualAuthorization.class)) {
-      return;
-    }
-
+    Request request = _requestProvider.get();
+    String endpointUrl = request.getRequestURI().substring(request.getContextPath().length());
+    UriInfo uriInfo = requestContext.getUriInfo();
     // Note that table name is extracted from "path parameters" or "query parameters" if it's defined as one of the
     // followings:
     //     - "tableName",
@@ -196,9 +185,5 @@ public class AuthenticationFilter implements ContainerRequestFilter {
       }
     }
     return null;
-  }
-
-  private static boolean isBaseFile(String path) {
-    return !path.contains("/") && path.contains(".");
   }
 }

@@ -36,6 +36,8 @@ import javax.ws.rs.QueryParam;
 import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.MediaType;
 import javax.ws.rs.core.Response;
+import org.apache.pinot.controller.api.access.AccessType;
+import org.apache.pinot.controller.api.access.Authenticate;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
 import org.apache.pinot.controller.helix.core.minion.PinotHelixTaskResourceManager;
 import org.apache.pinot.core.auth.Actions;
@@ -65,6 +67,7 @@ public class PinotMinionRestletResource {
   @Inject
   PinotHelixTaskResourceManager _pinotHelixTaskResourceManager;
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/minions/status")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_INSTANCE)

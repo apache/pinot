@@ -18,23 +18,14 @@
  */
 package org.apache.pinot.server.api;
 
-import java.io.IOException;
 import javax.annotation.Priority;
 import javax.ws.rs.Priorities;
-import javax.ws.rs.container.ContainerRequestContext;
-import javax.ws.rs.container.ContainerRequestFilter;
 import javax.ws.rs.container.PreMatching;
+import org.apache.pinot.server.access.RequestMethodCaptureFilter;
 
 
-/// Captures the incoming HTTP method before Jersey maps implicit HEAD requests onto GET resource methods.
+/// Preserves the Server filter registration while sharing stateless method capture with Minion.
 @PreMatching
 @Priority(Priorities.AUTHENTICATION - 1)
-public class ServerRequestMethodCaptureFilter implements ContainerRequestFilter {
-  static final String REQUEST_METHOD_PROPERTY = ServerRequestMethodCaptureFilter.class.getName() + ".requestMethod";
-
-  @Override
-  public void filter(ContainerRequestContext requestContext)
-      throws IOException {
-    requestContext.setProperty(REQUEST_METHOD_PROPERTY, requestContext.getMethod());
-  }
+public class ServerRequestMethodCaptureFilter extends RequestMethodCaptureFilter {
 }

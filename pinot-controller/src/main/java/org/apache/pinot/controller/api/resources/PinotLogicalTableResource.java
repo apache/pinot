@@ -94,6 +94,7 @@ public class PinotLogicalTableResource {
   @Inject
   AccessControlFactory _accessControlFactory;
 
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/logicalTables")
@@ -104,6 +105,7 @@ public class PinotLogicalTableResource {
     return _pinotHelixResourceManager.getAllLogicalTableNames(databaseName);
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/logicalTables/{tableName}")

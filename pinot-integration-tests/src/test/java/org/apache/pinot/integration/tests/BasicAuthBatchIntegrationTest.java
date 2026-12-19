@@ -137,6 +137,12 @@ public class BasicAuthBatchIntegrationTest extends ClusterTest {
   @Override
   protected void overrideMinionConf(PinotConfiguration minionConf) {
     BasicAuthTestUtils.addMinionConfiguration(minionConf);
+    minionConf.setProperty("pinot.minion.admin.access.control.factory.class", BasicAuthAccessFactory.class.getName());
+    minionConf.setProperty("pinot.minion.admin.access.control.principals", "admin,user");
+    minionConf.setProperty("pinot.minion.admin.access.control.principals.admin.password", "verysecret");
+    minionConf.setProperty("pinot.minion.admin.access.control.principals.admin.permissions", "admin");
+    minionConf.setProperty("pinot.minion.admin.access.control.principals.user.password", "secret");
+    minionConf.setProperty("pinot.minion.admin.access.control.principals.user.permissions", "read");
   }
 
   @Override
@@ -150,13 +156,25 @@ public class BasicAuthBatchIntegrationTest extends ClusterTest {
   }
 
   @Test
-  public void testBrokerNoAuth() {
-    try {
-      sendPostRequest("http://localhost:" + getRandomBrokerPort() + "/query/sql", "{\"sql\":\"SELECT now()\"}");
-    } catch (IOException e) {
-      HttpErrorStatusException httpErrorStatusException = (HttpErrorStatusException) e.getCause();
-      Assert.assertEquals(httpErrorStatusException.getStatusCode(), 401, "must return 401");
+  public void testAdminApiAuthentication()
+      throws IOException {
+    for (String baseUrl : List.of("http://localhost:" + getControllerPort(), getBrokerBaseApiUrl(),
+        "http://localhost:" + getServerAdminApiPort(), getMinionBaseApiUrl())) {
+      String url = baseUrl + "/uptime";
+      IOException e = expectThrows(IOException.class, () -> sendGetRequest(url));
+      assertEquals(((HttpErrorStatusException) e.getCause()).getStatusCode(), 401, url);
+      assertTrue(Long.parseLong(sendGetRequest(url, AUTH_HEADER)) >= 0, url);
     }
+    IOException denied = expectThrows(IOException.class,
+        () -> sendGetRequest(getMinionBaseApiUrl() + "/uptime", AUTH_HEADER_USER));
+    assertEquals(((HttpErrorStatusException) denied.getCause()).getStatusCode(), 403);
+  }
+
+  @Test
+  public void testBrokerNoAuth() {
+    String url = "http://localhost:" + getRandomBrokerPort() + "/query/sql";
+    IOException e = expectThrows(IOException.class, () -> sendPostRequest(url, "{\"sql\":\"SELECT now()\"}"));
+    assertEquals(((HttpErrorStatusException) e.getCause()).getStatusCode(), 401, e.getMessage());
   }
 
   @Test
@@ -353,12 +371,9 @@ public class BasicAuthBatchIntegrationTest extends ClusterTest {
 
   @Test
   public void testControllerGetTablesNoAuth() {
-    try {
-      // NOTE: the endpoint is protected implicitly (without annotation) by BasicAuthAccessControlFactory
-      sendGetRequest("http://localhost:" + getControllerPort() + "/tables");
-    } catch (IOException e) {
-      Assert.assertTrue(e.getMessage().contains("401"));
-    }
+    String url = "http://localhost:" + getControllerPort() + "/tables";
+    IOException e = expectThrows(IOException.class, () -> sendGetRequest(url));
+    assertEquals(((HttpErrorStatusException) e.getCause()).getStatusCode(), 401, e.getMessage());
   }
 
   @Test
@@ -408,13 +423,8 @@ public class BasicAuthBatchIntegrationTest extends ClusterTest {
     Assert.assertTrue(tableSizeResponse.get("reportedSizeInBytes").asLong() > 0,
         "must return the size reported by the Server");
 
-    // user with valid auth but no table access - must return 403
-    try {
-      sendPostRequest("http://localhost:" + getRandomBrokerPort() + "/query/sql",
-          "{\"sql\":\"SELECT count(*) FROM baseballStats\"}", AUTH_HEADER_USER);
-    } catch (IOException e) {
-      HttpErrorStatusException httpErrorStatusException = (HttpErrorStatusException) e.getCause();
-      Assert.assertEquals(httpErrorStatusException.getStatusCode(), 403, "must return 403");
-    }
+    // The user has valid credentials but no access to this table.
+    assertForbidden("http://localhost:" + getRandomBrokerPort() + "/query/sql",
+        "{\"sql\":\"SELECT count(*) FROM baseballStats\"}", AUTH_HEADER_USER);
   }
 }

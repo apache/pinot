@@ -48,6 +48,8 @@ import org.apache.helix.AccessOption;
 import org.apache.helix.store.zk.ZkHelixPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.pinot.common.metadata.ZKMetadataProvider;
+import org.apache.pinot.controller.api.access.AccessType;
+import org.apache.pinot.controller.api.access.Authenticate;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
 import org.apache.pinot.core.auth.Actions;
@@ -100,6 +102,7 @@ public class PinotMaterializedViewRestletResource {
   @Inject
   PinotHelixResourceManager _pinotHelixResourceManager;
 
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/materializedViews")
@@ -137,6 +140,7 @@ public class PinotMaterializedViewRestletResource {
     return result.toString();
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/materializedViews/{materializedViewTableName}")
@@ -187,6 +191,7 @@ public class PinotMaterializedViewRestletResource {
     }
   }
 
+  @Authenticate(AccessType.DELETE)
   @DELETE
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/materializedViews/{materializedViewTableName}")

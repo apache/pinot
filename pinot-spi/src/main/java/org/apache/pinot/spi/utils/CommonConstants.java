@@ -2316,6 +2316,8 @@ public class CommonConstants {
     public static final String METADATA_EVENT_OBSERVER_PREFIX = "metadata.event.notifier";
 
     // Config keys
+    public static final String PREFIX_OF_CONFIG_OF_ACCESS_CONTROL = "pinot.minion.admin.access.control";
+    public static final String ACCESS_CONTROL_FACTORY_CLASS = PREFIX_OF_CONFIG_OF_ACCESS_CONTROL + ".factory.class";
     public static final String CONFIG_OF_SWAGGER_USE_HTTPS = "pinot.minion.swagger.use.https";
     public static final String CONFIG_OF_METRICS_PREFIX_KEY = "pinot.minion.metrics.prefix";
     public static final String CONFIG_OF_MAX_CONCURRENT_TASKS_PER_INSTANCE =

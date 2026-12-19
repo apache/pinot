@@ -77,7 +77,9 @@ public interface AccessControl extends FineGrainedAccessControl {
 
   /// Determines whether the controller filter protects only endpoints annotated with [Authenticate].
   ///
-  /// When the filter runs, it also checks [org.apache.pinot.core.auth.Authorize] actions where present.
+  /// Built-in resources declare an access type unless they are public or authorize the request themselves.
+  /// When upgrading, providers that opt into annotation-only protection should check their grants for these
+  /// operations. The filter also checks [org.apache.pinot.core.auth.Authorize] actions where present.
   ///
   /// @return `true` to protect only endpoints annotated with [Authenticate], `false` otherwise
   default boolean protectAnnotatedOnly() {

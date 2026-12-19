@@ -23,6 +23,7 @@ import javax.ws.rs.GET;
 import javax.ws.rs.Path;
 import javax.ws.rs.Produces;
 import javax.ws.rs.core.MediaType;
+import org.apache.pinot.core.auth.PublicAccess;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -35,6 +36,7 @@ public class LandingPageHandler {
   // So, the framework does not serve base index.html page correctly. See ControllerAdminApiApplication
   // for more details.
   @GET
+  @PublicAccess
   @Produces(MediaType.TEXT_HTML)
   public InputStream getIndexPage() {
     return getClass().getClassLoader().getResourceAsStream("webapp/index.html");

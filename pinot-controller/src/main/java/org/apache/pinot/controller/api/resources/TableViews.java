@@ -57,6 +57,8 @@ import org.apache.pinot.common.lineage.SegmentLineageAccessHelper;
 import org.apache.pinot.common.lineage.SegmentLineageUtils;
 import org.apache.pinot.common.utils.DatabaseUtils;
 import org.apache.pinot.common.utils.LLCSegmentName;
+import org.apache.pinot.controller.api.access.AccessType;
+import org.apache.pinot.controller.api.access.Authenticate;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
 import org.apache.pinot.core.auth.Actions;
@@ -97,6 +99,7 @@ public class TableViews {
   public static class TableView extends org.apache.pinot.common.restlet.resources.TableView {
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/tables/{tableName}/idealstate")
@@ -118,6 +121,7 @@ public class TableViews {
     return tableIdealStateView;
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/tables/{tableName}/externalview")
@@ -139,6 +143,7 @@ public class TableViews {
     return tableExternalView;
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/tables/{tableName}/segmentsStatus")
@@ -172,6 +177,7 @@ public class TableViews {
     return JsonUtils.objectToPrettyString(segmentStatusInfoListMap);
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/tables/{tableName}/badLLCSegmentsPerPartition")

@@ -321,6 +321,7 @@ public class PinotRealtimeTableResource {
     return response;
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tables/forceCommitStatus/{jobId}")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_FORCE_COMMIT_STATUS)
@@ -368,6 +369,7 @@ public class PinotRealtimeTableResource {
     return JsonUtils.objectToJsonNode(result);
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tables/{tableName}/pauseStatus")
   @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_PAUSE_STATUS)
@@ -387,6 +389,7 @@ public class PinotRealtimeTableResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tables/{tableName}/consumingSegmentsInfo")
   @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_CONSUMING_SEGMENTS)
@@ -421,6 +424,7 @@ public class PinotRealtimeTableResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tables/{tableName}/pauselessDebugInfo")
   @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_DEBUG_INFO)
@@ -460,6 +464,7 @@ public class PinotRealtimeTableResource {
   }
 
 
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/tables/{tableName}/consumerWatermarks")

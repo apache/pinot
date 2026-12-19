@@ -31,6 +31,7 @@ import javax.ws.rs.core.Response.Status;
 import javax.ws.rs.core.UriInfo;
 import org.apache.pinot.server.access.AccessControl;
 import org.apache.pinot.server.access.AccessControlFactory;
+import org.apache.pinot.server.access.AdminApiAccessControlFilter;
 import org.apache.pinot.server.access.HttpRequesterIdentity;
 import org.apache.pinot.server.api.resources.HealthCheckResource;
 import org.apache.pinot.spi.auth.BasicAuthorizationResultImpl;
@@ -194,7 +195,7 @@ public class ServerAdminApiAccessControlFilterTest {
 
   private static void setField(Object target, String fieldName, Object value)
       throws Exception {
-    Field field = target.getClass().getDeclaredField(fieldName);
+    Field field = AdminApiAccessControlFilter.class.getDeclaredField(fieldName);
     field.setAccessible(true);
     field.set(target, value);
   }

@@ -26,6 +26,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import javax.annotation.Nullable;
+import javax.ws.rs.GET;
 import javax.ws.rs.QueryParam;
 import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.core.HttpHeaders;
@@ -33,6 +34,7 @@ import javax.ws.rs.core.MultivaluedMap;
 import javax.ws.rs.core.Response;
 import javax.ws.rs.core.UriInfo;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.pinot.common.swagger.SwaggerApiListingResource;
 import org.apache.pinot.common.utils.DatabaseUtils;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.slf4j.Logger;
@@ -47,6 +49,13 @@ public class FineGrainedAuthUtils {
   private static final Map<Method, Set<String>> DECLARED_QUERY_PARAMS = new ConcurrentHashMap<>();
 
   private FineGrainedAuthUtils() {
+  }
+
+  /// Controller and Broker expose their Swagger description and explicitly public GET methods for UI bootstrap.
+  /// Other resources use the configured access control even when their URL looks like a static file.
+  public static boolean isPublicEndpoint(Method method) {
+    return method.isAnnotationPresent(GET.class) && (method.isAnnotationPresent(PublicAccess.class)
+        || method.getDeclaringClass() == SwaggerApiListingResource.class);
   }
 
   /// Returns the names `endpointMethod` binds as [QueryParam]s.

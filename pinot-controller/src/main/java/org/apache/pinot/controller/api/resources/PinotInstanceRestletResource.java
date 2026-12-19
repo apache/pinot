@@ -98,6 +98,7 @@ public class PinotInstanceRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/instances")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_INSTANCE)
@@ -115,6 +116,7 @@ public class PinotInstanceRestletResource {
     return new Instances(_pinotHelixResourceManager.getAllInstances());
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/liveinstances")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_INSTANCE)
@@ -128,6 +130,7 @@ public class PinotInstanceRestletResource {
     return new Instances(_pinotHelixResourceManager.getAllLiveInstances());
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/instances/{instanceName}")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_INSTANCE)
@@ -523,6 +526,7 @@ public class PinotInstanceRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/instances/dropInstance/validate")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_INSTANCE)

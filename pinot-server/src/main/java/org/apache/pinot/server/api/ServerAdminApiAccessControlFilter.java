@@ -18,24 +18,13 @@
  */
 package org.apache.pinot.server.api;
 
-import java.io.IOException;
 import java.lang.reflect.Method;
 import javax.annotation.Priority;
-import javax.inject.Inject;
+import javax.ws.rs.HttpMethod;
 import javax.ws.rs.Priorities;
-import javax.ws.rs.WebApplicationException;
-import javax.ws.rs.container.ContainerRequestContext;
-import javax.ws.rs.container.ContainerRequestFilter;
-import javax.ws.rs.container.ResourceInfo;
-import javax.ws.rs.core.Context;
-import javax.ws.rs.core.HttpHeaders;
-import javax.ws.rs.core.MediaType;
-import javax.ws.rs.core.Response;
-import org.apache.pinot.server.access.AccessControlFactory;
-import org.apache.pinot.server.access.HttpRequesterIdentity;
+import org.apache.pinot.server.access.AdminApiAccessControlFilter;
 import org.apache.pinot.server.api.resources.HealthCheckResource;
 import org.apache.pinot.server.api.resources.TablesResource;
-import org.apache.pinot.spi.auth.AuthorizationResult;
 
 
 /// Enforces the authorization boundary for the Server administrative API.
@@ -44,40 +33,13 @@ import org.apache.pinot.spi.auth.AuthorizationResult;
 /// access checks. Every other Server route, including custom resource routes, requires administrative authorization
 /// from the configured Server access control.
 @Priority(Priorities.AUTHENTICATION)
-public class ServerAdminApiAccessControlFilter implements ContainerRequestFilter {
-  private static final String GET = "GET";
-
-  @Inject
-  private AccessControlFactory _accessControlFactory;
-
-  @Context
-  private ResourceInfo _resourceInfo;
-
-  @Context
-  private HttpHeaders _httpHeaders;
-
+public class ServerAdminApiAccessControlFilter extends AdminApiAccessControlFilter {
   @Override
-  public void filter(ContainerRequestContext requestContext)
-      throws IOException {
-    Method endpointMethod = _resourceInfo.getResourceMethod();
-    Object originalRequestMethod = requestContext.getProperty(ServerRequestMethodCaptureFilter.REQUEST_METHOD_PROPERTY);
-    String requestMethod = originalRequestMethod instanceof String ? (String) originalRequestMethod
-        : requestContext.getMethod();
-    if (GET.equals(requestMethod) && HealthCheckResource.class.equals(_resourceInfo.getResourceClass())
-        && endpointMethod != null && endpointMethod.isAnnotationPresent(ServerPublicAccess.class)) {
-      return;
+  protected boolean isExempt(String requestMethod, Class<?> resourceClass, Method endpointMethod) {
+    if (HttpMethod.GET.equals(requestMethod) && HealthCheckResource.class.equals(resourceClass)
+        && endpointMethod.isAnnotationPresent(ServerPublicAccess.class)) {
+      return true;
     }
-    if (TablesResource.class.equals(_resourceInfo.getResourceClass()) && endpointMethod != null
-        && endpointMethod.isAnnotationPresent(ServerDataAccess.class)) {
-      return;
-    }
-
-    HttpRequesterIdentity requesterIdentity = new HttpRequesterIdentity(_httpHeaders);
-    requesterIdentity.setEndpointUrl(requestContext.getUriInfo().getRequestUri().toString());
-    AuthorizationResult authorizationResult = _accessControlFactory.create().authorizeAdminAccess(requesterIdentity);
-    if (!authorizationResult.hasAccess()) {
-      throw new WebApplicationException(Response.status(Response.Status.FORBIDDEN)
-          .type(MediaType.TEXT_PLAIN_TYPE).entity("Forbidden").build());
-    }
+    return TablesResource.class.equals(resourceClass) && endpointMethod.isAnnotationPresent(ServerDataAccess.class);
   }
 }
