@@ -516,6 +516,23 @@ public class RecordTransformerTest {
     }
   }
 
+  /// Every record without a value gets the same default array, and each of them counts as sanitized.
+  @Test
+  public void testSanitizeMultiValueDefault() {
+    Schema schema = new Schema.SchemaBuilder()
+        .addMultiValueDimension("mvString", DataType.STRING, 2, "default")
+        .build();
+    RecordTransformer nullValueTransformer = new NullValueTransformer(TABLE_CONFIG, schema);
+    RecordTransformer sanitizationTransformer = new SanitizationTransformer(schema);
+    for (int i = 0; i < NUM_ROUNDS; i++) {
+      GenericRow record = new GenericRow();
+      nullValueTransformer.transform(record);
+      sanitizationTransformer.transform(record);
+      assertEquals(record.getValue("mvString"), new Object[]{"de"});
+      assertTrue(record.isSanitized());
+    }
+  }
+
   @Test
   public void testSpecialValueTransformer() {
     RecordTransformer transformer = new SpecialValueTransformer(SCHEMA);

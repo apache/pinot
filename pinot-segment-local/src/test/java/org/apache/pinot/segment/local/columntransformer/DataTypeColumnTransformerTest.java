@@ -19,14 +19,17 @@
 package org.apache.pinot.segment.local.columntransformer;
 
 import java.math.BigDecimal;
+import java.util.List;
 import javax.annotation.Nullable;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.config.table.UpsertConfig;
 import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.ColumnReader;
 import org.apache.pinot.spi.utils.PinotDataType;
+import org.apache.pinot.spi.utils.UuidUtils;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.mockito.Mockito;
 import org.testng.annotations.Test;
@@ -597,6 +600,28 @@ public class DataTypeColumnTransformerTest {
     // Try to convert invalid string to int - should return null
     Object result = transformer.transform("not_a_number");
     assertNull(result, "Invalid conversion should return null when continueOnError=true");
+  }
+
+  @Test
+  public void testUuidPrimaryKeyMustBeCanonical() {
+    String canonicalUuid = "550e8400-e29b-41d4-a716-446655440000";
+    String uppercaseUuid = "550E8400-E29B-41D4-A716-446655440000";
+    Schema schema = new Schema.SchemaBuilder()
+        .addSingleValueDimension(COLUMN_NAME, FieldSpec.DataType.UUID)
+        .setPrimaryKeyColumns(List.of(COLUMN_NAME))
+        .build();
+    TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME)
+        .setTableName("testTable")
+        .setUpsertConfig(new UpsertConfig(UpsertConfig.Mode.FULL))
+        .build();
+    DataTypeColumnTransformer transformer = new DataTypeColumnTransformer(tableConfig, schema,
+        schema.getFieldSpecFor(COLUMN_NAME), mockReader(PinotDataType.STRING));
+
+    assertEquals(transformer.transform(List.of(canonicalUuid)), UuidUtils.toBytes(canonicalUuid));
+    for (Object value : List.of(uppercaseUuid, List.of(uppercaseUuid))) {
+      RuntimeException e = expectThrows(RuntimeException.class, () -> transformer.transform(value));
+      assertTrue(e.getCause().getMessage().startsWith("Non-canonical UUID primary key value '" + uppercaseUuid + "'"));
+    }
   }
 
   @Test
