@@ -246,6 +246,18 @@ public class ConsumerCoordinator {
         release -> release != null && release.segmentName().equals(segmentName) ? null : release);
   }
 
+  /// Takes the permit back without waiting, for a segment that released it before it was sealed and has to consume
+  /// again, e.g. to catch up after a failed commit. Once the permit is held, clears the segment's unsealed release:
+  /// the segment no longer stops at the recorded offset, and its next release records a new one.
+  /// @return true if the caller now owns the permit and must release it, or false if another consumer holds it
+  public boolean tryReacquireUnsealed(String segmentName) {
+    if (!_semaphore.tryAcquire()) {
+      return false;
+    }
+    clearUnsealedRelease(segmentName);
+    return true;
+  }
+
   @Nullable
   public UnsealedRelease getUnsealedRelease() {
     return _unsealedRelease.get();
