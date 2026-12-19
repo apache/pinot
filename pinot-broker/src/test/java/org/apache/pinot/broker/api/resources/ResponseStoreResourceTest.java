@@ -30,8 +30,13 @@ import org.apache.pinot.common.cursors.AbstractResponseStore;
 import org.apache.pinot.common.response.broker.CursorResponseNative;
 import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.TargetType;
+import org.apache.pinot.spi.auth.AuthorizationResult;
+import org.apache.pinot.spi.auth.BasicAuthorizationResultImpl;
 import org.apache.pinot.spi.auth.TableAuthorizationResult;
+import org.apache.pinot.spi.auth.TableRowColAccessResultImpl;
+import org.apache.pinot.spi.auth.broker.RequesterIdentity;
 import org.apache.pinot.spi.env.PinotConfiguration;
+import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.glassfish.grizzly.http.server.Request;
 import org.mockito.InjectMocks;
@@ -144,32 +149,52 @@ public class ResponseStoreResourceTest {
   @Test
   public void testCursorRequiresStoredLookupPermissions()
       throws Exception {
-    CursorResponseNative response = new CursorResponseNative();
-    response.setTablesQueried(Set.of("analytics.events"));
+    CursorResponseNative response = mockStoredCursor();
     Set<String> lookupTables = Set.of("analytics.categories_OFFLINE");
     response.setAuthorizedLookupTables(lookupTables);
-    when(_responseStore.exists("cursor")).thenReturn(true);
-    when(_responseStore.readResponse("cursor")).thenReturn(response);
-    when(_request.getHeaderNames()).thenReturn(List.of());
-    when(_request.getRequestURL()).thenReturn(new StringBuilder("http://localhost/responseStore/cursor"));
-    when(_accessControlFactory.create()).thenReturn(_accessControl);
-    when(_accessControl.authorize(any(), eq(Set.of("analytics.events"))))
-        .thenReturn(TableAuthorizationResult.success());
     when(_accessControl.authorizeLookupTables(any(), eq(lookupTables)))
         .thenReturn(new TableAuthorizationResult(lookupTables));
 
-    WebApplicationException denied = expectThrows(WebApplicationException.class,
-        () -> _resource.getSqlQueryMetadata("cursor", _request, _httpHeaders));
-    assertEquals(denied.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
-    _resource.getSqlQueryResult("cursor", 0, 10, _request, _httpHeaders, _asyncResponse);
-    verify(_asyncResponse).resume(any(WebApplicationException.class));
-    verify(_responseStore, never()).handleCursorRequest("cursor", 0, 10);
+    assertCursorReadDenied();
 
     when(_accessControl.authorizeLookupTables(any(), eq(lookupTables))).thenReturn(TableAuthorizationResult.success());
     when(_accessControl.hasAccess(_httpHeaders, TargetType.TABLE, "analytics.categories_OFFLINE", Actions.Table.QUERY))
         .thenReturn(true);
     assertSame(_resource.getSqlQueryMetadata("cursor", _request, _httpHeaders), response);
     assertFalse(JsonUtils.objectToJsonNode(response).has("authorizedLookupTables"));
+    assertFalse(JsonUtils.objectToJsonNode(response).has("authorizedQueryTables"));
+    assertFalse(JsonUtils.objectToJsonNode(response).has("authorizedPhysicalTables"));
+  }
+
+  @Test
+  public void testCursorRequiresOriginalPhysicalSources()
+      throws Exception {
+    CursorResponseNative response = mockStoredCursor();
+    response.setAuthorizedLookupTables(Set.of());
+    Set<String> sources = Set.of("analytics.archive_OFFLINE", "analytics.current_REALTIME");
+    response.setAuthorizedPhysicalTables(sources);
+    when(_accessControl.authorizePhysicalTables(any(), eq(sources))).thenReturn(new TableAuthorizationResult(sources));
+    assertCursorReadDenied();
+  }
+
+  @Test
+  public void testCursorRechecksPhysicalSourceFilters()
+      throws Exception {
+    CursorResponseNative response = mockStoredCursor();
+    response.setAuthorizedLookupTables(Set.of());
+    String source = "analytics.archive_OFFLINE";
+    response.setAuthorizedPhysicalTables(Set.of(source));
+    when(_accessControl.authorizePhysicalTables(any(), eq(Set.of(source))))
+        .thenReturn(TableAuthorizationResult.success());
+    when(_accessControl.authorize(_httpHeaders, TargetType.TABLE, source, Actions.Table.QUERY))
+        .thenReturn(BasicAuthorizationResultImpl.success());
+    when(_brokerConf.getProperty(CommonConstants.Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH,
+        CommonConstants.Broker.DEFAULT_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH)).thenReturn(true);
+    when(_accessControl.getRowColFilters(any(), eq("analytics.events")))
+        .thenReturn(TableRowColAccessResultImpl.unrestricted());
+    assertSame(_resource.getSqlQueryMetadata("cursor", _request, _httpHeaders), response);
+    when(_accessControl.hasPhysicalTableRowFilters(any(), eq(source))).thenReturn(true);
+    assertCursorReadDenied();
   }
 
   @Test
@@ -178,6 +203,8 @@ public class ResponseStoreResourceTest {
     CursorResponseNative response = new CursorResponseNative();
     Set<String> tables = Set.of("events", "categories");
     response.setTablesQueried(tables);
+    response.setAuthorizedQueryTables(tables);
+    response.setAuthorizedPhysicalTables(Set.of());
     response.setAuthorizedLookupTables(Set.of());
     when(_responseStore.exists("cursor")).thenReturn(true);
     when(_responseStore.readResponse("cursor")).thenReturn(response);
@@ -186,7 +213,74 @@ public class ResponseStoreResourceTest {
     when(_accessControlFactory.create()).thenReturn(_accessControl);
     when(_accessControl.authorize(any(), eq(tables)))
         .thenReturn(new TableAuthorizationResult(Set.of("categories")));
+    for (String table : tables) {
+      when(_accessControl.hasAccess(_httpHeaders, TargetType.TABLE, table, Actions.Table.QUERY)).thenReturn(true);
+      when(_accessControl.authorize(_httpHeaders, TargetType.TABLE, table, Actions.Table.QUERY)).thenCallRealMethod();
+    }
 
+    assertCursorReadDenied();
+  }
+
+  @Test
+  public void testRejectsCursorWithoutVerifiedLookupScope()
+      throws Exception {
+    mockStoredCursor();
+    assertCursorReadDenied();
+  }
+
+  @Test
+  public void testRejectsCursorWithoutResolvedQueryScope()
+      throws Exception {
+    CursorResponseNative response = mockStoredCursor();
+    response.setAuthorizedLookupTables(Set.of());
+    response.setAuthorizedQueryTables(null);
+    assertCursorReadDenied();
+  }
+
+  @Test
+  public void testCursorUsesResolvedTableForQueryAction()
+      throws Exception {
+    CursorResponseNative response = mockStoredCursor();
+    response.setAuthorizedLookupTables(Set.of());
+    response.setAuthorizedQueryTables(Set.of("analytics.events_OFFLINE"));
+    // This provider only overrides authorize for actions. The default hasAccess allows every action.
+    when(_accessControlFactory.create()).thenReturn(new AccessControl() {
+      @Override
+      public TableAuthorizationResult authorize(RequesterIdentity requester, Set<String> tables) {
+        assertEquals(tables, Set.of("analytics.events_OFFLINE"));
+        return TableAuthorizationResult.success();
+      }
+
+      @Override
+      public AuthorizationResult authorize(HttpHeaders headers, TargetType type, String table, String action) {
+        assertEquals(type, TargetType.TABLE);
+        assertEquals(action, Actions.Table.QUERY);
+        return new BasicAuthorizationResultImpl(table.equals("analytics.events"));
+      }
+    });
+    assertCursorReadDenied();
+  }
+
+  @Test
+  public void testCursorRespectsRowFilterSetting()
+      throws Exception {
+    CursorResponseNative response = mockStoredCursor();
+    response.setAuthorizedLookupTables(Set.of());
+    assertSame(_resource.getSqlQueryMetadata("cursor", _request, _httpHeaders), response);
+    verify(_accessControl, never()).getRowColFilters(any(), any());
+
+    when(_brokerConf.getProperty(CommonConstants.Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH,
+        CommonConstants.Broker.DEFAULT_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH)).thenReturn(true);
+    when(_accessControl.getRowColFilters(any(), eq("analytics.events")))
+        .thenReturn(TableRowColAccessResultImpl.unrestricted());
+    assertSame(_resource.getSqlQueryMetadata("cursor", _request, _httpHeaders), response);
+    when(_accessControl.getRowColFilters(any(), eq("analytics.events")))
+        .thenReturn(new TableRowColAccessResultImpl(List.of("region = 'US'")));
+    assertCursorReadDenied();
+  }
+
+  private void assertCursorReadDenied()
+      throws Exception {
     WebApplicationException denied = expectThrows(WebApplicationException.class,
         () -> _resource.getSqlQueryMetadata("cursor", _request, _httpHeaders));
     assertEquals(denied.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
@@ -195,21 +289,21 @@ public class ResponseStoreResourceTest {
     verify(_responseStore, never()).handleCursorRequest("cursor", 0, 10);
   }
 
-  @Test
-  public void testRejectsCursorWithoutVerifiedLookupScope()
+  private CursorResponseNative mockStoredCursor()
       throws Exception {
     CursorResponseNative response = new CursorResponseNative();
     Set<String> tables = Set.of("analytics.events");
     response.setTablesQueried(tables);
+    response.setAuthorizedQueryTables(tables);
+    response.setAuthorizedPhysicalTables(Set.of());
     when(_responseStore.exists("cursor")).thenReturn(true);
     when(_responseStore.readResponse("cursor")).thenReturn(response);
     when(_request.getHeaderNames()).thenReturn(List.of());
     when(_request.getRequestURL()).thenReturn(new StringBuilder("http://localhost/responseStore/cursor"));
     when(_accessControlFactory.create()).thenReturn(_accessControl);
     when(_accessControl.authorize(any(), eq(tables))).thenReturn(TableAuthorizationResult.success());
-
-    WebApplicationException denied = expectThrows(WebApplicationException.class,
-        () -> _resource.getSqlQueryMetadata("cursor", _request, _httpHeaders));
-    assertEquals(denied.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
+    when(_accessControl.authorize(_httpHeaders, TargetType.TABLE, "analytics.events", Actions.Table.QUERY))
+        .thenReturn(BasicAuthorizationResultImpl.success());
+    return response;
   }
 }

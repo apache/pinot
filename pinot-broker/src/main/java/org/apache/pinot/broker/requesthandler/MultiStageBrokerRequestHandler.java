@@ -522,8 +522,12 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
       prepareCompiledQueryForPlanning(compiledQuery, requestId, requestContext, httpHeaders);
 
       if (sqlNodeAndOptions.getSqlNode().getKind() == SqlKind.EXPLAIN) {
-        return explain(compiledQuery, requestId, requesterIdentity, requestContext, httpHeaders, queryTimer,
-            idSetSubqueries, lookupRowFilterCheck);
+        BrokerResponse response = explain(compiledQuery, requestId, requesterIdentity, requestContext, httpHeaders,
+            queryTimer, idSetSubqueries, lookupRowFilterCheck);
+        if (QueryOptionsUtils.isGetCursor(compiledQuery.getOptions())) {
+          response.setRLSFiltersApplied(rlsFiltersApplied);
+        }
+        return response;
       } else {
         return query(compiledQuery, requestId, requesterIdentity, requestContext, httpHeaders, queryTimer,
             rlsFiltersApplied, queryWasLogged, workloadName, lookupRowFilterCheck, refreshValidator);
@@ -655,10 +659,15 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
       TableAuthorizationResult authorization =
           hasTableAccess(requesterIdentity, canonicalTables, requestContext, httpHeaders);
       if (authorization.hasAccess()) {
-        authorization = authorizeLogicalSources(requesterIdentity, requestContext, httpHeaders, sources);
+        authorization = authorizeLogicalSources(requesterIdentity, requestContext, httpHeaders, sources,
+            compiledQuery.getOptions());
       }
       if (!authorization.hasAccess()) {
         throwTableAccessError(authorization);
+      }
+      if (QueryOptionsUtils.isGetCursor(compiledQuery.getOptions())) {
+        // EXPLAIN and optimized plans need not report every table that was checked during compilation.
+        canonicalTables.forEach(requestContext::addAuthorizedQueryTable);
       }
       return _enableRowColumnLevelAuth
           && applyRlsFilters(requesterIdentity, canonicalTables, logicalTables, compiledQuery.getOptions());
@@ -682,9 +691,9 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
 
   @VisibleForTesting
   TableAuthorizationResult authorizePlannedSources(RequesterIdentity requesterIdentity, RequestContext requestContext,
-      HttpHeaders httpHeaders, Collection<DispatchablePlanFragment> fragments) {
+      HttpHeaders httpHeaders, Collection<DispatchablePlanFragment> fragments, Map<String, String> queryOptions) {
     return authorizeLogicalSources(requesterIdentity, requestContext, httpHeaders,
-        getPlannedLogicalTableSources(fragments));
+        getPlannedLogicalTableSources(fragments), queryOptions);
   }
 
   @VisibleForTesting
@@ -693,7 +702,7 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
       Map<String, String> queryOptions) {
     Set<String> sources = getPlannedLogicalTableSources(List.of(fragment));
     TableAuthorizationResult authorization =
-        authorizeLogicalSources(requesterIdentity, requestContext, httpHeaders, sources);
+        authorizeLogicalSources(requesterIdentity, requestContext, httpHeaders, sources, queryOptions);
     String tableName = fragment.getTableName();
     if (authorization.hasAccess() && !sources.isEmpty() && tableName != null
         && RlsUtils.isRlsAppliedForTable(queryOptions, tableName)) {
@@ -704,7 +713,7 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
   }
 
   private TableAuthorizationResult authorizeLogicalSources(RequesterIdentity requesterIdentity,
-      RequestContext requestContext, HttpHeaders httpHeaders, Set<String> sources) {
+      RequestContext requestContext, HttpHeaders httpHeaders, Set<String> sources, Map<String, String> queryOptions) {
     if (sources.isEmpty()) {
       return TableAuthorizationResult.success();
     }
@@ -718,6 +727,9 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
           return new TableAuthorizationResult(Set.of(source));
         }
       }
+    }
+    if (result.hasAccess() && QueryOptionsUtils.isGetCursor(queryOptions)) {
+      requestContext.addAuthorizedPhysicalTables(sources);
     }
     return result;
   }
@@ -982,7 +994,7 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
     DispatchableSubPlan planToExplain = queryPlanResult.getQueryPlan();
     if (planToExplain != null) {
       TableAuthorizationResult authorization = authorizePlannedSources(requesterIdentity, requestContext, httpHeaders,
-          planToExplain.getQueryStageMap().values());
+          planToExplain.getQueryStageMap().values(), queryOptions);
       if (!authorization.hasAccess()) {
         throwTableAccessError(authorization);
       }
@@ -1123,6 +1135,8 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
     if (trackCursorDependencies) {
       parentContext.addCursorSubqueryTables(response.getTablesQueried());
       parentContext.addCursorSubqueryTables(requestContext.getCursorSubqueryTables());
+      requestContext.getAuthorizedQueryTables().forEach(parentContext::addAuthorizedQueryTable);
+      parentContext.addAuthorizedPhysicalTables(requestContext.getAuthorizedPhysicalTables());
       parentContext.addAuthorizedLookupTables(requestContext.getAuthorizedLookupTables());
     }
     return rows.isEmpty() ? null : (String) rows.get(0)[0];
@@ -1201,10 +1215,13 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
         hasTableAccess(requesterIdentity, tableNames, requestContext, httpHeaders);
     if (tableAuthorizationResult.hasAccess()) {
       tableAuthorizationResult = authorizePlannedSources(requesterIdentity, requestContext, httpHeaders,
-          dispatchableSubPlan.getQueryStageMap().values());
+          dispatchableSubPlan.getQueryStageMap().values(), query.getOptions());
     }
     if (!tableAuthorizationResult.hasAccess()) {
       throwTableAccessError(tableAuthorizationResult);
+    }
+    if (QueryOptionsUtils.isGetCursor(query.getOptions())) {
+      tableNames.forEach(requestContext::addAuthorizedQueryTable);
     }
 
     checkLookupJoinRowFilters(dispatchableSubPlan, lookupRowFilterCheck);

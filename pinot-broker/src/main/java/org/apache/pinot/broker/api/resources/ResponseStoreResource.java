@@ -55,7 +55,7 @@ import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.Authorize;
 import org.apache.pinot.core.auth.ManualAuthorization;
 import org.apache.pinot.core.auth.TargetType;
-import org.apache.pinot.spi.auth.TableAuthorizationResult;
+import org.apache.pinot.spi.auth.AuthorizationResult;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.glassfish.grizzly.http.server.Request;
@@ -214,20 +214,23 @@ public class ResponseStoreResource {
     CursorResponse response = _responseStore.readResponse(requestId);
     AccessControl accessControl = _accessControlFactory.create();
     HttpRequesterIdentity requester = PinotClientRequest.makeHttpIdentity(requestContext);
-    TableAuthorizationResult result = accessControl.authorize(requester, response.getTablesQueried());
+    Set<String> tables = response.getAuthorizedQueryTables();
+    Set<String> physicalTables = response.getAuthorizedPhysicalTables();
+    Set<String> lookupTables = response.getAuthorizedLookupTables();
+    if (tables == null || physicalTables == null || lookupTables == null) {
+      throw new WebApplicationException("Cursor permission scope is unavailable. Run the query again.",
+          Response.Status.FORBIDDEN);
+    }
+    boolean rowFiltersEnabled = _brokerConf.getProperty(
+        CommonConstants.Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH,
+        CommonConstants.Broker.DEFAULT_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH);
+    AuthorizationResult result = AccessControl.authorizeCursorTables(accessControl, requester, headers, tables,
+        physicalTables, rowFiltersEnabled);
     if (!result.hasAccess()) {
       throw new WebApplicationException(
           Response.status(Response.Status.FORBIDDEN).entity(result.getFailureMessage()).build());
     }
-    Set<String> lookupTables = response.getAuthorizedLookupTables();
-    if (lookupTables == null) {
-      throw new WebApplicationException("Cursor permission scope is unavailable. Run the query again.",
-          Response.Status.FORBIDDEN);
-    }
     if (!lookupTables.isEmpty()) {
-      boolean rowFiltersEnabled = _brokerConf.getProperty(
-          CommonConstants.Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH,
-          CommonConstants.Broker.DEFAULT_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH);
       if (!accessControl.authorizeLookupTables(requester, lookupTables).hasAccess()
           || lookupTables.stream().anyMatch(table ->
               !accessControl.hasAccess(headers, TargetType.TABLE, table, Actions.Table.QUERY)

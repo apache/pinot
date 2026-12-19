@@ -39,6 +39,8 @@ public class DefaultRequestContext implements RequestScope {
   private String _query;
   private QueryFingerprint _queryFingerprint;
   private List<String> _tableNames = new ArrayList<>();
+  private Set<String> _authorizedQueryTables;
+  private Set<String> _authorizedPhysicalTables;
   private Set<String> _authorizedLookupTables = Set.of();
   private Set<String> _cursorSubqueryTables = Set.of();
   private long _processingTimeMillis = -1;
@@ -292,6 +294,34 @@ public class DefaultRequestContext implements RequestScope {
   @Override
   public List<String> getTableNames() {
     return _tableNames;
+  }
+
+  @Override
+  public void addAuthorizedQueryTable(String table) {
+    if (_authorizedQueryTables == null) {
+      _authorizedQueryTables = new HashSet<>();
+    }
+    _authorizedQueryTables.add(table);
+  }
+
+  @Override
+  public Set<String> getAuthorizedQueryTables() {
+    return _authorizedQueryTables == null ? Set.of() : Set.copyOf(_authorizedQueryTables);
+  }
+
+  @Override
+  public void addAuthorizedPhysicalTables(Set<String> tables) {
+    if (!tables.isEmpty()) {
+      if (_authorizedPhysicalTables == null) {
+        _authorizedPhysicalTables = new HashSet<>();
+      }
+      _authorizedPhysicalTables.addAll(tables);
+    }
+  }
+
+  @Override
+  public Set<String> getAuthorizedPhysicalTables() {
+    return _authorizedPhysicalTables == null ? Set.of() : Set.copyOf(_authorizedPhysicalTables);
   }
 
   @Override

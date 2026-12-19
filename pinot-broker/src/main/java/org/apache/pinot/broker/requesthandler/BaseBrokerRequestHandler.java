@@ -49,6 +49,7 @@ import org.apache.pinot.common.metrics.BrokerQueryPhase;
 import org.apache.pinot.common.response.BrokerResponse;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
 import org.apache.pinot.common.response.broker.QueryProcessingException;
+import org.apache.pinot.common.utils.config.QueryOptionsUtils;
 import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.TargetType;
@@ -276,6 +277,12 @@ public abstract class BaseBrokerRequestHandler implements BrokerRequestHandler, 
     BrokerResponse brokerResponse =
         handleRequest(requestId, query, sqlNodeAndOptions, request, requesterIdentity, requestContext, httpHeaders,
             accessControl);
+    if (QueryOptionsUtils.isGetCursor(sqlNodeAndOptions.getOptions()) && brokerResponse.getExceptionsSize() == 0
+        && !canStoreCursor(brokerResponse, requestContext, requesterIdentity, httpHeaders, accessControl)) {
+      requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
+      brokerResponse = new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION,
+          "Cursor pagination is unavailable for this query. Run a regular query without a cursor.");
+    }
     brokerResponse.setBrokerId(_brokerId);
     brokerResponse.setRequestId(Long.toString(requestId));
     onQueryCompletion(requestContext, brokerResponse);
@@ -296,6 +303,17 @@ public abstract class BaseBrokerRequestHandler implements BrokerRequestHandler, 
       JsonNode request, @Nullable RequesterIdentity requesterIdentity, RequestContext requestContext,
       @Nullable HttpHeaders httpHeaders, AccessControl accessControl)
       throws Exception;
+
+  private boolean canStoreCursor(BrokerResponse response, RequestContext context, @Nullable RequesterIdentity requester,
+      @Nullable HttpHeaders headers, AccessControl accessControl) {
+    Set<String> tables = context.getAuthorizedQueryTables();
+    Set<String> physicalTables = context.getAuthorizedPhysicalTables();
+    return !response.getRLSFiltersApplied() && tables != null && physicalTables != null
+        && (!tables.isEmpty() || response.getTablesQueried().isEmpty())
+        && context.getAuthorizedLookupTables() != null && context.getCursorSubqueryTables() != null
+        && AccessControl.authorizeCursorTables(accessControl, requester, headers, tables, physicalTables,
+            _enableRowColumnLevelAuth).hasAccess();
+  }
 
   /// Validates whether the requester has access to all the tables.
   protected TableAuthorizationResult hasTableAccess(RequesterIdentity requesterIdentity, Set<String> tableNames,

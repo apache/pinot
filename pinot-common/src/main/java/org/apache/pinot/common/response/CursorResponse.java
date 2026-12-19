@@ -25,6 +25,20 @@ import javax.annotation.Nullable;
 
 public interface CursorResponse extends BrokerResponse {
 
+  /// Exact query table names for cursor reads. Like the lookup scope, only the response store serializes them.
+  @Nullable
+  @JsonProperty(access = JsonProperty.Access.WRITE_ONLY)
+  default Set<String> getAuthorizedQueryTables() {
+    return null;
+  }
+
+  /// Physical sources of logical scans, kept separate from the query and lookup tables in the store.
+  @Nullable
+  @JsonProperty(access = JsonProperty.Access.WRITE_ONLY)
+  default Set<String> getAuthorizedPhysicalTables() {
+    return null;
+  }
+
   /// Returns the lookup dependencies persisted on creation, or null for cursors without verified lookup scope.
   /// Response stores must persist this value explicitly because normal response JSON omits it.
   @Nullable

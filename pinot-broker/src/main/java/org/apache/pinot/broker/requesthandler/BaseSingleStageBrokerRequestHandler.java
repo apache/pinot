@@ -582,6 +582,9 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       if (!authorizationResult.hasAccess()) {
         throwAccessDeniedError(requestId, query, requestContext, tableName, authorizationResult);
       }
+      if (getCursor) {
+        requestContext.addAuthorizedPhysicalTables(physicalTableNames);
+      }
 
       // Validate QPS
       if (!_queryQuotaManager.acquireDatabase(database)) {
@@ -1403,6 +1406,11 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
 
     if (!authorizationResult.hasAccess()) {
       throwAccessDeniedError(requestId, query, requestContext, tableName, authorizationResult);
+    }
+
+    if (getCursor) {
+      // Keep the resolved name before routing and rewrites. The public tablesQueried field uses raw names.
+      requestContext.addAuthorizedQueryTable(tableName);
     }
 
     // A `lookup()` dimension table is named by a literal argument rather than by the FROM clause, so it is absent from

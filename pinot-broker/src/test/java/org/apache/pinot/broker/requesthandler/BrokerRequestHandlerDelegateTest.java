@@ -65,11 +65,16 @@ public class BrokerRequestHandlerDelegateTest {
         responseStore);
     BrokerResponseNative response = new BrokerResponseNative();
     response.setRequestId("cursor");
+    response.setTablesQueried(Set.of("events"));
+    Set<String> queryTables = Set.of("events_OFFLINE", "source");
     when(singleStageHandler.handleRequest(any(), any(), any(), any(), any())).thenAnswer(invocation -> {
       RequestContext requestContext = invocation.getArgument(3);
       requestContext.addAuthorizedLookupTables(Set.of("first_OFFLINE"));
       requestContext.addAuthorizedLookupTables(Set.of("second_OFFLINE"));
       requestContext.addCursorSubqueryTables(Set.of("source"));
+      requestContext.addAuthorizedQueryTable("source");
+      requestContext.addAuthorizedPhysicalTables(Set.of("sourceArchive_OFFLINE"));
+      requestContext.addAuthorizedQueryTable("events_OFFLINE");
       return response;
     });
     CursorResponseNative cursor = new CursorResponseNative();
@@ -80,7 +85,10 @@ public class BrokerRequestHandlerDelegateTest {
     RequestContext customContext = mock(RequestContext.class, CALLS_REAL_METHODS);
     assertSame(delegate.handleRequest(JsonUtils.newObjectNode().put(Request.SQL, "SELECT 1"), query, null,
         customContext, null), cursor);
-    verify(responseStore).storeResponse(response, Set.of("first_OFFLINE", "second_OFFLINE"), Set.of("source"));
+    verify(responseStore).storeResponse(response, Set.of("first_OFFLINE", "second_OFFLINE"), Set.of("source"),
+        queryTables, Set.of("sourceArchive_OFFLINE"));
+    assertNull(customContext.getAuthorizedQueryTables());
+    assertNull(customContext.getAuthorizedPhysicalTables());
     assertNull(customContext.getAuthorizedLookupTables());
     assertNull(customContext.getCursorSubqueryTables());
   }
@@ -99,6 +107,8 @@ public class BrokerRequestHandlerDelegateTest {
     RequestContext customContext = mock(RequestContext.class, CALLS_REAL_METHODS);
     assertSame(delegate.handleRequest(JsonUtils.newObjectNode().put(Request.SQL, "SELECT 1"), query, null,
         customContext, null), response);
+    verify(customContext, never()).getAuthorizedQueryTables();
+    verify(customContext, never()).getAuthorizedPhysicalTables();
     verify(customContext, never()).getAuthorizedLookupTables();
     verify(customContext, never()).getCursorSubqueryTables();
     verifyNoInteractions(store);

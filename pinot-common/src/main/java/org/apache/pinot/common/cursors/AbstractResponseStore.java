@@ -129,9 +129,19 @@ public abstract class AbstractResponseStore implements ResponseStore {
   public void storeResponse(BrokerResponse response, @Nullable Set<String> authorizedLookupTables,
       Set<String> subqueryTables)
       throws Exception {
+    storeResponse(response, authorizedLookupTables, subqueryTables, null, null);
+  }
+
+  /// Stores the resolved authorization scope separately from the tables reported to the client.
+  public void storeResponse(BrokerResponse response, @Nullable Set<String> authorizedLookupTables,
+      Set<String> subqueryTables, @Nullable Set<String> authorizedQueryTables,
+      @Nullable Set<String> authorizedPhysicalTables)
+      throws Exception {
     String requestId = response.getRequestId();
 
     CursorResponseNative cursorResponse = new CursorResponseNative(response);
+    cursorResponse.setAuthorizedQueryTables(authorizedQueryTables);
+    cursorResponse.setAuthorizedPhysicalTables(authorizedPhysicalTables);
     cursorResponse.setAuthorizedLookupTables(authorizedLookupTables);
     if (!subqueryTables.isEmpty()) {
       Set<String> tables = new HashSet<>(response.getTablesQueried());

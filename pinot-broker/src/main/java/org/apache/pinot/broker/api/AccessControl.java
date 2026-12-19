@@ -207,6 +207,35 @@ public interface AccessControl extends FineGrainedAccessControl {
     return Optional.of(getRowColFilters(requesterIdentity, exactName).getRLSFilters().orElse(List.of()));
   }
 
+  /// Applies the same table and action checks before storing a cursor and on subsequent reads.
+  /// Stored results cannot be rewritten with the current requester's row filters.
+  static AuthorizationResult authorizeCursorTables(AccessControl accessControl, @Nullable RequesterIdentity requester,
+      @Nullable HttpHeaders headers, Set<String> tables, Set<String> physicalTables, boolean rowFiltersEnabled) {
+    TableAuthorizationResult result = accessControl.authorize(requester, tables);
+    if (!result.hasAccess()) {
+      return result;
+    }
+    for (String table : tables) {
+      if (!accessControl.authorize(headers, TargetType.TABLE, table, Actions.Table.QUERY).hasAccess()
+          || (rowFiltersEnabled && hasRowFilters(accessControl, requester, table))) {
+        return new BasicAuthorizationResultImpl(false, "Permission denied.");
+      }
+    }
+    if (!physicalTables.isEmpty()) {
+      result = accessControl.authorizePhysicalTables(requester, physicalTables);
+      if (!result.hasAccess()) {
+        return result;
+      }
+      for (String table : physicalTables) {
+        if (!accessControl.authorize(headers, TargetType.TABLE, table, Actions.Table.QUERY).hasAccess()
+            || (rowFiltersEnabled && accessControl.hasPhysicalTableRowFilters(requester, table))) {
+          return new BasicAuthorizationResultImpl(false, "Permission denied.");
+        }
+      }
+    }
+    return result;
+  }
+
   /// Checks for row filters on a table the caller has already been authorized to access. For a typed table, also
   /// check its raw name when authorized. Some providers only return filters for names the caller can access.
   static boolean hasRowFilters(AccessControl accessControl, RequesterIdentity requesterIdentity, String tableName) {
