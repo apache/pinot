@@ -859,21 +859,11 @@ public class BaseTableDataManagerTest {
     assertFalse(hasInvertedIndex(indexDir, LONG_COLUMN));
   }
 
-  @DataProvider
-  public Object[][] failingTierSyncCaller() {
-    // The class and method whose sync of the segment fails: the tier loader syncing the download before it moves it
-    // onto the tier, or the reload syncing the loaded segment before it removes the backup.
-    return new Object[][]{
-        {TierBasedSegmentDirectoryLoader.class.getName(), "load"},
-        {BaseTableDataManager.class.getName(), "syncLoadedSegmentDirectory"}
-    };
-  }
-
   /// A force-download reload of a segment on a non-default tier backs up the segment on that tier, but the download
-  /// lands on the default tier before the loader moves it back. A sync failure after the download must still restore
-  /// the backup on the original tier.
-  @Test(dataProvider = "failingTierSyncCaller")
-  public void testReloadSegmentOnTierForceDownloadSyncFailureRestoresBackup(String failingClass, String failingMethod)
+  /// lands on the default tier before the loader moves it back. A failure to sync it when the tier loader moves it
+  /// must still restore the backup on the original tier, and not leave the download on the default tier.
+  @Test
+  public void testReloadSegmentOnTierForceDownloadSyncFailureRestoresBackup()
       throws Exception {
     File defaultDataDir = createSegment(SegmentVersion.v3, 5);
     SegmentZKMetadata zkMetadata = makeRawSegment(defaultDataDir,
@@ -901,8 +891,8 @@ public class BaseTableDataManagerTest {
       fileUtils.when(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(any(File.class)))
           .thenAnswer(invocation -> {
             if (StackWalker.getInstance().walk(
-                frames -> frames.anyMatch(
-                    f -> f.getClassName().equals(failingClass) && f.getMethodName().equals(failingMethod)))) {
+                frames -> frames.anyMatch(f -> f.getClassName().equals(TierBasedSegmentDirectoryLoader.class.getName())
+                    && f.getMethodName().equals("load")))) {
               syncFailed.set(true);
               throw new IOException("sync failed");
             }
@@ -956,6 +946,32 @@ public class BaseTableDataManagerTest {
     segmentMetadata = new SegmentMetadataImpl(indexDir);
     assertEquals(segmentMetadata.getCrc(), zkMetadata.getCrc());
     assertEquals(segmentMetadata.getTotalDocs(), 5);
+  }
+
+  /// The download is synced before it replaces the segment's directory, so a reload with download does not sync the
+  /// loaded segment again before it removes the backup.
+  @Test
+  public void testReloadSegmentForceDownloadSyncsDownloadOnce()
+      throws Exception {
+    File indexDir = createSegment(SegmentVersion.v3, 5);
+    SegmentZKMetadata zkMetadata =
+        makeRawSegment(indexDir, new File(TEMP_DIR, SEGMENT_NAME + TarCompressionUtils.TAR_COMPRESSED_FILE_EXTENSION),
+            false);
+    BaseTableDataManager tableDataManager = spy(createTableManager());
+    tableDataManager.registerSegment(SEGMENT_NAME,
+        createImmutableSegmentDataManager(SEGMENT_NAME, new SegmentMetadataImpl(indexDir)));
+    seedZKMetadata(tableDataManager, SEGMENT_NAME, zkMetadata);
+    doAnswer(invocation -> new IndexLoadingConfig()).when(tableDataManager).fetchIndexLoadingConfig();
+
+    try (MockedStatic<org.apache.pinot.common.utils.FileUtils> fileUtils =
+        mockStatic(org.apache.pinot.common.utils.FileUtils.class, CALLS_REAL_METHODS)) {
+      tableDataManager.reloadSegment(SEGMENT_NAME, true, null);
+      ArgumentMatcher<File> downloadedCopy = isDownloadedCopy(indexDir);
+      fileUtils.verify(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(argThat(downloadedCopy)));
+      fileUtils.verify(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(indexDir), never());
+    }
+    assertFalse(getBackupDir(indexDir).exists());
+    assertEquals(new SegmentMetadataImpl(indexDir).getTotalDocs(), 5);
   }
 
   @DataProvider

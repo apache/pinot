@@ -1507,9 +1507,10 @@ public abstract class BaseTableDataManager implements TableDataManager {
             TierConfigUtils.normalizeTierName(zkMetadata.getTier()));
         ImmutableSegment segment = ImmutableSegmentLoader.load(loadDir, indexLoadingConfig,
             _segmentOperationsThrottlerSet, zkMetadata);
-        // removeBackup() below deletes the only other copy, so make the reloaded (copied or downloaded, possibly
-        // reprocessed or moved to another tier) segment durable first.
-        if (_syncSegmentOnLoad) {
+        // removeBackup() below deletes the only other copy, so make the reloaded segment durable first. A downloaded
+        // segment already is: the download, a move to another tier and any reprocessing each synced what they wrote.
+        // A segment copied back from the backup is not, as the copy is not synced.
+        if (_syncSegmentOnLoad && !shouldDownload) {
           try {
             syncLoadedSegmentDirectory(segment);
           } catch (Exception e) {
