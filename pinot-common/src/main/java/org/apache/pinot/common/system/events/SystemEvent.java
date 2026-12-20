@@ -19,6 +19,7 @@
 
 package org.apache.pinot.common.system.events;
 
+import com.fasterxml.jackson.annotation.JsonProperty;
 import java.util.Map;
 
 
@@ -33,5 +34,20 @@ public class SystemEvent {
     _eventEnvelope = systemEventEnvelope;
     _attributes = attributes;
     _promotedAttributes = promotedAttributes;
+  }
+
+  @JsonProperty("eventEnvelope")
+  public SystemEventEnvelope getEventEnvelope() {
+    return _eventEnvelope;
+  }
+
+  @JsonProperty("attributes")
+  public Map<String, Object> getAttributes() {
+    return _attributes;
+  }
+
+  @JsonProperty("promotedAttributes")
+  public Map<String, Object> getPromotedAttributes() {
+    return _promotedAttributes;
   }
 }

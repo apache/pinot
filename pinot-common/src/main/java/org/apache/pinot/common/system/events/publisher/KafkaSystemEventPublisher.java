@@ -19,13 +19,16 @@
 
 package org.apache.pinot.common.system.events.publisher;
 
-import com.fasterxml.jackson.databind.ser.std.StringSerializer;
 import java.time.Duration;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Properties;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.serialization.StringSerializer;
 import org.apache.pinot.common.system.events.SystemEvent;
+import org.apache.pinot.common.system.events.SystemEventEnvelope;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.slf4j.Logger;
@@ -37,8 +40,8 @@ public class KafkaSystemEventPublisher implements SystemEventPublisher {
 
   private static final Logger LOGGER = LoggerFactory.getLogger(KafkaSystemEventPublisher.class);
 
-  private static final String BOOTSTRAP_SERVERS = "bootstrap.servers";
-  private static final String TOPIC_NAME = "topic.name";
+  private static final String BOOTSTRAP_SERVERS = "publisher.bootstrap.servers";
+  private static final String TOPIC_NAME = "publisher.topic.name";
   private static final String ACKS = "acks";
   private static final String RETRIES = "retries";
   private static final String LINGER_MS = "linger.ms";
@@ -65,6 +68,7 @@ public class KafkaSystemEventPublisher implements SystemEventPublisher {
     }
 
     String topicName = eventPublisherConfiguration.getProperty(TOPIC_NAME);
+    _topicName = topicName;
     if (topicName == null || topicName.isBlank()) {
       throw new IllegalArgumentException("Topic name must be configured");
     }
@@ -96,7 +100,7 @@ public class KafkaSystemEventPublisher implements SystemEventPublisher {
     }
 
     try {
-      String payload = JsonUtils.objectToString(event);
+      String payload = JsonUtils.objectToString(toKafkaRecord(event));
       ProducerRecord<String, String> record =
           new ProducerRecord<>(_topicName, payload);
       _producer.send(record, (metadata, exception) -> {
@@ -122,5 +126,21 @@ public class KafkaSystemEventPublisher implements SystemEventPublisher {
       }
       LOGGER.info("Closed Kafka system event publisher for topic: {}", _topicName);
     }
+  }
+
+  private Map<String, Object> toKafkaRecord(SystemEvent event) {
+    Map<String, Object> record = new HashMap<>();
+
+    SystemEventEnvelope envelope = event.getEventEnvelope();
+    record.put("eventId", envelope.getEventId());
+    record.put("eventTimestamp", envelope.getTimestamp());
+    record.put("eventType", envelope.getEventType());
+    record.put("schemaVersion", envelope.getSchemaVersion());
+
+    record.putAll(event.getPromotedAttributes());
+
+    record.put("attributes", event.getAttributes());
+
+    return record;
   }
 }

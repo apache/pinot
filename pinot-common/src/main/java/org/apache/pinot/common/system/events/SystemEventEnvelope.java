@@ -19,6 +19,9 @@
 
 package org.apache.pinot.common.system.events;
 
+import com.fasterxml.jackson.annotation.JsonProperty;
+
+
 public class SystemEventEnvelope {
   private final long _eventId;
   private final long _timestamp;
@@ -32,18 +35,22 @@ public class SystemEventEnvelope {
     _schemaVersion = schemaVersion;
   }
 
+  @JsonProperty
   public long getEventId() {
     return _eventId;
   }
 
+  @JsonProperty
   public long getTimestamp() {
     return _timestamp;
   }
 
+  @JsonProperty
   public String getEventType() {
     return _eventType;
   }
 
+  @JsonProperty
   public String getSchemaVersion() {
     return _schemaVersion;
   }
