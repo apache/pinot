@@ -22,6 +22,7 @@ import java.io.DataInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.SyncFailedException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -45,6 +46,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import org.apache.commons.io.FileUtils;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.helix.HelixManager;
 import org.apache.pinot.common.metadata.ZKMetadataProvider;
 import org.apache.pinot.common.metadata.segment.SegmentPartitionMetadata;
@@ -108,6 +110,7 @@ import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.spi.utils.retry.AttemptsExceededException;
 import org.apache.pinot.util.TestUtils;
+import org.mockito.ArgumentMatcher;
 import org.mockito.MockedStatic;
 import org.slf4j.Logger;
 import org.testng.annotations.AfterClass;
@@ -120,6 +123,7 @@ import org.testng.annotations.Test;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.clearInvocations;
@@ -857,8 +861,8 @@ public class BaseTableDataManagerTest {
 
   @DataProvider
   public Object[][] failingTierSyncCaller() {
-    // The class and method whose sync of the segment on the tier fails: the tier loader syncing the download after it
-    // moves it onto the tier, or the reload syncing the loaded segment before it removes the backup.
+    // The class and method whose sync of the segment fails: the tier loader syncing the download before it moves it
+    // onto the tier, or the reload syncing the loaded segment before it removes the backup.
     return new Object[][]{
         {TierBasedSegmentDirectoryLoader.class.getName(), "load"},
         {BaseTableDataManager.class.getName(), "syncLoadedSegmentDirectory"}
@@ -891,14 +895,12 @@ public class BaseTableDataManagerTest {
     doAnswer(invocation -> createTierIndexLoadingConfig(TIER_TABLE_CONFIG))
         .when(tableDataManager).fetchIndexLoadingConfig();
 
-    File tierDataDirCanonical = tierDataDir.getCanonicalFile();
     AtomicBoolean syncFailed = new AtomicBoolean();
     try (MockedStatic<org.apache.pinot.common.utils.FileUtils> fileUtils =
         mockStatic(org.apache.pinot.common.utils.FileUtils.class, CALLS_REAL_METHODS)) {
       fileUtils.when(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(any(File.class)))
           .thenAnswer(invocation -> {
-            File dir = invocation.getArgument(0);
-            if (dir.getCanonicalFile().equals(tierDataDirCanonical) && StackWalker.getInstance().walk(
+            if (StackWalker.getInstance().walk(
                 frames -> frames.anyMatch(
                     f -> f.getClassName().equals(failingClass) && f.getMethodName().equals(failingMethod)))) {
               syncFailed.set(true);
@@ -910,7 +912,7 @@ public class BaseTableDataManagerTest {
         tableDataManager.reloadSegment(SEGMENT_NAME, true, null);
         fail("Expected the reload to fail when the reloaded segment cannot be synced");
       } catch (IOException e) {
-        assertEquals(e.getMessage(), "sync failed");
+        assertEquals(ExceptionUtils.getRootCause(e).getMessage(), "sync failed");
       }
     }
     assertTrue(syncFailed.get());
@@ -1785,7 +1787,7 @@ public class BaseTableDataManagerTest {
   }
 
   @Test
-  public void testAddSegmentMovedToNewTierSyncsDestination()
+  public void testAddSegmentMovedToNewTierSyncsBeforeMoving()
       throws Exception {
     File indexDir = createSegment(SegmentVersion.v3, 5);
     long crc = getCRC(indexDir);
@@ -1802,9 +1804,17 @@ public class BaseTableDataManagerTest {
     assertFalse(tierDataDir.exists());
     try (MockedStatic<org.apache.pinot.common.utils.FileUtils> fileUtils =
         mockStatic(org.apache.pinot.common.utils.FileUtils.class, CALLS_REAL_METHODS)) {
+      // The move to the tier deletes the original, so the segment is synced before it is moved (in place, as the
+      // tier is on the same filesystem here), and its entry on the tier is synced after the move.
+      boolean[] synced = new boolean[1];
+      fileUtils.when(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(indexDir))
+          .thenAnswer(invocation -> {
+            assertFalse(tierDataDir.exists(), "Segment must be synced before it is moved");
+            synced[0] = true;
+            return invocation.callRealMethod();
+          });
       tableDataManager.addNewOnlineSegment(zkMetadata, createTierIndexLoadingConfig(TIER_TABLE_CONFIG));
-      // The move to the tier deletes the original, so the moved copy is synced, including its entry on the tier.
-      fileUtils.verify(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(tierDataDir));
+      assertTrue(synced[0]);
       fileUtils.verify(() -> org.apache.pinot.common.utils.FileUtils.syncDirectory(tierDataDir.getParentFile()));
     }
     assertFalse(indexDir.exists());
@@ -1861,8 +1871,10 @@ public class BaseTableDataManagerTest {
     assertEquals(FileUtils.readFileToString(snapshotFile, StandardCharsets.UTF_8), "server-local");
   }
 
+  /// The segment may hold server-local state that the deep-store copy lacks, such as the upsert validDocIds snapshot.
+  /// So a failure to sync it when moving it to its tier fails the load instead of replacing it with a download.
   @Test
-  public void testAddSegmentMovedToNewTierSyncFailureKeepsMovedCopy()
+  public void testAddSegmentMovedToNewTierSyncFailureFailsLoad()
       throws Exception {
     File indexDir = createSegment(SegmentVersion.v3, 5);
     long crc = getCRC(indexDir);
@@ -1877,17 +1889,16 @@ public class BaseTableDataManagerTest {
     File tierDataDir = tableDataManager.getSegmentDataDir(SEGMENT_NAME, TIER_NAME, TIER_TABLE_CONFIG);
     try (MockedStatic<org.apache.pinot.common.utils.FileUtils> fileUtils =
         mockStatic(org.apache.pinot.common.utils.FileUtils.class, CALLS_REAL_METHODS)) {
-      fileUtils.when(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(tierDataDir))
+      fileUtils.when(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(indexDir))
           .thenThrow(new IOException("sync failed"));
-      // The local copy is not used, so the caller falls back to downloading the segment.
-      assertFalse(tableDataManager.tryLoadExistingSegment(zkMetadata,
-          createTierIndexLoadingConfig(TIER_TABLE_CONFIG)));
+      UncheckedIOException e = expectThrows(UncheckedIOException.class,
+          () -> tableDataManager.addNewOnlineSegment(zkMetadata, createTierIndexLoadingConfig(TIER_TABLE_CONFIG)));
+      assertTrue(e.getCause() instanceof SyncFailedException);
     }
     assertEquals(tableDataManager.getNumSegments(), 0);
-    // The server already had this copy and it may be the only one, so the moved copy is kept for the download to
-    // replace.
-    assertFalse(indexDir.exists());
-    assertEquals(new SegmentMetadataImpl(tierDataDir).getTotalDocs(), 5);
+    // The segment is left where it was, not moved.
+    assertEquals(new SegmentMetadataImpl(indexDir).getTotalDocs(), 5);
+    assertFalse(tierDataDir.exists());
   }
 
   @Test
@@ -1898,9 +1909,11 @@ public class BaseTableDataManagerTest {
 
     try (MockedStatic<org.apache.pinot.common.utils.FileUtils> fileUtils =
         mockStatic(org.apache.pinot.common.utils.FileUtils.class, CALLS_REAL_METHODS)) {
-      // Every caller of downloadSegment (download and load, reload, realtime replace) gets a durable segment.
+      // Every caller of downloadSegment (download and load, reload, realtime replace) gets a durable segment: it is
+      // synced before it is moved to the segment's directory, whose entry is synced after the move.
       File indexDir = tableDataManager.downloadSegment(zkMetadata);
-      fileUtils.verify(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(indexDir));
+      fileUtils.verify(
+          () -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(argThat(isDownloadedCopy(indexDir))));
       fileUtils.verify(() -> org.apache.pinot.common.utils.FileUtils.syncDirectory(indexDir.getParentFile()));
     }
   }
@@ -1916,9 +1929,11 @@ public class BaseTableDataManagerTest {
         mockStatic(org.apache.pinot.common.utils.FileUtils.class, CALLS_REAL_METHODS)) {
       // The downloaded segment must be durable before it is registered and served.
       boolean[] synced = new boolean[1];
-      fileUtils.when(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(dataDir))
+      ArgumentMatcher<File> downloadedCopy = isDownloadedCopy(dataDir);
+      fileUtils.when(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(argThat(downloadedCopy)))
           .thenAnswer(invocation -> {
             assertEquals(tableDataManager.getNumSegments(), 0, "Segment must not be registered before it is synced");
+            assertFalse(dataDir.exists(), "Segment must be synced before it is moved to its directory");
             synced[0] = true;
             return invocation.callRealMethod();
           });
@@ -1931,23 +1946,27 @@ public class BaseTableDataManagerTest {
   }
 
   @Test
-  public void testDownloadAndLoadSegmentSyncFailureDeletesSegment()
+  public void testDownloadAndLoadSegmentSyncFailureKeepsSegmentDirectory()
       throws Exception {
     SegmentZKMetadata zkMetadata = createRawSegment(SegmentVersion.v3, 5);
     BaseTableDataManager tableDataManager = createTableManager();
     File dataDir = tableDataManager.getSegmentDataDir(SEGMENT_NAME);
+    // What the segment's directory held before the download, e.g. a local copy that could not be used.
+    File existingFile = new File(dataDir, "existing");
+    FileUtils.touch(existingFile);
 
     try (MockedStatic<org.apache.pinot.common.utils.FileUtils> fileUtils =
         mockStatic(org.apache.pinot.common.utils.FileUtils.class, CALLS_REAL_METHODS)) {
-      fileUtils.when(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(dataDir))
+      ArgumentMatcher<File> downloadedCopy = isDownloadedCopy(dataDir);
+      fileUtils.when(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(argThat(downloadedCopy)))
           .thenThrow(new IOException("sync failed"));
-      IOException e = expectThrows(IOException.class,
+      SyncFailedException e = expectThrows(SyncFailedException.class,
           () -> tableDataManager.downloadAndLoadSegment(zkMetadata, new IndexLoadingConfig()));
-      assertEquals(e.getMessage(), "sync failed");
+      assertEquals(e.getCause().getMessage(), "sync failed");
     }
-    // The copy that failed to sync is neither served nor left behind for a later load to use as an existing copy.
+    // The download that failed to sync is not served, and does not replace the segment's directory.
     assertEquals(tableDataManager.getNumSegments(), 0);
-    assertFalse(dataDir.exists());
+    assertTrue(existingFile.exists());
   }
 
   @Test
@@ -2616,6 +2635,11 @@ public class BaseTableDataManagerTest {
     when(segmentDataManager.getSegment()).thenReturn(immutableSegment);
     when(immutableSegment.getSegmentMetadata()).thenReturn(segmentMetadata);
     return segmentDataManager;
+  }
+
+  /// Matches the downloaded copy of a segment, before it is moved to the segment's directory `indexDir`.
+  private static ArgumentMatcher<File> isDownloadedCopy(File indexDir) {
+    return dir -> dir != null && dir.getName().equals(indexDir.getName()) && !dir.equals(indexDir);
   }
 
   private static File getStagingDir(File indexDir) {

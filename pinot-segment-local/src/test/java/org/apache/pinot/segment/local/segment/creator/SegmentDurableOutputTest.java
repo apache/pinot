@@ -20,6 +20,7 @@ package org.apache.pinot.segment.local.segment.creator;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.SyncFailedException;
 import java.util.ArrayList;
 import java.util.List;
 import org.apache.pinot.common.utils.FileUtils;
@@ -40,13 +41,14 @@ import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 
 
-/// Verifies that the segment build syncs the finished segment directory once when [SegmentGeneratorConfig]'s durable
-/// output is enabled (the default), and skips it when a caller turns it off.
+/// Verifies that the segment build syncs the finished segment once, before it replaces an earlier output, when
+/// [SegmentGeneratorConfig]'s durable output is enabled (the default), and skips it when a caller turns it off.
 public class SegmentDurableOutputTest {
   private static final String TABLE_NAME = "durableOutputTable";
   private static final String SEGMENT_NAME = "durableOutputSegment";
@@ -71,7 +73,7 @@ public class SegmentDurableOutputTest {
   }
 
   @Test
-  public void testBuildSyncsFinalSegmentDirectory()
+  public void testBuildSyncsSegmentBeforeMovingIt()
       throws Exception {
     SegmentGeneratorConfig config = newConfig();
     File segmentDir = new File(TEMP_DIR, SEGMENT_NAME);
@@ -79,24 +81,32 @@ public class SegmentDurableOutputTest {
     try (MockedStatic<FileUtils> fileUtils = Mockito.mockStatic(FileUtils.class, Mockito.CALLS_REAL_METHODS)) {
       build(config);
 
-      // The final directory is synced once, after the v3 conversion, together with its entry in the output dir.
-      fileUtils.verify(() -> FileUtils.syncDirectoryRecursively(segmentDir));
+      // The finished segment is synced once, after the v3 conversion and before it is moved to the output dir, and
+      // its entry in the output dir is synced after the move.
+      fileUtils.verify(() -> FileUtils.syncDirectoryRecursively(argThat(SegmentDurableOutputTest::isBuildTempDir)));
       fileUtils.verify(() -> FileUtils.syncDirectory(TEMP_DIR));
     }
     assertTrue(new File(segmentDir, "v3/" + V1Constants.SEGMENT_CREATION_META).exists());
   }
 
   @Test
-  public void testBuildFailsWhenSyncFails() {
+  public void testBuildFailsWhenSyncFailsAndKeepsEarlierOutput()
+      throws Exception {
     SegmentGeneratorConfig config = newConfig();
     File segmentDir = new File(TEMP_DIR, SEGMENT_NAME);
+    File earlierOutput = new File(segmentDir, "earlier-output");
+    org.apache.commons.io.FileUtils.touch(earlierOutput);
 
     try (MockedStatic<FileUtils> fileUtils = Mockito.mockStatic(FileUtils.class, Mockito.CALLS_REAL_METHODS)) {
-      fileUtils.when(() -> FileUtils.syncDirectoryRecursively(segmentDir)).thenThrow(new IOException("sync failed"));
-      // A segment that could not be made durable must not be reported as built.
-      IOException e = expectThrows(IOException.class, () -> build(config));
-      assertEquals(e.getMessage(), "sync failed");
+      fileUtils.when(() -> FileUtils.syncDirectoryRecursively(argThat(SegmentDurableOutputTest::isBuildTempDir)))
+          .thenThrow(new IOException("sync failed"));
+      // A segment that could not be made durable must not be reported as built, nor replace an earlier output.
+      SyncFailedException e = expectThrows(SyncFailedException.class, () -> build(config));
+      assertEquals(e.getCause().getMessage(), "sync failed");
     }
+    assertTrue(earlierOutput.exists());
+    // Only the earlier output is left: the build's temp dir is deleted.
+    assertEquals(TEMP_DIR.list(), new String[]{SEGMENT_NAME});
   }
 
   @Test
@@ -113,6 +123,11 @@ public class SegmentDurableOutputTest {
       fileUtils.verify(() -> FileUtils.syncFile(any(File.class)), Mockito.never());
     }
     assertTrue(new File(TEMP_DIR, SEGMENT_NAME).isDirectory());
+  }
+
+  /// The temp dir the build creates the segment in, before moving it to the output dir.
+  private static boolean isBuildTempDir(File dir) {
+    return dir != null && TEMP_DIR.equals(dir.getParentFile()) && dir.getName().startsWith("tmp-");
   }
 
   private static SegmentGeneratorConfig newConfig() {

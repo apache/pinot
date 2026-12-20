@@ -18,9 +18,11 @@
  */
 package org.apache.pinot.common.utils;
 
+import com.google.common.annotations.VisibleForTesting;
 import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
+import java.io.SyncFailedException;
 import java.nio.channels.FileChannel;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
@@ -32,6 +34,7 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Arrays;
 import java.util.Locale;
 import javax.annotation.Nullable;
+import org.apache.pinot.spi.utils.CommonConstants;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -210,6 +213,64 @@ public class FileUtils {
   /// @return File object representing the concatenated file path
   /// @throws IllegalArgumentException if the resulting file path is not within the parent directory
   /// @throws IOException if the resulting file path is invalid
+  /// Moves `srcDir` to `destDir`, replacing `destDir` if it exists. With `sync` set, the moved directory is made
+  /// durable before `destDir` is replaced, so a failure or crash never leaves `destDir` replaced by a directory that is
+  /// not durable:
+  /// - When `srcDir` is on the same filesystem as `destDir`, it is synced in place, then renamed to `destDir`.
+  /// - Otherwise it is copied next to `destDir`, to `destDir`'s name with the segment temporary directory suffix,
+  ///   which the server's segment failure recovery deletes. The copy is synced and renamed to `destDir`, and `srcDir`
+  ///   is only deleted afterwards.
+  ///
+  /// After the rename, `destDir`'s parent is synced to make the rename durable.
+  ///
+  /// Without `sync`, `destDir` is deleted and `srcDir` moved to it, with nothing synced.
+  /// @throws SyncFailedException if the moved directory cannot be synced. Nothing is changed then: `srcDir` and
+  ///                             `destDir` are as they were, and the copy, if one was made, is deleted.
+  /// @throws IOException if the directory cannot be copied, `destDir` cannot be deleted or the rename fails
+  public static void moveDirectoryDurably(File srcDir, File destDir, boolean sync)
+      throws IOException {
+    if (!sync) {
+      org.apache.commons.io.FileUtils.deleteDirectory(destDir);
+      org.apache.commons.io.FileUtils.moveDirectory(srcDir, destDir);
+      return;
+    }
+    File parentDir = destDir.getParentFile();
+    org.apache.commons.io.FileUtils.forceMkdir(parentDir);
+    boolean sameFileStore = Files.getFileStore(srcDir.toPath()).equals(Files.getFileStore(parentDir.toPath()));
+    syncAndMoveDirectory(srcDir, destDir, sameFileStore);
+  }
+
+  /// The synced move of [#moveDirectoryDurably], with whether `srcDir` is on the same filesystem as `destDir` given.
+  @VisibleForTesting
+  static void syncAndMoveDirectory(File srcDir, File destDir, boolean sameFileStore)
+      throws IOException {
+    File parentDir = destDir.getParentFile();
+    File movedDir = srcDir;
+    if (!sameFileStore) {
+      movedDir = new File(parentDir, destDir.getName() + CommonConstants.Segment.SEGMENT_TEMP_DIR_SUFFIX);
+      org.apache.commons.io.FileUtils.deleteDirectory(movedDir);
+      org.apache.commons.io.FileUtils.copyDirectory(srcDir, movedDir);
+    }
+    try {
+      syncDirectoryRecursively(movedDir);
+    } catch (IOException e) {
+      if (movedDir != srcDir) {
+        org.apache.commons.io.FileUtils.deleteQuietly(movedDir);
+      }
+      SyncFailedException syncFailedException = new SyncFailedException("Failed to sync directory: " + movedDir);
+      syncFailedException.initCause(e);
+      throw syncFailedException;
+    }
+    org.apache.commons.io.FileUtils.deleteDirectory(destDir);
+    if (!movedDir.renameTo(destDir)) {
+      throw new IOException("Failed to rename directory: " + movedDir + " to: " + destDir);
+    }
+    syncDirectory(parentDir);
+    if (movedDir != srcDir) {
+      org.apache.commons.io.FileUtils.deleteDirectory(srcDir);
+    }
+  }
+
   public static File concatAndValidateFile(File folderDir, String filename, String msg, Object... args)
       throws IllegalArgumentException, IOException {
     File filePath = new File(folderDir, filename);

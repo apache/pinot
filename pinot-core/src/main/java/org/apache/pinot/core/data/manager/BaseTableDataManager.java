@@ -24,6 +24,7 @@ import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import java.io.File;
 import java.io.IOException;
+import java.io.SyncFailedException;
 import java.io.UncheckedIOException;
 import java.net.URI;
 import java.util.ArrayList;
@@ -1373,6 +1374,9 @@ public abstract class BaseTableDataManager implements TableDataManager {
     segmentLock.lock();
     try {
       _segmentReloadSemaphore.acquire(segmentName, _logger);
+      // The directory the reloaded segment is loaded from: indexDir, unless the segment is downloaded, which places it
+      // on the default tier. The loader may then move it to the segment's target tier.
+      File loadDir = indexDir;
       try {
         // Re-validate under the segment lock: the caller's map read in reloadSegment(String, boolean, String) is
         // unlocked, so a concurrent offloadSegment can remove the entry between that read and this lock acquisition.
@@ -1431,9 +1435,6 @@ public abstract class BaseTableDataManager implements TableDataManager {
                   + "snapshot from the new segment.", segmentName, _tableNameWithType, localMetadata.getCrc(),
               zkMetadata.getCrc()));
         }
-        // The directory the reloaded segment is loaded from: indexDir, unless the segment is downloaded, which places
-        // it on the default tier. The loader may then move it to the segment's target tier.
-        File loadDir = indexDir;
         if (shouldDownload) {
           // Create backup directory to handle failure of segment reloading.
           createBackup(indexDir);
@@ -1521,6 +1522,11 @@ public abstract class BaseTableDataManager implements TableDataManager {
         // Remove backup directory to mark the completion of segment reloading.
         removeBackup(indexDir);
       } catch (Exception reloadFailureException) {
+        if (!loadDir.equals(indexDir)) {
+          // The download was not moved to the segment's tier, e.g. as the moved copy could not be synced. The segment
+          // is restored on its tier below, so delete the download.
+          FileUtils.deleteQuietly(loadDir);
+        }
         try {
           LoaderUtils.reloadFailureRecovery(indexDir);
         } catch (Exception recoveryFailureException) {
@@ -1872,26 +1878,16 @@ public abstract class BaseTableDataManager implements TableDataManager {
     Preconditions.checkState(!_shutDown,
         "Table data manager is already shut down, cannot replace data directory of segment: %s of table: %s",
         segmentName, _tableNameWithType);
+    // Every download ends here. The untar wrote the files without syncing them, so make the downloaded segment durable
+    // before it replaces the segment's directory and is loaded. If it cannot be synced, the directory is left as it
+    // was and the downloaded segment is deleted with the temp dir.
     try {
-      FileUtils.deleteDirectory(indexDir);
-      FileUtils.moveDirectory(untarredSegmentDir, indexDir);
+      org.apache.pinot.common.utils.FileUtils.moveDirectoryDurably(untarredSegmentDir, indexDir, _syncSegmentOnLoad);
+    } catch (SyncFailedException e) {
+      throw e;
     } catch (Exception e) {
       _serverMetrics.addMeteredTableValue(_tableNameWithType, ServerMeter.SEGMENT_DIR_MOVEMENT_FAILURES, 1);
       throw e;
-    }
-    // Every download ends here. The untar wrote the files without syncing them, and the move only renamed them (the
-    // temp dir is under the table data dir), so make the downloaded segment durable before it is loaded: every file,
-    // every directory the untar created, and the segment's entry in the data dir.
-    if (_syncSegmentOnLoad) {
-      try {
-        org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(indexDir);
-        org.apache.pinot.common.utils.FileUtils.syncDirectory(indexDir.getParentFile());
-      } catch (IOException e) {
-        // The just-downloaded copy failed to sync, so it can't be trusted, but its CRC still matches ZK and a later
-        // load would use it as an existing copy without syncing it. Delete it; it can be downloaded again.
-        FileUtils.deleteQuietly(indexDir);
-        throw e;
-      }
     }
     return indexDir;
   }
@@ -2144,6 +2140,12 @@ public abstract class BaseTableDataManager implements TableDataManager {
       IndexLoadingConfig indexLoadingConfig, @Nullable SegmentZKMetadata zkMetadata) {
     try {
       return initSegmentDirectory(segmentName, segmentCrc, indexLoadingConfig, zkMetadata);
+    } catch (SyncFailedException e) {
+      // The segment was to be moved to another tier, but the moved copy cannot be made durable. The segment is left
+      // where it was, and may hold server-local state the deep-store copy lacks, so fail the load instead of
+      // downloading the segment.
+      throw new UncheckedIOException(
+          "Failed to sync segment: " + segmentName + " of table: " + _tableNameWithType + " moved to another tier", e);
     } catch (Exception e) {
       _logger.warn("Failed to initialize SegmentDirectory for segment: {} with error: {}", segmentName, e.getMessage());
       return null;

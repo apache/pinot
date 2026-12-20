@@ -393,25 +393,23 @@ public class SegmentIndexCreationDriver {
     }
     _segmentName = _indexCreator.getSegmentName();
 
-    // Move the segment from the temporary directory to the final output directory
-    File outputDir = new File(_config.getOutDir());
-    File segmentOutputDir = new File(outputDir, _segmentName);
-    if (segmentOutputDir.exists()) {
-      FileUtils.deleteDirectory(segmentOutputDir);
+    // Move the segment from the temporary directory to the final output directory, replacing an earlier output of the
+    // same segment. The finished segment is made durable in one pass before it replaces that output, instead of
+    // syncing each index file as it is written: with the default v3 format those per-index files are copied into
+    // columns.psf and deleted, so syncing them is wasted work. The pass covers whatever the final layout is (v1
+    // per-index files, or v3 columns.psf, index_map and metadata), then the segment directory's entry in the output
+    // directory.
+    File segmentOutputDir = new File(_config.getOutDir(), _segmentName);
+    long moveStartNs = System.nanoTime();
+    try {
+      org.apache.pinot.common.utils.FileUtils.moveDirectoryDurably(_tempIndexDir, segmentOutputDir,
+          _config.isDurableOutput());
+    } finally {
+      FileUtils.deleteQuietly(_tempIndexDir);
     }
-    FileUtils.moveDirectory(_tempIndexDir, segmentOutputDir);
-    FileUtils.deleteQuietly(_tempIndexDir);
-
-    // Make the finished segment durable in one pass, instead of syncing each index file as it is written: with the
-    // default v3 format those per-index files are copied into columns.psf and deleted, so syncing them is wasted work.
-    // Syncing here covers whatever the final layout is (v1 per-index files, or v3 columns.psf, index_map and metadata),
-    // then the directory entries, including the segment directory's own entry in the output directory.
     if (_config.isDurableOutput()) {
-      long syncStartNs = System.nanoTime();
-      org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(segmentOutputDir);
-      org.apache.pinot.common.utils.FileUtils.syncDirectory(outputDir);
       LOGGER.info("Synced segment: {} to durable storage in {} ms", _segmentName,
-          TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - syncStartNs));
+          TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - moveStartNs));
     }
 
     LOGGER.info("Driver, record read time (in ms) : {}", TimeUnit.NANOSECONDS.toMillis(_totalRecordReadTimeNs));
