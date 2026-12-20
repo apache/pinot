@@ -24,6 +24,7 @@ import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -2002,6 +2003,12 @@ public abstract class BaseTableDataManager implements TableDataManager {
   /// Just Loads a segment from the existing on-disk copy without registering it in `_segmentDataManagerMap` or
   /// invoking other hooks.
   /// Returns `null` when the on-disk copy is absent, has a stale CRC under or fails to load
+  ///
+  /// When the copy must be reprocessed to match the latest table config and schema and the server syncs segments on
+  /// load, a copy of it is reprocessed and synced, then swapped in for it. The on-disk copy holds server-local state
+  /// that the deep-store copy lacks, such as the upsert validDocIds snapshot. So if the reprocessed copy cannot be
+  /// synced, this throws instead of returning `null`: the segment fails to load rather than being replaced by a
+  /// download, and the on-disk copy is left as it was, so that a retry reprocesses and syncs it again.
   @Nullable
   public ImmutableSegment tryLoadExistingSegmentWithoutRegistering(SegmentZKMetadata zkMetadata,
       IndexLoadingConfig indexLoadingConfig) {
@@ -2049,18 +2056,49 @@ public abstract class BaseTableDataManager implements TableDataManager {
       _logger.info("Skipping CRC check for segment: {} as configured. Proceed to load segment.", segmentName);
     }
 
+    // If the segment is still kept by the server, then we can
+    // either load it directly if it's still consistent with latest table config and schema;
+    // or reprocess it to reflect latest table config and schema before loading.
+    // The directory the segment is reprocessed in: indexDir, or a copy of the segment when one is made.
+    File preprocessDir = indexDir;
     try {
-      // If the segment is still kept by the server, then we can
-      // either load it directly if it's still consistent with latest table config and schema;
-      // or reprocess it to reflect latest table config and schema before loading.
       if (!ImmutableSegmentLoader.needPreprocess(segmentDirectory, indexLoadingConfig)) {
         _logger.info("Segment: {} is consistent with latest table config and schema", segmentName);
       } else {
         _logger.info("Segment: {} needs reprocess to reflect latest table config and schema", segmentName);
-        segmentDirectory.copyTo(indexDir);
+        if (indexLoadingConfig.isSyncSegmentOnLoad()) {
+          // Reprocess a copy, so that the on-disk copy is unchanged until the reprocessed one is durable. The copy is
+          // placed at the segment temporary directory, which the failure recovery at the start of a load deletes.
+          // Without syncing, the reprocessed segment cannot be made durable anyway, so it is reprocessed in place.
+          preprocessDir =
+              new File(indexDir.getParentFile(), indexDir.getName() + CommonConstants.Segment.SEGMENT_TEMP_DIR_SUFFIX);
+          if (preprocessDir.exists()) {
+            FileUtils.forceDelete(preprocessDir);
+          }
+        }
+        segmentDirectory.copyTo(preprocessDir);
         // Close the stale SegmentDirectory object and recreate it with reprocessed segment.
         closeSegmentDirectoryQuietly(segmentDirectory);
-        ImmutableSegmentLoader.preprocess(indexDir, indexLoadingConfig, _segmentOperationsThrottlerSet, zkMetadata);
+        segmentDirectory = null;
+        ImmutableSegmentLoader.preprocess(preprocessDir, indexLoadingConfig, _segmentOperationsThrottlerSet,
+            zkMetadata, false);
+      }
+    } catch (Exception e) {
+      _logger.error("Failed to reprocess existing segment: {} with CRC: {} on tier: {}", segmentName,
+          zkMetadata.getCrc(), TierConfigUtils.normalizeTierName(segmentTier), e);
+      closeSegmentDirectoryQuietly(segmentDirectory);
+      if (!preprocessDir.equals(indexDir)) {
+        FileUtils.deleteQuietly(preprocessDir);
+      }
+      return null;
+    }
+    if (!preprocessDir.equals(indexDir)) {
+      // Outside the try above: a sync failure fails the load instead of falling back to a download.
+      swapInReprocessedCopy(segmentName, preprocessDir, indexDir);
+    }
+
+    try {
+      if (segmentDirectory == null) {
         segmentDirectory = initSegmentDirectory(segmentName, zkMetadata.getCrc(), indexLoadingConfig, zkMetadata);
       }
       ImmutableSegment segment = ImmutableSegmentLoader.load(segmentDirectory, indexLoadingConfig);
@@ -2072,6 +2110,32 @@ public abstract class BaseTableDataManager implements TableDataManager {
           TierConfigUtils.normalizeTierName(segmentTier), e);
       closeSegmentDirectoryQuietly(segmentDirectory);
       return null;
+    }
+  }
+
+  /// Syncs the reprocessed copy of a segment and swaps it in for the segment's index directory, keeping the index
+  /// directory as the backup until the swap is durable. A crash part way through leaves the backup, from which the
+  /// next load restores the index directory, or the staging directory alone, which the next load deletes.
+  ///
+  /// @throws UncheckedIOException if the copy cannot be synced, in which case the copy is deleted and the index
+  ///                              directory is left as it was. A failure to swap it in also throws, and the next load
+  ///                              restores the index directory from the backup.
+  private void swapInReprocessedCopy(String segmentName, File stagingDir, File indexDir) {
+    try {
+      org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(stagingDir);
+    } catch (IOException e) {
+      FileUtils.deleteQuietly(stagingDir);
+      throw new UncheckedIOException(
+          "Failed to sync reprocessed segment: " + segmentName + " of table: " + _tableNameWithType, e);
+    }
+    try {
+      createBackup(indexDir);
+      Preconditions.checkState(stagingDir.renameTo(indexDir), "Failed to rename: %s to: %s", stagingDir, indexDir);
+      org.apache.pinot.common.utils.FileUtils.syncDirectory(indexDir.getParentFile());
+      removeBackup(indexDir);
+    } catch (IOException e) {
+      throw new UncheckedIOException(
+          "Failed to swap in reprocessed segment: " + segmentName + " of table: " + _tableNameWithType, e);
     }
   }
 
