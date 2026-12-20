@@ -23,7 +23,7 @@ import org.apache.pinot.common.system.events.SystemEvent;
 import org.apache.pinot.spi.env.PinotConfiguration;
 
 
-public interface SystemEventPublisher<E> extends AutoCloseable {
+public interface SystemEventPublisher extends AutoCloseable {
 
   void init(PinotConfiguration eventPublisherConfiguration);
   void publishEvent(SystemEvent event);

@@ -31,9 +31,6 @@ import org.apache.pinot.spi.trace.RequestContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import static org.apache.pinot.spi.utils.CommonConstants.SystemEvents.Broker.DEFAULT_QUEUE_CAPACITY;
-
-
 public class SystemEventBrokerQueryEventListener implements BrokerQueryEventListener {
 
   private static final Logger LOGGER = LoggerFactory.getLogger(SystemEventBrokerQueryEventListener.class);
@@ -49,13 +46,13 @@ public class SystemEventBrokerQueryEventListener implements BrokerQueryEventList
     //create publisher using the factory
     SystemEventPublisher publisher = SystemEventPublisherFactory.init(config);
 
-    int queueCapacity = config.getProperty("queue.capacity", DEFAULT_QUEUE_CAPACITY);
+    int defaultQueueCapacity = 256;
+    int queueCapacity = config.getProperty("queue.capacity", defaultQueueCapacity);
 
     //initialize system event processor.
-      _queryEventProcessor = new SystemEventProcessor<>(SystemEventComponent.BROKER, transformer,
-          publisher, queueCapacity);
-
-      _queryEventProcessor.start();
+    _queryEventProcessor = new SystemEventProcessor<>(SystemEventComponent.BROKER, transformer,
+        publisher, queueCapacity);
+    _queryEventProcessor.start();
   }
 
   public void onQueryCompletion(RequestContext requestContext) {

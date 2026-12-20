@@ -35,22 +35,23 @@ public class SystemEventPublisherFactory {
   public static final String DEFAULT_PUBLISHER_CLASS_NAME =
       "org.apache.pinot.common.system.events.publisher.NoOpSystemEventPublisher";
 
-  public static void init(PinotConfiguration pinotConfiguration) {
+  public static SystemEventPublisher init(PinotConfiguration pinotConfiguration) {
     //select the publisher based on users config.
     //the user can pass something like the package or class they want
-    initializeSystemEventPublisher(pinotConfiguration);
+    return initializeSystemEventPublisher(pinotConfiguration);
   }
 
-  private static <E> void initializeSystemEventPublisher(PinotConfiguration config) {
+  private static SystemEventPublisher initializeSystemEventPublisher(PinotConfiguration config) {
     String publisherClassName =
         config.getProperty(CONFIG_OF_PUBLISHER_CLASS_NAME, DEFAULT_PUBLISHER_CLASS_NAME);
     LOGGER.info("Initializing SystemEventPublisher with class name: {}", publisherClassName);
     try {
-      SystemEventPublisher<E> publisher =
-          (SystemEventPublisher<E>) Class.forName(publisherClassName).getDeclaredConstructor()
+      SystemEventPublisher publisher =
+          (SystemEventPublisher) Class.forName(publisherClassName).getDeclaredConstructor()
               .newInstance();
       publisher.init(config);
       LOGGER.info("Initialized SystemEventPublisher: {}", publisher.getClass().getName());
+      return publisher;
     } catch (Exception e) {
       throw new RuntimeException("Failed to initialize SystemEventPublisher: " + publisherClassName, e);
     }

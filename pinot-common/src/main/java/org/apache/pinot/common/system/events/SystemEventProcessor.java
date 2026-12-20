@@ -44,7 +44,7 @@ public class SystemEventProcessor<E> implements AutoCloseable {
 
 
   public SystemEventProcessor(SystemEventComponent component, SystemEventTransformer<E> transformer,
-      SystemEventPublisher<E> publisher, int queueCapacity) {
+      SystemEventPublisher publisher, int queueCapacity) {
     //here we initialize the following:
     //the bounded queue, get the column promotion configs from the controller for this component,
     //initialize the sys event transformer using them, initialize the publisher

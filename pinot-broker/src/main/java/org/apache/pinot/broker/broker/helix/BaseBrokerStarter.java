@@ -285,7 +285,6 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
     _brokerConf.setProperty(Broker.CONFIG_OF_BROKER_ID, _instanceId);
 
     NettyInspector.logAllChecks();
-
   }
 
   /// Can be overridden to apply custom configs to the broker conf.
@@ -1329,5 +1328,4 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
     registerExtraComponents(brokerAdminApiApplication);
     return brokerAdminApiApplication;
   }
-
 }
