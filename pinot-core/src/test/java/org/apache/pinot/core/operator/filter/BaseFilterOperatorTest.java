@@ -19,6 +19,9 @@
 package org.apache.pinot.core.operator.filter;
 
 import java.util.List;
+import java.util.Map;
+import org.apache.pinot.core.operator.docidsets.AndRestrictionPushdown;
+import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 
@@ -86,6 +89,23 @@ public class BaseFilterOperatorTest {
     Assert.assertTrue(filteredDocIds.getDocIds().contains(0));
     Assert.assertTrue(filteredDocIds.getDocIds().contains(2));
     Assert.assertTrue(filteredDocIds.getDocIds().contains(4));
+  }
+
+  @Test
+  public void testGetFilteredDocIdsAreBelowNumDocs() {
+    BaseFilterOperator.FilteredDocIds filteredDocIds =
+        new TestFilterOperator(new int[]{0, 2, 4, 10, 12}, 10).getFilteredDocIds();
+
+    Assert.assertEquals(filteredDocIds.getDocIds(), ImmutableRoaringBitmap.bitmapOf(0, 2, 4));
+  }
+
+  @Test
+  public void testGetFilteredDocIdsOfCombinedFilter() {
+    CombinedFilterOperator combinedFilterOperator = new CombinedFilterOperator(
+        new TestFilterOperator(new int[]{0, 2, 4, 6}, 10), new TestFilterOperator(new int[]{2, 3, 4, 8}, 10), Map.of(),
+        AndRestrictionPushdown.OFF);
+
+    Assert.assertEquals(combinedFilterOperator.getFilteredDocIds().getDocIds(), ImmutableRoaringBitmap.bitmapOf(2, 4));
   }
 
   @Test

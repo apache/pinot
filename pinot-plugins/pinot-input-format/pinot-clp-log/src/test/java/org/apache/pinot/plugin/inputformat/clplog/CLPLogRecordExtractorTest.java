@@ -25,8 +25,10 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.sql.parsers.rewriter.ClpRewriter;
 import org.testng.annotations.DataProvider;
@@ -92,6 +94,34 @@ public class CLPLogRecordExtractorTest {
     assertNull(row.getValue(MESSAGE_1_FIELD_NAME + ClpRewriter.LOGTYPE_COLUMN_SUFFIX));
   }
 
+  @DataProvider(name = "fieldsToRead")
+  public Object[][] fieldsToRead() {
+    return new Object[][]{{null}, {Set.of(MESSAGE_1_FIELD_NAME + ClpRewriter.LOGTYPE_COLUMN_SUFFIX)}};
+  }
+
+  @Test(dataProvider = "fieldsToRead")
+  public void testEncodedFieldsReplaceMessageFields(Set<String> fieldsToRead)
+      throws IOException {
+    CLPLogRecordExtractorConfig extractorConfig = new CLPLogRecordExtractorConfig();
+    extractorConfig.init(Map.of(FIELDS_FOR_CLP_ENCODING_CONFIG_KEY, MESSAGE_1_FIELD_NAME));
+    CLPLogRecordExtractor extractor = new CLPLogRecordExtractor();
+    extractor.init(fieldsToRead, extractorConfig, TOPIC_NAME);
+    String logtypeColumn = MESSAGE_1_FIELD_NAME + ClpRewriter.LOGTYPE_COLUMN_SUFFIX;
+
+    // The message field with the name of an encoded column follows the field to encode
+    Map<String, Object> message = new LinkedHashMap<>();
+    message.put(MESSAGE_1_FIELD_NAME, MESSAGE_1_FIELD_VALUE);
+    message.put(logtypeColumn, "logtype");
+    GenericRow row = new GenericRow();
+    extractor.extract(message, row);
+    validateClpEncodedField(row, MESSAGE_1_FIELD_NAME, MESSAGE_1_FIELD_VALUE, false);
+
+    // The message does not have the field to encode
+    row = new GenericRow();
+    extractor.extract(Map.of(logtypeColumn, "logtype"), row);
+    assertNull(row.getValue(logtypeColumn));
+  }
+
   // === Un-encoded field conversion (same dispatch as JSONRecordExtractor) ===
 
   @Test
@@ -145,6 +175,39 @@ public class CLPLogRecordExtractorTest {
         CLPLogRecordExtractorConfig.TOPIC_NAME_DESTINATION_COLUMN_CONFIG_KEY, TOPIC_NAME_DEST_COLUMN
     ));
     assertEquals(row.getValue(TOPIC_NAME_DEST_COLUMN), TOPIC_NAME);
+
+    // A message field with the name of the destination column is kept.
+    CLPLogRecordExtractorConfig extractorConfig = new CLPLogRecordExtractorConfig();
+    extractorConfig.init(Map.of(CLPLogRecordExtractorConfig.TOPIC_NAME_DESTINATION_COLUMN_CONFIG_KEY,
+        TOPIC_NAME_DEST_COLUMN));
+    CLPLogRecordExtractor extractor = new CLPLogRecordExtractor();
+    extractor.init(null, extractorConfig, TOPIC_NAME);
+    row = new GenericRow();
+    extractor.extract(Map.of(TOPIC_NAME_DEST_COLUMN, "otherTopic"), row);
+    assertEquals(row.getValue(TOPIC_NAME_DEST_COLUMN), "otherTopic");
+  }
+
+  @Test
+  public void testPreserveTopicNameWithFieldsToRead() {
+    CLPLogRecordExtractorConfig extractorConfig = new CLPLogRecordExtractorConfig();
+    extractorConfig.init(Map.of(CLPLogRecordExtractorConfig.TOPIC_NAME_DESTINATION_COLUMN_CONFIG_KEY,
+        TOPIC_NAME_DEST_COLUMN));
+    CLPLogRecordExtractor extractor = new CLPLogRecordExtractor();
+    extractor.init(Set.of(MESSAGE_1_FIELD_NAME, TOPIC_NAME_DEST_COLUMN), extractorConfig, TOPIC_NAME);
+
+    // The destination column is a field to read, and the message does not have it.
+    GenericRow row = new GenericRow();
+    extractor.extract(Map.of(MESSAGE_1_FIELD_NAME, MESSAGE_1_FIELD_VALUE), row);
+    assertEquals(row.getValue(MESSAGE_1_FIELD_NAME), MESSAGE_1_FIELD_VALUE);
+    assertEquals(row.getValue(TOPIC_NAME_DEST_COLUMN), TOPIC_NAME);
+
+    // The message has a field with the name of the destination column.
+    row = new GenericRow();
+    extractor.extract(Map.of(
+        MESSAGE_1_FIELD_NAME, MESSAGE_1_FIELD_VALUE,
+        TOPIC_NAME_DEST_COLUMN, "otherTopic"
+    ), row);
+    assertEquals(row.getValue(TOPIC_NAME_DEST_COLUMN), "otherTopic");
   }
 
   private GenericRow extract(Map<String, String> props) {

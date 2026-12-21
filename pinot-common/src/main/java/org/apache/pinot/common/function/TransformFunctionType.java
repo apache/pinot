@@ -24,6 +24,9 @@ import java.util.List;
 import javax.annotation.Nullable;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
+import org.apache.calcite.sql.SqlCallBinding;
+import org.apache.calcite.sql.SqlNode;
+import org.apache.calcite.sql.SqlOperator;
 import org.apache.calcite.sql.SqlOperatorBinding;
 import org.apache.calcite.sql.type.OperandTypes;
 import org.apache.calcite.sql.type.ReturnTypes;
@@ -34,6 +37,8 @@ import org.apache.calcite.sql.type.SqlSingleOperandTypeChecker;
 import org.apache.calcite.sql.type.SqlTypeFamily;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.sql.type.SqlTypeTransforms;
+import org.apache.calcite.sql.type.SqlTypeUtil;
+import org.apache.pinot.common.function.sql.JsonTextSqlType;
 import org.apache.pinot.spi.data.DateTimeFieldSpec;
 import org.apache.pinot.spi.data.DateTimeFormatSpec;
 
@@ -348,7 +353,28 @@ public enum TransformFunctionType {
     return positionalReturnTypeInferenceFromStringLiteral(opBinding, 2, SqlTypeName.VARCHAR);
   }
 
-  /// Operand checker shared by `jsonExtractScalar` and its `Fast` / `FirstMatch` variants.
+  /// Accepts an operand whose type is read as JSON text ([JsonTextSqlType]), such as an OPEN_STRUCT column. A method
+  /// rather than a constant: the enum constants call it while the class is still initializing.
+  private static SqlSingleOperandTypeChecker jsonTextOperandTypeChecker() {
+    return new SqlSingleOperandTypeChecker() {
+      @Override
+      public boolean checkSingleOperandType(SqlCallBinding callBinding, SqlNode operand, int iFormalOperand,
+          boolean throwOnFailure) {
+        boolean jsonText = SqlTypeUtil.deriveType(callBinding, operand) instanceof JsonTextSqlType;
+        if (!jsonText && throwOnFailure) {
+          throw callBinding.newValidationSignatureError();
+        }
+        return jsonText;
+      }
+
+      @Override
+      public String getAllowedSignatures(SqlOperator op, String opName) {
+        return "<OPEN_STRUCT>";
+      }
+    };
+  }
+
+  /// Operand checker shared by `jsonExtractScalar` and its `Fast` / `FirstMatch` / `Fory` variants.
   ///
   /// `jsonPath` deliberately does **not** require [OperandTypes#LITERAL]. Operand checking runs on the raw
   /// `SqlNode` tree, before `PinotEvaluateLiteralRule` folds constant expressions, so demanding a literal here
@@ -361,16 +387,17 @@ public enum TransformFunctionType {
   /// silently infer `VARCHAR` while the leaf stage extracts the real type, producing a plan whose schema disagrees
   /// with its data.
   private static SqlOperandTypeChecker jsonExtractScalarOperandTypeChecker() {
-    SqlSingleOperandTypeChecker jsonInputTypeChecker = OperandTypes.or(OperandTypes.CHARACTER, OperandTypes.BINARY);
+    SqlSingleOperandTypeChecker jsonInputTypeChecker =
+        OperandTypes.or(OperandTypes.CHARACTER, OperandTypes.BINARY, jsonTextOperandTypeChecker());
     SqlSingleOperandTypeChecker resultsTypeChecker = OperandTypes.and(OperandTypes.CHARACTER, OperandTypes.LITERAL);
     return OperandTypes.or(
         OperandTypes.sequence(
             (operator, ignored) -> "'" + operator.getName()
-                + "(<CHARACTER_OR_BINARY>, <CHARACTER>, <CHARACTER_LITERAL>)'",
+                + "(<CHARACTER_OR_BINARY_OR_OPEN_STRUCT>, <CHARACTER>, <CHARACTER_LITERAL>)'",
             jsonInputTypeChecker, OperandTypes.CHARACTER, resultsTypeChecker),
         OperandTypes.sequence(
             (operator, ignored) -> "'" + operator.getName()
-                + "(<CHARACTER_OR_BINARY>, <CHARACTER>, <CHARACTER_LITERAL>, <LITERAL>)'",
+                + "(<CHARACTER_OR_BINARY_OR_OPEN_STRUCT>, <CHARACTER>, <CHARACTER_LITERAL>, <LITERAL>)'",
             jsonInputTypeChecker, OperandTypes.CHARACTER, resultsTypeChecker, OperandTypes.NULLABLE_LITERAL));
   }
 

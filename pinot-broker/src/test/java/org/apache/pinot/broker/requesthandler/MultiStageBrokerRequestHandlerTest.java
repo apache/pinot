@@ -116,10 +116,13 @@ import org.testng.annotations.Test;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anySet;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.never;
@@ -130,6 +133,7 @@ import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 
@@ -165,7 +169,43 @@ public class MultiStageBrokerRequestHandlerTest extends QueryEnvironmentTestBase
       try {
         BrokerResponse response = handleRefresh(handler, "SELECT col1 FROM a");
         assertEquals(response.getExceptions().getFirst().getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
-        Assert.assertTrue(response.getExceptions().getFirst().getMessage().contains("unrestricted table reads"));
+        assertTrue(response.getExceptions().getFirst().getMessage()
+            .contains("Materialized-view refresh is not authorized"));
+      } finally {
+        handler.shutDown();
+      }
+    }
+  }
+
+  @Test
+  public void testRefreshAuthorizesCompiledPlannedAndRoutedTables()
+      throws Exception {
+    RequesterIdentity publisher = newRefreshIdentity();
+    AccessControl control = mock(AccessControl.class);
+    when(control.canRefreshMaterializedView(publisher, "mv_OFFLINE", Set.of("mv_OFFLINE"))).thenReturn(true);
+    AccessControlFactory factory = mock(AccessControlFactory.class);
+    when(factory.create()).thenReturn(control);
+    try (MockedConstruction<QueryDispatcher> ignored = mockConstruction(QueryDispatcher.class)) {
+      MultiStageBrokerRequestHandler handler = spy(newHandler(new PinotConfiguration(), mock(RoutingManager.class),
+          mock(FailureDetector.class), null, factory));
+      try {
+        doReturn(mock(MultiStageBrokerRequestHandler.MaterializedViewRefreshValidator.class)).when(handler)
+            .prepareMaterializedViewRefresh(anyString(), anyString(), any(), any(), any());
+        String sql = "SELECT col1 FROM events";
+        MultiStageBrokerRequestHandler.MaterializedViewRefreshValidator validator =
+            handler.validateMaterializedViewRefresh(publisher, sql, CalciteSqlParser.compileToSqlNodeAndOptions(sql));
+
+        WorkerMetadata worker = new WorkerMetadata(0, Map.of());
+        worker.setLogicalTableSegmentsMap(Map.of("events_REALTIME", new SegmentsToQuery(List.of("segment"))));
+        DispatchablePlanFragment fragment = mock(DispatchablePlanFragment.class);
+        when(fragment.getWorkerMetadataList()).thenReturn(List.of(worker));
+        DispatchableSubPlan plan = mock(DispatchableSubPlan.class);
+        when(plan.getTableNames()).thenReturn(Set.of("analytics.events"));
+        when(plan.getQueryStageMap()).thenReturn(Map.of(1, fragment));
+
+        expectThrows(QueryException.class, () -> validator.validatePlan(Set.of("events"), plan));
+        verify(control).canRefreshMaterializedView(publisher, "mv_OFFLINE",
+            Set.of("mv_OFFLINE", "events", "analytics.events", "events_REALTIME"));
       } finally {
         handler.shutDown();
       }
@@ -190,6 +230,10 @@ public class MultiStageBrokerRequestHandlerTest extends QueryEnvironmentTestBase
     expectThrows(QueryException.class, () -> MultiStageBrokerRequestHandler.validateCompleteRefreshResult(response,
         List.of(new StageCoverage(1, 1, 0)), false));
 
+    response.setRLSFiltersApplied(true);
+    expectThrows(QueryException.class,
+        () -> MultiStageBrokerRequestHandler.validateCompleteRefreshResult(response, complete, false));
+    response.setRLSFiltersApplied(false);
     response.mergeGroupsTrimmed(true);
     expectThrows(QueryException.class,
         () -> MultiStageBrokerRequestHandler.validateCompleteRefreshResult(response, complete, false));
@@ -200,11 +244,20 @@ public class MultiStageBrokerRequestHandlerTest extends QueryEnvironmentTestBase
         () -> MultiStageBrokerRequestHandler.validateCompleteRefreshResult(approximated, complete, false));
   }
 
-  private static BrokerResponse handleRefresh(MultiStageBrokerRequestHandler handler, String query)
-      throws Exception {
-    GrpcRequesterIdentity identity = GrpcRequesterIdentity.fromRequest(Broker.BrokerRequest.newBuilder()
+  private static GrpcRequesterIdentity newRefreshIdentity() {
+    return GrpcRequesterIdentity.fromRequest(Broker.BrokerRequest.newBuilder()
         .putMetadata(CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_REFRESH, "true")
         .putMetadata(CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_NAME, "mv_OFFLINE").build());
+  }
+
+  private static BrokerResponse handleRefresh(MultiStageBrokerRequestHandler handler, String query)
+      throws Exception {
+    return handleRefresh(handler, query, newRefreshIdentity());
+  }
+
+  private static BrokerResponse handleRefresh(MultiStageBrokerRequestHandler handler, String query,
+      RequesterIdentity identity)
+      throws Exception {
     return handler.handleRequest(JsonUtils.newObjectNode().put(CommonConstants.Broker.Request.SQL, query), null,
         identity, new DefaultRequestContext(), null);
   }
@@ -288,6 +341,7 @@ public class MultiStageBrokerRequestHandlerTest extends QueryEnvironmentTestBase
     config.setProperty(MultiStageQueryRunner.KEY_OF_QUERY_RUNNER_HOSTNAME, "localhost");
     config.setProperty(MultiStageQueryRunner.KEY_OF_QUERY_RUNNER_PORT, Integer.toString(NetUtils.findOpenPort()));
     config.setProperty(CommonConstants.Broker.CONFIG_OF_IGNORE_MISSING_SEGMENTS, true);
+    config.setProperty(CommonConstants.Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH, true);
     BrokerQueryEventListenerFactory.init(config);
     QueryQuotaManager queryQuotaManager = mock(QueryQuotaManager.class);
     when(queryQuotaManager.acquire(anyString())).thenReturn(true);
@@ -295,9 +349,13 @@ public class MultiStageBrokerRequestHandlerTest extends QueryEnvironmentTestBase
     when(queryQuotaManager.acquireApplication(anyString())).thenReturn(true);
     AtomicReference<Map<String, String>> optionsAtPlanning = new AtomicReference<>();
     AtomicReference<DispatchableSubPlan> throttledPlan = new AtomicReference<>();
+    RequesterIdentity publisher = newRefreshIdentity();
+    AccessControl control = spy(new AllowAllAccessControlFactory().create());
+    AccessControlFactory accessFactory = mock(AccessControlFactory.class);
+    when(accessFactory.create()).thenReturn(control);
     try (MockedConstruction<QueryDispatcher> dispatchers = mockConstruction(QueryDispatcher.class)) {
       MultiStageBrokerRequestHandler handler = new MultiStageBrokerRequestHandler(config, "testBrokerId",
-          new BrokerRequestIdGenerator(), routingManager, new AllowAllAccessControlFactory(), queryQuotaManager,
+          new BrokerRequestIdGenerator(), routingManager, accessFactory, queryQuotaManager,
           factory.buildTableCache(), mock(MultiStageQueryThrottler.class), mock(FailureDetector.class),
           ThreadAccountantUtils.getNoOpAccountant(), null, workerManager, workerManager) {
         @Override
@@ -308,14 +366,16 @@ public class MultiStageBrokerRequestHandlerTest extends QueryEnvironmentTestBase
 
         @Override
         protected MaterializedViewRefreshValidator prepareMaterializedViewRefresh(String view, String query,
-            SqlNodeAndOptions options, AccessControl accessControl) {
+            SqlNodeAndOptions options, AccessControl accessControl, RequesterIdentity identity) {
           assertEquals(view, "mv_OFFLINE");
-          Assert.assertTrue(accessControl.allowsUnrestrictedTableReads(Set.of(view)));
+          assertSame(accessControl, control);
           return (compiledTables, plan) -> {
             assertEquals(options.getOptions().get(QueryOptionKey.IGNORE_MISSING_SEGMENTS), "false");
             assertEquals(compiledTables, Set.of("a"));
             assertEquals(plan.getTableNames(), Set.of("a"));
-            throw QueryErrorCode.QUERY_VALIDATION.asException("Rejected refresh plan");
+            if (identity != publisher) {
+              throw QueryErrorCode.QUERY_VALIDATION.asException("Rejected refresh plan");
+            }
           };
         }
 
@@ -340,6 +400,33 @@ public class MultiStageBrokerRequestHandlerTest extends QueryEnvironmentTestBase
         assertEquals(optionsAtPlanning.get().get(QueryOptionKey.IGNORE_MISSING_SEGMENTS), "false");
         assertEquals(optionsAtPlanning.get().get(QueryOptionKey.STREAM_STATS), "true");
         assertNull(throttledPlan.get());
+
+        // A scoped refresh grant can admit this publisher without making the table readable by everyone.
+        doReturn(false).when(control).allowsUnrestrictedTableReads(anySet());
+        doReturn(true).when(control).canRefreshMaterializedView(same(publisher), eq("mv_OFFLINE"),
+            eq(Set.of("mv_OFFLINE")));
+        BrokerResponse denied = handleRefresh(handler, query, publisher);
+        assertEquals(denied.getExceptions().getFirst().getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
+        assertTrue(denied.getExceptions().getFirst().getMessage()
+            .contains("Materialized-view refresh is not authorized"));
+        verify(control).canRefreshMaterializedView(same(publisher), eq("mv_OFFLINE"), eq(Set.of("mv_OFFLINE", "a")));
+        assertNull(throttledPlan.get());
+
+        // Once the complete table set is authorized, the same request reaches the normal query throttler.
+        doReturn(true).when(control).canRefreshMaterializedView(same(publisher), eq("mv_OFFLINE"),
+            eq(Set.of("mv_OFFLINE", "a")));
+        BrokerResponse authorized = handleRefresh(handler, query, publisher);
+        assertEquals(authorized.getExceptions().getFirst().getErrorCode(), QueryErrorCode.EXECUTION_TIMEOUT.getId());
+        assertNotNull(throttledPlan.getAndSet(null));
+
+        // Even an authorized publisher cannot refresh from a row-filtered query.
+        optionsAtPlanning.set(null);
+        doReturn(new TableRowColAccessResultImpl(List.of("col1 > 0"))).when(control).getRowColFilters(publisher, "a");
+        BrokerResponse filtered = handleRefresh(handler, query, publisher);
+        QueryProcessingException error = filtered.getExceptions().getFirst();
+        assertEquals(error.getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
+        assertTrue(error.getMessage().contains("error details are withheld because row-level security applies"));
+        assertNull(optionsAtPlanning.get());
 
         // The mocked throttler stops the query before it runs
         BrokerResponse response = handler.handleRequest(query);
