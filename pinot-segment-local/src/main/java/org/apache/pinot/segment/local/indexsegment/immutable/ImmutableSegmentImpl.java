@@ -309,17 +309,28 @@ public class ImmutableSegmentImpl implements ImmutableSegment {
   }
 
   /// Copies this segment's files into `dest` through its [SegmentDirectory], the same way a reload copies a segment
-  /// out of its current storage before reprocessing it. Unlike copying [SegmentMetadataImpl#getIndexDir()], this works
-  /// for any [SegmentDirectory] implementation, including one whose files are not in a local directory.
+  /// out of its current storage before reprocessing it. Unlike copying [SegmentMetadataImpl#getIndexDir()], this does
+  /// not assume the segment's files are in a local directory: it works with any [SegmentDirectory] that implements
+  /// [SegmentDirectory#copyTo(File)].
   ///
-  /// The segment itself is not modified. The caller must hold a reference to the segment for the whole copy (e.g. one
-  /// acquired from its table data manager) so that it is not destroyed while its files are read.
+  /// The segment itself is not modified. For the whole copy, the caller must hold both:
+  /// - a reference to the segment (e.g. one acquired from its table data manager), so that it is not destroyed;
+  /// - the segment's lock from its table data manager (`TableDataManager.getSegmentLock(segmentName)`), so that its
+  ///   files are not changed or deleted while they are read. Reloading, replacing or deleting the segment, and writing
+  ///   its upsert doc ids snapshots, all change its files under this lock. Holding a reference does not stop them.
   ///
-  /// @param dest the destination directory
+  /// @param dest the destination directory, which must not exist yet
+  /// @throws IllegalStateException if the segment is destroyed, or if the copy did not produce a segment in `dest`
+  ///   (e.g. the segment's files are gone, or its [SegmentDirectory] does not support copying)
   public void copyTo(File dest)
       throws Exception {
     Preconditions.checkState(!_destroyed, "Cannot copy destroyed segment: %s", getSegmentName());
+    Preconditions.checkArgument(!dest.exists(), "Destination: %s already exists", dest);
     _segmentDirectory.copyTo(dest);
+    // SegmentDirectory.copyTo() returns without copying anything when it cannot find the segment's files, or when the
+    // implementation does not support copying, so check that a segment was actually copied.
+    Preconditions.checkState(dest.isDirectory() && SegmentDirectoryPaths.findMetadataFile(dest) != null,
+        "Copying segment: %s did not produce a segment in: %s", getSegmentName(), dest);
   }
 
   @Override

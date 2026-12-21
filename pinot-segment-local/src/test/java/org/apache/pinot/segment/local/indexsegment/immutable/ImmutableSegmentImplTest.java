@@ -272,6 +272,50 @@ public class ImmutableSegmentImplTest {
     verify(segmentDirectory, never()).copyTo(any());
   }
 
+  /// An existing destination is rejected before copying, so a stale segment already there cannot pass for the copy.
+  @Test
+  public void testCopyToRejectsExistingDestination()
+      throws Exception {
+    File dest = Files.createTempDirectory("immutable-segment-copy-to").toFile();
+    try {
+      SegmentDirectory segmentDirectory = mock(SegmentDirectory.class);
+      ImmutableSegmentImpl segment = createSegment(segmentDirectory);
+
+      assertThrows(IllegalArgumentException.class, () -> segment.copyTo(dest));
+      verify(segmentDirectory, never()).copyTo(any());
+    } finally {
+      FileUtils.deleteQuietly(dest);
+    }
+  }
+
+  /// [SegmentDirectory#copyTo(File)] returns normally without copying when the segment's files are gone or copying is
+  /// not supported. The copy must fail instead of returning as if it succeeded.
+  @Test
+  public void testCopyToFailsWhenNoSegmentIsCopied()
+      throws Exception {
+    File tempDir = Files.createTempDirectory("immutable-segment-copy-to").toFile();
+    try {
+      // Nothing copied at all.
+      SegmentDirectory noOpSegmentDirectory = mock(SegmentDirectory.class);
+      ImmutableSegmentImpl segment = createSegment(noOpSegmentDirectory);
+      File dest = new File(tempDir, "noOp");
+      assertThrows(IllegalStateException.class, () -> segment.copyTo(dest));
+      verify(noOpSegmentDirectory).copyTo(dest);
+
+      // A directory without segment metadata.
+      SegmentDirectory emptySegmentDirectory = mock(SegmentDirectory.class);
+      doAnswer(invocation -> {
+        File copyDest = invocation.getArgument(0);
+        assertTrue(copyDest.mkdirs());
+        return null;
+      }).when(emptySegmentDirectory).copyTo(any());
+      ImmutableSegmentImpl emptySegment = createSegment(emptySegmentDirectory);
+      assertThrows(IllegalStateException.class, () -> emptySegment.copyTo(new File(tempDir, "empty")));
+    } finally {
+      FileUtils.deleteQuietly(tempDir);
+    }
+  }
+
   private static Set<String> listRelativeFiles(File dir) {
     Set<String> files = new HashSet<>();
     for (File file : FileUtils.listFiles(dir, null, true)) {
