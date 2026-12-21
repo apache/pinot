@@ -116,6 +116,7 @@ import org.apache.pinot.spi.stream.StreamConsumerFactory;
 import org.apache.pinot.spi.stream.StreamConsumerFactoryProvider;
 import org.apache.pinot.spi.stream.StreamMetadata;
 import org.apache.pinot.spi.stream.StreamMetadataProvider;
+import org.apache.pinot.spi.stream.StreamPartitionMsgOffset;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.CommonConstants.Helix;
 import org.apache.pinot.spi.utils.CommonConstants.Helix.Instance;
@@ -2946,6 +2947,76 @@ public class PinotLLCRealtimeSegmentManagerTest {
         .getNewStreamMetadataList(streamConfigs, partitionGroupConsumptionStatusList, idealState);
     partitionIds = segmentManagerSpy.getPartitionIds(streamConfigs, idealState);
     Assert.assertEquals(partitionIds.size(), 2);
+  }
+
+  @DataProvider
+  public Object[][] smallestOffsetStreamCounts() {
+    return new Object[][]{{1, false}, {2, false}, {2, true}, {3, true}};
+  }
+
+  @Test(dataProvider = "smallestOffsetStreamCounts")
+  public void testFetchPartitionGroupIdToSmallestOffset(int numStreams, boolean mixedCriteria) {
+    FakePinotLLCRealtimeSegmentManager segmentManager = spy(new FakePinotLLCRealtimeSegmentManager());
+    List<StreamConfig> streamConfigs = new ArrayList<>();
+    List<OffsetCriteria> originalCriteria = new ArrayList<>();
+    for (int streamIndex = 0; streamIndex < numStreams; streamIndex++) {
+      StreamConfig streamConfig = FakeStreamConfigUtils.getDefaultLowLevelStreamConfigs();
+      OffsetCriteria offsetCriteria = mixedCriteria && streamIndex % 2 == 1
+          ? OffsetCriteria.SMALLEST_OFFSET_CRITERIA : OffsetCriteria.LARGEST_OFFSET_CRITERIA;
+      streamConfig.setOffsetCriteria(offsetCriteria);
+      streamConfigs.add(streamConfig);
+      originalCriteria.add(offsetCriteria);
+    }
+    IdealState idealState = mock(IdealState.class);
+    doAnswer(invocation -> {
+      List<StreamMetadata> streamMetadataList = new ArrayList<>();
+      for (int streamIndex = 0; streamIndex < streamConfigs.size(); streamIndex++) {
+        StreamConfig streamConfig = streamConfigs.get(streamIndex);
+        long offset = streamConfig.getOffsetCriteria().isSmallest() ? 10L : 100L;
+        List<PartitionGroupMetadata> partitionGroupMetadataList = new ArrayList<>();
+        for (int partitionId = 0; partitionId < 2; partitionId++) {
+          partitionGroupMetadataList.add(new PartitionGroupMetadata(
+              IngestionConfigUtils.getPinotPartitionIdFromStreamPartitionId(partitionId, streamIndex),
+              new LongMsgOffset(offset + partitionId)));
+        }
+        streamMetadataList.add(new StreamMetadata(streamConfig, 2, partitionGroupMetadataList));
+      }
+      return streamMetadataList;
+    }).when(segmentManager).getNewStreamMetadataList(eq(streamConfigs), any(), eq(idealState), eq(true));
+
+    Map<Integer, StreamPartitionMsgOffset> smallestOffsets =
+        segmentManager.fetchPartitionGroupIdToSmallestOffset(streamConfigs, idealState, Map.of());
+
+    assertEquals(smallestOffsets.size(), numStreams * 2);
+    for (int streamIndex = 0; streamIndex < numStreams; streamIndex++) {
+      for (int partitionId = 0; partitionId < 2; partitionId++) {
+        int pinotPartitionId =
+            IngestionConfigUtils.getPinotPartitionIdFromStreamPartitionId(partitionId, streamIndex);
+        assertEquals(smallestOffsets.get(pinotPartitionId).compareTo(new LongMsgOffset(10L + partitionId)), 0);
+      }
+      assertSame(streamConfigs.get(streamIndex).getOffsetCriteria(), originalCriteria.get(streamIndex));
+    }
+    verify(segmentManager).getNewStreamMetadataList(eq(streamConfigs), any(), eq(idealState), eq(true));
+  }
+
+  @Test
+  public void testFetchSmallestOffsetRestoresCriteriaOnFailure() {
+    FakePinotLLCRealtimeSegmentManager segmentManager = spy(new FakePinotLLCRealtimeSegmentManager());
+    StreamConfig firstStreamConfig = FakeStreamConfigUtils.getDefaultLowLevelStreamConfigs();
+    firstStreamConfig.setOffsetCriteria(OffsetCriteria.LARGEST_OFFSET_CRITERIA);
+    StreamConfig secondStreamConfig = FakeStreamConfigUtils.getDefaultLowLevelStreamConfigs();
+    secondStreamConfig.setOffsetCriteria(OffsetCriteria.SMALLEST_OFFSET_CRITERIA);
+    List<StreamConfig> streamConfigs = List.of(firstStreamConfig, secondStreamConfig);
+    IdealState idealState = mock(IdealState.class);
+    RuntimeException failure = new RuntimeException("Failed to fetch stream metadata");
+    doThrow(failure).when(segmentManager)
+        .getNewStreamMetadataList(eq(streamConfigs), any(), eq(idealState), eq(true));
+
+    assertSame(expectThrows(RuntimeException.class,
+        () -> segmentManager.fetchPartitionGroupIdToSmallestOffset(streamConfigs, idealState, Map.of())), failure);
+
+    assertSame(firstStreamConfig.getOffsetCriteria(), OffsetCriteria.LARGEST_OFFSET_CRITERIA);
+    assertSame(secondStreamConfig.getOffsetCriteria(), OffsetCriteria.SMALLEST_OFFSET_CRITERIA);
   }
 
   /// Verifies that `buildPartitionGroupConsumptionStatusFromZKMetadata` produces the same results as
