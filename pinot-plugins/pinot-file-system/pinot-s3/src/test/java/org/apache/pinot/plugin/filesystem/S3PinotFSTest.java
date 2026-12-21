@@ -25,6 +25,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -53,6 +54,8 @@ import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
 import software.amazon.awssdk.services.s3.model.S3Object;
 import software.amazon.awssdk.services.s3.model.StorageClass;
+
+import static org.testng.Assert.assertEquals;
 
 
 @Test
@@ -391,6 +394,31 @@ public class S3PinotFSTest {
       Assert.assertEquals(headObjectResponse.contentLength(), (Long) fileToCopy.length());
       _s3PinotFS.copyToLocalFile(URI.create(String.format(FILE_FORMAT, scheme, BUCKET, fileName)), fileToDownload);
       Assert.assertEquals(fileToCopy.length(), fileToDownload.length());
+    } finally {
+      FileUtils.deleteQuietly(fileToCopy);
+      FileUtils.deleteQuietly(fileToDownload);
+    }
+  }
+
+  @Test(dataProvider = "scheme")
+  public void testCopyToLocalOverwritesExistingFile(String scheme)
+      throws Exception {
+    String fileName = "copyFileOverwrite_" + scheme + ".txt";
+    File fileToCopy = new File(TEMP_FILE, fileName);
+    File fileToDownload = new File(TEMP_FILE, "copyFileOverwrite_download_" + scheme + ".txt").getAbsoluteFile();
+    URI remoteUri = URI.create(String.format(FILE_FORMAT, scheme, BUCKET, fileName));
+    try {
+      createDummyFile(fileToCopy, 2048);
+      _s3PinotFS.copyFromLocalFile(fileToCopy, remoteUri);
+
+      // Seed destination with stale content of different length before downloading, then download a second time to
+      // exercise retries onto an already-existing local destination file.
+      FileUtils.writeStringToFile(fileToDownload, "stale-local-data", StandardCharsets.UTF_8);
+      _s3PinotFS.copyToLocalFile(remoteUri, fileToDownload);
+      assertEquals(Files.readAllBytes(fileToDownload.toPath()), Files.readAllBytes(fileToCopy.toPath()));
+
+      _s3PinotFS.copyToLocalFile(remoteUri, fileToDownload);
+      assertEquals(Files.readAllBytes(fileToDownload.toPath()), Files.readAllBytes(fileToCopy.toPath()));
     } finally {
       FileUtils.deleteQuietly(fileToCopy);
       FileUtils.deleteQuietly(fileToDownload);
