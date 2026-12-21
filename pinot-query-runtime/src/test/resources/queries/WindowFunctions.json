@@ -2403,6 +2403,94 @@
         ]
       },
       {
+        "description": "EXCLUDE GROUP on a bounded ROWS frame",
+        "sql": "SELECT string_col, int_col, SUM(int_col) OVER(PARTITION BY string_col ORDER BY int_col ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE GROUP) FROM {tbl} ORDER BY string_col, int_col",
+        "outputs": [
+          ["a", 2, null],
+          ["a", 2, 42],
+          ["a", 42, 2],
+          ["a", 42, null],
+          ["a", 42, null],
+          ["b", 3, 100],
+          ["b", 100, 3],
+          ["c", 2, 3],
+          ["c", 3, 103],
+          ["c", 101, 153],
+          ["c", 150, 101],
+          ["d", 42, null],
+          ["e", 42, null],
+          ["e", 42, null],
+          ["g", 3, null],
+          ["h", 150, null]
+        ]
+      },
+      {
+        "description": "EXCLUDE TIES on a bounded ROWS frame",
+        "sql": "SELECT string_col, int_col, SUM(int_col) OVER(PARTITION BY string_col ORDER BY int_col ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE TIES) FROM {tbl} ORDER BY string_col, int_col",
+        "outputs": [
+          ["a", 2, 2],
+          ["a", 2, 44],
+          ["a", 42, 44],
+          ["a", 42, 42],
+          ["a", 42, 42],
+          ["b", 3, 103],
+          ["b", 100, 103],
+          ["c", 2, 5],
+          ["c", 3, 106],
+          ["c", 101, 254],
+          ["c", 150, 251],
+          ["d", 42, 42],
+          ["e", 42, 42],
+          ["e", 42, 42],
+          ["g", 3, 3],
+          ["h", 150, 150]
+        ]
+      },
+      {
+        "description": "MAX with EXCLUDE TIES on a ROWS frame before the current row",
+        "sql": "SELECT string_col, int_col, MAX(int_col) OVER(PARTITION BY string_col ORDER BY int_col ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING EXCLUDE TIES) FROM {tbl} ORDER BY string_col, int_col",
+        "outputs": [
+          ["a", 2, null],
+          ["a", 2, null],
+          ["a", 42, 2],
+          ["a", 42, 2],
+          ["a", 42, null],
+          ["b", 3, null],
+          ["b", 100, 3],
+          ["c", 2, null],
+          ["c", 3, 2],
+          ["c", 101, 3],
+          ["c", 150, 101],
+          ["d", 42, null],
+          ["e", 42, null],
+          ["e", 42, null],
+          ["g", 3, null],
+          ["h", 150, null]
+        ]
+      },
+      {
+        "description": "COUNT with EXCLUDE GROUP on ROWS UNBOUNDED PRECEDING to CURRENT ROW",
+        "sql": "SELECT string_col, int_col, COUNT(*) OVER(PARTITION BY string_col ORDER BY int_col ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE GROUP) FROM {tbl} ORDER BY string_col, int_col",
+        "outputs": [
+          ["a", 2, 0],
+          ["a", 2, 0],
+          ["a", 42, 2],
+          ["a", 42, 2],
+          ["a", 42, 2],
+          ["b", 3, 0],
+          ["b", 100, 1],
+          ["c", 2, 0],
+          ["c", 3, 1],
+          ["c", 101, 2],
+          ["c", 150, 3],
+          ["d", 42, 0],
+          ["e", 42, 0],
+          ["e", 42, 0],
+          ["g", 3, 0],
+          ["h", 150, 0]
+        ]
+      },
+      {
         "description": "EXCLUDE GROUP on an unbounded RANGE frame",
         "sql": "SELECT string_col, int_col, SUM(int_col) OVER(PARTITION BY string_col ORDER BY int_col RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP) FROM {tbl} ORDER BY string_col, int_col",
         "outputs": [

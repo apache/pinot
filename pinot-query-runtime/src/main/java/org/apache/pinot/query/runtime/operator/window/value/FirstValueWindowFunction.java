@@ -70,8 +70,9 @@ public class FirstValueWindowFunction extends ValueWindowFunction {
   }
 
   /// FIRST_VALUE for a non-default EXCLUDE clause. Computes the first non-excluded index for each row in O(1) using
-  /// the precomputed peer-group boundaries; if `IGNORE NULLS` is set, advances past null values respecting the
-  /// exclude rules.
+  /// the precomputed peer-group boundaries. If `IGNORE NULLS` is set, it then skips the null values and the excluded
+  /// rows in turn. The next non-null index of each row skips a run of nulls in one step, and the excluded rows are at
+  /// most two ranges, so this is also O(1) for each row.
   private List<Object> processWithExclude(List<Object[]> rows, @Nullable RangeWindowFrameBounds.Frames rangeFrames) {
     int numRows = rows.size();
     WindowNode.WindowExclusion exclude = _windowFrame.getExclude();
@@ -85,6 +86,7 @@ public class FirstValueWindowFunction extends ValueWindowFunction {
     // For a RANGE frame with an offset bound, the base frame comes from the value of the ORDER BY key
     int[] rangeStarts = rangeFrames != null ? rangeFrames.getStarts() : null;
     int[] rangeEnds = rangeFrames != null ? rangeFrames.getEnds() : null;
+    int[] nextNonNull = _ignoreNulls ? computeNextNonNull(rows) : null;
 
     List<Object> result = new ArrayList<>(numRows);
     for (int i = 0; i < numRows; i++) {
@@ -93,9 +95,9 @@ public class FirstValueWindowFunction extends ValueWindowFunction {
       int fs = rangeStarts != null ? rangeStarts[i] : frameStartForRow(i, pStart, numRows);
       int fe = rangeEnds != null ? rangeEnds[i] : frameEndForRow(i, pEnd, numRows);
       int idx = firstNonExcluded(fs, fe, i, pStart, pEnd, exclude);
-      if (_ignoreNulls) {
-        while (idx != -1 && extractValueFromRow(rows.get(idx)) == null) {
-          idx = firstNonExcluded(idx + 1, fe, i, pStart, pEnd, exclude);
+      if (nextNonNull != null) {
+        while (idx != -1 && nextNonNull[idx] != idx) {
+          idx = firstNonExcluded(nextNonNull[idx], fe, i, pStart, pEnd, exclude);
         }
       }
       result.add(idx == -1 ? null : extractValueFromRow(rows.get(idx)));
@@ -338,12 +340,7 @@ public class FirstValueWindowFunction extends ValueWindowFunction {
     int numRows = rows.size();
     int[] starts = rangeFrames.getStarts();
     int[] ends = rangeFrames.getEnds();
-    // nextNonNull[i] = smallest index >= i whose (target column) value is non-null, or numRows if none.
-    int[] nextNonNull = new int[numRows + 1];
-    nextNonNull[numRows] = numRows;
-    for (int i = numRows - 1; i >= 0; i--) {
-      nextNonNull[i] = extractValueFromRow(rows.get(i)) != null ? i : nextNonNull[i + 1];
-    }
+    int[] nextNonNull = computeNextNonNull(rows);
     List<Object> result = new ArrayList<>(numRows);
     for (int i = 0; i < numRows; i++) {
       if (starts[i] > ends[i]) {
@@ -354,6 +351,18 @@ public class FirstValueWindowFunction extends ValueWindowFunction {
       result.add(idx <= ends[i] ? extractValueFromRow(rows.get(idx)) : null);
     }
     return result;
+  }
+
+  /// Returns an array of `numRows + 1` entries where entry `i` is the smallest index `>= i` whose value is not null, or
+  /// `numRows` if there is none.
+  private int[] computeNextNonNull(List<Object[]> rows) {
+    int numRows = rows.size();
+    int[] nextNonNull = new int[numRows + 1];
+    nextNonNull[numRows] = numRows;
+    for (int i = numRows - 1; i >= 0; i--) {
+      nextNonNull[i] = extractValueFromRow(rows.get(i)) != null ? i : nextNonNull[i + 1];
+    }
+    return nextNonNull;
   }
 
   private List<Object> processUnboundedWindowIgnoreNulls(List<Object[]> rows) {

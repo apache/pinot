@@ -19,6 +19,7 @@
 package org.apache.pinot.query.runtime.operator.window.aggregate;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -43,7 +44,7 @@ public class AggregateWindowFunction extends WindowFunction {
       List<RelFieldCollation> collations, WindowFrame windowFrame) {
     super(aggCall, inputSchema, collations, windowFrame);
     _functionName = aggCall.getFunctionName();
-    // Removal support is required for sliding ROWS frames and whenever an EXCLUDE clause forces per-row corrections.
+    // Removal support is required for sliding ROWS frames and whenever an EXCLUDE clause takes values out of a frame.
     boolean nonDefaultExclude = !windowFrame.isExcludeNoOthers();
     // Removal is also required for a RANGE frame with an offset bound, which slides over the ORDER BY value.
     boolean supportRemoval = nonDefaultExclude || windowFrame.isRangeOffsetFrame() || (windowFrame.isRowType() && !(
@@ -214,59 +215,92 @@ public class AggregateWindowFunction extends WindowFunction {
     return result;
   }
 
-  /// ROWS frame with a non-default EXCLUDE clause. Loads the base frame into the aggregator and removes / re-adds the
-  /// excluded values per row. Peer-group boundaries are precomputed once per partition.
+  /// ROWS frame with a non-default EXCLUDE clause. Slides the aggregator over the base frames like
+  /// [#processRowsWindow], but keeps the rows that the EXCLUDE clause takes out of the frame of the current row out of
+  /// the aggregator. These excluded rows are the peer group of the current row, without the current row itself for
+  /// EXCLUDE TIES. When a row starts a new peer group, the excluded rows of the previous group that are in the frame
+  /// are added back and the excluded rows of the new group that are in the frame are removed. Each group is added back
+  /// and removed at most once, so this does O(n) aggregator updates per partition for peer groups of any size. EXCLUDE
+  /// CURRENT ROW is handled with groups of one row.
   private List<Object> processRowsWindowWithExclude(List<Object[]> rows) {
     int numRows = rows.size();
     WindowNode.WindowExclusion exclude = _windowFrame.getExclude();
-    int[] peerStart = null;
+    boolean ties = exclude == WindowNode.WindowExclusion.TIES;
+    // EXCLUDE CURRENT ROW needs no peer groups: each row is handled as a group of one row
     int[] peerEnd = null;
     if (needsPeerBoundaries(exclude)) {
-      peerStart = new int[numRows];
       peerEnd = new int[numRows];
-      computePeerBoundaries(rows, peerStart, peerEnd);
+      computePeerBoundaries(rows, null, peerEnd);
     }
 
     int lowerBound = _windowFrame.getLowerBound();
     int upperBound = Math.min(_windowFrame.getUpperBound(), numRows - 1);
+    addValues(rows, Math.max(0, lowerBound), upperBound);
 
-    for (int i = Math.max(0, lowerBound); i <= upperBound; i++) {
-      _windowValueAggregator.addValue(extractValueFromRow(rows.get(i)));
-    }
-
-    List<Object> result = new ArrayList<>(numRows);
+    Object[] results = new Object[numRows];
+    // The excluded rows are the rows of the peer group [groupStart, groupEnd] other than keptRow (the current row for
+    // EXCLUDE TIES, -1 otherwise). No row is excluded before the first row.
+    int groupStart = 0;
+    int groupEnd = -1;
     for (int i = 0; i < numRows; i++) {
       if (lowerBound >= numRows) {
-        for (int j = i; j < numRows; j++) {
-          result.add(null);
-        }
-        return result;
+        // All the remaining frames are out of bounds, so their results stay null
+        break;
       }
       int frameStart = Math.max(0, lowerBound);
       int frameEnd = upperBound;
-      int pStart = peerStart != null ? peerStart[i] : i;
-      int pEnd = peerEnd != null ? peerEnd[i] : i;
+      int keptRow = ties ? i : -1;
+      if (i > groupEnd) {
+        // The row starts a new peer group: add back the excluded rows of the previous group and remove the excluded
+        // rows of the new group
+        int previousKeptRow = ties ? i - 1 : -1;
+        for (int j = Math.max(groupStart, frameStart); j <= Math.min(groupEnd, frameEnd); j++) {
+          if (j != previousKeptRow) {
+            _windowValueAggregator.addValue(extractValueFromRow(rows.get(j)));
+          }
+        }
+        groupStart = i;
+        groupEnd = peerEnd != null ? peerEnd[i] : i;
+        for (int j = Math.max(groupStart, frameStart); j <= Math.min(groupEnd, frameEnd); j++) {
+          if (j != keptRow) {
+            _windowValueAggregator.removeValue(extractValueFromRow(rows.get(j)));
+          }
+        }
+      } else if (ties) {
+        // Same peer group with EXCLUDE TIES: the previous row is now excluded and the current row is not
+        if (i - 1 >= frameStart && i - 1 <= frameEnd) {
+          _windowValueAggregator.removeValue(extractValueFromRow(rows.get(i - 1)));
+        }
+        if (i >= frameStart && i <= frameEnd) {
+          _windowValueAggregator.addValue(extractValueFromRow(rows.get(i)));
+        }
+      }
+      results[i] = _windowValueAggregator.getCurrentAggregatedValue();
 
-      applyExclude(rows, i, frameStart, frameEnd, pStart, pEnd, exclude, true);
-      result.add(_windowValueAggregator.getCurrentAggregatedValue());
-      applyExclude(rows, i, frameStart, frameEnd, pStart, pEnd, exclude, false);
-
-      if (lowerBound >= 0) {
+      // Slide the frame forward by one row. The excluded rows are not in the aggregator.
+      if (lowerBound >= 0 && !isExcludedRow(lowerBound, groupStart, groupEnd, keptRow)) {
         _windowValueAggregator.removeValue(extractValueFromRow(rows.get(lowerBound)));
       }
       lowerBound++;
       if (upperBound < numRows - 1) {
         upperBound++;
-        if (upperBound >= 0) {
+        if (upperBound >= 0 && !isExcludedRow(upperBound, groupStart, groupEnd, keptRow)) {
           _windowValueAggregator.addValue(extractValueFromRow(rows.get(upperBound)));
         }
       }
     }
-    return result;
+    return Arrays.asList(results);
   }
 
-  /// RANGE frame with a non-default EXCLUDE clause. The frame for each row is determined by its peer group; we maintain
-  /// the aggregator state corresponding to the base frame and apply per-row EXCLUDE corrections.
+  /// Whether row `j` is in the peer group `[groupStart, groupEnd]` and is not `keptRow`.
+  private static boolean isExcludedRow(int j, int groupStart, int groupEnd, int keptRow) {
+    return j >= groupStart && j <= groupEnd && j != keptRow;
+  }
+
+  /// RANGE frame whose bounds are UNBOUNDED or CURRENT ROW, with a non-default EXCLUDE clause. The base frame of a row
+  /// depends only on its peer group, so the aggregator is built peer group by peer group and
+  /// [#setPeerGroupResultsWithExclude] applies the EXCLUDE clause once per group: O(n) aggregator updates per
+  /// partition for peer groups of any size.
   private List<Object> processRangeWindowWithExclude(List<Object[]> rows) {
     int numRows = rows.size();
     int[] peerStart = new int[numRows];
@@ -276,94 +310,48 @@ public class AggregateWindowFunction extends WindowFunction {
     boolean lowerCurrentRow = _windowFrame.isLowerBoundCurrentRow();
     boolean upperCurrentRow = _windowFrame.isUpperBoundCurrentRow();
     WindowNode.WindowExclusion exclude = _windowFrame.getExclude();
-    List<Object> result = new ArrayList<>(numRows);
+    Object[] results = new Object[numRows];
 
     if (_windowFrame.isUnboundedPreceding() && _windowFrame.isUnboundedFollowing()) {
       // Frame = whole partition for every row
-      for (Object[] row : rows) {
-        _windowValueAggregator.addValue(extractValueFromRow(row));
+      addValues(rows, 0, numRows - 1);
+      for (int groupStart = 0; groupStart < numRows; groupStart = peerEnd[groupStart] + 1) {
+        int groupEnd = peerEnd[groupStart];
+        setPeerGroupResultsWithExclude(rows, groupStart, groupEnd, true, exclude, results);
       }
-      for (int i = 0; i < numRows; i++) {
-        applyExclude(rows, i, 0, numRows - 1, peerStart[i], peerEnd[i], exclude, true);
-        result.add(_windowValueAggregator.getCurrentAggregatedValue());
-        applyExclude(rows, i, 0, numRows - 1, peerStart[i], peerEnd[i], exclude, false);
+    } else if (_windowFrame.isUnboundedPreceding() && upperCurrentRow) {
+      // Frame of a group = [0, groupEnd]; the aggregator is built group by group
+      for (int groupStart = 0; groupStart < numRows; groupStart = peerEnd[groupStart] + 1) {
+        int groupEnd = peerEnd[groupStart];
+        addValues(rows, groupStart, groupEnd);
+        setPeerGroupResultsWithExclude(rows, groupStart, groupEnd, true, exclude, results);
       }
-      return result;
+    } else if (lowerCurrentRow && _windowFrame.isUnboundedFollowing()) {
+      // Frame of a group = [groupStart, numRows - 1]; the aggregator is built group by group, from the last group to
+      // the first, so that the base frame only grows
+      for (int groupEnd = numRows - 1; groupEnd >= 0; groupEnd = peerStart[groupEnd] - 1) {
+        int groupStart = peerStart[groupEnd];
+        addValues(rows, groupStart, groupEnd);
+        setPeerGroupResultsWithExclude(rows, groupStart, groupEnd, true, exclude, results);
+      }
+    } else if (lowerCurrentRow && upperCurrentRow) {
+      // Frame of a group = the group; each group is loaded separately
+      for (int groupStart = 0; groupStart < numRows; groupStart = peerEnd[groupStart] + 1) {
+        int groupEnd = peerEnd[groupStart];
+        addValues(rows, groupStart, groupEnd);
+        setPeerGroupResultsWithExclude(rows, groupStart, groupEnd, true, exclude, results);
+        removeValues(rows, groupStart, groupEnd);
+      }
+    } else {
+      throw new IllegalStateException("Unexpected RANGE window frame: " + _windowFrame);
     }
-
-    if (_windowFrame.isUnboundedPreceding() && upperCurrentRow) {
-      // Frame for row i = [0, peerEnd[i]]; aggregator is built peer-group by peer-group
-      int loaded = 0;
-      int i = 0;
-      while (i < numRows) {
-        int end = peerEnd[i];
-        for (int j = loaded; j <= end; j++) {
-          _windowValueAggregator.addValue(extractValueFromRow(rows.get(j)));
-        }
-        loaded = end + 1;
-        while (i <= end) {
-          applyExclude(rows, i, 0, end, peerStart[i], peerEnd[i], exclude, true);
-          result.add(_windowValueAggregator.getCurrentAggregatedValue());
-          applyExclude(rows, i, 0, end, peerStart[i], peerEnd[i], exclude, false);
-          i++;
-        }
-      }
-      return result;
-    }
-
-    if (lowerCurrentRow && _windowFrame.isUnboundedFollowing()) {
-      // Frame for row i = [peerStart[i], numRows-1]; build up the aggregator peer group by peer group, from the
-      // rightmost peer toward the leftmost. After adding peer g, the aggregator contains [peerStart_g, numRows-1].
-      Object[] perRow = new Object[numRows];
-      int i = numRows - 1;
-      while (i >= 0) {
-        int start = peerStart[i];
-        for (int j = start; j <= i; j++) {
-          _windowValueAggregator.addValue(extractValueFromRow(rows.get(j)));
-        }
-        for (int j = start; j <= i; j++) {
-          applyExclude(rows, j, start, numRows - 1, peerStart[j], peerEnd[j], exclude, true);
-          perRow[j] = _windowValueAggregator.getCurrentAggregatedValue();
-          applyExclude(rows, j, start, numRows - 1, peerStart[j], peerEnd[j], exclude, false);
-        }
-        i = start - 1;
-      }
-      Collections.addAll(result, perRow);
-      return result;
-    }
-
-    if (lowerCurrentRow && upperCurrentRow) {
-      // Frame for row i = peer group of i; load each peer group separately
-      int i = 0;
-      while (i < numRows) {
-        int start = peerStart[i];
-        int end = peerEnd[i];
-        for (int j = start; j <= end; j++) {
-          _windowValueAggregator.addValue(extractValueFromRow(rows.get(j)));
-        }
-        while (i <= end) {
-          applyExclude(rows, i, start, end, start, end, exclude, true);
-          result.add(_windowValueAggregator.getCurrentAggregatedValue());
-          applyExclude(rows, i, start, end, start, end, exclude, false);
-          i++;
-        }
-        for (int j = start; j <= end; j++) {
-          _windowValueAggregator.removeValue(extractValueFromRow(rows.get(j)));
-        }
-      }
-      return result;
-    }
-
-    throw new IllegalStateException("Unexpected RANGE window frame: " + _windowFrame);
+    return Arrays.asList(results);
   }
 
   /// RANGE frame with an offset PRECEDING / FOLLOWING bound and a non-default EXCLUDE clause. Slides the aggregator
-  /// over the base frames like [#processRangeOffsetWindow] and applies the EXCLUDE clause on top. The aggregator
-  /// supports arbitrary removal (MIN / MAX use a sorted multiset) since EXCLUDE re-adds removed values.
-  ///
-  /// Peers have the same ORDER BY key, so they have the same base frame. For EXCLUDE GROUP / TIES, the peer group is
-  /// thus removed from the aggregator once per group and not once per row. The number of aggregator updates stays
-  /// linear in the number of rows for peer groups of any size.
+  /// over the base frames like [#processRangeOffsetWindow] and applies the EXCLUDE clause on top with
+  /// [#setPeerGroupResultsWithExclude]. The aggregator supports arbitrary removal (MIN / MAX use a sorted multiset)
+  /// since EXCLUDE re-adds removed values.
   private List<Object> processRangeOffsetWindowWithExclude(List<Object[]> rows,
       RangeWindowFrameBounds.Frames rangeFrames) {
     int numRows = rows.size();
@@ -374,10 +362,10 @@ public class AggregateWindowFunction extends WindowFunction {
     int[] peerEnd = null;
     if (needsPeerBoundaries(exclude)) {
       peerEnd = new int[numRows];
-      computePeerBoundaries(rows, new int[numRows], peerEnd);
+      computePeerBoundaries(rows, null, peerEnd);
     }
 
-    List<Object> result = new ArrayList<>(numRows);
+    Object[] results = new Object[numRows];
     // The aggregator holds the base frame [curLeft, curRight - 1]; both pointers only move forward.
     int curLeft = 0;
     int curRight = 0;
@@ -394,88 +382,71 @@ public class AggregateWindowFunction extends WindowFunction {
         _windowValueAggregator.removeValue(extractValueFromRow(rows.get(curLeft)));
         curLeft++;
       }
-
-      // Remove the rows of the group that are in the base frame (all of them or none of them, since they have the
-      // same key), compute the result of each row of the group, then re-add them for the next group.
-      int from = Math.max(groupStart, start);
-      int to = Math.min(groupEnd, end);
-      for (int i = from; i <= to; i++) {
-        _windowValueAggregator.removeValue(extractValueFromRow(rows.get(i)));
-      }
-      if (exclude == WindowNode.WindowExclusion.TIES) {
-        // Each row keeps itself in its frame
-        for (int i = groupStart; i <= groupEnd; i++) {
-          if (i >= from && i <= to) {
-            Object value = extractValueFromRow(rows.get(i));
-            _windowValueAggregator.addValue(value);
-            result.add(_windowValueAggregator.getCurrentAggregatedValue());
-            _windowValueAggregator.removeValue(value);
-          } else {
-            result.add(_windowValueAggregator.getCurrentAggregatedValue());
-          }
-        }
-      } else {
-        // EXCLUDE CURRENT ROW or GROUP: all the rows of the group have the same result
-        Object value = _windowValueAggregator.getCurrentAggregatedValue();
-        for (int i = groupStart; i <= groupEnd; i++) {
-          result.add(value);
-        }
-      }
-      for (int i = from; i <= to; i++) {
-        _windowValueAggregator.addValue(extractValueFromRow(rows.get(i)));
-      }
+      // The group can be out of its base frame (e.g. for RANGE BETWEEN 2 PRECEDING AND 1 PRECEDING)
+      setPeerGroupResultsWithExclude(rows, groupStart, groupEnd, start <= groupStart && groupEnd <= end, exclude,
+          results);
       groupStart = groupEnd + 1;
     }
-    return result;
+    return Arrays.asList(results);
   }
 
-  /// Removes (when `remove` is true) or re-adds (otherwise) the rows in the EXCLUDE set, restricted to the base
-  /// frame `[frameStart, frameEnd]`. The exclude set is derived from the current row `i` and its peer group
-  /// `[pStart, pEnd]` as defined by SQL's EXCLUDE clause.
-  private void applyExclude(List<Object[]> rows, int i, int frameStart, int frameEnd, int pStart, int pEnd,
-      WindowNode.WindowExclusion exclude, boolean remove) {
+  /// Puts the result of each row of the peer group `[groupStart, groupEnd]` in `results`, when the aggregator holds the
+  /// base frame of the group. In a RANGE frame, peers have the same ORDER BY key, so they have the same base frame, and
+  /// the group is either all in that base frame (`groupInFrame`) or all out of it.
+  ///
+  /// This does O(group size) aggregator updates, and none for a group of one row with EXCLUDE GROUP or TIES. On return,
+  /// the aggregator holds the base frame again.
+  private void setPeerGroupResultsWithExclude(List<Object[]> rows, int groupStart, int groupEnd, boolean groupInFrame,
+      WindowNode.WindowExclusion exclude, Object[] results) {
+    if (!groupInFrame) {
+      // The EXCLUDE clause takes no row out of the base frame
+      Arrays.fill(results, groupStart, groupEnd + 1, _windowValueAggregator.getCurrentAggregatedValue());
+      return;
+    }
     switch (exclude) {
       case CURRENT_ROW:
-        if (i >= frameStart && i <= frameEnd) {
+        // Each row takes out only its own value
+        for (int i = groupStart; i <= groupEnd; i++) {
           Object value = extractValueFromRow(rows.get(i));
-          if (remove) {
-            _windowValueAggregator.removeValue(value);
-          } else {
-            _windowValueAggregator.addValue(value);
-          }
+          _windowValueAggregator.removeValue(value);
+          results[i] = _windowValueAggregator.getCurrentAggregatedValue();
+          _windowValueAggregator.addValue(value);
         }
         break;
-      case GROUP: {
-        int from = Math.max(pStart, frameStart);
-        int to = Math.min(pEnd, frameEnd);
-        for (int j = from; j <= to; j++) {
-          Object value = extractValueFromRow(rows.get(j));
-          if (remove) {
-            _windowValueAggregator.removeValue(value);
-          } else {
-            _windowValueAggregator.addValue(value);
-          }
-        }
+      case GROUP:
+        // All the rows of the group have the same result
+        removeValues(rows, groupStart, groupEnd);
+        Arrays.fill(results, groupStart, groupEnd + 1, _windowValueAggregator.getCurrentAggregatedValue());
+        addValues(rows, groupStart, groupEnd);
         break;
-      }
-      case TIES: {
-        int from = Math.max(pStart, frameStart);
-        int to = Math.min(pEnd, frameEnd);
-        for (int j = from; j <= to; j++) {
-          if (j == i) {
-            continue;
-          }
-          Object value = extractValueFromRow(rows.get(j));
-          if (remove) {
-            _windowValueAggregator.removeValue(value);
-          } else {
-            _windowValueAggregator.addValue(value);
-          }
+      case TIES:
+        // Each row keeps its own value: take out the group without its first row, then move the kept row through the
+        // group
+        removeValues(rows, groupStart + 1, groupEnd);
+        results[groupStart] = _windowValueAggregator.getCurrentAggregatedValue();
+        for (int i = groupStart + 1; i <= groupEnd; i++) {
+          _windowValueAggregator.removeValue(extractValueFromRow(rows.get(i - 1)));
+          _windowValueAggregator.addValue(extractValueFromRow(rows.get(i)));
+          results[i] = _windowValueAggregator.getCurrentAggregatedValue();
         }
+        addValues(rows, groupStart, groupEnd - 1);
         break;
-      }
       default:
         throw new IllegalStateException("Unsupported WindowExclusion: " + exclude);
+    }
+  }
+
+  /// Adds the values of the rows `[from, to]` to the aggregator. Does nothing when `from > to`.
+  private void addValues(List<Object[]> rows, int from, int to) {
+    for (int i = from; i <= to; i++) {
+      _windowValueAggregator.addValue(extractValueFromRow(rows.get(i)));
+    }
+  }
+
+  /// Removes the values of the rows `[from, to]` from the aggregator. Does nothing when `from > to`.
+  private void removeValues(List<Object[]> rows, int from, int to) {
+    for (int i = from; i <= to; i++) {
+      _windowValueAggregator.removeValue(extractValueFromRow(rows.get(i)));
     }
   }
 }

@@ -25,6 +25,9 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 import org.apache.calcite.rel.RelFieldCollation;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.pinot.calcite.rel.hint.PinotHintOptions;
@@ -3444,6 +3447,18 @@ public class WindowAggregateOperatorTest {
       int collationFieldIndex, boolean ascending, int lowerBoundSign, int upperBoundSign,
       RexExpression.Literal lowerOffset, RexExpression.Literal upperOffset, WindowNode.WindowExclusion exclude,
       List<RexExpression.FunctionCall> functionCalls, Object[][] rows) {
+    return prepareWindowData(inputSchemaCols, inputSchemaColTypes, outputTypes, partitionKeys, collationFieldIndex,
+        ascending, RANGE, lowerBoundSign, upperBoundSign, lowerOffset, upperOffset, exclude, functionCalls, rows);
+  }
+
+  /// Prepares an operator for several window functions with the same frame. For a ROWS frame, the bounds are row
+  /// offsets and there is no RANGE offset. For a RANGE frame, the bounds and the offsets are as for
+  /// [#prepareRangeOffsetData]. Input rows must already be sorted per the collation.
+  private WindowAggregateOperator prepareWindowData(String[] inputSchemaCols, ColumnDataType[] inputSchemaColTypes,
+      ColumnDataType[] outputTypes, List<Integer> partitionKeys, int collationFieldIndex, boolean ascending,
+      WindowNode.WindowFrameType frameType, int lowerBound, int upperBound, @Nullable RexExpression.Literal lowerOffset,
+      @Nullable RexExpression.Literal upperOffset, WindowNode.WindowExclusion exclude,
+      List<RexExpression.FunctionCall> functionCalls, Object[][] rows) {
     DataSchema inputSchema = new DataSchema(inputSchemaCols, inputSchemaColTypes);
     MultiStageOperator input = new BlockListMultiStageOperator.Builder(inputSchema)
         .addBlock(OperatorTestUtil.block(inputSchema, rows))
@@ -3465,8 +3480,7 @@ public class WindowAggregateOperatorTest {
         ascending ? RelFieldCollation.Direction.ASCENDING : RelFieldCollation.Direction.DESCENDING;
     List<RelFieldCollation> collations = List.of(new RelFieldCollation(collationFieldIndex, direction));
     WindowNode node = new WindowNode(-1, resultSchema, PlanNode.NodeHint.EMPTY, List.of(), partitionKeys, collations,
-        functionCalls, WindowNode.WindowFrameType.RANGE, lowerBoundSign, upperBoundSign, exclude, lowerOffset,
-        upperOffset, List.of());
+        functionCalls, frameType, lowerBound, upperBound, exclude, lowerOffset, upperOffset, List.of());
     return new WindowAggregateOperator(OperatorTestUtil.getTracingContext(), input, inputSchema, node);
   }
 
@@ -3830,6 +3844,155 @@ public class WindowAggregateOperatorTest {
     return rows;
   }
 
+  /// Rows of one partition with large peer groups and long runs of nulls, sorted on the key (column 2). The keys 1, 2,
+  /// 3 and 5 have 300, 1, 399 and 300 rows. The value (column 1) is null for the rows 100 to 399 (from the middle of
+  /// the key 1 group, through the key 2 row, into the key 3 group), for every third row of the key 3 group and for all
+  /// the rows with key 5.
+  private static Object[][] largePeerGroupRows() {
+    int numRows = 1000;
+    Object[][] rows = new Object[numRows][];
+    for (int i = 0; i < numRows; i++) {
+      int key = i < 300 ? 1 : i < 301 ? 2 : i < 700 ? 3 : 5;
+      boolean isNull = (i >= 100 && i < 400) || (key == 3 && i % 3 == 0) || key == 5;
+      rows[i] = new Object[]{"A", isNull ? null : (i * 37) % 101 - 50, key};
+    }
+    return rows;
+  }
+
+  /// The frames of [#testExcludeWithLargePeerGroupsAndNullRuns]: the frame type, then the lower and the upper bound as
+  /// a distance from the current row (null for UNBOUNDED, 0 for CURRENT ROW, negative for PRECEDING). The distance is
+  /// in rows for a ROWS frame and in key values for a RANGE frame. Each frame is used with each EXCLUDE clause.
+  @DataProvider(name = "excludeFramesWithLargePeerGroups")
+  public Object[][] excludeFramesWithLargePeerGroups() {
+    Object[][] frames = {
+        {RANGE, null, null},
+        {RANGE, null, 0},
+        {RANGE, 0, null},
+        {RANGE, 0, 0},
+        {RANGE, -1, 1},
+        {RANGE, -2, -1},
+        {RANGE, 1, 2},
+        {ROWS, null, null},
+        {ROWS, null, 0},
+        {ROWS, 0, null},
+        {ROWS, 0, 0},
+        {ROWS, -50, 50},
+        {ROWS, -50, -10},
+        {ROWS, 10, 50},
+        {ROWS, -500, 100}
+    };
+    List<Object[]> testCases = new ArrayList<>();
+    for (Object[] frame : frames) {
+      for (WindowNode.WindowExclusion exclude : List.of(WindowNode.WindowExclusion.CURRENT_ROW,
+          WindowNode.WindowExclusion.GROUP, WindowNode.WindowExclusion.TIES)) {
+        testCases.add(new Object[]{frame[0], frame[1], frame[2], exclude});
+      }
+    }
+    return testCases.toArray(new Object[0][]);
+  }
+
+  @Test(dataProvider = "excludeFramesWithLargePeerGroups")
+  public void testExcludeWithLargePeerGroupsAndNullRuns(WindowNode.WindowFrameType frameType,
+      @Nullable Integer lowerDistance, @Nullable Integer upperDistance, WindowNode.WindowExclusion exclude) {
+    // MIN, MAX, SUM, COUNT, FIRST_VALUE, FIRST_VALUE IGNORE NULLS, LAST_VALUE and LAST_VALUE IGNORE NULLS of value,
+    // and COUNT of key, OVER (PARTITION BY name ORDER BY key <frame> EXCLUDE ...), for peer groups of hundreds of rows
+    // and long runs of nulls. COUNT of key counts every row of the frame, so it also sees the rows with a null value.
+    // The expected values come from a check of every row of the partition against the frame and the EXCLUDE clause.
+    RexExpression.InputRef value = new RexExpression.InputRef(1);
+    List<RexExpression.FunctionCall> functionCalls =
+        List.of(getMin(value), getMax(value), getSum(value), getCount(value), getFirstValue(value),
+            getFirstValue(value, true), getLastValue(value), getLastValue(value, true),
+            getCount(new RexExpression.InputRef(2)));
+    ColumnDataType[] outputTypes = {INT, INT, DOUBLE, LONG, INT, INT, INT, INT, LONG};
+    // The bounds and the offsets of the window node
+    int lowerBound;
+    int upperBound;
+    RexExpression.Literal lowerOffset = null;
+    RexExpression.Literal upperOffset = null;
+    if (frameType == ROWS) {
+      lowerBound = lowerDistance != null ? lowerDistance : Integer.MIN_VALUE;
+      upperBound = upperDistance != null ? upperDistance : Integer.MAX_VALUE;
+    } else {
+      lowerBound = lowerDistance != null ? Integer.signum(lowerDistance) : Integer.MIN_VALUE;
+      upperBound = upperDistance != null ? Integer.signum(upperDistance) : Integer.MAX_VALUE;
+      if (lowerBound != 0 && lowerDistance != null) {
+        lowerOffset = new RexExpression.Literal(LONG, (long) Math.abs(lowerDistance));
+      }
+      if (upperBound != 0 && upperDistance != null) {
+        upperOffset = new RexExpression.Literal(LONG, (long) Math.abs(upperDistance));
+      }
+    }
+    Object[][] rows = largePeerGroupRows();
+    WindowAggregateOperator operator =
+        prepareWindowData(new String[]{"name", "value", "key"}, new ColumnDataType[]{STRING, INT, INT}, outputTypes,
+            List.of(0), 2, true, frameType, lowerBound, upperBound, lowerOffset, upperOffset, exclude, functionCalls,
+            rows);
+
+    List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
+
+    Object[][] expected = expectedValuesWithExclude(rows, frameType == ROWS, lowerDistance, upperDistance, exclude);
+    verifyResultRows(resultRows, List.of(0), Map.of("A", withWindowValues(rows, expected)));
+    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+  }
+
+  /// The expected values of [#testExcludeWithLargePeerGroupsAndNullRuns] for each row. Collects the values of the rows
+  /// of the partition that are in the frame of the row and that the EXCLUDE clause keeps.
+  private static Object[][] expectedValuesWithExclude(Object[][] rows, boolean rowsFrame,
+      @Nullable Integer lowerDistance, @Nullable Integer upperDistance, WindowNode.WindowExclusion exclude) {
+    int numRows = rows.length;
+    Object[][] expected = new Object[numRows][];
+    for (int i = 0; i < numRows; i++) {
+      if (rowsFrame && lowerDistance != null && i + lowerDistance >= numRows) {
+        // A ROWS frame that starts after the last row gives null for every function, also for COUNT (standard SQL
+        // gives 0). The operator does the same without EXCLUDE.
+        expected[i] = new Object[9];
+        continue;
+      }
+      int key = (int) rows[i][2];
+      // The position of a row: its index for a ROWS frame and its key for a RANGE frame
+      int position = rowsFrame ? i : key;
+      List<Integer> frameValues = new ArrayList<>();
+      for (int j = 0; j < numRows; j++) {
+        int otherKey = (int) rows[j][2];
+        int otherPosition = rowsFrame ? j : otherKey;
+        boolean inFrame = (lowerDistance == null || otherPosition >= position + lowerDistance) && (
+            upperDistance == null || otherPosition <= position + upperDistance);
+        if (inFrame && !isExcluded(exclude, i, j, key == otherKey)) {
+          frameValues.add((Integer) rows[j][1]);
+        }
+      }
+      List<Integer> nonNullValues = frameValues.stream().filter(Objects::nonNull).collect(Collectors.toList());
+      int numValues = frameValues.size();
+      int numNonNullValues = nonNullValues.size();
+      expected[i] = new Object[]{
+          nonNullValues.stream().min(Integer::compare).orElse(null),
+          nonNullValues.stream().max(Integer::compare).orElse(null),
+          numNonNullValues > 0 ? (double) nonNullValues.stream().mapToInt(Integer::intValue).sum() : null,
+          (long) numNonNullValues,
+          numValues > 0 ? frameValues.get(0) : null,
+          numNonNullValues > 0 ? nonNullValues.get(0) : null,
+          numValues > 0 ? frameValues.get(numValues - 1) : null,
+          numNonNullValues > 0 ? nonNullValues.get(numNonNullValues - 1) : null,
+          (long) numValues
+      };
+    }
+    return expected;
+  }
+
+  /// Whether the EXCLUDE clause removes row `j` from the frame of row `i`.
+  private static boolean isExcluded(WindowNode.WindowExclusion exclude, int i, int j, boolean peers) {
+    switch (exclude) {
+      case CURRENT_ROW:
+        return j == i;
+      case GROUP:
+        return peers;
+      case TIES:
+        return peers && j != i;
+      default:
+        throw new IllegalArgumentException("Unexpected EXCLUDE clause: " + exclude);
+    }
+  }
+
   @Test
   public void testMinAndMaxWithRangeOffsetFrameAfterCurrentRowDescending() {
     // MIN and MAX of value OVER (PARTITION BY name ORDER BY key DESC RANGE BETWEEN 5 FOLLOWING AND 10 FOLLOWING).
@@ -4006,6 +4169,10 @@ public class WindowAggregateOperatorTest {
 
   private static RexExpression.FunctionCall getMax(RexExpression arg) {
     return new RexExpression.FunctionCall(ColumnDataType.INT, SqlKind.MAX.name(), List.of(arg));
+  }
+
+  private static RexExpression.FunctionCall getCount(RexExpression arg) {
+    return new RexExpression.FunctionCall(ColumnDataType.LONG, SqlKind.COUNT.name(), List.of(arg));
   }
 
   private static RexExpression.FunctionCall getBoolAnd(RexExpression arg) {
