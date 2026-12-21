@@ -66,6 +66,7 @@ import org.slf4j.LoggerFactory;
 ///
 /// - Use [InvertedIndexHandler] to create inverted indices
 /// - Use [DefaultColumnHandler] to update auto-generated default columns
+/// - Use [MultiValueEntryCountRepair] to correct the stale value count of raw multi-value columns
 /// - Use [ColumnMinMaxValueGenerator] to add min/max value to column metadata
 public class SegmentPreProcessor implements AutoCloseable {
   private static final Logger LOGGER = LoggerFactory.getLogger(SegmentPreProcessor.class);
@@ -170,6 +171,9 @@ public class SegmentPreProcessor implements AutoCloseable {
       defaultColumnHandler.updateDefaultColumns();
       _segmentDirectory.reloadMetadata();
 
+      // Correct the stale value count of raw multi-value columns before any handler sizes an index from it
+      MultiValueEntryCountRepair.repair(_segmentDirectory, segmentWriter);
+
       // Resolve per-key index configs for OPEN_STRUCT child columns so index handlers don't strip
       // inverted/range indexes that the OpenStructColumnSplitter wrote during segment creation.
       _indexLoadingConfig.addOpenStructChildConfigs(
@@ -187,16 +191,19 @@ public class SegmentPreProcessor implements AutoCloseable {
       // build dict-id-based indexes on top of the new shared dictionary. If this order is violated, downstream
       // handlers fail with an IllegalStateException because the dictionary they require does not yet exist.
       // Any future change to handler scheduling MUST preserve: ForwardIndexHandler → reloadMetadata → other handlers.
-      Map<String, FieldIndexConfigs> configsByCol = _indexLoadingConfig.getFieldIndexConfigByColName();
-      IndexHandler forwardHandler = createHandler(StandardIndexes.forward(), configsByCol);
+      Map<String, FieldIndexConfigs> configuredByCol = _indexLoadingConfig.getFieldIndexConfigByColName();
+      IndexHandler forwardHandler = createHandler(StandardIndexes.forward(), configuredByCol);
       indexHandlers.add(forwardHandler);
       forwardHandler.updateIndices(segmentWriter);
       _segmentDirectory.reloadMetadata();
 
-      // Now that ForwardIndexHandler.updateIndices has been updated, we can run all other indexes in any order
+      // Now that ForwardIndexHandler.updateIndices has been updated, we can run all other indexes in any order. They
+      // share one schema and one config map, prepared from the reloaded metadata as needProcess() prepares them.
+      Schema handlerSchema = schemaWithMaterializedChildColumns(configuredByCol);
+      Map<String, FieldIndexConfigs> filledConfigsByCol = fillMissingSegmentColumns(configuredByCol);
       for (IndexType<?, ?, ?> type : IndexService.getInstance().getAllIndexes()) {
         if (type != StandardIndexes.forward()) {
-          IndexHandler handler = createHandler(type, configsByCol);
+          IndexHandler handler = createHandler(type, filledConfigsByCol, handlerSchema);
           indexHandlers.add(handler);
           handler.updateIndices(segmentWriter);
         }
@@ -239,9 +246,24 @@ public class SegmentPreProcessor implements AutoCloseable {
     }
   }
 
-  private IndexHandler createHandler(IndexType<?, ?, ?> type, Map<String, FieldIndexConfigs> configsByCol) {
-    return type.createIndexHandler(_segmentDirectory, configsByCol, schemaWithMaterializedChildColumns(configsByCol),
-        _tableConfig);
+  /// Creates one handler with its own schema and config map, prepared from the current segment metadata.
+  private IndexHandler createHandler(IndexType<?, ?, ?> type, Map<String, FieldIndexConfigs> configuredByCol) {
+    return createHandler(type, fillMissingSegmentColumns(configuredByCol),
+        schemaWithMaterializedChildColumns(configuredByCol));
+  }
+
+  /// Every index handler of process() and needProcess() is created here, with a config map from
+  /// [#fillMissingSegmentColumns] and a schema from [#schemaWithMaterializedChildColumns] (given the configured map,
+  /// not the filled one). So the check and the reload give every [IndexType] the same input, including types whose
+  /// handler does not extend [BaseIndexHandler].
+  private IndexHandler createHandler(IndexType<?, ?, ?> type, Map<String, FieldIndexConfigs> filledConfigsByCol,
+      Schema schema) {
+    return type.createIndexHandler(_segmentDirectory, filledConfigsByCol, schema, _tableConfig);
+  }
+
+  /// The configured map with [FieldIndexConfigs#EMPTY] for every column of the current segment metadata it lacks.
+  private Map<String, FieldIndexConfigs> fillMissingSegmentColumns(Map<String, FieldIndexConfigs> configuredByCol) {
+    return BaseIndexHandler.fillMissingSegmentColumns(configuredByCol, _segmentDirectory.getSegmentMetadata());
   }
 
   /// The table schema plus one entry per OPEN_STRUCT materialized child that has index configs.
@@ -292,14 +314,26 @@ public class SegmentPreProcessor implements AutoCloseable {
         LOGGER.info("Found default columns need updates in segment: {}", segmentName);
         return true;
       }
+      // Check if there is need to correct the value count of raw multi-value columns
+      List<String> columnsWithStaleEntryCount = MultiValueEntryCountRepair.getColumnsToRepair(segmentMetadata,
+          segmentReader);
+      if (!columnsWithStaleEntryCount.isEmpty()) {
+        LOGGER.info("Found stale total number of entries for columns: {} in segment: {}", columnsWithStaleEntryCount,
+            segmentName);
+        return true;
+      }
       // Check if there is need to update single-column indices, like inverted index, json index etc. The
       // OPEN_STRUCT child configs are resolved here for the same reason process() resolves them: without them a
       // key's index settings are invisible, and a reload that would apply them is never triggered in the first
       // place. A derived copy is used so a config shared across segments does not pick up this segment's children.
-      Map<String, FieldIndexConfigs> configsByCol =
+      // Derive the schema and fill in missing columns once for all handlers, not once per handler. The schema comes
+      // from the configured columns only, so it is derived before the fill-in.
+      Map<String, FieldIndexConfigs> configuredByCol =
           _indexLoadingConfig.withOpenStructChildConfigs(segmentMetadata).getFieldIndexConfigByColName();
+      Schema handlerSchema = schemaWithMaterializedChildColumns(configuredByCol);
+      Map<String, FieldIndexConfigs> filledConfigsByCol = fillMissingSegmentColumns(configuredByCol);
       for (IndexType<?, ?, ?> type : IndexService.getInstance().getAllIndexes()) {
-        if (createHandler(type, configsByCol).needUpdateIndices(segmentReader)) {
+        if (createHandler(type, filledConfigsByCol, handlerSchema).needUpdateIndices(segmentReader)) {
           LOGGER.info("Found index type: {} needs updates in segment: {}", type, segmentName);
           return true;
         }

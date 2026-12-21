@@ -23,30 +23,38 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.common.response.broker.ResultTable;
 import org.apache.pinot.core.operator.BaseOperator;
 import org.apache.pinot.core.operator.ExecutionStatistics;
 import org.apache.pinot.core.operator.blocks.results.DistinctResultsBlock;
 import org.apache.pinot.core.query.distinct.table.DistinctTable;
+import org.apache.pinot.core.query.request.context.QueryContext;
+import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImplTestUtils;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.MutableSegment;
+import org.apache.pinot.segment.spi.SegmentContext;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
+import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
+import org.roaringbitmap.buffer.MutableRoaringBitmap;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
@@ -57,7 +65,7 @@ import static org.testng.Assert.assertTrue;
 
 /// Tests for [org.apache.pinot.core.operator.query.InvertedIndexDistinctOperator].
 ///
-/// Seven segments exercise distinct operator features:
+/// Eight segments exercise distinct operator features:
 /// - **INT segment**: 10K records, 100 unique INT values (interleaved), inverted index.
 ///   Tests cost heuristic path selection and inverted-vs-scan correctness.
 /// - **MV segment**: 1K records, MV INT column (50 unique values), inverted index.
@@ -72,6 +80,12 @@ import static org.testng.Assert.assertTrue;
 ///   Tests null handling.
 /// - **Scan-filter segment**: 2500 records, indexed INT column (50 unique) plus a non-indexed scan filter column.
 ///   Tests the force-inverted-index branch when the filter cannot directly produce bitmaps.
+/// - **No-forward-index segment**: 100 records, INT column (10 unique) with inverted index and no forward index, plus a
+///   non-indexed scan filter column.
+///   Tests that the inverted index answers the query when the column cannot be scanned.
+///
+/// Small segments, built by the test that uses them, cover the values stored for null rows: the default null value,
+/// which a row can also hold as a real value, and the ingestion time in the time column.
 public class InvertedIndexDistinctOperatorQueriesTest extends BaseQueriesTest {
   private static final File INDEX_DIR =
       new File(FileUtils.getTempDirectory(), "InvertedIndexDistinctOperatorQueriesTest");
@@ -137,6 +151,14 @@ public class InvertedIndexDistinctOperatorQueriesTest extends BaseQueriesTest {
   private static final int SCAN_FILTER_RECORDS_PER_VALUE = 50;
   private IndexSegment _scanFilterSegment;
 
+  // --- No-forward-index segment: inverted-indexed INT without forward index + non-indexed scan filter column ---
+  private static final FieldConfig NO_FORWARD_INDEX_CONFIG =
+      new FieldConfig(INT_COLUMN, FieldConfig.EncodingType.DICTIONARY, List.of(), null,
+          Map.of(FieldConfig.FORWARD_INDEX_DISABLED, "true"));
+  private static final int NO_FORWARD_INDEX_NUM_RECORDS = 100;
+  private static final int NO_FORWARD_INDEX_NUM_UNIQUE = 10;
+  private IndexSegment _noForwardIndexSegment;
+
   @Override
   protected String getFilter() {
     throw new UnsupportedOperationException();
@@ -163,6 +185,7 @@ public class InvertedIndexDistinctOperatorQueriesTest extends BaseQueriesTest {
     _stringSegment = buildStringSegment();
     _nullSegment = buildNullSegment();
     _scanFilterSegment = buildScanFilterSegment();
+    _noForwardIndexSegment = buildNoForwardIndexSegment();
   }
 
   @AfterClass
@@ -249,7 +272,8 @@ public class InvertedIndexDistinctOperatorQueriesTest extends BaseQueriesTest {
       throws Exception {
     Schema schema = new Schema.SchemaBuilder()
         .addSingleValueDimension(INT_COLUMN, DataType.INT)
-        .addSingleValueDimension(FILTER_COLUMN, DataType.INT).build();
+        .addSingleValueDimension(FILTER_COLUMN, DataType.INT)
+        .addSingleValueDimension(SCAN_FILTER_COLUMN, DataType.INT).build();
     MutableSegment mutableSegment = MutableSegmentImplTestUtils.createMutableSegmentImpl(schema, Set.of(), Set.of(),
         Set.of(INT_COLUMN, FILTER_COLUMN), false);
     int[] insertionOrder = new int[]{5, 1, 9, 0, 8, 2, 7, 3, 6, 4};
@@ -258,8 +282,10 @@ public class InvertedIndexDistinctOperatorQueriesTest extends BaseQueriesTest {
       for (int value : insertionOrder) {
         GenericRow record = new GenericRow();
         record.putValue(INT_COLUMN, value);
-        record.putValue(FILTER_COLUMN, docId++);
+        record.putValue(FILTER_COLUMN, docId);
+        record.putValue(SCAN_FILTER_COLUMN, docId % 2);
         mutableSegment.index(record, null);
+        docId++;
       }
     }
     assertFalse(mutableSegment.getDataSource(INT_COLUMN).getDictionary().isSorted());
@@ -312,8 +338,7 @@ public class InvertedIndexDistinctOperatorQueriesTest extends BaseQueriesTest {
     config.setOutDir(new File(INDEX_DIR, "nullSegment_dir").getAbsolutePath());
     config.setDefaultNullHandlingEnabled(true);
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(records));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, new GenericRowRecordReader(records));
     driver.build();
 
     ImmutableSegment segment = ImmutableSegmentLoader.load(
@@ -323,9 +348,9 @@ public class InvertedIndexDistinctOperatorQueriesTest extends BaseQueriesTest {
     return segment;
   }
 
-  /// Segment with [INT_COLUMN] inverted-indexed and a separate [SCAN_FILTER_COLUMN] left without an inverted index,
-  /// so a `WHERE` predicate on [SCAN_FILTER_COLUMN] resolves to a scan-based filter that cannot produce bitmaps
-  /// directly. Used to exercise the `matchingDocsThreshold == 0` branch.
+  /// Segment with [INT_COLUMN] inverted-indexed and a separate [SCAN_FILTER_COLUMN] that is neither sorted nor
+  /// inverted-indexed, so a `WHERE` predicate on [SCAN_FILTER_COLUMN] resolves to a scan-based filter that cannot
+  /// produce bitmaps directly. Used to exercise the `matchingDocsThreshold == 0` branch.
   private IndexSegment buildScanFilterSegment()
       throws Exception {
     Schema schema = new Schema.SchemaBuilder()
@@ -341,11 +366,40 @@ public class InvertedIndexDistinctOperatorQueriesTest extends BaseQueriesTest {
       for (int i = 0; i < SCAN_FILTER_NUM_UNIQUE; i++) {
         GenericRow record = new GenericRow();
         record.putValue(INT_COLUMN, i);
-        record.putValue(SCAN_FILTER_COLUMN, j * SCAN_FILTER_NUM_UNIQUE + i);
+        record.putValue(SCAN_FILTER_COLUMN, numRecords - 1 - (j * SCAN_FILTER_NUM_UNIQUE + i));
         records.add(record);
       }
     }
-    return buildSegment("scanFilterSegment", schema, tableConfig, records);
+    IndexSegment segment = buildSegment("scanFilterSegment", schema, tableConfig, records);
+    assertFalse(segment.getDataSource(SCAN_FILTER_COLUMN).getDataSourceMetadata().isSorted());
+    return segment;
+  }
+
+  /// Segment where document `i` holds `i % 10` in [INT_COLUMN], which has a dictionary and an inverted index but no
+  /// forward index, and `99 - i` in [SCAN_FILTER_COLUMN], which is not sorted so that a filter on it has to scan.
+  private IndexSegment buildNoForwardIndexSegment()
+      throws Exception {
+    Schema schema = new Schema.SchemaBuilder()
+        .addSingleValueDimension(INT_COLUMN, DataType.INT)
+        .addSingleValueDimension(SCAN_FILTER_COLUMN, DataType.INT)
+        .build();
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE)
+        .setTableName(RAW_TABLE_NAME)
+        .setInvertedIndexColumns(List.of(INT_COLUMN))
+        .setFieldConfigList(List.of(NO_FORWARD_INDEX_CONFIG))
+        .build();
+
+    List<GenericRow> records = new ArrayList<>(NO_FORWARD_INDEX_NUM_RECORDS);
+    for (int i = 0; i < NO_FORWARD_INDEX_NUM_RECORDS; i++) {
+      GenericRow record = new GenericRow();
+      record.putValue(INT_COLUMN, i % NO_FORWARD_INDEX_NUM_UNIQUE);
+      record.putValue(SCAN_FILTER_COLUMN, NO_FORWARD_INDEX_NUM_RECORDS - 1 - i);
+      records.add(record);
+    }
+    IndexSegment segment = buildSegment("noForwardIndexSegment", schema, tableConfig, records);
+    assertNull(segment.getDataSource(INT_COLUMN).getForwardIndex());
+    assertFalse(segment.getDataSource(SCAN_FILTER_COLUMN).getDataSourceMetadata().isSorted());
+    return segment;
   }
 
   private IndexSegment buildSegment(String segmentName, Schema schema, TableConfig tableConfig,
@@ -357,8 +411,7 @@ public class InvertedIndexDistinctOperatorQueriesTest extends BaseQueriesTest {
     config.setSegmentName(segmentName);
     config.setOutDir(segmentDir.getAbsolutePath());
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(records));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, new GenericRowRecordReader(records));
     driver.build();
 
     ImmutableSegment segment = ImmutableSegmentLoader.load(
@@ -432,16 +485,16 @@ public class InvertedIndexDistinctOperatorQueriesTest extends BaseQueriesTest {
   @Test
   public void testCostRatioPathSelection() {
     _activeSegment = _intSegment;
-    String wideQuery = "SELECT DISTINCT intColumn FROM testTable WHERE intColumn >= 0";
+    String wideQuery = "SELECT DISTINCT intColumn FROM testTable WHERE intColumn <> 0";
     String selectiveQuery = "SELECT DISTINCT intColumn FROM testTable WHERE intColumn = 0";
 
     // Without the query option → old DistinctOperator
     assertFalse(usedInvertedIndex(runDistinct(wideQuery)));
 
-    // costRatio=1, wide filter (10K docs): 100*1 <= 10000 → inverted
+    // costRatio=1, wide filter (9900 docs): 100*1 <= 9900 → inverted
     assertTrue(usedInvertedIndex(runDistinct(optWithRatio(1) + wideQuery)));
 
-    // costRatio=200, wide filter: 100*200=20000 > 10000 → scan
+    // costRatio=200, wide filter: 100*200=20000 > 9900 → scan
     assertFalse(usedInvertedIndex(runDistinct(optWithRatio(200) + wideQuery)));
 
     // costRatio=1, selective filter (100 docs): 100*1 <= 100 → inverted
@@ -453,14 +506,14 @@ public class InvertedIndexDistinctOperatorQueriesTest extends BaseQueriesTest {
     // costRatio=0: force inverted index for non-empty filters
     assertTrue(usedInvertedIndex(runDistinct(optWithRatio(0) + selectiveQuery)));
 
-    // Default costRatio=30: 100*30=3000 <= 10K → inverted
+    // Default costRatio=30: 100*30=3000 <= 9900 → inverted
     assertTrue(usedInvertedIndex(runDistinct(OPT + wideQuery)));
 
-    // Boundary: costRatio=100: 100*100=10000 <= 10000 → inverted
-    assertTrue(usedInvertedIndex(runDistinct(optWithRatio(100) + wideQuery)));
+    // Boundary: costRatio=99: 100*99=9900 <= 9900 → inverted
+    assertTrue(usedInvertedIndex(runDistinct(optWithRatio(99) + wideQuery)));
 
-    // Above boundary: costRatio=101: 100*101=10100 > 10000 → scan
-    assertFalse(usedInvertedIndex(runDistinct(optWithRatio(101) + wideQuery)));
+    // Above boundary: costRatio=100: 100*100=10000 > 9900 → scan
+    assertFalse(usedInvertedIndex(runDistinct(optWithRatio(100) + wideQuery)));
   }
 
   /// `costRatio = 0` forces the inverted-index path even when the filter cannot produce bitmaps directly.
@@ -519,12 +572,12 @@ public class InvertedIndexDistinctOperatorQueriesTest extends BaseQueriesTest {
     assertEquals(extractIntValues(scanTable), expected);
 
     // Without ORDER BY — same count
-    String noOrderByQuery = "SELECT DISTINCT intColumn FROM testTable WHERE intColumn >= 0 LIMIT 200";
+    String noOrderByQuery = "SELECT DISTINCT intColumn FROM testTable WHERE intColumn <> 0 LIMIT 200";
     BaseOperator<DistinctResultsBlock> inv2 = getOperator(OPT_INV + noOrderByQuery);
-    assertEquals(inv2.nextBlock().getDistinctTable().size(), INT_NUM_UNIQUE);
+    assertEquals(inv2.nextBlock().getDistinctTable().size(), INT_NUM_UNIQUE - 1);
 
     BaseOperator<DistinctResultsBlock> scan2 = getOperator(OPT_SCAN + noOrderByQuery);
-    assertEquals(scan2.nextBlock().getDistinctTable().size(), INT_NUM_UNIQUE);
+    assertEquals(scan2.nextBlock().getDistinctTable().size(), INT_NUM_UNIQUE - 1);
   }
 
   // ==================== Multi-Value Tests ====================
@@ -572,7 +625,7 @@ public class InvertedIndexDistinctOperatorQueriesTest extends BaseQueriesTest {
     _activeSegment = _mvSegment;
 
     BaseOperator<DistinctResultsBlock> limitOp = getOperator(
-        OPT_INV + "SELECT DISTINCT mvIntColumn FROM testTable WHERE svFilterColumn >= 0 LIMIT 10");
+        OPT_INV + "SELECT DISTINCT mvIntColumn FROM testTable WHERE svFilterColumn > 0 LIMIT 10");
     assertEquals(limitOp.nextBlock().getDistinctTable().size(), 10);
   }
 
@@ -616,7 +669,7 @@ public class InvertedIndexDistinctOperatorQueriesTest extends BaseQueriesTest {
 
     // Should use sorted index path
     BaseOperator<DistinctResultsBlock> op = getOperator(
-        OPT + "SELECT DISTINCT sortedColumn FROM testTable WHERE filterColumn >= 0 LIMIT 1000");
+        OPT + "SELECT DISTINCT sortedColumn FROM testTable WHERE filterColumn > 0 LIMIT 1000");
     DistinctTable table = op.nextBlock().getDistinctTable();
     assertTrue(usedSortedIndex(op));
     assertEquals(table.size(), SORTED_NUM_UNIQUE);
@@ -654,7 +707,7 @@ public class InvertedIndexDistinctOperatorQueriesTest extends BaseQueriesTest {
     _activeSegment = _sortedSegment;
 
     BaseOperator<DistinctResultsBlock> limitOp = getOperator(
-        OPT + "SELECT DISTINCT sortedColumn FROM testTable WHERE filterColumn >= 0 LIMIT 10");
+        OPT + "SELECT DISTINCT sortedColumn FROM testTable WHERE filterColumn > 0 LIMIT 10");
     assertEquals(limitOp.nextBlock().getDistinctTable().size(), 10);
   }
 
@@ -685,7 +738,7 @@ public class InvertedIndexDistinctOperatorQueriesTest extends BaseQueriesTest {
   public void testSortedColumnOrderByDescWithLimit() {
     _activeSegment = _sortedSegment;
     int limit = 5;
-    String query = "SELECT DISTINCT sortedColumn FROM testTable WHERE filterColumn >= 0 "
+    String query = "SELECT DISTINCT sortedColumn FROM testTable WHERE filterColumn > 0 "
         + "ORDER BY sortedColumn DESC LIMIT " + limit;
 
     BaseOperator<DistinctResultsBlock> descLimitOp = getOperator(OPT + query);
@@ -715,6 +768,44 @@ public class InvertedIndexDistinctOperatorQueriesTest extends BaseQueriesTest {
     ResultTable scanResultTable = scanTable.toResultTable();
     assertEquals(extractOrderedIntValues(invertedResultTable), extractOrderedIntValues(scanResultTable));
     assertEquals(extractOrderedIntValues(invertedResultTable), List.of(9, 8, 7, 6, 5));
+  }
+
+  /// `intColumn < 10` matches every document when the query is planned, so it is not evaluated. A row indexed after
+  /// that adds a value to the dictionary that it does not match, and the value must stay out of the result. The row
+  /// matches `filterColumn = 1`, which reads the inverted index when the query is executed, and `scanFilterColumn = 1`,
+  /// which scans the documents from the inverted index.
+  @Test(dataProvider = "consumingSegmentFilters")
+  public void testMutableSegmentExcludesValueIndexedAfterPlanning(boolean useInvertedIndex, String filter,
+      Set<Integer> expectedValues)
+      throws Exception {
+    MutableSegment mutableSegment = (MutableSegment) buildMutableSegment();
+    _activeSegment = mutableSegment;
+    BaseOperator<DistinctResultsBlock> op = getOperator((useInvertedIndex ? OPT_INV : "")
+        + "SELECT DISTINCT intColumn FROM testTable WHERE " + filter + " LIMIT 1000");
+
+    GenericRow record = new GenericRow();
+    record.putValue(INT_COLUMN, MUTABLE_NUM_UNIQUE);
+    record.putValue(FILTER_COLUMN, 1);
+    record.putValue(SCAN_FILTER_COLUMN, 1);
+    mutableSegment.index(record, null);
+
+    assertEquals(extractIntValues(op.nextBlock().getDistinctTable()), expectedValues);
+    assertEquals(usedInvertedIndex(op), useInvertedIndex);
+  }
+
+  @DataProvider(name = "consumingSegmentFilters")
+  public Object[][] consumingSegmentFilters() {
+    String matchAllFilter = "intColumn < " + MUTABLE_NUM_UNIQUE;
+    Set<Integer> allValues = Set.of(0, 1, 2, 3, 4, 5, 6, 7, 8, 9);
+    // The second document, which is the only one with 1 in the filter column, holds 1
+    String selectiveFilter = "filterColumn = 1 AND " + matchAllFilter;
+    return new Object[][]{
+        {true, matchAllFilter, allValues},
+        {false, matchAllFilter, allValues},
+        {true, selectiveFilter, Set.of(1)},
+        {false, selectiveFilter, Set.of(1)},
+        {true, "scanFilterColumn = 1 AND " + selectiveFilter, Set.of(1)}
+    };
   }
 
   // ==================== STRING Tests ====================
@@ -748,7 +839,7 @@ public class InvertedIndexDistinctOperatorQueriesTest extends BaseQueriesTest {
   @Test
   public void testStringColumnOrderByDesc() {
     _activeSegment = _stringSegment;
-    String query = "SELECT DISTINCT stringColumn FROM testTable WHERE filterColumn >= 0 "
+    String query = "SELECT DISTINCT stringColumn FROM testTable WHERE filterColumn > 0 "
         + "ORDER BY stringColumn DESC LIMIT 1000";
 
     BaseOperator<DistinctResultsBlock> descOp = getOperator(OPT_INV + query);
@@ -760,7 +851,7 @@ public class InvertedIndexDistinctOperatorQueriesTest extends BaseQueriesTest {
   @Test
   public void testStringColumnOrderByDescWithLimit() {
     _activeSegment = _stringSegment;
-    String query = "SELECT DISTINCT stringColumn FROM testTable WHERE filterColumn >= 0 "
+    String query = "SELECT DISTINCT stringColumn FROM testTable WHERE filterColumn > 0 "
         + "ORDER BY stringColumn DESC LIMIT 5";
 
     BaseOperator<DistinctResultsBlock> descLimitOp = getOperator(OPT_INV + query);
@@ -791,6 +882,46 @@ public class InvertedIndexDistinctOperatorQueriesTest extends BaseQueriesTest {
     BaseOperator<DistinctResultsBlock> selectiveScanOp = getOperator(OPT_SCAN + query);
     assertEquals(extractOrderedStringValues(selectiveOp.nextBlock().getDistinctTable().toResultTable()),
         extractOrderedStringValues(selectiveScanOp.nextBlock().getDistinctTable().toResultTable()));
+  }
+
+  // ==================== Column Without Forward Index Tests ====================
+
+  /// The values of the column can only be read through the inverted index, so it is used without the query option, and
+  /// whatever the cost ratio. `validDocIds` are the documents in the upsert snapshot of the segment, if it has one.
+  @Test(dataProvider = "noForwardIndexQueries")
+  public void testColumnWithoutForwardIndex(String query, @Nullable int[] validDocIds, Set<Integer> expectedValues) {
+    SegmentContext segmentContext = new SegmentContext(_noForwardIndexSegment);
+    if (validDocIds != null) {
+      segmentContext.setDocIdsSnapshot(MutableRoaringBitmap.bitmapOf(validDocIds));
+    }
+    QueryContext queryContext = QueryContextConverterUtils.getQueryContext(query);
+    //noinspection unchecked
+    BaseOperator<DistinctResultsBlock> op =
+        (BaseOperator<DistinctResultsBlock>) PLAN_MAKER.makeSegmentPlanNode(segmentContext, queryContext).run();
+    DistinctTable table = op.nextBlock().getDistinctTable();
+    assertTrue(usedInvertedIndex(op));
+    assertEquals(table.size(), expectedValues.size());
+    assertEquals(extractIntValues(table), expectedValues);
+  }
+
+  @DataProvider(name = "noForwardIndexQueries")
+  public Object[][] noForwardIndexQueries() {
+    String select = "SELECT DISTINCT intColumn FROM testTable";
+    String indexFilter = " WHERE intColumn IN (3, 4)";
+    // Documents 13 to 24
+    String scanFilter = " WHERE scanFilterColumn BETWEEN 75 AND 86";
+    // Documents 13 to 15
+    String narrowScanFilter = " WHERE scanFilterColumn BETWEEN 84 AND 86";
+    int[] validDocIds = new int[]{13, 24, 25, 35};
+    return new Object[][]{
+        {select, validDocIds, Set.of(3, 4, 5)},
+        {select + indexFilter, validDocIds, Set.of(3, 4)},
+        {select + scanFilter, validDocIds, Set.of(3, 4)},
+        {OPT_SCAN + select, validDocIds, Set.of(3, 4, 5)},
+        {select + indexFilter, null, Set.of(3, 4)},
+        {select + narrowScanFilter, null, Set.of(3, 4, 5)},
+        {OPT_SCAN + select + narrowScanFilter, null, Set.of(3, 4, 5)}
+    };
   }
 
   // ==================== Null Handling Tests ====================
@@ -927,12 +1058,71 @@ public class InvertedIndexDistinctOperatorQueriesTest extends BaseQueriesTest {
     assertEquals(nonNullValues, 9);
   }
 
+  /// Without a filter, the value stored for null rows is in the result only when some row holds it as a real value. It
+  /// is the default null value, or the ingestion time when the column is the time column and its default is not a valid
+  /// time.
+  @Test(dataProvider = "segmentsWithNullRows")
+  public void testNullRowsWithoutFilter(String segmentName, boolean isTimeColumn, boolean hasForwardIndex,
+      Integer[] values)
+      throws Exception {
+    Schema.SchemaBuilder schemaBuilder = new Schema.SchemaBuilder();
+    if (isTimeColumn) {
+      schemaBuilder.addDateTime(INT_COLUMN, DataType.INT, "1:DAYS:EPOCH", "1:DAYS");
+    } else {
+      schemaBuilder.addSingleValueDimension(INT_COLUMN, DataType.INT);
+    }
+    Schema schema = schemaBuilder.build();
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE)
+        .setTableName(RAW_TABLE_NAME)
+        .setTimeColumnName(isTimeColumn ? INT_COLUMN : null)
+        .setInvertedIndexColumns(List.of(INT_COLUMN))
+        .setFieldConfigList(hasForwardIndex ? List.of() : List.of(NO_FORWARD_INDEX_CONFIG))
+        .setNullHandlingEnabled(true)
+        .build();
+    List<GenericRow> records = new ArrayList<>(values.length);
+    Set<Integer> expectedValues = new HashSet<>();
+    for (Integer value : values) {
+      GenericRow record = new GenericRow();
+      record.putValue(INT_COLUMN, value);
+      records.add(record);
+      if (value != null) {
+        expectedValues.add(value);
+      }
+    }
+    _activeSegment = buildSegment(segmentName, schema, tableConfig, records);
+
+    String query = "SET enableNullHandling=true; SELECT DISTINCT intColumn FROM testTable";
+    BaseOperator<DistinctResultsBlock> op = getOperator(hasForwardIndex ? OPT_INV + query : query);
+    DistinctTable table = op.nextBlock().getDistinctTable();
+    assertTrue(usedInvertedIndex(op) || usedSortedIndex(op));
+    assertEquals(table.size(), expectedValues.size() + 1);
+    assertEquals(extractIntValues(table), expectedValues);
+    assertTrue(containsNull(table));
+  }
+
+  @DataProvider(name = "segmentsWithNullRows")
+  public Object[][] segmentsWithNullRows() {
+    // Integer.MIN_VALUE is the default null value of the column. It is not a valid time, so the time column stores the
+    // current day instead, which is after the other days and keeps the last segment sorted.
+    return new Object[][]{
+        {"unsortedRealValue", false, true, new Integer[]{7, null, 8, Integer.MIN_VALUE}},
+        {"noForwardIndexRealValue", false, false, new Integer[]{7, null, 8, Integer.MIN_VALUE}},
+        {"sortedRealValue", false, true, new Integer[]{null, Integer.MIN_VALUE, 7, 8}},
+        {"unsortedNullOnly", false, true, new Integer[]{7, null, 8}},
+        {"noForwardIndexNullOnly", false, false, new Integer[]{7, null, 8}},
+        {"sortedNullOnly", false, true, new Integer[]{null, 7, 8}},
+        {"unsortedTime", true, true, new Integer[]{19000, null, 18000}},
+        {"noForwardIndexTime", true, false, new Integer[]{19000, null, 18000}},
+        {"sortedTime", true, true, new Integer[]{18000, 19000, null}}
+    };
+  }
+
   @Test
   public void testPlaceholderWithoutNullHandling() {
     _activeSegment = _nullSegment;
 
     BaseOperator<DistinctResultsBlock> op = getOperator(
-        OPT_INV + "SELECT DISTINCT intColumn FROM testTable WHERE filterColumn >= 0 LIMIT 1000");
+        OPT_INV + "SELECT DISTINCT intColumn FROM testTable WHERE filterColumn > 0 LIMIT 1000");
     DistinctTable table = op.nextBlock().getDistinctTable();
     assertTrue(usedInvertedIndex(op));
     assertFalse(containsNull(table));
@@ -978,12 +1168,12 @@ public class InvertedIndexDistinctOperatorQueriesTest extends BaseQueriesTest {
     assertEquals(emptyStats.getNumEntriesScannedPostFilter(), 0);
     assertEquals(emptyStats.getNumTotalDocs(), INT_NUM_RECORDS);
 
-    // Wide filter matching all docs.
-    String wideQuery = "SELECT DISTINCT intColumn FROM testTable WHERE intColumn >= 0 LIMIT 1000";
+    // Wide filter matching all docs but those of one value.
+    String wideQuery = "SELECT DISTINCT intColumn FROM testTable WHERE intColumn <> 0 LIMIT 1000";
     BaseOperator<DistinctResultsBlock> wideOp = getOperator(OPT_INV + wideQuery);
     wideOp.nextBlock();
     ExecutionStatistics wideStats = wideOp.getExecutionStatistics();
-    assertEquals(wideStats.getNumDocsScanned(), INT_NUM_RECORDS);
+    assertEquals(wideStats.getNumDocsScanned(), INT_NUM_RECORDS - INT_RECORDS_PER_VALUE);
     assertEquals(wideStats.getNumTotalDocs(), INT_NUM_RECORDS);
   }
 }

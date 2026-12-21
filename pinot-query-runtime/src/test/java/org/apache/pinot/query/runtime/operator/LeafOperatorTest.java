@@ -26,12 +26,15 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.PriorityQueue;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
+import org.apache.pinot.calcite.rel.hint.PinotHintOptions;
 import org.apache.pinot.common.datatable.DataTable;
 import org.apache.pinot.common.datatable.StatMap;
 import org.apache.pinot.common.response.broker.BrokerResponseNativeV2;
@@ -53,13 +56,21 @@ import org.apache.pinot.core.query.executor.QueryExecutor;
 import org.apache.pinot.core.query.request.ServerQueryRequest;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
+import org.apache.pinot.query.planner.plannode.AggregateNode;
+import org.apache.pinot.query.planner.plannode.MvAggregateNode;
+import org.apache.pinot.query.planner.plannode.PlanNode;
 import org.apache.pinot.query.routing.VirtualServerAddress;
+import org.apache.pinot.query.runtime.blocks.ErrorMseBlock;
 import org.apache.pinot.query.runtime.blocks.MseBlock;
 import org.apache.pinot.query.runtime.blocks.SuccessMseBlock;
 import org.apache.pinot.query.runtime.plan.MultiStageQueryStats;
 import org.apache.pinot.query.runtime.plan.OpChainExecutionContext;
 import org.apache.pinot.query.runtime.plan.pipeline.PipelineBreakerOperator;
+import org.apache.pinot.query.runtime.plan.server.ServerPlanRequestContext;
+import org.apache.pinot.spi.exception.EarlyTerminationException;
 import org.apache.pinot.spi.exception.QueryErrorCode;
+import org.apache.pinot.spi.exception.TerminationException;
+import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
@@ -80,6 +91,9 @@ import static org.testng.Assert.assertTrue;
 
 
 public class LeafOperatorTest {
+  private static final DataSchema GROUP_BY_SCHEMA = new DataSchema(new String[]{"intCol", "cnt"},
+      new DataSchema.ColumnDataType[]{DataSchema.ColumnDataType.INT, DataSchema.ColumnDataType.LONG});
+
   private final ExecutorService _executorService = Executors.newCachedThreadPool();
   private final AtomicReference<LeafOperator> _operatorRef = new AtomicReference<>();
 
@@ -334,6 +348,127 @@ public class LeafOperatorTest {
     assertTrue(operator.nextBlock().isEos(), "Expected EOS after reading 5 blocks");
 
     operator.close();
+  }
+
+  /// A hybrid table runs one execution per table. When one of them throws, the query must fail instead of returning
+  /// the rows of the other table only.
+  @Test
+  public void shouldGetErrorBlockWhenOneHybridTableExecutionThrows() {
+    MseBlock lastBlock = runHybridTableWithOneFailingExecution(new RuntimeException("boom"));
+
+    assertTrue(lastBlock.isError(), "Expected an error block, got: " + lastBlock);
+    Map<QueryErrorCode, String> errorMessages = ((ErrorMseBlock) lastBlock).getErrorMessages();
+    assertEquals(errorMessages.keySet(), Set.of(QueryErrorCode.INTERNAL));
+    assertTrue(errorMessages.get(QueryErrorCode.INTERNAL).contains("boom"));
+  }
+
+  /// A terminated execution of one table of a hybrid table keeps the error code of the termination.
+  @Test
+  public void shouldKeepTerminationErrorCodeWhenOneHybridTableExecutionIsTerminated() {
+    MseBlock lastBlock = runHybridTableWithOneFailingExecution(
+        new TerminationException(QueryErrorCode.QUERY_CANCELLATION, "cancelled by test"));
+
+    assertTrue(lastBlock.isError(), "Expected an error block, got: " + lastBlock);
+    Map<QueryErrorCode, String> errorMessages = ((ErrorMseBlock) lastBlock).getErrorMessages();
+    assertEquals(errorMessages, Map.of(QueryErrorCode.QUERY_CANCELLATION, "cancelled by test"));
+  }
+
+  /// When one table of a hybrid table fails, the operator cancels the other one instead of waiting for it. Here the
+  /// other execution blocks until it is interrupted, so the query only fails before the timeout if it is cancelled.
+  @Test(timeOut = 10_000)
+  public void shouldCancelTheOtherHybridTableExecutionWhenOneThrows()
+      throws Exception {
+    DataSchema schema = new DataSchema(new String[]{"strCol", "intCol"},
+        new DataSchema.ColumnDataType[]{DataSchema.ColumnDataType.STRING, DataSchema.ColumnDataType.INT});
+    CountDownLatch blockingExecutionStarted = new CountDownLatch(1);
+    CountDownLatch blockingExecutionInterrupted = new CountDownLatch(1);
+    AtomicInteger numCalls = new AtomicInteger();
+    QueryExecutor queryExecutor = mock(QueryExecutor.class);
+    when(queryExecutor.execute(any(), any(), any())).thenAnswer(invocation -> {
+      if (numCalls.getAndIncrement() == 0) {
+        // Throw only once the other execution runs, so the operator must cancel a running execution
+        blockingExecutionStarted.await();
+        throw new RuntimeException("boom");
+      }
+      blockingExecutionStarted.countDown();
+      try {
+        new CountDownLatch(1).await();
+      } catch (InterruptedException e) {
+        blockingExecutionInterrupted.countDown();
+        throw new EarlyTerminationException("Interrupted");
+      }
+      throw new AssertionError("Unreachable");
+    });
+    LeafOperator operator =
+        new LeafOperator(OperatorTestUtil.getTracingContext(), mockQueryRequests(2), schema, queryExecutor,
+            _executorService);
+    _operatorRef.set(operator);
+    try {
+      MseBlock block = operator.nextBlock();
+
+      assertTrue(block.isError(), "Expected an error block, got: " + block);
+      assertEquals(((ErrorMseBlock) block).getErrorMessages().keySet(), Set.of(QueryErrorCode.INTERNAL));
+      assertTrue(blockingExecutionInterrupted.await(5, TimeUnit.SECONDS),
+          "The other execution of the hybrid table was not interrupted");
+    } finally {
+      operator.close();
+    }
+  }
+
+  /// An [Error] (e.g. [StackOverflowError]) thrown by the execution of a single table must fail the query instead of
+  /// ending the stream cleanly with no rows.
+  @Test
+  public void shouldGetErrorBlockWhenExecutionThrowsAnError() {
+    DataSchema schema = new DataSchema(new String[]{"strCol", "intCol"},
+        new DataSchema.ColumnDataType[]{DataSchema.ColumnDataType.STRING, DataSchema.ColumnDataType.INT});
+    QueryExecutor queryExecutor = mock(QueryExecutor.class);
+    when(queryExecutor.execute(any(), any(), any())).thenThrow(new StackOverflowError("deep filter"));
+    LeafOperator operator =
+        new LeafOperator(OperatorTestUtil.getTracingContext(), mockQueryRequests(1), schema, queryExecutor,
+            _executorService);
+    _operatorRef.set(operator);
+    try {
+      MseBlock block = operator.nextBlock();
+
+      assertTrue(block.isError(), "Expected an error block, got: " + block);
+      Map<QueryErrorCode, String> errorMessages = ((ErrorMseBlock) block).getErrorMessages();
+      assertEquals(errorMessages.keySet(), Set.of(QueryErrorCode.INTERNAL));
+      assertTrue(errorMessages.get(QueryErrorCode.INTERNAL).contains("deep filter"));
+    } finally {
+      operator.close();
+    }
+  }
+
+  /// Runs a hybrid table (2 requests) where the first execution throws `failure` and the second one returns a data
+  /// block, and returns the first block that is not a data block.
+  private MseBlock runHybridTableWithOneFailingExecution(RuntimeException failure) {
+    QueryContext queryContext = QueryContextConverterUtils.getQueryContext("SELECT strCol, intCol FROM tbl");
+    DataSchema schema = new DataSchema(new String[]{"strCol", "intCol"},
+        new DataSchema.ColumnDataType[]{DataSchema.ColumnDataType.STRING, DataSchema.ColumnDataType.INT});
+    BaseResultsBlock dataBlock =
+        new SelectionResultsBlock(schema, Arrays.asList(new Object[]{"foo", 1}, new Object[]{"bar", 2}), queryContext);
+    AtomicInteger numCalls = new AtomicInteger();
+    QueryExecutor queryExecutor = mock(QueryExecutor.class);
+    when(queryExecutor.execute(any(), any(), any())).thenAnswer(invocation -> {
+      if (numCalls.getAndIncrement() == 0) {
+        throw failure;
+      }
+      _operatorRef.get().addResultsBlock(dataBlock);
+      return new InstanceResponseBlock(new MetadataResultsBlock());
+    });
+    LeafOperator operator =
+        new LeafOperator(OperatorTestUtil.getTracingContext(), mockQueryRequests(2), schema, queryExecutor,
+            _executorService);
+    _operatorRef.set(operator);
+    try {
+      MseBlock block = operator.nextBlock();
+      while (block.isData()) {
+        block = operator.nextBlock();
+      }
+      return block;
+    } finally {
+      operator.close();
+    }
   }
 
   @Test
@@ -881,5 +1016,171 @@ public class LeafOperatorTest {
     assertFalse(brokerResponse.isPartialResult());
 
     operator.close();
+  }
+
+  /// The SSE group-by of the leaf reached `numGroupsLimit` and dropped groups. With `errorOnNumGroupsLimit`, the leaf
+  /// must fail: the intermediate aggregate cannot detect it when its groups are spread over workers that each stay
+  /// under the limit.
+  @Test
+  public void shouldFailWhenLeafReachesNumGroupsLimitWithErrorOnNumGroupsLimit() {
+    LeafOperator operator = groupByLeaf(Map.of(QueryOptionKey.ERROR_ON_NUM_GROUPS_LIMIT, "true"), null, List.of(),
+        numGroupsLimitReachedMetadata());
+
+    assertNumGroupsLimitError(operator.nextBlock());
+    operator.close();
+  }
+
+  /// The error names the limit of the leaf, which comes from the query option and not from the hint.
+  @Test
+  public void shouldNameLeafNumGroupsLimitInError() {
+    LeafOperator operator = groupByLeaf(
+        Map.of(QueryOptionKey.ERROR_ON_NUM_GROUPS_LIMIT, "true", QueryOptionKey.NUM_GROUPS_LIMIT, "10"), null,
+        List.of(), numGroupsLimitReachedMetadata());
+
+    MseBlock block = operator.nextBlock();
+    assertNumGroupsLimitError(block);
+    String message = ((ErrorMseBlock) block).getErrorMessages().get(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED);
+    assertTrue(message.contains("stops at 10 groups per segment"), message);
+    operator.close();
+  }
+
+  /// A streamed partial block already carries the flag, so the leaf fails before the SSE finishes. The executor
+  /// does not return until the leaf has returned the error block.
+  @Test
+  public void shouldFailOnStreamedBlockThatReachedNumGroupsLimit()
+      throws Exception {
+    QueryContext queryContext = QueryContextConverterUtils.getQueryContext(
+        "SELECT intCol, COUNT(*) FROM tbl GROUP BY intCol");
+    GroupByResultsBlock streamed = new GroupByResultsBlock(GROUP_BY_SCHEMA, List.of(), queryContext);
+    streamed.setNumGroupsLimitReached(true);
+    CountDownLatch errorReturned = new CountDownLatch(1);
+    QueryExecutor queryExecutor = mock(QueryExecutor.class);
+    when(queryExecutor.execute(any(), any(), any())).thenAnswer(invocation -> {
+      _operatorRef.get().addResultsBlock(streamed);
+      errorReturned.await(10, TimeUnit.SECONDS);
+      return new InstanceResponseBlock(new MetadataResultsBlock());
+    });
+    LeafOperator operator = groupByLeaf(Map.of(QueryOptionKey.ERROR_ON_NUM_GROUPS_LIMIT, "true"),
+        aggregateBoundary(null), queryExecutor);
+
+    MseBlock block = operator.nextBlock();
+    assertEquals(errorReturned.getCount(), 1, "The SSE must still be running when the leaf fails");
+    errorReturned.countDown();
+    assertNumGroupsLimitError(block);
+    operator.close();
+  }
+
+  @Test
+  public void shouldFailWhenMvAggregateLeafReachesNumGroupsLimit() {
+    MvAggregateNode mvAggregateNode = new MvAggregateNode(0, GROUP_BY_SCHEMA, PlanNode.NodeHint.EMPTY, List.of(),
+        List.of(), List.of(), List.of(0), AggregateNode.AggType.LEAF, false, null, 0, List.of(0));
+    LeafOperator operator = groupByLeaf(Map.of(QueryOptionKey.ERROR_ON_NUM_GROUPS_LIMIT, "true"), mvAggregateNode,
+        mockQueryExecutor(List.of(), numGroupsLimitReachedMetadata()));
+
+    assertNumGroupsLimitError(operator.nextBlock());
+    operator.close();
+  }
+
+  /// A leaf without an aggregate at its boundary has no group limit, so it ignores the option.
+  @Test
+  public void shouldIgnoreErrorOnNumGroupsLimitWithoutLeafAggregate() {
+    LeafOperator operator = groupByLeaf(Map.of(QueryOptionKey.ERROR_ON_NUM_GROUPS_LIMIT, "true"),
+        mock(PlanNode.class), mockQueryExecutor(List.of(), numGroupsLimitReachedMetadata()));
+
+    assertTrue(operator.nextBlock().isEos());
+    operator.close();
+  }
+
+  /// A failure of the single-stage engine is more specific than the limit, so the leaf reports it.
+  @Test
+  public void shouldReportSseExceptionOverNumGroupsLimit() {
+    InstanceResponseBlock metadataBlock = numGroupsLimitReachedMetadata();
+    metadataBlock.addException(QueryErrorCode.SERVER_SEGMENT_MISSING, "segment is missing");
+    LeafOperator operator = groupByLeaf(Map.of(QueryOptionKey.ERROR_ON_NUM_GROUPS_LIMIT, "true"), null, List.of(),
+        metadataBlock);
+
+    MseBlock block = operator.nextBlock();
+    assertTrue(block.isError(), "Expected an error block but got: " + block);
+    assertEquals(((ErrorMseBlock) block).getMainErrorCode(), QueryErrorCode.SERVER_SEGMENT_MISSING);
+    operator.close();
+  }
+
+  @Test
+  public void shouldReportNumGroupsLimitWithoutErrorOnNumGroupsLimit() {
+    LeafOperator operator = groupByLeaf(Map.of(), null, List.of(), numGroupsLimitReachedMetadata());
+
+    assertTrue(operator.nextBlock().isEos());
+    assertTrue(operator.copyStatMaps().getBoolean(LeafOperator.StatKey.NUM_GROUPS_LIMIT_REACHED));
+    operator.close();
+  }
+
+  @Test
+  public void shouldNotFailBelowNumGroupsLimitWithErrorOnNumGroupsLimit() {
+    LeafOperator operator = groupByLeaf(Map.of(QueryOptionKey.ERROR_ON_NUM_GROUPS_LIMIT, "true"), null, List.of(),
+        new InstanceResponseBlock(new MetadataResultsBlock()));
+
+    assertTrue(operator.nextBlock().isEos());
+    operator.close();
+  }
+
+  /// The `error_on_num_groups_limit` hint of the leaf aggregate wins over the query option, as in
+  /// [AggregateOperator].
+  @Test
+  public void shouldLetLeafAggregateHintDisableErrorOnNumGroupsLimitOption() {
+    LeafOperator operator = groupByLeaf(Map.of(QueryOptionKey.ERROR_ON_NUM_GROUPS_LIMIT, "true"), "false",
+        List.of(), numGroupsLimitReachedMetadata());
+
+    assertTrue(operator.nextBlock().isEos());
+    operator.close();
+  }
+
+  @Test
+  public void shouldLetLeafAggregateHintEnableErrorOnNumGroupsLimit() {
+    LeafOperator operator = groupByLeaf(Map.of(), "true", List.of(), numGroupsLimitReachedMetadata());
+
+    assertNumGroupsLimitError(operator.nextBlock());
+    operator.close();
+  }
+
+  private static InstanceResponseBlock numGroupsLimitReachedMetadata() {
+    InstanceResponseBlock metadataBlock = new InstanceResponseBlock(new MetadataResultsBlock());
+    metadataBlock.getResponseMetadata().put(DataTable.MetadataKey.NUM_GROUPS_LIMIT_REACHED.getName(), "true");
+    return metadataBlock;
+  }
+
+  /// Builds a leaf whose boundary is a leaf [AggregateNode], with an optional `error_on_num_groups_limit` hint.
+  private LeafOperator groupByLeaf(Map<String, String> queryOptions, @Nullable String errorOnNumGroupsLimitHint,
+      List<BaseResultsBlock> dataBlocks, InstanceResponseBlock metadataBlock) {
+    return groupByLeaf(queryOptions, aggregateBoundary(errorOnNumGroupsLimitHint),
+        mockQueryExecutor(dataBlocks, metadataBlock));
+  }
+
+  private LeafOperator groupByLeaf(Map<String, String> queryOptions, PlanNode boundaryNode,
+      QueryExecutor queryExecutor) {
+    ServerPlanRequestContext leafStageContext = mock(ServerPlanRequestContext.class);
+    when(leafStageContext.getLeafStageBoundaryNode()).thenReturn(boundaryNode);
+    OpChainExecutionContext context = OperatorTestUtil.getContext(queryOptions);
+    context.setLeafStageContext(leafStageContext);
+    LeafOperator operator =
+        new LeafOperator(context, mockQueryRequests(1), GROUP_BY_SCHEMA, queryExecutor, _executorService);
+    _operatorRef.set(operator);
+    return operator;
+  }
+
+  private static AggregateNode aggregateBoundary(@Nullable String errorOnNumGroupsLimitHint) {
+    PlanNode.NodeHint nodeHint = errorOnNumGroupsLimitHint == null ? PlanNode.NodeHint.EMPTY
+        : new PlanNode.NodeHint(Map.of(PinotHintOptions.AGGREGATE_HINT_OPTIONS,
+            Map.of(PinotHintOptions.AggregateOptions.ERROR_ON_NUM_GROUPS_LIMIT, errorOnNumGroupsLimitHint)));
+    return new AggregateNode(0, GROUP_BY_SCHEMA, nodeHint, List.of(), List.of(), List.of(), List.of(0),
+        AggregateNode.AggType.LEAF, false, null, 0);
+  }
+
+  private static void assertNumGroupsLimitError(MseBlock block) {
+    assertTrue(block.isError(), "Expected an error block but got: " + block);
+    ErrorMseBlock errorBlock = (ErrorMseBlock) block;
+    assertEquals(errorBlock.getMainErrorCode(), QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED);
+    String message = errorBlock.getErrorMessages().get(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED);
+    assertTrue(message.contains("NUM_GROUPS_LIMIT has been reached"), message);
+    assertTrue(message.contains("numGroupsLimit query option"), message);
   }
 }

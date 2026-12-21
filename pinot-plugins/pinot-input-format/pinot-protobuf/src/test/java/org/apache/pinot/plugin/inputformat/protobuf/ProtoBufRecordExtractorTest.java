@@ -34,6 +34,7 @@ import com.google.protobuf.DynamicMessage;
 import com.google.protobuf.Message;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Consumer;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.data.readers.RecordExtractorConfig;
@@ -157,6 +158,26 @@ public class ProtoBufRecordExtractorTest {
       builder.addField(fieldProto(Type.TYPE_MESSAGE, Label.LABEL_OPTIONAL).setTypeName(inner.getName()));
     });
     assertNull(extract(DynamicMessage.newBuilder(outer).build()));
+  }
+
+  @Test
+  public void testFieldOfNestedMessageTypeNotExtracted() {
+    // `Inner.a` names the field `a` of the nested message type `Inner`, which the outer message does not have.
+    DescriptorProto inner = pairMessage("Inner", Type.TYPE_STRING, Type.TYPE_INT32);
+    Descriptor outer = buildDescriptor(builder -> {
+      builder.addNestedType(inner);
+      builder.addField(fieldProto(Type.TYPE_MESSAGE, Label.LABEL_OPTIONAL).setTypeName(inner.getName()));
+    });
+    Descriptor innerDesc = outer.findNestedTypeByName(inner.getName());
+    DynamicMessage innerMsg =
+        DynamicMessage.newBuilder(innerDesc).setField(innerDesc.findFieldByName("a"), "hello").build();
+    Message message = DynamicMessage.newBuilder(outer).setField(outer.findFieldByName(COLUMN), innerMsg).build();
+    ProtoBufRecordExtractor extractor = new ProtoBufRecordExtractor();
+    extractor.init(Set.of(COLUMN, "Inner.a"), new RecordExtractorConfig() {
+    });
+    GenericRow row = new GenericRow();
+    extractor.extract(message, row);
+    assertEquals(row.getFieldToValueMap().keySet(), Set.of(COLUMN));
   }
 
   // === Map (proto `map<K, V>`) ===

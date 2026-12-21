@@ -75,6 +75,7 @@ import org.apache.pinot.segment.spi.loader.SegmentDirectoryLoaderRegistry;
 import org.apache.pinot.segment.spi.partition.PartitionFunction;
 import org.apache.pinot.segment.spi.store.SegmentDirectory;
 import org.apache.pinot.segment.spi.store.SegmentDirectoryPaths;
+import org.apache.pinot.segment.spi.utils.SegmentMetadataUtils;
 import org.apache.pinot.spi.config.instance.InstanceType;
 import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.config.table.IndexConfig;
@@ -620,8 +621,8 @@ public abstract class BaseSegmentCreator implements SegmentCreator {
 
     SegmentZKPropsConfig segmentZKPropsConfig = _config.getSegmentZKPropsConfig();
     if (segmentZKPropsConfig != null) {
-      properties.setProperty(Realtime.START_OFFSET, segmentZKPropsConfig.getStartOffset());
-      properties.setProperty(Realtime.END_OFFSET, segmentZKPropsConfig.getEndOffset());
+      SegmentMetadataUtils.setStreamOffset(properties, Realtime.START_OFFSET, segmentZKPropsConfig.getStartOffset());
+      SegmentMetadataUtils.setStreamOffset(properties, Realtime.END_OFFSET, segmentZKPropsConfig.getEndOffset());
     }
     CommonsConfigurationUtils.saveToFile(properties, metadataFile);
   }

@@ -36,10 +36,12 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.spi.utils.CommonConstants.Broker.OrderByGroupKeysRewriteMode;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 import org.apache.pinot.spi.utils.CommonConstants.MultiStageQueryRunner.JoinOverFlowMode;
 import org.apache.pinot.spi.utils.CommonConstants.MultiStageQueryRunner.WindowOverFlowMode;
 import org.apache.pinot.spi.utils.CommonConstants.Server.AndRestrictionPushdownMode;
+import org.apache.pinot.spi.utils.CommonConstants.Server.ExpressionDictFilterMode;
 import org.apache.pinot.spi.utils.CommonConstants.Server.SortedSelectionMergeMode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -393,6 +395,29 @@ public class QueryOptionsUtils {
     }
     String value = queryOptions.get(QueryOptionKey.ENABLE_MATERIALIZED_VIEW_REWRITE);
     return value == null || Boolean.parseBoolean(value);
+  }
+
+  /// Returns the query's [QueryOptionKey#ORDER_BY_GROUP_KEYS_REWRITE_MODE], or `null` when the query does not set it,
+  /// in which case the broker's default applies.
+  @Nullable
+  public static OrderByGroupKeysRewriteMode getOrderByGroupKeysRewriteMode(
+      @Nullable Map<String, String> queryOptions) {
+    String mode = queryOptions != null ? queryOptions.get(QueryOptionKey.ORDER_BY_GROUP_KEYS_REWRITE_MODE) : null;
+    if (mode == null) {
+      return null;
+    }
+    return parseOrderByGroupKeysRewriteMode(QueryOptionKey.ORDER_BY_GROUP_KEYS_REWRITE_MODE, mode);
+  }
+
+  /// Parses an [OrderByGroupKeysRewriteMode], case-insensitively, naming the query option or broker config `key` and
+  /// the legal values on failure.
+  public static OrderByGroupKeysRewriteMode parseOrderByGroupKeysRewriteMode(String key, String value) {
+    try {
+      return OrderByGroupKeysRewriteMode.valueOf(value.toUpperCase(Locale.ROOT));
+    } catch (IllegalArgumentException e) {
+      throw new IllegalArgumentException(String.format("Invalid value for %s: '%s'. Expected one of: %s", key, value,
+          Arrays.toString(OrderByGroupKeysRewriteMode.values())));
+    }
   }
 
   /// Returns whether ANY_VALUE(expr) is rewritten to take the data type of `expr`. Defaults to `false`.
@@ -1040,6 +1065,31 @@ public class QueryOptionsUtils {
   public static Integer getRegexDictSizeThreshold(Map<String, String> queryOptions) {
     String regexDictSizeThreshold = queryOptions.get(QueryOptionKey.REGEX_DICT_SIZE_THRESHOLD);
     return uncheckedParseInt(QueryOptionKey.REGEX_DICT_SIZE_THRESHOLD, regexDictSizeThreshold);
+  }
+
+  /// Returns the largest dictionary on which a filter expression is evaluated once per dictionary value, or null if
+  /// not set. See [QueryOptionKey#EXPRESSION_DICT_SIZE_THRESHOLD].
+  @Nullable
+  public static Integer getExpressionDictSizeThreshold(Map<String, String> queryOptions) {
+    return checkedParseIntNonNegative(QueryOptionKey.EXPRESSION_DICT_SIZE_THRESHOLD,
+        queryOptions.get(QueryOptionKey.EXPRESSION_DICT_SIZE_THRESHOLD));
+  }
+
+  /// Returns the forced evaluation mode of filter expressions on one dictionary-encoded column, or null if not set.
+  /// See [QueryOptionKey#EXPRESSION_DICT_FILTER_MODE].
+  @Nullable
+  public static ExpressionDictFilterMode getExpressionDictFilterMode(Map<String, String> queryOptions) {
+    String value = queryOptions.get(QueryOptionKey.EXPRESSION_DICT_FILTER_MODE);
+    if (value == null) {
+      return null;
+    }
+    try {
+      return ExpressionDictFilterMode.valueOf(value.trim().toUpperCase(Locale.ROOT));
+    } catch (IllegalArgumentException e) {
+      throw new IllegalArgumentException(
+          String.format("%s must be one of %s, got: %s", QueryOptionKey.EXPRESSION_DICT_FILTER_MODE,
+              Arrays.toString(ExpressionDictFilterMode.values()), value));
+    }
   }
 
   // --- Vector search query option accessors ---

@@ -22,6 +22,7 @@ import java.io.File;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.common.metrics.BrokerMetrics;
 import org.apache.pinot.common.response.CursorResponse;
@@ -140,10 +141,27 @@ public class FsResponseStoreTest {
     Path tempFile = _tempDir.resolve("temp").resolve("overwrite_" + requestId);
     JsonResponseSerde serde = new JsonResponseSerde();
     try (java.io.OutputStream os = java.nio.file.Files.newOutputStream(tempFile)) {
-      serde.serialize(mutable, os);
+      serde.serializeCursorMetadata(mutable, os);
     }
     pinotFS.copyFromLocalFile(tempFile.toFile(), metadataFile);
     java.nio.file.Files.deleteIfExists(tempFile);
+  }
+
+  @Test
+  public void testCursorMetadataPreservesLookupScope()
+      throws Exception {
+    CursorResponseNative response = new CursorResponseNative();
+    _store.writeResponse("legacy", response);
+    Assert.assertNull(_store.readResponse("legacy").getAuthorizedLookupTables());
+
+    response.setAuthorizedLookupTables(Set.of());
+    _store.writeResponse("no-lookups", response);
+    Assert.assertEquals(_store.readResponse("no-lookups").getAuthorizedLookupTables(), Set.of());
+
+    Set<String> lookupTables = Set.of("inventory_OFFLINE");
+    response.setAuthorizedLookupTables(lookupTables);
+    _store.writeResponse("with-lookup", response);
+    Assert.assertEquals(_store.readResponse("with-lookup").getAuthorizedLookupTables(), lookupTables);
   }
 
   @Test

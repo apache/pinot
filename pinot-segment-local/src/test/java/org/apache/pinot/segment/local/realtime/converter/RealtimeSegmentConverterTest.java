@@ -144,7 +144,7 @@ public class RealtimeSegmentConverterTest implements PinotBuffersAfterMethodChec
   }
 
   @Test
-  public void testNoRecordsIndexedRowMajorSegmentBuilder()
+  public void testNoRecordsIndexed()
       throws Exception {
     File tmpDir = new File(TMP_DIR, "tmp_" + System.currentTimeMillis());
     TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME)
@@ -156,7 +156,6 @@ public class RealtimeSegmentConverterTest implements PinotBuffersAfterMethodChec
         .setNoDictionaryColumns(List.of(LONG_COLUMN2))
         .setVarLengthDictionaryColumns(List.of(STRING_COLUMN3))
         .setOnHeapDictionaryColumns(List.of(LONG_COLUMN3))
-        .setColumnMajorSegmentBuilderEnabled(false)
         .build();
     Schema schema = new Schema.SchemaBuilder()
         .setSchemaName("testTable")
@@ -222,7 +221,7 @@ public class RealtimeSegmentConverterTest implements PinotBuffersAfterMethodChec
   }
 
   @Test
-  public void test10RecordsIndexedRowMajorSegmentBuilder()
+  public void test10RecordsIndexed()
       throws Exception {
     File tmpDir = new File(TMP_DIR, "tmp_" + System.currentTimeMillis());
     TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME)
@@ -234,177 +233,6 @@ public class RealtimeSegmentConverterTest implements PinotBuffersAfterMethodChec
         .setNoDictionaryColumns(List.of(LONG_COLUMN2))
         .setVarLengthDictionaryColumns(List.of(STRING_COLUMN3))
         .setOnHeapDictionaryColumns(List.of(LONG_COLUMN3))
-        .setColumnMajorSegmentBuilderEnabled(false)
-        .build();
-    Schema schema = new Schema.SchemaBuilder()
-        .setSchemaName("testTable")
-        .addSingleValueDimension(STRING_COLUMN1, DataType.STRING)
-        .addSingleValueDimension(STRING_COLUMN2, DataType.STRING)
-        .addSingleValueDimension(STRING_COLUMN3, DataType.STRING)
-        .addSingleValueDimension(STRING_COLUMN4, DataType.STRING)
-        .addSingleValueDimension(LONG_COLUMN1, DataType.LONG)
-        .addSingleValueDimension(LONG_COLUMN2, DataType.LONG)
-        .addSingleValueDimension(LONG_COLUMN3, DataType.LONG)
-        .addMultiValueDimension(MV_INT_COLUMN, DataType.INT)
-        .addMetric(LONG_COLUMN4, DataType.LONG)
-        .addDateTime(DATE_TIME_COLUMN, DataType.LONG, "1:MILLISECONDS:EPOCH", "1:MILLISECONDS")
-        .build();
-
-    String tableNameWithType = tableConfig.getTableName();
-    String segmentName = "testTable__0__0__123456";
-
-    RealtimeSegmentConfig realtimeSegmentConfig = new RealtimeSegmentConfig.Builder()
-        .setTableNameWithType(tableNameWithType)
-        .setSegmentName(segmentName)
-        .setStreamName(tableNameWithType)
-        .setSchema(schema)
-        .setTimeColumnName(DATE_TIME_COLUMN)
-        .setCapacity(1000)
-        .setAvgNumMultiValues(3)
-        .setIndex(Set.of(LONG_COLUMN2), StandardIndexes.dictionary(), DictionaryIndexConfig.DISABLED)
-        .setIndex(Set.of(LONG_COLUMN2), StandardIndexes.forward(),
-            ForwardIndexConfig.getDefault(FieldConfig.EncodingType.RAW))
-        .setIndex(Set.of(STRING_COLUMN3), StandardIndexes.dictionary(), new DictionaryIndexConfig(false, true))
-        .setIndex(Set.of(STRING_COLUMN1, LONG_COLUMN1), StandardIndexes.inverted(), IndexConfig.ENABLED)
-        .setSegmentZKMetadata(getSegmentZKMetadata(segmentName))
-        .setOffHeap(true)
-        .setMemoryManager(new DirectMemoryManager(segmentName))
-        .setStatsHistory(RealtimeSegmentStatsHistory.deserializeFrom(new File(tmpDir, "stats")))
-        .setConsumerDir(new File(tmpDir, "consumerDir").getAbsolutePath())
-        .build();
-
-    // create mutable segment impl
-    MutableSegmentImpl mutableSegmentImpl = new MutableSegmentImpl(realtimeSegmentConfig, null);
-    try {
-      List<GenericRow> rows = generateTestData();
-
-      for (GenericRow row : rows) {
-        mutableSegmentImpl.index(row, null);
-      }
-
-      File outputDir = new File(tmpDir, "outputDir");
-      SegmentZKPropsConfig segmentZKPropsConfig = new SegmentZKPropsConfig();
-      segmentZKPropsConfig.setStartOffset("1");
-      segmentZKPropsConfig.setEndOffset("100");
-      RealtimeSegmentConverter converter =
-          new RealtimeSegmentConverter(mutableSegmentImpl, segmentZKPropsConfig, outputDir.getAbsolutePath(), schema,
-              tableNameWithType, tableConfig, segmentName, false);
-      converter.build(SegmentVersion.v3);
-
-      File indexDir = new File(outputDir, segmentName);
-      SegmentMetadataImpl segmentMetadata = new SegmentMetadataImpl(indexDir);
-      assertEquals(segmentMetadata.getVersion(), SegmentVersion.v3);
-      assertEquals(segmentMetadata.getTotalDocs(), rows.size());
-      assertEquals(segmentMetadata.getTimeColumn(), DATE_TIME_COLUMN);
-      assertEquals(segmentMetadata.getTimeUnit(), TimeUnit.MILLISECONDS);
-
-      long expectedStartTime = (long) rows.get(0).getValue(DATE_TIME_COLUMN);
-      assertEquals(segmentMetadata.getStartTime(), expectedStartTime);
-      long expectedEndTime = (long) rows.get(rows.size() - 1).getValue(DATE_TIME_COLUMN);
-      assertEquals(segmentMetadata.getEndTime(), expectedEndTime);
-
-      assertTrue(segmentMetadata.getAllColumns().containsAll(schema.getColumnNames()));
-      assertEquals(segmentMetadata.getStartOffset(), "1");
-      assertEquals(segmentMetadata.getEndOffset(), "100");
-
-      testSegment(rows, indexDir, tableConfig, segmentMetadata);
-    } finally {
-      mutableSegmentImpl.destroy();
-    }
-  }
-
-  @Test
-  public void testNoRecordsIndexedColumnMajorSegmentBuilder()
-      throws Exception {
-    File tmpDir = new File(TMP_DIR, "tmp_" + System.currentTimeMillis());
-    TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME)
-        .setTableName("testTable")
-        .setTimeColumnName(DATE_TIME_COLUMN)
-        .setInvertedIndexColumns(List.of(STRING_COLUMN1))
-        .setSortedColumn(LONG_COLUMN1)
-        .setRangeIndexColumns(List.of(STRING_COLUMN2))
-        .setNoDictionaryColumns(List.of(LONG_COLUMN2))
-        .setVarLengthDictionaryColumns(List.of(STRING_COLUMN3))
-        .setOnHeapDictionaryColumns(List.of(LONG_COLUMN3))
-        .setColumnMajorSegmentBuilderEnabled(true)
-        .build();
-    Schema schema = new Schema.SchemaBuilder()
-        .setSchemaName("testTable")
-        .addSingleValueDimension(STRING_COLUMN1, DataType.STRING)
-        .addSingleValueDimension(STRING_COLUMN2, DataType.STRING)
-        .addSingleValueDimension(STRING_COLUMN3, DataType.STRING)
-        .addSingleValueDimension(STRING_COLUMN4, DataType.STRING)
-        .addSingleValueDimension(LONG_COLUMN1, DataType.LONG)
-        .addSingleValueDimension(LONG_COLUMN2, DataType.LONG)
-        .addSingleValueDimension(LONG_COLUMN3, DataType.LONG)
-        .addMultiValueDimension(MV_INT_COLUMN, DataType.INT)
-        .addMetric(LONG_COLUMN4, DataType.LONG)
-        .addDateTime(DATE_TIME_COLUMN, DataType.LONG, "1:MILLISECONDS:EPOCH", "1:MILLISECONDS")
-        .build();
-
-    String tableNameWithType = tableConfig.getTableName();
-    String segmentName = "testTable__0__0__123456";
-
-    RealtimeSegmentConfig realtimeSegmentConfig = new RealtimeSegmentConfig.Builder()
-        .setTableNameWithType(tableNameWithType)
-        .setSegmentName(segmentName)
-        .setStreamName(tableNameWithType)
-        .setSchema(schema)
-        .setTimeColumnName(DATE_TIME_COLUMN)
-        .setCapacity(1000)
-        .setAvgNumMultiValues(3)
-        .setIndex(Set.of(LONG_COLUMN2), StandardIndexes.dictionary(), DictionaryIndexConfig.DISABLED)
-        .setIndex(Set.of(LONG_COLUMN2), StandardIndexes.forward(),
-            ForwardIndexConfig.getDefault(FieldConfig.EncodingType.RAW))
-        .setIndex(Set.of(STRING_COLUMN3), StandardIndexes.dictionary(), new DictionaryIndexConfig(false, true))
-        .setIndex(Set.of(STRING_COLUMN1), StandardIndexes.inverted(), IndexConfig.ENABLED)
-        .setSegmentZKMetadata(getSegmentZKMetadata(segmentName))
-        .setOffHeap(true)
-        .setMemoryManager(new DirectMemoryManager(segmentName))
-        .setStatsHistory(RealtimeSegmentStatsHistory.deserializeFrom(new File(tmpDir, "stats")))
-        .setConsumerDir(new File(tmpDir, "consumerDir").getAbsolutePath())
-        .build();
-
-    // create mutable segment impl
-    MutableSegmentImpl mutableSegmentImpl = new MutableSegmentImpl(realtimeSegmentConfig, null);
-    try {
-      File outputDir = new File(tmpDir, "outputDir");
-      SegmentZKPropsConfig segmentZKPropsConfig = new SegmentZKPropsConfig();
-      segmentZKPropsConfig.setStartOffset("1");
-      segmentZKPropsConfig.setEndOffset("100");
-      RealtimeSegmentConverter converter =
-          new RealtimeSegmentConverter(mutableSegmentImpl, segmentZKPropsConfig, outputDir.getAbsolutePath(), schema,
-              tableNameWithType, tableConfig, segmentName, false);
-      converter.build(SegmentVersion.v3);
-
-      File indexDir = new File(outputDir, segmentName);
-      SegmentMetadataImpl segmentMetadata = new SegmentMetadataImpl(indexDir);
-      assertEquals(segmentMetadata.getTotalDocs(), 0);
-      assertEquals(segmentMetadata.getTimeColumn(), DATE_TIME_COLUMN);
-      assertEquals(segmentMetadata.getTimeUnit(), TimeUnit.MILLISECONDS);
-      assertEquals(segmentMetadata.getStartTime(), segmentMetadata.getEndTime());
-      assertTrue(segmentMetadata.getAllColumns().containsAll(schema.getColumnNames()));
-      assertEquals(segmentMetadata.getStartOffset(), "1");
-      assertEquals(segmentMetadata.getEndOffset(), "100");
-    } finally {
-      mutableSegmentImpl.destroy();
-    }
-  }
-
-  @Test
-  public void test10RecordsIndexedColumnMajorSegmentBuilder()
-      throws Exception {
-    File tmpDir = new File(TMP_DIR, "tmp_" + System.currentTimeMillis());
-    TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME)
-        .setTableName("testTable")
-        .setTimeColumnName(DATE_TIME_COLUMN)
-        .setInvertedIndexColumns(List.of(STRING_COLUMN1, LONG_COLUMN1))
-        .setSortedColumn(LONG_COLUMN1)
-        .setRangeIndexColumns(List.of(STRING_COLUMN2))
-        .setNoDictionaryColumns(List.of(LONG_COLUMN2))
-        .setVarLengthDictionaryColumns(List.of(STRING_COLUMN3))
-        .setOnHeapDictionaryColumns(List.of(LONG_COLUMN3))
-        .setColumnMajorSegmentBuilderEnabled(true)
         .build();
     Schema schema = new Schema.SchemaBuilder()
         .setSchemaName("testTable")
@@ -486,13 +314,11 @@ public class RealtimeSegmentConverterTest implements PinotBuffersAfterMethodChec
   @DataProvider
   public Object[][] mvFloatDefaults() {
     List<Object[]> cases = new ArrayList<>();
-    for (boolean columnMajor : new boolean[]{false, true}) {
-      for (boolean raw : new boolean[]{false, true}) {
-        for (boolean finiteDefault : new boolean[]{false, true}) {
-          for (String input : List.of("omitted", "infinity", "finite")) {
-            for (int rows : new int[]{1, 257}) {
-              cases.add(new Object[]{columnMajor, raw, finiteDefault, input, rows});
-            }
+    for (boolean raw : new boolean[]{false, true}) {
+      for (boolean finiteDefault : new boolean[]{false, true}) {
+        for (String input : List.of("omitted", "infinity", "finite")) {
+          for (int rows : new int[]{1, 257}) {
+            cases.add(new Object[]{raw, finiteDefault, input, rows});
           }
         }
       }
@@ -502,10 +328,9 @@ public class RealtimeSegmentConverterTest implements PinotBuffersAfterMethodChec
 
   /// Ordinary conversion and reopen must preserve the schema default and explicit FLOAT values without any upsert.
   @Test(dataProvider = "mvFloatDefaults")
-  public void testMvFloatDefaultsSurviveOrdinarySeal(boolean columnMajor, boolean raw, boolean finiteDefault,
-      String input, int rows)
+  public void testMvFloatDefaultsSurviveOrdinarySeal(boolean raw, boolean finiteDefault, String input, int rows)
       throws Exception {
-    String caseName = "floatDefaults-" + columnMajor + "-" + raw + "-" + finiteDefault + "-" + input + "-" + rows;
+    String caseName = "floatDefaults-" + raw + "-" + finiteDefault + "-" + input + "-" + rows;
     File tmp = new File(TMP_DIR, caseName);
     FileUtils.forceMkdir(tmp);
     Schema schema = new Schema.SchemaBuilder().setSchemaName("floatDefaults")
@@ -515,7 +340,7 @@ public class RealtimeSegmentConverterTest implements PinotBuffersAfterMethodChec
       schema.getFieldSpecFor("v").setDefaultNullValue(7.25f);
     }
     TableConfig table = new TableConfigBuilder(TableType.REALTIME).setTableName("floatDefaults")
-        .setTimeColumnName("ts").setColumnMajorSegmentBuilderEnabled(columnMajor)
+        .setTimeColumnName("ts")
         .setNoDictionaryColumns(raw ? List.of("v") : List.of()).build();
     String segmentName = "floatDefaults__0__0__123456";
     RealtimeSegmentConfig.Builder builder = new RealtimeSegmentConfig.Builder()
@@ -571,16 +396,16 @@ public class RealtimeSegmentConverterTest implements PinotBuffersAfterMethodChec
 
   @DataProvider
   public Object[][] multiValueEntryCounts() {
-    return new Object[][]{{false, false}, {false, true}, {true, false}, {true, true}};
+    return new Object[][]{{false}, {true}};
   }
 
   /// A sealed MV column must record the total number of values, not the number of docs. Vector search relies on it
   /// (`cosineDistance` reuses HNSW scores only when `numValues == numDocs * dimension`), and the raw range index
   /// sizes its buffers from it.
   @Test(dataProvider = "multiValueEntryCounts")
-  public void testSealedMultiValueColumnCountsAllEntries(boolean columnMajor, boolean raw)
+  public void testSealedMultiValueColumnCountsAllEntries(boolean raw)
       throws Exception {
-    String tableName = "mvEntries" + (columnMajor ? "Col" : "Row") + (raw ? "Raw" : "Dict");
+    String tableName = "mvEntries" + (raw ? "Raw" : "Dict");
     String segmentName = tableName + "__0__0__123456";
     File tmpDir = new File(TMP_DIR, tableName);
     FileUtils.forceMkdir(tmpDir);
@@ -588,7 +413,7 @@ public class RealtimeSegmentConverterTest implements PinotBuffersAfterMethodChec
         .addMultiValueDimension("v", DataType.FLOAT)
         .addDateTime("ts", DataType.LONG, "1:MILLISECONDS:EPOCH", "1:MILLISECONDS").build();
     TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME).setTableName(tableName)
-        .setTimeColumnName("ts").setColumnMajorSegmentBuilderEnabled(columnMajor)
+        .setTimeColumnName("ts")
         .setNoDictionaryColumns(raw ? List.of("v") : List.of())
         .setRangeIndexColumns(raw ? List.of("v") : List.of()).build();
     RealtimeSegmentConfig.Builder builder = new RealtimeSegmentConfig.Builder()
@@ -762,7 +587,6 @@ public class RealtimeSegmentConverterTest implements PinotBuffersAfterMethodChec
     TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME)
         .setTableName("testTable")
         .setTimeColumnName(DATE_TIME_COLUMN)
-        .setColumnMajorSegmentBuilderEnabled(true)
         .setOptimizeDictionaryType((boolean) params[0])
         .build();
     Schema schema = new Schema.SchemaBuilder()
@@ -838,7 +662,6 @@ public class RealtimeSegmentConverterTest implements PinotBuffersAfterMethodChec
 
   @DataProvider
   public static Object[][] reuseParams() {
-    List<Boolean> enabledColumnMajorSegmentBuildParams = Arrays.asList(false, true);
     List<String> sortedColumnParams = Arrays.asList(null, LONG_COLUMN1);
     List<Boolean> reuseMutableIndex = Arrays.asList(true, false);
     List<Integer> luceneNRTCachingDirectoryMaxBufferSizeMB = Arrays.asList(0, 5);
@@ -846,19 +669,19 @@ public class RealtimeSegmentConverterTest implements PinotBuffersAfterMethodChec
     List<DictionaryIndexConfig> dictionaryIndexConfigs =
         Arrays.asList(DictionaryIndexConfig.DISABLED, DictionaryIndexConfig.DEFAULT);
 
-    return enabledColumnMajorSegmentBuildParams.stream().flatMap(columnMajor -> sortedColumnParams.stream().flatMap(
+    return sortedColumnParams.stream().flatMap(
         sortedColumn -> dictionaryIndexConfigs.stream().flatMap(
             dictionaryIndexConfig -> rawValueForTextIndexParams.stream().flatMap(
                 rawValueForTextIndex -> reuseMutableIndex.stream().flatMap(
                     reuseIndex -> luceneNRTCachingDirectoryMaxBufferSizeMB.stream().map(cacheSize -> new Object[]{
-                        columnMajor, sortedColumn, reuseIndex, cacheSize, rawValueForTextIndex, dictionaryIndexConfig
-                    })))))).toArray(Object[][]::new);
+                        sortedColumn, reuseIndex, cacheSize, rawValueForTextIndex, dictionaryIndexConfig
+                    }))))).toArray(Object[][]::new);
   }
 
   // Test the realtime segment conversion of a table with an index that reuses mutable index artifacts during conversion
   @Test(dataProvider = "reuseParams")
-  public void testSegmentBuilderWithReuse(boolean columnMajorSegmentBuilder, String sortedColumn,
-      boolean reuseMutableIndex, int luceneNRTCachingDirectoryMaxBufferSizeMB, String rawValueForTextIndex,
+  public void testSegmentBuilderWithReuse(String sortedColumn, boolean reuseMutableIndex,
+      int luceneNRTCachingDirectoryMaxBufferSizeMB, String rawValueForTextIndex,
       DictionaryIndexConfig dictionaryIndexConfig)
       throws Exception {
     File tmpDir = new File(TMP_DIR, "tmp_" + System.nanoTime());
@@ -882,7 +705,6 @@ public class RealtimeSegmentConverterTest implements PinotBuffersAfterMethodChec
         .setInvertedIndexColumns(List.of(LONG_COLUMN1))
         .setNoDictionaryColumns(List.of(STRING_COLUMN1))
         .setSortedColumn(sortedColumn)
-        .setColumnMajorSegmentBuilderEnabled(columnMajorSegmentBuilder)
         .setFieldConfigList(fieldConfigList)
         .build();
     Schema schema = new Schema.SchemaBuilder()
@@ -1042,7 +864,7 @@ public class RealtimeSegmentConverterTest implements PinotBuffersAfterMethodChec
       properties.put(FieldConfig.TEXT_INDEX_RAW_VALUE, "n");
     }
     TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME).setTableName("testTable")
-        .setTimeColumnName(DATE_TIME_COLUMN).setColumnMajorSegmentBuilderEnabled(false)
+        .setTimeColumnName(DATE_TIME_COLUMN)
         .setFieldConfigList(List.of(fieldConfig.build())).build();
     if (compacted) {
       UpsertConfig upsertConfig = new UpsertConfig(UpsertConfig.Mode.FULL);
@@ -1190,7 +1012,6 @@ public class RealtimeSegmentConverterTest implements PinotBuffersAfterMethodChec
         .setTableName("testTable")
         .setTimeColumnName(DATE_TIME_COLUMN)
         .setSegmentPartitionConfig(segmentPartitionConfig)
-        .setColumnMajorSegmentBuilderEnabled(false)
         .build();
     Schema schema = new Schema.SchemaBuilder()
         .setSchemaName("testTable")
@@ -1289,7 +1110,6 @@ public class RealtimeSegmentConverterTest implements PinotBuffersAfterMethodChec
         .setTableName("testTable")
         .setTimeColumnName(DATE_TIME_COLUMN)
         .setSegmentPartitionConfig(segmentPartitionConfig)
-        .setColumnMajorSegmentBuilderEnabled(false)
         .build();
     Schema schema = new Schema.SchemaBuilder()
         .setSchemaName("testTable")
@@ -1377,7 +1197,6 @@ public class RealtimeSegmentConverterTest implements PinotBuffersAfterMethodChec
         .setTableName("testTable")
         .setTimeColumnName(DATE_TIME_COLUMN)
         .setSegmentPartitionConfig(segmentPartitionConfig)
-        .setColumnMajorSegmentBuilderEnabled(false)
         .build();
     Schema schema = new Schema.SchemaBuilder()
         .setSchemaName("testTable")
@@ -1483,7 +1302,6 @@ public class RealtimeSegmentConverterTest implements PinotBuffersAfterMethodChec
         .setTimeColumnName(DATE_TIME_COLUMN)
         .setSortedColumn(sortedColumn)
         .setNoDictionaryColumns(noDictColumns)
-        .setColumnMajorSegmentBuilderEnabled(false)
         .build();
     Schema schema = new Schema.SchemaBuilder()
         .setSchemaName("testTable")
@@ -1621,7 +1439,6 @@ public class RealtimeSegmentConverterTest implements PinotBuffersAfterMethodChec
         .setTableName("testTable")
         .setTimeColumnName(DATE_TIME_COLUMN)
         .setNoDictionaryColumns(noDictColumns)
-        .setColumnMajorSegmentBuilderEnabled(false)
         .build();
     Schema schema = new Schema.SchemaBuilder()
         .setSchemaName("testTable")
@@ -1723,8 +1540,7 @@ public class RealtimeSegmentConverterTest implements PinotBuffersAfterMethodChec
     TableConfigBuilder tableConfigBuilder = new TableConfigBuilder(TableType.REALTIME)
         .setTableName("testTable")
         .setTimeColumnName(DATE_TIME_COLUMN)
-        .setNoDictionaryColumns(noDictColumns)
-        .setColumnMajorSegmentBuilderEnabled(false);
+        .setNoDictionaryColumns(noDictColumns);
     if (sorted) {
       tableConfigBuilder.setSortedColumn(testColumn);
     }
@@ -1851,7 +1667,6 @@ public class RealtimeSegmentConverterTest implements PinotBuffersAfterMethodChec
         .setTableName("testTable")
         .setTimeColumnName(DATE_TIME_COLUMN)
         .setNoDictionaryColumns(noDictColumns)
-        .setColumnMajorSegmentBuilderEnabled(false)
         .build();
 
     Schema schema = new Schema.SchemaBuilder()
@@ -1977,7 +1792,6 @@ public class RealtimeSegmentConverterTest implements PinotBuffersAfterMethodChec
         .setIngestionConfig(ingestionConfig)
         .setNoDictionaryColumns(List.of(LONG_COLUMN4))
         .setRangeIndexColumns(List.of(LONG_COLUMN4))
-        .setColumnMajorSegmentBuilderEnabled(false)
         .build();
     Schema schema = new Schema.SchemaBuilder()
         .setSchemaName("testTable")
@@ -2046,8 +1860,7 @@ public class RealtimeSegmentConverterTest implements PinotBuffersAfterMethodChec
     List<Object[]> params = new ArrayList<>();
     for (DataType dataType : new DataType[]{DataType.INT, DataType.LONG, DataType.STRING, DataType.BYTES}) {
       for (boolean legacyAggregateMetrics : new boolean[]{false, true}) {
-        params.add(new Object[]{dataType, false, legacyAggregateMetrics});  // row-major segment builder
-        params.add(new Object[]{dataType, true, legacyAggregateMetrics});   // column-major segment builder
+        params.add(new Object[]{dataType, legacyAggregateMetrics});
       }
     }
     return params.toArray(new Object[0][]);
@@ -2059,11 +1872,10 @@ public class RealtimeSegmentConverterTest implements PinotBuffersAfterMethodChec
   /// test verifies that the segment builds, the rows aggregate, and the sorted column stays sorted and raw. It covers
   /// both the ingestion `aggregationConfigs` and the legacy `aggregateMetrics` flag (SUM on every metric).
   @Test(dataProvider = "noDictSortedAggregationKeyParams")
-  public void testNoDictSortedColumnAsIngestionAggregationKey(DataType dataType, boolean columnMajorSegmentBuilder,
-      boolean legacyAggregateMetrics)
+  public void testNoDictSortedColumnAsIngestionAggregationKey(DataType dataType, boolean legacyAggregateMetrics)
       throws Exception {
-    File tmpDir = new File(TMP_DIR, "tmp_sorted_agg_" + dataType + "_" + columnMajorSegmentBuilder + "_"
-        + legacyAggregateMetrics + "_" + System.nanoTime());
+    File tmpDir = new File(TMP_DIR,
+        "tmp_sorted_agg_" + dataType + "_" + legacyAggregateMetrics + "_" + System.nanoTime());
     String sortedColumn = "sorted_col";
     List<AggregationConfig> aggregationConfigs = legacyAggregateMetrics ? List.of()
         : List.of(new AggregationConfig(LONG_COLUMN4, "SUM(" + LONG_COLUMN4 + ")"));
@@ -2076,7 +1888,6 @@ public class RealtimeSegmentConverterTest implements PinotBuffersAfterMethodChec
         .setNoDictionaryColumns(List.of(sortedColumn, LONG_COLUMN4))
         .setIngestionConfig(ingestionConfig)
         .setAggregateMetrics(legacyAggregateMetrics)
-        .setColumnMajorSegmentBuilderEnabled(columnMajorSegmentBuilder)
         .build();
     Schema schema = new Schema.SchemaBuilder()
         .setSchemaName("testTable")

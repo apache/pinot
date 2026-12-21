@@ -110,6 +110,10 @@ public abstract class BaseFilterOperator extends BaseOperator<FilterBlock> {
 
   /// Returns the exact filtered docIds for the operator. Implementations that cannot produce a bitmap directly are
   /// materialized once through the filter operator itself so callers can reuse the same primitive.
+  ///
+  /// The docIds are always below the number of documents the operator was created with, and match-all stands for all
+  /// the documents below it, which [#getNumMatchingDocs] counts. The docIds from [#getBitmaps] and from the blocks of
+  /// the operator can include documents added to a consuming segment after that.
   public FilteredDocIds getFilteredDocIds() {
     if (_filteredDocIds != null) {
       return _filteredDocIds;
@@ -120,7 +124,7 @@ public abstract class BaseFilterOperator extends BaseOperator<FilterBlock> {
     } else if (isResultEmpty()) {
       _filteredDocIds = new FilteredDocIds(new MutableRoaringBitmap(), 0L);
     } else if (canProduceBitmaps()) {
-      _filteredDocIds = new FilteredDocIds(getBitmaps().reduce(), 0L);
+      _filteredDocIds = new FilteredDocIds(boundDocIds(getBitmaps().reduce()), 0L);
     } else {
       FilterBlock filterBlock = nextBlock();
       BlockDocIdSet blockDocIdSet = filterBlock.getBlockDocIdSet();
@@ -133,9 +137,18 @@ public abstract class BaseFilterOperator extends BaseOperator<FilterBlock> {
       }
       // Compact the materialized bitmap so repeated downstream set operations remain efficient.
       bitmap.runOptimize();
-      _filteredDocIds = new FilteredDocIds(bitmap, blockDocIdSet.getNumEntriesScannedInFilter());
+      _filteredDocIds = new FilteredDocIds(boundDocIds(bitmap), blockDocIdSet.getNumEntriesScannedInFilter());
     }
     return _filteredDocIds;
+  }
+
+  private ImmutableRoaringBitmap boundDocIds(ImmutableRoaringBitmap docIds) {
+    if (docIds.isEmpty() || docIds.last() < _numDocs) {
+      return docIds;
+    }
+    MutableRoaringBitmap boundedDocIds = docIds.toMutableRoaringBitmap();
+    boundedDocIds.remove(_numDocs, docIds.last() + 1L);
+    return boundedDocIds;
   }
 
   @Override

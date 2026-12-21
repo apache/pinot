@@ -24,6 +24,8 @@ import java.lang.reflect.Array;
 import java.math.BigDecimal;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.function.Function;
 import javax.annotation.Nullable;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.core.common.BlockValSet;
@@ -55,10 +57,13 @@ public class ItemTransformFunction extends BaseTransformFunction {
   private TransformResultMetadata _resultMetadata;
   private boolean _perKeyNullsAvailable;
   private ColumnDataType _sourceType;
-  // Set only when a multi-stage plan needs a different type from this segment.
+  // The type a multi-stage plan gives the key. Set when it differs from this segment's, and for a STRING key planned
+  // as STRING, whose numeric reads must not parse the placeholder of rows without the key.
   @Nullable
   private ColumnDataType _targetType;
   private Object _defaultValue;
+  // Whether `_defaultValue` is the STRING placeholder "null" of a key without a custom default (every undeclared key).
+  private boolean _stringPlaceholderDefault;
 
   @Override
   public void init(List<TransformFunction> arguments, Map<String, ColumnContext> columnContextMap) {
@@ -104,12 +109,22 @@ public class ItemTransformFunction extends BaseTransformFunction {
       String typeName = ((LiteralTransformFunction) arguments.get(2)).getStringLiteral();
       ColumnDataType targetType = ColumnDataType.valueOf(typeName);
       _sourceType = ColumnDataType.fromDataType(metadata.getDataType(), metadata.isSingleValue());
-      if (_sourceType != targetType) {
+      // A STRING key planned as STRING reads natively, but a numeric read (e.g. `CAST(v['k'] AS INT)` for an
+      // undeclared key, which plans as STRING) would parse the "null" stored in rows without the key. Such reads go
+      // through [#convertValues] too in a block with such a row (see [#read]); this segment includes keys absent
+      // from it, which read as all-null STRING.
+      boolean plannedString = _sourceType == targetType
+          && (targetType == ColumnDataType.STRING || targetType == ColumnDataType.STRING_ARRAY);
+      if (_sourceType != targetType || plannedString) {
         _targetType = targetType;
         FieldSpec parent =
             schema != null ? schema.getFieldSpecFor(column) : ((OpenStructDataSource) dataSource).getFieldSpec();
         FieldSpec child = parent instanceof ComplexFieldSpec complex ? complex.getChildFieldSpec(key) : null;
         _defaultValue = getDefaultValue(targetType, child);
+        _stringPlaceholderDefault = (targetType == ColumnDataType.STRING || targetType == ColumnDataType.STRING_ARRAY)
+            && Objects.deepEquals(_defaultValue, getDefaultValue(targetType, null));
+      }
+      if (_sourceType != targetType) {
         _resultMetadata = new TransformResultMetadata(targetType.toDataType(), !targetType.isArray(), false);
         return;
       }
@@ -121,6 +136,20 @@ public class ItemTransformFunction extends BaseTransformFunction {
     _dictionary = forwardIndex != null && forwardIndex.isDictionaryEncoded() ? valueDataSource.getDictionary() : null;
     _resultMetadata =
         new TransformResultMetadata(metadata.getDataType(), metadata.isSingleValue(), _dictionary != null);
+  }
+
+  /// The value a row without the key reads as `readType`: the planned type's default, converted as a present value
+  /// would be. A STRING or STRING_ARRAY key without a custom default (every undeclared key) stores the placeholder
+  /// "null", which cannot be read as a number; such a row takes `readType`'s own default instead of failing the
+  /// query. Any other default that cannot convert, or an array read as a scalar, still fails as a present value
+  /// would.
+  private Object getMissingDefault(ColumnDataType readType)
+      throws JsonProcessingException {
+    boolean readAsString = readType == ColumnDataType.STRING || readType == ColumnDataType.STRING_ARRAY;
+    if (_stringPlaceholderDefault && !readAsString && (!_targetType.isArray() || readType.isArray())) {
+      return getDefaultValue(readType, null);
+    }
+    return convertValue(_defaultValue, _targetType, readType);
   }
 
   /// OPEN_STRUCT stores the declared default (or the dimension default for an undeclared key) in absent rows.
@@ -142,16 +171,19 @@ public class ItemTransformFunction extends BaseTransformFunction {
   }
 
   /// Reads the key in its native representation before converting it. In particular, asking a STRING dictionary
-  /// directly for numbers would parse even the placeholders of null rows. Matching segments never take this path.
-  private <T> T convertValues(ValueBlock block, ColumnDataType readType, Class<T> arrayClass) {
-    BlockValSet source = block.getBlockValueSet(_keyPath);
-    RowBasedBlockValueFetcher fetcher = new RowBasedBlockValueFetcher(new BlockValSet[]{source});
+  /// directly for numbers would parse even the placeholders of null rows. A matching segment takes this path only for
+  /// a numeric read of a STRING key, in a block with a row without the key or whose bulk read fails.
+  private <T> T convertValues(ValueBlock block, BlockValSet source, ColumnDataType readType, Class<T> arrayClass) {
+    // Created on the first row with the key, so a block where no row has it reads no values.
+    RowBasedBlockValueFetcher fetcher = null;
     // An absent key has no value to cast, even when the caller uses placeholders instead of SQL nulls.
     RoaringBitmap nulls = source.getNullBitmap();
     int length = block.getNumDocs();
     Object result = Array.newInstance(arrayClass.getComponentType(), length);
     Object[] row = new Object[1];
     boolean nativeRead = readType == _targetType.getStoredType();
+    // Resolved on the first row without the key, so blocks where every row has it pay nothing.
+    Object missingDefault = nativeRead ? _defaultValue : null;
     for (int i = 0; i < length; i++) {
       Object value;
       boolean missing = nulls != null && nulls.contains(i);
@@ -160,18 +192,24 @@ public class ItemTransformFunction extends BaseTransformFunction {
       } else {
         try {
           if (missing) {
-            value = _defaultValue;
+            if (missingDefault == null) {
+              missingDefault = getMissingDefault(readType);
+            }
+            value = missingDefault;
           } else {
+            if (fetcher == null) {
+              fetcher = new RowBasedBlockValueFetcher(new BlockValSet[]{source});
+            }
             fetcher.getRow(i, row, 0);
-            value = convertValue(row[0], _sourceType, _targetType);
-          }
-          if (!nativeRead) {
-            // An enclosing transform can request a different representation of the already typed key.
-            value = convertValue(value, _targetType, readType);
+            value = _sourceType == _targetType ? row[0] : convertValue(row[0], _sourceType, _targetType);
+            if (!nativeRead) {
+              // An enclosing transform can request a different representation of the already typed key.
+              value = convertValue(value, _targetType, readType);
+            }
           }
         } catch (RuntimeException | JsonProcessingException e) {
           throw new IllegalStateException("Cannot convert " + _sourceType + " key '" + _keyPath[1] + "' to "
-              + _targetType, e);
+              + (nativeRead ? _targetType : _targetType + " read as " + readType), e);
         }
       }
       if (value instanceof ByteArray bytes) {
@@ -224,6 +262,36 @@ public class ItemTransformFunction extends BaseTransformFunction {
         : super.getNullBitmap(valueBlock);
   }
 
+  /// Reads the key as `readType`, straight off the key's value source when the segment's key has the planned type.
+  /// The exception is a numeric read of a STRING key (planned and stored as STRING or STRING_ARRAY), which must not
+  /// parse the "null" placeholder of rows without the key: a block with such a row converts per row, as for a key
+  /// stored as another type, while a block where every row has the key keeps the bulk read. A bulk read that succeeds
+  /// returns what the conversion would, as both use the same JDK parser and the conversion only trims first (padding
+  /// makes the bulk read throw). One that fails falls back to the conversion, so a value reads the same whichever rows
+  /// share its block. STRING and BYTES reads of a STRING key stay direct.
+  private <T> T read(ValueBlock block, ColumnDataType readType, Class<T> arrayClass,
+      Function<BlockValSet, T> directRead) {
+    BlockValSet source = block.getBlockValueSet(_keyPath);
+    if (_targetType == null) {
+      return directRead.apply(source);
+    }
+    if (_targetType == _sourceType) {
+      if (!(_targetType.isArray() ? readType.isNumberArray() : readType.isNumber())) {
+        return directRead.apply(source);
+      }
+      RoaringBitmap nulls = source.getNullBitmap();
+      if (nulls == null || nulls.isEmpty()) {
+        try {
+          return directRead.apply(source);
+        } catch (RuntimeException e) {
+          // E.g. a padded number, or a multi-value numeric read the value source does not support; the conversion
+          // decides.
+        }
+      }
+    }
+    return convertValues(block, source, readType, arrayClass);
+  }
+
   @Override
   public int[] transformToDictIdsSV(ValueBlock valueBlock) {
     return valueBlock.getBlockValueSet(_keyPath).getDictionaryIdsSV();
@@ -231,26 +299,22 @@ public class ItemTransformFunction extends BaseTransformFunction {
 
   @Override
   public int[] transformToIntValuesSV(ValueBlock valueBlock) {
-    return _targetType == null ? valueBlock.getBlockValueSet(_keyPath).getIntValuesSV()
-        : convertValues(valueBlock, ColumnDataType.INT, int[].class);
+    return read(valueBlock, ColumnDataType.INT, int[].class, BlockValSet::getIntValuesSV);
   }
 
   @Override
   public long[] transformToLongValuesSV(ValueBlock valueBlock) {
-    return _targetType == null ? valueBlock.getBlockValueSet(_keyPath).getLongValuesSV()
-        : convertValues(valueBlock, ColumnDataType.LONG, long[].class);
+    return read(valueBlock, ColumnDataType.LONG, long[].class, BlockValSet::getLongValuesSV);
   }
 
   @Override
   public float[] transformToFloatValuesSV(ValueBlock valueBlock) {
-    return _targetType == null ? valueBlock.getBlockValueSet(_keyPath).getFloatValuesSV()
-        : convertValues(valueBlock, ColumnDataType.FLOAT, float[].class);
+    return read(valueBlock, ColumnDataType.FLOAT, float[].class, BlockValSet::getFloatValuesSV);
   }
 
   @Override
   public double[] transformToDoubleValuesSV(ValueBlock valueBlock) {
-    return _targetType == null ? valueBlock.getBlockValueSet(_keyPath).getDoubleValuesSV()
-        : convertValues(valueBlock, ColumnDataType.DOUBLE, double[].class);
+    return read(valueBlock, ColumnDataType.DOUBLE, double[].class, BlockValSet::getDoubleValuesSV);
   }
 
   /// Without this the base class has no way to produce a BIG_DECIMAL: its conversion switch widens INT, LONG, FLOAT,
@@ -259,20 +323,17 @@ public class ItemTransformFunction extends BaseTransformFunction {
   /// the cheaper path.
   @Override
   public BigDecimal[] transformToBigDecimalValuesSV(ValueBlock valueBlock) {
-    return _targetType == null ? valueBlock.getBlockValueSet(_keyPath).getBigDecimalValuesSV()
-        : convertValues(valueBlock, ColumnDataType.BIG_DECIMAL, BigDecimal[].class);
+    return read(valueBlock, ColumnDataType.BIG_DECIMAL, BigDecimal[].class, BlockValSet::getBigDecimalValuesSV);
   }
 
   @Override
   public String[] transformToStringValuesSV(ValueBlock valueBlock) {
-    return _targetType == null ? valueBlock.getBlockValueSet(_keyPath).getStringValuesSV()
-        : convertValues(valueBlock, ColumnDataType.STRING, String[].class);
+    return read(valueBlock, ColumnDataType.STRING, String[].class, BlockValSet::getStringValuesSV);
   }
 
   @Override
   public byte[][] transformToBytesValuesSV(ValueBlock valueBlock) {
-    return _targetType == null ? valueBlock.getBlockValueSet(_keyPath).getBytesValuesSV()
-        : convertValues(valueBlock, ColumnDataType.BYTES, byte[][].class);
+    return read(valueBlock, ColumnDataType.BYTES, byte[][].class, BlockValSet::getBytesValuesSV);
   }
 
   // A key can hold a list, in which case its value source is multi-value and the engine asks for the values that
@@ -286,26 +347,22 @@ public class ItemTransformFunction extends BaseTransformFunction {
 
   @Override
   public int[][] transformToIntValuesMV(ValueBlock valueBlock) {
-    return _targetType == null ? valueBlock.getBlockValueSet(_keyPath).getIntValuesMV()
-        : convertValues(valueBlock, ColumnDataType.INT_ARRAY, int[][].class);
+    return read(valueBlock, ColumnDataType.INT_ARRAY, int[][].class, BlockValSet::getIntValuesMV);
   }
 
   @Override
   public long[][] transformToLongValuesMV(ValueBlock valueBlock) {
-    return _targetType == null ? valueBlock.getBlockValueSet(_keyPath).getLongValuesMV()
-        : convertValues(valueBlock, ColumnDataType.LONG_ARRAY, long[][].class);
+    return read(valueBlock, ColumnDataType.LONG_ARRAY, long[][].class, BlockValSet::getLongValuesMV);
   }
 
   @Override
   public float[][] transformToFloatValuesMV(ValueBlock valueBlock) {
-    return _targetType == null ? valueBlock.getBlockValueSet(_keyPath).getFloatValuesMV()
-        : convertValues(valueBlock, ColumnDataType.FLOAT_ARRAY, float[][].class);
+    return read(valueBlock, ColumnDataType.FLOAT_ARRAY, float[][].class, BlockValSet::getFloatValuesMV);
   }
 
   @Override
   public double[][] transformToDoubleValuesMV(ValueBlock valueBlock) {
-    return _targetType == null ? valueBlock.getBlockValueSet(_keyPath).getDoubleValuesMV()
-        : convertValues(valueBlock, ColumnDataType.DOUBLE_ARRAY, double[][].class);
+    return read(valueBlock, ColumnDataType.DOUBLE_ARRAY, double[][].class, BlockValSet::getDoubleValuesMV);
   }
 
   /// The multi-value twin of [#transformToBigDecimalValuesSV]: the base class widens INT, LONG, FLOAT, DOUBLE,
@@ -314,19 +371,16 @@ public class ItemTransformFunction extends BaseTransformFunction {
   /// that switch.
   @Override
   public BigDecimal[][] transformToBigDecimalValuesMV(ValueBlock valueBlock) {
-    return _targetType == null ? valueBlock.getBlockValueSet(_keyPath).getBigDecimalValuesMV()
-        : convertValues(valueBlock, ColumnDataType.BIG_DECIMAL_ARRAY, BigDecimal[][].class);
+    return read(valueBlock, ColumnDataType.BIG_DECIMAL_ARRAY, BigDecimal[][].class, BlockValSet::getBigDecimalValuesMV);
   }
 
   @Override
   public String[][] transformToStringValuesMV(ValueBlock valueBlock) {
-    return _targetType == null ? valueBlock.getBlockValueSet(_keyPath).getStringValuesMV()
-        : convertValues(valueBlock, ColumnDataType.STRING_ARRAY, String[][].class);
+    return read(valueBlock, ColumnDataType.STRING_ARRAY, String[][].class, BlockValSet::getStringValuesMV);
   }
 
   @Override
   public byte[][][] transformToBytesValuesMV(ValueBlock valueBlock) {
-    return _targetType == null ? valueBlock.getBlockValueSet(_keyPath).getBytesValuesMV()
-        : convertValues(valueBlock, ColumnDataType.BYTES_ARRAY, byte[][][].class);
+    return read(valueBlock, ColumnDataType.BYTES_ARRAY, byte[][][].class, BlockValSet::getBytesValuesMV);
   }
 }

@@ -29,6 +29,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
+import org.apache.lucene.analysis.core.KeywordAnalyzer;
+import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.metrics.ServerMeter;
 import org.apache.pinot.common.metrics.ServerMetrics;
 import org.apache.pinot.common.partition.function.ModuloPartitionFunction;
@@ -41,8 +43,11 @@ import org.apache.pinot.segment.local.dedup.TableDedupMetadataManager;
 import org.apache.pinot.segment.local.dedup.TableDedupMetadataManagerFactory;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl.IndexingOutcome;
+import org.apache.pinot.segment.local.io.writer.impl.DirectMemoryManager;
 import org.apache.pinot.segment.local.realtime.converter.RealtimeSegmentConverter;
 import org.apache.pinot.segment.local.realtime.impl.RealtimeSegmentConfig;
+import org.apache.pinot.segment.local.realtime.impl.RealtimeSegmentStatsHistory;
+import org.apache.pinot.segment.local.realtime.impl.invertedindex.MultiColumnRealtimeLuceneTextIndex;
 import org.apache.pinot.segment.local.realtime.impl.invertedindex.RealtimeLuceneIndexRefreshManager;
 import org.apache.pinot.segment.local.realtime.impl.invertedindex.RealtimeLuceneTextIndexSearcherPool;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
@@ -64,6 +69,7 @@ import org.apache.pinot.segment.spi.index.reader.Dictionary;
 import org.apache.pinot.segment.spi.index.reader.ForwardIndexReader;
 import org.apache.pinot.segment.spi.index.reader.ForwardIndexReaderContext;
 import org.apache.pinot.segment.spi.index.reader.JsonIndexReader;
+import org.apache.pinot.segment.spi.index.reader.MultiColumnTextIndexReader;
 import org.apache.pinot.segment.spi.partition.PartitionFunction;
 import org.apache.pinot.spi.config.table.DedupConfig;
 import org.apache.pinot.spi.config.table.FieldConfig;
@@ -88,6 +94,7 @@ import org.apache.pinot.spi.utils.ReadMode;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 import org.testng.annotations.AfterMethod;
+import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -114,10 +121,20 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
   private static final String MV_COL = "mv_col";
   private static final String TIME_COL = "ts";
   private static final String PK_COL = "pk";
+  private static final String TEXT_COL = "text_col";
   private static final StreamMessageMetadata METADATA = mock(StreamMessageMetadata.class);
+  private static final File TEMP_DIR = new File(FileUtils.getTempDirectory(), "IndexingFailureTest");
+  private static final MultiColumnTextIndexConfig TEXT_INDEX_CONFIG = new MultiColumnTextIndexConfig(List.of(TEXT_COL),
+      Map.of(FieldConfig.TEXT_INDEX_LUCENE_ANALYZER_CLASS, KeywordAnalyzer.class.getName()), null);
 
   private MutableSegmentImpl _mutableSegment;
   private ServerMetrics _serverMetrics;
+
+  @BeforeClass
+  public void setUpClass() {
+    RealtimeLuceneTextIndexSearcherPool.init(1);
+    RealtimeLuceneIndexRefreshManager.init(1, 10);
+  }
 
   @BeforeMethod
   public void setup() {
@@ -1981,6 +1998,55 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
   }
 
   @Test
+  public void testMultiColumnTextIndexingFailures()
+      throws Exception {
+    Schema schema = new Schema.SchemaBuilder()
+        .setSchemaName(TABLE_NAME)
+        .addSingleValueDimension(TEXT_COL, FieldSpec.DataType.STRING)
+        .build();
+    TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME)
+        .setTableName(TABLE_NAME)
+        .setMultiColumnTextIndexConfig(TEXT_INDEX_CONFIG)
+        .build();
+    String segmentName = TABLE_NAME + "__0__0__20240601T1818Z";
+    MutableSegmentImpl mutableSegment = createMultiColumnTextSegment(schema, tableConfig, segmentName);
+    try {
+      indexText(mutableSegment, "first");
+      // KeywordAnalyzer indexes the value as one term, which exceeds the maximum term length of Lucene
+      indexText(mutableSegment, "a".repeat(40_000));
+      indexText(mutableSegment, "third");
+      assertEquals(mutableSegment.getNumDocsIndexed(), 3);
+      verify(_serverMetrics, times(1)).addMeteredTableValue(matches("-MULTI_COLUMN_TEXT-indexingError$"),
+          eq(ServerMeter.INDEXING_FAILURES), eq(1L));
+
+      MultiColumnTextIndexReader textIndex = mutableSegment.getDataSource(TEXT_COL).getMultiColumnTextIndex();
+      ((MultiColumnRealtimeLuceneTextIndex) textIndex).getSearcherManager().maybeRefreshBlocking();
+      assertTextMatches(textIndex);
+
+      File outputDir = new File(TEMP_DIR, "output");
+      new RealtimeSegmentConverter(mutableSegment, new SegmentZKPropsConfig(), outputDir.getAbsolutePath(), schema,
+          tableConfig.getTableName(), tableConfig, segmentName, false).build(SegmentVersion.v3);
+      ImmutableSegment immutableSegment =
+          ImmutableSegmentLoader.load(new File(outputDir, segmentName), new IndexLoadingConfig(tableConfig, schema));
+      try {
+        assertEquals(immutableSegment.getSegmentMetadata().getTotalDocs(), 3);
+        assertTextMatches(immutableSegment.getDataSource(TEXT_COL).getMultiColumnTextIndex());
+      } finally {
+        immutableSegment.destroy();
+      }
+    } finally {
+      mutableSegment.destroy();
+      FileUtils.deleteQuietly(TEMP_DIR);
+    }
+  }
+
+  private static void assertTextMatches(MultiColumnTextIndexReader textIndex) {
+    assertEquals(textIndex.getDocIds(TEXT_COL, "first", (String) null), ImmutableRoaringBitmap.bitmapOf(0));
+    assertEquals(textIndex.getDocIds(TEXT_COL, "third", (String) null), ImmutableRoaringBitmap.bitmapOf(2));
+    assertEquals(textIndex.getNumMatchingDocs(TEXT_COL, "third", (String) null), 1);
+  }
+
+  @Test
   public void testJsonIndexUsesParsedCache()
       throws IOException {
     GenericRow row = new GenericRow();
@@ -2014,5 +2080,31 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
     assertEquals(jsonIndex.getMatchingDocIds("cached = '0.5'"), ImmutableRoaringBitmap.bitmapOf());
     verify(_serverMetrics, never()).addMeteredTableValue(matches("indexingError$"), eq(ServerMeter.INDEXING_FAILURES),
         anyLong());
+  }
+
+  private MutableSegmentImpl createMultiColumnTextSegment(Schema schema, TableConfig tableConfig, String segmentName) {
+    RealtimeSegmentStatsHistory statsHistory = mock(RealtimeSegmentStatsHistory.class);
+    when(statsHistory.getEstimatedCardinality(anyString())).thenReturn(200);
+    when(statsHistory.getEstimatedAvgColSize(anyString())).thenReturn(32);
+    RealtimeSegmentConfig config = new RealtimeSegmentConfig.Builder()
+        .setTableNameWithType(tableConfig.getTableName())
+        .setSegmentName(segmentName)
+        .setStreamName(TABLE_NAME)
+        .setSchema(schema)
+        .setCapacity(100000)
+        .setTextIndexConfig(TEXT_INDEX_CONFIG)
+        .setSegmentZKMetadata(new SegmentZKMetadata(segmentName))
+        .setMemoryManager(new DirectMemoryManager(segmentName))
+        .setStatsHistory(statsHistory)
+        .setConsumerDir(new File(TEMP_DIR, "consumerDir").getAbsolutePath())
+        .build();
+    return new MutableSegmentImpl(config, _serverMetrics);
+  }
+
+  private static void indexText(MutableSegmentImpl mutableSegment, String value)
+      throws IOException {
+    GenericRow row = new GenericRow();
+    row.putValue(TEXT_COL, value);
+    mutableSegment.index(row, METADATA);
   }
 }
