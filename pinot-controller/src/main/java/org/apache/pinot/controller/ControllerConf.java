@@ -137,6 +137,8 @@ public class ControllerConf extends PinotConfiguration {
     public static final String STATUS_CHECKER_CRON_EXPRESSION = "controller.statuschecker.cronExpression";
     public static final String STATUS_CHECKER_WAIT_FOR_PUSH_TIME_PERIOD =
         "controller.statuschecker.waitForPushTimePeriod";
+    public static final String STATUS_CHECKER_SEGMENT_CHILDREN_BYTE_SIZE_METRIC_ENABLED =
+        "controller.statuschecker.segmentChildrenByteSizeMetric.enabled";
     public static final String TASK_MANAGER_FREQUENCY_PERIOD = "controller.task.frequencyPeriod";
     public static final String TASK_MANAGER_SKIP_LATE_CRON_SCHEDULE = "controller.task.skipLateCronSchedule";
     public static final String TASK_MANAGER_MAX_CRON_SCHEDULE_DELAY_IN_SECONDS =
@@ -312,6 +314,7 @@ public class ControllerConf extends PinotConfiguration {
     public static final String DEFAULT_REALTIME_OFFSET_AUTO_RESET_BACKFILL_FREQUENCY_PERIOD = "1h";
     public static final String DEFAULT_BROKER_RESOURCE_VALIDATION_FREQUENCY_PERIOD = "1h";
     public static final String DEFAULT_STATUS_CHECKER_FREQUENCY_PERIOD = "5m";
+    public static final boolean DEFAULT_STATUS_CHECKER_SEGMENT_CHILDREN_BYTE_SIZE_METRIC_ENABLED = true;
     public static final String DEFAULT_REBALANCE_CHECKER_FREQUENCY_PERIOD = "5m";
     public static final String DEFAULT_TENANT_REBALANCE_CHECKER_FREQUENCY_PERIOD = "5m";
     public static final String DEFAULT_TASK_METRICS_EMITTER_FREQUENCY_PERIOD = "5m";
@@ -1055,6 +1058,15 @@ public class ControllerConf extends PinotConfiguration {
       period = ControllerPeriodicTasksConf.DEFAULT_STATUS_CONTROLLER_WAIT_FOR_PUSH_TIME_PERIOD;
     }
     return (int) convertPeriodToSeconds(period);
+  }
+
+  /// Returns whether the segment status checker lists the children of `PROPERTYSTORE/SEGMENTS/<table>` to report their
+  /// total byte size. Listing every segment name of a table with a very large number of segments can exceed the ZK
+  /// client's `jute.maxbuffer`, which makes the client drop its connection. When disabled, only the number of children
+  /// is reported, read from the znode's stat without listing them.
+  public boolean isStatusCheckerSegmentChildrenByteSizeMetricEnabled() {
+    return getProperty(ControllerPeriodicTasksConf.STATUS_CHECKER_SEGMENT_CHILDREN_BYTE_SIZE_METRIC_ENABLED,
+        ControllerPeriodicTasksConf.DEFAULT_STATUS_CHECKER_SEGMENT_CHILDREN_BYTE_SIZE_METRIC_ENABLED);
   }
 
   public void setStatusCheckerWaitForPushTimeInSeconds(int statusCheckerWaitForPushTimeInSeconds) {

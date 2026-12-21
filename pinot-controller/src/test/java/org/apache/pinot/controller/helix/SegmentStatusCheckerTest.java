@@ -152,7 +152,64 @@ public class SegmentStatusCheckerTest {
     // The metadata and the znode stats must come from batched reads: a per-segment read here costs two blocking
     // ZooKeeper round trips per segment, which takes minutes on tables with hundreds of thousands of segments.
     verify(resourceManager, never()).getSegmentZKMetadata(anyString(), anyString());
-    verify(propertyStore, never()).getStat(anyString(), anyInt());
+    // The only znode stat read through the property store is the one of the table's segments znode, for its number of
+    // children
+    verify(propertyStore, times(1)).getStat(anyString(), anyInt());
+    verify(propertyStore).getStat("/SEGMENTS/" + OFFLINE_TABLE_NAME, AccessOption.PERSISTENT);
+  }
+
+  @Test
+  public void segmentChildrenMetricsListTheChildrenWhenByteSizeMetricEnabled() {
+    String tableNameWithType = "segmentChildrenEnabled_OFFLINE";
+    PinotHelixResourceManager resourceManager = mockEmptyTableWithSegmentsZnode(tableNameWithType, 2);
+    ZkHelixPropertyStore<ZNRecord> propertyStore = resourceManager.getPropertyStore();
+    when(propertyStore.getChildNames("/SEGMENTS/" + tableNameWithType, AccessOption.PERSISTENT)).thenReturn(
+        List.of("seg_0", "seg_12"));
+
+    runSegmentStatusChecker(buildSegmentStatusChecker(resourceManager, 0, mock(TableSizeReader.class), true));
+
+    assertEquals(MetricValueUtils.getTableGaugeValue(_controllerMetrics, tableNameWithType,
+        ControllerGauge.PROPERTYSTORE_SEGMENT_CHILDREN_COUNT), 2);
+    // "seg_0" and "seg_12" are 5 and 6 bytes
+    assertEquals(MetricValueUtils.getTableGaugeValue(_controllerMetrics, tableNameWithType,
+        ControllerGauge.PROPERTYSTORE_SEGMENT_CHILDREN_BYTE_SIZE), 11);
+  }
+
+  /// Listing the children of a table with a very large number of segments can exceed the ZK client's `jute.maxbuffer`,
+  /// which makes the client drop its connection, so with the byte size metric disabled they must not be listed at all.
+  @Test
+  public void segmentChildrenMetricsDoNotListTheChildrenWhenByteSizeMetricDisabled() {
+    String tableNameWithType = "segmentChildrenDisabled_OFFLINE";
+    PinotHelixResourceManager resourceManager = mockEmptyTableWithSegmentsZnode(tableNameWithType, 1_227_500);
+    ZkHelixPropertyStore<ZNRecord> propertyStore = resourceManager.getPropertyStore();
+
+    runSegmentStatusChecker(buildSegmentStatusChecker(resourceManager, 0, mock(TableSizeReader.class), false));
+
+    verify(propertyStore, never()).getChildNames(anyString(), anyInt());
+    assertEquals(MetricValueUtils.getTableGaugeValue(_controllerMetrics, tableNameWithType,
+        ControllerGauge.PROPERTYSTORE_SEGMENT_CHILDREN_COUNT), 1_227_500);
+    assertFalse(MetricValueUtils.tableGaugeExists(_controllerMetrics, tableNameWithType,
+        ControllerGauge.PROPERTYSTORE_SEGMENT_CHILDREN_BYTE_SIZE));
+  }
+
+  /// A table without segments, whose segments znode in the property store has `numChildren` children.
+  private PinotHelixResourceManager mockEmptyTableWithSegmentsZnode(String tableNameWithType, int numChildren) {
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(
+        TableNameBuilder.extractRawTableName(tableNameWithType)).build();
+    IdealState idealState = new IdealState(tableNameWithType);
+    idealState.setReplicas("1");
+    idealState.setRebalanceMode(IdealState.RebalanceMode.CUSTOMIZED);
+
+    PinotHelixResourceManager resourceManager = mock(PinotHelixResourceManager.class);
+    when(resourceManager.getAllTables()).thenReturn(List.of(tableNameWithType));
+    when(resourceManager.getTableConfig(tableNameWithType)).thenReturn(tableConfig);
+    when(resourceManager.getTableIdealState(tableNameWithType)).thenReturn(idealState);
+    ZkHelixPropertyStore<ZNRecord> propertyStore = mock(ZkHelixPropertyStore.class);
+    when(resourceManager.getPropertyStore()).thenReturn(propertyStore);
+    Stat segmentsStat = new Stat();
+    segmentsStat.setNumChildren(numChildren);
+    when(propertyStore.getStat("/SEGMENTS/" + tableNameWithType, AccessOption.PERSISTENT)).thenReturn(segmentsStat);
+    return resourceManager;
   }
 
   private SegmentZKMetadata mockPushedSegmentZKMetadata(long sizeInBytes, long pushTimeMs) {
@@ -1663,10 +1720,17 @@ public class SegmentStatusCheckerTest {
 
   private SegmentStatusChecker buildSegmentStatusChecker(PinotHelixResourceManager resourceManager,
       int waitForPushTimeInSeconds, TableSizeReader tableSizeReader) {
+    return buildSegmentStatusChecker(resourceManager, waitForPushTimeInSeconds, tableSizeReader, true);
+  }
+
+  private SegmentStatusChecker buildSegmentStatusChecker(PinotHelixResourceManager resourceManager,
+      int waitForPushTimeInSeconds, TableSizeReader tableSizeReader, boolean segmentChildrenByteSizeMetricEnabled) {
     LeadControllerManager leadControllerManager = mock(LeadControllerManager.class);
     when(leadControllerManager.isLeaderForTable(anyString())).thenReturn(true);
     ControllerConf controllerConf = mock(ControllerConf.class);
     when(controllerConf.getStatusCheckerWaitForPushTimeInSeconds()).thenReturn(waitForPushTimeInSeconds);
+    when(controllerConf.isStatusCheckerSegmentChildrenByteSizeMetricEnabled()).thenReturn(
+        segmentChildrenByteSizeMetricEnabled);
     return new SegmentStatusChecker(resourceManager, leadControllerManager, controllerConf, _controllerMetrics,
         tableSizeReader);
   }

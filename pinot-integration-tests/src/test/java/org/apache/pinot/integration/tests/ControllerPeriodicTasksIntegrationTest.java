@@ -339,6 +339,13 @@ public class ControllerPeriodicTasksIntegrationTest extends BaseClusterIntegrati
       if (bytesSize != expectedBytesSize) {
         return false;
       }
+
+      // The number of children comes from the znode's stat, without listing them
+      long childrenCount = MetricValueUtils.getTableGaugeValue(ControllerMetrics.get(), tableNameWithType,
+          ControllerGauge.PROPERTYSTORE_SEGMENT_CHILDREN_COUNT);
+      if (childrenCount != (segmentNames != null ? segmentNames.size() : 0)) {
+        return false;
+      }
     }
 
     if (externalView != null) {

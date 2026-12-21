@@ -84,6 +84,7 @@ public class SegmentStatusChecker extends ControllerPeriodicTask<SegmentStatusCh
 
   private final int _waitForPushTimeSeconds;
   private final TableSizeReader _tableSizeReader;
+  private final boolean _segmentChildrenByteSizeMetricEnabled;
   private final Set<String> _tierBackendGauges = new HashSet<>();
   // Maps tableNameWithType -> set of compound tenant keys ("server.tenantName", "broker.tenantName",
   // "tier.tenantName"), so stale gauges can be removed when a table's tenant assignment changes.
@@ -106,6 +107,7 @@ public class SegmentStatusChecker extends ControllerPeriodicTask<SegmentStatusCh
         pinotHelixResourceManager, leadControllerManager, controllerMetrics);
     _waitForPushTimeSeconds = config.getStatusCheckerWaitForPushTimeInSeconds();
     _tableSizeReader = tableSizeReader;
+    _segmentChildrenByteSizeMetricEnabled = config.isStatusCheckerSegmentChildrenByteSizeMetricEnabled();
   }
 
   @Override
@@ -319,16 +321,24 @@ public class SegmentStatusChecker extends ControllerPeriodicTask<SegmentStatusCh
 
     if (propertyStore != null) {
       String segmentsPath = ZKMetadataProvider.constructPropertyStorePathForResource(tableNameWithType);
-      List<String> segmentNames = propertyStore.getChildNames(segmentsPath, AccessOption.PERSISTENT);
-      long segmentNamesBytesSize = 0;
-      if (segmentNames != null) {
-        for (String segmentName : segmentNames) {
-          segmentNamesBytesSize += segmentName.getBytes().length;
-        }
+      // The znode's stat has the number of children, so it is read without listing them
+      Stat segmentsStat = propertyStore.getStat(segmentsPath, AccessOption.PERSISTENT);
+      if (segmentsStat != null) {
+        _controllerMetrics.setValueOfTableGauge(tableNameWithType,
+            ControllerGauge.PROPERTYSTORE_SEGMENT_CHILDREN_COUNT, segmentsStat.getNumChildren());
       }
-      _controllerMetrics.setValueOfTableGauge(tableNameWithType,
-          ControllerGauge.PROPERTYSTORE_SEGMENT_CHILDREN_BYTE_SIZE,
-          segmentNamesBytesSize);
+      if (_segmentChildrenByteSizeMetricEnabled) {
+        List<String> segmentNames = propertyStore.getChildNames(segmentsPath, AccessOption.PERSISTENT);
+        long segmentNamesBytesSize = 0;
+        if (segmentNames != null) {
+          for (String segmentName : segmentNames) {
+            segmentNamesBytesSize += segmentName.getBytes().length;
+          }
+        }
+        _controllerMetrics.setValueOfTableGauge(tableNameWithType,
+            ControllerGauge.PROPERTYSTORE_SEGMENT_CHILDREN_BYTE_SIZE,
+            segmentNamesBytesSize);
+      }
     }
 
     Set<String> segments;
