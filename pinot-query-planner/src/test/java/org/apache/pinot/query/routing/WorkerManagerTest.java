@@ -1110,8 +1110,11 @@ public class WorkerManagerTest {
       DispatchablePlanFragment leaf = leafFragment(dispatchableSubPlan);
       assertNotNull(leaf);
       assertEquals(leaf.getWorkerIdToSegmentsMap().size(), 2);
-      // A kept partition dispatches only its segments that are not provably pruned.
-      assertEquals(new HashSet<>(assignedSegments(leaf)), Set.of("segR1", "segO2"));
+      // A kept partition dispatches only its segments that are not provably pruned. A worker drops the table type whose
+      // segments are all pruned, so it does not send an empty request for it.
+      assertEquals(new HashSet<>(leaf.getWorkerIdToSegmentsMap().values()), Set.of(
+          Map.of(TableType.REALTIME.name(), new SegmentsToQuery(List.of("segR1"), List.of())),
+          Map.of(TableType.OFFLINE.name(), new SegmentsToQuery(List.of("segO2"), List.of()))));
     }
   }
 
@@ -1535,10 +1538,11 @@ public class WorkerManagerTest {
   @Test
   public void testBrokerPruningPartitionedLeafRemovesPrunedSegmentsWithMultiplePartitionsPerWorker() {
     QueryEnvironment queryEnvironment = newPartitionedQueryEnvironmentWithOptionalSegments();
+    String query = "SELECT col2 FROM testTable "
+        + "/*+ tableOptions(partition_function='hashcode', partition_key='col1', partition_size='2') */ "
+        + "WHERE col1 = 'foo'";
     try (QueryEnvironment.CompiledQuery compiledQuery = queryEnvironment.compile(
-        "SET useBrokerPruning=true; SELECT col2 FROM testTable "
-            + "/*+ tableOptions(partition_function='hashcode', partition_key='col1', partition_size='2') */ "
-            + "WHERE col1 = 'foo'")) {
+        "SET useBrokerPruning=true; " + query)) {
       DispatchableSubPlan dispatchableSubPlan = compiledQuery.planQuery(0).getQueryPlan();
       // seg0, seg2 and seg3 are pruned. Partition 2 is dropped. Partitions 0 and 3 are kept for their optional
       // segments, and the merged lists of their workers lose seg0 and seg3.
@@ -1549,6 +1553,16 @@ public class WorkerManagerTest {
       assertEquals(leaf.getWorkerIdToSegmentsMap(), Map.of(
           0, offlineSegments(List.of(), List.of("newSeg0")),
           1, offlineSegments(List.of("seg1"), List.of("newSeg3"))
+      ));
+    }
+    // The removal above works on the merged copies, so the same query without pruning still sees every segment.
+    try (QueryEnvironment.CompiledQuery compiledQuery = queryEnvironment.compile(
+        "SET useBrokerPruning=false; " + query)) {
+      DispatchablePlanFragment leaf = leafFragment(compiledQuery.planQuery(1).getQueryPlan());
+      assertNotNull(leaf);
+      assertEquals(leaf.getWorkerIdToSegmentsMap(), Map.of(
+          0, offlineSegments(List.of("seg0", "seg2"), List.of("newSeg0")),
+          1, offlineSegments(List.of("seg1", "seg3"), List.of("newSeg3"))
       ));
     }
   }
@@ -1574,6 +1588,11 @@ public class WorkerManagerTest {
     }
   }
 
+  /// Returns a mutable list, like the lists the broker publishes, so that a test fails when the assignment edits them.
+  private static List<String> mutable(String... values) {
+    return new ArrayList<>(List.of(values));
+  }
+
   /// Builds a QueryEnvironment for an offline partitioned table "testTable" (function Hashcode on col1) with 4
   /// partitions, where partitions 0 and 2 are fully replicated on server 1, and partitions 1 and 3 on server 2.
   /// Partition `p` holds the segment `"seg{p}"`. Partitions 0 and 3 also hold a new segment `"newSeg{p}"` that is
@@ -1586,10 +1605,10 @@ public class WorkerManagerTest {
     Set<String> servers2 = Set.of(server2.getInstanceId());
     TablePartitionReplicatedServersInfo.PartitionInfo[] partitionInfoMap =
         new TablePartitionReplicatedServersInfo.PartitionInfo[]{
-            new TablePartitionReplicatedServersInfo.PartitionInfo(servers1, List.of("seg0"), List.of("newSeg0")),
-            new TablePartitionReplicatedServersInfo.PartitionInfo(servers2, List.of("seg1")),
-            new TablePartitionReplicatedServersInfo.PartitionInfo(servers1, List.of("seg2")),
-            new TablePartitionReplicatedServersInfo.PartitionInfo(servers2, List.of("seg3"), List.of("newSeg3"))
+            new TablePartitionReplicatedServersInfo.PartitionInfo(servers1, mutable("seg0"), mutable("newSeg0")),
+            new TablePartitionReplicatedServersInfo.PartitionInfo(servers2, mutable("seg1")),
+            new TablePartitionReplicatedServersInfo.PartitionInfo(servers1, mutable("seg2")),
+            new TablePartitionReplicatedServersInfo.PartitionInfo(servers2, mutable("seg3"), mutable("newSeg3"))
         };
     TablePartitionReplicatedServersInfo tablePartitionInfo = new TablePartitionReplicatedServersInfo(
         PARTITIONED_TABLE_OFFLINE, "col1", "Hashcode", 4, partitionInfoMap, List.of(), Set.of());

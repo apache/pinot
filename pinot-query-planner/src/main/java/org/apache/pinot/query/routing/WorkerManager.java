@@ -1641,8 +1641,10 @@ public class WorkerManager {
   /// name is also what keeps it correct for every partition function and per-segment function config.
   ///
   /// This decides which partitions keep a worker. Within a kept partition, [#removePrunedSegments] then drops the
-  /// segments that are provably pruned, so a filter that matches some segments of every partition (a time filter on a
-  /// table partitioned by another column) prunes as much as on the non-partitioned path.
+  /// segments that are provably pruned. So for a leaf that decides on its own, a filter that matches some segments of
+  /// every partition (a time filter on a table partitioned by another column) prunes as much as on the non-partitioned
+  /// path. A pre-partitioned leaf or a leaf of a colocated group does neither: the group decides which classes to keep,
+  /// and a kept class still sends all of its segments.
   @Nullable
   private static Set<Integer> computePartitionsToKeep(@Nullable Set<String> prunedSegments,
       DispatchablePlanMetadata metadata, PartitionInfo[] partitionInfoMap) {
@@ -1696,7 +1698,11 @@ public class WorkerManager {
   /// Removes the provably pruned segments from the segments of each worker and returns how many it removed. A worker
   /// keeps its place and its worker id, so the exchanges see the same workers as without this step. A worker of a kept
   /// partition always keeps at least one segment, optional or not, because [#computePartitionsToKeep] keeps only
-  /// partitions with a segment that is not provably pruned. A segment list can become empty, which the server accepts.
+  /// partitions with a segment that is not provably pruned.
+  ///
+  /// The segments of one table type of a hybrid table can all be pruned while the other type keeps some. The worker
+  /// then drops the entry of that table type, as the non-partitioned path does, so that the server does not run an
+  /// empty request for it. The server attaches the time boundary to the request that is left.
   ///
   /// Only for a leaf that decides on its own which partitions to keep (see [#computePartitionsToKeep]). The segment
   /// lists must be the copies that the assignment made, never the lists that the broker publishes.
@@ -1706,13 +1712,33 @@ public class WorkerManager {
       return 0;
     }
     long numRemoved = 0;
-    for (Map<String, SegmentsToQuery> tableTypeToSegments : workerIdToSegmentsMap.values()) {
+    for (Map.Entry<Integer, Map<String, SegmentsToQuery>> entry : workerIdToSegmentsMap.entrySet()) {
+      Map<String, SegmentsToQuery> tableTypeToSegments = entry.getValue();
+      boolean hasEmptyTableType = false;
       for (SegmentsToQuery segmentsToQuery : tableTypeToSegments.values()) {
         numRemoved += removePrunedSegmentsFromList(segmentsToQuery.getSegments(), prunedSegments);
         numRemoved += removePrunedSegmentsFromList(segmentsToQuery.getOptionalSegments(), prunedSegments);
+        hasEmptyTableType |= isEmpty(segmentsToQuery);
+      }
+      if (hasEmptyTableType && tableTypeToSegments.size() > 1) {
+        // The maps are immutable, so build a new one with the table types that still have segments.
+        Map<String, SegmentsToQuery> nonEmptyTableTypeToSegments = new HashMap<>(4);
+        tableTypeToSegments.forEach((tableType, segmentsToQuery) -> {
+          if (!isEmpty(segmentsToQuery)) {
+            nonEmptyTableTypeToSegments.put(tableType, segmentsToQuery);
+          }
+        });
+        // Not empty: a kept partition has a segment that is not pruned, see above.
+        Preconditions.checkState(!nonEmptyTableTypeToSegments.isEmpty(),
+            "Broker pruning removed every segment of worker: %s", entry.getKey());
+        entry.setValue(nonEmptyTableTypeToSegments);
       }
     }
     return numRemoved;
+  }
+
+  private static boolean isEmpty(SegmentsToQuery segmentsToQuery) {
+    return segmentsToQuery.getSegments().isEmpty() && segmentsToQuery.getOptionalSegments().isEmpty();
   }
 
   private static int removePrunedSegmentsFromList(List<String> segments, Set<String> prunedSegments) {
