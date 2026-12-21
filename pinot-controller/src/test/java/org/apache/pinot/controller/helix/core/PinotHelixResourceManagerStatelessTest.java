@@ -50,14 +50,17 @@ import org.apache.helix.model.ExternalView;
 import org.apache.helix.model.IdealState;
 import org.apache.helix.model.InstanceConfig;
 import org.apache.helix.model.MasterSlaveSMD;
+import org.apache.helix.store.zk.ZkHelixPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.helix.zookeeper.zkclient.exception.ZkBadVersionException;
 import org.apache.pinot.common.assignment.PartitionAssignmentUtils;
 import org.apache.pinot.common.exception.InvalidConfigException;
 import org.apache.pinot.common.exception.TableNotFoundException;
+import org.apache.pinot.common.lineage.LineageEntry;
 import org.apache.pinot.common.lineage.LineageEntryState;
 import org.apache.pinot.common.lineage.SegmentLineage;
 import org.apache.pinot.common.lineage.SegmentLineageAccessHelper;
+import org.apache.pinot.common.lineage.SegmentLineageUtils;
 import org.apache.pinot.common.metadata.ZKMetadataProvider;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.restlet.resources.EndReplaceSegmentsRequest;
@@ -115,7 +118,9 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -1655,6 +1660,128 @@ public class PinotHelixResourceManagerStatelessTest extends ControllerTest {
     } finally {
       executor.shutdownNow();
     }
+  }
+
+  /// Another controller creates the lineage of the table right after this controller read that there is none. Both
+  /// entries must be kept: the lineage lock does not cover the other controller, so this must not overwrite its entry.
+  @Test
+  public void testStartReplaceSegmentsKeepsLineageCreatedByOtherController()
+      throws Exception {
+    addOfflineTableForLineageRace();
+    String otherEntryId = SegmentLineageUtils.generateLineageEntryId();
+    String lineageEntryId =
+        startReplaceSegmentsWhileOtherControllerCreatesLineage(otherEntryId, List.of("other_0"), List.of("this_0"),
+            false);
+
+    SegmentLineage segmentLineage = SegmentLineageAccessHelper.getSegmentLineage(_propertyStore, OFFLINE_TABLE_NAME);
+    assertSetEquals(segmentLineage.getLineageEntryIds(), otherEntryId, lineageEntryId);
+    assertEquals(segmentLineage.getLineageEntry(otherEntryId).getSegmentsTo(), List.of("other_0"));
+    assertEquals(segmentLineage.getLineageEntry(otherEntryId).getState(), LineageEntryState.IN_PROGRESS);
+    assertEquals(segmentLineage.getLineageEntry(lineageEntryId).getSegmentsTo(), List.of("this_0"));
+    assertEquals(segmentLineage.getLineageEntry(lineageEntryId).getState(), LineageEntryState.IN_PROGRESS);
+
+    _helixResourceManager.deleteOfflineTable(RAW_TABLE_NAME);
+  }
+
+  /// Same race, but both pushes use the same 'segmentsTo'. Without 'forceCleanup', this controller must be rejected
+  /// after it sees the other controller's entry, and leave that entry as is.
+  @Test
+  public void testStartReplaceSegmentsRejectsConflictWithLineageCreatedByOtherController()
+      throws Exception {
+    addOfflineTableForLineageRace();
+    String otherEntryId = SegmentLineageUtils.generateLineageEntryId();
+    try {
+      startReplaceSegmentsWhileOtherControllerCreatesLineage(otherEntryId, List.of("s_0"), List.of("s_0"), false);
+      fail("Expected startReplaceSegments to reject 'segmentsTo' used by the other controller's entry");
+    } catch (RuntimeException e) {
+      Throwable rootCause = e;
+      while (rootCause.getCause() != null) {
+        rootCause = rootCause.getCause();
+      }
+      assertTrue(rootCause instanceof IllegalStateException, String.valueOf(rootCause));
+      assertTrue(rootCause.getMessage().contains("Segment: s_0 from 'segmentsTo' exists"), rootCause.getMessage());
+      assertTrue(rootCause.getMessage().contains("entry id: " + otherEntryId), rootCause.getMessage());
+    }
+
+    SegmentLineage segmentLineage = SegmentLineageAccessHelper.getSegmentLineage(_propertyStore, OFFLINE_TABLE_NAME);
+    assertEquals(segmentLineage.getLineageEntryIds(), Set.of(otherEntryId));
+    assertEquals(segmentLineage.getLineageEntry(otherEntryId).getSegmentsTo(), List.of("s_0"));
+    assertEquals(segmentLineage.getLineageEntry(otherEntryId).getState(), LineageEntryState.IN_PROGRESS);
+
+    _helixResourceManager.deleteOfflineTable(RAW_TABLE_NAME);
+  }
+
+  /// Same race with overlapping 'segmentsTo' and 'forceCleanup'. This controller must apply the 'forceCleanup' rules to
+  /// the other controller's entry (revert it, keeping only its segments not reused here) instead of dropping it.
+  @Test
+  public void testStartReplaceSegmentsForceCleanupRevertsLineageCreatedByOtherController()
+      throws Exception {
+    addOfflineTableForLineageRace();
+    String otherEntryId = SegmentLineageUtils.generateLineageEntryId();
+    String lineageEntryId =
+        startReplaceSegmentsWhileOtherControllerCreatesLineage(otherEntryId, Arrays.asList("s_0", "other_1"),
+            Arrays.asList("s_0", "this_1"), true);
+
+    SegmentLineage segmentLineage = SegmentLineageAccessHelper.getSegmentLineage(_propertyStore, OFFLINE_TABLE_NAME);
+    assertSetEquals(segmentLineage.getLineageEntryIds(), otherEntryId, lineageEntryId);
+    assertEquals(segmentLineage.getLineageEntry(otherEntryId).getSegmentsTo(), List.of("other_1"));
+    assertEquals(segmentLineage.getLineageEntry(otherEntryId).getState(), LineageEntryState.REVERTED);
+    assertEquals(segmentLineage.getLineageEntry(lineageEntryId).getSegmentsTo(), Arrays.asList("s_0", "this_1"));
+    assertEquals(segmentLineage.getLineageEntry(lineageEntryId).getState(), LineageEntryState.IN_PROGRESS);
+
+    _helixResourceManager.deleteOfflineTable(RAW_TABLE_NAME);
+  }
+
+  private void addOfflineTableForLineageRace()
+      throws Exception {
+    addDummySchema(RAW_TABLE_NAME);
+    TableConfig tableConfig =
+        new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME).setBrokerTenant(BROKER_TENANT_NAME)
+            .setServerTenant(SERVER_TENANT_NAME).build();
+    waitForEVToDisappear(tableConfig.getTableName());
+    _helixResourceManager.addTable(tableConfig);
+    assertNull(SegmentLineageAccessHelper.getSegmentLineage(_propertyStore, OFFLINE_TABLE_NAME));
+  }
+
+  /// Runs `startReplaceSegments` (with empty 'segmentsFrom') on a table without lineage. When it reads the lineage
+  /// under the lineage lock and finds none, another controller, which does not share that lock, creates the lineage
+  /// with the 'IN_PROGRESS' entry `otherEntryId` for `otherSegmentsTo`. Returns the id of the entry that
+  /// `startReplaceSegments` added.
+  private String startReplaceSegmentsWhileOtherControllerCreatesLineage(String otherEntryId,
+      List<String> otherSegmentsTo, List<String> segmentsTo, boolean forceCleanup)
+      throws Exception {
+    String lineagePath = ZKMetadataProvider.constructPropertyStorePathForSegmentLineage(OFFLINE_TABLE_NAME);
+    Object lineageLock = _helixResourceManager.getLineageUpdaterLock(OFFLINE_TABLE_NAME);
+    ZkHelixPropertyStore<ZNRecord> originalPropertyStore = _helixResourceManager.getPropertyStore();
+    ZkHelixPropertyStore<ZNRecord> propertyStore = spy(originalPropertyStore);
+    AtomicBoolean otherLineageCreated = new AtomicBoolean();
+    doAnswer(invocation -> {
+      ZNRecord segmentLineageZNRecord = (ZNRecord) invocation.callRealMethod();
+      if (segmentLineageZNRecord == null && Thread.holdsLock(lineageLock) && otherLineageCreated.compareAndSet(false,
+          true)) {
+        SegmentLineage otherSegmentLineage = new SegmentLineage(OFFLINE_TABLE_NAME);
+        otherSegmentLineage.addLineageEntry(otherEntryId,
+            new LineageEntry(List.of(), otherSegmentsTo, LineageEntryState.IN_PROGRESS, System.currentTimeMillis()));
+        assertTrue(SegmentLineageAccessHelper.writeSegmentLineage(originalPropertyStore, otherSegmentLineage, -1));
+      }
+      return segmentLineageZNRecord;
+    }).when(propertyStore).get(eq(lineagePath), any(Stat.class), anyInt());
+
+    Field propertyStoreField = PinotHelixResourceManager.class.getDeclaredField("_propertyStore");
+    propertyStoreField.setAccessible(true);
+    propertyStoreField.set(_helixResourceManager, propertyStore);
+    String lineageEntryId;
+    try {
+      lineageEntryId =
+          _helixResourceManager.startReplaceSegments(OFFLINE_TABLE_NAME, List.of(), segmentsTo, forceCleanup, null);
+    } catch (RuntimeException e) {
+      assertTrue(otherLineageCreated.get(), "Failed before the other controller created the lineage: " + e);
+      throw e;
+    } finally {
+      propertyStoreField.set(_helixResourceManager, originalPropertyStore);
+    }
+    assertTrue(otherLineageCreated.get(), "The other controller did not create the lineage");
+    return lineageEntryId;
   }
 
   @Test
