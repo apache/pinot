@@ -84,6 +84,8 @@ import static org.mockito.Mockito.when;
 
 
 public class ExplainPlanQueriesTest extends BaseQueriesTest {
+  /// Turns on the dictionary evaluation of filter expressions, which is off by default
+  private static final String DICT_MODE_AUTO = "SET expressionDictFilterMode='auto'; ";
   private static final File TEMP_DIR = new File(FileUtils.getTempDirectory(), "ExplainPlanQueriesTest");
   private static final String QUERY_EXECUTOR_CONFIG_PATH = "conf/query-executor.properties";
   private static final ExecutorService QUERY_RUNNERS =
@@ -709,10 +711,11 @@ public class ExplainPlanQueriesTest extends BaseQueriesTest {
     result1.add(new Object[]{"FILTER_MATCH_ENTIRE_SEGMENT(docs:3)", 6, 5});
     check(query1, new ResultTable(DATA_SCHEMA, result1));
 
-    // The FILTER_AND is part of the query plan for all segments as both predicates are expressions
+    // invertedIndexCol1 * 5 < 1000 holds for every value of invertedIndexCol1, so the dictionary evaluation of the
+    // expression removes it from the AND in every segment
     String query2 =
-        "EXPLAIN PLAN FOR SELECT noIndexCol1, noIndexCol2 FROM testTable WHERE DIV(noIndexCol1, noIndexCol2) BETWEEN "
-            + "10 AND 20 AND invertedIndexCol1 * 5 < 1000";
+        DICT_MODE_AUTO + "EXPLAIN PLAN FOR SELECT noIndexCol1, noIndexCol2 FROM testTable WHERE "
+            + "DIV(noIndexCol1, noIndexCol2) BETWEEN 10 AND 20 AND invertedIndexCol1 * 5 < 1000";
     List<Object[]> result2 = new ArrayList<>();
     result2.add(new Object[]{"BROKER_REDUCE(limit:10)", 1, 0});
     result2.add(new Object[]{"COMBINE_SELECT", 2, 1});
@@ -722,13 +725,21 @@ public class ExplainPlanQueriesTest extends BaseQueriesTest {
     result2.add(new Object[]{"SELECT(selectList:noIndexCol1, noIndexCol2)", 3, 2});
     result2.add(new Object[]{"PROJECT(noIndexCol2, noIndexCol1)", 4, 3});
     result2.add(new Object[]{"DOC_ID_SET", 5, 4});
-    result2.add(new Object[]{"FILTER_AND", 6, 5});
     result2.add(new Object[]{
+        "FILTER_EXPRESSION(operator:RANGE,predicate:div(noIndexCol1,noIndexCol2) BETWEEN '10' AND '20')", 6, 5
+    });
+    check(query2, new ResultTable(DATA_SCHEMA, result2));
+
+    // Evaluated per row by default, both predicates are expressions
+    String query2PerRow = query2.substring(DICT_MODE_AUTO.length());
+    List<Object[]> result2PerRow = new ArrayList<>(result2.subList(0, 6));
+    result2PerRow.add(new Object[]{"FILTER_AND", 6, 5});
+    result2PerRow.add(new Object[]{
         "FILTER_EXPRESSION(operator:RANGE,predicate:div(noIndexCol1,noIndexCol2) BETWEEN '10' AND '20')", 7, 6
     });
-    result2.add(
+    result2PerRow.add(
         new Object[]{"FILTER_EXPRESSION(operator:RANGE,predicate:times(invertedIndexCol1,'5') < '1000')", 8, 6});
-    check(query2, new ResultTable(DATA_SCHEMA, result2));
+    check(query2PerRow, new ResultTable(DATA_SCHEMA, result2PerRow));
 
     // All segments have a match for noIndexCol2 'between 2 and 101'
     // Segments 2, 3, 4 don't have a single value of noIndexCol1 as less than 1, whereas segment 1 has a 0 as
@@ -757,8 +768,8 @@ public class ExplainPlanQueriesTest extends BaseQueriesTest {
     // one of the rows for noIndexCol1. Due to this the three segments for which noIndexCol1 > 1 is true for all rows,
     // a MatchAllFilterOperator plan is returned. For the other segment, the actual FILTER_OR query plan is returned.
     // Since verbose mode is turned off, the deepest plan is returned which is the FILTER_OR query plan in this case.
-    String query4 = "EXPLAIN PLAN FOR SELECT invertedIndexCol1, noIndexCol1 FROM testTable WHERE noIndexCol1 > 1 OR "
-        + "contains(textIndexCol1, 'daff') OR noIndexCol2 BETWEEN 2 AND 101 LIMIT 100";
+    String query4 = DICT_MODE_AUTO + "EXPLAIN PLAN FOR SELECT invertedIndexCol1, noIndexCol1 FROM testTable WHERE "
+        + "noIndexCol1 > 1 OR contains(textIndexCol1, 'daff') OR noIndexCol2 BETWEEN 2 AND 101 LIMIT 100";
     List<Object[]> result4 = new ArrayList<>();
     result4.add(new Object[]{"BROKER_REDUCE(limit:100)", 1, 0});
     result4.add(new Object[]{"COMBINE_SELECT", 2, 1});
@@ -770,7 +781,10 @@ public class ExplainPlanQueriesTest extends BaseQueriesTest {
     result4.add(new Object[]{"DOC_ID_SET", 5, 4});
     result4.add(new Object[]{"FILTER_OR", 6, 5});
     result4.add(new Object[]{"FILTER_FULL_SCAN(operator:RANGE,predicate:noIndexCol1 > '1')", 7, 6});
-    result4.add(new Object[]{"FILTER_EXPRESSION(operator:EQ,predicate:contains(textIndexCol1,'daff') = 'true')", 8, 6});
+    result4.add(new Object[]{
+        "FILTER_SORTED_INDEX(indexLookUp:sorted_index,operator:EQ,predicate:contains(textIndexCol1,'daff') = "
+            + "'true')", 8, 6
+    });
     result4.add(new Object[]{"FILTER_FULL_SCAN(operator:RANGE,predicate:noIndexCol2 BETWEEN '2' AND '101')", 9, 6});
     check(query4, new ResultTable(DATA_SCHEMA, result4));
 
@@ -788,24 +802,25 @@ public class ExplainPlanQueriesTest extends BaseQueriesTest {
     result5.add(new Object[]{"FILTER_FULL_SCAN(operator:EQ,predicate:noIndexCol4 = 'true')", 6, 5});
     check(query5, new ResultTable(DATA_SCHEMA, result5));
 
-    // The FILTER_AND is part of the query plan for all segments as the first predicate is an expression and the second
-    // has at least one matching row in each segment
-    String query6 = "EXPLAIN PLAN FOR SELECT invertedIndexCol1, noIndexCol1 FROM testTable WHERE startsWith "
-        + "(textIndexCol1, 'daff') AND noIndexCol4";
+    // startsWith is evaluated over the dictionary of textIndexCol1. Only 1 segment has a matching value: it uses the
+    // sorted index, first in the FILTER_AND. The other segments have a FILTER_EMPTY.
+    String query6 = DICT_MODE_AUTO + "EXPLAIN PLAN FOR SELECT invertedIndexCol1, noIndexCol1 FROM testTable WHERE "
+        + "startsWith (textIndexCol1, 'daff') AND noIndexCol4";
     List<Object[]> result6 = new ArrayList<>();
     result6.add(new Object[]{"BROKER_REDUCE(limit:10)", 1, 0});
     result6.add(new Object[]{"COMBINE_SELECT", 2, 1});
     result6.add(new Object[]{
-        "PLAN_START(numSegmentsForThisPlan:4)", ExplainPlanRows.PLAN_START_IDS, ExplainPlanRows.PLAN_START_IDS
+        "PLAN_START(numSegmentsForThisPlan:1)", ExplainPlanRows.PLAN_START_IDS, ExplainPlanRows.PLAN_START_IDS
     });
     result6.add(new Object[]{"SELECT(selectList:invertedIndexCol1, noIndexCol1)", 3, 2});
     result6.add(new Object[]{"PROJECT(invertedIndexCol1, noIndexCol1)", 4, 3});
     result6.add(new Object[]{"DOC_ID_SET", 5, 4});
     result6.add(new Object[]{"FILTER_AND", 6, 5});
-    result6.add(new Object[]{"FILTER_FULL_SCAN(operator:EQ,predicate:noIndexCol4 = 'true')", 7, 6});
     result6.add(new Object[]{
-        "FILTER_EXPRESSION(operator:EQ,predicate:startswith(textIndexCol1,'daff') = 'true')", 8, 6
+        "FILTER_SORTED_INDEX(indexLookUp:sorted_index,operator:EQ,predicate:startswith(textIndexCol1,'daff') = "
+            + "'true')", 7, 6
     });
+    result6.add(new Object[]{"FILTER_FULL_SCAN(operator:EQ,predicate:noIndexCol4 = 'true')", 8, 6});
     check(query6, new ResultTable(DATA_SCHEMA, result6));
   }
 
@@ -831,10 +846,11 @@ public class ExplainPlanQueriesTest extends BaseQueriesTest {
     result1.add(new Object[]{"FILTER_MATCH_ENTIRE_SEGMENT(docs:3)", 6, 5});
     check(query1, new ResultTable(DATA_SCHEMA, result1));
 
-    // The FILTER_AND is part of the query plan for all segments as both predicates are expressions
+    // invertedIndexCol1 * 5 < 1000 holds for every value of invertedIndexCol1, so the dictionary evaluation of the
+    // expression removes it from the AND in every segment
     String query2 =
-        "SET explainPlanVerbose=true; EXPLAIN PLAN FOR SELECT noIndexCol1, noIndexCol2 FROM testTable WHERE "
-            + "DIV(noIndexCol1, noIndexCol2) BETWEEN 10 AND 20 AND invertedIndexCol1 * 5 < 1000";
+        DICT_MODE_AUTO + "SET explainPlanVerbose=true; EXPLAIN PLAN FOR SELECT noIndexCol1, noIndexCol2 FROM "
+            + "testTable WHERE DIV(noIndexCol1, noIndexCol2) BETWEEN 10 AND 20 AND invertedIndexCol1 * 5 < 1000";
     List<Object[]> result2 = new ArrayList<>();
     result2.add(new Object[]{"BROKER_REDUCE(limit:10)", 1, 0});
     result2.add(new Object[]{"COMBINE_SELECT", 2, 1});
@@ -844,13 +860,21 @@ public class ExplainPlanQueriesTest extends BaseQueriesTest {
     result2.add(new Object[]{"SELECT(selectList:noIndexCol1, noIndexCol2)", 3, 2});
     result2.add(new Object[]{"PROJECT(noIndexCol2, noIndexCol1)", 4, 3});
     result2.add(new Object[]{"DOC_ID_SET", 5, 4});
-    result2.add(new Object[]{"FILTER_AND", 6, 5});
     result2.add(new Object[]{
+        "FILTER_EXPRESSION(operator:RANGE,predicate:div(noIndexCol1,noIndexCol2) BETWEEN '10' AND '20')", 6, 5
+    });
+    check(query2, new ResultTable(DATA_SCHEMA, result2));
+
+    // Evaluated per row by default, both predicates are expressions
+    String query2PerRow = query2.substring(DICT_MODE_AUTO.length());
+    List<Object[]> result2PerRow = new ArrayList<>(result2.subList(0, 6));
+    result2PerRow.add(new Object[]{"FILTER_AND", 6, 5});
+    result2PerRow.add(new Object[]{
         "FILTER_EXPRESSION(operator:RANGE,predicate:div(noIndexCol1,noIndexCol2) BETWEEN '10' AND '20')", 7, 6
     });
-    result2.add(
+    result2PerRow.add(
         new Object[]{"FILTER_EXPRESSION(operator:RANGE,predicate:times(invertedIndexCol1,'5') < '1000')", 8, 6});
-    check(query2, new ResultTable(DATA_SCHEMA, result2));
+    check(query2PerRow, new ResultTable(DATA_SCHEMA, result2PerRow));
 
     // All segments have a match for noIndexCol2 'between 2 and 101'
     // Segments 2, 3, 4 don't have a single value of noIndexCol1 as less than 1, whereas segment 1 has a 0 as
@@ -884,8 +908,9 @@ public class ExplainPlanQueriesTest extends BaseQueriesTest {
     // Segments 2, 3, 4 don't have a single value of noIndexCol1 as less than 1, whereas segment 1 has a 0 as
     // one of the rows for noIndexCol1. Due to this the three segments for which noIndexCol1 > 1 is true for all rows,
     // a MatchAllFilterOperator plan is returned. For the other segment, the actual FILTER_OR query plan is returned.
-    String query4 = "SET explainPlanVerbose=true; EXPLAIN PLAN FOR SELECT invertedIndexCol1, noIndexCol1 FROM "
-        + "testTable WHERE noIndexCol1 > 1 OR contains(textIndexCol1, 'daff') OR noIndexCol2 BETWEEN 2 AND 101 "
+    String query4 = DICT_MODE_AUTO + "SET explainPlanVerbose=true; EXPLAIN PLAN FOR SELECT invertedIndexCol1, "
+        + "noIndexCol1 FROM testTable WHERE noIndexCol1 > 1 OR contains(textIndexCol1, 'daff') OR noIndexCol2 "
+        + "BETWEEN 2 AND 101 "
         + "LIMIT 100";
     List<Object[]> result4 = new ArrayList<>();
     result4.add(new Object[]{"BROKER_REDUCE(limit:100)", 1, 0});
@@ -905,7 +930,10 @@ public class ExplainPlanQueriesTest extends BaseQueriesTest {
     result4.add(new Object[]{"DOC_ID_SET", 5, 4});
     result4.add(new Object[]{"FILTER_OR", 6, 5});
     result4.add(new Object[]{"FILTER_FULL_SCAN(operator:RANGE,predicate:noIndexCol1 > '1')", 7, 6});
-    result4.add(new Object[]{"FILTER_EXPRESSION(operator:EQ,predicate:contains(textIndexCol1,'daff') = 'true')", 8, 6});
+    result4.add(new Object[]{
+        "FILTER_SORTED_INDEX(indexLookUp:sorted_index,operator:EQ,predicate:contains(textIndexCol1,'daff') = "
+            + "'true')", 8, 6
+    });
     result4.add(new Object[]{"FILTER_FULL_SCAN(operator:RANGE,predicate:noIndexCol2 BETWEEN '2' AND '101')", 9, 6});
     check(query4, new ResultTable(DATA_SCHEMA, result4));
 
@@ -924,24 +952,32 @@ public class ExplainPlanQueriesTest extends BaseQueriesTest {
     result5.add(new Object[]{"FILTER_FULL_SCAN(operator:EQ,predicate:noIndexCol4 = 'true')", 6, 5});
     check(query5, new ResultTable(DATA_SCHEMA, result5));
 
-    // The FILTER_AND is part of the query plan for all segments as the first predicate is an expression and the second
-    // has at least one matching row in each segment
-    String query6 = "SET explainPlanVerbose=true; EXPLAIN PLAN FOR SELECT invertedIndexCol1, noIndexCol1 FROM "
-        + "testTable WHERE startsWith (textIndexCol1, 'daff') AND noIndexCol4";
+    // startsWith is evaluated over the dictionary of textIndexCol1. Only 1 segment has a matching value: it uses the
+    // sorted index, first in the FILTER_AND. The other segments have a FILTER_EMPTY.
+    String query6 = DICT_MODE_AUTO + "SET explainPlanVerbose=true; EXPLAIN PLAN FOR SELECT invertedIndexCol1, "
+        + "noIndexCol1 FROM testTable WHERE startsWith (textIndexCol1, 'daff') AND noIndexCol4";
     List<Object[]> result6 = new ArrayList<>();
     result6.add(new Object[]{"BROKER_REDUCE(limit:10)", 1, 0});
     result6.add(new Object[]{"COMBINE_SELECT", 2, 1});
     result6.add(new Object[]{
-        "PLAN_START(numSegmentsForThisPlan:4)", ExplainPlanRows.PLAN_START_IDS, ExplainPlanRows.PLAN_START_IDS
+        "PLAN_START(numSegmentsForThisPlan:3)", ExplainPlanRows.PLAN_START_IDS, ExplainPlanRows.PLAN_START_IDS
+    });
+    result6.add(new Object[]{"SELECT(selectList:invertedIndexCol1, noIndexCol1)", 3, 2});
+    result6.add(new Object[]{"PROJECT(invertedIndexCol1, noIndexCol1)", 4, 3});
+    result6.add(new Object[]{"DOC_ID_SET", 5, 4});
+    result6.add(new Object[]{"FILTER_EMPTY", 6, 5});
+    result6.add(new Object[]{
+        "PLAN_START(numSegmentsForThisPlan:1)", ExplainPlanRows.PLAN_START_IDS, ExplainPlanRows.PLAN_START_IDS
     });
     result6.add(new Object[]{"SELECT(selectList:invertedIndexCol1, noIndexCol1)", 3, 2});
     result6.add(new Object[]{"PROJECT(invertedIndexCol1, noIndexCol1)", 4, 3});
     result6.add(new Object[]{"DOC_ID_SET", 5, 4});
     result6.add(new Object[]{"FILTER_AND", 6, 5});
-    result6.add(new Object[]{"FILTER_FULL_SCAN(operator:EQ,predicate:noIndexCol4 = 'true')", 7, 6});
     result6.add(new Object[]{
-        "FILTER_EXPRESSION(operator:EQ,predicate:startswith(textIndexCol1,'daff') = 'true')", 8, 6
+        "FILTER_SORTED_INDEX(indexLookUp:sorted_index,operator:EQ,predicate:startswith(textIndexCol1,'daff') = "
+            + "'true')", 7, 6
     });
+    result6.add(new Object[]{"FILTER_FULL_SCAN(operator:EQ,predicate:noIndexCol4 = 'true')", 8, 6});
     check(query6, new ResultTable(DATA_SCHEMA, result6));
   }
 
@@ -2062,24 +2098,24 @@ public class ExplainPlanQueriesTest extends BaseQueriesTest {
     });
     check(query3, new ResultTable(DATA_SCHEMA, result3));
 
-    // Use a Transform function in filter on an indexed column.
-    // Segment 3 doesn't have the value '1.1' for the invertedIndexCol1 due to which one plan doesn't show the
-    // FILTER_OR as that predicate is removed.
-    // The deepest tree plan is returned which happens to be the plan with FILTER_OR
-    String query4 = "EXPLAIN PLAN FOR SELECT invertedIndexCol3 FROM testTable WHERE concat (invertedIndexCol3, 'test',"
-        + "'-') = 'mickey-test' OR invertedIndexCol1 = 1.1";
+    // Use a Transform function in filter on an indexed column. The function is evaluated over the dictionary: the
+    // predicate uses the sorted index in the segment where a value matches, and is removed from the FILTER_OR in the
+    // others. The deepest tree plan is returned which happens to be the plan with FILTER_OR
+    String query4 = DICT_MODE_AUTO + "EXPLAIN PLAN FOR SELECT invertedIndexCol3 FROM testTable WHERE "
+        + "concat (invertedIndexCol3, 'test', '-') = 'mickey-test' OR invertedIndexCol1 = 1.1";
     List<Object[]> result4 = new ArrayList<>();
     result4.add(new Object[]{"BROKER_REDUCE(limit:10)", 1, 0});
     result4.add(new Object[]{"COMBINE_SELECT", 2, 1});
     result4.add(new Object[]{
-        "PLAN_START(numSegmentsForThisPlan:3)", ExplainPlanRows.PLAN_START_IDS, ExplainPlanRows.PLAN_START_IDS
+        "PLAN_START(numSegmentsForThisPlan:1)", ExplainPlanRows.PLAN_START_IDS, ExplainPlanRows.PLAN_START_IDS
     });
     result4.add(new Object[]{"SELECT(selectList:invertedIndexCol3)", 3, 2});
     result4.add(new Object[]{"PROJECT(invertedIndexCol3)", 4, 3});
     result4.add(new Object[]{"DOC_ID_SET", 5, 4});
     result4.add(new Object[]{"FILTER_OR", 6, 5});
     result4.add(new Object[]{
-        "FILTER_EXPRESSION(operator:EQ,predicate:concat(invertedIndexCol3,'test','-') = 'mickey-test')", 7, 6
+        "FILTER_SORTED_INDEX(indexLookUp:sorted_index,operator:EQ,predicate:concat(invertedIndexCol3,'test','-') = "
+            + "'mickey-test')", 7, 6
     });
     result4.add(new Object[]{
         "FILTER_INVERTED_INDEX(indexLookUp:inverted_index,operator:EQ,predicate:invertedIndexCol1 = '1.1')", 8, 6
@@ -2256,11 +2292,12 @@ public class ExplainPlanQueriesTest extends BaseQueriesTest {
     });
     check(query3, new ResultTable(DATA_SCHEMA, result3));
 
-    // Use a Transform function in filter on an indexed column.
-    // Segment 3 doesn't have the value '1.1' for the invertedIndexCol1 due to which one plan doesn't show the
-    // FILTER_OR as that predicate is removed.
-    String query4 = "SET explainPlanVerbose=true; EXPLAIN PLAN FOR SELECT invertedIndexCol3 FROM testTable WHERE "
-        + "concat (invertedIndexCol3, 'test', '-') = 'mickey-test' OR invertedIndexCol1 = 1.1";
+    // Use a Transform function in filter on an indexed column. The function is evaluated over the dictionary:
+    // - In 2 segments no value matches the concat predicate, so only the predicate on invertedIndexCol1 is left
+    // - In 1 segment both predicates match some values, so the plan has a FILTER_OR with the sorted index
+    // - In 1 segment no value matches either predicate, so the plan has a FILTER_EMPTY
+    String query4 = DICT_MODE_AUTO + "SET explainPlanVerbose=true; EXPLAIN PLAN FOR SELECT invertedIndexCol3 FROM "
+        + "testTable WHERE concat (invertedIndexCol3, 'test', '-') = 'mickey-test' OR invertedIndexCol1 = 1.1";
     List<Object[]> result4 = new ArrayList<>();
     result4.add(new Object[]{"BROKER_REDUCE(limit:10)", 1, 0});
     result4.add(new Object[]{"COMBINE_SELECT", 2, 1});
@@ -2270,22 +2307,30 @@ public class ExplainPlanQueriesTest extends BaseQueriesTest {
     result4.add(new Object[]{"SELECT(selectList:invertedIndexCol3)", 3, 2});
     result4.add(new Object[]{"PROJECT(invertedIndexCol3)", 4, 3});
     result4.add(new Object[]{"DOC_ID_SET", 5, 4});
-    result4.add(new Object[]{
-        "FILTER_EXPRESSION(operator:EQ,predicate:concat(invertedIndexCol3,'test','-') = 'mickey-test')", 6, 5
-    });
-    result4.add(new Object[]{
-        "PLAN_START(numSegmentsForThisPlan:3)", ExplainPlanRows.PLAN_START_IDS, ExplainPlanRows.PLAN_START_IDS
-    });
-    result4.add(new Object[]{"SELECT(selectList:invertedIndexCol3)", 3, 2});
-    result4.add(new Object[]{"PROJECT(invertedIndexCol3)", 4, 3});
-    result4.add(new Object[]{"DOC_ID_SET", 5, 4});
     result4.add(new Object[]{"FILTER_OR", 6, 5});
     result4.add(new Object[]{
-        "FILTER_EXPRESSION(operator:EQ,predicate:concat(invertedIndexCol3,'test','-') = 'mickey-test')", 7, 6
+        "FILTER_SORTED_INDEX(indexLookUp:sorted_index,operator:EQ,predicate:concat(invertedIndexCol3,'test','-') = "
+            + "'mickey-test')", 7, 6
     });
     result4.add(new Object[]{
         "FILTER_INVERTED_INDEX(indexLookUp:inverted_index,operator:EQ,predicate:invertedIndexCol1 = '1.1')", 8, 6
     });
+    result4.add(new Object[]{
+        "PLAN_START(numSegmentsForThisPlan:2)", ExplainPlanRows.PLAN_START_IDS, ExplainPlanRows.PLAN_START_IDS
+    });
+    result4.add(new Object[]{"SELECT(selectList:invertedIndexCol3)", 3, 2});
+    result4.add(new Object[]{"PROJECT(invertedIndexCol3)", 4, 3});
+    result4.add(new Object[]{"DOC_ID_SET", 5, 4});
+    result4.add(new Object[]{
+        "FILTER_INVERTED_INDEX(indexLookUp:inverted_index,operator:EQ,predicate:invertedIndexCol1 = '1.1')", 6, 5
+    });
+    result4.add(new Object[]{
+        "PLAN_START(numSegmentsForThisPlan:1)", ExplainPlanRows.PLAN_START_IDS, ExplainPlanRows.PLAN_START_IDS
+    });
+    result4.add(new Object[]{"SELECT(selectList:invertedIndexCol3)", 3, 2});
+    result4.add(new Object[]{"PROJECT(invertedIndexCol3)", 4, 3});
+    result4.add(new Object[]{"DOC_ID_SET", 5, 4});
+    result4.add(new Object[]{"FILTER_EMPTY", 6, 5});
     check(query4, new ResultTable(DATA_SCHEMA, result4));
 
     // Segments 1, 2, 4 have an EmptyFilterOperator plan for this query as '1.5' is within the min-max range but

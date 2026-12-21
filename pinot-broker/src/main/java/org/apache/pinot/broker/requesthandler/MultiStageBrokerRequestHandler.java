@@ -149,6 +149,7 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
   private static final Marker MSE_STATS_MARKER = MarkerFactory.getMarker("MSE_STATS_MARKER");
 
   private static final int NUM_UNAVAILABLE_SEGMENTS_TO_LOG = 10;
+  private static final String REFRESH_NOT_AUTHORIZED = "Materialized-view refresh is not authorized";
   // Extra column of the EXPLAIN response with the IdSet subqueries as a JSON array. EXPLAIN does not run them: the plan
   // uses the empty IdSet in their place.
   private static final String EXPLAIN_ID_SET_SUBQUERIES_FIELD = "ID_SET_SUBQUERIES_NOT_RUN";
@@ -321,10 +322,26 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
     _queryDispatcher.shutdown();
   }
 
+  /// Handles one multi-stage query. When row-level security applies to the query, its error messages are withheld,
+  /// see [RlsResponseUtils#redactErrorMessages]. Every failure but a [WebApplicationException] comes back as an error
+  /// in the response, so the response is all there is to redact. The query is compiled with the options of the
+  /// request, so they hold its row filters even when it failed after they were attached.
   @Override
   protected BrokerResponse handleRequest(long requestId, String query, SqlNodeAndOptions sqlNodeAndOptions,
       JsonNode request, @Nullable RequesterIdentity requesterIdentity, RequestContext requestContext,
       HttpHeaders httpHeaders, AccessControl accessControl) {
+    BrokerResponse brokerResponse =
+        handleRequestWithoutRedaction(requestId, query, sqlNodeAndOptions, requesterIdentity, requestContext,
+            httpHeaders);
+    if (_enableRowColumnLevelAuth) {
+      RlsResponseUtils.redactErrorMessages(requestId, sqlNodeAndOptions.getOptions(), brokerResponse);
+    }
+    return brokerResponse;
+  }
+
+  private BrokerResponse handleRequestWithoutRedaction(long requestId, String query,
+      SqlNodeAndOptions sqlNodeAndOptions, @Nullable RequesterIdentity requesterIdentity,
+      RequestContext requestContext, HttpHeaders httpHeaders) {
     try {
       BrokerResponse brokerResponse = handleRequestThrowing(requestId, query, sqlNodeAndOptions, requesterIdentity,
           requestContext, httpHeaders);
@@ -493,6 +510,9 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
             httpHeaders, queryTimer)) {
       validatePhysicalTablesWithMultiClusterRouting(compiledQuery.getTableNames(), compiledQuery.getOptions());
       boolean rlsFiltersApplied = checkAuthorization(requesterIdentity, requestContext, httpHeaders, compiledQuery);
+      if (refreshValidator != null && rlsFiltersApplied) {
+        throw QueryErrorCode.QUERY_VALIDATION.asException(REFRESH_NOT_AUTHORIZED);
+      }
       Predicate<String> lookupRowFilterCheck = _enableRowColumnLevelAuth
           ? tableName -> _accessControlFactory.create().hasLookupTableRowFilters(requesterIdentity, tableName)
           : null;
@@ -511,7 +531,8 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
     }
   }
 
-  private MaterializedViewRefreshValidator validateMaterializedViewRefresh(RequesterIdentity identity, String query,
+  @VisibleForTesting
+  MaterializedViewRefreshValidator validateMaterializedViewRefresh(RequesterIdentity identity, String query,
       SqlNodeAndOptions sqlNodeAndOptions) {
     String view = GrpcRequesterIdentity.getMaterializedViewRefreshTableName(identity);
     if (view == null || view.isBlank() || sqlNodeAndOptions.getSqlType() != PinotSqlType.DQL
@@ -520,13 +541,13 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
       throw QueryErrorCode.QUERY_VALIDATION.asException("Materialized-view refresh requires a named view and query");
     }
     AccessControl accessControl = _accessControlFactory.create();
-    requireUnrestrictedRefreshTables(accessControl, Set.of(view));
+    requireRefreshAccess(accessControl, identity, view, Set.of(view));
     if (IdSetSubqueryRewriter.containsInSubquery(sqlNodeAndOptions.getSqlNode())) {
       throw QueryErrorCode.QUERY_VALIDATION.asException("Materialized-view refresh does not support IN_SUBQUERY. "
           + "Include the source table in a JOIN supported by the refresh handler.");
     }
     MaterializedViewRefreshValidator validator = prepareMaterializedViewRefresh(view, query, sqlNodeAndOptions,
-        accessControl);
+        accessControl, identity);
     if (validator == null) {
       throw QueryErrorCode.QUERY_VALIDATION.asException("Multi-stage materialized-view refresh is unsupported");
     }
@@ -536,14 +557,22 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
       tables.addAll(plan.getTableNames());
       tables.addAll(getPlannedLogicalTableSources(plan.getQueryStageMap().values()));
       tables.add(view);
-      requireUnrestrictedRefreshTables(accessControl, tables);
+      requireRefreshAccess(accessControl, identity, view, tables);
     };
   }
 
-  private static void requireUnrestrictedRefreshTables(AccessControl accessControl, Set<String> tables) {
-    if (!accessControl.allowsUnrestrictedTableReads(tables)) {
-      throw QueryErrorCode.QUERY_VALIDATION.asException("Materialized-view refresh requires unrestricted table reads");
+  private static void requireRefreshAccess(AccessControl accessControl, RequesterIdentity identity, String view,
+      Set<String> tables) {
+    if (!accessControl.canRefreshMaterializedView(identity, view, tables)) {
+      throw QueryErrorCode.QUERY_VALIDATION.asException(REFRESH_NOT_AUTHORIZED);
     }
+  }
+
+  /// A refresh implementation must also authorize sources of the stored definition that planning can eliminate.
+  /// The default delegates to the original hook for implementations that require unrestricted table reads.
+  protected MaterializedViewRefreshValidator prepareMaterializedViewRefresh(String viewTableName, String query,
+      SqlNodeAndOptions sqlNodeAndOptions, AccessControl accessControl, RequesterIdentity identity) {
+    return prepareMaterializedViewRefresh(viewTableName, query, sqlNodeAndOptions, accessControl);
   }
 
   /// Validates the named destination and source query before any refresh work runs. A downstream implementation
@@ -1483,7 +1512,8 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
   static void validateCompleteRefreshResult(BrokerResponseNativeV2 response,
       @Nullable List<QueryDispatcher.QueryResult.StageCoverage> stageCoverage, boolean allLeafStagesEmpty) {
     if (response.getResultTable() == null || response.isPartialResult() || response.isGroupsTrimmed()
-        || response.isApproximatedResult() || response.getNumSegmentsPrunedInvalid() > 0) {
+        || response.isApproximatedResult() || response.getNumSegmentsPrunedInvalid() > 0
+        || response.getRLSFiltersApplied()) {
       throw QueryErrorCode.QUERY_EXECUTION.asException("Materialized-view refresh returned an incomplete result");
     }
     // An empty-leaf plan executes only on the broker and has no remote workers to report stats.

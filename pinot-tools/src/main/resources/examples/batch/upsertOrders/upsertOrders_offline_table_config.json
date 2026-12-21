@@ -1,0 +1,45 @@
+{
+  "tableName": "upsertOrders",
+  "tableType": "OFFLINE",
+  "segmentsConfig": {
+    "timeColumnName": "updatedAt",
+    "replication": "1"
+  },
+  "tableIndexConfig": {
+    "loadMode": "MMAP",
+    "segmentPartitionConfig": {
+      "columnPartitionMap": {
+        "orderId": {"functionName": "Murmur", "numPartitions": 1}
+      }
+    }
+  },
+  "tenants": {
+    "broker": "DefaultTenant",
+    "server": "DefaultTenant"
+  },
+  "routing": {
+    "instanceSelectorType": "strictReplicaGroup"
+  },
+  "upsertConfig": {
+    "mode": "FULL",
+    "deleteRecordColumn": "deleted",
+    "snapshot": "ENABLE",
+    "metadataTTL": 604800000
+  },
+  "instanceAssignmentConfigMap": {
+    "OFFLINE": {
+      "tagPoolConfig": {"tag": "DefaultTenant_OFFLINE"},
+      "replicaGroupPartitionConfig": {
+        "replicaGroupBased": true,
+        "numReplicaGroups": 1,
+        "numInstancesPerReplicaGroup": 1,
+        "numPartitions": 1,
+        "numInstancesPerPartition": 1
+      }
+    }
+  },
+  "segmentAssignmentConfigMap": {
+    "OFFLINE": {"partitionColumn": "orderId"}
+  },
+  "metadata": {}
+}

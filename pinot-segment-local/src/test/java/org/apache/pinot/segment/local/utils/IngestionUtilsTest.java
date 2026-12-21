@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import org.apache.pinot.segment.local.segment.creator.TransformPipeline;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.config.table.ingestion.AggregationConfig;
@@ -38,6 +39,7 @@ import org.apache.pinot.spi.data.DimensionFieldSpec;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.TimeGranularitySpec;
+import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.testng.Assert;
 import org.testng.annotations.Test;
@@ -209,9 +211,9 @@ public class IngestionUtilsTest {
     ingestionConfig.setComplexTypeConfig(new ComplexTypeConfig(Arrays.asList("before.test", "after.test"), ".",
         ComplexTypeConfig.CollectionNotUnnestedToJson.NON_PRIMITIVE, Map.of("before", "after")));
     extract = new ArrayList<>(IngestionUtils.getFieldsForRecordExtractor(tableConfig, schema));
-    Assert.assertEquals(extract.size(), 8);
-    List<String> expectedColumns =
-        Arrays.asList("d1", "d2", "m1", "dateColumn", "xy", "timestampColumn", "before", "after");
+    Assert.assertEquals(extract.size(), 10);
+    List<String> expectedColumns = Arrays.asList("d1", "d2", "m1", "dateColumn", "xy", "timestampColumn", "before",
+        "before.test", "after", "after.test");
     Assert.assertTrue(extract.containsAll(expectedColumns));
   }
 
@@ -236,6 +238,13 @@ public class IngestionUtilsTest {
     fields = IngestionUtils.getFieldsForRecordExtractor(tableConfig, schema);
     Assert.assertEquals(fields.size(), 1);
     Assert.assertTrue(fields.containsAll(Sets.newHashSet("s1")));
+
+    // The arguments are read from the transformed records, so they map back to the source fields they can come from
+    ingestionConfig.setComplexTypeConfig(
+        new ComplexTypeConfig(null, "_", ComplexTypeConfig.CollectionNotUnnestedToJson.NON_PRIMITIVE, null));
+    ingestionConfig.setAggregationConfigs(List.of(new AggregationConfig("d1", "SUM(payment_amount)")));
+    fields = IngestionUtils.getFieldsForRecordExtractor(tableConfig, schema);
+    Assert.assertEquals(fields, Set.of("payment", "payment_amount"));
   }
 
   @Test
@@ -251,7 +260,100 @@ public class IngestionUtilsTest {
     schema.addField(new DimensionFieldSpec("f_d", FieldSpec.DataType.STRING, false));
     schema.addField(new DimensionFieldSpec("ab__cd", FieldSpec.DataType.STRING, true));
     Set<String> fields = IngestionUtils.getFieldsForRecordExtractor(tableConfig, schema);
-    Assert.assertEquals(fields.size(), 3);
-    Assert.assertTrue(fields.containsAll(Sets.newHashSet("a_b", "f_d", "ab")));
+    Assert.assertEquals(fields.size(), 5);
+    Assert.assertTrue(fields.containsAll(Sets.newHashSet("a_b", "a_b__c_d", "f_d", "ab", "ab__cd")));
+  }
+
+  @Test
+  public void testComplexTypeConfigWithDelimiterInSourceFieldNames() {
+    IngestionConfig ingestionConfig = new IngestionConfig();
+    ingestionConfig.setComplexTypeConfig(new ComplexTypeConfig(List.of("items"), "_",
+        ComplexTypeConfig.CollectionNotUnnestedToJson.NON_PRIMITIVE, null));
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE)
+        .setTableName("testTable")
+        .setIngestionConfig(ingestionConfig)
+        .build();
+    Schema schema = new Schema.SchemaBuilder()
+        .addSingleValueDimension("order_id", FieldSpec.DataType.INT)
+        .addSingleValueDimension("items_name", FieldSpec.DataType.STRING)
+        .addSingleValueDimension("ship_to_city", FieldSpec.DataType.STRING)
+        .build();
+    Set<String> fields = IngestionUtils.getFieldsForRecordExtractor(tableConfig, schema);
+    Assert.assertEquals(fields, Set.of("order", "order_id", "items", "items_name", "ship", "ship_to", "ship_to_city"));
+
+    // The source has the flat field `order_id`, the collection `items` and the record `ship_to`.
+    Map<String, Object> source = Map.of(
+        "order_id", 123,
+        "items", List.of(
+            Map.of("name", "a"),
+            Map.of("name", "b")
+        ),
+        "ship_to", Map.of("city", "c")
+    );
+    List<GenericRow> transformedRows = transform(tableConfig, schema, fields, source);
+    Assert.assertEquals(transformedRows.size(), 2);
+    for (int i = 0; i < 2; i++) {
+      GenericRow transformedRow = transformedRows.get(i);
+      Assert.assertEquals(transformedRow.getValue("order_id"), 123);
+      Assert.assertEquals(transformedRow.getValue("items_name"), i == 0 ? "a" : "b");
+      Assert.assertEquals(transformedRow.getValue("ship_to_city"), "c");
+    }
+  }
+
+  @Test
+  public void testComplexTypeConfigWithPrefixesToRename() {
+    IngestionConfig ingestionConfig = new IngestionConfig();
+    ingestionConfig.setComplexTypeConfig(new ComplexTypeConfig(null, null,
+        ComplexTypeConfig.CollectionNotUnnestedToJson.NON_PRIMITIVE, Map.of("input", "order")));
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE)
+        .setTableName("testTable")
+        .setIngestionConfig(ingestionConfig)
+        .build();
+    Schema schema = new Schema.SchemaBuilder()
+        .addSingleValueDimension("orderId", FieldSpec.DataType.INT)
+        .addSingleValueDimension("order.city", FieldSpec.DataType.STRING)
+        .build();
+    Set<String> fields = IngestionUtils.getFieldsForRecordExtractor(tableConfig, schema);
+    Assert.assertEquals(fields, Set.of("orderId", "inputId", "order", "order.city", "input", "input.city"));
+
+    // The source has the flat field `inputId` and the record `input`, which are renamed to `orderId` and `order`.
+    Map<String, Object> source = Map.of(
+        "inputId", 123,
+        "input", Map.of("city", "c")
+    );
+    List<GenericRow> transformedRows = transform(tableConfig, schema, fields, source);
+    Assert.assertEquals(transformedRows.size(), 1);
+    GenericRow transformedRow = transformedRows.get(0);
+    Assert.assertEquals(transformedRow.getValue("orderId"), 123);
+    Assert.assertEquals(transformedRow.getValue("order.city"), "c");
+
+    // A source that only has the names after the rename keeps its values.
+    source = Map.of(
+        "orderId", 123,
+        "order", Map.of("city", "c")
+    );
+    transformedRows = transform(tableConfig, schema, fields, source);
+    Assert.assertEquals(transformedRows.size(), 1);
+    transformedRow = transformedRows.get(0);
+    Assert.assertEquals(transformedRow.getValue("orderId"), 123);
+    Assert.assertEquals(transformedRow.getValue("order.city"), "c");
+
+    // A source with a value under both names is a conflict.
+    Map<String, Object> conflictingSource = Map.of(
+        "inputId", 123,
+        "orderId", 456
+    );
+    Assert.expectThrows(RuntimeException.class, () -> transform(tableConfig, schema, fields, conflictingSource));
+  }
+
+  /// Extracts the fields from the source as the JSON record extractor does, with null for a field the source does not
+  /// have, and runs the row through the default transform pipeline.
+  private static List<GenericRow> transform(TableConfig tableConfig, Schema schema, Set<String> fields,
+      Map<String, Object> source) {
+    GenericRow row = new GenericRow();
+    for (String field : fields) {
+      row.putValue(field, source.get(field));
+    }
+    return new TransformPipeline(tableConfig, schema).processRow(row).getTransformedRows();
   }
 }

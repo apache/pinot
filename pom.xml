@@ -205,14 +205,14 @@
 
     <arrow.version>20.0.0</arrow.version>
     <avro.version>1.12.2</avro.version>
-    <bson.version>5.16.0</bson.version>
+    <bson.version>5.17.0</bson.version>
     <parquet.version>1.18.2</parquet.version>
     <orc.version>1.9.9</orc.version>
     <hive.version>4.2.1</hive.version>
     <helix.version>2.0.1</helix.version>
     <zkclient.version>0.11</zkclient.version>
-    <jackson.version>2.23.0</jackson.version>
-    <opentelemetry.version>1.68.0</opentelemetry.version>
+    <jackson.version>2.23.1</jackson.version>
+    <opentelemetry.version>1.69.0</opentelemetry.version>
     <fory.version>1.7.8</fory.version>
     <zookeeper.version>3.10.0</zookeeper.version>
     <async-http-client.version>3.0.15</async-http-client.version>
@@ -227,7 +227,7 @@
     <hadoop-shaded-guava.version>1.5.0</hadoop-shaded-guava.version>
     <jsonpath.version>2.10.0</jsonpath.version>
     <jsonsmart.version>2.6.1</jsonsmart.version>
-    <json-java.version>20260814</json-java.version>
+    <json-java.version>20261213</json-java.version>
     <quartz.version>2.5.2</quartz.version>
     <calcite.version>1.42.0</calcite.version>
     <joou.version>0.9.6</joou.version>
@@ -239,13 +239,13 @@
     <!-- helix-core, spark-core use libraries from io.dropwizard.metrics -->
     <dropwizard-metrics.version>4.2.40</dropwizard-metrics.version>
     <snappy-java.version>1.1.10.12</snappy-java.version>
-    <zstd-jni.version>1.6.0-1</zstd-jni.version>
-    <lz4-java.version>1.15.0</lz4-java.version>
+    <zstd-jni.version>1.6.0-2</zstd-jni.version>
+    <lz4-java.version>1.16.0</lz4-java.version>
     <libthrift.version>0.25.0</libthrift.version>
     <log4j.version>2.26.1</log4j.version>
     <slf4j.version>2.0.20</slf4j.version>
     <netty.version>4.2.22.Final</netty.version>
-    <reactor-netty.version>1.4.0</reactor-netty.version>
+    <reactor-netty.version>1.4.1</reactor-netty.version>
     <reactor-core.version>3.9.0</reactor-core.version>
     <reactivestreams.version>1.0.4</reactivestreams.version>
     <jts.version>1.20.0</jts.version>
@@ -256,15 +256,15 @@
     <audienceannotations.version>0.15.1</audienceannotations.version>
     <clp-ffi.version>0.4.7</clp-ffi.version>
     <stax2-api.version>4.3.2</stax2-api.version>
-    <aws.sdk.version>2.60.1</aws.sdk.version>
+    <aws.sdk.version>2.61.3</aws.sdk.version>
     <azure.sdk.version>1.3.10</azure.sdk.version>
     <azure.msal4j.version>1.26.1</azure.msal4j.version>
-    <joda-time.version>2.15.1</joda-time.version>
+    <joda-time.version>2.15.2</joda-time.version>
     <janino.version>3.1.12</janino.version>
     <ayza.version>10.1.2</ayza.version>
     <jbcrypt.version>0.4</jbcrypt.version>
     <scala-xml.version>2.5.0</scala-xml.version>
-    <plexus-classworlds.version>2.12.2</plexus-classworlds.version>
+    <plexus-classworlds.version>2.12.3</plexus-classworlds.version>
     <protobuf-dynamic.version>1.0.1</protobuf-dynamic.version>
     <localstack-utils.version>0.2.23</localstack-utils.version>
     <jsr305.version>3.0.2</jsr305.version>
@@ -295,7 +295,7 @@
     <!-- Runtime dependencies of pulsar-client-all that no imported BOM manages. pinot-patched-pulsar-client-all
          declares them again: keep them at the versions pulsar-client-all declares. -->
     <pulsar.slog.version>0.10.2</pulsar.slog.version>
-    <pulsar.opentelemetry-api-incubator.version>1.68.0-alpha</pulsar.opentelemetry-api-incubator.version>
+    <pulsar.opentelemetry-api-incubator.version>1.69.0-alpha</pulsar.opentelemetry-api-incubator.version>
     <flink.version>2.3.1</flink.version>
 
     <!-- Apache Commons Libraries -->
@@ -331,19 +331,19 @@
     <!-- HTTP Components Libraries -->
     <httpclient.version>4.5.14</httpclient.version>
     <httpcore.version>4.4.16</httpcore.version>
-    <httpclient5.version>5.6.6</httpclient5.version>
+    <httpclient5.version>5.7</httpclient5.version>
     <httpcore5.version>5.5.1</httpcore5.version>
 
     <!-- Google Libraries -->
-    <protobuf.version>4.36.2</protobuf.version>
+    <protobuf.version>4.37.0</protobuf.version>
     <grpc.version>1.86.0</grpc.version>
     <guava.version>33.8.0-jre</guava.version>
-    <google.cloud.libraries.version>26.95.0</google.cloud.libraries.version>
+    <google.cloud.libraries.version>26.97.0</google.cloud.libraries.version>
     <google.auto-service.version>1.1.1</google.auto-service.version>
     <google.re2j.version>1.9</google.re2j.version>
     <google.cloud.opentelemetry.version>0.36.0</google.cloud.opentelemetry.version>
     <opentelemetry.gcp.resources.version>1.63.0-alpha</opentelemetry.gcp.resources.version>
-    <google.errorprone.version>2.53.0</google.errorprone.version>
+    <google.errorprone.version>2.54.0</google.errorprone.version>
     <google.j2objc.version>3.1</google.j2objc.version>
 
     <!-- Configuration for Scala -->
@@ -367,7 +367,7 @@
     <jline.version>4.7.1</jline.version>
     <wildfly.version>2.0.1</wildfly.version>
     <jettison.version>1.5.8</jettison.version>
-    <nimbus-jose-jwt.version>10.11</nimbus-jose-jwt.version>
+    <nimbus-jose-jwt.version>10.11.1</nimbus-jose-jwt.version>
     <dnsjava.version>3.7.1</dnsjava.version>
     <eclipse.jetty.version>9.4.58.v20250814</eclipse.jetty.version>
     <woodstox.version>7.3.0</woodstox.version>
@@ -390,7 +390,7 @@
     <ivy.version>2.6.0</ivy.version>
     <c3p0.version>0.15.1</c3p0.version>
     <mchange-commons-java.version>0.7.1</mchange-commons-java.version>
-    <animal-sniffer-annotations.version>1.29.2</animal-sniffer-annotations.version>
+    <animal-sniffer-annotations.version>1.30.0</animal-sniffer-annotations.version>
 
     <!-- Test Libraries -->
     <testng.version>7.12.0</testng.version>

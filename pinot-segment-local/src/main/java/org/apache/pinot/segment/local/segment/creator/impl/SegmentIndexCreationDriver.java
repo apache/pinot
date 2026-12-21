@@ -51,6 +51,7 @@ import org.apache.pinot.spi.config.instance.InstanceType;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.data.readers.BatchColumnReaderFactory;
 import org.apache.pinot.spi.data.readers.ColumnReader;
 import org.apache.pinot.spi.data.readers.ColumnReaderFactory;
 import org.apache.pinot.spi.data.readers.FileFormat;
@@ -157,10 +158,9 @@ public class SegmentIndexCreationDriver {
   /// Creates a driver that builds the segment column by column from the column readers of the given factory, without
   /// record transformation.
   ///
-  /// The build is two-pass — a statistics pass (which seals the dictionary) followed by an index pass — so each
-  /// column's [ColumnReader] is read sequentially, `rewind()`ed, and read again. The factory must therefore return
-  /// readers that support repeated `rewind()` and a full re-read; how it meets that (buffering all values, or
-  /// re-reading a seekable/batch-bounded backing store) is the factory's own choice and sets the build's peak memory.
+  /// Both the statistics pass and the index pass use the same traversal. A factory that opts into
+  /// [BatchColumnReaderFactory#supportsBatchScan()] supplies all requested columns from each batch;
+  /// otherwise each whole-column reader is rewound and read again for indexing.
   public SegmentIndexCreationDriver(SegmentGeneratorConfig config, ColumnReaderFactory columnReaderFactory)
       throws Exception {
     this(config, getColumnarDataSource(config, columnReaderFactory), null);
@@ -172,12 +172,10 @@ public class SegmentIndexCreationDriver {
     // Initialize the column reader factory with target schema
     columnReaderFactory.init(config.getSchema());
 
-    // Get all column readers for the target schema
-    Map<String, ColumnReader> columnReaders = columnReaderFactory.getAllColumnReaders();
+    ColumnarSegmentCreationDataSource columnarDataSource = new ColumnarSegmentCreationDataSource(columnReaderFactory);
     LOGGER.info("Creating SegmentIndexCreationDriver for columnar data source building with {} columns",
-        columnReaders.size());
-
-    return new ColumnarSegmentCreationDataSource(columnReaders);
+        columnarDataSource.getColumnReaders().size());
+    return columnarDataSource;
   }
 
   /// Creates a driver that builds the segment from the given data source. A data source backed by a record reader
@@ -471,14 +469,7 @@ public class SegmentIndexCreationDriver {
     return _sanitizedRowsFound;
   }
 
-  /// Build segment using columnar approach.
-  /// This method builds the segment by processing data column-wise instead of row-wise.
-  /// Following is not supported:
-  ///
-  /// - recort transformation
-  /// - sorted column change wrt to input data
-  ///
-  ///   @throws Exception if segment building fails
+  /// Build from whole columns or batches without transforming records or changing their input order.
   private void buildColumnar()
       throws Exception {
     ColumnarSegmentCreationDataSource columnarDataSource = (ColumnarSegmentCreationDataSource) _dataSource;
@@ -501,23 +492,25 @@ public class SegmentIndexCreationDriver {
       }
 
       // Initialize the index creation using the per-column statistics information
-      _indexCreator.init(_config, _totalDocs, _columnStatisticsMap, _tempIndexDir);
+      SegmentColumnarIndexCreator columnarIndexCreator = (SegmentColumnarIndexCreator) _indexCreator;
+      columnarIndexCreator.init(_config, _totalDocs, _columnStatisticsMap, _tempIndexDir);
 
-      // Build the indexes column-wise (true column-major approach)
       LOGGER.info("Start building Index using columnar approach");
       long indexStartTime = System.nanoTime();
 
       TreeSet<String> columns = _schema.getPhysicalColumnNames();
-      for (String columnName : columns) {
-        LOGGER.debug("Indexing column: {}", columnName);
-        ColumnReader columnReader = columnReaders.get(columnName);
-        if (columnReader == null) {
-          throw new IllegalStateException("No column reader found for column: " + columnName);
+      BatchColumnReaderFactory batchFactory = columnarDataSource.getBatchFactory();
+      if (batchFactory != null) {
+        int indexedDocs = batchFactory.scanBatches(columns, (startDocId, reader) ->
+            columnarIndexCreator.indexColumnBatch(reader.getColumnName(), reader, startDocId));
+        Preconditions.checkState(indexedDocs == _totalDocs, "Expected %s documents, indexed %s", _totalDocs,
+            indexedDocs);
+      } else {
+        for (String columnName : columns) {
+          ColumnReader columnReader = columnReaders.get(columnName);
+          Preconditions.checkState(columnReader != null, "No column reader found for column: %s", columnName);
+          columnarIndexCreator.indexColumn(columnName, columnReader);
         }
-
-        // Index each column independently using true column-major approach
-        // This is similar to how buildByColumn works but uses ColumnReader instead of IndexSegment
-        _indexCreator.indexColumn(columnName, columnReader);
       }
 
       _totalIndexTimeNs = System.nanoTime() - indexStartTime;
@@ -525,10 +518,7 @@ public class SegmentIndexCreationDriver {
       LOGGER.info("Finished indexing using columnar approach in IndexCreator!");
       handlePostCreation();
 
-      if (_indexCreator instanceof SegmentColumnarIndexCreator) {
-        // Logged after seal so the final segment name is available; only reads accumulated counters.
-        ((SegmentColumnarIndexCreator) _indexCreator).logColumnMajorBuildPathSummary();
-      }
+      columnarIndexCreator.logColumnMajorBuildPathSummary();
     } catch (Exception e) {
       try {
         _indexCreator.close();

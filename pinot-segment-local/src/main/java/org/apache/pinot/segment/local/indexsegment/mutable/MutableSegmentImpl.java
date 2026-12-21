@@ -1041,7 +1041,11 @@ public class MutableSegmentImpl implements MutableSegment {
     }
 
     if (_multiColumnValues != null) {
-      _multiColumnTextIndex.add(_multiColumnValues);
+      try {
+        _multiColumnTextIndex.add(_multiColumnValues);
+      } catch (Exception e) {
+        recordIndexingError(_multiColumnTextMetadata.getColumns().toString(), "MULTI_COLUMN_TEXT", e);
+      }
       Collections.fill(_multiColumnValues, null);
     }
   }
@@ -1104,6 +1108,14 @@ public class MutableSegmentImpl implements MutableSegment {
     if (_serverMetrics != null) {
       String indexMetricName = indexType.getPrettyName().toUpperCase(Locale.US);
       String metricKeyName = _realtimeTableName + "-" + indexMetricName + "-indexingError";
+      _serverMetrics.addMeteredTableValue(metricKeyName, ServerMeter.INDEXING_FAILURES, 1);
+    }
+  }
+
+  private void recordIndexingError(String columnName, String indexType, Exception exception) {
+    _logger.error("Failed to index value for column: {} with index: {}", columnName, indexType, exception);
+    if (_serverMetrics != null) {
+      String metricKeyName = _realtimeTableName + "-" + indexType + "-indexingError";
       _serverMetrics.addMeteredTableValue(metricKeyName, ServerMeter.INDEXING_FAILURES, 1);
     }
   }
