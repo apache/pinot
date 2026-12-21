@@ -21,17 +21,31 @@ package org.apache.pinot.query.runtime.plan.server;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import org.apache.calcite.sql.SqlKind;
+import org.apache.pinot.calcite.rel.hint.PinotHintOptions;
 import org.apache.pinot.common.request.Expression;
 import org.apache.pinot.common.request.InstanceRequest;
 import org.apache.pinot.common.request.PinotQuery;
+import org.apache.pinot.common.utils.DataSchema;
+import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.core.data.manager.InstanceDataManager;
 import org.apache.pinot.core.routing.SegmentsToQuery;
 import org.apache.pinot.query.mailbox.MailboxService;
+import org.apache.pinot.query.planner.logical.RexExpression;
 import org.apache.pinot.query.planner.physical.DispatchablePlanFragment;
+import org.apache.pinot.query.planner.plannode.AggregateNode;
+import org.apache.pinot.query.planner.plannode.AggregateNode.AggType;
+import org.apache.pinot.query.planner.plannode.MvAggregateNode;
+import org.apache.pinot.query.planner.plannode.PlanNode;
+import org.apache.pinot.query.planner.plannode.TableScanNode;
 import org.apache.pinot.query.routing.StageMetadata;
+import org.apache.pinot.query.routing.StagePlan;
 import org.apache.pinot.query.routing.WorkerMetadata;
+import org.apache.pinot.query.runtime.operator.OperatorTestUtil;
 import org.apache.pinot.query.runtime.plan.OpChainExecutionContext;
 import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.query.QueryExecutionContext;
+import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -39,12 +53,21 @@ import org.testng.annotations.Test;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertTrue;
 
 
-/// Verifies how the leaf stage builds its server requests: the request ID allocation for leaf workers sharing a
-/// server, and the requests of a hybrid table.
+/// Verifies how the leaf stage builds its server requests: request ID allocation for leaf workers sharing a server,
+/// hybrid table request isolation, and leaf-stage query option handling in [ServerPlanRequestUtils] and
+/// [ServerPlanRequestVisitor].
 public class ServerPlanRequestUtilsTest {
   private static final String LEAF_QUERY = "SELECT col FROM testTable WHERE col > 5";
+  private static final DataSchema SCAN_SCHEMA = new DataSchema(new String[]{"k", "mv"},
+      new ColumnDataType[]{ColumnDataType.INT, ColumnDataType.STRING_ARRAY});
+  private static final DataSchema GROUP_BY_SCHEMA = new DataSchema(new String[]{"k", "cnt"},
+      new ColumnDataType[]{ColumnDataType.INT, ColumnDataType.LONG});
+  private static final DataSchema MV_GROUP_BY_SCHEMA = new DataSchema(new String[]{"mv", "cnt"},
+      new ColumnDataType[]{ColumnDataType.STRING, ColumnDataType.LONG});
 
   @Test
   public void testLeafRequestIdsPreserveTableTypeAndSeparateLocalWorkers() {
@@ -109,6 +132,88 @@ public class ServerPlanRequestUtilsTest {
     return new Object[][]{{TableType.OFFLINE, "ts <= '100'"}, {TableType.REALTIME, "ts > '100'"}};
   }
 
+  @Test
+  public void testAggregateNumGroupsLimitHintStampedAndPreservedOverOpChainMetadata() {
+    TableScanNode scan = new TableScanNode(1, SCAN_SCHEMA, PlanNode.NodeHint.EMPTY, List.of(), "t", List.of("k", "mv"));
+    AggregateNode leafAgg = new AggregateNode(1, GROUP_BY_SCHEMA, numGroupsLimitHint("500"), List.of(scan),
+        List.of(countStar()), List.of(-1), List.of(0), AggType.LEAF, false, null, 0);
+
+    PinotQuery pinotQuery = walk(leafAgg);
+    assertEquals(pinotQuery.getQueryOptions().get(QueryOptionKey.NUM_GROUPS_LIMIT), "500");
+
+    // Query-level option or server config in opChainMetadata must not overwrite the hint.
+    OpChainExecutionContext context = OperatorTestUtil.getContext(
+        Map.of(QueryOptionKey.NUM_GROUPS_LIMIT, "10", QueryOptionKey.ERROR_ON_NUM_GROUPS_LIMIT, "true"));
+    ServerPlanRequestUtils.updateQueryOptions(pinotQuery, context);
+
+    assertEquals(pinotQuery.getQueryOptions().get(QueryOptionKey.NUM_GROUPS_LIMIT), "500");
+    assertEquals(pinotQuery.getQueryOptions().get(QueryOptionKey.ERROR_ON_NUM_GROUPS_LIMIT), "true");
+    assertTrue(pinotQuery.getQueryOptions().containsKey(QueryOptionKey.TIMEOUT_MS));
+  }
+
+  @Test
+  public void testMvAggregateNumGroupsLimitHintStampedOnLeafQuery() {
+    TableScanNode scan = new TableScanNode(1, SCAN_SCHEMA, PlanNode.NodeHint.EMPTY, List.of(), "t", List.of("k", "mv"));
+    MvAggregateNode mvAgg = new MvAggregateNode(1, MV_GROUP_BY_SCHEMA, numGroupsLimitHint("250"), List.of(scan),
+        List.of(countStar()), List.of(-1), List.of(1), AggType.LEAF, false, null, 0, List.of(0));
+
+    PinotQuery pinotQuery = walk(mvAgg);
+    assertEquals(pinotQuery.getQueryOptions().get(QueryOptionKey.NUM_GROUPS_LIMIT), "250");
+
+    ServerPlanRequestUtils.updateQueryOptions(pinotQuery,
+        OperatorTestUtil.getContext(Map.of(QueryOptionKey.NUM_GROUPS_LIMIT, "10")));
+    assertEquals(pinotQuery.getQueryOptions().get(QueryOptionKey.NUM_GROUPS_LIMIT), "250");
+  }
+
+  @Test
+  public void testNoNumGroupsLimitStampedWithoutGroupByOrWithoutHint() {
+    TableScanNode scan = new TableScanNode(1, SCAN_SCHEMA, PlanNode.NodeHint.EMPTY, List.of(), "t", List.of("k", "mv"));
+    DataSchema aggOnlySchema = new DataSchema(new String[]{"cnt"}, new ColumnDataType[]{ColumnDataType.LONG});
+    AggregateNode nonGroupByAgg = new AggregateNode(1, aggOnlySchema, numGroupsLimitHint("500"), List.of(scan),
+        List.of(countStar()), List.of(-1), List.of(), AggType.LEAF, false, null, 0);
+    PinotQuery nonGroupByQuery = walk(nonGroupByAgg);
+    assertNull(nonGroupByQuery.getQueryOptions());
+
+    AggregateNode unhintedAgg = new AggregateNode(1, GROUP_BY_SCHEMA, PlanNode.NodeHint.EMPTY, List.of(scan),
+        List.of(countStar()), List.of(-1), List.of(0), AggType.LEAF, false, null, 0);
+    PinotQuery unhintedQuery = walk(unhintedAgg);
+    assertNull(unhintedQuery.getQueryOptions());
+
+    // Without a hint, opChainMetadata provides numGroupsLimit.
+    ServerPlanRequestUtils.updateQueryOptions(unhintedQuery,
+        OperatorTestUtil.getContext(Map.of(QueryOptionKey.NUM_GROUPS_LIMIT, "10")));
+    assertEquals(unhintedQuery.getQueryOptions().get(QueryOptionKey.NUM_GROUPS_LIMIT), "10");
+  }
+
+  @Test
+  public void testHybridTablePreservesNumGroupsLimitHintOnBothRequests() {
+    TableScanNode scan = new TableScanNode(1, SCAN_SCHEMA, PlanNode.NodeHint.EMPTY, List.of(), "t", List.of("k", "mv"));
+    AggregateNode directAgg = new AggregateNode(1, GROUP_BY_SCHEMA, numGroupsLimitHint("500"), List.of(scan),
+        List.of(countStar()), List.of(-1), List.of(0), AggType.DIRECT, false, null, 0);
+    PinotQuery pinotQuery = walk(directAgg);
+    PinotQuery givenQuery = new PinotQuery(pinotQuery);
+
+    WorkerMetadata workerMetadata = new WorkerMetadata(0, Map.of(), Map.of());
+    workerMetadata.setTableSegmentsMap(Map.of(
+        TableType.OFFLINE.name(), new SegmentsToQuery(List.of(), List.of()),
+        TableType.REALTIME.name(), new SegmentsToQuery(List.of(), List.of())));
+    StageMetadata stageMetadata =
+        new StageMetadata(1, List.of(workerMetadata), Map.of(DispatchablePlanFragment.TABLE_NAME_KEY, "t"));
+    OpChainExecutionContext context = OpChainExecutionContext.fromQueryContext(mock(MailboxService.class),
+        Map.of(QueryOptionKey.NUM_GROUPS_LIMIT, "10", QueryOptionKey.SERVER_RETURN_FINAL_RESULT, "false"),
+        stageMetadata, workerMetadata, null, false, false, QueryExecutionContext.forMseTest());
+
+    List<InstanceRequest> requests =
+        ServerPlanRequestUtils.constructServerQueryRequests(context, pinotQuery, mock(InstanceDataManager.class));
+    assertEquals(requests.size(), 2);
+    for (InstanceRequest request : requests) {
+      Map<String, String> options = request.getQuery().getPinotQuery().getQueryOptions();
+      assertEquals(options.get(QueryOptionKey.NUM_GROUPS_LIMIT), "500");
+      assertEquals(options.get(QueryOptionKey.SERVER_RETURN_FINAL_RESULT), "true");
+    }
+    assertEquals(pinotQuery, givenQuery);
+  }
+
   /// Returns the context of a leaf worker of the hybrid table `testTable`, with time boundary `ts = 100`, that has
   /// the given table types. The worker has no segment, so the requests are built without the table data manager.
   private static OpChainExecutionContext hybridTableContext(TableType... tableTypes) {
@@ -128,5 +233,21 @@ public class ServerPlanRequestUtilsTest {
     long deadlineMs = System.currentTimeMillis() + 60_000;
     return new OpChainExecutionContext(mailboxService, 123L, "cid", deadlineMs, deadlineMs, "broker", Map.of(),
         stageMetadata, workerMetadata, null, false, false);
+  }
+
+  private static PinotQuery walk(PlanNode root) {
+    ServerPlanRequestContext context = new ServerPlanRequestContext(new StagePlan(root, null), null, null, null);
+    context.getPinotQuery().setLimit(Integer.MAX_VALUE);
+    ServerPlanRequestVisitor.walkPlanNode(root, context);
+    return context.getPinotQuery();
+  }
+
+  private static PlanNode.NodeHint numGroupsLimitHint(String limit) {
+    return new PlanNode.NodeHint(Map.of(
+        PinotHintOptions.AGGREGATE_HINT_OPTIONS, Map.of(PinotHintOptions.AggregateOptions.NUM_GROUPS_LIMIT, limit)));
+  }
+
+  private static RexExpression.FunctionCall countStar() {
+    return new RexExpression.FunctionCall(ColumnDataType.LONG, SqlKind.COUNT.name(), List.of());
   }
 }
