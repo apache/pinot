@@ -22,6 +22,7 @@ import java.io.File;
 import java.net.URL;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import org.apache.commons.io.FileUtils;
@@ -31,21 +32,26 @@ import org.apache.pinot.core.operator.BaseProjectOperator;
 import org.apache.pinot.core.operator.ExecutionStatistics;
 import org.apache.pinot.core.operator.blocks.results.AggregationResultsBlock;
 import org.apache.pinot.core.operator.query.AggregationOperator;
+import org.apache.pinot.core.operator.query.DictionaryBasedDistinctOperator;
+import org.apache.pinot.core.operator.query.DistinctOperator;
 import org.apache.pinot.core.operator.query.FastFilteredCountOperator;
 import org.apache.pinot.core.operator.query.GroupByOperator;
 import org.apache.pinot.core.operator.query.NonScanBasedAggregationOperator;
 import org.apache.pinot.core.operator.query.SelectionOnlyOperator;
 import org.apache.pinot.core.query.request.context.QueryContext;
+import org.apache.pinot.core.query.request.context.QueryContext.SegmentRowFilter;
 import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
 import org.apache.pinot.segment.local.data.manager.TableDataManager;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentImpl;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
+import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImplTestUtils;
 import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.upsert.ConcurrentMapPartitionUpsertMetadataManager;
 import org.apache.pinot.segment.local.upsert.UpsertContext;
 import org.apache.pinot.segment.local.upsert.UpsertUtils;
 import org.apache.pinot.segment.spi.IndexSegment;
+import org.apache.pinot.segment.spi.MutableSegment;
 import org.apache.pinot.segment.spi.SegmentContext;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.segment.spi.datasource.DataSource;
@@ -62,6 +68,7 @@ import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.exception.BadQueryRequestException;
 import org.apache.pinot.spi.utils.ReadMode;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
+import org.roaringbitmap.buffer.MutableRoaringBitmap;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.AfterTest;
 import org.testng.annotations.BeforeClass;
@@ -72,6 +79,7 @@ import org.testng.annotations.Test;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -93,6 +101,10 @@ public class MetadataAndDictionaryAggregationPlanMakerTest {
   private static final File INDEX_DIR =
       new File(FileUtils.getTempDirectory(), "MetadataAndDictionaryAggregationPlanMakerTest");
   private static final InstancePlanMakerImplV2 PLAN_MAKER = new InstancePlanMakerImplV2();
+  private static final Schema CONSUMING_SCHEMA = new Schema.SchemaBuilder()
+      .setSchemaName("consumingTable")
+      .addSingleValueDimension("intCol", DataType.INT)
+      .build();
 
   private IndexSegment _indexSegment;
   private IndexSegment _upsertIndexSegment;
@@ -230,6 +242,12 @@ public class MetadataAndDictionaryAggregationPlanMakerTest {
     segmentContext.setDocIdsSnapshot(UpsertUtils.getQueryableDocIdsSnapshotFromSegment(_upsertIndexSegment));
     Operator<?> upsertOperator = PLAN_MAKER.makeSegmentPlanNode(segmentContext, queryContext).run();
     assertTrue(upsertOperatorClass.isInstance(upsertOperator));
+
+    // When every document is valid, the segment is planned like one without upsert
+    segmentContext.setDocIdsSnapshot(
+        MutableRoaringBitmap.bitmapOfRange(0, _upsertIndexSegment.getSegmentMetadata().getTotalDocs()));
+    Operator<?> allValidOperator = PLAN_MAKER.makeSegmentPlanNode(segmentContext, queryContext).run();
+    assertTrue(operatorClass.isInstance(allValidOperator));
   }
 
   /// Verifies the partial metadata-based aggregation path. When a query mixes a metadata-eligible function (MAX) with a
@@ -456,6 +474,114 @@ public class MetadataAndDictionaryAggregationPlanMakerTest {
     assertEquals(operator.getExecutionStatistics().getNumEntriesScannedPostFilter(), 20);
   }
 
+  /// Without a filter, a consuming segment answers from the dictionary like a sealed one. With a filter that matches
+  /// every document, only COUNT is answered without a scan.
+  @Test(dataProvider = "consumingSegmentPlans")
+  public void testConsumingSegmentPlan(String query, Class<?> expectedOperatorClass)
+      throws Exception {
+    MutableSegment segment = createConsumingSegment();
+    try {
+      QueryContext queryContext = QueryContextConverterUtils.getQueryContext(query);
+      Operator<?> operator = PLAN_MAKER.makeSegmentPlanNode(new SegmentContext(segment), queryContext).run();
+      assertTrue(expectedOperatorClass.isInstance(operator), query);
+    } finally {
+      segment.destroy();
+    }
+  }
+
+  @DataProvider(name = "consumingSegmentPlans")
+  public Object[][] consumingSegmentPlans() {
+    return new Object[][]{
+        {"select max(intCol) from consumingTable", NonScanBasedAggregationOperator.class},
+        {"select max(intCol) from consumingTable where intCol between 1 and 10", AggregationOperator.class},
+        {"select count(*) from consumingTable where intCol between 1 and 10", NonScanBasedAggregationOperator.class},
+        {"select distinct intCol from consumingTable", DictionaryBasedDistinctOperator.class},
+        {"select distinct intCol from consumingTable where intCol between 1 and 10", DistinctOperator.class}
+    };
+  }
+
+  /// The filter, or the row-level security policy, matches every document of the consuming segment when the query is
+  /// planned. It does not match the rows indexed after that, so they must stay out of the result.
+  @Test(dataProvider = "trueFalse")
+  public void testConsumingSegmentExcludesRowsIndexedAfterPlanning(boolean useRowFilter)
+      throws Exception {
+    MutableSegment segment = createConsumingSegment();
+    try {
+      String select = "select count(*), min(intCol), max(intCol), distinctcount(intCol) from consumingTable";
+      QueryContext filteredQueryContext =
+          QueryContextConverterUtils.getQueryContext(select + " where intCol between 1 and 10");
+      QueryContext queryContext;
+      if (useRowFilter) {
+        queryContext = QueryContextConverterUtils.getQueryContext(select);
+        queryContext.setSegmentRowFilters(
+            Map.of(segment, new SegmentRowFilter(filteredQueryContext.getFilter(), CONSUMING_SCHEMA)));
+      } else {
+        queryContext = filteredQueryContext;
+      }
+      Operator<?> operator = PLAN_MAKER.makeSegmentPlanNode(new SegmentContext(segment), queryContext).run();
+      indexIntCol(segment, 0);
+      indexIntCol(segment, 11);
+
+      List<Object> results = ((AggregationResultsBlock) operator.nextBlock()).getResults();
+      assertNotNull(results);
+      assertEquals(results.get(0), 10L);
+      assertEquals(((Number) results.get(1)).doubleValue(), 1.0);
+      assertEquals(((Number) results.get(2)).doubleValue(), 10.0);
+      assertEquals(results.get(3), Set.of(1, 2, 3, 4, 5, 6, 7, 8, 9, 10));
+    } finally {
+      segment.destroy();
+    }
+  }
+
+  @DataProvider(name = "trueFalse")
+  public Object[][] trueFalse() {
+    return new Object[][]{{true}, {false}};
+  }
+
+  /// COUNT is answered without a scan and DISTINCTCOUNT is scanned. Every row holds a different value, so both return
+  /// the same number when they cover the same documents, even when rows are indexed while the query is planned.
+  @Test
+  public void testConsumingSegmentCountCoversScannedDocs()
+      throws Exception {
+    MutableSegment segment = createConsumingSegment();
+    try {
+      // Indexes another row each time the number of documents is about to be read
+      MutableSegment growingSegment = mock(MutableSegment.class, delegatesTo(segment));
+      doAnswer(invocation -> {
+        indexIntCol(segment, segment.getSegmentMetadata().getTotalDocs() + 1);
+        return segment.getSegmentMetadata();
+      }).when(growingSegment).getSegmentMetadata();
+      QueryContext queryContext = QueryContextConverterUtils.getQueryContext(
+          "select count(*), distinctcount(intCol) from consumingTable where intCol > 0");
+      Operator<?> operator = PLAN_MAKER.makeSegmentPlanNode(new SegmentContext(growingSegment), queryContext).run();
+      assertTrue(operator instanceof AggregationOperator);
+
+      List<Object> results = ((AggregationResultsBlock) operator.nextBlock()).getResults();
+      assertNotNull(results);
+      assertEquals(results.get(0), (long) ((Set<?>) results.get(1)).size());
+    } finally {
+      segment.destroy();
+    }
+  }
+
+  /// Creates a consuming segment holding the 10 rows `intCol = i` for `i = 1..10`.
+  private MutableSegment createConsumingSegment()
+      throws Exception {
+    MutableSegment segment =
+        MutableSegmentImplTestUtils.createMutableSegmentImpl(CONSUMING_SCHEMA, Set.of(), Set.of(), Set.of(), false);
+    for (int i = 1; i <= 10; i++) {
+      indexIntCol(segment, i);
+    }
+    return segment;
+  }
+
+  private void indexIntCol(MutableSegment segment, int value)
+      throws Exception {
+    GenericRow row = new GenericRow();
+    row.putValue("intCol", value);
+    segment.index(row, null);
+  }
+
   /// Verifies numDocsScanned and numEntriesScannedPostFilter across the three routing paths: partial metadata
   /// resolution, fully metadata-resolvable (non-scan), and full scan over multiple aggregations.
   @Test(dataProvider = "scanCostStatistics")
@@ -575,6 +701,15 @@ public class MetadataAndDictionaryAggregationPlanMakerTest {
     entries.add(new Object[]{
         "select count(*),min(daysSinceEpoch) from testTable group by daysSinceEpoch", GroupByOperator.class,
         GroupByOperator.class
+    });
+    // DISTINCT from dictionary
+    entries.add(new Object[]{
+        "select distinct column6 from testTable", DictionaryBasedDistinctOperator.class, DistinctOperator.class
+    });
+    // DISTINCT from dictionary with match all filter
+    entries.add(new Object[]{
+        "select distinct column6 from testTable where column1 > 10", DictionaryBasedDistinctOperator.class,
+        DistinctOperator.class
     });
 
     return entries.toArray(new Object[entries.size()][]);

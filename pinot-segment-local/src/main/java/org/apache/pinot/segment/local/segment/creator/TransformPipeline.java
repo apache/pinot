@@ -49,10 +49,17 @@ public class TransformPipeline {
   private long _numRowsSanitized;
 
   public TransformPipeline(String tableNameWithType, List<RecordTransformer> transformers) {
+    this(tableNameWithType, transformers, Set.of());
+  }
+
+  /// Creates a pipeline whose output records are read for the given columns besides the input columns of its
+  /// transformers. The transformers see these columns as read downstream, and they are part of the input columns of
+  /// the pipeline.
+  public TransformPipeline(String tableNameWithType, List<RecordTransformer> transformers, Set<String> outputColumns) {
     _tableNameWithType = tableNameWithType;
     _transformers = transformers;
     FilterTransformer filterTransformer = null;
-    Set<String> cumulativeInputColumns = new HashSet<>();
+    Set<String> cumulativeInputColumns = new HashSet<>(outputColumns);
     for (int i = transformers.size() - 1; i >= 0; i--) {
       RecordTransformer recordTransformer = transformers.get(i);
       if (recordTransformer instanceof FilterTransformer) {
@@ -73,6 +80,7 @@ public class TransformPipeline {
     return new TransformPipeline(tableNameWithType, List.of());
   }
 
+  /// Returns the columns to read from the input records: the input columns of the transformers and the output columns.
   public Set<String> getInputColumns() {
     return _inputColumns;
   }

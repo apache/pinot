@@ -168,12 +168,16 @@ public class AggregationPlanNode implements PlanNode {
       // and reused for both the fully non-scan path (all functions resolvable) and
       // the partial path (some functions resolvable).
       if (filterOperator.isResultMatchingAll()) {
+        // Resolve COUNT from the filter instead of `numTotalDocs`, so that it covers the same documents as the scanned
+        // functions: on a consuming segment, more documents can be indexed before the filter is planned.
+        int numMatchingDocs = filterOperator.getNumMatchingDocs();
+        boolean canUseColumnMetadata = filterPlanNode.canUseColumnMetadata(filterOperator);
         boolean[] nonScanResolvable = new boolean[aggregationFunctions.length];
         DataSource[] dataSources = new DataSource[aggregationFunctions.length];
         int numResolved = 0;
         for (int i = 0; i < aggregationFunctions.length; i++) {
           DataSource dataSource = getDataSourceForAggregationFunction(aggregationFunctions[i]);
-          if (isFitForNonScanBasedPlan(aggregationFunctions[i], dataSource)) {
+          if (isFitForNonScanBasedPlan(aggregationFunctions[i], dataSource, canUseColumnMetadata)) {
             nonScanResolvable[i] = true;
             dataSources[i] = dataSource;
             numResolved++;
@@ -182,7 +186,7 @@ public class AggregationPlanNode implements PlanNode {
 
         if (numResolved == aggregationFunctions.length) {
           // Priority 2: all functions can be resolved from dictionary/metadata -> fully non-scan based execution
-          return new NonScanBasedAggregationOperator(_queryContext, dataSources, numTotalDocs);
+          return new NonScanBasedAggregationOperator(_queryContext, dataSources, numMatchingDocs);
         }
         if (numResolved > 0) {
           // Some functions are resolved from dictionary/metadata; the rest are scanned by the AggregationOperator.
@@ -196,7 +200,8 @@ public class AggregationPlanNode implements PlanNode {
           }
           aggregationInfo = AggregationFunctionUtils.buildAggregationInfoWithoutStarTree(_segmentContext, _queryContext,
               aggregationFunctions, scannedFunctions, filterOperator);
-          return new AggregationOperator(_queryContext, aggregationInfo, numTotalDocs, nonScanResolvable, dataSources);
+          return new AggregationOperator(_queryContext, aggregationInfo, numMatchingDocs, nonScanResolvable,
+              dataSources);
         }
       }
 
@@ -251,18 +256,25 @@ public class AggregationPlanNode implements PlanNode {
     return false;
   }
 
-  /// Returns {@code true} if the given aggregation function can be resolved from the column dictionary or metadata
-  /// (without scanning the segment), {@code false} otherwise. {@code COUNT} is always eligible. Functions whose result
-  /// is derived numerically from the column min/max (e.g. MIN, MAX, MINMAXRANGE) are only eligible for numeric columns,
-  /// since non-numeric columns (e.g. BYTES) store min/max as raw values that cannot be parsed as numbers.
+  /// Returns `true` if the given aggregation function can be resolved from the column dictionary or metadata (without
+  /// scanning the segment), `false` otherwise. `COUNT` is always eligible, since it only needs the number of documents.
+  /// Functions whose result is derived numerically from the column min/max (e.g. MIN, MAX, MINMAXRANGE) are only
+  /// eligible for numeric columns, since non-numeric columns (e.g. BYTES) store min/max as raw values that cannot be
+  /// parsed as numbers.
   ///
   /// @param aggregationFunction aggregation function to test
-  /// @param dataSource the function argument's data source (see {@link #getDataSourceForAggregationFunction})
+  /// @param dataSource the function argument's data source (see [#getDataSourceForAggregationFunction])
+  /// @param canUseColumnMetadata whether the filter allows the column dictionary and metadata to be used (see
+  ///                             [FilterPlanNode#canUseColumnMetadata])
   private boolean isFitForNonScanBasedPlan(AggregationFunction<?, ?> aggregationFunction,
-      @Nullable DataSource dataSource) {
+      @Nullable DataSource dataSource, boolean canUseColumnMetadata) {
     AggregationFunctionType functionType = aggregationFunction.getType();
     if (functionType == COUNT) {
       return true;
+    }
+
+    if (!canUseColumnMetadata) {
+      return false;
     }
 
     if (dataSource == null) {

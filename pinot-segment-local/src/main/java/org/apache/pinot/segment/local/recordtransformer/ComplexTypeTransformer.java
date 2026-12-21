@@ -23,6 +23,8 @@ import com.google.common.annotations.VisibleForTesting;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -73,6 +75,10 @@ import org.slf4j.LoggerFactory;
 /// }
 /// ```
 ///
+/// Two values flatten to the same name when a key contains the delimiter: with delimiter `_`, both `{"a": {"b_c": 1}}`
+/// and `{"a_b": {"c": 2}}` give `a_b_c`. At every level, the keys are flattened by descending name, so the value under
+/// the shorter key is kept whatever the iteration order of the map.
+///
 /// The unnesting rule will flatten all the collections provided, which are the paths navigating to the collections. For
 /// the same example above. If the collectionToUnnest is provided as "t1.array", then the rule will unnest the
 /// previous output to:
@@ -100,6 +106,7 @@ public class ComplexTypeTransformer implements RecordTransformer {
   private final boolean _continueOnError;
   private final ThrottledLogger _throttledLogger;
   private final List<String> _fieldsToUnnestAndKeepOriginalValue;
+  private Set<String> _inputColumns;
 
   private ComplexTypeTransformer(TableConfig tableConfig) {
     IngestionConfig ingestionConfig = tableConfig.getIngestionConfig();
@@ -124,6 +131,7 @@ public class ComplexTypeTransformer implements RecordTransformer {
     _prefixesToRename = Objects.requireNonNullElse(complexTypeConfig.getPrefixesToRename(), Map.of());
     _continueOnError = ingestionConfig.isContinueOnError();
     _throttledLogger = new ThrottledLogger(LOGGER, ingestionConfig);
+    _inputColumns = getSourceFields(Set.of());
   }
 
   /// Returns a [ComplexTypeTransformer] if it is defined in the table config, `null` otherwise.
@@ -146,6 +154,7 @@ public class ComplexTypeTransformer implements RecordTransformer {
     _prefixesToRename = prefixesToRename;
     _continueOnError = continueOnError;
     _throttledLogger = new ThrottledLogger(LOGGER, 0.0);
+    _inputColumns = getSourceFields(Set.of());
   }
 
   @VisibleForTesting
@@ -195,11 +204,50 @@ public class ComplexTypeTransformer implements RecordTransformer {
       String renamedField = renamePrefix(field);
       return !columns.contains(renamedField == null ? field : renamedField);
     });
+    _inputColumns = getSourceFields(columns);
   }
 
   @Override
-  public List<String> getInputColumns() {
-    return _fieldsToUnnest;
+  public Set<String> getInputColumns() {
+    return _inputColumns;
+  }
+
+  /// Returns the source fields that the fields to unnest and the given columns read downstream can come from.
+  ///
+  /// - Flattening names a nested value by joining the keys on its path with the delimiter, and a key can contain the
+  ///   delimiter itself: with delimiter `_`, the field `a_b_c` can come from the source field `a`, `a_b` or `a_b_c`.
+  /// - The columns read downstream are named after renaming: renaming the prefix `x` to `y` turns the field `xb` into
+  ///   `yb`, so the column `yb` can come from `xb`. The fields to unnest are named before renaming.
+  ///
+  /// The result holds the fields to unnest, the columns and their names before every rename whose replacement they
+  /// start with, along with every prefix of these names that ends right before an occurrence of the delimiter.
+  private Set<String> getSourceFields(Set<String> downstreamColumns) {
+    Set<String> sourceFields = new HashSet<>();
+    for (String field : _fieldsToUnnest) {
+      addFieldAndPrefixes(sourceFields, field);
+    }
+    for (String column : downstreamColumns) {
+      addFieldAndPrefixes(sourceFields, column);
+      for (Map.Entry<String, String> entry : _prefixesToRename.entrySet()) {
+        String replacement = entry.getValue();
+        if (column.startsWith(replacement)) {
+          addFieldAndPrefixes(sourceFields, entry.getKey() + column.substring(replacement.length()));
+        }
+      }
+    }
+    return sourceFields;
+  }
+
+  /// Adds the field and every prefix of it that ends right before an occurrence of the delimiter.
+  private void addFieldAndPrefixes(Set<String> sourceFields, String field) {
+    sourceFields.add(field);
+    // Starting at index 1 skips the empty prefix. The length bound ends the loop for an empty delimiter, which matches
+    // at every index.
+    int index = field.indexOf(_delimiter, 1);
+    while (index > 0 && index < field.length()) {
+      sourceFields.add(field.substring(0, index));
+      index = field.indexOf(_delimiter, index + 1);
+    }
   }
 
   @Override
@@ -207,7 +255,7 @@ public class ComplexTypeTransformer implements RecordTransformer {
     List<GenericRow> transformedRecords = new ArrayList<>();
     for (GenericRow record : records) {
       try {
-        ArrayList<String> columns = new ArrayList<>(record.getFieldToValueMap().keySet());
+        List<String> columns = getKeysToFlatten(record.getFieldToValueMap());
         if (_fieldsToUnnest.isEmpty()) {
           flattenMap(record, columns);
           transformedRecords.add(record);
@@ -312,6 +360,22 @@ public class ComplexTypeTransformer implements RecordTransformer {
     return copy;
   }
 
+  /// Returns the keys of the map whose values flattening can expand, sorted by descending name.
+  ///
+  /// Two keys can be flattened to the same name only when one is a prefix of the other, and the shorter key sorts
+  /// last, so its value is flattened last and kept.
+  private static List<String> getKeysToFlatten(Map<String, Object> map) {
+    List<String> keys = new ArrayList<>();
+    for (Map.Entry<String, Object> entry : map.entrySet()) {
+      Object value = entry.getValue();
+      if (value instanceof Map || value instanceof Collection || isNonPrimitiveArray(value)) {
+        keys.add(entry.getKey());
+      }
+    }
+    keys.sort(Comparator.reverseOrder());
+    return keys;
+  }
+
   /// Recursively flatten all the Maps in the record. It will also navigate into the collections marked as "unnest" and
   /// flatten the nested maps.
   @VisibleForTesting
@@ -332,6 +396,7 @@ public class ComplexTypeTransformer implements RecordTransformer {
             mapColumns.add(flattenName);
           }
         }
+        mapColumns.sort(Comparator.reverseOrder());
         flattenMap(record, mapColumns);
       } else if (value instanceof Collection) {
         Collection collection = (Collection) value;
@@ -339,7 +404,7 @@ public class ComplexTypeTransformer implements RecordTransformer {
           for (Object inner : collection) {
             if (inner instanceof Map) {
               Map<String, Object> innerMap = (Map<String, Object>) inner;
-              flattenMap(column, innerMap, new ArrayList<>(innerMap.keySet()));
+              flattenMap(column, innerMap, getKeysToFlatten(innerMap));
             }
           }
         } else if (shallConvertToJson(collection)) {
@@ -358,7 +423,7 @@ public class ComplexTypeTransformer implements RecordTransformer {
           for (Object inner : array) {
             if (inner instanceof Map) {
               Map<String, Object> innerMap = (Map<String, Object>) inner;
-              flattenMap(column, innerMap, new ArrayList<>(innerMap.keySet()));
+              flattenMap(column, innerMap, getKeysToFlatten(innerMap));
             }
           }
         } else if (shallConvertToJson(array)) {
@@ -375,28 +440,45 @@ public class ComplexTypeTransformer implements RecordTransformer {
     }
   }
 
-  /// Loops through all columns and renames the column's prefix with the corresponding replacement if the prefix
-  /// matches.
+  /// Renames the prefix of every column that matches a prefix to rename with the corresponding replacement.
+  ///
+  /// Every matching column is removed before any is put under its new name, so a column is renamed once, from the name
+  /// it has before this method, even when another column is renamed into that name. A matching column without a value
+  /// is removed, and leaves the column under the new name as it is.
   @VisibleForTesting
   void renamePrefixes(GenericRow record) {
     assert !_prefixesToRename.isEmpty();
-    List<String> fields = new ArrayList<>(record.getFieldToValueMap().keySet());
-    for (String field : fields) {
+    List<String> fields = new ArrayList<>();
+    List<String> newNames = new ArrayList<>();
+    for (String field : record.getFieldToValueMap().keySet()) {
       String newName = renamePrefix(field);
-      if (newName == null) {
+      if (newName != null) {
+        fields.add(field);
+        newNames.add(newName);
+      }
+    }
+    int numFields = fields.size();
+    Object[] values = new Object[numFields];
+    for (int i = 0; i < numFields; i++) {
+      values[i] = record.removeValue(fields.get(i));
+    }
+    for (int i = 0; i < numFields; i++) {
+      Object value = values[i];
+      if (value == null) {
         continue;
       }
-      Object value = record.removeValue(field);
+      String newName = newNames.get(i);
       if (newName.isEmpty() || record.getValue(newName) != null) {
         throw new RuntimeException(
-            String.format("Name conflict after attempting to rename field %s to %s", field, newName));
+            String.format("Name conflict after attempting to rename field %s to %s", fields.get(i), newName));
       }
       record.putValue(newName, value);
     }
   }
 
+  /// Returns the name of the field after its prefix is renamed, or `null` when no prefix to rename matches.
   @Nullable
-  private String renamePrefix(String field) {
+  String renamePrefix(String field) {
     for (Map.Entry<String, String> entry : _prefixesToRename.entrySet()) {
       String prefix = entry.getKey();
       if (field.startsWith(prefix)) {
@@ -446,6 +528,7 @@ public class ComplexTypeTransformer implements RecordTransformer {
           }
         }
         if (!innerMapFields.isEmpty()) {
+          innerMapFields.sort(Comparator.reverseOrder());
           flattenMap(path, map, innerMapFields);
         }
       } else if (value instanceof Collection && _fieldsToUnnest.contains(concatName)) {
@@ -454,7 +537,7 @@ public class ComplexTypeTransformer implements RecordTransformer {
           for (Object inner : collection) {
             if (inner instanceof Map) {
               Map<String, Object> innerMap = (Map<String, Object>) inner;
-              flattenMap(concatName, innerMap, new ArrayList<>(innerMap.keySet()));
+              flattenMap(concatName, innerMap, getKeysToFlatten(innerMap));
             }
           }
         } else if (shallConvertToJson(collection)) {
@@ -473,7 +556,7 @@ public class ComplexTypeTransformer implements RecordTransformer {
           for (Object inner : array) {
             if (inner instanceof Map) {
               Map<String, Object> innerMap = (Map<String, Object>) inner;
-              flattenMap(concatName, innerMap, new ArrayList<>(innerMap.keySet()));
+              flattenMap(concatName, innerMap, getKeysToFlatten(innerMap));
             }
           }
         } else if (shallConvertToJson(array)) {
