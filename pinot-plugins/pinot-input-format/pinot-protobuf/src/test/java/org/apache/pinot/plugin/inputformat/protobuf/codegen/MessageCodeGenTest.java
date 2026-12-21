@@ -302,8 +302,9 @@ public class MessageCodeGenTest {
     MessageCodeGen messageCodeGen = new MessageCodeGen();
     Queue<Descriptors.Descriptor> queue = new ArrayDeque<>();
     Map<String, MessageCodeGen.MessageDecoderMethod> msgDecodeCode = new HashMap<>();
+    // `NestedMessage.nested_string_field` names a field of the nested message type, which is not read
     Set<String> fieldsToRead = Set.of(STRING_FIELD, COMPLEX_MAP, REPEATED_NESTED_MESSAGES, REPEATED_BYTES,
-        NULLABLE_DOUBLE_FIELD);
+        NULLABLE_DOUBLE_FIELD, "NestedMessage." + NESTED_STRING_FIELD);
 
     queue.add(ComplexTypes.TestMessage.getDescriptor());
     messageCodeGen.generateDecodeCodeForAMessage(msgDecodeCode, queue, fieldsToRead);

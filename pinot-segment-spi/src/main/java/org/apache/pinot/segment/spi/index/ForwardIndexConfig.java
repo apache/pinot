@@ -24,6 +24,7 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.common.base.Preconditions;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -49,11 +50,24 @@ public class ForwardIndexConfig extends IndexConfig {
   // Bound one fixed-width raw entry to about 1 MiB even with 16-byte values.
   private static final int MAX_SUPPORTED_NUM_MULTI_VALUES = 65_536;
 
-  private static int _defaultRawIndexWriterVersion = 4;
-  private static String _defaultTargetMaxChunkSize = "1MB";
-  private static int _defaultTargetMaxChunkSizeBytes = 1024 * 1024;
-  private static int _defaultTargetDocsPerChunk = 1000;
+  // The defaults are volatile for the same reason as the compression type below. A call that starts after a setter
+  // returns sees the new value, which getDefault() relies on to stop returning a config built under the old one.
+  private static volatile int _defaultRawIndexWriterVersion = 4;
+  private static volatile ChunkSizeDefault _defaultTargetMaxChunkSize = new ChunkSizeDefault("1MB", 1024 * 1024);
+  private static volatile int _defaultTargetDocsPerChunk = 1000;
   private static volatile ChunkCompressionType _defaultCompressionType = ChunkCompressionType.LZ4;
+
+  /// The default target max chunk size and its parsed byte count, published as one object so that they always match:
+  /// a config whose size equals the default takes the default's byte count instead of parsing it.
+  private static final class ChunkSizeDefault {
+    final String _size;
+    final int _bytes;
+
+    ChunkSizeDefault(String size, int bytes) {
+      _size = size;
+      _bytes = bytes;
+    }
+  }
 
   public static int getDefaultRawWriterVersion() {
     return _defaultRawIndexWriterVersion;
@@ -64,16 +78,17 @@ public class ForwardIndexConfig extends IndexConfig {
   }
 
   public static String getDefaultTargetMaxChunkSize() {
-    return _defaultTargetMaxChunkSize;
+    return _defaultTargetMaxChunkSize._size;
   }
 
   public static int getDefaultTargetMaxChunkSizeBytes() {
-    return _defaultTargetMaxChunkSizeBytes;
+    return _defaultTargetMaxChunkSize._bytes;
   }
 
+  /// Parses before publishing, so an invalid size throws and leaves the current default unchanged.
   public static void setDefaultTargetMaxChunkSize(String defaultTargetMaxChunkSize) {
-    _defaultTargetMaxChunkSize = defaultTargetMaxChunkSize;
-    _defaultTargetMaxChunkSizeBytes = (int) DataSizeUtils.toBytes(defaultTargetMaxChunkSize);
+    _defaultTargetMaxChunkSize =
+        new ChunkSizeDefault(defaultTargetMaxChunkSize, (int) DataSizeUtils.toBytes(defaultTargetMaxChunkSize));
   }
 
   public static int getDefaultTargetDocsPerChunk() {
@@ -165,8 +180,35 @@ public class ForwardIndexConfig extends IndexConfig {
     }
   }
 
+  /// Default config per encoding type, indexed by ordinal. Rebuilt by [#getDefault] when a static default it captured
+  /// has changed since. Racy publication is safe because the config is immutable and its fields are final.
+  private static final ForwardIndexConfig[] DEFAULTS = new ForwardIndexConfig[EncodingType.values().length];
+
+  /// Returns the config used for a column that has no forward index config. The instance is shared, because this is
+  /// called for every column whenever index configs are resolved, such as on every reload check. Sharing is safe
+  /// because the config is immutable, including its [#getConfigs()] map.
+  ///
+  /// Reuse is best effort: concurrent callers can get different instances for the same defaults, so a different
+  /// instance does not mean a default changed. A cached instance is reused only when its captured values match the
+  /// current defaults.
   public static ForwardIndexConfig getDefault(EncodingType encodingType) {
-    return new Builder(encodingType).build();
+    int ordinal = encodingType.ordinal();
+    ForwardIndexConfig config = DEFAULTS[ordinal];
+    if (config == null || !config.hasCurrentStaticDefaults()) {
+      config = new Builder(encodingType).build();
+      DEFAULTS[ordinal] = config;
+    }
+    return config;
+  }
+
+  /// Every static default the [Builder] captures must be checked here, or [#getDefault] keeps returning a stale config
+  /// after it changes. The compression type default is not captured: it is applied when an index is created.
+  private boolean hasCurrentStaticDefaults() {
+    ChunkSizeDefault chunkSizeDefault = _defaultTargetMaxChunkSize;
+    return _rawIndexWriterVersion == _defaultRawIndexWriterVersion
+        && _targetMaxChunkSize.equals(chunkSizeDefault._size)
+        && _targetMaxChunkSizeBytes == chunkSizeDefault._bytes
+        && _targetDocsPerChunk == _defaultTargetDocsPerChunk;
   }
 
   public static ForwardIndexConfig getDisabled() {
@@ -221,16 +263,23 @@ public class ForwardIndexConfig extends IndexConfig {
     _codecSpec = codecSpec == null ? null : CodecSpecParser.parse(codecSpec).toDslString();
     _deriveNumDocsPerChunk = Boolean.TRUE.equals(deriveNumDocsPerChunk);
     _rawIndexWriterVersion = rawIndexWriterVersion == null ? _defaultRawIndexWriterVersion : rawIndexWriterVersion;
-    _targetMaxChunkSize = targetMaxChunkSize == null ? _defaultTargetMaxChunkSize : targetMaxChunkSize;
-    _targetMaxChunkSizeBytes =
-        targetMaxChunkSize == null ? _defaultTargetMaxChunkSizeBytes : (int) DataSizeUtils.toBytes(targetMaxChunkSize);
+    // Read the size and its byte count from one snapshot, so a concurrent setter cannot pair one default's size with
+    // another's byte count
+    ChunkSizeDefault chunkSizeDefault = _defaultTargetMaxChunkSize;
+    _targetMaxChunkSize = targetMaxChunkSize == null ? chunkSizeDefault._size : targetMaxChunkSize;
+    // Skip parsing the default size (the builder always passes one): the regex parse dominates construction cost
+    _targetMaxChunkSizeBytes = _targetMaxChunkSize.equals(chunkSizeDefault._size)
+        ? chunkSizeDefault._bytes
+        : (int) DataSizeUtils.toBytes(_targetMaxChunkSize);
     _targetDocsPerChunk = targetDocsPerChunk == null ? _defaultTargetDocsPerChunk : targetDocsPerChunk;
     Preconditions.checkArgument(
         maxNumMultiValues == null || (maxNumMultiValues > 0 && maxNumMultiValues <= MAX_SUPPORTED_NUM_MULTI_VALUES),
         "%s must be between 1 and %s, found: %s", MAX_NUM_MULTI_VALUES, MAX_SUPPORTED_NUM_MULTI_VALUES,
         maxNumMultiValues);
     _maxNumMultiValues = maxNumMultiValues;
-    _configs = configs != null ? configs : new HashMap<>();
+    // Read-only: the default config is shared JVM-wide by getDefault(), and Builder(other) passes this map on as is.
+    // A null value is allowed in JSON, so the copy is wrapped rather than built with Map.copyOf().
+    _configs = configs == null || configs.isEmpty() ? Map.of() : Collections.unmodifiableMap(new HashMap<>(configs));
     if (_compressionCodec != null) {
       _chunkCompressionType = toChunkCompressionType(_compressionCodec);
       _dictIdCompressionType =
@@ -388,7 +437,7 @@ public class ForwardIndexConfig extends IndexConfig {
     private String _codecSpec;
     private boolean _deriveNumDocsPerChunk = false;
     private int _rawIndexWriterVersion = _defaultRawIndexWriterVersion;
-    private String _targetMaxChunkSize = _defaultTargetMaxChunkSize;
+    private String _targetMaxChunkSize = _defaultTargetMaxChunkSize._size;
     private int _targetDocsPerChunk = _defaultTargetDocsPerChunk;
     @Nullable
     private Integer _maxNumMultiValues;
