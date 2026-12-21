@@ -183,6 +183,14 @@ public interface AccessControl extends FineGrainedAccessControl {
     return false;
   }
 
+  /// Authorizes a multi-stage materialized view refresh, first for the destination alone and then for the
+  /// destination and the sources of the compiled and physical plans. Regular query authorization still applies.
+  /// An override must authenticate the requester, authorize complete source reads and ensure that publishing the
+  /// result cannot expose data to readers whose source access is more restricted. A refresh marker is not a grant.
+  default boolean canRefreshMaterializedView(RequesterIdentity identity, String viewTableName, Set<String> tableNames) {
+    return allowsUnrestrictedTableReads(tableNames);
+  }
+
   /// Returns RLS/CLS filters for a particular table. By default, there are no RLS/CLS filters on any table.
   /// @param requesterIdentity requested identity
   /// @param table Table used in the query. Table name can be with or without tableType.

@@ -236,7 +236,7 @@ public class SortedIndexBasedFilterOperator extends BaseColumnFilterOperator {
   @Override
   public String toExplainString() {
     StringBuilder stringBuilder = new StringBuilder(EXPLAIN_NAME).append("(indexLookUp:sorted_index");
-    stringBuilder.append(",operator:").append(_predicateEvaluator.getPredicateType());
+    stringBuilder.append(",operator:").append(_predicateEvaluator.getPredicate().getType());
     stringBuilder.append(",predicate:").append(_predicateEvaluator.getPredicate().toString());
     return stringBuilder.append(')').toString();
   }
@@ -250,7 +250,7 @@ public class SortedIndexBasedFilterOperator extends BaseColumnFilterOperator {
   protected void explainAttributes(ExplainAttributeBuilder attributeBuilder) {
     super.explainAttributes(attributeBuilder);
     attributeBuilder.putString("indexLookUp", "sorted_index");
-    attributeBuilder.putString("operator", _predicateEvaluator.getPredicateType().name());
+    attributeBuilder.putString("operator", _predicateEvaluator.getPredicate().getType().name());
     attributeBuilder.putString("predicate", _predicateEvaluator.getPredicate().toString());
   }
 }

@@ -20,11 +20,14 @@ package org.apache.pinot.segment.local.segment.index.readers;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.segment.local.PinotBuffersAfterMethodCheckRule;
 import org.apache.pinot.segment.local.segment.creator.impl.nullvalue.NullValueVectorCreator;
 import org.apache.pinot.segment.spi.index.reader.NullValueVectorReader;
+import org.apache.pinot.segment.spi.memory.PinotByteBuffer;
 import org.apache.pinot.segment.spi.memory.PinotDataBuffer;
+import org.roaringbitmap.RoaringBitmap;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
@@ -59,7 +62,17 @@ public class NullValueVectorReaderImplTest implements PinotBuffersAfterMethodChe
       for (int i = 0; i < 100; i++) {
         Assert.assertTrue(reader.isNull(i));
       }
+      Assert.assertFalse(reader.isNonNull());
     }
+  }
+
+  @Test
+  public void testEmptyNullValueVector() {
+    RoaringBitmap nullBitmap = new RoaringBitmap();
+    byte[] bytes = new byte[nullBitmap.serializedSizeInBytes()];
+    nullBitmap.serialize(ByteBuffer.wrap(bytes));
+    NullValueVectorReader reader = new NullValueVectorReaderImpl(PinotByteBuffer.wrap(bytes));
+    Assert.assertTrue(reader.isNonNull());
   }
 
   @AfterClass
