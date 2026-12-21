@@ -28,6 +28,7 @@ import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
+import org.apache.pinot.common.metrics.ServerGauge;
 import org.apache.pinot.common.utils.SegmentUtils;
 import org.apache.pinot.core.data.manager.BaseTableDataManager;
 import org.apache.pinot.segment.local.data.manager.SegmentDataManager;
@@ -52,6 +53,8 @@ public class OfflineTableDataManager extends BaseTableDataManager {
   private final Map<Integer, Object> _upsertPartitionLocks = new ConcurrentHashMap<>();
   // Partitions of segments not loaded yet, to read each from ZK once. Removed once the segment is loaded.
   private final Map<String, Integer> _loadingSegmentPartitions = new ConcurrentHashMap<>();
+  // Whether each upsert partition is blocked by a segment not loaded, to warn once and to remove its gauge on shutdown
+  private final Map<Integer, Boolean> _blockedUpsertPartitions = new ConcurrentHashMap<>();
 
   /// Without the readiness check, segments added at startup also run the loaded check.
   public OfflineTableDataManager() {
@@ -92,6 +95,9 @@ public class OfflineTableDataManager extends BaseTableDataManager {
         _logger.warn("Caught exception while closing upsert metadata manager", e);
       }
     }
+    for (Integer partitionId : _blockedUpsertPartitions.keySet()) {
+      _serverMetrics.removePartitionGauge(_tableNameWithType, partitionId, ServerGauge.UPSERT_PARTITION_BLOCKED);
+    }
   }
 
   protected void doAddOnlineSegment(String segmentName)
@@ -126,7 +132,18 @@ public class OfflineTableDataManager extends BaseTableDataManager {
       return;
     }
     try {
-      if (_shutDown || !arePartitionSegmentsLoaded(partitionId)) {
+      if (_shutDown) {
+        return;
+      }
+      boolean blocked = !arePartitionSegmentsLoaded(partitionId);
+      Boolean wasBlocked = _blockedUpsertPartitions.put(partitionId, blocked);
+      if (blocked && !Boolean.TRUE.equals(wasBlocked)) {
+        _logger.warn("Upsert snapshot and removal of expired primary keys are blocked for partition: {} until all its "
+            + "segments are loaded", partitionId);
+      }
+      _serverMetrics.setValueOfPartitionGauge(_tableNameWithType, partitionId, ServerGauge.UPSERT_PARTITION_BLOCKED,
+          blocked ? 1 : 0);
+      if (blocked) {
         return;
       }
       synchronized (_upsertPartitionLocks.computeIfAbsent(partitionId, k -> new Object())) {

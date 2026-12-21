@@ -32,6 +32,8 @@ import org.apache.helix.store.zk.ZkHelixPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.pinot.common.metadata.segment.SegmentPartitionMetadata;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
+import org.apache.pinot.common.metrics.ServerGauge;
+import org.apache.pinot.common.metrics.ServerMetrics;
 import org.apache.pinot.core.data.manager.DuoSegmentDataManager;
 import org.apache.pinot.segment.local.upsert.PartitionUpsertMetadataManager;
 import org.apache.pinot.segment.local.upsert.UpsertContext;
@@ -54,6 +56,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.testng.Assert.assertEquals;
 
 
 /// Tests that [OfflineTableDataManager] takes the upsert snapshot and removes the expired primary keys of the partition
@@ -162,7 +165,10 @@ public class OfflineTableDataManagerTest {
   }
 
   /// A registered segment counts as loaded only once its upsert metadata is initialized. Until then its add is still
-  /// running or failed, or it is being replaced, and the snapshot or the removal could see its keys half added.
+  /// running or failed, or it is being replaced under the SYNC or SNAPSHOT consistency mode, and the snapshot or the
+  /// removal could see its keys half added. Under the NONE mode, the old segment stays registered while it is
+  /// replaced, so this check doesn't wait for it. A removal during that replace gives the same rows as one after it.
+  /// A blocked partition shows in the [ServerGauge#UPSERT_PARTITION_BLOCKED] gauge.
   @Test
   public void testWaitsForSegmentBeingAdded() {
     PartitionUpsertMetadataManager partitionManager = mockPartitionManager(30);
@@ -173,6 +179,8 @@ public class OfflineTableDataManagerTest {
     tableDataManager.registerSegment("adding", adding);
     tableDataManager.onUpsertSegmentAdded(0, partitionManager);
     verify(partitionManager, never()).takeSnapshot();
+    String blockedGauge = ServerGauge.UPSERT_PARTITION_BLOCKED.getGaugeName() + "." + TABLE_NAME_WITH_TYPE + ".0";
+    assertEquals(ServerMetrics.get().getGaugeValue(blockedGauge), 1L);
 
     // A replacement in progress, under the SYNC and SNAPSHOT consistency modes
     ImmutableSegmentDataManager replacement = new ImmutableSegmentDataManager(mock(ImmutableSegment.class));
@@ -185,6 +193,7 @@ public class OfflineTableDataManagerTest {
     tableDataManager.onUpsertSegmentAdded(0, partitionManager);
     verify(partitionManager).takeSnapshot();
     verify(partitionManager).removeExpiredPrimaryKeys();
+    assertEquals(ServerMetrics.get().getGaugeValue(blockedGauge), 0L);
   }
 
   /// A failure doesn't fail the segment add.
