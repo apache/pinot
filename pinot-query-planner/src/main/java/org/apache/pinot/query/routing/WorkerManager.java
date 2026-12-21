@@ -1708,14 +1708,14 @@ public class WorkerManager {
     long numRemoved = 0;
     for (Map<String, SegmentsToQuery> tableTypeToSegments : workerIdToSegmentsMap.values()) {
       for (SegmentsToQuery segmentsToQuery : tableTypeToSegments.values()) {
-        numRemoved += removePrunedSegments(segmentsToQuery.getSegments(), prunedSegments);
-        numRemoved += removePrunedSegments(segmentsToQuery.getOptionalSegments(), prunedSegments);
+        numRemoved += removePrunedSegmentsFromList(segmentsToQuery.getSegments(), prunedSegments);
+        numRemoved += removePrunedSegmentsFromList(segmentsToQuery.getOptionalSegments(), prunedSegments);
       }
     }
     return numRemoved;
   }
 
-  private static int removePrunedSegments(List<String> segments, Set<String> prunedSegments) {
+  private static int removePrunedSegmentsFromList(List<String> segments, Set<String> prunedSegments) {
     if (segments.isEmpty()) {
       return 0;
     }

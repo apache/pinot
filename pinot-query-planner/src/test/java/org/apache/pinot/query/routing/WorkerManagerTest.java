@@ -1474,6 +1474,30 @@ public class WorkerManagerTest {
   }
 
   @Test
+  public void testBrokerPruningPartitionedLeafDoesNotEditTheBrokerSegmentLists() {
+    // Broker pruning removes the pruned segments of the kept partitions in place, so it must do it on copies. The
+    // query with pruning removes segO1 and segR2 from its workers. The broker's own lists must still hold them, which
+    // the same query without pruning shows.
+    QueryEnvironment queryEnvironment = newHybridPartitionedQueryEnvironment(List.of("segO2"), List.of("segR1"));
+    String query = "SELECT col2 FROM testTable "
+        + "/*+ tableOptions(partition_function='hashcode', partition_key='col1', partition_size='4') */ "
+        + "WHERE col1 = 'foo'";
+    try (QueryEnvironment.CompiledQuery compiledQuery = queryEnvironment.compile(
+        "SET useBrokerPruning=true; " + query)) {
+      DispatchablePlanFragment leaf = leafFragment(compiledQuery.planQuery(0).getQueryPlan());
+      assertNotNull(leaf);
+      assertEquals(new HashSet<>(assignedSegments(leaf)), Set.of("segR1", "segO2"));
+    }
+    try (QueryEnvironment.CompiledQuery compiledQuery = queryEnvironment.compile(
+        "SET useBrokerPruning=false; " + query)) {
+      DispatchablePlanFragment leaf = leafFragment(compiledQuery.planQuery(1).getQueryPlan());
+      assertNotNull(leaf);
+      assertEquals(new HashSet<>(assignedSegments(leaf)),
+          Set.of("segO0", "segR0", "segO1", "segR1", "segO2", "segR2", "segO3", "segR3"));
+    }
+  }
+
+  @Test
   public void testPartitionedLeafWorkersCarryOptionalSegments() {
     QueryEnvironment queryEnvironment = newPartitionedQueryEnvironmentWithOptionalSegments();
     try (QueryEnvironment.CompiledQuery compiledQuery = queryEnvironment.compile(
@@ -1504,6 +1528,27 @@ public class WorkerManagerTest {
       assertEquals(leaf.getWorkerIdToSegmentsMap(), Map.of(
           0, offlineSegments(List.of("seg0", "seg2"), List.of("newSeg0")),
           1, offlineSegments(List.of("seg1", "seg3"), List.of("newSeg3"))
+      ));
+    }
+  }
+
+  @Test
+  public void testBrokerPruningPartitionedLeafRemovesPrunedSegmentsWithMultiplePartitionsPerWorker() {
+    QueryEnvironment queryEnvironment = newPartitionedQueryEnvironmentWithOptionalSegments();
+    try (QueryEnvironment.CompiledQuery compiledQuery = queryEnvironment.compile(
+        "SET useBrokerPruning=true; SELECT col2 FROM testTable "
+            + "/*+ tableOptions(partition_function='hashcode', partition_key='col1', partition_size='2') */ "
+            + "WHERE col1 = 'foo'")) {
+      DispatchableSubPlan dispatchableSubPlan = compiledQuery.planQuery(0).getQueryPlan();
+      // seg0, seg2 and seg3 are pruned. Partition 2 is dropped. Partitions 0 and 3 are kept for their optional
+      // segments, and the merged lists of their workers lose seg0 and seg3.
+      assertEquals(dispatchableSubPlan.getNumSegmentsPrunedByBroker(), 3);
+      DispatchablePlanFragment leaf = leafFragment(dispatchableSubPlan);
+      assertNotNull(leaf);
+      // Worker 0 scans partitions 0 and 2, worker 1 partitions 1 and 3
+      assertEquals(leaf.getWorkerIdToSegmentsMap(), Map.of(
+          0, offlineSegments(List.of(), List.of("newSeg0")),
+          1, offlineSegments(List.of("seg1"), List.of("newSeg3"))
       ));
     }
   }
