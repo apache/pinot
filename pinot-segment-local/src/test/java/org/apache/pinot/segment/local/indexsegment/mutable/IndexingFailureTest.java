@@ -49,7 +49,9 @@ import org.apache.pinot.segment.local.realtime.impl.RealtimeSegmentConfig;
 import org.apache.pinot.segment.local.realtime.impl.RealtimeSegmentStatsHistory;
 import org.apache.pinot.segment.local.realtime.impl.invertedindex.MultiColumnRealtimeLuceneTextIndex;
 import org.apache.pinot.segment.local.realtime.impl.invertedindex.RealtimeLuceneIndexRefreshManager;
+import org.apache.pinot.segment.local.realtime.impl.invertedindex.RealtimeLuceneTextIndex;
 import org.apache.pinot.segment.local.realtime.impl.invertedindex.RealtimeLuceneTextIndexSearcherPool;
+import org.apache.pinot.segment.local.segment.creator.impl.text.RejectedTextDocumentException;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.upsert.ConcurrentMapPartitionUpsertMetadataManager;
 import org.apache.pinot.segment.local.upsert.ConcurrentMapPartitionUpsertMetadataManagerForConsistentDeletes;
@@ -70,6 +72,7 @@ import org.apache.pinot.segment.spi.index.reader.ForwardIndexReader;
 import org.apache.pinot.segment.spi.index.reader.ForwardIndexReaderContext;
 import org.apache.pinot.segment.spi.index.reader.JsonIndexReader;
 import org.apache.pinot.segment.spi.index.reader.MultiColumnTextIndexReader;
+import org.apache.pinot.segment.spi.index.reader.TextIndexReader;
 import org.apache.pinot.segment.spi.partition.PartitionFunction;
 import org.apache.pinot.spi.config.table.DedupConfig;
 import org.apache.pinot.spi.config.table.FieldConfig;
@@ -126,6 +129,8 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
   private static final File TEMP_DIR = new File(FileUtils.getTempDirectory(), "IndexingFailureTest");
   private static final MultiColumnTextIndexConfig TEXT_INDEX_CONFIG = new MultiColumnTextIndexConfig(List.of(TEXT_COL),
       Map.of(FieldConfig.TEXT_INDEX_LUCENE_ANALYZER_CLASS, KeywordAnalyzer.class.getName()), null);
+  // KeywordAnalyzer indexes the value as one term, which exceeds the maximum term length of Lucene
+  private static final String REJECTED_TEXT = "a".repeat(40_000);
 
   private MutableSegmentImpl _mutableSegment;
   private ServerMetrics _serverMetrics;
@@ -1997,8 +2002,10 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
     return false;
   }
 
-  @Test
-  public void testMultiColumnTextIndexingFailures()
+  /// Lucene rejects a document with a term longer than it allows, and the text index then holds a document without text
+  /// in its place. So the row is published in both modes, and the doc ids of the rows after it stay aligned.
+  @Test(dataProvider = "booleanValues")
+  public void testMultiColumnTextIndexingFailures(boolean continueOnError)
       throws Exception {
     Schema schema = new Schema.SchemaBuilder()
         .setSchemaName(TABLE_NAME)
@@ -2009,11 +2016,11 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
         .setMultiColumnTextIndexConfig(TEXT_INDEX_CONFIG)
         .build();
     String segmentName = TABLE_NAME + "__0__0__20240601T1818Z";
-    MutableSegmentImpl mutableSegment = createMultiColumnTextSegment(schema, tableConfig, segmentName);
+    MutableSegmentImpl mutableSegment =
+        createMultiColumnTextSegment(schema, tableConfig, segmentName, continueOnError);
     try {
       indexText(mutableSegment, "first");
-      // KeywordAnalyzer indexes the value as one term, which exceeds the maximum term length of Lucene
-      indexText(mutableSegment, "a".repeat(40_000));
+      indexRejectedText(mutableSegment, continueOnError);
       indexText(mutableSegment, "third");
       assertEquals(mutableSegment.getNumDocsIndexed(), 3);
       verify(_serverMetrics, times(1)).addMeteredTableValue(matches("-MULTI_COLUMN_TEXT-indexingError$"),
@@ -2038,6 +2045,74 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
       mutableSegment.destroy();
       FileUtils.deleteQuietly(TEMP_DIR);
     }
+  }
+
+  /// Same as [#testMultiColumnTextIndexingFailures] for a single-column text index, which the sealed segment either
+  /// rebuilds from the forward index or takes over from the consuming segment.
+  @Test(dataProvider = "booleanValues")
+  public void testRejectedTextDocumentSeals(boolean reuseMutableIndex)
+      throws Exception {
+    Schema schema = textSchema();
+    TableConfig tableConfig = textTableConfig(reuseMutableIndex);
+    for (boolean continueOnError : new boolean[]{true, false}) {
+      String segmentName = TABLE_NAME + "__0__0__20240601T1818Z";
+      MutableSegmentImpl mutableSegment = createTextSegment(schema, tableConfig, segmentName, continueOnError);
+      try {
+        indexText(mutableSegment, "first");
+        indexRejectedText(mutableSegment, continueOnError);
+        indexText(mutableSegment, "third");
+        assertEquals(mutableSegment.getNumDocsIndexed(), 3);
+        verify(_serverMetrics, times(1)).addMeteredTableValue(matches("-TEXT-indexingError$"),
+            eq(ServerMeter.INDEXING_FAILURES), eq(1L));
+        reset(_serverMetrics);
+
+        TextIndexReader textIndex = mutableSegment.getDataSource(TEXT_COL).getTextIndex();
+        ((RealtimeLuceneTextIndex) textIndex).getSearcherManager().maybeRefreshBlocking();
+        assertTextMatches(textIndex);
+
+        // Reusing the mutable index takes the segment name from this directory name, which the server sets the same way
+        File outputDir = new File(TEMP_DIR, "tmp-" + segmentName + "-" + System.currentTimeMillis());
+        new RealtimeSegmentConverter(mutableSegment, new SegmentZKPropsConfig(), outputDir.getAbsolutePath(), schema,
+            tableConfig.getTableName(), tableConfig, segmentName, false).build(SegmentVersion.v3);
+        ImmutableSegment immutableSegment =
+            ImmutableSegmentLoader.load(new File(outputDir, segmentName), new IndexLoadingConfig(tableConfig, schema));
+        try {
+          assertEquals(immutableSegment.getSegmentMetadata().getTotalDocs(), 3);
+          assertTextMatches(immutableSegment.getDataSource(TEXT_COL).getTextIndex());
+          assertEquals(immutableSegment.getRecord(1, new GenericRow()).getValue(TEXT_COL), REJECTED_TEXT);
+        } finally {
+          immutableSegment.destroy();
+        }
+      } finally {
+        mutableSegment.destroy();
+        FileUtils.deleteQuietly(TEMP_DIR);
+      }
+    }
+  }
+
+  /// Only a rejected document is known to have one in its place. After any other failure the text index may miss the
+  /// row, which would shift the doc ids after it, so the row stays unpublished and the segment becomes terminal.
+  @Test
+  public void testTextIndexFailureIsTerminal()
+      throws Exception {
+    MutableSegmentImpl mutableSegment =
+        createTextSegment(textSchema(), textTableConfig(false), TABLE_NAME + "__0__0__20240601T1818Z", true);
+    try {
+      indexText(mutableSegment, "first");
+      MutableSegmentImplTestUtils.failNextIndexWrite(mutableSegment, TEXT_COL, StandardIndexes.text());
+      expectThrows(RuntimeException.class, () -> indexText(mutableSegment, "second"));
+      assertEquals(mutableSegment.getLastIndexingOutcome(), IndexingOutcome.REJECTED);
+      assertTrue(mutableSegment.hasUnrecoverableIndexingFailure());
+      assertEquals(mutableSegment.getNumDocsIndexed(), 1);
+    } finally {
+      mutableSegment.destroy();
+      FileUtils.deleteQuietly(TEMP_DIR);
+    }
+  }
+
+  private static void assertTextMatches(TextIndexReader textIndex) {
+    assertEquals(textIndex.getDocIds("first"), ImmutableRoaringBitmap.bitmapOf(0));
+    assertEquals(textIndex.getDocIds("third"), ImmutableRoaringBitmap.bitmapOf(2));
   }
 
   private static void assertTextMatches(MultiColumnTextIndexReader textIndex) {
@@ -2082,23 +2157,65 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
         anyLong());
   }
 
-  private MutableSegmentImpl createMultiColumnTextSegment(Schema schema, TableConfig tableConfig, String segmentName) {
+  private static Schema textSchema() {
+    return new Schema.SchemaBuilder().setSchemaName(TABLE_NAME)
+        .addSingleValueDimension(TEXT_COL, FieldSpec.DataType.STRING)
+        .build();
+  }
+
+  private static TableConfig textTableConfig(boolean reuseMutableIndex) {
+    FieldConfig textFieldConfig = new FieldConfig.Builder(TEXT_COL).withEncodingType(FieldConfig.EncodingType.RAW)
+        .withIndexTypes(List.of(FieldConfig.IndexType.TEXT))
+        .withProperties(Map.of(FieldConfig.TEXT_INDEX_LUCENE_ANALYZER_CLASS, KeywordAnalyzer.class.getName(),
+            FieldConfig.TEXT_INDEX_LUCENE_REUSE_MUTABLE_INDEX, String.valueOf(reuseMutableIndex)))
+        .build();
+    return new TableConfigBuilder(TableType.REALTIME).setTableName(TABLE_NAME)
+        .setNoDictionaryColumns(List.of(TEXT_COL)).setFieldConfigList(List.of(textFieldConfig)).build();
+  }
+
+  private MutableSegmentImpl createTextSegment(Schema schema, TableConfig tableConfig, String segmentName,
+      boolean continueOnError) {
+    return createTextSegment(new RealtimeSegmentConfig.Builder(tableConfig, schema), schema, tableConfig, segmentName,
+        continueOnError);
+  }
+
+  private MutableSegmentImpl createMultiColumnTextSegment(Schema schema, TableConfig tableConfig, String segmentName,
+      boolean continueOnError) {
+    return createTextSegment(new RealtimeSegmentConfig.Builder().setTextIndexConfig(TEXT_INDEX_CONFIG), schema,
+        tableConfig, segmentName, continueOnError);
+  }
+
+  private MutableSegmentImpl createTextSegment(RealtimeSegmentConfig.Builder configBuilder, Schema schema,
+      TableConfig tableConfig, String segmentName, boolean continueOnError) {
     RealtimeSegmentStatsHistory statsHistory = mock(RealtimeSegmentStatsHistory.class);
     when(statsHistory.getEstimatedCardinality(anyString())).thenReturn(200);
     when(statsHistory.getEstimatedAvgColSize(anyString())).thenReturn(32);
-    RealtimeSegmentConfig config = new RealtimeSegmentConfig.Builder()
+    RealtimeSegmentConfig config = configBuilder
         .setTableNameWithType(tableConfig.getTableName())
         .setSegmentName(segmentName)
         .setStreamName(TABLE_NAME)
         .setSchema(schema)
         .setCapacity(100000)
-        .setTextIndexConfig(TEXT_INDEX_CONFIG)
         .setSegmentZKMetadata(new SegmentZKMetadata(segmentName))
         .setMemoryManager(new DirectMemoryManager(segmentName))
         .setStatsHistory(statsHistory)
+        .setContinueOnError(continueOnError)
         .setConsumerDir(new File(TEMP_DIR, "consumerDir").getAbsolutePath())
         .build();
     return new MutableSegmentImpl(config, _serverMetrics);
+  }
+
+  /// Indexes a value that Lucene rejects and checks that its row is published. With `continueOnError` disabled, the
+  /// failure is rethrown after that.
+  private static void indexRejectedText(MutableSegmentImpl mutableSegment, boolean continueOnError)
+      throws IOException {
+    if (continueOnError) {
+      indexText(mutableSegment, REJECTED_TEXT);
+    } else {
+      expectThrows(RejectedTextDocumentException.class, () -> indexText(mutableSegment, REJECTED_TEXT));
+    }
+    assertEquals(mutableSegment.getLastIndexingOutcome(), IndexingOutcome.PUBLISHED);
+    assertFalse(mutableSegment.hasUnrecoverableIndexingFailure());
   }
 
   private static void indexText(MutableSegmentImpl mutableSegment, String value)

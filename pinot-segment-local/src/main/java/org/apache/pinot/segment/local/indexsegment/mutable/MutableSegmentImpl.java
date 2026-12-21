@@ -63,6 +63,7 @@ import org.apache.pinot.segment.local.realtime.impl.forward.SameValueMutableForw
 import org.apache.pinot.segment.local.realtime.impl.invertedindex.MultiColumnRealtimeLuceneTextIndex;
 import org.apache.pinot.segment.local.realtime.impl.json.MutableJsonIndexImpl;
 import org.apache.pinot.segment.local.realtime.impl.nullvalue.MutableNullValueVector;
+import org.apache.pinot.segment.local.segment.creator.impl.text.RejectedTextDocumentException;
 import org.apache.pinot.segment.local.segment.index.datasource.MutableDataSource;
 import org.apache.pinot.segment.local.segment.index.dictionary.DictionaryIndexType;
 import org.apache.pinot.segment.local.segment.index.map.MutableMapDataSource;
@@ -1095,14 +1096,16 @@ public class MutableSegmentImpl implements MutableSegment {
     if (_multiColumnValues != null) {
       try {
         // Multi-column text is a row-level secondary index. It is written only after every column has a finalized
-        // value in `_multiColumnValues`. There is no per-doc rollback, and the sealed index cannot skip a doc, so a
-        // failure is terminal like a single-column text index failure.
+        // value in `_multiColumnValues`. There is no per-doc rollback, so a failure is terminal like a single-column
+        // text index failure, unless the index kept a document without text in this doc's place.
         _multiColumnTextIndex.add(_multiColumnValues);
       } catch (Exception e) {
-        recordOrDeferIndexingError(null, "MULTI_COLUMN_TEXT", e);
+        recordOrDeferIndexingError(_multiColumnTextMetadata.getColumns().toString(), "MULTI_COLUMN_TEXT", e);
         rowHadError = true;
         state.noteError(e);
-        state.noteRepairFailure(e);
+        if (!(e instanceof RejectedTextDocumentException)) {
+          state.noteRepairFailure(e);
+        }
       } finally {
         Collections.fill(_multiColumnValues, null);
       }
@@ -1467,6 +1470,9 @@ public class MutableSegmentImpl implements MutableSegment {
         if (indexType.equals(StandardIndexes.inverted())) {
           // Seal-time sorting must not rely on the postings; the sealed inverted index is rebuilt from forward values.
           indexContainer._invertedIndexIncomplete = true;
+        } else if (e instanceof RejectedTextDocumentException) {
+          // The text index holds a document without text for this doc, so the doc must not be added again.
+          secondaryWrittenRowIds[i] = rowId;
         } else if (!canSealWithoutSecondaryEntry(indexContainer, indexType)) {
           state.noteRepairFailure(e);
         }
@@ -1479,7 +1485,9 @@ public class MutableSegmentImpl implements MutableSegment {
   /// bloom filter indexes are rebuilt from the forward values at seal time. The JSON, H3, FST and IFST creators
   /// rebuild from the forward values too, but only skip a bad value when `continueOnError` (or, for JSON,
   /// `skipInvalidJson`) is set; otherwise sealing would fail on the same value. Text (which can reuse the mutable
-  /// index), vector and plugin indexes have no such fallback, so their failure is terminal.
+  /// index), vector and plugin indexes have no such fallback, so their failure is terminal. The exception is a text
+  /// value Lucene rejects (see [RejectedTextDocumentException]): both the mutable and the sealed index hold a document
+  /// without text in its place, so that index does not miss the document.
   private boolean canSealWithoutSecondaryEntry(IndexContainer indexContainer, IndexType<?, ?, ?> indexType) {
     if (indexType.equals(StandardIndexes.range()) || indexType.equals(StandardIndexes.bloomFilter())) {
       return true;
