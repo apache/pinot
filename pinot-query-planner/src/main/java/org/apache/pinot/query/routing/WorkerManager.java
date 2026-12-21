@@ -1571,12 +1571,7 @@ public class WorkerManager {
 
     // Broker pruning: the partitions to keep (null means keep all). Partitions absent from the set are skipped below.
     Set<Integer> partitionsToKeep = computePartitionsToKeep(prunedSegments, metadata, partitionInfoMap);
-    if (partitionsToKeep != null) {
-      long numSegmentsPrunedByBroker = countPrunedSegments(partitionInfoMap, partitionsToKeep);
-      if (numSegmentsPrunedByBroker > 0) {
-        context.addNumSegmentsPrunedByBroker(numSegmentsPrunedByBroker);
-      }
-    } else {
+    if (partitionsToKeep == null) {
       // Every partition needs a worker here (pruning is off for a pre-partitioned leaf and for a leaf of a reduced
       // colocated group), so a partition that holds data without a fully replicated server has nowhere to go: report it
       // rather than dropping (or padding away) its rows. The other cause of a data-holding partition without an entry,
@@ -1598,6 +1593,15 @@ public class WorkerManager {
       assignMultiplePartitionsPerWorker(tableName, context.getRequestId(), numWorkers, partitionInfoMap,
           partitionClassIds, partitionsToKeep, paddingInfo, _routingManager.getEnabledServerInstanceMap(),
           workerIdToServerInstanceMap, workerIdToSegmentsMap);
+    }
+    if (partitionsToKeep != null) {
+      // Not null when partitionsToKeep is not null, see computePartitionsToKeep.
+      assert prunedSegments != null;
+      long numSegmentsPrunedByBroker = countPrunedSegments(partitionInfoMap, partitionsToKeep)
+          + removePrunedSegments(workerIdToSegmentsMap, prunedSegments);
+      if (numSegmentsPrunedByBroker > 0) {
+        context.addNumSegmentsPrunedByBroker(numSegmentsPrunedByBroker);
+      }
     }
     checkLeafWorkerAssignment(tableName, partitionClassIds, workerIdToServerInstanceMap, workerIdToSegmentsMap);
     metadata.setWorkerIdToServerInstanceMap(workerIdToServerInstanceMap);
@@ -1636,11 +1640,9 @@ public class WorkerManager {
   /// disagree. Judging by pruner verdict rather than by recomputing the partition id from the table-level function
   /// name is also what keeps it correct for every partition function and per-segment function config.
   ///
-  /// Note that pruning here is partition-level, not segment-level: a surviving partition dispatches all of its
-  /// segments, including ones the pruners eliminated (the server-side pruners drop those again cheaply). This keeps
-  /// surviving partitions' assignments identical to the unpruned path -- the only behavioral delta is dropped
-  /// workers -- at the cost of a lower pruning ceiling than the non-partitioned path for partitions with mixed-match
-  /// segments. Segment-level pruning within surviving partitions is a possible follow-up.
+  /// This decides which partitions keep a worker. Within a kept partition, [#removePrunedSegments] then drops the
+  /// segments that are provably pruned, so a filter that matches some segments of every partition (a time filter on a
+  /// table partitioned by another column) prunes as much as on the non-partitioned path.
   @Nullable
   private static Set<Integer> computePartitionsToKeep(@Nullable Set<String> prunedSegments,
       DispatchablePlanMetadata metadata, PartitionInfo[] partitionInfoMap) {
@@ -1689,6 +1691,37 @@ public class WorkerManager {
       }
     }
     return numPrunedSegments;
+  }
+
+  /// Removes the provably pruned segments from the segments of each worker and returns how many it removed. A worker
+  /// keeps its place and its worker id, so the exchanges see the same workers as without this step. A worker of a kept
+  /// partition always keeps at least one segment, optional or not, because [#computePartitionsToKeep] keeps only
+  /// partitions with a segment that is not provably pruned. A segment list can become empty, which the server accepts.
+  ///
+  /// Only for a leaf that decides on its own which partitions to keep (see [#computePartitionsToKeep]). The segment
+  /// lists must be the copies that the assignment made, never the lists that the broker publishes.
+  private static long removePrunedSegments(Map<Integer, Map<String, SegmentsToQuery>> workerIdToSegmentsMap,
+      Set<String> prunedSegments) {
+    if (prunedSegments.isEmpty()) {
+      return 0;
+    }
+    long numRemoved = 0;
+    for (Map<String, SegmentsToQuery> tableTypeToSegments : workerIdToSegmentsMap.values()) {
+      for (SegmentsToQuery segmentsToQuery : tableTypeToSegments.values()) {
+        numRemoved += removePrunedSegments(segmentsToQuery.getSegments(), prunedSegments);
+        numRemoved += removePrunedSegments(segmentsToQuery.getOptionalSegments(), prunedSegments);
+      }
+    }
+    return numRemoved;
+  }
+
+  private static int removePrunedSegments(List<String> segments, Set<String> prunedSegments) {
+    if (segments.isEmpty()) {
+      return 0;
+    }
+    int sizeBefore = segments.size();
+    segments.removeIf(prunedSegments::contains);
+    return sizeBefore - segments.size();
   }
 
   /// Pick one worker per partition for partitioned leaf stage. There is one partition per class here, so a class id is

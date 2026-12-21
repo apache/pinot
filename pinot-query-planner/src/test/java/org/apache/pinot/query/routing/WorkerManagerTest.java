@@ -1105,14 +1105,13 @@ public class WorkerManagerTest {
             + "/*+ tableOptions(partition_function='hashcode', partition_key='col1', partition_size='4') */ "
             + "WHERE col1 = 'foo'")) {
       DispatchableSubPlan dispatchableSubPlan = compiledQuery.planQuery(0).getQueryPlan();
-      // Pruned = both segments of partitions 0 and 3.
-      assertEquals(dispatchableSubPlan.getNumSegmentsPrunedByBroker(), 4);
+      // Pruned = both segments of partitions 0 and 3, plus segO1 and segR2 of the kept partitions.
+      assertEquals(dispatchableSubPlan.getNumSegmentsPrunedByBroker(), 6);
       DispatchablePlanFragment leaf = leafFragment(dispatchableSubPlan);
       assertNotNull(leaf);
       assertEquals(leaf.getWorkerIdToSegmentsMap().size(), 2);
-      // Pruning is partition-level: surviving partitions dispatch ALL their segments, so the non-matching segO1 and
-      // segR2 are still included alongside the matching segR1 and segO2.
-      assertEquals(new HashSet<>(assignedSegments(leaf)), Set.of("segO1", "segR1", "segO2", "segR2"));
+      // A kept partition dispatches only its segments that are not provably pruned.
+      assertEquals(new HashSet<>(assignedSegments(leaf)), Set.of("segR1", "segO2"));
     }
   }
 
@@ -1518,14 +1517,14 @@ public class WorkerManagerTest {
             + "WHERE col1 = 'foo'")) {
       DispatchableSubPlan dispatchableSubPlan = compiledQuery.planQuery(0).getQueryPlan();
       // seg0, seg2 and seg3 are pruned. Only partition 2 is dropped for it: the optional segments of partitions 0 and
-      // 3 are not pruned, so their workers stay to query them.
-      assertEquals(dispatchableSubPlan.getNumSegmentsPrunedByBroker(), 1);
+      // 3 are not pruned, so their workers stay to query them, without the pruned seg0 and seg3.
+      assertEquals(dispatchableSubPlan.getNumSegmentsPrunedByBroker(), 3);
       DispatchablePlanFragment leaf = leafFragment(dispatchableSubPlan);
       assertNotNull(leaf);
       assertEquals(leaf.getWorkerIdToSegmentsMap(), Map.of(
-          0, offlineSegments(List.of("seg0"), List.of("newSeg0")),
+          0, offlineSegments(List.of(), List.of("newSeg0")),
           1, offlineSegments("seg1"),
-          2, offlineSegments(List.of("seg3"), List.of("newSeg3"))
+          2, offlineSegments(List.of(), List.of("newSeg3"))
       ));
     }
   }
