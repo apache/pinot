@@ -745,12 +745,11 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
   /// nothing, when the state cannot be moved safely. It must not throw once it has moved any state, because the caller
   /// can undo nothing and drops the view pairing only on a clean `false`. The default supports no in place replace.
   ///
-  /// Before it returns `true`, every writer that resolved a record to the old copy must have finished its bitmap
-  /// update and its snapshot and view marks, because the caller then marks only the new copy for the next snapshot
-  /// and refreshes the view of the new copy once. Those writers are the consuming segment's ingestion, replays of
-  /// other segments of the partition, the metadataTTL and deletedKeysTTL sweeps that remove doc ids, partial upsert
-  /// reads of the old copy's previous row, and a consuming segment's revert and remove. The base holds nothing they
-  /// take, so the manager must wait for every holder of its per-key locks itself.
+  /// The manager need not wait for writers that resolved a record to the old copy. Instead, a writer that resolves a
+  /// copy through a manager-owned id must look the id up again after its bitmap update and call
+  /// [#markSegmentUpdated] on the copy the id names then, if that is not the copy it updated. Those writers are the
+  /// consuming segment's ingestion, replays of other segments, the metadataTTL and deletedKeysTTL sweeps, partial
+  /// upsert reads of the old copy's previous row, and a consuming segment's revert and remove.
   protected boolean doReplaceSegmentInPlace(ImmutableSegmentImpl segment, ImmutableSegmentImpl oldSegment) {
     return false;
   }
@@ -1215,6 +1214,7 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
       // processing the segment, which can hold the segmentLock for long, e.g. reloading the segment.
       String segmentName = segment.getSegmentName();
       Lock segmentLock = tableDataManager.getSegmentLock(segmentName);
+      Double mark = null;
       boolean locked = segmentLock.tryLock();
       if (!locked) {
         // The snapshot kept on disk might have become stale, so skip creating new snapshot files in the next loop to
@@ -1234,6 +1234,8 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
           isSegmentSkipped = true;
           continue;
         }
+        // Drop the mark before reading the bitmaps, so an update made after the read marks the segment again
+        mark = _updatedSegmentMaxComparisonValues.remove(segment);
         ThreadSafeMutableRoaringBitmap validDocIds = segment.getValidDocIds();
         // NOTE: Segment out of TTL without snapshot might have null validDocIds
         if (validDocIds != null) {
@@ -1254,11 +1256,11 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
             numQueryableDocIdsInSnapshot += queryableDocIdsOnDiskBitmap.getCardinality();
           }
         }
-        _updatedSegmentsSinceLastSnapshot.remove(segment);
         numImmutableSegments++;
       } catch (Exception e) {
         _logger.warn("Caught exception while taking snapshot for segment: {}, skipping", segmentName, e);
         isSegmentSkipped = true;
+        restoreSnapshotMark(segment, mark);
       } finally {
         segmentLock.unlock();
       }
@@ -1274,6 +1276,7 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
         // written for it, so the snapshots kept on disk remain disjoint, and the segment stays tracked as updated
         // to be retried in the next snapshot round. This is expected for the just committed segment, whose
         // segmentLock can still be held by the thread replacing it with the immutable one.
+        Double mark = null;
         boolean locked = segmentLock.tryLock();
         if (!locked) {
           _logger.warn("Could not get segmentLock to take snapshot for segment: {} w/o snapshot, skipping",
@@ -1287,6 +1290,8 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
             _logger.warn("Segment: {} got replaced or removed before taking snapshot, skipping", segmentName);
             continue;
           }
+          // Drop the mark before reading the bitmaps, so an update made after the read marks the segment again
+          mark = _updatedSegmentMaxComparisonValues.remove(segment);
           ThreadSafeMutableRoaringBitmap validDocIds = segment.getValidDocIds();
           // NOTE: Segment out of TTL without snapshot might have null validDocIds
           if (validDocIds != null) {
@@ -1310,10 +1315,10 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
               numQueryableDocIdsInSnapshot += queryableDocIdsOnDiskBitmap.getCardinality();
             }
           }
-          _updatedSegmentsSinceLastSnapshot.remove(segment);
           numImmutableSegments++;
         } catch (Exception e) {
           _logger.warn("Caught exception while taking snapshot for segment: {} w/o snapshot, skipping", segmentName, e);
+          restoreSnapshotMark(segment, mark);
         } finally {
           segmentLock.unlock();
         }
@@ -1356,7 +1361,7 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
     for (Map.Entry<ImmutableSegmentImpl, Double> entry : _updatedSegmentMaxComparisonValues.entrySet()) {
       double maxComparisonValue = entry.getValue();
       if (maxComparisonValue == TTL_WATERMARK_NOT_SET) {
-        // The marker may be visible before markSegmentUpdated() reads the maximum. Read it under the segment lock
+        // The marker may be visible before markUpdatedForSnapshot() reads the maximum. Read it under the segment lock
         // while the segment is still available; otherwise do not trust a stale snapshot.
         ImmutableSegmentImpl segment = entry.getKey();
         if (!segment.tryAcquireReadLock()) {
@@ -1568,13 +1573,29 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
     trackUpdatedSegmentsSinceLastSnapshot(segment);
   }
 
-  protected void trackUpdatedSegmentsSinceLastSnapshot(IndexSegment segment) {
-    if (_enableSnapshot && segment instanceof ImmutableSegmentImpl immutableSegment) {
-      markSegmentUpdated(immutableSegment);
+  /// Puts back the mark a failed snapshot of the segment dropped, keeping any mark a writer added since.
+  private void restoreSnapshotMark(ImmutableSegmentImpl segment, @Nullable Double mark) {
+    if (mark != null) {
+      _updatedSegmentMaxComparisonValues.putIfAbsent(segment, mark);
     }
   }
 
-  private void markSegmentUpdated(ImmutableSegmentImpl segment) {
+  protected void trackUpdatedSegmentsSinceLastSnapshot(IndexSegment segment) {
+    if (_enableSnapshot && segment instanceof ImmutableSegmentImpl immutableSegment) {
+      markUpdatedForSnapshot(immutableSegment);
+    }
+  }
+
+  /// Marks a segment as updated for the next snapshot and, in SNAPSHOT consistency mode, for the next view refresh.
+  /// A writer calls it for a copy whose bitmaps it changed through another copy, such as one replaced in place.
+  protected void markSegmentUpdated(IndexSegment segment) {
+    trackUpdatedSegmentsSinceLastSnapshot(segment);
+    if (_upsertViewManager != null) {
+      _upsertViewManager.markUpdatedUnderViewLock(segment);
+    }
+  }
+
+  private void markUpdatedForSnapshot(ImmutableSegmentImpl segment) {
     // Every loaded TTL segment had its maximum cached before its rows were processed. Publish that value with the
     // marker so a snapshot never has to read metadata from a segment destroyed during this update.
     Double cachedMax = _metadataTTL > 0 ? _segmentMaxComparisonValues.get(segment) : null;
@@ -1604,7 +1625,7 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
     if (hasValidDocIdsSnapshotFile(segment)) {
       _segmentsWithSnapshot.add(segment);
     }
-    markSegmentUpdated(segment);
+    markUpdatedForSnapshot(segment);
   }
 
   /// Removes the segment from all the tracking sets. The segment is removed eagerly instead of waiting for the next

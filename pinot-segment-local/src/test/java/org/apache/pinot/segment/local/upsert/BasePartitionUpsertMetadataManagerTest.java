@@ -33,6 +33,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import javax.annotation.Nullable;
@@ -64,6 +65,7 @@ import org.apache.pinot.util.TestUtils;
 import org.roaringbitmap.buffer.MutableRoaringBitmap;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.mockito.ArgumentMatchers.anyString;
@@ -428,6 +430,52 @@ public class BasePartitionUpsertMetadataManagerTest {
     } finally {
       executor.shutdownNow();
     }
+  }
+
+  @DataProvider
+  public Object[][] snapshotFileExists() {
+    return new Object[][]{{true}, {false}};
+  }
+
+  /// An update that lands after the snapshot reads a segment's bitmap must leave the segment marked, so the next round
+  /// persists it again, whether or not the segment had a snapshot file before.
+  @Test(dataProvider = "snapshotFileExists")
+  public void testUpdateAfterSnapshotReadKeepsSegmentMarked(boolean snapshotFileExists)
+      throws IOException {
+    UpsertContext upsertContext = mock(UpsertContext.class);
+    when(upsertContext.isSnapshotEnabled()).thenReturn(true);
+    TableDataManager tdm = mock(TableDataManager.class);
+    when(upsertContext.getTableDataManager()).thenReturn(tdm);
+    when(tdm.getSegmentLock(anyString())).thenReturn(new ReentrantLock());
+    DummyPartitionUpsertMetadataManager upsertMetadataManager =
+        new DummyPartitionUpsertMetadataManager("myTable", 0, upsertContext);
+    File segDir = new File(TEMP_DIR, "seg01");
+    AtomicReference<ImmutableSegmentImpl> segmentRef = new AtomicReference<>();
+    AtomicBoolean updated = new AtomicBoolean();
+    // persistDocIdsSnapshot runs after the bitmap is read, so this update is missing from the file it writes
+    ImmutableSegmentImpl segment = createImmutableSegment("seg01", segDir, new ArrayList<>(), null, () -> {
+      if (updated.compareAndSet(false, true)) {
+        upsertMetadataManager.removeDocId(segmentRef.get(), 1);
+      }
+    });
+    segmentRef.set(segment);
+    segment.enableUpsert(upsertMetadataManager, createDocIds(0, 1, 2), null);
+    if (snapshotFileExists) {
+      FileUtils.touch(new File(segDir, V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME));
+    }
+    upsertMetadataManager.addSegment(segment);
+    assertTrue(upsertMetadataManager._updatedSegmentsSinceLastSnapshot.contains(segment));
+
+    upsertMetadataManager.doTakeSnapshot();
+    assertTrue(updated.get());
+    assertEquals(segment.loadDocIdsFromSnapshot(V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME).toArray(),
+        new int[]{0, 1, 2});
+    assertTrue(upsertMetadataManager._updatedSegmentsSinceLastSnapshot.contains(segment));
+
+    upsertMetadataManager.doTakeSnapshot();
+    assertEquals(segment.loadDocIdsFromSnapshot(V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME).toArray(),
+        new int[]{0, 2});
+    assertFalse(upsertMetadataManager._updatedSegmentsSinceLastSnapshot.contains(segment));
   }
 
   @Test

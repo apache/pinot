@@ -167,6 +167,21 @@ public class UpsertViewManager {
     }
   }
 
+  /// Marks a segment for the next view refresh after a change made to its bitmaps through another copy. Only SNAPSHOT
+  /// mode keeps marks, and the mark is taken under the view read lock like the bitmap updates.
+  public void markUpdatedUnderViewLock(IndexSegment segment) {
+    if (_consistencyMode != UpsertConfig.ConsistencyMode.SNAPSHOT) {
+      return;
+    }
+    _upsertViewLock.readLock().lock();
+    try {
+      markUpdated(segment);
+    } finally {
+      _upsertViewLock.readLock().unlock();
+      doBatchRefreshUpsertView(_upsertViewRefreshIntervalMs, false);
+    }
+  }
+
   private void markUpdated(IndexSegment segment) {
     _updatedSegmentsSinceLastRefresh.add(segment);
     if (!_inPlaceReplacedCopies.isEmpty()) {
