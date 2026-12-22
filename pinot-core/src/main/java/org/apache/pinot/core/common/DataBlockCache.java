@@ -115,7 +115,12 @@ public class DataBlockCache implements AutoCloseable {
         intValues = new int[_length];
         putValues(FieldSpec.DataType.INT, column, intValues);
       }
-      _dataFetcher.fetchIntValues(column, _docIds, _length, intValues);
+      try {
+        _dataFetcher.fetchIntValues(column, _docIds, _length, intValues);
+      } catch (RuntimeException e) {
+        unmarkLoaded(FieldSpec.DataType.INT, column);
+        throw e;
+      }
     }
     return intValues;
   }
@@ -131,7 +136,12 @@ public class DataBlockCache implements AutoCloseable {
         longValues = new long[_length];
         putValues(FieldSpec.DataType.LONG, column, longValues);
       }
-      _dataFetcher.fetchLongValues(column, _docIds, _length, longValues);
+      try {
+        _dataFetcher.fetchLongValues(column, _docIds, _length, longValues);
+      } catch (RuntimeException e) {
+        unmarkLoaded(FieldSpec.DataType.LONG, column);
+        throw e;
+      }
     }
     return longValues;
   }
@@ -147,7 +157,12 @@ public class DataBlockCache implements AutoCloseable {
         floatValues = new float[_length];
         putValues(FieldSpec.DataType.FLOAT, column, floatValues);
       }
-      _dataFetcher.fetchFloatValues(column, _docIds, _length, floatValues);
+      try {
+        _dataFetcher.fetchFloatValues(column, _docIds, _length, floatValues);
+      } catch (RuntimeException e) {
+        unmarkLoaded(FieldSpec.DataType.FLOAT, column);
+        throw e;
+      }
     }
     return floatValues;
   }
@@ -163,7 +178,12 @@ public class DataBlockCache implements AutoCloseable {
         doubleValues = new double[_length];
         putValues(FieldSpec.DataType.DOUBLE, column, doubleValues);
       }
-      _dataFetcher.fetchDoubleValues(column, _docIds, _length, doubleValues);
+      try {
+        _dataFetcher.fetchDoubleValues(column, _docIds, _length, doubleValues);
+      } catch (RuntimeException e) {
+        unmarkLoaded(FieldSpec.DataType.DOUBLE, column);
+        throw e;
+      }
     }
     return doubleValues;
   }
@@ -179,7 +199,12 @@ public class DataBlockCache implements AutoCloseable {
         bigDecimalValues = new BigDecimal[_length];
         putValues(FieldSpec.DataType.BIG_DECIMAL, column, bigDecimalValues);
       }
-      _dataFetcher.fetchBigDecimalValues(column, _docIds, _length, bigDecimalValues);
+      try {
+        _dataFetcher.fetchBigDecimalValues(column, _docIds, _length, bigDecimalValues);
+      } catch (RuntimeException e) {
+        unmarkLoaded(FieldSpec.DataType.BIG_DECIMAL, column);
+        throw e;
+      }
     }
     return bigDecimalValues;
   }
@@ -195,7 +220,12 @@ public class DataBlockCache implements AutoCloseable {
         stringValues = new String[_length];
         putValues(FieldSpec.DataType.STRING, column, stringValues);
       }
-      _dataFetcher.fetchStringValues(column, _docIds, _length, stringValues);
+      try {
+        _dataFetcher.fetchStringValues(column, _docIds, _length, stringValues);
+      } catch (RuntimeException e) {
+        unmarkLoaded(FieldSpec.DataType.STRING, column);
+        throw e;
+      }
     }
     return stringValues;
   }
@@ -211,7 +241,12 @@ public class DataBlockCache implements AutoCloseable {
         bytesValues = new byte[_length][];
         putValues(FieldSpec.DataType.BYTES, column, bytesValues);
       }
-      _dataFetcher.fetchBytesValues(column, _docIds, _length, bytesValues);
+      try {
+        _dataFetcher.fetchBytesValues(column, _docIds, _length, bytesValues);
+      } catch (RuntimeException e) {
+        unmarkLoaded(FieldSpec.DataType.BYTES, column);
+        throw e;
+      }
     }
     return bytesValues;
   }
@@ -266,7 +301,12 @@ public class DataBlockCache implements AutoCloseable {
         intValues = new int[_length][];
         putValues(FieldSpec.DataType.INT, column, intValues);
       }
-      _dataFetcher.fetchIntValues(column, _docIds, _length, intValues);
+      try {
+        _dataFetcher.fetchIntValues(column, _docIds, _length, intValues);
+      } catch (RuntimeException e) {
+        unmarkLoaded(FieldSpec.DataType.INT, column);
+        throw e;
+      }
     }
     return intValues;
   }
@@ -282,7 +322,12 @@ public class DataBlockCache implements AutoCloseable {
         longValues = new long[_length][];
         putValues(FieldSpec.DataType.LONG, column, longValues);
       }
-      _dataFetcher.fetchLongValues(column, _docIds, _length, longValues);
+      try {
+        _dataFetcher.fetchLongValues(column, _docIds, _length, longValues);
+      } catch (RuntimeException e) {
+        unmarkLoaded(FieldSpec.DataType.LONG, column);
+        throw e;
+      }
     }
     return longValues;
   }
@@ -298,7 +343,12 @@ public class DataBlockCache implements AutoCloseable {
         floatValues = new float[_length][];
         putValues(FieldSpec.DataType.FLOAT, column, floatValues);
       }
-      _dataFetcher.fetchFloatValues(column, _docIds, _length, floatValues);
+      try {
+        _dataFetcher.fetchFloatValues(column, _docIds, _length, floatValues);
+      } catch (RuntimeException e) {
+        unmarkLoaded(FieldSpec.DataType.FLOAT, column);
+        throw e;
+      }
     }
     return floatValues;
   }
@@ -314,7 +364,12 @@ public class DataBlockCache implements AutoCloseable {
         doubleValues = new double[_length][];
         putValues(FieldSpec.DataType.DOUBLE, column, doubleValues);
       }
-      _dataFetcher.fetchDoubleValues(column, _docIds, _length, doubleValues);
+      try {
+        _dataFetcher.fetchDoubleValues(column, _docIds, _length, doubleValues);
+      } catch (RuntimeException e) {
+        unmarkLoaded(FieldSpec.DataType.DOUBLE, column);
+        throw e;
+      }
     }
     return doubleValues;
   }
@@ -330,7 +385,12 @@ public class DataBlockCache implements AutoCloseable {
         bigDecimalValues = new BigDecimal[_length][];
         putValues(FieldSpec.DataType.BIG_DECIMAL, column, bigDecimalValues);
       }
-      _dataFetcher.fetchBigDecimalValues(column, _docIds, _length, bigDecimalValues);
+      try {
+        _dataFetcher.fetchBigDecimalValues(column, _docIds, _length, bigDecimalValues);
+      } catch (RuntimeException e) {
+        unmarkLoaded(FieldSpec.DataType.BIG_DECIMAL, column);
+        throw e;
+      }
     }
     return bigDecimalValues;
   }
@@ -346,7 +406,12 @@ public class DataBlockCache implements AutoCloseable {
         stringValues = new String[_length][];
         putValues(FieldSpec.DataType.STRING, column, stringValues);
       }
-      _dataFetcher.fetchStringValues(column, _docIds, _length, stringValues);
+      try {
+        _dataFetcher.fetchStringValues(column, _docIds, _length, stringValues);
+      } catch (RuntimeException e) {
+        unmarkLoaded(FieldSpec.DataType.STRING, column);
+        throw e;
+      }
     }
     return stringValues;
   }
@@ -362,7 +427,12 @@ public class DataBlockCache implements AutoCloseable {
         bytesValues = new byte[_length][][];
         putValues(FieldSpec.DataType.BYTES, column, bytesValues);
       }
-      _dataFetcher.fetchBytesValues(column, _docIds, _length, bytesValues);
+      try {
+        _dataFetcher.fetchBytesValues(column, _docIds, _length, bytesValues);
+      } catch (RuntimeException e) {
+        unmarkLoaded(FieldSpec.DataType.BYTES, column);
+        throw e;
+      }
     }
     return bytesValues;
   }
@@ -385,6 +455,16 @@ public class DataBlockCache implements AutoCloseable {
 
   private boolean markLoaded(FieldSpec.DataType dataType, String column) {
     return _columnValueLoaded.computeIfAbsent(dataType, k -> new HashSet<>()).add(column);
+  }
+
+  /// Undoes [#markLoaded] after a fetch threw. The fetch fills the cached array in place, so a failed one leaves it
+  /// partly filled; still marked loaded, the next reader of the same column and type in this block would be handed
+  /// those values instead of fetching them again.
+  private void unmarkLoaded(FieldSpec.DataType dataType, String column) {
+    Set<String> loaded = _columnValueLoaded.get(dataType);
+    if (loaded != null) {
+      loaded.remove(column);
+    }
   }
 
   @SuppressWarnings("unchecked")

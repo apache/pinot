@@ -63,6 +63,7 @@ import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.core.startree.StarTreePreAggregatedBlockValSet;
 import org.apache.pinot.core.startree.StarTreeUtils;
 import org.apache.pinot.segment.local.customobject.MinMaxRangePair;
+import org.apache.pinot.segment.local.utils.HyperLogLogPlusUtils;
 import org.apache.pinot.segment.local.utils.ObjectSerDeUtils;
 import org.apache.pinot.segment.local.utils.UltraLogLogUtils;
 import org.apache.pinot.segment.spi.AggregationFunctionType;
@@ -927,10 +928,39 @@ public class AggregationFunctionUtils {
   private static UltraLogLog getDistinctValueULL(Dictionary dictionary, int p, String explainPlanName) {
     UltraLogLog ull = UltraLogLog.create(p);
     int length = dictionary.length();
-    for (int i = 0; i < length; i++) {
-      QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
-      Object value = dictionary.get(i);
-      UltraLogLogUtils.hashObject(value).ifPresent(ull::add);
+    // UltraLogLogUtils.hashObject() boxes the value and the hash. Hashing the primitive value gives the same sketch
+    // without allocating objects per dictionary entry.
+    switch (dictionary.getValueType()) {
+      case INT:
+        for (int i = 0; i < length; i++) {
+          QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
+          ull.add(UltraLogLogUtils.hashInt(dictionary.getIntValue(i)));
+        }
+        break;
+      case LONG:
+        for (int i = 0; i < length; i++) {
+          QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
+          ull.add(UltraLogLogUtils.hashLong(dictionary.getLongValue(i)));
+        }
+        break;
+      case FLOAT:
+        for (int i = 0; i < length; i++) {
+          QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
+          ull.add(UltraLogLogUtils.hashFloat(dictionary.getFloatValue(i)));
+        }
+        break;
+      case DOUBLE:
+        for (int i = 0; i < length; i++) {
+          QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
+          ull.add(UltraLogLogUtils.hashDouble(dictionary.getDoubleValue(i)));
+        }
+        break;
+      default:
+        for (int i = 0; i < length; i++) {
+          QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
+          UltraLogLogUtils.hashObject(dictionary.get(i)).ifPresent(ull::add);
+        }
+        break;
     }
     return ull;
   }
@@ -938,9 +968,32 @@ public class AggregationFunctionUtils {
   private static HyperLogLogPlus getDistinctValueHLLPlus(Dictionary dictionary, int p, int sp, String explainPlanName) {
     HyperLogLogPlus hllPlus = new HyperLogLogPlus(p, sp);
     int length = dictionary.length();
-    for (int i = 0; i < length; i++) {
-      QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
-      hllPlus.offer(dictionary.get(i));
+    // HyperLogLogPlus.offer(Object) hashes a boxed number through the bytes of its toString(). Hashing the digits of
+    // the primitive value gives the same sketch without allocating objects per dictionary entry. FLOAT and DOUBLE keep
+    // the boxed path because their string form is not simple to reproduce.
+    switch (dictionary.getValueType()) {
+      case INT: {
+        byte[] buffer = new byte[HyperLogLogPlusUtils.HASH_BUFFER_SIZE];
+        for (int i = 0; i < length; i++) {
+          QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
+          hllPlus.offerHashed(HyperLogLogPlusUtils.hashLong(dictionary.getIntValue(i), buffer));
+        }
+        break;
+      }
+      case LONG: {
+        byte[] buffer = new byte[HyperLogLogPlusUtils.HASH_BUFFER_SIZE];
+        for (int i = 0; i < length; i++) {
+          QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
+          hllPlus.offerHashed(HyperLogLogPlusUtils.hashLong(dictionary.getLongValue(i), buffer));
+        }
+        break;
+      }
+      default:
+        for (int i = 0; i < length; i++) {
+          QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
+          hllPlus.offer(dictionary.get(i));
+        }
+        break;
     }
     return hllPlus;
   }

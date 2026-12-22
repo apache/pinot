@@ -600,8 +600,12 @@ public class TableConfigsRestletResource {
       Preconditions.checkState(rawTableName.equals(schemaName),
           "'tableName': %s must be equal to 'schemaName' from 'schema': %s", rawTableName, schema.getSchemaName());
       TableConfigValidationUtils.validateSchemaGroovy(schema, _controllerConf);
-      SchemaUtils.validateIngestionTransformVolatility(schema, _pinotHelixResourceManager.getSchema(schemaName));
+      Schema existingSchema = _pinotHelixResourceManager.getSchema(schemaName);
+      SchemaUtils.validateIngestionTransformVolatility(schema, existingSchema);
+      SchemaUtils.rejectUnrecognizedColumnNameMode(schema, existingSchema);
       SchemaUtils.validate(schema);
+      // Query names follow the cluster's case setting, as through the schema API
+      schema.validateQueryNames(_pinotHelixResourceManager.getTableCache().isIgnoreCase());
       if (offlineTableConfig != null) {
         String offlineRawTableName = DatabaseUtils.translateTableName(
             TableNameBuilder.extractRawTableName(offlineTableConfig.getTableName()), database);

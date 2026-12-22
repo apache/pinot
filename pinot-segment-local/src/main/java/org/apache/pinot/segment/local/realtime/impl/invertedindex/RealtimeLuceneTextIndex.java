@@ -419,8 +419,8 @@ public class RealtimeLuceneTextIndex implements MutableTextIndex {
     IndexSearcher indexSearcher = null;
     try {
       indexSearcher = searcherManager.acquire();
-      // This is a doc-id fence, so deleted document slots must remain within its bounds.
-      return indexSearcher.getIndexReader().maxDoc();
+      // Lucene can keep a document it rejects as a deleted one, so only live documents are counted.
+      return indexSearcher.getIndexReader().numDocs();
     } catch (IOException e) {
       throw new RuntimeException("Failed to get searchable document count for realtime text index for segment "
           + _segmentName + " for column " + _column, e);

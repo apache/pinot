@@ -84,10 +84,11 @@ public class MessageCodeGen {
     List<Descriptors.FieldDescriptor> allDesc = new ArrayList<>();
     if (fieldsToRead != null && !fieldsToRead.isEmpty()) {
       for (String fieldName: fieldsToRead.stream().sorted().collect(Collectors.toList())) {
-        if (descriptor.findFieldByName(fieldName) == null) {
+        Descriptors.FieldDescriptor fieldDescriptor = ProtoBufUtils.findField(descriptor, fieldName);
+        if (fieldDescriptor == null) {
           LOGGER.debug("Field " + fieldName + " not found in the descriptor");
         } else {
-          allDesc.add(descriptor.findFieldByName(fieldName));
+          allDesc.add(fieldDescriptor);
         }
       }
     } else {
@@ -149,10 +150,11 @@ public class MessageCodeGen {
     List<Descriptors.FieldDescriptor> descriptorsToDerive = new ArrayList<>();
     if (fieldsToRead != null && !fieldsToRead.isEmpty()) {
       for (String fieldName: fieldsToRead.stream().sorted().collect(Collectors.toList())) {
-        if (null == descriptor.findFieldByName(fieldName)) {
+        Descriptors.FieldDescriptor fieldDescriptor = ProtoBufUtils.findField(descriptor, fieldName);
+        if (fieldDescriptor == null) {
           LOGGER.debug("Field " + fieldName + " not found in the descriptor");
         } else {
-          descriptorsToDerive.add(descriptor.findFieldByName(fieldName));
+          descriptorsToDerive.add(fieldDescriptor);
         }
       }
     } else {

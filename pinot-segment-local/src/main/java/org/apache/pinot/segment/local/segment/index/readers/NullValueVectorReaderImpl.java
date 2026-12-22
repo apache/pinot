@@ -40,4 +40,10 @@ public class NullValueVectorReaderImpl implements NullValueVectorReader {
   public ImmutableRoaringBitmap getNullBitmap() {
     return _nullBitmap;
   }
+
+  @Override
+  public boolean isNonNull() {
+    // The bitmap keeps its container count on heap, so this does not read the buffer
+    return _nullBitmap.isEmpty();
+  }
 }
