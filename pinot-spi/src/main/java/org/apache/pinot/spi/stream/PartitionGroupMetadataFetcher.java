@@ -82,10 +82,6 @@ public class PartitionGroupMetadataFetcher implements Callable<Boolean> {
       throws Exception {
     StreamConfig streamConfig = _streamConfigs.get(0);
     String topicName = streamConfig.getTopicName();
-    if (_pausedTopicIndices.contains(0)) {
-      LOGGER.info("Skipping fetching StreamMetadata for paused topic: {}", topicName);
-      return Boolean.TRUE;
-    }
     String clientId =
         PartitionGroupMetadataFetcher.class.getSimpleName() + "-" + streamConfig.getTableNameWithType() + "-"
             + topicName;

@@ -75,33 +75,6 @@ public class PartitionGroupMetadataFetcherTest {
   }
 
   @Test
-  public void testFetchSingleStreamWithPause()
-      throws Exception {
-    List<StreamConfig> streamConfigs = List.of(createMockStreamConfig("test-topic", "test-table", false));
-
-    StreamMetadataProvider metadataProvider = mock(StreamMetadataProvider.class);
-    when(metadataProvider.computePartitionGroupMetadata(anyString(), any(StreamConfig.class),
-        any(List.class), anyInt(), anyBoolean()))
-        .thenReturn(List.of(new PartitionGroupMetadata(0, mock(StreamPartitionMsgOffset.class))));
-
-    StreamConsumerFactory factory = mock(StreamConsumerFactory.class);
-    when(factory.createStreamMetadataProvider(anyString())).thenReturn(metadataProvider);
-
-    try (MockedStatic<StreamConsumerFactoryProvider> mockedProvider = Mockito.mockStatic(
-        StreamConsumerFactoryProvider.class)) {
-      mockedProvider.when(() -> StreamConsumerFactoryProvider.create(any(StreamConfig.class))).thenReturn(factory);
-
-      PartitionGroupMetadataFetcher fetcher = new PartitionGroupMetadataFetcher(
-          streamConfigs, List.of(), List.of(0), false);
-
-      // The only topic is paused, so it must not be reported as available for consumption
-      Assert.assertTrue(fetcher.call());
-      Assert.assertTrue(fetcher.getStreamMetadataList().isEmpty());
-      Assert.assertNull(fetcher.getException());
-    }
-  }
-
-  @Test
   public void testFetchSingleStreamTransientException()
       throws Exception {
     // Setup
