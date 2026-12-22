@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.spi.config.table;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonPropertyDescription;
 import com.google.common.base.Preconditions;
 import java.util.List;
@@ -113,9 +114,7 @@ public class UpsertConfig extends BaseJsonConfig {
   @JsonPropertyDescription("Whether to enable compaction during segment commit time to remove invalid records")
   private boolean _enableCommitTimeCompaction;
 
-  /// When not set, [#getConsistencyMode()] picks the default: SNAPSHOT, or NONE for configs that only work in NONE.
-  @JsonPropertyDescription("Configure the way to provide consistent view for upsert table. Defaults to SNAPSHOT, or "
-      + "NONE when dropOutOfOrderRecord, outOfOrderRecordColumn or a non-positive newSegmentTrackingTimeMs is set")
+  @JsonPropertyDescription("Configure the way to provide consistent view for upsert table. Defaults to NONE")
   @Nullable
   private ConsistencyMode _consistencyMode;
 
@@ -312,15 +311,18 @@ public class UpsertConfig extends BaseJsonConfig {
     _enableCommitTimeCompaction = enableCommitTimeCompaction;
   }
 
-  /// Returns the configured consistency mode. When it is not set, returns SNAPSHOT, except NONE when the config uses
-  /// an option that SYNC and SNAPSHOT do not support: `dropOutOfOrderRecord`, `outOfOrderRecordColumn`, or a
-  /// non-positive `newSegmentTrackingTimeMs`.
+  /// Returns the consistency mode, or `NONE` when it is not set.
   public ConsistencyMode getConsistencyMode() {
-    if (_consistencyMode != null) {
-      return _consistencyMode;
-    }
-    return _dropOutOfOrderRecord || _outOfOrderRecordColumn != null || _newSegmentTrackingTimeMs <= 0
-        ? ConsistencyMode.NONE : ConsistencyMode.SNAPSHOT;
+    return _consistencyMode != null ? _consistencyMode : ConsistencyMode.NONE;
+  }
+
+  /// Returns the consistency mode as configured, or `null` when it is not set. This lets a caller that creates tables
+  /// apply its own default without overriding an explicit `NONE`. Read it before the config is serialized: the JSON
+  /// contains the value from [#getConsistencyMode()], so an unset mode reads back as an explicit `NONE`.
+  @JsonIgnore
+  @Nullable
+  public ConsistencyMode getConfiguredConsistencyMode() {
+    return _consistencyMode;
   }
 
   public void setConsistencyMode(ConsistencyMode consistencyMode) {

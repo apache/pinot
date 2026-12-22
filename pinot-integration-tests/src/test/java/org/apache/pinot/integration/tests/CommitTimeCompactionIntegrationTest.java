@@ -497,13 +497,12 @@ public class CommitTimeCompactionIntegrationTest extends BaseClusterIntegrationT
     assertRowsOnTables(columns, null, expectedRows, tableNames);
   }
 
-  /// Asserts that every table serves exactly the expected rows that match the filter, ordered by playerId. It retries
-  /// because the upsert view can lag the loaded docs, e.g. until the next refresh in SNAPSHOT consistency mode.
+  /// Asserts that every table serves exactly the expected rows that match the filter, ordered by playerId.
   private void assertRowsOnTables(String columns, @Nullable String filter, List<List<Object>> expectedRows,
       String... tableNames)
       throws Exception {
     for (String tableName : tableNames) {
-      waitForRows(rowsQuery(columns, filter, tableName), expectedRows, 30_000L);
+      assertRows(rowsQuery(columns, filter, tableName), expectedRows);
     }
   }
 

@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.spi.config.table;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -25,6 +26,8 @@ import org.apache.pinot.spi.utils.JsonUtils;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNull;
 
 
 public class UpsertConfigTest {
@@ -53,38 +56,28 @@ public class UpsertConfigTest {
     UpsertConfig upsertConfig = new UpsertConfig(UpsertConfig.Mode.PARTIAL);
     assertEquals(upsertConfig.getHashFunction(), HashFunction.NONE);
     assertEquals(upsertConfig.getDefaultPartialUpsertStrategy(), UpsertConfig.Strategy.OVERWRITE);
-    assertEquals(upsertConfig.getConsistencyMode(), UpsertConfig.ConsistencyMode.SNAPSHOT);
+    assertEquals(upsertConfig.getConsistencyMode(), UpsertConfig.ConsistencyMode.NONE);
   }
 
   @Test
-  public void testDefaultConsistencyModeIsNoneForNoneOnlyOptions() {
-    UpsertConfig dropOutOfOrder = new UpsertConfig(UpsertConfig.Mode.FULL);
-    dropOutOfOrder.setDropOutOfOrderRecord(true);
-    assertEquals(dropOutOfOrder.getConsistencyMode(), UpsertConfig.ConsistencyMode.NONE);
-
-    UpsertConfig outOfOrderColumn = new UpsertConfig(UpsertConfig.Mode.FULL);
-    outOfOrderColumn.setOutOfOrderRecordColumn("isOutOfOrder");
-    assertEquals(outOfOrderColumn.getConsistencyMode(), UpsertConfig.ConsistencyMode.NONE);
-
-    UpsertConfig noSegmentTracking = new UpsertConfig(UpsertConfig.Mode.FULL);
-    noSegmentTracking.setNewSegmentTrackingTimeMs(0);
-    assertEquals(noSegmentTracking.getConsistencyMode(), UpsertConfig.ConsistencyMode.NONE);
-  }
-
-  @Test
-  public void testExplicitConsistencyModeWins()
+  public void testConfiguredConsistencyMode()
       throws Exception {
-    UpsertConfig upsertConfig = new UpsertConfig(UpsertConfig.Mode.FULL);
-    upsertConfig.setDropOutOfOrderRecord(true);
-    upsertConfig.setConsistencyMode(UpsertConfig.ConsistencyMode.SYNC);
-    assertEquals(upsertConfig.getConsistencyMode(), UpsertConfig.ConsistencyMode.SYNC);
+    // Not set: resolves to NONE, and the raw value is null
+    UpsertConfig unset = JsonUtils.stringToObject("{\"mode\":\"FULL\"}", UpsertConfig.class);
+    assertEquals(unset.getConsistencyMode(), UpsertConfig.ConsistencyMode.NONE);
+    assertNull(unset.getConfiguredConsistencyMode());
 
-    // A config without consistencyMode resolves to the default; an explicit NONE survives the JSON round trip
-    UpsertConfig fromJson = JsonUtils.stringToObject("{\"mode\":\"FULL\"}", UpsertConfig.class);
-    assertEquals(fromJson.getConsistencyMode(), UpsertConfig.ConsistencyMode.SNAPSHOT);
-    UpsertConfig explicitNone = new UpsertConfig(UpsertConfig.Mode.FULL);
-    explicitNone.setConsistencyMode(UpsertConfig.ConsistencyMode.NONE);
-    assertEquals(JsonUtils.stringToObject(explicitNone.toJsonString(), UpsertConfig.class).getConsistencyMode(),
-        UpsertConfig.ConsistencyMode.NONE);
+    // The JSON contains the resolved value only
+    JsonNode json = unset.toJsonNode();
+    assertEquals(json.get("consistencyMode").asText(), "NONE");
+    assertFalse(json.has("configuredConsistencyMode"));
+
+    // Explicit values, including NONE, are kept
+    for (UpsertConfig.ConsistencyMode mode : UpsertConfig.ConsistencyMode.values()) {
+      UpsertConfig explicit =
+          JsonUtils.stringToObject("{\"consistencyMode\":\"" + mode + "\"}", UpsertConfig.class);
+      assertEquals(explicit.getConsistencyMode(), mode);
+      assertEquals(explicit.getConfiguredConsistencyMode(), mode);
+    }
   }
 }
