@@ -19,7 +19,9 @@
 package org.apache.pinot.segment.local.upsert;
 
 import com.google.common.annotations.VisibleForTesting;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -72,11 +74,6 @@ public class UpsertViewManager {
 
   // For SNAPSHOT mode, track segments that get new updates since last refresh to reduce the overhead of refreshing.
   private final Set<IndexSegment> _updatedSegmentsSinceLastRefresh = ConcurrentHashMap.newKeySet();
-  // For SNAPSHOT mode, each live copy of a segment replaced in place maps to one shared set of all its live copies.
-  // They share their bitmap objects, so an update made through any copy marks all of them: queries may still acquire
-  // an older copy, even across two reloads, while writers already resolve the newest one. A copy leaves the set when
-  // it is untracked. Changed only under the write lock of _trackedSegmentsLock.
-  private final Map<IndexSegment, Set<IndexSegment>> _inPlaceReplacedCopies = new ConcurrentHashMap<>();
   private volatile long _lastUpsertViewRefreshTimeMs = 0;
   private final long _upsertViewRefreshIntervalMs;
 
@@ -103,8 +100,8 @@ public class UpsertViewManager {
     try {
       UpsertUtils.doRemoveDocId(oldSegment, oldDocId);
       UpsertUtils.doAddDocId(validDocIds, queryableDocIds, newDocId, recordInfo);
-      markUpdated(newSegment);
-      markUpdated(oldSegment);
+      _updatedSegmentsSinceLastRefresh.add(newSegment);
+      _updatedSegmentsSinceLastRefresh.add(oldSegment);
     } finally {
       _upsertViewLock.readLock().unlock();
       // Batch refresh takes WLock. Do it outside RLock for clarity. The R/W lock ensures that only one thread
@@ -124,7 +121,7 @@ public class UpsertViewManager {
     _upsertViewLock.readLock().lock();
     try {
       UpsertUtils.doReplaceDocId(validDocIds, queryableDocIds, oldDocId, newDocId, recordInfo);
-      markUpdated(segment);
+      _updatedSegmentsSinceLastRefresh.add(segment);
     } finally {
       _upsertViewLock.readLock().unlock();
       // Batch refresh takes WLock. Do it outside RLock for clarity.
@@ -142,7 +139,7 @@ public class UpsertViewManager {
     _upsertViewLock.readLock().lock();
     try {
       UpsertUtils.doAddDocId(validDocIds, queryableDocIds, docId, recordInfo);
-      markUpdated(segment);
+      _updatedSegmentsSinceLastRefresh.add(segment);
     } finally {
       _upsertViewLock.readLock().unlock();
       // Batch refresh takes WLock. Do it outside RLock for clarity.
@@ -159,80 +156,11 @@ public class UpsertViewManager {
     _upsertViewLock.readLock().lock();
     try {
       UpsertUtils.doRemoveDocId(segment, docId);
-      markUpdated(segment);
+      _updatedSegmentsSinceLastRefresh.add(segment);
     } finally {
       _upsertViewLock.readLock().unlock();
       // Batch refresh takes WLock. Do it outside RLock for clarity.
       doBatchRefreshUpsertView(_upsertViewRefreshIntervalMs, false);
-    }
-  }
-
-  /// Marks a segment for the next view refresh after a change made to its bitmaps through another copy. Only SNAPSHOT
-  /// mode keeps marks, and the mark is taken under the view read lock like the bitmap updates.
-  public void markUpdatedUnderViewLock(IndexSegment segment) {
-    if (_consistencyMode != UpsertConfig.ConsistencyMode.SNAPSHOT) {
-      return;
-    }
-    _upsertViewLock.readLock().lock();
-    try {
-      markUpdated(segment);
-    } finally {
-      _upsertViewLock.readLock().unlock();
-      doBatchRefreshUpsertView(_upsertViewRefreshIntervalMs, false);
-    }
-  }
-
-  private void markUpdated(IndexSegment segment) {
-    _updatedSegmentsSinceLastRefresh.add(segment);
-    if (!_inPlaceReplacedCopies.isEmpty()) {
-      Set<IndexSegment> copies = _inPlaceReplacedCopies.get(segment);
-      if (copies != null) {
-        _updatedSegmentsSinceLastRefresh.addAll(copies);
-      }
-    }
-  }
-
-  /// Joins the new copy of a segment replaced in place to the old copy's live copies, before writers can resolve the
-  /// new copy, so an update made through any copy refreshes the view of all of them until each is untracked.
-  public void trackInPlaceReplacement(IndexSegment oldSegment, IndexSegment newSegment) {
-    if (_consistencyMode != UpsertConfig.ConsistencyMode.SNAPSHOT) {
-      return;
-    }
-    _trackedSegmentsLock.writeLock().lock();
-    try {
-      Set<IndexSegment> copies = _inPlaceReplacedCopies.computeIfAbsent(oldSegment, segment -> {
-        Set<IndexSegment> newCopies = ConcurrentHashMap.newKeySet();
-        newCopies.add(segment);
-        return newCopies;
-      });
-      copies.add(newSegment);
-      _inPlaceReplacedCopies.put(newSegment, copies);
-    } finally {
-      _trackedSegmentsLock.writeLock().unlock();
-    }
-  }
-
-  /// Drops the new copy of a segment whose in place replace was declined.
-  public void untrackInPlaceReplacement(IndexSegment oldSegment, IndexSegment newSegment) {
-    _trackedSegmentsLock.writeLock().lock();
-    try {
-      removeInPlaceReplacedCopy(newSegment);
-    } finally {
-      _trackedSegmentsLock.writeLock().unlock();
-    }
-  }
-
-  // Called with the write lock of _trackedSegmentsLock held
-  private void removeInPlaceReplacedCopy(IndexSegment segment) {
-    Set<IndexSegment> copies = _inPlaceReplacedCopies.remove(segment);
-    if (copies == null) {
-      return;
-    }
-    copies.remove(segment);
-    if (copies.size() <= 1) {
-      for (IndexSegment copy : copies) {
-        _inPlaceReplacedCopies.remove(copy, copies);
-      }
     }
   }
 
@@ -319,12 +247,22 @@ public class UpsertViewManager {
       }
       Map<IndexSegment, MutableRoaringBitmap> updatedQueryable = new HashMap<>();
       Map<IndexSegment, MutableRoaringBitmap> updatedValid = new HashMap<>();
+      // Copies of a segment replaced in place share one valid docs object, so a mark on any copy, even one already
+      // untracked, refreshes every copy that queries can still acquire.
+      Set<ThreadSafeMutableRoaringBitmap> updatedValidDocIds = Collections.newSetFromMap(new IdentityHashMap<>());
+      for (IndexSegment segment : _updatedSegmentsSinceLastRefresh) {
+        ThreadSafeMutableRoaringBitmap validDocIds = segment.getValidDocIds();
+        if (validDocIds != null) {
+          updatedValidDocIds.add(validDocIds);
+        }
+      }
       for (IndexSegment segment : _trackedSegments) {
         // Update bitmap for segment updated since last refresh or not in the view yet. This also handles segments
         // that are tracked by _trackedSegments but not by _updatedSegmentsSinceLastRefresh, like those didn't update
         // any bitmaps as their docs simply lost all the upsert comparisons with the existing docs.
         if (queryableDocIds == null || queryableDocIds.get(segment) == null
-            || _updatedSegmentsSinceLastRefresh.contains(segment)) {
+            || _updatedSegmentsSinceLastRefresh.contains(segment)
+            || updatedValidDocIds.contains(segment.getValidDocIds())) {
           MutableRoaringBitmap validSnapshot = UpsertUtils.getValidDocIdsSnapshotFromSegment(segment, true);
           updatedValid.put(segment, validSnapshot);
           // Without delete enabled, queryable docs equal valid docs; reuse the clone instead of cloning twice.
@@ -387,17 +325,11 @@ public class UpsertViewManager {
     _trackedSegmentsLock.writeLock().lock();
     try {
       _trackedSegments.remove(segment);
-      removeInPlaceReplacedCopy(segment);
       // No need to eagerly refresh the upsert view for SNAPSHOT mode when untracking a segment, as the untracked
       // segment won't be used by any new queries, thus it can be removed when next refresh happens later.
     } finally {
       _trackedSegmentsLock.writeLock().unlock();
     }
-  }
-
-  @VisibleForTesting
-  Map<IndexSegment, Set<IndexSegment>> getInPlaceReplacedCopies() {
-    return _inPlaceReplacedCopies;
   }
 
   @VisibleForTesting

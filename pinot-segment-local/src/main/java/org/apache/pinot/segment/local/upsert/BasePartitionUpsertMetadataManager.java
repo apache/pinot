@@ -675,22 +675,15 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
         return false;
       }
       long startTimeMs = System.currentTimeMillis();
-      if (_upsertViewManager != null) {
-        _upsertViewManager.trackInPlaceReplacement(oldImmutableSegment, newSegment);
-      }
-      // A manager that throws may already have moved state that writers now resolve, so only a clean decline drops
-      // the view pairing. The pairing goes when either copy is untracked.
       if (!doReplaceSegmentInPlace(newSegment, oldImmutableSegment)) {
-        if (_upsertViewManager != null) {
-          _upsertViewManager.untrackInPlaceReplacement(oldImmutableSegment, newSegment);
-        }
         return false;
       }
       // Writers keep updating the old copy's bitmap objects through locations that still name it, so the new copy must
       // hold the very same objects. A manager that breaks this fails the reload, and the old copy stays registered.
-      Preconditions.checkState(newSegment.getValidDocIds() == oldImmutableSegment.getValidDocIds(),
-          "Manager replaced segment: %s in place without handing over the old copy's valid docs, table: %s",
-          segmentName, _tableNameWithType);
+      Preconditions.checkState(newSegment.getValidDocIds() == oldImmutableSegment.getValidDocIds()
+              && newSegment.getQueryableDocIds() == oldImmutableSegment.getQueryableDocIds(),
+          "Manager replaced segment: %s in place without handing over the old copy's valid and queryable docs, "
+              + "table: %s", segmentName, _tableNameWithType);
       _trackedSegments.add(newSegment);
       trackSegmentForSnapshot(newSegment);
       // Not untrackSegment(): a manager may release state there, such as a segment id, that the new copy now owns
@@ -741,15 +734,20 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
   }
 
   /// Moves the manager's own upsert state from `oldSegment` to `segment`, such as record locations that refer to the
-  /// old copy, and enables upsert on `segment` with the old copy's bitmap objects. Returns `false`, having changed
-  /// nothing, when the state cannot be moved safely. It must not throw once it has moved any state, because the caller
-  /// can undo nothing and drops the view pairing only on a clean `false`. The default supports no in place replace.
+  /// old copy, and enables upsert on `segment` with the old copy's valid and queryable docs objects. Returns `false`,
+  /// having changed nothing, when the state cannot be moved safely. It must not throw once it has moved any state,
+  /// because the caller can undo nothing. The default supports no in place replace.
+  ///
+  /// A replay that failed partway can leave the old copy tracked while some keys already point at the failed copy.
+  /// The shared checks cannot see that, so the manager must detect it and decline, or those keys stay on a copy that
+  /// is no longer registered.
   ///
   /// The manager need not wait for writers that resolved a record to the old copy. Instead, a writer that resolves a
   /// copy through a manager-owned id must look the id up again after its bitmap update and call
-  /// [#markSegmentUpdated] on the copy the id names then, if that is not the copy it updated. Those writers are the
-  /// consuming segment's ingestion, replays of other segments, the metadataTTL and deletedKeysTTL sweeps, partial
-  /// upsert reads of the old copy's previous row, and a consuming segment's revert and remove.
+  /// [#trackUpdatedSegmentsSinceLastSnapshot] on the copy the id names then, if that is not the copy it updated. Those
+  /// writers are the consuming segment's ingestion, replays of other segments, the metadataTTL and deletedKeysTTL
+  /// sweeps, partial upsert reads of the old copy's previous row, and a consuming segment's revert and remove. The
+  /// SNAPSHOT view needs no such step, because it refreshes every copy that shares an updated copy's bitmap.
   protected boolean doReplaceSegmentInPlace(ImmutableSegmentImpl segment, ImmutableSegmentImpl oldSegment) {
     return false;
   }
@@ -1215,6 +1213,7 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
       String segmentName = segment.getSegmentName();
       Lock segmentLock = tableDataManager.getSegmentLock(segmentName);
       Double mark = null;
+      boolean persisted = false;
       boolean locked = segmentLock.tryLock();
       if (!locked) {
         // The snapshot kept on disk might have become stale, so skip creating new snapshot files in the next loop to
@@ -1257,11 +1256,15 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
           }
         }
         numImmutableSegments++;
+        persisted = true;
       } catch (Exception e) {
         _logger.warn("Caught exception while taking snapshot for segment: {}, skipping", segmentName, e);
         isSegmentSkipped = true;
-        restoreSnapshotMark(segment, mark);
       } finally {
+        // Also on an Error, such as an OutOfMemoryError, which the consumer thread survives
+        if (!persisted) {
+          restoreSnapshotMark(segment, mark);
+        }
         segmentLock.unlock();
       }
     }
@@ -1277,6 +1280,7 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
         // to be retried in the next snapshot round. This is expected for the just committed segment, whose
         // segmentLock can still be held by the thread replacing it with the immutable one.
         Double mark = null;
+        boolean persisted = false;
         boolean locked = segmentLock.tryLock();
         if (!locked) {
           _logger.warn("Could not get segmentLock to take snapshot for segment: {} w/o snapshot, skipping",
@@ -1316,10 +1320,13 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
             }
           }
           numImmutableSegments++;
+          persisted = true;
         } catch (Exception e) {
           _logger.warn("Caught exception while taking snapshot for segment: {} w/o snapshot, skipping", segmentName, e);
-          restoreSnapshotMark(segment, mark);
         } finally {
+          if (!persisted) {
+            restoreSnapshotMark(segment, mark);
+          }
           segmentLock.unlock();
         }
       }
@@ -1583,15 +1590,6 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
   protected void trackUpdatedSegmentsSinceLastSnapshot(IndexSegment segment) {
     if (_enableSnapshot && segment instanceof ImmutableSegmentImpl immutableSegment) {
       markUpdatedForSnapshot(immutableSegment);
-    }
-  }
-
-  /// Marks a segment as updated for the next snapshot and, in SNAPSHOT consistency mode, for the next view refresh.
-  /// A writer calls it for a copy whose bitmaps it changed through another copy, such as one replaced in place.
-  protected void markSegmentUpdated(IndexSegment segment) {
-    trackUpdatedSegmentsSinceLastSnapshot(segment);
-    if (_upsertViewManager != null) {
-      _upsertViewManager.markUpdatedUnderViewLock(segment);
     }
   }
 

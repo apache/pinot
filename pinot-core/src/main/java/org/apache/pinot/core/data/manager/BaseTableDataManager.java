@@ -1127,8 +1127,10 @@ public abstract class BaseTableDataManager implements TableDataManager {
     // A new copy of the same data, such as a reload that kept the local files, can take over the old copy's upsert
     // state without a replay. The two copies then share their valid docs, so the new copy replaces the old one in a
     // single registration, without the window below where queries can see both. A forced download always replays,
-    // because it is how an operator repairs the upsert state that the in place path would keep. A segment whose add
-    // failed always replays too, because its old copy holds partial valid docs that the replay must rebuild.
+    // so an operator can rebuild the upsert state that the in place path would keep. On a table with snapshots and a
+    // metadata or deleted keys TTL, that replay reads only the valid docs of the old copy's snapshot, so it does not
+    // repair them. A segment whose add failed always replays too, because its old copy holds partial valid docs that
+    // the replay must rebuild.
     if (!forceDownload && !hasUninitializedUpsertMetadata(oldSegmentManager)
         && partitionUpsertMetadataManager.tryReplaceSegmentInPlace(immutableSegment, oldSegment)) {
       newSegmentManager.markPartitionMetadataInitialized();

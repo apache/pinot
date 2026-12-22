@@ -19,9 +19,11 @@
 package org.apache.pinot.segment.local.upsert;
 
 import java.io.File;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Consumer;
+import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.segment.local.data.manager.TableDataManager;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentImpl;
@@ -29,13 +31,17 @@ import org.apache.pinot.segment.spi.ColumnMetadata;
 import org.apache.pinot.segment.spi.MutableSegment;
 import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
 import org.apache.pinot.segment.spi.index.mutable.ThreadSafeMutableRoaringBitmap;
+import org.apache.pinot.segment.spi.store.SegmentDirectory;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.UpsertConfig.ConsistencyMode;
 import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.data.readers.PrimaryKey;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -155,87 +161,78 @@ public class BasePartitionUpsertMetadataManagerInPlaceReplaceTest {
     assertTrue(manager._trackedSegments.contains(oldSegment));
   }
 
-  /// In SNAPSHOT mode, queries can acquire the old copy while writers already resolve the new one, so an update made
-  /// through either copy must refresh the view of both until the old copy is untracked.
+  /// In SNAPSHOT mode, queries can still acquire an older copy while writers already resolve the newest one. Every copy
+  /// shares one valid docs object, so an update made through any copy, even an untracked one, refreshes all of them.
   @Test
-  public void testSnapshotViewRefreshesBothCopiesUntilOldCopyIsUntracked() {
-    TestManager manager = new TestManager(createContext(ConsistencyMode.SNAPSHOT), true);
-    UpsertViewManager viewManager = manager.getUpsertViewManager();
-    ImmutableSegmentImpl oldSegment = mockSegment(copy -> { });
-    ImmutableSegmentImpl newSegment = mockSegment(copy -> { });
-    manager._trackedSegments.add(oldSegment);
-
-    assertTrue(manager.tryReplaceSegmentInPlace(newSegment, oldSegment));
-    // Build the first view, so later updates only mark copies instead of refreshing an empty view
-    viewManager.doBatchRefreshUpsertView(0, true);
-
-    // A writer that resolved the old copy marks the new one too, and a writer that resolves the new copy marks the old
-    viewManager.removeDocId(oldSegment, 1);
-    assertEquals(viewManager.getUpdatedSegmentsSinceLastRefresh(), Set.of(oldSegment, newSegment));
-    viewManager.getUpdatedSegmentsSinceLastRefresh().clear();
-    viewManager.removeDocId(newSegment, 2);
-    assertEquals(viewManager.getUpdatedSegmentsSinceLastRefresh(), Set.of(oldSegment, newSegment));
-
-    viewManager.untrackSegment(oldSegment);
-    assertTrue(viewManager.getInPlaceReplacedCopies().isEmpty());
-    viewManager.getUpdatedSegmentsSinceLastRefresh().clear();
-    viewManager.removeDocId(newSegment, 3);
-    assertEquals(viewManager.getUpdatedSegmentsSinceLastRefresh(), Set.of(newSegment));
-  }
-
-  @Test
-  public void testDeclinedReplaceLeavesNoViewPairing() {
-    TestManager manager = new TestManager(createContext(ConsistencyMode.SNAPSHOT), false);
-    ImmutableSegmentImpl oldSegment = mockSegment(copy -> { });
-    manager._trackedSegments.add(oldSegment);
-
-    assertFalse(manager.tryReplaceSegmentInPlace(mockSegment(copy -> { }), oldSegment));
-    assertTrue(manager.getUpsertViewManager().getInPlaceReplacedCopies().isEmpty());
-  }
-
-  /// A manager that throws may already have moved state that writers resolve, so the copies stay paired in the view
-  /// until either is untracked.
-  @Test
-  public void testFailedReplaceKeepsViewPairingUntilACopyIsUntracked() {
-    TestManager manager = new TestManager(createContext(ConsistencyMode.SNAPSHOT), true);
-    manager._failure = new IllegalStateException("ZooKeeper read failed");
-    ImmutableSegmentImpl oldSegment = mockSegment(copy -> { });
-    ImmutableSegmentImpl newSegment = mockSegment(copy -> { });
-    manager._trackedSegments.add(oldSegment);
-
-    assertThrows(IllegalStateException.class, () -> manager.tryReplaceSegmentInPlace(newSegment, oldSegment));
-    assertEquals(manager._trackedSegments, Set.of(oldSegment));
-    UpsertViewManager viewManager = manager.getUpsertViewManager();
-    assertEquals(viewManager.getInPlaceReplacedCopies().keySet(), Set.of(oldSegment, newSegment));
-    viewManager.untrackSegment(newSegment);
-    assertTrue(viewManager.getInPlaceReplacedCopies().isEmpty());
-  }
-
-  /// A segment reloaded twice while a query still holds its first copy has three live copies. An update made through
-  /// the newest one must still refresh the view of the first.
-  @Test
-  public void testSnapshotViewRefreshesEveryCopyAcrossTwoReloads() {
+  public void testSnapshotViewRefreshesEveryCopyThatSharesTheUpdatedBitmap() {
     TestManager manager = new TestManager(createContext(ConsistencyMode.SNAPSHOT), true);
     UpsertViewManager viewManager = manager.getUpsertViewManager();
     ImmutableSegmentImpl firstCopy = mockSegment(copy -> { });
     ImmutableSegmentImpl secondCopy = mockSegment(copy -> { });
     ImmutableSegmentImpl thirdCopy = mockSegment(copy -> { });
+    when(firstCopy.getValidDocIds()).thenReturn(docIds(1, 2, 3));
     manager._trackedSegments.add(firstCopy);
-
     assertTrue(manager.tryReplaceSegmentInPlace(secondCopy, firstCopy));
     assertTrue(manager.tryReplaceSegmentInPlace(thirdCopy, secondCopy));
-    viewManager.doBatchRefreshUpsertView(0, true);
+    for (ImmutableSegmentImpl copy : List.of(firstCopy, secondCopy, thirdCopy)) {
+      viewManager.trackSegment(copy);
+    }
 
     viewManager.removeDocId(thirdCopy, 1);
-    assertEquals(viewManager.getUpdatedSegmentsSinceLastRefresh(), Set.of(firstCopy, secondCopy, thirdCopy));
+    viewManager.doBatchRefreshUpsertView(0, true);
+    for (ImmutableSegmentImpl copy : List.of(firstCopy, secondCopy, thirdCopy)) {
+      assertEquals(viewManager.getSegmentValidDocIdsMap().get(copy).toArray(), new int[]{2, 3});
+    }
 
-    // The second copy is released first, then the first, and the newest copy is left on its own
-    viewManager.untrackSegment(secondCopy);
-    viewManager.getUpdatedSegmentsSinceLastRefresh().clear();
-    viewManager.removeDocId(thirdCopy, 2);
-    assertEquals(viewManager.getUpdatedSegmentsSinceLastRefresh(), Set.of(firstCopy, thirdCopy));
     viewManager.untrackSegment(firstCopy);
-    assertTrue(viewManager.getInPlaceReplacedCopies().isEmpty());
+    viewManager.untrackSegment(secondCopy);
+    viewManager.removeDocId(firstCopy, 2);
+    viewManager.doBatchRefreshUpsertView(0, true);
+    assertEquals(viewManager.getSegmentValidDocIdsMap().keySet(), Set.of(thirdCopy));
+    assertEquals(viewManager.getSegmentValidDocIdsMap().get(thirdCopy).toArray(), new int[]{3});
+  }
+
+  @DataProvider
+  public Object[][] lateWriterCases() {
+    return new Object[][]{{false, false}, {false, true}, {true, false}, {true, true}};
+  }
+
+  /// A writer resolved the old copy, then the swap ran and the new copy was registered, and the old copy may already
+  /// be destroyed. The writer then moves a key from the old copy to the consuming segment. The next view refresh must
+  /// not show the key in both the reloaded and the consuming segment.
+  @Test(dataProvider = "lateWriterCases")
+  public void testLateWriterThroughOldCopyNeverShowsKeyTwiceInSnapshotView(boolean oldCopyDestroyedFirst,
+      boolean withDeleteColumn)
+      throws Exception {
+    TestManager manager =
+        new TestManager(createContext(ConsistencyMode.SNAPSHOT, withDeleteColumn ? DELETE_COLUMN : null), true);
+    UpsertViewManager viewManager = manager.getUpsertViewManager();
+    ImmutableSegmentImpl oldCopy = createSegment();
+    oldCopy.enableUpsert(manager, docIds(0, 1, 2), withDeleteColumn ? docIds(0, 1) : null);
+    manager._trackedSegments.add(oldCopy);
+    manager.trackSegmentForUpsertView(oldCopy);
+    MutableSegment consuming = mock(MutableSegment.class);
+    ThreadSafeMutableRoaringBitmap consumingValidDocIds = docIds();
+    ThreadSafeMutableRoaringBitmap consumingQueryableDocIds = withDeleteColumn ? docIds() : null;
+    when(consuming.getValidDocIds()).thenReturn(consumingValidDocIds);
+    when(consuming.getQueryableDocIds()).thenReturn(consumingQueryableDocIds);
+    manager.trackSegmentForUpsertView(consuming);
+
+    ImmutableSegmentImpl newCopy = createSegment();
+    assertTrue(manager.tryReplaceSegmentInPlace(newCopy, oldCopy));
+    manager.trackSegmentForUpsertView(newCopy);
+    if (oldCopyDestroyedFirst) {
+      manager.untrackSegmentForUpsertView(oldCopy);
+    }
+    manager.replaceDocId(consuming, consumingValidDocIds, consumingQueryableDocIds, oldCopy, 0, 0,
+        new RecordInfo(new PrimaryKey(new Object[]{"pk0"}), 0, 5L, false));
+    viewManager.doBatchRefreshUpsertView(0, true);
+
+    assertTrue(viewManager.getSegmentQueryableDocIdsMap().get(consuming).contains(0));
+    assertFalse(viewManager.getSegmentQueryableDocIdsMap().get(newCopy).contains(0),
+        "key is queryable in both the reloaded and the consuming segment");
+    assertFalse(viewManager.getSegmentValidDocIdsMap().get(newCopy).contains(0),
+        "key is valid in both the reloaded and the consuming segment");
   }
 
   /// A manager that reports a swap without handing over the old copy's valid docs fails the replace, and the old copy
@@ -255,6 +252,21 @@ public class BasePartitionUpsertMetadataManagerInPlaceReplaceTest {
     assertFalse(manager._trackedSegments.contains(newSegment));
   }
 
+  /// The same holds for queryable docs, or rows a writer deletes through the old copy would stay queryable.
+  @Test
+  public void testReplaceWithoutSharedQueryableDocsFails() {
+    TestManager manager = createManager(true);
+    manager._shareQueryableDocs = false;
+    ImmutableSegmentImpl oldSegment = mockSegment(copy -> { });
+    ImmutableSegmentImpl newSegment = mockSegment(copy -> { });
+    when(oldSegment.getQueryableDocIds()).thenReturn(new ThreadSafeMutableRoaringBitmap());
+    manager._trackedSegments.add(oldSegment);
+
+    assertThrows(IllegalStateException.class, () -> manager.tryReplaceSegmentInPlace(newSegment, oldSegment));
+    assertTrue(manager._trackedSegments.contains(oldSegment));
+    assertFalse(manager._trackedSegments.contains(newSegment));
+  }
+
   private static TestManager createManager(boolean replaceInPlace) {
     return new TestManager(createContext(), replaceInPlace);
   }
@@ -264,11 +276,15 @@ public class BasePartitionUpsertMetadataManagerInPlaceReplaceTest {
   }
 
   private static UpsertContext createContext(ConsistencyMode consistencyMode) {
+    return createContext(consistencyMode, DELETE_COLUMN);
+  }
+
+  private static UpsertContext createContext(ConsistencyMode consistencyMode, @Nullable String deleteColumn) {
     TableDataManager tableDataManager = mock(TableDataManager.class);
     when(tableDataManager.getTableDataDir()).thenReturn(INDEX_DIR);
     return new UpsertContext.Builder().setTableConfig(mock(TableConfig.class)).setSchema(mock(Schema.class))
         .setTableDataManager(tableDataManager).setPrimaryKeyColumns(List.of(PK_COLUMN))
-        .setComparisonColumns(List.of(COMPARISON_COLUMN)).setDeleteRecordColumn(DELETE_COLUMN)
+        .setComparisonColumns(List.of(COMPARISON_COLUMN)).setDeleteRecordColumn(deleteColumn)
         // Never refresh on an update, so the test reads which copies an update marked
         .setConsistencyMode(consistencyMode).setUpsertViewRefreshIntervalMs(-1).build();
   }
@@ -305,12 +321,37 @@ public class BasePartitionUpsertMetadataManagerInPlaceReplaceTest {
     return segment;
   }
 
+  /// A real segment copy over the same file, so it can hold upsert state
+  private static ImmutableSegmentImpl createSegment()
+      throws Exception {
+    File indexDir = new File(INDEX_DIR, SEGMENT_NAME);
+    FileUtils.forceMkdir(indexDir);
+    SegmentMetadataImpl metadata = mock(SegmentMetadataImpl.class);
+    when(metadata.getName()).thenReturn(SEGMENT_NAME);
+    when(metadata.getIndexDir()).thenReturn(indexDir);
+    when(metadata.getCrc()).thenReturn(1L);
+    when(metadata.getTotalDocs()).thenReturn(3);
+    when(metadata.getZkCreationTime()).thenReturn(1000L);
+    when(metadata.getZkPushTime()).thenReturn(Long.MIN_VALUE);
+    when(metadata.getColumnMetadataFor(anyString())).thenReturn(mock(ColumnMetadata.class));
+    return new ImmutableSegmentImpl(mock(SegmentDirectory.class), metadata, new HashMap<>(), null);
+  }
+
+  private static ThreadSafeMutableRoaringBitmap docIds(int... docIds) {
+    ThreadSafeMutableRoaringBitmap bitmap = new ThreadSafeMutableRoaringBitmap();
+    for (int docId : docIds) {
+      bitmap.add(docId);
+    }
+    return bitmap;
+  }
+
   /// Counts the calls that reach the manager's own step, and answers it with a fixed result.
   private static class TestManager extends ConcurrentMapPartitionUpsertMetadataManager {
     final boolean _replaceInPlace;
     int _numInPlaceCalls;
     RuntimeException _failure;
     boolean _shareValidDocs = true;
+    boolean _shareQueryableDocs = true;
 
     TestManager(UpsertContext context, boolean replaceInPlace) {
       super(REALTIME_TABLE_NAME, 0, context);
@@ -323,11 +364,20 @@ public class BasePartitionUpsertMetadataManagerInPlaceReplaceTest {
       if (_failure != null) {
         throw _failure;
       }
-      if (_replaceInPlace && _shareValidDocs) {
-        ThreadSafeMutableRoaringBitmap validDocIds = oldSegment.getValidDocIds();
-        when(segment.getValidDocIds()).thenReturn(validDocIds);
+      if (!_replaceInPlace) {
+        return false;
       }
-      return _replaceInPlace;
+      ThreadSafeMutableRoaringBitmap validDocIds = _shareValidDocs ? oldSegment.getValidDocIds() : null;
+      ThreadSafeMutableRoaringBitmap queryableDocIds = _shareQueryableDocs ? oldSegment.getQueryableDocIds() : null;
+      if (mockingDetails(segment).isMock()) {
+        if (_shareValidDocs) {
+          when(segment.getValidDocIds()).thenReturn(validDocIds);
+        }
+        when(segment.getQueryableDocIds()).thenReturn(queryableDocIds);
+      } else {
+        segment.enableUpsert(this, validDocIds, queryableDocIds);
+      }
+      return true;
     }
   }
 }

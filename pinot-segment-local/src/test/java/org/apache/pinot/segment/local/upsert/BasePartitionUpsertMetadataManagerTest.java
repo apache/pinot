@@ -478,6 +478,54 @@ public class BasePartitionUpsertMetadataManagerTest {
     assertFalse(upsertMetadataManager._updatedSegmentsSinceLastSnapshot.contains(segment));
   }
 
+  @DataProvider
+  public Object[][] persistFailures() {
+    return new Object[][]{
+        {true, new IllegalStateException("disk full")}, {false, new IllegalStateException("disk full")},
+        {true, new OutOfMemoryError("Java heap space")}, {false, new OutOfMemoryError("Java heap space")}
+    };
+  }
+
+  /// A failed persist must leave the segment marked, so the next round writes it again. That holds for an Error too,
+  /// such as an OutOfMemoryError, which the consumer thread survives.
+  @Test(dataProvider = "persistFailures")
+  public void testFailedPersistKeepsSegmentMarked(boolean snapshotFileExists, Throwable failure)
+      throws IOException {
+    UpsertContext upsertContext = mock(UpsertContext.class);
+    when(upsertContext.isSnapshotEnabled()).thenReturn(true);
+    TableDataManager tdm = mock(TableDataManager.class);
+    when(upsertContext.getTableDataManager()).thenReturn(tdm);
+    when(tdm.getSegmentLock(anyString())).thenReturn(new ReentrantLock());
+    DummyPartitionUpsertMetadataManager upsertMetadataManager =
+        new DummyPartitionUpsertMetadataManager("myTable", 0, upsertContext);
+    File segDir = new File(TEMP_DIR, "seg01");
+    AtomicBoolean failed = new AtomicBoolean();
+    ImmutableSegmentImpl segment = createImmutableSegment("seg01", segDir, new ArrayList<>(), null, () -> {
+      if (failed.compareAndSet(false, true)) {
+        if (failure instanceof Error error) {
+          throw error;
+        }
+        throw (RuntimeException) failure;
+      }
+    });
+    segment.enableUpsert(upsertMetadataManager, createDocIds(0, 1, 2), null);
+    if (snapshotFileExists) {
+      FileUtils.touch(new File(segDir, V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME));
+    }
+    upsertMetadataManager.addSegment(segment);
+
+    try {
+      upsertMetadataManager.doTakeSnapshot();
+    } catch (Error e) {
+      assertSame(e, failure);
+    }
+    assertTrue(failed.get());
+    assertTrue(upsertMetadataManager._updatedSegmentsSinceLastSnapshot.contains(segment));
+
+    upsertMetadataManager.doTakeSnapshot();
+    assertFalse(upsertMetadataManager._updatedSegmentsSinceLastSnapshot.contains(segment));
+  }
+
   @Test
   public void testTakeSnapshotSkipsSegmentWithoutSnapshotOnLockContention()
       throws IOException {

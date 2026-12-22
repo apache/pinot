@@ -776,7 +776,7 @@ public class BaseTableDataManagerTest {
   }
 
   /// A forced download fetches the same file again, so the new copy has the old copy's CRC. The reload must still
-  /// replay its upsert metadata, because a forced download is how an operator repairs that state.
+  /// replay its upsert metadata, so an operator can rebuild that state.
   @Test(dataProvider = "forceDownload")
   public void testUpsertReloadReplaysWhenForcedAndHandsOverOtherwise(boolean forceDownload)
       throws Exception {
