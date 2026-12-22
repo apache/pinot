@@ -21,6 +21,7 @@ package org.apache.pinot.broker.routing.segmentpruner;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -342,7 +343,7 @@ public class TimeSegmentPruner implements SegmentPruner {
       return segments;
     }
 
-    List<Interval> intervals = getFilterTimeIntervals(filterExpression);
+    List<Interval> intervals = getFilterTimeIntervals(filterExpression, false);
     if (intervals == null) {
       // Cannot prune based on time for input request
       return segments;
@@ -369,33 +370,40 @@ public class TimeSegmentPruner implements SegmentPruner {
   ///         time > 100')
   ///         Sorted time intervals without overlapping if time condition is valid
   ///
+  /// An AND may ignore a child it cannot place, such as `MOD(time, 2) = 1`, since its other children's intervals still
+  /// hold every time it matches. Their complement does not hold every time a NOT of it matches, so with `exact`, set
+  /// below a NOT, such an AND returns null.
+  ///
   /// TODO: 1. Merge adjacent intervals
   ///       2. Set interval boundary using time granularity instead of millis
   @Nullable
-  private List<Interval> getFilterTimeIntervals(Expression filterExpression) {
+  private List<Interval> getFilterTimeIntervals(Expression filterExpression, boolean exact) {
     Function function = filterExpression.getFunctionCall();
     FilterKind filterKind = FilterKind.valueOf(function.getOperator());
     List<Expression> operands = function.getOperands();
     switch (filterKind) {
       case AND:
         List<List<Interval>> andIntervals = new ArrayList<>();
+        boolean ignoredChild = false;
         for (Expression child : operands) {
-          List<Interval> childIntervals = getFilterTimeIntervals(child);
+          List<Interval> childIntervals = getFilterTimeIntervals(child, exact);
           if (childIntervals != null) {
             if (childIntervals.isEmpty()) {
               return List.of();
             }
             andIntervals.add(childIntervals);
+          } else {
+            ignoredChild = true;
           }
         }
-        if (andIntervals.isEmpty()) {
+        if (andIntervals.isEmpty() || exact && ignoredChild) {
           return null;
         }
         return getIntersectionSortedIntervals(andIntervals);
       case OR:
         List<List<Interval>> orIntervals = new ArrayList<>();
         for (Expression child : operands) {
-          List<Interval> childIntervals = getFilterTimeIntervals(child);
+          List<Interval> childIntervals = getFilterTimeIntervals(child, exact);
           if (childIntervals == null) {
             return null;
           } else {
@@ -410,7 +418,7 @@ public class TimeSegmentPruner implements SegmentPruner {
           // complement may leave out values the NOT matches
           return null;
         }
-        List<Interval> childIntervals = getFilterTimeIntervals(operands.get(0));
+        List<Interval> childIntervals = getFilterTimeIntervals(operands.get(0), true);
         if (childIntervals == null) {
           return null;
         } else {
@@ -433,6 +441,8 @@ public class TimeSegmentPruner implements SegmentPruner {
             }
             intervals.add(new Interval(timestamp, timestamp));
           }
+          // The query lists the values in any order, and the callers need sorted intervals
+          Collections.sort(intervals);
           return intervals;
         }
         return null;

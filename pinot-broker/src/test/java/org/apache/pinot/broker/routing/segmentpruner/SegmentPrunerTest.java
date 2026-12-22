@@ -905,6 +905,42 @@ public class SegmentPrunerTest extends ControllerTest {
     assertEquals(pruneTime(segmentPruner, "timeColumn > '2026-01-02'", input), Set.of("every"));
   }
 
+  /// Combining filters needs their intervals in time order, whatever order an IN lists its values in.
+  @Test
+  public void testTimeSegmentPrunerKeepsTheSegmentForAnyInOrder() {
+    DateTimeFieldSpec millis =
+        new DateTimeFieldSpec(TIME_COLUMN, DataType.LONG, "1:MILLISECONDS:EPOCH", "1:MILLISECONDS");
+    TimeSegmentPruner segmentPruner = initSingleSegmentPruner(millis, 1000, 1000);
+    for (String values : List.of("(1000, 5000)", "(5000, 1000)", "(5000, 1000, 5000)")) {
+      String in = "timeColumn IN " + values;
+      assertTrue(isKept(segmentPruner, in), in);
+      assertTrue(isKept(segmentPruner, in + " AND (timeColumn <= 2000 OR timeColumn >= 4000)"), in);
+      assertFalse(isKept(segmentPruner, in + " AND (timeColumn <= 500 OR timeColumn >= 4000)"), in);
+      assertFalse(isKept(segmentPruner, "NOT " + in), in);
+    }
+  }
+
+  /// An AND ignores a condition the pruner cannot place, which only widens its own intervals but would narrow a NOT's.
+  @Test
+  public void testTimeSegmentPrunerKeepsTheSegmentForANotOfAnIgnoredCondition() {
+    DateTimeFieldSpec millis =
+        new DateTimeFieldSpec(TIME_COLUMN, DataType.LONG, "1:MILLISECONDS:EPOCH", "1:MILLISECONDS");
+    TimeSegmentPruner segmentPruner = initSingleSegmentPruner(millis, 1000, 1000);
+    for (String filter : List.of("NOT (timeColumn = 1000 AND MOD(timeColumn, 2) = 1)",
+        "NOT (MOD(timeColumn, 2) = 1 AND timeColumn = 1000)",
+        "NOT (timeColumn < 500 OR (timeColumn = 1000 AND memberId = 1))",
+        "NOT (timeColumn = 1000 AND NOT (timeColumn = 2000 AND memberId = 1))",
+        "NOT (NOT (timeColumn = 1000 AND memberId = 1))")) {
+      assertTrue(isKept(segmentPruner, filter), filter);
+    }
+    // Every condition is placed, or one matches no time at all, so the NOT is exact
+    assertFalse(isKept(segmentPruner, "NOT (timeColumn >= 1000 AND timeColumn < 2000)"));
+    assertTrue(isKept(segmentPruner, "NOT (memberId = 1 AND timeColumn BETWEEN 2000 AND 1000)"));
+    // An ignored condition outside a NOT still prunes
+    assertFalse(isKept(segmentPruner, "timeColumn = 2000 AND memberId = 1"));
+    assertFalse(isKept(segmentPruner, "memberId = 1 AND NOT timeColumn = 1000"));
+  }
+
   /// A time pruner over one segment whose ZK interval is `[startMs, endMs]`.
   private static TimeSegmentPruner initSingleSegmentPruner(DateTimeFieldSpec timeFieldSpec, long startMs,
       long endMs) {
