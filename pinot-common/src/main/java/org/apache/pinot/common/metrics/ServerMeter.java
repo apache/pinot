@@ -66,6 +66,7 @@ public enum ServerMeter implements AbstractMetrics.Meter {
   REALTIME_DEDUP_DROPPED("rows", false),
   DEDUP_PRELOAD_FAILURE("count", false),
   UPSERT_METADATA_REVERT_FAILURES("failures", false),
+  UPSERT_METADATA_UNDO_FAILURES("failures", false),
   UPSERT_KEYS_IN_WRONG_SEGMENT("rows", false),
   PARTIAL_UPSERT_OUT_OF_ORDER("rows", false),
   PARTIAL_UPSERT_KEYS_NOT_REPLACED("rows", false),

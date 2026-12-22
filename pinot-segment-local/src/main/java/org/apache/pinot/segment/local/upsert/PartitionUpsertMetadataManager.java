@@ -72,6 +72,9 @@ public interface PartitionUpsertMetadataManager extends Closeable {
   boolean addRecord(MutableSegment segment, RecordInfo recordInfo);
 
   /// Replaces the upsert metadata for the old segment with the new immutable segment.
+  ///
+  /// When the replacement fails, the manager may undo its changes and throw [SegmentReplaceUndoneException]: the keys
+  /// of the old segment then point at it again, and the new segment holds no key, so the caller can release it.
   void replaceSegment(ImmutableSegment segment, IndexSegment oldSegment);
 
   /// Returns true when replacing the given segment reverts its keys to their previous locations.

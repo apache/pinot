@@ -84,6 +84,7 @@ import org.apache.pinot.segment.local.segment.index.loader.invertedindex.MultiCo
 import org.apache.pinot.segment.local.startree.StarTreeBuilderUtils;
 import org.apache.pinot.segment.local.startree.v2.builder.StarTreeV2BuilderConfig;
 import org.apache.pinot.segment.local.upsert.PartitionUpsertMetadataManager;
+import org.apache.pinot.segment.local.upsert.SegmentReplaceUndoneException;
 import org.apache.pinot.segment.local.upsert.TableUpsertMetadataManager;
 import org.apache.pinot.segment.local.upsert.UpsertContext;
 import org.apache.pinot.segment.local.utils.SegmentLocks;
@@ -1102,7 +1103,11 @@ public abstract class BaseTableDataManager implements TableDataManager {
   /// Replaces the old segment with the new one in the upsert metadata, then publishes the new segment and offloads the
   /// old one.
   ///
-  /// When the upsert metadata replacement fails, the new segment stays loaded until a restart, because the upsert
+  /// When the upsert metadata replacement fails, the partition manager can undo it and throw
+  /// [SegmentReplaceUndoneException]: the keys moved to the new segment point back at where they were. The old segment
+  /// is then registered on its own again and the new segment is released.
+  ///
+  /// When the undo is not supported or fails, the new segment stays loaded until a restart, because the upsert
   /// metadata can still point at it. If the next ONLINE transition replaces the old segment again, as it does for an
   /// old segment with uninitialized upsert metadata and for a consuming one, the old segment is registered on its own
   /// again so that the transition finds it. Under consistency modes SYNC and SNAPSHOT, the keys the failed replacement
@@ -1127,28 +1132,44 @@ public abstract class BaseTableDataManager implements TableDataManager {
     try {
       partitionUpsertMetadataManager.replaceSegment(immutableSegment, oldSegment);
     } catch (Throwable t) {
-      // TODO: Revert the upsert metadata changes of a failed replacement, so that the new segment can be released and
-      //   the old segment put back after any failed replacement. Until then, each failed replacement keeps its new
-      //   segment loaded until a restart.
-      if (hasUninitializedUpsertMetadata(oldSegmentManager) || oldSegment instanceof MutableSegment) {
+      // TODO: Undo the replacements the partition manager cannot undo yet, e.g. one with newer data, so that every
+      //   failed replacement releases its new segment. Until then, each of them keeps its new segment loaded until a
+      //   restart.
+      boolean undone = t instanceof SegmentReplaceUndoneException;
+      if (undone) {
+        _logger.warn("Failed to replace upsert segment: {}, undid its upsert metadata changes, keeping the old "
+            + "segment registered and releasing the new segment", segmentName);
+      } else if (hasUninitializedUpsertMetadata(oldSegmentManager) || oldSegment instanceof MutableSegment) {
         // The next ONLINE transition rebuilds an old segment with uninitialized upsert metadata, and downloads the
         // committed segment to replace a consuming one. It takes over the keys the failed replacement moved to the new
         // segment, which has the same name.
         _logger.warn("Failed to replace upsert segment: {}, keeping the old segment registered for the next ONLINE "
             + "transition to replace it, and the new segment loaded until a restart", segmentName);
-        if (duoSegmentDataManager != null) {
-          // The old segment has been serving all along, so put it back without firing the post-registration hook again
-          boolean putBack;
-          synchronized (_segmentDataManagerMap) {
-            putBack = _segmentDataManagerMap.replace(segmentName, duoSegmentDataManager, oldSegmentManager);
-          }
-          if (putBack) {
-            // Refresh the upsert view with the old segment's bitmap before untracking the new segment, which waits for
-            // queries that acquired the DuoSegmentDataManager to get their views of the new segment
-            partitionUpsertMetadataManager.trackSegmentForUpsertView(oldSegment);
-          }
-          partitionUpsertMetadataManager.untrackSegmentForUpsertView(immutableSegment);
+      } else {
+        throw t;
+      }
+      // The new segment is never registered on its own here, so this method holds its only reference unless a
+      // DuoSegmentDataManager shares it
+      boolean releaseNewSegment = undone;
+      if (duoSegmentDataManager != null) {
+        // The old segment has been serving all along, so put it back without firing the post-registration hook again
+        boolean putBack;
+        synchronized (_segmentDataManagerMap) {
+          putBack = _segmentDataManagerMap.replace(segmentName, duoSegmentDataManager, oldSegmentManager);
         }
+        if (putBack) {
+          // Refresh the upsert view with the old segment's bitmap before untracking the new segment, which waits for
+          // queries that acquired the DuoSegmentDataManager to get their views of the new segment
+          partitionUpsertMetadataManager.trackSegmentForUpsertView(oldSegment);
+        } else {
+          // Whoever took the DuoSegmentDataManager out of the map released the new segment with it
+          releaseNewSegment = false;
+        }
+        partitionUpsertMetadataManager.untrackSegmentForUpsertView(immutableSegment);
+      }
+      if (releaseNewSegment) {
+        newSegmentManager.offload();
+        releaseSegment(newSegmentManager);
       }
       throw t;
     }

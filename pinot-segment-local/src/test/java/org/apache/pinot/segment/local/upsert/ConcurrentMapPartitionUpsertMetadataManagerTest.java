@@ -21,6 +21,7 @@ package org.apache.pinot.segment.local.upsert;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -29,6 +30,7 @@ import java.util.TreeMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.IntConsumer;
 import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.common.metrics.ServerMeter;
@@ -48,6 +50,7 @@ import org.apache.pinot.segment.local.upsert.ConcurrentMapPartitionUpsertMetadat
 import org.apache.pinot.segment.local.utils.HashUtils;
 import org.apache.pinot.segment.local.utils.WatermarkUtils;
 import org.apache.pinot.segment.spi.ColumnMetadata;
+import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.MutableSegment;
 import org.apache.pinot.segment.spi.V1Constants;
@@ -2411,6 +2414,313 @@ public class ConcurrentMapPartitionUpsertMetadataManagerTest {
 
     upsertMetadataManager.stop();
     upsertMetadataManager.close();
+  }
+
+  @DataProvider
+  public Object[][] consistencyModes() {
+    return new Object[][]{
+        {UpsertConfig.ConsistencyMode.NONE}, {UpsertConfig.ConsistencyMode.SYNC},
+        {UpsertConfig.ConsistencyMode.SNAPSHOT}
+    };
+  }
+
+  @Test(dataProvider = "consistencyModes")
+  public void testUndoFailedReplaceSegment(UpsertConfig.ConsistencyMode consistencyMode)
+      throws IOException {
+    FailingReplaceManager upsertMetadataManager =
+        new FailingReplaceManager(_contextBuilder.setConsistencyMode(consistencyMode).build());
+    Map<Object, RecordLocation> recordLocationMap = upsertMetadataManager._primaryKeyToRecordLocationMap;
+    ImmutableSegmentImpl oldSegment = addMockSegment(upsertMetadataManager, 1, new int[]{10, 20, 30},
+        new int[]{1000, 2000, 3000});
+
+    // The replacement moves keys 10 and 20, then fails before key 30
+    int[] primaryKeys = new int[]{10, 20, 30};
+    int[] timestamps = new int[]{1000, 2000, 3000};
+    ImmutableSegmentImpl segment = mockReplacement(upsertMetadataManager, primaryKeys, timestamps);
+    upsertMetadataManager._failureIndex = 2;
+    ImmutableSegmentImpl[] newerSegment = new ImmutableSegmentImpl[1];
+    upsertMetadataManager._beforeRecord = index -> {
+      if (index == 2) {
+        // A newer row for moved key 20. Under NONE, the old segment's row for it is still valid.
+        newerSegment[0] = addMockSegment(upsertMetadataManager, 2, new int[]{20}, new int[]{5000});
+      }
+    };
+    SegmentReplaceUndoneException exception = expectThrows(SegmentReplaceUndoneException.class,
+        () -> upsertMetadataManager.replaceSegment(segment, oldSegment));
+    assertSame(exception.getCause(), upsertMetadataManager._failure);
+
+    assertEquals(recordLocationMap.size(), 3);
+    checkRecordLocation(recordLocationMap, 10, oldSegment, 0, 1000, HashFunction.NONE);
+    checkRecordLocation(recordLocationMap, 20, newerSegment[0], 0, 5000, HashFunction.NONE);
+    checkRecordLocation(recordLocationMap, 30, oldSegment, 2, 3000, HashFunction.NONE);
+    assertEquals(oldSegment.getValidDocIds().getMutableRoaringBitmap().toArray(), new int[]{0, 2});
+    assertEquals(newerSegment[0].getValidDocIds().getMutableRoaringBitmap().toArray(), new int[]{0});
+
+    // A newer row for a key the replacement had moved leaves exactly one valid row for it
+    ImmutableSegmentImpl newestSegment = addMockSegment(upsertMetadataManager, 3, new int[]{10}, new int[]{7000});
+    checkRecordLocation(recordLocationMap, 10, newestSegment, 0, 7000, HashFunction.NONE);
+    assertEquals(oldSegment.getValidDocIds().getMutableRoaringBitmap().toArray(), new int[]{2});
+
+    upsertMetadataManager.stop();
+    upsertMetadataManager.close();
+  }
+
+  @Test(dataProvider = "consistencyModes")
+  public void testUndoFailedReplaceSegmentAfterKeysLeftMap(UpsertConfig.ConsistencyMode consistencyMode)
+      throws IOException {
+    FailingReplaceManager upsertMetadataManager = new FailingReplaceManager(
+        _contextBuilder.setConsistencyMode(consistencyMode).setEnableSnapshot(true).setMetadataTTL(30).build());
+    Map<Object, RecordLocation> recordLocationMap = upsertMetadataManager._primaryKeyToRecordLocationMap;
+    ImmutableSegmentImpl oldSegment = addMockSegment(upsertMetadataManager, 1, new int[]{10, 20, 30},
+        new int[]{1000, 2000, 2040});
+    upsertMetadataManager._largestSeenComparisonValue.set(2040);
+
+    // The new segment holds two rows for key 10, and the second one keeps it
+    int[] primaryKeys = new int[]{10, 10, 20, 30};
+    int[] timestamps = new int[]{1000, 1000, 2000, 2040};
+    ImmutableSegmentImpl segment = mockReplacement(upsertMetadataManager, primaryKeys, timestamps);
+    upsertMetadataManager._failureIndex = 3;
+    MutableSegment consumingSegment =
+        mockMutableSegmentWithDataSource(2, new ThreadSafeMutableRoaringBitmap(), null, new int[]{20});
+    upsertMetadataManager._beforeRecord = index -> {
+      if (index == 3) {
+        // Moved key 20 moves on to a newer consuming row, then the metadata TTL removes keys 10 and 20
+        upsertMetadataManager.addRecord(consumingSegment, new RecordInfo(makePrimaryKey(20), 0, 2010, false));
+        upsertMetadataManager._largestSeenComparisonValue.set(2045);
+        upsertMetadataManager.doRemoveExpiredPrimaryKeys();
+      }
+    };
+    expectThrows(SegmentReplaceUndoneException.class, () -> upsertMetadataManager.replaceSegment(segment, oldSegment));
+
+    // Keys 10 and 20 stay out of the map. The old row of key 10 stays valid, as the metadata TTL keeps rows valid,
+    // and key 20 keeps its single valid row in the consuming segment.
+    assertEquals(recordLocationMap.size(), 1);
+    checkRecordLocation(recordLocationMap, 30, oldSegment, 2, 2040, HashFunction.NONE);
+    assertEquals(oldSegment.getValidDocIds().getMutableRoaringBitmap().toArray(), new int[]{0, 2});
+    assertEquals(consumingSegment.getValidDocIds().getMutableRoaringBitmap().toArray(), new int[]{0});
+
+    upsertMetadataManager.stop();
+    upsertMetadataManager.close();
+  }
+
+  @Test(dataProvider = "consistencyModes")
+  public void testUndoReplaceSegmentFailedAfterScan(UpsertConfig.ConsistencyMode consistencyMode)
+      throws IOException {
+    FailingReplaceManager upsertMetadataManager =
+        new FailingReplaceManager(_contextBuilder.setConsistencyMode(consistencyMode).build());
+    Map<Object, RecordLocation> recordLocationMap = upsertMetadataManager._primaryKeyToRecordLocationMap;
+    ImmutableSegmentImpl oldSegment = addMockSegment(upsertMetadataManager, 1, new int[]{10, 20, 30, 40, 50},
+        new int[]{1000, 2000, 3000, 4000, 5000});
+
+    // The new segment lacks keys 30, 40 and 50, so the replacement removes them, then fails
+    ImmutableSegmentImpl segment =
+        mockReplacement(upsertMetadataManager, new int[]{10, 20}, new int[]{1000, 2000});
+    upsertMetadataManager._failAfterRemovingSegment = oldSegment;
+    // Meanwhile, a segment with an older sequence number adds rows for them as new keys: older than the old row for key
+    // 30, newer for key 40, and tied for key 50
+    ImmutableSegmentImpl[] otherSegment = new ImmutableSegmentImpl[1];
+    upsertMetadataManager._afterRemovingSegment = () -> otherSegment[0] =
+        addMockSegment(upsertMetadataManager, 0, new int[]{30, 40, 50}, new int[]{2500, 4500, 5000});
+    expectThrows(SegmentReplaceUndoneException.class, () -> upsertMetadataManager.replaceSegment(segment, oldSegment));
+
+    // Each key keeps the row it would have kept had the rows been added with the old rows in the map: the old segment
+    // wins the tie for key 50 with its newer sequence number
+    assertEquals(recordLocationMap.size(), 5);
+    checkRecordLocation(recordLocationMap, 10, oldSegment, 0, 1000, HashFunction.NONE);
+    checkRecordLocation(recordLocationMap, 20, oldSegment, 1, 2000, HashFunction.NONE);
+    checkRecordLocation(recordLocationMap, 30, oldSegment, 2, 3000, HashFunction.NONE);
+    checkRecordLocation(recordLocationMap, 40, otherSegment[0], 1, 4500, HashFunction.NONE);
+    checkRecordLocation(recordLocationMap, 50, oldSegment, 4, 5000, HashFunction.NONE);
+    assertEquals(oldSegment.getValidDocIds().getMutableRoaringBitmap().toArray(), new int[]{0, 1, 2, 4});
+    assertEquals(otherSegment[0].getValidDocIds().getMutableRoaringBitmap().toArray(), new int[]{1});
+
+    // A newer row for key 30 leaves exactly one valid row for it
+    ImmutableSegmentImpl newerSegment = addMockSegment(upsertMetadataManager, 3, new int[]{30}, new int[]{6000});
+    checkRecordLocation(recordLocationMap, 30, newerSegment, 0, 6000, HashFunction.NONE);
+    assertEquals(oldSegment.getValidDocIds().getMutableRoaringBitmap().toArray(), new int[]{0, 1, 4});
+
+    upsertMetadataManager.stop();
+    upsertMetadataManager.close();
+  }
+
+  @Test(dataProvider = "consistencyModes")
+  public void testUndoFailedReplaceOfConsumingSegment(UpsertConfig.ConsistencyMode consistencyMode)
+      throws IOException {
+    FailingReplaceManager upsertMetadataManager =
+        new FailingReplaceManager(_contextBuilder.setConsistencyMode(consistencyMode).build());
+    Map<Object, RecordLocation> recordLocationMap = upsertMetadataManager._primaryKeyToRecordLocationMap;
+    // The mocked consuming segment reads each key as its comparison value
+    int[] primaryKeys = new int[]{10, 20, 30};
+    MutableSegment oldSegment =
+        mockMutableSegmentWithDataSource(1, new ThreadSafeMutableRoaringBitmap(), null, primaryKeys);
+    for (int docId = 0; docId < primaryKeys.length; docId++) {
+      upsertMetadataManager.addRecord(oldSegment,
+          new RecordInfo(makePrimaryKey(primaryKeys[docId]), docId, primaryKeys[docId], false));
+    }
+
+    // The commit moves keys 10 and 20, then fails
+    ImmutableSegmentImpl segment = mockReplacement(upsertMetadataManager, primaryKeys, primaryKeys);
+    upsertMetadataManager._failureIndex = 2;
+    expectThrows(SegmentReplaceUndoneException.class, () -> upsertMetadataManager.replaceSegment(segment, oldSegment));
+
+    assertEquals(recordLocationMap.size(), 3);
+    checkRecordLocation(recordLocationMap, 10, oldSegment, 0, 10, HashFunction.NONE);
+    checkRecordLocation(recordLocationMap, 20, oldSegment, 1, 20, HashFunction.NONE);
+    checkRecordLocation(recordLocationMap, 30, oldSegment, 2, 30, HashFunction.NONE);
+    assertEquals(oldSegment.getValidDocIds().getMutableRoaringBitmap().toArray(), new int[]{0, 1, 2});
+    assertTrue(segment.getValidDocIds().getMutableRoaringBitmap().isEmpty());
+
+    upsertMetadataManager.stop();
+    upsertMetadataManager.close();
+  }
+
+  @Test
+  public void testFailedReplaceSegmentNotUndone()
+      throws IOException {
+    // The new segment takes a key from another segment, has a newer row for a key, adds a key, or has other files
+    assertFailedReplaceNotUndone(new int[]{10, 50}, new int[]{1000, 200}, 0L);
+    assertFailedReplaceNotUndone(new int[]{10, 20}, new int[]{1000, 2500}, 0L);
+    assertFailedReplaceNotUndone(new int[]{10, 60}, new int[]{1000, 6000}, 0L);
+    assertFailedReplaceNotUndone(new int[]{10, 20}, new int[]{1000, 2000}, 1L);
+
+    // A table that is inconsistent during consumption
+    FailingReplaceManager inconsistentManager =
+        new FailingReplaceManager(_contextBuilder.setDropOutOfOrderRecord(true).build());
+    ImmutableSegmentImpl inconsistentOldSegment =
+        addMockSegment(inconsistentManager, 1, new int[]{10, 20}, new int[]{1000, 2000});
+    ImmutableSegmentImpl inconsistentSegment =
+        mockReplacement(inconsistentManager, new int[]{10, 20}, new int[]{1000, 2000});
+    inconsistentManager._failureIndex = 1;
+    assertSame(expectThrows(RuntimeException.class,
+        () -> inconsistentManager.replaceSegment(inconsistentSegment, inconsistentOldSegment)),
+        inconsistentManager._failure);
+    checkRecordLocation(inconsistentManager._primaryKeyToRecordLocationMap, 10, inconsistentSegment, 0, 1000,
+        HashFunction.NONE);
+    inconsistentManager.stop();
+    inconsistentManager.close();
+  }
+
+  /// Replaces a segment holding keys 10 and 20 with the given records, while another segment holds key 50, and fails
+  /// after the records. Checks that the changes stay as they are.
+  private void assertFailedReplaceNotUndone(int[] primaryKeys, int[] timestamps, long crc)
+      throws IOException {
+    FailingReplaceManager upsertMetadataManager = new FailingReplaceManager(_contextBuilder.build());
+    ImmutableSegmentImpl oldSegment =
+        addMockSegment(upsertMetadataManager, 1, new int[]{10, 20}, new int[]{1000, 2000});
+    addMockSegment(upsertMetadataManager, 2, new int[]{50}, new int[]{100});
+    // The replacement fails at a third record, after the given ones
+    ImmutableSegmentImpl segment = mockReplacement(upsertMetadataManager, Arrays.copyOf(primaryKeys, 3),
+        Arrays.copyOf(timestamps, 3));
+    when(segment.getSegmentMetadata().getCrc()).thenReturn(crc);
+    upsertMetadataManager._failureIndex = 2;
+    assertSame(expectThrows(RuntimeException.class, () -> upsertMetadataManager.replaceSegment(segment, oldSegment)),
+        upsertMetadataManager._failure);
+    checkRecordLocation(upsertMetadataManager._primaryKeyToRecordLocationMap, primaryKeys[1], segment, 1,
+        timestamps[1], HashFunction.NONE);
+    upsertMetadataManager.stop();
+    upsertMetadataManager.close();
+  }
+
+  @Test
+  public void testFailedUndoRethrowsReplaceFailure()
+      throws IOException {
+    FailingReplaceManager upsertMetadataManager = new FailingReplaceManager(_contextBuilder.build());
+    ImmutableSegmentImpl oldSegment = addMockSegment(upsertMetadataManager, 1, new int[]{10, 20}, new int[]{1000,
+        2000});
+    ImmutableSegmentImpl segment =
+        mockReplacement(upsertMetadataManager, new int[]{10, 20}, new int[]{1000, 2000});
+    upsertMetadataManager._failureIndex = 1;
+    RuntimeException undoFailure = new RuntimeException("Failed to undo");
+    upsertMetadataManager._undoFailure = undoFailure;
+    RuntimeException exception =
+        expectThrows(RuntimeException.class, () -> upsertMetadataManager.replaceSegment(segment, oldSegment));
+    assertSame(exception, upsertMetadataManager._failure);
+    assertEquals(exception.getSuppressed(), new Throwable[]{undoFailure});
+    upsertMetadataManager.stop();
+    upsertMetadataManager.close();
+  }
+
+  private ImmutableSegmentImpl mockReplacement(FailingReplaceManager upsertMetadataManager, int[] primaryKeys,
+      int[] timestamps) {
+    upsertMetadataManager._recordInfos =
+        getRecordInfoListWithIntegerComparison(primaryKeys.length, primaryKeys, timestamps, null);
+    return mockImmutableSegmentWithTimestamps(1, new ThreadSafeMutableRoaringBitmap(), null,
+        getPrimaryKeyList(primaryKeys.length, primaryKeys), timestamps);
+  }
+
+  private ImmutableSegmentImpl addMockSegment(ConcurrentMapPartitionUpsertMetadataManager upsertMetadataManager,
+      int sequenceNumber, int[] primaryKeys, int[] timestamps) {
+    ThreadSafeMutableRoaringBitmap validDocIds = new ThreadSafeMutableRoaringBitmap();
+    ImmutableSegmentImpl segment = mockImmutableSegmentWithTimestamps(sequenceNumber, validDocIds, null,
+        getPrimaryKeyList(primaryKeys.length, primaryKeys), timestamps);
+    upsertMetadataManager.addSegment(segment, validDocIds, null,
+        getRecordInfoListWithIntegerComparison(primaryKeys.length, primaryKeys, timestamps, null).iterator());
+    return segment;
+  }
+
+  /// Replaces a segment from the given records, running [#_beforeRecord] before each of them and failing at
+  /// [#_failureIndex], or after removing the given segment's leftover keys and running [#_afterRemovingSegment].
+  private static class FailingReplaceManager extends ConcurrentMapPartitionUpsertMetadataManager {
+    final RuntimeException _failure = new RuntimeException("Failed to replace segment");
+
+    List<RecordInfo> _recordInfos;
+    int _failureIndex = Integer.MAX_VALUE;
+    IntConsumer _beforeRecord = index -> {
+    };
+    IndexSegment _failAfterRemovingSegment;
+    Runnable _afterRemovingSegment = () -> {
+    };
+    RuntimeException _undoFailure;
+
+    FailingReplaceManager(UpsertContext context) {
+      super(REALTIME_TABLE_NAME, 0, context);
+    }
+
+    @Override
+    protected void doReplaceSegment(ImmutableSegment segment, IndexSegment oldSegment) {
+      Iterator<RecordInfo> recordInfoIterator = new Iterator<>() {
+        private int _index;
+
+        @Override
+        public boolean hasNext() {
+          return _index < _recordInfos.size();
+        }
+
+        @Override
+        public RecordInfo next() {
+          _beforeRecord.accept(_index);
+          if (_index == _failureIndex) {
+            throw _failure;
+          }
+          return _recordInfos.get(_index++);
+        }
+      };
+      // The mocked segment ignores enableUpsert(), so pass its own bitmap
+      replaceSegment(segment, (ThreadSafeMutableRoaringBitmap) segment.getValidDocIds(), null, recordInfoIterator,
+          oldSegment);
+    }
+
+    @Override
+    protected boolean undoFailedReplaceSegment(ImmutableSegment segment, IndexSegment oldSegment) {
+      if (_undoFailure != null) {
+        throw _undoFailure;
+      }
+      return super.undoFailedReplaceSegment(segment, oldSegment);
+    }
+
+    @Override
+    protected double getMaxComparisonValue(ImmutableSegmentImpl segment) {
+      return 0;
+    }
+
+    @Override
+    protected void removeSegment(IndexSegment segment, MutableRoaringBitmap validDocIds) {
+      super.removeSegment(segment, validDocIds);
+      if (segment == _failAfterRemovingSegment) {
+        _afterRemovingSegment.run();
+        throw _failure;
+      }
+    }
   }
 
   @Test

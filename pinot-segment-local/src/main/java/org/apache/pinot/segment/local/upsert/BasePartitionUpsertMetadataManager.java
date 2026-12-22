@@ -642,10 +642,38 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
         trackSegmentForSnapshot(immutableSegment);
       }
       untrackSegment(oldSegment);
+    } catch (Exception e) {
+      // Undo within the same segment operation, so that no snapshot pass sees the partly replaced state as
+      // consistent. An Error is rethrown as is, without an undo.
+      boolean undone = false;
+      try {
+        undone = undoFailedReplaceSegment(segment, oldSegment);
+      } catch (Throwable undoFailure) {
+        _logger.error("UPSERT_METADATA_UNDO_FAILED: failed to undo the failed replacement of segment: {}",
+            segment.getSegmentName(), undoFailure);
+        _serverMetrics.addMeteredTableValue(_tableNameWithType, ServerMeter.UPSERT_METADATA_UNDO_FAILURES, 1);
+        e.addSuppressed(undoFailure);
+      }
+      if (undone) {
+        untrackSegment(segment);
+        updatePrimaryKeyGauge();
+        _logger.warn("Undid the failed replacement of segment: {}, current primary key count: {}",
+            segment.getSegmentName(), getNumPrimaryKeys());
+        throw new SegmentReplaceUndoneException(segment.getSegmentName(), e);
+      }
+      throw e;
     } finally {
       finishSegmentOperation();
       finishOperation();
     }
+  }
+
+  /// Undoes the upsert metadata changes of a [#replaceSegment] call that failed, so that the old segment can serve on
+  /// its own again and the new segment can be released: the keys of the old segment point at it again, and the new
+  /// segment holds no key. Called within the replacement's segment operation. Returns `false`, before any change, when
+  /// the manager cannot undo this replacement; the changes then stay as they are.
+  protected boolean undoFailedReplaceSegment(ImmutableSegment segment, IndexSegment oldSegment) {
+    return false;
   }
 
   protected void doReplaceSegment(ImmutableSegment segment, IndexSegment oldSegment) {
