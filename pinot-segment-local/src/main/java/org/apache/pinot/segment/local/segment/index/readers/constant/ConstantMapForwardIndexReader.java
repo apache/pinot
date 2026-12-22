@@ -18,7 +18,10 @@
  */
 package org.apache.pinot.segment.local.segment.index.readers.constant;
 
+import com.google.common.collect.Maps;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import org.apache.pinot.segment.spi.index.reader.ForwardIndexReader;
 import org.apache.pinot.segment.spi.index.reader.ForwardIndexReaderContext;
@@ -32,9 +35,10 @@ import org.apache.pinot.spi.utils.MapUtils;
 /// Like a stored raw MAP forward index, it serves the map as is, as its serialized frame
 /// ([MapUtils#serializeMap(Map)]), which is what selecting the column reads, and as JSON. Each form is built once.
 ///
-/// Thread-safe: its state is fixed at construction. It returns the same map and frame for every document. The map is an
-/// unmodifiable copy that shares nothing with the given one, which for a default column is the schema's own default
-/// value. Callers must not modify the frame, or a map or list nested in the map.
+/// Thread-safe and immutable, so that one reader can serve every segment that lacks the column. It returns the same map
+/// and JSON for every document, and a copy of the frame, as a stored raw reader does. The map shares nothing with the
+/// given one, which for a default column is the schema's own default value, and neither it nor a map or list nested in
+/// it can be modified.
 public final class ConstantMapForwardIndexReader implements ForwardIndexReader<ForwardIndexReaderContext> {
   private final Map<String, Object> _value;
   private final byte[] _serializedValue;
@@ -42,8 +46,30 @@ public final class ConstantMapForwardIndexReader implements ForwardIndexReader<F
 
   public ConstantMapForwardIndexReader(Map<String, Object> value) {
     _serializedValue = MapUtils.serializeMap(value);
-    _value = Collections.unmodifiableMap(MapUtils.deserializeMap(_serializedValue));
+    //noinspection unchecked
+    _value = (Map<String, Object>) unmodifiable(MapUtils.deserializeMap(_serializedValue));
     _jsonValue = MapUtils.frameToJsonString(_serializedValue);
+  }
+
+  /// Returns the value with every map and list in it, at any depth, made unmodifiable.
+  private static Object unmodifiable(Object value) {
+    if (value instanceof Map) {
+      Map<?, ?> map = (Map<?, ?>) value;
+      Map<Object, Object> copy = Maps.newLinkedHashMapWithExpectedSize(map.size());
+      for (Map.Entry<?, ?> entry : map.entrySet()) {
+        copy.put(entry.getKey(), unmodifiable(entry.getValue()));
+      }
+      return Collections.unmodifiableMap(copy);
+    }
+    if (value instanceof List) {
+      List<?> list = (List<?>) value;
+      List<Object> copy = new ArrayList<>(list.size());
+      for (Object element : list) {
+        copy.add(unmodifiable(element));
+      }
+      return Collections.unmodifiableList(copy);
+    }
+    return value;
   }
 
   @Override
@@ -68,7 +94,7 @@ public final class ConstantMapForwardIndexReader implements ForwardIndexReader<F
 
   @Override
   public byte[] getBytes(int docId, ForwardIndexReaderContext context) {
-    return _serializedValue;
+    return _serializedValue.clone();
   }
 
   @Override

@@ -53,6 +53,7 @@ import org.apache.pinot.segment.local.segment.store.SegmentLocalFSDirectory;
 import org.apache.pinot.segment.local.startree.StarTreeBuilderUtils;
 import org.apache.pinot.segment.local.utils.SegmentOperationsThrottler;
 import org.apache.pinot.segment.local.utils.SegmentOperationsThrottlerSet;
+import org.apache.pinot.segment.local.utils.TableConfigUtils;
 import org.apache.pinot.segment.spi.ColumnMetadata;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.V1Constants;
@@ -2422,6 +2423,51 @@ public class SegmentPreProcessorTest implements PinotBuffersAfterClassCheckRule 
     ImmutableSegment segment = ImmutableSegmentLoader.load(INDEX_DIR, indexLoadingConfig, false);
     try {
       assertMapValues(segment.getDataSource(MAP_COLUMN, mapSchema), defaultValue);
+    } finally {
+      segment.destroy();
+    }
+  }
+
+  /// An index configured on a MAP column that is added to existing segments. Table validation refuses every index on a
+  /// MAP column but the forward index, the dictionary (which a MAP column is built without), the null value vector and
+  /// the JSON index, whose reload is fixed separately. So a reload only meets index configs that add no other index.
+  @DataProvider(name = "mapColumnIndexConfigs")
+  public Object[][] mapColumnIndexConfigs() {
+    return new Object[][]{
+        {"{\"dictionary\":{}}", true},
+        {"{\"bloom\":{}}", false},
+        {"{\"inverted\":{}}", false},
+        {"{\"range\":{}}", false},
+        {"{\"text\":{}}", false},
+        {"{\"fst\":{}}", false},
+        {"{\"ifst\":{}}", false},
+        {"{\"h3\":{\"resolutions\":[5]}}", false},
+        {"{\"vector\":{\"vectorIndexType\":\"HNSW\",\"vectorDimension\":2,"
+            + "\"vectorDistanceFunction\":\"COSINE\",\"version\":1}}", false}
+    };
+  }
+
+  @Test(dataProvider = "mapColumnIndexConfigs")
+  public void testIndexConfigOnAddedMapColumn(String indexes, boolean validationAccepts)
+      throws Exception {
+    FieldConfig fieldConfig =
+        new FieldConfig.Builder(MAP_COLUMN).withIndexes(JsonUtils.stringToJsonNode(indexes)).build();
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME)
+        .setFieldConfigList(List.of(fieldConfig))
+        .build();
+    Schema mapSchema = createIdAndMapSchema();
+    if (!validationAccepts) {
+      assertThrows(IllegalStateException.class, () -> TableConfigUtils.validate(tableConfig, mapSchema));
+      return;
+    }
+    TableConfigUtils.validate(tableConfig, mapSchema);
+    buildIdOnlySegment(new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME).build(),
+        SegmentVersion.v3);
+    IndexLoadingConfig indexLoadingConfig = new IndexLoadingConfig(tableConfig, mapSchema);
+    addMapColumnAndCheckMetadata(indexLoadingConfig);
+    ImmutableSegment segment = ImmutableSegmentLoader.load(INDEX_DIR, indexLoadingConfig, false);
+    try {
+      assertMapValues(segment.getDataSource(MAP_COLUMN, mapSchema), Map.of());
     } finally {
       segment.destroy();
     }

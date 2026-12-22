@@ -18,7 +18,9 @@
  */
 package org.apache.pinot.segment.local.segment.virtualcolumn;
 
+import com.google.common.collect.MapMaker;
 import java.util.Map;
+import java.util.concurrent.ConcurrentMap;
 import javax.annotation.Nullable;
 import org.apache.pinot.segment.local.segment.index.map.ImmutableMapDataSource;
 import org.apache.pinot.segment.local.segment.index.readers.constant.ConstantMapForwardIndexReader;
@@ -35,7 +37,14 @@ import org.apache.pinot.segment.spi.index.reader.InvertedIndexReader;
 /// MAP has no dictionary, so it cannot use the single-entry dictionary that [BaseConstantValueVirtualColumnProvider]
 /// gives the other types. The column reads like a stored MAP column instead: a raw forward index, and a MAP data
 /// source, so that a key lookup (`col['key']`) resolves.
+///
+/// A query builds the data source of a missing column for each segment, and for each reference to the column. The
+/// reader of a default is built once instead, and shared by every segment and query, since it is immutable and closing
+/// it does nothing. The cache is keyed by the default map itself, by identity: a schema keeps its default for as long
+/// as it lives, and the entry goes when the map does.
 public class DefaultNullValueMapVirtualColumnProvider implements VirtualColumnProvider {
+  private static final ConcurrentMap<Map<String, Object>, ConstantMapForwardIndexReader> READERS =
+      new MapMaker().weakKeys().makeMap();
 
   @SuppressWarnings("unchecked")
   private static Map<String, Object> getValue(VirtualColumnContext context) {
@@ -44,7 +53,7 @@ public class DefaultNullValueMapVirtualColumnProvider implements VirtualColumnPr
 
   @Override
   public ForwardIndexReader<?> buildForwardIndex(VirtualColumnContext context) {
-    return new ConstantMapForwardIndexReader(getValue(context));
+    return READERS.computeIfAbsent(getValue(context), ConstantMapForwardIndexReader::new);
   }
 
   @Nullable

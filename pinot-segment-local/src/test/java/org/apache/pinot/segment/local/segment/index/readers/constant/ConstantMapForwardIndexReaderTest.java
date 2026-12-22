@@ -19,6 +19,7 @@
 package org.apache.pinot.segment.local.segment.index.readers.constant;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -64,8 +65,9 @@ public class ConstantMapForwardIndexReaderTest {
     }
   }
 
-  /// The reader hands the same map to every document, and is given the schema's own default value. A caller must not
-  /// be able to change what the next document reads, and neither side may see a change made on the other.
+  /// The reader hands the same map to every document, and to every segment and query that shares it, and is given the
+  /// schema's own default value. A caller must not be able to change what the next document reads, through the map, a
+  /// map or list nested in it, or the frame, and neither side may see a change made on the other.
   @Test
   public void testMapIsAnUnmodifiableCopy() {
     Map<String, Object> value = new HashMap<>(Map.of("a", "1", "nested", new HashMap<>(Map.of("b", List.of(2)))));
@@ -76,6 +78,15 @@ public class ConstantMapForwardIndexReaderTest {
     assertThrows(UnsupportedOperationException.class, () -> map.put("c", "3"));
     assertThrows(UnsupportedOperationException.class, () -> map.remove("a"));
     assertThrows(UnsupportedOperationException.class, map::clear);
+    //noinspection unchecked
+    Map<String, Object> nested = (Map<String, Object>) map.get("nested");
+    assertThrows(UnsupportedOperationException.class, () -> nested.put("c", "3"));
+    //noinspection unchecked
+    assertThrows(UnsupportedOperationException.class, () -> ((List<Object>) nested.get("b")).add(3));
+    byte[] frame = reader.getBytes(0, null);
+    byte[] original = frame.clone();
+    Arrays.fill(frame, (byte) 0);
+    assertEquals(reader.getBytes(1, null), original);
     assertEquals(reader.getMap(1, null), expected);
     assertEquals(value, expected);
 

@@ -34,7 +34,9 @@ import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotSame;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 
@@ -98,6 +100,19 @@ public class DefaultNullValueMapVirtualColumnProviderTest {
     assertEquals(forwardIndex.getMap(1, null), Map.of("k", "v"));
     assertEquals(fieldSpec.getDefaultNullValue(), Map.of("k", "v"));
     assertEquals(createDataSource(fieldSpec).getForwardIndex().getMap(0, null), Map.of("k", "v"));
+  }
+
+  /// A query builds the data source of a missing column for every segment, and for every reference to the column. The
+  /// reader of a default is built once and shared, while a schema with another default map, even an equal one, gets
+  /// its own.
+  @Test
+  public void testReaderIsBuiltOncePerDefault() {
+    ComplexFieldSpec fieldSpec = createMapFieldSpec(Map.of("k", "v"));
+    ForwardIndexReader<?> forwardIndex = createDataSource(fieldSpec).getForwardIndex();
+    assertSame(createDataSource(fieldSpec).getForwardIndex(), forwardIndex);
+    assertSame(IndexSegmentUtils.createVirtualDataSource(new VirtualColumnContext(fieldSpec, 2 * NUM_DOCS))
+        .getForwardIndex(), forwardIndex);
+    assertNotSame(createDataSource(createMapFieldSpec(Map.of("k", "v"))).getForwardIndex(), forwardIndex);
   }
 
   private static void assertKeyReads(DataSource dataSource, String key, String expected) {
