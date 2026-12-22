@@ -331,9 +331,8 @@ public class UpsertCompactionTaskGeneratorTest {
   @Test
   public void testProcessValidDocIdsMetadataConsensus() {
     Map<String, String> compactionConfigs = getCompactionConfigs("1", "10");
-    // Removed values must not relax the replica checks
+    // A removed value must not relax the replica checks
     compactionConfigs.put("validDocIdsConsensusMode", "UNSAFE");
-    compactionConfigs.put("validDocIdsValidationMode", "EXECUTOR_ONLY");
     String segmentName = _completedSegment.getSegmentName();
     long crc = _completedSegment.getCrc();
     Map<String, Integer> twoReplicas = Map.of(segmentName, 2);
@@ -394,6 +393,41 @@ public class UpsertCompactionTaskGeneratorTest {
     result = UpsertCompactionTaskGenerator.processValidDocIdsMetadata(compactionConfigs, dataCrcMap, dataCrcMismatch,
         twoReplicas);
     assertTrue(result.getSegmentsForCompaction().isEmpty());
+  }
+
+  @Test
+  public void testExecutorOnlySchedulesWithoutConsensusButNeverDeletes() {
+    Map<String, String> compactionConfigs = getCompactionConfigs("1", "10");
+    compactionConfigs.put(UpsertCompactionTask.VALID_DOC_IDS_VALIDATION_MODE_KEY, "EXECUTOR_ONLY");
+    String segmentName = _completedSegment.getSegmentName();
+    long crc = _completedSegment.getCrc();
+    Map<String, Integer> twoReplicas = Map.of(segmentName, 2);
+    ValidDocIdsMetadataInfo empty = meta(segmentName, 0, 100, 100, crc, ServiceStatus.Status.GOOD, "server1");
+    ValidDocIdsMetadataInfo half = meta(segmentName, 50, 50, 100, crc, ServiceStatus.Status.GOOD, "server2");
+
+    // One replica is missing, unhealthy, on another CRC, or disagrees: scheduled, not deleted
+    for (List<ValidDocIdsMetadataInfo> replicas : List.of(List.of(half),
+        List.of(meta(segmentName, 50, 50, 100, crc, ServiceStatus.Status.STARTING, "server1"), half),
+        List.of(meta(segmentName, 50, 50, 100, crc + 1, ServiceStatus.Status.GOOD, "server1"), half),
+        List.of(empty, half))) {
+      UpsertCompactionTaskGenerator.SegmentSelectionResult result =
+          UpsertCompactionTaskGenerator.processValidDocIdsMetadata(compactionConfigs, _completedSegmentsMap,
+              Map.of(segmentName, replicas), twoReplicas);
+      assertEquals(result.getSegmentsForCompaction().size(), 1);
+      assertTrue(result.getSegmentsForDeletion().isEmpty());
+    }
+
+    // Only one of two replicas reports zero valid docs: not deleted
+    UpsertCompactionTaskGenerator.SegmentSelectionResult result =
+        UpsertCompactionTaskGenerator.processValidDocIdsMetadata(compactionConfigs, _completedSegmentsMap,
+            Map.of(segmentName, List.of(empty)), twoReplicas);
+    assertTrue(result.getSegmentsForCompaction().isEmpty());
+    assertTrue(result.getSegmentsForDeletion().isEmpty());
+
+    // All replicas report zero valid docs: deleted
+    result = UpsertCompactionTaskGenerator.processValidDocIdsMetadata(compactionConfigs, _completedSegmentsMap,
+        Map.of(segmentName, List.of(empty, empty)), twoReplicas);
+    assertEquals(result.getSegmentsForDeletion(), List.of(segmentName));
   }
 
   private static ValidDocIdsMetadataInfo meta(String segmentName, long validDocs, long invalidDocs, long totalDocs,

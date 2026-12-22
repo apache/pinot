@@ -25,13 +25,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 import javax.ws.rs.NotFoundException;
 import org.apache.helix.HelixAdmin;
 import org.apache.helix.HelixManager;
 import org.apache.helix.model.ExternalView;
+import org.apache.helix.model.IdealState;
 import org.apache.helix.model.InstanceConfig;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.restlet.resources.ValidDocIdsBitmapResponse;
+import org.apache.pinot.common.restlet.resources.ValidDocIdsMetadataInfo;
 import org.apache.pinot.common.restlet.resources.ValidDocIdsType;
 import org.apache.pinot.common.utils.RoaringBitmapUtils;
 import org.apache.pinot.common.utils.ServiceStatus;
@@ -463,6 +466,50 @@ public class MinionTaskUtilsTest {
     expectThrows(IllegalStateException.class,
         () -> getValidDocIdFromServerMatchingCrcWithMockedReader(tableName, segmentName, expectedCrc,
             responses, new String[]{"server1", "server2", "server3"}, this));
+  }
+
+  @Test
+  public void testGetSegmentsToDeleteNeedsEveryAssignedServer() {
+    IdealState idealState = new IdealState("myTable_REALTIME");
+    for (String segment : List.of("allResponded", "serverDown", "movedReplica", "offlineReplica")) {
+      idealState.setPartitionState(segment, "server1", "ONLINE");
+      idealState.setPartitionState(segment, "server2", segment.equals("offlineReplica") ? "OFFLINE" : "ONLINE");
+    }
+    // movedReplica: two servers responded, but one of them is no longer assigned
+    Map<String, List<ValidDocIdsMetadataInfo>> segmentToReplicas = new HashMap<>();
+    Map.of("allResponded", List.of("server1", "server2"), "serverDown", List.of("server1"), "movedReplica",
+        List.of("server1", "server3"), "offlineReplica", List.of("server1"), "notInIdealState", List.of("server1"))
+        .forEach((segment, servers) -> segmentToReplicas.put(segment, servers.stream().map(
+            server -> new ValidDocIdsMetadataInfo(segment, 0, 10, 10, "1000", null, ValidDocIdsType.SNAPSHOT, 100, 0,
+                server, ServiceStatus.Status.GOOD)).collect(Collectors.toList())));
+    List<String> emptySegments =
+        List.of("allResponded", "serverDown", "movedReplica", "offlineReplica", "notInIdealState");
+    assertEquals(MinionTaskUtils.getSegmentsToDelete("myTable_REALTIME", emptySegments, segmentToReplicas, idealState),
+        List.of("allResponded", "offlineReplica"));
+    assertTrue(
+        MinionTaskUtils.getSegmentsToDelete("myTable_REALTIME", emptySegments, segmentToReplicas, null).isEmpty());
+  }
+
+  @Test
+  public void testParseValidDocIdsValidationMode() {
+    // Blank/null defaults to STRICT
+    assertEquals(MinionTaskUtils.parseValidDocIdsValidationMode(null),
+        MinionConstants.ValidDocIdsValidationMode.STRICT);
+    assertEquals(MinionTaskUtils.parseValidDocIdsValidationMode(""),
+        MinionConstants.ValidDocIdsValidationMode.STRICT);
+    assertEquals(MinionTaskUtils.parseValidDocIdsValidationMode("  "),
+        MinionConstants.ValidDocIdsValidationMode.STRICT);
+
+    // Case-insensitive parsing
+    assertEquals(MinionTaskUtils.parseValidDocIdsValidationMode("STRICT"),
+        MinionConstants.ValidDocIdsValidationMode.STRICT);
+    assertEquals(MinionTaskUtils.parseValidDocIdsValidationMode("executor_only"),
+        MinionConstants.ValidDocIdsValidationMode.EXECUTOR_ONLY);
+    assertEquals(MinionTaskUtils.parseValidDocIdsValidationMode("  EXECUTOR_ONLY  "),
+        MinionConstants.ValidDocIdsValidationMode.EXECUTOR_ONLY);
+
+    expectThrows(IllegalArgumentException.class,
+        () -> MinionTaskUtils.parseValidDocIdsValidationMode("INVALID_MODE"));
   }
 
   @Test

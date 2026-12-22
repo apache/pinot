@@ -28,14 +28,17 @@ import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import javax.ws.rs.NotFoundException;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.helix.HelixAdmin;
 import org.apache.helix.model.ExternalView;
+import org.apache.helix.model.IdealState;
 import org.apache.helix.model.InstanceConfig;
 import org.apache.pinot.common.auth.AuthProviderUtils;
 import org.apache.pinot.common.auth.NullAuthProvider;
@@ -76,20 +79,24 @@ import org.slf4j.LoggerFactory;
 public class MinionTaskUtils {
   private static final Logger LOGGER = LoggerFactory.getLogger(MinionTaskUtils.class);
 
-  /// Warns when the task configs still set a removed consensus config to a value that used to relax the replica
-  /// checks.
-  @SuppressWarnings("deprecation") // Reads the removed keys only to warn about them
-  public static void warnOnIgnoredConsensusConfigs(String tableNameWithType, String taskType,
+  /// Warns when the task configs still set the removed consensus mode to a value other than `EQUAL`.
+  @SuppressWarnings("deprecation") // Reads the removed key only to warn about it
+  public static void warnOnIgnoredConsensusMode(String tableNameWithType, String taskType,
       Map<String, String> taskConfigs) {
     String consensusMode = taskConfigs.get(MinionConstants.UpsertCompactionTask.VALID_DOC_IDS_CONSENSUS_MODE_KEY);
-    String validationMode = taskConfigs.get(MinionConstants.UpsertCompactionTask.VALID_DOC_IDS_VALIDATION_MODE_KEY);
-    if ((StringUtils.isNotBlank(consensusMode) && !consensusMode.trim().equalsIgnoreCase("EQUAL"))
-        || (StringUtils.isNotBlank(validationMode) && !validationMode.trim().equalsIgnoreCase("STRICT"))) {
-      LOGGER.warn("Ignoring {}: {} and {}: {} for table: {}, task type: {}. All replicas must agree on the valid docs",
-          MinionConstants.UpsertCompactionTask.VALID_DOC_IDS_CONSENSUS_MODE_KEY, consensusMode,
-          MinionConstants.UpsertCompactionTask.VALID_DOC_IDS_VALIDATION_MODE_KEY, validationMode, tableNameWithType,
+    if (StringUtils.isNotBlank(consensusMode) && !consensusMode.trim().equalsIgnoreCase("EQUAL")) {
+      LOGGER.warn("Ignoring {}: {} for table: {}, task type: {}. All replicas must agree on the valid docs",
+          MinionConstants.UpsertCompactionTask.VALID_DOC_IDS_CONSENSUS_MODE_KEY, consensusMode, tableNameWithType,
           taskType);
     }
+  }
+
+  /// Parses the validDocIdsValidationMode config string. Blank/null defaults to `STRICT`.
+  public static MinionConstants.ValidDocIdsValidationMode parseValidDocIdsValidationMode(String value) {
+    if (StringUtils.isBlank(value)) {
+      return MinionConstants.ValidDocIdsValidationMode.STRICT;
+    }
+    return MinionConstants.ValidDocIdsValidationMode.valueOf(value.toUpperCase().trim());
   }
 
   private static final String DEFAULT_DIR_PATH_TERMINATOR = "/";
@@ -388,62 +395,87 @@ public class MinionTaskUtils {
     return consensusBitMap;
   }
 
-  /// Picks the replica whose validDocIds the generator should use, or null to skip the segment, applying the same
-  /// checks the executor would so bad segments aren't scheduled: every expected replica must respond, match CRC (via
-  /// [#crcMatches]), be on a healthy server, and report the same valid doc count.
+  /// Picks the replica whose validDocIds the generator should use, or null to skip the segment. The replicas agree when
+  /// every expected replica responds, matches CRC (via [#crcMatches]), is on a healthy server, and reports the same
+  /// valid doc count.
+  ///
+  /// When they do not agree, STRICT skips the segment, and EXECUTOR_ONLY uses the first healthy, CRC-matching replica
+  /// that still has valid docs and leaves the check to the executor. So in both modes, a returned replica with zero
+  /// valid docs means that all replicas agree and the segment is safe to delete.
   @Nullable
   public static ValidDocIdsMetadataInfo selectValidDocIdsMetadataForConsensus(String taskType,
-      SegmentZKMetadata segmentZKMetadata, @Nullable List<ValidDocIdsMetadataInfo> replicas,
-      int expectedReplicaCount) {
+      SegmentZKMetadata segmentZKMetadata, @Nullable List<ValidDocIdsMetadataInfo> replicas, int expectedReplicaCount,
+      MinionConstants.ValidDocIdsValidationMode validationMode) {
     String segmentName = segmentZKMetadata.getSegmentName();
     if (CollectionUtils.isEmpty(replicas)) {
       return null;
     }
+    List<ValidDocIdsMetadataInfo> usableReplicas = new ArrayList<>();
     for (ValidDocIdsMetadataInfo replica : replicas) {
       // A CRC mismatch usually means the server is still reloading the segment, so its valid doc set can't be
       // trusted.
       long replicaCrc = parseCrc(replica.getSegmentCrc());
       if (replicaCrc < 0) {
-        LOGGER.warn("Unparseable CRC '{}' for segment: {} from server: {}, skipping segment for {}",
-            replica.getSegmentCrc(), segmentName, replica.getInstanceId(), taskType);
-        return null;
+        LOGGER.warn("Unparseable CRC '{}' for segment: {} from server: {} for {}", replica.getSegmentCrc(),
+            segmentName, replica.getInstanceId(), taskType);
+        continue;
       }
       // -1 when this table doesn't use data CRC, so crcMatches falls back to the segment CRC.
       long zkDataCrc = segmentZKMetadata.isUseDataCrc() ? segmentZKMetadata.getDataCrc() : -1;
       if (!crcMatches(segmentZKMetadata.getCrc(), zkDataCrc, replicaCrc, parseCrc(replica.getSegmentDataCrc()))) {
-        LOGGER.warn("CRC mismatch for segment: {} (zkCrc={}, zkDataCrc={}, server={} reported crc={} dataCrc={}), "
-                + "skipping segment for {}", segmentName, segmentZKMetadata.getCrc(), segmentZKMetadata.getDataCrc(),
+        LOGGER.warn("CRC mismatch for segment: {} (zkCrc={}, zkDataCrc={}, server={} reported crc={} dataCrc={}) "
+                + "for {}", segmentName, segmentZKMetadata.getCrc(), segmentZKMetadata.getDataCrc(),
             replica.getInstanceId(), replicaCrc, replica.getSegmentDataCrc(), taskType);
-        return null;
+        continue;
       }
       // A non-GOOD server may still be mutating the segment, so its valid doc set is unreliable.
       if (replica.getServerStatus() != null && replica.getServerStatus() != ServiceStatus.Status.GOOD) {
-        LOGGER.warn("Server {} is in {} state for segment: {}, skipping segment for {}", replica.getInstanceId(),
+        LOGGER.warn("Server {} is in {} state for segment: {} for {}", replica.getInstanceId(),
             replica.getServerStatus(), segmentName, taskType);
-        return null;
+        continue;
       }
+      usableReplicas.add(replica);
     }
 
     // Every assigned replica must have responded; a short responder list means a server dropped out (network error,
-    // parse failure, or it no longer has the segment), so we can't confirm consensus across the full replica set and
-    // skip the segment.
-    if (replicas.size() < expectedReplicaCount) {
-      LOGGER.warn("Only {} of {} replicas responded for segment: {}, cannot confirm consensus, skipping for {}",
-          replicas.size(), expectedReplicaCount, segmentName, taskType);
-      return null;
+    // parse failure, or it no longer has the segment), so we can't confirm consensus across the full replica set.
+    int requiredReplicaCount = Math.max(expectedReplicaCount, replicas.size());
+    if (usableReplicas.size() < requiredReplicaCount) {
+      LOGGER.warn("Only {} of {} replicas are usable for segment: {}, cannot confirm consensus for {}",
+          usableReplicas.size(), requiredReplicaCount, segmentName, taskType);
+    } else {
+      // Require every replica to report the same valid doc count. Comparing counts (rather than the full bitmaps)
+      // keeps the generator cheap - it avoids serializing a bitmap per replica back to the controller.
+      ValidDocIdsMetadataInfo first = usableReplicas.get(0);
+      if (usableReplicas.stream().allMatch(replica -> replica.getTotalValidDocs() == first.getTotalValidDocs())) {
+        return first;
+      }
+      LOGGER.warn("Replicas disagree on valid doc count for segment: {} for {}", segmentName, taskType);
     }
+    return validationMode == MinionConstants.ValidDocIdsValidationMode.EXECUTOR_ONLY
+        ? usableReplicas.stream().filter(replica -> replica.getTotalValidDocs() > 0).findFirst().orElse(null) : null;
+  }
 
-    // Require every replica to report the same valid doc count. Comparing counts (rather than the full bitmaps)
-    // keeps the generator cheap - it avoids serializing a bitmap per replica back to the controller.
-    ValidDocIdsMetadataInfo first = replicas.get(0);
-    for (int i = 1; i < replicas.size(); i++) {
-      if (replicas.get(i).getTotalValidDocs() != first.getTotalValidDocs()) {
-        LOGGER.warn("Replicas disagree on valid doc count for segment: {}, skipping segment for {}", segmentName,
-            taskType);
-        return null;
+  /// Returns the segments that are safe to delete, out of `emptySegments` whose responding replicas all report zero
+  /// valid docs. Every server assigned to the segment in the ideal state must be among the responders. A server that is
+  /// down does not respond and may still hold valid docs, so its segments are kept until it is back.
+  public static List<String> getSegmentsToDelete(String tableNameWithType, List<String> emptySegments,
+      Map<String, List<ValidDocIdsMetadataInfo>> segmentToReplicas, @Nullable IdealState idealState) {
+    List<String> segmentsToDelete = new ArrayList<>();
+    for (String segmentName : emptySegments) {
+      Set<String> responders = segmentToReplicas.get(segmentName).stream().map(ValidDocIdsMetadataInfo::getInstanceId)
+          .collect(Collectors.toSet());
+      Map<String, String> instanceStateMap = idealState != null ? idealState.getInstanceStateMap(segmentName) : null;
+      if (instanceStateMap != null && instanceStateMap.entrySet().stream().allMatch(
+          entry -> CommonConstants.Helix.StateModel.SegmentStateModel.OFFLINE.equals(entry.getValue())
+              || responders.contains(entry.getKey()))) {
+        segmentsToDelete.add(segmentName);
+      } else {
+        LOGGER.warn("Not deleting empty segment: {} of table: {}, only servers: {} of assigned: {} responded",
+            segmentName, tableNameWithType, responders, instanceStateMap);
       }
     }
-    return first;
+    return segmentsToDelete;
   }
 
   /// Whether two segment copies hold the same data. Matches on the full segment CRC, or - when those differ - on the

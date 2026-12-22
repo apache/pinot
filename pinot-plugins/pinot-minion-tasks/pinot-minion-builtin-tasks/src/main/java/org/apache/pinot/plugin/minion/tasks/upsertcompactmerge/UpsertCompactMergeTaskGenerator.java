@@ -179,7 +179,7 @@ public class UpsertCompactMergeTaskGenerator extends BaseTaskGenerator {
           new ServerSegmentMetadataReader(_clusterInfoAccessor.getExecutor(),
               _clusterInfoAccessor.getConnectionManager());
 
-      MinionTaskUtils.warnOnIgnoredConsensusConfigs(tableNameWithType, taskType, taskConfigs);
+      MinionTaskUtils.warnOnIgnoredConsensusMode(tableNameWithType, taskType, taskConfigs);
 
       // Number of segments to query per server request. If a table has a lot of segments, then we might send a
       // huge payload to pinot-server in request. Batching the requests will help in reducing the payload size.
@@ -203,12 +203,14 @@ public class UpsertCompactMergeTaskGenerator extends BaseTaskGenerator {
               alreadyMergedSegments, validDocIdsMetadataResult.getSegmentToExpectedReplicaCount(),
               _clusterInfoAccessor.getControllerMetrics());
 
-      if (!segmentSelectionResult.getSegmentsForDeletion().isEmpty()) {
-        pinotHelixResourceManager.deleteSegments(tableNameWithType, segmentSelectionResult.getSegmentsForDeletion(),
-            "0d");
+      List<String> segmentsToDelete =
+          MinionTaskUtils.getSegmentsToDelete(tableNameWithType, segmentSelectionResult.getSegmentsForDeletion(),
+              validDocIdsMetadataList, _clusterInfoAccessor.getIdealState(tableNameWithType));
+      if (!segmentsToDelete.isEmpty()) {
+        pinotHelixResourceManager.deleteSegments(tableNameWithType, segmentsToDelete, "0d");
         LOGGER.info(
             "Deleted segments containing only invalid records for table: {}, number of segments to be deleted: {}",
-            tableNameWithType, segmentSelectionResult.getSegmentsForDeletion());
+            tableNameWithType, segmentsToDelete);
       }
 
       int numTasks = 0;
@@ -278,6 +280,8 @@ public class UpsertCompactMergeTaskGenerator extends BaseTaskGenerator {
     long minNumSegments = Long.parseLong(
         taskConfigs.getOrDefault(MinionConstants.UpsertCompactMergeTask.MIN_NUM_SEGMENTS_PER_TASK_KEY,
             String.valueOf(MinionConstants.UpsertCompactMergeTask.DEFAULT_MIN_NUM_SEGMENTS_PER_TASK)));
+    MinionConstants.ValidDocIdsValidationMode validationMode = MinionTaskUtils.parseValidDocIdsValidationMode(
+        taskConfigs.get(MinionConstants.UpsertCompactionTask.VALID_DOC_IDS_VALIDATION_MODE_KEY));
 
     // default to Long.MAX_VALUE to avoid size-based compaction by default
     long outputSegmentMaxSizeInBytes = Long.MAX_VALUE;
@@ -306,11 +310,11 @@ public class UpsertCompactMergeTaskGenerator extends BaseTaskGenerator {
       SegmentZKMetadata segment = candidateSegmentsMap.get(segmentName);
 
       // Validate replicas (CRC match, server health, validDocIds consensus) before scheduling. Returns null when the
-      // segment should be skipped so we never schedule a task the executor would later reject.
+      // segment should be skipped. EXECUTOR_ONLY relaxes this for scheduling, never for deletion.
       List<ValidDocIdsMetadataInfo> replicas = validDocIdsMetadataInfoMap.get(segmentName);
       ValidDocIdsMetadataInfo validDocIdsMetadata = MinionTaskUtils.selectValidDocIdsMetadataForConsensus(
           MinionConstants.UpsertCompactMergeTask.TASK_TYPE, segment, replicas,
-          segmentToReplicaCount.getOrDefault(segmentName, replicas.size()));
+          segmentToReplicaCount.getOrDefault(segmentName, replicas.size()), validationMode);
       if (validDocIdsMetadata == null) {
         controllerMetrics.addMeteredTableValue(tableNameWithType,
             ControllerMeter.UPSERT_COMPACT_MERGE_SEGMENT_SKIPPED_CONSENSUS_FAILURE, 1L);

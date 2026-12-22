@@ -84,6 +84,13 @@ public class MinionConstants {
   /// Segment download thread pool size to be set at task level.
   public static final String SEGMENT_DOWNLOAD_PARALLELISM = "segmentDownloadParallelism";
 
+  /// Where all replicas must agree on the valid docs before a segment is compacted or merged. STRICT (default) checks
+  /// in both the task generator (pre-scheduling) and the executor; EXECUTOR_ONLY leaves the executor as the sole gate.
+  /// Segments are deleted by the generator, so a delete always needs every assigned replica to agree.
+  public enum ValidDocIdsValidationMode {
+    STRICT, EXECUTOR_ONLY
+  }
+
   // Purges rows inside segment that match chosen criteria
   public static class PurgeTask {
     public static final String TASK_TYPE = "PurgeTask";
@@ -235,10 +242,11 @@ public class MinionConstants {
     /// docs. The key is kept to warn about table configs that still set it.
     @Deprecated
     public static final String VALID_DOC_IDS_CONSENSUS_MODE_KEY = "validDocIdsConsensusMode";
-    /// No longer supported: the task generators always run the replica checks. The key is kept to warn about table
-    /// configs that still set it.
-    @Deprecated
+
+    /// Whether the replica checks also run in the generator before it schedules a segment. STRICT (default) = generator
+    /// + executor; EXECUTOR_ONLY = executor only. Shared by UpsertCompactionTask and UpsertCompactMergeTask.
     public static final String VALID_DOC_IDS_VALIDATION_MODE_KEY = "validDocIdsValidationMode";
+    public static final String DEFAULT_VALID_DOC_IDS_VALIDATION_MODE = "STRICT";
   }
 
   public static class UpsertCompactMergeTask {

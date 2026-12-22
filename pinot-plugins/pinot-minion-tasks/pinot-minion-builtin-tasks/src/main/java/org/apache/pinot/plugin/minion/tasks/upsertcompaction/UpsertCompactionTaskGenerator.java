@@ -145,7 +145,7 @@ public class UpsertCompactionTaskGenerator extends BaseTaskGenerator {
       ValidDocIdsType validDocIdsType = MinionTaskUtils.getValidDocIdsType(tableConfig.getUpsertConfig(), taskConfigs,
           UpsertCompactionTask.VALID_DOC_IDS_TYPE);
 
-      MinionTaskUtils.warnOnIgnoredConsensusConfigs(tableNameWithType, taskType, taskConfigs);
+      MinionTaskUtils.warnOnIgnoredConsensusMode(tableNameWithType, taskType, taskConfigs);
 
       // Number of segments to query per server request. If a table has a lot of segments, then we might send a
       // huge payload to pinot-server in request. Batching the requests will help in reducing the payload size.
@@ -172,12 +172,14 @@ public class UpsertCompactionTaskGenerator extends BaseTaskGenerator {
           segmentSelectionResult.getSegmentsForCompaction().size(),
               segmentSelectionResult.getSegmentsForDeletion().size(), skippedSegmentsCount, tableNameWithType);
 
-      if (!segmentSelectionResult.getSegmentsForDeletion().isEmpty()) {
-        pinotHelixResourceManager.deleteSegments(tableNameWithType, segmentSelectionResult.getSegmentsForDeletion(),
-            "0d");
+      List<String> segmentsToDelete =
+          MinionTaskUtils.getSegmentsToDelete(tableNameWithType, segmentSelectionResult.getSegmentsForDeletion(),
+              validDocIdsMetadataList, _clusterInfoAccessor.getIdealState(tableNameWithType));
+      if (!segmentsToDelete.isEmpty()) {
+        pinotHelixResourceManager.deleteSegments(tableNameWithType, segmentsToDelete, "0d");
         LOGGER.info(
             "Deleted segments containing only invalid records for table: {}, number of segments to be deleted: {}",
-            tableNameWithType, segmentSelectionResult.getSegmentsForDeletion());
+            tableNameWithType, segmentsToDelete);
       }
 
       int numTasks = 0;
@@ -219,6 +221,8 @@ public class UpsertCompactionTaskGenerator extends BaseTaskGenerator {
     long invalidRecordsThresholdCount = Long.parseLong(
         taskConfigs.getOrDefault(UpsertCompactionTask.INVALID_RECORDS_THRESHOLD_COUNT,
             String.valueOf(DEFAULT_INVALID_RECORDS_THRESHOLD_COUNT)));
+    MinionConstants.ValidDocIdsValidationMode validationMode = MinionTaskUtils.parseValidDocIdsValidationMode(
+        taskConfigs.get(MinionConstants.UpsertCompactionTask.VALID_DOC_IDS_VALIDATION_MODE_KEY));
     List<Pair<SegmentZKMetadata, Long>> segmentsForCompaction = new ArrayList<>();
     List<String> segmentsForDeletion = new ArrayList<>();
     for (String segmentName : validDocIdsMetadataInfoMap.keySet()) {
@@ -230,11 +234,11 @@ public class UpsertCompactionTaskGenerator extends BaseTaskGenerator {
       SegmentZKMetadata segment = completedSegmentsMap.get(segmentName);
 
       // Validate replicas (CRC match, server health, validDocIds consensus) before scheduling. Returns null when the
-      // segment should be skipped so we never schedule a task the executor would later reject.
+      // segment should be skipped. EXECUTOR_ONLY relaxes this for scheduling, never for deletion.
       List<ValidDocIdsMetadataInfo> replicas = validDocIdsMetadataInfoMap.get(segmentName);
       ValidDocIdsMetadataInfo validDocIdsMetadata = MinionTaskUtils.selectValidDocIdsMetadataForConsensus(
           MinionConstants.UpsertCompactionTask.TASK_TYPE, segment, replicas,
-          segmentToReplicaCount.getOrDefault(segmentName, replicas.size()));
+          segmentToReplicaCount.getOrDefault(segmentName, replicas.size()), validationMode);
       if (validDocIdsMetadata == null) {
         continue;
       }

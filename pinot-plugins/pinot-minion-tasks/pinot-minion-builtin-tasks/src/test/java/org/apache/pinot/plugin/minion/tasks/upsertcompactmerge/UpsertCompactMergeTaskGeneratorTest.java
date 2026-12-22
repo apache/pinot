@@ -431,9 +431,8 @@ public class UpsertCompactMergeTaskGeneratorTest {
   @Test
   public void testProcessValidDocIdsMetadataConsensus() {
     Map<String, String> taskConfigs = new HashMap<>();
-    // Removed values must not relax the replica checks
+    // A removed value must not relax the replica checks
     taskConfigs.put("validDocIdsConsensusMode", "UNSAFE");
-    taskConfigs.put("validDocIdsValidationMode", "EXECUTOR_ONLY");
     String segmentName = _completedSegment.getSegmentName();
     long crc = _completedSegment.getCrc();
     Map<String, SegmentZKMetadata> candidateSegmentsMap = Map.of(segmentName, _completedSegment);
@@ -478,6 +477,21 @@ public class UpsertCompactMergeTaskGeneratorTest {
 
     // Each of the 4 skips above (disagreement, CRC mismatch, unhealthy server, missing response) is metered.
     Mockito.verify(controllerMetrics, Mockito.times(4)).addMeteredTableValue(RAW_TABLE_NAME,
+        ControllerMeter.UPSERT_COMPACT_MERGE_SEGMENT_SKIPPED_CONSENSUS_FAILURE, 1L);
+
+    // EXECUTOR_ONLY relaxes scheduling, so the disagreeing segment is not metered as skipped, but it is not deleted.
+    ControllerMetrics executorOnlyMetrics = Mockito.mock(ControllerMetrics.class);
+    taskConfigs.put(MinionConstants.UpsertCompactionTask.VALID_DOC_IDS_VALIDATION_MODE_KEY, "EXECUTOR_ONLY");
+    result = UpsertCompactMergeTaskGenerator.processValidDocIdsMetadata(RAW_TABLE_NAME, taskConfigs,
+        candidateSegmentsMap, disagree, noMerged, twoReplicas, executorOnlyMetrics);
+    Assert.assertTrue(result.getSegmentsForDeletion().isEmpty());
+    Mockito.verifyNoInteractions(executorOnlyMetrics);
+
+    // A lone empty replica can be neither merged nor deleted, so the segment is skipped and metered.
+    result = UpsertCompactMergeTaskGenerator.processValidDocIdsMetadata(RAW_TABLE_NAME, taskConfigs,
+        candidateSegmentsMap, oneResponded, noMerged, twoReplicas, executorOnlyMetrics);
+    Assert.assertTrue(result.getSegmentsForDeletion().isEmpty());
+    Mockito.verify(executorOnlyMetrics).addMeteredTableValue(RAW_TABLE_NAME,
         ControllerMeter.UPSERT_COMPACT_MERGE_SEGMENT_SKIPPED_CONSENSUS_FAILURE, 1L);
   }
 
