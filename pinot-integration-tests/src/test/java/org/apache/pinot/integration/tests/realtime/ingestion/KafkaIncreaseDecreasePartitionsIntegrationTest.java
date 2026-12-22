@@ -19,16 +19,22 @@
 package org.apache.pinot.integration.tests.realtime.ingestion;
 
 import java.io.IOException;
+import java.time.Duration;
+import java.util.Properties;
+import org.apache.pinot.common.restlet.resources.PauseStatusDetails;
 import org.apache.pinot.integration.tests.BaseRealtimeClusterIntegrationTest;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.utils.JsonUtils;
+import org.apache.pinot.util.TestUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.testng.annotations.Test;
 
 import static org.apache.pinot.spi.utils.CommonConstants.Helix.StateModel.SegmentStateModel.*;
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 
 
 public class KafkaIncreaseDecreasePartitionsIntegrationTest extends BaseRealtimeClusterIntegrationTest {
@@ -65,6 +71,38 @@ public class KafkaIncreaseDecreasePartitionsIntegrationTest extends BaseRealtime
 
     resumeTable(tableName);
     waitForNumSegmentsInDesiredStateInEV(tableName, CONSUMING, NUM_PARTITIONS, TableType.REALTIME);
+  }
+
+  /// Pausing the only topic of a table must survive the validation job, which otherwise creates a consuming segment for
+  /// every partition that has none. Rows published during the pause must be ingested exactly once after the resume.
+  @Test
+  public void testPauseOnlyTopic()
+      throws Exception {
+    String tableUrl = _controllerRequestURLBuilder.getBaseUrl() + "/tables/" + getTableName();
+    long numRows = getCountStarResult();
+    assertEquals(getCurrentCountStarResult(), numRows);
+    assertEquals(getPauseStatusDetails().getConsumingSegments().size(), getNumKafkaPartitions());
+
+    sendPostRequest(tableUrl + "/pauseTopicConsumption?topicIndices=0");
+    TestUtils.waitForCondition(() -> getPauseStatusDetails().getConsumingSegments().isEmpty(), 1000L, 60_000L,
+        "Failed to commit the consuming segments of the paused topic", Duration.ofSeconds(10));
+    // A topic pause does not pause the table, so the validation job still processes it
+    assertFalse(getPauseStatusDetails().getPauseFlag());
+
+    pushAvroIntoKafka(getAllAvroFiles());
+    _controllerStarter.getRealtimeSegmentValidationManager().run(new Properties());
+    assertEquals(getPauseStatusDetails().getConsumingSegments().size(), 0);
+    assertEquals(getCurrentCountStarResult(), numRows);
+
+    sendPostRequest(tableUrl + "/resumeTopicConsumption?topicIndices=0");
+    TestUtils.waitForCondition(() -> getCurrentCountStarResult() == 2 * numRows, 1000L, 600_000L,
+        "Failed to ingest the rows published during the pause", Duration.ofSeconds(10));
+    assertEquals(getPauseStatusDetails().getConsumingSegments().size(), getNumKafkaPartitions());
+  }
+
+  private PauseStatusDetails getPauseStatusDetails()
+      throws Exception {
+    return getOrCreateAdminClient().getTableClient().getPauseStatusDetails(getTableName());
   }
 
   @Test(enabled = false)
