@@ -226,8 +226,7 @@ public class PinotRealtimeTableResource {
   @ApiOperation(value = "Resume consumption of some topics of a realtime table", notes =
       "Resume the consumption for some topics of a realtime table. There are two independent pause mechanism, "
           + "table pause and topic pause. The topics is resumed only if both table and topics are resumed. "
-          + "Resuming the only topic of a table also resumes the table, unless the table is paused because of its "
-          + "storage quota or resource utilization.")
+          + "Resuming the only topic of a table also resumes the table.")
   public Response resumeTopicConsumption(
       @ApiParam(value = "Name of the table", required = true) @PathParam("tableName") String tableName,
       @ApiParam(value = "Comma separated list of index of the topics", required = true) @QueryParam("topicIndices")

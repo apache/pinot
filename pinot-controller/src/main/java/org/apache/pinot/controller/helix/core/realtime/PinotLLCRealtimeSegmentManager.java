@@ -169,9 +169,6 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
   @Deprecated
   public static final String IS_TABLE_PAUSED = "isTablePaused";
   public static final String PAUSE_STATE = "pauseState";
-  // Comment of a table pause that comes from pausing the only topic. It identifies such a pause after more topics are
-  // added to the table.
-  private static final String ONLY_TOPIC_PAUSED_COMMENT = "Table is paused because its only topic was paused";
   private static final Logger LOGGER = LoggerFactory.getLogger(PinotLLCRealtimeSegmentManager.class);
 
   private static final RetryPolicy DEFAULT_RETRY_POLICY = RetryPolicies.exponentialBackoffRetryPolicy(10, 1000L, 1.2f);
@@ -3036,7 +3033,7 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
   public PauseState pauseTopicsConsumption(String tableNameWithType, List<Integer> indexOfPausedTopics) {
     if (indexOfPausedTopics.contains(0)
         && IngestionConfigUtils.getStreamConfigMaps(getTableConfig(tableNameWithType)).size() == 1) {
-      pauseConsumption(tableNameWithType, PauseState.ReasonCode.ADMINISTRATIVE, ONLY_TOPIC_PAUSED_COMMENT);
+      pauseConsumption(tableNameWithType, PauseState.ReasonCode.ADMINISTRATIVE, null);
       return extractTablePauseState(getIdealState(tableNameWithType));
     }
 
@@ -3072,11 +3069,10 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
     return pauseState != null && pauseState.getIndexOfInactiveTopics().contains(topicIndex);
   }
 
-  /// Resumes the given topics. Resuming the only topic of a table also resumes the table, unless the table is paused
-  /// for another reason than [PauseState.ReasonCode#ADMINISTRATIVE]. This also applies when the table was paused by
-  /// pausing its only topic, and more topics were added since.
+  /// Resumes the given topics. Resuming the only topic of a table also resumes the table.
   public PauseState resumeTopicsConsumption(String tableNameWithType, List<Integer> indexOfPausedTopics) {
-    boolean hasOneTopic = IngestionConfigUtils.getStreamConfigMaps(getTableConfig(tableNameWithType)).size() == 1;
+    boolean resumeTable = indexOfPausedTopics.contains(0)
+        && IngestionConfigUtils.getStreamConfigMaps(getTableConfig(tableNameWithType)).size() == 1;
     IdealState updatedIdealState = HelixHelper.updateIdealState(_helixManager, tableNameWithType, idealState -> {
       PauseState pauseState = extractTablePauseState(idealState);
       if (pauseState == null) {
@@ -3084,8 +3080,7 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
       }
       pauseState.getIndexOfInactiveTopics().removeAll(indexOfPausedTopics);
       ZNRecord znRecord = idealState.getRecord();
-      if (indexOfPausedTopics.contains(0) && pauseState.getReasonCode() == PauseState.ReasonCode.ADMINISTRATIVE
-          && (hasOneTopic || ONLY_TOPIC_PAUSED_COMMENT.equals(pauseState.getComment()))) {
+      if (resumeTable) {
         pauseState.setPaused(false);
         znRecord.setSimpleField(IS_TABLE_PAUSED, Boolean.FALSE.toString());
       }
