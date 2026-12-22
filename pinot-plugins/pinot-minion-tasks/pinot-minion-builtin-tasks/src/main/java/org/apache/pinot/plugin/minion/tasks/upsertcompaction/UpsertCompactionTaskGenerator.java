@@ -145,15 +145,7 @@ public class UpsertCompactionTaskGenerator extends BaseTaskGenerator {
       ValidDocIdsType validDocIdsType = MinionTaskUtils.getValidDocIdsType(tableConfig.getUpsertConfig(), taskConfigs,
           UpsertCompactionTask.VALID_DOC_IDS_TYPE);
 
-      // Validate replicas before scheduling, matching the executor's checks, so inconsistent segments are never
-      // scheduled. With EXECUTOR_ONLY the generator skips these checks (the executor stays the gate).
-      MinionConstants.ValidDocIdsConsensusMode consensusMode = MinionTaskUtils.resolveGeneratorConsensusMode(
-          MinionTaskUtils.parseValidDocIdsConsensusMode(
-              taskConfigs.getOrDefault(MinionConstants.UpsertCompactionTask.VALID_DOC_IDS_CONSENSUS_MODE_KEY,
-                  MinionConstants.UpsertCompactionTask.DEFAULT_VALID_DOC_IDS_CONSENSUS_MODE)),
-          MinionTaskUtils.parseValidDocIdsValidationMode(
-              taskConfigs.getOrDefault(MinionConstants.UpsertCompactionTask.VALID_DOC_IDS_VALIDATION_MODE_KEY,
-                  MinionConstants.UpsertCompactionTask.DEFAULT_VALID_DOC_IDS_VALIDATION_MODE)));
+      MinionTaskUtils.warnOnIgnoredConsensusConfigs(tableNameWithType, taskType, taskConfigs);
 
       // Number of segments to query per server request. If a table has a lot of segments, then we might send a
       // huge payload to pinot-server in request. Batching the requests will help in reducing the payload size.
@@ -172,7 +164,7 @@ public class UpsertCompactionTaskGenerator extends BaseTaskGenerator {
 
       SegmentSelectionResult segmentSelectionResult =
           processValidDocIdsMetadata(taskConfigs, completedSegmentsMap, validDocIdsMetadataList,
-              validDocIdsMetadataResult.getSegmentToExpectedReplicaCount(), consensusMode);
+              validDocIdsMetadataResult.getSegmentToExpectedReplicaCount());
       int skippedSegmentsCount = validDocIdsMetadataList.size()
               - segmentSelectionResult.getSegmentsForCompaction().size()
               - segmentSelectionResult.getSegmentsForDeletion().size();
@@ -220,7 +212,7 @@ public class UpsertCompactionTaskGenerator extends BaseTaskGenerator {
   public static SegmentSelectionResult processValidDocIdsMetadata(Map<String, String> taskConfigs,
       Map<String, SegmentZKMetadata> completedSegmentsMap,
       Map<String, List<ValidDocIdsMetadataInfo>> validDocIdsMetadataInfoMap,
-      Map<String, Integer> segmentToReplicaCount, MinionConstants.ValidDocIdsConsensusMode consensusMode) {
+      Map<String, Integer> segmentToReplicaCount) {
     double invalidRecordsThresholdPercent = Double.parseDouble(
         taskConfigs.getOrDefault(UpsertCompactionTask.INVALID_RECORDS_THRESHOLD_PERCENT,
             String.valueOf(DEFAULT_INVALID_RECORDS_THRESHOLD_PERCENT)));
@@ -242,7 +234,7 @@ public class UpsertCompactionTaskGenerator extends BaseTaskGenerator {
       List<ValidDocIdsMetadataInfo> replicas = validDocIdsMetadataInfoMap.get(segmentName);
       ValidDocIdsMetadataInfo validDocIdsMetadata = MinionTaskUtils.selectValidDocIdsMetadataForConsensus(
           MinionConstants.UpsertCompactionTask.TASK_TYPE, segment, replicas,
-          segmentToReplicaCount.getOrDefault(segmentName, replicas.size()), consensusMode);
+          segmentToReplicaCount.getOrDefault(segmentName, replicas.size()));
       if (validDocIdsMetadata == null) {
         continue;
       }

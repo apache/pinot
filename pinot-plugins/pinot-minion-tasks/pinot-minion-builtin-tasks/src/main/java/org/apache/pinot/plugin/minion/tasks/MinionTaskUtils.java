@@ -76,30 +76,20 @@ import org.slf4j.LoggerFactory;
 public class MinionTaskUtils {
   private static final Logger LOGGER = LoggerFactory.getLogger(MinionTaskUtils.class);
 
-  /// Parses the validDocIdsConsensusMode config string. Blank/null defaults to `EQUAL`.
-  public static MinionConstants.ValidDocIdsConsensusMode parseValidDocIdsConsensusMode(String value) {
-    if (StringUtils.isBlank(value)) {
-      return MinionConstants.ValidDocIdsConsensusMode.EQUAL;
+  /// Warns when the task configs still set a removed consensus config to a value that used to relax the replica
+  /// checks.
+  @SuppressWarnings("deprecation") // Reads the removed keys only to warn about them
+  public static void warnOnIgnoredConsensusConfigs(String tableNameWithType, String taskType,
+      Map<String, String> taskConfigs) {
+    String consensusMode = taskConfigs.get(MinionConstants.UpsertCompactionTask.VALID_DOC_IDS_CONSENSUS_MODE_KEY);
+    String validationMode = taskConfigs.get(MinionConstants.UpsertCompactionTask.VALID_DOC_IDS_VALIDATION_MODE_KEY);
+    if ((StringUtils.isNotBlank(consensusMode) && !consensusMode.trim().equalsIgnoreCase("EQUAL"))
+        || (StringUtils.isNotBlank(validationMode) && !validationMode.trim().equalsIgnoreCase("STRICT"))) {
+      LOGGER.warn("Ignoring {}: {} and {}: {} for table: {}, task type: {}. All replicas must agree on the valid docs",
+          MinionConstants.UpsertCompactionTask.VALID_DOC_IDS_CONSENSUS_MODE_KEY, consensusMode,
+          MinionConstants.UpsertCompactionTask.VALID_DOC_IDS_VALIDATION_MODE_KEY, validationMode, tableNameWithType,
+          taskType);
     }
-    return MinionConstants.ValidDocIdsConsensusMode.valueOf(value.toUpperCase().trim());
-  }
-
-  /// Parses the validDocIdsValidationMode config string. Blank/null defaults to `STRICT`.
-  public static MinionConstants.ValidDocIdsValidationMode parseValidDocIdsValidationMode(String value) {
-    if (StringUtils.isBlank(value)) {
-      return MinionConstants.ValidDocIdsValidationMode.STRICT;
-    }
-    return MinionConstants.ValidDocIdsValidationMode.valueOf(value.toUpperCase().trim());
-  }
-
-  /// Resolves the consensus mode the generator should apply, given the configured consensus mode and validation
-  /// mode. EXECUTOR_ONLY downgrades the generator to UNSAFE (lenient pick, no bitmaps, no cross-replica enforcement)
-  /// so the executor stays the sole gate; STRICT keeps the configured mode.
-  public static MinionConstants.ValidDocIdsConsensusMode resolveGeneratorConsensusMode(
-      MinionConstants.ValidDocIdsConsensusMode consensusMode,
-      MinionConstants.ValidDocIdsValidationMode validationMode) {
-    return validationMode == MinionConstants.ValidDocIdsValidationMode.EXECUTOR_ONLY
-        ? MinionConstants.ValidDocIdsConsensusMode.UNSAFE : consensusMode;
   }
 
   private static final String DEFAULT_DIR_PATH_TERMINATOR = "/";
@@ -327,22 +317,15 @@ public class MinionTaskUtils {
     return defaultValue;
   }
 
-  /// Returns the validDocIds bitmap for the segment, resolved across the servers hosting it. A server contributes
-  /// its bitmap only when its CRC matches `expectedCrc`, or - when segment CRCs differ - when `expectedDataCrc`
-  /// matches (see [#crcMatches]). A negative `expectedDataCrc` means the data CRC is unavailable and cannot
-  /// resolve a mismatch. `comparisonModeStr` selects the resolution mode:
-  /// - `UNSAFE`: first usable bitmap; failing / mismatched / non-READY servers are skipped.
-  /// - `EQUAL` (default): the bitmap every server agrees on.
-  /// - `MOST_VALID_DOCS`: the bitmap with the highest valid-doc count.
+  /// Returns the validDocIds bitmap that every server hosting the segment agrees on. A server's CRC must match
+  /// `expectedCrc`, or - when segment CRCs differ - its data CRC must match `expectedDataCrc` (see [#crcMatches]). A
+  /// negative `expectedDataCrc` means the data CRC is unavailable and cannot resolve a mismatch.
   ///
-  /// Returns null if no server produced a usable bitmap. Non-`UNSAFE` modes throw instead of skipping:
-  /// [NotFoundException] when a server has no validDocIds (e.g. snapshot not yet written); [IllegalStateException]
-  /// for other fetch failures, CRC mismatches, non-GOOD status, or `EQUAL`-mode consensus failures.
-  @Nullable
+  /// Throws [NotFoundException] when a server has no validDocIds (e.g. snapshot not yet written), and
+  /// [IllegalStateException] for other fetch failures, CRC mismatches, non-GOOD status, no ONLINE server, or when the
+  /// servers' bitmaps differ.
   public static RoaringBitmap getValidDocIdFromServerMatchingCrc(String tableNameWithType, String segmentName,
-      String validDocIdsType, MinionContext minionContext, long expectedCrc, long expectedDataCrc,
-      String comparisonModeStr) {
-    MinionConstants.ValidDocIdsConsensusMode consensusMode = parseValidDocIdsConsensusMode(comparisonModeStr);
+      String validDocIdsType, MinionContext minionContext, long expectedCrc, long expectedDataCrc) {
     String clusterName = minionContext.getHelixManager().getClusterName();
     HelixAdmin helixAdmin = minionContext.getHelixManager().getClusterManagmentTool();
     List<String> servers = getServers(segmentName, tableNameWithType, helixAdmin, clusterName);
@@ -361,10 +344,6 @@ public class MinionTaskUtils {
       } catch (Exception e) {
         String errorMessage =
             "Unable to retrieve validDocIds bitmap for segment: " + segmentName + " from endpoint: " + endpoint;
-        if (consensusMode == MinionConstants.ValidDocIdsConsensusMode.UNSAFE) {
-          LOGGER.warn(errorMessage, e);
-          continue;
-        }
         if (e instanceof NotFoundException) {
           // Preserve the type: a 404 means the server has no validDocIds for the segment (e.g. a not-yet-written
           // snapshot), which callers may handle with a documented fallback, unlike infrastructure failures.
@@ -382,164 +361,89 @@ public class MinionTaskUtils {
       // `BaseSingleSegmentConversionExecutor.executeTask()` already checks for the crc from the task generator
       // against the crc from the current segment zk metadata, so we don't need to check that here.
       if (!crcMatches(expectedCrc, expectedDataCrc, parseCrc(crcFromValidDocIdsBitmap), serverDataCrc)) {
-        if (consensusMode == MinionConstants.ValidDocIdsConsensusMode.UNSAFE) {
-          LOGGER.warn("CRC mismatch for segment: {} from endpoint {}, skipping", segmentName, endpoint);
-          continue;
-        } else {
-          throw new IllegalStateException(
-              "CRC mismatch for segment: " + segmentName + ", expected: " + expectedCrc + ", actual from endpoint "
-                  + endpoint + ": " + crcFromValidDocIdsBitmap);
-        }
+        throw new IllegalStateException(
+            "CRC mismatch for segment: " + segmentName + ", expected: " + expectedCrc + ", actual from endpoint "
+                + endpoint + ": " + crcFromValidDocIdsBitmap);
       }
 
       if (validDocIdsBitmapResponse.getServerStatus() != null && !validDocIdsBitmapResponse.getServerStatus()
           .equals(ServiceStatus.Status.GOOD)) {
-        if (consensusMode == MinionConstants.ValidDocIdsConsensusMode.UNSAFE) {
-          LOGGER.warn("Server {} not READY for segment {}, skipping", validDocIdsBitmapResponse.getInstanceId(),
-              segmentName);
-          continue;
-        } else {
-          throw new IllegalStateException("Server " + validDocIdsBitmapResponse.getInstanceId() + " is in "
-              + validDocIdsBitmapResponse.getServerStatus() + " state for segment: " + segmentName
-              + ". Failing task to avoid inconsistency among replicas.");
-        }
+        throw new IllegalStateException("Server " + validDocIdsBitmapResponse.getInstanceId() + " is in "
+            + validDocIdsBitmapResponse.getServerStatus() + " state for segment: " + segmentName
+            + ". Failing task to avoid inconsistency among replicas.");
       }
 
-      RoaringBitmap bitmap = RoaringBitmapUtils.deserialize(validDocIdsBitmapResponse.getBitmap());
-      int cardinality = bitmap.getCardinality();
-
-      if (consensusMode == MinionConstants.ValidDocIdsConsensusMode.UNSAFE) {
-        LOGGER.info("Using server {} with {} valid docs for segment {} (mode=UNSAFE)", server, cardinality,
-            segmentName);
-        return bitmap;
-      }
-
-      matchingBitmaps.add(bitmap);
+      matchingBitmaps.add(RoaringBitmapUtils.deserialize(validDocIdsBitmapResponse.getBitmap()));
     }
 
-    if (matchingBitmaps.isEmpty()) {
-      return null;
-    }
-
-    if (consensusMode == MinionConstants.ValidDocIdsConsensusMode.EQUAL) {
-      RoaringBitmap consensusBitMap = matchingBitmaps.get(0);
-      for (RoaringBitmap b : matchingBitmaps) {
-        if (!b.equals(consensusBitMap)) {
-          throw new IllegalStateException("No consensus on validDocs across replicas for segment: " + segmentName
-              + ". Failing task to avoid replica inconsistency.");
-        }
-      }
-      LOGGER.info("All {} servers have {} valid docs for segment {}", servers.size(), consensusBitMap.getCardinality(),
-          segmentName);
-      return consensusBitMap;
-    }
-
-    // MOST_VALID_DOCS: explicitly pick the bitmap with the maximum valid doc count
-    RoaringBitmap maxCardinalityMap = null;
-    int maxCard = -1;
+    RoaringBitmap consensusBitMap = matchingBitmaps.get(0);
     for (RoaringBitmap b : matchingBitmaps) {
-      int card = b.getCardinality();
-      if (card > maxCard) {
-        maxCard = card;
-        maxCardinalityMap = b;
+      if (!b.equals(consensusBitMap)) {
+        throw new IllegalStateException("No consensus on validDocs across replicas for segment: " + segmentName
+            + ". Failing task to avoid replica inconsistency.");
       }
     }
-    if (maxCardinalityMap != null) {
-      LOGGER.info("Selected server with {} valid docs for segment {} (mode=MOST_VALID_DOCS, checked {} servers)",
-          maxCard, segmentName, servers.size());
-    }
-    return maxCardinalityMap;
+    LOGGER.info("All {} servers have {} valid docs for segment {}", servers.size(), consensusBitMap.getCardinality(),
+        segmentName);
+    return consensusBitMap;
   }
 
   /// Picks the replica whose validDocIds the generator should use, or null to skip the segment, applying the same
-  /// checks the executor would so bad segments aren't scheduled: the replica must match CRC (via [#crcMatches]) and
-  /// be on a healthy server. UNSAFE uses the first such replica, EQUAL requires all to report the same valid doc
-  /// count, and MOST_VALID_DOCS picks the highest.
+  /// checks the executor would so bad segments aren't scheduled: every expected replica must respond, match CRC (via
+  /// [#crcMatches]), be on a healthy server, and report the same valid doc count.
   @Nullable
   public static ValidDocIdsMetadataInfo selectValidDocIdsMetadataForConsensus(String taskType,
-      SegmentZKMetadata segmentZKMetadata, @Nullable List<ValidDocIdsMetadataInfo> replicas, int expectedReplicaCount,
-      MinionConstants.ValidDocIdsConsensusMode consensusMode) {
+      SegmentZKMetadata segmentZKMetadata, @Nullable List<ValidDocIdsMetadataInfo> replicas,
+      int expectedReplicaCount) {
     String segmentName = segmentZKMetadata.getSegmentName();
     if (CollectionUtils.isEmpty(replicas)) {
       return null;
     }
-    boolean unsafe = consensusMode == MinionConstants.ValidDocIdsConsensusMode.UNSAFE;
-    List<ValidDocIdsMetadataInfo> usableReplicas = new ArrayList<>();
     for (ValidDocIdsMetadataInfo replica : replicas) {
       // A CRC mismatch usually means the server is still reloading the segment, so its valid doc set can't be
-      // trusted. UNSAFE skips just this replica; stricter modes skip the whole segment.
+      // trusted.
       long replicaCrc = parseCrc(replica.getSegmentCrc());
       if (replicaCrc < 0) {
-        LOGGER.warn("Unparseable CRC '{}' for segment: {} from server: {}, skipping {} (mode={}) for {}",
-            replica.getSegmentCrc(), segmentName, replica.getInstanceId(), unsafe ? "replica" : "segment",
-            consensusMode, taskType);
-        if (unsafe) {
-          continue;
-        }
+        LOGGER.warn("Unparseable CRC '{}' for segment: {} from server: {}, skipping segment for {}",
+            replica.getSegmentCrc(), segmentName, replica.getInstanceId(), taskType);
         return null;
       }
       // -1 when this table doesn't use data CRC, so crcMatches falls back to the segment CRC.
       long zkDataCrc = segmentZKMetadata.isUseDataCrc() ? segmentZKMetadata.getDataCrc() : -1;
       if (!crcMatches(segmentZKMetadata.getCrc(), zkDataCrc, replicaCrc, parseCrc(replica.getSegmentDataCrc()))) {
         LOGGER.warn("CRC mismatch for segment: {} (zkCrc={}, zkDataCrc={}, server={} reported crc={} dataCrc={}), "
-                + "skipping {} (mode={}) for {}", segmentName, segmentZKMetadata.getCrc(),
-            segmentZKMetadata.getDataCrc(), replica.getInstanceId(), replicaCrc, replica.getSegmentDataCrc(),
-            unsafe ? "replica" : "segment", consensusMode, taskType);
-        if (unsafe) {
-          continue;
-        }
+                + "skipping segment for {}", segmentName, segmentZKMetadata.getCrc(), segmentZKMetadata.getDataCrc(),
+            replica.getInstanceId(), replicaCrc, replica.getSegmentDataCrc(), taskType);
         return null;
       }
       // A non-GOOD server may still be mutating the segment, so its valid doc set is unreliable.
       if (replica.getServerStatus() != null && replica.getServerStatus() != ServiceStatus.Status.GOOD) {
-        LOGGER.warn("Server {} is in {} state for segment: {}, skipping {} (mode={}) for {}", replica.getInstanceId(),
-            replica.getServerStatus(), segmentName, unsafe ? "replica" : "segment", consensusMode, taskType);
-        if (unsafe) {
-          continue;
-        }
+        LOGGER.warn("Server {} is in {} state for segment: {}, skipping segment for {}", replica.getInstanceId(),
+            replica.getServerStatus(), segmentName, taskType);
         return null;
       }
-      if (unsafe) {
-        return replica;
-      }
-      usableReplicas.add(replica);
     }
 
-    if (usableReplicas.isEmpty()) {
-      return null;
-    }
-
-    // Strict modes need every assigned replica to have responded; a short responder list means a server dropped out
-    // (network error, parse failure, or it no longer has the segment), so we can't confirm consensus across the full
-    // replica set and skip the segment.
-    if (usableReplicas.size() < expectedReplicaCount) {
+    // Every assigned replica must have responded; a short responder list means a server dropped out (network error,
+    // parse failure, or it no longer has the segment), so we can't confirm consensus across the full replica set and
+    // skip the segment.
+    if (replicas.size() < expectedReplicaCount) {
       LOGGER.warn("Only {} of {} replicas responded for segment: {}, cannot confirm consensus, skipping for {}",
-          usableReplicas.size(), expectedReplicaCount, segmentName, taskType);
+          replicas.size(), expectedReplicaCount, segmentName, taskType);
       return null;
     }
 
-    if (consensusMode == MinionConstants.ValidDocIdsConsensusMode.EQUAL) {
-      // Require every replica to report the same valid doc count. Comparing counts (rather than the full bitmaps)
-      // keeps the generator cheap - it avoids serializing a bitmap per replica back to the controller.
-      ValidDocIdsMetadataInfo first = usableReplicas.get(0);
-      for (int i = 1; i < usableReplicas.size(); i++) {
-        if (usableReplicas.get(i).getTotalValidDocs() != first.getTotalValidDocs()) {
-          LOGGER.warn("Replicas disagree on valid doc count for segment: {}, skipping segment for {}", segmentName,
-              taskType);
-          return null;
-        }
-      }
-      return first;
-    }
-
-    // MOST_VALID_DOCS: pick the replica reporting the most valid docs.
-    ValidDocIdsMetadataInfo chosen = usableReplicas.get(0);
-    for (ValidDocIdsMetadataInfo replica : usableReplicas) {
-      if (replica.getTotalValidDocs() > chosen.getTotalValidDocs()) {
-        chosen = replica;
+    // Require every replica to report the same valid doc count. Comparing counts (rather than the full bitmaps)
+    // keeps the generator cheap - it avoids serializing a bitmap per replica back to the controller.
+    ValidDocIdsMetadataInfo first = replicas.get(0);
+    for (int i = 1; i < replicas.size(); i++) {
+      if (replicas.get(i).getTotalValidDocs() != first.getTotalValidDocs()) {
+        LOGGER.warn("Replicas disagree on valid doc count for segment: {}, skipping segment for {}", segmentName,
+            taskType);
+        return null;
       }
     }
-    return chosen;
+    return first;
   }
 
   /// Whether two segment copies hold the same data. Matches on the full segment CRC, or - when those differ - on the

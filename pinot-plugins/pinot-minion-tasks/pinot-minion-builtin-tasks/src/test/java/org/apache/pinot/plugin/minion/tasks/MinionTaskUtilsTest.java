@@ -66,7 +66,6 @@ import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
-import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 
@@ -303,74 +302,6 @@ public class MinionTaskUtilsTest {
   }
 
   @Test
-  public void testParseValidDocIdsConsensusMode() {
-    // Null or blank defaults to EQUAL
-    assertEquals(MinionTaskUtils.parseValidDocIdsConsensusMode(null),
-        MinionConstants.ValidDocIdsConsensusMode.EQUAL);
-    assertEquals(MinionTaskUtils.parseValidDocIdsConsensusMode(""),
-        MinionConstants.ValidDocIdsConsensusMode.EQUAL);
-    assertEquals(MinionTaskUtils.parseValidDocIdsConsensusMode("   "),
-        MinionConstants.ValidDocIdsConsensusMode.EQUAL);
-
-    // UNSAFE
-    assertEquals(MinionTaskUtils.parseValidDocIdsConsensusMode("UNSAFE"),
-        MinionConstants.ValidDocIdsConsensusMode.UNSAFE);
-    assertEquals(MinionTaskUtils.parseValidDocIdsConsensusMode("unsafe"),
-        MinionConstants.ValidDocIdsConsensusMode.UNSAFE);
-
-    // EQUAL
-    assertEquals(MinionTaskUtils.parseValidDocIdsConsensusMode("EQUAL"),
-        MinionConstants.ValidDocIdsConsensusMode.EQUAL);
-    assertEquals(MinionTaskUtils.parseValidDocIdsConsensusMode("  EQUAL  "),
-        MinionConstants.ValidDocIdsConsensusMode.EQUAL);
-
-    // MOST_VALID_DOCS
-    assertEquals(MinionTaskUtils.parseValidDocIdsConsensusMode("MOST_VALID_DOCS"),
-        MinionConstants.ValidDocIdsConsensusMode.MOST_VALID_DOCS);
-    assertEquals(MinionTaskUtils.parseValidDocIdsConsensusMode("most_valid_docs"),
-        MinionConstants.ValidDocIdsConsensusMode.MOST_VALID_DOCS);
-
-    // Invalid value throws
-    expectThrows(IllegalArgumentException.class,
-        () -> MinionTaskUtils.parseValidDocIdsConsensusMode("INVALID_MODE"));
-  }
-
-  @Test
-  public void testParseValidDocIdsValidationMode() {
-    // Blank/null defaults to STRICT
-    assertEquals(MinionTaskUtils.parseValidDocIdsValidationMode(null),
-        MinionConstants.ValidDocIdsValidationMode.STRICT);
-    assertEquals(MinionTaskUtils.parseValidDocIdsValidationMode(""),
-        MinionConstants.ValidDocIdsValidationMode.STRICT);
-    assertEquals(MinionTaskUtils.parseValidDocIdsValidationMode("  "),
-        MinionConstants.ValidDocIdsValidationMode.STRICT);
-
-    // Case-insensitive parsing
-    assertEquals(MinionTaskUtils.parseValidDocIdsValidationMode("STRICT"),
-        MinionConstants.ValidDocIdsValidationMode.STRICT);
-    assertEquals(MinionTaskUtils.parseValidDocIdsValidationMode("executor_only"),
-        MinionConstants.ValidDocIdsValidationMode.EXECUTOR_ONLY);
-    assertEquals(MinionTaskUtils.parseValidDocIdsValidationMode("  EXECUTOR_ONLY  "),
-        MinionConstants.ValidDocIdsValidationMode.EXECUTOR_ONLY);
-
-    expectThrows(IllegalArgumentException.class,
-        () -> MinionTaskUtils.parseValidDocIdsValidationMode("INVALID_MODE"));
-  }
-
-  @Test
-  public void testResolveGeneratorConsensusMode() {
-    // EXECUTOR_ONLY downgrades the generator to UNSAFE regardless of the configured consensus mode.
-    for (MinionConstants.ValidDocIdsConsensusMode mode : MinionConstants.ValidDocIdsConsensusMode.values()) {
-      assertEquals(
-          MinionTaskUtils.resolveGeneratorConsensusMode(mode, MinionConstants.ValidDocIdsValidationMode.EXECUTOR_ONLY),
-          MinionConstants.ValidDocIdsConsensusMode.UNSAFE);
-      // STRICT keeps the configured mode.
-      assertEquals(
-          MinionTaskUtils.resolveGeneratorConsensusMode(mode, MinionConstants.ValidDocIdsValidationMode.STRICT), mode);
-    }
-  }
-
-  @Test
   public void testCrcMatches() {
     assertTrue(MinionTaskUtils.crcMatches(1000, 5000, 1000, 9999));
     assertTrue(MinionTaskUtils.crcMatches(1000, 5000, 2000, 5000));
@@ -384,25 +315,25 @@ public class MinionTaskUtilsTest {
   public void testExecutorDataCrcFallbackMatch() {
     List<Object> responses = List.of(makeResponse("seg1", "2000", "5000", "server1", makeBitmap(4)));
     RoaringBitmap result = getValidDocIdFromServerMatchingCrcWithMockedReader("myTable_REALTIME", "seg1", 1000L,
-        5000L, "UNSAFE", responses, new String[]{"server1"}, this);
+        5000L, responses, new String[]{"server1"}, this);
     assertNotNull(result);
     assertEquals(result.getCardinality(), 4);
   }
 
   @Test
-  public void testExecutorDataCrcMismatchSkips() {
+  public void testExecutorDataCrcMismatchFails() {
     List<Object> responses = List.of(makeResponse("seg1", "2000", "9999", "server1", makeBitmap(4)));
-    RoaringBitmap result = getValidDocIdFromServerMatchingCrcWithMockedReader("myTable_REALTIME", "seg1", 1000L,
-        5000L, "UNSAFE", responses, new String[]{"server1"}, this);
-    assertNull(result);
+    expectThrows(IllegalStateException.class,
+        () -> getValidDocIdFromServerMatchingCrcWithMockedReader("myTable_REALTIME", "seg1", 1000L, 5000L, responses,
+            new String[]{"server1"}, this));
   }
 
   @Test
   public void testFetchFailurePreservesNotFoundException() {
     List<Object> responses = List.of(new NotFoundException("HTTP 404 Not Found"));
     NotFoundException e = expectThrows(NotFoundException.class,
-        () -> getValidDocIdFromServerMatchingCrcWithMockedReader("myTable_REALTIME", "seg1", 1000L, "EQUAL",
-            responses, new String[]{"server1"}, this));
+        () -> getValidDocIdFromServerMatchingCrcWithMockedReader("myTable_REALTIME", "seg1", 1000L, responses,
+            new String[]{"server1"}, this));
     assertTrue(e.getMessage().contains("seg1"), e.getMessage());
     assertTrue(e.getMessage().contains("localhost"), e.getMessage());
     assertTrue(e.getCause() instanceof NotFoundException);
@@ -412,21 +343,10 @@ public class MinionTaskUtilsTest {
   public void testFetchFailureWrapsOtherExceptions() {
     List<Object> responses = List.of(new RuntimeException("connection reset"));
     IllegalStateException e = expectThrows(IllegalStateException.class,
-        () -> getValidDocIdFromServerMatchingCrcWithMockedReader("myTable_REALTIME", "seg1", 1000L, "EQUAL",
-            responses, new String[]{"server1"}, this));
+        () -> getValidDocIdFromServerMatchingCrcWithMockedReader("myTable_REALTIME", "seg1", 1000L, responses,
+            new String[]{"server1"}, this));
     assertTrue(e.getMessage().contains("seg1"), e.getMessage());
     assertEquals(e.getCause().getMessage(), "connection reset");
-  }
-
-  @Test
-  public void testUnsafeModeSkipsFetchFailure() {
-    List<Object> responses = List.of(
-        new NotFoundException("HTTP 404 Not Found"),
-        makeResponse("seg1", 1000L, "server2", makeBitmap(3)));
-    RoaringBitmap result = getValidDocIdFromServerMatchingCrcWithMockedReader("myTable_REALTIME", "seg1", 1000L,
-        "UNSAFE", responses, new String[]{"server1", "server2"}, this);
-    assertNotNull(result);
-    assertEquals(result.getCardinality(), 3);
   }
 
   private static RoaringBitmap makeBitmap(int numDocs) {
@@ -484,15 +404,15 @@ public class MinionTaskUtilsTest {
   /// getValidDocIdsBitmapFromServer returns the next element of responseOrThrowByCallOrder; if it is an Exception,
   /// that exception is thrown (simulating fetch failure).
   private static RoaringBitmap getValidDocIdFromServerMatchingCrcWithMockedReader(String tableName,
-      String segmentName, long expectedCrc, String consensusMode, List<Object> responseOrThrowByCallOrder,
+      String segmentName, long expectedCrc, List<Object> responseOrThrowByCallOrder,
       String[] servers, MinionTaskUtilsTest testInstance) {
-    return getValidDocIdFromServerMatchingCrcWithMockedReader(tableName, segmentName, expectedCrc, -1, consensusMode,
+    return getValidDocIdFromServerMatchingCrcWithMockedReader(tableName, segmentName, expectedCrc, -1,
         responseOrThrowByCallOrder, servers, testInstance);
   }
 
   private static RoaringBitmap getValidDocIdFromServerMatchingCrcWithMockedReader(String tableName,
-      String segmentName, long expectedCrc, long expectedDataCrc, String consensusMode,
-      List<Object> responseOrThrowByCallOrder, String[] servers, MinionTaskUtilsTest testInstance) {
+      String segmentName, long expectedCrc, long expectedDataCrc, List<Object> responseOrThrowByCallOrder,
+      String[] servers, MinionTaskUtilsTest testInstance) {
     testInstance.setupMinionContextWithServers(tableName, segmentName, servers);
     // Shared across all mock instances (production creates one reader per server).
     AtomicInteger callIndex = new AtomicInteger(0);
@@ -512,7 +432,7 @@ public class MinionTaskUtilsTest {
               });
         })) {
       return MinionTaskUtils.getValidDocIdFromServerMatchingCrc(tableName, segmentName,
-          ValidDocIdsType.SNAPSHOT.name(), MinionContext.getInstance(), expectedCrc, expectedDataCrc, consensusMode);
+          ValidDocIdsType.SNAPSHOT.name(), MinionContext.getInstance(), expectedCrc, expectedDataCrc);
     }
   }
 
@@ -526,52 +446,7 @@ public class MinionTaskUtilsTest {
         makeResponse(segmentName, expectedCrc, "server2", makeBitmap(5)),
         makeResponse(segmentName, expectedCrc, "server3", makeBitmap(5)));
     RoaringBitmap result = getValidDocIdFromServerMatchingCrcWithMockedReader(tableName, segmentName, expectedCrc,
-        "EQUAL", responses, new String[]{"server1", "server2", "server3"}, this);
-    assertNotNull(result);
-    assertEquals(result.getCardinality(), 5);
-  }
-
-  @Test
-  public void testSameValidDocsMaxValidDocs() {
-    String tableName = "myTable_REALTIME";
-    String segmentName = "seg1";
-    long expectedCrc = 1000L;
-    List<Object> responses = List.of(
-        makeResponse(segmentName, expectedCrc, "server1", makeBitmap(5)),
-        makeResponse(segmentName, expectedCrc, "server2", makeBitmap(5)),
-        makeResponse(segmentName, expectedCrc, "server3", makeBitmap(5)));
-    RoaringBitmap result = getValidDocIdFromServerMatchingCrcWithMockedReader(tableName, segmentName, expectedCrc,
-        "MOST_VALID_DOCS", responses, new String[]{"server1", "server2", "server3"}, this);
-    assertNotNull(result);
-    assertEquals(result.getCardinality(), 5);
-  }
-
-  @Test
-  public void testSameValidDocsNone() {
-    String tableName = "myTable_REALTIME";
-    String segmentName = "seg1";
-    long expectedCrc = 1000L;
-    List<Object> responses = List.of(
-        makeResponse(segmentName, expectedCrc, "server1", makeBitmap(5)),
-        makeResponse(segmentName, expectedCrc, "server2", makeBitmap(5)),
-        makeResponse(segmentName, expectedCrc, "server3", makeBitmap(5)));
-    RoaringBitmap result = getValidDocIdFromServerMatchingCrcWithMockedReader(tableName, segmentName, expectedCrc,
-        "UNSAFE", responses, new String[]{"server1", "server2", "server3"}, this);
-    assertNotNull(result);
-    assertEquals(result.getCardinality(), 5);
-  }
-
-  @Test
-  public void testDifferentValidDocsMaxValidDocsMax() {
-    String tableName = "myTable_REALTIME";
-    String segmentName = "seg1";
-    long expectedCrc = 1000L;
-    List<Object> responses = List.of(
-        makeResponse(segmentName, expectedCrc, "server1", makeBitmap(5)),
-        makeResponse(segmentName, expectedCrc, "server2", makeBitmap(3)),
-        makeResponse(segmentName, expectedCrc, "server3", makeBitmap(4)));
-    RoaringBitmap result = getValidDocIdFromServerMatchingCrcWithMockedReader(tableName, segmentName, expectedCrc,
-        "MOST_VALID_DOCS", responses, new String[]{"server1", "server2", "server3"}, this);
+        responses, new String[]{"server1", "server2", "server3"}, this);
     assertNotNull(result);
     assertEquals(result.getCardinality(), 5);
   }
@@ -587,40 +462,29 @@ public class MinionTaskUtilsTest {
         makeResponse(segmentName, expectedCrc, "server3", makeBitmap(3)));
     expectThrows(IllegalStateException.class,
         () -> getValidDocIdFromServerMatchingCrcWithMockedReader(tableName, segmentName, expectedCrc,
-            "EQUAL", responses, new String[]{"server1", "server2", "server3"}, this));
+            responses, new String[]{"server1", "server2", "server3"}, this));
   }
 
   @Test
-  public void testsomeServersNoValidDocsMaxValidDocs() {
-    String tableName = "myTable_REALTIME";
-    String segmentName = "seg1";
-    long expectedCrc = 1000L;
+  public void testSameCountDifferentValidDocsFails() {
     List<Object> responses = List.of(
-        makeResponse(segmentName, expectedCrc, "server1", makeBitmap(0)),
-        makeResponse(segmentName, expectedCrc, "server2", makeBitmap(0)),
-        makeResponse(segmentName, expectedCrc, "server3", makeBitmap(3)));
-    RoaringBitmap result = getValidDocIdFromServerMatchingCrcWithMockedReader(tableName, segmentName, expectedCrc,
-        "MOST_VALID_DOCS", responses, new String[]{"server1", "server2", "server3"}, this);
-    assertNotNull(result);
-    assertEquals(result.getCardinality(), 3);
+        makeResponse("seg1", 1000L, "server1", RoaringBitmap.bitmapOf(0, 1)),
+        makeResponse("seg1", 1000L, "server2", RoaringBitmap.bitmapOf(0, 2)));
+    expectThrows(IllegalStateException.class,
+        () -> getValidDocIdFromServerMatchingCrcWithMockedReader("myTable_REALTIME", "seg1", 1000L, responses,
+            new String[]{"server1", "server2"}, this));
   }
 
   @Test
-  public void testSomeServersNoValidDocsNone() {
-    String tableName = "myTable_REALTIME";
-    String segmentName = "seg1";
-    long expectedCrc = 1000L;
+  public void testServerNotReadyFails() {
     List<Object> responses = List.of(
-        makeResponse(segmentName, expectedCrc, "server1", makeBitmap(0)),
-        makeResponse(segmentName, expectedCrc, "server2", makeBitmap(0)),
-        makeResponse(segmentName, expectedCrc, "server3", makeBitmap(3)));
-    RoaringBitmap result = getValidDocIdFromServerMatchingCrcWithMockedReader(tableName, segmentName, expectedCrc,
-        "UNSAFE", responses, new String[]{"server1", "server2", "server3"}, this);
-    assertNotNull(result);
-    assertEquals(result.getCardinality(), 0);
+        makeResponse("seg1", 1000L, "server1", makeBitmap(5)),
+        new ValidDocIdsBitmapResponse("seg1", "1000", null, ValidDocIdsType.SNAPSHOT,
+            RoaringBitmapUtils.serialize(makeBitmap(5)), "server2", ServiceStatus.Status.STARTING));
+    expectThrows(IllegalStateException.class,
+        () -> getValidDocIdFromServerMatchingCrcWithMockedReader("myTable_REALTIME", "seg1", 1000L, responses,
+            new String[]{"server1", "server2"}, this));
   }
-
-  // --- one server fails (returns null): EQUAL throws; others skip and use remaining ---
 
   @Test
   public void testOneServerFailsEqualConsensus() {
@@ -633,33 +497,6 @@ public class MinionTaskUtilsTest {
         makeResponse(segmentName, expectedCrc, "server3", makeBitmap(5)));
     expectThrows(IllegalStateException.class,
         () -> getValidDocIdFromServerMatchingCrcWithMockedReader(tableName, segmentName, expectedCrc,
-            "EQUAL", responses, new String[]{"server1", "server2", "server3"}, this));
-  }
-
-  @Test
-  public void testOneServerFailsNone() {
-    String tableName = "myTable_REALTIME";
-    String segmentName = "seg1";
-    long expectedCrc = 1000L;
-    List<Object> responses = List.of(
-        new RuntimeException("simulated fetch failure"),
-        makeResponse(segmentName, expectedCrc, "server2", makeBitmap(3)),
-        makeResponse(segmentName, expectedCrc, "server3", makeBitmap(5)));
-    RoaringBitmap result = getValidDocIdFromServerMatchingCrcWithMockedReader(tableName, segmentName, expectedCrc,
-        "UNSAFE", responses, new String[]{"server1", "server2", "server3"}, this);
-    assertNotNull(result);
-    assertEquals(result.getCardinality(), 3);
-  }
-
-  @Test
-  public void testAllServersFailMostValidDocs() {
-    String tableName = "myTable_REALTIME";
-    String segmentName = "seg1";
-    long expectedCrc = 1000L;
-    List<Object> responses = List.of(new RuntimeException("simulated"), new RuntimeException("simulated"),
-        new RuntimeException("simulated"));
-    expectThrows(IllegalStateException.class,
-        () -> getValidDocIdFromServerMatchingCrcWithMockedReader(tableName, segmentName, expectedCrc, "MOST_VALID_DOCS",
             responses, new String[]{"server1", "server2", "server3"}, this));
   }
 

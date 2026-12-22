@@ -34,6 +34,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.helix.task.TaskState;
 import org.apache.pinot.common.exception.InvalidConfigException;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
+import org.apache.pinot.common.metrics.ControllerMeter;
 import org.apache.pinot.common.metrics.ControllerMetrics;
 import org.apache.pinot.common.restlet.resources.ValidDocIdsMetadataInfo;
 import org.apache.pinot.common.restlet.resources.ValidDocIdsType;
@@ -178,15 +179,7 @@ public class UpsertCompactMergeTaskGenerator extends BaseTaskGenerator {
           new ServerSegmentMetadataReader(_clusterInfoAccessor.getExecutor(),
               _clusterInfoAccessor.getConnectionManager());
 
-      // Reuse the compaction task's consensus-mode and validation-mode config so both tasks behave the same. With
-      // EXECUTOR_ONLY the generator skips these checks (the executor stays the gate).
-      MinionConstants.ValidDocIdsConsensusMode consensusMode = MinionTaskUtils.resolveGeneratorConsensusMode(
-          MinionTaskUtils.parseValidDocIdsConsensusMode(
-              taskConfigs.getOrDefault(MinionConstants.UpsertCompactionTask.VALID_DOC_IDS_CONSENSUS_MODE_KEY,
-                  MinionConstants.UpsertCompactionTask.DEFAULT_VALID_DOC_IDS_CONSENSUS_MODE)),
-          MinionTaskUtils.parseValidDocIdsValidationMode(
-              taskConfigs.getOrDefault(MinionConstants.UpsertCompactionTask.VALID_DOC_IDS_VALIDATION_MODE_KEY,
-                  MinionConstants.UpsertCompactionTask.DEFAULT_VALID_DOC_IDS_VALIDATION_MODE)));
+      MinionTaskUtils.warnOnIgnoredConsensusConfigs(tableNameWithType, taskType, taskConfigs);
 
       // Number of segments to query per server request. If a table has a lot of segments, then we might send a
       // huge payload to pinot-server in request. Batching the requests will help in reducing the payload size.
@@ -207,7 +200,7 @@ public class UpsertCompactMergeTaskGenerator extends BaseTaskGenerator {
 
       SegmentSelectionResult segmentSelectionResult =
           processValidDocIdsMetadata(tableNameWithType, taskConfigs, candidateSegmentsMap, validDocIdsMetadataList,
-              alreadyMergedSegments, validDocIdsMetadataResult.getSegmentToExpectedReplicaCount(), consensusMode,
+              alreadyMergedSegments, validDocIdsMetadataResult.getSegmentToExpectedReplicaCount(),
               _clusterInfoAccessor.getControllerMetrics());
 
       if (!segmentSelectionResult.getSegmentsForDeletion().isEmpty()) {
@@ -262,14 +255,13 @@ public class UpsertCompactMergeTaskGenerator extends BaseTaskGenerator {
   }
 
   /// Determines which segments are eligible for deletion or compact-merge. For each segment, replicas are validated
-  /// via `consensusMode` (CRC match, server health, validDocIds agreement); segments that fail are skipped.
+  /// (CRC match, server health, validDocIds agreement); segments that fail are skipped and metered.
   /// Segments with zero valid docs are marked for deletion, the rest are grouped by partition for compaction.
   @VisibleForTesting
   public static SegmentSelectionResult processValidDocIdsMetadata(String tableNameWithType,
       Map<String, String> taskConfigs, Map<String, SegmentZKMetadata> candidateSegmentsMap,
       Map<String, List<ValidDocIdsMetadataInfo>> validDocIdsMetadataInfoMap, Set<String> alreadyMergedSegments,
-      Map<String, Integer> segmentToReplicaCount, MinionConstants.ValidDocIdsConsensusMode consensusMode,
-      ControllerMetrics controllerMetrics) {
+      Map<String, Integer> segmentToReplicaCount, ControllerMetrics controllerMetrics) {
     Map<Integer, List<SegmentMergerMetadata>> segmentsEligibleForCompactMerge = new HashMap<>();
     Set<String> segmentsForDeletion = new HashSet<>();
 
@@ -318,8 +310,10 @@ public class UpsertCompactMergeTaskGenerator extends BaseTaskGenerator {
       List<ValidDocIdsMetadataInfo> replicas = validDocIdsMetadataInfoMap.get(segmentName);
       ValidDocIdsMetadataInfo validDocIdsMetadata = MinionTaskUtils.selectValidDocIdsMetadataForConsensus(
           MinionConstants.UpsertCompactMergeTask.TASK_TYPE, segment, replicas,
-          segmentToReplicaCount.getOrDefault(segmentName, replicas.size()), consensusMode);
+          segmentToReplicaCount.getOrDefault(segmentName, replicas.size()));
       if (validDocIdsMetadata == null) {
+        controllerMetrics.addMeteredTableValue(tableNameWithType,
+            ControllerMeter.UPSERT_COMPACT_MERGE_SEGMENT_SKIPPED_CONSENSUS_FAILURE, 1L);
         continue;
       }
 
