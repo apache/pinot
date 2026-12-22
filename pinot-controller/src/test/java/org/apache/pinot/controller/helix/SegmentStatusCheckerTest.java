@@ -1720,7 +1720,7 @@ public class SegmentStatusCheckerTest {
 
   private SegmentStatusChecker buildSegmentStatusChecker(PinotHelixResourceManager resourceManager,
       int waitForPushTimeInSeconds, TableSizeReader tableSizeReader) {
-    return buildSegmentStatusChecker(resourceManager, waitForPushTimeInSeconds, tableSizeReader, true);
+    return buildSegmentStatusChecker(resourceManager, waitForPushTimeInSeconds, tableSizeReader, false);
   }
 
   private SegmentStatusChecker buildSegmentStatusChecker(PinotHelixResourceManager resourceManager,

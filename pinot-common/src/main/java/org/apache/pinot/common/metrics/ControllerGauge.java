@@ -52,8 +52,8 @@ public enum ControllerGauge implements AbstractMetrics.Gauge {
   // be queried from the table.
   SEGMENT_COUNT_INCLUDING_REPLACED("SegmentCount", false),
 
-  // Track response size of getChildren from /PROPERTYSTORE/SEGMENTS/<table>. Not reported when the segment status
-  // checker is configured not to list the children, see PROPERTYSTORE_SEGMENT_CHILDREN_COUNT.
+  // Track response size of getChildren from /PROPERTYSTORE/SEGMENTS/<table>. Only reported when the segment status
+  // checker is configured to list the children, which is off by default, see PROPERTYSTORE_SEGMENT_CHILDREN_COUNT.
   PROPERTYSTORE_SEGMENT_CHILDREN_BYTE_SIZE("propertystore", false),
   // Number of children of /PROPERTYSTORE/SEGMENTS/<table>, read from the znode's stat without listing the children
   PROPERTYSTORE_SEGMENT_CHILDREN_COUNT("propertystore", false),
