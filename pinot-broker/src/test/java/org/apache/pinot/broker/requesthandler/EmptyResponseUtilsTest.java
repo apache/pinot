@@ -284,12 +284,10 @@ public class EmptyResponseUtilsTest {
   @Test
   public void testMseFillSkippedForAliasModes() {
     for (ColumnNameMode mode : ColumnNameMode.values()) {
-      Schema schema = new Schema.SchemaBuilder().setSchemaName("t_" + mode).setColumnNameMode(mode)
+      Schema schema = new Schema.SchemaBuilder().setSchemaName("t").setColumnNameMode(mode)
           .addSingleValueDimension("a", DataType.INT).build();
-      StaticTableCache tableCache = new StaticTableCache(List.of(), List.of(schema), null, true);
-      assertEquals(EmptyResponseUtils.useMseToFillSchema(true, tableCache, schema), !mode.usesAliases(),
-          mode.name());
-      assertFalse(EmptyResponseUtils.useMseToFillSchema(false, tableCache, schema), mode.name());
+      assertEquals(EmptyResponseUtils.useMseToFillSchema(true, schema), !mode.usesAliases(), mode.name());
+      assertFalse(EmptyResponseUtils.useMseToFillSchema(false, schema), mode.name());
     }
   }
 

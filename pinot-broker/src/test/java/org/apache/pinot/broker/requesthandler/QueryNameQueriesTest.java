@@ -96,8 +96,9 @@ public class QueryNameQueriesTest extends BaseQueriesTest {
   private static final TableConfig LITERAL_TABLE_CONFIG =
       new TableConfigBuilder(TableType.OFFLINE).setTableName("literal").build();
 
-  // `nested`: MAP columns `map1` and `map2`, queried by each other's names, and the JSON column `doc`, with a JSON
-  // index, queried as `payload`. `literalNested` holds the same data in the default mode under those query names.
+  // `nested`: MAP columns `map1` and `map2`, and OPEN_STRUCT columns `struct1` and `struct2`, each pair queried by each
+  // other's names, and the JSON column `doc`, with a JSON index, queried as `payload`. `literalNested` holds the same
+  // data in the default mode under those query names.
   private static final TableConfig NESTED_TABLE_CONFIG = new TableConfigBuilder(TableType.OFFLINE)
       .setTableName("nested").setJsonIndexColumns(List.of("doc")).build();
   private static final TableConfig LITERAL_NESTED_TABLE_CONFIG = new TableConfigBuilder(TableType.OFFLINE)
@@ -167,15 +168,21 @@ public class QueryNameQueriesTest extends BaseQueriesTest {
     _nestedSchema = new Schema.SchemaBuilder().setSchemaName("nested")
         .addComplex("map1", DataType.MAP, mapChildren())
         .addComplex("map2", DataType.MAP, mapChildren())
+        .addComplex("struct1", DataType.OPEN_STRUCT, structChildren())
+        .addComplex("struct2", DataType.OPEN_STRUCT, structChildren())
         .addSingleValueDimension("doc", DataType.JSON)
         .build();
     _nestedSchema.setColumnNameMode(ColumnNameMode.ALIASES_OVERRIDE);
     _nestedSchema.getFieldSpecFor("map1").setAliases(List.of("map2"));
     _nestedSchema.getFieldSpecFor("map2").setAliases(List.of("map1"));
+    _nestedSchema.getFieldSpecFor("struct1").setAliases(List.of("struct2"));
+    _nestedSchema.getFieldSpecFor("struct2").setAliases(List.of("struct1"));
     _nestedSchema.getFieldSpecFor("doc").setAliases(List.of("payload"));
     _literalNestedSchema = new Schema.SchemaBuilder().setSchemaName("literalNested")
         .addComplex("map1", DataType.MAP, mapChildren())
         .addComplex("map2", DataType.MAP, mapChildren())
+        .addComplex("struct1", DataType.OPEN_STRUCT, structChildren())
+        .addComplex("struct2", DataType.OPEN_STRUCT, structChildren())
         .addSingleValueDimension("payload", DataType.JSON)
         .build();
     List<GenericRow> nestedRecords = new ArrayList<>(NUM_RECORDS);
@@ -183,15 +190,21 @@ public class QueryNameQueriesTest extends BaseQueriesTest {
     for (int i = 0; i < NUM_RECORDS; i++) {
       Map<String, Object> map1 = Map.of("k1", i % 5, "k2", i);
       Map<String, Object> map2 = Map.of("k1", 100 + i % 3, "k2", 200 + i);
+      Map<String, Object> struct1 = Map.of("views", (long) i, "region", "r" + i % 3);
+      Map<String, Object> struct2 = Map.of("views", 1000L + i, "region", "q" + i % 2);
       String doc = "{\"a\":" + i + ",\"b\":\"s" + (i % 3) + "\"}";
       GenericRow record = new GenericRow();
       record.putValue("map1", map1);
       record.putValue("map2", map2);
+      record.putValue("struct1", struct1);
+      record.putValue("struct2", struct2);
       record.putValue("doc", doc);
       nestedRecords.add(record);
       GenericRow literalRecord = new GenericRow();
       literalRecord.putValue("map1", map2);
       literalRecord.putValue("map2", map1);
+      literalRecord.putValue("struct1", struct2);
+      literalRecord.putValue("struct2", struct1);
       literalRecord.putValue("payload", doc);
       literalNestedRecords.add(literalRecord);
     }
@@ -204,6 +217,11 @@ public class QueryNameQueriesTest extends BaseQueriesTest {
   private static Map<String, FieldSpec> mapChildren() {
     return Map.of("key", new DimensionFieldSpec("key", DataType.STRING, true), "value",
         new MetricFieldSpec("value", DataType.INT));
+  }
+
+  private static Map<String, FieldSpec> structChildren() {
+    return Map.of("views", new DimensionFieldSpec("views", DataType.LONG, true), "region",
+        new DimensionFieldSpec("region", DataType.STRING, true));
   }
 
   private void useSegment(IndexSegment indexSegment) {
@@ -434,8 +452,8 @@ public class QueryNameQueriesTest extends BaseQueriesTest {
     }
   }
 
-  /// MAP keys, JSON functions and a filter served by the JSON index, through query names: each query must return on
-  /// `nested` what it returns on `literalNested` in the default mode, with the same headers
+  /// MAP and OPEN_STRUCT keys, JSON functions and a filter served by the JSON index, through query names: each query
+  /// must return on `nested` what it returns on `literalNested` in the default mode, with the same headers
   @DataProvider
   public static Object[][] nestedQueries() {
     return new Object[][]{
@@ -452,7 +470,14 @@ public class QueryNameQueriesTest extends BaseQueriesTest {
         // Needs the JSON index, which only the physical column `doc` has
         {"SELECT payload, map2['k2'] FROM nested WHERE JSON_MATCH(payload, '\"$.a\" > 14') ORDER BY map2['k2'] "
             + "LIMIT 100"},
-        {"SELECT COUNT(*) FROM nested WHERE JSON_MATCH(payload, '\"$.b\" = ''s2''') AND map2['k1'] = 102"}
+        {"SELECT COUNT(*) FROM nested WHERE JSON_MATCH(payload, '\"$.b\" = ''s2''') AND map2['k1'] = 102"},
+        // OPEN_STRUCT keys are stored as columns of their own, named after the physical column
+        {"SELECT struct1['views'], struct2['region'] FROM nested ORDER BY struct1['views'] LIMIT 100"},
+        {"SELECT struct2['views'] FROM nested WHERE struct1['region'] = 'q1' ORDER BY struct2['views'] LIMIT 100"},
+        {"SELECT struct2['region'], COUNT(*), MAX(struct1['views']) FROM nested GROUP BY struct2['region'] "
+            + "ORDER BY struct2['region'] LIMIT 100"},
+        {"SELECT struct1['region'] AS r, SUM(struct2['views']) FROM nested GROUP BY struct1['region'] "
+            + "HAVING SUM(struct2['views']) > 10 ORDER BY r LIMIT 100"}
     };
   }
 

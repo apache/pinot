@@ -33,6 +33,7 @@ import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.exception.BadQueryRequestException;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
+import org.apache.pinot.sql.parsers.rewriter.ExprMinMaxRewriter;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
@@ -210,26 +211,34 @@ public class QueryNameRewriterTest {
   }
 
   @Test
-  public void testDetectsFunctionsWithColumnNamesInLiterals() {
-    assertEquals(functionWithColumnNamesInLiterals(
+  public void testDetectsUnsupportedFunctions() {
+    assertEquals(unsupportedFunction(
         "SELECT b FROM t WHERE b > 1 AND IN_PARTITIONED_SUBQUERY(b, 'SELECT ID_SET(c) FROM t') = 1"),
         "IN_PARTITIONED_SUBQUERY");
-    assertEquals(functionWithColumnNamesInLiterals(
+    assertEquals(unsupportedFunction(
         "SELECT DISTINCTCOUNTTHETASKETCH(c, '', 'b = 1', 'SET_UNION($1)') FROM t"), "DISTINCTCOUNTTHETASKETCH");
-    assertEquals(functionWithColumnNamesInLiterals(
+    assertEquals(unsupportedFunction(
         "SELECT b, distinct_count_raw_theta_sketch(c, '', 'b = 1', '$1') FROM t GROUP BY b"),
         "DISTINCTCOUNTRAWTHETASKETCH");
-    assertEquals(functionWithColumnNamesInLiterals(
+    assertEquals(unsupportedFunction(
         "SELECT b FROM t GROUP BY b HAVING distinctCountThetaSketch(c) > 1"), "DISTINCTCOUNTTHETASKETCH");
     assertNull(
-        functionWithColumnNamesInLiterals("SELECT b FROM t WHERE IN_SUBQUERY(b, 'SELECT ID_SET(a) FROM t') = 1"));
-    assertNull(functionWithColumnNamesInLiterals(
+        unsupportedFunction("SELECT b FROM t WHERE IN_SUBQUERY(b, 'SELECT ID_SET(a) FROM t') = 1"));
+    assertNull(unsupportedFunction(
         "SELECT b, COUNT(*) FROM t GROUP BY b HAVING COUNT(*) > 1 ORDER BY b"));
+
+    // EXPR_MIN and EXPR_MAX as written, and as the broker's query rewriter turns them into parent and child
+    // aggregations
+    assertEquals(unsupportedFunction("SELECT b, EXPR_MIN(c, b) FROM t GROUP BY b"), "EXPR_MIN");
+    assertEquals(unsupportedFunction("SELECT expr_max(c, b) FROM t"), "EXPR_MAX");
+    PinotQuery rewritten = new ExprMinMaxRewriter().rewrite(
+        CalciteSqlParser.compileToPinotQuery("SELECT b, EXPR_MAX(c, b) FROM t GROUP BY b"));
+    assertEquals(QueryNameRewriter.getUnsupportedFunction(rewritten), "EXPR_MAX");
   }
 
   @Nullable
-  private static String functionWithColumnNamesInLiterals(String query) {
-    return QueryNameRewriter.getFunctionWithColumnNamesInLiterals(CalciteSqlParser.compileToPinotQuery(query));
+  private static String unsupportedFunction(String query) {
+    return QueryNameRewriter.getUnsupportedFunction(CalciteSqlParser.compileToPinotQuery(query));
   }
 
   @Test

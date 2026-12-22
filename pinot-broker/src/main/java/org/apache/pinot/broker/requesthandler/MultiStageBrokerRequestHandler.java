@@ -123,6 +123,7 @@ import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
 import org.apache.pinot.sql.parsers.PinotSqlType;
 import org.apache.pinot.sql.parsers.SqlNodeAndOptions;
+import org.apache.pinot.sql.parsers.parser.TableNameExtractor;
 import org.apache.pinot.sql.parsers.rewriter.RlsFiltersRewriter;
 import org.apache.pinot.sql.parsers.rewriter.RlsUtils;
 import org.slf4j.Logger;
@@ -488,6 +489,11 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
     long activeDeadlineMs = startTimeMs + timeoutMs;
     long passiveDeadlineMs = activeDeadlineMs + getExtraPassiveTimeoutMs(options);
 
+    // Before compiling: the planner reads physical column names, so on a table resolving aliases it would otherwise
+    // fail first, with a column-not-found error on the alias, and hide why. The check after compiling stays, for any
+    // table this syntactic walk does not find.
+    rejectTablesResolvingAliases(getReferencedRawTableNames(sqlNodeAndOptions, httpHeaders));
+
     // Runs before the query context opens, because each subquery opens its own. As in the single-stage engine, they
     // run before the query is checked for access and quota, and each is checked like any other query.
     // Keep refresh subqueries in the same plan so every source is checked before any rows are read.
@@ -624,6 +630,34 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
       _brokerMetrics.addMeteredGlobalValue(BrokerMeter.REQUEST_COMPILATION_EXCEPTIONS, 1);
       throw t;
     }
+  }
+
+  /// Returns the raw names of the tables the query references, as found by a syntactic walk of the parsed query, which
+  /// does not plan it. Names that do not name a table are left out, for the planner to report.
+  private Set<String> getReferencedRawTableNames(SqlNodeAndOptions sqlNodeAndOptions,
+      @Nullable HttpHeaders httpHeaders) {
+    String database = DatabaseUtils.extractDatabaseFromQueryRequest(sqlNodeAndOptions.getOptions(), httpHeaders);
+    boolean ignoreCase = _tableCache.isIgnoreCase();
+    Set<String> rawTableNames = new HashSet<>();
+    try {
+      TableNameExtractor.visitReferencedTableIdentifiers(sqlNodeAndOptions.getSqlNode(), identifier -> {
+        String tableName;
+        try {
+          tableName = DatabaseUtils.translateTableName(String.join(".", identifier.names), database, ignoreCase);
+        } catch (RuntimeException e) {
+          // Not a valid table name, left for the planner to report
+          return;
+        }
+        String actualTableName = _tableCache.getActualTableName(tableName);
+        if (actualTableName != null) {
+          rawTableNames.add(TableNameBuilder.extractRawTableName(actualTableName));
+        }
+      });
+    } catch (RuntimeException e) {
+      // Best effort: the check after compiling covers every table the planner finds
+      LOGGER.debug("Failed to collect the table names of the query before compiling it", e);
+    }
+    return rawTableNames;
   }
 
   /// Rejects queries on tables whose schema resolves aliases (see [org.apache.pinot.spi.data.ColumnNameMode]). The

@@ -174,13 +174,12 @@ public class EmptyResponseUtils {
   /// names in schema order, unlike the single-stage response. The schema-based fill below handles those tables.
   // TODO: once the multi-stage catalog resolves query names, allow it for those tables again, but only if its columns
   //  for `SELECT *` match the single-stage engine: hidden columns left out, sorted and named by display name
+  ///
+  /// The mode is read from the given schema, the one the query was compiled with, rather than from the table cache,
+  /// which could have a newer version of the schema by now.
   @VisibleForTesting
-  static boolean useMseToFillSchema(boolean useMSE, TableCache tableCache, Schema schema) {
-    if (!useMSE) {
-      return false;
-    }
-    ColumnNameResolver columnNameResolver = tableCache.getColumnNameResolver(schema.getSchemaName());
-    return columnNameResolver == null || !columnNameResolver.getColumnNameMode().usesAliases();
+  static boolean useMseToFillSchema(boolean useMSE, Schema schema) {
+    return useMSE && !schema.getColumnNameMode().usesAliases();
   }
 
   /// Same as [#fillEmptyResponseSchema(boolean, BrokerResponse, TableCache, Schema, String, String, List)] without the
@@ -218,7 +217,7 @@ public class EmptyResponseUtils {
     // Turn on (with pinot.broker.use.mse.to.fill.empty.response.schema=true or query option
     // useMSEToFillEmptyResponseSchema=true) only for clusters where no queries with huge IN clauses are expected
     // (see https://github.com/apache/pinot/issues/15064)
-    if (useMseToFillSchema(useMSE, tableCache, schema)) {
+    if (useMseToFillSchema(useMSE, schema)) {
       QueryEnvironment queryEnvironment = new QueryEnvironment(database, tableCache, null);
       RelRoot root;
       try (QueryEnvironment.CompiledQuery compiledQuery = queryEnvironment.compile(query)) {
@@ -274,8 +273,9 @@ public class EmptyResponseUtils {
       String[] columnNames = dataSchema.getColumnNames();
       List<Expression> selectItems = selectList != null ? getSelectItems(selectList) : null;
       boolean matchByPosition = selectItems != null && selectItems.size() == numColumns;
-      ColumnNameResolver columnNameResolver =
-          matchByPosition ? null : tableCache.getColumnNameResolver(schema.getSchemaName());
+      // Built from the given schema, not read from the table cache, for the same reason as the mode above
+      ColumnNameResolver columnNameResolver = matchByPosition || !schema.getColumnNameMode().usesAliases() ? null
+          : ColumnNameResolver.create(schema, tableCache.isIgnoreCase());
       for (int i = 0; i < numColumns; i++) {
         FieldSpec fieldSpec = matchByPosition ? getSelectedFieldSpec(schema, selectItems.get(i))
             : getFieldSpec(schema, columnNames[i], columnNameResolver);

@@ -39,6 +39,7 @@ import org.apache.pinot.core.query.aggregation.function.AggregationFunctionUtils
 import org.apache.pinot.segment.spi.AggregationFunctionType;
 import org.apache.pinot.spi.exception.BadQueryRequestException;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
+import org.apache.pinot.spi.utils.CommonConstants.RewriterConstants;
 
 
 /// Rewrites the column names of a single-stage query on a table whose schema resolves aliases (see
@@ -70,6 +71,14 @@ final class QueryNameRewriter {
   private static final String STAR = "*";
   private static final List<AggregationFunctionType> FUNCTIONS_WITH_COLUMN_NAMES_IN_LITERALS =
       List.of(AggregationFunctionType.DISTINCTCOUNTTHETASKETCH, AggregationFunctionType.DISTINCTCOUNTRAWTHETASKETCH);
+  // Each by its canonical name, as written and as `ExprMinMaxRewriter` rewrites it into parent and child aggregations
+  private static final Map<String, String> EXPR_MIN_MAX_FUNCTIONS = Map.of(
+      "exprmin", "EXPR_MIN",
+      "exprmax", "EXPR_MAX",
+      RewriterConstants.PARENT_AGGREGATION_NAME_PREFIX + "exprmin", "EXPR_MIN",
+      RewriterConstants.PARENT_AGGREGATION_NAME_PREFIX + "exprmax", "EXPR_MAX",
+      RewriterConstants.CHILD_AGGREGATION_NAME_PREFIX + "exprmin", "EXPR_MIN",
+      RewriterConstants.CHILD_AGGREGATION_NAME_PREFIX + "exprmax", "EXPR_MAX");
 
   private QueryNameRewriter() {
   }
@@ -139,15 +148,19 @@ final class QueryNameRewriter {
     return copies;
   }
 
-  /// Returns the name of the first function in the query that reads column names out of a string literal, or `null`
-  /// if there is none. Servers compile those literals against physical column names, out of reach of this rewrite, so
-  /// tables whose schema resolves aliases reject them: they would read columns by the names their aliases replace,
-  /// which is the other column when aliases swap two names, and fail on alias names.
-  /// - `IN_PARTITIONED_SUBQUERY`: its subquery is SQL text.
-  /// - `DISTINCTCOUNTTHETASKETCH` and `DISTINCTCOUNTRAWTHETASKETCH`: their filter arguments are SQL predicates.
-  // TODO: support them by rewriting those literals as well
+  /// Returns the name of the first function in the query that tables whose schema resolves aliases do not support, or
+  /// `null` if there is none:
+  /// - Functions that read column names out of a string literal. Servers compile those literals against physical
+  ///   column names, out of reach of this rewrite, so they would read columns by the names their aliases replace,
+  ///   which is the other column when aliases swap two names, and fail on alias names.
+  ///   - `IN_PARTITIONED_SUBQUERY`: its subquery is SQL text.
+  ///   - `DISTINCTCOUNTTHETASKETCH` and `DISTINCTCOUNTRAWTHETASKETCH`: their filter arguments are SQL predicates.
+  /// - `EXPR_MIN` and `EXPR_MAX`. The broker reduce drops the column of their parent aggregation, so it finds fewer
+  ///   result columns than select items and applies no alias, which leaves every header of the query in physical
+  ///   column names (see `BaseReduceService.updateAlias`).
+  // TODO: support them by rewriting those literals, and by keeping the aliases of queries with parent aggregations
   @Nullable
-  static String getFunctionWithColumnNamesInLiterals(PinotQuery pinotQuery) {
+  static String getUnsupportedFunction(PinotQuery pinotQuery) {
     List<Expression> expressions = new ArrayList<>(pinotQuery.getSelectList());
     expressions.add(pinotQuery.getFilterExpression());
     expressions.add(pinotQuery.getHavingExpression());
@@ -158,7 +171,7 @@ final class QueryNameRewriter {
       expressions.addAll(pinotQuery.getOrderByList());
     }
     for (Expression expression : expressions) {
-      String functionName = getFunctionWithColumnNamesInLiterals(expression);
+      String functionName = getUnsupportedFunction(expression);
       if (functionName != null) {
         return functionName;
       }
@@ -167,7 +180,7 @@ final class QueryNameRewriter {
   }
 
   @Nullable
-  private static String getFunctionWithColumnNamesInLiterals(@Nullable Expression expression) {
+  private static String getUnsupportedFunction(@Nullable Expression expression) {
     Function function = expression != null ? expression.getFunctionCall() : null;
     if (function == null) {
       return null;
@@ -177,13 +190,17 @@ final class QueryNameRewriter {
       return RequestUtils.CrossTableFunction.IN_PARTITIONED_SUBQUERY.name();
     }
     String canonicalName = RequestUtils.canonicalizeFunctionName(operator);
+    String exprMinMax = EXPR_MIN_MAX_FUNCTIONS.get(canonicalName);
+    if (exprMinMax != null) {
+      return exprMinMax;
+    }
     for (AggregationFunctionType functionType : FUNCTIONS_WITH_COLUMN_NAMES_IN_LITERALS) {
       if (canonicalName.equals(RequestUtils.canonicalizeFunctionName(functionType.getName()))) {
         return functionType.name();
       }
     }
     for (Expression operand : function.getOperands()) {
-      String functionName = getFunctionWithColumnNamesInLiterals(operand);
+      String functionName = getUnsupportedFunction(operand);
       if (functionName != null) {
         return functionName;
       }

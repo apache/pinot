@@ -68,6 +68,8 @@ import org.apache.pinot.common.utils.helix.InstanceCapability;
 import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
 import org.apache.pinot.core.query.utils.idset.IdSets;
+import org.apache.pinot.core.query.utils.rewriter.ParentAggregationResultRewriter;
+import org.apache.pinot.core.query.utils.rewriter.ResultRewriterFactory;
 import org.apache.pinot.core.routing.RoutingTable;
 import org.apache.pinot.core.routing.SegmentsToQuery;
 import org.apache.pinot.core.routing.TableRouteInfo;
@@ -117,6 +119,8 @@ import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.sql.FilterKind;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
+import org.apache.pinot.sql.parsers.rewriter.ExprMinMaxRewriter;
+import org.apache.pinot.sql.parsers.rewriter.QueryRewriterFactory;
 import org.apache.pinot.sql.parsers.rewriter.RlsFiltersRewriter;
 import org.apache.pinot.sql.parsers.rewriter.RlsUtils;
 import org.apache.pinot.util.TestUtils;
@@ -3193,6 +3197,59 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     assertTrue(response.getExceptions().isEmpty(), response.getExceptions().toString());
   }
 
+  /// Servers read the dimension table columns of `lookup()` from its string literals as physical column names, so with
+  /// the swap in `dim` the column `a` would read the column queried as `b`. The queried table's mode does not matter.
+  @Test
+  public void testLookupRejectedOnDimensionTableResolvingQueryNames()
+      throws Exception {
+    for (String columnNameMode : new String[]{"ALIASES_OVERRIDE", null}) {
+      AtomicReference<BrokerRequest> serverRequest = new AtomicReference<>();
+      BaseSingleStageBrokerRequestHandler handler = createQueryNameHandler(serverRequest, null, columnNameMode, false);
+      BrokerResponseNative response =
+          handleRequest(handler, "SELECT col1, LOOKUP('dim', 'a', 'id', col1) FROM swapped", null);
+      assertSingleException(response, QueryErrorCode.QUERY_VALIDATION,
+          "LOOKUP is not supported on dimension table: dim with column name mode: ALIASES_OVERRIDE");
+      assertNull(serverRequest.get());
+      response = handleRequest(handler, "SELECT col1 FROM swapped WHERE LOOKUP('dim', 'a', 'id', col1) > 1", null);
+      assertSingleException(response, QueryErrorCode.QUERY_VALIDATION,
+          "LOOKUP is not supported on dimension table: dim with column name mode: ALIASES_OVERRIDE");
+      assertNull(serverRequest.get());
+
+      // A dimension table in the default mode is still allowed
+      response = handleRequest(handler, "SELECT col1, LOOKUP('otherDim', 'a', 'id', col1) FROM swapped", null);
+      assertTrue(response.getExceptions().isEmpty(), response.getExceptions().toString());
+      assertNotNull(serverRequest.get());
+    }
+  }
+
+  /// The broker reduce drops the column of the parent aggregation that `EXPR_MIN` and `EXPR_MAX` are rewritten into,
+  /// and then applies no alias, so every header of the query would come back in physical column names
+  @Test
+  public void testExprMinMaxRejectedOnTableResolvingQueryNames()
+      throws Exception {
+    QueryRewriterFactory.init(String.join(",", QueryRewriterFactory.DEFAULT_QUERY_REWRITERS_CLASS_NAMES) + ","
+        + ExprMinMaxRewriter.class.getName());
+    ResultRewriterFactory.init(ParentAggregationResultRewriter.class.getName());
+    try {
+      AtomicReference<BrokerRequest> serverRequest = new AtomicReference<>();
+      BaseSingleStageBrokerRequestHandler handler = createQueryNameHandler(serverRequest, null);
+      for (String function : List.of("EXPR_MIN", "EXPR_MAX")) {
+        BrokerResponseNative response =
+            handleRequest(handler, "SELECT " + function + "(col1, amount), SUM(amount) FROM swapped", null);
+        assertSingleException(response, QueryErrorCode.QUERY_VALIDATION,
+            function + " is not supported on table: swapped with column name mode: ALIASES_OVERRIDE");
+        assertNull(serverRequest.get());
+      }
+      // Still allowed in the default mode
+      handler = createQueryNameHandler(serverRequest, null, null, false);
+      BrokerResponseNative response = handleRequest(handler, "SELECT EXPR_MIN(col1, col3) FROM swapped", null);
+      assertTrue(response.getExceptions().isEmpty(), response.getExceptions().toString());
+    } finally {
+      QueryRewriterFactory.init(null);
+      ResultRewriterFactory.init(null);
+    }
+  }
+
   /// A mode this broker does not know would resolve as the default mode, which reads the other column when aliases
   /// swap two names
   @Test
@@ -3265,6 +3322,8 @@ public class BaseSingleStageBrokerRequestHandlerTest {
 
   /// Creates a handler for the OFFLINE table `swapped`, in column name mode `ALIASES_OVERRIDE`, whose columns `col1`
   /// and `col2` are queried by each other's names, `col3` is queried as `amount`, and `ts`, without aliases, as `ts`.
+  /// The dimension table `dim`, also in `ALIASES_OVERRIDE`, has the primary key `id` and the columns `a` and `b`,
+  /// queried by each other's names.
   private static BaseSingleStageBrokerRequestHandler createQueryNameHandler(
       AtomicReference<BrokerRequest> serverRequest, @Nullable MaterializedViewHandler materializedViewHandler)
       throws IOException {
@@ -3290,6 +3349,11 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     when(tableCache.getSchema("swapped")).thenReturn(schema);
     when(tableCache.getColumnNameResolver("swapped")).thenReturn(resolver);
     when(tableCache.getColumnNameMap("swapped")).thenReturn(resolver.getColumnNameMap());
+    Schema dimensionSchema = Schema.fromString("{\"schemaName\":\"dim\",\"columnNameMode\":\"ALIASES_OVERRIDE\","
+        + "\"primaryKeyColumns\":[\"id\"],\"dimensionFieldSpecs\":[{\"name\":\"id\",\"dataType\":\"INT\"},"
+        + "{\"name\":\"a\",\"dataType\":\"INT\",\"aliases\":[\"b\"]},"
+        + "{\"name\":\"b\",\"dataType\":\"INT\",\"aliases\":[\"a\"]}]}");
+    when(tableCache.getColumnNameResolver("dim")).thenReturn(ColumnNameResolver.create(dimensionSchema, ignoreCase));
     TableConfig tableConfig = mock(TableConfig.class);
     when(tableConfig.getTenantConfig()).thenReturn(new TenantConfig("t_BROKER", "t_SERVER", null));
     when(tableCache.getTableConfig("swapped_OFFLINE")).thenReturn(tableConfig);
