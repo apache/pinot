@@ -242,7 +242,7 @@ public class WorkerManager {
           matchingClasses = new boolean[numWorkers];
         }
         List<Set<String>> classServers = collectClassServers(partitionInfoMap, numWorkers);
-        Set<String> prunedSegments = getPrunedSegments(fragment, tableName, context);
+        PrunedSegments prunedSegments = getPrunedSegments(fragment, tableName, context);
         boolean anyPopulated = false;
         for (int classId = 0; classId < numWorkers; classId++) {
           if (classServers.get(classId) != null) {
@@ -345,7 +345,7 @@ public class WorkerManager {
   /// fixtures rather than on a live table, and it is emptiness the planner sees for itself rather than a pruning
   /// verdict, so nothing is counted as pruned for it.
   private static void markClassesWithMatchingData(PartitionInfo[] partitionInfoMap, int numWorkers,
-      Set<String> prunedSegments, boolean[] matchingClasses) {
+      PrunedSegments prunedSegments, boolean[] matchingClasses) {
     int numPartitions = partitionInfoMap.length;
     for (int classId = 0; classId < numWorkers; classId++) {
       if (matchingClasses[classId]) {
@@ -932,7 +932,7 @@ public class WorkerManager {
         // and for a leaf of a marked colocated group: leaf-level pruning is disabled for both (see
         // computePartitionsToKeep) because the group's shared class list already carries their verdict, so asking
         // would only cost planning time.
-        Set<String> prunedSegments = metadata.isPrePartitioned() || metadata.getPartitionClassIds() != null ? null
+        PrunedSegments prunedSegments = metadata.isPrePartitioned() || metadata.getPartitionClassIds() != null ? null
             : getPrunedSegments(fragment, metadata.getScannedTables().get(0), context);
         assignWorkersToPartitionedLeafFragment(metadata, context, partitionHints, prunedSegments);
         updateContextForLeafStage(metadata, context);
@@ -1205,20 +1205,20 @@ public class WorkerManager {
   /// each answer costs a routing call. Keyed by fragment rather than by table: the two sides of a self-join scan one
   /// table under two different filters.
   @Nullable
-  private Set<String> getPrunedSegments(PlanFragment fragment, String tableName, DispatchablePlanContext context) {
+  private PrunedSegments getPrunedSegments(PlanFragment fragment, String tableName, DispatchablePlanContext context) {
     // Not computeIfAbsent: null is a meaningful answer here and would be recomputed on every call.
-    Map<Integer, Set<String>> prunedSegmentsCache = context.getPrunedSegmentsCache();
+    Map<Integer, PrunedSegments> prunedSegmentsCache = context.getPrunedSegmentsCache();
     Integer fragmentId = fragment.getFragmentId();
     if (prunedSegmentsCache.containsKey(fragmentId)) {
       return prunedSegmentsCache.get(fragmentId);
     }
-    Set<String> prunedSegments = computePrunedSegments(fragment, tableName, context);
+    PrunedSegments prunedSegments = computePrunedSegments(fragment, tableName, context);
     prunedSegmentsCache.put(fragmentId, prunedSegments);
     return prunedSegments;
   }
 
   @Nullable
-  private Set<String> computePrunedSegments(PlanFragment fragment, String tableName,
+  private PrunedSegments computePrunedSegments(PlanFragment fragment, String tableName,
       DispatchablePlanContext context) {
     PinotQuery routingPinotQuery = extractRoutingQuery(fragment.getFragmentRoot(), tableName, context);
     if (routingPinotQuery == null || routingPinotQuery.getFilterExpression() == null) {
@@ -1227,24 +1227,15 @@ public class WorkerManager {
     try {
       TableType tableType = TableNameBuilder.getTableTypeFromTableName(routingPinotQuery.getDataSource()
           .getTableName());
-      if (tableType != null) {
-        return getPrunedSegmentsHelper(routingPinotQuery);
+      if (tableType == TableType.OFFLINE) {
+        return new PrunedSegments(getPrunedSegmentsHelper(routingPinotQuery), Set.of());
       }
-      // A raw table name may resolve to either or both physical tables. Segment names are unique across them, and a
-      // segment is pruned by the table that holds it, so the two verdicts simply add up. Only merge when both prove
-      // something: a table of one type alone is the common case, and copying its verdict to union it with an empty
-      // set would allocate a second set over every segment name for nothing.
-      Set<String> offlinePrunedSegments = getPrunedSegmentsHelper(routingPinotQuery, TableType.OFFLINE);
-      Set<String> realtimePrunedSegments = getPrunedSegmentsHelper(routingPinotQuery, TableType.REALTIME);
-      if (offlinePrunedSegments.isEmpty()) {
-        return realtimePrunedSegments;
+      if (tableType == TableType.REALTIME) {
+        return new PrunedSegments(Set.of(), getPrunedSegmentsHelper(routingPinotQuery));
       }
-      if (realtimePrunedSegments.isEmpty()) {
-        return offlinePrunedSegments;
-      }
-      Set<String> prunedSegments = new HashSet<>(offlinePrunedSegments);
-      prunedSegments.addAll(realtimePrunedSegments);
-      return prunedSegments;
+      // A raw table name may resolve to either or both physical tables.
+      return new PrunedSegments(getPrunedSegmentsHelper(routingPinotQuery, TableType.OFFLINE),
+          getPrunedSegmentsHelper(routingPinotQuery, TableType.REALTIME));
     } catch (RuntimeException e) {
       // Pruning is best-effort: never fail a query that would otherwise route successfully unpruned.
       LOGGER.warn("Broker pruning skipped for table {} due to routing failure", tableName, e);
@@ -1536,7 +1527,7 @@ public class WorkerManager {
 
   /// Assigns one worker per partition class of a leaf that scans a partitioned table.
   private void assignWorkersToPartitionedLeafFragment(DispatchablePlanMetadata metadata,
-      DispatchablePlanContext context, LeafPartitionHints partitionHints, @Nullable Set<String> prunedSegments) {
+      DispatchablePlanContext context, LeafPartitionHints partitionHints, @Nullable PrunedSegments prunedSegments) {
     // when partition key exist, we assign workers for leaf-stage in partitioned fashion.
     String partitionKey = partitionHints.getPartitionKey();
     assert partitionKey != null;
@@ -1646,7 +1637,7 @@ public class WorkerManager {
   /// path. A pre-partitioned leaf or a leaf of a colocated group does neither: the group decides which classes to keep,
   /// and a kept class still sends all of its segments.
   @Nullable
-  private static Set<Integer> computePartitionsToKeep(@Nullable Set<String> prunedSegments,
+  private static Set<Integer> computePartitionsToKeep(@Nullable PrunedSegments prunedSegments,
       DispatchablePlanMetadata metadata, PartitionInfo[] partitionInfoMap) {
     if (prunedSegments == null || metadata.isPrePartitioned() || metadata.getPartitionClassIds() != null) {
       return null;
@@ -1669,9 +1660,9 @@ public class WorkerManager {
   ///
   /// The optional segments count like the others: one that is not provably pruned keeps the partition, and with it
   /// the worker that queries it.
-  private static boolean allSegmentsPruned(PartitionInfo partitionInfo, Set<String> prunedSegments) {
-    return allPruned(partitionInfo._offlineSegments, prunedSegments)
-        && allPruned(partitionInfo._realtimeSegments, prunedSegments);
+  private static boolean allSegmentsPruned(PartitionInfo partitionInfo, PrunedSegments prunedSegments) {
+    return allPruned(partitionInfo._offlineSegments, prunedSegments._offlineSegments)
+        && allPruned(partitionInfo._realtimeSegments, prunedSegments._realtimeSegments);
   }
 
   private static boolean allPruned(@Nullable SegmentsToQuery segmentsToQuery, Set<String> prunedSegments) {
@@ -1707,7 +1698,7 @@ public class WorkerManager {
   /// Only for a leaf that decides on its own which partitions to keep (see [#computePartitionsToKeep]). The segment
   /// lists must be the copies that the assignment made, never the lists that the broker publishes.
   private static long removePrunedSegments(Map<Integer, Map<String, SegmentsToQuery>> workerIdToSegmentsMap,
-      Set<String> prunedSegments) {
+      PrunedSegments prunedSegments) {
     if (prunedSegments.isEmpty()) {
       return 0;
     }
@@ -1715,9 +1706,11 @@ public class WorkerManager {
     for (Map.Entry<Integer, Map<String, SegmentsToQuery>> entry : workerIdToSegmentsMap.entrySet()) {
       Map<String, SegmentsToQuery> tableTypeToSegments = entry.getValue();
       boolean hasEmptyTableType = false;
-      for (SegmentsToQuery segmentsToQuery : tableTypeToSegments.values()) {
-        numRemoved += removePrunedSegmentsFromList(segmentsToQuery.getSegments(), prunedSegments);
-        numRemoved += removePrunedSegmentsFromList(segmentsToQuery.getOptionalSegments(), prunedSegments);
+      for (Map.Entry<String, SegmentsToQuery> tableTypeEntry : tableTypeToSegments.entrySet()) {
+        SegmentsToQuery segmentsToQuery = tableTypeEntry.getValue();
+        Set<String> prunedSegmentsOfType = prunedSegments.get(TableType.valueOf(tableTypeEntry.getKey()));
+        numRemoved += removePrunedSegmentsFromList(segmentsToQuery.getSegments(), prunedSegmentsOfType);
+        numRemoved += removePrunedSegmentsFromList(segmentsToQuery.getOptionalSegments(), prunedSegmentsOfType);
         hasEmptyTableType |= isEmpty(segmentsToQuery);
       }
       if (hasEmptyTableType && tableTypeToSegments.size() > 1) {
@@ -2237,6 +2230,27 @@ public class WorkerManager {
       return new PartitionTableInfo(tablePartitionReplicatedServersInfo.getPartitionColumn(),
           tablePartitionReplicatedServersInfo.getPartitionFunctionName(), workerPartitionInfoMap, null,
           tablePartitionReplicatedServersInfo.getPartitionsWithOnlyDeferredSegments());
+    }
+  }
+
+  /// The segments that the broker's pruners provably eliminated for one leaf, kept apart by table type. Segment names
+  /// are unique per physical table only, so the two sides of a hybrid table can hold different segments with the same
+  /// name, and pruning one proves nothing about the other. A side that proved nothing is empty.
+  public static class PrunedSegments {
+    private final Set<String> _offlineSegments;
+    private final Set<String> _realtimeSegments;
+
+    private PrunedSegments(Set<String> offlineSegments, Set<String> realtimeSegments) {
+      _offlineSegments = offlineSegments;
+      _realtimeSegments = realtimeSegments;
+    }
+
+    private Set<String> get(TableType tableType) {
+      return tableType == TableType.OFFLINE ? _offlineSegments : _realtimeSegments;
+    }
+
+    private boolean isEmpty() {
+      return _offlineSegments.isEmpty() && _realtimeSegments.isEmpty();
     }
   }
 
