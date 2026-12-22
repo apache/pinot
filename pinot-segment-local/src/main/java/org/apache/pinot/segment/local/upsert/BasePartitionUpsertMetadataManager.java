@@ -90,6 +90,9 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
   public static final double TTL_WATERMARK_NOT_SET = Double.NEGATIVE_INFINITY;
 
   protected static final long OUT_OF_ORDER_EVENT_MIN_REPORT_INTERVAL_NS = TimeUnit.MINUTES.toNanos(1);
+  /// Logged when a reload rebuilds a segment's upsert metadata. Takes the segment, the table and the reason.
+  protected static final String FULL_RELOAD_MESSAGE = "Full reload of segment: {}, table: {}, because {}. This is "
+      + "slower than a fast reload. Queries keep working, and no action is needed.";
 
   protected final String _tableNameWithType;
   protected final TableType _tableType;
@@ -666,12 +669,12 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
     try {
       String segmentName = segment.getSegmentName();
       if (!_trackedSegments.contains(oldImmutableSegment)) {
-        logRebuildingMetadata(segmentName, "its current copy did not finish loading");
+        logFullReload(segmentName, "its current copy did not finish loading");
         return false;
       }
       String differingInput = getDifferingUpsertInput(newSegment, oldImmutableSegment);
       if (differingInput != null) {
-        logRebuildingMetadata(segmentName, differingInput);
+        logFullReload(segmentName, differingInput);
         return false;
       }
       long startTimeMs = System.currentTimeMillis();
@@ -688,10 +691,10 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
       trackSegmentForSnapshot(newSegment);
       // Not untrackSegment(): a manager may release state there, such as a segment id, that the new copy now owns
       removeFromTrackingSets(oldImmutableSegment);
-      _logger.info("Reloaded segment: {}, table: {} without rebuilding its upsert metadata, because its data did not "
-              + "change. Kept {} valid rows, in {} ms.", segmentName, _tableNameWithType,
+      _logger.info("Fast reload of segment: {}, table: {} finished in {} ms, because its data did not change. Kept {} "
+              + "valid rows.", segmentName, _tableNameWithType, System.currentTimeMillis() - startTimeMs,
           newSegment.getValidDocIds() != null ? newSegment.getValidDocIds().getMutableRoaringBitmap().getCardinality()
-              : 0, System.currentTimeMillis() - startTimeMs);
+              : 0);
       return true;
     } finally {
       finishSegmentOperation();
@@ -700,10 +703,8 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
   }
 
   /// Logs why a reload rebuilds a segment's upsert metadata instead of reusing it. `reason` follows "because".
-  protected void logRebuildingMetadata(String segmentName, String reason) {
-    _logger.info("Rebuilding the upsert metadata of segment: {}, table: {}, because {}. This takes longer than a "
-        + "reload that can reuse it. Queries keep working, and no action is needed.", segmentName, _tableNameWithType,
-        reason);
+  protected void logFullReload(String segmentName, String reason) {
+    _logger.info(FULL_RELOAD_MESSAGE, segmentName, _tableNameWithType, reason);
   }
 
   /// Returns why the two copies may hold different upsert inputs, or null when they hold the same rows for every

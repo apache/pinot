@@ -181,7 +181,15 @@ public interface TableDataManager {
   ///
   /// This does not cover settings that only take effect when a segment is loaded (e.g. read mode or tier storage
   /// properties) or rebuilding derived state such as upsert metadata; a full reload is still needed for those.
-  void reloadSegment(String segmentName, boolean forceDownload, boolean onlyIfNeeded, String reloadJobId)
+  default void reloadSegment(String segmentName, boolean forceDownload, boolean onlyIfNeeded, String reloadJobId)
+      throws Exception {
+    reloadSegment(segmentName, forceDownload, onlyIfNeeded, false, reloadJobId);
+  }
+
+  /// Same as [#reloadSegment(String, boolean, boolean, String)], but when `repair` is true an upsert table rebuilds the
+  /// segment's upsert metadata from its rows instead of keeping it, and `onlyIfNeeded` is ignored.
+  void reloadSegment(String segmentName, boolean forceDownload, boolean onlyIfNeeded, boolean repair,
+      String reloadJobId)
       throws Exception;
 
   /// Reloads all segments.
@@ -192,7 +200,13 @@ public interface TableDataManager {
 
   /// Reloads all segments, skipping up-to-date ones when `onlyIfNeeded` is true. See
   /// [#reloadSegment(String, boolean, boolean, String)].
-  void reloadAllSegments(boolean forceDownload, boolean onlyIfNeeded, String reloadJobId)
+  default void reloadAllSegments(boolean forceDownload, boolean onlyIfNeeded, String reloadJobId)
+      throws Exception {
+    reloadAllSegments(forceDownload, onlyIfNeeded, false, reloadJobId);
+  }
+
+  /// Reloads all segments. See [#reloadSegment(String, boolean, boolean, boolean, String)].
+  void reloadAllSegments(boolean forceDownload, boolean onlyIfNeeded, boolean repair, String reloadJobId)
       throws Exception;
 
   /// Reloads a list of segments.
@@ -203,7 +217,15 @@ public interface TableDataManager {
 
   /// Reloads a list of segments, skipping up-to-date ones when `onlyIfNeeded` is true. See
   /// [#reloadSegment(String, boolean, boolean, String)].
-  void reloadSegments(List<String> segmentNames, boolean forceDownload, boolean onlyIfNeeded, String reloadJobId)
+  default void reloadSegments(List<String> segmentNames, boolean forceDownload, boolean onlyIfNeeded,
+      String reloadJobId)
+      throws Exception {
+    reloadSegments(segmentNames, forceDownload, onlyIfNeeded, false, reloadJobId);
+  }
+
+  /// Reloads a list of segments. See [#reloadSegment(String, boolean, boolean, boolean, String)].
+  void reloadSegments(List<String> segmentNames, boolean forceDownload, boolean onlyIfNeeded, boolean repair,
+      String reloadJobId)
       throws Exception;
 
   /// Get the segment data directory, considering the segment tier if provided.

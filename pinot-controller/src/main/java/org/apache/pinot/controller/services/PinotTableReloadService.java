@@ -80,14 +80,22 @@ public class PinotTableReloadService {
     _connectionManager = connectionManager;
   }
 
+  /// Added to the response of a reload with repair, since only the servers know whether a table keeps snapshots.
+  public static final String REPAIR_NOTE = "repair rebuilds the upsert metadata of each segment from its copy on the "
+      + "server. On a table with snapshots and a metadataTTL or deletedKeysTTL it reads only the rows the last "
+      + "snapshot kept, so a row missing from that snapshot stays missing. A finished job does not prove the rows are "
+      + "right, so run the query that showed the problem again on each replica.";
+
   public SuccessResponse reloadSegment(String tableName, String segmentName, boolean forceDownload,
-      boolean onlyIfNeeded, String targetInstance, HttpHeaders headers) {
+      boolean onlyIfNeeded, boolean repair, String targetInstance, HttpHeaders headers) {
+    // A server that knows onlyIfNeeded but not repair would otherwise skip up-to-date segments
+    onlyIfNeeded &= !repair;
     tableName = DatabaseUtils.translateTableName(tableName, headers);
     long startTimeMs = System.currentTimeMillis();
     segmentName = URIUtils.decode(segmentName);
     String tableNameWithType = getExistingTable(tableName, segmentName);
     Pair<Integer, String> msgInfo =
-        _pinotHelixResourceManager.reloadSegment(tableNameWithType, segmentName, forceDownload, onlyIfNeeded,
+        _pinotHelixResourceManager.reloadSegment(tableNameWithType, segmentName, forceDownload, onlyIfNeeded, repair,
             targetInstance);
     boolean zkJobMetaWriteSuccess = false;
     int numReloadMsgSent = msgInfo.getLeft();
@@ -105,8 +113,9 @@ public class PinotTableReloadService {
             tableNameWithType, segmentName, e);
       }
       return new SuccessResponse(
-          String.format("Submitted reload job id: %s, sent %d reload messages. Job meta ZK storage status: %s",
-              msgInfo.getRight(), numReloadMsgSent, zkJobMetaWriteSuccess ? "SUCCESS" : "FAILED"));
+          String.format("Submitted reload job id: %s, sent %d reload messages. Job meta ZK storage status: %s%s",
+              msgInfo.getRight(), numReloadMsgSent, zkJobMetaWriteSuccess ? "SUCCESS" : "FAILED",
+              repair ? ". Note: " + REPAIR_NOTE : ""));
     }
     throw new ControllerApplicationException(LOG,
         String.format("Failed to find segment: %s in table: %s on %s", segmentName, tableName,
@@ -114,10 +123,11 @@ public class PinotTableReloadService {
   }
 
   public SuccessResponse reloadAllSegments(String tableName, @Nullable String tableTypeStr, boolean forceDownload,
-      boolean onlyIfNeeded, @Nullable String targetInstance, @Nullable String instanceToSegmentsMapInJson,
-      @Nullable String startTimestampStr, @Nullable String endTimestampStr, boolean excludeOverlapping,
-      HttpHeaders headers)
+      boolean onlyIfNeeded, boolean repair, @Nullable String targetInstance,
+      @Nullable String instanceToSegmentsMapInJson, @Nullable String startTimestampStr,
+      @Nullable String endTimestampStr, boolean excludeOverlapping, HttpHeaders headers)
       throws IOException {
+    onlyIfNeeded &= !repair;
     tableName = DatabaseUtils.translateTableName(tableName, headers);
     TableType tableTypeFromRequest = resolveTableTypeForReload(tableName, tableTypeStr, forceDownload);
     boolean hasStartTimestamp = !Strings.isNullOrEmpty(startTimestampStr);
@@ -129,7 +139,7 @@ public class PinotTableReloadService {
             Response.Status.BAD_REQUEST);
       }
       return reloadSegmentsInTimeRange(tableName, tableTypeStr, startTimestampStr, endTimestampStr,
-          excludeOverlapping, forceDownload, onlyIfNeeded, null, headers);
+          excludeOverlapping, forceDownload, onlyIfNeeded, repair, null, headers);
     } else if (excludeOverlapping) {
       throw new ControllerApplicationException(LOG,
           "excludeOverlapping can only be used together with startTimestamp/endTimestamp.",
@@ -145,7 +155,7 @@ public class PinotTableReloadService {
       boolean hasAnyMessages = false;
       for (String tableNameWithType : tableNamesWithType) {
         Map<String, Map<String, String>> instanceMsgData =
-            reloadSegmentsForTable(tableNameWithType, forceDownload, onlyIfNeeded, instanceToSegmentsMap);
+            reloadSegmentsForTable(tableNameWithType, forceDownload, onlyIfNeeded, repair, instanceToSegmentsMap);
         tableInstanceMsgData.put(tableNameWithType, instanceMsgData);
         if (!instanceMsgData.isEmpty()) {
           hasAnyMessages = true;
@@ -162,7 +172,8 @@ public class PinotTableReloadService {
     Map<String, Map<String, String>> perTableMsgData = new LinkedHashMap<>();
     for (String tableNameWithType : tableNamesWithType) {
       Pair<Integer, String> msgInfo =
-          _pinotHelixResourceManager.reloadAllSegments(tableNameWithType, forceDownload, onlyIfNeeded, targetInstance);
+          _pinotHelixResourceManager.reloadAllSegments(tableNameWithType, forceDownload, onlyIfNeeded, repair,
+              targetInstance);
       int numReloadMsgSent = msgInfo.getLeft();
       if (numReloadMsgSent <= 0) {
         continue;
@@ -170,6 +181,7 @@ public class PinotTableReloadService {
       Map<String, String> tableReloadMeta = new HashMap<>();
       tableReloadMeta.put("numMessagesSent", String.valueOf(numReloadMsgSent));
       tableReloadMeta.put("reloadJobId", msgInfo.getRight());
+      addRepairNote(tableReloadMeta, repair);
       perTableMsgData.put(tableNameWithType, tableReloadMeta);
       // Store in ZK
       try {
@@ -195,7 +207,9 @@ public class PinotTableReloadService {
 
   public SuccessResponse reloadSegmentsInTimeRange(String tableName, @Nullable String tableTypeStr,
       @Nullable String startTimestampStr, @Nullable String endTimestampStr, boolean excludeOverlapping,
-      boolean forceDownload, boolean onlyIfNeeded, @Nullable String targetInstance, HttpHeaders headers) {
+      boolean forceDownload, boolean onlyIfNeeded, boolean repair, @Nullable String targetInstance,
+      HttpHeaders headers) {
+    onlyIfNeeded &= !repair;
     long startTimestamp = Long.MIN_VALUE;
     long endTimestamp = Long.MAX_VALUE;
     if (Strings.isNullOrEmpty(startTimestampStr) && Strings.isNullOrEmpty(endTimestampStr)) {
@@ -252,7 +266,7 @@ public class PinotTableReloadService {
       String reloadJobId = UUID.randomUUID().toString();
       long startTimeMs = System.currentTimeMillis();
       Map<String, Integer> instanceMsgCountMap =
-          _pinotHelixResourceManager.reloadSegments(tableNameWithType, forceDownload, onlyIfNeeded,
+          _pinotHelixResourceManager.reloadSegments(tableNameWithType, forceDownload, onlyIfNeeded, repair,
               filteredInstanceToSegmentsMap, reloadJobId);
       int numReloadMsgSent = 0;
       for (int instanceMsgCount : instanceMsgCountMap.values()) {
@@ -271,6 +285,7 @@ public class PinotTableReloadService {
       Map<String, String> tableReloadMeta = new HashMap<>();
       tableReloadMeta.put("numMessagesSent", String.valueOf(numReloadMsgSent));
       tableReloadMeta.put("reloadJobId", reloadJobId);
+      addRepairNote(tableReloadMeta, repair);
       perTableMsgData.put(tableNameWithType, tableReloadMeta);
       try {
         if (_pinotHelixResourceManager.addNewReloadSegmentJob(tableNameWithType, segmentNamesStr, targetInstance,
@@ -362,16 +377,22 @@ public class PinotTableReloadService {
     return ResourceUtils.getExistingTableNamesWithType(_pinotHelixResourceManager, tableName, tableType, LOG).get(0);
   }
 
+  private static void addRepairNote(Map<String, String> reloadMeta, boolean repair) {
+    if (repair) {
+      reloadMeta.put("note", REPAIR_NOTE);
+    }
+  }
+
   private Map<String, Map<String, String>> reloadSegmentsForTable(String tableNameWithType, boolean forceDownload,
-      boolean onlyIfNeeded, Map<String, List<String>> instanceToSegmentsMap) {
+      boolean onlyIfNeeded, boolean repair, Map<String, List<String>> instanceToSegmentsMap) {
     long startTimeMs = System.currentTimeMillis();
     // Use a single shared job ID across all instances so the logical reload operation can be tracked
     // via a single ZK entry, consistent with the time-range reload path.
     String reloadJobId = UUID.randomUUID().toString();
     String targetInstance = instanceToSegmentsMap.size() == 1 ? instanceToSegmentsMap.keySet().iterator().next() : null;
     Map<String, Integer> instanceMsgCountMap =
-        _pinotHelixResourceManager.reloadSegments(tableNameWithType, forceDownload, onlyIfNeeded, instanceToSegmentsMap,
-            reloadJobId);
+        _pinotHelixResourceManager.reloadSegments(tableNameWithType, forceDownload, onlyIfNeeded, repair,
+            instanceToSegmentsMap, reloadJobId);
     int totalNumReloadMsgSent = 0;
     Map<String, Map<String, String>> instanceMsgData = new HashMap<>();
     for (Map.Entry<String, Integer> instanceMsgInfo : instanceMsgCountMap.entrySet()) {
@@ -384,6 +405,7 @@ public class PinotTableReloadService {
       Map<String, String> tableReloadMeta = new HashMap<>();
       tableReloadMeta.put("numMessagesSent", String.valueOf(numReloadMsgSent));
       tableReloadMeta.put("reloadJobId", reloadJobId);
+      addRepairNote(tableReloadMeta, repair);
       instanceMsgData.put(instance, tableReloadMeta);
     }
     if (totalNumReloadMsgSent > 0) {

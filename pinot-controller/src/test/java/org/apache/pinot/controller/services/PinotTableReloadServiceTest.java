@@ -76,19 +76,22 @@ public class PinotTableReloadServiceTest {
     Map<String, Integer> reloadResult = new HashMap<>();
     reloadResult.put("server1", 1);
     reloadResult.put("server2", 1);
-    when(helixResourceManager.reloadSegments(eq(tableNameWithType), eq(false), eq(false), anyMap(), anyString()))
+    when(helixResourceManager.reloadSegments(eq(tableNameWithType), eq(false), eq(false), eq(false), anyMap(),
+        anyString()))
         .thenReturn(reloadResult);
     when(helixResourceManager.addNewReloadSegmentJob(eq(tableNameWithType), anyString(), eq(null), anyString(),
         anyLong(), anyInt())).thenReturn(true);
 
     SuccessResponse response =
-        service.reloadAllSegments(rawTableName, "OFFLINE", false, false, null, null, "1000", "2000", false, null);
+        service.reloadAllSegments(rawTableName, "OFFLINE", false, false, false, null, null, "1000", "2000", false,
+            null);
 
     @SuppressWarnings("unchecked")
     ArgumentCaptor<Map<String, List<String>>> mapCaptor = ArgumentCaptor.forClass(Map.class);
     ArgumentCaptor<String> jobIdCaptor = ArgumentCaptor.forClass(String.class);
     verify(helixResourceManager)
-        .reloadSegments(eq(tableNameWithType), eq(false), eq(false), mapCaptor.capture(), jobIdCaptor.capture());
+        .reloadSegments(eq(tableNameWithType), eq(false), eq(false), eq(false), mapCaptor.capture(),
+            jobIdCaptor.capture());
     Map<String, List<String>> capturedMap = mapCaptor.getValue();
     assertEquals(capturedMap.get("server1"), List.of("seg_1"));
     assertEquals(capturedMap.get("server2"), List.of("seg_2"));
@@ -127,18 +130,19 @@ public class PinotTableReloadServiceTest {
         .thenReturn(List.of("seg_1"));
     when(helixResourceManager.getServerToSegmentsMap(tableNameWithType, null, false))
         .thenReturn(Map.of("server1", List.of("seg_1", "seg_2")));
-    when(helixResourceManager.reloadSegments(eq(tableNameWithType), eq(false), eq(false), anyMap(), anyString()))
+    when(helixResourceManager.reloadSegments(eq(tableNameWithType), eq(false), eq(false), eq(false), anyMap(),
+        anyString()))
         .thenReturn(Map.of("server1", 1));
     when(helixResourceManager.addNewReloadSegmentJob(eq(tableNameWithType), anyString(), eq(null), anyString(),
         anyLong(), anyInt())).thenReturn(true);
 
-    service.reloadAllSegments("myTable", "OFFLINE", false, false, null, null, "1000", "2000", true, null);
+    service.reloadAllSegments("myTable", "OFFLINE", false, false, false, null, null, "1000", "2000", true, null);
 
     verify(helixResourceManager).getSegmentsFor(tableNameWithType, true, 1000L, 2000L, true);
     @SuppressWarnings("unchecked")
     ArgumentCaptor<Map<String, List<String>>> mapCaptor = ArgumentCaptor.forClass(Map.class);
     verify(helixResourceManager)
-        .reloadSegments(eq(tableNameWithType), eq(false), eq(false), mapCaptor.capture(), anyString());
+        .reloadSegments(eq(tableNameWithType), eq(false), eq(false), eq(false), mapCaptor.capture(), anyString());
     // Only seg_1 should be dispatched (seg_2 was excluded by the overlapping filter)
     assertEquals(mapCaptor.getValue().get("server1"), List.of("seg_1"));
   }
@@ -155,7 +159,7 @@ public class PinotTableReloadServiceTest {
 
     ControllerApplicationException exception =
         expectThrows(ControllerApplicationException.class,
-            () -> service.reloadAllSegments("rawTable", null, true, false, null, null, "0", "10", false, null));
+            () -> service.reloadAllSegments("rawTable", null, true, false, false, null, null, "0", "10", false, null));
     assertNotNull(exception);
     assertEquals(exception.getResponse().getStatus(), Response.Status.NOT_FOUND.getStatusCode());
     verify(helixResourceManager).getExistingTableNamesWithType("rawTable", TableType.OFFLINE);
@@ -174,12 +178,13 @@ public class PinotTableReloadServiceTest {
         .thenReturn(List.of("seg_1"));
     when(helixResourceManager.getServerToSegmentsMap(tableNameWithType, null, false))
         .thenReturn(Map.of("server1", List.of("seg_1")));
-    when(helixResourceManager.reloadSegments(eq(tableNameWithType), eq(false), eq(false), anyMap(), anyString()))
+    when(helixResourceManager.reloadSegments(eq(tableNameWithType), eq(false), eq(false), eq(false), anyMap(),
+        anyString()))
         .thenReturn(Map.of("server1", 1));
     when(helixResourceManager.addNewReloadSegmentJob(eq(tableNameWithType), anyString(), eq("server1"), anyString(),
         anyLong(), anyInt(), anyString())).thenReturn(true);
 
-    service.reloadAllSegments("myTable", "OFFLINE", false, false, null, null, null, "2000", false, null);
+    service.reloadAllSegments("myTable", "OFFLINE", false, false, false, null, null, null, "2000", false, null);
 
     verify(helixResourceManager).getSegmentsFor(tableNameWithType, true, Long.MIN_VALUE, 2000L, false);
   }
@@ -197,12 +202,13 @@ public class PinotTableReloadServiceTest {
         .thenReturn(List.of("seg_1"));
     when(helixResourceManager.getServerToSegmentsMap(tableNameWithType, null, false))
         .thenReturn(Map.of("server1", List.of("seg_1")));
-    when(helixResourceManager.reloadSegments(eq(tableNameWithType), eq(false), eq(false), anyMap(), anyString()))
+    when(helixResourceManager.reloadSegments(eq(tableNameWithType), eq(false), eq(false), eq(false), anyMap(),
+        anyString()))
         .thenReturn(Map.of("server1", 1));
     when(helixResourceManager.addNewReloadSegmentJob(eq(tableNameWithType), anyString(), eq("server1"), anyString(),
         anyLong(), anyInt(), anyString())).thenReturn(true);
 
-    service.reloadAllSegments("myTable", "OFFLINE", false, false, null, null, "1000", null, false, null);
+    service.reloadAllSegments("myTable", "OFFLINE", false, false, false, null, null, "1000", null, false, null);
 
     verify(helixResourceManager).getSegmentsFor(tableNameWithType, true, 1000L, Long.MAX_VALUE, false);
   }
@@ -215,7 +221,7 @@ public class PinotTableReloadServiceTest {
 
     ControllerApplicationException exception =
         expectThrows(ControllerApplicationException.class,
-            () -> service.reloadAllSegments("myTable", "OFFLINE", false, false, null, null, "abc", "1000", false,
+            () -> service.reloadAllSegments("myTable", "OFFLINE", false, false, false, null, null, "abc", "1000", false,
                 null));
     assertNotNull(exception);
     assertEquals(exception.getResponse().getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
@@ -230,7 +236,8 @@ public class PinotTableReloadServiceTest {
 
     ControllerApplicationException exception =
         expectThrows(ControllerApplicationException.class,
-            () -> service.reloadAllSegments("myTable", "OFFLINE", false, false, "server1", null, "0", "10", false,
+            () -> service.reloadAllSegments("myTable", "OFFLINE", false, false, false, "server1", null, "0", "10",
+                false,
                 null));
     assertNotNull(exception);
     assertEquals(exception.getResponse().getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
@@ -245,7 +252,8 @@ public class PinotTableReloadServiceTest {
 
     ControllerApplicationException exception =
         expectThrows(ControllerApplicationException.class,
-            () -> service.reloadAllSegments("myTable", "OFFLINE", false, false, null, "{\"server1\":[\"seg_1\"]}",
+            () -> service.reloadAllSegments("myTable", "OFFLINE", false, false, false, null,
+                "{\"server1\":[\"seg_1\"]}",
                 "0", "10", false, null));
     assertNotNull(exception);
     assertEquals(exception.getResponse().getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
@@ -267,13 +275,15 @@ public class PinotTableReloadServiceTest {
     when(helixResourceManager.getServerToSegmentsMap(tableNameWithType, null, false))
         .thenReturn(Map.of("server1", List.of("seg_1")));
 
-    when(helixResourceManager.reloadSegments(eq(tableNameWithType), eq(false), eq(false), anyMap(), anyString()))
+    when(helixResourceManager.reloadSegments(eq(tableNameWithType), eq(false), eq(false), eq(false), anyMap(),
+        anyString()))
         .thenReturn(Map.of("server1", 1));
     when(helixResourceManager.addNewReloadSegmentJob(eq(tableNameWithType), anyString(), eq(null), anyString(),
         anyLong(), anyInt())).thenReturn(false);
 
     SuccessResponse response =
-        service.reloadAllSegments(rawTableName, "OFFLINE", false, false, null, null, "1000", "2000", false, null);
+        service.reloadAllSegments(rawTableName, "OFFLINE", false, false, false, null, null, "1000", "2000", false,
+            null);
 
     Map<String, Map<String, String>> payload =
         JsonUtils.stringToObject(response.getStatus(), new TypeReference<>() {
@@ -296,12 +306,14 @@ public class PinotTableReloadServiceTest {
         .thenReturn(List.of("seg_1"));
     when(helixResourceManager.getServerToSegmentsMap(tableNameWithType, null, false))
         .thenReturn(Map.of("server1", List.of("seg_1")));
-    when(helixResourceManager.reloadSegments(eq(tableNameWithType), eq(false), eq(false), anyMap(), anyString()))
+    when(helixResourceManager.reloadSegments(eq(tableNameWithType), eq(false), eq(false), eq(false), anyMap(),
+        anyString()))
         .thenReturn(Map.of("server1", 0));
 
     ControllerApplicationException exception =
         expectThrows(ControllerApplicationException.class,
-            () -> service.reloadAllSegments(rawTableName, "OFFLINE", false, false, null, null, "1000", "2000", false,
+            () -> service.reloadAllSegments(rawTableName, "OFFLINE", false, false, false, null, null, "1000", "2000",
+                false,
                 null));
     assertEquals(exception.getResponse().getStatus(), Response.Status.NOT_FOUND.getStatusCode());
   }
@@ -320,7 +332,8 @@ public class PinotTableReloadServiceTest {
     Map<String, List<String>> instanceToSegmentsMap = Map.of(
         "server1", List.of("seg_1"),
         "server2", List.of("seg_2"));
-    when(helixResourceManager.reloadSegments(eq(tableNameWithType), eq(false), eq(false), eq(instanceToSegmentsMap),
+    when(helixResourceManager.reloadSegments(eq(tableNameWithType), eq(false), eq(false), eq(false),
+        eq(instanceToSegmentsMap),
         anyString()))
         .thenReturn(Map.of(
             "server1", 1,
@@ -328,7 +341,7 @@ public class PinotTableReloadServiceTest {
     when(helixResourceManager.addNewReloadSegmentJob(eq(tableNameWithType), anyString(), eq(null), anyString(),
         anyLong(), anyInt(), anyString())).thenReturn(true);
 
-    service.reloadAllSegments(rawTableName, "OFFLINE", false, false, null,
+    service.reloadAllSegments(rawTableName, "OFFLINE", false, false, false, null,
         JsonUtils.objectToString(instanceToSegmentsMap), null, null, false, null);
 
     ArgumentCaptor<String> instanceToSegmentsMapCaptor = ArgumentCaptor.forClass(String.class);
@@ -349,14 +362,16 @@ public class PinotTableReloadServiceTest {
     // startTimestamp == endTimestamp
     ControllerApplicationException exception =
         expectThrows(ControllerApplicationException.class,
-            () -> service.reloadAllSegments("myTable", "OFFLINE", false, false, null, null, "1000", "1000", false,
+            () -> service.reloadAllSegments("myTable", "OFFLINE", false, false, false, null, null, "1000", "1000",
+                false,
                 null));
     assertEquals(exception.getResponse().getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
 
     // startTimestamp > endTimestamp
     exception =
         expectThrows(ControllerApplicationException.class,
-            () -> service.reloadAllSegments("myTable", "OFFLINE", false, false, null, null, "2000", "1000", false,
+            () -> service.reloadAllSegments("myTable", "OFFLINE", false, false, false, null, null, "2000", "1000",
+                false,
                 null));
     assertEquals(exception.getResponse().getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
     verifyNoInteractions(helixResourceManager);
@@ -372,15 +387,16 @@ public class PinotTableReloadServiceTest {
         .thenReturn(List.of(tableNameWithType));
     when(helixResourceManager.getExistingTableNamesWithType(tableNameWithType, TableType.OFFLINE))
         .thenReturn(List.of(tableNameWithType));
-    when(helixResourceManager.reloadAllSegments(tableNameWithType, false, true, null)).thenReturn(Pair.of(1, "job"));
-    when(helixResourceManager.reloadSegment(tableNameWithType, "seg_1", false, true, null))
+    when(helixResourceManager.reloadAllSegments(tableNameWithType, false, true, false, null)).thenReturn(Pair.of(1,
+        "job"));
+    when(helixResourceManager.reloadSegment(tableNameWithType, "seg_1", false, true, false, null))
         .thenReturn(Pair.of(1, "job"));
 
-    service.reloadAllSegments("myTable", "OFFLINE", false, true, null, null, null, null, false, null);
-    verify(helixResourceManager).reloadAllSegments(tableNameWithType, false, true, null);
+    service.reloadAllSegments("myTable", "OFFLINE", false, true, false, null, null, null, null, false, null);
+    verify(helixResourceManager).reloadAllSegments(tableNameWithType, false, true, false, null);
 
-    service.reloadSegment(tableNameWithType, "seg_1", false, true, null, null);
-    verify(helixResourceManager).reloadSegment(tableNameWithType, "seg_1", false, true, null);
+    service.reloadSegment(tableNameWithType, "seg_1", false, true, false, null, null);
+    verify(helixResourceManager).reloadSegment(tableNameWithType, "seg_1", false, true, false, null);
   }
 
   @Test
@@ -392,10 +408,40 @@ public class PinotTableReloadServiceTest {
     String tableNameWithType = "myTable_OFFLINE";
     when(helixResourceManager.getExistingTableNamesWithType("myTable", TableType.OFFLINE))
         .thenReturn(List.of(tableNameWithType));
-    when(helixResourceManager.reloadAllSegments(tableNameWithType, true, true, null)).thenReturn(Pair.of(1, "job"));
+    when(helixResourceManager.reloadAllSegments(tableNameWithType, true, true, false, null)).thenReturn(Pair.of(1,
+        "job"));
 
-    service.reloadAllSegments("myTable", "OFFLINE", true, true, null, null, null, null, false, null);
-    verify(helixResourceManager).reloadAllSegments(tableNameWithType, true, true, null);
+    service.reloadAllSegments("myTable", "OFFLINE", true, true, false, null, null, null, null, false, null);
+    verify(helixResourceManager).reloadAllSegments(tableNameWithType, true, true, false, null);
+  }
+
+  /// Repair is sent to servers with onlyIfNeeded off, so a server that does not know repair still reloads every
+  /// segment, and each response carries the note about what repair can and cannot bring back.
+  @Test
+  public void testRepairTurnsOffOnlyIfNeededAndAddsNote() throws Exception {
+    PinotHelixResourceManager helixResourceManager = mock(PinotHelixResourceManager.class);
+    PinotTableReloadService service = new PinotTableReloadService(helixResourceManager, new ControllerConf(),
+        mock(Executor.class), mock(HttpClientConnectionManager.class));
+    String tableNameWithType = "myTable_REALTIME";
+    when(helixResourceManager.getExistingTableNamesWithType("myTable", TableType.REALTIME))
+        .thenReturn(List.of(tableNameWithType));
+    when(helixResourceManager.getExistingTableNamesWithType(tableNameWithType, TableType.REALTIME))
+        .thenReturn(List.of(tableNameWithType));
+    when(helixResourceManager.reloadAllSegments(tableNameWithType, false, false, true, null)).thenReturn(Pair.of(1,
+        "job"));
+    when(helixResourceManager.reloadSegment(tableNameWithType, "seg_1", false, false, true, null))
+        .thenReturn(Pair.of(1, "job"));
+
+    SuccessResponse allResponse =
+        service.reloadAllSegments("myTable", "REALTIME", false, true, true, null, null, null, null, false, null);
+    verify(helixResourceManager).reloadAllSegments(tableNameWithType, false, false, true, null);
+    assertTrue(allResponse.getStatus().contains(JsonUtils.objectToString(PinotTableReloadService.REPAIR_NOTE)),
+        allResponse.getStatus());
+
+    SuccessResponse segmentResponse =
+        service.reloadSegment(tableNameWithType, "seg_1", false, true, true, null, null);
+    verify(helixResourceManager).reloadSegment(tableNameWithType, "seg_1", false, false, true, null);
+    assertTrue(segmentResponse.getStatus().endsWith(PinotTableReloadService.REPAIR_NOTE), segmentResponse.getStatus());
   }
 
   @Test
@@ -406,7 +452,8 @@ public class PinotTableReloadServiceTest {
 
     ControllerApplicationException exception =
         expectThrows(ControllerApplicationException.class,
-            () -> service.reloadAllSegments("myTable", "OFFLINE", false, false, null, null, null, null, true, null));
+            () -> service.reloadAllSegments("myTable", "OFFLINE", false, false, false, null, null, null, null, true,
+                null));
     assertEquals(exception.getResponse().getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
     verifyNoInteractions(helixResourceManager);
   }
