@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
+import org.apache.pinot.common.function.FunctionUtils;
 import org.apache.pinot.common.response.broker.ResultTable;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.query.QueryEnvironmentTestBase;
@@ -54,6 +55,7 @@ import org.apache.pinot.sql.parsers.rewriter.RlsUtils;
 import org.assertj.core.api.Assertions;
 import org.intellij.lang.annotations.Language;
 import org.testng.Assert;
+import org.testng.SkipException;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
@@ -234,10 +236,19 @@ public class QueryRunnerTest extends QueryRunnerTestBase {
   /// reports less than the input whose call it contains and the subtraction goes negative. A query whose filter
   /// matches nothing makes the end-of-stream block the only block a stage handles, which is when the whole of the
   /// send's time would be missing.
+  ///
+  /// The time stats have millisecond resolution, and a node that reports 0 has no self stat to check. With a filter
+  /// that the server resolves by pruning segments, the whole query often reports 0 everywhere and the test fails.
+  /// So the filter sleeps a few milliseconds on every row it reads: it still matches nothing, but the leaf takes
+  /// measurable time, and so do the operators that wait for it. The sleep argument is a column, so the planner cannot
+  /// fold the filter into a constant. `sleep` only sleeps when assertions are enabled, so the test needs them.
   @Test
   public void testSelfStatsAreNotNegative() {
+    if (!FunctionUtils.isAssertEnabled()) {
+      throw new SkipException("sleep() only sleeps when assertions are enabled");
+    }
     @Language("sql")
-    String sql = "SELECT col1, COUNT(*) FROM a WHERE col1 = 'no-such-value' GROUP BY col1";
+    String sql = "SELECT col1, COUNT(*) FROM a WHERE sleep(LENGTH(col1)) < 0 GROUP BY col1";
     QueryDispatcher.QueryResult queryResult = queryRunner(sql, true);
     Map<Integer, DispatchablePlanFragment> planNodes = planQuery(sql).getQueryPlan().getQueryStageMap();
     ObjectNode statsTree =
@@ -824,6 +835,14 @@ public class QueryRunnerTest extends QueryRunnerTestBase {
     List<Object[]> testCases = new ArrayList<>();
     // Missing index
     testCases.add(new Object[]{"SELECT col1 FROM a WHERE textMatch(col1, 'f') LIMIT 10", "without text index"});
+
+    // The leaf stops at numGroupsLimit = 1 while the hint keeps the intermediate stage under its own limit, so only
+    // the leaf can detect that groups were dropped
+    testCases.add(new Object[]{
+        "SET numGroupsLimit = 1; SET errorOnNumGroupsLimit = true; "
+            + "SELECT /*+ aggOptions(num_groups_limit='100') */ col1, COUNT(*) FROM a GROUP BY col1",
+        "NUM_GROUPS_LIMIT has been reached at: LeafOperator"
+    });
     testCases.add(new Object[]{"SELECT col1, textMatch(col1, 'f') FROM a LIMIT 10", "without text index"});
 
     // Query hint with dynamic broadcast pipeline breaker should return error upstream

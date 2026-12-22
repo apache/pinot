@@ -33,6 +33,7 @@ import org.apache.pinot.common.utils.LLCSegmentName;
 import org.apache.pinot.segment.local.segment.index.dictionary.DictionaryIndexType;
 import org.apache.pinot.segment.local.segment.index.loader.BaseIndexHandler;
 import org.apache.pinot.segment.local.segment.index.loader.LoaderUtils;
+import org.apache.pinot.segment.local.segment.store.SidecarFileUtils;
 import org.apache.pinot.segment.local.segment.store.TextIndexUtils;
 import org.apache.pinot.segment.local.utils.LuceneIndexCompatibilityUtils;
 import org.apache.pinot.segment.spi.ColumnMetadata;
@@ -80,6 +81,7 @@ import org.slf4j.LoggerFactory;
 @SuppressWarnings({"rawtypes", "unchecked"})
 public class TextIndexHandler extends BaseIndexHandler {
   private static final Logger LOGGER = LoggerFactory.getLogger(TextIndexHandler.class);
+  private static final String BUILD_MARKER_SUFFIX = ".text.inprogress";
 
   private final Set<String> _columnsToAddIdx;
 
@@ -200,13 +202,11 @@ public class TextIndexHandler extends BaseIndexHandler {
     if (indexDir != null) {
       File segmentDirectory =
           SegmentDirectoryPaths.segmentDirectoryFor(indexDir, _segmentDirectory.getSegmentMetadata().getVersion());
-      for (String column : _segmentDirectory.getSegmentMetadata().getAllColumns()) {
-        File combined = new File(segmentDirectory,
-            column + V1Constants.Indexes.LUCENE_COMBINE_TEXT_INDEX_FILE_EXTENSION);
-        if (combined.exists() || isBuildInProgress(column)) {
-          columns.add(column);
-        }
-      }
+      Set<String> allColumns = _segmentDirectory.getSegmentMetadata().getAllColumns();
+      // Same as probing `<column><extension>` and the build marker per column, with one listing per directory
+      columns.addAll(SidecarFileUtils.getColumnsWithEntrySuffix(segmentDirectory, allColumns,
+          V1Constants.Indexes.LUCENE_COMBINE_TEXT_INDEX_FILE_EXTENSION));
+      columns.addAll(SidecarFileUtils.getColumnsWithEntrySuffix(indexDir, allColumns, BUILD_MARKER_SUFFIX));
     }
     return columns;
   }
@@ -261,7 +261,7 @@ public class TextIndexHandler extends BaseIndexHandler {
 
   private File getBuildMarker(String column) {
     File indexDir = _segmentDirectory.getSegmentMetadata().getIndexDir();
-    return indexDir == null ? null : new File(indexDir, column + ".text.inprogress");
+    return indexDir == null ? null : new File(indexDir, column + BUILD_MARKER_SUFFIX);
   }
 
   private boolean isBuildInProgress(String column) {

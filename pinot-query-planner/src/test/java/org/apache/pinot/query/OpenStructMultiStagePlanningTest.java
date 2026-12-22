@@ -61,6 +61,11 @@ public class OpenStructMultiStagePlanningTest extends QueryEnvironmentTestBase {
         "price", new DimensionFieldSpec("price", DataType.DOUBLE, true),
         "inner", new ComplexFieldSpec("inner", DataType.OPEN_STRUCT, true, Map.of()));
     schema.addField(new ComplexFieldSpec("v", DataType.OPEN_STRUCT, true, declared));
+    // A plain MAP column, which JSON functions must not take as a document.
+    schema.addField(new ComplexFieldSpec("mp", DataType.MAP, true,
+        Map.of(ComplexFieldSpec.KEY_FIELD, new DimensionFieldSpec(ComplexFieldSpec.KEY_FIELD, DataType.STRING, true),
+            ComplexFieldSpec.VALUE_FIELD,
+            new DimensionFieldSpec(ComplexFieldSpec.VALUE_FIELD, DataType.STRING, true))));
     schemas.put("d", schema);
     // Same column, declaring `n` with the same type and `price` with another.
     Schema other = getSchemaBuilder("d2").build();
@@ -202,6 +207,29 @@ public class OpenStructMultiStagePlanningTest extends QueryEnvironmentTestBase {
         types.add(String.valueOf(((RexExpression.Literal) operands.get(2)).getValue()));
       }
       operands.forEach(operand -> collectItemTypes(operand, types));
+    }
+  }
+
+  /// JSON functions take the whole OPEN_STRUCT column as their document, as in the single-stage engine. A plain MAP
+  /// column and other non-JSON types are still refused.
+  @Test
+  public void testJsonExtractScalarTakesTheWholeColumn() {
+    RelDataType rowType =
+        validatedRowType("SELECT JSON_EXTRACT_SCALAR(v, '$.inner.k', 'STRING', 'none') FROM d");
+    assertEquals(rowType.getFieldList().get(0).getType().getSqlTypeName(), SqlTypeName.VARCHAR);
+    assertNotNull(planQuery("SELECT COUNT(*) FROM d WHERE JSON_EXTRACT_SCALAR(v, '$.n', 'LONG', -1) > 5"));
+    assertNotNull(planQuery("SELECT JSON_EXTRACT_SCALAR_FAST(v, '$.price', 'DOUBLE') FROM d"));
+    // Evaluated above the exchange, where the column arrives as JSON text.
+    String intermediate = "EXPLAIN PLAN FOR SELECT JSON_EXTRACT_SCALAR(v, '$.n', 'LONG', -1) FROM "
+        + "(SELECT v FROM d ORDER BY col1 LIMIT 10)";
+    try (QueryEnvironment.CompiledQuery query = _env.compile(intermediate)) {
+      String plan = query.explain(0, null).getExplainPlan();
+      assertTrue(plan.indexOf("JSONEXTRACTSCALAR") < plan.indexOf("Exchange"), plan);
+    }
+    for (String column : List.of("col3", "mp")) {
+      Exception e = expectThrows(Exception.class,
+          () -> validatedRowType("SELECT JSON_EXTRACT_SCALAR(" + column + ", '$.k', 'STRING') FROM d"));
+      assertTrue(e.getMessage().contains("Cannot apply 'JSONEXTRACTSCALAR'"), column + ": " + e.getMessage());
     }
   }
 
