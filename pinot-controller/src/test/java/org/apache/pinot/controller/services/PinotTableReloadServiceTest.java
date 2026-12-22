@@ -435,13 +435,14 @@ public class PinotTableReloadServiceTest {
     SuccessResponse allResponse =
         service.reloadAllSegments("myTable", "REALTIME", false, true, true, null, null, null, null, false, null);
     verify(helixResourceManager).reloadAllSegments(tableNameWithType, false, false, true, null);
-    assertTrue(allResponse.getStatus().contains(JsonUtils.objectToString(PinotTableReloadService.REPAIR_NOTE)),
+    assertTrue(allResponse.getStatus().contains(JsonUtils.objectToString(PinotTableReloadService.repairNote("job"))),
         allResponse.getStatus());
 
     SuccessResponse segmentResponse =
         service.reloadSegment(tableNameWithType, "seg_1", false, true, true, null, null);
     verify(helixResourceManager).reloadSegment(tableNameWithType, "seg_1", false, false, true, null);
-    assertTrue(segmentResponse.getStatus().endsWith(PinotTableReloadService.REPAIR_NOTE), segmentResponse.getStatus());
+    assertTrue(segmentResponse.getStatus().endsWith(PinotTableReloadService.repairNote("job")),
+        segmentResponse.getStatus());
   }
 
   @Test

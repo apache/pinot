@@ -80,11 +80,13 @@ public class PinotTableReloadService {
     _connectionManager = connectionManager;
   }
 
-  /// Added to the response of a reload with repair, since only the servers know whether a table keeps snapshots.
-  public static final String REPAIR_NOTE = "repair rebuilds the upsert metadata of each segment from its copy on the "
-      + "server. On a table with snapshots and a metadataTTL or deletedKeysTTL it reads only the rows the last "
-      + "snapshot kept, so a row missing from that snapshot stays missing. A finished job does not prove the rows are "
-      + "right, so run the query that showed the problem again on each replica.";
+  /// Returns the note added to the response of a reload with repair, for the given reload job.
+  public static String repairNote(String reloadJobId) {
+    return "Repair started. Each server is rebuilding this table's upsert state from the segments it already has. "
+        + "Follow it with GET /segments/segmentReloadStatus/" + reloadJobId + ", then run your query again. If the "
+        + "table has a metadataTTL or deletedKeysTTL, some missing rows may not come back, and forceDownload won't "
+        + "bring them back either.";
+  }
 
   public SuccessResponse reloadSegment(String tableName, String segmentName, boolean forceDownload,
       boolean onlyIfNeeded, boolean repair, String targetInstance, HttpHeaders headers) {
@@ -115,7 +117,7 @@ public class PinotTableReloadService {
       return new SuccessResponse(
           String.format("Submitted reload job id: %s, sent %d reload messages. Job meta ZK storage status: %s%s",
               msgInfo.getRight(), numReloadMsgSent, zkJobMetaWriteSuccess ? "SUCCESS" : "FAILED",
-              repair ? ". Note: " + REPAIR_NOTE : ""));
+              repair ? ". " + repairNote(msgInfo.getRight()) : ""));
     }
     throw new ControllerApplicationException(LOG,
         String.format("Failed to find segment: %s in table: %s on %s", segmentName, tableName,
@@ -379,7 +381,7 @@ public class PinotTableReloadService {
 
   private static void addRepairNote(Map<String, String> reloadMeta, boolean repair) {
     if (repair) {
-      reloadMeta.put("note", REPAIR_NOTE);
+      reloadMeta.put("note", repairNote(reloadMeta.get("reloadJobId")));
     }
   }
 

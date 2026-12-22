@@ -1139,11 +1139,11 @@ public abstract class BaseTableDataManager implements TableDataManager {
     UpsertConfig.ConsistencyMode consistencyMode = _tableUpsertMetadataManager.getContext().getConsistencyMode();
     // A new copy of the same data, such as a reload that kept the local files, can take over the old copy's upsert
     // state without a replay. The two copies then share their valid docs, so the new copy replaces the old one in a
-    // single registration, without the window below where queries can see both. A forced download always replays,
-    // so an operator can rebuild the upsert state that the in place path would keep. On a table with snapshots and a
-    // metadata or deleted keys TTL, that replay reads only the valid docs of the old copy's snapshot, so it does not
-    // repair them. A segment whose add failed always replays too, because its old copy holds partial valid docs that
-    // the replay must rebuild.
+    // single registration, without the window below where queries can see both. A forced download and a repair always
+    // replay, so an operator can rebuild the upsert state that the in place path would keep. On a table with snapshots
+    // and a metadata or deleted keys TTL, that replay reads only the valid docs of the old copy's snapshot, so it does
+    // not repair them. A segment whose add failed always replays too, because its old copy holds partial valid docs
+    // that the replay must rebuild.
     if (!forceDownload && !hasUninitializedUpsertMetadata(oldSegmentManager)
         && partitionUpsertMetadataManager.tryReplaceSegmentInPlace(immutableSegment, oldSegment)) {
       newSegmentManager.markPartitionMetadataInitialized();
@@ -1390,9 +1390,9 @@ public abstract class BaseTableDataManager implements TableDataManager {
     }
   }
 
-  @VisibleForTesting
   /// `repair` keeps the local copy, like a plain reload, but makes an upsert table rebuild the segment's upsert
   /// metadata from its rows, like a forced download.
+  @VisibleForTesting
   public void reloadSegment(String segmentName, IndexLoadingConfig indexLoadingConfig, SegmentZKMetadata zkMetadata,
       SegmentMetadata localMetadata, boolean forceDownload, boolean repair)
       throws Exception {
