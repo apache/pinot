@@ -1135,8 +1135,6 @@ public abstract class BaseTableDataManager implements TableDataManager {
         && partitionUpsertMetadataManager.tryReplaceSegmentInPlace(immutableSegment, oldSegment)) {
       newSegmentManager.markPartitionMetadataInitialized();
       registerSegment(segmentName, newSegmentManager, partitionUpsertMetadataManager);
-      _logger.info("Replaced immutable segment: {} in place with upsert enabled and consistency mode: {}", segmentName,
-          consistencyMode);
       oldSegmentManager.offload();
       releaseSegment(oldSegmentManager);
       return;
