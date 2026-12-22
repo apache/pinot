@@ -579,10 +579,20 @@ public class PinotLLCRealtimeSegmentManagerTest {
           segmentManager._idealState.getRecord().getSimpleField(PinotLLCRealtimeSegmentManager.IS_TABLE_PAUSED),
           "false");
 
+      // Do not resume a table that is paused because of its storage quota
+      segmentManager.updatePauseStateInIdealState(REALTIME_TABLE_NAME, true,
+          PauseState.ReasonCode.STORAGE_QUOTA_EXCEEDED, null);
+      assertTrue(segmentManager.resumeTopicsConsumption(REALTIME_TABLE_NAME, List.of(0)).isPaused());
+
+      segmentManager.pauseTopicsConsumption(REALTIME_TABLE_NAME, List.of(0));
       Map<String, String> streamConfigMap = segmentManager._streamConfigs.get(0).getStreamConfigsMap();
       IngestionConfig ingestionConfig = new IngestionConfig();
       ingestionConfig.setStreamIngestionConfig(new StreamIngestionConfig(List.of(streamConfigMap, streamConfigMap)));
       segmentManager._tableConfig.setIngestionConfig(ingestionConfig);
+      // The table was paused with its only topic, then a topic was added
+      assertTrue(segmentManager.resumeTopicsConsumption(REALTIME_TABLE_NAME, List.of(1)).isPaused());
+      assertFalse(segmentManager.resumeTopicsConsumption(REALTIME_TABLE_NAME, List.of(0)).isPaused());
+
       pauseState = segmentManager.pauseTopicsConsumption(REALTIME_TABLE_NAME, List.of(0));
       assertFalse(pauseState.isPaused());
       assertEquals(pauseState.getIndexOfInactiveTopics(), List.of(0));
