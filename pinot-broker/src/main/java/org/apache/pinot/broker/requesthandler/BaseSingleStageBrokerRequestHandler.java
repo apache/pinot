@@ -60,6 +60,7 @@ import org.apache.pinot.broker.grpc.GrpcRequesterIdentity;
 import org.apache.pinot.broker.querylog.QueryLogger;
 import org.apache.pinot.broker.queryquota.QueryQuotaManager;
 import org.apache.pinot.common.auth.AuthProviderUtils;
+import org.apache.pinot.common.config.provider.ColumnNameResolver;
 import org.apache.pinot.common.config.provider.TableCache;
 import org.apache.pinot.common.evaluator.GroovyFunctionEvaluator;
 import org.apache.pinot.common.http.MultiHttpRequest;
@@ -1419,10 +1420,48 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       return new CompileResult(new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION, e.getMessage()));
     }
 
+    // The schema is read through the resolver, so that both come from one table cache read and cannot mix two versions
+    // of the schema
+    ColumnNameResolver columnNameResolver = _tableCache.getColumnNameResolver(rawTableName);
+    // A mode this broker does not know resolves as NAME, which reads the other column when aliases swap two names
+    if (columnNameResolver != null && columnNameResolver.getUnrecognizedColumnNameMode() != null) {
+      requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
+      return new CompileResult(new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION,
+          "Unrecognized column name mode: " + columnNameResolver.getUnrecognizedColumnNameMode() + " of table: "
+              + rawTableName + ", which needs a newer broker"));
+    }
+    // Checked whatever the mode of the queried table, since the dimension table has a schema of its own
+    String lookupTableError = getLookupTableResolvingQueryNamesError(lookupTableNames);
+    if (lookupTableError != null) {
+      requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
+      return new CompileResult(new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION, lookupTableError));
+    }
+    boolean resolvesAliases = columnNameResolver != null && columnNameResolver.getColumnNameMode().usesAliases();
+    String unsupportedFunction = resolvesAliases ? QueryNameRewriter.getUnsupportedFunction(serverPinotQuery) : null;
+    if (unsupportedFunction != null) {
+      requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
+      return new CompileResult(new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION,
+          unsupportedFunction + " is not supported on table: " + rawTableName + " with column name mode: "
+              + columnNameResolver.getColumnNameMode()));
+    }
+    // Only a nested query, which is supported for gapfill only, is sent to servers as a different query than the
+    // user's. The broker gapfills the server results with the user's query, which keeps query names while the server
+    // results carry physical names, so it could match the wrong column.
+    // TODO: support it by resolving the names of the user's query as well
+    if (resolvesAliases && serverPinotQuery != pinotQuery) {
+      requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
+      return new CompileResult(new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION,
+          "Nested queries (GAPFILL) are not supported on table: " + rawTableName + " with column name mode: "
+              + columnNameResolver.getColumnNameMode()));
+    }
     try {
-      Map<String, String> columnNameMap = _tableCache.getColumnNameMap(rawTableName);
-      if (columnNameMap != null) {
-        updateColumnNames(rawTableName, serverPinotQuery, ignoreCase, columnNameMap);
+      if (resolvesAliases) {
+        QueryNameRewriter.rewrite(rawTableName, serverPinotQuery, columnNameResolver);
+      } else {
+        Map<String, String> columnNameMap = _tableCache.getColumnNameMap(rawTableName);
+        if (columnNameMap != null) {
+          updateColumnNames(rawTableName, serverPinotQuery, ignoreCase, columnNameMap);
+        }
       }
     } catch (Exception e) {
       // Throw exceptions with column in-existence error.
@@ -1433,6 +1472,15 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
         _brokerMetrics.addMeteredTableValue(rawTableName, BrokerMeter.UNKNOWN_COLUMN_EXCEPTIONS, 1);
         return new CompileResult(
             new BrokerResponseNative(QueryErrorCode.UNKNOWN_COLUMN, e.getMessage()));
+      }
+      if (resolvesAliases) {
+        // A partly rewritten query could carry names that were never checked, such as the `name` of a column renamed
+        // by its aliases, so it must not run
+        LOGGER.warn("Caught exception while resolving query names in request {}: {}", requestId,
+            _queryLogger.redactQuery(query, requestContext.getQueryFingerprint()), e);
+        requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
+        return new CompileResult(new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION,
+            "Failed to resolve the column names of the query: " + e.getMessage()));
       }
       LOGGER.warn("Caught exception while updating column names in request {}: {}, {}", requestId,
           _queryLogger.redactQuery(query, requestContext.getQueryFingerprint()), e.getMessage());
@@ -1464,7 +1512,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     ORDER_BY_GROUP_KEYS_REWRITER.rewrite(serverPinotQuery,
         orderByGroupKeysRewriteMode != null ? orderByGroupKeysRewriteMode : _orderByGroupKeysRewriteMode);
 
-    Schema schema = _tableCache.getSchema(rawTableName);
+    Schema schema = columnNameResolver != null ? columnNameResolver.getSchema() : _tableCache.getSchema(rawTableName);
     _queryOptimizer.optimize(serverPinotQuery, schema);
 
     return new CompileResult(pinotQuery, serverPinotQuery, schema, tableName, rawTableName, lookupTableNames,
@@ -1512,6 +1560,16 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     Map<String, String> serverQueryOptionsForMcRouting = serverPinotQuery.getQueryOptions();
     if (serverQueryOptionsForMcRouting != null
         && QueryOptionsUtils.isMultiClusterRoutingEnabled(serverQueryOptionsForMcRouting, false)) {
+      return new MaterializedViewCompileOutcome(
+          serverPinotQuery, tableName, rawTableName, schema, MaterializedViewContext.empty());
+    }
+
+    /// Skip rewrite when the table's schema resolves aliases (see `ColumnNameMode`): the query already carries the
+    /// physical column names and the aliases that keep its result headers, and the rewrite to the MV query does not
+    /// resolve query names. The base-table query returns the same result. The mode is read from the schema the query
+    /// was compiled with, not from the table cache again, which could have a newer version of the schema by now.
+    // TODO: support the MV rewrite for those tables
+    if (schema != null && schema.getColumnNameMode().usesAliases()) {
       return new MaterializedViewCompileOutcome(
           serverPinotQuery, tableName, rawTableName, schema, MaterializedViewContext.empty());
     }
@@ -1828,7 +1886,9 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     if (brokerResponse.getNumRowsResultSet() == 0) {
       boolean useMSE =
           QueryOptionsUtils.isUseMSEToFillEmptySchema(pinotQuery.getQueryOptions(), _useMSEToFillEmptyResponseSchema);
-      EmptyResponseUtils.fillEmptyResponseSchema(useMSE, brokerResponse, _tableCache, schema, database, query);
+      // The select list has physical column names, resolved by the time the response is filled
+      EmptyResponseUtils.fillEmptyResponseSchema(useMSE, brokerResponse, _tableCache, schema, database, query,
+          pinotQuery.getSelectList());
     }
   }
 
@@ -2565,6 +2625,32 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     pinotQuery.setSelectList(newSelections);
   }
 
+  /// Returns why the query cannot run if one of its `lookup()` dimension tables has a schema that resolves aliases
+  /// (see [org.apache.pinot.spi.data.ColumnNameMode]), or sets a mode this broker does not recognize, or `null`.
+  /// `lookup()` names the dimension table columns in string literals, which servers read as physical column names
+  /// (see `LookupTransformFunction`), so it would fail on a renamed column's alias, and read the other column when
+  /// aliases swap two names.
+  // TODO: support those tables by resolving the dimension table column names as well
+  @Nullable
+  private String getLookupTableResolvingQueryNamesError(Set<String> lookupTableNames) {
+    for (String lookupTableName : lookupTableNames) {
+      String rawLookupTableName = TableNameBuilder.extractRawTableName(lookupTableName);
+      ColumnNameResolver resolver = _tableCache.getColumnNameResolver(rawLookupTableName);
+      if (resolver == null) {
+        continue;
+      }
+      if (resolver.getUnrecognizedColumnNameMode() != null) {
+        return "Unrecognized column name mode: " + resolver.getUnrecognizedColumnNameMode() + " of dimension table: "
+            + rawLookupTableName + ", which needs a newer broker";
+      }
+      if (resolver.getColumnNameMode().usesAliases()) {
+        return "LOOKUP is not supported on dimension table: " + rawLookupTableName + " with column name mode: "
+            + resolver.getColumnNameMode();
+      }
+    }
+    return null;
+  }
+
   /// Returns the dimension tables read by the `lookup()` calls in the query and its partitioned subqueries.
   ///
   /// `lookup()` names its dimension table with a string literal argument instead of the FROM clause, so the table is
@@ -2728,7 +2814,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     throw new BadQueryRequestException("Unknown columnName '" + columnName + "' found in the query");
   }
 
-  private static String trimTableName(String rawTableName, String columnName, boolean ignoreCase) {
+  static String trimTableName(String rawTableName, String columnName, boolean ignoreCase) {
     int columnNameLength = columnName.length();
     int rawTableNameLength = rawTableName.length();
     if (columnNameLength > rawTableNameLength && columnName.charAt(rawTableNameLength) == '.'
