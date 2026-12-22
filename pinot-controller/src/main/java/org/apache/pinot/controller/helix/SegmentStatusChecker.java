@@ -27,7 +27,6 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
-import java.util.stream.IntStream;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.helix.AccessOption;
 import org.apache.helix.model.ExternalView;
@@ -587,11 +586,10 @@ public class SegmentStatusChecker extends ControllerPeriodicTask<SegmentStatusCh
         numInvalidEndTime);
 
     if (tableType == TableType.REALTIME && tableConfig != null) {
-      if (tablePaused || IntStream.range(0, IngestionConfigUtils.getStreamConfigMaps(tableConfig).size())
-          .allMatch(i -> PinotLLCRealtimeSegmentManager.isTopicPaused(idealState, i))) {
-        // Ingestion is intentionally paused (table or all topics), so PinotLLCRealtimeSegmentManager deliberately
-        // does not create a new CONSUMING segment after the current one commits. MissingConsumingSegmentFinder would
-        // otherwise read that as a missing segment and alert for as long as the pause lasts.
+      if (tablePaused) {
+        // Ingestion is intentionally paused, so PinotLLCRealtimeSegmentManager deliberately does not create a new
+        // CONSUMING segment after the current one commits. MissingConsumingSegmentFinder would otherwise read that as
+        // a missing segment and alert for as long as the pause lasts.
         MissingConsumingSegmentFinder.resetMetrics(tableNameWithType, _controllerMetrics);
       } else {
         List<StreamConfig> streamConfigs = IngestionConfigUtils.getStreamConfigs(tableConfig);

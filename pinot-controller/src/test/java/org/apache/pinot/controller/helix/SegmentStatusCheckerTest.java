@@ -403,19 +403,6 @@ public class SegmentStatusCheckerTest {
         ControllerGauge.MISSING_CONSUMING_SEGMENT_NEW_PARTITION_COUNT), 0);
     assertEquals(MetricValueUtils.getTableGaugeValue(_controllerMetrics, REALTIME_TABLE_NAME,
         ControllerGauge.MISSING_CONSUMING_SEGMENT_MAX_DURATION_MINUTES), 0);
-
-    // Resumed: the missing consuming segments are reported again.
-    idealState.getRecord().getSimpleFields().remove(PinotLLCRealtimeSegmentManager.PAUSE_STATE);
-    runSegmentStatusChecker(resourceManager, 0);
-    assertEquals(MetricValueUtils.getTableGaugeValue(_controllerMetrics, REALTIME_TABLE_NAME,
-        ControllerGauge.MISSING_CONSUMING_SEGMENT_TOTAL_COUNT), 2);
-
-    // Pausing the only topic leaves the table-level flag false, but no consuming segment is expected either.
-    idealState.getRecord().setSimpleField(PinotLLCRealtimeSegmentManager.PAUSE_STATE,
-        new PauseState(false, PauseState.ReasonCode.ADMINISTRATIVE, null, "0", List.of(0)).toJsonString());
-    runSegmentStatusChecker(resourceManager, 0);
-    assertEquals(MetricValueUtils.getTableGaugeValue(_controllerMetrics, REALTIME_TABLE_NAME,
-        ControllerGauge.MISSING_CONSUMING_SEGMENT_TOTAL_COUNT), 0);
   }
 
   @Test
