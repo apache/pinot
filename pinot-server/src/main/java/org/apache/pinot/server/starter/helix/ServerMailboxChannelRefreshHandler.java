@@ -58,9 +58,10 @@ import org.slf4j.LoggerFactory;
 /// This handler detects the transition in step 4 and refreshes the channel to that server: the channel resolves the
 /// server's hostname again before the next send, and connects without waiting for its reconnect backoff. Resolving
 /// again matters because the restarted server may have a new IP address. The channel last resolved the hostname when
-/// the old connection was lost, while DNS could still return the old address, and it would reconnect there. When
-/// another server took over that address and listens on the same port, the connection succeeds and the data goes to
-/// the wrong server.
+/// the old connection was lost, while DNS could still return the old address. A sender resolves again before a stream
+/// only when the channel has no connection, so a channel that connected to the old address before DNS changed keeps
+/// it. When another server took over that address and listens on the same port, the connection succeeds and the data
+/// goes to the wrong server.
 ///
 /// It also shuts down the channel to the old mailbox address of a server that moved to another address (for example a
 /// new port after a restart) or left the cluster, since nothing will use it again.
