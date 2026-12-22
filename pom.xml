@@ -256,7 +256,7 @@
     <audienceannotations.version>0.15.1</audienceannotations.version>
     <clp-ffi.version>0.4.7</clp-ffi.version>
     <stax2-api.version>4.3.2</stax2-api.version>
-    <aws.sdk.version>2.61.3</aws.sdk.version>
+    <aws.sdk.version>2.61.4</aws.sdk.version>
     <azure.sdk.version>1.3.10</azure.sdk.version>
     <azure.msal4j.version>1.26.1</azure.msal4j.version>
     <joda-time.version>2.15.2</joda-time.version>
@@ -272,7 +272,7 @@
     <checker-qual.version>4.5.0</checker-qual.version>
     <groovy.version>3.0.25</groovy.version>
     <xml-apis.version>2.0.2</xml-apis.version>
-    <roaring-bitmap.version>1.6.32</roaring-bitmap.version>
+    <roaring-bitmap.version>1.7.0</roaring-bitmap.version>
     <prometheus.jmx-exporter.version>1.7.0</prometheus.jmx-exporter.version>
     <prometheus.metrics.version>1.10.0</prometheus.metrics.version>
     <fastutil.version>8.5.19</fastutil.version>
@@ -335,7 +335,7 @@
     <httpcore5.version>5.5.1</httpcore5.version>
 
     <!-- Google Libraries -->
-    <protobuf.version>4.37.0</protobuf.version>
+    <protobuf.version>4.37.1</protobuf.version>
     <grpc.version>1.86.0</grpc.version>
     <guava.version>33.8.0-jre</guava.version>
     <google.cloud.libraries.version>26.97.0</google.cloud.libraries.version>
