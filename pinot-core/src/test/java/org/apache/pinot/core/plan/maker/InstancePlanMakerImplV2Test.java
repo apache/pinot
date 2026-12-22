@@ -50,6 +50,7 @@ import org.apache.pinot.spi.exception.TerminationException;
 import org.apache.pinot.spi.query.QueryThreadContext;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 import org.apache.pinot.spi.utils.CommonConstants.Server;
+import org.apache.pinot.spi.utils.CommonConstants.Server.ExpressionDictFilterMode;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
 import org.apache.pinot.sql.parsers.rewriter.RlsUtils;
 import org.testng.annotations.Test;
@@ -138,6 +139,35 @@ public class InstancePlanMakerImplV2Test {
     config.setProperty(Server.MAX_EXECUTION_THREADS, 4);
     config.setProperty(Server.DEFAULT_EXECUTION_THREADS, 8);
     planMaker.init(config);
+  }
+
+  /// The dictionary evaluation of filter expressions is off unless the server config or the query option turns it on.
+  @Test
+  public void testExpressionDictFilterMode() {
+    QueryContext queryContext = buildQueryContext(null);
+    new InstancePlanMakerImplV2().applyQueryOptions(queryContext);
+    assertEquals(queryContext.getExpressionDictFilterMode(), ExpressionDictFilterMode.OFF);
+
+    InstancePlanMakerImplV2 planMaker = new InstancePlanMakerImplV2();
+    PinotConfiguration config = new PinotConfiguration();
+    config.setProperty(Server.EXPRESSION_DICT_FILTER_MODE, "auto");
+    planMaker.init(config);
+    queryContext = buildQueryContext(null);
+    planMaker.applyQueryOptions(queryContext);
+    assertEquals(queryContext.getExpressionDictFilterMode(), ExpressionDictFilterMode.AUTO);
+
+    // The query option overrides the server config
+    queryContext = buildQueryContext(null);
+    queryContext.getQueryOptions().put(QueryOptionKey.EXPRESSION_DICT_FILTER_MODE, "off");
+    planMaker.applyQueryOptions(queryContext);
+    assertEquals(queryContext.getExpressionDictFilterMode(), ExpressionDictFilterMode.OFF);
+  }
+
+  @Test(expectedExceptions = IllegalStateException.class)
+  public void testInitRejectsInvalidExpressionDictFilterMode() {
+    PinotConfiguration config = new PinotConfiguration();
+    config.setProperty(Server.EXPRESSION_DICT_FILTER_MODE, "fast");
+    new InstancePlanMakerImplV2().init(config);
   }
 
   @Test

@@ -25,17 +25,19 @@ import java.util.TreeMap;
 import javax.annotation.Nullable;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.sql.type.MapSqlType;
+import org.apache.pinot.common.function.sql.JsonTextSqlType;
 
 
 /// Calcite type of an OPEN_STRUCT column.
 ///
 /// It is a `MAP<VARCHAR, VARCHAR>` so that `col['key']` validates as a map lookup, and it carries the column's
 /// declared child field specs as Calcite types. The `ITEM` operator uses a key's declared type or VARCHAR for an
-/// undeclared key. Selecting the whole column returns JSON text.
+/// undeclared key. Selecting the whole column returns JSON text, and JSON functions accept the column as their
+/// document ([JsonTextSqlType]).
 ///
 /// The declared types are part of the digest, so two OPEN_STRUCT columns with different declarations are different
 /// types after canonicalization. Instances are immutable.
-public class OpenStructSqlType extends MapSqlType {
+public class OpenStructSqlType extends MapSqlType implements JsonTextSqlType {
   private final Map<String, RelDataType> _declaredKeyTypes;
 
   public OpenStructSqlType(RelDataType keyType, RelDataType valueType, boolean isNullable,
