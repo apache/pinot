@@ -470,8 +470,11 @@ public abstract class BaseSegmentCreator implements SegmentCreator {
                 timeUnit = TimeUnit.MILLISECONDS;
               } else {
                 // by default, time column type is TimeColumnType.EPOCH
-                startTime = Long.parseLong(startTimeStr);
-                endTime = Long.parseLong(endTimeStr);
+                // The metadata has no field for the format size, so a value in '5:MINUTES:EPOCH' is written in minutes
+                DateTimeFormatSpec formatSpec = _config.getDateTimeFormatSpec();
+                int size = formatSpec != null ? formatSpec.getColumnSize() : 1;
+                startTime = Math.multiplyExact(Long.parseLong(startTimeStr), size);
+                endTime = Math.multiplyExact(Long.parseLong(endTimeStr), size);
                 timeUnit = Preconditions.checkNotNull(_config.getSegmentTimeUnit());
               }
             } else {
