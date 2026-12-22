@@ -24,12 +24,14 @@ import java.util.List;
 import java.util.OptionalInt;
 import javax.annotation.Nullable;
 import org.apache.pinot.common.request.context.predicate.Predicate;
+import org.apache.pinot.core.common.BlockDocIdIterator;
 import org.apache.pinot.core.operator.filter.predicate.BaseDictIdBasedRegexpLikePredicateEvaluator;
 import org.apache.pinot.core.operator.filter.predicate.PredicateEvaluator;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.index.reader.NullValueVectorReader;
 import org.apache.pinot.spi.config.table.FieldConfig;
+import org.apache.pinot.spi.utils.CommonConstants.Server.ExpressionDictFilterMode;
 import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 import org.roaringbitmap.buffer.MutableRoaringBitmap;
 
@@ -288,6 +290,50 @@ public class FilterOperatorUtils {
   public static BaseFilterOperator getLeafFilterOperator(QueryContext queryContext,
       PredicateEvaluator predicateEvaluator, DataSource dataSource, int numDocs) {
     return _instance.getLeafFilterOperator(queryContext, predicateEvaluator, dataSource, numDocs);
+  }
+
+  /// Returns the leaf filter operator for a dictionary-based evaluator of a predicate on a function of the column (see
+  /// `DictIdSetPredicateEvaluator`).
+  ///
+  /// [ExpressionDictFilterMode#AUTO] picks the operator like for a predicate on the column, through
+  /// [#getLeafFilterOperator]. [ExpressionDictFilterMode#INVERTED] uses the inverted index whenever the column has one
+  /// that the query can use, and [ExpressionDictFilterMode#SCAN] always scans the dictionary ids of the forward index.
+  /// Both forced modes keep the handling of an always-true or always-false evaluator of [#getLeafFilterOperator].
+  /// They are switches to compare the operators, so they build the operator directly: a custom [Implementation] sees
+  /// these predicates only in [ExpressionDictFilterMode#AUTO].
+  ///
+  /// A [ScanBasedFilterOperator] on a column with null rows skips the null rows in the scan itself, so that a parent
+  /// AND restricts the scan to its own candidates even without the AND restriction push-down.
+  public static BaseFilterOperator getDictionaryExpressionLeafFilterOperator(QueryContext queryContext,
+      PredicateEvaluator predicateEvaluator, DataSource dataSource, int numDocs, ExpressionDictFilterMode mode) {
+    if (predicateEvaluator.isAlwaysTrue() || predicateEvaluator.isAlwaysFalse()) {
+      return getLeafFilterOperator(queryContext, predicateEvaluator, dataSource, numDocs);
+    }
+    switch (mode) {
+      case INVERTED:
+        // A sorted column returns its sorted index as inverted index, which InvertedIndexFilterOperator cannot read
+        if (!dataSource.getDataSourceMetadata().isSorted() && dataSource.getInvertedIndex() != null
+            && queryContext.isIndexUseAllowed(dataSource, FieldConfig.IndexType.INVERTED)) {
+          return new InvertedIndexFilterOperator(queryContext, predicateEvaluator, dataSource, numDocs);
+        }
+        return getLeafFilterOperator(queryContext, predicateEvaluator, dataSource, numDocs);
+      case SCAN:
+        return newNullSkippingScan(queryContext, predicateEvaluator, dataSource, numDocs);
+      default:
+        BaseFilterOperator filterOperator = getLeafFilterOperator(queryContext, predicateEvaluator, dataSource,
+            numDocs);
+        if (filterOperator instanceof ScanBasedFilterOperator && filterOperator.mayHaveNulls()) {
+          return newNullSkippingScan(queryContext, predicateEvaluator, dataSource, numDocs);
+        }
+        return filterOperator;
+    }
+  }
+
+  // TODO: Skip the null rows in every scan, see https://github.com/apache/pinot/issues/20465
+  private static ScanBasedFilterOperator newNullSkippingScan(QueryContext queryContext,
+      PredicateEvaluator predicateEvaluator, DataSource dataSource, int numDocs) {
+    return new ScanBasedFilterOperator(queryContext, predicateEvaluator, dataSource, numDocs,
+        BlockDocIdIterator.OPTIMAL_ITERATOR_BATCH_SIZE, true);
   }
 
   /// Returns the AND filter operator or equivalent filter operator.

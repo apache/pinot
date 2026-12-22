@@ -128,6 +128,8 @@ public class ThriftRecordExtractorTest {
   public void testNullForUnsetOptionalField() {
     // optionalStringField is left unset; thrift returns null for unset optional fields.
     assertNull(extract(baseRecord(), "optionalStringField"));
+    // ThriftSampleData leaves its optional i32 field `id` unset, which holds 0.
+    assertNull(extract(new ThriftSampleData(), "id"));
   }
 
   // === Nested struct → Map ===

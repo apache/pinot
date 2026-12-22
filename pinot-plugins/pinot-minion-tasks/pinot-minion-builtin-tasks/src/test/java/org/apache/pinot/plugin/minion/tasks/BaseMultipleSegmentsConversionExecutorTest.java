@@ -43,7 +43,7 @@ import org.apache.pinot.core.minion.PinotTaskConfig;
 import org.apache.pinot.minion.MinionConf;
 import org.apache.pinot.minion.MinionContext;
 import org.apache.pinot.minion.event.MinionEventObservers;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.utils.SegmentPushUtils;
 import org.apache.pinot.segment.spi.V1Constants;
@@ -378,8 +378,8 @@ public class BaseMultipleSegmentsConversionExecutorTest {
     config.setInstanceType(InstanceType.MINION);
     config.setOutDir(new File(_tempDir, "built").getPath());
     config.setSegmentName(segmentName);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(List.of(row)));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config,
+        new GenericRowRecordReader(List.of(row)));
     driver.build();
     return new File(new File(_tempDir, "built"), segmentName);
   }

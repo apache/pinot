@@ -22,10 +22,13 @@ import com.google.common.base.Preconditions;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import javax.annotation.Nullable;
 import org.apache.commons.collections4.CollectionUtils;
+import org.apache.pinot.segment.local.utils.DataTypeTransformerUtils;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.UpsertConfig;
 import org.apache.pinot.spi.config.table.ingestion.EnrichmentConfig;
@@ -73,19 +76,20 @@ public class RecordTransformerUtils {
       boolean skipPreComplexTypeTransformers, boolean skipComplexTypeTransformer,
       boolean skipPostComplexTypeTransformers, boolean skipFilterTransformer) {
     List<RecordTransformer> transformers = new ArrayList<>();
+    ComplexTypeTransformer complexTypeTransformer = !skipComplexTypeTransformer
+        ? ComplexTypeTransformer.create(tableConfig)
+        : null;
     if (!skipPreComplexTypeTransformers) {
-      addSourceFieldDataTypeTransformer(tableConfig, transformers, true);
+      addSourceFieldDataTypeTransformer(tableConfig, schema, complexTypeTransformer, transformers, true);
       addRecordEnricherTransformers(tableConfig, transformers, true);
     }
-    if (!skipComplexTypeTransformer) {
-      addIfNotNoOp(transformers, ComplexTypeTransformer.create(tableConfig));
-    }
+    addIfNotNoOp(transformers, complexTypeTransformer);
     if (skipPostComplexTypeTransformers) {
       return transformers;
     }
     Preconditions.checkState(schema != null,
         "Schema must be provided when post complex type transformers are requested");
-    addSourceFieldDataTypeTransformer(tableConfig, transformers, false);
+    addSourceFieldDataTypeTransformer(tableConfig, schema, null, transformers, false);
     addRecordEnricherTransformers(tableConfig, transformers, false);
     addIfNotNoOp(transformers, new ExpressionTransformer(tableConfig, schema));
     if (!skipFilterTransformer) {
@@ -142,7 +146,15 @@ public class RecordTransformerUtils {
     }
   }
 
-  private static void addSourceFieldDataTypeTransformer(TableConfig tableConfig, List<RecordTransformer> transformers,
+  /// Adds a [DataTypeTransformer] that fixes the data types of the source fields of the given phase, if any.
+  /// `complexTypeTransformer` is the transformer that follows the fix and renames the source fields, or `null` when
+  /// none does.
+  ///
+  /// The transformer checks the UUID primary keys in the source fields whose conversion turns strings into bytes (see
+  /// [DataTypeTransformerUtils#convertsStringToBytes]). Other source fields keep the strings for the conversion of the
+  /// schema column to check, after the filter and per unnested row.
+  private static void addSourceFieldDataTypeTransformer(TableConfig tableConfig, @Nullable Schema schema,
+      @Nullable ComplexTypeTransformer complexTypeTransformer, List<RecordTransformer> transformers,
       boolean preComplexTypeTransform) {
     IngestionConfig ingestionConfig = tableConfig.getIngestionConfig();
     if (ingestionConfig == null) {
@@ -160,9 +172,25 @@ public class RecordTransformerUtils {
         dataTypes.put(sourceFieldConfig.getName(), sourceFieldConfig.getDataType());
       }
     }
-    if (!dataTypes.isEmpty()) {
-      transformers.add(new DataTypeTransformer(tableConfig, dataTypes));
+    if (dataTypes.isEmpty()) {
+      return;
     }
+    Set<String> uuidPrimaryKeyColumns =
+        schema != null ? DataTypeTransformerUtils.getUuidPrimaryKeyColumns(tableConfig, schema) : Set.of();
+    Set<String> uuidPrimaryKeyFields = new HashSet<>();
+    if (!uuidPrimaryKeyColumns.isEmpty()) {
+      for (Map.Entry<String, PinotDataType> entry : dataTypes.entrySet()) {
+        if (!DataTypeTransformerUtils.convertsStringToBytes(entry.getValue())) {
+          continue;
+        }
+        String field = entry.getKey();
+        String renamedField = complexTypeTransformer != null ? complexTypeTransformer.renamePrefix(field) : null;
+        if (uuidPrimaryKeyColumns.contains(renamedField != null ? renamedField : field)) {
+          uuidPrimaryKeyFields.add(field);
+        }
+      }
+    }
+    transformers.add(new DataTypeTransformer(tableConfig, dataTypes, uuidPrimaryKeyFields));
   }
 
   private static void addRecordEnricherTransformers(TableConfig tableConfig, List<RecordTransformer> transformers,

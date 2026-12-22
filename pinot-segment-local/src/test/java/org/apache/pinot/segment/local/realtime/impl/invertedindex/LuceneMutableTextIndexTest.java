@@ -518,6 +518,38 @@ public class LuceneMutableTextIndexTest {
   }
 
   @Test
+  public void testGetSearchableDocCountAfterFailedAdd()
+      throws IOException {
+    TextIndexConfig config = new TextIndexConfigBuilder().withLuceneAnalyzerClass(CUSTOM_ANALYZER_FQCN).build();
+    RealtimeLuceneTextIndex index = new RealtimeLuceneTextIndex(TEXT_COLUMN_NAME, INDEX_DIR,
+        "table__0__" + SEGMENT_NAME_SUFFIX_COUNTER.getAndIncrement() + "__20240601T1818Z", config);
+    try {
+      // The analyzer makes one term of a value, and Lucene rejects a document with a term of this length
+      String rejectedValue = "a".repeat(40_000);
+      index.add("adam");
+      index.getSearcherManager().maybeRefreshBlocking();
+      expectThrows(RuntimeException.class, () -> index.add(rejectedValue));
+      index.getSearcherManager().maybeRefreshBlocking();
+      assertEquals(index.getSearchableDocCount(), 2);
+
+      index.add("bob");
+      index.getSearcherManager().maybeRefreshBlocking();
+      assertEquals(index.getSearchableDocCount(), 3);
+      assertEquals(index.getDocIds("bob"), ImmutableRoaringBitmap.bitmapOf(2));
+      assertEquals(index.getNumMatchingDocs("bob", null), 1);
+
+      expectThrows(RuntimeException.class, () -> index.add(new String[]{"carl", rejectedValue}));
+      index.add("dave");
+      index.getSearcherManager().maybeRefreshBlocking();
+      assertEquals(index.getSearchableDocCount(), 5);
+      assertEquals(index.getDocIds("carl"), ImmutableRoaringBitmap.bitmapOf());
+      assertEquals(index.getDocIds("dave"), ImmutableRoaringBitmap.bitmapOf(4));
+    } finally {
+      index.close();
+    }
+  }
+
+  @Test
   public void testQueries() {
     configureIndex(null, null, null, null);
     TestUtils.waitForCondition(aVoid -> {

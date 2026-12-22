@@ -20,6 +20,7 @@ package org.apache.pinot.query.runtime.queries;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -27,7 +28,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
+import org.apache.pinot.common.function.FunctionUtils;
 import org.apache.pinot.common.response.broker.ResultTable;
+import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.query.QueryEnvironmentTestBase;
 import org.apache.pinot.query.QueryServerEnclosure;
 import org.apache.pinot.query.mailbox.MailboxService;
@@ -52,6 +55,7 @@ import org.apache.pinot.sql.parsers.rewriter.RlsUtils;
 import org.assertj.core.api.Assertions;
 import org.intellij.lang.annotations.Language;
 import org.testng.Assert;
+import org.testng.SkipException;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
@@ -232,10 +236,19 @@ public class QueryRunnerTest extends QueryRunnerTestBase {
   /// reports less than the input whose call it contains and the subtraction goes negative. A query whose filter
   /// matches nothing makes the end-of-stream block the only block a stage handles, which is when the whole of the
   /// send's time would be missing.
+  ///
+  /// The time stats have millisecond resolution, and a node that reports 0 has no self stat to check. With a filter
+  /// that the server resolves by pruning segments, the whole query often reports 0 everywhere and the test fails.
+  /// So the filter sleeps a few milliseconds on every row it reads: it still matches nothing, but the leaf takes
+  /// measurable time, and so do the operators that wait for it. The sleep argument is a column, so the planner cannot
+  /// fold the filter into a constant. `sleep` only sleeps when assertions are enabled, so the test needs them.
   @Test
   public void testSelfStatsAreNotNegative() {
+    if (!FunctionUtils.isAssertEnabled()) {
+      throw new SkipException("sleep() only sleeps when assertions are enabled");
+    }
     @Language("sql")
-    String sql = "SELECT col1, COUNT(*) FROM a WHERE col1 = 'no-such-value' GROUP BY col1";
+    String sql = "SELECT col1, COUNT(*) FROM a WHERE sleep(LENGTH(col1)) < 0 GROUP BY col1";
     QueryDispatcher.QueryResult queryResult = queryRunner(sql, true);
     Map<Integer, DispatchablePlanFragment> planNodes = planQuery(sql).getQueryPlan().getQueryStageMap();
     ObjectNode statsTree =
@@ -568,6 +581,75 @@ public class QueryRunnerTest extends QueryRunnerTestBase {
         new int[0], 15);
   }
 
+  /// Runs each expression on the leaf stage (`col3`) and, if `checkIntermediateStage`, through the join in an
+  /// intermediate stage (`a.col3 * b.col3`, also 1). A scale-zero decimal operand keeps decimal semantics in the
+  /// enclosing arithmetic and does not narrow a `REAL` result. A fractional decimal operand runs as `DOUBLE`.
+  @Test(dataProvider = "arithmeticDecimalOperandSql")
+  public void testArithmeticFunctionDecimalOperand(String expression, String expectedValue,
+      @Nullable ColumnDataType expectedType, boolean checkIntermediateStage) {
+    List<String> sqls = new ArrayList<>();
+    sqls.add("SELECT " + String.format(expression, "col3") + " FROM a WHERE col3 = 1");
+    if (checkIntermediateStage) {
+      sqls.add("SELECT " + String.format(expression, "a.col3 * b.col3")
+          + " FROM a JOIN b ON a.col1 = b.col1 WHERE a.col3 = 1");
+    }
+    for (String sql : sqls) {
+      QueryDispatcher.QueryResult queryResult = queryRunner(sql, false);
+      assertNull(queryResult.getProcessingException(), "Query failed: " + queryResult.getProcessingException());
+      ResultTable resultTable = queryResult.getResultTable();
+      assertNotNull(resultTable, "Query returned no result table: " + sql);
+      assertEquals(resultTable.getRows().size(), 9, sql);
+      if (expectedType != null) {
+        assertEquals(resultTable.getDataSchema().getColumnDataType(0), expectedType, sql);
+      }
+      for (Object[] row : resultTable.getRows()) {
+        assertEquals(new BigDecimal(row[0].toString()).compareTo(new BigDecimal(expectedValue)), 0,
+            sql + " returned " + row[0]);
+      }
+    }
+  }
+
+  /// `greatest` above an aggregate runs in a downstream stage, which reads the aggregate result from the stage before
+  /// it. With the literal `1.0` (`DECIMAL(2, 1)`), the result is typed and runs as `DOUBLE`, also inside a cast.
+  @Test
+  public void testGreatestOfAggregateWithDecimalLiteral() {
+    // SUM(col3) over table a is 3 segments x (1 + 42 + 1 + 42 + 1) = 261.
+    for (String sql : new String[]{
+        "SELECT greatest(CAST(SUM(col3) AS DOUBLE), 1.0) FROM a",
+        "SELECT CAST(greatest(CAST(SUM(col3) AS DOUBLE), 1.0) AS DOUBLE) FROM a"
+    }) {
+      QueryDispatcher.QueryResult queryResult = queryRunner(sql, false);
+      assertNull(queryResult.getProcessingException(), "Query failed: " + queryResult.getProcessingException());
+      ResultTable resultTable = queryResult.getResultTable();
+      assertNotNull(resultTable, "Query returned no result table: " + sql);
+      assertEquals(resultTable.getDataSchema().getColumnDataType(0), ColumnDataType.DOUBLE, sql);
+      assertEquals(resultTable.getRows().size(), 1, sql);
+      assertEquals(resultTable.getRows().get(0)[0], 261D, sql);
+    }
+  }
+
+  @DataProvider(name = "arithmeticDecimalOperandSql")
+  public Object[][] arithmeticDecimalOperandSql() {
+    return new Object[][]{
+        // Scale-zero decimal: the division is not an integer division and the addition does not overflow INT.
+        {"greatest(%s, CAST(3 AS DECIMAL(5, 0))) / 2", "1.5", null, true},
+        {"greatest(%s, CAST(2147483647 AS DECIMAL(10, 0))) + 1", "2147483648", null, true},
+        // Scale-zero decimal with REAL: the leaf does not round the result to a float. The intermediate stage runs
+        // (FLOAT, INT) and (FLOAT, LONG) with the FLOAT implementation, which rounds these values. So it is not
+        // checked.
+        {"greatest(CAST(%s AS REAL), CAST(16777217 AS DECIMAL(20, 0)))", "16777217", null, false},
+        {"greatest(CAST(%s AS REAL), CAST(16777217 AS DECIMAL(8, 0)))", "16777217", null, false},
+        {"least(CAST(%s AS REAL), CAST(-16777217 AS DECIMAL(20, 0)))", "-16777217", null, false},
+        // Fractional decimal: runs and is typed as DOUBLE.
+        {"greatest(CAST(%s AS DOUBLE), 1.5)", "1.5", ColumnDataType.DOUBLE, true},
+        {"least(%s, 0.5)", "0.5", ColumnDataType.DOUBLE, true},
+        {"greatest(%s, 1.5) / 2", "0.75", ColumnDataType.DOUBLE, true},
+        {"greatest(CAST(%s AS REAL), 16777217.5)", "16777217.5", ColumnDataType.DOUBLE, true},
+        {"moduloOrZero(%s, 2.5)", "1", ColumnDataType.DOUBLE, true},
+        {"negate(%s * 1.5)", "-1.5", ColumnDataType.DOUBLE, true}
+    };
+  }
+
   private void assertSingleColumnValue(String sql, Object expectedValue, int expectedRows) {
     QueryDispatcher.QueryResult queryResult = queryRunner(sql, false);
     assertNull(queryResult.getProcessingException(), "Query failed: " + queryResult.getProcessingException());
@@ -753,6 +835,14 @@ public class QueryRunnerTest extends QueryRunnerTestBase {
     List<Object[]> testCases = new ArrayList<>();
     // Missing index
     testCases.add(new Object[]{"SELECT col1 FROM a WHERE textMatch(col1, 'f') LIMIT 10", "without text index"});
+
+    // The leaf stops at numGroupsLimit = 1 while the hint keeps the intermediate stage under its own limit, so only
+    // the leaf can detect that groups were dropped
+    testCases.add(new Object[]{
+        "SET numGroupsLimit = 1; SET errorOnNumGroupsLimit = true; "
+            + "SELECT /*+ aggOptions(num_groups_limit='100') */ col1, COUNT(*) FROM a GROUP BY col1",
+        "NUM_GROUPS_LIMIT has been reached at: LeafOperator"
+    });
     testCases.add(new Object[]{"SELECT col1, textMatch(col1, 'f') FROM a LIMIT 10", "without text index"});
 
     // Query hint with dynamic broadcast pipeline breaker should return error upstream

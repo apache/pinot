@@ -107,6 +107,12 @@ public class ZkBasicAuthAccessControlFactory extends AccessControlFactory {
       return authorizeTables(requesterIdentity, tables, BasicAuthPrincipal::hasPhysicalTable);
     }
 
+    @Override
+    public boolean hasAccessToSqlRouting(RequesterIdentity requesterIdentity, HttpHeaders httpHeaders,
+        String tableName) {
+      return authorizePhysicalTables(requesterIdentity, Set.of(tableName)).hasAccess();
+    }
+
     private TableAuthorizationResult authorizeTables(RequesterIdentity requesterIdentity, Set<String> tables,
         BiPredicate<BasicAuthPrincipal, String> hasTableAccess) {
       Optional<ZkBasicAuthPrincipal> principalOpt = getPrincipalAuth(requesterIdentity);
@@ -158,10 +164,11 @@ public class ZkBasicAuthAccessControlFactory extends AccessControlFactory {
           continue;
         }
 
-        ZkBasicAuthPrincipal principal = BasicAuthPrincipalUtils.extractBasicAuthPrincipal(userConfig);
+        Optional<ZkBasicAuthPrincipal> principal = BasicAuthPrincipalUtils.tryExtractBasicAuthPrincipal(userConfig);
         // A user config can change while credentials are being verified.
-        if (passwordMatches(principal, password) && _userCache.getBrokerUserConfigForUsername(username) == userConfig) {
-          return Optional.of(principal);
+        if (principal.isPresent() && passwordMatches(principal.get(), password)
+            && _userCache.getBrokerUserConfigForUsername(username) == userConfig) {
+          return principal;
         }
       }
       return Optional.empty();

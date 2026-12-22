@@ -20,6 +20,7 @@ package org.apache.pinot.broker.requesthandler;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import java.net.URI;
 import java.net.URISyntaxException;
@@ -44,6 +45,7 @@ import org.apache.pinot.broker.api.AccessControl;
 import org.apache.pinot.broker.broker.AccessControlFactory;
 import org.apache.pinot.broker.queryquota.QueryQuotaManager;
 import org.apache.pinot.broker.routing.manager.BrokerRoutingManager;
+import org.apache.pinot.common.config.provider.ColumnNameResolver;
 import org.apache.pinot.common.config.provider.TableCache;
 import org.apache.pinot.common.datatable.DataTable;
 import org.apache.pinot.common.metrics.BrokerMeter;
@@ -57,6 +59,7 @@ import org.apache.pinot.common.response.broker.ResultTable;
 import org.apache.pinot.common.response.mapper.TimeSeriesResponseMapper;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.common.utils.HumanReadableDuration;
+import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.core.routing.MultiClusterRoutingContext;
@@ -260,6 +263,9 @@ public class TimeSeriesRequestHandler extends BaseBrokerRequestHandler {
     Duration timeout = StringUtils.isNotBlank(mergedParams.get("timeout"))
         ? HumanReadableDuration.from(mergedParams.get("timeout")) : Duration.ofMillis(_brokerTimeoutMs);
     Map<String, String> queryOptions = parseQueryOptionsFromJson(mergedParams.get("queryOptions"));
+    if (queryOptions != null) {
+      RequestUtils.validateClientQueryOptions(queryOptions);
+    }
     Preconditions.checkNotNull(query, "Query cannot be null");
     Preconditions.checkNotNull(startTs, "Start time cannot be null");
     Preconditions.checkNotNull(endTs, "End time cannot be null");
@@ -318,9 +324,7 @@ public class TimeSeriesRequestHandler extends BaseBrokerRequestHandler {
       while (!nodeStack.isEmpty()) {
         BaseTimeSeriesPlanNode currNode = nodeStack.pop();
         if (currNode instanceof LeafTimeSeriesPlanNode) {
-          String rawTableName = TableNameBuilder.extractRawTableName(
-              ((LeafTimeSeriesPlanNode) currNode).getTableName());
-          validateColumnNames((LeafTimeSeriesPlanNode) currNode, _tableCache.getSchema(rawTableName));
+          validateLeafNode((LeafTimeSeriesPlanNode) currNode);
         }
         for (BaseTimeSeriesPlanNode child : currNode.getInputs()) {
           nodeStack.push(child);
@@ -328,10 +332,39 @@ public class TimeSeriesRequestHandler extends BaseBrokerRequestHandler {
       }
     }
     if (dispatchablePlan.getBrokerFragment() instanceof LeafTimeSeriesPlanNode) {
-      String rawTableName = TableNameBuilder.extractRawTableName(
-          ((LeafTimeSeriesPlanNode) dispatchablePlan.getBrokerFragment()).getTableName());
-      validateColumnNames((LeafTimeSeriesPlanNode) dispatchablePlan.getBrokerFragment(),
-          _tableCache.getSchema(rawTableName));
+      validateLeafNode((LeafTimeSeriesPlanNode) dispatchablePlan.getBrokerFragment());
+    }
+  }
+
+  private void validateLeafNode(LeafTimeSeriesPlanNode leafNode) {
+    String rawTableName = TableNameBuilder.extractRawTableName(leafNode.getTableName());
+    // One table cache read for both, so the mode and the schema come from the same version of the schema
+    ColumnNameResolver columnNameResolver = _tableCache.getColumnNameResolver(rawTableName);
+    rejectTableResolvingQueryNames(rawTableName, columnNameResolver);
+    validateColumnNames(leafNode,
+        columnNameResolver != null ? columnNameResolver.getSchema() : _tableCache.getSchema(rawTableName));
+  }
+
+  /// Rejects a table whose schema resolves aliases (see [org.apache.pinot.spi.data.ColumnNameMode]), or sets a mode
+  /// this broker does not recognize. The time series engine sends its column names to servers as written, and servers
+  /// read them as physical column names, so a query would fail on a renamed column's alias, and read the other column
+  /// when aliases swap two names.
+  // TODO: support those tables by resolving the query names of the plan
+  @VisibleForTesting
+  static void rejectTableResolvingQueryNames(String rawTableName, @Nullable ColumnNameResolver columnNameResolver) {
+    if (columnNameResolver == null) {
+      return;
+    }
+    String unrecognizedColumnNameMode = columnNameResolver.getUnrecognizedColumnNameMode();
+    if (unrecognizedColumnNameMode != null) {
+      throw QueryErrorCode.QUERY_VALIDATION.asException(
+          "Unrecognized column name mode: " + unrecognizedColumnNameMode + " of table: " + rawTableName
+              + ", which needs a newer broker");
+    }
+    if (columnNameResolver.getColumnNameMode().usesAliases()) {
+      throw QueryErrorCode.QUERY_VALIDATION.asException(
+          "The time series engine does not support table: " + rawTableName + " with column name mode: "
+              + columnNameResolver.getColumnNameMode() + " yet");
     }
   }
 

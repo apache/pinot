@@ -213,11 +213,15 @@ public class BrokerGrpcServer extends PinotQueryBrokerGrpc.PinotQueryBrokerImplB
     _brokerMetrics.addMeteredGlobalValue(BrokerMeter.GRPC_BYTES_RECEIVED, request.getSerializedSize());
     String query = request.getSql();
     Map<String, String> metadataMap = request.getMetadataMap();
-    // convert request.getMetadataMap() to JsonNode
+    // A refresh is compiled and validated from its protocol SQL. Its metadata remains available to authentication.
     ObjectNode requestJsonNode = JsonUtils.newObjectNode();
     requestJsonNode.put(CommonConstants.Broker.Request.SQL, query);
-    for (Map.Entry<String, String> entry : metadataMap.entrySet()) {
-      requestJsonNode.put(entry.getKey(), entry.getValue());
+    GrpcRequesterIdentity requesterIdentity = GrpcRequesterIdentity.fromRequest(request);
+    boolean materializedViewRefresh = GrpcRequesterIdentity.isMaterializedViewRefresh(requesterIdentity);
+    if (!materializedViewRefresh) {
+      for (Map.Entry<String, String> entry : metadataMap.entrySet()) {
+        requestJsonNode.put(entry.getKey(), entry.getValue());
+      }
     }
 
     SqlNodeAndOptions sqlNodeAndOptions;
@@ -251,12 +255,14 @@ public class BrokerGrpcServer extends PinotQueryBrokerGrpc.PinotQueryBrokerImplB
     /// rewrite only forgoes an optimization and never changes results.
     String mvRewriteOverride =
         metadataMap.get(CommonConstants.Broker.Request.QueryOptionKey.ENABLE_MATERIALIZED_VIEW_REWRITE);
-    if (mvRewriteOverride != null) {
+    if (materializedViewRefresh) {
+      sqlNodeAndOptions.getOptions().put(CommonConstants.Broker.Request.QueryOptionKey.ENABLE_MATERIALIZED_VIEW_REWRITE,
+          "false");
+    } else if (mvRewriteOverride != null) {
       sqlNodeAndOptions.getOptions()
           .put(CommonConstants.Broker.Request.QueryOptionKey.ENABLE_MATERIALIZED_VIEW_REWRITE, mvRewriteOverride);
     }
 
-    GrpcRequesterIdentity requesterIdentity = GrpcRequesterIdentity.fromRequest(request);
     RequestContext requestContext = new DefaultRequestContext();
     BrokerResponse brokerResponse;
     try {

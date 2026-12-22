@@ -32,9 +32,11 @@ import javax.ws.rs.core.HttpHeaders;
 import org.apache.pinot.broker.api.AccessControl;
 import org.apache.pinot.broker.broker.AccessControlFactory;
 import org.apache.pinot.broker.broker.AllowAllAccessControlFactory;
+import org.apache.pinot.broker.grpc.GrpcRequesterIdentity;
 import org.apache.pinot.broker.queryquota.QueryQuotaManager;
 import org.apache.pinot.common.failuredetector.FailureDetector;
 import org.apache.pinot.common.metrics.BrokerMetrics;
+import org.apache.pinot.common.proto.Broker;
 import org.apache.pinot.common.response.BrokerResponse;
 import org.apache.pinot.common.response.broker.BrokerResponseNativeV2;
 import org.apache.pinot.common.response.broker.QueryProcessingException;
@@ -58,6 +60,7 @@ import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.exception.QueryException;
 import org.apache.pinot.spi.trace.DefaultRequestContext;
 import org.apache.pinot.spi.trace.RequestContext;
+import org.apache.pinot.spi.utils.CommonConstants.Broker.Grpc;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 import org.apache.pinot.spi.utils.CommonConstants.MultiStageQueryRunner;
 import org.apache.pinot.spi.utils.NetUtils;
@@ -112,6 +115,27 @@ public class MultiStageIdSetSubqueryTest {
     _subqueryErrors.clear();
     _requests.clear();
     _completedRequests.clear();
+  }
+
+  @Test
+  public void testNamedRefreshRejectsInSubqueryBeforeExecution()
+      throws Exception {
+    String sql = "WITH filtered AS (SELECT col1 FROM a WHERE inSubquery(col1, '" + SUBQUERY + "') = 1) "
+        + "SELECT COUNT(*) FROM filtered";
+    GrpcRequesterIdentity refresh = GrpcRequesterIdentity.fromRequest(Broker.BrokerRequest.newBuilder()
+        .putMetadata(Grpc.MATERIALIZED_VIEW_REFRESH, "true").putMetadata(Grpc.MATERIALIZED_VIEW_NAME, "mv_OFFLINE")
+        .build());
+    MultiStageBrokerRequestHandler handler = newHandler(new AllowAllAccessControlFactory());
+    QueryException exception = expectThrows(QueryException.class, () -> handler.handleRequestThrowing(REQUEST_ID,
+        sql, RequestUtils.parseQuery(sql), refresh, new DefaultRequestContext(), _httpHeaders));
+    assertEquals(exception.getErrorCode(), QueryErrorCode.QUERY_VALIDATION);
+    assertTrue(exception.getMessage().contains("Materialized-view refresh does not support IN_SUBQUERY"));
+    assertTrue(exception.getMessage().contains("JOIN supported by the refresh handler"));
+    assertNoSubqueryRan();
+
+    _subqueryResponses.put(SUBQUERY, idSetResponse(ID_SET));
+    handleRequest(handler, sql, RequestUtils.parseQuery(sql));
+    assertEquals(getSubqueryRequest()._query, SUBQUERY);
   }
 
   @Test

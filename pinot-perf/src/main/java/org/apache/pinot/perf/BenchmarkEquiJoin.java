@@ -31,7 +31,7 @@ import org.apache.commons.io.FileUtils;
 import org.apache.pinot.common.utils.TarCompressionUtils;
 import org.apache.pinot.integration.tests.BaseClusterIntegrationTest;
 import org.apache.pinot.integration.tests.ClusterIntegrationTestUtils;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
@@ -223,9 +223,8 @@ public class BenchmarkEquiJoin extends BaseClusterIntegrationTest {
         config.setTableName(TABLE_NAME);
         config.setSegmentName(segmentName);
 
-        SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
         try (RecordReader recordReader = new GeneratedDataRecordReader(rows)) {
-          driver.init(config, recordReader);
+          SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, recordReader);
           driver.build();
         }
         //save generator state so that other segments are not identical to this one

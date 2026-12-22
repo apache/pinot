@@ -19,6 +19,7 @@
 package org.apache.pinot.broker.requesthandler;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -34,14 +35,18 @@ import org.apache.calcite.runtime.PairList;
 import org.apache.pinot.broker.api.AccessControl;
 import org.apache.pinot.broker.broker.AccessControlFactory;
 import org.apache.pinot.broker.broker.AllowAllAccessControlFactory;
+import org.apache.pinot.broker.grpc.GrpcRequesterIdentity;
 import org.apache.pinot.broker.queryquota.QueryQuotaManager;
+import org.apache.pinot.common.config.provider.ColumnNameResolver;
 import org.apache.pinot.common.config.provider.TableCache;
 import org.apache.pinot.common.datatable.StatMap;
 import org.apache.pinot.common.failuredetector.FailureDetector;
 import org.apache.pinot.common.failuredetector.FailureDetectorFactory;
 import org.apache.pinot.common.metrics.BrokerMetrics;
+import org.apache.pinot.common.proto.Broker;
 import org.apache.pinot.common.response.BrokerResponse;
 import org.apache.pinot.common.response.broker.BrokerResponseNativeV2;
+import org.apache.pinot.common.response.broker.QueryProcessingException;
 import org.apache.pinot.common.response.broker.ResultTable;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
@@ -75,12 +80,14 @@ import org.apache.pinot.query.runtime.operator.MultiStageOperator;
 import org.apache.pinot.query.runtime.plan.MultiStageQueryStats;
 import org.apache.pinot.query.runtime.plan.pipeline.PipelineBreakerOperator;
 import org.apache.pinot.query.service.dispatch.QueryDispatcher;
+import org.apache.pinot.query.service.dispatch.QueryDispatcher.QueryResult.StageCoverage;
 import org.apache.pinot.spi.accounting.ThreadAccountantUtils;
 import org.apache.pinot.spi.auth.TableAuthorizationResult;
 import org.apache.pinot.spi.auth.TableRowColAccessResultImpl;
 import org.apache.pinot.spi.auth.broker.RequesterIdentity;
 import org.apache.pinot.spi.data.LogicalTableConfig;
 import org.apache.pinot.spi.data.PhysicalTableConfig;
+import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.eventlistener.query.BrokerQueryEventListenerFactory;
 import org.apache.pinot.spi.exception.QueryErrorCode;
@@ -105,15 +112,19 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.MockedConstruction;
 import org.mockito.Mockito;
 import org.testng.Assert;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anySet;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.never;
@@ -124,10 +135,134 @@ import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertSame;
+import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 
 
 public class MultiStageBrokerRequestHandlerTest extends QueryEnvironmentTestBase {
+
+  @Test
+  public void testDefaultHandlerRejectsNamedRefreshBeforePlanning()
+      throws Exception {
+    try (MockedConstruction<QueryDispatcher> ignored = mockConstruction(QueryDispatcher.class)) {
+      MultiStageBrokerRequestHandler handler = newHandler(new PinotConfiguration());
+      try {
+        BrokerResponse response = handleRefresh(handler, "SELECT col1 FROM a");
+        assertEquals(response.getExceptions().getFirst().getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
+        Assert.assertTrue(response.getExceptions().getFirst().getMessage().contains("single-stage query engine"));
+      } finally {
+        handler.shutDown();
+      }
+    }
+  }
+
+  @Test
+  public void testRefreshRequiresUnrestrictedTableReadsWhenRowColumnAuthorizationIsDisabled()
+      throws Exception {
+    PinotConfiguration config = new PinotConfiguration();
+    config.setProperty(CommonConstants.Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH, false);
+    AccessControl accessControl = mock(AccessControl.class, Mockito.CALLS_REAL_METHODS);
+    AccessControlFactory factory = mock(AccessControlFactory.class);
+    when(factory.create()).thenReturn(accessControl);
+    try (MockedConstruction<QueryDispatcher> ignored = mockConstruction(QueryDispatcher.class)) {
+      MultiStageBrokerRequestHandler handler =
+          newHandler(config, mock(RoutingManager.class), mock(FailureDetector.class), null, factory);
+      try {
+        BrokerResponse response = handleRefresh(handler, "SELECT col1 FROM a");
+        assertEquals(response.getExceptions().getFirst().getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
+        assertTrue(response.getExceptions().getFirst().getMessage()
+            .contains("Materialized-view refresh is not authorized"));
+      } finally {
+        handler.shutDown();
+      }
+    }
+  }
+
+  @Test
+  public void testRefreshAuthorizesCompiledPlannedAndRoutedTables()
+      throws Exception {
+    RequesterIdentity publisher = newRefreshIdentity();
+    AccessControl control = mock(AccessControl.class);
+    when(control.canRefreshMaterializedView(publisher, "mv_OFFLINE", Set.of("mv_OFFLINE"))).thenReturn(true);
+    AccessControlFactory factory = mock(AccessControlFactory.class);
+    when(factory.create()).thenReturn(control);
+    try (MockedConstruction<QueryDispatcher> ignored = mockConstruction(QueryDispatcher.class)) {
+      MultiStageBrokerRequestHandler handler = spy(newHandler(new PinotConfiguration(), mock(RoutingManager.class),
+          mock(FailureDetector.class), null, factory));
+      try {
+        doReturn(mock(MultiStageBrokerRequestHandler.MaterializedViewRefreshValidator.class)).when(handler)
+            .prepareMaterializedViewRefresh(anyString(), anyString(), any(), any(), any());
+        String sql = "SELECT col1 FROM events";
+        MultiStageBrokerRequestHandler.MaterializedViewRefreshValidator validator =
+            handler.validateMaterializedViewRefresh(publisher, sql, CalciteSqlParser.compileToSqlNodeAndOptions(sql));
+
+        WorkerMetadata worker = new WorkerMetadata(0, Map.of());
+        worker.setLogicalTableSegmentsMap(Map.of("events_REALTIME", new SegmentsToQuery(List.of("segment"))));
+        DispatchablePlanFragment fragment = mock(DispatchablePlanFragment.class);
+        when(fragment.getWorkerMetadataList()).thenReturn(List.of(worker));
+        DispatchableSubPlan plan = mock(DispatchableSubPlan.class);
+        when(plan.getTableNames()).thenReturn(Set.of("analytics.events"));
+        when(plan.getQueryStageMap()).thenReturn(Map.of(1, fragment));
+
+        expectThrows(QueryException.class, () -> validator.validatePlan(Set.of("events"), plan));
+        verify(control).canRefreshMaterializedView(publisher, "mv_OFFLINE",
+            Set.of("mv_OFFLINE", "events", "analytics.events", "events_REALTIME"));
+      } finally {
+        handler.shutDown();
+      }
+    }
+  }
+
+  @Test
+  public void testRefreshRejectsIncompleteAggregationAndStageStats() {
+    BrokerResponseNativeV2 response = new BrokerResponseNativeV2();
+    DataSchema schema = new DataSchema(new String[]{"col"}, new ColumnDataType[]{ColumnDataType.INT});
+    response.setResultTable(new ResultTable(schema, List.<Object[]>of(new Object[]{42})));
+    // With legacy stats suppressed the result has rows and no warning flags, even if upstream results were truncated.
+    expectThrows(QueryException.class,
+        () -> MultiStageBrokerRequestHandler.validateCompleteRefreshResult(response, null, false));
+    MultiStageBrokerRequestHandler.validateCompleteRefreshResult(response, null, true);
+    expectThrows(QueryException.class,
+        () -> MultiStageBrokerRequestHandler.validateCompleteRefreshResult(response, List.of(), false));
+    List<StageCoverage> complete = Arrays.asList(null, new StageCoverage(1, 0, 0));
+    MultiStageBrokerRequestHandler.validateCompleteRefreshResult(response, complete, false);
+    expectThrows(QueryException.class, () -> MultiStageBrokerRequestHandler.validateCompleteRefreshResult(response,
+        List.of(new StageCoverage(1, 0, 1)), false));
+    expectThrows(QueryException.class, () -> MultiStageBrokerRequestHandler.validateCompleteRefreshResult(response,
+        List.of(new StageCoverage(1, 1, 0)), false));
+
+    response.setRLSFiltersApplied(true);
+    expectThrows(QueryException.class,
+        () -> MultiStageBrokerRequestHandler.validateCompleteRefreshResult(response, complete, false));
+    response.setRLSFiltersApplied(false);
+    response.mergeGroupsTrimmed(true);
+    expectThrows(QueryException.class,
+        () -> MultiStageBrokerRequestHandler.validateCompleteRefreshResult(response, complete, false));
+    BrokerResponseNativeV2 approximated = new BrokerResponseNativeV2();
+    approximated.setResultTable(response.getResultTable());
+    approximated.mergeApproximatedResult(true);
+    expectThrows(QueryException.class,
+        () -> MultiStageBrokerRequestHandler.validateCompleteRefreshResult(approximated, complete, false));
+  }
+
+  private static GrpcRequesterIdentity newRefreshIdentity() {
+    return GrpcRequesterIdentity.fromRequest(Broker.BrokerRequest.newBuilder()
+        .putMetadata(CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_REFRESH, "true")
+        .putMetadata(CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_NAME, "mv_OFFLINE").build());
+  }
+
+  private static BrokerResponse handleRefresh(MultiStageBrokerRequestHandler handler, String query)
+      throws Exception {
+    return handleRefresh(handler, query, newRefreshIdentity());
+  }
+
+  private static BrokerResponse handleRefresh(MultiStageBrokerRequestHandler handler, String query,
+      RequesterIdentity identity)
+      throws Exception {
+    return handler.handleRequest(JsonUtils.newObjectNode().put(CommonConstants.Broker.Request.SQL, query), null,
+        identity, new DefaultRequestContext(), null);
+  }
 
   @Test
   public void testOnQueryCompletionHookReceivesBrokerResponseForMse()
@@ -207,17 +342,45 @@ public class MultiStageBrokerRequestHandlerTest extends QueryEnvironmentTestBase
     PinotConfiguration config = new PinotConfiguration();
     config.setProperty(MultiStageQueryRunner.KEY_OF_QUERY_RUNNER_HOSTNAME, "localhost");
     config.setProperty(MultiStageQueryRunner.KEY_OF_QUERY_RUNNER_PORT, Integer.toString(NetUtils.findOpenPort()));
+    config.setProperty(CommonConstants.Broker.CONFIG_OF_IGNORE_MISSING_SEGMENTS, true);
+    config.setProperty(CommonConstants.Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH, true);
     BrokerQueryEventListenerFactory.init(config);
     QueryQuotaManager queryQuotaManager = mock(QueryQuotaManager.class);
     when(queryQuotaManager.acquire(anyString())).thenReturn(true);
     when(queryQuotaManager.acquireDatabase(anyString())).thenReturn(true);
     when(queryQuotaManager.acquireApplication(anyString())).thenReturn(true);
+    AtomicReference<Map<String, String>> optionsAtPlanning = new AtomicReference<>();
     AtomicReference<DispatchableSubPlan> throttledPlan = new AtomicReference<>();
+    RequesterIdentity publisher = newRefreshIdentity();
+    AccessControl control = spy(new AllowAllAccessControlFactory().create());
+    AccessControlFactory accessFactory = mock(AccessControlFactory.class);
+    when(accessFactory.create()).thenReturn(control);
     try (MockedConstruction<QueryDispatcher> dispatchers = mockConstruction(QueryDispatcher.class)) {
       MultiStageBrokerRequestHandler handler = new MultiStageBrokerRequestHandler(config, "testBrokerId",
-          new BrokerRequestIdGenerator(), routingManager, new AllowAllAccessControlFactory(), queryQuotaManager,
+          new BrokerRequestIdGenerator(), routingManager, accessFactory, queryQuotaManager,
           factory.buildTableCache(), mock(MultiStageQueryThrottler.class), mock(FailureDetector.class),
           ThreadAccountantUtils.getNoOpAccountant(), null, workerManager, workerManager) {
+        @Override
+        protected void prepareCompiledQueryForPlanning(QueryEnvironment.CompiledQuery compiledQuery, long requestId,
+            RequestContext context, HttpHeaders headers) {
+          optionsAtPlanning.set(Map.copyOf(compiledQuery.getOptions()));
+        }
+
+        @Override
+        protected MaterializedViewRefreshValidator prepareMaterializedViewRefresh(String view, String query,
+            SqlNodeAndOptions options, AccessControl accessControl, RequesterIdentity identity) {
+          assertEquals(view, "mv_OFFLINE");
+          assertSame(accessControl, control);
+          return (compiledTables, plan) -> {
+            assertEquals(options.getOptions().get(QueryOptionKey.IGNORE_MISSING_SEGMENTS), "false");
+            assertEquals(compiledTables, Set.of("a"));
+            assertEquals(plan.getTableNames(), Set.of("a"));
+            if (identity != publisher) {
+              throw QueryErrorCode.QUERY_VALIDATION.asException("Rejected refresh plan");
+            }
+          };
+        }
+
         @Override
         protected void prepareStageForDispatch(DispatchablePlanFragment stage, Map<String, String> queryOptions) {
           stage.getCustomProperties().put("testKey", "stage" + stage.getPlanFragment().getFragmentId());
@@ -232,9 +395,45 @@ public class MultiStageBrokerRequestHandlerTest extends QueryEnvironmentTestBase
       try {
         String query = "SELECT col1, COUNT(*) FROM a GROUP BY col1";
 
+        BrokerResponse rejected =
+            handleRefresh(handler, "SET ignoreMissingSegments=true; SET streamStats=false; " + query);
+        assertEquals(rejected.getExceptions().getFirst().getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
+        Assert.assertTrue(rejected.getExceptions().getFirst().getMessage().contains("Rejected refresh plan"));
+        assertEquals(optionsAtPlanning.get().get(QueryOptionKey.IGNORE_MISSING_SEGMENTS), "false");
+        assertEquals(optionsAtPlanning.get().get(QueryOptionKey.STREAM_STATS), "true");
+        assertNull(throttledPlan.get());
+
+        // A scoped refresh grant can admit this publisher without making the table readable by everyone.
+        doReturn(false).when(control).allowsUnrestrictedTableReads(anySet());
+        doReturn(true).when(control).canRefreshMaterializedView(same(publisher), eq("mv_OFFLINE"),
+            eq(Set.of("mv_OFFLINE")));
+        BrokerResponse denied = handleRefresh(handler, query, publisher);
+        assertEquals(denied.getExceptions().getFirst().getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
+        assertTrue(denied.getExceptions().getFirst().getMessage()
+            .contains("Materialized-view refresh is not authorized"));
+        verify(control).canRefreshMaterializedView(same(publisher), eq("mv_OFFLINE"), eq(Set.of("mv_OFFLINE", "a")));
+        assertNull(throttledPlan.get());
+
+        // Once the complete table set is authorized, the same request reaches the normal query throttler.
+        doReturn(true).when(control).canRefreshMaterializedView(same(publisher), eq("mv_OFFLINE"),
+            eq(Set.of("mv_OFFLINE", "a")));
+        BrokerResponse authorized = handleRefresh(handler, query, publisher);
+        assertEquals(authorized.getExceptions().getFirst().getErrorCode(), QueryErrorCode.EXECUTION_TIMEOUT.getId());
+        assertNotNull(throttledPlan.getAndSet(null));
+
+        // Even an authorized publisher cannot refresh from a row-filtered query.
+        optionsAtPlanning.set(null);
+        doReturn(new TableRowColAccessResultImpl(List.of("col1 > 0"))).when(control).getRowColFilters(publisher, "a");
+        BrokerResponse filtered = handleRefresh(handler, query, publisher);
+        QueryProcessingException error = filtered.getExceptions().getFirst();
+        assertEquals(error.getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
+        assertTrue(error.getMessage().contains("error details are withheld because row-level security applies"));
+        assertNull(optionsAtPlanning.get());
+
         // The mocked throttler stops the query before it runs
         BrokerResponse response = handler.handleRequest(query);
         assertEquals(response.getExceptions().get(0).getErrorCode(), QueryErrorCode.EXECUTION_TIMEOUT.getId());
+        assertNull(optionsAtPlanning.get().get(QueryOptionKey.STREAM_STATS));
         Map<Integer, DispatchablePlanFragment> stages = throttledPlan.get().getQueryStageMap();
         assertEquals(stages.size(), 3);
         stages.forEach(
@@ -587,6 +786,49 @@ public class MultiStageBrokerRequestHandlerTest extends QueryEnvironmentTestBase
     verify(throttler).release(10);
   }
 
+  /// The multi-stage engine plans against physical column names, so it rejects a table whose schema resolves aliases.
+  /// It does so before planning, which would otherwise fail first with a column-not-found error on an alias that is not
+  /// also a physical name, and hide why the query cannot run.
+  @Test
+  public void testRejectsTableResolvingAliasesBeforePlanning()
+      throws Exception {
+    Schema schema = Schema.fromString("{\"schemaName\":\"swapped\",\"columnNameMode\":\"ALIASES_OVERRIDE\","
+        + "\"dimensionFieldSpecs\":[{\"name\":\"col1\",\"dataType\":\"INT\",\"aliases\":[\"col2\"]},"
+        + "{\"name\":\"col2\",\"dataType\":\"INT\",\"aliases\":[\"col1\"]}],"
+        + "\"metricFieldSpecs\":[{\"name\":\"col3\",\"dataType\":\"DOUBLE\",\"aliases\":[\"amount\"]}]}");
+    MockRoutingManagerFactory factory = new MockRoutingManagerFactory(1);
+    factory.registerTable(schema, "swapped_OFFLINE");
+    factory.registerEmptyTable("swapped_OFFLINE");
+    RoutingManager routingManager = factory.buildRoutingManager(null);
+    TableCache tableCache = factory.buildTableCache();
+    when(tableCache.getColumnNameResolver("swapped")).thenReturn(ColumnNameResolver.create(schema, false));
+    WorkerManager workerManager =
+        new WorkerManager("Broker_localhost", "localhost", NetUtils.findOpenPort(), routingManager);
+    PinotConfiguration config = new PinotConfiguration();
+    config.setProperty(MultiStageQueryRunner.KEY_OF_QUERY_RUNNER_HOSTNAME, "localhost");
+    config.setProperty(MultiStageQueryRunner.KEY_OF_QUERY_RUNNER_PORT, Integer.toString(NetUtils.findOpenPort()));
+    BrokerQueryEventListenerFactory.init(config);
+    BrokerMetrics.register(mock(BrokerMetrics.class));
+    QueryQuotaManager queryQuotaManager = mock(QueryQuotaManager.class);
+    when(queryQuotaManager.acquire(anyString())).thenReturn(true);
+    when(queryQuotaManager.acquireDatabase(anyString())).thenReturn(true);
+    MultiStageBrokerRequestHandler handler = new MultiStageBrokerRequestHandler(config, "testBrokerId",
+        new BrokerRequestIdGenerator(), routingManager, new AllowAllAccessControlFactory(), queryQuotaManager,
+        tableCache, mock(MultiStageQueryThrottler.class), mock(FailureDetector.class),
+        ThreadAccountantUtils.getNoOpAccountant(), null, workerManager, workerManager);
+
+    // `amount` is only an alias, and the CTE hides the table from a plain FROM clause
+    for (String query : List.of("SELECT amount FROM swapped", "SELECT col1 FROM swapped",
+        "WITH w AS (SELECT amount FROM swapped) SELECT * FROM w")) {
+      BrokerResponse response = handler.handleRequest(query);
+      assertEquals(response.getExceptions().size(), 1, query + ": " + response.getExceptions());
+      assertEquals(response.getExceptions().get(0).getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId(), query);
+      String message = response.getExceptions().get(0).getMessage();
+      assertTrue(message.contains("The multi-stage engine does not support table: swapped with column name mode: "
+          + "ALIASES_OVERRIDE yet, use the single-stage engine"), query + ": " + message);
+    }
+  }
+
   /// An access control can return an empty RLS filter list for a table without row filters. No predicate is attached
   /// for it, so the response must not report that RLS filters were applied.
   @Test
@@ -859,6 +1101,102 @@ public class MultiStageBrokerRequestHandlerTest extends QueryEnvironmentTestBase
     List<Object[]> rows = resultTable.getRows();
     assertEquals(rows.size(), 1);
     assertEquals(rows.get(0)[0], 0L);
+  }
+
+  /// What a leaf stage reports when a scalar function fails: the function and its arguments, which are the values of
+  /// the row it failed on.
+  private static final String LEAKING_ERROR = "Received error query execution result block: {200=Caught exception "
+      + "while invoking method: fromDateTime with arguments: [California, yyyy]}";
+  private static final long FAILING_REQUEST_ID = 4242L;
+
+  @DataProvider
+  public Object[][] failureModes() {
+    return new Object[][]{
+        {"errors returned in the response", false},
+        {"exception thrown after the row filters were attached", true},
+    };
+  }
+
+  /// The handler attaches the row filters to the query options before planning, so a query that fails afterwards has
+  /// them in its options whether it returns its errors or throws them. A thrown error has no `rlsFiltersApplied` flag
+  /// on the response built from it, so that case is the one the options have to carry.
+  @Test(dataProvider = "failureModes")
+  public void testRowFilteredQueryErrorsCarryNoRowValues(String name, boolean thrown)
+      throws Exception {
+    BrokerResponse response = runFailingQuery(true, true, thrown);
+
+    assertEquals(response.getExceptions().size(), 1, name);
+    QueryProcessingException error = response.getExceptions().get(0);
+    assertEquals(error.getErrorCode(), QueryErrorCode.QUERY_EXECUTION.getId(), name);
+    assertEquals(error.getMessage(), "QueryExecutionError: error details are withheld because row-level security "
+        + "applies to this query. An administrator can find them in the broker log under request id 4242.", name);
+  }
+
+  /// Without row filters, or with row-column-level auth off, the error keeps its message, including the row values.
+  @DataProvider
+  public Object[][] unredactedQueries() {
+    return new Object[][]{
+        {"no row filters, errors returned", true, false, false},
+        {"no row filters, exception thrown", true, false, true},
+        {"row-column-level auth off, errors returned", false, true, false},
+        {"row-column-level auth off, exception thrown", false, true, true},
+    };
+  }
+
+  @Test(dataProvider = "unredactedQueries")
+  public void testUnfilteredQueryErrorsKeepTheirMessage(String name, boolean rowColumnLevelAuth, boolean rowFiltered,
+      boolean thrown)
+      throws Exception {
+    BrokerResponse response = runFailingQuery(rowColumnLevelAuth, rowFiltered, thrown);
+
+    assertEquals(response.getExceptions().size(), 1, name);
+    String message = response.getExceptions().get(0).getMessage();
+    assertTrue(message.contains(LEAKING_ERROR), name + ": " + message);
+  }
+
+  /// Sends `SELECT 1` through `handleRequest` of a handler whose `handleRequestThrowing` stands in for a query that
+  /// got its row filters attached (when `rowFiltered`) and then failed on a row, either returning the error or
+  /// throwing it.
+  private static BrokerResponse runFailingQuery(boolean rowColumnLevelAuth, boolean rowFiltered, boolean thrown)
+      throws Exception {
+    PinotConfiguration config = new PinotConfiguration();
+    config.setProperty(MultiStageQueryRunner.KEY_OF_QUERY_RUNNER_HOSTNAME, "localhost");
+    config.setProperty(MultiStageQueryRunner.KEY_OF_QUERY_RUNNER_PORT, Integer.toString(NetUtils.findOpenPort()));
+    config.setProperty(CommonConstants.Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH, rowColumnLevelAuth);
+    BrokerQueryEventListenerFactory.init(config);
+    BrokerMetrics.register(mock(BrokerMetrics.class));
+    // The handler never dispatches, so a mock dispatcher keeps it from opening a mailbox server.
+    try (MockedConstruction<QueryDispatcher> ignored = mockConstruction(QueryDispatcher.class)) {
+      MultiStageBrokerRequestHandler handler = new MultiStageBrokerRequestHandler(config, "testBrokerId",
+          new BrokerRequestIdGenerator(), mock(RoutingManager.class), new AllowAllAccessControlFactory(),
+          mock(QueryQuotaManager.class), mock(TableCache.class), mock(MultiStageQueryThrottler.class),
+          mock(FailureDetector.class), ThreadAccountantUtils.getNoOpAccountant(), null, mock(WorkerManager.class),
+          mock(WorkerManager.class)) {
+        @Override
+        protected BrokerResponse handleRequestThrowing(long requestId, String query,
+            SqlNodeAndOptions sqlNodeAndOptions, @Nullable RequesterIdentity requesterIdentity,
+            RequestContext requestContext, HttpHeaders httpHeaders) {
+          if (rowFiltered) {
+            sqlNodeAndOptions.getOptions().put(RlsUtils.buildRlsFilterKey("mytable"), "( tenant = 7 )");
+          }
+          if (thrown) {
+            throw new QueryException(QueryErrorCode.QUERY_EXECUTION, LEAKING_ERROR);
+          }
+          BrokerResponseNativeV2 response = new BrokerResponseNativeV2();
+          response.addException(new QueryProcessingException(QueryErrorCode.QUERY_EXECUTION, LEAKING_ERROR));
+          response.setRLSFiltersApplied(rowFiltered);
+          return response;
+        }
+      };
+      try {
+        SqlNodeAndOptions sqlNodeAndOptions = CalciteSqlParser.compileToSqlNodeAndOptions("SELECT 1");
+        return handler.handleRequest(FAILING_REQUEST_ID, "SELECT 1", sqlNodeAndOptions,
+            JsonUtils.newObjectNode().put("sql", "SELECT 1"), null, new DefaultRequestContext(), null,
+            new AllowAllAccessControlFactory().create());
+      } finally {
+        handler.shutDown();
+      }
+    }
   }
 
   private static QueryDispatcher.QueryResult runReducer(Map<Integer, DispatchablePlanFragment> fragmentMap,

@@ -58,7 +58,7 @@ import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUt
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl;
 import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImplTestUtils;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.ImmutableSegment;
@@ -206,8 +206,7 @@ public class RowLevelSecurityScanQueriesTest extends BaseQueriesTest {
     config.setTableName(RAW_TABLE_NAME);
     config.setSegmentName(segmentName);
     config.setOutDir(INDEX_DIR.getPath());
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(rows));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, new GenericRowRecordReader(rows));
     driver.build();
     return ImmutableSegmentLoader.load(new File(INDEX_DIR, segmentName), new IndexLoadingConfig(tableConfig, schema));
   }
@@ -695,8 +694,8 @@ public class RowLevelSecurityScanQueriesTest extends BaseQueriesTest {
 
   /// In a consuming segment, the inverted index on the RLS column grows after the plan read the number of
   /// documents. The RLS bitmap and the user filter must not reach the rows added later, which include hidden rows.
-  @Test
-  public void testConsumingSegment()
+  @Test(dataProvider = "consumingSegmentPolicies")
+  public void testConsumingSegment(String policy, int numVisibleBuckets)
       throws Exception {
     MutableSegmentImpl consuming =
         MutableSegmentImplTestUtils.createMutableSegmentImpl(_schema, Set.of(), Set.of(), Set.of("tenant"), false);
@@ -705,7 +704,10 @@ public class RowLevelSecurityScanQueriesTest extends BaseQueriesTest {
       for (int i = 0; i < numPlannedDocs; i++) {
         consuming.index(row(i), null);
       }
-      QueryContext queryContext = getRlsQueryContext("SELECT COUNT(*) FROM testTable", "CAST(payload AS INT) > 50");
+      PinotQuery pinotQuery = CalciteSqlParser.compileToPinotQuery(
+          "SELECT COUNT(*) FROM testTable WHERE " + policy + " AND CAST(payload AS INT) > 50");
+      pinotQuery.setQueryOptions(rlsOptions(policy, Map.of()));
+      QueryContext queryContext = QueryContextConverterUtils.getQueryContext(pinotQuery);
       queryContext.setAndRestrictionPushdownEnabled(true);
       BaseFilterOperator filterOperator = new FilterPlanNode(new SegmentContext(consuming), queryContext).run();
       assertTrue(filterOperator instanceof RowLevelSecurityFilterOperator, filterOperator.toString());
@@ -721,7 +723,7 @@ public class RowLevelSecurityScanQueriesTest extends BaseQueriesTest {
           BlockDocIdSet.collect(filterOperator.nextBlock().getBlockDocIdSet().iterator());
       MutableRoaringBitmap expected = new MutableRoaringBitmap();
       for (int i = 0; i < numPlannedDocs; i++) {
-        if (isTenantA(i) && payload(i) > 50) {
+        if (isTenantA(i) && i % 10 < numVisibleBuckets && payload(i) > 50) {
           expected.add(i);
         }
       }
@@ -729,6 +731,12 @@ public class RowLevelSecurityScanQueriesTest extends BaseQueriesTest {
     } finally {
       consuming.destroy();
     }
+  }
+
+  @DataProvider(name = "consumingSegmentPolicies")
+  public Object[][] consumingSegmentPolicies() {
+    // `bucket` has no inverted index in the consuming segment, so the second policy also scans
+    return new Object[][]{{RLS_FILTER, 10}, {RLS_FILTER + " AND bucket < 5", 5}};
   }
 
   /// Under upsert, the result respects both the RLS bitmap and the valid-document snapshot, and the user filter

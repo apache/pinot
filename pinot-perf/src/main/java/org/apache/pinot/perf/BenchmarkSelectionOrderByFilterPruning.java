@@ -21,6 +21,7 @@ package org.apache.pinot.perf;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import org.apache.commons.io.FileUtils;
@@ -28,11 +29,12 @@ import org.apache.pinot.common.response.broker.BrokerResponseNative;
 import org.apache.pinot.core.query.config.SegmentPrunerConfig;
 import org.apache.pinot.core.query.pruner.SegmentPrunerService;
 import org.apache.pinot.core.query.pruner.SegmentPrunerStatistics;
+import org.apache.pinot.core.query.pruner.SelectionQuerySegmentPruner;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
 import org.apache.pinot.queries.BaseQueriesTest;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.IndexSegment;
@@ -44,6 +46,7 @@ import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.data.readers.RecordReader;
 import org.apache.pinot.spi.env.PinotConfiguration;
+import org.apache.pinot.spi.utils.CommonConstants.Server;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
@@ -65,16 +68,13 @@ import org.openjdk.jmh.runner.options.OptionsBuilder;
 /// End-to-end benchmark for the min/max segment pruning of selection `ORDER BY <col> LIMIT n` queries with a
 /// filter (issue apache/pinot#18685).
 ///
-/// The table is range-partitioned on a sorted, nullable `TS_COL`: segment `i` covers the contiguous range
-/// `[i * numRows, (i + 1) * numRows)`. Each invocation runs the segment pruners (the default chain, which
-/// respects [org.apache.pinot.core.query.pruner.SegmentPruner#isApplicableTo]) and then executes the surviving
+/// The table is range-partitioned on a sorted `TS_COL`: segment `i` covers the contiguous range
+/// `[i * numRows, (i + 1) * numRows)`. Each invocation runs the segment pruners and then executes the surviving
 /// segments via the single-stage engine.
 ///
-/// The comparison is self-contained (no need to diff against a base commit): the optimization is gated off when null
-/// handling is active, so running the same filtered query **with** `enableNullHandling=true` reproduces the
-/// pre-fix behavior (the filtered order-by is not limit-pruned and every matching segment is engaged), while running it
-/// **without** null handling exercises the fix (only the top segment(s) survive). The `NO_FILTER` query is a
-/// reference point that is limit-pruned regardless.
+/// The comparison is self-contained (no need to diff against a base commit): `FILTER` runs the default pruners, so only
+/// the top segment(s) survive, and `FILTER_UNPRUNED` runs the same query without [SelectionQuerySegmentPruner], so
+/// every matching segment is engaged. The `NO_FILTER` query is a reference point that is also limit-pruned.
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.MILLISECONDS)
 @Fork(1)
@@ -99,13 +99,13 @@ public class BenchmarkSelectionOrderByFilterPruning extends BaseQueriesTest {
       .addSingleValueDimension(VAL_COL, FieldSpec.DataType.INT)
       .build();
 
-  /// Which query shape to run; see [#buildQuery].
+  /// Which query and pruners to run; see [#buildQuery] and [#createSegmentPrunerService].
   public enum Mode {
-    /// Filtered order-by, optimization eligible (limit-pruned to the segments the LIMIT needs).
+    /// Filtered order-by, limit-pruned to the segments the LIMIT needs.
     FILTER,
-    /// Same filtered query but with null handling on, which gates the optimization off (pre-fix behavior).
-    FILTER_NULL_HANDLING,
-    /// No filter: limit-pruned regardless of the fix (reference point).
+    /// Same filtered query without the limit pruning, so every matching segment is engaged (baseline).
+    FILTER_UNPRUNED,
+    /// Order-by without a filter, limit-pruned to the segments the LIMIT needs (reference point).
     NO_FILTER
   }
 
@@ -116,7 +116,7 @@ public class BenchmarkSelectionOrderByFilterPruning extends BaseQueriesTest {
   private int _numRows;
   @Param({"10", "200000"})
   private int _limit;
-  @Param({"FILTER", "FILTER_NULL_HANDLING", "NO_FILTER"})
+  @Param({"FILTER", "FILTER_UNPRUNED", "NO_FILTER"})
   private Mode _mode;
 
   private String _query;
@@ -125,10 +125,18 @@ public class BenchmarkSelectionOrderByFilterPruning extends BaseQueriesTest {
   private SegmentPrunerService _segmentPrunerService;
 
   private static String buildQuery(Mode mode, int limit) {
-    String query = "SELECT * FROM MyTable "
+    return "SELECT * FROM MyTable "
         + (mode == Mode.NO_FILTER ? "" : "WHERE TS_COL > 0 ")
         + "ORDER BY TS_COL DESC LIMIT " + limit;
-    return mode == Mode.FILTER_NULL_HANDLING ? "SET enableNullHandling=true; " + query : query;
+  }
+
+  private static SegmentPrunerService createSegmentPrunerService(Mode mode) {
+    List<String> pruners = new ArrayList<>(Server.DEFAULT_QUERY_EXECUTOR_PRUNER_CLASS);
+    if (mode == Mode.FILTER_UNPRUNED) {
+      pruners.remove(SelectionQuerySegmentPruner.class.getSimpleName());
+    }
+    PinotConfiguration prunerConfig = new PinotConfiguration(Map.of(Server.CLASS, String.join(",", pruners)));
+    return new SegmentPrunerService(new SegmentPrunerConfig(prunerConfig));
   }
 
   public static void main(String[] args)
@@ -151,7 +159,7 @@ public class BenchmarkSelectionOrderByFilterPruning extends BaseQueriesTest {
       _allSegments.add(ImmutableSegmentLoader.load(new File(INDEX_DIR, name), indexLoadingConfig));
     }
     _selectedSegments = _allSegments;
-    _segmentPrunerService = new SegmentPrunerService(new SegmentPrunerConfig(new PinotConfiguration()));
+    _segmentPrunerService = createSegmentPrunerService(_mode);
   }
 
   @TearDown
@@ -178,16 +186,15 @@ public class BenchmarkSelectionOrderByFilterPruning extends BaseQueriesTest {
     config.setOutDir(INDEX_DIR.getPath());
     config.setTableName(TABLE_NAME);
     config.setSegmentName(segmentName);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
     try (RecordReader recordReader = new GenericRowRecordReader(rows)) {
-      driver.init(config, recordReader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, recordReader);
       driver.build();
     }
   }
 
   @Benchmark
   public BrokerResponseNative query() {
-    // Prune first (this is what the fix affects), then execute the surviving segments through the single-stage engine.
+    // Prune first (this is what the modes compare), then execute the surviving segments via the single-stage engine.
     QueryContext queryContext = QueryContextConverterUtils.getQueryContext(_query);
     queryContext.setSchema(SCHEMA);
     _selectedSegments = _segmentPrunerService.prune(_allSegments, queryContext, new SegmentPrunerStatistics());

@@ -112,6 +112,16 @@ expression override are both ineligible. The broker checks the live route and
 policy again at execution and records policy rejections in
 `QUERY_VALIDATION_EXCEPTIONS` for the view when its config is known.
 
+Custom multi-stage refresh tasks must identify every source to the controller
+so it can check the caller's permissions when the view is provisioned. Their
+broker handler must validate the named view and its query before planning,
+then verify the sources in the execution plan before dispatch. The broker
+requests streaming operator statistics for each refresh and acknowledges it only after
+verifying the result and statistics from every dispatched worker. During a rolling
+upgrade, servers executing refresh queries must support streaming statistics before
+these refreshes resume. A broker-local empty-leaf plan has no remote workers to verify.
+The default multi-stage handler rejects refresh requests.
+
 When the controller authorizes a source during provisioning, it evaluates the
 caller at submission time. Revoking the creator's grant later leaves scheduled
 refreshes under the task principal, and existing segments remain subject to the
@@ -129,6 +139,38 @@ source and destination policies, remove any enabled `useMultistageEngine` from
 stored definitions, and verify each source is eligible. If a view is intended
 to read only the OFFLINE side of an otherwise hybrid table, use the explicit
 OFFLINE source name.
+
+### 1.3 Managed view publication
+
+Materialized view tables are system-managed. Refresh tasks publish their
+segments, and any maintenance that changes those segments requires a trusted
+publisher. When the broker rewrites a source query, it trusts the view's
+segments to represent the result of the view definition. A managed view and a
+realtime table cannot be configured with the same raw table name.
+
+With file-backed or ZooKeeper Basic Auth, add the Minion publisher's principal
+name to the controller's
+`controller.admin.access.control.materializedViewWriterPrincipals` list and
+grant it the destination table's `CREATE` and `UPDATE` permissions for
+refresh. Configure the matching publisher credential on Minions with
+`task.materializedview.auth.token` or `task.materializedview.auth.provider.class`.
+Use this principal exclusively for managed view publication and keep the
+general Minion `task.auth` principal out of the publisher list. The refresh task
+uses its existing task credentials to read the source and list existing view
+segments.
+
+Custom controller `AccessControl` implementations must override
+`canWriteMaterializedView` to authorize their publishers. The default method
+denies managed view segment changes and logs an error on first use. The built-in
+`AllowAllAccessFactory` permits publication without credentials and relies on
+trusted access to the controller.
+
+For a rolling upgrade with authenticated controllers, provision the publisher
+and update Minions to use it before upgrading the controllers.
+If a managed view already shares a raw table name with a realtime table,
+controller uploads and segment recovery require the view's publisher permission.
+Realtime cleanup preserves segment files still referenced by the managed view.
+Resolve the name conflict and verify the view data before relying on query rewrite.
 
 ## 2. The fixed-partition extension
 

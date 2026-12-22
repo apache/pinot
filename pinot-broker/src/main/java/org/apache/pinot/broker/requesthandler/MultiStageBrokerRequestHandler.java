@@ -55,9 +55,11 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.hc.client5.http.io.HttpClientConnectionManager;
 import org.apache.pinot.broker.api.AccessControl;
 import org.apache.pinot.broker.broker.AccessControlFactory;
+import org.apache.pinot.broker.grpc.GrpcRequesterIdentity;
 import org.apache.pinot.broker.querylog.QueryLogger;
 import org.apache.pinot.broker.queryquota.QueryQuotaManager;
 import org.apache.pinot.common.config.TlsConfig;
+import org.apache.pinot.common.config.provider.ColumnNameResolver;
 import org.apache.pinot.common.config.provider.TableCache;
 import org.apache.pinot.common.datatable.StatMap;
 import org.apache.pinot.common.failuredetector.FailureDetector;
@@ -121,6 +123,7 @@ import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
 import org.apache.pinot.sql.parsers.PinotSqlType;
 import org.apache.pinot.sql.parsers.SqlNodeAndOptions;
+import org.apache.pinot.sql.parsers.parser.TableNameExtractor;
 import org.apache.pinot.sql.parsers.rewriter.RlsFiltersRewriter;
 import org.apache.pinot.sql.parsers.rewriter.RlsUtils;
 import org.slf4j.Logger;
@@ -148,6 +151,7 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
   private static final Marker MSE_STATS_MARKER = MarkerFactory.getMarker("MSE_STATS_MARKER");
 
   private static final int NUM_UNAVAILABLE_SEGMENTS_TO_LOG = 10;
+  private static final String REFRESH_NOT_AUTHORIZED = "Materialized-view refresh is not authorized";
   // Extra column of the EXPLAIN response with the IdSet subqueries as a JSON array. EXPLAIN does not run them: the plan
   // uses the empty IdSet in their place.
   private static final String EXPLAIN_ID_SET_SUBQUERIES_FIELD = "ID_SET_SUBQUERIES_NOT_RUN";
@@ -320,10 +324,26 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
     _queryDispatcher.shutdown();
   }
 
+  /// Handles one multi-stage query. When row-level security applies to the query, its error messages are withheld,
+  /// see [RlsResponseUtils#redactErrorMessages]. Every failure but a [WebApplicationException] comes back as an error
+  /// in the response, so the response is all there is to redact. The query is compiled with the options of the
+  /// request, so they hold its row filters even when it failed after they were attached.
   @Override
   protected BrokerResponse handleRequest(long requestId, String query, SqlNodeAndOptions sqlNodeAndOptions,
       JsonNode request, @Nullable RequesterIdentity requesterIdentity, RequestContext requestContext,
       HttpHeaders httpHeaders, AccessControl accessControl) {
+    BrokerResponse brokerResponse =
+        handleRequestWithoutRedaction(requestId, query, sqlNodeAndOptions, requesterIdentity, requestContext,
+            httpHeaders);
+    if (_enableRowColumnLevelAuth) {
+      RlsResponseUtils.redactErrorMessages(requestId, sqlNodeAndOptions.getOptions(), brokerResponse);
+    }
+    return brokerResponse;
+  }
+
+  private BrokerResponse handleRequestWithoutRedaction(long requestId, String query,
+      SqlNodeAndOptions sqlNodeAndOptions, @Nullable RequesterIdentity requesterIdentity,
+      RequestContext requestContext, HttpHeaders httpHeaders) {
     try {
       BrokerResponse brokerResponse = handleRequestThrowing(requestId, query, sqlNodeAndOptions, requesterIdentity,
           requestContext, httpHeaders);
@@ -433,6 +453,13 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
   protected BrokerResponse handleRequestThrowing(long requestId, String query, SqlNodeAndOptions sqlNodeAndOptions,
       @Nullable RequesterIdentity requesterIdentity, RequestContext requestContext, HttpHeaders httpHeaders)
       throws QueryException, WebApplicationException {
+    MaterializedViewRefreshValidator refreshValidator = null;
+    if (GrpcRequesterIdentity.isMaterializedViewRefresh(requesterIdentity)) {
+      refreshValidator = validateMaterializedViewRefresh(requesterIdentity, query, sqlNodeAndOptions);
+      // Refresh results need every segment and every dispatched worker's operator stats to detect truncation.
+      sqlNodeAndOptions.getOptions().put(QueryOptionKey.IGNORE_MISSING_SEGMENTS, "false");
+      sqlNodeAndOptions.getOptions().put(QueryOptionKey.STREAM_STATS, "true");
+    }
     QueryFingerprint queryFingerprint = null;
     String queryHash = CommonConstants.Broker.DEFAULT_QUERY_HASH;
     if (_enableQueryFingerprinting) {
@@ -462,10 +489,17 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
     long activeDeadlineMs = startTimeMs + timeoutMs;
     long passiveDeadlineMs = activeDeadlineMs + getExtraPassiveTimeoutMs(options);
 
+    // Before compiling: the planner reads physical column names, so on a table resolving aliases it would otherwise
+    // fail first, with a column-not-found error on the alias, and hide why. The check after compiling stays, for any
+    // table this syntactic walk does not find.
+    rejectTablesResolvingAliases(getReferencedRawTableNames(sqlNodeAndOptions, httpHeaders));
+
     // Runs before the query context opens, because each subquery opens its own. As in the single-stage engine, they
     // run before the query is checked for access and quota, and each is checked like any other query.
-    List<String> idSetSubqueries = rewriteIdSetSubqueries(requestId, query, sqlNodeAndOptions, requesterIdentity,
-        requestContext, httpHeaders, activeDeadlineMs);
+    // Keep refresh subqueries in the same plan so every source is checked before any rows are read.
+    List<String> idSetSubqueries = refreshValidator != null ? List.of()
+        : rewriteIdSetSubqueries(requestId, query, sqlNodeAndOptions, requesterIdentity, requestContext, httpHeaders,
+            activeDeadlineMs);
     if (!idSetSubqueries.isEmpty()) {
       // Keeps the time of the subqueries out of the compilation time of the query
       queryTimer = new Timer(queryTimer.getRemainingTimeMs(), TimeUnit.MILLISECONDS);
@@ -482,7 +516,11 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
         QueryEnvironment.CompiledQuery compiledQuery = compileQuery(requestId, query, sqlNodeAndOptions, requestContext,
             httpHeaders, queryTimer)) {
       validatePhysicalTablesWithMultiClusterRouting(compiledQuery.getTableNames(), compiledQuery.getOptions());
+      rejectTablesResolvingAliases(compiledQuery.getTableNames());
       boolean rlsFiltersApplied = checkAuthorization(requesterIdentity, requestContext, httpHeaders, compiledQuery);
+      if (refreshValidator != null && rlsFiltersApplied) {
+        throw QueryErrorCode.QUERY_VALIDATION.asException(REFRESH_NOT_AUTHORIZED);
+      }
       Predicate<String> lookupRowFilterCheck = _enableRowColumnLevelAuth
           ? tableName -> _accessControlFactory.create().hasLookupTableRowFilters(requesterIdentity, tableName)
           : null;
@@ -496,9 +534,70 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
             idSetSubqueries, lookupRowFilterCheck);
       } else {
         return query(compiledQuery, requestId, requesterIdentity, requestContext, httpHeaders, queryTimer,
-            rlsFiltersApplied, queryWasLogged, workloadName, lookupRowFilterCheck);
+            rlsFiltersApplied, queryWasLogged, workloadName, lookupRowFilterCheck, refreshValidator);
       }
     }
+  }
+
+  @VisibleForTesting
+  MaterializedViewRefreshValidator validateMaterializedViewRefresh(RequesterIdentity identity, String query,
+      SqlNodeAndOptions sqlNodeAndOptions) {
+    String view = GrpcRequesterIdentity.getMaterializedViewRefreshTableName(identity);
+    if (view == null || view.isBlank() || sqlNodeAndOptions.getSqlType() != PinotSqlType.DQL
+        || !sqlNodeAndOptions.getSqlNode().getKind().belongsTo(SqlKind.QUERY)
+        || QueryOptionsUtils.isGetCursor(sqlNodeAndOptions.getOptions())) {
+      throw QueryErrorCode.QUERY_VALIDATION.asException("Materialized-view refresh requires a named view and query");
+    }
+    AccessControl accessControl = _accessControlFactory.create();
+    requireRefreshAccess(accessControl, identity, view, Set.of(view));
+    if (IdSetSubqueryRewriter.containsInSubquery(sqlNodeAndOptions.getSqlNode())) {
+      throw QueryErrorCode.QUERY_VALIDATION.asException("Materialized-view refresh does not support IN_SUBQUERY. "
+          + "Include the source table in a JOIN supported by the refresh handler.");
+    }
+    MaterializedViewRefreshValidator validator = prepareMaterializedViewRefresh(view, query, sqlNodeAndOptions,
+        accessControl, identity);
+    if (validator == null) {
+      throw QueryErrorCode.QUERY_VALIDATION.asException("Multi-stage materialized-view refresh is unsupported");
+    }
+    return (compiledTables, plan) -> {
+      validator.validatePlan(compiledTables, plan);
+      Set<String> tables = new HashSet<>(compiledTables);
+      tables.addAll(plan.getTableNames());
+      tables.addAll(getPlannedLogicalTableSources(plan.getQueryStageMap().values()));
+      tables.add(view);
+      requireRefreshAccess(accessControl, identity, view, tables);
+    };
+  }
+
+  private static void requireRefreshAccess(AccessControl accessControl, RequesterIdentity identity, String view,
+      Set<String> tables) {
+    if (!accessControl.canRefreshMaterializedView(identity, view, tables)) {
+      throw QueryErrorCode.QUERY_VALIDATION.asException(REFRESH_NOT_AUTHORIZED);
+    }
+  }
+
+  /// A refresh implementation must also authorize sources of the stored definition that planning can eliminate.
+  /// The default delegates to the original hook for implementations that require unrestricted table reads.
+  protected MaterializedViewRefreshValidator prepareMaterializedViewRefresh(String viewTableName, String query,
+      SqlNodeAndOptions sqlNodeAndOptions, AccessControl accessControl, RequesterIdentity identity) {
+    return prepareMaterializedViewRefresh(viewTableName, query, sqlNodeAndOptions, accessControl);
+  }
+
+  /// Validates the named destination and source query before any refresh work runs. A downstream implementation
+  /// supporting multi-stage materialization must verify unrestricted reads of the stored definition's sources
+  /// and supply a validator for the sources the planner will dispatch.
+  /// The built-in materialized-view task requires the single-stage engine.
+  protected MaterializedViewRefreshValidator prepareMaterializedViewRefresh(String viewTableName, String query,
+      SqlNodeAndOptions sqlNodeAndOptions, AccessControl accessControl) {
+    throw QueryErrorCode.QUERY_VALIDATION.asException(
+        "Materialized-view refresh requires the single-stage query engine");
+  }
+
+  /// Per-request validation against the materialized view's definition. Throw if a source is unsupported or the
+  /// compiled or final plan cannot be verified. Invoked after ordinary query authorization, before execution.
+  @FunctionalInterface
+  protected interface MaterializedViewRefreshValidator {
+    void validatePlan(Set<String> compiledTables, DispatchableSubPlan plan);
   }
 
   /// Compiles the query.
@@ -530,6 +629,54 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
     } catch (Throwable t) {
       _brokerMetrics.addMeteredGlobalValue(BrokerMeter.REQUEST_COMPILATION_EXCEPTIONS, 1);
       throw t;
+    }
+  }
+
+  /// Returns the raw names of the tables the query references, as found by a syntactic walk of the parsed query, which
+  /// does not plan it. Names that do not name a table are left out, for the planner to report.
+  private Set<String> getReferencedRawTableNames(SqlNodeAndOptions sqlNodeAndOptions,
+      @Nullable HttpHeaders httpHeaders) {
+    String database = DatabaseUtils.extractDatabaseFromQueryRequest(sqlNodeAndOptions.getOptions(), httpHeaders);
+    boolean ignoreCase = _tableCache.isIgnoreCase();
+    Set<String> rawTableNames = new HashSet<>();
+    try {
+      TableNameExtractor.visitReferencedTableIdentifiers(sqlNodeAndOptions.getSqlNode(), identifier -> {
+        String tableName;
+        try {
+          tableName = DatabaseUtils.translateTableName(String.join(".", identifier.names), database, ignoreCase);
+        } catch (RuntimeException e) {
+          // Not a valid table name, left for the planner to report
+          return;
+        }
+        String actualTableName = _tableCache.getActualTableName(tableName);
+        if (actualTableName != null) {
+          rawTableNames.add(TableNameBuilder.extractRawTableName(actualTableName));
+        }
+      });
+    } catch (RuntimeException e) {
+      // Best effort: the check after compiling covers every table the planner finds
+      LOGGER.debug("Failed to collect the table names of the query before compiling it", e);
+    }
+    return rawTableNames;
+  }
+
+  /// Rejects queries on tables whose schema resolves aliases (see [org.apache.pinot.spi.data.ColumnNameMode]). The
+  /// multi-stage engine still plans against physical column names, so it would expose hidden columns and fail on
+  /// alias names.
+  // TODO: remove once the multi-stage planner resolves query names
+  @VisibleForTesting
+  void rejectTablesResolvingAliases(@Nullable Set<String> tableNames) {
+    if (tableNames == null) {
+      return;
+    }
+    for (String tableName : tableNames) {
+      ColumnNameResolver resolver =
+          _tableCache.getColumnNameResolver(TableNameBuilder.extractRawTableName(tableName));
+      if (resolver != null && resolver.getColumnNameMode().usesAliases()) {
+        throw new QueryException(QueryErrorCode.QUERY_VALIDATION,
+            "The multi-stage engine does not support table: " + tableName + " with column name mode: "
+                + resolver.getColumnNameMode() + " yet, use the single-stage engine");
+      }
     }
   }
 
@@ -1069,7 +1216,7 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
   private BrokerResponse query(QueryEnvironment.CompiledQuery query, long requestId,
       RequesterIdentity requesterIdentity, RequestContext requestContext, HttpHeaders httpHeaders, Timer timer,
       boolean rlsFiltersApplied, boolean queryWasLogged, String workloadName,
-      @Nullable Predicate<String> lookupRowFilterCheck)
+      @Nullable Predicate<String> lookupRowFilterCheck, @Nullable MaterializedViewRefreshValidator refreshValidator)
       throws QueryException, WebApplicationException {
     QueryEnvironment.QueryPlannerResult queryPlanResult = callAsync(requestId, query.getTextQuery(),
         () -> query.planQuery(requestId), timer);
@@ -1117,6 +1264,9 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
     }
 
     checkLookupJoinRowFilters(dispatchableSubPlan, lookupRowFilterCheck);
+    if (refreshValidator != null) {
+      refreshValidator.validatePlan(query.getTableNames(), dispatchableSubPlan);
+    }
 
     // Validate QPS quota
     if (hasExceededQPSQuota(query.getDatabase(), tableNames, requestContext)) {
@@ -1190,7 +1340,7 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
         _opchainsStartedMeter.mark(opChainCount);
         try {
           queryResults = _queryDispatcher.submitAndReduce(requestContext, dispatchableSubPlan,
-              timer.getRemainingTimeMs(), query.getOptions(), _serverRoutingStatsManager);
+              timer.getRemainingTimeMs(), query.getOptions(), _serverRoutingStatsManager, refreshValidator != null);
         } catch (QueryException e) {
           throw e;
         } catch (Throwable t) {
@@ -1266,16 +1416,15 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
       }
 
       fillOldBrokerResponseStats(brokerResponse, queryResults.getQueryStats(), dispatchableSubPlan,
-          queryResults.getStageCoverage(), queryResults.getStageStatsTrees());
+          queryResults.getStageCoverage(), queryResults.getStageStatsTrees(),
+          refreshValidator != null && brokerResponse.getExceptions().isEmpty());
 
       if (QueryOptionsUtils.isStreamStats(query.getOptions(), _streamStatsDefault)) {
         _brokerMetrics.addMeteredGlobalValue(BrokerMeter.MSE_STREAM_STATS_QUERIES, 1);
         // Only flag incomplete coverage on the SUCCESS path. A failed/timed-out query returns partial coverage by
         // definition (via tryRecoverWithStream), so emitting here would spike the meter on every failed stream query
         // and undercut its purpose as a "persistent stats gap" alert for otherwise-healthy queries.
-        List<QueryDispatcher.QueryResult.StageCoverage> coverage = queryResults.getStageCoverage();
-        if (processingException == null && coverage != null && coverage.stream()
-            .anyMatch(c -> c != null && (c.getMissing() > 0 || c.getMergeFailed() > 0))) {
+        if (processingException == null && hasIncompleteStageCoverage(queryResults.getStageCoverage())) {
           _brokerMetrics.addMeteredGlobalValue(BrokerMeter.MSE_STREAM_STATS_INCOMPLETE_COVERAGE, 1);
         }
       }
@@ -1336,6 +1485,10 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
         RlsResponseUtils.hideTableLayoutStats(brokerResponse);
       }
 
+      if (refreshValidator != null && brokerResponse.getExceptions().isEmpty()) {
+        validateCompleteRefreshResult(brokerResponse, queryResults.getStageCoverage(), allLeafStagesEmpty);
+        GrpcRequesterIdentity.markMaterializedViewRefreshValidated(requesterIdentity);
+      }
       return brokerResponse;
     } finally {
       _queryThrottler.release(estimatedNumQueryThreads);
@@ -1411,10 +1564,32 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
     }
   }
 
+  @VisibleForTesting
+  static void validateCompleteRefreshResult(BrokerResponseNativeV2 response,
+      @Nullable List<QueryDispatcher.QueryResult.StageCoverage> stageCoverage, boolean allLeafStagesEmpty) {
+    if (response.getResultTable() == null || response.isPartialResult() || response.isGroupsTrimmed()
+        || response.isApproximatedResult() || response.getNumSegmentsPrunedInvalid() > 0
+        || response.getRLSFiltersApplied()) {
+      throw QueryErrorCode.QUERY_EXECUTION.asException("Materialized-view refresh returned an incomplete result");
+    }
+    // An empty-leaf plan executes only on the broker and has no remote workers to report stats.
+    if (!allLeafStagesEmpty && (stageCoverage == null
+        || stageCoverage.stream().noneMatch(stage -> stage != null && stage.getResponded() > 0)
+        || hasIncompleteStageCoverage(stageCoverage))) {
+      throw QueryErrorCode.QUERY_EXECUTION.asException("Could not verify all materialized-view refresh stage results");
+    }
+  }
+
+  private static boolean hasIncompleteStageCoverage(
+      @Nullable List<QueryDispatcher.QueryResult.StageCoverage> coverage) {
+    return coverage != null && coverage.stream()
+        .anyMatch(stage -> stage != null && (stage.getMissing() > 0 || stage.getMergeFailed() > 0));
+  }
+
   private void fillOldBrokerResponseStats(BrokerResponseNativeV2 brokerResponse,
       List<MultiStageQueryStats.StageStats.Closed> queryStats, DispatchableSubPlan dispatchableSubPlan,
       @Nullable List<QueryDispatcher.QueryResult.StageCoverage> stageCoverage,
-      @Nullable Map<Integer, StageStatsTreeNode> stageStatsTrees) {
+      @Nullable Map<Integer, StageStatsTreeNode> stageStatsTrees, boolean requireCompleteStats) {
     try {
       Map<Integer, DispatchablePlanFragment> queryStageMap = dispatchableSubPlan.getQueryStageMap();
 
@@ -1433,6 +1608,10 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
         brokerResponse.addBrokerStats(brokerPruningStats);
       }
     } catch (Exception e) {
+      if (requireCompleteStats) {
+        // Aggregation trimming and approximation are reported through these stats.
+        throw QueryErrorCode.QUERY_EXECUTION.asException("Could not verify materialized-view refresh stage results", e);
+      }
       LOGGER.warn("Error encountered while collecting multi-stage stats", e);
       brokerResponse.setStageStats(JsonNodeFactory.instance.objectNode()
           .put("error", "Error encountered while collecting multi-stage stats - " + e));
