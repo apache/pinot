@@ -1834,7 +1834,7 @@ public class PinotLLCRealtimeSegmentManagerTest {
     if (pauseless) {
       segmentManager.commitSegmentMetadataToCommitting(REALTIME_TABLE_NAME, terminalCommit);
       assertFalse(segmentManager._segmentZKMetadataMap.containsKey(terminalSuccessor));
-      // A retry or an older sender may omit the reason from commit end. The recorded offset still supplies it.
+      // The marker is recorded at commit start, so it does not depend on commit end repeating the reason code
       terminalCommit.setStopReason(null);
       terminalCommit.setExplicitStopReasonCode(null);
       segmentManager.commitSegmentMetadataToDone(REALTIME_TABLE_NAME, terminalCommit);

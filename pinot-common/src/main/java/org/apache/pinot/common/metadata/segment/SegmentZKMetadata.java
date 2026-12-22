@@ -363,8 +363,8 @@ public class SegmentZKMetadata implements ZKMetadata {
     setValue(Segment.Realtime.END_OFFSET, endOffset);
   }
 
-  /// Whether a server reported `endOfPartitionGroup` when committing this segment at its current end offset. The
-  /// evidence is bound to the end offset, so it no longer applies once the end offset is rewritten.
+  /// Whether a server reported `endOfPartitionGroup` with a reason code when committing this segment at its current end
+  /// offset. The evidence is bound to the end offset, so it no longer applies once the end offset is rewritten.
   public boolean isEndOffsetConfirmedEndOfPartitionGroup() {
     String endOffset = getEndOffset();
     return endOffset != null && endOffset.equals(_simpleFields.get(Segment.Realtime.END_OF_PARTITION_GROUP_OFFSET));

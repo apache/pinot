@@ -105,6 +105,7 @@ public class KinesisStreamMetadataProviderTest {
 
   @BeforeMethod
   public void setupTest() {
+    KinesisStreamMetadataProvider.clearConfirmedEnds();
     _kinesisConnectionHandler = mock(KinesisConnectionHandler.class);
     _streamConsumerFactory = mock(StreamConsumerFactory.class);
     _partitionGroupConsumer = mock(PartitionGroupConsumer.class);
@@ -213,6 +214,8 @@ public class KinesisStreamMetadataProviderTest {
     Assert.assertEquals(partitionGroupMetadataCapture.getValue().getSequenceNumber(), 1);
 
     // Simulate the case where initial calls to fetchMessages returns empty messages but non-null next shard iterator
+    // Every case is a different answer for the same checkpoint, so forget the end that the previous case confirmed
+    KinesisStreamMetadataProvider.clearConfirmedEnds();
     when(_partitionGroupConsumer.fetchMessages(checkpointArgs.capture(), intArguments.capture()))
         .thenReturn(new KinesisMessageBatch(new ArrayList<>(), kinesisPartitionGroupOffset, false, 0))
         .thenReturn(new KinesisMessageBatch(new ArrayList<>(), kinesisPartitionGroupOffset, false, 0))
@@ -225,6 +228,7 @@ public class KinesisStreamMetadataProviderTest {
     Assert.assertEquals(partitionGroupMetadataCapture.getValue().getSequenceNumber(), 1);
 
     // An empty fetch with a live iterator may still have unread records ahead.
+    KinesisStreamMetadataProvider.clearConfirmedEnds();
     when(_partitionGroupConsumer.fetchMessages(checkpointArgs.capture(), intArguments.capture())).thenReturn(
         new KinesisMessageBatch(List.of(), kinesisPartitionGroupOffset, false, 0));
     result = _kinesisStreamMetadataProvider.computePartitionGroupMetadata(CLIENT_ID, getStreamConfig(),
@@ -509,6 +513,46 @@ public class KinesisStreamMetadataProviderTest {
     secondStatus.setEndOfPartitionGroup(true);
     assertEquals(partitionIds(provider, streamConfig, statuses, TIMEOUT), List.of(0, 2));
     verify(_partitionGroupConsumer, times(2)).fetchMessages(any(), anyInt());
+  }
+
+  /// Without a marker, closed shards have to be probed. An end that a probe found is not probed again, so that later
+  /// calls get to the shards that the budget did not cover before. Every metadata call creates its own provider.
+  @Test
+  public void testConfirmedEndLeavesBudgetToOtherClosedShards()
+      throws Exception {
+    KinesisPartitionGroupOffset first = new KinesisPartitionGroupOffset(SHARD_ID_0, "1");
+    KinesisPartitionGroupOffset second = new KinesisPartitionGroupOffset(SHARD_ID_1, "1");
+    PartitionGroupConsumptionStatus firstStatus = new PartitionGroupConsumptionStatus(0, 1, first, first, "DONE");
+    PartitionGroupConsumptionStatus secondStatus = new PartitionGroupConsumptionStatus(1, 1, second, second, "DONE");
+    List<PartitionGroupConsumptionStatus> statuses = List.of(firstStatus, secondStatus);
+    Shard childOfSecond = Shard.builder().shardId(SHARD_ID_2).parentShardId(SHARD_ID_1)
+        .sequenceNumberRange(SequenceNumberRange.builder().startingSequenceNumber("1").build()).build();
+    when(_kinesisConnectionHandler.getShards()).thenReturn(
+        List.of(closedShard(SHARD_ID_0, "100"), closedShard(SHARD_ID_1, "100"), childOfSecond));
+    when(_streamConsumerFactory.createPartitionGroupConsumer(anyString(), any())).thenReturn(_partitionGroupConsumer);
+    // Every probe finds the end of its shard, and uses up the whole budget of the call.
+    AtomicLong nowMs = new AtomicLong(100);
+    when(_partitionGroupConsumer.fetchMessages(any(), anyInt())).thenAnswer(invocation -> {
+      nowMs.addAndGet(TIMEOUT);
+      return new KinesisMessageBatch(List.of(), invocation.getArgument(0), true, 0);
+    });
+    StreamConfig streamConfig = getStreamConfig();
+
+    // The first call only gets to shard 0, so shard 1 restarts at its checkpoint and its child waits.
+    assertEquals(startOffsets(providerWithClock(streamConfig, nowMs), streamConfig, statuses, TIMEOUT),
+        Map.of(1, second.toString()));
+    verify(_partitionGroupConsumer, times(1)).fetchMessages(any(), anyInt());
+
+    // The second call does not probe shard 0 again, so it gets to shard 1. After that no shard needs a probe.
+    assertEquals(partitionIds(providerWithClock(streamConfig, nowMs), streamConfig, statuses, TIMEOUT), List.of(2));
+    verify(_partitionGroupConsumer, times(2)).fetchMessages(any(), anyInt());
+    assertEquals(partitionIds(providerWithClock(streamConfig, nowMs), streamConfig, statuses, TIMEOUT), List.of(2));
+    verify(_partitionGroupConsumer, times(2)).fetchMessages(any(), anyInt());
+
+    // The end was only confirmed for that checkpoint, so another one is probed.
+    firstStatus.setEndOffset(new KinesisPartitionGroupOffset(SHARD_ID_0, "2"));
+    assertEquals(partitionIds(providerWithClock(streamConfig, nowMs), streamConfig, statuses, TIMEOUT), List.of(2));
+    verify(_partitionGroupConsumer, times(3)).fetchMessages(any(), anyInt());
   }
 
   @Test

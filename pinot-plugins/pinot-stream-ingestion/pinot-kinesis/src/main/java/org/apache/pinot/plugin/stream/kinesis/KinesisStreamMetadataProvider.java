@@ -19,6 +19,8 @@
 package org.apache.pinot.plugin.stream.kinesis;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -53,6 +55,18 @@ import software.amazon.awssdk.services.kinesis.model.Shard;
 public class KinesisStreamMetadataProvider implements StreamMetadataProvider {
   public static final String SHARD_ID_PREFIX = "shardId-";
   private static final int MAX_END_OF_SHARD_PROBES = 5;
+  /// Checkpoints at which a probe found the end of a closed shard. A closed shard never gets new records, so the answer
+  /// does not change. Remembering it leaves the probe budget of each metadata call to the shards that are not settled
+  /// yet: closed shards without a server-reported end could otherwise use up the budget in the same order every time,
+  /// and the shards after them would never be probed. Losing an entry only costs another probe.
+  private static final Cache<ConfirmedEnd, Boolean> CONFIRMED_ENDS =
+      CacheBuilder.newBuilder().maximumSize(10_000).build();
+
+  /// The starting sequence number tells the shard from one with the same id in a stream that was deleted and created
+  /// again under the same name.
+  private record ConfirmedEnd(String streamName, String shardId, String startingSequenceNumber, String checkpoint) {
+  }
+
   private final KinesisConnectionHandler _kinesisConnectionHandler;
   private final StreamConsumerFactory _kinesisStreamConsumerFactory;
   private final String _clientId;
@@ -164,8 +178,8 @@ public class KinesisStreamMetadataProvider implements StreamMetadataProvider {
       if (currentEndOffset != null) { // Segment DONE (committing/committed)
         if (shard.sequenceNumberRange().endingSequenceNumber() != null) {
           // Shard has ended, check if we're also done consuming it
-          ClosedShardState closedShardState =
-              checkClosedShard(shardId, currentEndOffset, currentPartitionGroupConsumptionStatus, probeDeadlineMs);
+          ClosedShardState closedShardState = checkClosedShard(streamConfig.getTopicName(), shard, currentEndOffset,
+              currentPartitionGroupConsumptionStatus, probeDeadlineMs);
           if (closedShardState == ClosedShardState.CONSUMED) {
             shardsEnded.add(shardId);
             continue; // Shard ended and we're done consuming it. Skip
@@ -187,7 +201,7 @@ public class KinesisStreamMetadataProvider implements StreamMetadataProvider {
     }
     if (!unprobedShardIds.isEmpty()) {
       LOGGER.warn("The {} ms probe budget ran out before {} closed shard(s) could be probed: {}; keeping them until a "
-              + "later check confirms their end or a server reports endOfPartitionGroup", timeoutMillis,
+              + "later check confirms their end or a server reports it with a reason code", timeoutMillis,
           unprobedShardIds.size(), unprobedShardIds);
     }
 
@@ -260,7 +274,8 @@ public class KinesisStreamMetadataProvider implements StreamMetadataProvider {
   /// 1. A checkpoint is a sequence number of this shard (of the last consumed record, or the start offset if nothing
   ///    was consumed), so one that is not a numeric Kinesis sequence number of this shard is inconsistent with the
   ///    shard, even if the server reported `endOfPartitionGroup`.
-  /// 2. The committing server reported `endOfPartitionGroup` at this checkpoint (recorded by the controller): consumed.
+  /// 2. The committing server reported `endOfPartitionGroup` at this checkpoint (recorded by the controller), or an
+  ///    earlier probe found the end of the shard there: consumed.
   /// 3. If `probeDeadlineMs`, shared by all closed shards of the metadata call, has passed: not probed.
   /// 4. Otherwise probe from the checkpoint, at most [#MAX_END_OF_SHARD_PROBES] fetches until `probeDeadlineMs`.
   ///    Records mean the shard is not consumed; an empty fetch with an exhausted iterator means it is. An empty fetch
@@ -270,9 +285,10 @@ public class KinesisStreamMetadataProvider implements StreamMetadataProvider {
   /// an upper bound rather than an exact end-of-shard test (recommending `NextShardIterator == null`), and emulators
   /// such as LocalStack set `endingSequenceNumber` to `Long.MAX_VALUE` while record sequence numbers are 56-digit
   /// integers.
-  private ClosedShardState checkClosedShard(String shardId, StreamPartitionMsgOffset checkpoint,
+  private ClosedShardState checkClosedShard(String streamName, Shard shard, StreamPartitionMsgOffset checkpoint,
       PartitionGroupConsumptionStatus consumptionStatus, long probeDeadlineMs)
       throws IOException, TimeoutException {
+    String shardId = shard.shardId();
     if (!(checkpoint instanceof KinesisPartitionGroupOffset kinesisOffset)
         || !shardId.equals(kinesisOffset.getShardId())) {
       return inconsistentCheckpoint(consumptionStatus, shardId, checkpoint, "not an offset of this shard");
@@ -281,7 +297,9 @@ public class KinesisStreamMetadataProvider implements StreamMetadataProvider {
     if (!isSequenceNumber(sequenceNumber)) {
       return inconsistentCheckpoint(consumptionStatus, shardId, checkpoint, "non-numeric sequence number");
     }
-    if (consumptionStatus.isEndOfPartitionGroup()) {
+    ConfirmedEnd confirmedEnd =
+        new ConfirmedEnd(streamName, shardId, shard.sequenceNumberRange().startingSequenceNumber(), sequenceNumber);
+    if (consumptionStatus.isEndOfPartitionGroup() || CONFIRMED_ENDS.getIfPresent(confirmedEnd) != null) {
       return ClosedShardState.CONSUMED;
     }
     if (nowMs() >= probeDeadlineMs) {
@@ -304,12 +322,14 @@ public class KinesisStreamMetadataProvider implements StreamMetadataProvider {
           return ClosedShardState.NOT_CONSUMED;
         }
         if (batch.isEndOfPartitionGroup()) {
+          CONFIRMED_ENDS.put(confirmedEnd, Boolean.TRUE);
           return ClosedShardState.CONSUMED;
         }
       }
     }
     LOGGER.warn("Could not confirm end of closed shard {} from checkpoint {} after {} probes in {} ms; keeping it "
-        + "until a server reports endOfPartitionGroup", shardId, checkpoint, numProbes, nowMs() - startMs);
+            + "until a later check confirms its end or a server reports it with a reason code", shardId, checkpoint,
+        numProbes, nowMs() - startMs);
     return ClosedShardState.NOT_CONSUMED;
   }
 
@@ -324,6 +344,11 @@ public class KinesisStreamMetadataProvider implements StreamMetadataProvider {
   private static boolean isSequenceNumber(@Nullable String sequenceNumber) {
     return StringUtils.isNotEmpty(sequenceNumber)
         && sequenceNumber.chars().allMatch(character -> character >= '0' && character <= '9');
+  }
+
+  @VisibleForTesting
+  static void clearConfirmedEnds() {
+    CONFIRMED_ENDS.invalidateAll();
   }
 
   /// Monotonic clock in milliseconds (not wall-clock time), used for the end-of-shard probe budget.
