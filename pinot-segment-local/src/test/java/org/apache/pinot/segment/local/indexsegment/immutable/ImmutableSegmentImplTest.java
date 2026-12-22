@@ -25,6 +25,8 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -63,10 +65,18 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 
 /// Tests for the lifecycle hooks of [ImmutableSegmentImpl] and for copying its files out.
 public class ImmutableSegmentImplTest {
+  private static final Schema SCHEMA = new Schema.SchemaBuilder().setSchemaName("test")
+      .addSingleValueDimension("intCol", DataType.INT)
+      .addSingleValueDimension("stringCol", DataType.STRING)
+      .build();
+  private static final TableConfig TABLE_CONFIG =
+      new TableConfigBuilder(TableType.OFFLINE).setTableName("test").build();
+  private static final int NUM_ROWS = 10;
 
   @Test
   public void testColumnNamesKeepSchemaNamesForOpenStruct() {
@@ -210,28 +220,12 @@ public class ImmutableSegmentImplTest {
       throws Exception {
     File tempDir = Files.createTempDirectory("immutable-segment-copy-to").toFile();
     try {
-      Schema schema = new Schema.SchemaBuilder().setSchemaName("test")
-          .addSingleValueDimension("intCol", DataType.INT)
-          .addSingleValueDimension("stringCol", DataType.STRING)
-          .build();
-      TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName("test").build();
-      List<GenericRow> rows = new ArrayList<>();
-      for (int i = 0; i < 10; i++) {
-        GenericRow row = new GenericRow();
-        row.putValue("intCol", i);
-        row.putValue("stringCol", "value" + i);
-        rows.add(row);
-      }
-      SegmentGeneratorConfig generatorConfig = new SegmentGeneratorConfig(tableConfig, schema);
-      generatorConfig.setOutDir(tempDir.getAbsolutePath());
-      generatorConfig.setSegmentName("seg");
-      new SegmentIndexCreationDriver(generatorConfig, new GenericRowRecordReader(rows)).build();
-      File indexDir = new File(tempDir, "seg");
+      File indexDir = buildSegment(tempDir);
       File incompleteMetadataFile = new File(indexDir, ".segment_metadata.123.tmp");
       assertTrue(incompleteMetadataFile.createNewFile());
       Set<String> sourceFiles = listRelativeFiles(indexDir);
 
-      IndexLoadingConfig indexLoadingConfig = new IndexLoadingConfig(tableConfig, schema);
+      IndexLoadingConfig indexLoadingConfig = new IndexLoadingConfig(TABLE_CONFIG, SCHEMA);
       ImmutableSegmentImpl segment = (ImmutableSegmentImpl) ImmutableSegmentLoader.load(indexDir, indexLoadingConfig);
       File copyDir = new File(tempDir, "copy");
       try {
@@ -248,8 +242,8 @@ public class ImmutableSegmentImplTest {
       ImmutableSegment copy = ImmutableSegmentLoader.load(copyDir, indexLoadingConfig);
       try {
         assertEquals(copy.getSegmentMetadata().getName(), "seg");
-        assertEquals(copy.getSegmentMetadata().getTotalDocs(), rows.size());
-        for (int docId = 0; docId < rows.size(); docId++) {
+        assertEquals(copy.getSegmentMetadata().getTotalDocs(), NUM_ROWS);
+        for (int docId = 0; docId < NUM_ROWS; docId++) {
           assertEquals(copy.getValue(docId, "intCol"), docId);
           assertEquals(copy.getValue(docId, "stringCol"), "value" + docId);
         }
@@ -310,10 +304,99 @@ public class ImmutableSegmentImplTest {
         return null;
       }).when(emptySegmentDirectory).copyTo(any());
       ImmutableSegmentImpl emptySegment = createSegment(emptySegmentDirectory);
-      assertThrows(IllegalStateException.class, () -> emptySegment.copyTo(new File(tempDir, "empty")));
+      File emptyDest = new File(tempDir, "empty");
+      assertThrows(IllegalStateException.class, () -> emptySegment.copyTo(emptyDest));
+      // A failed copy removes what it wrote, so the same destination can be used again
+      assertFalse(emptyDest.exists());
     } finally {
       FileUtils.deleteQuietly(tempDir);
     }
+  }
+
+  /// A copy whose CRC differs from the loaded segment's is another version of the segment (e.g. one left in a backup
+  /// directory), so it must be rejected and removed.
+  @Test
+  public void testCopyToRejectsAnotherVersionOfTheSegment()
+      throws Exception {
+    File tempDir = Files.createTempDirectory("immutable-segment-copy-to").toFile();
+    try {
+      File indexDir = buildSegment(tempDir);
+      long crc = new SegmentMetadataImpl(indexDir).getCrc();
+      SegmentDirectory segmentDirectory = mock(SegmentDirectory.class);
+      doAnswer(invocation -> {
+        FileUtils.copyDirectory(indexDir, invocation.getArgument(0));
+        return null;
+      }).when(segmentDirectory).copyTo(any());
+      ImmutableSegmentImpl segment = createSegment(segmentDirectory);
+      when(segment.getSegmentMetadata().getCrc()).thenReturn(crc + 1);
+      File dest = new File(tempDir, "copy");
+
+      assertThrows(IllegalStateException.class, () -> segment.copyTo(dest));
+      assertFalse(dest.exists());
+    } finally {
+      FileUtils.deleteQuietly(tempDir);
+    }
+  }
+
+  /// destroy() closes the segment directory, so it must wait for a copy in progress even when the caller holds no
+  /// reference to the segment.
+  @Test
+  public void testDestroyWaitsForCopy()
+      throws Exception {
+    CountDownLatch copyStarted = new CountDownLatch(1);
+    CountDownLatch finishCopy = new CountDownLatch(1);
+    SegmentDirectory segmentDirectory = mock(SegmentDirectory.class);
+    doAnswer(invocation -> {
+      copyStarted.countDown();
+      assertTrue(finishCopy.await(10, TimeUnit.SECONDS));
+      return null;
+    }).when(segmentDirectory).copyTo(any());
+    ImmutableSegmentImpl segment = createSegment(segmentDirectory);
+
+    ExecutorService executor = Executors.newFixedThreadPool(2);
+    try {
+      Future<?> copier = executor.submit(() -> {
+        segment.copyTo(new File("unused"));
+        return null;
+      });
+      assertTrue(copyStarted.await(10, TimeUnit.SECONDS));
+      Future<?> destroyer = executor.submit(segment::destroy);
+      try {
+        assertThrows(TimeoutException.class, () -> destroyer.get(500, TimeUnit.MILLISECONDS));
+        assertFalse(segment.isDestroyed());
+        verify(segmentDirectory, never()).close();
+      } finally {
+        // destroy() blocks in a non-interruptible write lock: let the copy finish so a failed assertion above does not
+        // strand the executor threads
+        finishCopy.countDown();
+      }
+      // The mocked copy writes nothing, so the copy itself fails its check
+      ExecutionException copyFailure =
+          expectThrows(ExecutionException.class, () -> copier.get(10, TimeUnit.SECONDS));
+      assertTrue(copyFailure.getCause() instanceof IllegalStateException);
+      destroyer.get(10, TimeUnit.SECONDS);
+      assertTrue(segment.isDestroyed());
+      verify(segmentDirectory).close();
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  /// Builds a segment named `seg` with [#NUM_ROWS] rows under `outDir`, and returns its index directory.
+  private static File buildSegment(File outDir)
+      throws Exception {
+    List<GenericRow> rows = new ArrayList<>();
+    for (int i = 0; i < NUM_ROWS; i++) {
+      GenericRow row = new GenericRow();
+      row.putValue("intCol", i);
+      row.putValue("stringCol", "value" + i);
+      rows.add(row);
+    }
+    SegmentGeneratorConfig generatorConfig = new SegmentGeneratorConfig(TABLE_CONFIG, SCHEMA);
+    generatorConfig.setOutDir(outDir.getAbsolutePath());
+    generatorConfig.setSegmentName("seg");
+    new SegmentIndexCreationDriver(generatorConfig, new GenericRowRecordReader(rows)).build();
+    return new File(outDir, "seg");
   }
 
   private static Set<String> listRelativeFiles(File dir) {

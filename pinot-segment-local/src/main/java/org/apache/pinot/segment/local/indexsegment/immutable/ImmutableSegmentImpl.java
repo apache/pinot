@@ -313,24 +313,37 @@ public class ImmutableSegmentImpl implements ImmutableSegment {
   /// not assume the segment's files are in a local directory: it works with any [SegmentDirectory] that implements
   /// [SegmentDirectory#copyTo(File)].
   ///
-  /// The segment itself is not modified. For the whole copy, the caller must hold both:
-  /// - a reference to the segment (e.g. one acquired from its table data manager), so that it is not destroyed;
-  /// - the segment's lock from its table data manager (`TableDataManager.getSegmentLock(segmentName)`), so that its
-  ///   files are not changed or deleted while they are read. Reloading, replacing or deleting the segment, and writing
-  ///   its upsert doc ids snapshots, all change its files under this lock. Holding a reference does not stop them.
+  /// The segment itself is not modified. [#destroy()] waits for the copy to finish. The caller must hold the segment's
+  /// lock from its table data manager (`TableDataManager.getSegmentLock(segmentName)`) for the whole copy, so that its
+  /// files are not changed or deleted while they are read: reloading, replacing or deleting the segment, and writing
+  /// its upsert doc ids snapshots, all change its files under this lock. Prefer `TableDataManager.copySegment()`, which
+  /// takes the lock and a reference to the segment.
   ///
-  /// @param dest the destination directory, which must not exist yet
-  /// @throws IllegalStateException if the segment is destroyed, or if the copy did not produce a segment in `dest`
-  ///   (e.g. the segment's files are gone, or its [SegmentDirectory] does not support copying)
+  /// @param dest the destination directory, which must not exist yet. It is deleted if the copy fails.
+  /// @throws IllegalStateException if the segment is destroyed, or if the copy did not produce this segment in `dest`
+  ///   (e.g. the segment's files are gone, its [SegmentDirectory] does not support copying, or the copied files belong
+  ///   to another version of the segment)
   public void copyTo(File dest)
       throws Exception {
-    Preconditions.checkState(!_destroyed, "Cannot copy destroyed segment: %s", getSegmentName());
     Preconditions.checkArgument(!dest.exists(), "Destination: %s already exists", dest);
-    _segmentDirectory.copyTo(dest);
-    // SegmentDirectory.copyTo() returns without copying anything when it cannot find the segment's files, or when the
-    // implementation does not support copying, so check that a segment was actually copied.
-    Preconditions.checkState(dest.isDirectory() && SegmentDirectoryPaths.findMetadataFile(dest) != null,
-        "Copying segment: %s did not produce a segment in: %s", getSegmentName(), dest);
+    // Hold the read lock so that destroy() cannot close the segment directory during the copy
+    Preconditions.checkState(tryAcquireReadLock(), "Cannot copy destroyed segment: %s", getSegmentName());
+    try {
+      _segmentDirectory.copyTo(dest);
+      // SegmentDirectory.copyTo() returns without copying anything when it cannot find the segment's files, or when
+      // the implementation does not support copying, so check that this segment was actually copied.
+      Preconditions.checkState(dest.isDirectory() && SegmentDirectoryPaths.findMetadataFile(dest) != null,
+          "Copying segment: %s did not produce a segment in: %s", getSegmentName(), dest);
+      long copiedCrc = new SegmentMetadataImpl(dest).getCrc();
+      Preconditions.checkState(copiedCrc == _segmentMetadata.getCrc(),
+          "Copied segment: %s in: %s has CRC: %s, expected: %s", getSegmentName(), dest, copiedCrc,
+          _segmentMetadata.getCrc());
+    } catch (Exception e) {
+      FileUtils.deleteQuietly(dest);
+      throw e;
+    } finally {
+      releaseReadLock();
+    }
   }
 
   @Override
