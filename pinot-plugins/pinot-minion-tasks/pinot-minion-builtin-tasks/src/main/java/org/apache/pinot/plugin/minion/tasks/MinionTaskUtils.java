@@ -31,6 +31,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import javax.ws.rs.NotFoundException;
@@ -43,6 +44,8 @@ import org.apache.helix.model.InstanceConfig;
 import org.apache.pinot.common.auth.AuthProviderUtils;
 import org.apache.pinot.common.auth.NullAuthProvider;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
+import org.apache.pinot.common.metrics.ControllerMeter;
+import org.apache.pinot.common.metrics.ControllerMetrics;
 import org.apache.pinot.common.restlet.resources.ValidDocIdsBitmapResponse;
 import org.apache.pinot.common.restlet.resources.ValidDocIdsMetadataInfo;
 import org.apache.pinot.common.restlet.resources.ValidDocIdsType;
@@ -402,10 +405,12 @@ public class MinionTaskUtils {
   /// When they do not agree, STRICT skips the segment, and EXECUTOR_ONLY uses the first healthy, CRC-matching replica
   /// that still has valid docs and leaves the check to the executor. So in both modes, a returned replica with zero
   /// valid docs means that all replicas agree and the segment is safe to delete.
+  ///
+  /// `onConsensusFailure` receives the segment name whenever the replicas do not agree, in both modes.
   @Nullable
   public static ValidDocIdsMetadataInfo selectValidDocIdsMetadataForConsensus(String taskType,
       SegmentZKMetadata segmentZKMetadata, @Nullable List<ValidDocIdsMetadataInfo> replicas, int expectedReplicaCount,
-      MinionConstants.ValidDocIdsValidationMode validationMode) {
+      MinionConstants.ValidDocIdsValidationMode validationMode, Consumer<String> onConsensusFailure) {
     String segmentName = segmentZKMetadata.getSegmentName();
     if (CollectionUtils.isEmpty(replicas)) {
       return null;
@@ -452,15 +457,17 @@ public class MinionTaskUtils {
       }
       LOGGER.warn("Replicas disagree on valid doc count for segment: {} for {}", segmentName, taskType);
     }
+    onConsensusFailure.accept(segmentName);
     return validationMode == MinionConstants.ValidDocIdsValidationMode.EXECUTOR_ONLY
         ? usableReplicas.stream().filter(replica -> replica.getTotalValidDocs() > 0).findFirst().orElse(null) : null;
   }
 
   /// Returns the segments that are safe to delete, out of `emptySegments` whose responding replicas all report zero
   /// valid docs. Every server assigned to the segment in the ideal state must be among the responders. A server that is
-  /// down does not respond and may still hold valid docs, so its segments are kept until it is back.
+  /// down does not respond and may still hold valid docs, so its segments are kept until it is back, and metered.
   public static List<String> getSegmentsToDelete(String tableNameWithType, List<String> emptySegments,
-      Map<String, List<ValidDocIdsMetadataInfo>> segmentToReplicas, @Nullable IdealState idealState) {
+      Map<String, List<ValidDocIdsMetadataInfo>> segmentToReplicas, @Nullable IdealState idealState,
+      ControllerMetrics controllerMetrics) {
     List<String> segmentsToDelete = new ArrayList<>();
     for (String segmentName : emptySegments) {
       Set<String> responders = segmentToReplicas.get(segmentName).stream().map(ValidDocIdsMetadataInfo::getInstanceId)
@@ -473,6 +480,8 @@ public class MinionTaskUtils {
       } else {
         LOGGER.warn("Not deleting empty segment: {} of table: {}, only servers: {} of assigned: {} responded",
             segmentName, tableNameWithType, responders, instanceStateMap);
+        controllerMetrics.addMeteredTableValue(tableNameWithType,
+            ControllerMeter.UPSERT_COMPACT_MERGE_SEGMENT_SKIPPED_CONSENSUS_FAILURE, 1L);
       }
     }
     return segmentsToDelete;

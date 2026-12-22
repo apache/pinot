@@ -205,7 +205,8 @@ public class UpsertCompactMergeTaskGenerator extends BaseTaskGenerator {
 
       List<String> segmentsToDelete =
           MinionTaskUtils.getSegmentsToDelete(tableNameWithType, segmentSelectionResult.getSegmentsForDeletion(),
-              validDocIdsMetadataList, _clusterInfoAccessor.getIdealState(tableNameWithType));
+              validDocIdsMetadataList, _clusterInfoAccessor.getIdealState(tableNameWithType),
+              _clusterInfoAccessor.getControllerMetrics());
       if (!segmentsToDelete.isEmpty()) {
         pinotHelixResourceManager.deleteSegments(tableNameWithType, segmentsToDelete, "0d");
         LOGGER.info(
@@ -257,7 +258,8 @@ public class UpsertCompactMergeTaskGenerator extends BaseTaskGenerator {
   }
 
   /// Determines which segments are eligible for deletion or compact-merge. For each segment, replicas are validated
-  /// (CRC match, server health, validDocIds agreement); segments that fail are skipped and metered.
+  /// (CRC match, server health, validDocIds agreement); segments that fail are metered, and skipped unless the mode is
+  /// EXECUTOR_ONLY.
   /// Segments with zero valid docs are marked for deletion, the rest are grouped by partition for compaction.
   @VisibleForTesting
   public static SegmentSelectionResult processValidDocIdsMetadata(String tableNameWithType,
@@ -314,10 +316,10 @@ public class UpsertCompactMergeTaskGenerator extends BaseTaskGenerator {
       List<ValidDocIdsMetadataInfo> replicas = validDocIdsMetadataInfoMap.get(segmentName);
       ValidDocIdsMetadataInfo validDocIdsMetadata = MinionTaskUtils.selectValidDocIdsMetadataForConsensus(
           MinionConstants.UpsertCompactMergeTask.TASK_TYPE, segment, replicas,
-          segmentToReplicaCount.getOrDefault(segmentName, replicas.size()), validationMode);
+          segmentToReplicaCount.getOrDefault(segmentName, replicas.size()), validationMode,
+          name -> controllerMetrics.addMeteredTableValue(tableNameWithType,
+              ControllerMeter.UPSERT_COMPACT_MERGE_SEGMENT_SKIPPED_CONSENSUS_FAILURE, 1L));
       if (validDocIdsMetadata == null) {
-        controllerMetrics.addMeteredTableValue(tableNameWithType,
-            ControllerMeter.UPSERT_COMPACT_MERGE_SEGMENT_SKIPPED_CONSENSUS_FAILURE, 1L);
         continue;
       }
 

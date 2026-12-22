@@ -27,6 +27,8 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import org.apache.helix.model.IdealState;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
+import org.apache.pinot.common.metrics.ControllerMeter;
+import org.apache.pinot.common.metrics.ControllerMetrics;
 import org.apache.pinot.common.restlet.resources.ValidDocIdsMetadataInfo;
 import org.apache.pinot.common.restlet.resources.ValidDocIdsType;
 import org.apache.pinot.common.utils.ServiceStatus;
@@ -49,7 +51,11 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 import org.testng.collections.Lists;
 
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
@@ -62,6 +68,7 @@ public class UpsertCompactionTaskGeneratorTest {
   private UpsertCompactionTaskGenerator _taskGenerator;
   private TableConfig _tableConfig;
   private ClusterInfoAccessor _mockClusterInfoAccessor;
+  private final ControllerMetrics _controllerMetrics = mock(ControllerMetrics.class);
   private SegmentZKMetadata _completedSegment;
   private SegmentZKMetadata _completedSegment2;
   private Map<String, SegmentZKMetadata> _completedSegmentsMap;
@@ -233,14 +240,16 @@ public class UpsertCompactionTaskGeneratorTest {
 
     // no completed segments scenario, there shouldn't be any segment selected for compaction
     UpsertCompactionTaskGenerator.SegmentSelectionResult segmentSelectionResult =
-        UpsertCompactionTaskGenerator.processValidDocIdsMetadata(compactionConfigs, new HashMap<>(),
-            validDocIdsMetadataInfo, Map.of());
+        UpsertCompactionTaskGenerator.processValidDocIdsMetadata(
+            REALTIME_TABLE_NAME, compactionConfigs, new HashMap<>(),
+            validDocIdsMetadataInfo, Map.of(), _controllerMetrics);
     assertEquals(segmentSelectionResult.getSegmentsForCompaction().size(), 0);
 
     // test with valid crc and thresholds
     segmentSelectionResult =
-        UpsertCompactionTaskGenerator.processValidDocIdsMetadata(compactionConfigs, _completedSegmentsMap,
-            validDocIdsMetadataInfo, Map.of());
+        UpsertCompactionTaskGenerator.processValidDocIdsMetadata(
+            REALTIME_TABLE_NAME, compactionConfigs, _completedSegmentsMap,
+            validDocIdsMetadataInfo, Map.of(), _controllerMetrics);
     assertEquals(segmentSelectionResult.getSegmentsForCompaction().size(), 1);
     assertEquals(segmentSelectionResult.getSegmentsForDeletion().size(), 1);
     assertEquals(segmentSelectionResult.getSegmentsForCompaction().get(0).getSegmentName(),
@@ -250,8 +259,9 @@ public class UpsertCompactionTaskGeneratorTest {
     // test with a higher invalidRecordsThresholdPercent
     compactionConfigs = getCompactionConfigs("60", "10");
     segmentSelectionResult =
-        UpsertCompactionTaskGenerator.processValidDocIdsMetadata(compactionConfigs, _completedSegmentsMap,
-            validDocIdsMetadataInfo, Map.of());
+        UpsertCompactionTaskGenerator.processValidDocIdsMetadata(
+            REALTIME_TABLE_NAME, compactionConfigs, _completedSegmentsMap,
+            validDocIdsMetadataInfo, Map.of(), _controllerMetrics);
     assertTrue(segmentSelectionResult.getSegmentsForCompaction().isEmpty());
     assertEquals(segmentSelectionResult.getSegmentsForDeletion().size(), 1);
     assertEquals(segmentSelectionResult.getSegmentsForDeletion().get(0), _completedSegment2.getSegmentName());
@@ -259,8 +269,9 @@ public class UpsertCompactionTaskGeneratorTest {
     // test without an invalidRecordsThresholdPercent
     compactionConfigs = getCompactionConfigs("0", "10");
     segmentSelectionResult =
-        UpsertCompactionTaskGenerator.processValidDocIdsMetadata(compactionConfigs, _completedSegmentsMap,
-            validDocIdsMetadataInfo, Map.of());
+        UpsertCompactionTaskGenerator.processValidDocIdsMetadata(
+            REALTIME_TABLE_NAME, compactionConfigs, _completedSegmentsMap,
+            validDocIdsMetadataInfo, Map.of(), _controllerMetrics);
     assertEquals(segmentSelectionResult.getSegmentsForDeletion().size(), 1);
     assertEquals(segmentSelectionResult.getSegmentsForCompaction().size(), 1);
     assertEquals(segmentSelectionResult.getSegmentsForCompaction().get(0).getSegmentName(),
@@ -270,8 +281,9 @@ public class UpsertCompactionTaskGeneratorTest {
     // test without a invalidRecordsThresholdCount
     compactionConfigs = getCompactionConfigs("30", "0");
     segmentSelectionResult =
-        UpsertCompactionTaskGenerator.processValidDocIdsMetadata(compactionConfigs, _completedSegmentsMap,
-            validDocIdsMetadataInfo, Map.of());
+        UpsertCompactionTaskGenerator.processValidDocIdsMetadata(
+            REALTIME_TABLE_NAME, compactionConfigs, _completedSegmentsMap,
+            validDocIdsMetadataInfo, Map.of(), _controllerMetrics);
     assertEquals(segmentSelectionResult.getSegmentsForDeletion().size(), 1);
     assertEquals(segmentSelectionResult.getSegmentsForCompaction().size(), 1);
     assertEquals(segmentSelectionResult.getSegmentsForCompaction().get(0).getSegmentName(),
@@ -289,8 +301,9 @@ public class UpsertCompactionTaskGeneratorTest {
     validDocIdsMetadataInfo = JsonUtils.stringToObject(json, new TypeReference<>() {
     });
     segmentSelectionResult =
-        UpsertCompactionTaskGenerator.processValidDocIdsMetadata(compactionConfigs, _completedSegmentsMap,
-            validDocIdsMetadataInfo, Map.of());
+        UpsertCompactionTaskGenerator.processValidDocIdsMetadata(
+            REALTIME_TABLE_NAME, compactionConfigs, _completedSegmentsMap,
+            validDocIdsMetadataInfo, Map.of(), _controllerMetrics);
 
     // completedSegment is supposed to be filtered out
     Assert.assertEquals(segmentSelectionResult.getSegmentsForCompaction().size(), 0);
@@ -314,8 +327,9 @@ public class UpsertCompactionTaskGeneratorTest {
     });
     compactionConfigs = getCompactionConfigs("30", "0");
     segmentSelectionResult =
-        UpsertCompactionTaskGenerator.processValidDocIdsMetadata(compactionConfigs, _completedSegmentsMap,
-            validDocIdsMetadataInfo, Map.of());
+        UpsertCompactionTaskGenerator.processValidDocIdsMetadata(
+            REALTIME_TABLE_NAME, compactionConfigs, _completedSegmentsMap,
+            validDocIdsMetadataInfo, Map.of(), _controllerMetrics);
     Assert.assertEquals(segmentSelectionResult.getSegmentsForCompaction().size(), 2);
     Assert.assertEquals(segmentSelectionResult.getSegmentsForDeletion().size(), 0);
     assertEquals(segmentSelectionResult.getSegmentsForCompaction().get(0).getSegmentName(),
@@ -341,36 +355,41 @@ public class UpsertCompactionTaskGeneratorTest {
         meta(segmentName, 50, 50, 100, crc, ServiceStatus.Status.GOOD, "server1"),
         meta(segmentName, 50, 50, 100, crc, ServiceStatus.Status.GOOD, "server2")));
     UpsertCompactionTaskGenerator.SegmentSelectionResult result =
-        UpsertCompactionTaskGenerator.processValidDocIdsMetadata(compactionConfigs, _completedSegmentsMap,
-            equalReplicas, twoReplicas);
+        UpsertCompactionTaskGenerator.processValidDocIdsMetadata(
+            REALTIME_TABLE_NAME, compactionConfigs, _completedSegmentsMap,
+            equalReplicas, twoReplicas, _controllerMetrics);
     assertEquals(result.getSegmentsForCompaction().size(), 1);
 
     Map<String, List<ValidDocIdsMetadataInfo>> unequalReplicas = Map.of(segmentName, List.of(
         meta(segmentName, 50, 50, 100, crc, ServiceStatus.Status.GOOD, "server1"),
         meta(segmentName, 60, 40, 100, crc, ServiceStatus.Status.GOOD, "server2")));
-    result = UpsertCompactionTaskGenerator.processValidDocIdsMetadata(compactionConfigs, _completedSegmentsMap,
-        unequalReplicas, twoReplicas);
+    result = UpsertCompactionTaskGenerator.processValidDocIdsMetadata(
+        REALTIME_TABLE_NAME, compactionConfigs, _completedSegmentsMap,
+        unequalReplicas, twoReplicas, _controllerMetrics);
     assertTrue(result.getSegmentsForCompaction().isEmpty());
     assertTrue(result.getSegmentsForDeletion().isEmpty());
 
     Map<String, List<ValidDocIdsMetadataInfo>> oneResponded = Map.of(segmentName, List.of(
         meta(segmentName, 50, 50, 100, crc, ServiceStatus.Status.GOOD, "server1")));
-    result = UpsertCompactionTaskGenerator.processValidDocIdsMetadata(compactionConfigs, _completedSegmentsMap,
-        oneResponded, twoReplicas);
+    result = UpsertCompactionTaskGenerator.processValidDocIdsMetadata(
+        REALTIME_TABLE_NAME, compactionConfigs, _completedSegmentsMap,
+        oneResponded, twoReplicas, _controllerMetrics);
     assertTrue(result.getSegmentsForCompaction().isEmpty());
 
     Map<String, List<ValidDocIdsMetadataInfo>> crcMismatch = Map.of(segmentName, List.of(
         meta(segmentName, 50, 50, 100, crc, ServiceStatus.Status.GOOD, "server1"),
         meta(segmentName, 50, 50, 100, crc + 1, ServiceStatus.Status.GOOD, "server2")));
-    result = UpsertCompactionTaskGenerator.processValidDocIdsMetadata(compactionConfigs, _completedSegmentsMap,
-        crcMismatch, twoReplicas);
+    result = UpsertCompactionTaskGenerator.processValidDocIdsMetadata(
+        REALTIME_TABLE_NAME, compactionConfigs, _completedSegmentsMap,
+        crcMismatch, twoReplicas, _controllerMetrics);
     assertTrue(result.getSegmentsForCompaction().isEmpty());
 
     Map<String, List<ValidDocIdsMetadataInfo>> unhealthy = Map.of(segmentName, List.of(
         meta(segmentName, 50, 50, 100, crc, ServiceStatus.Status.GOOD, "server1"),
         meta(segmentName, 50, 50, 100, crc, ServiceStatus.Status.STARTING, "server2")));
-    result = UpsertCompactionTaskGenerator.processValidDocIdsMetadata(compactionConfigs, _completedSegmentsMap,
-        unhealthy, twoReplicas);
+    result = UpsertCompactionTaskGenerator.processValidDocIdsMetadata(
+        REALTIME_TABLE_NAME, compactionConfigs, _completedSegmentsMap,
+        unhealthy, twoReplicas, _controllerMetrics);
     assertTrue(result.getSegmentsForCompaction().isEmpty());
 
     SegmentZKMetadata dataCrcSegment = new SegmentZKMetadata(segmentName);
@@ -383,15 +402,17 @@ public class UpsertCompactionTaskGeneratorTest {
     Map<String, List<ValidDocIdsMetadataInfo>> dataCrcMatch = Map.of(segmentName, List.of(
         metaWithDataCrc(segmentName, 50, 50, 100, 2000, "5000", ServiceStatus.Status.GOOD, "server1"),
         metaWithDataCrc(segmentName, 50, 50, 100, 2000, "5000", ServiceStatus.Status.GOOD, "server2")));
-    result = UpsertCompactionTaskGenerator.processValidDocIdsMetadata(compactionConfigs, dataCrcMap, dataCrcMatch,
-        twoReplicas);
+    result = UpsertCompactionTaskGenerator.processValidDocIdsMetadata(
+        REALTIME_TABLE_NAME, compactionConfigs, dataCrcMap, dataCrcMatch,
+        twoReplicas, _controllerMetrics);
     assertEquals(result.getSegmentsForCompaction().size(), 1);
 
     Map<String, List<ValidDocIdsMetadataInfo>> dataCrcMismatch = Map.of(segmentName, List.of(
         metaWithDataCrc(segmentName, 50, 50, 100, 2000, "9999", ServiceStatus.Status.GOOD, "server1"),
         metaWithDataCrc(segmentName, 50, 50, 100, 2000, "9999", ServiceStatus.Status.GOOD, "server2")));
-    result = UpsertCompactionTaskGenerator.processValidDocIdsMetadata(compactionConfigs, dataCrcMap, dataCrcMismatch,
-        twoReplicas);
+    result = UpsertCompactionTaskGenerator.processValidDocIdsMetadata(
+        REALTIME_TABLE_NAME, compactionConfigs, dataCrcMap, dataCrcMismatch,
+        twoReplicas, _controllerMetrics);
     assertTrue(result.getSegmentsForCompaction().isEmpty());
   }
 
@@ -405,29 +426,38 @@ public class UpsertCompactionTaskGeneratorTest {
     ValidDocIdsMetadataInfo empty = meta(segmentName, 0, 100, 100, crc, ServiceStatus.Status.GOOD, "server1");
     ValidDocIdsMetadataInfo half = meta(segmentName, 50, 50, 100, crc, ServiceStatus.Status.GOOD, "server2");
 
+    clearInvocations(_controllerMetrics);
     // One replica is missing, unhealthy, on another CRC, or disagrees: scheduled, not deleted
     for (List<ValidDocIdsMetadataInfo> replicas : List.of(List.of(half),
         List.of(meta(segmentName, 50, 50, 100, crc, ServiceStatus.Status.STARTING, "server1"), half),
         List.of(meta(segmentName, 50, 50, 100, crc + 1, ServiceStatus.Status.GOOD, "server1"), half),
         List.of(empty, half))) {
       UpsertCompactionTaskGenerator.SegmentSelectionResult result =
-          UpsertCompactionTaskGenerator.processValidDocIdsMetadata(compactionConfigs, _completedSegmentsMap,
-              Map.of(segmentName, replicas), twoReplicas);
+          UpsertCompactionTaskGenerator.processValidDocIdsMetadata(
+              REALTIME_TABLE_NAME, compactionConfigs, _completedSegmentsMap,
+              Map.of(segmentName, replicas), twoReplicas, _controllerMetrics);
       assertEquals(result.getSegmentsForCompaction().size(), 1);
       assertTrue(result.getSegmentsForDeletion().isEmpty());
     }
 
     // Only one of two replicas reports zero valid docs: not deleted
     UpsertCompactionTaskGenerator.SegmentSelectionResult result =
-        UpsertCompactionTaskGenerator.processValidDocIdsMetadata(compactionConfigs, _completedSegmentsMap,
-            Map.of(segmentName, List.of(empty)), twoReplicas);
+        UpsertCompactionTaskGenerator.processValidDocIdsMetadata(
+            REALTIME_TABLE_NAME, compactionConfigs, _completedSegmentsMap,
+            Map.of(segmentName, List.of(empty)), twoReplicas, _controllerMetrics);
     assertTrue(result.getSegmentsForCompaction().isEmpty());
     assertTrue(result.getSegmentsForDeletion().isEmpty());
 
+    // Each of the 5 failures above is metered, also when the segment is still scheduled
+    verify(_controllerMetrics, times(5)).addMeteredTableValue(REALTIME_TABLE_NAME,
+        ControllerMeter.UPSERT_COMPACT_MERGE_SEGMENT_SKIPPED_CONSENSUS_FAILURE, 1L);
+
     // All replicas report zero valid docs: deleted
-    result = UpsertCompactionTaskGenerator.processValidDocIdsMetadata(compactionConfigs, _completedSegmentsMap,
-        Map.of(segmentName, List.of(empty, empty)), twoReplicas);
+    result = UpsertCompactionTaskGenerator.processValidDocIdsMetadata(
+        REALTIME_TABLE_NAME, compactionConfigs, _completedSegmentsMap,
+        Map.of(segmentName, List.of(empty, empty)), twoReplicas, _controllerMetrics);
     assertEquals(result.getSegmentsForDeletion(), List.of(segmentName));
+    verifyNoMoreInteractions(_controllerMetrics);
   }
 
   private static ValidDocIdsMetadataInfo meta(String segmentName, long validDocs, long invalidDocs, long totalDocs,

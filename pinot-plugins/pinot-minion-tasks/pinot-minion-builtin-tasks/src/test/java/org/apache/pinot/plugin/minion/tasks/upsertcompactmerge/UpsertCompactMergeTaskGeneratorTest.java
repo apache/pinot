@@ -479,19 +479,18 @@ public class UpsertCompactMergeTaskGeneratorTest {
     Mockito.verify(controllerMetrics, Mockito.times(4)).addMeteredTableValue(RAW_TABLE_NAME,
         ControllerMeter.UPSERT_COMPACT_MERGE_SEGMENT_SKIPPED_CONSENSUS_FAILURE, 1L);
 
-    // EXECUTOR_ONLY relaxes scheduling, so the disagreeing segment is not metered as skipped, but it is not deleted.
+    // EXECUTOR_ONLY relaxes scheduling, but the disagreeing segment is still metered and not deleted.
     ControllerMetrics executorOnlyMetrics = Mockito.mock(ControllerMetrics.class);
     taskConfigs.put(MinionConstants.UpsertCompactionTask.VALID_DOC_IDS_VALIDATION_MODE_KEY, "EXECUTOR_ONLY");
     result = UpsertCompactMergeTaskGenerator.processValidDocIdsMetadata(RAW_TABLE_NAME, taskConfigs,
         candidateSegmentsMap, disagree, noMerged, twoReplicas, executorOnlyMetrics);
     Assert.assertTrue(result.getSegmentsForDeletion().isEmpty());
-    Mockito.verifyNoInteractions(executorOnlyMetrics);
 
     // A lone empty replica can be neither merged nor deleted, so the segment is skipped and metered.
     result = UpsertCompactMergeTaskGenerator.processValidDocIdsMetadata(RAW_TABLE_NAME, taskConfigs,
         candidateSegmentsMap, oneResponded, noMerged, twoReplicas, executorOnlyMetrics);
     Assert.assertTrue(result.getSegmentsForDeletion().isEmpty());
-    Mockito.verify(executorOnlyMetrics).addMeteredTableValue(RAW_TABLE_NAME,
+    Mockito.verify(executorOnlyMetrics, Mockito.times(2)).addMeteredTableValue(RAW_TABLE_NAME,
         ControllerMeter.UPSERT_COMPACT_MERGE_SEGMENT_SKIPPED_CONSENSUS_FAILURE, 1L);
   }
 

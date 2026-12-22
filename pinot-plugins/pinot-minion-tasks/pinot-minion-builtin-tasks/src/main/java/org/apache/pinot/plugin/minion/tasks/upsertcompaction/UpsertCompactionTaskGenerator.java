@@ -32,6 +32,8 @@ import org.apache.commons.lang3.tuple.Pair;
 import org.apache.helix.task.TaskState;
 import org.apache.pinot.common.exception.InvalidConfigException;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
+import org.apache.pinot.common.metrics.ControllerMeter;
+import org.apache.pinot.common.metrics.ControllerMetrics;
 import org.apache.pinot.common.restlet.resources.ValidDocIdsMetadataInfo;
 import org.apache.pinot.common.restlet.resources.ValidDocIdsType;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
@@ -163,8 +165,9 @@ public class UpsertCompactionTaskGenerator extends BaseTaskGenerator {
           completedSegments.stream().collect(Collectors.toMap(SegmentZKMetadata::getSegmentName, Function.identity()));
 
       SegmentSelectionResult segmentSelectionResult =
-          processValidDocIdsMetadata(taskConfigs, completedSegmentsMap, validDocIdsMetadataList,
-              validDocIdsMetadataResult.getSegmentToExpectedReplicaCount());
+          processValidDocIdsMetadata(tableNameWithType, taskConfigs, completedSegmentsMap, validDocIdsMetadataList,
+              validDocIdsMetadataResult.getSegmentToExpectedReplicaCount(),
+              _clusterInfoAccessor.getControllerMetrics());
       int skippedSegmentsCount = validDocIdsMetadataList.size()
               - segmentSelectionResult.getSegmentsForCompaction().size()
               - segmentSelectionResult.getSegmentsForDeletion().size();
@@ -174,7 +177,8 @@ public class UpsertCompactionTaskGenerator extends BaseTaskGenerator {
 
       List<String> segmentsToDelete =
           MinionTaskUtils.getSegmentsToDelete(tableNameWithType, segmentSelectionResult.getSegmentsForDeletion(),
-              validDocIdsMetadataList, _clusterInfoAccessor.getIdealState(tableNameWithType));
+              validDocIdsMetadataList, _clusterInfoAccessor.getIdealState(tableNameWithType),
+              _clusterInfoAccessor.getControllerMetrics());
       if (!segmentsToDelete.isEmpty()) {
         pinotHelixResourceManager.deleteSegments(tableNameWithType, segmentsToDelete, "0d");
         LOGGER.info(
@@ -211,10 +215,10 @@ public class UpsertCompactionTaskGenerator extends BaseTaskGenerator {
   }
 
   @VisibleForTesting
-  public static SegmentSelectionResult processValidDocIdsMetadata(Map<String, String> taskConfigs,
-      Map<String, SegmentZKMetadata> completedSegmentsMap,
+  public static SegmentSelectionResult processValidDocIdsMetadata(String tableNameWithType,
+      Map<String, String> taskConfigs, Map<String, SegmentZKMetadata> completedSegmentsMap,
       Map<String, List<ValidDocIdsMetadataInfo>> validDocIdsMetadataInfoMap,
-      Map<String, Integer> segmentToReplicaCount) {
+      Map<String, Integer> segmentToReplicaCount, ControllerMetrics controllerMetrics) {
     double invalidRecordsThresholdPercent = Double.parseDouble(
         taskConfigs.getOrDefault(UpsertCompactionTask.INVALID_RECORDS_THRESHOLD_PERCENT,
             String.valueOf(DEFAULT_INVALID_RECORDS_THRESHOLD_PERCENT)));
@@ -238,7 +242,9 @@ public class UpsertCompactionTaskGenerator extends BaseTaskGenerator {
       List<ValidDocIdsMetadataInfo> replicas = validDocIdsMetadataInfoMap.get(segmentName);
       ValidDocIdsMetadataInfo validDocIdsMetadata = MinionTaskUtils.selectValidDocIdsMetadataForConsensus(
           MinionConstants.UpsertCompactionTask.TASK_TYPE, segment, replicas,
-          segmentToReplicaCount.getOrDefault(segmentName, replicas.size()), validationMode);
+          segmentToReplicaCount.getOrDefault(segmentName, replicas.size()), validationMode,
+          name -> controllerMetrics.addMeteredTableValue(tableNameWithType,
+              ControllerMeter.UPSERT_COMPACT_MERGE_SEGMENT_SKIPPED_CONSENSUS_FAILURE, 1L));
       if (validDocIdsMetadata == null) {
         continue;
       }

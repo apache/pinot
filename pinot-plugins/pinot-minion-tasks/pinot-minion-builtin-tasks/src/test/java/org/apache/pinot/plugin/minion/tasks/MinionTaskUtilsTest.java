@@ -33,6 +33,8 @@ import org.apache.helix.model.ExternalView;
 import org.apache.helix.model.IdealState;
 import org.apache.helix.model.InstanceConfig;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
+import org.apache.pinot.common.metrics.ControllerMeter;
+import org.apache.pinot.common.metrics.ControllerMetrics;
 import org.apache.pinot.common.restlet.resources.ValidDocIdsBitmapResponse;
 import org.apache.pinot.common.restlet.resources.ValidDocIdsMetadataInfo;
 import org.apache.pinot.common.restlet.resources.ValidDocIdsType;
@@ -65,6 +67,8 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -484,10 +488,14 @@ public class MinionTaskUtilsTest {
                 server, ServiceStatus.Status.GOOD)).collect(Collectors.toList())));
     List<String> emptySegments =
         List.of("allResponded", "serverDown", "movedReplica", "offlineReplica", "notInIdealState");
-    assertEquals(MinionTaskUtils.getSegmentsToDelete("myTable_REALTIME", emptySegments, segmentToReplicas, idealState),
-        List.of("allResponded", "offlineReplica"));
-    assertTrue(
-        MinionTaskUtils.getSegmentsToDelete("myTable_REALTIME", emptySegments, segmentToReplicas, null).isEmpty());
+    ControllerMetrics controllerMetrics = mock(ControllerMetrics.class);
+    assertEquals(MinionTaskUtils.getSegmentsToDelete("myTable_REALTIME", emptySegments, segmentToReplicas, idealState,
+        controllerMetrics), List.of("allResponded", "offlineReplica"));
+    // The 3 kept segments are metered
+    verify(controllerMetrics, times(3)).addMeteredTableValue("myTable_REALTIME",
+        ControllerMeter.UPSERT_COMPACT_MERGE_SEGMENT_SKIPPED_CONSENSUS_FAILURE, 1L);
+    assertTrue(MinionTaskUtils.getSegmentsToDelete("myTable_REALTIME", emptySegments, segmentToReplicas, null,
+        controllerMetrics).isEmpty());
   }
 
   @Test
