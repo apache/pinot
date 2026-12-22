@@ -308,6 +308,8 @@ public class SelectionReferenceModelTest {
   /// - the candidate picked by the adaptive server selection, when it is enabled (see [#selectByPoolAndRanking])
   /// - else the candidate `tableNameHash % numCandidates`, with fixed replica routing
   /// - else the candidate `requestId % numCandidates`, where the request id is incremented for each routable segment
+  ///
+  /// Without the adaptive server selection, the candidates are the preferred pool ones (see [#getPoolCandidates]).
   private static ExpectedSelection selectBalanced(List<String> segments, int requestId, RandomState state,
       SelectorParams params, QueryParams queryParams) {
     ExpectedSelection expectedSelection = new ExpectedSelection();
@@ -322,10 +324,12 @@ public class SelectionReferenceModelTest {
       if (params.ranking() != null) {
         selectedCandidate = selectByPoolAndRanking(candidates, params.ranking(), queryParams.preferredPools());
       } else if (useFixedReplica) {
-        selectedCandidate = candidates.get(params.tableNameHash() % candidates.size());
+        List<SegmentInstanceCandidate> poolCandidates = getPoolCandidates(candidates, queryParams.preferredPools());
+        selectedCandidate = poolCandidates.get(params.tableNameHash() % poolCandidates.size());
         expectedSelection._scenarios.add(Scenario.FIXED_REPLICA);
       } else {
-        selectedCandidate = candidates.get(nextRequestId++ % candidates.size());
+        List<SegmentInstanceCandidate> poolCandidates = getPoolCandidates(candidates, queryParams.preferredPools());
+        selectedCandidate = poolCandidates.get(nextRequestId++ % poolCandidates.size());
       }
       expectedSelection.add(segment, selectedCandidate);
     }
@@ -351,6 +355,9 @@ public class SelectionReferenceModelTest {
   ///   [#getReferenceRanks]), unless a candidate is unranked, in which case it falls back to the round robin
   ///   candidate
   /// - else the round robin candidate `floorMod(requestId + replicaOffset, numCandidates)`
+  ///
+  /// When the adaptive server selection is not used (disabled, fixed replica routing, or an empty ranking), the
+  /// candidates, and so their number, are the preferred pool ones (see [#getPoolCandidates]).
   private static ExpectedSelection selectReplicaGroup(List<String> segments, int requestId, RandomState state,
       SelectorParams params, QueryParams queryParams) {
     ExpectedSelection expectedSelection = new ExpectedSelection();
@@ -364,6 +371,10 @@ public class SelectionReferenceModelTest {
       List<SegmentInstanceCandidate> candidates = expectedSelection.resolveCandidates(segment, state);
       if (candidates == null) {
         continue;
+      }
+      // An empty ranking makes the selector fall back to the selection without adaptive server selection
+      if (useFixedReplica || params.ranking() == null || ranks.isEmpty()) {
+        candidates = getPoolCandidates(candidates, queryParams.preferredPools());
       }
       int numCandidates = candidates.size();
       SegmentInstanceCandidate roundRobinCandidate =
@@ -443,6 +454,20 @@ public class SelectionReferenceModelTest {
       }
     }
     return bestCandidate;
+  }
+
+  /// Returns the candidates the selections without adaptive server selection apply their rule to: the ones in the first
+  /// preferred pool that has a candidate, or all of them when none has.
+  private static List<SegmentInstanceCandidate> getPoolCandidates(List<SegmentInstanceCandidate> candidates,
+      List<Integer> preferredPools) {
+    for (int pool : preferredPools) {
+      List<SegmentInstanceCandidate> poolCandidates =
+          candidates.stream().filter(candidate -> candidate.getPool() == pool).toList();
+      if (!poolCandidates.isEmpty()) {
+        return poolCandidates;
+      }
+    }
+    return candidates;
   }
 
   /// Returns the priority of the given pool, lower is preferred: its position in the preferred pools, or a priority
