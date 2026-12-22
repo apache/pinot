@@ -188,8 +188,8 @@ public abstract class OpenStructIngestionCommitTestBase extends CustomDataQueryC
 
   /// The multi-stage engine returns what the single-stage engine returns for key reads on the OPEN_STRUCT column:
   /// declared dense (`views`, `cpu`, `host`) and sparse (`region`, `latencyMs`) keys in filters, aggregations,
-  /// group-by and order-by. Numbers are compared by value, since the engines differ in aggregation result types
-  /// (e.g. SUM is DOUBLE in the single-stage engine).
+  /// group-by and order-by, and `JSON_EXTRACT_SCALAR` over the whole column. Numbers are compared by value, since the
+  /// engines differ in aggregation result types (e.g. SUM is DOUBLE in the single-stage engine).
   @Test
   public void testMultiStageMatchesSingleStage()
       throws Exception {
@@ -204,7 +204,12 @@ public abstract class OpenStructIngestionCommitTestBase extends CustomDataQueryC
         "SELECT " + m + "['host'], MAX(" + m + "['cpu']) FROM " + t + " GROUP BY " + m + "['host'] ORDER BY " + m
             + "['host']",
         "SELECT " + m + "['views'], " + m + "['region'], " + m + "['cpu'] FROM " + t + " ORDER BY " + m
-            + "['views'] DESC LIMIT 5");
+            + "['views'] DESC LIMIT 5",
+        // A JSON function takes the whole column as its document, in a filter and in the select list.
+        "SELECT COUNT(*) FROM " + t + " WHERE JSON_EXTRACT_SCALAR(" + m + ", '$.region', 'STRING', 'none') = "
+            + "'region-0'",
+        "SELECT JSON_EXTRACT_SCALAR(" + m + ", '$.region', 'STRING', 'none'), COUNT(*) FROM " + t
+            + " GROUP BY 1 ORDER BY 1");
     boolean multiStage = useMultiStageQueryEngine();
     try {
       for (String query : queries) {
@@ -222,6 +227,11 @@ public abstract class OpenStructIngestionCommitTestBase extends CustomDataQueryC
           + "['views']");
       assertEquals(join.get("exceptions").size(), 0, join.toString());
       assertEquals(join.get("resultTable").get("rows").get(0).get(0).asLong(), NUM_DOCS);
+      // Above the LIMIT the filter runs in an intermediate stage, on the column as JSON text: same rows as the leaf.
+      JsonNode intermediate = postQuery("SELECT COUNT(*) FROM (SELECT " + m + " FROM " + t + " LIMIT " + NUM_DOCS
+          + ") WHERE JSON_EXTRACT_SCALAR(" + m + ", '$.region', 'STRING', 'none') = 'region-0'");
+      assertEquals(intermediate.get("exceptions").size(), 0, intermediate.toString());
+      assertEquals(intermediate.get("resultTable").get("rows").get(0).get(0).asLong(), 250);
       // The whole column is JSON text carrying the declared and sparse keys.
       JsonNode whole = postQuery("SELECT " + m + " FROM " + t + " WHERE " + m + "['views'] = 7");
       assertEquals(whole.get("exceptions").size(), 0, whole.toString());

@@ -31,19 +31,17 @@ import org.apache.pinot.spi.config.table.JsonIndexConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.config.table.UpsertConfig;
+import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
 import org.apache.pinot.spi.data.FieldSpec;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.utils.JsonUtils;
+import org.apache.pinot.spi.utils.UuidUtils;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertEqualsNoOrder;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertTrue;
-import static org.testng.Assert.fail;
+import static org.testng.Assert.*;
 
 
 public class DataTypeTransformerTest {
@@ -55,7 +53,7 @@ public class DataTypeTransformerTest {
   @Test
   public void testJsonParseOnceCache()
       throws Exception {
-    Schema schema = new Schema.SchemaBuilder().addSingleValueDimension("jsonCol", FieldSpec.DataType.JSON).build();
+    Schema schema = new Schema.SchemaBuilder().addSingleValueDimension("jsonCol", DataType.JSON).build();
     Map<String, Object> doc = new HashMap<>();
     doc.put("a", 1);
     doc.put("b", "x");
@@ -107,7 +105,7 @@ public class DataTypeTransformerTest {
   /// the normal conversion. A non-JSON string falls through to the normal conversion with nothing cached.
   @Test
   public void testJsonParseOnceCacheFromString() {
-    Schema schema = new Schema.SchemaBuilder().addSingleValueDimension("jsonCol", FieldSpec.DataType.JSON).build();
+    Schema schema = new Schema.SchemaBuilder().addSingleValueDimension("jsonCol", DataType.JSON).build();
     TableConfig withIndex = new TableConfigBuilder(TableType.OFFLINE).setTableName("t")
         .setJsonIndexColumns(List.of("jsonCol")).build();
     TableConfig noIndex = new TableConfigBuilder(TableType.OFFLINE).setTableName("t").build();
@@ -145,7 +143,7 @@ public class DataTypeTransformerTest {
   /// JSON index re-parses the trimmed forward value instead of flattening the original (full) document.
   @Test
   public void testParsedJsonCacheInvalidatedBySanitization() {
-    Schema schema = new Schema.SchemaBuilder().addSingleValueDimension("jsonCol", FieldSpec.DataType.JSON).build();
+    Schema schema = new Schema.SchemaBuilder().addSingleValueDimension("jsonCol", DataType.JSON).build();
     FieldSpec jsonSpec = schema.getFieldSpecFor("jsonCol");
     jsonSpec.setMaxLength(8);
     jsonSpec.setMaxLengthExceedStrategy(FieldSpec.MaxLengthExceedStrategy.TRIM_LENGTH);
@@ -348,8 +346,8 @@ public class DataTypeTransformerTest {
     String whitespaceUuid = " 550e8400-e29b-41d4-a716-446655440000 ";
 
     Schema schema = new Schema.SchemaBuilder()
-        .addSingleValueDimension(uuidCol, FieldSpec.DataType.UUID)
-        .addSingleValueDimension(nonPkUuidCol, FieldSpec.DataType.UUID)
+        .addSingleValueDimension(uuidCol, DataType.UUID)
+        .addSingleValueDimension(nonPkUuidCol, DataType.UUID)
         .setPrimaryKeyColumns(List.of(uuidCol))
         .build();
     TableConfig upsertTableConfig = new TableConfigBuilder(TableType.REALTIME)
@@ -434,5 +432,50 @@ public class DataTypeTransformerTest {
     disabledDedupUppercaseRow.putValue(uuidCol, uppercaseUuid);
     disabledDedupUppercaseRow.putValue(nonPkUuidCol, canonicalUuid);
     disabledDedupTransformer.transform(disabledDedupUppercaseRow); // must not throw
+  }
+
+  /// Verifies that the canonical check of a UUID primary key runs on the standardized value, so a UUID string wrapped
+  /// in a single-entry `List` or `Object[]` is checked the same way as the string itself, with and without
+  /// `continueOnError`.
+  @Test
+  public void testUuidUpsertPrimaryKeyCanonicalValidationOfWrappedValue() {
+    String uuidCol = "uuidPk";
+    String canonicalUuid = "550e8400-e29b-41d4-a716-446655440000";
+    String uppercaseUuid = "550E8400-E29B-41D4-A716-446655440000";
+    Schema schema = new Schema.SchemaBuilder()
+        .addSingleValueDimension(uuidCol, DataType.UUID)
+        .setPrimaryKeyColumns(List.of(uuidCol))
+        .build();
+    TableConfig upsertTableConfig = new TableConfigBuilder(TableType.REALTIME)
+        .setTableName("testUpsertUuid")
+        .setUpsertConfig(new UpsertConfig(UpsertConfig.Mode.FULL))
+        .build();
+    DataTypeTransformer upsertTransformer = new DataTypeTransformer(upsertTableConfig, schema);
+
+    GenericRow canonicalRow = new GenericRow();
+    canonicalRow.putValue(uuidCol, List.of(canonicalUuid));
+    upsertTransformer.transform(canonicalRow);
+    assertEquals(canonicalRow.getValue(uuidCol), UuidUtils.toBytes(canonicalUuid));
+
+    for (Object uppercaseValue : List.of(List.of(uppercaseUuid), new Object[]{uppercaseUuid})) {
+      GenericRow uppercaseRow = new GenericRow();
+      uppercaseRow.putValue(uuidCol, uppercaseValue);
+      RuntimeException e = expectThrows(RuntimeException.class, () -> upsertTransformer.transform(uppercaseRow));
+      assertTrue(e.getCause().getMessage().startsWith("Non-canonical UUID primary key value '" + uppercaseUuid + "'"));
+    }
+
+    IngestionConfig ingestionConfig = new IngestionConfig();
+    ingestionConfig.setContinueOnError(true);
+    TableConfig continueOnErrorTableConfig = new TableConfigBuilder(TableType.REALTIME)
+        .setTableName("testUpsertUuid")
+        .setUpsertConfig(new UpsertConfig(UpsertConfig.Mode.FULL))
+        .setIngestionConfig(ingestionConfig)
+        .build();
+    DataTypeTransformer continueOnErrorTransformer = new DataTypeTransformer(continueOnErrorTableConfig, schema);
+    GenericRow uppercaseRow = new GenericRow();
+    uppercaseRow.putValue(uuidCol, List.of(uppercaseUuid));
+    continueOnErrorTransformer.transform(uppercaseRow);
+    assertNull(uppercaseRow.getValue(uuidCol));
+    assertTrue(uppercaseRow.isIncomplete());
   }
 }

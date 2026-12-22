@@ -26,10 +26,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import javax.annotation.Nullable;
 import org.apache.pinot.common.utils.ServiceStartableUtils;
 import org.apache.pinot.segment.local.segment.creator.TransformPipeline;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.config.table.UpsertConfig;
+import org.apache.pinot.spi.config.table.ingestion.ComplexTypeConfig;
 import org.apache.pinot.spi.config.table.ingestion.FilterConfig;
 import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
 import org.apache.pinot.spi.config.table.ingestion.SchemaConformingTransformerConfig;
@@ -46,6 +49,7 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.recordtransformer.RecordTransformer;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.PinotDataType;
+import org.apache.pinot.spi.utils.UuidUtils;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.testng.annotations.Test;
 
@@ -59,6 +63,11 @@ public class RecordTransformerTest {
 
   // Transform multiple times should return the same result
   private static final int NUM_ROUNDS = 5;
+
+  private static final String UUID_PK = "uuidPk";
+  private static final String CANONICAL_UUID = "550e8400-e29b-41d4-a716-446655440000";
+  private static final String UPPERCASE_UUID = "550E8400-E29B-41D4-A716-446655440000";
+  private static final String HEX_UUID = "550e8400e29b41d4a716446655440000";
 
   private static Schema createSchema() {
     Schema schema = new Schema.SchemaBuilder()
@@ -600,7 +609,8 @@ public class RecordTransformerTest {
 
   @Test
   public void testSourceFieldDataTypeConversion() {
-    DataTypeTransformer transformer = new DataTypeTransformer(TABLE_CONFIG, Map.of("srcLong", PinotDataType.LONG));
+    DataTypeTransformer transformer =
+        new DataTypeTransformer(TABLE_CONFIG, Map.of("srcLong", PinotDataType.LONG), Set.of());
 
     // A mistyped (String) source value is converted to the configured type.
     GenericRow record = new GenericRow();
@@ -613,6 +623,124 @@ public class RecordTransformerTest {
     nullRecord.putValue("srcLong", null);
     transformer.transform(nullRecord);
     assertNull(nullRecord.getValue("srcLong"));
+  }
+
+  /// A UUID primary key of an upsert table must be a UUID in canonical form, also when a source-field config converts
+  /// it before the schema columns are converted.
+  @Test
+  public void testSourceFieldUuidPrimaryKeyCanonicalValidation() {
+    for (boolean preComplexTypeTransform : new boolean[]{true, false}) {
+      TransformPipeline uuidPipeline =
+          getUpsertPipeline(new SourceFieldConfig(UUID_PK, PinotDataType.UUID, preComplexTypeTransform), null);
+      assertEquals(getUuidPrimaryKeys(uuidPipeline, UUID_PK, CANONICAL_UUID), List.of(CANONICAL_UUID));
+      assertUuidPrimaryKeyRejected(uuidPipeline, UUID_PK, UPPERCASE_UUID, UPPERCASE_UUID);
+
+      // A BYTES source field decodes a hex string, which is never a UUID in canonical form
+      TransformPipeline bytesPipeline =
+          getUpsertPipeline(new SourceFieldConfig(UUID_PK, PinotDataType.BYTES, preComplexTypeTransform), null);
+      assertUuidPrimaryKeyRejected(bytesPipeline, UUID_PK, HEX_UUID, HEX_UUID);
+
+      // A MAP source field keeps the map, and the conversion of the schema column checks its string
+      TransformPipeline mapPipeline =
+          getUpsertPipeline(new SourceFieldConfig(UUID_PK, PinotDataType.MAP, preComplexTypeTransform), null);
+      assertEquals(getUuidPrimaryKeys(mapPipeline, UUID_PK, Map.of("key", CANONICAL_UUID)), List.of(CANONICAL_UUID));
+      assertUuidPrimaryKeyRejected(mapPipeline, UUID_PK, Map.of("key", UPPERCASE_UUID), UPPERCASE_UUID);
+    }
+  }
+
+  /// A source field converted before the complex type transformation is checked when it is renamed to the UUID primary
+  /// key.
+  @Test
+  public void testRenamedSourceFieldUuidPrimaryKeyCanonicalValidation() {
+    String sourceField = "raw_" + UUID_PK;
+    TransformPipeline pipeline = getUpsertPipeline(new SourceFieldConfig(sourceField, PinotDataType.UUID, true),
+        new ComplexTypeConfig(null, null, null, Map.of("raw_", "")));
+    assertEquals(getUuidPrimaryKeys(pipeline, sourceField, CANONICAL_UUID), List.of(CANONICAL_UUID));
+    assertUuidPrimaryKeyRejected(pipeline, sourceField, UPPERCASE_UUID, UPPERCASE_UUID);
+  }
+
+  /// Each value of a multi-value source field that is unnested into the UUID primary key is checked.
+  @Test
+  public void testUnnestedSourceFieldUuidPrimaryKeyCanonicalValidation() {
+    String otherCanonicalUuid = "6ba7b810-9dad-11d1-80b4-00c04fd430c8";
+    ComplexTypeConfig complexTypeConfig = new ComplexTypeConfig(List.of(UUID_PK), null, null, null);
+    TransformPipeline uuidPipeline =
+        getUpsertPipeline(new SourceFieldConfig(UUID_PK, PinotDataType.UUID_ARRAY, true), complexTypeConfig);
+    assertEquals(getUuidPrimaryKeys(uuidPipeline, UUID_PK, List.of(CANONICAL_UUID, otherCanonicalUuid)),
+        List.of(CANONICAL_UUID, otherCanonicalUuid));
+    assertUuidPrimaryKeyRejected(uuidPipeline, UUID_PK, List.of(otherCanonicalUuid, UPPERCASE_UUID), UPPERCASE_UUID);
+
+    TransformPipeline bytesPipeline =
+        getUpsertPipeline(new SourceFieldConfig(UUID_PK, PinotDataType.BYTES_ARRAY, true), complexTypeConfig);
+    assertUuidPrimaryKeyRejected(bytesPipeline, UUID_PK, List.of(HEX_UUID, HEX_UUID), HEX_UUID);
+  }
+
+  /// A source field that keeps strings leaves the check to the conversion of the schema column, which runs after the
+  /// filter and on each unnested row.
+  @Test
+  public void testStringSourceFieldUuidPrimaryKeyCanonicalValidation() {
+    for (boolean preComplexTypeTransform : new boolean[]{true, false}) {
+      IngestionConfig ingestionConfig = new IngestionConfig();
+      ingestionConfig.setSourceFieldConfigs(
+          List.of(new SourceFieldConfig(UUID_PK, PinotDataType.STRING, preComplexTypeTransform)));
+      ingestionConfig.setFilterConfig(new FilterConfig("startsWith(uuidPk, 'unknown')"));
+      TransformPipeline pipeline = getUpsertPipeline(ingestionConfig);
+      assertEquals(getUuidPrimaryKeys(pipeline, UUID_PK, "unknown"), List.of());
+      assertUuidPrimaryKeyRejected(pipeline, UUID_PK, UPPERCASE_UUID, UPPERCASE_UUID);
+    }
+
+    IngestionConfig ingestionConfig = new IngestionConfig();
+    ingestionConfig.setSourceFieldConfigs(List.of(new SourceFieldConfig(UUID_PK, PinotDataType.STRING_ARRAY, true)));
+    ingestionConfig.setComplexTypeConfig(new ComplexTypeConfig(List.of(UUID_PK), null, null, null));
+    ingestionConfig.setContinueOnError(true);
+    GenericRow row = new GenericRow();
+    row.putValue(UUID_PK, List.of(CANONICAL_UUID, UPPERCASE_UUID));
+    List<GenericRow> transformedRows = getUpsertPipeline(ingestionConfig).processRow(row).getTransformedRows();
+    assertEquals(transformedRows.size(), 2);
+    assertEquals(transformedRows.get(0).getValue(UUID_PK), UuidUtils.toBytes(CANONICAL_UUID));
+    assertFalse(transformedRows.get(0).isIncomplete());
+    assertTrue(transformedRows.get(1).isIncomplete());
+  }
+
+  private static TransformPipeline getUpsertPipeline(SourceFieldConfig sourceFieldConfig,
+      @Nullable ComplexTypeConfig complexTypeConfig) {
+    IngestionConfig ingestionConfig = new IngestionConfig();
+    ingestionConfig.setSourceFieldConfigs(List.of(sourceFieldConfig));
+    ingestionConfig.setComplexTypeConfig(complexTypeConfig);
+    return getUpsertPipeline(ingestionConfig);
+  }
+
+  private static TransformPipeline getUpsertPipeline(IngestionConfig ingestionConfig) {
+    Schema schema = new Schema.SchemaBuilder()
+        .addSingleValueDimension(UUID_PK, DataType.UUID)
+        .setPrimaryKeyColumns(List.of(UUID_PK))
+        .build();
+    TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME)
+        .setTableName("testTable")
+        .setUpsertConfig(new UpsertConfig(UpsertConfig.Mode.FULL))
+        .setIngestionConfig(ingestionConfig)
+        .build();
+    return new TransformPipeline(tableConfig, schema);
+  }
+
+  /// Returns the UUID primary keys of the rows transformed from a row holding the given value in the given field.
+  private static List<String> getUuidPrimaryKeys(TransformPipeline pipeline, String field, Object value) {
+    GenericRow row = new GenericRow();
+    row.putValue(field, value);
+    List<String> uuidPrimaryKeys = new ArrayList<>();
+    for (GenericRow transformedRow : pipeline.processRow(row).getTransformedRows()) {
+      uuidPrimaryKeys.add(UuidUtils.toUUID((byte[]) transformedRow.getValue(UUID_PK)).toString());
+    }
+    return uuidPrimaryKeys;
+  }
+
+  private static void assertUuidPrimaryKeyRejected(TransformPipeline pipeline, String field, Object value,
+      String nonCanonicalUuid) {
+    GenericRow row = new GenericRow();
+    row.putValue(field, value);
+    RuntimeException e = expectThrows(RuntimeException.class, () -> pipeline.processRow(row));
+    assertTrue(
+        e.getCause().getMessage().startsWith("Non-canonical UUID primary key value '" + nonCanonicalUuid + "'"));
   }
 
   @Test

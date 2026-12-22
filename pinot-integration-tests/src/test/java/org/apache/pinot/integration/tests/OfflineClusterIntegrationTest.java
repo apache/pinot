@@ -2282,7 +2282,10 @@ public class OfflineClusterIntegrationTest extends BaseClusterIntegrationTestSet
 
   private void testExpressionOverride()
       throws Exception {
-    String query = "SELECT COUNT(*) FROM mytable WHERE DaysSinceEpoch * 24 = 392184";
+    // Keep the per-row evaluation of the expression, which scans every document: the dictionary evaluation of the
+    // expression scans no entry, like the override
+    String query =
+        "SET expressionDictFilterMode = 'off'; SELECT COUNT(*) FROM mytable WHERE DaysSinceEpoch * 24 = 392184";
 
     // Initially there is no expression override
     {
