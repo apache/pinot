@@ -18,9 +18,13 @@
  */
 package org.apache.pinot.segment.local.utils;
 
+import com.clearspring.analytics.hash.MurmurHash;
 import com.clearspring.analytics.stream.cardinality.HyperLogLogPlus;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Random;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
@@ -85,5 +89,34 @@ public class HyperLogLogPlusUtilsTest {
     HyperLogLogPlusUtils.validateSp(25);
     assertThrows(IllegalArgumentException.class, () -> HyperLogLogPlusUtils.validateSp(26));
     assertThrows(IllegalArgumentException.class, () -> HyperLogLogPlusUtils.validateSp(32));
+  }
+
+  @Test
+  public void testHashLong() {
+    List<Long> values = new ArrayList<>(
+        List.of(0L, Long.MIN_VALUE, Long.MAX_VALUE, (long) Integer.MIN_VALUE, (long) Integer.MAX_VALUE));
+    // Every number of digits, and both sides of each digit count boundary
+    long powerOfTen = 1;
+    for (int i = 0; i < 19; i++) {
+      for (long value : new long[]{powerOfTen - 1, powerOfTen, powerOfTen + 1}) {
+        values.add(value);
+        values.add(-value);
+      }
+      powerOfTen *= 10;
+    }
+    Random random = new Random();
+    for (int i = 0; i < 10000; i++) {
+      values.add(random.nextLong() >> random.nextInt(Long.SIZE));
+    }
+
+    // Reuse the buffer across values to check that a shorter value is not affected by the digits of a longer one
+    byte[] buffer = new byte[HyperLogLogPlusUtils.HASH_BUFFER_SIZE];
+    for (long value : values) {
+      assertEquals(HyperLogLogPlusUtils.hashLong(value, buffer), MurmurHash.hash64(Long.valueOf(value)),
+          "Value: " + value);
+      int intValue = (int) value;
+      assertEquals(HyperLogLogPlusUtils.hashLong(intValue, buffer), MurmurHash.hash64(Integer.valueOf(intValue)),
+          "Value: " + intValue);
+    }
   }
 }

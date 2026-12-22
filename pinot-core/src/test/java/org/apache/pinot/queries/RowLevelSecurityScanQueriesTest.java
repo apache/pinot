@@ -33,9 +33,11 @@ import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.common.request.Expression;
 import org.apache.pinot.common.request.PinotQuery;
+import org.apache.pinot.common.request.context.FilterContext;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
 import org.apache.pinot.core.common.BlockDocIdSet;
 import org.apache.pinot.core.common.Operator;
+import org.apache.pinot.core.operator.blocks.results.GroupByResultsBlock;
 import org.apache.pinot.core.operator.blocks.results.SelectionResultsBlock;
 import org.apache.pinot.core.operator.dociditerators.RestrictedScanDocIdIterator;
 import org.apache.pinot.core.operator.docidsets.AndRestrictionPushdown;
@@ -43,17 +45,20 @@ import org.apache.pinot.core.operator.filter.BaseFilterOperator;
 import org.apache.pinot.core.operator.filter.EmptyFilterOperator;
 import org.apache.pinot.core.operator.filter.RowLevelSecurityFilterOperator;
 import org.apache.pinot.core.plan.FilterPlanNode;
+import org.apache.pinot.core.plan.GroupByPlanNode;
 import org.apache.pinot.core.plan.Plan;
 import org.apache.pinot.core.plan.SelectionPlanNode;
 import org.apache.pinot.core.plan.maker.InstancePlanMakerImplV2;
 import org.apache.pinot.core.plan.maker.PlanMaker;
+import org.apache.pinot.core.query.aggregation.groupby.AggregationGroupByResult;
+import org.apache.pinot.core.query.aggregation.groupby.GroupKeyGenerator;
 import org.apache.pinot.core.query.optimizer.QueryOptimizer;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl;
 import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImplTestUtils;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.ImmutableSegment;
@@ -201,8 +206,7 @@ public class RowLevelSecurityScanQueriesTest extends BaseQueriesTest {
     config.setTableName(RAW_TABLE_NAME);
     config.setSegmentName(segmentName);
     config.setOutDir(INDEX_DIR.getPath());
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(rows));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, new GenericRowRecordReader(rows));
     driver.build();
     return ImmutableSegmentLoader.load(new File(INDEX_DIR, segmentName), new IndexLoadingConfig(tableConfig, schema));
   }
@@ -657,10 +661,41 @@ public class RowLevelSecurityScanQueriesTest extends BaseQueriesTest {
     assertTrue(groupBy.getNumDocsScanned() < NUM_ROWS / 2, "The star-tree must answer the group-by");
   }
 
+  @Test
+  public void testLogicalTableStarTreeRequiresMatchingPolicy() {
+    Schema logicalSchema = new Schema.SchemaBuilder().setSchemaName("logicalTable")
+        .addSingleValueDimension("tenant", DataType.STRING).addSingleValueDimension("bucket", DataType.INT).build();
+    FilterContext policy = QueryContextConverterUtils.getQueryContext("SELECT * FROM testTable WHERE " + RLS_FILTER)
+        .getFilter();
+    for (String where : List.of(RLS_FILTER, "bucket < 2")) {
+      QueryContext queryContext = QueryContextConverterUtils.getQueryContext(
+          "SELECT tenant, COUNT(*) FROM logicalTable WHERE " + where + " GROUP BY tenant");
+      queryContext.setSchema(logicalSchema);
+      queryContext.setSegmentRowFilters(Map.of(_starTreeSegment, new QueryContext.SegmentRowFilter(policy, _schema)));
+      queryContext.setEndTimeMs(Long.MAX_VALUE);
+      boolean matchingWhere = where.equals(RLS_FILTER);
+      long expectedCount = matchingWhere ? NUM_ROWS / 2 : NUM_ROWS / 10;
+      try (QueryThreadContext ignored = QueryThreadContext.openForSseTest()) {
+        Operator<GroupByResultsBlock> operator =
+            new GroupByPlanNode(new SegmentContext(_starTreeSegment), queryContext).run();
+        AggregationGroupByResult groups = operator.nextBlock().getAggregationGroupByResult();
+        try {
+          assertEquals(groups.getNumGroups(), 1, where);
+          GroupKeyGenerator.GroupKey group = groups.getGroupKeyIterator().next();
+          assertEquals(group._keys[0], "A", where);
+          assertEquals(groups.getResultForGroupId(0, group._groupId), expectedCount, where);
+          assertEquals(operator.getExecutionStatistics().getNumDocsScanned(), matchingWhere ? 1 : expectedCount, where);
+        } finally {
+          groups.closeGroupKeyGenerator();
+        }
+      }
+    }
+  }
+
   /// In a consuming segment, the inverted index on the RLS column grows after the plan read the number of
   /// documents. The RLS bitmap and the user filter must not reach the rows added later, which include hidden rows.
-  @Test
-  public void testConsumingSegment()
+  @Test(dataProvider = "consumingSegmentPolicies")
+  public void testConsumingSegment(String policy, int numVisibleBuckets)
       throws Exception {
     MutableSegmentImpl consuming =
         MutableSegmentImplTestUtils.createMutableSegmentImpl(_schema, Set.of(), Set.of(), Set.of("tenant"), false);
@@ -669,7 +704,10 @@ public class RowLevelSecurityScanQueriesTest extends BaseQueriesTest {
       for (int i = 0; i < numPlannedDocs; i++) {
         consuming.index(row(i), null);
       }
-      QueryContext queryContext = getRlsQueryContext("SELECT COUNT(*) FROM testTable", "CAST(payload AS INT) > 50");
+      PinotQuery pinotQuery = CalciteSqlParser.compileToPinotQuery(
+          "SELECT COUNT(*) FROM testTable WHERE " + policy + " AND CAST(payload AS INT) > 50");
+      pinotQuery.setQueryOptions(rlsOptions(policy, Map.of()));
+      QueryContext queryContext = QueryContextConverterUtils.getQueryContext(pinotQuery);
       queryContext.setAndRestrictionPushdownEnabled(true);
       BaseFilterOperator filterOperator = new FilterPlanNode(new SegmentContext(consuming), queryContext).run();
       assertTrue(filterOperator instanceof RowLevelSecurityFilterOperator, filterOperator.toString());
@@ -685,7 +723,7 @@ public class RowLevelSecurityScanQueriesTest extends BaseQueriesTest {
           BlockDocIdSet.collect(filterOperator.nextBlock().getBlockDocIdSet().iterator());
       MutableRoaringBitmap expected = new MutableRoaringBitmap();
       for (int i = 0; i < numPlannedDocs; i++) {
-        if (isTenantA(i) && payload(i) > 50) {
+        if (isTenantA(i) && i % 10 < numVisibleBuckets && payload(i) > 50) {
           expected.add(i);
         }
       }
@@ -693,6 +731,12 @@ public class RowLevelSecurityScanQueriesTest extends BaseQueriesTest {
     } finally {
       consuming.destroy();
     }
+  }
+
+  @DataProvider(name = "consumingSegmentPolicies")
+  public Object[][] consumingSegmentPolicies() {
+    // `bucket` has no inverted index in the consuming segment, so the second policy also scans
+    return new Object[][]{{RLS_FILTER, 10}, {RLS_FILTER + " AND bucket < 5", 5}};
   }
 
   /// Under upsert, the result respects both the RLS bitmap and the valid-document snapshot, and the user filter

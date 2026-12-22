@@ -2271,31 +2271,36 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
         instancePartitionsMap);
   }
 
-  private Map<Integer, StreamPartitionMsgOffset> fetchPartitionGroupIdToSmallestOffset(List<StreamConfig> streamConfigs,
+  @VisibleForTesting
+  Map<Integer, StreamPartitionMsgOffset> fetchPartitionGroupIdToSmallestOffset(List<StreamConfig> streamConfigs,
       IdealState idealState, Map<Integer, SegmentZKMetadata> latestSegmentZKMetadataMap) {
     // Build consumption status from pre-computed ZK metadata map instead of rescanning IdealState (O(1) vs O(N))
     List<PartitionGroupConsumptionStatus> currentPartitionGroupConsumptionStatusList =
         buildPartitionGroupConsumptionStatusFromZKMetadata(latestSegmentZKMetadataMap, streamConfigs);
 
-    Map<Integer, StreamPartitionMsgOffset> partitionGroupIdToSmallestOffset = new HashMap<>();
-    for (StreamConfig streamConfig : streamConfigs) {
-      OffsetCriteria originalOffsetCriteria = streamConfig.getOffsetCriteria();
-      streamConfig.setOffsetCriteria(OffsetCriteria.SMALLEST_OFFSET_CRITERIA);
-
+    List<OffsetCriteria> originalOffsetCriteria = streamConfigs.stream().map(StreamConfig::getOffsetCriteria).toList();
+    try {
+      for (StreamConfig streamConfig : streamConfigs) {
+        streamConfig.setOffsetCriteria(OffsetCriteria.SMALLEST_OFFSET_CRITERIA);
+      }
       // Kinesis shard-split flow requires us to pass currentPartitionGroupConsumptionStatusList so that
       // we can check if it is completely consumed. Kafka needs stream offsets for every partition in this path, so
       // forceGetOffsetFromStream lets its metadata provider fetch offsets from the stream instead of reusing
       // current status offsets.
       List<StreamMetadata> streamMetadataList = getNewStreamMetadataList(
           streamConfigs, currentPartitionGroupConsumptionStatusList, idealState, true);
-      streamConfig.setOffsetCriteria(originalOffsetCriteria);
+      Map<Integer, StreamPartitionMsgOffset> partitionGroupIdToSmallestOffset = new HashMap<>();
       for (StreamMetadata streamMetadata : streamMetadataList) {
         for (PartitionGroupMetadata metadata : streamMetadata.getPartitionGroupMetadataList()) {
           partitionGroupIdToSmallestOffset.put(metadata.getPartitionGroupId(), metadata.getStartOffset());
         }
       }
+      return partitionGroupIdToSmallestOffset;
+    } finally {
+      for (int streamIndex = 0; streamIndex < streamConfigs.size(); streamIndex++) {
+        streamConfigs.get(streamIndex).setOffsetCriteria(originalOffsetCriteria.get(streamIndex));
+      }
     }
-    return partitionGroupIdToSmallestOffset;
   }
 
   /// Builds [PartitionGroupConsumptionStatus] list from the pre-computed latest segment ZK metadata map,

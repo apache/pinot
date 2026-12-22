@@ -42,6 +42,8 @@ import org.slf4j.LoggerFactory;
 /// number of tables/password etc.) or add/delete user without restarting your Pinot clusters,
 /// and these changes happen immediately.
 /// Users Configuration store in Helix Zookeeper and encrypted user password via Bcrypt Encryption Algorithm.
+/// Managed materialized view writers are configured on the controller with the same principal allowlist as
+/// [BasicAuthAccessControlFactory].
 public class ZkBasicAuthAccessControlFactory implements AccessControlFactory {
   private static final Logger LOGGER = LoggerFactory.getLogger(ZkBasicAuthAccessControlFactory.class);
   private static final String HEADER_AUTHORIZATION = "Authorization";
@@ -52,8 +54,8 @@ public class ZkBasicAuthAccessControlFactory implements AccessControlFactory {
   public void init(PinotConfiguration pinotConfiguration, PinotHelixResourceManager pinotHelixResourceManager)
       throws IOException {
     pinotHelixResourceManager.initUserACLConfig((ControllerConf) pinotConfiguration);
-    _accessControl =
-        new BasicAuthAccessControl(new AccessControlUserCache(pinotHelixResourceManager.getPropertyStore()));
+    _accessControl = new BasicAuthAccessControl(pinotConfiguration,
+        new AccessControlUserCache(pinotHelixResourceManager.getPropertyStore()));
   }
 
   @Override
@@ -65,7 +67,8 @@ public class ZkBasicAuthAccessControlFactory implements AccessControlFactory {
   private static class BasicAuthAccessControl extends BaseBasicAuthAccessControl<ZkBasicAuthPrincipal> {
     private final AccessControlUserCache _userCache;
 
-    public BasicAuthAccessControl(AccessControlUserCache userCache) {
+    public BasicAuthAccessControl(PinotConfiguration configuration, AccessControlUserCache userCache) {
+      super(configuration);
       _userCache = userCache;
     }
 

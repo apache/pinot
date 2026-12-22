@@ -54,13 +54,24 @@ public class QueryContextConverterUtils {
 
   /// Converts the given [PinotQuery] into a [QueryContext].
   public static QueryContext getQueryContext(PinotQuery pinotQuery) {
+    return getQueryContext(pinotQuery, false);
+  }
+
+  /// Compiles a partitioned subquery under the same execution restrictions as its parent.
+  public static QueryContext getSubqueryContext(String sql, QueryContext parent) {
+    QueryContext subquery = getQueryContext(CalciteSqlParser.compileToPinotQuery(sql), parent.isGroovyDisabled());
+    subquery.setEndTimeMs(parent.getEndTimeMs());
+    return subquery;
+  }
+
+  public static QueryContext getQueryContext(PinotQuery pinotQuery, boolean disableGroovy) {
     // FROM
     String tableName;
     DataSource dataSource = pinotQuery.getDataSource();
     tableName = dataSource.getTableName();
     QueryContext subquery = null;
     if (dataSource.getSubquery() != null) {
-      subquery = getQueryContext(dataSource.getSubquery());
+      subquery = getQueryContext(dataSource.getSubquery(), disableGroovy);
     }
 
     // SELECT
@@ -236,6 +247,7 @@ public class QueryContextConverterUtils {
         .setQueryOptions(pinotQuery.getQueryOptions())
         .setExpressionOverrideHints(expressionContextOverrideHints)
         .setExplain(explainMode)
+        .setGroovyDisabled(disableGroovy)
         .build();
   }
 

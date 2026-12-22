@@ -19,11 +19,14 @@
 package org.apache.pinot.broker.api;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import javax.annotation.Nullable;
 import javax.ws.rs.core.HttpHeaders;
 import org.apache.pinot.common.request.BrokerRequest;
+import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.FineGrainedAccessControl;
+import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.spi.annotations.InterfaceAudience;
 import org.apache.pinot.spi.annotations.InterfaceStability;
 import org.apache.pinot.spi.auth.AuthorizationResult;
@@ -119,16 +122,32 @@ public interface AccessControl extends FineGrainedAccessControl {
   /// Authorizes the physical OFFLINE tables read by the single-stage `LOOKUP` function.
   default TableAuthorizationResult authorizeLookupTables(RequesterIdentity requesterIdentity,
       Set<String> offlineTableNames) {
-    return authorize(requesterIdentity, offlineTableNames);
+    return authorizePhysicalTables(requesterIdentity, offlineTableNames);
+  }
+
+  /// Authorizes the exact physical sources selected by a broker on behalf of the caller.
+  default TableAuthorizationResult authorizePhysicalTables(RequesterIdentity requesterIdentity, Set<String> tables) {
+    return authorize(requesterIdentity, tables);
+  }
+
+  /// Authorizes access to the routing information for the table selected by a SQL debug request.
+  /// Existing providers can continue to handle this action through the fine-grained check.
+  default boolean hasAccessToSqlRouting(RequesterIdentity requesterIdentity, HttpHeaders httpHeaders,
+      String tableName) {
+    return hasAccess(httpHeaders, TargetType.TABLE, tableName, Actions.Table.GET_ROUTING_TABLE);
   }
 
   /// Returns whether a row-level filter applies to the physical OFFLINE target of an authorized `LOOKUP`.
   default boolean hasLookupTableRowFilters(RequesterIdentity requesterIdentity, String offlineTableName) {
-    String rawTableName = TableNameBuilder.extractRawTableName(offlineTableName);
-    return getRowColFilters(requesterIdentity, offlineTableName).getRLSFilters()
-        .filter(filters -> !filters.isEmpty()).isPresent()
-        || getRowColFilters(requesterIdentity, rawTableName).getRLSFilters()
-            .filter(filters -> !filters.isEmpty()).isPresent();
+    return hasPhysicalTableRowFilters(requesterIdentity, offlineTableName);
+  }
+
+  /// Checks both names of a routed physical source. An unreadable policy also requires enforcement.
+  default boolean hasPhysicalTableRowFilters(RequesterIdentity requesterIdentity, String tableName) {
+    String rawTableName = TableNameBuilder.extractRawTableName(tableName);
+    return !getRowFiltersForLogicalScan(requesterIdentity, tableName).map(List::isEmpty).orElse(false)
+        || (!rawTableName.equals(tableName)
+            && !getRowFiltersForLogicalScan(requesterIdentity, rawTableName).map(List::isEmpty).orElse(false));
   }
 
   /// Verifies that the requester can delete rows from the table with a SQL `DELETE` statement. The broker calls it
@@ -156,12 +175,36 @@ public interface AccessControl extends FineGrainedAccessControl {
     return new BasicAuthorizationResultImpl(false, "The access control of the broker does not allow deleting rows");
   }
 
+  /// Whether every principal can read every row and column of all of these tables. A true result guarantees that
+  /// the provider cannot impose table, row, or column restrictions on these names. Providers with mutable policy
+  /// or unknown status must return false. A raw name includes all physical tables it can resolve to.
+  /// The current refresh principal's grants cannot establish this guarantee for future readers of a materialized view.
+  default boolean allowsUnrestrictedTableReads(Set<String> tableNames) {
+    return false;
+  }
+
+  /// Authorizes a multi-stage materialized view refresh, first for the destination alone and then for the
+  /// destination and the sources of the compiled and physical plans. Regular query authorization still applies.
+  /// An override must authenticate the requester, authorize complete source reads and ensure that publishing the
+  /// result cannot expose data to readers whose source access is more restricted. A refresh marker is not a grant.
+  default boolean canRefreshMaterializedView(RequesterIdentity identity, String viewTableName, Set<String> tableNames) {
+    return allowsUnrestrictedTableReads(tableNames);
+  }
+
   /// Returns RLS/CLS filters for a particular table. By default, there are no RLS/CLS filters on any table.
   /// @param requesterIdentity requested identity
   /// @param table Table used in the query. Table name can be with or without tableType.
   /// @return [TableRowColAccessResult] with the result of the access control check
   default TableRowColAccessResult getRowColFilters(RequesterIdentity requesterIdentity, String table) {
     return TableRowColAccessResultImpl.unrestricted();
+  }
+
+  /// Looks up row filters for one exact name after the logical scan's sources have been authorized.
+  /// An empty list means there is no policy at that name. An empty [Optional] means a policy is configured
+  /// but cannot be read, so the caller must reject the scan. Lookup failures must also reject the scan.
+  /// Providers whose filter lookup hides policies for ungranted names must override this method.
+  default Optional<List<String>> getRowFiltersForLogicalScan(RequesterIdentity requesterIdentity, String exactName) {
+    return Optional.of(getRowColFilters(requesterIdentity, exactName).getRLSFilters().orElse(List.of()));
   }
 
   /// Checks for row filters on a table the caller has already been authorized to access. For a typed table, also

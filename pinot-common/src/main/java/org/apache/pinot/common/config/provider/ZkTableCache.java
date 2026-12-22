@@ -20,7 +20,6 @@ package org.apache.pinot.common.config.provider;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -203,6 +202,13 @@ public class ZkTableCache implements TableCache {
   public Map<String, String> getColumnNameMap(String rawTableName) {
     SchemaInfo schemaInfo = _schemaInfoMap.get(rawTableName);
     return schemaInfo != null ? schemaInfo._columnNameMap : null;
+  }
+
+  @Nullable
+  @Override
+  public ColumnNameResolver getColumnNameResolver(String rawTableName) {
+    SchemaInfo schemaInfo = _schemaInfoMap.get(rawTableName);
+    return schemaInfo != null ? schemaInfo._columnNameResolver : null;
   }
 
   /// Returns the expression override map for the given logical or physical table, or `null` if no override is
@@ -392,18 +398,7 @@ public class ZkTableCache implements TableCache {
       throws IOException {
     Schema schema = SchemaSerDeUtils.fromZNRecord(znRecord);
     addBuiltInVirtualColumns(schema);
-    String schemaName = schema.getSchemaName();
-    Map<String, String> columnNameMap = new HashMap<>();
-    if (_ignoreCase) {
-      for (String columnName : schema.getColumnNames()) {
-        columnNameMap.put(columnName.toLowerCase(), columnName);
-      }
-    } else {
-      for (String columnName : schema.getColumnNames()) {
-        columnNameMap.put(columnName, columnName);
-      }
-    }
-    _schemaInfoMap.put(schemaName, new SchemaInfo(schema, columnNameMap));
+    _schemaInfoMap.put(schema.getSchemaName(), new SchemaInfo(schema, _ignoreCase));
   }
 
   private void removeSchema(String path) {

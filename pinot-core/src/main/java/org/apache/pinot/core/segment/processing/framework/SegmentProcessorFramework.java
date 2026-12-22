@@ -34,7 +34,7 @@ import org.apache.pinot.core.segment.processing.reducer.Reducer;
 import org.apache.pinot.core.segment.processing.reducer.ReducerFactory;
 import org.apache.pinot.segment.local.segment.creator.RecordReaderSegmentCreationDataSource;
 import org.apache.pinot.segment.local.segment.creator.TransformPipeline;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.segment.spi.creator.name.SegmentNameGeneratorFactory;
 import org.apache.pinot.spi.config.instance.InstanceType;
@@ -335,8 +335,8 @@ public class SegmentProcessorFramework {
               _segmentSequenceId, partitionId, startRowId, endRowId, numRows));
           generatorConfig.setSequenceId(_segmentSequenceId);
           GenericRowFileRecordReader recordReaderForRange = recordReader.getRecordReaderForRange(startRowId, endRowId);
-          SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-          driver.init(generatorConfig, new RecordReaderSegmentCreationDataSource(recordReaderForRange),
+          SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(generatorConfig,
+              new RecordReaderSegmentCreationDataSource(recordReaderForRange),
               TransformPipeline.getPassThroughPipeline(tableConfig.getTableName()));
           driver.build();
           _incompleteRowsFound += driver.getIncompleteRowsFound();

@@ -33,10 +33,12 @@ import org.apache.pinot.core.operator.BaseOperator;
 import org.apache.pinot.core.operator.ExecutionStatistics;
 import org.apache.pinot.core.operator.blocks.results.DistinctResultsBlock;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImplTestUtils;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.IndexSegment;
+import org.apache.pinot.segment.spi.MutableSegment;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.config.table.JsonIndexConfig;
@@ -49,6 +51,7 @@ import org.apache.pinot.spi.utils.JsonUtils;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
@@ -59,7 +62,7 @@ import static org.testng.Assert.expectThrows;
 
 /// Queries tests for [org.apache.pinot.core.operator.query.JsonIndexDistinctOperator] against the JSON index.
 ///
-/// Two segments cover the operator's behavior:
+/// Two sealed segments cover the operator's behavior:
 /// - **Full segment**: 500 docs, every doc has both `$.k1` and `$.k2`; `filterCol` is nullable in the last 100 docs.
 ///   Used for path parity, base-column-filter null handling, same/cross-path `JSON_MATCH` filters, the 5-arg
 ///   `jsonFilterExpression`, the `jsonIndexDistinctSkipMissingPath` query option, execution-statistics shape, and
@@ -67,6 +70,8 @@ import static org.testng.Assert.expectThrows;
 /// - **Sparse segment**: 20 docs, only the first 10 have `$.k1`. Used for the 4-arg-default, the same-path `IS NULL`
 ///   filter that triggers the default, the 3-arg "Illegal Json Path" throw, and the skip-option's suppression of
 ///   that throw.
+///
+/// A consuming segment, built by the test that uses it, covers rows indexed while the query runs.
 ///
 /// Composite-only behavior (selective `invertedIndexConfigs`, `jsonExtractScalar` fallback on non-indexed paths)
 /// is covered separately in `ai.startree.integration.tests.JsonIndexDistinctOperatorCompositeSharedClusterTest`.
@@ -197,8 +202,7 @@ public class JsonIndexDistinctOperatorQueriesTest extends BaseQueriesTest {
     config.setOutDir(segmentDir.getAbsolutePath());
     config.setDefaultNullHandlingEnabled(defaultNullHandling);
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(records));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, new GenericRowRecordReader(records));
     driver.build();
 
     return ImmutableSegmentLoader.load(new File(segmentDir, segmentName), new IndexLoadingConfig(tableConfig, schema));
@@ -426,6 +430,51 @@ public class JsonIndexDistinctOperatorQueriesTest extends BaseQueriesTest {
       expected.add("k1-" + i);
     }
     assertEquals(extractStringValues(getBrokerResponse(query).getResultTable()), expected);
+  }
+
+  /// `filterCol > 0` matches every document of the consuming segment when the query is planned, so it is not evaluated.
+  /// It does not match the row indexed after that, so the value of that row must stay out of the result. The row
+  /// matches the `JSON_MATCH`, which reads the JSON index when the query is executed.
+  @Test(dataProvider = "consumingSegmentFilters")
+  public void testConsumingSegmentExcludesValueIndexedAfterPlanning(String filter)
+      throws Exception {
+    Schema schema = new Schema.SchemaBuilder().setSchemaName(RAW_TABLE_NAME)
+        .addSingleValueDimension(JSON_COL, DataType.STRING)
+        .addSingleValueDimension(FILTER_COL, DataType.INT)
+        .build();
+    MutableSegment segment =
+        MutableSegmentImplTestUtils.createMutableSegmentImpl(schema, Set.of(JSON_COL), Set.of(), Set.of(),
+            Map.of(JSON_COL, new JsonIndexConfig()), null);
+    try {
+      indexRow(segment, "a", 1);
+      indexRow(segment, "b", 2);
+      _activeSegment = segment;
+      BaseOperator<DistinctResultsBlock> op = getOperator(OPT_USE_INDEX
+          + "SELECT DISTINCT jsonExtractIndex(jsonCol, '$.k1', 'STRING') FROM testTable WHERE " + filter
+          + " LIMIT 100");
+      assertTrue(op.toExplainString().contains("DISTINCT_JSON_INDEX"));
+      indexRow(segment, "c", 0);
+
+      assertEquals(extractStringValues(op.nextBlock().getDistinctTable().toResultTable()), Set.of("a", "b"));
+    } finally {
+      segment.destroy();
+    }
+  }
+
+  @DataProvider(name = "consumingSegmentFilters")
+  public Object[][] consumingSegmentFilters() {
+    return new Object[][]{
+        {"filterCol > 0"},
+        {"JSON_MATCH(jsonCol, '\"$.k1\" IS NOT NULL') AND filterCol > 0"}
+    };
+  }
+
+  private static void indexRow(MutableSegment segment, String k1, int filterValue)
+      throws Exception {
+    GenericRow row = new GenericRow();
+    row.putValue(JSON_COL, JsonUtils.objectToString(Map.of("k1", k1)));
+    row.putValue(FILTER_COL, filterValue);
+    segment.index(row, null);
   }
 
   private static Set<String> extractStringValues(ResultTable resultTable) {

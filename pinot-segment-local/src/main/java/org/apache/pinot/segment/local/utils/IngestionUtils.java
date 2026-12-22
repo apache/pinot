@@ -32,9 +32,9 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.pinot.common.auth.AuthProviderUtils;
 import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.request.context.RequestContextUtils;
-import org.apache.pinot.segment.local.recordtransformer.ComplexTypeTransformer;
+import org.apache.pinot.segment.local.recordtransformer.RecordTransformerUtils;
 import org.apache.pinot.segment.local.segment.creator.TransformPipeline;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.segment.spi.creator.name.FixedSegmentNameGenerator;
 import org.apache.pinot.segment.spi.creator.name.NormalizedDateSegmentNameGenerator;
@@ -45,7 +45,6 @@ import org.apache.pinot.spi.auth.AuthProvider;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.ingestion.AggregationConfig;
 import org.apache.pinot.spi.config.table.ingestion.BatchIngestionConfig;
-import org.apache.pinot.spi.config.table.ingestion.ComplexTypeConfig;
 import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
 import org.apache.pinot.spi.data.DateTimeFieldSpec;
 import org.apache.pinot.spi.data.DateTimeFormatSpec;
@@ -178,8 +177,7 @@ public final class IngestionUtils {
   /// @return segment name
   public static String buildSegment(SegmentGeneratorConfig segmentGeneratorConfig)
       throws Exception {
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(segmentGeneratorConfig);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig);
     driver.build();
     return driver.getSegmentName();
   }
@@ -292,12 +290,11 @@ public final class IngestionUtils {
     PinotFSFactory.register(fileURIScheme, fsClass, fsProps);
   }
 
-  /// Extracts all fields required by the [org.apache.pinot.spi.data.readers.RecordExtractor] from the given
-  /// TableConfig and Schema.
-  /// Fields for ingestion come from 2 places:
-  /// 1. The schema
-  /// 2. The ingestion config in the table config. The ingestion config (e.g. filter, complexType) can have fields which
-  /// are not in the schema.
+  /// Returns the fields for the [org.apache.pinot.spi.data.readers.RecordExtractor] to extract from the input records,
+  /// or an empty set to extract every field.
+  ///
+  /// These are the input columns of the transform pipeline, whose output records are also read for the arguments of
+  /// the ingestion aggregations.
   public static Set<String> getFieldsForRecordExtractor(TableConfig tableConfig, Schema schema) {
     IngestionConfig ingestionConfig = tableConfig.getIngestionConfig();
     if (ingestionConfig != null && ingestionConfig.getSchemaConformingTransformerConfig() != null) {
@@ -306,35 +303,18 @@ public final class IngestionUtils {
       return Set.of();
     }
 
-    Set<String> fields = new HashSet<>();
+    Set<String> aggregationColumns = new HashSet<>();
     if (ingestionConfig != null) {
       List<AggregationConfig> aggregationConfigs = ingestionConfig.getAggregationConfigs();
       if (aggregationConfigs != null) {
         for (AggregationConfig aggregationConfig : aggregationConfigs) {
           ExpressionContext expressionContext =
               RequestContextUtils.getExpression(aggregationConfig.getAggregationFunction());
-          expressionContext.getColumns(fields);
+          expressionContext.getColumns(aggregationColumns);
         }
       }
     }
-    fields.addAll(new TransformPipeline(tableConfig, schema).getInputColumns());
-    return getFieldsToReadWithComplexType(fields, ingestionConfig);
-  }
-
-  /// Extracts the root-level names from the fields, to support the complex-type handling. For example,
-  /// a field a.b.c will return the top-level name a.
-  private static Set<String> getFieldsToReadWithComplexType(Set<String> fieldsToRead, IngestionConfig ingestionConfig) {
-    if (ingestionConfig == null || ingestionConfig.getComplexTypeConfig() == null) {
-      // do nothing
-      return fieldsToRead;
-    }
-    ComplexTypeConfig complexTypeConfig = ingestionConfig.getComplexTypeConfig();
-    Set<String> result = new HashSet<>();
-    String delimiter = complexTypeConfig.getDelimiter() == null ? ComplexTypeTransformer.DEFAULT_DELIMITER
-        : complexTypeConfig.getDelimiter();
-    for (String field : fieldsToRead) {
-      result.add(StringUtils.splitByWholeSeparator(field, delimiter)[0]);
-    }
-    return result;
+    return new TransformPipeline(tableConfig.getTableName(),
+        RecordTransformerUtils.getDefaultTransformers(tableConfig, schema), aggregationColumns).getInputColumns();
   }
 }

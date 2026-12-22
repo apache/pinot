@@ -215,6 +215,16 @@ public class ProtoBufUtils {
     LAST_KNOWN_GOOD_DESCRIPTORS.invalidateAll();
   }
 
+  /// Returns the field of the message type with the given name, or `null` if the message type has no such field.
+  ///
+  /// `Descriptor.findFieldByName` looks the name up in the scope of the message type, so a name such as
+  /// `Address.city` returns the field `city` of the nested message type `Address`, which the message does not have.
+  @Nullable
+  public static Descriptors.FieldDescriptor findField(Descriptors.Descriptor descriptor, String name) {
+    Descriptors.FieldDescriptor fieldDescriptor = descriptor.findFieldByName(name);
+    return fieldDescriptor != null && fieldDescriptor.getContainingType() == descriptor ? fieldDescriptor : null;
+  }
+
   public static String getFullJavaName(Descriptors.Descriptor descriptor) {
     String prefix;
     if (null != descriptor.getContainingType()) {
