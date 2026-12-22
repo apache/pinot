@@ -42,6 +42,7 @@ import org.apache.pinot.common.request.Literal;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.data.DateTimeFieldSpec;
 import org.apache.pinot.spi.data.DateTimeFormatSpec;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.CommonConstants.Query.Range;
 import org.apache.pinot.sql.FilterKind;
@@ -55,7 +56,8 @@ import org.slf4j.LoggerFactory;
 ///
 /// The pruner compares the times that values and literals name, while the server compares the column's stored values.
 /// A range predicate prunes only when the values sort as the times they name (see [#valuesSortAsTimes]), and an
-/// exclusive bound or a NOT moves by a millisecond only when no two values share one (see [#isExactInMillis]).
+/// exclusive bound or a NOT moves by a millisecond only when no two values share one (see [#isExactInMillis]). A
+/// literal must also be written as the format writes its time (see [#isWrittenAsFormatted]).
 ///
 /// A segment whose custom map holds [CommonConstants.Segment#PRUNING_START_TIME_MS] is also kept for times from that
 /// value, when it is earlier than the segment's start time, and one that holds
@@ -63,7 +65,8 @@ import org.slf4j.LoggerFactory;
 /// start and end times can then describe the segment's data while the segment still serves a placeholder outside them.
 public class TimeSegmentPruner implements SegmentPruner {
   private static final Logger LOGGER = LoggerFactory.getLogger(TimeSegmentPruner.class);
-  private static final long MIN_START_TIME = 0;
+  /// Not 0: a value can name a time before 1970, such as a `1900-01-01` placeholder, which `< '1950-01-01'` matches.
+  private static final long MIN_START_TIME = Long.MIN_VALUE;
   private static final long MAX_END_TIME = Long.MAX_VALUE;
   private static final Interval DEFAULT_INTERVAL = new Interval(MIN_START_TIME, MAX_END_TIME);
   /// The rank of the hour in a simple date format pattern (see [#fieldRank]).
@@ -96,7 +99,7 @@ public class TimeSegmentPruner implements SegmentPruner {
     _timeColumn = timeFieldSpec.getName();
     _timeFormatSpec = timeFieldSpec.getFormatSpec();
     _valuesSortAsTimes = valuesSortAsTimes(timeFieldSpec);
-    _exactInMillis = isExactInMillis(_timeFormatSpec);
+    _exactInMillis = isExactInMillis(timeFieldSpec);
   }
 
   /// Whether the column's values sort as the times they name. An epoch or timestamp number does, but not its text:
@@ -188,15 +191,50 @@ public class TimeSegmentPruner implements SegmentPruner {
     }
   }
 
-  /// Whether the format's values name whole milliseconds, one value to a millisecond at most. An epoch in microseconds
-  /// or nanoseconds does not: many values share a millisecond, and converting one truncates it.
+  /// Whether the column's values name whole milliseconds, one value to a millisecond at most. An epoch in microseconds
+  /// or nanoseconds does not: many values share a millisecond, and converting one truncates it. Neither does an epoch
+  /// that is not stored as a whole number, nor text with more than three fraction digits. Text that does not sort as
+  /// its times may name one time in two ways, as with a zone.
   @VisibleForTesting
-  static boolean isExactInMillis(DateTimeFormatSpec formatSpec) {
-    if (formatSpec.getTimeFormat() != DateTimeFieldSpec.TimeFormat.EPOCH) {
-      return true;
+  static boolean isExactInMillis(DateTimeFieldSpec timeFieldSpec) {
+    DateTimeFormatSpec formatSpec = timeFieldSpec.getFormatSpec();
+    DataType storedType = timeFieldSpec.getDataType().getStoredType();
+    boolean wholeNumber = storedType == DataType.INT || storedType == DataType.LONG;
+    switch (formatSpec.getTimeFormat()) {
+      case EPOCH:
+        long stepNanos = formatSpec.getColumnUnit().toNanos(formatSpec.getColumnSize());
+        return wholeNumber && stepNanos % TimeUnit.MILLISECONDS.toNanos(1) == 0;
+      case TIMESTAMP:
+        return wholeNumber;
+      case SIMPLE_DATE_FORMAT:
+        // The fraction is one run of 'S' in a pattern that sorts as its times
+        return valuesSortAsTimes(timeFieldSpec) && !formatSpec.getSDFPattern().contains("SSSS");
+      default:
+        return false;
     }
-    long stepNanos = formatSpec.getColumnUnit().toNanos(formatSpec.getColumnSize());
-    return stepNanos % TimeUnit.MILLISECONDS.toNanos(1) == 0;
+  }
+
+  /// Whether `text` is what the simple date format writes for `timeMs`, the time it parses to. `2026-3-1` parses as
+  /// `yyyy-MM-dd` but sorts after `2026-12-01`, so the values it bounds are not the ones its time bounds. The format
+  /// writes digits past the millisecond as zeros, so text that differs only in digits passes: it has the format's
+  /// width in every field, and sorts as its time does.
+  private boolean isWrittenAsFormatted(String text, long timeMs) {
+    String formatted = _timeFormatSpec.fromMillisToFormat(timeMs);
+    int length = text.length();
+    if (length != formatted.length()) {
+      return false;
+    }
+    for (int i = 0; i < length; i++) {
+      char c = text.charAt(i);
+      if (c != formatted.charAt(i) && !(isDigit(c) && isDigit(formatted.charAt(i)))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static boolean isDigit(char c) {
+    return c >= '0' && c <= '9';
   }
 
   @Override
@@ -380,8 +418,8 @@ public class TimeSegmentPruner implements SegmentPruner {
         }
       case EQUALS:
         if (isTimeColumn(operands.get(0))) {
-          long timestamp = toMillisSinceEpoch(operands.get(1));
-          return List.of(new Interval(timestamp, timestamp));
+          Long timestamp = toMillisSinceEpoch(operands.get(1));
+          return timestamp != null ? List.of(new Interval(timestamp, timestamp)) : null;
         }
         return null;
       case IN:
@@ -389,7 +427,10 @@ public class TimeSegmentPruner implements SegmentPruner {
           int numOperands = operands.size();
           List<Interval> intervals = new ArrayList<>(numOperands - 1);
           for (int i = 1; i < numOperands; i++) {
-            long timestamp = toMillisSinceEpoch(operands.get(i));
+            Long timestamp = toMillisSinceEpoch(operands.get(i));
+            if (timestamp == null) {
+              return null;
+            }
             intervals.add(new Interval(timestamp, timestamp));
           }
           return intervals;
@@ -397,27 +438,33 @@ public class TimeSegmentPruner implements SegmentPruner {
         return null;
       case GREATER_THAN:
         if (isTimeRange(operands.get(0))) {
-          return getInterval(toMillisSinceEpoch(operands.get(1)) + exclusiveStep(), MAX_END_TIME);
+          Long lower = toMillisSinceEpoch(operands.get(1));
+          return lower != null ? getInterval(lower + exclusiveStep(), MAX_END_TIME) : null;
         }
         return null;
       case GREATER_THAN_OR_EQUAL:
         if (isTimeRange(operands.get(0))) {
-          return getInterval(toMillisSinceEpoch(operands.get(1)), MAX_END_TIME);
+          Long lower = toMillisSinceEpoch(operands.get(1));
+          return lower != null ? getInterval(lower, MAX_END_TIME) : null;
         }
         return null;
       case LESS_THAN:
         if (isTimeRange(operands.get(0))) {
-          return getInterval(MIN_START_TIME, toMillisSinceEpoch(operands.get(1)) - exclusiveStep());
+          Long upper = toMillisSinceEpoch(operands.get(1));
+          return upper != null ? getInterval(MIN_START_TIME, upper - exclusiveStep()) : null;
         }
         return null;
       case LESS_THAN_OR_EQUAL:
         if (isTimeRange(operands.get(0))) {
-          return getInterval(MIN_START_TIME, toMillisSinceEpoch(operands.get(1)));
+          Long upper = toMillisSinceEpoch(operands.get(1));
+          return upper != null ? getInterval(MIN_START_TIME, upper) : null;
         }
         return null;
       case BETWEEN:
         if (isTimeRange(operands.get(0))) {
-          return getInterval(toMillisSinceEpoch(operands.get(1)), toMillisSinceEpoch(operands.get(2)));
+          Long lower = toMillisSinceEpoch(operands.get(1));
+          Long upper = toMillisSinceEpoch(operands.get(2));
+          return lower != null && upper != null ? getInterval(lower, upper) : null;
         }
         return null;
       case RANGE:
@@ -547,7 +594,10 @@ public class TimeSegmentPruner implements SegmentPruner {
     return _exactInMillis ? 1 : 0;
   }
 
-  private long toMillisSinceEpoch(Expression expression) {
+  /// The time a literal names, or null if it cannot be placed among the column's values (see
+  /// [#toMillisSinceEpoch(String)]).
+  @Nullable
+  private Long toMillisSinceEpoch(Expression expression) {
     Literal literal = expression.getLiteral();
     Preconditions.checkArgument(literal != null, "Literal is required for time column filter, got: %s", expression);
     String value;
@@ -565,12 +615,24 @@ public class TimeSegmentPruner implements SegmentPruner {
       default:
         throw new IllegalStateException("Unsupported literal type: " + type + " as time column filter");
     }
-    return _timeFormatSpec.fromFormatToMillis(value);
+    return toMillisSinceEpoch(value);
   }
 
-  /// Parse interval to millisecond as \[min, max\] with both sides included.
-  /// E.g. '(\* 16311\]' is parsed as \[0, 16311\], '(1455 16311)' is parsed as \[1456, 16310\] when values are
-  /// exact in milliseconds (see [#exclusiveStep])
+  /// The time `text` names, or null if it cannot be placed among the column's values: they sort as their times, and
+  /// the format would write this one differently, so it sorts apart from the time it names.
+  @Nullable
+  private Long toMillisSinceEpoch(String text) {
+    long timeMs = _timeFormatSpec.fromFormatToMillis(text);
+    boolean placed = !_valuesSortAsTimes
+        || _timeFormatSpec.getTimeFormat() != DateTimeFieldSpec.TimeFormat.SIMPLE_DATE_FORMAT
+        || isWrittenAsFormatted(text, timeMs);
+    return placed ? timeMs : null;
+  }
+
+  /// Parse interval to millisecond as \[min, max\] with both sides included, or null if a bound cannot be placed.
+  /// E.g. '(\* 16311\]' is parsed as \[MIN_START_TIME, 16311\], '(1455 16311)' is parsed as \[1456, 16310\] when
+  /// values are exact in milliseconds (see [#exclusiveStep])
+  @Nullable
   private List<Interval> parseInterval(String rangeString) {
     long startTime = MIN_START_TIME;
     long endTime = MAX_END_TIME;
@@ -580,16 +642,18 @@ public class TimeSegmentPruner implements SegmentPruner {
     String interval = rangeString.substring(1, length - 1);
     String[] split = StringUtils.split(interval, Range.DELIMITER);
     if (!split[0].equals(Range.UNBOUNDED)) {
-      startTime = _timeFormatSpec.fromFormatToMillis(split[0]);
-      if (startExclusive) {
-        startTime += exclusiveStep();
+      Long lower = toMillisSinceEpoch(split[0]);
+      if (lower == null) {
+        return null;
       }
+      startTime = startExclusive ? lower + exclusiveStep() : lower;
     }
     if (!split[1].equals(Range.UNBOUNDED)) {
-      endTime = _timeFormatSpec.fromFormatToMillis(split[1]);
-      if (endExclusive) {
-        endTime -= exclusiveStep();
+      Long upper = toMillisSinceEpoch(split[1]);
+      if (upper == null) {
+        return null;
       }
+      endTime = endExclusive ? upper - exclusiveStep() : upper;
     }
     return getInterval(startTime, endTime);
   }

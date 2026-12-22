@@ -2741,8 +2741,8 @@ public class CommonConstants {
     public static final String PRUNING_START_TIME_MS = "pruningStartTimeMs";
     /// A key in the segment's [#CUSTOM_MAP]: the latest time, in milliseconds since epoch, that a query may read from
     /// the segment's time column, when it is later than the segment's [#END_TIME]; the end's counterpart of
-    /// [#PRUNING_START_TIME_MS]. A pruning start time of 0 with a pruning end time of `Long.MAX_VALUE` keeps the
-    /// segment for every time.
+    /// [#PRUNING_START_TIME_MS]. A pruning start time of `Long.MIN_VALUE` with a pruning end time of
+    /// `Long.MAX_VALUE` keeps the segment for every time.
     public static final String PRUNING_END_TIME_MS = "pruningEndTimeMs";
     public static final String SIZE_IN_BYTES = "segment.size.in.bytes";
 
