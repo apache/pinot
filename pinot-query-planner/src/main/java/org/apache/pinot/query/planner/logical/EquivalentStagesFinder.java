@@ -469,6 +469,7 @@ public class EquivalentStagesFinder {
         return Objects.equals(node1.getJoinType(), that.getJoinType())
             && Objects.equals(node1.getLeftKeys(), that.getLeftKeys())
             && Objects.equals(node1.getRightKeys(), that.getRightKeys())
+            && Objects.equals(node1.getNullSafeKeyPositions(), that.getNullSafeKeyPositions())
             && Objects.equals(node1.getNonEquiConditions(), that.getNonEquiConditions())
             // ASOF joins keep their whole comparison here rather than in the non-equi conditions, so without this
             // check two ASOF joins differing only on the match condition look equivalent.

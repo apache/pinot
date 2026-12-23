@@ -248,6 +248,31 @@ public class EquivalentStagesFinderTest extends StagesTestBase {
     assertEquals(result.toString(), "[[0], [1, 2]]");
   }
 
+  /// `=` and `IS NOT DISTINCT FROM` joins on the same keys return different rows, so they must not be spooled together.
+  @Test
+  public void differentNullSafeKeysBreakEquivalence() {
+    when(
+        join(
+            exchange(1, hashJoin(tableScan("T1"), tableScan("T2"), List.of(0))),
+            exchange(2, hashJoin(tableScan("T1"), tableScan("T2"), List.of()))
+        )
+    );
+    GroupedStages result = EquivalentStagesFinder.findEquivalentStages(stage(0));
+    assertEquals(result.toString(), "[[0], [1], [2]]");
+  }
+
+  @Test
+  public void sameNullSafeKeysKeepEquivalence() {
+    when(
+        join(
+            exchange(1, hashJoin(tableScan("T1"), tableScan("T2"), List.of(0))),
+            exchange(2, hashJoin(tableScan("T1"), tableScan("T2"), List.of(0)))
+        )
+    );
+    GroupedStages result = EquivalentStagesFinder.findEquivalentStages(stage(0));
+    assertEquals(result.toString(), "[[0], [1, 2]]");
+  }
+
   /// ASOF joins carry their comparison in the match condition rather than in the non-equi conditions, so two joins
   /// that only differ there must not be spooled together.
   @Test

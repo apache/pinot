@@ -22,11 +22,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.apache.calcite.rel.RelDistribution;
+import org.apache.calcite.rel.core.JoinRelType;
 import org.apache.pinot.calcite.rel.logical.PinotRelExchangeType;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.query.planner.physical.v2.ExchangeStrategy;
 import org.apache.pinot.query.planner.plannode.ExchangeNode;
 import org.apache.pinot.query.planner.plannode.ExplainedNode;
+import org.apache.pinot.query.planner.plannode.JoinNode;
 import org.apache.pinot.query.planner.plannode.PlanNode;
 import org.apache.pinot.query.planner.plannode.PlanNode.NodeHint;
 import org.apache.pinot.query.planner.plannode.ProjectNode;
@@ -52,6 +54,11 @@ public class PlanNodeMergerTest {
         false, false, tableNames, ExchangeStrategy.BROADCAST_EXCHANGE, "absHashCodeMurmur3");
   }
 
+  private static JoinNode join(List<Integer> nullSafeKeyPositions) {
+    return new JoinNode(0, SCHEMA, NodeHint.EMPTY, List.of(leaf("Left"), leaf("Right")), JoinRelType.INNER, List.of(0),
+        List.of(0), List.of(), JoinNode.JoinStrategy.HASH, null, nullSafeKeyPositions);
+  }
+
   @Test
   public void exchangesWithSameTableNamesMerge() {
     PlanNode merged = PlanNodeMerger.mergePlans(exchange(Set.of("t1")), exchange(Set.of("t1")), false);
@@ -62,6 +69,12 @@ public class PlanNodeMergerTest {
   public void exchangesWithDifferentTableNamesDoNotMerge() {
     PlanNode merged = PlanNodeMerger.mergePlans(exchange(Set.of("t1")), exchange(Set.of("t2")), false);
     assertNull(merged, "Exchange nodes over different tables must not be merged");
+  }
+
+  @Test
+  public void joinsWithDifferentNullSafeKeysDoNotMerge() {
+    assertNotNull(PlanNodeMerger.mergePlans(join(List.of(0)), join(List.of(0)), false));
+    assertNull(PlanNodeMerger.mergePlans(join(List.of(0)), join(List.of()), false));
   }
 
   @Test

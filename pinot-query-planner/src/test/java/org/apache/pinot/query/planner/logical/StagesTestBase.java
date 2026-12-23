@@ -217,6 +217,17 @@ public class StagesTestBase {
     };
   }
 
+  /// Creates a hash join node on the first column of both inputs with the given null-safe key positions.
+  public SimpleChildBuilder<JoinNode> hashJoin(SimpleChildBuilder<? extends PlanNode> leftBuilder,
+      SimpleChildBuilder<? extends PlanNode> rightBuilder, List<Integer> nullSafeKeyPositions) {
+    return (stageId, mySchema, myHints) -> {
+      PlanNode left = leftBuilder.build(stageId);
+      PlanNode right = rightBuilder.build(stageId);
+      return new JoinNode(stageId, mySchema, myHints, List.of(left, right), JoinRelType.INNER, List.of(0), List.of(0),
+          List.of(), JoinNode.JoinStrategy.HASH, null, nullSafeKeyPositions);
+    };
+  }
+
   /// Creates a `COUNT` aggregate node grouping on the first two columns with the given grouping sets.
   public SimpleChildBuilder<AggregateNode> aggregate(SimpleChildBuilder<? extends PlanNode> childBuilder,
       List<List<Integer>> groupingSets) {

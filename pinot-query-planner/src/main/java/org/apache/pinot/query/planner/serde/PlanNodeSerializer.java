@@ -147,7 +147,8 @@ public class PlanNodeSerializer {
           .addAllLeftKeys(node.getLeftKeys())
           .addAllRightKeys(node.getRightKeys())
           .addAllNonEquiConditions(convertExpressions(node.getNonEquiConditions()))
-          .setJoinStrategy(convertJoinStrategy(node.getJoinStrategy()));
+          .setJoinStrategy(convertJoinStrategy(node.getJoinStrategy()))
+          .addAllNullSafeKeyPositions(node.getNullSafeKeyPositions());
 
       if (node.getMatchCondition() != null) {
         joinNode.setMatchCondition(RexExpressionToProtoExpression.convertExpression(node.getMatchCondition()));

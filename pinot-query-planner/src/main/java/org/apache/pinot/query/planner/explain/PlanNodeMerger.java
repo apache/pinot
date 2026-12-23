@@ -253,6 +253,9 @@ class PlanNodeMerger {
       if (!node.getRightKeys().equals(otherNode.getRightKeys())) {
         return null;
       }
+      if (!node.getNullSafeKeyPositions().equals(otherNode.getNullSafeKeyPositions())) {
+        return null;
+      }
       if (!node.getNonEquiConditions().equals(otherNode.getNonEquiConditions())) {
         return null;
       }
