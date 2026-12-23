@@ -99,7 +99,7 @@ public class RealtimeLuceneTextIndex implements MutableTextIndex {
       _refreshListener = new RealtimeLuceneRefreshListener(llcSegmentName.getTableName(), segmentName, column,
           llcSegmentName.getPartitionGroupId(), _indexCreator::getNumDocs);
       _searcherManager.addListener(_refreshListener);
-      _analyzer = _indexCreator.getIndexWriter().getConfig().getAnalyzer();
+      _analyzer = _indexCreator.getAnalyzer();
       _queryParserClassConstructor =
           TextIndexUtils.getQueryParserWithStringAndAnalyzerTypeConstructor(config.getLuceneQueryParserClass());
       _enablePrefixSuffixMatchingInPhraseQueries = config.isEnablePrefixSuffixMatchingInPhraseQueries();
@@ -410,7 +410,6 @@ public class RealtimeLuceneTextIndex implements MutableTextIndex {
       _searcherManager = null;
       _refreshListener.close(); // clean up metrics prior to closing _indexCreator, as they contain a reference to it
       _indexCreator.close();
-      _analyzer.close();
     } catch (Exception e) {
       LOGGER.error("Failed while closing the realtime text index for column {}, exception {}", _column, e.getMessage());
       throw new RuntimeException(e);

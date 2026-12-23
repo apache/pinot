@@ -41,6 +41,7 @@ import org.apache.lucene.search.ReferenceManager.RefreshListener;
 import org.apache.pinot.common.metrics.ServerMetrics;
 import org.apache.pinot.segment.local.segment.index.text.TextIndexConfigBuilder;
 import org.apache.pinot.segment.local.utils.LuceneIndexTestUtils;
+import org.apache.pinot.segment.local.utils.LuceneIndexTestUtils.FailingAnalyzer;
 import org.apache.pinot.segment.spi.index.TextIndexConfig;
 import org.apache.pinot.segment.spi.index.reader.TextScoreStats;
 import org.apache.pinot.spi.config.table.MultiColumnTextIndexConfig;
@@ -468,7 +469,9 @@ public class LuceneMutableTextIndexTest {
   @Test
   public void testGetSearchableDocCountAfterFailedAdd()
       throws IOException {
-    TextIndexConfig config = new TextIndexConfigBuilder().withLuceneAnalyzerClass(CUSTOM_ANALYZER_FQCN).build();
+    TextIndexConfig config = new TextIndexConfigBuilder()
+        .withLuceneAnalyzerClass(FailingAnalyzer.class.getName())
+        .build();
     RealtimeLuceneTextIndex index = new RealtimeLuceneTextIndex(TEXT_COLUMN_NAME, INDEX_DIR,
         "table__0__" + SEGMENT_NAME_SUFFIX_COUNTER.getAndIncrement() + "__20240601T1818Z", config);
     try {
@@ -492,6 +495,21 @@ public class LuceneMutableTextIndexTest {
       assertEquals(index.getSearchableDocCount(), 5);
       assertEquals(index.getDocIds("carl", 5), ImmutableRoaringBitmap.bitmapOf());
       assertEquals(index.getDocIds("dave", 5), ImmutableRoaringBitmap.bitmapOf(4));
+
+      // The analyzer fails to read the payload of this value as an integer
+      String unanalyzableValue = "bad|x";
+      expectThrows(RuntimeException.class, () -> index.add(unanalyzableValue));
+      expectThrows(RuntimeException.class, () -> index.add(new String[]{"erin", unanalyzableValue}));
+      // The analyzer fails on these values with an I/O failure
+      expectThrows(RuntimeException.class, () -> index.add("unreadable"));
+      expectThrows(RuntimeException.class, () -> index.add(new String[]{"grace", "unclosable"}));
+      index.add("frank");
+      index.getSearcherManager().maybeRefreshBlocking();
+      assertEquals(index.getSearchableDocCount(), 10);
+      assertEquals(index.getDocIds("erin", 10), ImmutableRoaringBitmap.bitmapOf());
+      assertEquals(index.getDocIds("grace", 10), ImmutableRoaringBitmap.bitmapOf());
+      assertEquals(index.getDocIds("frank", 10), ImmutableRoaringBitmap.bitmapOf(9));
+      assertEquals(index.getNumMatchingDocs("frank", null, 10), 1);
     } finally {
       index.close();
     }

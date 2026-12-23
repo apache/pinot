@@ -25,6 +25,14 @@ import java.nio.file.Files;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 import org.apache.commons.io.FileUtils;
+import org.apache.lucene.analysis.Analyzer;
+import org.apache.lucene.analysis.TokenFilter;
+import org.apache.lucene.analysis.TokenStream;
+import org.apache.lucene.analysis.Tokenizer;
+import org.apache.lucene.analysis.core.KeywordTokenizer;
+import org.apache.lucene.analysis.payloads.DelimitedPayloadTokenFilter;
+import org.apache.lucene.analysis.payloads.IntegerEncoder;
+import org.apache.lucene.analysis.tokenattributes.CharTermAttribute;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.SearcherManager;
@@ -36,6 +44,51 @@ import static org.testng.Assert.assertTrue;
 /// Helpers for Lucene index tests, including extraction of shared compatibility fixtures.
 public final class LuceneIndexTestUtils {
   private LuceneIndexTestUtils() {
+  }
+
+  /// Analyzer that indexes a value as one term and fails on some values. It reads the text after `|` as an integer
+  /// payload, so a value such as `bad|x` fails with a [NumberFormatException]. The value `unreadable` fails with an
+  /// [IOException] when it is read, and the value `unclosable` when the token stream is closed after it.
+  public static final class FailingAnalyzer extends Analyzer {
+    @Override
+    protected TokenStreamComponents createComponents(String fieldName) {
+      Tokenizer tokenizer = new KeywordTokenizer();
+      return new TokenStreamComponents(tokenizer,
+          new IOFailureFilter(new DelimitedPayloadTokenFilter(tokenizer, '|', new IntegerEncoder())));
+    }
+  }
+
+  private static final class IOFailureFilter extends TokenFilter {
+    private final CharTermAttribute _term = addAttribute(CharTermAttribute.class);
+    private boolean _failOnClose;
+
+    IOFailureFilter(TokenStream input) {
+      super(input);
+    }
+
+    @Override
+    public boolean incrementToken()
+        throws IOException {
+      if (!input.incrementToken()) {
+        return false;
+      }
+      String value = _term.toString();
+      if (value.equals("unreadable")) {
+        throw new IOException("Failed to read the value");
+      }
+      _failOnClose = value.equals("unclosable");
+      return true;
+    }
+
+    @Override
+    public void close()
+        throws IOException {
+      super.close();
+      if (_failOnClose) {
+        _failOnClose = false;
+        throw new IOException("Failed to close the token stream");
+      }
+    }
   }
 
   public static boolean isSearcherCurrent(SearcherManager searcherManager)
