@@ -39,6 +39,9 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TimeZone;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
@@ -75,8 +78,10 @@ import org.testng.annotations.Test;
 
 import static org.apache.pinot.common.metadata.ZKMetadataProvider.constructPropertyStorePathForResourceConfig;
 import static org.apache.pinot.common.metadata.ZKMetadataProvider.constructPropertyStorePathForSegment;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
@@ -265,6 +270,170 @@ public class SegmentDeletionManagerTest {
     Assert.assertEquals(deletionManager._segmentsToRetry.size(), 0);
     Assert.assertEquals(deletionManager._segmentsRemovedFromStore.size(), segments.size());
     Assert.assertTrue(deletionManager._segmentsRemovedFromStore.containsAll(segments));
+  }
+
+  @Test
+  public void testRepeatedDeletesJoinTheWaitingTask() {
+    ManualScheduler scheduler = new ManualScheduler();
+    RecordingDeletionManager deletionManager = new RecordingDeletionManager(scheduler._executor);
+    deletionManager.deleteSegments(TABLE_NAME, List.of("a", "b"), (Long) null);
+    deletionManager.deleteSegments(TABLE_NAME, List.of("b", "c"), (Long) null);
+    Assert.assertEquals(scheduler._tasks.size(), 1);
+
+    scheduler.runScheduled();
+    Assert.assertEquals(deletionManager._batches, List.of(Set.of("a", "b", "c")));
+
+    deletionManager.deleteSegments(TABLE_NAME, List.of("d"), (Long) null);
+    scheduler.runScheduled();
+    Assert.assertEquals(deletionManager._batches, List.of(Set.of("a", "b", "c"), Set.of("d")));
+  }
+
+  @Test
+  public void testDifferentRetentionUsesSeparateTask() {
+    ManualScheduler scheduler = new ManualScheduler();
+    RecordingDeletionManager deletionManager = new RecordingDeletionManager(scheduler._executor);
+    deletionManager.deleteSegments(TABLE_NAME, List.of("a"), (Long) null);
+    deletionManager.deleteSegments(TABLE_NAME, List.of("b"), 0L);
+    Assert.assertEquals(scheduler._tasks.size(), 2);
+
+    scheduler.runScheduled();
+    Assert.assertEquals(deletionManager._batches, List.of(Set.of("a"), Set.of("b")));
+    Assert.assertEquals(deletionManager._retentions, Arrays.asList(null, 0L));
+  }
+
+  @Test
+  public void testSegmentsSentDuringARunJoinTheNextTaskAndTableRunsOneTaskAtATime() {
+    ManualScheduler scheduler = new ManualScheduler();
+    RecordingDeletionManager deletionManager = new RecordingDeletionManager(scheduler._executor);
+    deletionManager._duringFirstBatch = () -> {
+      // "b" can be uploaded again and deleted again while the first task runs, so it is not skipped.
+      deletionManager.deleteSegments(TABLE_NAME, List.of("b", "c"), (Long) null);
+      deletionManager.deleteSegments("otherTable", List.of("x"), (Long) null);
+      scheduler.runScheduled();
+      // The busy table checks again after the default delay. The other table is not blocked.
+      Assert.assertEquals(scheduler._delaysSeconds, List.of(2L));
+    };
+    deletionManager.deleteSegments(TABLE_NAME, List.of("a", "b"), (Long) null);
+
+    scheduler.runScheduled();
+    Assert.assertEquals(deletionManager._batches, List.of(Set.of("a", "b"), Set.of("x")));
+
+    scheduler.runScheduled();
+    Assert.assertEquals(deletionManager._batches, List.of(Set.of("a", "b"), Set.of("x"), Set.of("b", "c")));
+  }
+
+  @Test
+  public void testOfflineAndRealtimeTablesOfOneRawTableRunOneTaskAtATime() {
+    ManualScheduler scheduler = new ManualScheduler();
+    RecordingDeletionManager deletionManager = new RecordingDeletionManager(scheduler._executor);
+    deletionManager._duringFirstBatch = () -> {
+      deletionManager.deleteSegments("foo_REALTIME", List.of("s"), (Long) null);
+      scheduler.runScheduled();
+      // Both tables can use the same deep-store directory, so the REALTIME task waits.
+      Assert.assertEquals(scheduler._delaysSeconds, List.of(2L));
+    };
+    deletionManager.deleteSegments("foo_OFFLINE", List.of("s"), (Long) null);
+
+    scheduler.runScheduled();
+    Assert.assertEquals(deletionManager._batches, List.of(Set.of("s")));
+
+    scheduler.runScheduled();
+    Assert.assertEquals(deletionManager._batches, List.of(Set.of("s"), Set.of("s")));
+  }
+
+  @Test
+  public void testRetryWaitsForTheRunningTaskAndKeepsItsBackOff() {
+    ManualScheduler scheduler = new ManualScheduler();
+    RecordingDeletionManager deletionManager = new RecordingDeletionManager(scheduler._executor);
+    deletionManager._duringFirstBatch = () -> {
+      deletionManager.retry(List.of("r"), 8);
+      Assert.assertEquals(scheduler._delaysSeconds, List.of(8L));
+      scheduler.runScheduled();
+      // The table is busy, so the retry checks again after the default delay.
+      Assert.assertEquals(scheduler._delaysSeconds, List.of(2L));
+    };
+    deletionManager.deleteSegments(TABLE_NAME, List.of("a"), (Long) null);
+
+    scheduler.runScheduled();
+    Assert.assertEquals(deletionManager._batches, List.of(Set.of("a")));
+
+    scheduler.runScheduled();
+    Assert.assertEquals(deletionManager._batches, List.of(Set.of("a"), Set.of("r")));
+    // The retry runs with its own back-off delay, not the delay of the busy check.
+    Assert.assertEquals(deletionManager._deletionDelays, List.of(2L, 8L));
+  }
+
+  @Test
+  public void testSegmentsWaitingForRetryAreSkipped() {
+    ManualScheduler scheduler = new ManualScheduler();
+    RecordingDeletionManager deletionManager = new RecordingDeletionManager(scheduler._executor);
+    deletionManager.retry(List.of("r"), 8);
+    deletionManager.deleteSegments(TABLE_NAME, List.of("r", "a"), (Long) null);
+
+    scheduler.runScheduled();
+    Assert.assertEquals(deletionManager._batches, List.of(Set.of("r"), Set.of("a")));
+
+    // After the retry runs, the segment is accepted again.
+    deletionManager.deleteSegments(TABLE_NAME, List.of("r"), (Long) null);
+    scheduler.runScheduled();
+    Assert.assertEquals(deletionManager._batches.get(2), Set.of("r"));
+  }
+
+  @Test
+  public void testRetryDoesNotSkipSegmentsWithADifferentRetention() {
+    ManualScheduler scheduler = new ManualScheduler();
+    RecordingDeletionManager deletionManager = new RecordingDeletionManager(scheduler._executor);
+    deletionManager.retry(List.of("r"), 8);
+    deletionManager.deleteSegments(TABLE_NAME, List.of("r"), 0L);
+    Assert.assertEquals(scheduler._tasks.size(), 2);
+
+    scheduler.runScheduled();
+    Assert.assertEquals(deletionManager._batches, List.of(Set.of("r"), Set.of("r")));
+    Assert.assertEquals(deletionManager._retentions, Arrays.asList(null, 0L));
+  }
+
+  @Test
+  public void testSegmentWaitsForOneRetryOnly() {
+    ManualScheduler scheduler = new ManualScheduler();
+    RecordingDeletionManager deletionManager = new RecordingDeletionManager(scheduler._executor);
+    deletionManager.retry(List.of("r"), 8);
+    deletionManager.retry(List.of("r", "s"), 4);
+    Assert.assertEquals(scheduler._delaysSeconds, List.of(8L, 4L));
+
+    scheduler.runScheduled();
+    Assert.assertEquals(deletionManager._batches, List.of(Set.of("r"), Set.of("s")));
+  }
+
+  @Test
+  public void testFailedTaskFreesItsTable() {
+    ManualScheduler scheduler = new ManualScheduler();
+    RecordingDeletionManager deletionManager = new RecordingDeletionManager(scheduler._executor);
+    deletionManager._duringFirstBatch = () -> {
+      throw new IllegalStateException("task failure");
+    };
+    deletionManager.deleteSegments(TABLE_NAME, List.of("a"), (Long) null);
+    Assert.assertThrows(IllegalStateException.class, scheduler::runScheduled);
+
+    // The table is not left busy, so the next task runs.
+    deletionManager.deleteSegments(TABLE_NAME, List.of("b"), (Long) null);
+    scheduler.runScheduled();
+    Assert.assertEquals(deletionManager._batches, List.of(Set.of("a"), Set.of("b")));
+  }
+
+  @Test
+  public void testOtherTableRunsOnFreeThreadWhileTableIsBusy()
+      throws Exception {
+    BlockingDeletionManager deletionManager = new BlockingDeletionManager(2);
+    try {
+      deletionManager.deleteSegments(TABLE_NAME, List.of("a"), (Long) null);
+      Assert.assertTrue(deletionManager._blocked.await(10, TimeUnit.SECONDS), "The first table must start");
+      deletionManager.deleteSegments("otherTable", List.of("x"), (Long) null);
+      Assert.assertTrue(deletionManager._otherTableDone.await(10, TimeUnit.SECONDS),
+          "The other table must not wait for the busy table");
+    } finally {
+      deletionManager._release.countDown();
+      deletionManager.stop();
+    }
   }
 
   private void testAllFailed(List<String> segments) {
@@ -1138,6 +1307,84 @@ public class SegmentDeletionManagerTest {
     public void removeSegmentsFromStoreInBatch(String tableNameWithType, Collection<String> segments,
         @Nullable Long deletedSegmentsRetentionMs) {
       _segmentsRemovedFromStore.addAll(segments);
+    }
+  }
+
+  /// Captures scheduled tasks, so a test runs them on its own thread in a fixed order.
+  private static class ManualScheduler {
+    final List<Runnable> _tasks = new ArrayList<>();
+    final List<Long> _delaysSeconds = new ArrayList<>();
+    final ScheduledExecutorService _executor = mock(ScheduledExecutorService.class);
+
+    ManualScheduler() {
+      when(_executor.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class))).thenAnswer(invocation -> {
+        long delay = invocation.getArgument(1);
+        TimeUnit timeUnit = invocation.getArgument(2);
+        _tasks.add(invocation.getArgument(0));
+        _delaysSeconds.add(timeUnit.toSeconds(delay));
+        return mock(ScheduledFuture.class);
+      });
+    }
+
+    /// Runs the tasks scheduled so far. Tasks that they schedule wait for the next call.
+    void runScheduled() {
+      List<Runnable> tasks = new ArrayList<>(_tasks);
+      _tasks.clear();
+      _delaysSeconds.clear();
+      tasks.forEach(Runnable::run);
+    }
+  }
+
+  /// Records each deletion batch instead of deleting. Runs a hook inside the first batch, while its task is in flight.
+  private class RecordingDeletionManager extends SegmentDeletionManager {
+    final List<Set<String>> _batches = new ArrayList<>();
+    final List<Long> _deletionDelays = new ArrayList<>();
+    final List<Long> _retentions = new ArrayList<>();
+    Runnable _duringFirstBatch;
+
+    RecordingDeletionManager(ScheduledExecutorService executorService) {
+      super(null, makeHelixAdmin(), CLUSTER_NAME, makePropertyStore(), 0, false, executorService);
+    }
+
+    void retry(Collection<String> segmentIds, long delaySeconds) {
+      deleteSegmentsWithDelay(TABLE_NAME, segmentIds, null, delaySeconds);
+    }
+
+    @Override
+    protected void deleteSegmentFromPropertyStoreAndLocal(String tableName, Collection<String> segmentIds,
+        Long deletedSegmentsRetentionMs, long deletionDelay) {
+      _batches.add(new HashSet<>(segmentIds));
+      _deletionDelays.add(deletionDelay);
+      _retentions.add(deletedSegmentsRetentionMs);
+      if (_batches.size() == 1 && _duringFirstBatch != null) {
+        _duringFirstBatch.run();
+      }
+    }
+  }
+
+  /// Uses a real thread pool. Blocks the task of TABLE_NAME until released.
+  private class BlockingDeletionManager extends SegmentDeletionManager {
+    final CountDownLatch _blocked = new CountDownLatch(1);
+    final CountDownLatch _release = new CountDownLatch(1);
+    final CountDownLatch _otherTableDone = new CountDownLatch(1);
+
+    BlockingDeletionManager(int numThreads) {
+      super(null, makeHelixAdmin(), CLUSTER_NAME, makePropertyStore(), 0, false, numThreads);
+    }
+
+    @Override
+    protected void deleteSegmentFromPropertyStoreAndLocal(String tableName, Collection<String> segmentIds,
+        Long deletedSegmentsRetentionMs, long deletionDelay) {
+      if (!tableName.equals(TABLE_NAME)) {
+        _otherTableDone.countDown();
+        return;
+      }
+      _blocked.countDown();
+      try {
+        _release.await();
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
     }
   }
 
