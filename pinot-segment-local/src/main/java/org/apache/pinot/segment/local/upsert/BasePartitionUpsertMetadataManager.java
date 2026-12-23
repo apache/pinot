@@ -1079,20 +1079,29 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
     // functionality.
     List<ImmutableSegmentImpl> segmentsWithSnapshot = new ArrayList<>();
     List<ImmutableSegmentImpl> segmentsWithoutSnapshot = new ArrayList<>();
+    // Collect the segments without snapshot first. A writer marks the segment that lost a key before it tracks the one
+    // that gained it, so once this walk sees the gainer, the next walk sees the loser's mark.
     for (IndexSegment segment : _trackedSegments) {
-      if (segment instanceof ImmutableSegmentImpl immutableSegment) {
-        if (!_updatedSegmentsSinceLastSnapshot.contains(segment)) {
-          // if no updates since last snapshot then skip
-          numUnchangedSegments++;
-          continue;
-        }
-        if (_segmentsWithSnapshot.contains(segment)) {
-          segmentsWithSnapshot.add(immutableSegment);
+      if (segment instanceof ImmutableSegmentImpl immutableSegment
+          && _updatedSegmentsSinceLastSnapshot.contains(segment) && !_segmentsWithSnapshot.contains(segment)) {
+        segmentsWithoutSnapshot.add(immutableSegment);
+      }
+    }
+    // A replace adds the new copy before it removes the old one under this lock, so the walk sees at least one copy
+    synchronized (_trackedSegments) {
+      for (IndexSegment segment : _trackedSegments) {
+        if (segment instanceof ImmutableSegmentImpl immutableSegment) {
+          if (!_updatedSegmentsSinceLastSnapshot.contains(segment)) {
+            // if no updates since last snapshot then skip
+            numUnchangedSegments++;
+            continue;
+          }
+          if (_segmentsWithSnapshot.contains(segment)) {
+            segmentsWithSnapshot.add(immutableSegment);
+          }
         } else {
-          segmentsWithoutSnapshot.add(immutableSegment);
+          numConsumingSegments++;
         }
-      } else {
-        numConsumingSegments++;
       }
     }
     TableDataManager tableDataManager = _context.getTableDataManager();
@@ -1503,9 +1512,13 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
   /// Removes the segment from all the tracking sets. The segment is removed eagerly instead of waiting for the next
   /// snapshot round to clean it up, to not keep stale segment object references around.
   protected void untrackSegment(IndexSegment segment) {
-    _trackedSegments.remove(segment);
-    _updatedSegmentsSinceLastSnapshot.remove(segment);
-    _segmentsWithSnapshot.remove(segment);
+    // Waits for a snapshot pass to finish reading the segments with snapshot, so it cannot miss both copies of one. A
+    // replace must add and mark the new copy before it calls this.
+    synchronized (_trackedSegments) {
+      _trackedSegments.remove(segment);
+      _updatedSegmentsSinceLastSnapshot.remove(segment);
+      _segmentsWithSnapshot.remove(segment);
+    }
   }
 
   /// Returns `true` when the segment has the validDocIds snapshot file on disk. The queryableDocIds snapshot file is
