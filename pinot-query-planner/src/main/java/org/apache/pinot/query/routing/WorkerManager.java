@@ -813,40 +813,8 @@ public class WorkerManager {
     return true;
   }
 
-  /// Returns the servers serving any segment of the tables in the query, narrowed to the query's preferred pool (see
-  /// [#filterToPreferredPool]).
+  /// Returns the servers serving any segment of the tables in the query.
   protected List<QueryServerInstance> getCandidateServers(DispatchablePlanContext context) {
-    return filterToPreferredPool(getCandidateServersInAllPools(context), context);
-  }
-
-  /// Returns the given servers that are in the first of the query's preferred pools
-  /// ([QueryOptionKey#ORDERED_PREFERRED_POOLS]) that has one, or all of them when the query has no preferred pool or
-  /// none of the servers is in one. The intermediate stages (including the single-worker ones) are placed on these
-  /// servers, outside the table routing, so this keeps them in the pool the tables are read from. A server unknown to
-  /// the routing manager (e.g. a broker) is in no pool.
-  protected List<QueryServerInstance> filterToPreferredPool(List<QueryServerInstance> servers,
-      DispatchablePlanContext context) {
-    List<Integer> preferredPools = QueryOptionsUtils.getOrderedPreferredPools(context.getPlannerContext().getOptions());
-    if (preferredPools.isEmpty()) {
-      return servers;
-    }
-    Map<String, ServerInstance> enabledServerInstanceMap = _routingManager.getEnabledServerInstanceMap();
-    for (int pool : preferredPools) {
-      List<QueryServerInstance> serversInPool = new ArrayList<>();
-      for (QueryServerInstance server : servers) {
-        ServerInstance serverInstance = enabledServerInstanceMap.get(server.getInstanceId());
-        if (serverInstance != null && serverInstance.getPool() == pool) {
-          serversInPool.add(server);
-        }
-      }
-      if (!serversInPool.isEmpty()) {
-        return serversInPool;
-      }
-    }
-    return servers;
-  }
-
-  private List<QueryServerInstance> getCandidateServersInAllPools(DispatchablePlanContext context) {
     List<QueryServerInstance> candidateServers;
     if (context.isUseLeafServerForIntermediateStage()) {
       Set<QueryServerInstance> leafServerInstances = context.getLeafServerInstances();

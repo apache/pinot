@@ -18,17 +18,12 @@
  */
 package org.apache.pinot.query.routing;
 
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import org.apache.pinot.core.routing.RoutingManager;
 import org.apache.pinot.core.transport.ServerInstance;
-import org.apache.pinot.query.context.PlannerContext;
-import org.apache.pinot.query.planner.physical.DispatchablePlanContext;
-import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 import org.testng.annotations.Test;
 
 import static org.mockito.Mockito.mock;
@@ -38,7 +33,7 @@ import static org.testng.Assert.assertSame;
 
 
 /// Tests that the worker placement the planner does outside the per-table instance selection follows the query's
-/// `orderedPreferredPools`: the colocated (partitioned) leaf stages and the intermediate stage candidates.
+/// `orderedPreferredPools`: the colocated (partitioned) leaf stages.
 ///
 /// Servers `*_a` are in pool 0 and servers `*_b` in pool 1; `noPool` has no pool.
 public class WorkerManagerPreferredPoolTest {
@@ -90,61 +85,6 @@ public class WorkerManagerPreferredPoolTest {
       assertEquals(WorkerManager.pickEnabledServer(candidates, ENABLED_SERVERS, index, List.of()).getInstanceId(),
           expected.get(index % 4));
     }
-  }
-
-  @Test
-  public void testIntermediateCandidatesAreNarrowedToThePreferredPool() {
-    WorkerManager workerManager = newWorkerManager();
-    List<QueryServerInstance> servers = queryServers("s1_a", "s1_b", "s2_a", "s2_b", "noPool");
-
-    assertEquals(instanceIds(workerManager.filterToPreferredPool(servers, context(Map.of()))),
-        List.of("s1_a", "s1_b", "s2_a", "s2_b", "noPool"));
-    assertEquals(instanceIds(workerManager.filterToPreferredPool(servers, context(pools("1")))),
-        List.of("s1_b", "s2_b"));
-    // The first preferred pool with a server is used
-    assertEquals(instanceIds(workerManager.filterToPreferredPool(servers, context(pools("7|0")))),
-        List.of("s1_a", "s2_a"));
-    // No server in a preferred pool: all of them are kept
-    assertEquals(instanceIds(workerManager.filterToPreferredPool(servers, context(pools("7")))),
-        List.of("s1_a", "s1_b", "s2_a", "s2_b", "noPool"));
-    // A server unknown to the routing manager (e.g. a broker) is in no pool
-    List<QueryServerInstance> brokers = queryServers("Broker_1", "Broker_2");
-    assertEquals(instanceIds(workerManager.filterToPreferredPool(brokers, context(pools("0")))),
-        List.of("Broker_1", "Broker_2"));
-  }
-
-  private static Map<String, String> pools(String pools) {
-    return Map.of(QueryOptionKey.ORDERED_PREFERRED_POOLS, pools);
-  }
-
-  private static WorkerManager newWorkerManager() {
-    RoutingManager routingManager = mock(RoutingManager.class);
-    when(routingManager.getEnabledServerInstanceMap()).thenReturn(ENABLED_SERVERS);
-    return new WorkerManager("Broker_localhost", "localhost", 3, routingManager);
-  }
-
-  private static DispatchablePlanContext context(Map<String, String> queryOptions) {
-    PlannerContext plannerContext = mock(PlannerContext.class);
-    when(plannerContext.getOptions()).thenReturn(new HashMap<>(queryOptions));
-    DispatchablePlanContext context = mock(DispatchablePlanContext.class);
-    when(context.getPlannerContext()).thenReturn(plannerContext);
-    return context;
-  }
-
-  private static List<QueryServerInstance> queryServers(String... instanceIds) {
-    List<QueryServerInstance> servers = new ArrayList<>();
-    for (String instanceId : instanceIds) {
-      servers.add(new QueryServerInstance(instanceId, "localhost", 1, 2));
-    }
-    return servers;
-  }
-
-  private static List<String> instanceIds(List<QueryServerInstance> servers) {
-    List<String> instanceIds = new ArrayList<>();
-    for (QueryServerInstance server : servers) {
-      instanceIds.add(server.getInstanceId());
-    }
-    return instanceIds;
   }
 
   private static Map<String, ServerInstance> enabledServers() {
