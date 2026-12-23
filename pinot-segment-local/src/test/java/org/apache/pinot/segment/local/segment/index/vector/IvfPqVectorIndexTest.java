@@ -155,7 +155,7 @@ public class IvfPqVectorIndexTest {
 
       int topK = 2;
       MutableRoaringBitmap allowed = MutableRoaringBitmap.bitmapOf(40, 100);
-      MutableRoaringBitmap unfiltered = (MutableRoaringBitmap) reader.getDocIds(vectors[3], topK);
+      MutableRoaringBitmap unfiltered = (MutableRoaringBitmap) reader.getDocIds(vectors[3], topK, vectors.length);
       MutableRoaringBitmap unfilteredAllowedOverlap = unfiltered.clone();
       unfilteredAllowedOverlap.and(allowed);
       Assert.assertTrue(unfilteredAllowedOverlap.isEmpty(),
@@ -184,7 +184,7 @@ public class IvfPqVectorIndexTest {
         IvfCombinedBuffers.mapCombined(_tempDir, COLUMN_NAME, config, "test-vector"), config)) {
       Assert.assertEquals(reader.getNumVectors(), 0);
       Assert.assertEquals(reader.getNlist(), 0);
-      Assert.assertEquals(((MutableRoaringBitmap) reader.getDocIds(new float[]{1.0f, 2.0f, 3.0f, 4.0f}, 5))
+      Assert.assertEquals(((MutableRoaringBitmap) reader.getDocIds(new float[]{1.0f, 2.0f, 3.0f, 4.0f}, 5, 0))
           .getCardinality(), 0);
     }
   }
@@ -226,10 +226,11 @@ public class IvfPqVectorIndexTest {
             VectorIndexConfig.VectorDistanceFunction.EUCLIDEAN);
 
         reader.setNprobe(1);
-        recallAtOneProbe += recallAtK((MutableRoaringBitmap) reader.getDocIds(query, topK), bruteForce);
+        recallAtOneProbe += recallAtK((MutableRoaringBitmap) reader.getDocIds(query, topK, vectors.length), bruteForce);
 
         reader.setNprobe(nlist);
-        recallAtAllProbes += recallAtK((MutableRoaringBitmap) reader.getDocIds(query, topK), bruteForce);
+        recallAtAllProbes +=
+            recallAtK((MutableRoaringBitmap) reader.getDocIds(query, topK, vectors.length), bruteForce);
       }
 
       recallAtOneProbe /= queries.length;
@@ -263,7 +264,7 @@ public class IvfPqVectorIndexTest {
     try (IvfPqVectorIndexReader reader = new IvfPqVectorIndexReader(COLUMN_NAME,
         IvfCombinedBuffers.mapCombined(_tempDir, COLUMN_NAME, config, "test-vector"), config)) {
       reader.setNprobe(nlist);
-      MutableRoaringBitmap result = (MutableRoaringBitmap) reader.getDocIds(vectors[7], 5);
+      MutableRoaringBitmap result = (MutableRoaringBitmap) reader.getDocIds(vectors[7], 5, vectors.length);
       Assert.assertTrue(result.contains(7), "The exact stored vector should remain in the top-K set");
     }
   }
@@ -292,7 +293,7 @@ public class IvfPqVectorIndexTest {
     try (IvfPqVectorIndexReader reader = new IvfPqVectorIndexReader(COLUMN_NAME,
         IvfCombinedBuffers.mapCombined(_tempDir, COLUMN_NAME, config, "test-vector"), config)) {
       reader.setNprobe(nlist);
-      MutableRoaringBitmap result = (MutableRoaringBitmap) reader.getDocIds(vectors[7], 5);
+      MutableRoaringBitmap result = (MutableRoaringBitmap) reader.getDocIds(vectors[7], 5, vectors.length);
       Assert.assertTrue(result.contains(7), "The normalized stored vector should remain in the cosine top-K set");
     }
   }
@@ -320,7 +321,7 @@ public class IvfPqVectorIndexTest {
         IvfCombinedBuffers.mapCombined(_tempDir, COLUMN_NAME, config, "test-vector"), config)) {
       Assert.assertEquals(reader.getDistanceFunction(), VectorIndexConfig.VectorDistanceFunction.DOT_PRODUCT);
       reader.setNprobe(nlist);
-      MutableRoaringBitmap result = (MutableRoaringBitmap) reader.getDocIds(vectors[0], topK);
+      MutableRoaringBitmap result = (MutableRoaringBitmap) reader.getDocIds(vectors[0], topK, vectors.length);
       Assert.assertEquals(result.getCardinality(), topK,
           "DOT_PRODUCT search with full probing should return topK results");
 
@@ -358,10 +359,10 @@ public class IvfPqVectorIndexTest {
       reader.setNprobe(1);
       Set<Integer> bruteForce = bruteForceTopK(vectors, query, topK,
           VectorIndexConfig.VectorDistanceFunction.INNER_PRODUCT);
-      double recallAtOne = recallAtK((MutableRoaringBitmap) reader.getDocIds(query, topK), bruteForce);
+      double recallAtOne = recallAtK((MutableRoaringBitmap) reader.getDocIds(query, topK, vectors.length), bruteForce);
 
       reader.setNprobe(nlist);
-      double recallAtAll = recallAtK((MutableRoaringBitmap) reader.getDocIds(query, topK), bruteForce);
+      double recallAtAll = recallAtK((MutableRoaringBitmap) reader.getDocIds(query, topK, vectors.length), bruteForce);
 
       Assert.assertTrue(recallAtAll >= recallAtOne,
           "Full probing should not reduce recall for INNER_PRODUCT. oneProbe=" + recallAtOne
@@ -415,7 +416,7 @@ public class IvfPqVectorIndexTest {
         IvfCombinedBuffers.mapCombined(_tempDir, COLUMN_NAME, config, "test-vector"), config)) {
       reader.setNprobe(nlist);
       ImmutableRoaringBitmap result =
-          reader.getDocIdsWithinApproximateRadius(vectors[0], Float.POSITIVE_INFINITY, 5);
+          reader.getDocIdsWithinApproximateRadius(vectors[0], Float.POSITIVE_INFINITY, 5, vectors.length);
       Assert.assertTrue(result.getCardinality() <= 5, "radius search should obey maxCandidates cap");
       Assert.assertTrue(result.getCardinality() > 0, "radius search should return at least one candidate");
     }
@@ -483,9 +484,9 @@ public class IvfPqVectorIndexTest {
     try (IvfPqVectorIndexReader reader = new IvfPqVectorIndexReader(COLUMN_NAME,
         IvfCombinedBuffers.mapCombined(_tempDir, COLUMN_NAME, config, "test-vector"), config)) {
       reader.setNprobe(1);
-      reader.getDocIds(vectors[0], 5);
+      reader.getDocIds(vectors[0], 5, vectors.length);
       Assert.assertEquals(reader.getNprobe(), 1);
-      reader.getDocIds(vectors[0], 5);
+      reader.getDocIds(vectors[0], 5, vectors.length);
       Assert.assertEquals(reader.getNprobe(), 1);
     }
   }
@@ -639,7 +640,7 @@ public class IvfPqVectorIndexTest {
       Assert.assertEquals(reader.getNlist(), vectors.length);
       reader.setNprobe(nlist);
       Assert.assertEquals(reader.getNprobe(), vectors.length);
-      MutableRoaringBitmap result = (MutableRoaringBitmap) reader.getDocIds(vectors[0], 3);
+      MutableRoaringBitmap result = (MutableRoaringBitmap) reader.getDocIds(vectors[0], 3, vectors.length);
       Assert.assertEquals(result.getCardinality(), 3);
       Assert.assertTrue(result.contains(0));
     }
@@ -768,7 +769,7 @@ public class IvfPqVectorIndexTest {
     try (IvfPqVectorIndexReader reader = new IvfPqVectorIndexReader(COLUMN_NAME,
         IvfCombinedBuffers.mapCombined(_tempDir, COLUMN_NAME, config, "test-vector"), config)) {
       Assert.assertEquals(reader.getNumVectors(), vectors.length);
-      MutableRoaringBitmap result = (MutableRoaringBitmap) reader.getDocIds(vectors[0], 5);
+      MutableRoaringBitmap result = (MutableRoaringBitmap) reader.getDocIds(vectors[0], 5, vectors.length);
       Assert.assertTrue(result.getCardinality() > 0);
     }
   }
@@ -798,8 +799,8 @@ public class IvfPqVectorIndexTest {
       reader1.setNprobe(1);
       reader2.setNprobe(nlist);
 
-      MutableRoaringBitmap r1 = (MutableRoaringBitmap) reader1.getDocIds(vectors[0], 5);
-      MutableRoaringBitmap r2 = (MutableRoaringBitmap) reader2.getDocIds(vectors[0], 5);
+      MutableRoaringBitmap r1 = (MutableRoaringBitmap) reader1.getDocIds(vectors[0], 5, vectors.length);
+      MutableRoaringBitmap r2 = (MutableRoaringBitmap) reader2.getDocIds(vectors[0], 5, vectors.length);
 
       Assert.assertTrue(r1.getCardinality() > 0);
       Assert.assertTrue(r2.getCardinality() > 0);
@@ -845,7 +846,7 @@ public class IvfPqVectorIndexTest {
       try (IvfPqVectorIndexReader reader = new IvfPqVectorIndexReader(column,
           IvfCombinedBuffers.mapCombined(indexDir, column, config, "test-vector"), config)) {
         reader.setNprobe(nlist);
-        MutableRoaringBitmap result = (MutableRoaringBitmap) reader.getDocIds(vectors[0], 5);
+        MutableRoaringBitmap result = (MutableRoaringBitmap) reader.getDocIds(vectors[0], 5, vectors.length);
         Assert.assertEquals(reader.getPqNbits(), pqNbits);
         Assert.assertTrue(result.getCardinality() > 0,
             "Supported pqNbits should remain queryable for " + distanceFunction + " pqNbits=" + pqNbits);

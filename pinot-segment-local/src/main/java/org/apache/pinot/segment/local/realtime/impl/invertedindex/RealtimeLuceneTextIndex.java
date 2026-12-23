@@ -36,6 +36,7 @@ import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.SearcherManager;
 import org.apache.pinot.common.utils.LLCSegmentName;
+import org.apache.pinot.common.utils.RoaringBitmapUtils;
 import org.apache.pinot.segment.local.segment.creator.impl.text.LuceneTextIndexCreator;
 import org.apache.pinot.segment.local.segment.index.readers.text.LuceneDocScoreCollector;
 import org.apache.pinot.segment.local.segment.index.readers.text.LuceneTextScoreStatsUtils;
@@ -133,12 +134,20 @@ public class RealtimeLuceneTextIndex implements MutableTextIndex {
   }
 
   @Override
-  public MutableRoaringBitmap getDocIds(String searchQuery) {
-    return getDocIdsWithoutOptions(searchQuery);
+  public MutableRoaringBitmap getDocIds(String searchQuery, int numDocs) {
+    MutableRoaringBitmap docIds = getDocIdsWithoutOptions(searchQuery);
+    RoaringBitmapUtils.truncate(docIds, numDocs);
+    return docIds;
   }
 
   @Override
-  public MutableRoaringBitmap getDocIds(String searchQuery, @Nullable String optionsString) {
+  public MutableRoaringBitmap getDocIds(String searchQuery, @Nullable String optionsString, int numDocs) {
+    MutableRoaringBitmap docIds = searchDocIds(searchQuery, optionsString);
+    RoaringBitmapUtils.truncate(docIds, numDocs);
+    return docIds;
+  }
+
+  private MutableRoaringBitmap searchDocIds(String searchQuery, @Nullable String optionsString) {
     if (optionsString != null && !optionsString.trim().isEmpty()) {
       LuceneTextIndexUtils.LuceneTextIndexOptions options = LuceneTextIndexUtils.createOptions(optionsString);
       Map<String, String> optionsMap = options.getOptions();
@@ -263,15 +272,15 @@ public class RealtimeLuceneTextIndex implements MutableTextIndex {
   }
 
   @Override
-  public Int2FloatMap getDocScores(String searchQuery, @Nullable String optionsString) {
-    return getDocScores(searchQuery, optionsString, null);
+  public Int2FloatMap getDocScores(String searchQuery, @Nullable String optionsString, int numDocs) {
+    return getDocScores(searchQuery, optionsString, null, numDocs);
   }
 
   @Override
   public Int2FloatMap getDocScores(String searchQuery, @Nullable String optionsString,
-      @Nullable TextScoreStats globalStats) {
+      @Nullable TextScoreStats globalStats, int numDocs) {
     // Created here so an interrupted query thread can cancel the search it stops waiting for
-    LuceneDocScoreCollector collector = LuceneDocScoreCollector.forConsumingSegment();
+    LuceneDocScoreCollector collector = LuceneDocScoreCollector.forConsumingSegment(numDocs);
     return runOnSearcherPool(() -> {
       Query query = parseQuery(searchQuery, optionsString);
       IndexSearcher acquiredSearcher = _searcherManager.acquire();
@@ -419,8 +428,8 @@ public class RealtimeLuceneTextIndex implements MutableTextIndex {
     IndexSearcher indexSearcher = null;
     try {
       indexSearcher = searcherManager.acquire();
-      // This is a doc-id fence, so deleted document slots must remain within its bounds.
-      return indexSearcher.getIndexReader().maxDoc();
+      // Lucene can keep a document it rejects as a deleted one, so only live documents are counted.
+      return indexSearcher.getIndexReader().numDocs();
     } catch (IOException e) {
       throw new RuntimeException("Failed to get searchable document count for realtime text index for segment "
           + _segmentName + " for column " + _column, e);

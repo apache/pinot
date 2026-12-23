@@ -237,7 +237,7 @@ public class VectorSimilarityFilterOperator extends BaseFilterOperator {
     if (_matches == null) {
       _matches = executeSearch();
     }
-    return BitmapDocIdSet.create(_matches, _numDocs);
+    return BitmapDocIdSet.create(_matches);
   }
 
   @Override
@@ -418,9 +418,11 @@ public class VectorSimilarityFilterOperator extends BaseFilterOperator {
       } else {
         _vectorSearchMode = VectorSearchMode.POST_FILTER_ANN;
         if (distancesRequest != null) {
-          distances = _vectorIndexReader.getCosineDistances(queryVector, searchCount);
+          distances = _vectorIndexReader.getCosineDistances(queryVector, searchCount, _numDocs);
         }
-        annResults = distances != null ? toBitmap(distances) : _vectorIndexReader.getDocIds(queryVector, searchCount);
+        annResults = distances != null
+            ? toBitmap(distances)
+            : _vectorIndexReader.getDocIds(queryVector, searchCount, _numDocs);
       }
       if (distances != null) {
         distancesRequest.setDistances(distances);

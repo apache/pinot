@@ -57,6 +57,13 @@ public interface SegmentCreator extends Closeable, Serializable {
       @Nullable RoaringBitmap validDocIds)
       throws IOException;
 
+  /// Adds a column to the index from a [ColumnReader], read by ascending document id. The reader serves the values in
+  /// the form the segment stores them: [ColumnReader#getValue(int)] returns the value to index for every document, the
+  /// default null value of a null document included, and [ColumnReader#isNull(int)] marks the documents to record in
+  /// the null value vector.
+  ///
+  /// @param columnName - The name of the column being added to.
+  /// @param columnReader - Serves the values of the column.
   void indexColumn(String columnName, ColumnReader columnReader)
       throws IOException;
 

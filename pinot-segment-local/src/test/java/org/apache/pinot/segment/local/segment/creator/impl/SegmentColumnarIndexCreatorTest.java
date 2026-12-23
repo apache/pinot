@@ -22,6 +22,7 @@ import java.io.File;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.IntStream;
 import org.apache.commons.configuration2.PropertiesConfiguration;
 import org.apache.commons.io.FileUtils;
@@ -146,7 +147,8 @@ public class SegmentColumnarIndexCreatorTest implements PinotBuffersAfterClassCh
     buildMultiValueSegment(unlimitedConfig, 1001);
     ImmutableSegment sourceSegment =
         ImmutableSegmentLoader.load(new File(unlimitedConfig.getOutDir(), "unlimited"), ReadMode.heap);
-    try (PinotSegmentColumnReaderFactory factory = new PinotSegmentColumnReaderFactory(sourceSegment)) {
+    try (PinotSegmentColumnReaderFactory factory =
+        new PinotSegmentColumnReaderFactory(sourceSegment, Set.of(COLUMN_NAME), false)) {
       assertEquals(sourceSegment.getSegmentMetadata().getColumnMetadataFor(COLUMN_NAME).getMaxNumberOfMultiValues(),
           1001);
       limitedConfig.setSegmentName("overLimitColumnar");

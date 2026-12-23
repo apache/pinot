@@ -258,7 +258,8 @@ public class OpenStructSparseDenseParityTest {
     NullValueVectorReader sparseNull = sparseDs.getDataSource(key).getNullValueVector();
     assertNotNull(denseNull, "dense null vector for " + key);
     assertNotNull(sparseNull, "sparse null vector for " + key);
-    assertEquals(sparseNull.getNullBitmap(), denseNull.getNullBitmap(), key + " null bitmap");
+    int numDocs = denseDs.getDataSource(key).getDataSourceMetadata().getNumDocs();
+    assertEquals(sparseNull.getNullBitmap(numDocs), denseNull.getNullBitmap(numDocs), key + " null bitmap");
   }
 
   /// A Map- or List-valued key can never reach the sparse blob as a JSON container.
@@ -410,7 +411,7 @@ public class OpenStructSparseDenseParityTest {
     JsonIndexReader jsonIndex = ds.getSparseJsonIndex();
     assertNotNull(jsonIndex, "sparse JSON index");
     ImmutableRoaringBitmap matching = jsonIndex.getMatchingDocIds(
-        FilterContext.forPredicate(new EqPredicate(ExpressionContext.forIdentifier(key), value)));
+        FilterContext.forPredicate(new EqPredicate(ExpressionContext.forIdentifier(key), value)), numDocs);
     assertEquals(matching.getCardinality(), numDocs, "index EQ on the stored text for " + key);
   }
 
@@ -672,7 +673,9 @@ public class OpenStructSparseDenseParityTest {
       // the index has no posting for that literal. Real nullability lives in the null vector.
       List<String> sentinel = List.of(FieldSpec.DEFAULT_DIMENSION_NULL_VALUE_OF_STRING);
       List<Integer> absentDocIds = new ArrayList<>();
-      for (int docId : offDs.getDataSource("region").getNullValueVector().getNullBitmap().toArray()) {
+      DataSource region = offDs.getDataSource("region");
+      int numDocs = region.getDataSourceMetadata().getNumDocs();
+      for (int docId : region.getNullValueVector().getNullBitmap(numDocs).toArray()) {
         absentDocIds.add(docId);
       }
       assertEquals(scanMatches(offDs, "region", sentinel), absentDocIds,
@@ -691,7 +694,8 @@ public class OpenStructSparseDenseParityTest {
     ExpressionContext lhs = ExpressionContext.forIdentifier(key);
     Predicate predicate =
         values.size() == 1 ? new EqPredicate(lhs, values.get(0)) : new InPredicate(lhs, values);
-    ImmutableRoaringBitmap matching = jsonIndex.getMatchingDocIds(FilterContext.forPredicate(predicate));
+    int numDocs = ds.getDataSource(key).getDataSourceMetadata().getNumDocs();
+    ImmutableRoaringBitmap matching = jsonIndex.getMatchingDocIds(FilterContext.forPredicate(predicate), numDocs);
     List<Integer> docIds = new ArrayList<>(matching.getCardinality());
     for (int docId : matching.toArray()) {
       docIds.add(docId);

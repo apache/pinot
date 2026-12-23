@@ -382,7 +382,7 @@ public class SegmentProcessorFrameworkTest extends BaseSegmentProcessorFramework
     DataSource campaignDataSource = segment.getDataSource("campaign");
     NullValueVectorReader campaignNullValueVector = campaignDataSource.getNullValueVector();
     assertNotNull(campaignNullValueVector);
-    assertEquals(campaignNullValueVector.getNullBitmap().toArray(), new int[]{0});
+    assertEquals(campaignNullValueVector.getNullBitmap(segmentMetadata.getTotalDocs()).toArray(), new int[]{0});
     DataSource clicksDataSource = segment.getDataSource("clicks");
     assertNull(clicksDataSource.getNullValueVector());
     DataSource timeDataSource = segment.getDataSource("time");

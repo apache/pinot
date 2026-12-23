@@ -92,14 +92,6 @@ public class BaseFilterOperatorTest {
   }
 
   @Test
-  public void testGetFilteredDocIdsAreBelowNumDocs() {
-    BaseFilterOperator.FilteredDocIds filteredDocIds =
-        new TestFilterOperator(new int[]{0, 2, 4, 10, 12}, 10).getFilteredDocIds();
-
-    Assert.assertEquals(filteredDocIds.getDocIds(), ImmutableRoaringBitmap.bitmapOf(0, 2, 4));
-  }
-
-  @Test
   public void testGetFilteredDocIdsOfCombinedFilter() {
     CombinedFilterOperator combinedFilterOperator = new CombinedFilterOperator(
         new TestFilterOperator(new int[]{0, 2, 4, 6}, 10), new TestFilterOperator(new int[]{2, 3, 4, 8}, 10), Map.of(),

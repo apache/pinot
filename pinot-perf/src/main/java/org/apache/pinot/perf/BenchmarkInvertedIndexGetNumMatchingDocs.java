@@ -46,7 +46,7 @@ import org.roaringbitmap.buffer.MutableRoaringBitmap;
 /// ```
 /// MutableRoaringBitmap bitmap = new MutableRoaringBitmap();
 /// for (int dictId : dictIds) {
-///   bitmap.or(_invertedIndexReader.getDocIds(dictId));
+///   bitmap.or(_invertedIndexReader.getDocIds(dictId, numDocs));
 /// }
 /// count = bitmap.getCardinality();
 /// ```
@@ -100,7 +100,7 @@ public class BenchmarkInvertedIndexGetNumMatchingDocs {
   int _mvValuesPerDoc;
 
   /// The K bitmaps the operator will OR together — exactly what
-  /// `_invertedIndexReader.getDocIds(dictIds[i])` returns inside the operator.
+  /// `_invertedIndexReader.getDocIds(dictIds[i], numDocs)` returns inside the operator.
   /// Null for invalid cells (K > cardinality).
   private ImmutableRoaringBitmap[] _bitmaps;
 

@@ -20,13 +20,15 @@ package org.apache.pinot.common.utils;
 
 import java.util.List;
 import org.apache.pinot.spi.utils.Pairs.IntPair;
+import org.roaringbitmap.buffer.MutableRoaringBitmap;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
 
 
-/// Tests [RoaringBitmapUtils#fromInclusiveRanges] with no range, a single range and multiple ranges.
+/// Tests [RoaringBitmapUtils#fromInclusiveRanges] with no range, a single range and multiple ranges, and
+/// [RoaringBitmapUtils#truncate].
 public class RoaringBitmapUtilsTest {
 
   @Test
@@ -50,5 +52,20 @@ public class RoaringBitmapUtilsTest {
         new IntPair(0, 0)
     );
     assertEquals(RoaringBitmapUtils.fromInclusiveRanges(ranges).toArray(), new int[]{0, 3, 4, 5, 6, 7, 65535, 65536});
+  }
+
+  @Test
+  public void testTruncate() {
+    MutableRoaringBitmap bitmap = MutableRoaringBitmap.bitmapOf(1, 5, 65535, 65536, 200000);
+    RoaringBitmapUtils.truncate(bitmap, 200001);
+    assertEquals(bitmap.toArray(), new int[]{1, 5, 65535, 65536, 200000});
+    RoaringBitmapUtils.truncate(bitmap, 65536);
+    assertEquals(bitmap.toArray(), new int[]{1, 5, 65535});
+    RoaringBitmapUtils.truncate(bitmap, 5);
+    assertEquals(bitmap.toArray(), new int[]{1});
+    RoaringBitmapUtils.truncate(bitmap, 0);
+    assertTrue(bitmap.isEmpty());
+    RoaringBitmapUtils.truncate(bitmap, 5);
+    assertTrue(bitmap.isEmpty());
   }
 }

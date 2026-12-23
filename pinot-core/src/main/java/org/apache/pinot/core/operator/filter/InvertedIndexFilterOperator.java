@@ -66,22 +66,12 @@ public class InvertedIndexFilterOperator extends BaseColumnFilterOperator {
       return EmptyDocIdSet.unscanned();
     }
     if (numDictIds == 1) {
-      ImmutableRoaringBitmap docIds = _invertedIndexReader.getDocIds(dictIds[0]);
-      if (_exclusive) {
-        if (docIds instanceof MutableRoaringBitmap) {
-          MutableRoaringBitmap mutableRoaringBitmap = (MutableRoaringBitmap) docIds;
-          mutableRoaringBitmap.flip(0L, _numDocs);
-          return BitmapDocIdSet.create(mutableRoaringBitmap, _numDocs);
-        } else {
-          return BitmapDocIdSet.create(ImmutableRoaringBitmap.flip(docIds, 0L, _numDocs), _numDocs);
-        }
-      } else {
-        return BitmapDocIdSet.create(docIds, _numDocs);
-      }
+      ImmutableRoaringBitmap docIds = _invertedIndexReader.getDocIds(dictIds[0], _numDocs);
+      return BitmapDocIdSet.create(_exclusive ? ImmutableRoaringBitmap.flip(docIds, 0L, _numDocs) : docIds);
     } else {
       ImmutableRoaringBitmap[] bitmaps = new ImmutableRoaringBitmap[numDictIds];
       for (int i = 0; i < numDictIds; i++) {
-        bitmaps[i] = _invertedIndexReader.getDocIds(dictIds[i]);
+        bitmaps[i] = _invertedIndexReader.getDocIds(dictIds[i], _numDocs);
       }
       MutableRoaringBitmap docIds = ImmutableRoaringBitmap.or(bitmaps);
       if (_exclusive) {
@@ -93,7 +83,7 @@ public class InvertedIndexFilterOperator extends BaseColumnFilterOperator {
         recording.setNumDocsMatchingAfterFilter(docIds.getCardinality());
         recording.setFilter(FilterType.INDEX, String.valueOf(_predicateEvaluator.getPredicateType()));
       }
-      return BitmapDocIdSet.create(docIds, _numDocs);
+      return BitmapDocIdSet.create(docIds);
     }
   }
 
@@ -121,11 +111,11 @@ public class InvertedIndexFilterOperator extends BaseColumnFilterOperator {
       count = 0;
       if (nullBitmap == null) {
         for (int dictId : dictIds) {
-          count += _invertedIndexReader.getDocIds(dictId).getCardinality();
+          count += _invertedIndexReader.getDocIds(dictId, _numDocs).getCardinality();
         }
       } else {
         for (int dictId : dictIds) {
-          ImmutableRoaringBitmap docIds = _invertedIndexReader.getDocIds(dictId);
+          ImmutableRoaringBitmap docIds = _invertedIndexReader.getDocIds(dictId, _numDocs);
           count += docIds.getCardinality();
           numNulls += ImmutableRoaringBitmap.andCardinality(docIds, nullBitmap);
         }
@@ -139,18 +129,18 @@ public class InvertedIndexFilterOperator extends BaseColumnFilterOperator {
         case 0:
           break;
         case 1:
-          count = _invertedIndexReader.getDocIds(dictIds[0]).getCardinality();
+          count = _invertedIndexReader.getDocIds(dictIds[0], _numDocs).getCardinality();
           break;
         case 2:
-          count = ImmutableRoaringBitmap.orCardinality(_invertedIndexReader.getDocIds(dictIds[0]),
-              _invertedIndexReader.getDocIds(dictIds[1]));
+          count = ImmutableRoaringBitmap.orCardinality(_invertedIndexReader.getDocIds(dictIds[0], _numDocs),
+              _invertedIndexReader.getDocIds(dictIds[1], _numDocs));
           break;
         default:
           // Union lazily and finalize once at the end: the fold still materializes the union, but skips per-union
           // cardinality maintenance
           MutableRoaringBitmapUnion union = new MutableRoaringBitmapUnion();
           for (int dictId : dictIds) {
-            union.add(_invertedIndexReader.getDocIds(dictId));
+            union.add(_invertedIndexReader.getDocIds(dictId, _numDocs));
           }
           count = union.get().getCardinality();
           break;
@@ -169,7 +159,7 @@ public class InvertedIndexFilterOperator extends BaseColumnFilterOperator {
     int[] dictIds = _exclusive ? _predicateEvaluator.getNonMatchingDictIds() : _predicateEvaluator.getMatchingDictIds();
     ImmutableRoaringBitmap[] bitmaps = new ImmutableRoaringBitmap[dictIds.length];
     for (int i = 0; i < dictIds.length; i++) {
-      bitmaps[i] = _invertedIndexReader.getDocIds(dictIds[i]);
+      bitmaps[i] = _invertedIndexReader.getDocIds(dictIds[i], _numDocs);
     }
     return new BitmapCollection(_numDocs, _exclusive, bitmaps).excludingNulls(getNullBitmap());
   }

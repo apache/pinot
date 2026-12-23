@@ -22,5 +22,16 @@ package org.apache.pinot.segment.spi.index;
 import java.io.Closeable;
 
 
+/// Reader of an index of a segment.
+///
+/// A reader returns only documents the caller counted. A method that returns documents, as ids, as a range or in a
+/// map, takes `numDocs`, the number of documents the caller counted in the segment, and returns only the documents
+/// below it. The caller counts every document of an immutable segment, so its readers can ignore the argument, and the
+/// methods of an index that only immutable segments have do not take it. A consuming segment keeps indexing after the
+/// caller counted, so its readers leave out the documents added since. A method restricted to documents the caller
+/// gives, such as a filtered vector search, returns only those.
+///
+/// A returned bitmap can be shared with the reader and its other callers, so a caller that modifies it copies it
+/// first, unless the reader states that it returns a new bitmap on each call.
 public interface IndexReader extends Closeable {
 }

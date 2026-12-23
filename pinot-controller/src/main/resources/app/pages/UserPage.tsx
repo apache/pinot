@@ -22,14 +22,16 @@ import React, {useEffect, useState} from 'react';
 import {Button, Paper, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Dialog, DialogActions, Snackbar, DialogTitle} from '@material-ui/core';
 import Alert from '@material-ui/lab/Alert';
 import { makeStyles } from '@material-ui/core/styles';
+import type { UserObject } from '../Models';
 import PinotMethodUtils from '../utils/PinotMethodUtils';
+import { type EditableUser, toEditableUser, toUserUpdate } from '../utils/UserEditor.mjs';
 import '../styles/styles.css';
 import AddUser from "../components/User/AddUser";
 import UpdateUser from "../components/User/UpdateUser";
 import * as _ from "lodash";
 import AppLoader from "../components/AppLoader";
 
-const initialUser = {
+const initialUser: EditableUser = {
     username: "",
     password: "",
     component: "",
@@ -37,7 +39,6 @@ const initialUser = {
     tables: [],
     permissions: ['READ']
 }
-const PERMISSIONS = ["READ", "CREATE", "UPDATE", "DELETE"];
 const columns = [
     { id: 'User', label: 'User'},
     { id: 'Component', label: 'Component'},
@@ -48,7 +49,7 @@ const columns = [
 ];
 let oldPassword = "";
 const UserPage = () => {
-    const [userList, setUserList] = useState([]);
+    const [userList, setUserList] = useState<EditableUser[]>([]);
     const [addUserPanel, setAddUserPanel] = useState(false);
     const [deleteUserPanel, setDeleteUserPanel] = useState(false);
     const [updateUserPanel, setUpdateUserPanel] = useState(false);
@@ -74,24 +75,7 @@ const UserPage = () => {
         })
         setTableList(tableList);
         const userListResponse = await PinotMethodUtils.getUserList();
-        let userObj = userListResponse.users;
-        let userData = [];
-        for (let key in userObj) {
-            if(userObj.hasOwnProperty(key)){
-                userData.push(userObj[key]);
-            }
-        }
-        userData = userData.map(item => {
-            return {
-                component: item.component,
-                role: item.role,
-                username: item.username,
-                usernameWithComponent: item.usernameWithComponent,
-                tables: item.tables ? item.tables: ["ALL"],
-                permissions: item.permissions ? item.permissions : PERMISSIONS,
-                password: item.password
-            }
-        })
+        const userData = Object.values(userListResponse.users).map(toEditableUser);
         userData.sort((prev, next)=>{
             let prevUser = prev.username.toUpperCase();
             let nextUser = next.username.toUpperCase();
@@ -116,8 +100,8 @@ const UserPage = () => {
     };
 
     const submitAddUser = async()=>{
-        let addUserParam = _.cloneDeep(userInfo);
-        if(addUserParam.tables.includes('ALL')){
+        const addUserParam: UserObject = _.cloneDeep(userInfo);
+        if(userInfo.tables.includes('ALL')){
             delete addUserParam.tables
         }
         const addUserResponse = await PinotMethodUtils.addUser(addUserParam);
@@ -149,12 +133,12 @@ const UserPage = () => {
         }
     }
 
-    const clickDeleteUser = (row)=>{
+    const clickDeleteUser = (row: EditableUser)=>{
         setCheckedUser(row);
         setDeleteUserPanel(true);
     }
 
-    const clickEditUser = (row)=>{
+    const clickEditUser = (row: EditableUser)=>{
         oldPassword = row.password;
         updateUserInfo(row);
         setUpdateUserPanel(true);
@@ -165,10 +149,7 @@ const UserPage = () => {
     }
 
     const submitUpdateUser = async()=>{
-        let updateUserParam = _.cloneDeep(userInfo);
-        if(updateUserParam.tables.includes('ALL')){
-            delete updateUserParam.tables
-        }
+        const updateUserParam = toUserUpdate(userInfo);
         const passwordChanged = updateUserParam.password !== oldPassword ? true: false;
         const updateUserResponse = await PinotMethodUtils.updateUser(updateUserParam, passwordChanged);
         if(updateUserResponse.code && updateUserResponse.code !== 200){

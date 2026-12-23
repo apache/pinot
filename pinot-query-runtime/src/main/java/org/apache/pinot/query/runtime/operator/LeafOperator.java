@@ -24,6 +24,7 @@ import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
@@ -151,12 +152,19 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
   /// checks too. It resolves the option like [AggregateOperator], from the aggregate at the leaf-stage boundary. A
   /// leaf without an aggregate has no group limit.
   private static boolean isErrorOnNumGroupsLimit(OpChainExecutionContext context) {
+    PlanNode leafAggregate = getLeafAggregateBoundary(context);
+    return leafAggregate != null
+        && AggregateOperator.getErrorOnNumGroupsLimit(leafAggregate.getNodeHint(), context.getOpChainMetadata());
+  }
+
+  @Nullable
+  private static PlanNode getLeafAggregateBoundary(OpChainExecutionContext context) {
     ServerPlanRequestContext leafStageContext = context.getLeafStageContext();
     PlanNode boundaryNode = leafStageContext != null ? leafStageContext.getLeafStageBoundaryNode() : null;
-    if (!(boundaryNode instanceof AggregateNode) && !(boundaryNode instanceof MvAggregateNode)) {
-      return false;
+    if (boundaryNode instanceof AggregateNode || boundaryNode instanceof MvAggregateNode) {
+      return boundaryNode;
     }
-    return AggregateOperator.getErrorOnNumGroupsLimit(boundaryNode.getNodeHint(), context.getOpChainMetadata());
+    return null;
   }
 
   public List<ServerQueryRequest> getRequests() {
@@ -535,10 +543,10 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
     return _executorService.submit(() -> {
       try {
         execute();
-      } catch (Exception e) {
-        LOGGER.error("Caught exception while executing leaf stage", e);
-        setErrorBlock(
-            ErrorMseBlock.fromError(QueryErrorCode.INTERNAL, "Caught exception while executing leaf stage: " + e));
+      } catch (Throwable t) {
+        // Catch errors too (e.g. StackOverflowError): without an error block the consumer reads the last results
+        // block below as a clean end of stream and returns a partial result.
+        setErrorBlock(toExecutionErrorBlock(t, "executing leaf stage"));
       } finally {
         // Always add the last results block to mark the end of the execution and notify the main thread waiting for the
         // results block.
@@ -572,8 +580,9 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
             // Drain the latch when receiving exception block and not wait for the other thread to finish
             executeOneRequest(request, latch::countDown);
           } catch (Throwable t) {
-            // TODO: We need to propagate this error back
-            LOGGER.error("Caught exception while executing leaf stage on hybrid table", t);
+            setErrorBlock(toExecutionErrorBlock(t, "executing leaf stage on " + request.getTableNameWithType()));
+            // Drain the latch, as on an exception block, so the other table does not delay the error
+            latch.countDown();
           } finally {
             latch.countDown();
           }
@@ -591,6 +600,24 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
         }
       }
     }
+  }
+
+  /// Converts a failure of the leaf execution, or of one per-table execution of a hybrid table, into an error block.
+  /// Without it the stream ends cleanly: the query returns no rows, or the rows of the other table of a hybrid table.
+  ///
+  /// A [TerminationException] (cancellation, OOM kill, ...) keeps its own error code, so a terminated query is not
+  /// reported as an internal error. Any other failure is an internal error.
+  ///
+  /// When an execution fails because the operator cancelled it (timeout, cancellation, or an error in the other
+  /// table), the operator has already set its error block, and [#setErrorBlock] keeps the first one.
+  private static ErrorMseBlock toExecutionErrorBlock(Throwable t, String context) {
+    if (t instanceof TerminationException) {
+      QueryErrorCode errorCode = ((TerminationException) t).getErrorCode();
+      return ErrorMseBlock.fromError(errorCode, Objects.requireNonNullElse(t.getMessage(),
+          errorCode.getDefaultMessage()));
+    }
+    LOGGER.error("Caught exception while {}", context, t);
+    return ErrorMseBlock.fromError(QueryErrorCode.INTERNAL, "Caught exception while " + context + ": " + t);
   }
 
   private void executeOneRequest(ServerQueryRequest request, @Nullable Runnable onException) {
@@ -655,16 +682,17 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
     }
   }
 
-  /// The message names the limit of the leaf and how to raise it. The leaf takes its limit from the `numGroupsLimit`
-  /// query option or the server config, never from the `num_groups_limit` hint, which only the intermediate stage
-  /// reads. So a query that raised the limit with the hint can still fail here.
+  /// The message names the limit of the leaf and how to raise it. The leaf takes its limit from the `num_groups_limit`
+  /// hint of its boundary aggregate, else the `numGroupsLimit` query option or the server config.
   private ErrorMseBlock numGroupsLimitErrorBlock() {
-    Integer numGroupsLimit = QueryOptionsUtils.getNumGroupsLimit(_context.getOpChainMetadata());
+    PlanNode leafAggregate = getLeafAggregateBoundary(_context);
+    Integer numGroupsLimit = leafAggregate != null
+        ? AggregateOperator.getNumGroupsLimit(leafAggregate.getNodeHint(), _context.getOpChainMetadata())
+        : QueryOptionsUtils.getNumGroupsLimit(_context.getOpChainMetadata());
     String limit = numGroupsLimit != null ? numGroupsLimit + " groups" : "the server default number of groups";
     return ErrorMseBlock.fromError(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED,
         AggregateOperator.numGroupsLimitReachedMessage(_operatorId) + ". The leaf stage stops at " + limit
-            + " per segment. Raise it with the numGroupsLimit query option: the num_groups_limit hint only applies "
-            + "to the intermediate stage");
+            + " per segment. Raise it with the numGroupsLimit query option or the num_groups_limit hint");
   }
 
   private void terminateAndClearResultsBlocks() {

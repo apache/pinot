@@ -42,16 +42,13 @@ import org.apache.arrow.vector.types.pojo.DictionaryEncoding;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
-import org.apache.pinot.spi.data.DimensionFieldSpec;
-import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.readers.ColumnReader;
 import org.apache.pinot.spi.utils.PinotDataType;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
-import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.assertNull;
 
 
 /// Verifies [ArrowColumnReaderFactory] can consume a caller-managed [ArrowStreamReader]
@@ -60,6 +57,7 @@ import static org.testng.Assert.assertTrue;
 public class ArrowColumnReaderFactoryTest {
 
   private static final int ROW_COUNT = 32;
+  private static final Set<String> COLUMNS = Set.of("intCol", "longCol", "stringCol");
 
   @Test
   public void testReadsValuesFromInMemoryReader()
@@ -70,26 +68,23 @@ public class ArrowColumnReaderFactoryTest {
 
       try (ArrowStreamReader streamReader = new ArrowStreamReader(
           Channels.newChannel(new ByteArrayInputStream(ipcBytes)), callerAllocator);
-          ArrowColumnReaderFactory factory = new ArrowColumnReaderFactory(streamReader, callerAllocator)) {
+          ArrowColumnReaderFactory factory = new ArrowColumnReaderFactory(streamReader, callerAllocator, COLUMNS)) {
+        assertEquals(factory.getTotalDocs(), ROW_COUNT);
 
-        factory.init(newSchema());
+        ColumnReader intCol = factory.getColumnReader("intCol");
+        ColumnReader longCol = factory.getColumnReader("longCol");
+        ColumnReader stringCol = factory.getColumnReader("stringCol");
+        assertNotNull(intCol);
+        assertNotNull(longCol);
+        assertNotNull(stringCol);
+        assertEquals(intCol.getTotalDocs(), ROW_COUNT);
+        assertEquals(longCol.getTotalDocs(), ROW_COUNT);
+        assertEquals(stringCol.getTotalDocs(), ROW_COUNT);
 
-        try (ColumnReader intCol = factory.getColumnReader("intCol");
-            ColumnReader longCol = factory.getColumnReader("longCol");
-            ColumnReader stringCol = factory.getColumnReader("stringCol")) {
-
-          assertNotNull(intCol);
-          assertNotNull(longCol);
-          assertNotNull(stringCol);
-          assertEquals(intCol.getTotalDocs(), ROW_COUNT);
-          assertEquals(longCol.getTotalDocs(), ROW_COUNT);
-          assertEquals(stringCol.getTotalDocs(), ROW_COUNT);
-
-          for (int i = 0; i < ROW_COUNT; i++) {
-            assertEquals(intCol.getInt(i), i);
-            assertEquals(longCol.getLong(i), (long) i * 1000);
-            assertEquals(stringCol.getString(i), "row_" + i);
-          }
+        for (int i = 0; i < ROW_COUNT; i++) {
+          assertEquals(intCol.getInt(i), i);
+          assertEquals(longCol.getLong(i), (long) i * 1000);
+          assertEquals(stringCol.getString(i), "row_" + i);
         }
       }
 
@@ -105,27 +100,6 @@ public class ArrowColumnReaderFactoryTest {
   }
 
   @Test
-  public void testGetAllColumnReadersReflectsSourceSchema()
-      throws Exception {
-    try (RootAllocator callerAllocator = new RootAllocator(Long.MAX_VALUE)) {
-      byte[] ipcBytes = writeArrowStreamFixture(callerAllocator);
-
-      try (ArrowStreamReader streamReader = new ArrowStreamReader(
-          Channels.newChannel(new ByteArrayInputStream(ipcBytes)), callerAllocator);
-          ArrowColumnReaderFactory factory = new ArrowColumnReaderFactory(streamReader, callerAllocator)) {
-
-        factory.init(newSchema());
-
-        assertEquals(factory.getAvailableColumns().size(), 3);
-        assertTrue(factory.getAvailableColumns().contains("intCol"));
-        assertTrue(factory.getAvailableColumns().contains("longCol"));
-        assertTrue(factory.getAvailableColumns().contains("stringCol"));
-        assertEquals(factory.getAllColumnReaders().size(), 3);
-      }
-    }
-  }
-
-  @Test
   public void testColumnSubsetFiltering()
       throws Exception {
     try (RootAllocator callerAllocator = new RootAllocator(Long.MAX_VALUE)) {
@@ -133,48 +107,14 @@ public class ArrowColumnReaderFactoryTest {
 
       try (ArrowStreamReader streamReader = new ArrowStreamReader(
           Channels.newChannel(new ByteArrayInputStream(ipcBytes)), callerAllocator);
-          ArrowColumnReaderFactory factory = new ArrowColumnReaderFactory(streamReader, callerAllocator)) {
-
-        factory.init(newSchema(), Set.of("intCol"));
-
-        // Only the requested column has a reader; the others fall back to null per the SPI.
+          ArrowColumnReaderFactory factory =
+              new ArrowColumnReaderFactory(streamReader, callerAllocator, Set.of("intCol", "missingCol"))) {
+        // Only a requested column that the source has gets a reader.
         assertNotNull(factory.getColumnReader("intCol"));
-        assertEquals(factory.getAllColumnReaders().size(), 1);
-        assertFalse(factory.getAllColumnReaders().containsKey("longCol"));
-        assertFalse(factory.getAllColumnReaders().containsKey("stringCol"));
-      }
-    }
-  }
-
-  /// A second `init()` on the same factory must release the first init's off-heap accumulator
-  /// vectors rather than orphaning them. Without the re-init guard the first set leaks, and the
-  /// caller-owned allocator throws `IllegalStateException` on its own `close()` because the
-  /// outstanding buffers are still allocated — so reaching the end of the caller-allocator
-  /// try-with-resources cleanly is the leak detector.
-  @Test
-  public void testReInitReleasesPriorAccumulators()
-      throws Exception {
-    try (RootAllocator callerAllocator = new RootAllocator(Long.MAX_VALUE)) {
-      byte[] ipcBytes = writeArrowStreamFixture(callerAllocator);
-
-      try (ArrowStreamReader streamReader = new ArrowStreamReader(
-          Channels.newChannel(new ByteArrayInputStream(ipcBytes)), callerAllocator);
-          ArrowColumnReaderFactory factory = new ArrowColumnReaderFactory(streamReader, callerAllocator)) {
-
-        factory.init(newSchema());
-        // Second init() over the same (now-drained) reader: it allocates a fresh accumulator set and
-        // must release the first set instead of overwriting the only reference to it.
-        factory.init(newSchema());
-        assertTrue(factory.getAvailableColumns().contains("intCol"));
-      }
-
-      // factory.close() above released the latest accumulator set; if the first set had leaked, this
-      // allocator close (and the probe) would trip on the outstanding buffers.
-      try (IntVector probe = new IntVector("probe", callerAllocator)) {
-        probe.allocateNew(1);
-        probe.set(0, 1);
-        probe.setValueCount(1);
-        assertEquals(probe.get(0), 1);
+        assertNull(factory.getColumnReader("longCol"));
+        assertNull(factory.getColumnReader("stringCol"));
+        assertNull(factory.getColumnReader("missingCol"));
+        assertEquals(factory.getTotalDocs(), ROW_COUNT);
       }
     }
   }
@@ -197,18 +137,16 @@ public class ArrowColumnReaderFactoryTest {
 
       try (ArrowStreamReader streamReader = new ArrowStreamReader(
           Channels.newChannel(new ByteArrayInputStream(ipcBytes)), callerAllocator);
-          ArrowColumnReaderFactory factory = new ArrowColumnReaderFactory(streamReader, callerAllocator)) {
-        factory.init(dictColumnSchema());
-
-        try (ColumnReader colorCol = factory.getColumnReader("color")) {
-          assertNotNull(colorCol);
-          assertEquals(colorCol.getTotalDocs(), rows.length);
-          // Must report the DECODED logical type (STRING), not the Int32 index type.
-          assertEquals(colorCol.getValueType(), PinotDataType.STRING);
-          for (int i = 0; i < rows.length; i++) {
-            assertEquals(colorCol.getString(i), rows[i], "decoded getString mismatch at doc " + i);
-            assertEquals(colorCol.getValue(i), rows[i], "decoded getValue mismatch at doc " + i);
-          }
+          ArrowColumnReaderFactory factory =
+              new ArrowColumnReaderFactory(streamReader, callerAllocator, Set.of("color"))) {
+        ColumnReader colorCol = factory.getColumnReader("color");
+        assertNotNull(colorCol);
+        assertEquals(colorCol.getTotalDocs(), rows.length);
+        // Must report the DECODED logical type (STRING), not the Int32 index type.
+        assertEquals(colorCol.getValueType(), PinotDataType.STRING);
+        for (int i = 0; i < rows.length; i++) {
+          assertEquals(colorCol.getString(i), rows[i], "decoded getString mismatch at doc " + i);
+          assertEquals(colorCol.getValue(i), rows[i], "decoded getValue mismatch at doc " + i);
         }
       }
 
@@ -265,13 +203,6 @@ public class ArrowColumnReaderFactoryTest {
     return out.toByteArray();
   }
 
-  private org.apache.pinot.spi.data.Schema dictColumnSchema() {
-    org.apache.pinot.spi.data.Schema schema = new org.apache.pinot.spi.data.Schema();
-    schema.setSchemaName("dictEncodedArrowTest");
-    schema.addField(new DimensionFieldSpec("color", DataType.STRING, true));
-    return schema;
-  }
-
   private byte[] writeArrowStreamFixture(RootAllocator allocator)
       throws IOException {
     Field intField = new Field("intCol", FieldType.nullable(new ArrowType.Int(32, true)), null);
@@ -305,14 +236,5 @@ public class ArrowColumnReaderFactoryTest {
       writer.end();
     }
     return out.toByteArray();
-  }
-
-  private org.apache.pinot.spi.data.Schema newSchema() {
-    org.apache.pinot.spi.data.Schema schema = new org.apache.pinot.spi.data.Schema();
-    schema.setSchemaName("inMemoryArrowTest");
-    schema.addField(new DimensionFieldSpec("intCol", DataType.INT, true));
-    schema.addField(new DimensionFieldSpec("longCol", DataType.LONG, true));
-    schema.addField(new DimensionFieldSpec("stringCol", DataType.STRING, true));
-    return schema;
   }
 }

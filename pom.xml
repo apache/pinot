@@ -245,7 +245,7 @@
     <log4j.version>2.26.1</log4j.version>
     <slf4j.version>2.0.20</slf4j.version>
     <netty.version>4.2.22.Final</netty.version>
-    <reactor-netty.version>1.4.0</reactor-netty.version>
+    <reactor-netty.version>1.4.1</reactor-netty.version>
     <reactor-core.version>3.9.0</reactor-core.version>
     <reactivestreams.version>1.0.4</reactivestreams.version>
     <jts.version>1.20.0</jts.version>
@@ -256,7 +256,7 @@
     <audienceannotations.version>0.15.1</audienceannotations.version>
     <clp-ffi.version>0.4.7</clp-ffi.version>
     <stax2-api.version>4.3.2</stax2-api.version>
-    <aws.sdk.version>2.61.0</aws.sdk.version>
+    <aws.sdk.version>2.61.4</aws.sdk.version>
     <azure.sdk.version>1.3.10</azure.sdk.version>
     <azure.msal4j.version>1.26.1</azure.msal4j.version>
     <joda-time.version>2.15.2</joda-time.version>
@@ -272,7 +272,7 @@
     <checker-qual.version>4.5.0</checker-qual.version>
     <groovy.version>3.0.25</groovy.version>
     <xml-apis.version>2.0.2</xml-apis.version>
-    <roaring-bitmap.version>1.6.32</roaring-bitmap.version>
+    <roaring-bitmap.version>1.7.0</roaring-bitmap.version>
     <prometheus.jmx-exporter.version>1.7.0</prometheus.jmx-exporter.version>
     <prometheus.metrics.version>1.10.0</prometheus.metrics.version>
     <fastutil.version>8.5.19</fastutil.version>
@@ -283,7 +283,7 @@
     <clearspring-stream-lib.version>2.9.8</clearspring-stream-lib.version>
     <datasketches-java.version>9.1.0</datasketches-java.version>
     <picocli.version>4.7.7</picocli.version>
-    <tyrus-standalone-client.version>2.2.2</tyrus-standalone-client.version>
+    <tyrus-standalone-client.version>2.2.3</tyrus-standalone-client.version>
     <jopt-simple.version>5.0.4</jopt-simple.version>
 
     <spark3.version>3.5.10</spark3.version>
@@ -291,7 +291,7 @@
     <jose4j.version>0.9.7</jose4j.version>
     <confluent.version>8.4.0</confluent.version>
     <wire.version>7.2.2</wire.version>
-    <pulsar.version>5.0.1</pulsar.version>
+    <pulsar.version>5.0.2</pulsar.version>
     <!-- Runtime dependencies of pulsar-client-all that no imported BOM manages. pinot-patched-pulsar-client-all
          declares them again: keep them at the versions pulsar-client-all declares. -->
     <pulsar.slog.version>0.10.2</pulsar.slog.version>
@@ -335,10 +335,10 @@
     <httpcore5.version>5.5.1</httpcore5.version>
 
     <!-- Google Libraries -->
-    <protobuf.version>4.37.0</protobuf.version>
+    <protobuf.version>4.37.1</protobuf.version>
     <grpc.version>1.86.0</grpc.version>
     <guava.version>33.8.0-jre</guava.version>
-    <google.cloud.libraries.version>26.96.0</google.cloud.libraries.version>
+    <google.cloud.libraries.version>26.97.0</google.cloud.libraries.version>
     <google.auto-service.version>1.1.1</google.auto-service.version>
     <google.re2j.version>1.9</google.re2j.version>
     <google.cloud.opentelemetry.version>0.36.0</google.cloud.opentelemetry.version>

@@ -26,6 +26,7 @@ import org.apache.pinot.core.common.BlockDocIdSet;
 import org.apache.pinot.core.common.Operator;
 import org.apache.pinot.core.operator.ExplainAttributeBuilder;
 import org.apache.pinot.core.operator.docidsets.BitmapDocIdSet;
+import org.apache.pinot.core.operator.docidsets.EmptyDocIdSet;
 import org.apache.pinot.segment.spi.index.reader.MultiColumnTextIndexReader;
 import org.apache.pinot.segment.spi.index.reader.QueryScopedCache;
 import org.apache.pinot.segment.spi.index.reader.TextIndexReader;
@@ -33,10 +34,15 @@ import org.apache.pinot.spi.trace.FilterType;
 import org.apache.pinot.spi.trace.InvocationRecording;
 import org.apache.pinot.spi.trace.Tracing;
 import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
+import org.roaringbitmap.buffer.MutableRoaringBitmap;
 
 
 /// Filter operator for supporting the execution of text search
 /// queries: WHERE TEXT_MATCH(column_name, query_string, options_string)
+///
+/// A near-realtime index searches only the documents it held at its last refresh, so the documents added since are
+/// UNKNOWN to this filter: neither the predicate nor its negation matches them. The filter reads the number of
+/// searchable documents once, at construction, so that every view of it agrees on the same UNKNOWN documents.
 public class TextMatchFilterOperator extends BaseFilterOperator {
   private static final String EXPLAIN_NAME = "FILTER_TEXT_INDEX";
 
@@ -47,6 +53,8 @@ public class TextMatchFilterOperator extends BaseFilterOperator {
   /// Lets the segments of one request share a parsed query instead of each parsing it again. Null
   /// when no query scope is available, which simply means no sharing.
   private final QueryScopedCache _queryScopedCache;
+  /// Number of documents the index searches: the documents from it to `numDocs` are UNKNOWN.
+  private final int _numSearchableDocs;
 
   public TextMatchFilterOperator(String column, TextIndexReader textIndexReader, TextMatchPredicate predicate,
       int numDocs) {
@@ -55,11 +63,12 @@ public class TextMatchFilterOperator extends BaseFilterOperator {
 
   public TextMatchFilterOperator(String column, TextIndexReader textIndexReader, TextMatchPredicate predicate,
       int numDocs, @Nullable QueryScopedCache queryScopedCache) {
-    super(getSearchableDocCount(textIndexReader, numDocs), false);
+    super(numDocs, false);
     _column = column;
     _textIndexReader = textIndexReader;
     _predicate = predicate;
     _queryScopedCache = queryScopedCache;
+    _numSearchableDocs = getSearchableDocCount(textIndexReader, numDocs);
   }
 
   private static int getSearchableDocCount(TextIndexReader reader, int numDocs) {
@@ -78,7 +87,24 @@ public class TextMatchFilterOperator extends BaseFilterOperator {
 
   @Override
   protected BlockDocIdSet getTrues() {
-    return BitmapDocIdSet.create(getMatchingDocIds(), _numDocs);
+    return BitmapDocIdSet.create(getMatchingDocIds());
+  }
+
+  @Override
+  protected BlockDocIdSet getNulls() {
+    return _numSearchableDocs < _numDocs ? BitmapDocIdSet.create(getUnsearchableDocIds()) : EmptyDocIdSet.unscanned();
+  }
+
+  @Override
+  protected BlockDocIdSet getNotFalses() {
+    MutableRoaringBitmap docIds = getMatchingDocIds();
+    docIds.add((long) _numSearchableDocs, _numDocs);
+    return BitmapDocIdSet.create(docIds);
+  }
+
+  @Override
+  public boolean mayHaveNulls() {
+    return _numSearchableDocs < _numDocs;
   }
 
   @Override
@@ -90,12 +116,12 @@ public class TextMatchFilterOperator extends BaseFilterOperator {
   public int getNumMatchingDocs() {
     if (_textIndexReader.isMultiColumn()) {
       return ((MultiColumnTextIndexReader) _textIndexReader).getNumMatchingDocs(_column, _predicate.getValue(),
-          _predicate.getOptions());
+          _predicate.getOptions(), _numSearchableDocs);
     } else {
       // Ask the index for the size of the match set rather than for the match set itself: building a bitmap of
       // every matching doc just to read its cardinality is the dominant cost of a count over a frequent term.
       return _textIndexReader.getNumMatchingDocs(_predicate.getValue(), _predicate.getOptions(),
-          _queryScopedCache);
+          _queryScopedCache, _numSearchableDocs);
     }
   }
 
@@ -108,14 +134,21 @@ public class TextMatchFilterOperator extends BaseFilterOperator {
   public BitmapCollection getBitmaps() {
     ImmutableRoaringBitmap bitmap = getMatchingDocIds();
     record(bitmap);
-    return new BitmapCollection(_numDocs, false, bitmap);
+    BitmapCollection bitmaps = new BitmapCollection(_numDocs, false, bitmap);
+    return _numSearchableDocs < _numDocs ? bitmaps.excludingNulls(getUnsearchableDocIds()) : bitmaps;
   }
 
-  private ImmutableRoaringBitmap getMatchingDocIds() {
+  /// Returns the matching documents among the searchable ones.
+  private MutableRoaringBitmap getMatchingDocIds() {
     return _textIndexReader.isMultiColumn()
         ? ((MultiColumnTextIndexReader) _textIndexReader).getDocIds(_column, _predicate.getValue(),
-            _predicate.getOptions())
-        : _textIndexReader.getDocIds(_predicate.getValue(), _predicate.getOptions(), _queryScopedCache);
+            _predicate.getOptions(), _numSearchableDocs)
+        : _textIndexReader.getDocIds(_predicate.getValue(), _predicate.getOptions(), _queryScopedCache,
+            _numSearchableDocs);
+  }
+
+  private MutableRoaringBitmap getUnsearchableDocIds() {
+    return MutableRoaringBitmap.bitmapOfRange(_numSearchableDocs, _numDocs);
   }
 
   @Override
