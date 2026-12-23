@@ -20,7 +20,9 @@ package org.apache.pinot.segment.spi.index.metadata;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -723,6 +725,78 @@ public class ColumnMetadataImplTest {
       config.setProperty(Column.getKeyFor("col", Column.DATETIME_GRANULARITY), new String(DATETIME_GRANULARITY));
     }
     return config;
+  }
+
+  @Test
+  public void transformFunctionRoundtrip() {
+    String transformFunction = "Groovy({x + ',' + y}, x, y)";
+    ColumnMetadataImpl metadata = ColumnMetadataImpl.builder()
+        .setFieldSpec(new DimensionFieldSpec("col", DataType.STRING, true))
+        .setTransformFunction(transformFunction)
+        .setTransformFunctionProvenanceVersion(1)
+        .build();
+
+    assertEquals(metadata.getTransformFunction(), transformFunction);
+    assertEquals(metadata.getTransformFunctionProvenanceVersion(), 1);
+  }
+
+  @Test
+  public void transformFunctionReadFromBase64PropertiesConfig() {
+    String transformFunction = "Groovy({x + '😀' + '${value}, \\' + y}, x, y)";
+    PropertiesConfiguration config = baseConfig("col");
+    config.setProperty(Column.getKeyFor("col", Column.TRANSFORM_FUNCTION_BASE64),
+        Base64.getEncoder().encodeToString(transformFunction.getBytes(StandardCharsets.UTF_8)));
+    config.setProperty(Column.getKeyFor("col", Column.TRANSFORM_FUNCTION_PROVENANCE_VERSION), 1);
+
+    ColumnMetadataImpl metadata = ColumnMetadataImpl.fromPropertiesConfiguration(config, 1, "col");
+
+    assertEquals(metadata.getTransformFunction(), transformFunction);
+    assertEquals(metadata.getTransformFunctionProvenanceVersion(), 1);
+  }
+
+  @Test
+  public void malformedTransformProvenanceKeepsColumnReadable() {
+    PropertiesConfiguration config = baseConfig("col");
+    String version = Column.getKeyFor("col", Column.TRANSFORM_FUNCTION_PROVENANCE_VERSION);
+    String expression = Column.getKeyFor("col", Column.TRANSFORM_FUNCTION_BASE64);
+    String fingerprint = Column.getKeyFor("col", Column.TRANSFORM_FUNCTION_FINGERPRINT);
+    config.setProperty(version, 2);
+    config.setProperty(expression, "!!!");
+    assertEquals(ColumnMetadataImpl.fromPropertiesConfiguration(config, 1, "col")
+        .getTransformFunctionProvenanceVersion(), ColumnMetadata.UNAVAILABLE);
+
+    config.setProperty(expression, Base64.getEncoder().encodeToString(new byte[]{(byte) 0xff}));
+    assertEquals(ColumnMetadataImpl.fromPropertiesConfiguration(config, 1, "col")
+        .getTransformFunctionProvenanceVersion(), ColumnMetadata.UNAVAILABLE);
+
+    config.setProperty(expression, Base64.getEncoder().encodeToString("plus(x, 1)".getBytes(StandardCharsets.UTF_8)));
+    config.setProperty(fingerprint, "corrupt fingerprint");
+    ColumnMetadataImpl metadata = ColumnMetadataImpl.fromPropertiesConfiguration(config, 1, "col");
+    assertEquals(metadata.getTransformFunctionProvenanceVersion(), ColumnMetadata.UNAVAILABLE);
+    assertNull(metadata.getTransformFunction());
+    assertEquals(metadata.getCardinality(), 1);
+  }
+
+  /// The expression is read only from `transformFunctionBase64`; a raw `transformFunction` property is ignored.
+  @Test
+  public void rawTransformFunctionPropertyIsIgnored() {
+    PropertiesConfiguration config = baseConfig("col");
+    config.setProperty(Column.getKeyFor("col", "transformFunction"), "plus(x, 1)");
+
+    ColumnMetadataImpl metadata = ColumnMetadataImpl.fromPropertiesConfiguration(config, 1, "col");
+
+    assertNull(metadata.getTransformFunction());
+    assertEquals(metadata.getTransformFunctionProvenanceVersion(), ColumnMetadata.UNAVAILABLE);
+  }
+
+  @Test
+  public void missingTransformFunctionIsBackwardCompatible() {
+    PropertiesConfiguration config = baseConfig("col");
+
+    ColumnMetadataImpl metadata = ColumnMetadataImpl.fromPropertiesConfiguration(config, 1, "col");
+
+    assertNull(metadata.getTransformFunction());
+    assertEquals(metadata.getTransformFunctionProvenanceVersion(), ColumnMetadata.UNAVAILABLE);
   }
 
   private static PropertiesConfiguration baseConfig(String column) {
