@@ -97,6 +97,7 @@ import org.testng.annotations.Test;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
+import static org.testng.Assert.expectThrows;
 
 
 /// Tests [ArrowRecordExtractor] — see its class Javadoc for the per-type contract. Each test builds a
@@ -766,6 +767,49 @@ public class ArrowRecordExtractorTest {
       GenericRow row = roundtripAndExtract(root, Set.of("a"), null);
       assertEquals(row.getValue("a"), 7);
       assertNull(row.getValue("b"));
+    }
+  }
+
+  @Test
+  public void testRejectsRequestedColumnWithDuplicateName()
+      throws IOException {
+    Field a = new Field("a", FieldType.nullable(new ArrowType.Int(32, true)), null);
+    Field dup = new Field("dup", FieldType.nullable(new ArrowType.Int(32, true)), null);
+    Schema schema = new Schema(List.of(a, dup, dup));
+    try (VectorSchemaRoot root = VectorSchemaRoot.create(schema, _allocator)) {
+      for (FieldVector vector : root.getFieldVectors()) {
+        ((IntVector) vector).setSafe(0, 7);
+        vector.setValueCount(1);
+      }
+      root.setRowCount(1);
+
+      IllegalArgumentException error = expectThrows(IllegalArgumentException.class,
+          () -> roundtripAndExtract(root, Set.of("a", "dup"), null));
+      assertEquals(error.getMessage(), "Arrow column 'dup' appears more than once in the schema");
+
+      // Extracting every column includes the duplicate name.
+      error = expectThrows(IllegalArgumentException.class, () -> roundtripAndExtract(root, null, null));
+      assertEquals(error.getMessage(), "Arrow column 'dup' appears more than once in the schema");
+
+      // A duplicate name that is not requested does not affect the requested columns.
+      assertEquals(roundtripAndExtract(root, Set.of("a"), null).getValue("a"), 7);
+    }
+  }
+
+  @Test
+  public void testSkipsUnnamedColumn()
+      throws IOException {
+    Field a = new Field("a", FieldType.nullable(new ArrowType.Int(32, true)), null);
+    Field unnamed = new Field(null, FieldType.nullable(new ArrowType.Int(32, true)), null);
+    try (VectorSchemaRoot root = VectorSchemaRoot.create(new Schema(List.of(a, unnamed)), _allocator)) {
+      for (FieldVector vector : root.getFieldVectors()) {
+        ((IntVector) vector).setSafe(0, 7);
+        vector.setValueCount(1);
+      }
+      root.setRowCount(1);
+
+      assertEquals(roundtripAndExtract(root, Set.of("a"), null).getFieldToValueMap(), Map.of("a", 7));
+      assertEquals(roundtripAndExtract(root, null, null).getFieldToValueMap(), Map.of("a", 7));
     }
   }
 

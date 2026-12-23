@@ -18,8 +18,9 @@
  */
 package org.apache.pinot.plugin.inputformat.arrow;
 
+import com.google.common.base.Preconditions;
+import com.google.common.collect.Maps;
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import javax.annotation.Nullable;
@@ -143,23 +144,26 @@ public class ArrowRecordExtractor extends BaseRecordExtractor<ArrowRecordExtract
 
   /// Binds the extractor to `reader` for the upcoming run of [#extract] calls. Must be called before
   /// [#prepareBatch] — once per file (`ArrowRecordReader`) or per `decode()` call (`ArrowMessageDecoder`).
-  /// Resolves the include list against the reader's [VectorSchemaRoot] and stashes the dictionary map.
+  /// Resolves the include list against the reader's [VectorSchemaRoot] and stashes the dictionary map. A field without
+  /// a name is never extracted, and an included column that appears more than once in the schema is rejected with
+  /// [IllegalArgumentException].
   public void setReader(ArrowReader reader)
       throws IOException {
     _dictionaries = reader.getDictionaryVectors();
     VectorSchemaRoot root = reader.getVectorSchemaRoot();
     List<FieldVector> fieldVectors = root.getFieldVectors();
-    if (_extractAll) {
-      _fieldVectors = fieldVectors.toArray(new FieldVector[0]);
-    } else {
-      List<FieldVector> matched = new ArrayList<>(_fields.size());
-      for (FieldVector fieldVector : fieldVectors) {
-        if (_fields.contains(fieldVector.getField().getName())) {
-          matched.add(fieldVector);
-        }
+    Map<String, FieldVector> included =
+        Maps.newLinkedHashMapWithExpectedSize(_extractAll ? fieldVectors.size() : _fields.size());
+    for (FieldVector fieldVector : fieldVectors) {
+      String name = fieldVector.getField().getName();
+      // An unnamed field is never extracted, and `contains(null)` throws on an immutable set.
+      if (name != null && (_extractAll || _fields.contains(name))) {
+        Preconditions.checkArgument(!included.containsKey(name),
+            "Arrow column '%s' appears more than once in the schema", name);
+        included.put(name, fieldVector);
       }
-      _fieldVectors = matched.toArray(new FieldVector[0]);
     }
+    _fieldVectors = included.values().toArray(new FieldVector[0]);
   }
 
   /// Prepares `record` for the current batch: closes any prior decoded vectors and decodes each
