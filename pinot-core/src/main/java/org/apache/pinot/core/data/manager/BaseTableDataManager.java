@@ -396,11 +396,11 @@ public abstract class BaseTableDataManager implements TableDataManager {
     addSegment(immutableSegment, zkMetadata, false);
   }
 
-  /// Adds or replaces an immutable segment. `forceDownload` is true when the segment comes from a reload that forced a
-  /// download or asked for a repair, so an upsert table rebuilds its metadata from the rows instead of keeping the old
-  /// copy's state.
+  /// Adds or replaces an immutable segment. `rebuildUpsertMetadata` is true when the segment comes from a reload that
+  /// forced a download or asked for a repair, so an upsert table rebuilds its metadata from the rows instead of keeping
+  /// the old copy's state.
   protected void addSegment(ImmutableSegment immutableSegment, @Nullable SegmentZKMetadata zkMetadata,
-      boolean forceDownload) {
+      boolean rebuildUpsertMetadata) {
     boolean admitted;
     synchronized (_segmentDataManagerMap) {
       admitted = !_shutDown;
@@ -415,7 +415,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
           + immutableSegment.getSegmentName() + " to table: " + _tableNameWithType);
     }
     try {
-      doAddSegment(immutableSegment, zkMetadata, forceDownload);
+      doAddSegment(immutableSegment, zkMetadata, rebuildUpsertMetadata);
     } finally {
       _immutableSegmentAdds.arriveAndDeregister();
     }
@@ -424,7 +424,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
   /// Adds an admitted immutable segment, including its metadata and replacement cleanup. Shutdown waits for this
   /// operation to finish before stopping partition managers and draining registered segments.
   protected void doAddSegment(ImmutableSegment immutableSegment, @Nullable SegmentZKMetadata zkMetadata,
-      boolean forceDownload) {
+      boolean rebuildUpsertMetadata) {
     String segmentName = immutableSegment.getSegmentName();
     _logger.info("Adding immutable segment: {}", segmentName);
     _serverMetrics.addValueToTableGauge(_tableNameWithType, ServerGauge.DOCUMENT_COUNT,
@@ -1061,7 +1061,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
   }
 
   protected void handleUpsert(ImmutableSegment immutableSegment, @Nullable SegmentZKMetadata zkMetadata,
-      boolean forceDownload) {
+      boolean rebuildUpsertMetadata) {
     String segmentName = immutableSegment.getSegmentName();
     _logger.info("Adding immutable segment: {} with upsert enabled", segmentName);
     Integer partitionId;
@@ -1118,7 +1118,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
         partitionUpsertMetadataManager.trackNewlyAddedSegment(segmentName);
       }
       replaceUpsertSegment(segmentName, oldSegmentManager, newSegmentManager, partitionUpsertMetadataManager,
-          forceDownload);
+          rebuildUpsertMetadata);
     }
   }
 
@@ -1133,7 +1133,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
   /// and SNAPSHOT, the `DuoSegmentDataManager` stays registered and keeps serving both segments.
   protected void replaceUpsertSegment(String segmentName, SegmentDataManager oldSegmentManager,
       ImmutableSegmentDataManager newSegmentManager, PartitionUpsertMetadataManager partitionUpsertMetadataManager,
-      boolean forceDownload) {
+      boolean rebuildUpsertMetadata) {
     IndexSegment oldSegment = oldSegmentManager.getSegment();
     ImmutableSegment immutableSegment = newSegmentManager.getSegment();
     UpsertConfig.ConsistencyMode consistencyMode = _tableUpsertMetadataManager.getContext().getConsistencyMode();
@@ -1144,7 +1144,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
     // and a metadata or deleted keys TTL, that replay reads only the valid docs of the old copy's snapshot, so it does
     // not repair them. A segment whose add failed always replays too, because its old copy holds partial valid docs
     // that the replay must rebuild.
-    if (!forceDownload && !hasUninitializedUpsertMetadata(oldSegmentManager)
+    if (!rebuildUpsertMetadata && !hasUninitializedUpsertMetadata(oldSegmentManager)
         && partitionUpsertMetadataManager.tryReplaceSegmentInPlace(immutableSegment, oldSegment)) {
       newSegmentManager.markPartitionMetadataInitialized();
       registerSegment(segmentName, newSegmentManager, partitionUpsertMetadataManager);

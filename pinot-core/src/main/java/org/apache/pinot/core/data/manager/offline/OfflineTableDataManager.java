@@ -84,12 +84,12 @@ public class OfflineTableDataManager extends BaseTableDataManager {
 
   @Override
   protected void doAddSegment(ImmutableSegment immutableSegment, @Nullable SegmentZKMetadata zkMetadata,
-      boolean forceDownload) {
+      boolean rebuildUpsertMetadata) {
     if (isUpsertEnabled()) {
-      handleUpsert(immutableSegment, zkMetadata, forceDownload);
+      handleUpsert(immutableSegment, zkMetadata, rebuildUpsertMetadata);
       return;
     }
-    super.doAddSegment(immutableSegment, zkMetadata, forceDownload);
+    super.doAddSegment(immutableSegment, zkMetadata, rebuildUpsertMetadata);
   }
 
   @Override

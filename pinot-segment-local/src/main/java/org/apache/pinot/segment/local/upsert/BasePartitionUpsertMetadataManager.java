@@ -693,8 +693,7 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
       removeFromTrackingSets(oldImmutableSegment);
       _logger.info("Fast reload of segment: {}, table: {} finished in {} ms, because its data did not change. Kept {} "
               + "valid rows.", segmentName, _tableNameWithType, System.currentTimeMillis() - startTimeMs,
-          newSegment.getValidDocIds() != null ? newSegment.getValidDocIds().getMutableRoaringBitmap().getCardinality()
-              : 0);
+          newSegment.getValidDocIds() != null ? newSegment.getValidDocIds().getCardinality() : 0);
       return true;
     } finally {
       finishSegmentOperation();

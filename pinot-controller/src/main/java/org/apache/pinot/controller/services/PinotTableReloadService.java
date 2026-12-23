@@ -55,6 +55,7 @@ import org.apache.pinot.controller.api.resources.SuccessResponse;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
 import org.apache.pinot.controller.util.TableMetadataReader;
 import org.apache.pinot.segment.spi.creator.name.SegmentNameUtils;
+import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
@@ -80,12 +81,15 @@ public class PinotTableReloadService {
     _connectionManager = connectionManager;
   }
 
-  /// Returns the note added to the response of a reload with repair, for the given reload job.
-  public static String repairNote(String reloadJobId) {
+  /// Returns the note added to the response of a reload with repair, for the given reload job and kind of table.
+  public static String repairNote(String reloadJobId, boolean upsertTable) {
+    String follow = "Follow it with GET /segments/segmentReloadStatus/" + reloadJobId;
+    if (!upsertTable) {
+      return "This table has no upsert state to rebuild, so the repair runs a plain reload. " + follow + ".";
+    }
     return "Repair started. Each server is rebuilding this table's upsert state from the segments it already has. "
-        + "Follow it with GET /segments/segmentReloadStatus/" + reloadJobId + ", then run your query again. If the "
-        + "table has a metadataTTL or deletedKeysTTL, some missing rows may not come back, and forceDownload won't "
-        + "bring them back either.";
+        + follow + ", then run your query again. If the table has a metadataTTL or deletedKeysTTL, some missing rows "
+        + "may not come back, and some expired or deleted rows may show again.";
   }
 
   public SuccessResponse reloadSegment(String tableName, String segmentName, boolean forceDownload,
@@ -117,7 +121,7 @@ public class PinotTableReloadService {
       return new SuccessResponse(
           String.format("Submitted reload job id: %s, sent %d reload messages. Job meta ZK storage status: %s%s",
               msgInfo.getRight(), numReloadMsgSent, zkJobMetaWriteSuccess ? "SUCCESS" : "FAILED",
-              repair ? ". " + repairNote(msgInfo.getRight()) : ""));
+              repair ? ". " + repairNote(msgInfo.getRight(), isUpsertTable(tableNameWithType)) : ""));
     }
     throw new ControllerApplicationException(LOG,
         String.format("Failed to find segment: %s in table: %s on %s", segmentName, tableName,
@@ -183,7 +187,7 @@ public class PinotTableReloadService {
       Map<String, String> tableReloadMeta = new HashMap<>();
       tableReloadMeta.put("numMessagesSent", String.valueOf(numReloadMsgSent));
       tableReloadMeta.put("reloadJobId", msgInfo.getRight());
-      addRepairNote(tableReloadMeta, repair);
+      addRepairNote(tableReloadMeta, repair, tableNameWithType);
       perTableMsgData.put(tableNameWithType, tableReloadMeta);
       // Store in ZK
       try {
@@ -287,7 +291,7 @@ public class PinotTableReloadService {
       Map<String, String> tableReloadMeta = new HashMap<>();
       tableReloadMeta.put("numMessagesSent", String.valueOf(numReloadMsgSent));
       tableReloadMeta.put("reloadJobId", reloadJobId);
-      addRepairNote(tableReloadMeta, repair);
+      addRepairNote(tableReloadMeta, repair, tableNameWithType);
       perTableMsgData.put(tableNameWithType, tableReloadMeta);
       try {
         if (_pinotHelixResourceManager.addNewReloadSegmentJob(tableNameWithType, segmentNamesStr, targetInstance,
@@ -379,10 +383,15 @@ public class PinotTableReloadService {
     return ResourceUtils.getExistingTableNamesWithType(_pinotHelixResourceManager, tableName, tableType, LOG).get(0);
   }
 
-  private static void addRepairNote(Map<String, String> reloadMeta, boolean repair) {
+  private void addRepairNote(Map<String, String> reloadMeta, boolean repair, String tableNameWithType) {
     if (repair) {
-      reloadMeta.put("note", repairNote(reloadMeta.get("reloadJobId")));
+      reloadMeta.put("note", repairNote(reloadMeta.get("reloadJobId"), isUpsertTable(tableNameWithType)));
     }
+  }
+
+  private boolean isUpsertTable(String tableNameWithType) {
+    TableConfig tableConfig = _pinotHelixResourceManager.getTableConfig(tableNameWithType);
+    return tableConfig != null && tableConfig.isUpsertEnabled();
   }
 
   private Map<String, Map<String, String>> reloadSegmentsForTable(String tableNameWithType, boolean forceDownload,
@@ -407,7 +416,7 @@ public class PinotTableReloadService {
       Map<String, String> tableReloadMeta = new HashMap<>();
       tableReloadMeta.put("numMessagesSent", String.valueOf(numReloadMsgSent));
       tableReloadMeta.put("reloadJobId", reloadJobId);
-      addRepairNote(tableReloadMeta, repair);
+      addRepairNote(tableReloadMeta, repair, tableNameWithType);
       instanceMsgData.put(instance, tableReloadMeta);
     }
     if (totalNumReloadMsgSent > 0) {

@@ -81,8 +81,12 @@ public class PinotTableReloadResource {
       + "date (CRC changed, tier changed, or index/schema preprocessing needed); up-to-date segments are skipped and "
       + "counted as successful. Ignored when forceDownload or repair is true";
   private static final String REPAIR_DESCRIPTION = "Rebuild the upsert metadata of each reloaded segment from the "
-      + "segment on the server, instead of keeping it when the segment did not change. No segment is skipped and "
-      + "nothing is downloaded unless forceDownload is also set";
+      + "segment on the server, instead of keeping it when the segment did not change, and skip no segment, even with "
+      + "onlyIfNeeded. Nothing is downloaded unless forceDownload is set or the segment's CRC changed, and on a table "
+      + "with snapshots and a metadataTTL or deletedKeysTTL a changed CRC fails the reload instead. Consuming segments "
+      + "are force committed or skipped as in any reload. On a table without upsert it is a plain reload. If the "
+      + "table has a metadataTTL or deletedKeysTTL, some missing rows may not come back, and some expired or deleted "
+      + "rows may show again";
 
   private final PinotTableReloadService _service;
   private final PinotTableReloadStatusReporter _statusReporter;

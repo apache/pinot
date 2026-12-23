@@ -135,6 +135,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -991,6 +992,128 @@ public class BaseTableDataManagerTest {
     assertEquals(validDocIds(repaired), new int[]{0, 1, 2, 3, 4});
   }
 
+  @DataProvider
+  public Object[][] failedRefreshRecoveries() {
+    List<Object[]> cases = new ArrayList<>();
+    for (UpsertConfig.ConsistencyMode mode : new UpsertConfig.ConsistencyMode[]{
+        UpsertConfig.ConsistencyMode.NONE, UpsertConfig.ConsistencyMode.SYNC}) {
+      for (String recovery : new String[]{"repair", "forceDownload", "refreshAgain", "reset", "restart"}) {
+        cases.add(new Object[]{mode, recovery});
+      }
+    }
+    return cases.toArray(new Object[0][]);
+  }
+
+  /// A refresh to a new CRC fails in the upsert replace on a table with snapshots and a metadataTTL. Under NONE the old
+  /// copy stays registered with the old CRC while the local directory holds the new copy, so a repair or a forced
+  /// download fails on the CRC check, and a refresh, a reset or a restart loads the new copy. Under SYNC both copies
+  /// stay registered, the new one first, so a repair, a forced download, a reset or a restart works, and a refresh
+  /// fails because it takes the two copies for a consuming segment.
+  @Test(dataProvider = "failedRefreshRecoveries")
+  public void testRecoveryAfterFailedRefreshOnTTLTable(UpsertConfig.ConsistencyMode mode, String recovery)
+      throws Exception {
+    // The refresh brings 5 rows, one more key than the 4 the server holds
+    SegmentZKMetadata newZkMetadata = createRawSegment(SegmentVersion.v3, 5);
+    newZkMetadata.setStatus(CommonConstants.Segment.Realtime.Status.UPLOADED);
+    newZkMetadata.setPartitionMetadata(new SegmentPartitionMetadata(
+        Map.of(STRING_COLUMN, new ColumnPartitionMetadata("Murmur", 1, Set.of(0), null))));
+    File oldIndexDir = createSegment(SegmentVersion.v3, 4);
+    AtomicBoolean failNextReplace = new AtomicBoolean();
+    BaseTableDataManager tableDataManager = createTTLUpsertTable(mode, newZkMetadata, failNextReplace);
+    ImmutableSegmentImpl oldSegment = (ImmutableSegmentImpl) ImmutableSegmentLoader.load(oldIndexDir,
+        new IndexLoadingConfig(DEFAULT_TABLE_CONFIG, SCHEMA));
+    tableDataManager._tableUpsertMetadataManager.getOrCreatePartitionManager(0).addSegment(oldSegment);
+    ImmutableSegmentDataManager oldSegmentManager = new ImmutableSegmentDataManager(oldSegment);
+    oldSegmentManager.markPartitionMetadataInitialized();
+    tableDataManager.registerSegment(SEGMENT_NAME, oldSegmentManager);
+
+    failNextReplace.set(true);
+    expectThrows(RuntimeException.class, () -> tableDataManager.replaceSegment(SEGMENT_NAME));
+    boolean newCopyRegisteredFirst = mode != UpsertConfig.ConsistencyMode.NONE;
+    assertEquals(tableDataManager.getSegmentDataManager(SEGMENT_NAME).getSegment().getSegmentMetadata().getCrc(),
+        newCopyRegisteredFirst ? newZkMetadata.getCrc() : oldSegment.getSegmentMetadata().getCrc());
+
+    BaseTableDataManager serving = tableDataManager;
+    boolean recovers;
+    switch (recovery) {
+      case "repair":
+      case "forceDownload":
+        recovers = newCopyRegisteredFirst;
+        Runnable reload = () -> {
+          try {
+            tableDataManager.reloadSegment(SEGMENT_NAME, recovery.equals("forceDownload"), false,
+                recovery.equals("repair"), null);
+          } catch (Exception e) {
+            throw new RuntimeException(e);
+          }
+        };
+        if (recovers) {
+          reload.run();
+        } else {
+          Throwable thrown = expectThrows(RuntimeException.class, reload::run);
+          assertTrue(String.valueOf(thrown.getCause()).contains("segment CRC has changed"), thrown.toString());
+        }
+        break;
+      case "refreshAgain":
+        recovers = !newCopyRegisteredFirst;
+        if (recovers) {
+          tableDataManager.replaceSegment(SEGMENT_NAME);
+        } else {
+          // Both copies are registered together, which the refresh takes for a consuming segment
+          Throwable thrown = expectThrows(IllegalStateException.class,
+              () -> tableDataManager.replaceSegment(SEGMENT_NAME));
+          assertTrue(thrown.getMessage().contains("Cannot replace CONSUMING segment"), thrown.getMessage());
+        }
+        break;
+      case "reset":
+        recovers = true;
+        tableDataManager.offloadSegment(SEGMENT_NAME);
+        tableDataManager.addOnlineSegment(SEGMENT_NAME);
+        break;
+      default:
+        recovers = true;
+        serving = createTTLUpsertTable(mode, newZkMetadata, new AtomicBoolean());
+        serving.addOnlineSegment(SEGMENT_NAME);
+        break;
+    }
+    IndexSegment current = serving.getSegmentDataManager(SEGMENT_NAME).getSegment();
+    if (recovers) {
+      assertEquals(current.getSegmentMetadata().getCrc(), newZkMetadata.getCrc());
+      assertEquals(validDocIds(current), new int[]{0, 1, 2, 3, 4});
+    } else {
+      // The copy queries see first is the failed one, with no valid docs, or the old one, without the new key
+      assertTrue(current.getValidDocIds() == null || validDocIds(current).length < 5);
+    }
+  }
+
+  /// An offline upsert table with snapshots and a metadataTTL whose replace fails once when asked to.
+  private BaseTableDataManager createTTLUpsertTable(UpsertConfig.ConsistencyMode mode, SegmentZKMetadata zkMetadata,
+      AtomicBoolean failNextReplace) {
+    BaseTableDataManager tableDataManager = spy(createTableManager());
+    UpsertContext upsertContext = new UpsertContext.Builder().setTableConfig(DEFAULT_TABLE_CONFIG).setSchema(SCHEMA)
+        .setPrimaryKeyColumns(List.of(STRING_COLUMN)).setComparisonColumns(List.of(LONG_COLUMN))
+        .setMetadataTTL(100_000).setEnableSnapshot(true).setConsistencyMode(mode).setTableIndexDir(TABLE_DATA_DIR)
+        .setTableDataManager(tableDataManager).build();
+    ConcurrentMapPartitionUpsertMetadataManager partition =
+        new ConcurrentMapPartitionUpsertMetadataManager(OFFLINE_TABLE_NAME, 0, upsertContext) {
+          @Override
+          public void replaceSegment(ImmutableSegment segment, IndexSegment oldSegment) {
+            if (failNextReplace.getAndSet(false)) {
+              throw new RuntimeException("Simulated replace failure");
+            }
+            super.replaceSegment(segment, oldSegment);
+          }
+        };
+    TableUpsertMetadataManager tableUpsertMetadataManager = mock(TableUpsertMetadataManager.class);
+    when(tableUpsertMetadataManager.getContext()).thenReturn(upsertContext);
+    when(tableUpsertMetadataManager.getOrCreatePartitionManager(0)).thenReturn(partition);
+    tableDataManager._tableUpsertMetadataManager = tableUpsertMetadataManager;
+    seedZKMetadata(tableDataManager, SEGMENT_NAME, zkMetadata);
+    doAnswer(invocation -> new IndexLoadingConfig(DEFAULT_TABLE_CONFIG, SCHEMA)).when(tableDataManager)
+        .fetchIndexLoadingConfig();
+    return tableDataManager;
+  }
+
   /// Like the forced download above, a repair rebuilds the bitmap the in place reload kept, but from the local copy.
   @Test
   public void testRepairAfterInPlaceReloadRepairsDamagedBitmap()
@@ -1076,6 +1199,34 @@ public class BaseTableDataManagerTest {
     assertNotSame(tableDataManager.getSegmentDataManager(SEGMENT_NAME), segmentDataManager);
     verify(tableDataManager).addSegment(any(ImmutableSegment.class), any(), eq(true));
     verify(tableDataManager._reloadJobStatusCache, never()).recordSkipped(any(), any());
+    verify(tableDataManager, never()).downloadSegment(any());
+  }
+
+  @DataProvider
+  public Object[][] batchRepairs() {
+    return new Object[][]{{"all", false}, {"all", true}, {"list", false}, {"list", true}};
+  }
+
+  /// The REST reloads of a table and of a list of segments pass repair to each segment reload, with or without
+  /// onlyIfNeeded, and download nothing. The batch may finish after the call returns, so the checks wait for it.
+  @Test(dataProvider = "batchRepairs")
+  public void testBatchReloadPassesRepair(String batch, boolean onlyIfNeeded)
+      throws Exception {
+    File indexDir = createSegment(SegmentVersion.v3, 5);
+    SegmentZKMetadata zkMetadata = new SegmentZKMetadata(SEGMENT_NAME);
+    zkMetadata.setCrc(getCRC(indexDir));
+    BaseTableDataManager tableDataManager = spy(createTableManager());
+    tableDataManager.registerSegment(SEGMENT_NAME, loadSegmentDataManager(indexDir));
+    seedZKMetadata(tableDataManager, SEGMENT_NAME, zkMetadata);
+    doAnswer(invocation -> new IndexLoadingConfig(DEFAULT_TABLE_CONFIG, SCHEMA)).when(tableDataManager)
+        .fetchIndexLoadingConfig();
+
+    if (batch.equals("all")) {
+      tableDataManager.reloadAllSegments(false, onlyIfNeeded, true, "job");
+    } else {
+      tableDataManager.reloadSegments(List.of(SEGMENT_NAME), false, onlyIfNeeded, true, "job");
+    }
+    verify(tableDataManager, timeout(10_000)).addSegment(any(ImmutableSegment.class), any(), eq(true));
     verify(tableDataManager, never()).downloadSegment(any());
   }
 

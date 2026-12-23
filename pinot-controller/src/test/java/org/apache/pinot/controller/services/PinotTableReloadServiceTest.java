@@ -31,9 +31,11 @@ import org.apache.pinot.controller.api.exception.ControllerApplicationException;
 import org.apache.pinot.controller.api.resources.SuccessResponse;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
 import org.apache.pinot.segment.spi.creator.name.SegmentNameUtils;
+import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.mockito.ArgumentCaptor;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -415,14 +417,22 @@ public class PinotTableReloadServiceTest {
     verify(helixResourceManager).reloadAllSegments(tableNameWithType, true, true, false, null);
   }
 
+  @DataProvider
+  public Object[][] upsertTables() {
+    return new Object[][]{{true}, {false}};
+  }
+
   /// Repair is sent to servers with onlyIfNeeded off, so a server that does not know repair still reloads every
-  /// segment, and each response carries the note about what repair can and cannot bring back.
-  @Test
-  public void testRepairTurnsOffOnlyIfNeededAndAddsNote() throws Exception {
+  /// segment, and each response carries the note for its kind of table.
+  @Test(dataProvider = "upsertTables")
+  public void testRepairTurnsOffOnlyIfNeededAndAddsNote(boolean upsertTable) throws Exception {
     PinotHelixResourceManager helixResourceManager = mock(PinotHelixResourceManager.class);
     PinotTableReloadService service = new PinotTableReloadService(helixResourceManager, new ControllerConf(),
         mock(Executor.class), mock(HttpClientConnectionManager.class));
     String tableNameWithType = "myTable_REALTIME";
+    TableConfig tableConfig = mock(TableConfig.class);
+    when(tableConfig.isUpsertEnabled()).thenReturn(upsertTable);
+    when(helixResourceManager.getTableConfig(tableNameWithType)).thenReturn(tableConfig);
     when(helixResourceManager.getExistingTableNamesWithType("myTable", TableType.REALTIME))
         .thenReturn(List.of(tableNameWithType));
     when(helixResourceManager.getExistingTableNamesWithType(tableNameWithType, TableType.REALTIME))
@@ -435,13 +445,14 @@ public class PinotTableReloadServiceTest {
     SuccessResponse allResponse =
         service.reloadAllSegments("myTable", "REALTIME", false, true, true, null, null, null, null, false, null);
     verify(helixResourceManager).reloadAllSegments(tableNameWithType, false, false, true, null);
-    assertTrue(allResponse.getStatus().contains(JsonUtils.objectToString(PinotTableReloadService.repairNote("job"))),
+    assertTrue(allResponse.getStatus().contains(JsonUtils.objectToString(PinotTableReloadService.repairNote("job",
+        upsertTable))),
         allResponse.getStatus());
 
     SuccessResponse segmentResponse =
         service.reloadSegment(tableNameWithType, "seg_1", false, true, true, null, null);
     verify(helixResourceManager).reloadSegment(tableNameWithType, "seg_1", false, false, true, null);
-    assertTrue(segmentResponse.getStatus().endsWith(PinotTableReloadService.repairNote("job")),
+    assertTrue(segmentResponse.getStatus().endsWith(PinotTableReloadService.repairNote("job", upsertTable)),
         segmentResponse.getStatus());
   }
 
