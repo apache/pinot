@@ -165,9 +165,9 @@ public class DerivedColumnMultiColumnTextReloadTest {
 
   private static void assertTextMatches(File indexDir, String query, MutableRoaringBitmap expected)
       throws Exception {
-    try (MultiColumnLuceneTextIndexReader reader =
-        new MultiColumnLuceneTextIndexReader(new SegmentMetadataImpl(indexDir))) {
-      assertEquals(reader.getDocIds(DERIVED, query, (String) null), expected);
+    SegmentMetadataImpl metadata = new SegmentMetadataImpl(indexDir);
+    try (MultiColumnLuceneTextIndexReader reader = new MultiColumnLuceneTextIndexReader(metadata)) {
+      assertEquals(reader.getDocIds(DERIVED, query, (String) null, metadata.getTotalDocs()), expected);
     }
   }
 }

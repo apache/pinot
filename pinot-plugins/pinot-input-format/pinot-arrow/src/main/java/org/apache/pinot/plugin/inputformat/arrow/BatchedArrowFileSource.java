@@ -28,7 +28,6 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import javax.annotation.Nullable;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.FieldVector;
@@ -123,8 +122,8 @@ final class BatchedArrowFileSource implements Closeable {
     return _blocks.size();
   }
 
-  Set<String> getAvailableColumns() {
-    return _vectors.keySet();
+  boolean hasColumn(String columnName) {
+    return _vectors.containsKey(columnName);
   }
 
   boolean extractRawTimeValues() {

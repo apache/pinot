@@ -50,7 +50,7 @@ public class LuceneFSTIndexReader implements TextIndexReader {
   }
 
   @Override
-  public MutableRoaringBitmap getDocIds(String searchQuery) {
+  public MutableRoaringBitmap getDocIds(String searchQuery, int numDocs) {
     throw new RuntimeException("LuceneFSTIndexReader only supports getDictIds currently.");
   }
 

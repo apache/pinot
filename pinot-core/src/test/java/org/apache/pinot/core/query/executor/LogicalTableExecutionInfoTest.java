@@ -59,6 +59,7 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -283,14 +284,14 @@ public class LogicalTableExecutionInfoTest {
       IndexSegment segment = mockIndexSegment(4);
       when(segment.getSegmentName()).thenReturn("segment0");
       NullValueVectorReader nullValues = mock(NullValueVectorReader.class);
-      when(nullValues.getNullBitmap()).thenReturn(MutableRoaringBitmap.bitmapOf(i, 3));
+      when(nullValues.getNullBitmap(anyInt())).thenReturn(MutableRoaringBitmap.bitmapOf(i, 3));
       DataSource dataSource = mock(DataSource.class);
       when(dataSource.getNullValueVector()).thenReturn(nullValues);
       when(segment.getDataSource(column, schema)).thenReturn(dataSource);
 
       // The shared policy excludes document 3 and is independent of the backing table's expression override.
       NullValueVectorReader scopeValues = mock(NullValueVectorReader.class);
-      when(scopeValues.getNullBitmap()).thenReturn(
+      when(scopeValues.getNullBitmap(anyInt())).thenReturn(
           hasBackingPolicy ? MutableRoaringBitmap.bitmapOf(0, 1, 2) : MutableRoaringBitmap.bitmapOf(i));
       DataSource scopeDataSource = mock(DataSource.class);
       when(scopeDataSource.getNullValueVector()).thenReturn(scopeValues);

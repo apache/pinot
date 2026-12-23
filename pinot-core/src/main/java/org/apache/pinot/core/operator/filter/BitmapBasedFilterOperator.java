@@ -72,15 +72,15 @@ public class BitmapBasedFilterOperator extends BaseFilterOperator {
   @Override
   protected BlockDocIdSet getTrues() {
     if (_exclusive) {
-      return BitmapDocIdSet.create(ImmutableRoaringBitmap.flip(_docIds, 0L, _numDocs), _numDocs);
+      return BitmapDocIdSet.create(ImmutableRoaringBitmap.flip(_docIds, 0L, _numDocs));
     } else {
-      return BitmapDocIdSet.create(_docIds, _numDocs);
+      return BitmapDocIdSet.create(_docIds);
     }
   }
 
   @Override
   protected BlockDocIdSet getNulls() {
-    return _nullBitmap != null ? BitmapDocIdSet.create(_nullBitmap, _numDocs) : EmptyDocIdSet.unscanned();
+    return _nullBitmap != null ? BitmapDocIdSet.create(_nullBitmap) : EmptyDocIdSet.unscanned();
   }
 
   @Override

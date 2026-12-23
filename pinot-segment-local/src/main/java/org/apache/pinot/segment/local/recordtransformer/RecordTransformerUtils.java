@@ -97,14 +97,8 @@ public class RecordTransformerUtils {
     }
     Preconditions.checkState(schema != null,
         "Schema must be provided when post complex type transformers are requested");
-    addSourceFieldDataTypeTransformer(tableConfig, schema, null, transformers, false);
-    addRecordEnricherTransformers(tableConfig, transformers, false);
-    addIfNotNoOp(transformers,
-        new ExpressionTransformer(tableConfig, schema, columnsToPreserve, trustedTransformOutputs));
-    if (!skipFilterTransformer) {
-      addIfNotNoOp(transformers, new FilterTransformer(tableConfig));
-    }
-    addIfNotNoOp(transformers, SchemaConformingTransformer.create(tableConfig, schema));
+    addPostComplexTypeRecordTransformers(tableConfig, schema, transformers, skipFilterTransformer, columnsToPreserve,
+        trustedTransformOutputs);
     addIfNotNoOp(transformers, new DataTypeTransformer(tableConfig, schema));
     addIfNotNoOp(transformers, new TimeValidationTransformer(tableConfig, schema));
     addIfNotNoOp(transformers, new SpecialValueTransformer(schema));
@@ -123,6 +117,30 @@ public class RecordTransformerUtils {
       Set<String> columnsToPreserve, Set<String> trustedTransformOutputs) {
     return getTransformers(tableConfig, schema, false, false, false, false, columnsToPreserve,
         trustedTransformOutputs);
+  }
+
+  /// Returns the transformers of [#getDefaultTransformers] that read or change whole records: all of them except the
+  /// per-value transformers at the end ([DataTypeTransformer] of the schema columns, [TimeValidationTransformer],
+  /// [SpecialValueTransformer], [NullValueTransformer] and [SanitizationTransformer]), which each transform the value
+  /// of one column on its own.
+  public static List<RecordTransformer> getRecordLevelTransformers(TableConfig tableConfig, Schema schema) {
+    List<RecordTransformer> transformers = getTransformers(tableConfig, schema, false, false, true, false);
+    addPostComplexTypeRecordTransformers(tableConfig, schema, transformers, false, Set.of(), Set.of());
+    return transformers;
+  }
+
+  /// Adds the record-level transformers that follow the complex-type transformation.
+  private static void addPostComplexTypeRecordTransformers(TableConfig tableConfig, Schema schema,
+      List<RecordTransformer> transformers, boolean skipFilterTransformer, Set<String> columnsToPreserve,
+      Set<String> trustedTransformOutputs) {
+    addSourceFieldDataTypeTransformer(tableConfig, schema, null, transformers, false);
+    addRecordEnricherTransformers(tableConfig, transformers, false);
+    addIfNotNoOp(transformers,
+        new ExpressionTransformer(tableConfig, schema, columnsToPreserve, trustedTransformOutputs));
+    if (!skipFilterTransformer) {
+      addIfNotNoOp(transformers, new FilterTransformer(tableConfig));
+    }
+    addIfNotNoOp(transformers, SchemaConformingTransformer.create(tableConfig, schema));
   }
 
   /// Returns transformers to apply after a partial upsert merge. Only post-merge transform configs are honored to avoid

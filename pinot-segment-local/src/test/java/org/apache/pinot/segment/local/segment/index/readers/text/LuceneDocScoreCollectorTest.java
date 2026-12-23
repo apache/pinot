@@ -67,9 +67,11 @@ public class LuceneDocScoreCollectorTest {
 
         Int2FloatMap scores = new LuceneDocScoreCollector(docId -> 9 - docId).collectScores(searcher, query);
         assertEquals(scores.keySet(), Set.of(1, 3, 5, 7, 9));
-        assertEquals(LuceneDocScoreCollector.forConsumingSegment().collectScores(searcher, query), scores);
+        assertEquals(LuceneDocScoreCollector.forConsumingSegment(10).collectScores(searcher, query), scores);
+        assertEquals(LuceneDocScoreCollector.forConsumingSegment(6).collectScores(searcher, query).keySet(),
+            Set.of(1, 3, 5));
 
-        LuceneDocScoreCollector cancelled = LuceneDocScoreCollector.forConsumingSegment();
+        LuceneDocScoreCollector cancelled = LuceneDocScoreCollector.forConsumingSegment(10);
         cancelled.markShouldCancel();
         expectThrows(CancellationException.class, () -> cancelled.collectScores(searcher, query));
       }

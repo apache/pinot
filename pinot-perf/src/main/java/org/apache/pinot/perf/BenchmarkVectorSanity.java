@@ -94,12 +94,12 @@ public final class BenchmarkVectorSanity {
 
           double recall = 0;
           for (int q = 0; q < queries.length; q++) {
-            Set<Integer> r = BenchmarkVectorIndex.bitmapToSet(reader.getDocIds(queries[q], TOP_K));
+            Set<Integer> r = BenchmarkVectorIndex.bitmapToSet(reader.getDocIds(queries[q], TOP_K, corpus.length));
             recall += BenchmarkVectorIndex.computeRecall(gt10[q], r);
           }
           recall /= queries.length;
 
-          long[] latencies = BenchmarkVectorIndex.measureIvfLatencies(reader, queries, TOP_K);
+          long[] latencies = BenchmarkVectorIndex.measureIvfLatencies(reader, queries, TOP_K, corpus.length);
           Arrays.sort(latencies);
 
           out.printf("IVF_FLAT nlist=%d nprobe=%d  recall@10=%.4f  p50=%.1fus  p99=%.1fus%n",

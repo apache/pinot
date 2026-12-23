@@ -99,7 +99,7 @@ public abstract class BaseConstantValueVirtualColumnProvider implements VirtualC
   @Override
   public ForwardIndexReader<?> buildForwardIndex(VirtualColumnContext context) {
     if (context.getFieldSpec().isSingleValueField()) {
-      return new ConstantSortedIndexReader(context.getTotalDocCount());
+      return new ConstantSortedIndexReader();
     } else {
       return new ConstantMVForwardIndexReader();
     }
@@ -139,7 +139,7 @@ public abstract class BaseConstantValueVirtualColumnProvider implements VirtualC
   @Override
   public InvertedIndexReader<?> buildInvertedIndex(VirtualColumnContext context) {
     if (context.getFieldSpec().isSingleValueField()) {
-      return new ConstantSortedIndexReader(context.getTotalDocCount());
+      return new ConstantSortedIndexReader();
     } else {
       return new ConstantMVInvertedIndexReader(context.getTotalDocCount());
     }

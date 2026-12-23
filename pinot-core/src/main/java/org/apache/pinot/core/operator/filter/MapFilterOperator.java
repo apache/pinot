@@ -156,7 +156,7 @@ public class MapFilterOperator extends BaseFilterOperator {
               ? EmptyFilterOperator.getInstance()
               : new MatchAllFilterOperator(numDocs);
         }
-        ImmutableRoaringBitmap nullBitmap = nullReader.getNullBitmap();
+        ImmutableRoaringBitmap nullBitmap = nullReader.getNullBitmap(numDocs);
         boolean exclusive = _predicate.getType() == Predicate.Type.IS_NOT_NULL;
         return new BitmapBasedFilterOperator(nullBitmap, exclusive, numDocs);
       }

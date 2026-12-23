@@ -39,7 +39,7 @@ import static org.testng.Assert.assertTrue;
 public class OrDocIdSetTest {
   @Test
     public void iteratorReturnsBitmapDocIdIteratorWhenOnlyIndexBasedIteratorsExist() {
-        // All the idsets are index-base BlockDocIdIterator (SortedDocIdIterator or BitmapBasedDocIdIterator)
+        // All the idsets are index-based BlockDocIdIterator (SortedDocIdIterator or BitmapDocIdIterator)
     SortedDocIdSet sortedDocIdSet = mock(SortedDocIdSet.class);
     SortedDocIdIterator sortedIterator = mock(SortedDocIdIterator.class);
     BitmapDocIdSet bitmapDocIdSet = mock(BitmapDocIdSet.class);
@@ -51,7 +51,7 @@ public class OrDocIdSetTest {
     when(bitmapIterator.getDocIds()).thenReturn(new MutableRoaringBitmap());
 
     List<BlockDocIdSet> docIdSets = Arrays.asList(sortedDocIdSet, bitmapDocIdSet);
-    OrDocIdSet orDocIdSet = new OrDocIdSet(docIdSets, 100);
+    OrDocIdSet orDocIdSet = new OrDocIdSet(docIdSets);
     BlockDocIdIterator iterator = orDocIdSet.iterator();
         // Make sure the returned iterator is a BitmapDocIdIterator instead of an OrDocIdIterator.
     assertTrue(iterator instanceof BitmapDocIdIterator);
@@ -59,7 +59,7 @@ public class OrDocIdSetTest {
   }
 
   @Test
-    public void iteratorReturnsBitmapDocIdIteratorWhenBitmapBasedDocIdIterators() {
+    public void iteratorReturnsBitmapDocIdIteratorWhenBitmapDocIdIterators() {
     BitmapDocIdSet bitmapDocIdSet1 = mock(BitmapDocIdSet.class);
     BitmapDocIdSet bitmapDocIdSet2 = mock(BitmapDocIdSet.class);
     BitmapDocIdIterator bitmapIterator1 = mock(BitmapDocIdIterator.class);
@@ -71,7 +71,7 @@ public class OrDocIdSetTest {
     when(bitmapIterator2.getDocIds()).thenReturn(new MutableRoaringBitmap());
 
     List<BlockDocIdSet> docIdSets = Arrays.asList(bitmapDocIdSet1, bitmapDocIdSet2);
-    OrDocIdSet orDocIdSet = new OrDocIdSet(docIdSets, 100);
+    OrDocIdSet orDocIdSet = new OrDocIdSet(docIdSets);
     BlockDocIdIterator iterator = orDocIdSet.iterator();
     assertTrue(iterator instanceof BitmapDocIdIterator);
     assertFalse(iterator instanceof OrDocIdIterator);
@@ -90,7 +90,7 @@ public class OrDocIdSetTest {
     when(bitmapIterator.getDocIds()).thenReturn(new MutableRoaringBitmap());
 
     List<BlockDocIdSet> docIdSets = Arrays.asList(sortedDocIdSet, bitmapDocIdSet);
-    OrDocIdSet orDocIdSet = new OrDocIdSet(docIdSets, 100);
+    OrDocIdSet orDocIdSet = new OrDocIdSet(docIdSets);
     BlockDocIdIterator iterator = orDocIdSet.iterator();
     assertTrue(iterator instanceof BitmapDocIdIterator);
   }
@@ -108,7 +108,7 @@ public class OrDocIdSetTest {
     when(bitmapIterator.getDocIds()).thenReturn(new MutableRoaringBitmap());
 
     List<BlockDocIdSet> docIdSets = Arrays.asList(bitmapDocIdSet, svScanDocIdSet);
-    OrDocIdSet orDocIdSet = new OrDocIdSet(docIdSets, 100);
+    OrDocIdSet orDocIdSet = new OrDocIdSet(docIdSets);
     BlockDocIdIterator iterator = orDocIdSet.iterator();
     assertTrue(iterator instanceof OrDocIdIterator);
   }
@@ -129,7 +129,7 @@ public class OrDocIdSetTest {
     when(bitmapIterator.getDocIds()).thenReturn(new MutableRoaringBitmap());
 
     List<BlockDocIdSet> docIdSets = Arrays.asList(bitmapDocIdSet, sortedDocIdIterator, svScanDocIdSet);
-    OrDocIdSet orDocIdSet = new OrDocIdSet(docIdSets, 100);
+    OrDocIdSet orDocIdSet = new OrDocIdSet(docIdSets);
     BlockDocIdIterator iterator = orDocIdSet.iterator();
     assertTrue(iterator instanceof OrDocIdIterator);
   }

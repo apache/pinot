@@ -876,7 +876,8 @@ public class RefreshSegmentTaskExecutorTest {
         ImmutableSegmentLoader.load(result.getFile(), new IndexLoadingConfig(tableConfig, schema), false);
     try {
       NullValueVectorReader nullValueVector = segment.getDataSource(NEW_COL).getNullValueVector();
-      assertTrue(nullValueVector == null || nullValueVector.getNullBitmap().isEmpty());
+      assertTrue(nullValueVector == null
+          || nullValueVector.getNullBitmap(segment.getSegmentMetadata().getTotalDocs()).isEmpty());
     } finally {
       segment.destroy();
     }

@@ -48,8 +48,7 @@ public class OrDocIdIteratorTest {
     MutableRoaringBitmap bitmap3 = new MutableRoaringBitmap();
     bitmap3.add(docIds3);
     OrDocIdIterator andDocIdIterator = new OrDocIdIterator(new BlockDocIdIterator[]{
-        new RangelessBitmapDocIdIterator(bitmap1), new RangelessBitmapDocIdIterator(bitmap2),
-        new RangelessBitmapDocIdIterator(bitmap3)
+        new BitmapDocIdIterator(bitmap1), new BitmapDocIdIterator(bitmap2), new BitmapDocIdIterator(bitmap3)
     });
 
     assertEquals(andDocIdIterator.advance(1), 1);
