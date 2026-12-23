@@ -89,21 +89,31 @@ public class PinotAccessControlUserRestletResourceTest {
   }
 
   @Test
-  public void testUpdateWithBlankFineGrainedPermission()
+  public void testInvalidUserUpdatesLeaveRecordUnchanged()
       throws Exception {
-    String username = "invalidPermission";
+    String username = "invalidEdit";
     UserConfig config = _userConfigBuilder.setUsername(username).setComponentType(ComponentType.CONTROLLER).build();
     PinotHelixResourceManager manager = TEST_INSTANCE.getHelixResourceManager();
     manager.addUser(config);
     String path = ZKMetadataProvider.constructPropertyStorePathForUserConfig(config.getUsernameWithComponent());
     int version = ZKMetadataProvider.getZnRecord(TEST_INSTANCE.getPropertyStore(), path).getVersion();
 
-    ObjectNode edit = (ObjectNode) config.toJsonNode();
-    edit.putArray(UserConfig.FINE_GRAINED_PERMISSIONS_KEY).add(" ");
     PinotAccessControlUserRestletResource resource = new PinotAccessControlUserRestletResource(manager);
-    ControllerApplicationException failure = expectThrows(ControllerApplicationException.class,
+    ControllerApplicationException missingComponent = expectThrows(ControllerApplicationException.class,
+        () -> resource.updateUserConfig(username, null, false, config.toJsonString()));
+    assertEquals(missingComponent.getResponse().getStatus(), 400);
+
+    ObjectNode edit = (ObjectNode) config.toJsonNode();
+    edit.put(UserConfig.USERNAME_KEY, "anotherUser");
+    ControllerApplicationException mismatchedUser = expectThrows(ControllerApplicationException.class,
         () -> resource.updateUserConfig(username, "CONTROLLER", false, edit.toString()));
-    assertEquals(failure.getResponse().getStatus(), 400);
+    assertEquals(mismatchedUser.getResponse().getStatus(), 400);
+
+    edit.put(UserConfig.USERNAME_KEY, username);
+    edit.putArray(UserConfig.FINE_GRAINED_PERMISSIONS_KEY).add(" ");
+    ControllerApplicationException blankPermission = expectThrows(ControllerApplicationException.class,
+        () -> resource.updateUserConfig(username, "CONTROLLER", false, edit.toString()));
+    assertEquals(blankPermission.getResponse().getStatus(), 400);
     assertEquals(ZKMetadataProvider.getZnRecord(TEST_INSTANCE.getPropertyStore(), path).getVersion(), version);
   }
 
@@ -154,6 +164,9 @@ public class PinotAccessControlUserRestletResourceTest {
     ControllerApplicationException failure = expectThrows(ControllerApplicationException.class,
         () -> resource.updateUserConfig(username, "CONTROLLER", false, config.toJsonString()));
     assertEquals(failure.getResponse().getStatus(), 404);
+    ControllerApplicationException retry = expectThrows(ControllerApplicationException.class,
+        () -> resource.updateUserConfig(username, "CONTROLLER", false, config.toJsonString()));
+    assertEquals(retry.getResponse().getStatus(), 404);
     assertNull(ZKMetadataProvider.getUserConfig(TEST_INSTANCE.getPropertyStore(), key));
   }
 
