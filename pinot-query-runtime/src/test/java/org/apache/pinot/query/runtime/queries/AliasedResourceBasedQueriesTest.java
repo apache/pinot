@@ -52,7 +52,7 @@ public class AliasedResourceBasedQueriesTest extends ResourceBasedQueriesTest {
       Pattern.compile("(partition_key\\s*=\\s*')([^']*)(')", Pattern.CASE_INSENSITIVE);
   /// Messages of the rejections of queries on tables resolving aliases
   private static final List<String> REJECTION_MESSAGES = List.of("THETASKETCH is not supported on table: ",
-      "is not supported in a subquery or WITH clause");
+      "is not supported on a table whose schema resolves aliases");
   /// A server reports lookup join errors with the physical column names, the only names it knows, so the test reads
   /// them without the physical prefix
   private static final Pattern PHYSICAL_NAMES_IN_LOOKUP_JOIN_ERROR =

@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.common.catalog;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -42,15 +43,15 @@ import org.apache.pinot.spi.data.ColumnNameMode;
 /// one, this one for a plain row type, or one built from an older schema of the table for this one.
 ///
 /// Immutable and thread-safe.
-public class QueryNameRecordType extends RelRecordType {
+public class QueryNameRecordType extends RelRecordType implements QueryNameRowType {
   private final String _tableName;
   private final ColumnNameResolver _resolver;
   // Field keyed by physical column name
   private final Map<String, RelDataTypeField> _fieldByPhysicalColumnName;
   // Every query name with its physical column, sorted by query name, for the type string
   private final String _queryNames;
-  // Whether a query name of a column differs from its field name, see #hasQueryNamesOtherThanFieldNames()
-  private final boolean _hasQueryNamesOtherThanFieldNames;
+  // Query names other than the field name, keyed by physical column name, for the columns that have some
+  private final Map<String, List<String>> _otherQueryNamesByPhysicalColumnName;
 
   /// @param fields the fields of the columns, named after their display names
   public QueryNameRecordType(String tableName, ColumnNameResolver resolver, List<RelDataTypeField> fields) {
@@ -72,16 +73,17 @@ public class QueryNameRecordType extends RelRecordType {
         _fieldByPhysicalColumnName.put(physicalColumnName, field);
       }
     }
-    boolean hasQueryNamesOtherThanFieldNames = false;
-    for (Map.Entry<String, String> entry : resolver.getQueryNameMap().entrySet()) {
+    // Sorted by query name, so that the names a copy of this row type carries do not depend on the hash order
+    _otherQueryNamesByPhysicalColumnName = new HashMap<>();
+    for (Map.Entry<String, String> entry : new TreeMap<>(resolver.getQueryNameMap()).entrySet()) {
       RelDataTypeField field = _fieldByPhysicalColumnName.get(entry.getValue());
       if (field != null && !(resolver.isIgnoreCase() ? field.getName().equalsIgnoreCase(entry.getKey())
           : field.getName().equals(entry.getKey()))) {
-        hasQueryNamesOtherThanFieldNames = true;
-        break;
+        _otherQueryNamesByPhysicalColumnName.computeIfAbsent(entry.getValue(), k -> new ArrayList<>())
+            .add(entry.getKey());
       }
     }
-    _hasQueryNamesOtherThanFieldNames = hasQueryNamesOtherThanFieldNames;
+    _otherQueryNamesByPhysicalColumnName.replaceAll((physicalColumnName, names) -> List.copyOf(names));
     // The constructor of the parent class computed the digest before the fields above were set
     computeDigest();
   }
@@ -95,10 +97,23 @@ public class QueryNameRecordType extends RelRecordType {
   }
 
   /// Returns whether a column has a query name other than its field name, its display name. A query that copies the
-  /// fields of this row type with `*`, into a subquery or a `WITH` item, names the copy after the field names only, so
-  /// such a query name does not exist for the copy.
+  /// fields of this row type with `*` names the copy after the field names, so it carries these names with a
+  /// [DerivedQueryNameRecordType].
+  @Override
   public boolean hasQueryNamesOtherThanFieldNames() {
-    return _hasQueryNamesOtherThanFieldNames;
+    return !_otherQueryNamesByPhysicalColumnName.isEmpty();
+  }
+
+  /// Returns the query names of the column of the given field other than its display name, sorted. A name that matches
+  /// more than one column, which [ColumnNameResolver#resolve] rejects, is not one of them.
+  @Override
+  public List<String> getQueryNamesOtherThanFieldName(RelDataTypeField field) {
+    return _otherQueryNamesByPhysicalColumnName.getOrDefault(getPhysicalColumnName(field.getName()), List.of());
+  }
+
+  @Override
+  public boolean isIgnoreCase() {
+    return _resolver.isIgnoreCase();
   }
 
   /// Returns the field of the column the given query name refers to, or `null` if no column of this row type has that
@@ -106,6 +121,7 @@ public class QueryNameRecordType extends RelRecordType {
   ///
   /// @throws org.apache.pinot.spi.exception.BadQueryRequestException if the name matches more than one column
   @Nullable
+  @Override
   public RelDataTypeField getFieldByQueryName(String queryName) {
     String physicalColumnName = _resolver.resolve(queryName);
     return physicalColumnName != null ? _fieldByPhysicalColumnName.get(physicalColumnName) : null;

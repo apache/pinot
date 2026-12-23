@@ -39,8 +39,9 @@ import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.SqlNodeList;
 import org.apache.calcite.sql.SqlNumericLiteral;
 import org.apache.calcite.sql.SqlOperatorTable;
-import org.apache.calcite.sql.SqlOrderBy;
+import org.apache.calcite.sql.SqlPivot;
 import org.apache.calcite.sql.SqlSelect;
+import org.apache.calcite.sql.SqlUnpivot;
 import org.apache.calcite.sql.SqlUtil;
 import org.apache.calcite.sql.SqlWith;
 import org.apache.calcite.sql.SqlWithItem;
@@ -56,7 +57,8 @@ import org.apache.calcite.sql.validate.SqlValidatorNamespace;
 import org.apache.calcite.sql.validate.SqlValidatorScope;
 import org.apache.calcite.sql.validate.SqlValidatorUtil;
 import org.apache.calcite.util.Util;
-import org.apache.pinot.common.catalog.QueryNameRecordType;
+import org.apache.pinot.common.catalog.DerivedQueryNameRecordType;
+import org.apache.pinot.common.catalog.QueryNameRowType;
 import org.apache.pinot.common.metrics.BrokerMeter;
 import org.apache.pinot.common.metrics.BrokerMetrics;
 import org.apache.pinot.spi.exception.BadQueryRequestException;
@@ -85,8 +87,8 @@ public class Validator extends SqlValidatorImpl {
   private final boolean _meterGroupByAliasShadowedByColumn;
   /// Whether a `GROUP BY` name of this query matches a `SELECT` alias and a column. See [#rewriteGroupByName].
   private boolean _groupByAliasShadowedByColumnFound;
-  /// The `SELECT`s of the query whose rows another `SELECT` reads as a table. See [#rejectStarDroppingQueryNames].
-  private final Set<SqlSelect> _derivedTableSelects = Collections.newSetFromMap(new IdentityHashMap<>());
+  /// The `SELECT` items that copy a column with `*`. See [#carryQueryNamesThroughStar].
+  private final Set<SqlNode> _starColumns = Collections.newSetFromMap(new IdentityHashMap<>());
 
   /// @param preferSelectAliasInGroupBy whether a simple name in `GROUP BY` resolves to a `SELECT` alias before a
   ///                                   column of the same name. See [#rewriteGroupByAliases].
@@ -232,7 +234,8 @@ public class Validator extends SqlValidatorImpl {
   }
 
   /// Gives each column that the `SELECT` list names and the `GROUP BY` list refers to by ordinal the name the query
-  /// wrote, as an explicit alias, when the query reads a table whose schema resolves aliases.
+  /// wrote, as an explicit alias, when the query reads a [QueryNameRowType]: a table whose schema resolves aliases, or
+  /// a query that copies its columns with `*`.
   ///
   /// Calcite groups by the `SELECT` item itself for an ordinal, and qualifies that identifier in place with the name of
   /// its field, which is the display name of the column. The `SELECT` item then takes the display name, so with
@@ -265,7 +268,7 @@ public class Validator extends SqlValidatorImpl {
       return false;
     }
     for (SqlValidatorNamespace namespace : scope.getChildren()) {
-      if (namespace.getRowType() instanceof QueryNameRecordType) {
+      if (namespace.getRowType() instanceof QueryNameRowType) {
         return true;
       }
     }
@@ -369,6 +372,8 @@ public class Validator extends SqlValidatorImpl {
   ///
   /// This is just a patch knowing the internals of Calcite, but there is no officially supported solution right now.
   /// See [this question in the dev email list](https://lists.apache.org/thread/c71fkv329001hjjq7bp4hm56q6yx6dvw)
+  ///
+  /// Also records each column it adds in [#_starColumns].
   @Override
   protected void addToSelectList(List<SqlNode> list, Set<String> aliases,
       List<Map.Entry<String, RelDataType>> fieldList, SqlNode exp, SelectScope scope, boolean includeSystemVars) {
@@ -377,115 +382,122 @@ public class Validator extends SqlValidatorImpl {
       if (sqlIdentifier.names.stream().anyMatch(s -> s.startsWith("$"))) {
         return;
       }
-      rejectStarDroppingQueryNames(sqlIdentifier, scope);
+      super.addToSelectList(list, aliases, fieldList, exp, scope, includeSystemVars);
+      // The item added, which is the identifier in an alias when Calcite makes its name unique
+      _starColumns.add(list.get(list.size() - 1));
+      return;
     }
     super.addToSelectList(list, aliases, fieldList, exp, scope, includeSystemVars);
   }
 
   @Override
-  public SqlNode validate(SqlNode topNode) {
-    _derivedTableSelects.clear();
-    collectDerivedTableSelects(topNode, false);
-    return super.validate(topNode);
+  protected RelDataType validateSelectList(SqlNodeList selectItems, SqlSelect select, RelDataType targetRowType) {
+    return carryQueryNamesThroughStar(select, super.validateSelectList(selectItems, select, targetRowType));
   }
 
-  /// Rejects `*` that copies a column of a table whose schema resolves aliases into a subquery, a `WITH` item or
-  /// another `SELECT` whose rows a `SELECT` reads as a table, when the column has a query name other than its display
-  /// name.
+  /// Returns the row type of `select`, with each column that `*` copies from a [QueryNameRowType] carrying the query
+  /// names it has there. See [DerivedQueryNameRecordType].
   ///
-  /// The copy names each column after its display name only, so a query name other than the display name does not
-  /// exist for it. A `SELECT` that reads the copy with such a name either fails, or, when an outer query reads a table
-  /// that has the name, silently reads the column of that table as a correlated reference. For example, when `name`
-  /// is an alias of the column `col1` of `t`, `SELECT col2 FROM t WHERE col2 IN (SELECT name FROM (SELECT * FROM t))`
-  /// compares `col2` with the `col1` of the same row.
-  ///
-  /// `*` elsewhere, such as in the outermost `SELECT` or in an `IN` or `EXISTS` subquery, is not read by name, and a
-  /// column listed by name keeps the name the query wrote.
+  /// Calcite rewrites `TABLE t` to `SELECT * FROM t`, so this covers it too.
+  private RelDataType carryQueryNamesThroughStar(SqlSelect select, RelDataType rowType) {
+    if (_starColumns.isEmpty()) {
+      return rowType;
+    }
+    SelectScope scope = getRawSelectScope(select);
+    List<SqlNode> selectItems = scope != null ? scope.getExpandedSelectList() : null;
+    if (selectItems == null || selectItems.size() != rowType.getFieldCount()) {
+      return rowType;
+    }
+    List<List<String>> queryNames = new ArrayList<>(selectItems.size());
+    boolean hasQueryNames = false;
+    boolean ignoreCase = false;
+    for (SqlNode selectItem : selectItems) {
+      List<String> fieldQueryNames = List.of();
+      if (_starColumns.contains(selectItem)) {
+        SqlIdentifier identifier = (SqlIdentifier) SqlUtil.stripAs(selectItem);
+        RelDataType sourceRowType = getStarSourceRowType(scope, identifier);
+        if (sourceRowType instanceof QueryNameRowType) {
+          RelDataTypeField sourceField = sourceRowType.getField(Util.last(identifier.names), true, false);
+          if (sourceField != null) {
+            QueryNameRowType queryNameRowType = (QueryNameRowType) sourceRowType;
+            fieldQueryNames = queryNameRowType.getQueryNamesOtherThanFieldName(sourceField);
+            hasQueryNames |= !fieldQueryNames.isEmpty();
+            ignoreCase = queryNameRowType.isIgnoreCase();
+          }
+        }
+      }
+      queryNames.add(fieldQueryNames);
+    }
+    return hasQueryNames ? DerivedQueryNameRecordType.create(rowType, queryNames, ignoreCase) : rowType;
+  }
+
+  /// Returns the row type of the table or query that `*` copied the given column from, or `null` if it is not found.
   ///
   /// @param identifier a column that Calcite expands `*` into, qualified by the name of the table it comes from
-  // TODO: carry the query names through `*` instead
-  private void rejectStarDroppingQueryNames(SqlIdentifier identifier, SelectScope scope) {
-    if (identifier.names.size() < 2 || !_derivedTableSelects.contains(scope.getNode())) {
-      return;
+  @Nullable
+  private RelDataType getStarSourceRowType(SelectScope scope, SqlIdentifier identifier) {
+    if (identifier.names.size() < 2) {
+      return null;
     }
     SqlValidatorScope.ResolvedImpl resolved = new SqlValidatorScope.ResolvedImpl();
     scope.resolve(identifier.names.subList(0, identifier.names.size() - 1), getCatalogReader().nameMatcher(), false,
         resolved);
-    if (resolved.count() != 1) {
+    return resolved.count() == 1 ? resolved.only().rowType() : null;
+  }
+
+  /// Also gives a `UNION`, `INTERSECT` or `EXCEPT` whose first input carries query names a row type that carries them,
+  /// since its columns take the names of the columns of its first input. See [DerivedQueryNameRecordType].
+  @Override
+  protected void validateNamespace(SqlValidatorNamespace namespace, RelDataType targetRowType) {
+    super.validateNamespace(namespace, targetRowType);
+    SqlNode node = namespace.getNode();
+    if (node == null || !SqlKind.SET_QUERY.contains(node.getKind())) {
       return;
     }
-    RelDataType rowType = resolved.only().namespace.getRowType();
-    if (rowType instanceof QueryNameRecordType
-        && ((QueryNameRecordType) rowType).hasQueryNamesOtherThanFieldNames()) {
-      QueryNameRecordType queryNameRowType = (QueryNameRecordType) rowType;
-      throw new BadQueryRequestException(
-          "SELECT * of table: " + queryNameRowType.getTableName() + " with column name mode: "
-              + queryNameRowType.getColumnNameMode()
-              + " is not supported in a subquery or WITH clause, because it keeps only the display name of each column."
-              + " List the columns instead");
+    RelDataType rowType = namespace.getType();
+    RelDataType firstInputRowType = getValidatedNodeTypeIfKnown(((SqlCall) node).operand(0));
+    if (!(firstInputRowType instanceof QueryNameRowType)
+        || firstInputRowType.getFieldCount() != rowType.getFieldCount()) {
+      return;
+    }
+    QueryNameRowType queryNameRowType = (QueryNameRowType) firstInputRowType;
+    List<List<String>> queryNames = new ArrayList<>(rowType.getFieldCount());
+    for (RelDataTypeField field : firstInputRowType.getFieldList()) {
+      queryNames.add(queryNameRowType.getQueryNamesOtherThanFieldName(field));
+    }
+    RelDataType derivedRowType =
+        DerivedQueryNameRecordType.create(rowType, queryNames, queryNameRowType.isIgnoreCase());
+    if (derivedRowType != rowType) {
+      namespace.setType(derivedRowType);
+      setValidatedNodeType(node, derivedRowType);
     }
   }
 
-  /// Adds to [#_derivedTableSelects] each `SELECT` under the given node whose rows a `SELECT` reads as a table.
+  @Override
+  public void validatePivot(SqlPivot pivot) {
+    super.validatePivot(pivot);
+    rejectInputWithQueryNames(pivot.query, "PIVOT");
+  }
+
+  @Override
+  public void validateUnpivot(SqlUnpivot unpivot) {
+    super.validateUnpivot(unpivot);
+    rejectInputWithQueryNames(unpivot.query, "UNPIVOT");
+  }
+
+  /// Rejects `PIVOT` or `UNPIVOT` of a table or query whose columns have query names other than their field names.
   ///
-  /// @param derived whether a `SELECT` reads the rows of the node as a table
-  private void collectDerivedTableSelects(@Nullable SqlNode node, boolean derived) {
-    if (node == null) {
-      return;
-    }
-    if (node instanceof SqlSelect) {
-      SqlSelect select = (SqlSelect) node;
-      if (derived) {
-        _derivedTableSelects.add(select);
-      }
-      SqlNode from = select.getFrom();
-      collectDerivedTableSelectsInFrom(from);
-      for (SqlNode operand : select.getOperandList()) {
-        if (operand != from) {
-          collectDerivedTableSelects(operand, false);
-        }
-      }
-    } else if (node instanceof SqlWith) {
-      SqlWith with = (SqlWith) node;
-      for (SqlNode withItem : with.withList) {
-        collectDerivedTableSelects(((SqlWithItem) withItem).query, true);
-      }
-      collectDerivedTableSelects(with.body, derived);
-    } else if (node instanceof SqlOrderBy) {
-      SqlOrderBy orderBy = (SqlOrderBy) node;
-      collectDerivedTableSelects(orderBy.query, derived);
-      collectDerivedTableSelects(orderBy.orderList, false);
-      collectDerivedTableSelects(orderBy.offset, false);
-      collectDerivedTableSelects(orderBy.fetch, false);
-    } else if (node instanceof SqlCall && SqlKind.SET_QUERY.contains(node.getKind())) {
-      for (SqlNode operand : ((SqlCall) node).getOperandList()) {
-        collectDerivedTableSelects(operand, derived);
-      }
-    } else if (node instanceof SqlNodeList) {
-      for (SqlNode item : (SqlNodeList) node) {
-        collectDerivedTableSelects(item, false);
-      }
-    } else if (node instanceof SqlCall) {
-      for (SqlNode operand : ((SqlCall) node).getOperandList()) {
-        collectDerivedTableSelects(operand, false);
-      }
-    }
-  }
-
-  /// Like [#collectDerivedTableSelects] for an item of a `FROM` clause, whose rows a `SELECT` reads as a table.
-  private void collectDerivedTableSelectsInFrom(@Nullable SqlNode from) {
-    if (from == null || from instanceof SqlIdentifier) {
-      return;
-    }
-    if (from instanceof SqlJoin) {
-      SqlJoin join = (SqlJoin) from;
-      collectDerivedTableSelectsInFrom(join.getLeft());
-      collectDerivedTableSelectsInFrom(join.getRight());
-      collectDerivedTableSelects(join.getCondition(), false);
-    } else if (from.getKind() == SqlKind.AS || from.getKind() == SqlKind.LATERAL) {
-      collectDerivedTableSelectsInFrom(((SqlCall) from).operand(0));
-    } else {
-      collectDerivedTableSelects(from, true);
+  /// Calcite keeps a column the operator does not use under its field name only, so a query reading the result with
+  /// another query name of the column fails, or reads a column of an outer query with that name. It also finds the
+  /// columns the operator uses by the names the query wrote, not by the fields they resolve to, so a column used by
+  /// another query name would be kept as well, and `PIVOT` would group by it.
+  private void rejectInputWithQueryNames(SqlNode input, String operator) {
+    RelDataType inputRowType = getValidatedNodeTypeIfKnown(input);
+    if (inputRowType instanceof QueryNameRowType
+        && ((QueryNameRowType) inputRowType).hasQueryNamesOtherThanFieldNames()) {
+      throw new BadQueryRequestException(operator + " is not supported on a table whose schema resolves aliases, or "
+          + "on a query copying its columns with *, because it keeps only the display name of each column. Select the "
+          + "columns in a subquery and apply " + operator + " to it instead");
     }
   }
 
