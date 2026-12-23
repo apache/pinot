@@ -124,7 +124,6 @@ public class DistinctPlanNode implements PlanNode {
         dataSources.add(_indexSegment.getDataSource(column, _queryContext.getSchema()));
       }
       if (dataSources != null && MultiColumnInvertedIndexDistinctOperator.canUse(_queryContext, dataSources)) {
-        BaseFilterOperator filterOperator = new FilterPlanNode(_segmentContext, _queryContext).run();
         return new MultiColumnInvertedIndexDistinctOperator(_indexSegment, _segmentContext, _queryContext,
             filterOperator, dataSources);
       }
