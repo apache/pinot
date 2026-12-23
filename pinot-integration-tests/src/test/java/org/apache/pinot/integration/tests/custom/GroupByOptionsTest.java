@@ -169,12 +169,9 @@ public class GroupByOptionsTest extends CustomDataQueryClusterIntegrationTest {
 
     // is_enable_group_trim enables V1-style trimming in leaf nodes,
     // with numGroupsLimit and minSegmentGroupTrimSize,
-    // while group_trim_size - in final aggregation node
-    // NOTE: `set numGroupsLimit=8` global query option applies to both:
-    // - segment aggregation in leaf stage
-    // - cross-segment aggregation in intermediate V2 stage
-    // The latter can easily produce unstable result due to concurrent IndexedTable operation scheduling.
-    // To stabilize result here, we override it with num_groups_limit hint.
+    // while group_trim_size - in final aggregation node.
+    // The num_groups_limit hint overrides the global numGroupsLimit option in both leaf and intermediate stages,
+    // so segments keep all 10 groups (j = 0..9) instead of truncating at 8 before trimming to 7.
     assertResultAndPlan(
         // group_trim_size should sort and limit v2 aggregate output if order by and limit is propagated
         " set numGroupsLimit=8; set minSegmentGroupTrimSize=7;",
@@ -184,7 +181,7 @@ public class GroupByOptionsTest extends CustomDataQueryClusterIntegrationTest {
             + " order by i, j desc "
             + " limit 1",
         "\"i\"[\"INT\"],\t\"j\"[\"LONG\"],\t\"cnt\"[\"LONG\"]\n"
-            + "0,\t7,\t2",
+            + "0,\t9,\t2",
         "Execution Plan\n"
             + "LogicalSort(sort0=[$0], sort1=[$1], dir0=[ASC], dir1=[DESC], offset=[0], fetch=[1])\n"
             + "  PinotLogicalSortExchange(distribution=[hash], collation=[[0, 1 DESC]], isSortOnSender=[false], "
@@ -208,8 +205,8 @@ public class GroupByOptionsTest extends CustomDataQueryClusterIntegrationTest {
     setUseMultiStageQueryEngine(true);
 
     // is_enable_group_trim enables V1-style trimming in leaf nodes, with numGroupsLimit and minSegmentGroupTrimSize,
-    // while group_trim_size - in final aggregation node .
-    // Same as above, to stabilize result here, we override global numGroupsLimit option with num_groups_limit hint.
+    // while group_trim_size - in final aggregation node.
+    // Same as above, num_groups_limit overrides numGroupsLimit in both leaf and intermediate stages.
     assertResultAndPlan(
         // group_trim_size should sort and limit v2 aggregate output if order by and limit is propagated
         " set numGroupsLimit=8; set minSegmentGroupTrimSize=7;",
@@ -220,7 +217,7 @@ public class GroupByOptionsTest extends CustomDataQueryClusterIntegrationTest {
             + " order by i, j desc "
             + " limit 1",
         "\"i\"[\"INT\"],\t\"j\"[\"LONG\"],\t\"cnt\"[\"LONG\"]\n"
-            + "0,\t7,\t2",
+            + "0,\t9,\t2",
         "Execution Plan\n"
             + "LogicalSort(sort0=[$0], sort1=[$1], dir0=[ASC], dir1=[DESC], offset=[0], fetch=[1])\n"
             + "  PinotLogicalSortExchange(distribution=[hash], collation=[[0, 1 DESC]], isSortOnSender=[false], "
