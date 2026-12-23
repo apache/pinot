@@ -613,6 +613,7 @@ public class QueryEnvironment {
     // Rules are disabled if its corresponding value is set to false in ruleFlags.
     // Sources come from PinotRuleSet (after every RuleSetCustomizer ran); per-query
     // skip/use options are then applied by filterRuleList on a fresh copy.
+    // Keep the phases filtered here in sync with PinotRuleSet.CONFIGURABLE_PHASES.
     List<RelOptRule> basicRules =
         filterRuleList(ruleSet.rulesFor(Phase.BASIC), skipRuleSet, useRuleSet, defaultDisabledRuleSet);
     List<RelOptRule> filterPushdownRules =
