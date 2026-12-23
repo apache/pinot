@@ -46,6 +46,7 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
 
 
@@ -148,6 +149,17 @@ public class SegmentMetadataVirtualColumnProviderTest {
       assertNotNull(VirtualColumnProviderFactory.buildProvider(
           new VirtualColumnContext(fieldSpec, NUM_DOCS, mockSegmentMetadata())));
     }
+  }
+
+  @Test
+  public void testRejectsWrongProviderTypeBeforeConstructorLookup() {
+    FieldSpec fieldSpec = new DimensionFieldSpec();
+    // Integer lacks a no-arg constructor, so looking it up first would throw NoSuchMethodException.
+    fieldSpec.setVirtualColumnProvider(Integer.class.getName());
+    VirtualColumnContext context = new VirtualColumnContext(fieldSpec, NUM_DOCS);
+    IllegalStateException error = expectThrows(IllegalStateException.class,
+        () -> VirtualColumnProviderFactory.buildProvider(context));
+    assertEquals(error.getCause().getClass(), ClassCastException.class);
   }
 
   @Test
