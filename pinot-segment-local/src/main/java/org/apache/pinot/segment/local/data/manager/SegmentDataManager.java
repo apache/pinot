@@ -89,20 +89,13 @@ public abstract class SegmentDataManager {
     return List.of(getSegment());
   }
 
-  public long getCrc() {
-    return getSegment().getSegmentMetadata().getCrc();
+  /// The number of segments in [#getReportableSegments()]. Does not change when the manager is released.
+  public int getNumReportableSegments() {
+    return 1;
   }
 
-  /// Number of physical segments this manager contributes to the per-query `numSegmentsQueried` metric.
-  /// Defaults to 1 — a manager is one logical queried unit. A manager that folds multiple independently addressable
-  /// segments under a single map entry overrides this to its member count, so the reported query cost stays
-  /// comparable to querying the same segments unwrapped.
-  ///
-  /// This is intentionally distinct from [#getSegments()]: a multi-segment manager that represents a single
-  /// logical segment mid-transition (a still-consuming segment together with its committed immutable counterpart)
-  /// keeps the default of 1.
-  public int getNumQueriedSegments() {
-    return 1;
+  public long getCrc() {
+    return getSegment().getSegmentMetadata().getCrc();
   }
 
   /// Offloads the segment from the metadata management (e.g. upsert metadata), but not releases the resources yet
