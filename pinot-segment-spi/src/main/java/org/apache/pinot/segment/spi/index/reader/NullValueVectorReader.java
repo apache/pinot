@@ -34,8 +34,8 @@ public interface NullValueVectorReader extends IndexReader {
   /// @return true if docId is absent (null). False otherwise
   boolean isNull(int docId);
 
-  /// Return the underlying null bitmap (used in query execution)
-  ImmutableRoaringBitmap getNullBitmap();
+  /// Returns the ids of the documents with a null value among the first `numDocs` documents, see [IndexReader].
+  ImmutableRoaringBitmap getNullBitmap(int numDocs);
 
   /// Returns `true` when the column is known to contain no nulls. `false` does not assert the presence of nulls: it is
   /// also returned when the answer is unknown. For a mutable segment, `true` only covers the docs indexed before the

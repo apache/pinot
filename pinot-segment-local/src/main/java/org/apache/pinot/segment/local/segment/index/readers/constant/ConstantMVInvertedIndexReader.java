@@ -24,16 +24,17 @@ import org.roaringbitmap.buffer.MutableRoaringBitmap;
 
 /// Inverted index reader for multi-value column with constant values.
 public final class ConstantMVInvertedIndexReader implements InvertedIndexReader<MutableRoaringBitmap> {
+  private final int _numDocs;
   private final MutableRoaringBitmap _bitmap;
 
   public ConstantMVInvertedIndexReader(int numDocs) {
-    _bitmap = new MutableRoaringBitmap();
-    _bitmap.add(0L, numDocs);
+    _numDocs = numDocs;
+    _bitmap = MutableRoaringBitmap.bitmapOfRange(0, numDocs);
   }
 
   @Override
-  public MutableRoaringBitmap getDocIds(int dictId) {
-    return _bitmap;
+  public MutableRoaringBitmap getDocIds(int dictId, int numDocs) {
+    return numDocs < _numDocs ? MutableRoaringBitmap.bitmapOfRange(0, numDocs) : _bitmap;
   }
 
   @Override

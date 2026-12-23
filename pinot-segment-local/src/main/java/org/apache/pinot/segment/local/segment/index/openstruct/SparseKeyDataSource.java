@@ -487,7 +487,7 @@ public class SparseKeyDataSource extends BaseDataSource {
     }
 
     @Override
-    public ImmutableRoaringBitmap getNullBitmap() {
+    public ImmutableRoaringBitmap getNullBitmap(int numDocs) {
       ImmutableRoaringBitmap bm = _nullBitmap;
       if (bm == null) {
         ImmutableRoaringBitmap presence = _blob.computePresence(_key, _converter,
@@ -503,7 +503,7 @@ public class SparseKeyDataSource extends BaseDataSource {
 
     @Override
     public boolean isNull(int docId) {
-      return getNullBitmap().contains(docId);
+      return getNullBitmap(_blob.getNumDocs()).contains(docId);
     }
   }
 

@@ -476,11 +476,12 @@ public class ArrowColumnarBuildIntegrationTest {
     try {
       assertTrue(seg.getSegmentMetadata().getColumnMetadataFor("id").isSorted(),
           "id must be sorted across batches");
-      assertEquals(seg.getDataSource("score").getNullValueVector().getNullBitmap().toArray(),
+      int numDocs = seg.getSegmentMetadata().getTotalDocs();
+      assertEquals(seg.getDataSource("score").getNullValueVector().getNullBitmap(numDocs).toArray(),
           new int[]{0, 5, 10, 15, 20, 25});
-      assertEquals(seg.getDataSource("flag").getNullValueVector().getNullBitmap().toArray(), new int[]{7, 19});
+      assertEquals(seg.getDataSource("flag").getNullValueVector().getNullBitmap(numDocs).toArray(), new int[]{7, 19});
       DataSource color = seg.getDataSource("color");
-      assertEquals(color.getInvertedIndex().getDocIds(color.getDictionary().indexOf("green")),
+      assertEquals(color.getInvertedIndex().getDocIds(color.getDictionary().indexOf("green"), numDocs),
           MutableRoaringBitmap.bitmapOf(1, 4, 7, 10, 13, 16, 19, 22, 25, 28));
     } finally {
       seg.destroy();
