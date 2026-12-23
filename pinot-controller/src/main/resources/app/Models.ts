@@ -380,14 +380,14 @@ export type UserObject = {
   password: string;
   component: string;
   role: string;
-  tables: Array<string>;
+  tables?: Array<string>;
   excludeTables?: Array<string>;
-  permissions: Array<string>;
+  permissions?: Array<string>;
   fineGrainedPermissions?: Array<string>;
 };
 
 export type UserList = {
-  users: UserObject;
+  users: Record<string, UserObject>;
 };
 
 export interface TaskProgressResponse {

@@ -23,7 +23,9 @@ import type { UserObject } from '../Models';
 
 const PERMISSIONS = ['READ', 'CREATE', 'UPDATE', 'DELETE'];
 
-export function toEditableUser(user: UserObject): UserObject {
+export type EditableUser = UserObject & Required<Pick<UserObject, 'tables' | 'permissions'>>;
+
+export function toEditableUser(user: UserObject): EditableUser {
   return {
     component: user.component,
     role: user.role,
@@ -37,9 +39,9 @@ export function toEditableUser(user: UserObject): UserObject {
   };
 }
 
-export function toUserUpdate(user: UserObject): UserObject {
-  const update = lodash.cloneDeep(user);
-  if (update.tables.includes('ALL')) {
+export function toUserUpdate(user: EditableUser): UserObject {
+  const update: UserObject = lodash.cloneDeep(user);
+  if (user.tables.includes('ALL')) {
     delete update.tables;
   }
   return update;
