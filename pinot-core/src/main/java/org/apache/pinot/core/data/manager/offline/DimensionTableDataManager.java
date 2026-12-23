@@ -55,6 +55,11 @@ import org.apache.pinot.spi.data.readers.PrimaryKey;
 ///
 /// DimensionTableDataManager uses Registry of Singletons pattern to store one instance per table
 /// which can be accessed via [#getInstanceByTableName] static method.
+///
+/// The lookup table is replaced whenever a segment is added, replaced or removed, and lookups can come from any thread
+/// at the same time. When the preload is disabled, a lookup reads the values from the segments, so the replaced lookup
+/// table is closed, and its segments are released, only after the lookups that might still read from it are done.
+/// Once the table data manager is shut down, a lookup with the preload disabled throws an `IllegalStateException`.
 @ThreadSafe
 public class DimensionTableDataManager extends OfflineTableDataManager {
 
@@ -94,11 +99,16 @@ public class DimensionTableDataManager extends OfflineTableDataManager {
 
   private final AtomicReference<DimensionTable> _dimensionTable = new AtomicReference<>();
 
+  // Lock of each thread that has looked up with the preload disabled. A thread holds its own lock from before it gets
+  // the dimension table until it is done reading from it. No dimension table is closed before each of these locks has
+  // been free since the table was replaced, or since the shutdown.
+  private final Map<Thread, Object> _lookupLocks = new ConcurrentHashMap<>();
+
   // Assign a token when loading the lookup table, cancel the loading when token changes because we will load it again
   // anyway
   private final AtomicInteger _loadToken = new AtomicInteger();
 
-  private boolean _disablePreload;
+  private volatile boolean _disablePreload;
   private boolean _errorOnDuplicatePrimaryKey = false;
 
   @Override
@@ -174,7 +184,14 @@ public class DimensionTableDataManager extends OfflineTableDataManager {
     INSTANCES.remove(_tableNameWithType);
   }
 
+  /// Closes a dimension table that no new lookup can get, after the lookups that might still read from it are done.
   private void closeDimensionTable(DimensionTable dimensionTable) {
+    for (Object lookupLock : _lookupLocks.values()) {
+      //noinspection EmptySynchronizedStatement
+      synchronized (lookupLock) {
+        // Wait for the lookup that holds the lock
+      }
+    }
     try {
       dimensionTable.close();
     } catch (Exception e) {
@@ -286,52 +303,62 @@ public class DimensionTableDataManager extends OfflineTableDataManager {
     if (!_errorOnDuplicatePrimaryKey) {
       sortSegmentsForUpsert(segmentDataManagers);
     }
-    List<PinotSegmentRecordReader> recordReaders = new ArrayList<>(segmentDataManagers.size());
+    MemoryOptimizedDimensionTable dimensionTable = null;
+    try {
+      // Segments with documents, in the order of the reader index kept in the lookup table
+      List<IndexSegment> segments = new ArrayList<>(segmentDataManagers.size());
 
-    int totalDocs = 0;
-    for (SegmentDataManager segmentManager : segmentDataManagers) {
-      IndexSegment indexSegment = segmentManager.getSegment();
-      totalDocs += indexSegment.getSegmentMetadata().getTotalDocs();
-    }
+      int totalDocs = 0;
+      for (SegmentDataManager segmentManager : segmentDataManagers) {
+        IndexSegment indexSegment = segmentManager.getSegment();
+        totalDocs += indexSegment.getSegmentMetadata().getTotalDocs();
+      }
 
-    Object2LongOpenCustomHashMap<Object[]> lookupTable = new Object2LongOpenCustomHashMap<>(totalDocs, HASH_STRATEGY);
-    lookupTable.defaultReturnValue(Long.MIN_VALUE);
+      Object2LongOpenCustomHashMap<Object[]> lookupTable = new Object2LongOpenCustomHashMap<>(totalDocs, HASH_STRATEGY);
+      lookupTable.defaultReturnValue(Long.MIN_VALUE);
 
-    for (SegmentDataManager segmentManager : segmentDataManagers) {
-      IndexSegment indexSegment = segmentManager.getSegment();
-      int numTotalDocs = indexSegment.getSegmentMetadata().getTotalDocs();
-      if (numTotalDocs > 0) {
-        try {
-          int readerIdx = recordReaders.size();
-          PinotSegmentRecordReader recordReader = new PinotSegmentRecordReader();
-          recordReader.init(indexSegment, primaryKeyColumns);
-          recordReaders.add(recordReader);
+      for (SegmentDataManager segmentManager : segmentDataManagers) {
+        IndexSegment indexSegment = segmentManager.getSegment();
+        int numTotalDocs = indexSegment.getSegmentMetadata().getTotalDocs();
+        if (numTotalDocs > 0) {
+          int readerIdx = segments.size();
+          segments.add(indexSegment);
+          try (PinotSegmentRecordReader recordReader = new PinotSegmentRecordReader()) {
+            recordReader.init(indexSegment, primaryKeyColumns);
 
-          for (int i = 0; i < numTotalDocs; i++) {
-            if (_loadToken.get() != token) {
-              // Token changed during the loading, abort the loading
-              releaseResources(recordReaders, segmentDataManagers);
-              return null;
+            for (int i = 0; i < numTotalDocs; i++) {
+              if (_loadToken.get() != token) {
+                // Token changed during the loading, abort the loading
+                return null;
+              }
+
+              Object[] primaryKey = recordReader.getPrimaryKeys(i);
+
+              long readerIdxAndDocId = (((long) readerIdx) << 32) | (i & 0xffffffffL);
+              long previousValue = lookupTable.put(primaryKey, readerIdxAndDocId);
+              if (_errorOnDuplicatePrimaryKey && previousValue != Long.MIN_VALUE) {
+                throw new IllegalStateException(
+                    "Caught exception while reading records from segment: " + indexSegment.getSegmentName()
+                        + " primary key already exists for: " + Arrays.toString(primaryKey));
+              }
             }
-
-            Object[] primaryKey = recordReader.getPrimaryKeys(i);
-
-            long readerIdxAndDocId = (((long) readerIdx) << 32) | (i & 0xffffffffL);
-            long previousValue = lookupTable.put(primaryKey, readerIdxAndDocId);
-            if (_errorOnDuplicatePrimaryKey && previousValue != Long.MIN_VALUE) {
-              throw new IllegalStateException(
-                  "Caught exception while reading records from segment: " + indexSegment.getSegmentName()
-                      + " primary key already exists for: " + Arrays.toString(primaryKey));
-            }
+          } catch (Exception e) {
+            throw new RuntimeException(
+                "Caught exception while reading records from segment: " + indexSegment.getSegmentName(), e);
           }
-        } catch (Exception e) {
-          throw new RuntimeException(
-              "Caught exception while reading records from segment: " + indexSegment.getSegmentName());
+        }
+      }
+      dimensionTable = new MemoryOptimizedDimensionTable(schema, primaryKeyColumns, lookupTable, segmentDataManagers,
+          segments, this);
+      return dimensionTable;
+    } finally {
+      // The dimension table keeps the segments acquired until it is closed. Release them when there is none.
+      if (dimensionTable == null) {
+        for (SegmentDataManager segmentManager : segmentDataManagers) {
+          releaseSegment(segmentManager);
         }
       }
     }
-    return new MemoryOptimizedDimensionTable(schema, primaryKeyColumns, lookupTable, segmentDataManagers, recordReaders,
-        this);
   }
 
   private void sortSegmentsForUpsert(List<SegmentDataManager> segmentDataManagers) {
@@ -341,19 +368,9 @@ public class DimensionTableDataManager extends OfflineTableDataManager {
         .thenComparing(segmentDataManager -> segmentDataManager.getSegment().getSegmentName()));
   }
 
-  private void releaseResources(List<PinotSegmentRecordReader> recordReaders,
-      List<SegmentDataManager> segmentDataManagers) {
-    for (PinotSegmentRecordReader reader : recordReaders) {
-      try {
-        reader.close();
-      } catch (Exception e) {
-        _logger.error("Caught exception while closing record reader for segment: {}", reader.getSegmentName(),
-            e);
-      }
-    }
-    for (SegmentDataManager dataManager : segmentDataManagers) {
-      releaseSegment(dataManager);
-    }
+  @VisibleForTesting
+  DimensionTable getDimensionTable() {
+    return _dimensionTable.get();
   }
 
   public boolean isPopulated() {
@@ -366,17 +383,52 @@ public class DimensionTableDataManager extends OfflineTableDataManager {
 
   @Nullable
   public GenericRow lookupRow(PrimaryKey pk) {
-    return _dimensionTable.get().getRow(pk);
+    if (!_disablePreload) {
+      return _dimensionTable.get().getRow(pk);
+    }
+    synchronized (getLookupLock()) {
+      return getOpenDimensionTable().getRow(pk);
+    }
   }
 
   @Nullable
   public Object lookupValue(PrimaryKey pk, String columnName) {
-    return _dimensionTable.get().getValue(pk, columnName);
+    if (!_disablePreload) {
+      return _dimensionTable.get().getValue(pk, columnName);
+    }
+    synchronized (getLookupLock()) {
+      return getOpenDimensionTable().getValue(pk, columnName);
+    }
   }
 
   @Nullable
   public Object[] lookupValues(PrimaryKey pk, String[] columnNames) {
-    return _dimensionTable.get().getValues(pk, columnNames);
+    if (!_disablePreload) {
+      return _dimensionTable.get().getValues(pk, columnNames);
+    }
+    synchronized (getLookupLock()) {
+      return getOpenDimensionTable().getValues(pk, columnNames);
+    }
+  }
+
+  /// Returns the lock of the current thread, to hold while it looks up with the preload disabled.
+  private Object getLookupLock() {
+    Thread thread = Thread.currentThread();
+    Object lookupLock = _lookupLocks.get(thread);
+    if (lookupLock == null) {
+      // Remove the locks of the threads that have ended, so that they do not pile up when the lookups come from a
+      // thread pool that replaces its threads
+      _lookupLocks.keySet().removeIf(otherThread -> !otherThread.isAlive());
+      lookupLock = new Object();
+      _lookupLocks.put(thread, lookupLock);
+    }
+    return lookupLock;
+  }
+
+  /// Returns the dimension table to read from, for a thread that holds its lookup lock.
+  private DimensionTable getOpenDimensionTable() {
+    Preconditions.checkState(!_shutDown, "Dimension table: %s is shut down", _tableNameWithType);
+    return _dimensionTable.get();
   }
 
   @Nullable

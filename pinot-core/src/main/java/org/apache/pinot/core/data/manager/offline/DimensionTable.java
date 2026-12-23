@@ -26,6 +26,11 @@ import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.data.readers.PrimaryKey;
 
 
+/// Lookup table of a dimension table, from the primary key to the values of the row.
+///
+/// Lookups come from the query threads without any coordination, so implementations must support concurrent lookups.
+/// [#close] is not coordinated with the lookups: when it releases what the lookups read from, the caller must make sure
+/// that no lookup is in progress, and that none starts afterwards.
 public interface DimensionTable extends Closeable {
 
   List<String> getPrimaryKeyColumns();
