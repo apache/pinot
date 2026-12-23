@@ -24,7 +24,7 @@ export function getUserTableSelection({ tables, excludeTables }: Pick<UserRespon
   const excluded = new Set(excludedTables);
   const isExcluded = (name: string) => excluded.has(name) || excluded.has(name.replace(/_(OFFLINE|REALTIME)$/, ''));
   const isVisible = (name: string | null): name is string => name != null && !isExcluded(name);
-  const selectedTables = (tables ?? []).filter(isVisible);
+  const selectedTables = [...new Set((tables ?? []).filter(isVisible))];
 
   // The selector returns only visible names. Keep hidden entries and the original order on ordinary edits.
   function mergeSelection(next: string[], original: UserResponse['tables']) {

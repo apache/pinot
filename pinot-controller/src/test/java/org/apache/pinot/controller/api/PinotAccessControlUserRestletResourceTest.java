@@ -89,6 +89,25 @@ public class PinotAccessControlUserRestletResourceTest {
   }
 
   @Test
+  public void testUpdateWithBlankFineGrainedPermission()
+      throws Exception {
+    String username = "invalidPermission";
+    UserConfig config = _userConfigBuilder.setUsername(username).setComponentType(ComponentType.CONTROLLER).build();
+    PinotHelixResourceManager manager = TEST_INSTANCE.getHelixResourceManager();
+    manager.addUser(config);
+    String path = ZKMetadataProvider.constructPropertyStorePathForUserConfig(config.getUsernameWithComponent());
+    int version = ZKMetadataProvider.getZnRecord(TEST_INSTANCE.getPropertyStore(), path).getVersion();
+
+    ObjectNode edit = (ObjectNode) config.toJsonNode();
+    edit.putArray(UserConfig.FINE_GRAINED_PERMISSIONS_KEY).add(" ");
+    PinotAccessControlUserRestletResource resource = new PinotAccessControlUserRestletResource(manager);
+    ControllerApplicationException failure = expectThrows(ControllerApplicationException.class,
+        () -> resource.updateUserConfig(username, "CONTROLLER", false, edit.toString()));
+    assertEquals(failure.getResponse().getStatus(), 400);
+    assertEquals(ZKMetadataProvider.getZnRecord(TEST_INSTANCE.getPropertyStore(), path).getVersion(), version);
+  }
+
+  @Test
   public void testConcurrentUserUpdate()
       throws Exception {
     String username = "concurrentEdit";

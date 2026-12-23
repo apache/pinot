@@ -30,6 +30,14 @@ test('skip null and excluded names for display without changing the stored list'
   assert.deepEqual(user.excludeTables, [null, 'B']);
 });
 
+test('show duplicate tables once and preserve them until unchecked', () => {
+  const tables = ['A', 'A', 'B'];
+  const { selectedTables, mergeSelection } = getUserTableSelection({ tables });
+  assert.deepEqual(selectedTables, ['A', 'B']);
+  assert.deepEqual(mergeSelection([...selectedTables, 'C'], tables), ['A', 'A', 'B', 'C']);
+  assert.deepEqual(mergeSelection(selectedTables.slice(1), tables), ['B']);
+});
+
 test('ordinary table edits preserve hidden entries and restore the original list on a round trip', () => {
   const user = { tables: ['A', 'B', null], excludeTables: ['B'] };
   const { selectedTables, mergeSelection } = getUserTableSelection(user);

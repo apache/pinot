@@ -46,6 +46,7 @@ import org.apache.helix.store.zk.ZkHelixPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.pinot.common.metadata.ZKMetadataProvider;
 import org.apache.pinot.common.utils.BcryptUtils;
+import org.apache.pinot.common.utils.config.AccessControlUserConfigUtils;
 import org.apache.pinot.controller.api.access.AccessType;
 import org.apache.pinot.controller.api.access.Authenticate;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
@@ -270,6 +271,7 @@ public class PinotAccessControlUserRestletResource {
         request.put(UserConfig.PASSWORD_KEY, current.getSimpleField(UserConfig.PASSWORD_KEY));
       }
       UserConfig userConfig = JsonUtils.jsonNodeToObject(request, UserConfig.class);
+      AccessControlUserConfigUtils.validateFineGrainedPermissions(userConfig.getFineGrainedPermissions());
       if (passwordChanged) {
         userConfig.setPassword(BcryptUtils.encrypt(userConfig.getPassword()));
       }
