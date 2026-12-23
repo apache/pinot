@@ -376,15 +376,18 @@ export type TableList = {
 
 export type UserObject = {
   username: string;
+  usernameWithComponent?: string;
   password: string;
   component: string;
   role: string;
-  tables: Array<string>;
-  permissions: Array<string>;
+  tables?: Array<string>;
+  excludeTables?: Array<string>;
+  permissions?: Array<string>;
+  fineGrainedPermissions?: Array<string>;
 };
 
 export type UserList = {
-  users: UserObject;
+  users: Record<string, UserObject>;
 };
 
 export interface TaskProgressResponse {
