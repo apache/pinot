@@ -280,8 +280,8 @@ public class BloomFilterSegmentPrunerTest {
       SegmentGeneratorConfig generatorConfig = new SegmentGeneratorConfig(tableConfig, schema);
       generatorConfig.setSegmentName("multiValueDecimalSegment");
       generatorConfig.setOutDir(indexDir.getAbsolutePath());
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(generatorConfig, new GenericRowRecordReader(List.of(row, row2)));
+      SegmentIndexCreationDriver driver =
+          new SegmentIndexCreationDriver(generatorConfig, new GenericRowRecordReader(List.of(row, row2)));
       driver.build();
       segment = ImmutableSegmentLoader.load(new File(indexDir, "multiValueDecimalSegment"),
           new IndexLoadingConfig(bloomTableConfig, schema));
@@ -360,8 +360,8 @@ public class BloomFilterSegmentPrunerTest {
     SegmentGeneratorConfig generatorConfig = new SegmentGeneratorConfig(tableConfig, schema);
     generatorConfig.setSegmentName("literalFormsSegment");
     generatorConfig.setOutDir(indexDir.getAbsolutePath());
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(generatorConfig, new GenericRowRecordReader(List.of(row, row2)));
+    SegmentIndexCreationDriver driver =
+        new SegmentIndexCreationDriver(generatorConfig, new GenericRowRecordReader(List.of(row, row2)));
     driver.build();
     File segmentDir = new File(indexDir, "literalFormsSegment");
     ImmutableSegment segment =
