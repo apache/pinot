@@ -1974,7 +1974,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       if (response.getExceptionsSize() != 0) {
         QueryProcessingException exception = response.getExceptions().get(0);
         throw new QueryException(QueryErrorCode.fromErrorCode(exception.getErrorCode()),
-            "Caught exception while executing subquery: " + subquery + ": " + exception.getMessage());
+            "Caught exception while executing subquery: " + exception.getMessage());
       }
       if (getCursor) {
         // Recursive requests share the context, so nested scans and their lookups accumulate independently.

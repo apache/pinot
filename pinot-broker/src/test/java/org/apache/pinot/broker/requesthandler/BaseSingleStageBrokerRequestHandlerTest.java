@@ -694,6 +694,21 @@ public class BaseSingleStageBrokerRequestHandlerTest {
   }
 
   @Test
+  public void testSubqueryValidationErrorOmitsInnerSql()
+      throws Exception {
+    PinotConfiguration config = new PinotConfiguration(Map.of(Broker.DISABLE_GROOVY, true));
+    BaseSingleStageBrokerRequestHandler handler = createHybridHandlerWithTimeBoundary(new AtomicReference<>(), config);
+    String innerSql = "SELECT ID_SET(created_15min) FROM myTable WHERE "
+        + "groovy('{\"returnType\":\"INT\",\"isSingleValue\":true}', 'arg0 + 314159', created_15min) > 0";
+    String sql = "SELECT COUNT(*) FROM myTable WHERE IN_SUBQUERY(created_15min, '"
+        + innerSql.replace("'", "''") + "') = 1";
+    BrokerResponseNative response = handleRequest(handler, sql, null);
+    assertSingleException(response, QueryErrorCode.QUERY_VALIDATION,
+        "Groovy transform functions are disabled for queries");
+    assertFalse(response.getExceptions().get(0).getMessage().contains("314159"));
+  }
+
+  @Test
   public void testPartitionedSubqueryValidationReusesCompilationPerRequest()
       throws Exception {
     PinotConfiguration config = new PinotConfiguration();
