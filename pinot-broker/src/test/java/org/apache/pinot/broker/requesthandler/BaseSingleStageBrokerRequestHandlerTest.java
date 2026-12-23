@@ -727,19 +727,30 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     }
   }
 
-  @Test
-  public void testPartitionedSubqueryWithMultilineScript()
+  @DataProvider
+  public Object[][] invalidSubqueryScriptOperands() {
+    return new Object[][]{
+        {"42", "Second argument of GROOVY must be a string literal"},
+        {"'arg0 +\n1'", "Invalid Groovy script format"},
+        {"'arg0 +'", "Invalid Groovy script"},
+    };
+  }
+
+  @Test(dataProvider = "invalidSubqueryScriptOperands")
+  public void testPartitionedSubqueryWithInvalidScript(String scriptOperand, String expectedMessage)
       throws Exception {
     PinotConfiguration config = new PinotConfiguration();
     config.setProperty(Broker.DISABLE_GROOVY, false);
     BaseSingleStageBrokerRequestHandler handler = createHybridHandlerWithTimeBoundary(new AtomicReference<>(), config);
     String innerSql = "SELECT ID_SET(created_15min) FROM myTable WHERE "
-        + "groovy('{\"returnType\":\"INT\",\"isSingleValue\":true}', 'arg0 +\n1', created_15min) > 0";
+        + "groovy('{\"returnType\":\"INT\",\"isSingleValue\":true}', " + scriptOperand + ", created_15min) > 0";
     String sql = "SELECT COUNT(*) FROM myTable WHERE IN_PARTITIONED_SUBQUERY(created_15min, '"
         + innerSql.replace("'", "''") + "') = 1";
     BrokerResponseNative response = handleRequest(handler, sql, null);
-    assertSingleException(response, QueryErrorCode.QUERY_VALIDATION, "Invalid Groovy script format");
-    assertFalse(response.getExceptions().get(0).getMessage().contains("arg0"));
+    assertEquals(response.getExceptions().size(), 1);
+    QueryProcessingException error = response.getExceptions().get(0);
+    assertEquals(error.getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
+    assertEquals(error.getMessage(), QueryErrorCode.QUERY_VALIDATION.getDefaultMessage() + ": " + expectedMessage);
   }
 
   @Test
