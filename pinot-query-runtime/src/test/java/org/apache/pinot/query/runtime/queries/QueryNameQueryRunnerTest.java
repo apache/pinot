@@ -572,6 +572,76 @@ public class QueryNameQueryRunnerTest extends QueryRunnerTestBase {
     assertTrue(e.getMessage().contains("ambiguous"), e.getMessage());
   }
 
+  /// `*` in a subquery or `WITH` item names its columns after their display names only, so a `SELECT` reading it with
+  /// another query name would fail, or read a column of an outer query with that name: the second query would compare
+  /// `col2` with the `col1` of the same row
+  @Test
+  public void testStarInDerivedTableRejectedWhenItDropsQueryNames() {
+    for (String sql : List.of("SELECT name FROM (SELECT * FROM renamed)",
+        "SELECT col2 FROM renamed r WHERE col2 IN (SELECT name FROM (SELECT * FROM renamed))",
+        "WITH t AS (SELECT * FROM renamed) SELECT col1 FROM t",
+        "SELECT r.col2 FROM renamed r JOIN (SELECT * FROM renamed) d ON r.name = d.col1",
+        "SELECT col1 FROM (SELECT d.* FROM renamed d)",
+        "SELECT col1 FROM (SELECT * FROM renamed UNION ALL SELECT * FROM renamed)",
+        "SELECT col1 FROM (SELECT col1 FROM (SELECT * FROM renamed))",
+        // `m2` is a query name of the column displayed as `amount`
+        "SELECT amount FROM (SELECT * FROM swapped)")) {
+      Exception e = expectThrows(Exception.class, () -> planQuery(sql));
+      assertTrue(e.getMessage().contains("is not supported in a subquery or WITH clause"), sql + ": " + e.getMessage());
+    }
+  }
+
+  /// The physical optimizer maps the distribution of a set op input by position, whatever its row type
+  @Test
+  public void testSetOpsWithPhysicalOptimizer()
+      throws Exception {
+    for (String setOp : List.of("UNION", "INTERSECT", "EXCEPT")) {
+      assertQuery("SET usePhysicalOptimizer=true; SELECT * FROM renamed " + setOp + " SELECT * FROM renamed",
+          "SELECT col1, col2, col3, ts FROM renamed " + setOp + " SELECT col1, col2, col3, ts FROM renamed",
+          List.of("col1", "col2", "col3", "ts"));
+      assertQuery("SET usePhysicalOptimizer=true; SELECT name FROM renamed " + setOp + " SELECT col1 FROM a",
+          "SELECT col1 FROM renamed " + setOp + " SELECT col1 FROM a", List.of("name"));
+    }
+  }
+
+  @Test
+  public void testStarAllowedWhereItKeepsQueryNames()
+      throws Exception {
+    // Outermost query
+    assertQuery("SELECT * FROM renamed UNION ALL SELECT * FROM renamed",
+        "SELECT col1, col2, col3, ts FROM renamed UNION ALL SELECT col1, col2, col3, ts FROM renamed",
+        List.of("col1", "col2", "col3", "ts"));
+    // Columns listed by name keep the names the query wrote
+    assertQuery("SELECT name FROM (SELECT name, col2 FROM renamed)", "SELECT col1 FROM renamed", List.of("name"));
+    // `*` of a subquery that lists its columns, read by IN
+    assertQuery("SELECT col2 FROM renamed WHERE col1 IN (SELECT * FROM (SELECT name FROM renamed WHERE name <> 'foo'))",
+        "SELECT col2 FROM renamed WHERE col1 IN (SELECT col1 FROM renamed WHERE col1 <> 'foo')", List.of("col2"));
+    // `*` of a table in the default mode, joined with a table resolving aliases
+    assertQuery("SELECT d.col1 FROM renamed r JOIN (SELECT a.* FROM a) d ON r.name = d.col1",
+        "SELECT d.col1 FROM renamed r JOIN (SELECT a.* FROM a) d ON r.col1 = d.col1", List.of("col1"));
+    // Every column of `special` has a single query name, its display name, on this case-insensitive cluster: `Name`
+    // and `name` are ambiguous there
+    assertQuery("SELECT \"Order Id\" FROM (SELECT * FROM special)", "SELECT col3 FROM special", List.of("Order Id"));
+    // The default mode
+    assertQuery("SELECT col1 FROM (SELECT * FROM ignored)", "SELECT col1 FROM ignored", List.of("col1"));
+  }
+
+  /// Calcite groups by the `SELECT` item itself for an ordinal and qualifies it with its field name, which would name
+  /// the item after the display name of the column: `name` would be `col1`, and the subquery would compare `col2` with
+  /// the `col1` of the same row of the outer query. H2 does not group by ordinal.
+  @Test
+  public void testItemsGroupedByOrdinalKeepTheirQueryNames()
+      throws Exception {
+    assertQuery("SELECT name, COUNT(*) FROM renamed GROUP BY 1", "SELECT col1, COUNT(*) FROM renamed GROUP BY col1",
+        List.of("name", "EXPR$1"));
+    assertQuery("SELECT m2, COUNT(*) FROM swapped GROUP BY 1", "SELECT col3, COUNT(*) FROM swapped GROUP BY col3",
+        List.of("m2", "EXPR$1"));
+    assertQuery("SELECT s.m2, col1 FROM swapped s GROUP BY 1, 2",
+        "SELECT s.col3, col2 FROM swapped s GROUP BY s.col3, col2", List.of("m2", "col1"));
+    assertQuery("SELECT col2 FROM renamed r WHERE col2 IN (SELECT name FROM (SELECT r2.name, COUNT(*) FROM renamed r2 "
+            + "GROUP BY 1))", "SELECT col2 FROM renamed WHERE col2 IN (SELECT col1 FROM renamed)", List.of("col2"));
+  }
+
   /// Servers parse the filter arguments of the theta sketch functions against physical column names, so with the swap
   /// `col1 = 'foo'` would filter on the column queried as `col2`
   @Test

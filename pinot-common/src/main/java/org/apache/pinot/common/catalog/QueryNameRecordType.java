@@ -49,6 +49,8 @@ public class QueryNameRecordType extends RelRecordType {
   private final Map<String, RelDataTypeField> _fieldByPhysicalColumnName;
   // Every query name with its physical column, sorted by query name, for the type string
   private final String _queryNames;
+  // Whether a query name of a column differs from its field name, see #hasQueryNamesOtherThanFieldNames()
+  private final boolean _hasQueryNamesOtherThanFieldNames;
 
   /// @param fields the fields of the columns, named after their display names
   public QueryNameRecordType(String tableName, ColumnNameResolver resolver, List<RelDataTypeField> fields) {
@@ -70,6 +72,16 @@ public class QueryNameRecordType extends RelRecordType {
         _fieldByPhysicalColumnName.put(physicalColumnName, field);
       }
     }
+    boolean hasQueryNamesOtherThanFieldNames = false;
+    for (Map.Entry<String, String> entry : resolver.getQueryNameMap().entrySet()) {
+      RelDataTypeField field = _fieldByPhysicalColumnName.get(entry.getValue());
+      if (field != null && !(resolver.isIgnoreCase() ? field.getName().equalsIgnoreCase(entry.getKey())
+          : field.getName().equals(entry.getKey()))) {
+        hasQueryNamesOtherThanFieldNames = true;
+        break;
+      }
+    }
+    _hasQueryNamesOtherThanFieldNames = hasQueryNamesOtherThanFieldNames;
     // The constructor of the parent class computed the digest before the fields above were set
     computeDigest();
   }
@@ -80,6 +92,13 @@ public class QueryNameRecordType extends RelRecordType {
 
   public ColumnNameMode getColumnNameMode() {
     return _resolver.getColumnNameMode();
+  }
+
+  /// Returns whether a column has a query name other than its field name, its display name. A query that copies the
+  /// fields of this row type with `*`, into a subquery or a `WITH` item, names the copy after the field names only, so
+  /// such a query name does not exist for the copy.
+  public boolean hasQueryNamesOtherThanFieldNames() {
+    return _hasQueryNamesOtherThanFieldNames;
   }
 
   /// Returns the field of the column the given query name refers to, or `null` if no column of this row type has that
