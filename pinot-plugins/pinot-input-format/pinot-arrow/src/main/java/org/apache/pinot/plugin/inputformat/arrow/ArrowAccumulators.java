@@ -20,8 +20,6 @@ package org.apache.pinot.plugin.inputformat.arrow;
 
 import com.google.common.base.Preconditions;
 import java.io.IOException;
-import java.util.Collections;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
@@ -35,31 +33,26 @@ import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.arrow.vector.types.pojo.DictionaryEncoding;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.util.VectorAppender;
-import org.apache.pinot.spi.data.FieldSpec;
-import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.ColumnReader;
 
 
-/// Package-private helper shared by [ArrowColumnReaderFactory] and
-/// [ArrowFileColumnReaderFactory]: walks every record batch in an [ArrowReader],
+/// Package-private helper of [ArrowColumnReaderFactory]: walks every record batch in an [ArrowReader],
 /// concatenates each wanted column's values into a per-column accumulator [FieldVector] via
 /// Arrow's [VectorAppender], and produces one [ArrowColumnReader] per accumulator.
 ///
 /// Accumulator vectors are allocated against the caller-supplied [BufferAllocator]. The
-/// caller (factory) owns and closes them via [Result#getAccumulators()]; this helper does
+/// caller (factory) owns and closes them via [Result#accumulators()]; this helper does
 /// not retain references.
 final class ArrowAccumulators {
 
   private ArrowAccumulators() {
   }
 
-  static Result populate(ArrowReader reader, BufferAllocator allocator, Schema targetSchema,
-      @Nullable Set<String> colsToRead, boolean extractRawTimeValues)
+  /// @param columns the columns to accumulate; the ones the reader does not have are skipped
+  static Result populate(ArrowReader reader, BufferAllocator allocator, Set<String> columns,
+      boolean extractRawTimeValues)
       throws IOException {
-    Set<String> wantedColumns = computeWantedColumns(targetSchema, colsToRead);
-
     VectorSchemaRoot perBatchRoot = reader.getVectorSchemaRoot();
-    Set<String> availableColumns = Collections.unmodifiableSet(collectAvailableNames(perBatchRoot));
     // Bound dictionaries, resolved up front (available once the reader's schema/footer is read, before
     // any record batch). Used to decode dictionary-encoded columns per batch, mirroring the row-major
     // ArrowRecordExtractor (setReader + prepareBatch); empty when no column is dictionary-encoded.
@@ -73,7 +66,7 @@ final class ArrowAccumulators {
       Map<String, VectorAppender> appenders = new LinkedHashMap<>();
       for (FieldVector source : perBatchRoot.getFieldVectors()) {
         String name = source.getField().getName();
-        if (!wantedColumns.isEmpty() && !wantedColumns.contains(name)) {
+        if (!columns.contains(name)) {
           continue;
         }
         // Dictionary-encoded columns (the standard Arrow representation for low-cardinality strings)
@@ -107,10 +100,12 @@ final class ArrowAccumulators {
       // through the same code path — VectorAppender handles either correctly. An input with no
       // non-empty batches yields zero-doc accumulators, mirroring the row-major path's handling of
       // an empty source (a zero-doc segment) rather than throwing.
+      int totalDocs = 0;
       while (reader.loadNextBatch()) {
         if (perBatchRoot.getRowCount() == 0) {
           continue;
         }
+        totalDocs = Math.addExact(totalDocs, perBatchRoot.getRowCount());
         for (FieldVector source : perBatchRoot.getFieldVectors()) {
           VectorAppender appender = appenders.get(source.getField().getName());
           if (appender == null) {
@@ -136,7 +131,7 @@ final class ArrowAccumulators {
             new ArrowColumnReader(entry.getKey(), entry.getValue(), extractRawTimeValues));
       }
 
-      return new Result(accumulators, readers, availableColumns);
+      return new Result(accumulators, readers, totalDocs);
     } catch (RuntimeException | IOException e) {
       IOException closeFailure = closeAll(accumulators);
       if (closeFailure != null) {
@@ -146,40 +141,12 @@ final class ArrowAccumulators {
     }
   }
 
-  /// Resolve the set of columns to read: an explicit non-empty `colsToRead`, otherwise every
-  /// non-virtual column in `targetSchema`. Shared by both columnar factories (materialized and
-  /// file-backed) so the selection rule lives in one place.
-  static Set<String> computeWantedColumns(Schema targetSchema, @Nullable Set<String> colsToRead) {
-    if (colsToRead != null && !colsToRead.isEmpty()) {
-      return new HashSet<>(colsToRead);
-    }
-    Set<String> targetColumns = new HashSet<>();
-    for (FieldSpec fieldSpec : targetSchema.getAllFieldSpecs()) {
-      if (!fieldSpec.isVirtualColumn()) {
-        targetColumns.add(fieldSpec.getName());
-      }
-    }
-    return targetColumns;
-  }
-
-  private static Set<String> collectAvailableNames(VectorSchemaRoot root) {
-    Set<String> names = new HashSet<>();
-    for (FieldVector vector : root.getFieldVectors()) {
-      names.add(vector.getField().getName());
-    }
-    return names;
-  }
-
   /// Close each accumulator vector, accumulating the first failure as an [IOException].
-  /// Used by both factory `close()` paths so the per-vector close loop lives once.
   ///
-  /// @param accumulators per-column accumulator vectors to close; may be `null`
+  /// @param accumulators per-column accumulator vectors to close
   /// @return the first close failure encountered, or `null` if all closes succeeded
   @Nullable
-  static IOException closeAll(@Nullable Map<String, FieldVector> accumulators) {
-    if (accumulators == null) {
-      return null;
-    }
+  static IOException closeAll(Map<String, FieldVector> accumulators) {
     IOException firstException = null;
     for (FieldVector vector : accumulators.values()) {
       try {
@@ -193,28 +160,6 @@ final class ArrowAccumulators {
     return firstException;
   }
 
-  static final class Result {
-    private final Map<String, FieldVector> _accumulators;
-    private final Map<String, ColumnReader> _readers;
-    private final Set<String> _availableColumns;
-
-    Result(Map<String, FieldVector> accumulators, Map<String, ColumnReader> readers,
-        Set<String> availableColumns) {
-      _accumulators = accumulators;
-      _readers = readers;
-      _availableColumns = availableColumns;
-    }
-
-    Map<String, FieldVector> getAccumulators() {
-      return _accumulators;
-    }
-
-    Map<String, ColumnReader> getReaders() {
-      return _readers;
-    }
-
-    Set<String> getAvailableColumns() {
-      return _availableColumns;
-    }
+  record Result(Map<String, FieldVector> accumulators, Map<String, ColumnReader> readers, int totalDocs) {
   }
 }
