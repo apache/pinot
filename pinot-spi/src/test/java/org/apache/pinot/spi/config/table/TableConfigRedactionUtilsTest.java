@@ -117,7 +117,8 @@ public class TableConfigRedactionUtilsTest {
         .setSegmentAssignmentConfigMap(Map.of(tier, segmentAssignment))
         .build();
     stored.getIndexingConfig().setTierOverwrites(JsonUtils.objectToJsonNode(Map.of(tier, Map.of(
-        "loadMode", "MMAP", "streamConfigs", Map.of(STREAM_PASSWORD_KEY, "synthetic-stream-value")))));
+        "loadMode", "MMAP", "bloomFilterConfigs", Map.of("device_token", BloomFilterConfig.DEFAULT),
+        "streamConfigs", Map.of(STREAM_PASSWORD_KEY, "synthetic-stream-value")))));
     stored.setFieldConfigList(List.of(new FieldConfig.Builder("device")
         .withTierOverwrites(JsonUtils.objectToJsonNode(Map.of(tier, Map.of(
             "encodingType", "DICTIONARY", "properties", Map.of("password", "synthetic-field-value")))))
@@ -128,6 +129,8 @@ public class TableConfigRedactionUtilsTest {
     assertEquals(redacted.getSegmentAssignmentConfigMap(), stored.getSegmentAssignmentConfigMap());
     JsonNode indexingOverride = redacted.getIndexingConfig().getTierOverwrites().path(tier);
     assertEquals(indexingOverride.path("loadMode").asText(), "MMAP");
+    assertEquals(indexingOverride.path("bloomFilterConfigs").path("device_token"),
+        JsonUtils.objectToJsonNode(BloomFilterConfig.DEFAULT));
     assertEquals(indexingOverride.path("streamConfigs").path(STREAM_PASSWORD_KEY).asText(), MARKER);
     JsonNode fieldOverride = redacted.getFieldConfigList().get(0).getTierOverwrites().path(tier);
     assertEquals(fieldOverride.path("encodingType").asText(), "DICTIONARY");
@@ -135,6 +138,31 @@ public class TableConfigRedactionUtilsTest {
     TableConfigRedactionUtils.rejectRedactedValues(stored);
     assertThrows(TableConfigRedactionUtils.UnresolvedCredentialException.class,
         () -> TableConfigRedactionUtils.rejectRedactedValues(redacted));
+  }
+
+  @Test
+  public void testPostPartialUpsertTransformsUseExpressionRedaction() {
+    String comparison = "page_token = 'example'";
+    String credentialExpression = "concat('password=synthetic-value', tag)";
+    TableConfig stored = new TableConfigBuilder(TableType.REALTIME).setTableName("upsertExpressions").build();
+    UpsertConfig upsert = new UpsertConfig(UpsertConfig.Mode.PARTIAL);
+    stored.setUpsertConfig(upsert);
+    upsert.setPostPartialUpsertTransformConfigs(List.of(new TransformConfig("matches", comparison)));
+
+    TableConfig comparisonOnly = TableConfigRedactionUtils.redactForLegacyRead(stored);
+    assertEquals(comparisonOnly.getUpsertConfig().getPostPartialUpsertTransformConfigs().get(0).getTransformFunction(),
+        comparison);
+    TableConfigRedactionUtils.rejectRedactedValues(comparisonOnly);
+
+    upsert.setPostPartialUpsertTransformConfigs(List.of(new TransformConfig("matches", comparison),
+        new TransformConfig("derived", credentialExpression)));
+    TableConfig redacted = TableConfigRedactionUtils.redact(stored);
+    List<TransformConfig> transforms = redacted.getUpsertConfig().getPostPartialUpsertTransformConfigs();
+    assertEquals(transforms.get(0).getTransformFunction(), comparison);
+    assertEquals(transforms.get(1).getTransformFunction(), credentialExpression.replace("synthetic-value", MARKER));
+    assertRejectsRedactedValues(redacted);
+    assertThrows(TableConfigRedactionUtils.RedactedExpressionException.class,
+        () -> TableConfigRedactionUtils.redactForLegacyRead(stored));
   }
 
   @Test

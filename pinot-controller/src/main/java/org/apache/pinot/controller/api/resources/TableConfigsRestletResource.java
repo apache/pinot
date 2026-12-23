@@ -165,7 +165,8 @@ public class TableConfigsRestletResource {
   @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_TABLE_CONFIGS)
   @Authenticate(AccessType.READ)
   @ApiOperation(value = "Get the TableConfigs for a given raw tableName",
-      notes = "Returns the schema and redacted table configs for a given raw table name")
+      notes = "Returns the schema and redacted table configs for a given raw table name. Returns 409 if an "
+          + "expression contains a redacted credential.")
   public String getConfig(
       @ApiParam(value = "Raw table name", required = true) @PathParam("tableName") String tableName,
       @Context HttpHeaders headers) {
@@ -179,9 +180,11 @@ public class TableConfigsRestletResource {
       TableConfig offlineTableConfig = _pinotHelixResourceManager.getOfflineTableConfig(tableName, false, false);
       TableConfig realtimeTableConfig = _pinotHelixResourceManager.getRealtimeTableConfig(tableName, false, false);
       TableConfigs config = new TableConfigs(tableName, schema,
-          offlineTableConfig != null ? TableConfigRedactionUtils.redact(offlineTableConfig) : null,
-          realtimeTableConfig != null ? TableConfigRedactionUtils.redact(realtimeTableConfig) : null);
+          offlineTableConfig != null ? TableConfigRedactionUtils.redactForLegacyRead(offlineTableConfig) : null,
+          realtimeTableConfig != null ? TableConfigRedactionUtils.redactForLegacyRead(realtimeTableConfig) : null);
       return config.toJsonString();
+    } catch (TableConfigRedactionUtils.RedactedExpressionException e) {
+      throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.CONFLICT);
     } catch (Exception e) {
       throw new ControllerApplicationException(LOGGER, "Failed to retrieve TableConfigs",
           Response.Status.INTERNAL_SERVER_ERROR, e, ExceptionLogMode.TYPE_ONLY);

@@ -590,7 +590,9 @@ public class PinotTableRestletResource {
   @Path("/tables/{tableName}")
   @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_TABLE_CONFIG)
   @Produces(MediaType.APPLICATION_JSON)
-  @ApiOperation(value = "Lists the table configs", notes = "Returns redacted configs keyed by table type")
+  @ApiOperation(value = "Lists the table configs",
+      notes = "Returns redacted configs keyed by table type. Returns 409 if an expression contains a redacted "
+          + "credential.")
   public String listTableConfigs(
       @ApiParam(value = "Name of the table", required = true) @PathParam("tableName") String tableName,
       @ApiParam(value = "realtime|offline") @QueryParam("type") String tableTypeStr, @Context HttpHeaders headers) {
@@ -602,14 +604,14 @@ public class PinotTableRestletResource {
           && _pinotHelixResourceManager.hasOfflineTable(tableName)) {
         TableConfig tableConfig = _pinotHelixResourceManager.getOfflineTableConfig(tableName, false, false);
         Preconditions.checkNotNull(tableConfig);
-        ret.set(TableType.OFFLINE.name(), TableConfigRedactionUtils.redact(tableConfig).toJsonNode());
+        ret.set(TableType.OFFLINE.name(), TableConfigRedactionUtils.redactForLegacyRead(tableConfig).toJsonNode());
       }
 
       if ((tableTypeStr == null || TableType.REALTIME.name().equalsIgnoreCase(tableTypeStr))
           && _pinotHelixResourceManager.hasRealtimeTable(tableName)) {
         TableConfig tableConfig = _pinotHelixResourceManager.getRealtimeTableConfig(tableName, false, false);
         Preconditions.checkNotNull(tableConfig);
-        ret.set(TableType.REALTIME.name(), TableConfigRedactionUtils.redact(tableConfig).toJsonNode());
+        ret.set(TableType.REALTIME.name(), TableConfigRedactionUtils.redactForLegacyRead(tableConfig).toJsonNode());
       }
 
       if (ret.isEmpty()) {
@@ -617,6 +619,8 @@ public class PinotTableRestletResource {
         throw new TableNotFoundException("Table " + tableNameWithType + " does not exist");
       }
       return ret.toString();
+    } catch (TableConfigRedactionUtils.RedactedExpressionException e) {
+      throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.CONFLICT);
     } catch (TableNotFoundException e) {
       throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.NOT_FOUND, e);
     } catch (Exception e) {

@@ -20,7 +20,10 @@ package org.apache.pinot.controller.api.resources;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import java.io.IOException;
+import java.net.URI;
+import java.net.URLConnection;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import javax.ws.rs.core.Response;
 import org.apache.commons.lang3.tuple.Pair;
@@ -31,6 +34,8 @@ import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableConfigRedactionUtils;
 import org.apache.pinot.spi.config.table.TableCustomConfig;
 import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
+import org.apache.pinot.spi.config.table.ingestion.TransformConfig;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
@@ -131,6 +136,34 @@ public class PinotReadOnlyTableConfigResourceTest extends ControllerTest {
     assertTrue(legacyCombined.has("offline"), legacyCombined.toString());
     assertFalse(legacyCombined.has("responseType"), legacyCombined.toString());
     assertFalse(legacyCombined.toString().contains(LITERAL_PASSWORD), legacyCombined.toString());
+  }
+
+  @Test
+  public void testLegacyConfigReadsRejectMaskedExpressions()
+      throws Exception {
+    String tableName = "readOnlyExpressions";
+    String syntheticValue = "test-transform-value";
+    addDummySchema(tableName);
+    TableConfig stored = createDummyTableConfig(tableName, TableType.OFFLINE);
+    addTableConfig(stored);
+    IngestionConfig ingestion = new IngestionConfig();
+    ingestion.setTransformConfigs(List.of(new TransformConfig("derived", "concat('password=" + syntheticValue
+        + "', tag)")));
+    stored.setIngestionConfig(ingestion);
+    assertTrue(ZKMetadataProvider.setTableConfig(_propertyStore, stored));
+
+    for (String url : List.of(controllerUrl("/tables/" + tableName + "?type=OFFLINE"),
+        controllerUrl("/tableConfigs/" + tableName))) {
+      Pair<Integer, String> response = sendGetRequestWithStatusCode(url, READ_ONLY_HEADERS);
+      assertEquals(response.getLeft().intValue(), Response.Status.CONFLICT.getStatusCode());
+      assertTrue(response.getRight().contains("tableSpec.tableConfigURI"));
+      assertFalse(response.getRight().contains(syntheticValue));
+    }
+
+    // Legacy batch clients read the default URL through getInputStream before configuring segment generation.
+    URLConnection legacyFetch = URI.create(controllerUrl("/tables/" + tableName)).toURL().openConnection();
+    READ_ONLY_HEADERS.forEach(legacyFetch::setRequestProperty);
+    expectThrows(IOException.class, legacyFetch::getInputStream);
   }
 
   @Test

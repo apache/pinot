@@ -73,17 +73,19 @@ public final class TableConfigRedactionUtils {
   private static final JsonPointer EXPRESSION_OVERRIDES = JsonPointer.compile("/query/expressionOverrideMap");
   private static final JsonPointer FILTER_CONFIG = JsonPointer.compile("/ingestionConfig/filterConfig");
   private static final JsonPointer TRANSFORM_CONFIGS = JsonPointer.compile("/ingestionConfig/transformConfigs");
+  private static final JsonPointer POST_PARTIAL_UPSERT_TRANSFORMS =
+      JsonPointer.compile("/upsertConfig/postPartialUpsertTransformConfigs");
   private static final JsonPointer ENRICHMENT_CONFIGS = JsonPointer.compile("/ingestionConfig/enrichmentConfigs");
   private static final JsonPointer ENRICHMENT_FUNCTIONS = JsonPointer.compile("/properties/fieldToFunctionMap");
   private static final JsonPointer MATERIALIZED_VIEW_TASK =
       JsonPointer.compile("/task/taskTypeConfigsMap/" + MaterializedViewTask.TASK_TYPE);
+  private static final List<JsonPointer> INDEXING_COLUMN_MAPS = List.of(
+      JsonPointer.compile("/bloomFilterConfigs"),
+      JsonPointer.compile("/jsonIndexConfigs"),
+      JsonPointer.compile("/segmentPartitionConfig/columnPartitionMap"),
+      JsonPointer.compile("/noDictionaryConfig"),
+      JsonPointer.compile("/multiColumnTextIndexConfig/perColumnProperties"));
   private static final List<JsonPointer> SEMANTIC_KEY_MAPS = List.of(
-      JsonPointer.compile("/tableIndexConfig/bloomFilterConfigs"),
-      JsonPointer.compile("/tableIndexConfig/jsonIndexConfigs"),
-      JsonPointer.compile("/tableIndexConfig/segmentPartitionConfig/columnPartitionMap"),
-      JsonPointer.compile("/tableIndexConfig/noDictionaryConfig"),
-      JsonPointer.compile("/tableIndexConfig/multiColumnTextIndexConfig/perColumnProperties"),
-      JsonPointer.compile("/" + TableConfig.INDEXING_CONFIG_KEY + "/" + TableConfig.TIER_OVERWRITES_KEY),
       JsonPointer.compile("/" + TableConfig.INSTANCE_ASSIGNMENT_CONFIG_MAP_KEY),
       JsonPointer.compile("/" + TableConfig.SEGMENT_ASSIGNMENT_CONFIG_MAP_KEY),
       JsonPointer.compile("/upsertConfig/partialUpsertStrategies"),
@@ -128,8 +130,18 @@ public final class TableConfigRedactionUtils {
 
   /// Returns a deep-copied table config with displayable credentials replaced by [#REDACTION_MARKER].
   public static TableConfig redact(TableConfig tableConfig) {
+    return redact(tableConfig, true);
+  }
+
+  /// Redacts a config for clients that may execute its expressions.
+  /// @throws RedactedExpressionException if an expression needs masking or already contains a credential marker
+  public static TableConfig redactForLegacyRead(TableConfig tableConfig) {
+    return redact(tableConfig, false);
+  }
+
+  private static TableConfig redact(TableConfig tableConfig, boolean allowRedactedExpressions) {
     Objects.requireNonNull(tableConfig, "tableConfig must not be null");
-    JsonNode redacted = redactNode(tableConfigTree(tableConfig), null, false);
+    JsonNode redacted = redactNode(tableConfigTree(tableConfig), null, false, allowRedactedExpressions);
     return toTableConfig(redacted, "Unable to create redacted table config");
   }
 
@@ -207,11 +219,21 @@ public final class TableConfigRedactionUtils {
   }
 
   private static void markSemanticKeyMaps(JsonNode config) {
-    for (JsonPointer path : SEMANTIC_KEY_MAPS) {
-      markSemanticKeyMap(config.at(path.head()), path.last().getMatchingProperty());
+    markSemanticKeyMaps(config, SEMANTIC_KEY_MAPS);
+    JsonNode indexingConfig = config.path(TableConfig.INDEXING_CONFIG_KEY);
+    markSemanticKeyMaps(indexingConfig, INDEXING_COLUMN_MAPS);
+    for (JsonNode tierOverride : indexingConfig.path(TableConfig.TIER_OVERWRITES_KEY)) {
+      markSemanticKeyMaps(tierOverride, INDEXING_COLUMN_MAPS);
     }
+    markSemanticKeyMap(indexingConfig, TableConfig.TIER_OVERWRITES_KEY);
     for (JsonNode fieldConfig : config.path(TableConfig.FIELD_CONFIG_LIST_KEY)) {
       markSemanticKeyMap(fieldConfig, TableConfig.TIER_OVERWRITES_KEY);
+    }
+  }
+
+  private static void markSemanticKeyMaps(JsonNode config, List<JsonPointer> paths) {
+    for (JsonPointer path : paths) {
+      markSemanticKeyMap(config.at(path.head()), path.last().getMatchingProperty());
     }
   }
 
@@ -229,13 +251,18 @@ public final class TableConfigRedactionUtils {
 
   private static void markTableExpressions(JsonNode config) {
     markExpression(config.at(FILTER_CONFIG), "filterFunction");
-    for (JsonNode transform : config.at(TRANSFORM_CONFIGS)) {
-      markExpression(transform, "transformFunction");
-    }
+    markTransformExpressions(config.at(TRANSFORM_CONFIGS));
+    markTransformExpressions(config.at(POST_PARTIAL_UPSERT_TRANSFORMS));
     markExpression(config.at(MATERIALIZED_VIEW_TASK), MaterializedViewTask.DEFINED_SQL_KEY);
     markExpressions(config.at(EXPRESSION_OVERRIDES));
     for (JsonNode enrichment : config.at(ENRICHMENT_CONFIGS)) {
       markExpressions(getEnrichmentExpressions(enrichment));
+    }
+  }
+
+  private static void markTransformExpressions(JsonNode transforms) {
+    for (JsonNode transform : transforms) {
+      markExpression(transform, "transformFunction");
     }
   }
 
@@ -410,21 +437,32 @@ public final class TableConfigRedactionUtils {
   }
 
   private static JsonNode redactNode(JsonNode node, @Nullable String fieldName, boolean parentSensitive) {
+    return redactNode(node, fieldName, parentSensitive, true);
+  }
+
+  private static JsonNode redactNode(JsonNode node, @Nullable String fieldName, boolean parentSensitive,
+      boolean allowRedactedExpressions) {
     if (node instanceof ExpressionNode) {
-      return new ExpressionNode(redactExpression(node.textValue()));
+      String expression = node.textValue();
+      String redacted = redactExpression(expression);
+      if (!allowRedactedExpressions && (!redacted.equals(expression) || expressionContainsMarker(expression))) {
+        throw new RedactedExpressionException();
+      }
+      return new ExpressionNode(redacted);
     }
     boolean sensitive = parentSensitive || isSensitiveKey(fieldName);
     if (node.isObject()) {
       ObjectNode copy = JsonUtils.newObjectNode();
       for (Map.Entry<String, JsonNode> field : node.properties()) {
-        copy.set(field.getKey(), redactNode(field.getValue(), credentialPropertyName(node, field.getKey()), sensitive));
+        copy.set(field.getKey(), redactNode(field.getValue(), credentialPropertyName(node, field.getKey()), sensitive,
+            allowRedactedExpressions));
       }
       return copy;
     }
     if (node.isArray()) {
       ArrayNode copy = JsonUtils.newArrayNode();
       for (JsonNode element : node) {
-        copy.add(redactNode(element, fieldName, sensitive));
+        copy.add(redactNode(element, fieldName, sensitive, allowRedactedExpressions));
       }
       return copy;
     }
@@ -470,6 +508,14 @@ public final class TableConfigRedactionUtils {
       return false;
     }
     return sensitive || containsCredentialMarker(value);
+  }
+
+  /// A config cannot be returned in the legacy representation because an expression has a redacted credential.
+  public static final class RedactedExpressionException extends IllegalArgumentException {
+    private RedactedExpressionException() {
+      super("Legacy table config JSON is unavailable because an expression contains a redacted credential. "
+          + "For ingestion, set tableSpec.tableConfigURI to a separately provisioned table config.");
+    }
   }
 
   /// A submitted config still contains a marker in a credential-bearing position.
