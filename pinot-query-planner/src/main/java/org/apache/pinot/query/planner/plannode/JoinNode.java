@@ -34,6 +34,7 @@ public class JoinNode extends BasePlanNode {
   private final JoinStrategy _joinStrategy;
   @Nullable
   private final RexExpression _matchCondition;
+  private final List<Integer> _nullSafeKeyPositions;
 
   public JoinNode(int stageId, DataSchema dataSchema, NodeHint nodeHint, List<PlanNode> inputs, JoinRelType joinType,
       List<Integer> leftKeys, List<Integer> rightKeys, List<RexExpression> nonEquiConditions,
@@ -44,6 +45,13 @@ public class JoinNode extends BasePlanNode {
   public JoinNode(int stageId, DataSchema dataSchema, NodeHint nodeHint, List<PlanNode> inputs, JoinRelType joinType,
       List<Integer> leftKeys, List<Integer> rightKeys, List<RexExpression> nonEquiConditions,
       JoinStrategy joinStrategy, RexExpression matchCondition) {
+    this(stageId, dataSchema, nodeHint, inputs, joinType, leftKeys, rightKeys, nonEquiConditions, joinStrategy,
+        matchCondition, List.of());
+  }
+
+  public JoinNode(int stageId, DataSchema dataSchema, NodeHint nodeHint, List<PlanNode> inputs, JoinRelType joinType,
+      List<Integer> leftKeys, List<Integer> rightKeys, List<RexExpression> nonEquiConditions,
+      JoinStrategy joinStrategy, @Nullable RexExpression matchCondition, List<Integer> nullSafeKeyPositions) {
     super(stageId, dataSchema, nodeHint, inputs);
     _joinType = joinType;
     _leftKeys = leftKeys;
@@ -51,6 +59,7 @@ public class JoinNode extends BasePlanNode {
     _nonEquiConditions = nonEquiConditions;
     _joinStrategy = joinStrategy;
     _matchCondition = matchCondition;
+    _nullSafeKeyPositions = nullSafeKeyPositions;
   }
 
   public JoinRelType getJoinType() {
@@ -78,6 +87,12 @@ public class JoinNode extends BasePlanNode {
     return _matchCondition;
   }
 
+  /// Returns the positions in [#getLeftKeys] / [#getRightKeys] of the keys compared with `IS NOT DISTINCT FROM`, where
+  /// `NULL` matches `NULL`. All other keys are compared with `=`, where `NULL` matches nothing.
+  public List<Integer> getNullSafeKeyPositions() {
+    return _nullSafeKeyPositions;
+  }
+
   @Override
   public String explain() {
     return _joinStrategy == JoinStrategy.ASOF ? "ASOF JOIN" : "JOIN";
@@ -91,7 +106,7 @@ public class JoinNode extends BasePlanNode {
   @Override
   public PlanNode withInputs(List<PlanNode> inputs) {
     return new JoinNode(_stageId, _dataSchema, _nodeHint, inputs, _joinType, _leftKeys, _rightKeys, _nonEquiConditions,
-        _joinStrategy, _matchCondition);
+        _joinStrategy, _matchCondition, _nullSafeKeyPositions);
   }
 
   @Override
@@ -108,13 +123,14 @@ public class JoinNode extends BasePlanNode {
     JoinNode joinNode = (JoinNode) o;
     return _joinType == joinNode._joinType && Objects.equals(_leftKeys, joinNode._leftKeys) && Objects.equals(
         _rightKeys, joinNode._rightKeys) && Objects.equals(_nonEquiConditions, joinNode._nonEquiConditions)
-        && _joinStrategy == joinNode._joinStrategy && Objects.equals(_matchCondition, joinNode._matchCondition);
+        && _joinStrategy == joinNode._joinStrategy && Objects.equals(_matchCondition, joinNode._matchCondition)
+        && Objects.equals(_nullSafeKeyPositions, joinNode._nullSafeKeyPositions);
   }
 
   @Override
   public int hashCode() {
     return Objects.hash(super.hashCode(), _joinType, _leftKeys, _rightKeys, _nonEquiConditions, _joinStrategy,
-        _matchCondition);
+        _matchCondition, _nullSafeKeyPositions);
   }
 
   public enum JoinStrategy {

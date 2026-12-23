@@ -246,7 +246,7 @@ public class PRelToPlanNodeConverter {
     }
     return new JoinNode(DEFAULT_STAGE_ID, dataSchema, NodeHint.fromRelHints(join.getHints()), inputs, joinType,
         joinInfo.leftKeys, joinInfo.rightKeys, RexExpressionUtils.fromRexNodes(joinInfo.nonEquiConditions),
-        joinStrategy);
+        joinStrategy, null, RelToPlanNodeConverter.getNullSafeKeyPositions(joinInfo));
   }
 
   public static JoinNode convertAsOfJoin(PhysicalAsOfJoin join) {

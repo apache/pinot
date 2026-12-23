@@ -135,6 +135,8 @@ message JoinNode {
   repeated Expression nonEquiConditions = 4;
   JoinStrategy joinStrategy = 5;
   Expression matchCondition = 6;
+  // Positions in leftKeys/rightKeys of the keys compared with IS NOT DISTINCT FROM. All other keys use EQUALS.
+  repeated int32 nullSafeKeyPositions = 7;
 }
 
 enum FilterProjectRexType {

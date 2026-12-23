@@ -1009,7 +1009,19 @@ public final class RelToPlanNodeConverter {
 
     return new JoinNode(DEFAULT_STAGE_ID, dataSchema, NodeHint.fromRelHints(join.getHints()), inputs, joinType,
         joinInfo.leftKeys, joinInfo.rightKeys, RexExpressionUtils.fromRexNodes(joinInfo.nonEquiConditions),
-        joinStrategy);
+        joinStrategy, null, getNullSafeKeyPositions(joinInfo));
+  }
+
+  /// Returns the positions of the join keys that Calcite extracted from an `IS NOT DISTINCT FROM` condition.
+  public static List<Integer> getNullSafeKeyPositions(JoinInfo joinInfo) {
+    List<Integer> positions = new ArrayList<>();
+    int numKeys = joinInfo.nullExclusionFlags.size();
+    for (int i = 0; i < numKeys; i++) {
+      if (!joinInfo.nullExclusionFlags.get(i)) {
+        positions.add(i);
+      }
+    }
+    return positions;
   }
 
   private JoinNode convertLogicalAsofJoin(LogicalAsofJoin join) {

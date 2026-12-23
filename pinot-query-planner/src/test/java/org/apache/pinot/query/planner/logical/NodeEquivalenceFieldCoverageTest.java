@@ -84,7 +84,7 @@ public class NodeEquivalenceFieldCoverageTest {
           "_leafReturnFinalResult", "_collations", "_limit", "_mvKeyIndexes")),
       Map.entry(FilterNode.class, List.of("_condition")),
       Map.entry(JoinNode.class, List.of("_joinType", "_leftKeys", "_rightKeys", "_nonEquiConditions", "_joinStrategy",
-          "_matchCondition")),
+          "_matchCondition", "_nullSafeKeyPositions")),
       // EnrichedJoinNode is deprecated for removal, but NodeEquivalence still has a visit method for it, so its
       // fields stay in scope until that method goes away.
       Map.entry(EnrichedJoinNode.class, List.of("_filterProjectRexes", "_joinResultSchema", "_projectResultSchema",

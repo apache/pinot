@@ -19,6 +19,7 @@
 package org.apache.pinot.query.runtime.operator;
 
 import com.google.common.base.Preconditions;
+import com.google.common.primitives.Ints;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.HashMap;
@@ -30,6 +31,7 @@ import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.core.data.table.Key;
 import org.apache.pinot.query.planner.partitioning.KeySelector;
 import org.apache.pinot.query.planner.partitioning.KeySelectorFactory;
+import org.apache.pinot.query.planner.partitioning.MultiColumnKeySelector;
 import org.apache.pinot.query.planner.plannode.JoinNode;
 import org.apache.pinot.query.runtime.blocks.MseBlock;
 import org.apache.pinot.query.runtime.operator.join.DoubleLookupTable;
@@ -55,6 +57,9 @@ public class HashJoinOperator extends BaseJoinOperator {
 
   protected final KeySelector<?> _leftKeySelector;
   protected final KeySelector<?> _rightKeySelector;
+  // Marks the keys compared with IS NOT DISTINCT FROM. Null when all keys are compared with EQUALS.
+  @Nullable
+  private final boolean[] _nullSafeKeys;
   @Nullable
   protected LookupTable _rightTable;
   // Track matched right rows for right join and full join to output non-matched right rows.
@@ -71,9 +76,10 @@ public class HashJoinOperator extends BaseJoinOperator {
     super(context, leftInput, leftSchema, rightInput, node);
     List<Integer> leftKeys = node.getLeftKeys();
     Preconditions.checkState(!leftKeys.isEmpty(), "Hash join operator requires join keys");
-    _leftKeySelector = KeySelectorFactory.getKeySelector(leftKeys);
-    _rightKeySelector = KeySelectorFactory.getKeySelector(node.getRightKeys());
-    _rightTable = createLookupTable(leftKeys, leftSchema);
+    _nullSafeKeys = getNullSafeKeys(node);
+    _leftKeySelector = createKeySelector(leftKeys);
+    _rightKeySelector = createKeySelector(node.getRightKeys());
+    _rightTable = _nullSafeKeys != null ? new ObjectLookupTable() : createLookupTable(leftKeys, leftSchema);
     _matchedRightRows = needUnmatchedRightRows() ? new HashMap<>() : null;
     // Initialize _nullKeyRightRows for both RIGHT and FULL JOINs
     _nullKeyRightRows = needUnmatchedRightRows() ? new ArrayList<>() : null;
@@ -85,10 +91,30 @@ public class HashJoinOperator extends BaseJoinOperator {
     super(context, leftInput, leftSchema, rightInput, node, nonEquiEvaluationSchema);
     List<Integer> leftKeys = node.getLeftKeys();
     Preconditions.checkState(!leftKeys.isEmpty(), "Hash join operator requires join keys");
-    _leftKeySelector = KeySelectorFactory.getKeySelector(leftKeys);
-    _rightKeySelector = KeySelectorFactory.getKeySelector(node.getRightKeys());
-    _rightTable = createLookupTable(leftKeys, leftSchema);
+    _nullSafeKeys = getNullSafeKeys(node);
+    _leftKeySelector = createKeySelector(leftKeys);
+    _rightKeySelector = createKeySelector(node.getRightKeys());
+    _rightTable = _nullSafeKeys != null ? new ObjectLookupTable() : createLookupTable(leftKeys, leftSchema);
     _matchedRightRows = needUnmatchedRightRows() ? new HashMap<>() : null;
+  }
+
+  @Nullable
+  private static boolean[] getNullSafeKeys(JoinNode node) {
+    List<Integer> positions = node.getNullSafeKeyPositions();
+    if (positions.isEmpty()) {
+      return null;
+    }
+    boolean[] nullSafeKeys = new boolean[node.getLeftKeys().size()];
+    for (int position : positions) {
+      nullSafeKeys[position] = true;
+    }
+    return nullSafeKeys;
+  }
+
+  private KeySelector<?> createKeySelector(List<Integer> keys) {
+    // The lookup tables ignore a bare null key, so wrap a single null-safe key into a Key
+    return _nullSafeKeys != null ? new MultiColumnKeySelector(Ints.toArray(keys))
+        : KeySelectorFactory.getKeySelector(keys);
   }
 
   private static LookupTable createLookupTable(List<Integer> joinKeys, DataSchema schema) {
@@ -119,7 +145,8 @@ public class HashJoinOperator extends BaseJoinOperator {
     assert _rightTable != null : "Right table should not be null when adding rows";
     for (Object[] row : rows) {
       Object key = _rightKeySelector.getKey(row);
-      // Skip rows with null join keys - they should not participate in equi-joins per SQL standard
+      // Skip rows with null join keys - they should not participate in equi-joins per SQL standard, unless the key is
+      // null-safe
       if (isNullKey(key)) {
         // For RIGHT and FULL JOIN, we need to preserve null key rows for the final output
         if (_nullKeyRightRows != null) {
@@ -132,15 +159,16 @@ public class HashJoinOperator extends BaseJoinOperator {
     }
   }
 
-  /// Check if a join key contains null values. In SQL standard, null keys should not match in equi-joins.
+  /// Check if a join key contains null values. In SQL standard, null keys should not match in equi-joins. Null values
+  /// of null-safe keys do not count, because `IS NOT DISTINCT FROM` matches them.
   private boolean isNullKey(Object key) {
     if (key == null) {
       return true;
     }
     if (key instanceof Key) {
       Object[] components = ((Key) key).getValues();
-      for (Object comp : components) {
-        if (comp == null) {
+      for (int i = 0; i < components.length; i++) {
+        if (components[i] == null && (_nullSafeKeys == null || !_nullSafeKeys[i])) {
           return true;
         }
       }
