@@ -28,13 +28,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.TreeSet;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
@@ -174,11 +172,6 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
   protected final String _defaultStreamingDistinctFlushThreshold;
   /// Parsed once so that an invalid [CommonConstants.Broker#CONFIG_OF_SPOOLS] fails the broker start, not every query.
   private final SpoolMode _defaultSpoolMode;
-  // Pool affinity of the multi-stage queries, see CommonConstants.Broker.CONFIG_OF_MSE_POOL_AFFINITY_ENABLED
-  private final boolean _poolAffinityBrokerDefault;
-  private volatile boolean _poolAffinityEnabled;
-  @Nullable
-  private final Integer _brokerPool;
 
   protected final PinotMeter _stagesStartedMeter = BrokerMeter.MSE_STAGES_STARTED.getGlobalMeter();
   protected final PinotMeter _stagesFinishedMeter = BrokerMeter.MSE_STAGES_COMPLETED.getGlobalMeter();
@@ -277,11 +270,6 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
         streamingDistinctFlushThreshold > 0 ? Integer.toString(streamingDistinctFlushThreshold) : null;
     _defaultSpoolMode = SpoolMode.fromString(_config.getProperty(CommonConstants.Broker.CONFIG_OF_SPOOLS,
         CommonConstants.Broker.DEFAULT_SPOOLS_MODE));
-    _poolAffinityBrokerDefault = _config.getProperty(CommonConstants.Broker.CONFIG_OF_MSE_POOL_AFFINITY_ENABLED,
-        CommonConstants.Broker.DEFAULT_MSE_POOL_AFFINITY_ENABLED);
-    _poolAffinityEnabled = _poolAffinityBrokerDefault;
-    String brokerPool = _config.getProperty(CommonConstants.Broker.CONFIG_OF_BROKER_POOL);
-    _brokerPool = StringUtils.isBlank(brokerPool) ? null : Integer.parseInt(brokerPool.trim());
   }
 
   /// Returns the planner rules disabled by default: the comma-separated list in
@@ -531,7 +519,6 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
 
       // Apply broker-default query options before branching to EXPLAIN/execute so both paths see the same options.
       applyBrokerDefaultQueryOptions(compiledQuery.getOptions());
-      applyPoolAffinity(compiledQuery.getOptions(), requestId);
       prepareCompiledQueryForPlanning(compiledQuery, requestId, requestContext, httpHeaders);
 
       if (sqlNodeAndOptions.getSqlNode().getKind() == SqlKind.EXPLAIN) {
@@ -918,64 +905,6 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
       queryOptions.putIfAbsent(CommonConstants.Broker.Request.QueryOptionKey.STREAMING_DISTINCT_FLUSH_THRESHOLD,
           _defaultStreamingDistinctFlushThreshold);
     }
-  }
-
-  /// When pool affinity is on and the query does not set [QueryOptionKey#ORDERED_PREFERRED_POOLS], sets it to one pool
-  /// for the whole query: the broker's own pool when configured, else one of the pools of the enabled servers, chosen
-  /// by request id so that the queries spread over the pools. Every table of the query then reads from that pool, and
-  /// only the segments with no enabled replica in it are read from another pool. A pool set by the query always wins.
-  @VisibleForTesting
-  void applyPoolAffinity(Map<String, String> queryOptions, long requestId) {
-    if (!_poolAffinityEnabled || queryOptions.containsKey(QueryOptionKey.ORDERED_PREFERRED_POOLS)) {
-      return;
-    }
-    Integer pool = _brokerPool != null ? _brokerPool : getPoolForRequest(requestId);
-    if (pool != null) {
-      queryOptions.put(QueryOptionKey.ORDERED_PREFERRED_POOLS, Integer.toString(pool));
-    }
-  }
-
-  /// Returns the pool at index `requestId % numPools` among the sorted pools of the enabled servers, or `null` when no
-  /// enabled server has a pool.
-  @Nullable
-  private Integer getPoolForRequest(long requestId) {
-    TreeSet<Integer> pools = new TreeSet<>();
-    for (ServerInstance serverInstance : _routingManager.getEnabledServerInstanceMap().values()) {
-      int pool = serverInstance.getPool();
-      if (pool != CommonConstants.Broker.FALLBACK_POOL_ID) {
-        pools.add(pool);
-      }
-    }
-    if (pools.isEmpty()) {
-      return null;
-    }
-    int index = (int) Math.floorMod(requestId, (long) pools.size());
-    Iterator<Integer> iterator = pools.iterator();
-    for (int i = 0; i < index; i++) {
-      iterator.next();
-    }
-    return iterator.next();
-  }
-
-  /// Also applies the live cluster override of [CommonConstants.Broker#CONFIG_OF_MSE_POOL_AFFINITY_ENABLED]. Removing
-  /// it restores the broker configuration, and an invalid value is logged and ignored.
-  @Override
-  public void onChange(Set<String> changedConfigs, Map<String, String> clusterConfigs) {
-    super.onChange(changedConfigs, clusterConfigs);
-    String key = CommonConstants.Broker.CONFIG_OF_MSE_POOL_AFFINITY_ENABLED;
-    if (!changedConfigs.contains(key)) {
-      return;
-    }
-    String value = clusterConfigs.get(key);
-    if (value == null) {
-      _poolAffinityEnabled = _poolAffinityBrokerDefault;
-    } else if ("true".equalsIgnoreCase(value.trim()) || "false".equalsIgnoreCase(value.trim())) {
-      _poolAffinityEnabled = Boolean.parseBoolean(value.trim());
-    } else {
-      LOGGER.warn("Ignoring invalid value '{}' for cluster config: {}", value, key);
-      return;
-    }
-    LOGGER.info("Updated multi-stage pool affinity: enabled: {}", _poolAffinityEnabled);
   }
 
   /// Extension hook for preparing a compiled query's planner-visible options after compilation, authorization and

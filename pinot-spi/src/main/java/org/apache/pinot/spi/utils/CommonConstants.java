@@ -757,20 +757,6 @@ public class CommonConstants {
     public static final String CONFIG_OF_USE_FIXED_REPLICA = "pinot.broker.use.fixed.replica";
     public static final boolean DEFAULT_USE_FIXED_REPLICA = false;
 
-    /// Whether the broker gives each multi-stage query one server pool (usually an availability zone) to read all its
-    /// tables from, so that the data the query exchanges between servers stays in that pool. When the query does not
-    /// set the [Request.QueryOptionKey#ORDERED_PREFERRED_POOLS] query option, the broker sets it to its own pool
-    /// ([#CONFIG_OF_BROKER_POOL]) when configured, else to one of the pools of the enabled servers, chosen by request
-    /// id. Segments with no enabled replica in that pool are read from another pool.
-    ///
-    /// Read from the broker config, and overridden live by the cluster config of the same name.
-    public static final String CONFIG_OF_MSE_POOL_AFFINITY_ENABLED = "pinot.broker.multistage.pool.affinity.enabled";
-    public static final boolean DEFAULT_MSE_POOL_AFFINITY_ENABLED = false;
-
-    /// The server pool this broker belongs to (usually its availability zone), preferred by the multi-stage queries
-    /// when [#CONFIG_OF_MSE_POOL_AFFINITY_ENABLED] is on. Unset by default.
-    public static final String CONFIG_OF_BROKER_POOL = "pinot.broker.instance.pool";
-
     // Broker config indicating the maximum serialized response size across all servers for a query. This value is
     // equally divided across all servers processing the query.
     // The value can be in human readable format (e.g. '200K', '200KB', '0.2MB') or in raw bytes (e.g. '200000').
