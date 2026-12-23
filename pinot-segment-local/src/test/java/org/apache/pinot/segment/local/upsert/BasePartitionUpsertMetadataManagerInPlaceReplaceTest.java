@@ -73,6 +73,22 @@ public class BasePartitionUpsertMetadataManagerInPlaceReplaceTest {
     assertFalse(manager._trackedSegments.contains(oldSegment));
   }
 
+  /// The old copy is marked before the swap, so a snapshot pass during the swap treats this segment as changed.
+  @Test
+  public void testOldCopyIsMarkedForSnapshotBeforeTheSwap() {
+    TestManager manager = new TestManager(createSnapshotContext(), true);
+    ImmutableSegmentImpl oldSegment = mockSegment(copy -> { });
+    ImmutableSegmentImpl newSegment = mockSegment(copy -> { });
+    manager._trackedSegments.add(oldSegment);
+    manager._onSwap = () -> assertTrue(manager._updatedSegmentsSinceLastSnapshot.contains(oldSegment),
+        "A snapshot pass during the swap must see the old copy as changed");
+
+    assertTrue(manager.tryReplaceSegmentInPlace(newSegment, oldSegment));
+
+    assertFalse(manager._updatedSegmentsSinceLastSnapshot.contains(oldSegment));
+    assertTrue(manager._updatedSegmentsSinceLastSnapshot.contains(newSegment));
+  }
+
   @DataProvider
   public Object[][] differingCopies() {
     return new Object[][]{
@@ -279,6 +295,15 @@ public class BasePartitionUpsertMetadataManagerInPlaceReplaceTest {
     return createContext(consistencyMode, DELETE_COLUMN);
   }
 
+  private static UpsertContext createSnapshotContext() {
+    TableDataManager tableDataManager = mock(TableDataManager.class);
+    when(tableDataManager.getTableDataDir()).thenReturn(INDEX_DIR);
+    return new UpsertContext.Builder().setTableConfig(mock(TableConfig.class)).setSchema(mock(Schema.class))
+        .setTableDataManager(tableDataManager).setPrimaryKeyColumns(List.of(PK_COLUMN))
+        .setComparisonColumns(List.of(COMPARISON_COLUMN)).setDeleteRecordColumn(DELETE_COLUMN)
+        .setEnableSnapshot(true).setUpsertViewRefreshIntervalMs(-1).build();
+  }
+
   private static UpsertContext createContext(ConsistencyMode consistencyMode, @Nullable String deleteColumn) {
     TableDataManager tableDataManager = mock(TableDataManager.class);
     when(tableDataManager.getTableDataDir()).thenReturn(INDEX_DIR);
@@ -352,6 +377,7 @@ public class BasePartitionUpsertMetadataManagerInPlaceReplaceTest {
     RuntimeException _failure;
     boolean _shareValidDocs = true;
     boolean _shareQueryableDocs = true;
+    Runnable _onSwap = () -> { };
 
     TestManager(UpsertContext context, boolean replaceInPlace) {
       super(REALTIME_TABLE_NAME, 0, context);
@@ -361,6 +387,7 @@ public class BasePartitionUpsertMetadataManagerInPlaceReplaceTest {
     @Override
     protected boolean doReplaceSegmentInPlace(ImmutableSegmentImpl segment, ImmutableSegmentImpl oldSegment) {
       _numInPlaceCalls++;
+      _onSwap.run();
       if (_failure != null) {
         throw _failure;
       }

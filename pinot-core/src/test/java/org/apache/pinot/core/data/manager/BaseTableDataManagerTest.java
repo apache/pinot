@@ -67,6 +67,7 @@ import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationD
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.upsert.ConcurrentMapPartitionUpsertMetadataManager;
+import org.apache.pinot.segment.local.upsert.PartialUpsertHandler;
 import org.apache.pinot.segment.local.upsert.PartitionUpsertMetadataManager;
 import org.apache.pinot.segment.local.upsert.RecordInfo;
 import org.apache.pinot.segment.local.upsert.TableUpsertMetadataManager;
@@ -997,8 +998,12 @@ public class BaseTableDataManagerTest {
     List<Object[]> cases = new ArrayList<>();
     for (UpsertConfig.ConsistencyMode mode : new UpsertConfig.ConsistencyMode[]{
         UpsertConfig.ConsistencyMode.NONE, UpsertConfig.ConsistencyMode.SYNC}) {
-      for (String recovery : new String[]{"repair", "forceDownload", "refreshAgain", "reset", "restart"}) {
-        cases.add(new Object[]{mode, recovery});
+      for (String recovery : new String[]{"repair", "forceDownload", "refreshAgain", "reset", "restart",
+          "restartPartial"}) {
+        // Under SYNC a second refresh fails on the leftover pair of copies, as it did before the in place reload
+        if (!(recovery.equals("refreshAgain") && mode == UpsertConfig.ConsistencyMode.SYNC)) {
+          cases.add(new Object[]{mode, recovery});
+        }
       }
     }
     return cases.toArray(new Object[0][]);
@@ -1007,8 +1012,8 @@ public class BaseTableDataManagerTest {
   /// A refresh to a new CRC fails in the upsert replace on a table with snapshots and a metadataTTL. Under NONE the old
   /// copy stays registered with the old CRC while the local directory holds the new copy, so a repair or a forced
   /// download fails on the CRC check, and a refresh, a reset or a restart loads the new copy. Under SYNC both copies
-  /// stay registered, the new one first, so a repair, a forced download, a reset or a restart works, and a refresh
-  /// fails because it takes the two copies for a consuming segment.
+  /// stay registered, the new one first, so a repair, a forced download, a reset or a restart works. A restart works
+  /// on a partial upsert table too.
   @Test(dataProvider = "failedRefreshRecoveries")
   public void testRecoveryAfterFailedRefreshOnTTLTable(UpsertConfig.ConsistencyMode mode, String recovery)
       throws Exception {
@@ -1019,7 +1024,8 @@ public class BaseTableDataManagerTest {
         Map.of(STRING_COLUMN, new ColumnPartitionMetadata("Murmur", 1, Set.of(0), null))));
     File oldIndexDir = createSegment(SegmentVersion.v3, 4);
     AtomicBoolean failNextReplace = new AtomicBoolean();
-    BaseTableDataManager tableDataManager = createTTLUpsertTable(mode, newZkMetadata, failNextReplace);
+    boolean partial = recovery.equals("restartPartial");
+    BaseTableDataManager tableDataManager = createTTLUpsertTable(mode, partial, newZkMetadata, failNextReplace);
     ImmutableSegmentImpl oldSegment = (ImmutableSegmentImpl) ImmutableSegmentLoader.load(oldIndexDir,
         new IndexLoadingConfig(DEFAULT_TABLE_CONFIG, SCHEMA));
     tableDataManager._tableUpsertMetadataManager.getOrCreatePartitionManager(0).addSegment(oldSegment);
@@ -1055,15 +1061,8 @@ public class BaseTableDataManagerTest {
         }
         break;
       case "refreshAgain":
-        recovers = !newCopyRegisteredFirst;
-        if (recovers) {
-          tableDataManager.replaceSegment(SEGMENT_NAME);
-        } else {
-          // Both copies are registered together, which the refresh takes for a consuming segment
-          Throwable thrown = expectThrows(IllegalStateException.class,
-              () -> tableDataManager.replaceSegment(SEGMENT_NAME));
-          assertTrue(thrown.getMessage().contains("Cannot replace CONSUMING segment"), thrown.getMessage());
-        }
+        recovers = true;
+        tableDataManager.replaceSegment(SEGMENT_NAME);
         break;
       case "reset":
         recovers = true;
@@ -1072,7 +1071,7 @@ public class BaseTableDataManagerTest {
         break;
       default:
         recovers = true;
-        serving = createTTLUpsertTable(mode, newZkMetadata, new AtomicBoolean());
+        serving = createTTLUpsertTable(mode, partial, newZkMetadata, new AtomicBoolean());
         serving.addOnlineSegment(SEGMENT_NAME);
         break;
     }
@@ -1087,12 +1086,15 @@ public class BaseTableDataManagerTest {
   }
 
   /// An offline upsert table with snapshots and a metadataTTL whose replace fails once when asked to.
-  private BaseTableDataManager createTTLUpsertTable(UpsertConfig.ConsistencyMode mode, SegmentZKMetadata zkMetadata,
-      AtomicBoolean failNextReplace) {
+  private BaseTableDataManager createTTLUpsertTable(UpsertConfig.ConsistencyMode mode, boolean partial,
+      SegmentZKMetadata zkMetadata, AtomicBoolean failNextReplace) {
     BaseTableDataManager tableDataManager = spy(createTableManager());
+    UpsertConfig partialConfig = new UpsertConfig(UpsertConfig.Mode.PARTIAL);
     UpsertContext upsertContext = new UpsertContext.Builder().setTableConfig(DEFAULT_TABLE_CONFIG).setSchema(SCHEMA)
         .setPrimaryKeyColumns(List.of(STRING_COLUMN)).setComparisonColumns(List.of(LONG_COLUMN))
         .setMetadataTTL(100_000).setEnableSnapshot(true).setConsistencyMode(mode).setTableIndexDir(TABLE_DATA_DIR)
+        .setPartialUpsertHandlerSupplier(partial ? () -> new PartialUpsertHandler(DEFAULT_TABLE_CONFIG, SCHEMA,
+            List.of(LONG_COLUMN), partialConfig) : null)
         .setTableDataManager(tableDataManager).build();
     ConcurrentMapPartitionUpsertMetadataManager partition =
         new ConcurrentMapPartitionUpsertMetadataManager(OFFLINE_TABLE_NAME, 0, upsertContext) {

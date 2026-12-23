@@ -678,6 +678,10 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
         return false;
       }
       long startTimeMs = System.currentTimeMillis();
+      // Mark the old copy first, as a replay does when it moves its keys. A snapshot pass that runs during the swap
+      // then sees a changed segment whose lock it cannot take, and writes no first snapshot that could overlap a
+      // stale file of this segment. The mark leaves with the old copy below.
+      trackUpdatedSegmentsSinceLastSnapshot(oldImmutableSegment);
       if (!doReplaceSegmentInPlace(newSegment, oldImmutableSegment)) {
         return false;
       }
