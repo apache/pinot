@@ -33,7 +33,11 @@ import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.request.context.predicate.TextMatchPredicate;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
 import org.apache.pinot.core.operator.filter.NotFilterOperator;
+import org.apache.pinot.core.operator.filter.TestUtils;
 import org.apache.pinot.core.operator.filter.TextMatchFilterOperator;
+import org.apache.pinot.core.plan.FilterPlanNode;
+import org.apache.pinot.core.query.request.context.QueryContext;
+import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl;
 import org.apache.pinot.segment.local.io.writer.impl.DirectMemoryManager;
@@ -48,6 +52,7 @@ import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.IndexSegment;
+import org.apache.pinot.segment.spi.SegmentContext;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.index.reader.TextIndexReader;
@@ -256,6 +261,67 @@ public class TextScoreConsumingSegmentQueriesTest extends BaseQueriesTest {
       assertEquals(notTextMatch.getBitmaps().reduce().toArray(), new int[]{4, 5}, column);
       assertEquals(notTextMatch.getNumMatchingDocs(), 2, column);
     }
+  }
+
+  /// A boolean test of `TEXT_MATCH`, such as `= FALSE` or `IS FALSE`, selects the same rows as the filter it stands
+  /// for, so the rows the index has not searched yet are UNKNOWN to it as well.
+  @Test
+  public void testTextMatchBooleanTest() {
+    // The query counts the rows the indexes have searched, then two more rows they have not searched yet
+    for (int numDocs : new int[]{TITLES.length, TITLES.length + 2}) {
+      for (String column : TEXT_COLUMNS) {
+        String textMatch = "TEXT_MATCH(" + column + ", 'usb')";
+        List<String> matchingFilters = List.of(
+            textMatch,
+            textMatch + " = TRUE",
+            textMatch + " <> FALSE",
+            textMatch + " IS TRUE",
+            textMatch + " IS NOT FALSE",
+            textMatch + " = 'true'",
+            textMatch + " IN (TRUE)",
+            "NOT (" + textMatch + " = FALSE)"
+        );
+        for (String filter : matchingFilters) {
+          assertEquals(getDocIds(filter, numDocs), List.of(0, 1, 2, 3), filter);
+        }
+        List<String> notMatchingFilters = List.of(
+            "NOT " + textMatch,
+            textMatch + " = FALSE",
+            textMatch + " <> TRUE",
+            textMatch + " IS FALSE",
+            textMatch + " IS NOT TRUE",
+            textMatch + " = 'false'",
+            textMatch + " IN (FALSE)",
+            textMatch + " IN ('false', FALSE)",
+            textMatch + " IN (FALSE, 'false')",
+            textMatch + " NOT IN (TRUE)",
+            "NOT (" + textMatch + " IS TRUE)",
+            "NOT (" + textMatch + " = TRUE)",
+            "(NOT " + textMatch + ") = TRUE"
+        );
+        for (String filter : notMatchingFilters) {
+          assertEquals(getDocIds(filter, numDocs), List.of(4, 5), filter);
+        }
+        // A test that is true for both values of the function selects the rows the index has searched
+        List<String> searchedFilters = List.of(
+            textMatch + " IN (TRUE, FALSE)",
+            textMatch + " = TRUE OR " + textMatch + " = FALSE"
+        );
+        for (String filter : searchedFilters) {
+          assertEquals(getDocIds(filter, numDocs), List.of(0, 1, 2, 3, 4, 5), filter);
+        }
+        assertEquals(getDocIds(textMatch + " NOT IN (TRUE, FALSE)", numDocs), List.of());
+      }
+    }
+  }
+
+  /// Returns the documents the filter selects when the query counts `numDocs` rows of the consuming segment.
+  private List<Integer> getDocIds(String filter, int numDocs) {
+    QueryContext queryContext =
+        QueryContextConverterUtils.getQueryContext("SELECT * FROM " + RAW_TABLE_NAME + " WHERE " + filter);
+    FilterPlanNode filterPlanNode =
+        new FilterPlanNode(new SegmentContext(_mutableSegment), queryContext, null, numDocs);
+    return TestUtils.getDocIds(filterPlanNode.run().nextBlock().getBlockDocIdSet());
   }
 
   @Test

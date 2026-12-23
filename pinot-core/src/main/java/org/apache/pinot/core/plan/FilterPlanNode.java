@@ -22,7 +22,9 @@ import com.google.common.base.Preconditions;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import javax.annotation.Nullable;
@@ -112,6 +114,15 @@ public class FilterPlanNode implements PlanNode {
   private ImmutableRoaringBitmap _requiredVectorDocIds;
   /// Number of documents the filter covers, or -1 until the plan runs and reads it from the segment.
   private int _numDocs;
+  /// The plan this one was created from, whose result is combined with the result of this plan, or `null`. The number
+  /// of searchable documents of a text index is taken from it.
+  @Nullable
+  private final FilterPlanNode _mainFilterPlan;
+  /// Number of searchable documents of each text index a predicate was planned on, or `null` until the first one is
+  /// read. A consuming segment can refresh an index while the filters are planned, so the number is read once per
+  /// index for the predicates on it to search the same documents.
+  @Nullable
+  private Map<TextIndexReader, Integer> _numSearchableDocs;
 
   // Cache the predicate evaluators
   private final List<Pair<Predicate, PredicateEvaluator>> _predicateEvaluators = new ArrayList<>(4);
@@ -125,16 +136,28 @@ public class FilterPlanNode implements PlanNode {
   }
 
   /// Creates a plan whose filter covers the first `numDocs` documents of the segment, or, when `numDocs` is -1, the
-  /// documents the segment holds when the plan runs. Plans whose results are combined share the number of documents,
-  /// since a consuming segment keeps indexing between them.
+  /// documents the segment holds when the plan runs.
   public FilterPlanNode(SegmentContext segmentContext, QueryContext queryContext, @Nullable FilterContext filter,
       int numDocs) {
+    this(segmentContext, queryContext, filter, numDocs, null);
+  }
+
+  /// Creates a plan for a filter whose result is combined with the result of the given plan, which has run. A
+  /// consuming segment keeps indexing and refreshes its indexes between the two plans, so this plan covers the
+  /// documents the given plan covers and searches the same documents of each text index.
+  public FilterPlanNode(FilterPlanNode mainFilterPlan, FilterContext filter) {
+    this(mainFilterPlan._segmentContext, mainFilterPlan._queryContext, filter, mainFilterPlan._numDocs, mainFilterPlan);
+  }
+
+  private FilterPlanNode(SegmentContext segmentContext, QueryContext queryContext, @Nullable FilterContext filter,
+      int numDocs, @Nullable FilterPlanNode mainFilterPlan) {
     _indexSegment = segmentContext.getIndexSegment();
     _segmentContext = segmentContext;
     _queryContext = queryContext;
     _filter = filter != null ? filter : _queryContext.getFilter();
     _rowFilter = filter != null ? null : _queryContext.getRowFilter(_indexSegment);
     _numDocs = numDocs;
+    _mainFilterPlan = mainFilterPlan;
   }
 
   @Override
@@ -229,6 +252,18 @@ public class FilterPlanNode implements PlanNode {
         constructPhysicalOperator(_rowFilter, numDocs, schema, Integer.MAX_VALUE);
     _predicateEvaluators.subList(numPredicateEvaluators, _predicateEvaluators.size()).clear();
     return rowFilterOperator;
+  }
+
+  /// Returns the number of documents the given text index searches, which is read once per index.
+  private int getNumSearchableDocs(TextIndexReader textIndexReader, int numDocs) {
+    if (_mainFilterPlan != null) {
+      return _mainFilterPlan.getNumSearchableDocs(textIndexReader, numDocs);
+    }
+    if (_numSearchableDocs == null) {
+      _numSearchableDocs = new IdentityHashMap<>(2);
+    }
+    return _numSearchableDocs.computeIfAbsent(textIndexReader,
+        k -> TextMatchFilterOperator.getNumSearchableDocs(k, numDocs));
   }
 
   /// Returns a mapping from predicates to their evaluators.
@@ -551,13 +586,9 @@ public class FilterPlanNode implements PlanNode {
                     numDocs);
               }
 
-              if (textIndexReader.isMultiColumn()) {
-                return new TextMatchFilterOperator(column, textIndexReader, (TextMatchPredicate) predicate, numDocs,
-                    _queryContext);
-              } else {
-                return new TextMatchFilterOperator(textIndexReader, (TextMatchPredicate) predicate, numDocs,
-                    _queryContext);
-              }
+              return new TextMatchFilterOperator(textIndexReader.isMultiColumn() ? column : null, textIndexReader,
+                  (TextMatchPredicate) predicate, numDocs, getNumSearchableDocs(textIndexReader, numDocs),
+                  _queryContext);
             case REGEXP_LIKE:
               // PredicateEvaluatorProvider handles FST/IFST upgrade internally when the dictionary is usable for
               // filtering and a matching text index exists on the data source.
