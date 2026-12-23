@@ -339,12 +339,13 @@ public class MultiColumnLuceneTextIndexReader implements MultiColumnTextIndexRea
   }
 
   @Override
-  public MutableRoaringBitmap getDocIds(String searchQuery) {
+  public MutableRoaringBitmap getDocIds(String searchQuery, int numDocs) {
     throw new UnsupportedOperationException("Multi-column text index requires column name to query!");
   }
 
   @Override
-  public MutableRoaringBitmap getDocIds(String column, String searchQuery, @Nullable String optionsString) {
+  public MutableRoaringBitmap getDocIds(String column, String searchQuery, @Nullable String optionsString,
+      int numDocs) {
     if (optionsString != null && !optionsString.trim().isEmpty()) {
       LuceneTextIndexUtils.LuceneTextIndexOptions options = LuceneTextIndexUtils.createOptions(optionsString);
       if (!options.getOptions().isEmpty()) {
@@ -386,13 +387,13 @@ public class MultiColumnLuceneTextIndexReader implements MultiColumnTextIndexRea
   }
 
   @Override
-  public Int2FloatMap getDocScores(String column, String searchQuery, @Nullable String optionsString) {
-    return getDocScores(column, searchQuery, optionsString, null);
+  public Int2FloatMap getDocScores(String column, String searchQuery, @Nullable String optionsString, int numDocs) {
+    return getDocScores(column, searchQuery, optionsString, null, numDocs);
   }
 
   @Override
   public Int2FloatMap getDocScores(String column, String searchQuery, @Nullable String optionsString,
-      @Nullable TextScoreStats globalStats) {
+      @Nullable TextScoreStats globalStats, int numDocs) {
     try {
       Query query = parseQuery(column, searchQuery, optionsString);
       IndexSearcher searcher = LuceneTextScoreStatsUtils.scoringSearcher(_indexSearcher, query, column, globalStats);

@@ -18,7 +18,6 @@
  */
 package org.apache.pinot.broker.requesthandler;
 
-import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import java.util.Arrays;
 import java.util.List;
@@ -168,20 +167,6 @@ public class EmptyResponseUtils {
     }
   }
 
-  /// Returns whether to compile the query with the multi-stage planner to fill the schema of an empty response. Never
-  /// for a table whose schema resolves aliases (see [org.apache.pinot.spi.data.ColumnNameMode]), even when enabled:
-  /// the multi-stage catalog lists physical columns, so `SELECT *` would come back with hidden columns and physical
-  /// names in schema order, unlike the single-stage response. The schema-based fill below handles those tables.
-  // TODO: once the multi-stage catalog resolves query names, allow it for those tables again, but only if its columns
-  //  for `SELECT *` match the single-stage engine: hidden columns left out, sorted and named by display name
-  ///
-  /// The mode is read from the given schema, the one the query was compiled with, rather than from the table cache,
-  /// which could have a newer version of the schema by now.
-  @VisibleForTesting
-  static boolean useMseToFillSchema(boolean useMSE, Schema schema) {
-    return useMSE && !schema.getColumnNameMode().usesAliases();
-  }
-
   /// Same as [#fillEmptyResponseSchema(boolean, BrokerResponse, TableCache, Schema, String, String, List)] without the
   /// select list, so result columns are matched to schema columns by name only.
   public static void fillEmptyResponseSchema(boolean useMSE, BrokerResponse response, TableCache tableCache,
@@ -217,7 +202,7 @@ public class EmptyResponseUtils {
     // Turn on (with pinot.broker.use.mse.to.fill.empty.response.schema=true or query option
     // useMSEToFillEmptyResponseSchema=true) only for clusters where no queries with huge IN clauses are expected
     // (see https://github.com/apache/pinot/issues/15064)
-    if (useMseToFillSchema(useMSE, schema)) {
+    if (useMSE) {
       QueryEnvironment queryEnvironment = new QueryEnvironment(database, tableCache, null);
       RelRoot root;
       try (QueryEnvironment.CompiledQuery compiledQuery = queryEnvironment.compile(query)) {

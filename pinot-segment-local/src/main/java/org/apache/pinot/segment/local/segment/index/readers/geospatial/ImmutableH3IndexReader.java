@@ -58,9 +58,9 @@ public class ImmutableH3IndexReader implements H3IndexReader {
   }
 
   @Override
-  public ImmutableRoaringBitmap getDocIds(long h3Id) {
+  public ImmutableRoaringBitmap getDocIds(long h3Id, int numDocs) {
     int dictId = _dictionary.indexOf(h3Id);
-    return dictId >= 0 ? _invertedIndex.getDocIds(dictId) : new MutableRoaringBitmap();
+    return dictId >= 0 ? _invertedIndex.getDocIds(dictId, numDocs) : new MutableRoaringBitmap();
   }
 
   @Override

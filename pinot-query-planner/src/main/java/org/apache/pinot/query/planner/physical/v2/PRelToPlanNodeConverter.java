@@ -37,7 +37,6 @@ import org.apache.calcite.rel.core.TableScan;
 import org.apache.calcite.rel.core.Values;
 import org.apache.calcite.rel.core.Window;
 import org.apache.calcite.rel.type.RelDataType;
-import org.apache.calcite.rel.type.RelDataTypeField;
 import org.apache.calcite.rel.type.RelRecordType;
 import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.sql.type.SqlTypeName;
@@ -46,6 +45,7 @@ import org.apache.pinot.calcite.rel.rules.GroupingSetsPlanUtils;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.common.utils.DatabaseUtils;
+import org.apache.pinot.query.catalog.PinotTable;
 import org.apache.pinot.query.planner.logical.RelToPlanNodeConverter;
 import org.apache.pinot.query.planner.logical.RexExpression;
 import org.apache.pinot.query.planner.logical.RexExpressionUtils;
@@ -227,11 +227,8 @@ public class PRelToPlanNodeConverter {
 
   public static TableScanNode convertTableScan(TableScan node) {
     String tableName = getTableNameFromTableScan(node);
-    List<RelDataTypeField> fields = node.getRowType().getFieldList();
-    List<String> columns = new ArrayList<>(fields.size());
-    for (RelDataTypeField field : fields) {
-      columns.add(field.getName());
-    }
+    // Servers read the physical columns, which can differ from the field names; see [PinotTable]
+    List<String> columns = PinotTable.getPhysicalColumnNames(node);
     return new TableScanNode(DEFAULT_STAGE_ID, toDataSchema(node.getRowType()), NodeHint.fromRelHints(node.getHints()),
         List.of(), tableName, columns);
   }

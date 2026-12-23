@@ -19,18 +19,19 @@
 package org.apache.pinot.server.warmup;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import io.grpc.Deadline;
 import java.net.URI;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
-import org.apache.hc.core5.http.ClassicHttpRequest;
+import javax.annotation.Nullable;
 import org.apache.hc.core5.http.HttpHeaders;
 import org.apache.hc.core5.http.HttpStatus;
-import org.apache.hc.core5.http.HttpVersion;
-import org.apache.hc.core5.http.io.support.ClassicRequestBuilder;
 import org.apache.pinot.common.utils.SimpleHttpResponse;
 import org.apache.pinot.common.utils.http.HttpClient;
 import org.apache.pinot.common.utils.http.HttpClientConfig;
 import org.apache.pinot.common.utils.tls.TlsUtils;
+import org.apache.pinot.spi.auth.AuthProvider;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
@@ -49,25 +50,29 @@ public class PageCacheWarmupQueryUtils {
   }
 
   public static List<String> getWarmupQueries(String tableNameWithType, URI controllerUri) {
+    return getWarmupQueries(tableNameWithType, controllerUri, null, null);
+  }
+
+  static List<String> getWarmupQueries(String tableNameWithType, URI controllerUri,
+      @Nullable AuthProvider authProvider, @Nullable Deadline deadline) {
     try {
       String tableName = TableNameBuilder.extractRawTableName(tableNameWithType);
       TableType tableType = TableNameBuilder.getTableTypeFromTableName(tableNameWithType);
       assert tableType != null : "Table type cannot be null for table: " + tableNameWithType;
       // Construct request
       URI warmupQueriesUri = new URI(controllerUri + "/pagecache/queries/" + tableName + "?tableType=" + tableType);
-      ClassicHttpRequest request = ClassicRequestBuilder.get(warmupQueriesUri)
-          .setVersion(HttpVersion.HTTP_1_1)
-          .setHeader(HttpHeaders.CONTENT_TYPE, HttpClient.JSON_CONTENT_TYPE)
-          .build();
-      LOGGER.info("Sending request: {} to get queries from deep store for table: {}", request, tableNameWithType);
+      Map<String, String> headers = Map.of(HttpHeaders.CONTENT_TYPE, HttpClient.JSON_CONTENT_TYPE);
+      LOGGER.info("Fetching warmup queries for table: {}", tableNameWithType);
 
       // Retry logic with AtomicReference
       AtomicReference<List<String>> queries = new AtomicReference<>(null);
       DEFAULT_RETRY_POLICY.attempt(() -> {
+        if (deadline != null && deadline.isExpired()) {
+          return true;
+        }
         try {
           SimpleHttpResponse response = HttpClient.wrapAndThrowHttpException(
-              HTTP_CLIENT.sendRequest(request, HttpClient.DEFAULT_SOCKET_TIMEOUT_MS)
-          );
+              HTTP_CLIENT.sendGetRequest(warmupQueriesUri, headers, authProvider));
           if (response.getStatusCode() == HttpStatus.SC_OK) {
             String responseBody = response.getResponse();
             List<String> resultQueries = JsonUtils.stringToObject(responseBody, new TypeReference<>() {
@@ -86,6 +91,9 @@ public class PageCacheWarmupQueryUtils {
             return false;
           }
         } catch (Exception e) {
+          if (deadline != null && deadline.isExpired()) {
+            return true;
+          }
           LOGGER.error("Error sending request to server for table: {}", tableNameWithType, e);
           return false;
         }

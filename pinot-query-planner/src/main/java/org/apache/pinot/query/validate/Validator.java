@@ -19,7 +19,9 @@
 package org.apache.pinot.query.validate;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -35,22 +37,29 @@ import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlLiteral;
 import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.SqlNodeList;
+import org.apache.calcite.sql.SqlNumericLiteral;
 import org.apache.calcite.sql.SqlOperatorTable;
+import org.apache.calcite.sql.SqlOrderBy;
 import org.apache.calcite.sql.SqlSelect;
 import org.apache.calcite.sql.SqlUtil;
 import org.apache.calcite.sql.SqlWith;
 import org.apache.calcite.sql.SqlWithItem;
+import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+import org.apache.calcite.sql.parser.SqlParserPos;
 import org.apache.calcite.sql.validate.SelectScope;
 import org.apache.calcite.sql.validate.SqlConformanceEnum;
 import org.apache.calcite.sql.validate.SqlDelegatingConformance;
 import org.apache.calcite.sql.validate.SqlNameMatcher;
 import org.apache.calcite.sql.validate.SqlValidatorCatalogReader;
 import org.apache.calcite.sql.validate.SqlValidatorImpl;
+import org.apache.calcite.sql.validate.SqlValidatorNamespace;
 import org.apache.calcite.sql.validate.SqlValidatorScope;
 import org.apache.calcite.sql.validate.SqlValidatorUtil;
 import org.apache.calcite.util.Util;
+import org.apache.pinot.common.catalog.QueryNameRecordType;
 import org.apache.pinot.common.metrics.BrokerMeter;
 import org.apache.pinot.common.metrics.BrokerMetrics;
+import org.apache.pinot.spi.exception.BadQueryRequestException;
 
 
 /// The `Validator` overwrites Calcite's Validator with Pinot specific logics.
@@ -76,6 +85,8 @@ public class Validator extends SqlValidatorImpl {
   private final boolean _meterGroupByAliasShadowedByColumn;
   /// Whether a `GROUP BY` name of this query matches a `SELECT` alias and a column. See [#rewriteGroupByName].
   private boolean _groupByAliasShadowedByColumnFound;
+  /// The `SELECT`s of the query whose rows another `SELECT` reads as a table. See [#rejectStarDroppingQueryNames].
+  private final Set<SqlSelect> _derivedTableSelects = Collections.newSetFromMap(new IdentityHashMap<>());
 
   /// @param preferSelectAliasInGroupBy whether a simple name in `GROUP BY` resolves to a `SELECT` alias before a
   ///                                   column of the same name. See [#rewriteGroupByAliases].
@@ -216,7 +227,62 @@ public class Validator extends SqlValidatorImpl {
   @Override
   protected void validateGroupClause(SqlSelect select) {
     rewriteGroupByAliases(select);
+    keepQueryNamesOfItemsGroupedByOrdinal(select);
     super.validateGroupClause(select);
+  }
+
+  /// Gives each column that the `SELECT` list names and the `GROUP BY` list refers to by ordinal the name the query
+  /// wrote, as an explicit alias, when the query reads a table whose schema resolves aliases.
+  ///
+  /// Calcite groups by the `SELECT` item itself for an ordinal, and qualifies that identifier in place with the name of
+  /// its field, which is the display name of the column. The `SELECT` item then takes the display name, so with
+  /// `name` an alias of the column `col1`, `SELECT name, COUNT(*) FROM t GROUP BY 1` names its first column `col1`,
+  /// and a query reading it as a subquery cannot find `name`, or reads the `name` of an outer query instead. In the
+  /// default mode this only changes the case of the name, which keeps the default mode as it is.
+  private void keepQueryNamesOfItemsGroupedByOrdinal(SqlSelect select) {
+    SqlNodeList groupList = select.getGroup();
+    if (groupList == null || !readsTableResolvingAliases(select)) {
+      return;
+    }
+    Set<Integer> ordinals = new HashSet<>();
+    collectGroupByOrdinals(groupList, ordinals);
+    SqlNodeList selectList = select.getSelectList();
+    for (int ordinal : ordinals) {
+      if (ordinal >= 1 && ordinal <= selectList.size()) {
+        SqlNode selectItem = selectList.get(ordinal - 1);
+        if (selectItem instanceof SqlIdentifier && !((SqlIdentifier) selectItem).isStar()) {
+          SqlIdentifier identifier = (SqlIdentifier) selectItem;
+          selectList.set(ordinal - 1, SqlStdOperatorTable.AS.createCall(identifier.getParserPosition(), identifier,
+              new SqlIdentifier(Util.last(identifier.names), SqlParserPos.ZERO)));
+        }
+      }
+    }
+  }
+
+  private boolean readsTableResolvingAliases(SqlSelect select) {
+    SelectScope scope = getRawSelectScope(select);
+    if (scope == null) {
+      return false;
+    }
+    for (SqlValidatorNamespace namespace : scope.getChildren()) {
+      if (namespace.getRowType() instanceof QueryNameRecordType) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Adds the integer literals of the given `GROUP BY` items, including those inside grouping-set operators.
+  private static void collectGroupByOrdinals(List<SqlNode> nodes, Set<Integer> ordinals) {
+    for (SqlNode node : nodes) {
+      if (node instanceof SqlNumericLiteral && ((SqlNumericLiteral) node).isInteger()) {
+        ordinals.add(((SqlNumericLiteral) node).intValue(true));
+      } else if (node instanceof SqlNodeList) {
+        collectGroupByOrdinals((SqlNodeList) node, ordinals);
+      } else if (node instanceof SqlCall && isGroupingSetOperator(node.getKind())) {
+        collectGroupByOrdinals(((SqlCall) node).getOperandList(), ordinals);
+      }
+    }
   }
 
   /// Returns whether the validation resolved a `GROUP BY` name to a column although a `SELECT` alias has the same
@@ -311,8 +377,116 @@ public class Validator extends SqlValidatorImpl {
       if (sqlIdentifier.names.stream().anyMatch(s -> s.startsWith("$"))) {
         return;
       }
+      rejectStarDroppingQueryNames(sqlIdentifier, scope);
     }
     super.addToSelectList(list, aliases, fieldList, exp, scope, includeSystemVars);
+  }
+
+  @Override
+  public SqlNode validate(SqlNode topNode) {
+    _derivedTableSelects.clear();
+    collectDerivedTableSelects(topNode, false);
+    return super.validate(topNode);
+  }
+
+  /// Rejects `*` that copies a column of a table whose schema resolves aliases into a subquery, a `WITH` item or
+  /// another `SELECT` whose rows a `SELECT` reads as a table, when the column has a query name other than its display
+  /// name.
+  ///
+  /// The copy names each column after its display name only, so a query name other than the display name does not
+  /// exist for it. A `SELECT` that reads the copy with such a name either fails, or, when an outer query reads a table
+  /// that has the name, silently reads the column of that table as a correlated reference. For example, when `name`
+  /// is an alias of the column `col1` of `t`, `SELECT col2 FROM t WHERE col2 IN (SELECT name FROM (SELECT * FROM t))`
+  /// compares `col2` with the `col1` of the same row.
+  ///
+  /// `*` elsewhere, such as in the outermost `SELECT` or in an `IN` or `EXISTS` subquery, is not read by name, and a
+  /// column listed by name keeps the name the query wrote.
+  ///
+  /// @param identifier a column that Calcite expands `*` into, qualified by the name of the table it comes from
+  // TODO: carry the query names through `*` instead
+  private void rejectStarDroppingQueryNames(SqlIdentifier identifier, SelectScope scope) {
+    if (identifier.names.size() < 2 || !_derivedTableSelects.contains(scope.getNode())) {
+      return;
+    }
+    SqlValidatorScope.ResolvedImpl resolved = new SqlValidatorScope.ResolvedImpl();
+    scope.resolve(identifier.names.subList(0, identifier.names.size() - 1), getCatalogReader().nameMatcher(), false,
+        resolved);
+    if (resolved.count() != 1) {
+      return;
+    }
+    RelDataType rowType = resolved.only().namespace.getRowType();
+    if (rowType instanceof QueryNameRecordType
+        && ((QueryNameRecordType) rowType).hasQueryNamesOtherThanFieldNames()) {
+      QueryNameRecordType queryNameRowType = (QueryNameRecordType) rowType;
+      throw new BadQueryRequestException(
+          "SELECT * of table: " + queryNameRowType.getTableName() + " with column name mode: "
+              + queryNameRowType.getColumnNameMode()
+              + " is not supported in a subquery or WITH clause, because it keeps only the display name of each column."
+              + " List the columns instead");
+    }
+  }
+
+  /// Adds to [#_derivedTableSelects] each `SELECT` under the given node whose rows a `SELECT` reads as a table.
+  ///
+  /// @param derived whether a `SELECT` reads the rows of the node as a table
+  private void collectDerivedTableSelects(@Nullable SqlNode node, boolean derived) {
+    if (node == null) {
+      return;
+    }
+    if (node instanceof SqlSelect) {
+      SqlSelect select = (SqlSelect) node;
+      if (derived) {
+        _derivedTableSelects.add(select);
+      }
+      SqlNode from = select.getFrom();
+      collectDerivedTableSelectsInFrom(from);
+      for (SqlNode operand : select.getOperandList()) {
+        if (operand != from) {
+          collectDerivedTableSelects(operand, false);
+        }
+      }
+    } else if (node instanceof SqlWith) {
+      SqlWith with = (SqlWith) node;
+      for (SqlNode withItem : with.withList) {
+        collectDerivedTableSelects(((SqlWithItem) withItem).query, true);
+      }
+      collectDerivedTableSelects(with.body, derived);
+    } else if (node instanceof SqlOrderBy) {
+      SqlOrderBy orderBy = (SqlOrderBy) node;
+      collectDerivedTableSelects(orderBy.query, derived);
+      collectDerivedTableSelects(orderBy.orderList, false);
+      collectDerivedTableSelects(orderBy.offset, false);
+      collectDerivedTableSelects(orderBy.fetch, false);
+    } else if (node instanceof SqlCall && SqlKind.SET_QUERY.contains(node.getKind())) {
+      for (SqlNode operand : ((SqlCall) node).getOperandList()) {
+        collectDerivedTableSelects(operand, derived);
+      }
+    } else if (node instanceof SqlNodeList) {
+      for (SqlNode item : (SqlNodeList) node) {
+        collectDerivedTableSelects(item, false);
+      }
+    } else if (node instanceof SqlCall) {
+      for (SqlNode operand : ((SqlCall) node).getOperandList()) {
+        collectDerivedTableSelects(operand, false);
+      }
+    }
+  }
+
+  /// Like [#collectDerivedTableSelects] for an item of a `FROM` clause, whose rows a `SELECT` reads as a table.
+  private void collectDerivedTableSelectsInFrom(@Nullable SqlNode from) {
+    if (from == null || from instanceof SqlIdentifier) {
+      return;
+    }
+    if (from instanceof SqlJoin) {
+      SqlJoin join = (SqlJoin) from;
+      collectDerivedTableSelectsInFrom(join.getLeft());
+      collectDerivedTableSelectsInFrom(join.getRight());
+      collectDerivedTableSelects(join.getCondition(), false);
+    } else if (from.getKind() == SqlKind.AS || from.getKind() == SqlKind.LATERAL) {
+      collectDerivedTableSelectsInFrom(((SqlCall) from).operand(0));
+    } else {
+      collectDerivedTableSelects(from, true);
+    }
   }
 
   @Override

@@ -31,6 +31,8 @@ import org.apache.pinot.common.response.broker.ResultTable;
 import org.apache.pinot.core.operator.BaseOperator;
 import org.apache.pinot.core.operator.ExecutionStatistics;
 import org.apache.pinot.core.operator.blocks.results.DistinctResultsBlock;
+import org.apache.pinot.core.operator.filter.MatchAllFilterOperator;
+import org.apache.pinot.core.operator.query.InvertedIndexDistinctOperator;
 import org.apache.pinot.core.query.distinct.table.DistinctTable;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
@@ -39,17 +41,21 @@ import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImplTes
 import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
+import org.apache.pinot.segment.local.segment.virtualcolumn.VirtualColumnContext;
+import org.apache.pinot.segment.local.segment.virtualcolumn.VirtualColumnProviderFactory;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.MutableSegment;
 import org.apache.pinot.segment.spi.SegmentContext;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
+import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.GenericRow;
+import org.apache.pinot.spi.utils.CommonConstants.Segment.BuiltInVirtualColumn;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.roaringbitmap.buffer.MutableRoaringBitmap;
 import org.testng.annotations.AfterClass;
@@ -805,6 +811,35 @@ public class InvertedIndexDistinctOperatorQueriesTest extends BaseQueriesTest {
         {true, selectiveFilter, Set.of(1)},
         {false, selectiveFilter, Set.of(1)},
         {true, "scanFilterColumn = 1 AND " + selectiveFilter, Set.of(1)}
+    };
+  }
+
+  /// A consuming segment builds the dictionary of `$docId` over the documents it holds when the column is looked up,
+  /// which can be more than the filter covers.
+  @Test(dataProvider = "docIdQueries")
+  public void testMutableSegmentExcludesDocIdsBeyondNumDocs(String query, List<Integer> expectedDocIds)
+      throws Exception {
+    IndexSegment mutableSegment = buildMutableSegment();
+    int numDocs = 5;
+    Schema schema = new Schema();
+    VirtualColumnProviderFactory.addBuiltInVirtualColumnsToSegmentSchema(schema, "testSegment");
+    VirtualColumnContext context =
+        new VirtualColumnContext(schema.getFieldSpecFor(BuiltInVirtualColumn.DOCID), 2 * numDocs);
+    DataSource dataSource = VirtualColumnProviderFactory.buildProvider(context).buildDataSource(context);
+    InvertedIndexDistinctOperator op = new InvertedIndexDistinctOperator(mutableSegment,
+        new SegmentContext(mutableSegment), QueryContextConverterUtils.getQueryContext(query),
+        new MatchAllFilterOperator(numDocs), numDocs, dataSource);
+
+    assertEquals(extractOrderedIntValues(op.nextBlock().getDistinctTable().toResultTable()), expectedDocIds);
+    assertTrue(usedSortedIndex(op));
+  }
+
+  @DataProvider(name = "docIdQueries")
+  public Object[][] docIdQueries() {
+    String select = "SELECT DISTINCT $docId FROM testTable ORDER BY $docId";
+    return new Object[][]{
+        {select + " LIMIT 1000", List.of(0, 1, 2, 3, 4)},
+        {select + " DESC LIMIT 3", List.of(4, 3, 2)}
     };
   }
 

@@ -22,6 +22,9 @@ import javax.annotation.Nullable;
 import org.apache.pinot.segment.spi.index.IndexReader;
 
 /// Interface for indexed range queries
+///
+/// Only immutable segments have a range index, so the caller counted every document it holds and its methods take no
+/// `numDocs`, see [IndexReader].
 /// @param <T>
 public interface RangeIndexReader<T> extends IndexReader {
 

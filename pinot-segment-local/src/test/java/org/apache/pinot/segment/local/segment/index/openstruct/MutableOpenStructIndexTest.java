@@ -25,6 +25,7 @@ import java.util.Set;
 import org.apache.pinot.common.metrics.ServerMeter;
 import org.apache.pinot.common.metrics.ServerMetrics;
 import org.apache.pinot.segment.local.io.writer.impl.DirectMemoryManager;
+import org.apache.pinot.segment.spi.ColumnMetadata;
 import org.apache.pinot.segment.spi.memory.PinotDataBufferMemoryManager;
 import org.apache.pinot.spi.config.table.OpenStructIndexConfig;
 import org.apache.pinot.spi.data.ComplexFieldSpec;
@@ -166,9 +167,11 @@ public class MutableOpenStructIndexTest {
     try (MutableOpenStructIndex idx = new MutableOpenStructIndex("metrics", "testTable_REALTIME", openStructSpec(),
         OpenStructIndexConfig.DEFAULT, _memMgr, 100)) {
       idx.index(0, Map.of("clicks", 5L));
-      assertNotNull(idx.getColumnMetadata("clicks"));
-      assertEquals(idx.getColumnMetadata("clicks").getColumnName(), "clicks");
-      assertNull(idx.getColumnMetadata("absent"));
+      ColumnMetadata clicks = idx.getColumnMetadata("clicks", 1);
+      assertNotNull(clicks);
+      assertEquals(clicks.getColumnName(), "clicks");
+      assertEquals(clicks.getTotalDocs(), 1);
+      assertNull(idx.getColumnMetadata("absent", 1));
     }
   }
 

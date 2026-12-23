@@ -256,7 +256,7 @@ public class NullAwareStarTreeBuilderTest {
 
   private static ImmutableRoaringBitmap nullBitmap(StarTreeV2 starTree, String column) {
     NullValueVectorReader nullValueVector = starTree.getDataSource(column).getNullValueVector();
-    return nullValueVector != null ? nullValueVector.getNullBitmap() : null;
+    return nullValueVector != null ? nullValueVector.getNullBitmap(starTree.getMetadata().getNumDocs()) : null;
   }
 
   /// Returns the pre-aggregated values of every doc the null vector does not mark, so that a placeholder left behind

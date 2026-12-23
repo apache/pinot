@@ -75,6 +75,7 @@ import org.apache.pinot.common.utils.config.QueryOptionsUtils;
 import org.apache.pinot.common.utils.helix.InstanceCapability;
 import org.apache.pinot.core.routing.MultiClusterRoutingContext;
 import org.apache.pinot.query.catalog.PinotCatalog;
+import org.apache.pinot.query.catalog.PinotTable;
 import org.apache.pinot.query.context.PhysicalPlannerContext;
 import org.apache.pinot.query.context.PlannerContext;
 import org.apache.pinot.query.context.RuleTimingPlannerListener;
@@ -503,6 +504,7 @@ public class QueryEnvironment {
         throw new RuntimeException("Failed to convert query to relational expression:\n" + sqlNode, e);
       }
       RelNode rootNode = relRoot.rel;
+      PinotTable.rejectFunctionsWithColumnNamesInLiterals(rootNode);
       try {
         // NOTE: DO NOT use converter.decorrelate(sqlNode, rootNode) because the converted type check can fail. This is
         //       probably a bug in Calcite.
