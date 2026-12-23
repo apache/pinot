@@ -228,8 +228,9 @@ public class DeduplicateJoinInputsTest extends QueryEnvironmentTestBase {
     String sql = "SELECT COUNT(DISTINCT a.col1) FROM a JOIN b ON a.col2 = b.col2";
     List<PlanNode> nodes = planNodes(environment, USE_RULE + sql);
     assertEquals(nodes.stream().filter(DeduplicateJoinInputsTest::isDeduplication).count(), 4);
-    assertTrue(environment.explainQuery(USE_RULE + "EXPLAIN PLAN FOR " + sql, 1).toLowerCase()
-        .contains("distinctcountsmarthll"));
+    try (QueryEnvironment.CompiledQuery query = environment.compile(USE_RULE + "EXPLAIN PLAN FOR " + sql)) {
+      assertTrue(query.explain(1, null).getExplainPlan().toLowerCase().contains("distinctcountsmarthll"));
+    }
   }
 
   private void assertNotDeduplicated(String sql) {
@@ -313,7 +314,9 @@ public class DeduplicateJoinInputsTest extends QueryEnvironmentTestBase {
   }
 
   private static List<DispatchablePlanFragment> stages(QueryEnvironment environment, String sql) {
-    return List.copyOf(environment.planQuery(sql).getQueryStageMap().values());
+    try (QueryEnvironment.CompiledQuery query = environment.compile(sql)) {
+      return List.copyOf(query.planQuery(0).getQueryPlan().getQueryStageMap().values());
+    }
   }
 
   private static void collect(PlanNode node, List<PlanNode> nodes) {

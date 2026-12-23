@@ -92,6 +92,8 @@ public class PinotDeduplicateJoinInputsRule extends RelOptRule {
     return new PinotDeduplicateJoinInputsRule(PinotRuleUtils.PINOT_REL_FACTORY, description);
   }
 
+  // Matches with RelOptRule operands, like the other aggregate rewrite rules, instead of a RelRule config.
+  @SuppressWarnings("deprecation")
   private PinotDeduplicateJoinInputsRule(RelBuilderFactory factory, String description) {
     super(operand(LogicalAggregate.class, any()), factory, description);
   }
