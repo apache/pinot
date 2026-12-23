@@ -691,6 +691,110 @@ public class TableConfigUtilsTest {
   }
 
   @Test
+  public void testValidateUuidPrimaryKeySourceFieldConfigs() {
+    Schema schema = new Schema.SchemaBuilder().setSchemaName(TABLE_NAME)
+        .addSingleValueDimension("uuidCol", DataType.UUID)
+        .addSingleValueDimension("otherUuidCol", DataType.UUID)
+        .addSingleValueDimension("myCol", DataType.STRING)
+        .setPrimaryKeyColumns(List.of("uuidCol"))
+        .build();
+    IngestionConfig ingestionConfig = new IngestionConfig();
+    UpsertConfig fullUpsertConfig = new UpsertConfig(UpsertConfig.Mode.FULL);
+    fullUpsertConfig.setComparisonColumn("myCol");
+    UpsertConfig partialUpsertConfig = new UpsertConfig(UpsertConfig.Mode.PARTIAL);
+    partialUpsertConfig.setComparisonColumn("myCol");
+    List<TableConfig> tableConfigs = List.of(
+        new TableConfigBuilder(TableType.REALTIME).setTableName(TABLE_NAME)
+            .setUpsertConfig(fullUpsertConfig)
+            .setRoutingConfig(STRICT_REPLICA_ROUTING_CONFIG)
+            .setIngestionConfig(ingestionConfig)
+            .build(),
+        new TableConfigBuilder(TableType.REALTIME).setTableName(TABLE_NAME)
+            .setUpsertConfig(partialUpsertConfig)
+            .setNullHandlingEnabled(true)
+            .setRoutingConfig(STRICT_REPLICA_ROUTING_CONFIG)
+            .setIngestionConfig(ingestionConfig)
+            .build(),
+        new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME)
+            .setUpsertConfig(fullUpsertConfig)
+            .setSegmentPartitionConfig(
+                new SegmentPartitionConfig(Map.of("uuidCol", new ColumnPartitionConfig("murmur", 4))))
+            .setRoutingConfig(STRICT_REPLICA_ROUTING_CONFIG)
+            .setIngestionConfig(ingestionConfig)
+            .build(),
+        new TableConfigBuilder(TableType.REALTIME).setTableName(TABLE_NAME)
+            .setDedupConfig(new DedupConfig())
+            .setRoutingConfig(STRICT_REPLICA_ROUTING_CONFIG)
+            .setIngestionConfig(ingestionConfig)
+            .build()
+    );
+
+    for (TableConfig tableConfig : tableConfigs) {
+      ingestionConfig.setComplexTypeConfig(null);
+      for (boolean preComplexTypeTransform : new boolean[]{true, false}) {
+        // BYTES and BYTES_ARRAY on the UUID primary key are rejected in both phases.
+        ingestionConfig.setSourceFieldConfigs(
+            List.of(new SourceFieldConfig("uuidCol", PinotDataType.BYTES, preComplexTypeTransform)));
+        assertUuidPrimaryKeySourceFieldRejected(tableConfig, schema, "uuidCol", PinotDataType.BYTES,
+            PinotDataType.UUID);
+        ingestionConfig.setSourceFieldConfigs(
+            List.of(new SourceFieldConfig("uuidCol", PinotDataType.BYTES_ARRAY, preComplexTypeTransform)));
+        assertUuidPrimaryKeySourceFieldRejected(tableConfig, schema, "uuidCol", PinotDataType.BYTES_ARRAY,
+            PinotDataType.UUID_ARRAY);
+
+        // UUID and UUID_ARRAY on the UUID primary key, and BYTES on a UUID column outside the primary key, are valid.
+        ingestionConfig.setSourceFieldConfigs(List.of(
+            new SourceFieldConfig("uuidCol", PinotDataType.UUID, preComplexTypeTransform),
+            new SourceFieldConfig("otherUuidCol", PinotDataType.BYTES, preComplexTypeTransform)
+        ));
+        validateUpsertOrDedupConfig(tableConfig, schema);
+        ingestionConfig.setSourceFieldConfigs(
+            List.of(new SourceFieldConfig("uuidCol", PinotDataType.UUID_ARRAY, preComplexTypeTransform)));
+        validateUpsertOrDedupConfig(tableConfig, schema);
+      }
+
+      // A source field converted before the complex type transformation is matched under its renamed name, and one
+      // converted after it under its own name.
+      ingestionConfig.setComplexTypeConfig(new ComplexTypeConfig(null, ".", null, Map.of("raw_", "")));
+      ingestionConfig.setSourceFieldConfigs(List.of(new SourceFieldConfig("raw_uuidCol", PinotDataType.BYTES, true)));
+      assertUuidPrimaryKeySourceFieldRejected(tableConfig, schema, "raw_uuidCol", PinotDataType.BYTES,
+          PinotDataType.UUID);
+      ingestionConfig.setSourceFieldConfigs(List.of(new SourceFieldConfig("uuidCol", PinotDataType.BYTES, true)));
+      assertUuidPrimaryKeySourceFieldRejected(tableConfig, schema, "uuidCol", PinotDataType.BYTES, PinotDataType.UUID);
+      ingestionConfig.setSourceFieldConfigs(List.of(new SourceFieldConfig("raw_uuidCol", PinotDataType.BYTES, false)));
+      validateUpsertOrDedupConfig(tableConfig, schema);
+    }
+
+    // A table without upsert or dedup accepts BYTES on the same column.
+    ingestionConfig.setComplexTypeConfig(null);
+    ingestionConfig.setSourceFieldConfigs(List.of(
+        new SourceFieldConfig("uuidCol", PinotDataType.BYTES, true),
+        new SourceFieldConfig("uuidCol", PinotDataType.BYTES_ARRAY, false)
+    ));
+    TableConfig tableConfig =
+        new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME).setIngestionConfig(ingestionConfig).build();
+    TableConfigUtils.validate(tableConfig, schema);
+  }
+
+  private static void validateUpsertOrDedupConfig(TableConfig tableConfig, Schema schema) {
+    if (tableConfig.isUpsertEnabled()) {
+      TableConfigUtils.validateUpsertConfig(tableConfig, schema);
+    } else {
+      TableConfigUtils.validateDedupConfig(tableConfig, schema);
+    }
+  }
+
+  private static void assertUuidPrimaryKeySourceFieldRejected(TableConfig tableConfig, Schema schema, String field,
+      PinotDataType dataType, PinotDataType uuidDataType) {
+    IllegalStateException e =
+        expectThrows(IllegalStateException.class, () -> validateUpsertOrDedupConfig(tableConfig, schema));
+    assertEquals(e.getMessage(),
+        "Source field: " + field + " of UUID primary key column: uuidCol cannot be converted to " + dataType
+            + ", which decodes strings as hex, while a UUID primary key only accepts strings in canonical UUID form. "
+            + "Configure the source field as " + uuidDataType + ", or remove its SourceFieldConfig");
+  }
+
+  @Test
   public void ingestionAggregationConfigsTest() {
     Schema schema = new Schema.SchemaBuilder().setSchemaName(TABLE_NAME)
         .addDateTime("timeColumn", DataType.TIMESTAMP, "1:MILLISECONDS:EPOCH", "1:MILLISECONDS")
