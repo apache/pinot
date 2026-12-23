@@ -283,7 +283,7 @@
     <clearspring-stream-lib.version>2.9.8</clearspring-stream-lib.version>
     <datasketches-java.version>9.1.0</datasketches-java.version>
     <picocli.version>4.7.7</picocli.version>
-    <tyrus-standalone-client.version>2.2.2</tyrus-standalone-client.version>
+    <tyrus-standalone-client.version>2.2.3</tyrus-standalone-client.version>
     <jopt-simple.version>5.0.4</jopt-simple.version>
 
     <spark3.version>3.5.10</spark3.version>
