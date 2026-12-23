@@ -72,6 +72,7 @@ import org.apache.pinot.common.metrics.BrokerMetrics;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.common.utils.DatabaseUtils;
+import org.apache.pinot.query.catalog.PinotTable;
 import org.apache.pinot.query.planner.plannode.AggregateNode;
 import org.apache.pinot.query.planner.plannode.BasePlanNode;
 import org.apache.pinot.query.planner.plannode.ExchangeNode;
@@ -950,11 +951,8 @@ public final class RelToPlanNodeConverter {
 
   private TableScanNode convertPinotLogicalTableScan(PinotLogicalTableScan node) {
     String tableName = getTableNameFromTableScan(node);
-    List<RelDataTypeField> fields = node.getRowType().getFieldList();
-    List<String> columns = new ArrayList<>(fields.size());
-    for (RelDataTypeField field : fields) {
-      columns.add(field.getName());
-    }
+    // Servers read the physical columns, which can differ from the field names; see [PinotTable]
+    List<String> columns = PinotTable.getPhysicalColumnNames(node);
     return new TableScanNode(DEFAULT_STAGE_ID, toDataSchema(node.getRowType()), NodeHint.fromRelHints(node.getHints()),
         convertInputs(node.getInputs()), tableName, columns);
   }

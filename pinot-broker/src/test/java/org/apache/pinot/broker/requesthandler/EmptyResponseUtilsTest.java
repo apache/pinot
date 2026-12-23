@@ -18,9 +18,11 @@
  */
 package org.apache.pinot.broker.requesthandler;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import org.apache.pinot.common.config.provider.StaticTableCache;
+import org.apache.pinot.common.request.Expression;
 import org.apache.pinot.common.request.PinotQuery;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
 import org.apache.pinot.common.response.broker.ResultTable;
@@ -39,7 +41,6 @@ import org.apache.pinot.sql.parsers.CalciteSqlParser;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
@@ -278,16 +279,41 @@ public class EmptyResponseUtilsTest {
     }
   }
 
-  /// The multi-stage fill is skipped for tables whose schema resolves aliases until the multi-stage catalog resolves
-  /// query names and its `SELECT *` columns match the single-stage engine (see the TODO on
-  /// `EmptyResponseUtils.useMseToFillSchema`).
+  /// For a table whose schema resolves aliases, the multi-stage fill lists the same columns for `SELECT *` as the
+  /// single-stage engine, sorted and named by display name. Both leave out `$` display names, so a column renamed to
+  /// `$dropped_3` is left out, and a `$` physical column renamed to `z` is listed in `ALIASES_OVERRIDE`.
   @Test
-  public void testMseFillSkippedForAliasModes() {
-    for (ColumnNameMode mode : ColumnNameMode.values()) {
+  public void testMseFillMatchesSingleStageStarForAliasModes() {
+    for (ColumnNameMode mode : List.of(ColumnNameMode.NAME_AND_ALIASES, ColumnNameMode.ALIASES_OVERRIDE)) {
       Schema schema = new Schema.SchemaBuilder().setSchemaName("t").setColumnNameMode(mode)
-          .addSingleValueDimension("a", DataType.INT).build();
-      assertEquals(EmptyResponseUtils.useMseToFillSchema(true, schema), !mode.usesAliases(), mode.name());
-      assertFalse(EmptyResponseUtils.useMseToFillSchema(false, schema), mode.name());
+          .addSingleValueDimension("a", DataType.INT).addSingleValueDimension("b", DataType.STRING)
+          .addSingleValueDimension("c", DataType.LONG).addSingleValueDimension("d", DataType.INT)
+          .addSingleValueDimension("$raw", DataType.INT).build();
+      schema.getFieldSpecFor("a").setAliases(List.of("y"));
+      schema.getFieldSpecFor("b").setAliases(List.of("x"));
+      schema.getFieldSpecFor("d").setAliases(List.of("$dropped_3"));
+      schema.getFieldSpecFor("$raw").setAliases(List.of("z"));
+      TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName("t").build();
+      StaticTableCache tableCache = new StaticTableCache(List.of(tableConfig), List.of(schema), null, true);
+
+      PinotQuery pinotQuery = CalciteSqlParser.compileToPinotQuery("SELECT * FROM t");
+      QueryNameRewriter.rewrite("t", pinotQuery, tableCache.getColumnNameResolver("t"));
+      List<String> singleStageColumns = new ArrayList<>();
+      for (Expression expression : pinotQuery.getSelectList()) {
+        singleStageColumns.add(expression.getFunctionCall() != null
+            ? expression.getFunctionCall().getOperands().get(1).getIdentifier().getName()
+            : expression.getIdentifier().getName());
+      }
+
+      BrokerResponseNative response = new BrokerResponseNative();
+      EmptyResponseUtils.fillEmptyResponseSchema(true, response, tableCache, schema,
+          CommonConstants.DEFAULT_DATABASE, "SELECT * FROM t");
+      assertNotNull(response.getResultTable(), mode.name());
+      assertEquals(List.of(response.getResultTable().getDataSchema().getColumnNames()), singleStageColumns,
+          mode.name());
+      // ALIASES_OVERRIDE shows aliases, and the name of the column without aliases; NAME_AND_ALIASES shows names
+      assertEquals(singleStageColumns,
+          mode == ColumnNameMode.ALIASES_OVERRIDE ? List.of("c", "x", "y", "z") : List.of("a", "b", "c", "d"));
     }
   }
 
