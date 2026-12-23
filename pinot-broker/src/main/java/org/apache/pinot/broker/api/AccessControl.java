@@ -210,14 +210,15 @@ public interface AccessControl extends FineGrainedAccessControl {
   /// Applies the same table and action checks before storing a cursor and on subsequent reads.
   /// Stored results cannot be rewritten with the current requester's row filters.
   static AuthorizationResult authorizeCursorTables(AccessControl accessControl, @Nullable RequesterIdentity requester,
-      @Nullable HttpHeaders headers, Set<String> tables, Set<String> physicalTables, boolean rowFiltersEnabled) {
+      @Nullable HttpHeaders headers, Set<String> tables, Set<String> logicalTables, Set<String> physicalTables,
+      boolean rowFiltersEnabled) {
     TableAuthorizationResult result = accessControl.authorize(requester, tables);
     if (!result.hasAccess()) {
       return result;
     }
     for (String table : tables) {
       if (!accessControl.authorize(headers, TargetType.TABLE, table, Actions.Table.QUERY).hasAccess()
-          || (rowFiltersEnabled && hasRowFilters(accessControl, requester, table))) {
+          || (rowFiltersEnabled && !logicalTables.contains(table) && hasRowFilters(accessControl, requester, table))) {
         return new BasicAuthorizationResultImpl(false, "Permission denied.");
       }
     }
@@ -229,6 +230,13 @@ public interface AccessControl extends FineGrainedAccessControl {
       for (String table : physicalTables) {
         if (!accessControl.authorize(headers, TargetType.TABLE, table, Actions.Table.QUERY).hasAccess()
             || (rowFiltersEnabled && accessControl.hasPhysicalTableRowFilters(requester, table))) {
+          return new BasicAuthorizationResultImpl(false, "Permission denied.");
+        }
+      }
+    }
+    if (rowFiltersEnabled) {
+      for (String table : logicalTables) {
+        if (!accessControl.getRowFiltersForLogicalScan(requester, table).map(List::isEmpty).orElse(false)) {
           return new BasicAuthorizationResultImpl(false, "Permission denied.");
         }
       }

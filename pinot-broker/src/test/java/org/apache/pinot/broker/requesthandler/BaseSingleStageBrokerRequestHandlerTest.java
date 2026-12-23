@@ -1759,6 +1759,32 @@ public class BaseSingleStageBrokerRequestHandlerTest {
   }
 
   @Test
+  public void testCursorRejectsFilteredNestedSubquery()
+      throws Exception {
+    Map<String, List<String>> policies = new HashMap<>();
+    policies.put("faroEvents", List.of(ROW_FILTER));
+    BrokerResponseNative child = BrokerResponseNative.empty();
+    ResultTable result = mock(ResultTable.class);
+    String idSet = IdSets.create(DataType.STRING).toBase64String();
+    when(result.getRows()).thenReturn(List.<Object[]>of(new Object[]{idSet}));
+    child.setResultTable(result);
+    BaseSingleStageBrokerRequestHandler handler = newRlsHandler(true, policies, new AtomicReference<>(), child,
+        (cache, routing) -> { }, (request, route) -> policies.clear());
+    AbstractResponseStore store = mock(AbstractResponseStore.class);
+    BrokerRequestHandlerDelegate delegate = new BrokerRequestHandlerDelegate(handler, null, null, store);
+    String sql = "SET getCursor = true; SET cursorNumRows = 1; SELECT level FROM faroEvents "
+        + "WHERE IN_SUBQUERY(level, 'SET getCursor = false; SELECT ID_SET(level) FROM faroEvents "
+        + "WHERE IN_SUBQUERY(level, ''SELECT ID_SET(level) FROM faroEvents'') = 1') = 1";
+    BrokerResponse response = delegate.handleRequest(JsonUtils.newObjectNode().put(Broker.Request.SQL, sql),
+        null, null, new DefaultRequestContext(), null);
+    assertTrue(child.getRLSFiltersApplied());
+    assertTrue(policies.isEmpty());
+    assertEquals(response.getExceptions().getFirst().getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
+    assertTrue(response.getExceptions().getFirst().getMessage().contains("regular query"));
+    Mockito.verifyNoInteractions(store);
+  }
+
+  @Test
   public void testLogicalCursorValidationPrecedesCompletion()
       throws Exception {
     String backing = "faroEvents_OFFLINE";
@@ -1777,6 +1803,7 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     String query = "SET getCursor = true; SET cursorNumRows = 1; SELECT level FROM events";
     BrokerResponse response = delegate.handleRequest(JsonUtils.newObjectNode().put(Broker.Request.SQL, query),
         null, null, context, null);
+    assertEquals(context.getAuthorizedLogicalTables(), Set.of("events"));
     assertEquals(context.getAuthorizedPhysicalTables(), Set.of(backing));
     Assert.assertSame(completed.get(), response);
     assertEquals(response.getBrokerId(), "broker1");

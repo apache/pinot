@@ -36,6 +36,10 @@ public class JsonResponseSerde {
     if (authorizedQueryTables != null) {
       metadata.set("authorizedQueryTables", JsonUtils.objectToJsonNode(authorizedQueryTables));
     }
+    Set<String> authorizedLogicalTables = response.getAuthorizedLogicalTables();
+    if (authorizedLogicalTables != null) {
+      metadata.set("authorizedLogicalTables", JsonUtils.objectToJsonNode(authorizedLogicalTables));
+    }
     Set<String> authorizedPhysicalTables = response.getAuthorizedPhysicalTables();
     if (authorizedPhysicalTables != null) {
       metadata.set("authorizedPhysicalTables", JsonUtils.objectToJsonNode(authorizedPhysicalTables));

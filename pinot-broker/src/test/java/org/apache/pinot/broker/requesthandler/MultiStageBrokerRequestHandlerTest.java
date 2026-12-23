@@ -856,6 +856,7 @@ public class MultiStageBrokerRequestHandlerTest extends QueryEnvironmentTestBase
         DefaultRequestContext context = new DefaultRequestContext();
         Assert.assertTrue(handler.checkAuthorization(requester, context, headers, query));
         assertEquals(context.getAuthorizedQueryTables(), Set.of(logicalName));
+        assertEquals(context.getAuthorizedLogicalTables(), Set.of(logicalName));
         assertEquals(context.getAuthorizedPhysicalTables(), Set.of(configuredSource));
         Assert.assertTrue(RlsUtils.isRlsAppliedForTable(queryOptions, logicalName));
         Assert.assertFalse(RlsUtils.isRlsAppliedForTable(queryOptions, requestedName));

@@ -583,6 +583,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
         throwAccessDeniedError(requestId, query, requestContext, tableName, authorizationResult);
       }
       if (getCursor) {
+        requestContext.addAuthorizedLogicalTable(rawTableName);
         requestContext.addAuthorizedPhysicalTables(physicalTableNames);
       }
 
@@ -1975,7 +1976,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       }
       if (getCursor) {
         // Recursive requests share the context, so nested scans and their lookups accumulate independently.
-        requestContext.addCursorSubqueryTables(response.getTablesQueried());
+        recordCursorSubquery(requestContext, response);
       }
       String serializedIdSet = (String) response.getResultTable().getRows().get(0)[0];
       function.setOperator(IN_ID_SET);

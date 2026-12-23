@@ -160,6 +160,7 @@ public class MultiStageIdSetSubqueryTest {
     handleRequest(newHandler(new AllowAllAccessControlFactory(), subqueryContext -> {
       subqueryContext.addAuthorizedQueryTable("b");
       subqueryContext.addAuthorizedQueryTable("nested");
+      subqueryContext.addAuthorizedLogicalTable("nested");
       subqueryContext.addAuthorizedPhysicalTables(Set.of("archive_OFFLINE"));
       subqueryContext.addCursorSubqueryTables(Set.of("nested"));
       subqueryContext.addAuthorizedLookupTables(Set.of("dimension_OFFLINE"));
@@ -197,6 +198,7 @@ public class MultiStageIdSetSubqueryTest {
 
     RequestContext outerContext = _requests.get(0)._requestContext;
     assertEquals(outerContext.getAuthorizedQueryTables(), Set.of("a", "b", "nested"));
+    assertEquals(outerContext.getAuthorizedLogicalTables(), Set.of("nested"));
     assertEquals(outerContext.getAuthorizedPhysicalTables(), Set.of("archive_OFFLINE"));
     assertEquals(outerContext.getCursorSubqueryTables(), Set.of("b", "nested"));
     assertEquals(outerContext.getAuthorizedLookupTables(), Set.of("dimension_OFFLINE"));
@@ -366,6 +368,29 @@ public class MultiStageIdSetSubqueryTest {
     BrokerResponse response = delegate.handleRequest(JsonUtils.newObjectNode().put(CommonConstants.Broker.Request.SQL,
         sql), null, _requesterIdentity, new DefaultRequestContext(), _httpHeaders);
     assertEquals(response.getExceptions().getFirst().getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
+    verifyNoInteractions(store);
+  }
+
+  @Test
+  public void testCursorRejectsFilteredNestedSubquery()
+      throws Exception {
+    // The child applied a filter, even though the current policy returns no filters.
+    BrokerResponse filtered = idSetResponse(ID_SET);
+    filtered.setRLSFiltersApplied(true);
+    _subqueryResponses.put(SUBQUERY, filtered);
+    MultiStageBrokerRequestHandler handler = newHandler(new AllowAllAccessControlFactory(), context -> { }, true);
+    AbstractResponseStore store = mock(AbstractResponseStore.class);
+    BrokerRequestHandlerDelegate delegate = new BrokerRequestHandlerDelegate(null, handler, null, store);
+    String sql = "SET useMultistageEngine = true; SET getCursor = true; SET cursorNumRows = 1; "
+        + "SELECT COUNT(*) FROM a WHERE IN_SUBQUERY(col1, 'SET getCursor = false; "
+        + "SELECT IDSET(col1) FROM a WHERE IN_SUBQUERY(col1, ''" + SUBQUERY + "'') = 1') = 1";
+    DefaultRequestContext context = new DefaultRequestContext();
+    BrokerResponse response = delegate.handleRequest(JsonUtils.newObjectNode().put(CommonConstants.Broker.Request.SQL,
+        sql), null, _requesterIdentity, context, _httpHeaders);
+    assertEquals(_requests.getLast()._query, SUBQUERY);
+    assertEquals(context.getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
+    assertEquals(response.getExceptions().getFirst().getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
+    assertTrue(response.getExceptions().getFirst().getMessage().contains("regular query"));
     verifyNoInteractions(store);
   }
 

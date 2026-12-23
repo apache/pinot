@@ -73,6 +73,7 @@ public class BrokerRequestHandlerDelegateTest {
       requestContext.addAuthorizedLookupTables(Set.of("second_OFFLINE"));
       requestContext.addCursorSubqueryTables(Set.of("source"));
       requestContext.addAuthorizedQueryTable("source");
+      requestContext.addAuthorizedLogicalTable("source");
       requestContext.addAuthorizedPhysicalTables(Set.of("sourceArchive_OFFLINE"));
       requestContext.addAuthorizedQueryTable("events_OFFLINE");
       return response;
@@ -86,8 +87,9 @@ public class BrokerRequestHandlerDelegateTest {
     assertSame(delegate.handleRequest(JsonUtils.newObjectNode().put(Request.SQL, "SELECT 1"), query, null,
         customContext, null), cursor);
     verify(responseStore).storeResponse(response, Set.of("first_OFFLINE", "second_OFFLINE"), Set.of("source"),
-        queryTables, Set.of("sourceArchive_OFFLINE"));
+        queryTables, Set.of("source"), Set.of("sourceArchive_OFFLINE"));
     assertNull(customContext.getAuthorizedQueryTables());
+    assertNull(customContext.getAuthorizedLogicalTables());
     assertNull(customContext.getAuthorizedPhysicalTables());
     assertNull(customContext.getAuthorizedLookupTables());
     assertNull(customContext.getCursorSubqueryTables());
@@ -108,6 +110,7 @@ public class BrokerRequestHandlerDelegateTest {
     assertSame(delegate.handleRequest(JsonUtils.newObjectNode().put(Request.SQL, "SELECT 1"), query, null,
         customContext, null), response);
     verify(customContext, never()).getAuthorizedQueryTables();
+    verify(customContext, never()).getAuthorizedLogicalTables();
     verify(customContext, never()).getAuthorizedPhysicalTables();
     verify(customContext, never()).getAuthorizedLookupTables();
     verify(customContext, never()).getCursorSubqueryTables();

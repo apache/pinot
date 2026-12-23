@@ -123,6 +123,21 @@ public interface RequestContext {
     return tracker != null ? Set.copyOf(tracker.authorizedQueryTables()) : null;
   }
 
+  /// Records the exact name used for policy lookup on a logical scan.
+  default void addAuthorizedLogicalTable(String table) {
+    CursorDependencyTracker tracker = CursorDependencyTracker.get(this);
+    if (tracker != null) {
+      tracker.logicalTables().add(table);
+    }
+  }
+
+  /// Returns the logical scans of the cursor, or null when they were not tracked.
+  @Nullable
+  default Set<String> getAuthorizedLogicalTables() {
+    CursorDependencyTracker tracker = CursorDependencyTracker.get(this);
+    return tracker != null ? Set.copyOf(tracker.logicalTables()) : null;
+  }
+
   /// Records the physical sources authorized for a logical table, including nested queries.
   default void addAuthorizedPhysicalTables(Set<String> tables) {
     CursorDependencyTracker tracker = CursorDependencyTracker.get(this);

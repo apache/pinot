@@ -153,7 +153,7 @@ public class BrokerRequestHandlerDelegate implements BrokerRequestHandler {
     boolean getCursor = QueryOptionsUtils.isGetCursor(sqlNodeAndOptions.getOptions());
     try (CursorDependencyTracker tracker = getCursor && (requestContext.getAuthorizedLookupTables() == null
         || requestContext.getCursorSubqueryTables() == null || requestContext.getAuthorizedQueryTables() == null
-        || requestContext.getAuthorizedPhysicalTables() == null)
+        || requestContext.getAuthorizedLogicalTables() == null || requestContext.getAuthorizedPhysicalTables() == null)
         ? CursorDependencyTracker.open(requestContext) : null) {
       BrokerResponse response = requestHandler.handleRequest(request, sqlNodeAndOptions, requesterIdentity,
           requestContext, httpHeaders);
@@ -239,7 +239,7 @@ public class BrokerRequestHandlerDelegate implements BrokerRequestHandler {
     long cursorStoreStartTimeMs = System.currentTimeMillis();
     _responseStore.storeResponse(response, requestContext.getAuthorizedLookupTables(),
         requestContext.getCursorSubqueryTables(), requestContext.getAuthorizedQueryTables(),
-        requestContext.getAuthorizedPhysicalTables());
+        requestContext.getAuthorizedLogicalTables(), requestContext.getAuthorizedPhysicalTables());
     long cursorStoreTimeMs = System.currentTimeMillis() - cursorStoreStartTimeMs;
     CursorResponse cursorResponse = _responseStore.handleCursorRequest(response.getRequestId(), 0, numRows);
     cursorResponse.setCursorResultWriteTimeMs(cursorStoreTimeMs);

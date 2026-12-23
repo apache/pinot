@@ -32,6 +32,13 @@ public interface CursorResponse extends BrokerResponse {
     return null;
   }
 
+  /// Logical scan names whose policies must be read after authorizing the physical sources.
+  @Nullable
+  @JsonProperty(access = JsonProperty.Access.WRITE_ONLY)
+  default Set<String> getAuthorizedLogicalTables() {
+    return null;
+  }
+
   /// Physical sources of logical scans, kept separate from the query and lookup tables in the store.
   @Nullable
   @JsonProperty(access = JsonProperty.Access.WRITE_ONLY)

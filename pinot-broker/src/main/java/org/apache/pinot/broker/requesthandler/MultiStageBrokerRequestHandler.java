@@ -668,6 +668,7 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
       if (QueryOptionsUtils.isGetCursor(compiledQuery.getOptions())) {
         // EXPLAIN and optimized plans need not report every table that was checked during compilation.
         canonicalTables.forEach(requestContext::addAuthorizedQueryTable);
+        logicalTables.forEach(requestContext::addAuthorizedLogicalTable);
       }
       return _enableRowColumnLevelAuth
           && applyRlsFilters(requesterIdentity, canonicalTables, logicalTables, compiledQuery.getOptions());
@@ -1082,9 +1083,9 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
     RequestUtils.setOptions(sqlNodeAndOptions, queryOptions);
     Map<String, String> options = sqlNodeAndOptions.getOptions();
     boolean trackCursorDependencies = QueryOptionsUtils.isGetCursor(queryOptions);
-    if (trackCursorDependencies) {
-      // Subqueries do not store cursors themselves, but their dependencies belong to the outer cursor.
-      options.put(QueryOptionKey.GET_CURSOR, "true");
+    // Only the outer request determines whether cursor eligibility is checked at every level.
+    if (trackCursorDependencies != QueryOptionsUtils.isGetCursor(options)) {
+      options.put(QueryOptionKey.GET_CURSOR, Boolean.toString(trackCursorDependencies));
     }
     long timeLeftMs = getTimeLeftMs(subquery, deadlineMs);
     Long timeoutMs = QueryOptionsUtils.getTimeoutMs(options);
@@ -1112,8 +1113,11 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
 
     if (!response.getExceptions().isEmpty()) {
       QueryProcessingException exception = response.getExceptions().get(0);
-      throw new QueryException(QueryErrorCode.fromErrorCode(exception.getErrorCode()),
-          "Subquery failed: " + subquery + ": " + exception.getMessage());
+      QueryErrorCode errorCode = QueryErrorCode.fromErrorCode(exception.getErrorCode());
+      if (trackCursorDependencies) {
+        parentContext.setErrorCode(errorCode);
+      }
+      throw new QueryException(errorCode, "Subquery failed: " + subquery + ": " + exception.getMessage());
     }
     // An IdSet built from part of the rows would make the query miss rows without an error
     if (response.isPartialResult()) {
@@ -1133,9 +1137,10 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
           "Subquery must return at most one row, got: " + rows.size() + " for: " + subquery);
     }
     if (trackCursorDependencies) {
-      parentContext.addCursorSubqueryTables(response.getTablesQueried());
+      recordCursorSubquery(parentContext, response);
       parentContext.addCursorSubqueryTables(requestContext.getCursorSubqueryTables());
       requestContext.getAuthorizedQueryTables().forEach(parentContext::addAuthorizedQueryTable);
+      requestContext.getAuthorizedLogicalTables().forEach(parentContext::addAuthorizedLogicalTable);
       parentContext.addAuthorizedPhysicalTables(requestContext.getAuthorizedPhysicalTables());
       parentContext.addAuthorizedLookupTables(requestContext.getAuthorizedLookupTables());
     }

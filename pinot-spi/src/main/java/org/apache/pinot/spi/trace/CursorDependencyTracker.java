@@ -33,6 +33,7 @@ public final class CursorDependencyTracker implements AutoCloseable {
 
   private final RequestContext _context;
   private final Set<String> _authorizedQueryTables = ConcurrentHashMap.newKeySet();
+  private final Set<String> _logicalTables = ConcurrentHashMap.newKeySet();
   private final Set<String> _physicalTables = ConcurrentHashMap.newKeySet();
   private final Set<String> _queryTables = ConcurrentHashMap.newKeySet();
   private final Set<String> _lookupTables = ConcurrentHashMap.newKeySet();
@@ -57,6 +58,10 @@ public final class CursorDependencyTracker implements AutoCloseable {
 
   Set<String> authorizedQueryTables() {
     return _authorizedQueryTables;
+  }
+
+  Set<String> logicalTables() {
+    return _logicalTables;
   }
 
   Set<String> physicalTables() {

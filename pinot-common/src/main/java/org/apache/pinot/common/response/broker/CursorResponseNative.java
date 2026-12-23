@@ -53,6 +53,7 @@ public class CursorResponseNative extends BrokerResponseNative implements Cursor
   private int _brokerPort;
   private long _bytesWritten;
   private Set<String> _authorizedQueryTables;
+  private Set<String> _authorizedLogicalTables;
   private Set<String> _authorizedPhysicalTables;
   private Set<String> _authorizedLookupTables;
 
@@ -106,6 +107,7 @@ public class CursorResponseNative extends BrokerResponseNative implements Cursor
     setTablesQueried(response.getTablesQueried());
     if (response instanceof CursorResponse) {
       setAuthorizedQueryTables(((CursorResponse) response).getAuthorizedQueryTables());
+      setAuthorizedLogicalTables(((CursorResponse) response).getAuthorizedLogicalTables());
       setAuthorizedPhysicalTables(((CursorResponse) response).getAuthorizedPhysicalTables());
       setAuthorizedLookupTables(((CursorResponse) response).getAuthorizedLookupTables());
     }
@@ -119,6 +121,16 @@ public class CursorResponseNative extends BrokerResponseNative implements Cursor
 
   public void setAuthorizedQueryTables(@Nullable Set<String> tableNames) {
     _authorizedQueryTables = tableNames != null ? Set.copyOf(tableNames) : null;
+  }
+
+  @Nullable
+  @Override
+  public Set<String> getAuthorizedLogicalTables() {
+    return _authorizedLogicalTables;
+  }
+
+  public void setAuthorizedLogicalTables(@Nullable Set<String> tableNames) {
+    _authorizedLogicalTables = tableNames != null ? Set.copyOf(tableNames) : null;
   }
 
   @Nullable

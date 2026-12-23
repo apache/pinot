@@ -166,10 +166,11 @@ public class FsResponseStoreTest {
     DataSchema schema =
         new DataSchema(new String[]{"id"}, new DataSchema.ColumnDataType[]{DataSchema.ColumnDataType.INT});
     response.setResultTable(new ResultTable(schema, List.<Object[]>of(new Object[]{1})));
-    _store.storeResponse(response, lookupTables, Set.of("orders"), queryTables, physicalTables);
+    _store.storeResponse(response, lookupTables, Set.of("orders"), queryTables, Set.of("orders"), physicalTables);
     CursorResponse stored = _store.readResponse("with-lookup");
     Assert.assertEquals(stored.getAuthorizedLookupTables(), lookupTables);
     Assert.assertEquals(stored.getAuthorizedQueryTables(), queryTables);
+    Assert.assertEquals(stored.getAuthorizedLogicalTables(), Set.of("orders"));
     Assert.assertEquals(stored.getAuthorizedPhysicalTables(), physicalTables);
     Assert.assertEquals(stored.getTablesQueried(), Set.of("events", "orders"));
   }
