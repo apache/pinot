@@ -268,11 +268,11 @@ public class StarTreeUtilsTest {
   /// Sanity check of the columns the null check tests rely on.
   @Test
   public void testNullCheckColumns() {
-    assertFalse(FilterOperatorUtils.hasNulls(_segment.getDataSource(COLUMN)));
+    assertFalse(FilterOperatorUtils.hasNulls(_segment, _segment.getDataSource(COLUMN)));
     DataSource noDictDataSource = _segment.getDataSource(NO_DICT_COLUMN);
     assertNull(noDictDataSource.getDictionary());
-    assertFalse(FilterOperatorUtils.hasNulls(noDictDataSource));
-    assertTrue(FilterOperatorUtils.hasNulls(_segment.getDataSource(NULLABLE_COLUMN)));
+    assertFalse(FilterOperatorUtils.hasNulls(_segment, noDictDataSource));
+    assertTrue(FilterOperatorUtils.hasNulls(_segment, _segment.getDataSource(NULLABLE_COLUMN)));
   }
 
   @DataProvider(name = "nullCheckFilters")

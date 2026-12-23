@@ -37,7 +37,6 @@ import org.apache.pinot.broker.broker.AccessControlFactory;
 import org.apache.pinot.broker.broker.AllowAllAccessControlFactory;
 import org.apache.pinot.broker.grpc.GrpcRequesterIdentity;
 import org.apache.pinot.broker.queryquota.QueryQuotaManager;
-import org.apache.pinot.common.config.provider.ColumnNameResolver;
 import org.apache.pinot.common.config.provider.TableCache;
 import org.apache.pinot.common.datatable.StatMap;
 import org.apache.pinot.common.failuredetector.FailureDetector;
@@ -87,7 +86,6 @@ import org.apache.pinot.spi.auth.TableRowColAccessResultImpl;
 import org.apache.pinot.spi.auth.broker.RequesterIdentity;
 import org.apache.pinot.spi.data.LogicalTableConfig;
 import org.apache.pinot.spi.data.PhysicalTableConfig;
-import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.eventlistener.query.BrokerQueryEventListenerFactory;
 import org.apache.pinot.spi.exception.QueryErrorCode;
@@ -784,49 +782,6 @@ public class MultiStageBrokerRequestHandlerTest extends QueryEnvironmentTestBase
     assertEquals(response.getExceptions().size(), 0, response.getExceptions().toString());
     verify(throttler).tryAcquire(eq(10), anyLong(), any());
     verify(throttler).release(10);
-  }
-
-  /// The multi-stage engine plans against physical column names, so it rejects a table whose schema resolves aliases.
-  /// It does so before planning, which would otherwise fail first with a column-not-found error on an alias that is not
-  /// also a physical name, and hide why the query cannot run.
-  @Test
-  public void testRejectsTableResolvingAliasesBeforePlanning()
-      throws Exception {
-    Schema schema = Schema.fromString("{\"schemaName\":\"swapped\",\"columnNameMode\":\"ALIASES_OVERRIDE\","
-        + "\"dimensionFieldSpecs\":[{\"name\":\"col1\",\"dataType\":\"INT\",\"aliases\":[\"col2\"]},"
-        + "{\"name\":\"col2\",\"dataType\":\"INT\",\"aliases\":[\"col1\"]}],"
-        + "\"metricFieldSpecs\":[{\"name\":\"col3\",\"dataType\":\"DOUBLE\",\"aliases\":[\"amount\"]}]}");
-    MockRoutingManagerFactory factory = new MockRoutingManagerFactory(1);
-    factory.registerTable(schema, "swapped_OFFLINE");
-    factory.registerEmptyTable("swapped_OFFLINE");
-    RoutingManager routingManager = factory.buildRoutingManager(null);
-    TableCache tableCache = factory.buildTableCache();
-    when(tableCache.getColumnNameResolver("swapped")).thenReturn(ColumnNameResolver.create(schema, false));
-    WorkerManager workerManager =
-        new WorkerManager("Broker_localhost", "localhost", NetUtils.findOpenPort(), routingManager);
-    PinotConfiguration config = new PinotConfiguration();
-    config.setProperty(MultiStageQueryRunner.KEY_OF_QUERY_RUNNER_HOSTNAME, "localhost");
-    config.setProperty(MultiStageQueryRunner.KEY_OF_QUERY_RUNNER_PORT, Integer.toString(NetUtils.findOpenPort()));
-    BrokerQueryEventListenerFactory.init(config);
-    BrokerMetrics.register(mock(BrokerMetrics.class));
-    QueryQuotaManager queryQuotaManager = mock(QueryQuotaManager.class);
-    when(queryQuotaManager.acquire(anyString())).thenReturn(true);
-    when(queryQuotaManager.acquireDatabase(anyString())).thenReturn(true);
-    MultiStageBrokerRequestHandler handler = new MultiStageBrokerRequestHandler(config, "testBrokerId",
-        new BrokerRequestIdGenerator(), routingManager, new AllowAllAccessControlFactory(), queryQuotaManager,
-        tableCache, mock(MultiStageQueryThrottler.class), mock(FailureDetector.class),
-        ThreadAccountantUtils.getNoOpAccountant(), null, workerManager, workerManager);
-
-    // `amount` is only an alias, and the CTE hides the table from a plain FROM clause
-    for (String query : List.of("SELECT amount FROM swapped", "SELECT col1 FROM swapped",
-        "WITH w AS (SELECT amount FROM swapped) SELECT * FROM w")) {
-      BrokerResponse response = handler.handleRequest(query);
-      assertEquals(response.getExceptions().size(), 1, query + ": " + response.getExceptions());
-      assertEquals(response.getExceptions().get(0).getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId(), query);
-      String message = response.getExceptions().get(0).getMessage();
-      assertTrue(message.contains("The multi-stage engine does not support table: swapped with column name mode: "
-          + "ALIASES_OVERRIDE yet, use the single-stage engine"), query + ": " + message);
-    }
   }
 
   /// An access control can return an empty RLS filter list for a table without row filters. No predicate is attached

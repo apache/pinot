@@ -24,7 +24,7 @@ import org.apache.pinot.core.common.BlockDocIdIterator;
 import org.apache.pinot.core.common.BlockDocIdSet;
 import org.apache.pinot.core.common.Operator;
 import org.apache.pinot.core.operator.blocks.DocIdSetBlock;
-import org.apache.pinot.core.operator.dociditerators.BitmapBasedDocIdIterator;
+import org.apache.pinot.core.operator.dociditerators.BitmapDocIdIterator;
 import org.apache.pinot.core.operator.filter.BaseFilterOperator;
 import org.apache.pinot.core.plan.DocIdSetPlanNode;
 import org.apache.pinot.segment.spi.Constants;
@@ -81,8 +81,8 @@ public class ReverseDocIdSetOperator extends BaseDocIdSetOperator {
   private void initializeBitmap() {
     _blockDocIdSet = _filterOperator.nextBlock().getBlockDocIdSet();
     BlockDocIdIterator iterator = _blockDocIdSet.iterator();
-    if (iterator instanceof BitmapBasedDocIdIterator) {
-      _reverseIterator = ((BitmapBasedDocIdIterator) iterator).getDocIds().getReverseIntIterator();
+    if (iterator instanceof BitmapDocIdIterator bitmapDocIdIterator) {
+      _reverseIterator = bitmapDocIdIterator.getDocIds().getReverseIntIterator();
     } else {
       RoaringBitmapWriter<RoaringBitmap> writer = RoaringBitmapWriter.writer().get();
       int docId = iterator.next();

@@ -283,7 +283,7 @@
     <clearspring-stream-lib.version>2.9.8</clearspring-stream-lib.version>
     <datasketches-java.version>9.1.0</datasketches-java.version>
     <picocli.version>4.7.7</picocli.version>
-    <tyrus-standalone-client.version>2.2.2</tyrus-standalone-client.version>
+    <tyrus-standalone-client.version>2.2.3</tyrus-standalone-client.version>
     <jopt-simple.version>5.0.4</jopt-simple.version>
 
     <spark3.version>3.5.10</spark3.version>
@@ -291,7 +291,7 @@
     <jose4j.version>0.9.7</jose4j.version>
     <confluent.version>8.4.0</confluent.version>
     <wire.version>7.2.2</wire.version>
-    <pulsar.version>5.0.1</pulsar.version>
+    <pulsar.version>5.0.2</pulsar.version>
     <!-- Runtime dependencies of pulsar-client-all that no imported BOM manages. pinot-patched-pulsar-client-all
          declares them again: keep them at the versions pulsar-client-all declares. -->
     <pulsar.slog.version>0.10.2</pulsar.slog.version>

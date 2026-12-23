@@ -67,7 +67,9 @@ public class PinotHintOptions {
     /// Throw an exception on reaching num_groups_limit instead of just setting a flag.
     public static final String ERROR_ON_NUM_GROUPS_LIMIT = "error_on_num_groups_limit";
 
-    /// Max number of keys produced by MSQE aggregation.
+    /// Max number of groups kept by an aggregate in the multi-stage engine, overriding the `numGroupsLimit` query
+    /// option and server config. Applies to both the leaf stage (per segment in the single-stage engine) and
+    /// intermediate stages.
     public static final String NUM_GROUPS_LIMIT = "num_groups_limit";
 
     public static final String MAX_INITIAL_RESULT_HOLDER_CAPACITY = "max_initial_result_holder_capacity";

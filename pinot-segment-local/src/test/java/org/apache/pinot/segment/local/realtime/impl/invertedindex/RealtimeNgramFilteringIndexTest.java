@@ -84,12 +84,12 @@ public class RealtimeNgramFilteringIndexTest {
   public void testQueryWithNgramThatWasNeverIndexed() {
     // "zq" never appears in the indexed documents, so nothing can match. This used to throw
     // IndexOutOfBoundsException because the unknown n-gram resolved to dictionary id -1.
-    MutableRoaringBitmap docIds = _ngram2To3Index.getDocIds("zq");
+    MutableRoaringBitmap docIds = _ngram2To3Index.getDocIds("zq", getTextData().size());
     assertNotNull(docIds);
     assertTrue(docIds.isEmpty());
 
     // A query mixing a known and an unknown n-gram must also match nothing.
-    docIds = _ngram2To3Index.getDocIds("drezq");
+    docIds = _ngram2To3Index.getDocIds("drezq", getTextData().size());
     assertNotNull(docIds);
     assertTrue(docIds.isEmpty());
   }
@@ -103,7 +103,7 @@ public class RealtimeNgramFilteringIndexTest {
 
       // The search query is shorter than the minimum n-gram length, so no n-gram is generated. This used to return
       // while still holding the read lock, which blocked every later write forever.
-      assertNull(index.getDocIds("r"));
+      assertNull(index.getDocIds("r", 1));
 
       CountDownLatch indexed = new CountDownLatch(1);
       Thread writer = new Thread(() -> {
@@ -114,7 +114,7 @@ public class RealtimeNgramFilteringIndexTest {
       assertTrue(indexed.await(10L, TimeUnit.SECONDS), "Writer thread is blocked by a leaked read lock");
       writer.join();
 
-      assertEquals(index.getDocIds("drew").getCardinality(), 2);
+      assertEquals(index.getDocIds("drew", 2).getCardinality(), 2);
     } finally {
       index.close();
     }
@@ -126,7 +126,7 @@ public class RealtimeNgramFilteringIndexTest {
 
   private void testSelectionResults(RealtimeNgramFilteringIndex realtimeNgramFilteringIndex, String nativeQuery,
       List<Integer> results) {
-    ImmutableRoaringBitmap resultMap = realtimeNgramFilteringIndex.getDocIds(nativeQuery);
+    ImmutableRoaringBitmap resultMap = realtimeNgramFilteringIndex.getDocIds(nativeQuery, getTextData().size());
     if (resultMap == null) {
       assertNull(results);
       return;

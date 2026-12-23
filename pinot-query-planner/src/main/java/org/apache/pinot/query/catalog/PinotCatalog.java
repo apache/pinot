@@ -31,8 +31,10 @@ import org.apache.calcite.schema.SchemaPlus;
 import org.apache.calcite.schema.SchemaVersion;
 import org.apache.calcite.schema.Schemas;
 import org.apache.calcite.schema.Table;
+import org.apache.pinot.common.config.provider.ColumnNameResolver;
 import org.apache.pinot.common.config.provider.TableCache;
 import org.apache.pinot.common.utils.DatabaseUtils;
+import org.apache.pinot.spi.exception.BadQueryRequestException;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 
 import static java.util.Objects.requireNonNull;
@@ -79,12 +81,20 @@ public class PinotCatalog implements Schema {
     if (tableName == null) {
       return null;
     }
-    org.apache.pinot.spi.data.Schema schema = _tableCache.getSchema(tableName);
+    // The schema and its resolver from one cache read, so that a schema refresh in between cannot pair them wrongly
+    ColumnNameResolver resolver = _tableCache.getColumnNameResolver(tableName);
+    org.apache.pinot.spi.data.Schema schema =
+        resolver != null ? resolver.getSchema() : _tableCache.getSchema(tableName);
     if (schema == null) {
       return null;
     }
+    // A mode this version does not know resolves as NAME, which reads the other column when aliases swap two names
+    if (resolver != null && resolver.getUnrecognizedColumnNameMode() != null) {
+      throw new BadQueryRequestException("Unrecognized column name mode: " + resolver.getUnrecognizedColumnNameMode()
+          + " of table: " + tableName + ", which needs a newer broker");
+    }
 
-    return new PinotTable(schema, _excludeVirtualColumns);
+    return new PinotTable(schema, _excludeVirtualColumns, resolver);
   }
 
   /// acquire a set of available table names.

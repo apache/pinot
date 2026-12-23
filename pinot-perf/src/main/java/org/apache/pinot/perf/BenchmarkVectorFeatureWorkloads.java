@@ -126,9 +126,9 @@ public final class BenchmarkVectorFeatureWorkloads {
         try (IvfFlatVectorIndexReader reader = new IvfFlatVectorIndexReader(COLUMN_NAME,
             IvfCombinedBuffers.mapCombined(indexDir, COLUMN_NAME, config, "bench-vector"), config)) {
           reader.setNprobe(NPROBE);
-          long[] latencies = measureLatencies(queries, query -> reader.getDocIds(query, TOP_K));
+          long[] latencies = measureLatencies(queries, query -> reader.getDocIds(query, TOP_K, corpus.length));
           double recall10 = measureRecall(truth, queries, query -> BenchmarkVectorIndex.bitmapToSet(reader.getDocIds(
-              query, TOP_K)));
+              query, TOP_K, corpus.length)));
           results.add(new QuantizerBenchmarkResult("IVF_FLAT", quantizerType.name(), buildMetrics, sizeBytes,
               recall10, summarizeLatencies(latencies), BenchmarkVectorIndex.queriesPerSecond(latencies)));
         }
@@ -148,9 +148,9 @@ public final class BenchmarkVectorFeatureWorkloads {
         try (IvfPqVectorIndexReader reader = new IvfPqVectorIndexReader(COLUMN_NAME,
             IvfCombinedBuffers.mapCombined(indexDir, COLUMN_NAME, config, "bench-vector"), config)) {
           reader.setNprobe(NPROBE);
-          long[] latencies = measureLatencies(queries, query -> reader.getDocIds(query, TOP_K));
+          long[] latencies = measureLatencies(queries, query -> reader.getDocIds(query, TOP_K, corpus.length));
           double recall10 = measureRecall(truth, queries, query -> BenchmarkVectorIndex.bitmapToSet(reader.getDocIds(
-              query, TOP_K)));
+              query, TOP_K, corpus.length)));
           results.add(new QuantizerBenchmarkResult("IVF_PQ", "PQ", buildMetrics, sizeBytes, recall10,
               summarizeLatencies(latencies), BenchmarkVectorIndex.queriesPerSecond(latencies)));
         }
@@ -217,7 +217,8 @@ public final class BenchmarkVectorFeatureWorkloads {
         try (HnswVectorIndexReader reader = BenchmarkVectorIndex.openHnswReader(
             immutableDir, corpus.length, DIMENSION, VectorIndexConfig.VectorDistanceFunction.EUCLIDEAN)) {
           for (HnswControl control : controls) {
-            ControlBenchmarkResult result = benchmarkImmutableHnswControl(reader, queries, truth, control);
+            ControlBenchmarkResult result =
+                benchmarkImmutableHnswControl(reader, corpus.length, queries, truth, control);
             out.printf("%-10s %-34s %10.4f %10.1f %10.1f %10.1f%n",
                 "immutable", result._controlLabel, result._recallAt10,
                 result._latencies._p50Ns / 1000.0, result._latencies._p95Ns / 1000.0,
@@ -234,7 +235,8 @@ public final class BenchmarkVectorFeatureWorkloads {
     try (MutableVectorIndex mutableIndex = buildMutableIndex(
         corpus, VectorIndexConfig.VectorDistanceFunction.EUCLIDEAN, "mutableControls")) {
       for (HnswControl control : controls) {
-        ControlBenchmarkResult result = benchmarkMutableHnswControl(mutableIndex, queries, truth, control);
+        ControlBenchmarkResult result =
+            benchmarkMutableHnswControl(mutableIndex, corpus.length, queries, truth, control);
         out.printf("%-10s %-34s %10.4f %10.1f %10.1f %10.1f%n",
             "mutable", result._controlLabel, result._recallAt10,
             result._latencies._p50Ns / 1000.0, result._latencies._p95Ns / 1000.0,
@@ -305,13 +307,14 @@ public final class BenchmarkVectorFeatureWorkloads {
         + "--enable-native-access=ALL-UNNAMED --add-modules=jdk.incubator.vector' on JDK 21+.");
   }
 
-  private static ControlBenchmarkResult benchmarkImmutableHnswControl(HnswVectorIndexReader reader, float[][] queries,
-      int[][] truth, HnswControl control)
+  private static ControlBenchmarkResult benchmarkImmutableHnswControl(HnswVectorIndexReader reader, int numDocs,
+      float[][] queries, int[][] truth, HnswControl control)
       throws Exception {
     applyControl(reader, control);
     try {
-      long[] latencies = measureLatencies(queries, query -> reader.getDocIds(query, TOP_K));
-      double recall10 = measureRecall(truth, queries, query -> toSet(reader.getDocIds(query, TOP_K).toArray()));
+      long[] latencies = measureLatencies(queries, query -> reader.getDocIds(query, TOP_K, numDocs));
+      double recall10 =
+          measureRecall(truth, queries, query -> toSet(reader.getDocIds(query, TOP_K, numDocs).toArray()));
       return new ControlBenchmarkResult(control._label, recall10, summarizeLatencies(latencies),
           BenchmarkVectorIndex.queriesPerSecond(latencies));
     } finally {
@@ -319,13 +322,13 @@ public final class BenchmarkVectorFeatureWorkloads {
     }
   }
 
-  private static ControlBenchmarkResult benchmarkMutableHnswControl(MutableVectorIndex index, float[][] queries,
-      int[][] truth, HnswControl control)
+  private static ControlBenchmarkResult benchmarkMutableHnswControl(MutableVectorIndex index, int numDocs,
+      float[][] queries, int[][] truth, HnswControl control)
       throws Exception {
     applyControl(index, control);
     try {
-      long[] latencies = measureLatencies(queries, query -> index.getDocIds(query, TOP_K));
-      double recall10 = measureRecall(truth, queries, query -> toSet(index.getDocIds(query, TOP_K).toArray()));
+      long[] latencies = measureLatencies(queries, query -> index.getDocIds(query, TOP_K, numDocs));
+      double recall10 = measureRecall(truth, queries, query -> toSet(index.getDocIds(query, TOP_K, numDocs).toArray()));
       return new ControlBenchmarkResult(control._label, recall10, summarizeLatencies(latencies),
           BenchmarkVectorIndex.queriesPerSecond(latencies));
     } finally {
@@ -439,13 +442,13 @@ public final class BenchmarkVectorFeatureWorkloads {
       MutableVectorIndex mutableIndex, float[][] mutableCorpus, float[] query) {
     PriorityQueue<ScoredDoc> heap = new PriorityQueue<>(TOP_K,
         (left, right) -> Float.compare(right._distance, left._distance));
-    int[] immutableMatches = immutableReader.getDocIds(query, TOP_K).toArray();
+    int[] immutableMatches = immutableReader.getDocIds(query, TOP_K, immutableCorpus.length).toArray();
     for (int docId : immutableMatches) {
       float distance = BenchmarkVectorIndex.computeDistance(
           query, immutableCorpus[docId], VectorIndexConfig.VectorDistanceFunction.EUCLIDEAN);
       offer(heap, docId, distance, TOP_K);
     }
-    int[] mutableMatches = mutableIndex.getDocIds(query, TOP_K).toArray();
+    int[] mutableMatches = mutableIndex.getDocIds(query, TOP_K, mutableCorpus.length).toArray();
     for (int docId : mutableMatches) {
       float distance = BenchmarkVectorIndex.computeDistance(
           query, mutableCorpus[docId], VectorIndexConfig.VectorDistanceFunction.EUCLIDEAN);

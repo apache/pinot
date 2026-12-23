@@ -1030,7 +1030,7 @@ public class LeafOperatorTest {
     operator.close();
   }
 
-  /// The error names the limit of the leaf, which comes from the query option and not from the hint.
+  /// The error names the limit of the leaf from the query option when no hint overrides it.
   @Test
   public void shouldNameLeafNumGroupsLimitInError() {
     LeafOperator operator = groupByLeaf(
@@ -1042,6 +1042,38 @@ public class LeafOperatorTest {
     String message = ((ErrorMseBlock) block).getErrorMessages().get(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED);
     assertTrue(message.contains("stops at 10 groups per segment"), message);
     operator.close();
+  }
+
+  /// When the boundary aggregate sets `num_groups_limit`, the leaf uses that limit instead of `numGroupsLimit` and
+  /// names it in the error.
+  @Test
+  public void shouldNameLeafNumGroupsLimitFromHintOverQueryOption() {
+    PlanNode.NodeHint nodeHint = new PlanNode.NodeHint(Map.of(PinotHintOptions.AGGREGATE_HINT_OPTIONS,
+        Map.of(PinotHintOptions.AggregateOptions.NUM_GROUPS_LIMIT, "25")));
+    AggregateNode aggBoundary = new AggregateNode(0, GROUP_BY_SCHEMA, nodeHint, List.of(), List.of(), List.of(),
+        List.of(0), AggregateNode.AggType.LEAF, false, null, 0);
+    LeafOperator aggOperator = groupByLeaf(
+        Map.of(QueryOptionKey.ERROR_ON_NUM_GROUPS_LIMIT, "true", QueryOptionKey.NUM_GROUPS_LIMIT, "10"), aggBoundary,
+        mockQueryExecutor(List.of(), numGroupsLimitReachedMetadata()));
+
+    MseBlock aggBlock = aggOperator.nextBlock();
+    assertNumGroupsLimitError(aggBlock);
+    String aggMessage =
+        ((ErrorMseBlock) aggBlock).getErrorMessages().get(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED);
+    assertTrue(aggMessage.contains("stops at 25 groups per segment"), aggMessage);
+    aggOperator.close();
+
+    MvAggregateNode mvBoundary = new MvAggregateNode(0, GROUP_BY_SCHEMA, nodeHint, List.of(), List.of(), List.of(),
+        List.of(0), AggregateNode.AggType.LEAF, false, null, 0, List.of(0));
+    LeafOperator mvOperator = groupByLeaf(
+        Map.of(QueryOptionKey.ERROR_ON_NUM_GROUPS_LIMIT, "true", QueryOptionKey.NUM_GROUPS_LIMIT, "10"), mvBoundary,
+        mockQueryExecutor(List.of(), numGroupsLimitReachedMetadata()));
+
+    MseBlock mvBlock = mvOperator.nextBlock();
+    assertNumGroupsLimitError(mvBlock);
+    String mvMessage = ((ErrorMseBlock) mvBlock).getErrorMessages().get(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED);
+    assertTrue(mvMessage.contains("stops at 25 groups per segment"), mvMessage);
+    mvOperator.close();
   }
 
   /// A streamed partial block already carries the flag, so the leaf fails before the SSE finishes. The executor
@@ -1181,6 +1213,6 @@ public class LeafOperatorTest {
     assertEquals(errorBlock.getMainErrorCode(), QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED);
     String message = errorBlock.getErrorMessages().get(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED);
     assertTrue(message.contains("NUM_GROUPS_LIMIT has been reached"), message);
-    assertTrue(message.contains("numGroupsLimit query option"), message);
+    assertTrue(message.contains("numGroupsLimit query option or the num_groups_limit hint"), message);
   }
 }

@@ -38,6 +38,6 @@ public interface OpenStructIndexReader<T extends ForwardIndexReaderContext> exte
   /// Returns all the indexes for the given key.
   Map<IndexType, IndexReader> getIndexes(String key);
 
-  /// Returns the column metadata for the given key.
-  ColumnMetadata getColumnMetadata(String key);
+  /// Returns the column metadata of the given key over the first `numDocs` documents.
+  ColumnMetadata getColumnMetadata(String key, int numDocs);
 }

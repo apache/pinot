@@ -284,7 +284,7 @@ public class InvertedIndexAndDictionaryBasedForwardIndexCreator implements AutoC
       long dictionaryUncompressedValueSize = compressionStatsEnabled && storedType.isFixedWidth()
           ? (long) _numDocs * storedType.size() : 0;
       for (int dictId = 0; dictId < _cardinality; dictId++) {
-        ImmutableRoaringBitmap docIdsBitmap = invertedIndexReader.getDocIds(dictId);
+        ImmutableRoaringBitmap docIdsBitmap = invertedIndexReader.getDocIds(dictId, _numDocs);
         int finalDictId = dictId;
         docIdsBitmap.stream().forEach(docId -> putInt(_forwardIndexValueBuffer, docId, finalDictId));
         int valueSize = backfillStats || (compressionStatsEnabled && !storedType.isFixedWidth())
@@ -347,7 +347,7 @@ public class InvertedIndexAndDictionaryBasedForwardIndexCreator implements AutoC
       // Construct the forward index length buffer and create the inverted index values and length buffers
       int maxNumberOfMultiValues = 0;
       for (int dictId = 0; dictId < _cardinality; dictId++) {
-        ImmutableRoaringBitmap docIdsBitmap = invertedIndexReader.getDocIds(dictId);
+        ImmutableRoaringBitmap docIdsBitmap = invertedIndexReader.getDocIds(dictId, _numDocs);
         PeekableIntIterator intIterator = docIdsBitmap.getIntIterator();
         while (intIterator.hasNext()) {
           int docId = intIterator.next();
@@ -396,7 +396,7 @@ public class InvertedIndexAndDictionaryBasedForwardIndexCreator implements AutoC
       boolean isAscii = storedType == DataType.STRING;
       long dictionaryUncompressedValueSize = 0;
       for (int dictId = 0; dictId < _cardinality; dictId++) {
-        ImmutableRoaringBitmap docIdsBitmap = invertedIndexReader.getDocIds(dictId);
+        ImmutableRoaringBitmap docIdsBitmap = invertedIndexReader.getDocIds(dictId, _numDocs);
         PeekableIntIterator intIterator = docIdsBitmap.getIntIterator();
         int valueSize = isFixedWidth ? fixedSize : dictionary.getValueSize(dictId);
         if (compressionStatsEnabled) {

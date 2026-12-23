@@ -40,9 +40,8 @@ import org.slf4j.LoggerFactory;
 /// RollupReducer aggregates the metric values for GenericRows with the same dimension + time values.
 ///
 /// When order sensitive aggregations (FIRSTWITHTIME/LASTWITHTIME) are configured, rows within a rollup group are
-/// sorted by the hidden original time column appended by the mapper. Rows with identical original time values are
-/// ordered arbitrarily (the sort is not stable), so first/last picks among exact ties non-deterministically,
-/// including across task retries.
+/// sorted by the hidden original time column appended by the mapper. Rows with identical original time values keep the
+/// order they are read from the input segments, which decides the first/last pick among exact ties.
 public class RollupReducer implements Reducer {
   private static final Logger LOGGER = LoggerFactory.getLogger(RollupReducer.class);
   private static final AggregationFunctionType DEFAULT_AGGREGATOR_TYPE = AggregationFunctionType.SUM;

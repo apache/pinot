@@ -27,6 +27,7 @@ import org.apache.pinot.common.request.context.FunctionContext;
 import org.apache.pinot.core.common.Operator;
 import org.apache.pinot.core.operator.blocks.results.AggregationResultsBlock;
 import org.apache.pinot.core.operator.filter.BaseFilterOperator;
+import org.apache.pinot.core.operator.filter.FilterOperatorUtils;
 import org.apache.pinot.core.operator.query.AggregationOperator;
 import org.apache.pinot.core.operator.query.EmptyAggregationOperator;
 import org.apache.pinot.core.operator.query.FastFilteredCountOperator;
@@ -42,7 +43,6 @@ import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.SegmentContext;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.datasource.OpenStructDataSource;
-import org.apache.pinot.segment.spi.index.reader.NullValueVectorReader;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
 
@@ -171,7 +171,8 @@ public class AggregationPlanNode implements PlanNode {
       return new AggregationOperator(_queryContext, aggregationInfo, numTotalDocs);
     }
 
-    boolean hasNullValues = _queryContext.isNullHandlingEnabled() && hasNullValues(aggregationFunctions);
+    boolean hasNullValues =
+        _queryContext.isNullHandlingEnabled() && hasNullValues(aggregationFunctions, filterPlanNode.getNumDocs());
     if (!hasNullValues) {
       // when the filter matches all documents, resolve as many functions as possible from the column
       // dictionary/metadata without scanning the segment. Eligibility is evaluated once per function here
@@ -227,19 +228,20 @@ public class AggregationPlanNode implements PlanNode {
     return new AggregationOperator(_queryContext, aggregationInfo, numTotalDocs);
   }
 
-  /// Returns `true` if any of the aggregation functions have null values, `false` otherwise.
+  /// Returns `true` if any of the aggregation functions have null values, `false` otherwise. `numDocs` is the number of
+  /// documents the filter covers.
   ///
   /// The current implementation is pessimistic and returns `true` if any of the arguments to the aggregation
   /// functions is of function type. This is because we do not have a way to determine if the function will return null
   /// values without actually evaluating it.
-  private boolean hasNullValues(AggregationFunction[] aggregationFunctions) {
+  private boolean hasNullValues(AggregationFunction[] aggregationFunctions, int numDocs) {
     for (AggregationFunction<?, ?> aggregationFunction : aggregationFunctions) {
+      AggregationFunctionType functionType = aggregationFunction.getType();
       for (ExpressionContext argument : aggregationFunction.getInputExpressions()) {
         switch (argument.getType()) {
           case IDENTIFIER:
             DataSource dataSource = _indexSegment.getDataSource(argument.getIdentifier(), _queryContext.getSchema());
-            NullValueVectorReader nullValueVector = dataSource.getNullValueVector();
-            if (nullValueVector != null && !nullValueVector.getNullBitmap().isEmpty()) {
+            if (hasNulls(functionType, dataSource, numDocs)) {
               return true;
             }
             break;
@@ -253,8 +255,7 @@ public class AggregationPlanNode implements PlanNode {
             if (resolvedDs == null) {
               return true;
             }
-            NullValueVectorReader resolvedNullVector = resolvedDs.getNullValueVector();
-            if (resolvedNullVector != null && !resolvedNullVector.getNullBitmap().isEmpty()) {
+            if (hasNulls(functionType, resolvedDs, numDocs)) {
               return true;
             }
             break;
@@ -264,6 +265,16 @@ public class AggregationPlanNode implements PlanNode {
       }
     }
     return false;
+  }
+
+  /// Returns whether the column an aggregation function reads can hold a null value. `COUNT` is resolved from the
+  /// number of documents alone, so its column holds nulls only when one of the first `numDocs` documents is null. The
+  /// other functions can be resolved from the column dictionary and min/max, which [FilterOperatorUtils#hasNulls]
+  /// answers for.
+  private boolean hasNulls(AggregationFunctionType functionType, DataSource dataSource, int numDocs) {
+    return functionType == COUNT
+        ? FilterOperatorUtils.getNullBitmap(dataSource, numDocs) != null
+        : FilterOperatorUtils.hasNulls(_indexSegment, dataSource);
   }
 
   /// Returns `true` if the given aggregation function can be resolved from the column dictionary or metadata (without
