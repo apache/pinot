@@ -1340,11 +1340,12 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
         for (Map.Entry<String, Set<String>> entry : dispatchableSubPlan.getTableToUnavailableSegmentsMap().entrySet()) {
           String tableName = entry.getKey();
           Set<String> unavailableSegments = entry.getValue();
-          int unavailableSegmentsInSubPlan = unavailableSegments.size();
+          int unavailableSegmentsInSubPlan = _routingManager.getNumSegments(tableName, unavailableSegments);
           numUnavailableSegments += unavailableSegmentsInSubPlan;
           QueryProcessingException errMsg = new QueryProcessingException(QueryErrorCode.SERVER_SEGMENT_MISSING,
-              "Found " + unavailableSegmentsInSubPlan + " unavailable segments for table " + tableName + ": "
-                  + toSizeLimitedString(unavailableSegments, NUM_UNAVAILABLE_SEGMENTS_TO_LOG));
+              "Found " + unavailableSegmentsInSubPlan + " unavailable segments"
+                  + describeIdealStateEntries(unavailableSegments.size(), unavailableSegmentsInSubPlan) + " for table "
+                  + tableName + ": " + toSizeLimitedString(unavailableSegments, NUM_UNAVAILABLE_SEGMENTS_TO_LOG));
           brokerResponse.addException(errMsg);
         }
       }

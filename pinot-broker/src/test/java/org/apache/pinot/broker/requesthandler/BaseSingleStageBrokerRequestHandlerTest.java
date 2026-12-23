@@ -472,6 +472,12 @@ public class BaseSingleStageBrokerRequestHandlerTest {
   }
 
   @Test
+  public void testDescribeIdealStateEntries() {
+    Assert.assertEquals(BaseBrokerRequestHandler.describeIdealStateEntries(3, 3), "");
+    Assert.assertEquals(BaseBrokerRequestHandler.describeIdealStateEntries(3, 12), " (3 ideal state entries)");
+  }
+
+  @Test
   public void testQueryHashRegisteredInMdc() {
     String queryHash = "test_hash_abc123";
     LoggerConstants.QUERY_HASH_KEY.registerInMdc(queryHash);

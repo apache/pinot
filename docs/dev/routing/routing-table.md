@@ -112,6 +112,8 @@ flowchart LR
    Each pruner returns the segments that it cannot remove.
 3. The instance selector picks one server for each surviving segment.
    Segments without a usable server become **unavailable segments**.
+   `getNumSegments` counts the pruned and the unavailable segments.
+   The count is higher than the number of names if the routing manager routes several segments under one name.
 4. `getServerInstanceToSegmentsMap` converts instance ids to `ServerInstance` objects from the enabled server map.
    It drops servers that have only optional segments.
 

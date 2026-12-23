@@ -19,6 +19,7 @@
 package org.apache.pinot.broker.requesthandler;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Maps;
 import java.util.ArrayList;
@@ -425,6 +426,12 @@ public abstract class BaseBrokerRequestHandler implements BrokerRequestHandler, 
       String rawTableName = TableNameBuilder.extractRawTableName(tableName);
       _brokerMetrics.addPhaseTiming(rawTableName, phase, time);
     }
+  }
+
+  /// Returns a note with the number of ideal state entries when it is not the number of segments, or an empty string.
+  @VisibleForTesting
+  static String describeIdealStateEntries(int numEntries, int numSegments) {
+    return numEntries == numSegments ? "" : String.format(" (%d ideal state entries)", numEntries);
   }
 
   /// Attempts to cancel an ongoing query identified by its broker-generated id.
