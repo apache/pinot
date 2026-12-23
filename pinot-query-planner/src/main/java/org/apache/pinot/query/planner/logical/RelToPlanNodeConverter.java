@@ -89,6 +89,7 @@ import org.apache.pinot.query.planner.plannode.UnnestNode;
 import org.apache.pinot.query.planner.plannode.ValueNode;
 import org.apache.pinot.query.planner.plannode.WindowNode;
 import org.apache.pinot.query.type.OpenStructSqlType;
+import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -98,6 +99,8 @@ import org.slf4j.LoggerFactory;
 public final class RelToPlanNodeConverter {
   private static final Logger LOGGER = LoggerFactory.getLogger(RelToPlanNodeConverter.class);
   private static final int DEFAULT_STAGE_ID = -1;
+  private static final Set<JoinRelType> LOOKUP_JOIN_TYPES =
+      Set.of(JoinRelType.INNER, JoinRelType.LEFT, JoinRelType.SEMI, JoinRelType.ANTI);
   /// Pattern used to detect Calcite/Pinot auto-generated aliases such as expr$0, item0, ord0, arr0, unnest_col_0, col0.
   /// The matcher is case-insensitive because connectors may emit the aliases in different cases (e.g., EXPR$0 vs
   /// expr$0).
@@ -986,6 +989,12 @@ public final class RelToPlanNodeConverter {
       joinStrategy = JoinNode.JoinStrategy.LOOKUP;
 
       // Run some validations for lookup join
+      // The LookupJoinOperator has the same check. This one rejects the query before it reaches the servers.
+      if (!LOOKUP_JOIN_TYPES.contains(joinType)) {
+        throw QueryErrorCode.QUERY_VALIDATION.asException(
+            "Lookup join supports only INNER, LEFT, SEMI and ANTI joins, got: " + joinType
+                + ". Remove the lookup join hint to use a hash join instead.");
+      }
       Preconditions.checkArgument(!joinInfo.leftKeys.isEmpty(), "Lookup join requires join keys");
       // Right table should be a dimension table, and the right input should be an identifier only ProjectNode over
       // TableScanNode.

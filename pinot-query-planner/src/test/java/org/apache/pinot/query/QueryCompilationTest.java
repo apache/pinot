@@ -780,6 +780,41 @@ public class QueryCompilationTest extends QueryEnvironmentTestBase {
     //@formatter:on
   }
 
+  @DataProvider(name = "acceptedLookupJoins")
+  public Object[][] acceptedLookupJoins() {
+    String select = "SELECT /*+ joinOptions(join_strategy='lookup') */ a.col1, b.col2 FROM a ";
+    String semiSelect = "SELECT /*+ joinOptions(join_strategy='lookup') */ a.col1 FROM a ";
+    return new Object[][]{
+        {select + "JOIN b ON a.col1 = b.col1"},
+        {select + "LEFT JOIN b ON a.col1 = b.col1"},
+        {select + "JOIN b ON a.col1 = b.col1 AND b.col2 = 'x'"},
+        {select + "LEFT JOIN b ON a.col1 = b.col1 AND b.col2 = 'x'"},
+        // The planner turns this RIGHT JOIN into an INNER JOIN, so the validation must see the simplified type
+        {select + "RIGHT JOIN b ON a.col1 = b.col1 WHERE a.col2 = 'x'"},
+        {semiSelect + "WHERE a.col1 IN (SELECT col1 FROM b)"}
+    };
+  }
+
+  @Test(dataProvider = "acceptedLookupJoins")
+  public void testAcceptedLookupJoin(String query) {
+    assertNotNull(_queryEnvironment.planQuery(query));
+  }
+
+  @DataProvider(name = "unsupportedLookupJoinTypes")
+  public Object[][] unsupportedLookupJoinTypes() {
+    return new Object[][]{{"RIGHT"}, {"FULL"}};
+  }
+
+  @Test(dataProvider = "unsupportedLookupJoinTypes")
+  public void testLookupJoinRejectsUnsupportedJoinType(String joinType) {
+    String query = "SELECT /*+ joinOptions(join_strategy='lookup') */ a.col1, b.col2 FROM a " + joinType
+        + " JOIN b ON a.col1 = b.col1";
+    QueryException e = expectThrows(QueryException.class, () -> _queryEnvironment.planQuery(query));
+    assertEquals(e.getErrorCode(), QueryErrorCode.QUERY_VALIDATION);
+    assertEquals(e.getMessage(), "Lookup join supports only INNER, LEFT, SEMI and ANTI joins, got: " + joinType
+        + ". Remove the lookup join hint to use a hash join instead.");
+  }
+
   @Ignore("This test requires PRUNE_RULES before BASIC_RULES to pass, however enabling that"
       + "introduces changes that ~50 hardcoded plans in ResourceBasedQueriesTest would change."
       + "It is also needed to investigate why there would be redundant Project and Exchange"
