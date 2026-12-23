@@ -37,6 +37,7 @@ import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.query.QueryEnvironment.CompiledQuery;
 import org.apache.pinot.query.planner.PlannerUtils;
 import org.apache.pinot.query.planner.logical.RelToPlanNodeConverter;
+import org.apache.pinot.query.planner.logical.RexExpression;
 import org.apache.pinot.query.planner.physical.DispatchablePlanFragment;
 import org.apache.pinot.query.planner.physical.DispatchableSubPlan;
 import org.apache.pinot.query.planner.plannode.AggregateNode;
@@ -778,6 +779,35 @@ public class QueryCompilationTest extends QueryEnvironmentTestBase {
             + "    LogicalProject(col1=[$0], col2=[$1])\n"
             + "      PinotLogicalTableScan(table=[[default, b]])\n");
     //@formatter:on
+  }
+
+  @DataProvider(name = "asofMatchConditions")
+  public Object[][] asofMatchConditions() {
+    List<Object[]> cases = new ArrayList<>();
+    for (String joinType : new String[]{"ASOF", "LEFT ASOF"}) {
+      cases.add(new Object[]{joinType, ">", "<", "GREATER_THAN"});
+      cases.add(new Object[]{joinType, ">=", "<=", "GREATER_THAN_OR_EQUAL"});
+      cases.add(new Object[]{joinType, "<", ">", "LESS_THAN"});
+      cases.add(new Object[]{joinType, "<=", ">=", "LESS_THAN_OR_EQUAL"});
+    }
+    return cases.toArray(new Object[0][]);
+  }
+
+  @Test(dataProvider = "asofMatchConditions")
+  public void testAsofMatchConditionPutsLeftColumnFirst(String joinType, String operator, String mirrored,
+      String expectedFunction) {
+    String from = "SELECT a.col1, b.col2 FROM a " + joinType + " JOIN b MATCH_CONDITION(";
+    String on = ") ON a.col1 = b.col1";
+    JoinNode leftFirst = findJoinNode(_queryEnvironment.planQuery(from + "a.col3 " + operator + " b.col3" + on));
+    JoinNode rightFirst = findJoinNode(_queryEnvironment.planQuery(from + "b.col3 " + mirrored + " a.col3" + on));
+
+    RexExpression.FunctionCall matchCondition = (RexExpression.FunctionCall) rightFirst.getMatchCondition();
+    assertEquals(matchCondition.getFunctionName(), expectedFunction);
+    int numLeftColumns = rightFirst.getInputs().get(0).getDataSchema().size();
+    List<RexExpression> operands = matchCondition.getFunctionOperands();
+    assertTrue(((RexExpression.InputRef) operands.get(0)).getIndex() < numLeftColumns);
+    assertTrue(((RexExpression.InputRef) operands.get(1)).getIndex() >= numLeftColumns);
+    assertEquals(matchCondition, leftFirst.getMatchCondition());
   }
 
   @Ignore("This test requires PRUNE_RULES before BASIC_RULES to pass, however enabling that"
