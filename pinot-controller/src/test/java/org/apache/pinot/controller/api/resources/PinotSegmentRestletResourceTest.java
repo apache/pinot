@@ -39,6 +39,7 @@ import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.Response;
 import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager;
 import org.apache.helix.model.IdealState;
+import org.apache.helix.store.zk.ZkHelixPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.pinot.common.exception.TableNotFoundException;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
@@ -46,12 +47,19 @@ import org.apache.pinot.common.utils.LLCSegmentName;
 import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
+import org.apache.pinot.controller.helix.core.PinotResourceManagerResponse;
+import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.config.table.UpsertConfig;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.JsonUtils;
+import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
+import org.testng.Assert.ThrowingRunnable;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.mockito.ArgumentMatchers.any;
@@ -59,6 +67,7 @@ import static org.mockito.ArgumentMatchers.anySet;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
@@ -321,6 +330,55 @@ public class PinotSegmentRestletResourceTest {
             mock(HttpHeaders.class)));
     assertEquals(e.getResponse().getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
     assertTrue(e.getMessage().contains(expectedMessage), e.getMessage());
+  }
+
+  @DataProvider
+  public Object[][] upsertModeAndForce() {
+    return new Object[][]{
+        {UpsertConfig.Mode.PARTIAL, false, false},
+        {UpsertConfig.Mode.PARTIAL, true, true},
+        {UpsertConfig.Mode.FULL, false, true},
+        {UpsertConfig.Mode.NONE, false, true}
+    };
+  }
+
+  @Test(dataProvider = "upsertModeAndForce")
+  public void testResetAndDeleteSegmentsRequireForceForPartialUpsert(UpsertConfig.Mode mode, boolean force,
+      boolean allowed)
+      throws Exception {
+    String table = "testTable_REALTIME";
+    String segment = "seg0";
+    List<String> segments = List.of(segment);
+    HttpHeaders headers = mock(HttpHeaders.class);
+    TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME).setTableName("testTable")
+        .setUpsertConfig(new UpsertConfig(mode)).build();
+    when(_pinotHelixResourceManager.getTableConfig(table)).thenReturn(tableConfig);
+    when(_pinotHelixResourceManager.getExistingTableNamesWithType(eq(table), any())).thenReturn(List.of(table));
+    when(_pinotHelixResourceManager.getPropertyStore()).thenReturn(mock(ZkHelixPropertyStore.class));
+    when(_pinotHelixResourceManager.deleteSegments(table, segments, null)).thenReturn(
+        PinotResourceManagerResponse.SUCCESS);
+
+    List<ThrowingRunnable> operations = List.of(
+        () -> _pinotSegmentRestletResource.resetSegment(table, segment, null, force, headers),
+        () -> _pinotSegmentRestletResource.resetSegments(table, null, true, force, headers),
+        () -> _pinotSegmentRestletResource.deleteSegment(table, segment, null, force, headers),
+        () -> _pinotSegmentRestletResource.deleteSegments(table, null, force, segments, headers));
+    for (ThrowingRunnable operation : operations) {
+      if (allowed) {
+        try {
+          operation.run();
+        } catch (Throwable t) {
+          throw new AssertionError("Operation should be allowed", t);
+        }
+      } else {
+        ControllerApplicationException e = expectThrows(ControllerApplicationException.class, operation);
+        assertEquals(e.getResponse().getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
+        assertTrue(e.getMessage().contains("force=true"), e.getMessage());
+      }
+    }
+    verify(_pinotHelixResourceManager, times(allowed ? 1 : 0)).resetSegment(table, segment, null);
+    verify(_pinotHelixResourceManager, times(allowed ? 1 : 0)).resetSegments(table, null, true);
+    verify(_pinotHelixResourceManager, times(allowed ? 2 : 0)).deleteSegments(table, segments, null);
   }
 
   private List<String> getSegmentForPartition(String tableName, int partitionID, int sequenceNumberOffset,
