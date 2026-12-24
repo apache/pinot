@@ -20,6 +20,7 @@ package org.apache.pinot.plugin.ingestion.batch.spark3;
 
 import com.google.common.collect.Lists;
 import java.io.File;
+import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -28,6 +29,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.plugin.ingestion.batch.common.SegmentGenerationJobUtils;
@@ -51,9 +53,16 @@ import org.apache.pinot.spi.ingestion.batch.spec.SegmentGenerationJobSpec;
 import org.apache.pinot.spi.ingestion.batch.spec.TableSpec;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.apache.spark.SparkContext;
+import org.apache.spark.scheduler.SparkListener;
+import org.apache.spark.scheduler.SparkListenerJobStart;
 import org.testng.Assert;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
+
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 
 public class SparkSegmentGenerationJobRunnerTest {
@@ -431,12 +440,89 @@ public class SparkSegmentGenerationJobRunnerTest {
     Assert.assertFalse(stagingDir.exists());
   }
 
+  @Test
+  public void testFailedStagingCleanupAbortsBeforeSpark()
+      throws Exception {
+    File testDir = Files.createTempDirectory("testFailedStagingCleanupAbortsBeforeSpark-").toFile();
+    SegmentGenerationJobSpec jobSpec = setupAppendTableSpec(testDir);
+    jobSpec.setOverwriteOutput(true);
+    File outputDir = new File(testDir, "output");
+    FileUtils.deleteDirectory(outputDir);
+    File stagingDir = new File(testDir, "staging");
+    stagingDir.mkdirs();
+    File retainedSegment = new File(stagingDir, "myTable_OFFLINE_retained.tar.gz");
+    FileUtils.writeStringToFile(retainedSegment, "retained", StandardCharsets.UTF_8);
+    jobSpec.getExecutionFrameworkSpec().setExtraConfigs(
+        new HashMap<>(Map.of(SegmentGenerationJobUtils.STAGING_DIR, stagingDir.toURI().toString())));
+
+    PinotFSSpec failingDeleteFSSpec = new PinotFSSpec();
+    failingDeleteFSSpec.setScheme("file");
+    failingDeleteFSSpec.setClassName(FailingDeleteLocalPinotFS.class.getName());
+    jobSpec.setPinotFSSpecs(List.of(failingDeleteFSSpec));
+
+    AtomicBoolean sparkJobStarted = new AtomicBoolean();
+    SparkListener listener = new SparkListener() {
+      @Override
+      public void onJobStart(SparkListenerJobStart jobStart) {
+        sparkJobStarted.set(true);
+      }
+    };
+    _sparkContext.addSparkListener(listener);
+    IOException thrown;
+    try {
+      thrown = expectThrows(IOException.class, () -> new SparkSegmentGenerationJobRunner(jobSpec).run());
+    } finally {
+      _sparkContext.removeSparkListener(listener);
+      PinotFSFactory.register("file", LocalPinotFS.class.getName(), new PinotConfiguration());
+    }
+
+    assertTrue(thrown.getMessage().contains(stagingDir.toURI().toString()));
+    assertFalse(sparkJobStarted.get());
+    assertEquals(outputDir.list(), new String[0]);
+    assertEquals(Set.of(stagingDir.list()), Set.of("myTable_OFFLINE_retained.tar.gz"));
+
+    // If delete returns false because the staging directory is already gone, the run proceeds and only moves this
+    // run's segments to the output.
+    PinotFSSpec alreadyGoneFSSpec = new PinotFSSpec();
+    alreadyGoneFSSpec.setScheme("file");
+    alreadyGoneFSSpec.setClassName(DeleteAlreadyGoneLocalPinotFS.class.getName());
+    jobSpec.setPinotFSSpecs(List.of(alreadyGoneFSSpec));
+    try {
+      new SparkSegmentGenerationJobRunner(jobSpec).run();
+    } finally {
+      PinotFSFactory.register("file", LocalPinotFS.class.getName(), new PinotConfiguration());
+    }
+
+    assertEquals(Set.of(outputDir.list()), Set.of("myTable_OFFLINE_0.tar.gz"));
+    assertFalse(stagingDir.exists());
+  }
+
   /// Fails every move with an [Error], like a deep store client that hits a class loading problem during the final
   /// move from staging. The executors only copy files into staging, so only that final move is affected.
   public static class FailingMoveLocalPinotFS extends LocalPinotFS {
     @Override
     public boolean doMove(URI srcUri, URI dstUri) {
       throw new LinkageError("Injected failure moving " + srcUri);
+    }
+  }
+
+  /// Returns `false` from [#delete] without removing the path, simulating a filesystem whose cleanup fails without
+  /// throwing.
+  public static class FailingDeleteLocalPinotFS extends LocalPinotFS {
+    @Override
+    public boolean delete(URI segmentUri, boolean forceDelete) {
+      return false;
+    }
+  }
+
+  /// Removes the path and returns `false` from [#delete], simulating a staging directory that disappeared concurrently
+  /// between `exists` and `delete`.
+  public static class DeleteAlreadyGoneLocalPinotFS extends LocalPinotFS {
+    @Override
+    public boolean delete(URI segmentUri, boolean forceDelete)
+        throws IOException {
+      super.delete(segmentUri, forceDelete);
+      return false;
     }
   }
 }

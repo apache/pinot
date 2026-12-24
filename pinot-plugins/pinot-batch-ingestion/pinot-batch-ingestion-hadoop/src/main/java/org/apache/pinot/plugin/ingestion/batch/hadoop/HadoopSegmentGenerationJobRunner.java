@@ -22,6 +22,7 @@ import com.google.common.base.Preconditions;
 import java.io.DataOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.Serializable;
 import java.net.URI;
 import java.nio.file.Paths;
@@ -167,7 +168,9 @@ public class HadoopSegmentGenerationJobRunner extends Configured implements Inge
     }
     if (outputDirFS.exists(stagingDirURI)) {
       LOGGER.info("Clearing out existing staging directory: [{}]", stagingDirURI);
-      outputDirFS.delete(stagingDirURI, true);
+      if (!outputDirFS.delete(stagingDirURI, true) && outputDirFS.exists(stagingDirURI)) {
+        throw new IOException("Failed to clear existing staging directory: [" + stagingDirURI + "]");
+      }
     }
 
     outputDirFS.mkdir(stagingDirURI);

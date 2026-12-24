@@ -169,7 +169,9 @@ public class SparkSegmentGenerationJobRunner implements IngestionJobRunner, Seri
       // output with this run's segments.
       if (outputDirFS.exists(stagingDirURI)) {
         LOGGER.info("Clearing out existing staging directory: [{}]", stagingDirURI);
-        outputDirFS.delete(stagingDirURI, true);
+        if (!outputDirFS.delete(stagingDirURI, true) && outputDirFS.exists(stagingDirURI)) {
+          throw new IOException("Failed to clear existing staging directory: [" + stagingDirURI + "]");
+        }
       }
       outputDirFS.mkdir(stagingDirURI);
     }
