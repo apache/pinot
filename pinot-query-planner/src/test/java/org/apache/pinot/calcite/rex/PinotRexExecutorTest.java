@@ -313,6 +313,60 @@ public class PinotRexExecutorTest {
     assertEquals(fallback._calls.get(), exactSource ? 0 : 1);
   }
 
+  @DataProvider
+  public Object[][] integerLiterals() {
+    return new Object[][]{
+        {SqlTypeName.BIGINT, 0L, true},
+        {SqlTypeName.BIGINT, 1700000000123L, true},
+        {SqlTypeName.BIGINT, -1L, true},
+        {SqlTypeName.INTEGER, (long) Integer.MIN_VALUE, true},
+        {SqlTypeName.SMALLINT, 7L, true},
+        // 0000-01-01 00:00:00 and 9999-12-31 23:59:59.999
+        {SqlTypeName.BIGINT, -62167219200000L, true},
+        {SqlTypeName.BIGINT, 253402300799999L, true},
+        // The value does not fit the type of the literal
+        {SqlTypeName.INTEGER, 1700000000123L, false}
+    };
+  }
+
+  @Test(dataProvider = "integerLiterals")
+  public void testIntegerToTimestampCastsMatchCalcite(SqlTypeName sourceType, long value, boolean fitsType) {
+    LiteralRexBuilder builder = new LiteralRexBuilder();
+    RelDataTypeFactory typeFactory = builder.getTypeFactory();
+    RexNode literal = builder.makeExactLiteral(BigDecimal.valueOf(value), typeFactory.createSqlType(sourceType));
+    for (int precision : new int[]{0, 3}) {
+      for (boolean nullable : new boolean[]{false, true}) {
+        RelDataType target = typeFactory.createTypeWithNullability(
+            typeFactory.createSqlType(SqlTypeName.TIMESTAMP, precision), nullable);
+        List<RexNode> input = List.of(builder.makeAbstractCast(target, literal, false));
+        CountingFallback fallback = new CountingFallback(CALCITE_EXECUTOR);
+        List<RexNode> actual = reduce(new PinotRexExecutor(fallback), builder, input);
+        assertEquals(actual, reduce(CALCITE_EXECUTOR, builder, input));
+        assertEquals(actual.get(0).getType(), target);
+        assertEquals(fallback._calls.get(), fitsType ? 0 : 1);
+      }
+    }
+  }
+
+  /// Calcite would turn the year 10000 into the year 0, so a cast to a time that has no literal stays.
+  @Test
+  public void testIntegerToTimestampCastWithoutLiteral() {
+    RexBuilder builder = new PinotRexBuilder(new JavaTypeFactoryImpl());
+    RelDataType timestamp = builder.getTypeFactory().createSqlType(SqlTypeName.TIMESTAMP, 3);
+    // 0000-01-01 00:00:00 and 9999-12-31 23:59:59.999
+    long min = -62167219200000L;
+    long max = 253402300799999L;
+    for (long value : new long[]{Long.MIN_VALUE, min - 1, min, max, max + 1, Long.MAX_VALUE}) {
+      List<RexNode> input = List.of(
+          builder.makeAbstractCast(timestamp, builder.makeBigintLiteral(BigDecimal.valueOf(value)), false));
+      List<RexNode> expected =
+          value < min || value > max ? input : List.of(builder.makeLiteral(value, timestamp));
+      assertEquals(reduce(new PinotRexExecutor(FAILING_FALLBACK), builder, input), expected);
+      // The rules of the optimizer use Calcite's executor
+      assertEquals(reduce(CALCITE_EXECUTOR, builder, input), expected);
+    }
+  }
+
   @Test
   public void testNegativeUnderflowKeepsSign() {
     LiteralRexBuilder builder = new LiteralRexBuilder();

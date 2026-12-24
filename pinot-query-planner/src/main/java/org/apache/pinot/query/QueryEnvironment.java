@@ -64,6 +64,7 @@ import org.apache.pinot.calcite.rel.rules.PinotJoinToDynamicBroadcastRule;
 import org.apache.pinot.calcite.rel.rules.PinotRelDistributionTraitRule;
 import org.apache.pinot.calcite.rel.rules.PinotRuleUtils;
 import org.apache.pinot.calcite.rel.rules.PinotSortExchangeCopyRule;
+import org.apache.pinot.calcite.rex.PinotRexBuilder;
 import org.apache.pinot.calcite.rex.PinotRexExecutor;
 import org.apache.pinot.calcite.rex.SearchSealer;
 import org.apache.pinot.calcite.sql.fun.PinotOperatorTable;
@@ -490,7 +491,7 @@ public class QueryEnvironment {
       planner.setExecutor(PinotRexExecutor.INSTANCE);
     }
     try {
-      RexBuilder rexBuilder = new RexBuilder(_typeFactory);
+      RexBuilder rexBuilder = new PinotRexBuilder(_typeFactory);
       RelOptCluster cluster = RelOptCluster.create(plannerContext.getRelOptPlanner(), rexBuilder);
       SearchSealer searchSealer = plannerContext.getSearchSealer();
       SqlToRelConverter converter =

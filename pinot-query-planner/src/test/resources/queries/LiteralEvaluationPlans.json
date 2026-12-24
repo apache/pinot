@@ -679,6 +679,56 @@
         ]
       },
       {
+        "description": "timestamp plus day interval without quotes",
+        "sql": "EXPLAIN PLAN FOR SELECT TIMESTAMP '2019-01-01 00:00:00' + INTERVAL 7 DAY FROM a",
+        "output": [
+          "Execution Plan",
+          "\nLogicalProject(EXPR$0=[2019-01-08 00:00:00])",
+          "\n  PinotLogicalTableScan(table=[[default, a]])",
+          "\n"
+        ]
+      },
+      {
+        "description": "timestamp plus month interval without quotes",
+        "sql": "EXPLAIN PLAN FOR SELECT TIMESTAMP '2019-01-31 00:00:00' + INTERVAL 1 MONTH FROM a",
+        "output": [
+          "Execution Plan",
+          "\nLogicalProject(EXPR$0=[2019-02-28 00:00:00])",
+          "\n  PinotLogicalTableScan(table=[[default, a]])",
+          "\n"
+        ]
+      },
+      {
+        "description": "timestamp plus a negative number of months without quotes",
+        "sql": "EXPLAIN PLAN FOR SELECT TIMESTAMP '2019-03-31 00:00:00' + INTERVAL -1 MONTH FROM a",
+        "output": [
+          "Execution Plan",
+          "\nLogicalProject(EXPR$0=[2019-02-28 00:00:00])",
+          "\n  PinotLogicalTableScan(table=[[default, a]])",
+          "\n"
+        ]
+      },
+      {
+        "description": "timestamp plus negated month interval",
+        "sql": "EXPLAIN PLAN FOR SELECT TIMESTAMP '2019-03-31 00:00:00' + (-INTERVAL '1' MONTH) FROM a",
+        "output": [
+          "Execution Plan",
+          "\nLogicalProject(EXPR$0=[2019-02-28 00:00:00])",
+          "\n  PinotLogicalTableScan(table=[[default, a]])",
+          "\n"
+        ]
+      },
+      {
+        "description": "timestamp minus negated day interval",
+        "sql": "EXPLAIN PLAN FOR SELECT TIMESTAMP '2019-01-01 00:00:00' - (-INTERVAL '1' DAY) FROM a",
+        "output": [
+          "Execution Plan",
+          "\nLogicalProject(EXPR$0=[2019-01-02 00:00:00])",
+          "\n  PinotLogicalTableScan(table=[[default, a]])",
+          "\n"
+        ]
+      },
+      {
         "description": "filter with timestamp minus month interval",
         "sql": "EXPLAIN PLAN FOR SELECT * FROM a WHERE ts_timestamp > TIMESTAMP '2019-03-01 00:00:00' - INTERVAL '1' MONTH",
         "output": [

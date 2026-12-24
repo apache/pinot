@@ -18,8 +18,13 @@
  */
 package org.apache.pinot.query.planner.physical.v2;
 
+import org.apache.calcite.rel.type.RelDataType;
+import org.apache.calcite.rel.type.RelDataTypeSystem;
 import org.apache.calcite.sql.SqlIdentifier;
+import org.apache.calcite.sql.SqlIntervalQualifier;
+import org.apache.calcite.sql.parser.SqlParserPos;
 import org.apache.calcite.sql.type.ArraySqlType;
+import org.apache.calcite.sql.type.IntervalSqlType;
 import org.apache.calcite.sql.type.ObjectSqlType;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.pinot.common.utils.DataSchema;
@@ -29,8 +34,8 @@ import org.testng.annotations.Test;
 
 /// Unit tests for [PRelToPlanNodeConverter#convertToColumnDataType]. The v2 physical-optimizer converter
 /// intentionally shares the same `SqlTypeName -> ColumnDataType` mapping as the v1
-/// [org.apache.pinot.query.planner.logical.RelToPlanNodeConverter]; this test mirrors the unsigned-type coverage
-/// in `RelToPlanNodeConverterTest` so the two converters cannot silently drift out of sync.
+/// [org.apache.pinot.query.planner.logical.RelToPlanNodeConverter]; this test mirrors the unsigned-type and interval
+/// coverage in `RelToPlanNodeConverterTest` so the two converters cannot silently drift out of sync.
 public class PRelToPlanNodeConverterTest {
 
   @Test
@@ -58,6 +63,28 @@ public class PRelToPlanNodeConverterTest {
         DataSchema.ColumnDataType.LONG_ARRAY);
     Assert.assertThrows(IllegalArgumentException.class, () -> PRelToPlanNodeConverter.convertToColumnDataType(
         new ArraySqlType(new ObjectSqlType(SqlTypeName.UBIGINT, SqlIdentifier.STAR, true, null, null), true)));
+  }
+
+  @Test
+  public void testConvertIntervalTypes() {
+    // An interval of weeks to seconds is a number of milliseconds. Months, quarters and years have no fixed length.
+    for (SqlTypeName typeName : SqlTypeName.DAY_INTERVAL_TYPES) {
+      RelDataType type = new IntervalSqlType(RelDataTypeSystem.DEFAULT,
+          new SqlIntervalQualifier(typeName.getStartUnit(), typeName.getEndUnit(), SqlParserPos.ZERO), true);
+      Assert.assertEquals(type.getSqlTypeName(), typeName);
+      Assert.assertEquals(PRelToPlanNodeConverter.convertToColumnDataType(type), DataSchema.ColumnDataType.LONG);
+      Assert.assertEquals(PRelToPlanNodeConverter.convertToColumnDataType(new ArraySqlType(type, true)),
+          DataSchema.ColumnDataType.LONG_ARRAY);
+    }
+    for (SqlTypeName typeName : SqlTypeName.YEAR_INTERVAL_TYPES) {
+      RelDataType type = new IntervalSqlType(RelDataTypeSystem.DEFAULT,
+          new SqlIntervalQualifier(typeName.getStartUnit(), typeName.getEndUnit(), SqlParserPos.ZERO), true);
+      Assert.assertEquals(type.getSqlTypeName(), typeName);
+      IllegalArgumentException exception = Assert.expectThrows(IllegalArgumentException.class,
+          () -> PRelToPlanNodeConverter.convertToColumnDataType(type));
+      Assert.assertTrue(exception.getMessage().contains("interval of months, quarters or years"),
+          exception.getMessage());
+    }
   }
 
   @Test

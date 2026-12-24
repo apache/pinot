@@ -68,5 +68,244 @@
         "sql": "SELECT * FROM {ts}"
       }
     ]
+  },
+  "interval_arithmetic": {
+    "tables": {
+      "events": {
+        "schema": [
+          {"name": "id", "type": "INT"},
+          {"name": "num", "type": "INT"},
+          {"name": "ts_ms", "type": "LONG"},
+          {"name": "start_ts", "type": "TIMESTAMP"},
+          {"name": "end_ts", "type": "TIMESTAMP"}
+        ],
+        "inputs": [
+          [1, 1, 1706691600000, "2024-01-31 09:00:00Z", "2024-01-31 10:30:00Z"],
+          [2, 2, 1709251199500, "2024-02-29 23:59:59.500Z", "2024-03-01 00:59:59.499Z"],
+          [3, 0, 1703980800000, "2023-12-31 00:00:00Z", "2024-01-07 00:00:00Z"],
+          [4, -1, 1711886400000, "2024-03-31 12:00:00Z", "2024-03-31 12:00:00Z"]
+        ]
+      }
+    },
+    "queries": [
+      {
+        "description": "an interval of weeks to seconds is a number of milliseconds",
+        "sql": "SELECT id, CAST(ts_ms + INTERVAL '7' DAY AS BIGINT), CAST(INTERVAL '1' WEEK + ts_ms AS BIGINT), CAST(start_ts - INTERVAL '1 02:03:04.005' DAY TO SECOND AS BIGINT) FROM {events}",
+        "outputs": [
+          [1, 1707296400000, 1707296400000, 1706597815995],
+          [2, 1709855999500, 1709855999500, 1709157415495],
+          [3, 1704585600000, 1704585600000, 1703887015995],
+          [4, 1712491200000, 1712491200000, 1711792615995]
+        ]
+      },
+      {
+        "description": "months, quarters and years are calendar months and stop at the end of a shorter month",
+        "sql": "SELECT id, CAST(ts_ms + INTERVAL '1' MONTH AS BIGINT), CAST(start_ts - INTERVAL '1' QUARTER AS BIGINT), CAST(ts_ms - INTERVAL '1' YEAR AS BIGINT) FROM {events}",
+        "outputs": [
+          [1, 1709197200000, 1698742800000, 1675155600000],
+          [2, 1711756799500, 1701302399500, 1677628799500],
+          [3, 1706659200000, 1696032000000, 1672444800000],
+          [4, 1714478400000, 1704024000000, 1680264000000]
+        ]
+      },
+      {
+        "description": "more than one interval, added from left to right",
+        "sql": "SELECT id, CAST(ts_ms + INTERVAL '1' DAY + INTERVAL '1' MONTH AS BIGINT), CAST(ts_ms + INTERVAL '1' MONTH + INTERVAL '1' DAY AS BIGINT) FROM {events}",
+        "outputs": [
+          [1, 1709283600000, 1709283600000],
+          [2, 1712015999500, 1711843199500],
+          [3, 1706745600000, 1706745600000],
+          [4, 1714564800000, 1714564800000]
+        ]
+      },
+      {
+        "description": "a number of intervals",
+        "sql": "SELECT id, CAST(ts_ms + INTERVAL '1' DAY * num AS BIGINT), CAST(ts_ms - INTERVAL num HOUR AS BIGINT), CAST(ts_ms + INTERVAL 2 MONTH AS BIGINT), CAST(ts_ms + INTERVAL -2 MONTH AS BIGINT) FROM {events}",
+        "outputs": [
+          [1, 1706778000000, 1706688000000, 1711875600000, 1701334800000],
+          [2, 1709423999500, 1709243999500, 1714435199500, 1703894399500],
+          [3, 1703980800000, 1703980800000, 1709164800000, 1698710400000],
+          [4, 1711800000000, 1711890000000, 1717156800000, 1706702400000]
+        ]
+      },
+      {
+        "description": "only the whole days of an interval count for a DATE",
+        "sql": "SELECT id, TIMESTAMPDIFF(DAY, start_ts, CAST(start_ts AS DATE) + INTERVAL '36' HOUR), TOEPOCHDAYS(CAST(start_ts AS DATE) - INTERVAL '1' MONTH) FROM {events}",
+        "outputs": [
+          [1, 0, 19722],
+          [2, 0, 19751],
+          [3, 1, 19691],
+          [4, 0, 19782]
+        ]
+      },
+      {
+        "description": "filter on a column minus an interval",
+        "sql": "SELECT id FROM {events} WHERE ts_ms - INTERVAL '7' DAY < 1709000000000 AND start_ts + INTERVAL '1' MONTH > TIMESTAMP '2024-02-01 00:00:00'",
+        "outputs": [
+          [1],
+          [2]
+        ]
+      },
+      {
+        "description": "the difference of two times compared with an interval",
+        "sql": "SELECT id, end_ts - start_ts < INTERVAL '1' HOUR, CAST(end_ts AS BIGINT) - ts_ms >= INTERVAL '90' MINUTE FROM {events}",
+        "outputs": [
+          [1, false, true],
+          [2, true, false],
+          [3, false, true],
+          [4, true, false]
+        ]
+      },
+      {
+        "description": "BETWEEN with intervals",
+        "sql": "SELECT id FROM {events} WHERE end_ts - start_ts BETWEEN INTERVAL '1' HOUR AND INTERVAL '7' DAY",
+        "outputs": [
+          [1],
+          [3]
+        ]
+      },
+      {
+        "description": "BETWEEN with a time and an interval as the bounds",
+        "sql": "SELECT id FROM {events} WHERE end_ts BETWEEN ts_ms + INTERVAL '1' HOUR AND ts_ms + INTERVAL '1' DAY",
+        "outputs": [
+          [1]
+        ]
+      },
+      {
+        "description": "IN with intervals",
+        "sql": "SELECT id FROM {events} WHERE end_ts - start_ts IN (INTERVAL '90' MINUTE, INTERVAL '7' DAY)",
+        "outputs": [
+          [1],
+          [3]
+        ]
+      },
+      {
+        "description": "IN with an interval on the left",
+        "sql": "SELECT id FROM {events} WHERE INTERVAL '1' HOUR * num IN (3600000, 7200000)",
+        "outputs": [
+          [1],
+          [2]
+        ]
+      },
+      {
+        "description": "CASE with a time and an interval",
+        "sql": "SELECT id, CAST(CASE WHEN num > 0 THEN ts_ms + INTERVAL '1' MONTH ELSE ts_ms END AS BIGINT), ts_ms + CASE WHEN num > 0 THEN INTERVAL '1' DAY ELSE INTERVAL '1' HOUR END > end_ts FROM {events}",
+        "outputs": [
+          [1, 1709197200000, true],
+          [2, 1711756799500, true],
+          [3, 1703980800000, false],
+          [4, 1711886400000, true]
+        ]
+      },
+      {
+        "description": "arithmetic on an aggregation, after the leaf stage",
+        "sql": "SELECT CAST(MAX(ts_ms) - INTERVAL '7' DAY AS BIGINT), TOEPOCHHOURS(MAX(CAST(start_ts AS DATE)) + INTERVAL '1' DAY), CAST(MIN(end_ts) + INTERVAL '7' DAY AS BIGINT), CAST(MAX(start_ts) - INTERVAL '1' MONTH AS BIGINT), MAX(ts_ms) - MIN(ts_ms) < INTERVAL '91' DAY, MAX(ts_ms) - MIN(ts_ms) < INTERVAL '92' DAY FROM {events}",
+        "outputs": [
+          [1711281600000, 475536, 1705190400000, 1709208000000, false, true]
+        ]
+      },
+      {
+        "description": "GROUP BY",
+        "sql": "SELECT DATETRUNC('QUARTER', ts_ms + INTERVAL '1' QUARTER), COUNT(*) FROM {events} GROUP BY DATETRUNC('QUARTER', ts_ms + INTERVAL '1' QUARTER)",
+        "outputs": [
+          [1704067200000, 1],
+          [1711929600000, 3]
+        ]
+      },
+      {
+        "description": "HAVING",
+        "sql": "SELECT num, COUNT(*) FROM {events} GROUP BY num HAVING MAX(ts_ms) - INTERVAL '7' DAY > 1703721600000",
+        "outputs": [
+          [-1, 1],
+          [1, 1],
+          [2, 1]
+        ]
+      },
+      {
+        "description": "join on a time range",
+        "sql": "SELECT a.id, b.id FROM {events} a JOIN {events} b ON b.ts_ms > a.ts_ms AND b.ts_ms <= a.start_ts + INTERVAL '2' MONTH",
+        "outputs": [
+          [1, 2],
+          [2, 4],
+          [3, 1]
+        ]
+      },
+      {
+        "description": "join on times and intervals that need both sides",
+        "sql": "SELECT a.id, b.id, b.ts_ms - a.ts_ms < INTERVAL 40 DAY FROM {events} a JOIN {events} b ON a.id < b.id AND LEAST(a.ts_ms, b.ts_ms) + INTERVAL 2 MONTH >= GREATEST(a.ts_ms, b.ts_ms) AND a.ts_ms - b.ts_ms < INTERVAL 1 DAY",
+        "outputs": [
+          [1, 2, true],
+          [2, 4, true]
+        ]
+      },
+      {
+        "description": "times after the year 9999",
+        "sql": "SELECT id, end_ts BETWEEN 1709251199500 AND 253402300800000, CAST(TIMESTAMP '9999-12-31 00:00:00' + INTERVAL '1' DAY AS BIGINT) FROM {events} WHERE start_ts < 253402300800000",
+        "outputs": [
+          [1, false, 253402300800000],
+          [2, true, 253402300800000],
+          [3, false, 253402300800000],
+          [4, true, 253402300800000]
+        ]
+      },
+      {
+        "description": "window function",
+        "sql": "SELECT id, d > INTERVAL '30' DAY FROM (SELECT id, ts_ms - LAG(ts_ms) OVER (ORDER BY ts_ms) AS d, ROW_NUMBER() OVER (ORDER BY ts_ms) AS n FROM {events}) WHERE n > 1",
+        "outputs": [
+          [1, true],
+          [2, false],
+          [4, true]
+        ]
+      },
+      {
+        "description": "an interval on its own is its number of milliseconds",
+        "sql": "SELECT INTERVAL '7' DAY, -INTERVAL '1' MINUTE, INTERVAL '1' HOUR * num FROM {events} WHERE id = 2",
+        "outputs": [
+          [604800000, -60000, 7200000]
+        ]
+      }
+    ]
+  },
+  "interval_arithmetic_missing_time": {
+    "tables": {
+      "events": {
+        "schema": [
+          {"name": "id", "type": "INT"},
+          {"name": "ts_ms", "type": "LONG"}
+        ],
+        "inputs": [
+          [1, 1706691600000],
+          [2, null]
+        ]
+      }
+    },
+    "extraProps": {
+      "enableColumnBasedNullHandling": true
+    },
+    "queries": [
+      {
+        "description": "without null handling, a missing time is Long.MIN_VALUE and stays before every other time",
+        "sql": "SET enableNullHandling=false; SELECT COUNT(*) FROM {events} HAVING MIN(ts_ms) - INTERVAL '30' DAY < 1706691600000",
+        "outputs": [
+          [2]
+        ]
+      },
+      {
+        "description": "without null handling, in the leaf stage",
+        "sql": "SET enableNullHandling=false; SELECT id FROM {events} WHERE ts_ms - INTERVAL '30' DAY < 1706691600000",
+        "outputs": [
+          [1],
+          [2]
+        ]
+      },
+      {
+        "description": "with null handling",
+        "sql": "SET enableNullHandling=true; SELECT id, CAST(ts_ms + INTERVAL '7' DAY AS BIGINT), CAST(ts_ms - INTERVAL '1' MONTH AS BIGINT), ts_ms - 1706691600000 < INTERVAL '1' DAY FROM {events}",
+        "outputs": [
+          [1, 1707296400000, 1704013200000, true],
+          [2, null, null, null]
+        ]
+      }
+    ]
   }
 }

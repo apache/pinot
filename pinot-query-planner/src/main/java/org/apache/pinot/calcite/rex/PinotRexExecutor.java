@@ -45,10 +45,11 @@ import org.apache.calcite.sql.type.SqlTypeUtil;
 
 /// Reduces string literal casts using bounded, reusable Calcite executables. Each source/target type pair is compiled
 /// with an input reference instead of a literal, so different values share Calcite's conversion code. Casts of exact
-/// numeric literals to DOUBLE, FLOAT or REAL are rounded directly. Arrays of approximate literals that already have
-/// their final element type and precision are kept as they are. Other expressions use the fallback executor. Cached
-/// functions are immutable; input values and results stay local to each call, making this executor thread-safe
-/// without sharing RexExecutable's mutable data context.
+/// numeric literals to DOUBLE, FLOAT or REAL are rounded directly, and casts of integer literals to TIMESTAMP take the
+/// integer as milliseconds since epoch. Arrays of approximate literals that already have their final element type and
+/// precision are kept as they are. Other expressions use the fallback executor. Cached functions are immutable; input
+/// values and results stay local to each call, making this executor thread-safe without sharing RexExecutable's mutable
+/// data context.
 public final class PinotRexExecutor implements RexExecutor {
   public static final PinotRexExecutor INSTANCE = new PinotRexExecutor(RexUtil.EXECUTOR);
 
@@ -72,7 +73,7 @@ public final class PinotRexExecutor implements RexExecutor {
     // failure in the fallback cannot leave the batch partially reduced.
     for (RexNode expression : constExps) {
       if (!isSupportedStringCast(expression) && !isReducedVector(expression)
-          && !isNumericToApproximateCast(expression)) {
+          && !isNumericToApproximateCast(expression) && !isIntegerToTimestampCast(expression)) {
         _fallback.reduce(rexBuilder, constExps, reducedValues);
         return;
       }
@@ -88,6 +89,10 @@ public final class PinotRexExecutor implements RexExecutor {
         RexLiteral operand = (RexLiteral) call.getOperands().get(0);
         if (!SqlTypeUtil.isCharacter(operand.getType())) {
           BigDecimal value = operand.getValueAs(BigDecimal.class);
+          if (call.getType().getSqlTypeName() == SqlTypeName.TIMESTAMP) {
+            literals.add(rexBuilder.makeLiteral(value.longValueExact(), call.getType(), true));
+            continue;
+          }
           // Calcite uses single precision for REAL and double precision for FLOAT and DOUBLE.
           double rounded =
               call.getType().getSqlTypeName() == SqlTypeName.REAL ? value.floatValue() : value.doubleValue();
@@ -129,15 +134,22 @@ public final class PinotRexExecutor implements RexExecutor {
         || !(literal.getValue() instanceof BigDecimal value)) {
       return false;
     }
-    RelDataType source = literal.getType();
-    if (SqlTypeUtil.isDecimal(source)) {
-      return true;
-    }
-    if (!SqlTypeName.INT_TYPES.contains(source.getSqlTypeName())) {
+    return SqlTypeUtil.isDecimal(literal.getType()) || isInteger(literal.getType(), value);
+  }
+
+  private static boolean isIntegerToTimestampCast(RexNode expression) {
+    return expression instanceof RexCall call && call.getOperator() == SqlStdOperatorTable.CAST
+        && call.getOperands().size() == 1 && call.getType().getSqlTypeName() == SqlTypeName.TIMESTAMP
+        && call.getOperands().get(0) instanceof RexLiteral literal && literal.getValue() instanceof BigDecimal value
+        && isInteger(literal.getType(), value);
+  }
+
+  private static boolean isInteger(RelDataType type, BigDecimal value) {
+    if (!SqlTypeName.INT_TYPES.contains(type.getSqlTypeName())) {
       return false;
     }
     // An INTEGER-typed Rex literal can carry a wider value. Let Calcite narrow it to the source width first.
-    long max = SqlTypeUtil.maxValue(source);
+    long max = SqlTypeUtil.maxValue(type);
     return value.scale() == 0 && value.compareTo(BigDecimal.valueOf(-max - 1)) >= 0
         && value.compareTo(BigDecimal.valueOf(max)) <= 0;
   }
