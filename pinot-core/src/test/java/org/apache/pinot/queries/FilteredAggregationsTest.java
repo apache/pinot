@@ -246,18 +246,42 @@ public class FilteredAggregationsTest extends BaseQueriesTest {
     QueryScanCostContext scanCost = new QueryScanCostContext();
     try (QueryThreadContext thread = QueryThreadContext.openForSseTest()) {
       thread.getExecutionContext().setQueryScanCostContext(scanCost);
-      PLAN_MAKER.makeSegmentPlanNode(new SegmentContext(segment), context).run().nextBlock();
+      Operator<?> operator = PLAN_MAKER.makeSegmentPlanNode(new SegmentContext(segment), context).run();
+      operator.nextBlock();
+      assertEquals(scanCost.getNumDocsScanned(), operator.getExecutionStatistics().getNumDocsScanned());
+      assertEquals(scanCost.getNumEntriesScannedPostFilter(),
+          operator.getExecutionStatistics().getNumEntriesScannedPostFilter());
     }
     ArgumentCaptor<Integer> lengths = ArgumentCaptor.forClass(Integer.class);
     if (reader.isDictionaryEncoded()) {
       verify(reader, atLeastOnce()).readDictIds(any(int[].class), lengths.capture(), any(int[].class), any());
     } else {
       verify(reader, atLeastOnce()).readValuesSV(any(int[].class), lengths.capture(), any(long[].class), any());
+      if (!context.isNullHandlingEnabled()) {
+        verify(reader, never()).readValuesSV(any(int[].class), anyInt(), any(double[].class), any());
+      }
     }
-    int count = lengths.getAllValues().stream().mapToInt(Integer::intValue).sum();
-    assertEquals(scanCost.getNumDocsScanned(), (long) count);
-    assertEquals(scanCost.getNumEntriesScannedPostFilter(), (long) count);
-    return count;
+    return lengths.getAllValues().stream().mapToInt(Integer::intValue).sum();
+  }
+
+  @Test
+  public void testSharedArgumentsWithIndependentColumns() {
+    // Two shared inputs, a WHERE-only projection and a second argument needed only on matching rows.
+    String sql = "SELECT SUM(RAW_LONG_COL), AVG(RAW_LONG_COL) FILTER(WHERE INT_COL < 20000), "
+        + "PERCENTILE95(RAW_LONG_COL) FILTER(WHERE INT_COL >= 9999), MAX(RAW_DOUBLE_COL), "
+        + "MIN(RAW_FLOAT_COL), COVAR_POP(RAW_FLOAT_COL, NO_INDEX_COL) FILTER(WHERE INT_COL >= 9999) "
+        + "FROM MyTable WHERE INT_COL NOT IN (1, 25000)";
+    assertSharedResults(sql);
+    assertEquals(countProjectedValues(sql, RAW_LONG_COL), 29998);
+    assertEquals(countProjectedValues(sql, NO_INDEX_INT_COL_NAME), 20000);
+    var operator = getOperator(sql);
+    operator.nextBlock();
+    assertEquals(operator.getExecutionStatistics().getNumEntriesScannedPostFilter(), 3 * 29998L + 20000);
+    assertEquals(operator.getExecutionStatistics().getNumDocsScanned(), 29998L + 20000);
+
+    // factorial rejects values above 20. Only evaluate this independent argument on matching rows.
+    assertSharedResults("SELECT SUM(NO_INDEX_COL), AVG(NO_INDEX_COL) FILTER(WHERE INT_COL < 10), "
+        + "MAX(factorial(INT_COL)) FILTER(WHERE INT_COL < 10) FROM MyTable");
   }
 
   @Test
@@ -273,6 +297,9 @@ public class FilteredAggregationsTest extends BaseQueriesTest {
       assertSharedResults("SELECT MINSTRING(" + input + "), MAXSTRING(" + input + ") FILTER(WHERE INT_COL >= 9999), "
           + "DISTINCTCOUNT(" + input + ") FILTER(WHERE INT_COL IN (1, 10000, 29999)) FROM MyTable");
     }
+    assertSharedResults("SELECT DISTINCTCOUNT(BOOLEAN_COL), DISTINCTCOUNT(BOOLEAN_COL) FILTER(WHERE INT_COL < 100), "
+        + "DISTINCTCOUNT(toUtf8(STRING_COL)), DISTINCTCOUNTOFFHEAP(toUtf8(STRING_COL)) "
+        + "FILTER(WHERE INT_COL BETWEEN 9999 AND 20000) FROM MyTable");
     assertSharedResults("SELECT MAXLONG(RAW_LONG_COL), MINLONG(RAW_LONG_COL) FILTER(WHERE INT_COL = 1), "
         + "SUMLONG(RAW_LONG_COL) FILTER(WHERE INT_COL IN (1, 2, 3)) FROM MyTable");
     assertSharedResults("SELECT SUMINT(NO_INDEX_COL), DISTINCTSUM(NO_INDEX_COL) FILTER(WHERE INT_COL < 10001), "
@@ -304,12 +331,19 @@ public class FilteredAggregationsTest extends BaseQueriesTest {
   }
 
   @Test
+  public void testSkippedArgumentBlocks() {
+    // ANY_VALUE stops reading after the first batch. Evaluating the last batch would call factorial(21).
+    String value = "factorial(intDiv(INT_COL, 1000))";
+    String sql = "SELECT ANY_VALUE(" + value + ", 'LONG'), MAX(" + value + ") FILTER(WHERE INT_COL < 20001), "
+        + "SUM(NO_INDEX_COL), MIN(NO_INDEX_COL) FILTER(WHERE INT_COL < 20001) FROM MyTable";
+    assertSharedResults(sql);
+  }
+
+  @Test
   public void testIndependentProjections() {
     String sql = "SELECT MIN(RAW_LONG_COL), DISTINCTCOUNT(RAW_LONG_COL) FILTER(WHERE INT_COL = 2) FROM MyTable";
     assertTrue(getOperator("SET enableNullHandling=true; " + sql) instanceof FilteredAggregationOperator);
     assertTrue(getOperator(sql.replace("MIN(RAW_LONG_COL)", "COUNT(*)")) instanceof FilteredAggregationOperator);
-    assertTrue(getOperator(sql.replace("MIN(RAW_LONG_COL)", "PERCENTILE50(RAW_LONG_COL)"))
-        instanceof FilteredAggregationOperator);
     assertTrue(getOperator(sql.replace("INT_COL = 2", "intDiv(NO_INDEX_COL, 2) = 2"))
         instanceof FilteredAggregationOperator);
     assertTrue(getOperator(sql.replace("RAW_LONG_COL", "intDiv(rand(), 2)")) instanceof FilteredAggregationOperator);
