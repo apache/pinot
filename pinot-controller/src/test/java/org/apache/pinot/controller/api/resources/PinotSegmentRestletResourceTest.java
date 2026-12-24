@@ -388,9 +388,6 @@ public class PinotSegmentRestletResourceTest {
     List<ThrowingRunnable> deletes = List.of(
         () -> _pinotSegmentRestletResource.deleteSegment(rawTable, segment, null, force, headers),
         () -> _pinotSegmentRestletResource.deleteMultipleSegments(rawTable, "REALTIME", null, segments, force, headers),
-        () -> _pinotSegmentRestletResource.deleteMultipleSegments(rawTable, "REALTIME", null, List.of(), force,
-            headers),
-        () -> _pinotSegmentRestletResource.deleteSegments(rawTable, null, force, segments, headers),
         () -> _pinotSegmentRestletResource.deleteSegmentsWithTimeWindow(rawTable, "REALTIME", false, "0", "1", true,
             null, force, headers),
         () -> _pinotSegmentRestletResource.deleteSegmentsFromSequenceNum(table, segments, false, force, headers));
@@ -407,10 +404,16 @@ public class PinotSegmentRestletResourceTest {
     verify(_pinotHelixResourceManager, times(allowed ? 1 : 0)).resetSegments(table, null, true);
     verify(_pinotHelixResourceManager, times(allowed ? deletes.size() : 0)).deleteSegments(table, segments, null);
 
+    // The deprecated delete API and deleting all segments never need force
+    _pinotSegmentRestletResource.deleteSegments(rawTable, null, segments, headers);
+    _pinotSegmentRestletResource.deleteMultipleSegments(rawTable, "REALTIME", null, List.of(), force, headers);
+    int numDeletes = allowed ? deletes.size() + 2 : 2;
+    verify(_pinotHelixResourceManager, times(numDeletes)).deleteSegments(table, segments, null);
+
     // Dry run deletes nothing, so it never needs force
     assertTrue(_pinotSegmentRestletResource.deleteSegmentsFromSequenceNum(table, segments, true, force, headers)
         .contains(segment));
-    verify(_pinotHelixResourceManager, times(allowed ? deletes.size() : 0)).deleteSegments(any(), any(), any());
+    verify(_pinotHelixResourceManager, times(numDeletes)).deleteSegments(any(), any(), any());
   }
 
   private static void assertRejected(List<ThrowingRunnable> operations, String expectedMessage) {

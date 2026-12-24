@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -259,11 +260,13 @@ public class PinotSegmentRestletResourceTest {
     PinotHelixResourceManager resourceManager = TEST_INSTANCE.getHelixResourceManager();
     resourceManager.addTable(new TableConfigBuilder(TableType.REALTIME).setTableName(rawTableName)
         .setTimeColumnName("timeColumn").setNumReplicas(1)
-        .setStreamConfigs(FakeStreamConfigUtils.getDefaultLowLevelStreamConfigs(2).getStreamConfigsMap())
+        .setStreamConfigs(FakeStreamConfigUtils.getDefaultLowLevelStreamConfigs(3).getStreamConfigsMap())
         .setUpsertConfig(new UpsertConfig(UpsertConfig.Mode.PARTIAL)).build());
     Set<String> segments = Set.copyOf(resourceManager.getTableIdealState(tableName).getPartitionSet());
-    assertEquals(segments.size(), 2);
-    String segment = segments.iterator().next();
+    assertEquals(segments.size(), 3);
+    Iterator<String> iterator = segments.iterator();
+    String segment = iterator.next();
+    String otherSegment = iterator.next();
     TestUtils.waitForCondition(aVoid -> {
       ExternalView externalView = resourceManager.getTableExternalView(tableName);
       return externalView != null && segments.stream().allMatch(s -> externalView.getStateMap(s) != null
@@ -285,10 +288,13 @@ public class PinotSegmentRestletResourceTest {
     assertBadRequest(() -> ControllerTest.sendPostRequest(resetErrorSegmentsUrl), resetMessage);
     assertBadRequest(() -> ControllerTest.sendDeleteRequest(deleteSegmentUrl), deleteMessage);
     assertBadRequest(() -> ControllerTest.sendDeleteRequest(deleteSegmentUrl + "?force=false"), deleteMessage);
-    assertBadRequest(() -> ControllerTest.sendDeleteRequest(deleteAllUrl), deleteMessage);
-    assertBadRequest(
-        () -> ControllerTest.sendPostRequest(baseUrl + tableName + "/delete", "[\"" + segment + "\"]"), deleteMessage);
+    assertBadRequest(() -> ControllerTest.sendDeleteRequest(deleteAllUrl + "&segments=" + segment), deleteMessage);
     assertEquals(resourceManager.getTableIdealState(tableName).getPartitionSet(), segments);
+
+    // The deprecated delete API does not need force
+    assertTrue(ControllerTest.sendPostRequest(baseUrl + tableName + "/delete", "[\"" + otherSegment + "\"]")
+        .contains("Deleted segments"));
+    assertFalse(resourceManager.getTableIdealState(tableName).getPartitionSet().contains(otherSegment));
 
     // Allowed with force
     assertTrue(ControllerTest.sendPostRequest(resetSegmentUrl + "?force=true").contains("Successfully reset segment"));
@@ -296,7 +302,9 @@ public class PinotSegmentRestletResourceTest {
         .contains("Successfully reset segments"));
     assertTrue(ControllerTest.sendDeleteRequest(deleteSegmentUrl + "?force=true").contains("Segment deleted"));
     assertFalse(resourceManager.getTableIdealState(tableName).getPartitionSet().contains(segment));
-    assertTrue(ControllerTest.sendDeleteRequest(deleteAllUrl + "&force=true").contains("All segments of table"));
+
+    // Deleting all segments does not need force
+    assertTrue(ControllerTest.sendDeleteRequest(deleteAllUrl).contains("All segments of table"));
     assertTrue(resourceManager.getTableIdealState(tableName).getPartitionSet().isEmpty());
   }
 
