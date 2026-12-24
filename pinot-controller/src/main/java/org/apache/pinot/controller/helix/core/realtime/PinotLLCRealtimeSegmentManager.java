@@ -3028,7 +3028,15 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
     return updatedIdealState;
   }
 
+  /// Pauses the given topics. Pausing the only topic of a table pauses the table, so that everything that honors a
+  /// paused table (e.g. segment validation and the ingestion metrics) honors this pause as well.
   public PauseState pauseTopicsConsumption(String tableNameWithType, List<Integer> indexOfPausedTopics) {
+    if (indexOfPausedTopics.contains(0)
+        && IngestionConfigUtils.getStreamConfigMaps(getTableConfig(tableNameWithType)).size() == 1) {
+      pauseConsumption(tableNameWithType, PauseState.ReasonCode.ADMINISTRATIVE, null);
+      return extractTablePauseState(getIdealState(tableNameWithType));
+    }
+
     // Validate force commit is allowed BEFORE modifying IdealState to avoid leaving table in paused state on failure
     validateForceCommitAllowed(tableNameWithType);
 
@@ -3061,7 +3069,10 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
     return pauseState != null && pauseState.getIndexOfInactiveTopics().contains(topicIndex);
   }
 
+  /// Resumes the given topics. Resuming the only topic of a table also resumes the table.
   public PauseState resumeTopicsConsumption(String tableNameWithType, List<Integer> indexOfPausedTopics) {
+    boolean resumeTable = indexOfPausedTopics.contains(0)
+        && IngestionConfigUtils.getStreamConfigMaps(getTableConfig(tableNameWithType)).size() == 1;
     IdealState updatedIdealState = HelixHelper.updateIdealState(_helixManager, tableNameWithType, idealState -> {
       PauseState pauseState = extractTablePauseState(idealState);
       if (pauseState == null) {
@@ -3069,6 +3080,10 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
       }
       pauseState.getIndexOfInactiveTopics().removeAll(indexOfPausedTopics);
       ZNRecord znRecord = idealState.getRecord();
+      if (resumeTable) {
+        pauseState.setPaused(false);
+        znRecord.setSimpleField(IS_TABLE_PAUSED, Boolean.FALSE.toString());
+      }
       znRecord.setSimpleField(PAUSE_STATE, pauseState.toJsonString());
       LOGGER.info("Set 'pauseState' to {} in the Ideal State for table {}. " + "to resume topics with indices {}.",
           pauseState, tableNameWithType, indexOfPausedTopics);

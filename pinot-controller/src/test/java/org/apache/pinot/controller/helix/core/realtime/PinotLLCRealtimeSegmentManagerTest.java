@@ -46,6 +46,7 @@ import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import javax.annotation.Nullable;
@@ -544,6 +545,64 @@ public class PinotLLCRealtimeSegmentManagerTest {
     assertEquals(capturedConfig[0], batchConfig, "pauseConsumption should forward the supplied batch config");
     assertEquals(pauseStatusDetails.getConsumingSegments(), Set.of(consumingSegment),
         "pauseConsumption should include consuming segments from the updated ideal state");
+  }
+
+  /// Pausing and resuming the only topic of a table acts on the table. With more topics, the topic pause and the
+  /// table pause stay independent.
+  @Test
+  public void testPauseAndResumeTopics() {
+    FakePinotLLCRealtimeSegmentManager segmentManager = new FakePinotLLCRealtimeSegmentManager();
+    segmentManager._numReplicas = 1;
+    segmentManager.makeTableConfig();
+    segmentManager._idealState = new IdealState(REALTIME_TABLE_NAME);
+    when(segmentManager._mockResourceManager.getTableConfig(REALTIME_TABLE_NAME)).thenAnswer(
+        invocation -> segmentManager._tableConfig);
+    try (MockedStatic<HelixHelper> helixHelper = mockStatic(HelixHelper.class)) {
+      helixHelper.when(() -> HelixHelper.updateIdealState(any(), eq(REALTIME_TABLE_NAME), any(), any()))
+          .thenAnswer(invocation -> {
+            Function<IdealState, IdealState> updater = invocation.getArgument(2);
+            segmentManager._idealState = updater.apply(segmentManager._idealState);
+            return segmentManager._idealState;
+          });
+
+      PauseState pauseState = segmentManager.pauseTopicsConsumption(REALTIME_TABLE_NAME, List.of(0));
+      assertTrue(pauseState.isPaused());
+      assertEquals(pauseState.getIndexOfInactiveTopics(), List.of());
+      assertTrue(segmentManager.getPauseStatusDetails(REALTIME_TABLE_NAME).getPauseFlag());
+
+      // Also clear the topic pause set by a controller that did not pause the table
+      setPauseState(segmentManager._idealState, true, List.of(0));
+      pauseState = segmentManager.resumeTopicsConsumption(REALTIME_TABLE_NAME, List.of(0));
+      assertFalse(pauseState.isPaused());
+      assertEquals(pauseState.getIndexOfInactiveTopics(), List.of());
+      assertEquals(
+          segmentManager._idealState.getRecord().getSimpleField(PinotLLCRealtimeSegmentManager.IS_TABLE_PAUSED),
+          "false");
+
+      // Same as resumeConsumption, clear a table pause regardless of its reason
+      segmentManager.updatePauseStateInIdealState(REALTIME_TABLE_NAME, true,
+          PauseState.ReasonCode.STORAGE_QUOTA_EXCEEDED, null);
+      assertFalse(segmentManager.resumeTopicsConsumption(REALTIME_TABLE_NAME, List.of(0)).isPaused());
+
+      segmentManager.pauseTopicsConsumption(REALTIME_TABLE_NAME, List.of(0));
+      Map<String, String> streamConfigMap = segmentManager._streamConfigs.get(0).getStreamConfigsMap();
+      IngestionConfig ingestionConfig = new IngestionConfig();
+      ingestionConfig.setStreamIngestionConfig(new StreamIngestionConfig(List.of(streamConfigMap, streamConfigMap)));
+      segmentManager._tableConfig.setIngestionConfig(ingestionConfig);
+      // The table was paused with its only topic, then a topic was added. Only resuming the table clears the pause.
+      assertTrue(segmentManager.resumeTopicsConsumption(REALTIME_TABLE_NAME, List.of(0)).isPaused());
+      segmentManager.updatePauseStateInIdealState(REALTIME_TABLE_NAME, false, PauseState.ReasonCode.ADMINISTRATIVE,
+          null);
+
+      pauseState = segmentManager.pauseTopicsConsumption(REALTIME_TABLE_NAME, List.of(0));
+      assertFalse(pauseState.isPaused());
+      assertEquals(pauseState.getIndexOfInactiveTopics(), List.of(0));
+
+      setPauseState(segmentManager._idealState, true, List.of(0, 1));
+      pauseState = segmentManager.resumeTopicsConsumption(REALTIME_TABLE_NAME, List.of(0));
+      assertTrue(pauseState.isPaused());
+      assertEquals(pauseState.getIndexOfInactiveTopics(), List.of(1));
+    }
   }
 
   @Test
