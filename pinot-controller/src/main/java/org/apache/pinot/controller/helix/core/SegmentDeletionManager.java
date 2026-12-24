@@ -266,7 +266,7 @@ public class SegmentDeletionManager {
     Collection<String> segmentsToDelete;
     synchronized (_taskLock) {
       if (!_busyRawTables.add(rawTableName)) {
-        // Another task of this table runs. Check again later, so one slow table holds at most one thread.
+        // Another task of this raw table runs. Check again later, so one slow table holds at most one thread.
         scheduleTask(tableName, pendingKey, segmentIds, deletedSegmentsRetentionMs, deletionDelaySeconds,
             DEFAULT_DELETION_DELAY_SECONDS);
         return;
@@ -284,6 +284,10 @@ public class SegmentDeletionManager {
     try {
       deleteSegmentFromPropertyStoreAndLocal(tableName, segmentsToDelete, deletedSegmentsRetentionMs,
           deletionDelaySeconds);
+    } catch (Exception e) {
+      // Do not replay the batch. The queue is in memory, and retention sends segments with ZK metadata again.
+      LOGGER.error("Failed to delete {} segments from table: {}, dropping the batch", segmentsToDelete.size(),
+          tableName, e);
     } finally {
       synchronized (_taskLock) {
         _busyRawTables.remove(rawTableName);
@@ -293,7 +297,15 @@ public class SegmentDeletionManager {
 
   protected void deleteSegmentFromPropertyStoreAndLocal(String tableName, Collection<String> segmentIds,
       Long deletedSegmentsRetentionMs, long deletionDelay) {
-    List<String> segmentsToDelete = filterSegmentsToDelete(tableName, segmentIds);
+    List<String> segmentsToDelete;
+    try {
+      segmentsToDelete = filterSegmentsToDelete(tableName, segmentIds);
+    } catch (Exception e) {
+      LOGGER.error("Failed to read deletion eligibility for {} segments from table: {}", segmentIds.size(), tableName,
+          e);
+      rescheduleRetry(tableName, segmentIds, deletedSegmentsRetentionMs, deletionDelay);
+      return;
+    }
     if (segmentsToDelete == null) {
       // ExternalView or IdealState was unavailable; skip the whole batch
       return;
@@ -313,7 +325,12 @@ public class SegmentDeletionManager {
       // Best effort remove segments from deep store.
       // If this fails (e.g. controller crashes, deep store unavailable), future runs of RetentionManager
       // will attempt to delete orphan deep store entries. Check getSegmentsToDeleteFromDeepstore()
-      removeSegmentsFromStoreInBatch(tableName, deletedSegments, deletedSegmentsRetentionMs);
+      try {
+        removeSegmentsFromStoreInBatch(tableName, deletedSegments, deletedSegmentsRetentionMs);
+      } catch (Exception e) {
+        LOGGER.error("Failed to remove {} segments of table: {} from deep store", deletedSegments.size(), tableName,
+            e);
+      }
     }
 
     Set<String> segmentsToRetryLater = new HashSet<>(segmentIds);
@@ -368,6 +385,8 @@ public class SegmentDeletionManager {
     }
 
     boolean[] deleteSuccessful = _propertyStore.remove(propStorePathList, AccessOption.PERSISTENT);
+    int numFailed = 0;
+    Exception firstFailure = null;
     for (int i = 0; i < deleteSuccessful.length; i++) {
       final String segmentId = segmentsToDelete.get(i);
       if (deleteSuccessful[i]) {
@@ -378,21 +397,39 @@ public class SegmentDeletionManager {
         // recursive delete on the same NotEmpty failure. Skip when the znode is already gone
         // (the batch call may have failed simply because the entry did not exist).
         String segmentPath = propStorePathList.get(i);
-        if (_propertyStore.exists(segmentPath, AccessOption.PERSISTENT)
-            && !_propertyStore.remove(segmentPath, AccessOption.PERSISTENT)) {
+        boolean exists;
+        try {
+          exists = _propertyStore.exists(segmentPath, AccessOption.PERSISTENT);
+        } catch (Exception e) {
+          // The segment is not added to deletedSegments, so the caller retries it.
+          numFailed++;
+          if (firstFailure == null) {
+            firstFailure = e;
+          }
+          continue;
+        }
+        // A remove that throws is not caught: it can have deleted the record, so a retry is not safe.
+        if (exists && !_propertyStore.remove(segmentPath, AccessOption.PERSISTENT)) {
           LOGGER.info("Could not delete {} from propertystore", segmentPath);
         } else {
           deletedSegments.add(segmentId);
         }
       }
     }
+    if (numFailed > 0) {
+      LOGGER.warn("Failed to delete {} segments of table: {} from propertystore, retrying them", numFailed, tableName,
+          firstFailure);
+    }
     return deletedSegments;
   }
 
   /// Reschedules the segments that could not be deleted this pass, applying the exponential back-off
-  /// (capped at [#MAX_DELETION_DELAY_SECONDS]). No-op when there is nothing to retry.
+  /// (capped at [#MAX_DELETION_DELAY_SECONDS]). No-op when empty, interrupted, or shutting down.
   protected void rescheduleRetry(String tableName, Collection<String> segmentsToRetryLater,
       Long deletedSegmentsRetentionMs, long deletionDelay) {
+    if (segmentsToRetryLater.isEmpty() || _executorService.isShutdown() || Thread.currentThread().isInterrupted()) {
+      return;
+    }
     long effectiveDeletionDelay = Math.min(deletionDelay * 2, MAX_DELETION_DELAY_SECONDS);
     LOGGER.info("Postponing deletion of {} segments from table {}", segmentsToRetryLater.size(), tableName);
     deleteSegmentsWithDelay(tableName, segmentsToRetryLater, deletedSegmentsRetentionMs, effectiveDeletionDelay);
@@ -433,31 +470,45 @@ public class SegmentDeletionManager {
       preserveMetadata = false;
     }
 
+    int numFailed = 0;
+    Exception firstFailure = null;
     for (String segmentId : segments) {
-      if (sharedView != null && ZKMetadataProvider.isSegmentExisted(_propertyStore, sharedView, segmentId)) {
-        LOGGER.debug("Preserving segment {} still referenced by materialized view {}", segmentId, sharedView);
-        continue;
-      }
-      URI fileToDeleteURI = getFileToDeleteURI(rawTableName, segmentId);
-      if (fileToDeleteURI == null) {
-        continue;
-      }
-      if (retentionMs <= 0) {
-        filesToDelete.add(fileToDeleteURI);
-      } else {
-        moveSegmentsToDeletedDir(segmentId, deletedSegmentsRetentionMs, rawTableName, pinotFS, fileToDeleteURI,
-            preserveMetadata);
-      }
-      // Segment metadata in deep store is an optimization, to avoid downloading the segment to parse its metadata.
-      // With retention > 0 and preservation enabled it is kept together with the segment (see
-      // moveSegmentsToDeletedDir); otherwise it is deleted.
-      if (!preserveMetadata) {
-        try {
-          metadataFilesToDelete.add(SegmentPushUtils.generateSegmentMetadataURI(fileToDeleteURI.toString(), segmentId));
-        } catch (URISyntaxException e) {
-          LOGGER.warn("Could not generate segment metadata URI for segment: {}", segmentId, e);
+      try {
+        if (sharedView != null && ZKMetadataProvider.isSegmentExisted(_propertyStore, sharedView, segmentId)) {
+          LOGGER.debug("Preserving segment {} still referenced by materialized view {}", segmentId, sharedView);
+          continue;
+        }
+        URI fileToDeleteURI = getFileToDeleteURI(rawTableName, segmentId);
+        if (fileToDeleteURI == null) {
+          continue;
+        }
+        if (retentionMs <= 0) {
+          filesToDelete.add(fileToDeleteURI);
+        } else {
+          moveSegmentsToDeletedDir(segmentId, deletedSegmentsRetentionMs, rawTableName, pinotFS, fileToDeleteURI,
+              preserveMetadata);
+        }
+        // Segment metadata in deep store is an optimization, to avoid downloading the segment to parse its metadata.
+        // With retention > 0 and preservation enabled it is kept together with the segment (see
+        // moveSegmentsToDeletedDir); otherwise it is deleted.
+        if (!preserveMetadata) {
+          try {
+            metadataFilesToDelete.add(
+                SegmentPushUtils.generateSegmentMetadataURI(fileToDeleteURI.toString(), segmentId));
+          } catch (URISyntaxException e) {
+            LOGGER.warn("Could not generate segment metadata URI for segment: {}", segmentId, e);
+          }
+        }
+      } catch (Exception e) {
+        // One failing segment does not stop the others. Retention removes the files it leaves in deep store.
+        numFailed++;
+        if (firstFailure == null) {
+          firstFailure = e;
         }
       }
+    }
+    if (numFailed > 0) {
+      LOGGER.warn("Failed to remove {} segments of table: {} from deep store", numFailed, rawTableName, firstFailure);
     }
 
     try {
