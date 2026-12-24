@@ -57,6 +57,25 @@ public class IndexLoadingConfigTest {
   private static final String TABLE_NAME = "table01";
 
   @Test
+  public void testSyncSegmentFlagsFollowServerConfig() {
+    // Without a server config nothing is synced.
+    IndexLoadingConfig noServerConfig = new IndexLoadingConfig();
+    assertFalse(noServerConfig.isSyncSegmentOnLoad());
+    assertFalse(noServerConfig.isSyncSegmentOnCommit());
+
+    // With a server config, both flags carry its values, also in a config derived for a tier.
+    InstanceDataManagerConfig instanceConfig = mock(InstanceDataManagerConfig.class);
+    when(instanceConfig.getConfig()).thenReturn(new PinotConfiguration());
+    when(instanceConfig.shouldSyncSegmentOnLoad()).thenReturn(true);
+    when(instanceConfig.shouldSyncSegmentOnCommit()).thenReturn(false);
+    IndexLoadingConfig serverConfig = new IndexLoadingConfig(instanceConfig, null, null);
+    assertTrue(serverConfig.isSyncSegmentOnLoad());
+    assertFalse(serverConfig.isSyncSegmentOnCommit());
+    assertTrue(serverConfig.withSegmentTier("coldTier").isSyncSegmentOnLoad());
+    assertFalse(serverConfig.withSegmentTier("coldTier").isSyncSegmentOnCommit());
+  }
+
+  @Test
   public void testMappedSegmentMetadataInstanceSetting() {
     assertFalse(new IndexLoadingConfig().isMappedSegmentMetadataEnabled());
     assertFalse(new IndexLoadingConfig((TableConfig) null, null).isMappedSegmentMetadataEnabled());

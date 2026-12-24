@@ -48,6 +48,29 @@ public class HelixInstanceDataManagerConfigTest {
   }
 
   @Test
+  public void testSyncSegmentConfigsDefaultToOn()
+      throws ConfigurationException {
+    HelixInstanceDataManagerConfig config =
+        new HelixInstanceDataManagerConfig(new PinotConfiguration(Map.of(INSTANCE_ID, "testInstance")));
+    assertTrue(config.shouldSyncSegmentOnLoad());
+    assertTrue(config.shouldSyncSegmentOnCommit());
+  }
+
+  @Test
+  public void testSyncSegmentConfigsCanBeTurnedOffSeparately()
+      throws ConfigurationException {
+    HelixInstanceDataManagerConfig config = new HelixInstanceDataManagerConfig(
+        new PinotConfiguration(Map.of(INSTANCE_ID, "testInstance", "sync.segment.on.commit", "false")));
+    assertTrue(config.shouldSyncSegmentOnLoad());
+    assertFalse(config.shouldSyncSegmentOnCommit());
+
+    config = new HelixInstanceDataManagerConfig(
+        new PinotConfiguration(Map.of(INSTANCE_ID, "testInstance", "sync.segment.on.load", "false")));
+    assertFalse(config.shouldSyncSegmentOnLoad());
+    assertTrue(config.shouldSyncSegmentOnCommit());
+  }
+
+  @Test
   public void testTierConfigsWithMultipleTiers() throws ConfigurationException {
     Map<String, Object> props = new HashMap<>();
     props.put(INSTANCE_ID, "testInstance");

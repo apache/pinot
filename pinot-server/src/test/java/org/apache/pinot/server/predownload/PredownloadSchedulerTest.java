@@ -23,6 +23,7 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -65,6 +66,7 @@ import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 
 public class PredownloadSchedulerTest {
@@ -552,6 +554,116 @@ public class PredownloadSchedulerTest {
         "Segment should be removed from failed set after successful peer download");
     scheduler._executor = null; // lambda can't be cast to ThreadPoolExecutor
     scheduler.stop();
+  }
+
+  @Test
+  public void testUntarAndMoveSegmentSyncsMovedSegment()
+      throws Exception {
+    String propertiesFilePath =
+        this.getClass().getClassLoader().getResource(SAMPLE_PROPERTIES_FILE_NAME).getPath();
+    PropertiesConfiguration properties = CommonsConfigurationUtils.fromPath(propertiesFilePath);
+    setUp(properties);
+
+    PredownloadSegmentInfo segment = new PredownloadSegmentInfo(TABLE_NAME, SEGMENT_NAME);
+    File testFolder = new File(_temporaryFolder, "syncMovedSegmentTest");
+    File dataDir = new File(testFolder, "data");
+    dataDir.mkdirs();
+    when(_predownloadTableInfo.getInstanceDataManagerConfig()).thenReturn(_instanceDataManagerConfig);
+    when(_predownloadTableInfo.getTableConfig()).thenReturn(_tableConfig);
+    when(_instanceDataManagerConfig.getInstanceDataDir()).thenReturn(testFolder.getAbsolutePath());
+    when(_tableConfig.getTableName()).thenReturn(dataDir.getName());
+    injectSegmentState(_predownloadScheduler, List.of(segment), Map.of(TABLE_NAME, _predownloadTableInfo));
+
+    // A real segment tar to untar
+    File segmentDir = new File(testFolder, SEGMENT_NAME);
+    FileUtils.writeStringToFile(new File(segmentDir, "v3/columns.psf"), "segment data", StandardCharsets.UTF_8);
+    File tarFile = new File(testFolder, SEGMENT_NAME + TarCompressionUtils.TAR_GZ_FILE_EXTENSION);
+    TarCompressionUtils.createCompressedTarFile(segmentDir, tarFile);
+    File tempRootDir = new File(testFolder, "tmp");
+    tempRootDir.mkdirs();
+
+    try (MockedStatic<org.apache.pinot.common.utils.FileUtils> fileUtils =
+        mockStatic(org.apache.pinot.common.utils.FileUtils.class, CALLS_REAL_METHODS)) {
+      File indexDir = _predownloadScheduler.untarAndMoveSegment(segment, tarFile, tempRootDir);
+      // The moved segment and its entry in the data dir are synced, since the server will not sync it when loading.
+      fileUtils.verify(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(indexDir));
+      fileUtils.verify(() -> org.apache.pinot.common.utils.FileUtils.syncDirectory(indexDir.getParentFile()));
+      assertTrue(new File(indexDir, "v3/columns.psf").isFile());
+    }
+  }
+
+  @Test
+  public void testUntarAndMoveSegmentSkipsSyncWhenDisabled()
+      throws Exception {
+    String propertiesFilePath =
+        this.getClass().getClassLoader().getResource(SAMPLE_PROPERTIES_FILE_NAME).getPath();
+    PropertiesConfiguration properties = CommonsConfigurationUtils.fromPath(propertiesFilePath);
+    properties.setProperty("pinot.server.instance.sync.segment.on.load", false);
+    setUp(properties);
+
+    PredownloadSegmentInfo segment = new PredownloadSegmentInfo(TABLE_NAME, SEGMENT_NAME);
+    File testFolder = new File(_temporaryFolder, "syncDisabledTest");
+    File dataDir = new File(testFolder, "data");
+    dataDir.mkdirs();
+    when(_predownloadTableInfo.getInstanceDataManagerConfig()).thenReturn(_instanceDataManagerConfig);
+    when(_predownloadTableInfo.getTableConfig()).thenReturn(_tableConfig);
+    when(_instanceDataManagerConfig.getInstanceDataDir()).thenReturn(testFolder.getAbsolutePath());
+    when(_tableConfig.getTableName()).thenReturn(dataDir.getName());
+    injectSegmentState(_predownloadScheduler, List.of(segment), Map.of(TABLE_NAME, _predownloadTableInfo));
+
+    File segmentDir = new File(testFolder, SEGMENT_NAME);
+    FileUtils.writeStringToFile(new File(segmentDir, "v3/columns.psf"), "segment data", StandardCharsets.UTF_8);
+    File tarFile = new File(testFolder, SEGMENT_NAME + TarCompressionUtils.TAR_GZ_FILE_EXTENSION);
+    TarCompressionUtils.createCompressedTarFile(segmentDir, tarFile);
+    File tempRootDir = new File(testFolder, "tmp");
+    tempRootDir.mkdirs();
+
+    try (MockedStatic<org.apache.pinot.common.utils.FileUtils> fileUtils =
+        mockStatic(org.apache.pinot.common.utils.FileUtils.class, CALLS_REAL_METHODS)) {
+      File indexDir = _predownloadScheduler.untarAndMoveSegment(segment, tarFile, tempRootDir);
+      // Turned off in the server config: the moved segment is not synced.
+      fileUtils.verify(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(any(File.class)),
+          never());
+      assertTrue(new File(indexDir, "v3/columns.psf").isFile());
+    }
+  }
+
+  @Test
+  public void testUntarAndMoveSegmentSyncFailureDeletesMovedSegment()
+      throws Exception {
+    String propertiesFilePath =
+        this.getClass().getClassLoader().getResource(SAMPLE_PROPERTIES_FILE_NAME).getPath();
+    PropertiesConfiguration properties = CommonsConfigurationUtils.fromPath(propertiesFilePath);
+    setUp(properties);
+
+    PredownloadSegmentInfo segment = new PredownloadSegmentInfo(TABLE_NAME, SEGMENT_NAME);
+    File testFolder = new File(_temporaryFolder, "syncMovedSegmentFailureTest");
+    File dataDir = new File(testFolder, "data");
+    dataDir.mkdirs();
+    when(_predownloadTableInfo.getInstanceDataManagerConfig()).thenReturn(_instanceDataManagerConfig);
+    when(_predownloadTableInfo.getTableConfig()).thenReturn(_tableConfig);
+    when(_instanceDataManagerConfig.getInstanceDataDir()).thenReturn(testFolder.getAbsolutePath());
+    when(_tableConfig.getTableName()).thenReturn(dataDir.getName());
+    injectSegmentState(_predownloadScheduler, List.of(segment), Map.of(TABLE_NAME, _predownloadTableInfo));
+
+    File segmentDir = new File(testFolder, SEGMENT_NAME);
+    FileUtils.writeStringToFile(new File(segmentDir, "v3/columns.psf"), "segment data", StandardCharsets.UTF_8);
+    File tarFile = new File(testFolder, SEGMENT_NAME + TarCompressionUtils.TAR_GZ_FILE_EXTENSION);
+    TarCompressionUtils.createCompressedTarFile(segmentDir, tarFile);
+    File tempRootDir = new File(testFolder, "tmp");
+    tempRootDir.mkdirs();
+    File indexDir = segment.getSegmentDataDir(_predownloadTableInfo);
+
+    try (MockedStatic<org.apache.pinot.common.utils.FileUtils> fileUtils =
+        mockStatic(org.apache.pinot.common.utils.FileUtils.class, CALLS_REAL_METHODS)) {
+      fileUtils.when(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(indexDir))
+          .thenThrow(new IOException("sync failed"));
+      IOException e = expectThrows(IOException.class,
+          () -> _predownloadScheduler.untarAndMoveSegment(segment, tarFile, tempRootDir));
+      assertEquals(e.getMessage(), "sync failed");
+    }
+    // The server would load a predownloaded copy as is, so the copy that failed to sync must not be left behind.
+    assertFalse(indexDir.exists());
   }
 
   @Test

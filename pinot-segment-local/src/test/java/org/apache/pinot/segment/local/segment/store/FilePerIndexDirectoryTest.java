@@ -20,11 +20,13 @@ package org.apache.pinot.segment.local.segment.store;
 
 import java.io.File;
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import org.apache.commons.io.FileUtils;
@@ -47,10 +49,14 @@ import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.fail;
 
 
 public class FilePerIndexDirectoryTest implements PinotBuffersAfterMethodCheckRule {
@@ -174,6 +180,38 @@ public class FilePerIndexDirectoryTest implements PinotBuffersAfterMethodCheckRu
       fpi.removeIndex("col1", StandardIndexes.forward());
       assertFalse(fpi.getFileFor("col1", StandardIndexes.forward()).exists());
     }
+  }
+
+  @Test
+  public void testCloseAttemptsEveryBufferOnFailure()
+      throws Exception {
+    FilePerIndexDirectory fpi = new FilePerIndexDirectory(TEMP_DIR, _segmentMetadata, ReadMode.mmap);
+    PinotDataBuffer buf1 = mock(PinotDataBuffer.class);
+    PinotDataBuffer buf2 = mock(PinotDataBuffer.class);
+    doThrow(new RuntimeException("flush failed")).when(buf1).close();
+    doThrow(new IOException("close failed")).when(buf2).close();
+
+    Field indexBuffersField = FilePerIndexDirectory.class.getDeclaredField("_indexBuffers");
+    indexBuffersField.setAccessible(true);
+    @SuppressWarnings("unchecked")
+    Map<IndexKey, PinotDataBuffer> indexBuffers = (Map<IndexKey, PinotDataBuffer>) indexBuffersField.get(fpi);
+    indexBuffers.put(new IndexKey("col1", StandardIndexes.forward()), buf1);
+    indexBuffers.put(new IndexKey("col2", StandardIndexes.dictionary()), buf2);
+
+    try {
+      fpi.close();
+      fail("Expected IOException");
+    } catch (IOException e) {
+      // The map's iteration order is unspecified, so accept either buffer's failure as the primary one.
+      Throwable primary = e.getCause() != null ? e.getCause() : e;
+      assertEquals(primary.getSuppressed().length, 1);
+      assertEquals(Set.of(primary.getMessage(), primary.getSuppressed()[0].getMessage()),
+          Set.of("flush failed", "close failed"));
+    }
+
+    // A failure in one buffer must not stop the directory from closing the others.
+    verify(buf1).close();
+    verify(buf2).close();
   }
 
   @Test

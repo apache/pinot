@@ -94,6 +94,11 @@ public class TierBasedSegmentDirectoryLoader implements SegmentDirectoryLoader {
         FileUtils.deleteQuietly(destDir);
       }
       FileUtils.moveDirectory(srcDir, destDir);
+      // A cross-filesystem move leaves the copy as the only local one, so sync it before it is served.
+      if (segmentLoaderContext.isSyncSegmentOnLoad()) {
+        org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(destDir);
+        org.apache.pinot.common.utils.FileUtils.syncDirectory(destDir.getParentFile());
+      }
     }
     SegmentDirectory segmentDirectory;
     if (!destDir.exists()) {

@@ -46,10 +46,14 @@ public class MmapFileWriter implements Closeable {
   @Override
   public void close()
       throws IOException {
-    _fileChannel.close();
-    if (CleanerUtil.UNMAP_SUPPORTED) {
-      CleanerUtil.BufferCleaner cleaner = CleanerUtil.getCleaner();
-      cleaner.freeBuffer(_buffer);
+    try {
+      _fileChannel.close();
+    } finally {
+      // Always unmap, even if closing the channel failed
+      if (CleanerUtil.UNMAP_SUPPORTED) {
+        CleanerUtil.BufferCleaner cleaner = CleanerUtil.getCleaner();
+        cleaner.freeBuffer(_buffer);
+      }
     }
   }
 }
