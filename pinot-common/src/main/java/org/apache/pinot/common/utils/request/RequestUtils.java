@@ -42,9 +42,12 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import org.apache.calcite.sql.SqlDelete;
+import org.apache.calcite.sql.SqlIntervalLiteral;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlLiteral;
+import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.SqlNumericLiteral;
+import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.Strings;
 import org.apache.commons.lang3.tuple.Pair;
@@ -322,6 +325,13 @@ public class RequestUtils {
         // TODO: Support exact decimal value
         literal.setDoubleValue(bigDecimalValue.doubleValue());
       }
+    } else if (node instanceof SqlIntervalLiteral) {
+      if (isYearMonthInterval(node)) {
+        throw new SqlCompilationException("Unsupported use of " + node + ": months, quarters and years have no fixed "
+            + "length, so they can only be added to or subtracted from a time value");
+      }
+      // Always a LONG, because an INT is taken for the position of a select expression in GROUP BY and ORDER BY
+      literal.setLongValue(getIntervalValue((SqlIntervalLiteral) node));
     } else {
       switch (node.getTypeName()) {
         case BOOLEAN:
@@ -340,6 +350,23 @@ public class RequestUtils {
       }
     }
     return literal;
+  }
+
+  /// Returns whether the node is an interval literal of years, quarters or months, e.g. `INTERVAL '1' MONTH`.
+  public static boolean isYearMonthInterval(SqlNode node) {
+    return node instanceof SqlIntervalLiteral
+        && SqlTypeName.YEAR_INTERVAL_TYPES.contains(((SqlIntervalLiteral) node).getTypeName());
+  }
+
+  /// Returns the number of months of a [year-month interval][#isYearMonthInterval], and the number of milliseconds of
+  /// any other interval, e.g. 604800000 for `INTERVAL '7' DAY`.
+  public static long getIntervalValue(SqlIntervalLiteral node) {
+    try {
+      return node.getValueAs(Long.class);
+    } catch (RuntimeException e) {
+      // The SQL parser does not check the text of an interval, e.g. in INTERVAL '1 day' DAY
+      throw new SqlCompilationException("Invalid interval literal: " + node, e);
+    }
   }
 
   public static Expression getLiteralExpression(Literal literal) {

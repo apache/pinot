@@ -1124,7 +1124,8 @@ public class DateTimeFunctions {
   }
 
   /// Add a time period to the provided timestamp.
-  /// e.g. timestampAdd('days', 10, NOW()) will add 10 days to the current timestamp and return the value
+  /// e.g. timestampAdd('days', 10, NOW()) will add 10 days to the current timestamp and return the value.
+  /// Months and quarters stop at the smallest and the largest LONG value.
   /// @param unit the timeunit of the period to add. e.g. milliseconds, seconds, days, year
   /// @param interval value of the period to add.
   /// @param timestamp
@@ -1133,6 +1134,14 @@ public class DateTimeFunctions {
   public static long timestampAdd(String unit, long interval, long timestamp) {
     ISOChronology chronology = ISOChronology.getInstanceUTC();
     long millis = DateTimeUtils.getTimestampField(chronology, unit).add(timestamp, interval);
+    // Joda-Time wraps around when months or quarters leave the LONG range. Without this, a month before Long.MIN_VALUE,
+    // the value of a missing time when null handling is disabled, would be in the far future.
+    if (interval < 0 && millis > timestamp) {
+      return Long.MIN_VALUE;
+    }
+    if (interval > 0 && millis < timestamp) {
+      return Long.MAX_VALUE;
+    }
     return millis;
   }
 
