@@ -2129,6 +2129,41 @@ public class BaseTableDataManagerTest {
     assertTrue(existingFile.exists());
   }
 
+  /// A downloaded segment is reprocessed in place. If the reprocessed segment cannot be synced, the download is
+  /// deleted, so that a retry downloads, reprocesses and syncs it again, rather than serving the unsynced reprocessed
+  /// copy, which needs no more reprocessing and whose CRC still matches.
+  @Test
+  public void testDownloadAndLoadSegmentReprocessSyncFailureDeletesDownload()
+      throws Exception {
+    SegmentZKMetadata zkMetadata = createRawSegment(SegmentVersion.v3, 5);
+    BaseTableDataManager tableDataManager = createTableManager();
+    File dataDir = tableDataManager.getSegmentDataDir(SEGMENT_NAME);
+    // Require to add indices, so the downloaded segment is reprocessed while it is loaded.
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME)
+        .setInvertedIndexColumns(List.of(STRING_COLUMN, LONG_COLUMN)).build();
+    IndexLoadingConfig indexLoadingConfig = new IndexLoadingConfig(tableConfig, SCHEMA);
+    indexLoadingConfig.setSegmentVersion(SegmentVersion.v3);
+
+    try (MockedStatic<org.apache.pinot.common.utils.FileUtils> fileUtils =
+        mockStatic(org.apache.pinot.common.utils.FileUtils.class, CALLS_REAL_METHODS)) {
+      // Fail only the sync of the reprocessed segment in its directory: the download itself is synced elsewhere,
+      // before it is moved to the directory.
+      fileUtils.when(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(dataDir))
+          .thenThrow(new IOException("sync failed"));
+      IOException e = expectThrows(IOException.class,
+          () -> tableDataManager.addNewOnlineSegment(zkMetadata, indexLoadingConfig));
+      assertEquals(e.getMessage(), "sync failed");
+    }
+    // The segment is not served, and the download is deleted.
+    assertEquals(tableDataManager.getNumSegments(), 0);
+    assertFalse(dataDir.exists());
+
+    // A retry downloads, reprocesses and syncs the segment again, and loads it with the new indices.
+    tableDataManager.addNewOnlineSegment(zkMetadata, indexLoadingConfig);
+    assertEquals(tableDataManager.getNumSegments(), 1);
+    assertTrue(hasInvertedIndex(dataDir, STRING_COLUMN));
+  }
+
   @Test
   public void testAddSegmentAddIndexSkipsSyncWhenDisabled()
       throws Exception {

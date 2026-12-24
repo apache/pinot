@@ -587,11 +587,28 @@ public abstract class BaseTableDataManager implements TableDataManager {
     String segmentName = zkMetadata.getSegmentName();
     _logger.info("Downloading and loading segment: {}", segmentName);
     File indexDir = downloadSegment(zkMetadata);
-    ImmutableSegment immutableSegment =
-        ImmutableSegmentLoader.load(indexDir, indexLoadingConfig, _segmentOperationsThrottlerSet, zkMetadata);
+    ImmutableSegment immutableSegment = loadDownloadedSegment(indexDir, indexLoadingConfig, zkMetadata);
     addSegment(immutableSegment, zkMetadata);
     _logger.info("Downloaded and loaded segment: {} with CRC: {} on tier: {}", segmentName, zkMetadata.getCrc(),
         TierConfigUtils.normalizeTierName(zkMetadata.getTier()));
+  }
+
+  /// Loads a segment just downloaded to `indexDir`, reprocessing it in place if needed. The download has no
+  /// server-local state, so when the server syncs segments on load and the download fails to load, e.g. because its
+  /// reprocessed files cannot be synced, it is deleted. A later load then downloads it again, rather than finding what
+  /// reprocessing left of it, whose CRC still matches, and serving it without reprocessing or syncing it. A copy that
+  /// the loader already moved to another tier was synced by the move, and is left there.
+  protected ImmutableSegment loadDownloadedSegment(File indexDir, IndexLoadingConfig indexLoadingConfig,
+      SegmentZKMetadata zkMetadata)
+      throws Exception {
+    try {
+      return ImmutableSegmentLoader.load(indexDir, indexLoadingConfig, _segmentOperationsThrottlerSet, zkMetadata);
+    } catch (Exception e) {
+      if (indexLoadingConfig.isSyncSegmentOnLoad()) {
+        FileUtils.deleteQuietly(indexDir);
+      }
+      throw e;
+    }
   }
 
   @Override
