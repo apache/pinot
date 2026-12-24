@@ -3015,7 +3015,7 @@ public class PinotHelixResourceManager {
     Preconditions.checkArgument(expectedTableVersion >= 0, "Expected table version must be nonnegative");
     validateTableTenantConfig(tableConfig);
     validateTableTaskMinionInstanceTagConfig(tableConfig);
-    validateExistingTableConfig(tableConfig, tableConfig, expectedTableVersion, force, false);
+    tableConfig = validateExistingTableConfig(tableConfig, tableConfig, expectedTableVersion, force, false);
     String tableName = tableConfig.getTableName();
     String schemaName = TableNameBuilder.extractRawTableName(tableName);
     String tablePath = ZKMetadataProvider.constructPropertyStorePathForResourceConfig(tableName);
@@ -3215,7 +3215,8 @@ public class PinotHelixResourceManager {
     sendTableConfigSchemaRefreshMessage(tableName);
   }
 
-  private void validateExistingTableConfig(TableConfig rawTableConfig, TableConfig tableConfig,
+  /// Explicit updates persist the normalized config. Migrations validate the effective config but persist the raw one.
+  private TableConfig validateExistingTableConfig(TableConfig rawTableConfig, TableConfig tableConfig,
       int expectedVersion, boolean force, boolean checkRoundTrip)
       throws TableConfigBackwardIncompatibleException {
     Preconditions.checkArgument(rawTableConfig.getTableName().equals(tableConfig.getTableName()),
@@ -3236,7 +3237,7 @@ public class PinotHelixResourceManager {
       }
     }
     TableConfig existingTableConfig = getTableConfig(tableNameWithType);
-    prepareExistingTableConfigUpdate(tableConfig, existingTableConfig, force);
+    return prepareExistingTableConfigUpdate(tableConfig, existingTableConfig, force);
   }
 
   private TableConfig prepareExistingTableConfigUpdate(TableConfig tableConfig,

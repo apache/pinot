@@ -26,6 +26,7 @@ import org.apache.commons.lang3.tuple.ImmutablePair;
 import org.apache.helix.AccessOption;
 import org.apache.helix.store.zk.ZkHelixPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
+import org.apache.pinot.common.config.provider.TableCache;
 import org.apache.pinot.common.metadata.ZKMetadataProvider;
 import org.apache.pinot.common.metrics.ControllerMetrics;
 import org.apache.pinot.common.utils.config.SchemaSerDeUtils;
@@ -193,6 +194,7 @@ public class TableConfigsRestletResourceUnitTest {
   private static TableConfigsRestletResource resource() {
     TableConfigsRestletResource resource = new TableConfigsRestletResource();
     resource._pinotHelixResourceManager = mock(PinotHelixResourceManager.class);
+    when(resource._pinotHelixResourceManager.getTableCache()).thenReturn(mock(TableCache.class));
     resource._controllerMetrics = mock(ControllerMetrics.class);
     resource._controllerConf = new ControllerConf();
     return resource;
