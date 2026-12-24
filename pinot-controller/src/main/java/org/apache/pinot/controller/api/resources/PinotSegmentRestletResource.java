@@ -156,8 +156,7 @@ public class PinotSegmentRestletResource {
           + "Pause consumption first, then retry with force=true";
   private static final String PARTIAL_UPSERT_DELETE_ERROR =
       "Deleting segments of partial upsert table: %s can produce wrong merged values, because later records can no "
-          + "longer merge with the deleted rows. Pausing consumption does not prevent this. Retry with force=true to "
-          + "delete anyway";
+          + "longer merge with the deleted rows. Retry with force=true to delete anyway";
 
   @Inject
   ControllerConf _controllerConf;
