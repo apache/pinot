@@ -58,6 +58,20 @@ public class DeduplicateJoinInputsTest extends QueryEnvironmentTestBase {
         {"SELECT SUM(DISTINCT a.col3), AVG(DISTINCT b.col3) FROM a JOIN b ON a.col2 = b.col2"},
         {"SELECT DISTINCT a.col1, b.col1 FROM a JOIN b ON a.col2 = b.col2"},
         {"SELECT a.col1 FROM a JOIN b ON a.col2 = b.col2 GROUP BY a.col1"},
+        // Pinot functions that ignore duplicates
+        {"SELECT a.col3, MINSTRING(a.col1), MAXSTRING(b.col1) FROM a JOIN b ON a.col2 = b.col2 GROUP BY a.col3"},
+        {"SELECT DISTINCTCOUNT(a.col1), DISTINCT_COUNT_HLL(b.col1) FROM a JOIN b ON a.col2 = b.col2"},
+        {"SELECT DISTINCTCOUNTSMARTHLL(a.col1), DISTINCTCOUNTSMARTHLL(b.col1, 'threshold=10') FROM a "
+            + "JOIN b ON a.col2 = b.col2"},
+        {"SELECT DISTINCTCOUNTSMARTHLLPLUS(a.col1), DISTINCTCOUNTSMARTULL(a.col1), DISTINCTCOUNTHLLPLUS(a.col1), "
+            + "DISTINCTCOUNTULL(a.col1) FROM a JOIN b ON a.col2 = b.col2"},
+        {"SELECT DISTINCTCOUNTRAWHLL(a.col1), DISTINCTCOUNTRAWHLLPLUS(a.col1), DISTINCTCOUNTRAWULL(a.col1), "
+            + "DISTINCTCOUNTRAWCPCSKETCH(a.col1) FROM a JOIN b ON a.col2 = b.col2"},
+        {"SELECT DISTINCTCOUNTCPCSKETCH(a.col1), DISTINCTCOUNTTHETASKETCH(a.col1), DISTINCTCOUNTRAWTHETASKETCH(a.col1) "
+            + "FROM a JOIN b ON a.col2 = b.col2"},
+        {"SELECT DISTINCTCOUNTOFFHEAP(a.col1), DISTINCTSUM(a.col3), DISTINCTAVG(a.col3) FROM a "
+            + "JOIN b ON a.col2 = b.col2"},
+        {"SET autoRewriteAggregationType=true; SELECT MAX(a.col1), MIN(b.ts) FROM a JOIN b ON a.col2 = b.col2"},
         // Expressions and non-equi conditions
         {"SELECT dateTrunc('MONTH', a.ts), COUNT(DISTINCT a.col1) FROM a JOIN b ON a.col1 = b.col1 "
             + "AND b.ts - a.ts BETWEEN -90 AND 90 GROUP BY 1"},
@@ -94,7 +108,11 @@ public class DeduplicateJoinInputsTest extends QueryEnvironmentTestBase {
         {"SELECT COUNT(*) FROM a JOIN b ON a.col2 = b.col2"},
         {"SELECT SUM(a.col3) FROM a JOIN b ON a.col2 = b.col2"},
         {"SELECT COUNT(DISTINCT a.col1), COUNT(b.col1) FROM a JOIN b ON a.col2 = b.col2"},
-        {"SELECT DISTINCTCOUNTHLL(a.col1) FROM a JOIN b ON a.col2 = b.col2"},
+        {"SELECT SEGMENTPARTITIONEDDISTINCTCOUNT(a.col1) FROM a JOIN b ON a.col2 = b.col2"},
+        {"SELECT DISTINCTCOUNTTHETASKETCH(a.col1, 'nominalEntries=4096', 'col3 = 1', 'col3 = 2', "
+            + "'SET_UNION($1, $2)') FROM a JOIN b ON a.col2 = b.col2"},
+        {"SELECT SUMPRECISION(a.col3) FROM a JOIN b ON a.col2 = b.col2"},
+        {"SELECT MAXSTRING(a.col1), MODE(a.col3) FROM a JOIN b ON a.col2 = b.col2"},
         // Join types
         {"SELECT COUNT(DISTINCT a.col1) FROM a LEFT JOIN b ON a.col2 = b.col2 AND a.ts > b.ts"},
         {"SELECT COUNT(DISTINCT b.col1) FROM a RIGHT JOIN b ON a.col2 = b.col2 AND a.ts > b.ts"},

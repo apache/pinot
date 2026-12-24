@@ -138,6 +138,20 @@ public class DeduplicateJoinInputsRunnerTest extends QueryRunnerTestBase {
         {"SELECT a.t, COUNT(DISTINCT a.k), COUNT(DISTINCT b.s) FROM a JOIN b ON a.k = b.k GROUP BY a.t"},
         {"SELECT a.s, MIN(b.d), MAX(a.t) FROM a JOIN b ON a.k = b.k GROUP BY a.s"},
         {"SELECT a.s, SUM(DISTINCT b.d), AVG(DISTINCT b.d) FROM a JOIN b ON a.k = b.k GROUP BY a.s"},
+        {"SELECT a.t, MINSTRING(a.s), MAXSTRING(b.s) FROM a JOIN b ON a.k = b.k GROUP BY a.t"},
+        {"SELECT a.t, DISTINCTCOUNT(b.s), DISTINCTCOUNTBITMAP(b.k), DISTINCTCOUNTHLL(b.s) FROM a JOIN b ON a.k = b.k "
+            + "GROUP BY a.t"},
+        {"SELECT a.t, DISTINCTCOUNTSMARTHLL(b.s), DISTINCTCOUNTSMARTHLLPLUS(b.s), DISTINCTCOUNTSMARTULL(b.s) "
+            + "FROM a JOIN b ON a.k = b.k GROUP BY a.t"},
+        // The threshold makes the smart functions use a sketch
+        {"SELECT DISTINCTCOUNTSMARTHLL(b.s, 'threshold=2'), DISTINCTCOUNTSMARTHLLPLUS(b.s, 'threshold=2'), "
+            + "DISTINCTCOUNTSMARTULL(b.s, 'threshold=2') FROM a JOIN b ON a.k = b.k"},
+        {"SELECT a.t, DISTINCTCOUNTHLLPLUS(b.s), DISTINCTCOUNTULL(b.s), DISTINCTCOUNTCPCSKETCH(b.s), "
+            + "DISTINCTCOUNTTHETASKETCH(b.s) FROM a JOIN b ON a.k = b.k GROUP BY a.t"},
+        {"SELECT a.t, DISTINCTSUM(b.d), DISTINCTAVG(b.d) FROM a JOIN b ON a.k = b.k GROUP BY a.t"},
+        // Above a join, Pinot only supports this function without GROUP BY and for numeric columns
+        {"SELECT DISTINCTCOUNTOFFHEAP(b.k) FROM a JOIN b ON a.k = b.k"},
+        {"SET autoRewriteAggregationType=true; SELECT MAX(a.s), MIN(b.s), MAX(b.t) FROM a JOIN b ON a.k = b.k"},
         {"SELECT DISTINCT a.k, a.s, b.s FROM a JOIN b ON a.k = b.k"},
         {"SELECT a.s, COUNT(DISTINCT a.k) FROM a JOIN b ON a.k = b.k AND b.t - a.t BETWEEN -1 AND 1 GROUP BY a.s"},
         {"SELECT a.s, COUNT(DISTINCT a.k + b.k) FROM a JOIN b ON a.t > b.t GROUP BY a.s"},

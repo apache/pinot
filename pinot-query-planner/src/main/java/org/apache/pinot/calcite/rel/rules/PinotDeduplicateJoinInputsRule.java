@@ -20,7 +20,9 @@ package org.apache.pinot.calcite.rel.rules;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import javax.annotation.Nullable;
 import org.apache.calcite.plan.Context;
 import org.apache.calcite.plan.RelOptRule;
@@ -48,6 +50,7 @@ import org.apache.calcite.util.ImmutableBitSet;
 import org.apache.calcite.util.mapping.Mapping;
 import org.apache.calcite.util.mapping.MappingType;
 import org.apache.calcite.util.mapping.Mappings;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.pinot.calcite.rel.hint.PinotHintOptions;
 import org.apache.pinot.calcite.rel.hint.PinotHintOptions.AggregateOptions;
 import org.apache.pinot.calcite.rel.hint.PinotHintOptions.JoinHintOptions;
@@ -87,6 +90,23 @@ public class PinotDeduplicateJoinInputsRule extends RelOptRule {
   private static final List<String> DISTINCT_EARLY_TERMINATION_OPTIONS =
       List.of(QueryOptionKey.MAX_ROWS_IN_DISTINCT, QueryOptionKey.MAX_ROWS_WITHOUT_CHANGE_IN_DISTINCT,
           QueryOptionKey.MAX_EXECUTION_TIME_MS_IN_DISTINCT);
+
+  /// Pinot functions, in upper case and without underscores, whose result does not depend on repeated values. The
+  /// planner also rewrites `MIN` and `MAX` to some of them, for example for `STRING` columns. An approximate function
+  /// keeps its error, but its result can change a little, as with any other change of the plan.
+  ///
+  /// Not here on purpose: `SEGMENTPARTITIONEDDISTINCTCOUNT` adds the counts of its inputs, and the tuple sketches add
+  /// the values of each key.
+  private static final Set<String> DUPLICATE_INSENSITIVE_FUNCTIONS =
+      Set.of("MINSTRING", "MAXSTRING", "MINLONG", "MAXLONG", "DISTINCTSUM", "DISTINCTAVG", "DISTINCTCOUNT",
+          "DISTINCTCOUNTOFFHEAP", "DISTINCTCOUNTBITMAP", "DISTINCTCOUNTHLL", "DISTINCTCOUNTRAWHLL",
+          "DISTINCTCOUNTSMARTHLL", "DISTINCTCOUNTHLLPLUS", "DISTINCTCOUNTRAWHLLPLUS", "DISTINCTCOUNTSMARTHLLPLUS",
+          "DISTINCTCOUNTULL", "DISTINCTCOUNTRAWULL", "DISTINCTCOUNTSMARTULL", "DISTINCTCOUNTCPCSKETCH",
+          "DISTINCTCOUNTRAWCPCSKETCH");
+  /// Like [#DUPLICATE_INSENSITIVE_FUNCTIONS], but the arguments after the second one can be filters inside a string,
+  /// and the rule does not see the columns that they read.
+  private static final Set<String> DUPLICATE_INSENSITIVE_THETA_SKETCHES =
+      Set.of("DISTINCTCOUNTTHETASKETCH", "DISTINCTCOUNTRAWTHETASKETCH");
 
   public static PinotDeduplicateJoinInputsRule instanceWithDescription(String description) {
     return new PinotDeduplicateJoinInputsRule(PinotRuleUtils.PINOT_REL_FACTORY, description);
@@ -182,8 +202,8 @@ public class PinotDeduplicateJoinInputsRule extends RelOptRule {
     call.transformTo(newAggregate, Map.of(), (originalRel, equivalentRel) -> equivalentRel);
   }
 
-  /// Only calls that the multi-stage engine evaluates over distinct values are accepted. It does not apply `DISTINCT`
-  /// to every function.
+  /// Accepts functions that ignore repeated values, and calls that the multi-stage engine evaluates over distinct
+  /// values. It does not apply `DISTINCT` to every function.
   private static boolean ignoresDuplicates(AggregateCall aggCall) {
     if (aggCall.distinctKeys != null) {
       return false;
@@ -198,7 +218,9 @@ public class PinotDeduplicateJoinInputsRule extends RelOptRule {
       case AVG:
         return aggCall.isDistinct();
       default:
-        return false;
+        String name = StringUtils.remove(aggCall.getAggregation().getName(), '_').toUpperCase(Locale.ROOT);
+        return DUPLICATE_INSENSITIVE_FUNCTIONS.contains(name)
+            || (DUPLICATE_INSENSITIVE_THETA_SKETCHES.contains(name) && aggCall.getArgList().size() <= 2);
     }
   }
 
