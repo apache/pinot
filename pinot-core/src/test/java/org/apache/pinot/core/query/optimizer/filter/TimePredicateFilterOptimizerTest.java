@@ -18,17 +18,35 @@
  */
 package org.apache.pinot.core.query.optimizer.filter;
 
+import java.time.Instant;
 import java.util.List;
+import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
+import org.apache.pinot.common.function.scalar.DateTimeFunctions;
 import org.apache.pinot.common.request.Expression;
 import org.apache.pinot.common.request.Function;
+import org.apache.pinot.common.request.context.RequestContextUtils;
+import org.apache.pinot.common.utils.request.RequestUtils;
+import org.apache.pinot.core.operator.filter.predicate.PredicateEvaluator;
+import org.apache.pinot.core.operator.filter.predicate.PredicateEvaluatorProvider;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
+import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.sql.FilterKind;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
 
 
 public class TimePredicateFilterOptimizerTest {
+  private static final TimePredicateFilterOptimizer OPTIMIZER = new TimePredicateFilterOptimizer();
+  private static final Schema SCHEMA = new Schema.SchemaBuilder().setSchemaName("testTable")
+      .addSingleValueDimension("col", DataType.LONG)
+      .addSingleValueDimension("intCol", DataType.INT)
+      .build();
 
   @Test
   public void testTimeConvert() {
@@ -160,47 +178,61 @@ public class TimePredicateFilterOptimizerTest {
 
   @Test
   public void testDateTruncOptimizer() {
-    testDateTrunc("datetrunc('DAY', col) = 1620777600000", new Range("1620777600000", true, "1620863999999", true));
-    testDateTrunc("dateTrunc('DAY', col) = 1620777600001", new Range(Long.MAX_VALUE, true, Long.MIN_VALUE, true));
+    testDateTrunc("datetrunc('DAY', col) = 1620777600000", new Range(1620777600000L, true, 1620864000000L, false));
+    // Not the start of a day, so the range is empty
+    testDateTrunc("dateTrunc('DAY', col) = 1620777600001", new Range(1620864000000L, true, 1620864000000L, false));
 
-    testDateTrunc("datetrunc('DAY', col) < 1620777600000", new Range(Long.MIN_VALUE, true, "1620777600000", false));
-    testDateTrunc("DATETRUNC('DAY', col) < 1620777600010", new Range(Long.MIN_VALUE, true, "1620863999999", true));
-    testDateTrunc("DATE_TRUNC('DAY', col) < 1620863999999", new Range(Long.MIN_VALUE, true, "1620863999999", true));
+    testDateTrunc("datetrunc('DAY', col) < 1620777600000", new Range(null, false, 1620777600000L, false));
+    testDateTrunc("DATETRUNC('DAY', col) < 1620777600010", new Range(null, false, 1620864000000L, false));
+    testDateTrunc("DATE_TRUNC('DAY', col) < 1620863999999", new Range(null, false, 1620864000000L, false));
 
-    testDateTrunc("datetrunc('DAY', col) <= 1620777600000", new Range(Long.MIN_VALUE, true, "1620863999999", true));
-    testDateTrunc("datetrunc('DAY', col) <= 1620777600010", new Range(Long.MIN_VALUE, true, "1620863999999", true));
+    testDateTrunc("datetrunc('DAY', col) <= 1620777600000", new Range(null, false, 1620864000000L, false));
+    testDateTrunc("datetrunc('DAY', col) <= 1620777600010", new Range(null, false, 1620864000000L, false));
 
-    testDateTrunc("datetrunc('DAY', col) > 1620777600000", new Range("1620863999999", false, Long.MAX_VALUE, true));
-    testDateTrunc("dateTrunc('DAY', col) > 1620863999999", new Range("1620863999999", false, Long.MAX_VALUE, true));
-    testDateTrunc("DATETRUNC('DAY', col) > 1620864000000", new Range("1620950399999", false, Long.MAX_VALUE, true));
+    testDateTrunc("datetrunc('DAY', col) > 1620777600000", new Range(1620864000000L, true, null, false));
+    testDateTrunc("dateTrunc('DAY', col) > 1620863999999", new Range(1620864000000L, true, null, false));
+    testDateTrunc("DATETRUNC('DAY', col) > 1620864000000", new Range(1620950400000L, true, null, false));
 
-    testDateTrunc("datetrunc('DAY', col) >= 1620863999909", new Range("1620863999999", false, Long.MAX_VALUE, true));
-    testDateTrunc("datetrunc('DAY', col) >= 1620777600000", new Range("1620777600000", true, Long.MAX_VALUE, true));
+    testDateTrunc("datetrunc('DAY', col) >= 1620863999909", new Range(1620864000000L, true, null, false));
+    testDateTrunc("datetrunc('DAY', col) >= 1620777600000", new Range(1620777600000L, true, null, false));
 
     testInvalidFilterOptimizer("datetrunc('DAY', col, 'MILLISECONDS', 'CET', 'MILLISECONDS') = 1620770400000");
-    testDateTrunc("datetrunc('DAY', col, 'DAYS', 'UTC', 'DAYS') = 453631", new Range("453631", true, "453631", true));
+    testDateTrunc("datetrunc('DAY', col, 'DAYS', 'UTC', 'DAYS') = 453631", new Range(453631L, true, 453632L, false));
     testInvalidFilterOptimizer("datetrunc('DAY', col, 'DAYS', 'CET', 'MILLISECONDS') = 39193714800000");
     testDateTrunc("datetrunc('DAY', col, 'MILLISECONDS', 'UTC', 'DAYS') = 453630",
-        new Range("39193632000000", true, "39193718399999", true));
+        new Range(39193632000000L, true, 39193718400000L, false));
     testInvalidFilterOptimizer("datetrunc('DAY', col, 'MILLISECONDS', 'CET', 'DAYS') = 453630");
 
     testDateTrunc("datetrunc('DAY', col) BETWEEN 1620777600000 AND 1620863999999",
-        new Range("1620777600000", true, "1620863999999", true));
+        new Range(1620777600000L, true, 1620864000000L, false));
+    // The lower bound is not the start of a day, so the first match is the start of the next day
     testDateTrunc("datetrunc('DAY', col) BETWEEN 1620950399000 AND 1621036799999",
-        new Range("1620950399000", true, "1621036799999", true));
-    testDateTrunc("datetrunc('DAY', col) BETWEEN 1620777600000 AND 1620863999999",
-        new Range("1620777600000", true, "1620863999999", true));
+        new Range(1620950400000L, true, 1621036800000L, false));
     testDateTrunc("datetrunc('DAY', col) BETWEEN 1620777600000 AND 1620950399999",
-        new Range("1620777600000", true, "1620950399999", true));
+        new Range(1620777600000L, true, 1620950400000L, false));
     testDateTrunc("DATETRUNC('DAY', col) between 1620777600000 and 1620863999999",
-        new Range("1620777600000", true, "1620863999999", true));
+        new Range(1620777600000L, true, 1620864000000L, false));
     testInvalidFilterOptimizer("datetrunc('DAY', col, 'MILLISECONDS', 'CET', 'DAYS') BETWEEN 453630 AND 453631");
     testInvalidFilterOptimizer(
         "datetrunc('DAY', col, 'DAYS', 'CET', 'MILLISECONDS') BETWEEN 39193632000000 AND 39193718399999");
     testDateTrunc("dateTrunc('DAY', col) BETWEEN 1620777600000 AND 1621036799999",
-        new Range("1620777600000", true, "1621036799999", true));
+        new Range(1620777600000L, true, 1621036800000L, false));
     testDateTrunc("datetrunc('DAY', col, 'DAYS', 'UTC', 'DAYS') BETWEEN 453630 AND 453632",
-        new Range("453630", true, "453632", true));
+        new Range(453630L, true, 453633L, false));
+
+    // Before 1970
+    testDateTrunc("datetrunc('DAY', col) = -86400000", new Range(-86400000L, true, 0L, false));
+    testDateTrunc("datetrunc('DAY', col, 'SECONDS') = -86400", new Range(-86400L, true, 0L, false));
+
+    // Time units are case-insensitive
+    testDateTrunc("datetrunc('day', col, 'seconds', 'UTC', 'milliseconds') = 1620777600000",
+        new Range(1620777600L, true, 1620864000L, false));
+
+    // Invalid time
+    testInvalidFilterOptimizer("datetrunc('DAY', col) > 1620777600000.5");
+    // No day starts after this time
+    testInvalidFilterOptimizer("datetrunc('DAY', col) <= 9223372036854775807");
+    testInvalidFilterOptimizer("datetrunc('DAY', col, 'DAYS') > 9223372036854775806");
 
     // TODO: Currently time filter optimizers do not support 'literal = func()' syntax
     testInvalidFilterOptimizer("453630 = datetrunc('DAY', col)");
@@ -209,26 +241,125 @@ public class TimePredicateFilterOptimizerTest {
   @Test
   public void testDateTruncOptimizerDefaultOutputUnit() {
     // Without the output unit argument, DATETRUNC returns values in the input unit, so the literal is in the input unit
+    testDateTrunc("datetrunc('DAY', col, 'MICROSECONDS') = 1620777600000000",
+        new Range(1620777600000000L, true, 1620864000000000L, false));
     testDateTrunc("datetrunc('DAY', col, 'MICROSECONDS') >= 1620777600000000",
-        new Range("1620777600000000", true, Long.MAX_VALUE, true));
+        new Range(1620777600000000L, true, null, false));
     testDateTrunc("datetrunc('DAY', col, 'MICROSECONDS') < 1620777600000000",
-        new Range(Long.MIN_VALUE, true, "1620777600000000", false));
-    testDateTrunc("datetrunc('DAY', col, 'SECONDS') = 1620777600", new Range("1620777600", true, "1620863999", true));
+        new Range(null, false, 1620777600000000L, false));
+    testDateTrunc("datetrunc('DAY', col, 'SECONDS') = 1620777600", new Range(1620777600L, true, 1620864000L, false));
     testDateTrunc("datetrunc('DAY', col, 'SECONDS') BETWEEN 1620777600 AND 1620863999",
-        new Range("1620777600", true, "1620863999", true));
+        new Range(1620777600L, true, 1620864000L, false));
 
     // Same with the time zone argument
     testDateTrunc("datetrunc('DAY', col, 'MICROSECONDS', 'UTC') >= 1620777600000000",
-        new Range("1620777600000000", true, Long.MAX_VALUE, true));
+        new Range(1620777600000000L, true, null, false));
     testDateTrunc("datetrunc('DAY', col, 'SECONDS', 'UTC') = 1620777600",
-        new Range("1620777600", true, "1620863999", true));
+        new Range(1620777600L, true, 1620864000L, false));
+  }
+
+  @Test
+  public void testDateTruncOptimizerOpenEnd() {
+    // The open end has no bound, so the default null value of a LONG column matches as in "col < 1620777600"
+    testDateTrunc("datetrunc('DAY', col, 'SECONDS') < 1620777600", new Range(null, false, 1620777600L, false));
+    // The smallest and largest LONG values do not fit an INT column
+    testDateTrunc("datetrunc('DAY', intCol, 'SECONDS') < 1620777600", new Range(null, false, 1620777600L, false));
+    testDateTrunc("datetrunc('DAY', intCol, 'SECONDS') > 1620777600", new Range(1620864000L, true, null, false));
+  }
+
+  @Test
+  public void testDateTruncOptimizerIntColumn() {
+    testDateTrunc("datetrunc('DAY', intCol, 'SECONDS') BETWEEN 1620777600 AND 1620864000",
+        new Range(1620777600L, true, 1620950400L, false));
+    // Bounds out of the INT range cannot be applied to an INT column
+    testDateTrunc("datetrunc('DAY', col, 'SECONDS') < 4102444800", new Range(null, false, 4102444800L, false));
+    testInvalidFilterOptimizer("datetrunc('DAY', intCol, 'SECONDS') < 4102444800");
+    testInvalidFilterOptimizer("datetrunc('DAY', intCol, 'SECONDS') >= -4102444800");
+    testInvalidFilterOptimizer("datetrunc('DAY', intCol, 'DAYS') BETWEEN 18759 AND 2147483647");
+    // With a cast, the target type matters instead of the type of the column
+    testInvalidFilterOptimizer("datetrunc('DAY', CAST(col AS INT), 'DAYS') BETWEEN 18759 AND 2147483647");
+    testDateTrunc("datetrunc('DAY', CAST(intCol AS DOUBLE), 'SECONDS') < 4102444800",
+        new Range(null, false, 4102444800L, false));
+  }
+
+  @Test
+  public void testDateTruncOptimizerPeriodsOfDifferentLength() {
+    // Weeks start on Monday, 1970-01-01 is a Thursday
+    testDateTrunc("datetrunc('WEEK', col) = 1700438400000", new Range(1700438400000L, true, 1701043200000L, false));
+    // November 2023 has 30 days, January 1970 has 31
+    testDateTrunc("datetrunc('MONTH', col) = 1698796800000", new Range(1698796800000L, true, 1701388800000L, false));
+    testDateTrunc("datetrunc('MONTH', col) > 1698796800000", new Range(1701388800000L, true, null, false));
+    testDateTrunc("datetrunc('MONTH', col) <= 1698796800000", new Range(null, false, 1701388800000L, false));
+    // The last quarter of 2023 has 92 days, the first quarter of 1970 has 90
+    testDateTrunc("datetrunc('QUARTER', col) = 1696118400000", new Range(1696118400000L, true, 1704067200000L, false));
+    // 2024 has 366 days, 1970 has 365
+    testDateTrunc("datetrunc('YEAR', col) = 1704067200000", new Range(1704067200000L, true, 1735689600000L, false));
+  }
+
+  @DataProvider
+  public Object[][] dateTruncUnits() {
+    return new Object[][]{
+        {"MILLISECOND"}, {"SECOND"}, {"MINUTE"}, {"HOUR"}, {"DAY"}, {"WEEK"}, {"MONTH"}, {"QUARTER"}, {"YEAR"}
+    };
+  }
+
+  /// The optimized filter must match a value if and only if the original filter matches what DATE_TRUNC returns for it.
+  @Test(dataProvider = "dateTruncUnits")
+  public void testDateTruncOptimizerMatchesFunction(String unit) {
+    // Both sides of the start of a week, month, quarter and year, and times in the middle of all of them
+    long[] times = Stream.of("1968-02-29T12:34:56.789Z", "1969-12-28T23:59:59.999Z", "1969-12-29T00:00:00Z",
+        "1969-12-31T23:59:59.999Z", "1970-01-01T00:00:00Z", "2023-09-30T23:59:59.999Z", "2023-10-01T00:00:00Z",
+        "2023-11-19T23:59:59.999Z", "2023-11-20T00:00:00Z", "2023-11-30T23:59:59.999Z", "2023-12-01T00:00:00Z",
+        "2023-12-31T23:59:59.999Z", "2024-01-01T00:00:00Z", "2024-02-29T12:34:56.789Z")
+        .mapToLong(time -> Instant.parse(time).toEpochMilli())
+        .toArray();
+    for (TimeUnit inputTimeUnit : TimeUnit.values()) {
+      for (TimeUnit outputTimeUnit : TimeUnit.values()) {
+        TreeMap<Long, Long> valueToOutput = new TreeMap<>();
+        TreeSet<Long> literals = new TreeSet<>();
+        for (long time : times) {
+          long timeValue = inputTimeUnit.convert(time, TimeUnit.MILLISECONDS);
+          for (long value = timeValue - 1; value <= timeValue + 1; value++) {
+            long output =
+                DateTimeFunctions.dateTrunc(unit, value, inputTimeUnit.name(), "UTC", outputTimeUnit.name());
+            valueToOutput.put(value, output);
+            literals.add(output);
+            literals.add(output + 1);
+          }
+        }
+        Expression dateTrunc = CalciteSqlParser.compileToExpression(
+            String.format("dateTrunc('%s', col, '%s', 'UTC', '%s')", unit, inputTimeUnit, outputTimeUnit));
+        for (long literal : literals) {
+          for (FilterKind filterKind : List.of(FilterKind.EQUALS, FilterKind.LESS_THAN, FilterKind.LESS_THAN_OR_EQUAL,
+              FilterKind.GREATER_THAN, FilterKind.GREATER_THAN_OR_EQUAL, FilterKind.BETWEEN)) {
+            Expression filterExpression = RequestUtils.getFunctionExpression(filterKind.name(), dateTrunc,
+                RequestUtils.getLiteralExpression(literal));
+            if (filterKind == FilterKind.BETWEEN) {
+              filterExpression.getFunctionCall().addToOperands(RequestUtils.getLiteralExpression(literals.last()));
+            }
+            String message = filterExpression.toString();
+            PredicateEvaluator originalFilter = getPredicateEvaluator(filterExpression);
+            Expression optimizedFilterExpression = OPTIMIZER.optimize(filterExpression, SCHEMA);
+            assertEquals(optimizedFilterExpression.getFunctionCall().getOperator(), FilterKind.RANGE.name(), message);
+            PredicateEvaluator optimizedFilter = getPredicateEvaluator(optimizedFilterExpression);
+            valueToOutput.forEach((value, output) -> assertEquals(optimizedFilter.applySV(value.longValue()),
+                originalFilter.applySV(output.longValue()), message + " for value: " + value));
+          }
+        }
+      }
+    }
+  }
+
+  private static PredicateEvaluator getPredicateEvaluator(Expression filterExpression) {
+    return PredicateEvaluatorProvider.getPredicateEvaluator(
+        RequestContextUtils.getFilter(filterExpression).getPredicate(), null, DataType.LONG, null);
   }
 
   /// Helper method to test optimizing DATE_TRUNC on the given filter.
   private void testDateTrunc(String filterString, Range expectedRange) {
     Expression originalExpression = CalciteSqlParser.compileToExpression(filterString);
     Expression optimizedFilterExpression =
-        TimePredicateFilterOptimizer.optimize(CalciteSqlParser.compileToExpression(filterString));
+        OPTIMIZER.optimize(CalciteSqlParser.compileToExpression(filterString), SCHEMA);
     Function function = optimizedFilterExpression.getFunctionCall();
     assertEquals(function.getOperator(), FilterKind.RANGE.name());
     List<Expression> operands = function.getOperands();
@@ -245,7 +376,7 @@ public class TimePredicateFilterOptimizerTest {
     Function originalFunction = originalExpression.getFunctionCall();
     List<Expression> originalOperands = originalFunction.getOperands();
     Expression optimizedFilterExpression =
-        TimePredicateFilterOptimizer.optimize(CalciteSqlParser.compileToExpression(filterString));
+        OPTIMIZER.optimize(CalciteSqlParser.compileToExpression(filterString), SCHEMA);
     Function optimizedFunction = optimizedFilterExpression.getFunctionCall();
     List<Expression> optimizedOperands = optimizedFunction.getOperands();
     assertEquals(optimizedFunction.getOperator(), originalFunction.getOperator());
@@ -262,7 +393,7 @@ public class TimePredicateFilterOptimizerTest {
   private void testTimeConvert(String filterString, Range expectedRange) {
     Expression originalExpression = CalciteSqlParser.compileToExpression(filterString);
     Expression optimizedFilterExpression =
-        TimePredicateFilterOptimizer.optimize(CalciteSqlParser.compileToExpression(filterString));
+        OPTIMIZER.optimize(CalciteSqlParser.compileToExpression(filterString), SCHEMA);
     Function function = optimizedFilterExpression.getFunctionCall();
     assertEquals(function.getOperator(), FilterKind.RANGE.name());
     List<Expression> operands = function.getOperands();
@@ -277,7 +408,7 @@ public class TimePredicateFilterOptimizerTest {
   private void testInvalidFilterOptimizer(String filterString) {
     Expression originalExpression = CalciteSqlParser.compileToExpression(filterString);
     Expression optimizedFilterExpression =
-        TimePredicateFilterOptimizer.optimize(CalciteSqlParser.compileToExpression(filterString));
+        OPTIMIZER.optimize(CalciteSqlParser.compileToExpression(filterString), SCHEMA);
     assertEquals(optimizedFilterExpression, originalExpression);
   }
 }
