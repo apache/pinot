@@ -309,7 +309,8 @@ public class AuthenticationFilterTest {
   public void testTimeWindowSegmentDeletionDeclaresTableAuthorization()
       throws Exception {
     Method method = PinotSegmentRestletResource.class.getMethod("deleteSegmentsWithTimeWindow", String.class,
-        String.class, boolean.class, String.class, String.class, boolean.class, String.class, HttpHeaders.class);
+        String.class, boolean.class, String.class, String.class, boolean.class, String.class, boolean.class,
+        HttpHeaders.class);
     assertEquals(method.getAnnotation(Authenticate.class).value(), AccessType.DELETE);
     Authorize authorize = method.getAnnotation(Authorize.class);
     assertNotNull(authorize);
