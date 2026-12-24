@@ -486,7 +486,14 @@ class SingleFileIndexDirectory extends ColumnIndexDirectory {
   @Override
   public void close()
       throws IOException {
-    PinotDataBuffer.closeAll(_allocBuffers.toArray(new PinotDataBuffer[0]));
+    try {
+      PinotDataBuffer.closeAll(_allocBuffers.toArray(new PinotDataBuffer[0]));
+    } catch (IOException e) {
+      // A buffer failed to flush, so the index file may not hold what was written to it: do not rewrite it, neither now
+      // nor on a later close, which finds the buffers closed and no longer fails.
+      _shouldCleanupRemovedIndices = false;
+      throw e;
+    }
     // Cleanup removed indices after closing buffers (close() flushes writable ones), so
     // that potential index updates can be persisted across cleanups.
     if (_shouldCleanupRemovedIndices) {

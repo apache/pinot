@@ -59,6 +59,7 @@ import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
 
 
@@ -395,6 +396,41 @@ public class SingleFileIndexDirectoryTest implements PinotBuffersAfterMethodChec
     // Every close is attempted, so a failure in one buffer does not leak the remaining buffers.
     Mockito.verify(buf1).close();
     Mockito.verify(buf2).close();
+  }
+
+  /// A buffer that fails to flush on close leaves the index file unreliable, so the indices marked for removal are not
+  /// cleaned up, which would rewrite the index file and index map. Not even by a second close, e.g. by the owner of the
+  /// directory, which finds the buffer closed and no longer fails.
+  @Test
+  public void testCloseAfterFlushFailureDoesNotCleanupRemovedIndices()
+      throws Exception {
+    try (SingleFileIndexDirectory sfd = new SingleFileIndexDirectory(TEMP_DIR, _segmentMetadata, ReadMode.mmap)) {
+      sfd.newBuffer("col1", StandardIndexes.forward(), 1024).putInt(0, 1);
+      sfd.newBuffer("col1", StandardIndexes.json(), 1024).putLong(333, 111111L);
+    }
+    File indexFile = new File(TEMP_DIR, V1Constants.INDEX_FILE_NAME);
+    File indexMapFile = new File(TEMP_DIR, V1Constants.INDEX_MAP_FILE_NAME);
+    byte[] indexFileBytes = FileUtils.readFileToByteArray(indexFile);
+    byte[] indexMapFileBytes = FileUtils.readFileToByteArray(indexMapFile);
+
+    SingleFileIndexDirectory sfd = new SingleFileIndexDirectory(TEMP_DIR, _segmentMetadata, ReadMode.mmap);
+    sfd.removeIndex("col1", StandardIndexes.json());
+    // A buffer whose first close fails to flush, and whose second close finds it closed.
+    PinotDataBuffer buffer = Mockito.mock(PinotDataBuffer.class);
+    Mockito.doThrow(new IOException("flush failed")).doNothing().when(buffer).close();
+    Field allocBuffersField = SingleFileIndexDirectory.class.getDeclaredField("_allocBuffers");
+    allocBuffersField.setAccessible(true);
+    @SuppressWarnings("unchecked")
+    List<PinotDataBuffer> allocBuffers = (List<PinotDataBuffer>) allocBuffersField.get(sfd);
+    allocBuffers.add(buffer);
+
+    IOException e = expectThrows(IOException.class, sfd::close);
+    assertEquals(e.getMessage(), "flush failed");
+    sfd.close();
+
+    // The index file and index map are as they were, still holding the index marked for removal.
+    assertEquals(FileUtils.readFileToByteArray(indexFile), indexFileBytes);
+    assertEquals(FileUtils.readFileToByteArray(indexMapFile), indexMapFileBytes);
   }
 
   @Test
