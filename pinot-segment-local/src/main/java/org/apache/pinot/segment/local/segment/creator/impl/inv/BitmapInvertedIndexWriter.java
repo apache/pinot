@@ -135,12 +135,12 @@ public final class BitmapInvertedIndexWriter implements Closeable {
   public void close()
       throws IOException {
     long fileLength = _currentBufferPosition;
-    _offsetBuffer.putInt(asUnsignedInt(fileLength));
     try {
+      _offsetBuffer.putInt(asUnsignedInt(fileLength));
       _fileChannel.truncate(fileLength);
     } finally {
-      // Always release the channel and the mappings, even if truncate failed. Durability of the final segment output
-      // is handled once at the end of the segment build, not per writer.
+      // Always release the channel and the mappings, even if the end offset overflowed or truncate failed. Durability
+      // of the final segment output is handled once at the end of the segment build, not per writer.
       try {
         if (_ownsChannel) {
           _fileChannel.close();

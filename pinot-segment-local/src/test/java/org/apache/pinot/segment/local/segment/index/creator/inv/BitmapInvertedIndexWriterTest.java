@@ -48,6 +48,8 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
 
 
@@ -144,6 +146,26 @@ public class BitmapInvertedIndexWriterTest implements PinotBuffersAfterMethodChe
 
     // The channel must still be closed even though truncate() failed, so the fd isn't leaked.
     verify(spyChannel).close();
+  }
+
+  /// The last bitmap can start below 4GB and end at or above it, so only the end offset written on close overflows.
+  /// The index cannot be completed, but the channel is still closed and the mappings released.
+  @Test
+  public void testCloseAlwaysClosesChannelEvenIfEndOffsetOverflows()
+      throws Exception {
+    BitmapInvertedIndexWriter writer = new BitmapInvertedIndexWriter(_file, 1);
+    writer.add(small());
+
+    Field channelField = BitmapInvertedIndexWriter.class.getDeclaredField("_fileChannel");
+    channelField.setAccessible(true);
+    FileChannel channel = (FileChannel) channelField.get(writer);
+    Field positionField = BitmapInvertedIndexWriter.class.getDeclaredField("_currentBufferPosition");
+    positionField.setAccessible(true);
+    positionField.setLong(writer, 1L << 32);
+
+    IllegalArgumentException e = expectThrows(IllegalArgumentException.class, writer::close);
+    assertEquals(e.getMessage(), "overflowed 4GB");
+    assertFalse(channel.isOpen());
   }
 
   private void verifyReadable(RoaringBitmap[] bitmaps)
