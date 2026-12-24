@@ -69,18 +69,19 @@ final class ControllerOriginResolver {
       if (snapshot.origins().contains(origin)) {
         return true;
       }
-      if (snapshot.missed() && System.nanoTime() - snapshot.loadedNanos() < MISS_INTERVAL_NANOS) {
+      if (origin.equals(snapshot.missedOrigin())
+          && System.nanoTime() - snapshot.loadedNanos() < MISS_INTERVAL_NANOS) {
         return false;
       }
     }
     Set<HttpOrigin> origins = getControllerOrigins(accessor.get());
     boolean found = origins.contains(origin);
-    // Only throttle unsuccessful lookups. Controllers can register in quick succession during a rollout.
-    _snapshot = new Snapshot(origins, System.nanoTime(), !found);
+    // Throttle only repeats of this miss. Other tables may need to discover a newly registered VIP.
+    _snapshot = new Snapshot(origins, System.nanoTime(), found ? null : origin);
     return found;
   }
 
-  private record Snapshot(Set<HttpOrigin> origins, long loadedNanos, boolean missed) {
+  private record Snapshot(Set<HttpOrigin> origins, long loadedNanos, @Nullable HttpOrigin missedOrigin) {
     boolean expired() {
       return System.nanoTime() - loadedNanos >= TTL_NANOS;
     }

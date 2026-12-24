@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -41,6 +42,8 @@ import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 
 /// Thread-safe policy that authorizes stored segment locations before server-side retrieval.
 public final class StoredSegmentSourcePolicy {
+  private static final int LOCAL_RESOLUTION_ATTEMPTS = 3;
+  private static final int LOCAL_RETRY_DELAY_MS = 100;
   private static final String NOT_ALLOWED = "Stored segment source is not allowed";
   private static final String FILE = PinotFSFactory.LOCAL_PINOT_FS_SCHEME;
   private static final Pattern DOT_SEGMENT = Pattern.compile("(^|/)\\.{1,2}([/;]|$)");
@@ -155,20 +158,33 @@ public final class StoredSegmentSourcePolicy {
   }
 
   @Nullable
-  private static Path resolveWithin(Path path, Path root, Path boundary) {
-    try {
-      Path realRoot = root.toRealPath();
-      Path realBoundary = boundary.toRealPath();
-      if ((!path.startsWith(root) && !path.startsWith(realRoot))
-          || !realRoot.equals(realBoundary.resolve(boundary.relativize(root)))) {
-        return null;
+  static Path resolveWithin(Path path, Path root, Path boundary) {
+    boolean underRoot = path.startsWith(root);
+    boolean candidate = underRoot;
+    for (int attempt = 1; ; attempt++) {
+      try {
+        Path realRoot = root.toRealPath();
+        candidate = underRoot || path.startsWith(realRoot);
+        if (!candidate || !realRoot.equals(boundary.toRealPath().resolve(boundary.relativize(root)))) {
+          return null;
+        }
+        Path realPath = path.toRealPath();
+        if (realPath.equals(realRoot) || !realPath.startsWith(realRoot)) {
+          return null;
+        }
+        return Files.readAttributes(realPath, BasicFileAttributes.class).isRegularFile() ? realPath : null;
+      } catch (IOException e) {
+        // A local copy can briefly remove the old file. Revalidate containment on every attempt.
+        if (!candidate || attempt == LOCAL_RESOLUTION_ATTEMPTS) {
+          return null;
+        }
+        try {
+          Thread.sleep(LOCAL_RETRY_DELAY_MS);
+        } catch (InterruptedException interrupted) {
+          Thread.currentThread().interrupt();
+          return null;
+        }
       }
-      Path realPath = path.toRealPath();
-      return !realPath.equals(realRoot) && realPath.startsWith(realRoot) && Files.isRegularFile(realPath)
-          ? realPath : null;
-    } catch (IOException e) {
-      // Missing or unreadable sources are unavailable and can fall back to peers.
-      return null;
     }
   }
 

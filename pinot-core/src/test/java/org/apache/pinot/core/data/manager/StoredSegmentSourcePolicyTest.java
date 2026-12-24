@@ -20,6 +20,7 @@ package org.apache.pinot.core.data.manager;
 
 import java.net.URI;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.Collections;
 import java.util.List;
@@ -37,10 +38,12 @@ import org.apache.pinot.spi.utils.CommonConstants.Helix;
 import org.testng.annotations.Test;
 
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertThrows;
 
 
@@ -150,6 +153,40 @@ public class StoredSegmentSourcePolicyTest {
     assertThrows(IllegalArgumentException.class, () -> secondPolicy.validate(unknownRoute, TABLE, SEGMENT));
     assertThrows(IllegalArgumentException.class, () -> firstPolicy.validate(unknownRoute, TABLE, SEGMENT));
     verify(accessor, times(3)).getChildNames(keys.instanceConfigs());
+
+    // A miss on one table must not hide a different VIP registered immediately afterwards.
+    new ExtraInstanceConfig(added).setControllerVipUrl("https://next-vip.example.test");
+    String nextRoute = URIUtils.constructDownloadUrl("https://next-vip.example.test", "other", SEGMENT);
+    assertEquals(secondPolicy.validate(nextRoute, "other_OFFLINE", SEGMENT), URI.create(nextRoute));
+    verify(accessor, times(4)).getChildNames(keys.instanceConfigs());
+  }
+
+  @Test
+  public void testTransientLocalResolution()
+      throws Exception {
+    Path root = Files.createTempDirectory("segment-resolution");
+    try {
+      Path file = root.resolve("segment.tar.gz");
+      Path source = mock(Path.class);
+      when(source.startsWith(root)).thenReturn(true);
+      when(source.toRealPath()).thenThrow(new NoSuchFileException(file.toString()))
+          .thenAnswer(invocation -> Files.createFile(file).toRealPath());
+      assertEquals(StoredSegmentSourcePolicy.resolveWithin(source, root, root), file.toRealPath());
+      verify(source, times(2)).toRealPath();
+
+      Path redirected = mock(Path.class);
+      Path otherRoot = Files.createDirectory(root.resolve("other"));
+      when(redirected.startsWith(otherRoot)).thenReturn(true);
+      when(redirected.toRealPath()).thenThrow(new NoSuchFileException("missing")).thenReturn(file.toRealPath());
+      assertNull(StoredSegmentSourcePolicy.resolveWithin(redirected, otherRoot, otherRoot));
+      verify(redirected, times(2)).toRealPath();
+
+      Path outside = mock(Path.class);
+      assertNull(StoredSegmentSourcePolicy.resolveWithin(outside, root, root));
+      verify(outside, never()).toRealPath();
+    } finally {
+      FileUtils.deleteDirectory(root.toFile());
+    }
   }
 
   @Test
