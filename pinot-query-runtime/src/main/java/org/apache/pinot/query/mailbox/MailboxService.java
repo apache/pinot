@@ -19,13 +19,15 @@
 package org.apache.pinot.query.mailbox;
 
 import com.google.common.annotations.VisibleForTesting;
-import com.google.common.cache.Cache;
-import com.google.common.cache.CacheBuilder;
-import com.google.common.cache.RemovalListener;
 import io.netty.handler.ssl.SslContext;
+import java.time.Clock;
 import java.time.Duration;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.TimeUnit;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
 import javax.annotation.Nullable;
@@ -48,9 +50,12 @@ import org.apache.pinot.query.grpc.GrpcKeepAliveConfig;
 import org.apache.pinot.query.grpc.ReceiverIdentity;
 import org.apache.pinot.query.mailbox.channel.ChannelManager;
 import org.apache.pinot.query.mailbox.channel.GrpcMailboxServer;
+import org.apache.pinot.query.runtime.blocks.ErrorMseBlock;
 import org.apache.pinot.query.runtime.operator.MailboxSendOperator;
 import org.apache.pinot.spi.config.instance.InstanceType;
 import org.apache.pinot.spi.env.PinotConfiguration;
+import org.apache.pinot.spi.exception.QueryErrorCode;
+import org.apache.pinot.spi.exception.TerminationException;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -59,26 +64,19 @@ import org.slf4j.LoggerFactory;
 /// Mailbox service that handles data transfer.
 public class MailboxService {
   private static final Logger LOGGER = LoggerFactory.getLogger(MailboxService.class);
-  private static final int DANGLING_RECEIVING_MAILBOX_EXPIRY_SECONDS = 300;
+  private static final long DANGLING_RECEIVING_MAILBOX_EXPIRY_MS = 300_000L;
+  private static final long DANGLING_RECEIVING_MAILBOX_CHECK_INTERVAL_MS = 10_000L;
 
   /// Cached receiving mailboxes that contains the received blocks queue.
   ///
   /// We use a cache to ensure the receiving mailbox are not leaked in the cases where the corresponding OpChain is
-  /// either never registered or died before the sender finished sending data.
-  private final Cache<String, ReceivingMailbox> _receivingMailboxCache =
-      CacheBuilder.newBuilder().expireAfterAccess(DANGLING_RECEIVING_MAILBOX_EXPIRY_SECONDS, TimeUnit.SECONDS)
-          .removalListener((RemovalListener<String, ReceivingMailbox>) notification -> {
-            if (notification.wasEvicted()) {
-              ReceivingMailbox receivingMailbox = notification.getValue();
-              int numPendingBlocks = receivingMailbox.getNumPendingBlocks();
-              if (numPendingBlocks > 0) {
-                LOGGER.warn("Evicting dangling receiving mailbox: {} with {} pending blocks", notification.getKey(),
-                    numPendingBlocks);
-              }
-              // In case there is a leak, we should cancel the mailbox to unblock any waiters and release resources.
-              receivingMailbox.cancel();
-            }
-          }).build();
+  /// either never registered or died before the sender finished sending data. A lookup evicts the mailboxes that have
+  /// been [dangling][ReceivingMailbox#isDangling] for [#DANGLING_RECEIVING_MAILBOX_EXPIRY_MS]. A mailbox is not
+  /// dangling while a receive operator can still read it, however long ago the last lookup was: the sender and the
+  /// receiver look a mailbox up only once, and a query can run for longer than the expiry.
+  private final ConcurrentMap<String, ReceivingMailbox> _receivingMailboxCache = new ConcurrentHashMap<>();
+  private final Clock _clock;
+  private final AtomicLong _lastDanglingMailboxCheckMs;
 
   private final String _hostname;
   private final int _port;
@@ -128,6 +126,15 @@ public class MailboxService {
   public MailboxService(String hostname, int port, InstanceType instanceType, PinotConfiguration config,
       @Nullable TlsConfig tlsConfig, @Nullable QueryAccessControlFactory accessControlFactory,
       @Nullable String instanceId) {
+    this(hostname, port, instanceType, config, tlsConfig, accessControlFactory, instanceId, Clock.systemUTC());
+  }
+
+  @VisibleForTesting
+  MailboxService(String hostname, int port, InstanceType instanceType, PinotConfiguration config,
+      @Nullable TlsConfig tlsConfig, @Nullable QueryAccessControlFactory accessControlFactory,
+      @Nullable String instanceId, Clock clock) {
+    _clock = clock;
+    _lastDanglingMailboxCheckMs = new AtomicLong(clock.millis());
     _hostname = hostname;
     _port = port;
     _instanceType = instanceType;
@@ -256,13 +263,70 @@ public class MailboxService {
     }
   }
 
-  /// Returns the receiving mailbox for the given mailbox id.
+  /// Returns the receiving mailbox for the given mailbox id, and creates it if it does not exist.
   public ReceivingMailbox getReceivingMailbox(String mailboxId) {
-    try {
-      return _receivingMailboxCache.get(mailboxId, () -> new ReceivingMailbox(mailboxId));
-    } catch (ExecutionException e) {
-      throw new RuntimeException(e);
+    // Record the use within compute(), so that the mailbox cannot be evicted between the lookup and the record
+    ReceivingMailbox receivingMailbox = _receivingMailboxCache.compute(mailboxId, (id, existingMailbox) -> {
+      if (existingMailbox == null) {
+        return new ReceivingMailbox(id, ReceivingMailbox.DEFAULT_MAX_PENDING_BLOCKS, _clock);
+      }
+      existingMailbox.recordUse();
+      return existingMailbox;
+    });
+    evictDanglingReceivingMailboxes();
+    return receivingMailbox;
+  }
+
+  /// Evicts the dangling receiving mailboxes, unless they were checked a short time ago.
+  private void evictDanglingReceivingMailboxes() {
+    long nowMs = _clock.millis();
+    long lastCheckMs = _lastDanglingMailboxCheckMs.get();
+    // Use the absolute difference, so that the checks go on after the system clock is set back
+    if (Math.abs(nowMs - lastCheckMs) < DANGLING_RECEIVING_MAILBOX_CHECK_INTERVAL_MS
+        || !_lastDanglingMailboxCheckMs.compareAndSet(lastCheckMs, nowMs)) {
+      return;
     }
+    List<ReceivingMailbox> evictedMailboxes = new ArrayList<>();
+    _receivingMailboxCache.forEach((mailboxId, mailbox) -> {
+      if (mailbox.isDangling(nowMs, DANGLING_RECEIVING_MAILBOX_EXPIRY_MS)) {
+        // Check again while no lookup can return the mailbox
+        _receivingMailboxCache.computeIfPresent(mailboxId, (id, currentMailbox) -> {
+          if (!currentMailbox.isDangling(nowMs, DANGLING_RECEIVING_MAILBOX_EXPIRY_MS)) {
+            return currentMailbox;
+          }
+          evictedMailboxes.add(currentMailbox);
+          return null;
+        });
+      }
+    });
+    for (ReceivingMailbox mailbox : evictedMailboxes) {
+      try {
+        cancelEvictedReceivingMailbox(mailbox);
+      } catch (RuntimeException e) {
+        // Do not fail the query that looks up a mailbox now, and go on with the other evicted mailboxes
+        LOGGER.warn("Failed to cancel evicted receiving mailbox: {}", mailbox.getId(), e);
+      }
+    }
+  }
+
+  /// Cancels a dangling mailbox to unblock any waiters and release resources.
+  private static void cancelEvictedReceivingMailbox(ReceivingMailbox mailbox) {
+    int numPendingBlocks = mailbox.getNumPendingBlocks();
+    if (numPendingBlocks > 0) {
+      LOGGER.warn("Evicting dangling receiving mailbox: {} with {} pending blocks", mailbox.getId(), numPendingBlocks);
+    }
+    Map<QueryErrorCode, String> errorMessages;
+    TerminationException terminateException = mailbox.getTerminateException();
+    if (terminateException != null) {
+      // The receive operator can still wait for a block, so tell it why its query was terminated
+      errorMessages = Map.of(terminateException.getErrorCode(), terminateException.getMessage());
+    } else {
+      errorMessages = Map.of(QueryErrorCode.INTERNAL, "Receiving mailbox: " + mailbox.getId()
+          + " was evicted because it was not used for " + DANGLING_RECEIVING_MAILBOX_EXPIRY_MS / 1000 + " seconds");
+    }
+    // Do not use ErrorMseBlock.fromMap(), which adds the stage and the worker of the current thread. This thread looks
+    // up a mailbox of another query.
+    mailbox.cancel(new ErrorMseBlock(-1, -1, "unknown", errorMessages));
   }
 
   /// Makes the channel to the given server resolve its hostname again before the next send.
@@ -349,7 +413,7 @@ public class MailboxService {
   @VisibleForTesting
   @Nullable
   ReceivingMailbox getReceivingMailboxIfPresent(String mailboxId) {
-    return _receivingMailboxCache.getIfPresent(mailboxId);
+    return _receivingMailboxCache.get(mailboxId);
   }
 
   /// Releases the receiving mailbox from the cache.
@@ -362,7 +426,8 @@ public class MailboxService {
   /// its last block, or has been told that the mailbox takes no more blocks (see [ReceivingMailbox#isSenderFinished]).
   /// Otherwise the sender could create a new receiving mailbox that nobody reads.
   public void releaseReceivingMailbox(ReceivingMailbox mailbox) {
-    _receivingMailboxCache.invalidate(mailbox.getId());
+    // Another mailbox can have the same id, if this one was evicted
+    _receivingMailboxCache.remove(mailbox.getId(), mailbox);
   }
 
   private static Duration getIdleTimeout(PinotConfiguration config) {

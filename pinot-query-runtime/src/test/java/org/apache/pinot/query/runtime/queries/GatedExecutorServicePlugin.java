@@ -26,10 +26,13 @@ import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntPredicate;
 import org.apache.pinot.spi.executor.ExecutorServicePlugin;
 import org.apache.pinot.spi.executor.ExecutorServiceProvider;
+import org.apache.pinot.spi.query.QueryThreadContext;
 
 
 /// [ExecutorServicePlugin] for tests that need to act after an op chain is scheduled but before it starts.
@@ -38,16 +41,21 @@ import org.apache.pinot.spi.executor.ExecutorServiceProvider;
 /// [#openGate()]. In a query runner, these threads run `QueryRunner#processQueryBlocking`, so the parked tasks are the
 /// op chains that it schedules. The stage submissions come from other threads and run normally.
 ///
+/// The gate can also be locked for some stages. Then the op chains of these stages are refused, like in an executor
+/// that has reached its limit.
+///
 /// The gate is static, so it is shared by all the executors of this type in the JVM. Tests that close it must open it
 /// again when they finish.
 @AutoService(ExecutorServicePlugin.class)
 public class GatedExecutorServicePlugin implements ExecutorServicePlugin {
   public static final String ID = "gatedForTest";
+  public static final String REFUSAL_MESSAGE = "Refused by the gated executor";
 
   private static final Set<Thread> EXECUTOR_THREADS = ConcurrentHashMap.newKeySet();
   private static final AtomicInteger THREAD_COUNT = new AtomicInteger();
   private static final List<ParkedTask> PARKED_TASKS = new ArrayList<>();
   private static boolean _gateClosed;
+  private static IntPredicate _lockedStages = stageId -> false;
 
   @Override
   public String id() {
@@ -68,11 +76,16 @@ public class GatedExecutorServicePlugin implements ExecutorServicePlugin {
     _gateClosed = true;
   }
 
+  public static synchronized void lockGate(IntPredicate lockedStages) {
+    _lockedStages = lockedStages;
+  }
+
   /// Opens the gate and starts the parked tasks.
   public static void openGate() {
     List<ParkedTask> parkedTasks;
     synchronized (GatedExecutorServicePlugin.class) {
       _gateClosed = false;
+      _lockedStages = stageId -> false;
       parkedTasks = new ArrayList<>(PARKED_TASKS);
       PARKED_TASKS.clear();
     }
@@ -105,7 +118,11 @@ public class GatedExecutorServicePlugin implements ExecutorServicePlugin {
     @Override
     public void execute(Runnable task) {
       synchronized (GatedExecutorServicePlugin.class) {
-        if (_gateClosed && EXECUTOR_THREADS.contains(Thread.currentThread())) {
+        boolean fromExecutorThread = EXECUTOR_THREADS.contains(Thread.currentThread());
+        if (fromExecutorThread && _lockedStages.test(QueryThreadContext.get().getMseWorkerInfo().getStageId())) {
+          throw new RejectedExecutionException(REFUSAL_MESSAGE);
+        }
+        if (_gateClosed && fromExecutorThread) {
           PARKED_TASKS.add(new ParkedTask(_delegate, task));
           return;
         }

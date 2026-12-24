@@ -22,6 +22,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.errorprone.annotations.ThreadSafe;
 import java.nio.ByteBuffer;
+import java.time.Clock;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -93,6 +94,7 @@ public class ReceivingMailbox {
   private static final Logger LOGGER = LoggerFactory.getLogger(ReceivingMailbox.class);
 
   private final String _id;
+  private final Clock _clock;
   // TODO: Make the queue size configurable
   // TODO: Apply backpressure at the sender side when the queue is full.
   /// The queue where blocks are going to be stored.
@@ -106,13 +108,21 @@ public class ReceivingMailbox {
 
   /// Following variables are protected with synchronized block.
   private long _lastArriveTime = System.currentTimeMillis();
+  /// The last time the mailbox was looked up in the [MailboxService], or was given up by its receive operator.
+  private long _lastUseTimeMs;
   @Nullable
   private QueryThreadContext _receiveOperatorThreadContext;
   private long _untrackedCpuTimeNs;
   private long _untrackedAllocatedBytes;
 
   public ReceivingMailbox(String id, int maxPendingBlocks) {
+    this(id, maxPendingBlocks, Clock.systemUTC());
+  }
+
+  ReceivingMailbox(String id, int maxPendingBlocks, Clock clock) {
     _id = id;
+    _clock = clock;
+    _lastUseTimeMs = clock.millis();
     _blocks = new CancellableBlockingQueue(id, maxPendingBlocks);
   }
 
@@ -149,12 +159,44 @@ public class ReceivingMailbox {
   /// share. That context can reference large objects, for example the operators of a leaf stage.
   public synchronized void unregisterReceiveOperatorThreadContext() {
     _receiveOperatorThreadContext = null;
+    recordUse();
   }
 
   @VisibleForTesting
   @Nullable
   public synchronized QueryThreadContext getReceiveOperatorThreadContext() {
     return _receiveOperatorThreadContext;
+  }
+
+  /// Records that the mailbox is used now, see [#isDangling].
+  synchronized void recordUse() {
+    _lastUseTimeMs = _clock.millis();
+  }
+
+  /// Returns true if nothing has used this mailbox for the given time.
+  ///
+  /// The mailbox is in use from the registration of its receive operator until the operator gives the mailbox up. In
+  /// case the operator died and never does that, the use ends when the query reaches its deadline. Once the query is
+  /// terminated, the registration does not count anymore, and only the last lookup does.
+  ///
+  /// The operator can go without a block for all this time, for example when the sender still builds a hash table, or
+  /// when the operator reads another mailbox first. So the time of the last block does not tell whether the mailbox is
+  /// in use.
+  synchronized boolean isDangling(long nowMs, long expiryMs) {
+    long lastUseTimeMs = _lastUseTimeMs;
+    if (_receiveOperatorThreadContext != null && getTerminateException() == null) {
+      lastUseTimeMs =
+          Math.max(lastUseTimeMs, _receiveOperatorThreadContext.getExecutionContext().getPassiveDeadlineMs());
+    }
+    return nowMs - lastUseTimeMs >= expiryMs;
+  }
+
+  /// Returns why the query of the registered receive operator was terminated, or `null` if it was not terminated or no
+  /// receive operator is registered.
+  @Nullable
+  synchronized TerminationException getTerminateException() {
+    return _receiveOperatorThreadContext != null
+        ? _receiveOperatorThreadContext.getExecutionContext().getTerminateException() : null;
   }
 
   /// Returns true if the sender has offered its last block, or has been told that the mailbox takes no more blocks.
@@ -342,8 +384,13 @@ public class ReceivingMailbox {
   /// Cancels the mailbox. No more blocks are accepted after calling this method and [#poll] will always return
   /// an error block.
   public void cancel() {
+    cancel(ErrorMseBlock.fromException(null));
+  }
+
+  /// Same as [#cancel()], with the error block that [#poll] returns.
+  void cancel(ErrorMseBlock errorBlock) {
     LOGGER.debug("Cancelling mailbox: {}", _id);
-    _blocks.offerEos(ErrorMseBlock.fromException(null), List.of());
+    _blocks.offerEos(errorBlock, List.of());
   }
 
   /// Returns the number of pending **data** blocks in the mailbox.
