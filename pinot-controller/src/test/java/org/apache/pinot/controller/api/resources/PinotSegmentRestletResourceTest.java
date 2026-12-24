@@ -363,7 +363,8 @@ public class PinotSegmentRestletResourceTest {
         () -> _pinotSegmentRestletResource.resetSegments(table, null, true, force, headers),
         () -> _pinotSegmentRestletResource.deleteSegment(table, segment, null, force, headers),
         () -> _pinotSegmentRestletResource.deleteSegments(table, null, force, segments, headers));
-    for (ThrowingRunnable operation : operations) {
+    for (int i = 0; i < operations.size(); i++) {
+      ThrowingRunnable operation = operations.get(i);
       if (allowed) {
         try {
           operation.run();
@@ -373,7 +374,9 @@ public class PinotSegmentRestletResourceTest {
       } else {
         ControllerApplicationException e = expectThrows(ControllerApplicationException.class, operation);
         assertEquals(e.getResponse().getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
-        assertTrue(e.getMessage().contains("force=true"), e.getMessage());
+        String expectedMessage = i < 2 ? "Pause consumption first, then retry with force=true"
+            : "can no longer merge with the deleted rows";
+        assertTrue(e.getMessage().contains(expectedMessage), e.getMessage());
       }
     }
     verify(_pinotHelixResourceManager, times(allowed ? 1 : 0)).resetSegment(table, segment, null);

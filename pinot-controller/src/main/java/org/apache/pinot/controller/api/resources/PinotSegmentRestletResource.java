@@ -147,8 +147,17 @@ import static org.apache.pinot.spi.utils.CommonConstants.SWAGGER_AUTHORIZATION_K
 @Path("/")
 public class PinotSegmentRestletResource {
   private static final Logger LOGGER = LoggerFactory.getLogger(PinotSegmentRestletResource.class);
-  private static final String FORCE_PARTIAL_UPSERT_DESCRIPTION =
-      "Whether to force the operation on a partial upsert table, where it can cause data loss";
+  private static final String FORCE_RESET =
+      "Whether to force the reset on a partial upsert table. Pause consumption first to avoid losing column values";
+  private static final String FORCE_DELETE = "Whether to force the delete on a partial upsert table, where "
+      + "later records can no longer merge with the deleted rows";
+  private static final String PARTIAL_UPSERT_RESET_ERROR =
+      "Resetting segments of partial upsert table: %s can lose column values for records consumed during the reset. "
+          + "Pause consumption first, then retry with force=true";
+  private static final String PARTIAL_UPSERT_DELETE_ERROR =
+      "Deleting segments of partial upsert table: %s can produce wrong merged values, because later records can no "
+          + "longer merge with the deleted rows. Pausing consumption does not prevent this. Retry with force=true to "
+          + "delete anyway";
 
   @Inject
   ControllerConf _controllerConf;
@@ -378,10 +387,10 @@ public class PinotSegmentRestletResource {
       @ApiParam(value = "Name of the segment", required = true) @PathParam("segmentName") @Encoded String segmentName,
       @ApiParam(value = "Name of the target instance to reset") @QueryParam("targetInstance") @Nullable
       String targetInstance,
-      @ApiParam(value = FORCE_PARTIAL_UPSERT_DESCRIPTION) @QueryParam("force") @DefaultValue("false") boolean force,
+      @ApiParam(value = FORCE_RESET) @QueryParam("force") @DefaultValue("false") boolean force,
       @Context HttpHeaders headers) {
     tableNameWithType = DatabaseUtils.translateTableName(tableNameWithType, headers);
-    checkPartialUpsertForce(tableNameWithType, force);
+    checkPartialUpsertForce(tableNameWithType, force, PARTIAL_UPSERT_RESET_ERROR);
     segmentName = URIUtils.decode(segmentName);
     TableType tableType = TableNameBuilder.getTableTypeFromTableName(tableNameWithType);
     try {
@@ -421,10 +430,10 @@ public class PinotSegmentRestletResource {
       String targetInstance,
       @ApiParam(value = "Whether to reset only segments with error state") @QueryParam("errorSegmentsOnly")
       @DefaultValue("false") boolean errorSegmentsOnly,
-      @ApiParam(value = FORCE_PARTIAL_UPSERT_DESCRIPTION) @QueryParam("force") @DefaultValue("false") boolean force,
+      @ApiParam(value = FORCE_RESET) @QueryParam("force") @DefaultValue("false") boolean force,
       @Context HttpHeaders headers) {
     tableNameWithType = DatabaseUtils.translateTableName(tableNameWithType, headers);
-    checkPartialUpsertForce(tableNameWithType, force);
+    checkPartialUpsertForce(tableNameWithType, force, PARTIAL_UPSERT_RESET_ERROR);
     TableType tableType = TableNameBuilder.getTableTypeFromTableName(tableNameWithType);
     try {
       Preconditions.checkState(tableType != null, "Must provide table name with type: %s", tableNameWithType);
@@ -540,7 +549,7 @@ public class PinotSegmentRestletResource {
           + "will default to the first config that's not null: the table config, then to cluster setting, then '7d'. "
           + "Using 0d or -1d will instantly delete segments without retention")
       @QueryParam("retention") String retentionPeriod,
-      @ApiParam(value = FORCE_PARTIAL_UPSERT_DESCRIPTION) @QueryParam("force") @DefaultValue("false") boolean force,
+      @ApiParam(value = FORCE_DELETE) @QueryParam("force") @DefaultValue("false") boolean force,
       @Context HttpHeaders headers) {
     tableName = DatabaseUtils.translateTableName(tableName, headers);
     segmentName = URIUtils.decode(segmentName);
@@ -565,7 +574,7 @@ public class PinotSegmentRestletResource {
       @QueryParam("retention") String retentionPeriod,
       @ApiParam(value = "Segment names to be deleted if not provided deletes all segments by default",
           allowMultiple = true) @QueryParam("segments") List<String> segments,
-      @ApiParam(value = FORCE_PARTIAL_UPSERT_DESCRIPTION) @QueryParam("force") @DefaultValue("false") boolean force,
+      @ApiParam(value = FORCE_DELETE) @QueryParam("force") @DefaultValue("false") boolean force,
       @Context HttpHeaders headers) {
     tableName = DatabaseUtils.translateTableName(tableName, headers);
     TableType tableType = Constants.validateTableType(tableTypeStr);
@@ -604,7 +613,7 @@ public class PinotSegmentRestletResource {
           + "will default to the first config that's not null: the table config, then to cluster setting, then '7d'. "
           + "Using 0d or -1d will instantly delete segments without retention")
       @QueryParam("retention") String retentionPeriod,
-      @ApiParam(value = FORCE_PARTIAL_UPSERT_DESCRIPTION) @QueryParam("force") @DefaultValue("false") boolean force,
+      @ApiParam(value = FORCE_DELETE) @QueryParam("force") @DefaultValue("false") boolean force,
       List<String> segments, @Context HttpHeaders headers) {
     tableName = DatabaseUtils.translateTableName(tableName, headers);
     int numSegments = segments.size();
@@ -648,7 +657,7 @@ public class PinotSegmentRestletResource {
           + "will default to the first config that's not null: the table config, then to cluster setting, then '7d'. "
           + "Using 0d or -1d will instantly delete segments without retention")
       @QueryParam("retention") String retentionPeriod,
-      @ApiParam(value = FORCE_PARTIAL_UPSERT_DESCRIPTION) @QueryParam("force") @DefaultValue("false") boolean force,
+      @ApiParam(value = FORCE_DELETE) @QueryParam("force") @DefaultValue("false") boolean force,
       @Context HttpHeaders headers) {
     tableName = DatabaseUtils.translateTableName(tableName, headers);
     if (Strings.isNullOrEmpty(startTimestampStr) || Strings.isNullOrEmpty(endTimestampStr)) {
@@ -670,24 +679,24 @@ public class PinotSegmentRestletResource {
     return new SuccessResponse("Deleted " + numSegments + " segments from table: " + tableName);
   }
 
-  /// Rejects segment reset/delete on a partial upsert table unless it is forced. Records consumed while a segment is
-  /// offloaded cannot be merged with the previous rows in that segment, which permanently loses column values.
-  private void checkPartialUpsertForce(String tableNameWithType, boolean force) {
+  /// Rejects segment reset/delete on a partial upsert table unless it is forced:
+  /// - Reset: records consumed while the segment is offloaded are not merged with its rows, and loading the segment
+  ///   again does not repeat the merge.
+  /// - Delete: the merged rows are gone, so later records start over instead of merging with them.
+  private void checkPartialUpsertForce(String tableNameWithType, boolean force, String errorFormat) {
     if (force) {
       return;
     }
     TableConfig tableConfig = _pinotHelixResourceManager.getTableConfig(tableNameWithType);
     if (tableConfig != null && tableConfig.getUpsertMode() == UpsertConfig.Mode.PARTIAL) {
-      throw new ControllerApplicationException(LOGGER,
-          "Cannot reset or delete segments of partial upsert table: " + tableNameWithType
-              + " because it can cause data loss. Pause consumption first, then retry with force=true",
+      throw new ControllerApplicationException(LOGGER, String.format(errorFormat, tableNameWithType),
           Status.BAD_REQUEST);
     }
   }
 
   private void deleteSegmentsInternal(String tableNameWithType, List<String> segments,
       @Nullable String retentionPeriod, boolean force, HttpHeaders headers) {
-    checkPartialUpsertForce(tableNameWithType, force);
+    checkPartialUpsertForce(tableNameWithType, force, PARTIAL_UPSERT_DELETE_ERROR);
     ResourceUtils.checkMaterializedViewWrite(tableNameWithType, headers, _pinotHelixResourceManager,
         _accessControlFactory, LOGGER);
     PinotResourceManagerResponse response =
