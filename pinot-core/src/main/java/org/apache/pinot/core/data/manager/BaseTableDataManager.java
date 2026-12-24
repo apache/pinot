@@ -2011,9 +2011,9 @@ public abstract class BaseTableDataManager implements TableDataManager {
   ///
   /// When the copy must be reprocessed to match the latest table config and schema and the server syncs segments on
   /// load, a copy of it is reprocessed and synced, then swapped in for it. The on-disk copy holds server-local state
-  /// that the deep-store copy lacks, such as the upsert validDocIds snapshot. So if the reprocessed copy cannot be
-  /// synced, this throws instead of returning `null`: the segment fails to load rather than being replaced by a
-  /// download, and the on-disk copy is left as it was, so that a retry reprocesses and syncs it again.
+  /// that the deep-store copy lacks, such as the upsert validDocIds snapshot. So if the copy cannot be made,
+  /// reprocessed or synced, this throws instead of returning `null`: the segment fails to load rather than being
+  /// replaced by a download, and the on-disk copy is left as it was, so that a retry reprocesses and syncs it again.
   @Nullable
   public ImmutableSegment tryLoadExistingSegmentWithoutRegistering(SegmentZKMetadata zkMetadata,
       IndexLoadingConfig indexLoadingConfig) {
@@ -2094,7 +2094,10 @@ public abstract class BaseTableDataManager implements TableDataManager {
           zkMetadata.getCrc(), TierConfigUtils.normalizeTierName(segmentTier), e);
       closeSegmentDirectoryQuietly(segmentDirectory);
       if (!preprocessDir.equals(indexDir)) {
+        // Only the copy failed to be made or reprocessed, so the on-disk copy is unchanged. It may hold server-local
+        // state that the deep-store copy lacks, so fail the load instead of replacing it with a download.
         FileUtils.deleteQuietly(preprocessDir);
+        throw new RuntimeException("Failed to reprocess a copy of segment: " + segmentName, e);
       }
       return null;
     }

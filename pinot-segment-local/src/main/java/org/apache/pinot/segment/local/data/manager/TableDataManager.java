@@ -126,9 +126,10 @@ public interface TableDataManager {
   /// NOTE: This method is part of the implementation detail of [#addOnlineSegment(String)].
   ///
   /// @return true if the segment is loaded successfully from local disk; false otherwise.
-  /// @throws java.io.UncheckedIOException if the local segment was reprocessed but the result could not be made
-  ///         durable. The local segment is kept as it was rather than being replaced by a download, as it may hold
-  ///         server-local state, such as the upsert validDocIds snapshot.
+  /// @throws RuntimeException if the local segment is reprocessed in a copy, and the copy cannot be made or
+  ///         reprocessed, or the result cannot be made durable ([java.io.UncheckedIOException]). The local segment is
+  ///         kept as it was rather than being replaced by a download, as it may hold server-local state, such as the
+  ///         upsert validDocIds snapshot.
   boolean tryLoadExistingSegment(SegmentZKMetadata zkMetadata, IndexLoadingConfig indexLoadingConfig);
 
   /// Check if reload is needed for any of the segments of a table

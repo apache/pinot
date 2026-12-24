@@ -20,6 +20,7 @@ package org.apache.pinot.core.data.manager;
 
 import java.io.DataInputStream;
 import java.io.File;
+import java.io.FileFilter;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.SyncFailedException;
@@ -1982,6 +1983,49 @@ public class BaseTableDataManagerTest {
       tableDataManager.addNewOnlineSegment(zkMetadata, indexLoadingConfig);
       fileUtils.verify(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(stagingDir));
     }
+    assertEquals(tableDataManager.getNumSegments(), 1);
+    assertTrue(hasInvertedIndex(indexDir, STRING_COLUMN));
+    assertEquals(FileUtils.readFileToString(snapshotFile, StandardCharsets.UTF_8), "server-local");
+  }
+
+  /// The local segment is reprocessed in a copy, so a failure to make the copy leaves the local segment as it was.
+  /// It may hold server-local state that the deep-store copy lacks, such as the upsert validDocIds snapshot, so the
+  /// load fails instead of replacing it with a download, and a retry reprocesses it.
+  @Test
+  public void testAddSegmentAddIndexCopyFailureKeepsLocalCopy()
+      throws Exception {
+    File indexDir = createSegment(SegmentVersion.v3, 5);
+    // The deep-store copy, without the server-local snapshot, which a fallback download would replace the segment with.
+    SegmentZKMetadata zkMetadata = makeRawSegment(indexDir,
+        new File(TEMP_DIR, SEGMENT_NAME + TarCompressionUtils.TAR_COMPRESSED_FILE_EXTENSION), false);
+    File snapshotFile = writeValidDocIdsSnapshot(indexDir);
+
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME)
+        .setInvertedIndexColumns(List.of(STRING_COLUMN, LONG_COLUMN)).build();
+    IndexLoadingConfig indexLoadingConfig = new IndexLoadingConfig(tableConfig, SCHEMA);
+    indexLoadingConfig.setSegmentVersion(SegmentVersion.v3);
+
+    BaseTableDataManager tableDataManager = createTableManager();
+    File stagingDir = getStagingDir(indexDir);
+    try (MockedStatic<FileUtils> fileUtils = mockStatic(FileUtils.class, CALLS_REAL_METHODS)) {
+      // The copy fails part way through, leaving a partial copy.
+      fileUtils.when(() -> FileUtils.copyDirectory(eq(indexDir), eq(stagingDir), any(FileFilter.class)))
+          .thenAnswer(invocation -> {
+            invocation.callRealMethod();
+            throw new IOException("copy failed");
+          });
+      RuntimeException e = expectThrows(RuntimeException.class,
+          () -> tableDataManager.addNewOnlineSegment(zkMetadata, indexLoadingConfig));
+      assertEquals(ExceptionUtils.getRootCause(e).getMessage(), "copy failed");
+    }
+    // The segment is not downloaded: the local segment is as it was, still holding its server-local file.
+    assertEquals(tableDataManager.getNumSegments(), 0);
+    assertFalse(hasInvertedIndex(indexDir, STRING_COLUMN));
+    assertEquals(FileUtils.readFileToString(snapshotFile, StandardCharsets.UTF_8), "server-local");
+    assertFalse(stagingDir.exists());
+
+    // A retry reprocesses it.
+    tableDataManager.addNewOnlineSegment(zkMetadata, indexLoadingConfig);
     assertEquals(tableDataManager.getNumSegments(), 1);
     assertTrue(hasInvertedIndex(indexDir, STRING_COLUMN));
     assertEquals(FileUtils.readFileToString(snapshotFile, StandardCharsets.UTF_8), "server-local");
