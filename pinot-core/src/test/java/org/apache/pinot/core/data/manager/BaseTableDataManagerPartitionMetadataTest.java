@@ -26,6 +26,7 @@ import org.apache.pinot.core.data.manager.realtime.RealtimeTableDataManager;
 import org.apache.pinot.segment.local.data.manager.SegmentDataManager;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.upsert.PartitionUpsertMetadataManager;
+import org.apache.pinot.segment.local.upsert.SegmentReplaceUndoneException;
 import org.apache.pinot.segment.local.upsert.TableUpsertMetadataManager;
 import org.apache.pinot.segment.local.upsert.UpsertContext;
 import org.apache.pinot.segment.local.utils.SegmentLocks;
@@ -357,6 +358,40 @@ public class BaseTableDataManagerPartitionMetadataTest {
     }
     // The upsert metadata can still point at the committed segment
     verify(committedSegment, never()).destroy();
+  }
+
+  @Test(dataProvider = "consistencyModes")
+  public void testUndoneReplacementRegistersOldSegmentAloneAndReleasesNewSegment(ConsistencyMode consistencyMode) {
+    PartitionUpsertMetadataManager partition = mock(PartitionUpsertMetadataManager.class);
+    BaseTableDataManager table = createTableManager(partition);
+    UpsertContext context = mock(UpsertContext.class);
+    when(context.getConsistencyMode()).thenReturn(consistencyMode);
+    when(table._tableUpsertMetadataManager.getContext()).thenReturn(context);
+    ImmutableSegment oldSegment = createSegment();
+    ImmutableSegmentDataManager oldManager = new ImmutableSegmentDataManager(oldSegment);
+    oldManager.markPartitionMetadataInitialized();
+    table.registerSegment(SEGMENT_NAME, oldManager);
+    ImmutableSegment replacement = createSegment();
+    ImmutableSegmentDataManager newManager = new ImmutableSegmentDataManager(replacement);
+    // The partition manager undid the failed replacement
+    SegmentReplaceUndoneException failure =
+        new SegmentReplaceUndoneException(SEGMENT_NAME, new IllegalStateException("Metadata replacement failed"));
+    doThrow(failure).when(partition).replaceSegment(replacement, oldSegment);
+
+    assertSame(expectThrows(SegmentReplaceUndoneException.class,
+        () -> table.replaceUpsertSegment(SEGMENT_NAME, oldManager, newManager, partition)), failure);
+    assertSame(table.getSegmentDataManager(SEGMENT_NAME), oldManager);
+    assertEquals(oldManager.getReferenceCount(), 1);
+    assertFalse(newManager.isPartitionMetadataInitialized());
+    verify(oldSegment, never()).offload();
+    verify(oldSegment, never()).destroy();
+    verify(replacement).offload();
+    verify(replacement).destroy();
+    if (consistencyMode != ConsistencyMode.NONE) {
+      InOrder inOrder = inOrder(partition);
+      inOrder.verify(partition).trackSegmentForUpsertView(oldSegment);
+      inOrder.verify(partition).untrackSegmentForUpsertView(replacement);
+    }
   }
 
   private static BaseTableDataManager createTableManager(PartitionUpsertMetadataManager partition) {

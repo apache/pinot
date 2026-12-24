@@ -19,6 +19,10 @@
 package org.apache.pinot.segment.local.upsert;
 
 import com.google.common.annotations.VisibleForTesting;
+import it.unimi.dsi.fastutil.ints.Int2IntMap;
+import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Map;
@@ -33,11 +37,13 @@ import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentImp
 import org.apache.pinot.segment.local.segment.readers.LazyRow;
 import org.apache.pinot.segment.local.segment.readers.PrimaryKeyReader;
 import org.apache.pinot.segment.local.utils.HashUtils;
+import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.MutableSegment;
 import org.apache.pinot.segment.spi.index.mutable.ThreadSafeMutableRoaringBitmap;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.data.readers.PrimaryKey;
+import org.roaringbitmap.PeekableIntIterator;
 import org.roaringbitmap.buffer.MutableRoaringBitmap;
 
 
@@ -56,8 +62,21 @@ public class ConcurrentMapPartitionUpsertMetadataManager extends BasePartitionUp
   @VisibleForTesting
   final ConcurrentHashMap<Object, RecordLocation> _previousKeyToRecordLocationMap = new ConcurrentHashMap<>();
 
+  /// Undo logs of the replacements in progress, by old segment. See [#undoFailedReplaceSegment].
+  private final Map<IndexSegment, ReplaceUndoLog> _replaceUndoLogs = new ConcurrentHashMap<>();
+
   public ConcurrentMapPartitionUpsertMetadataManager(String tableNameWithType, int partitionId, UpsertContext context) {
     super(tableNameWithType, partitionId, context);
+  }
+
+  @Override
+  public void replaceSegment(ImmutableSegment segment, IndexSegment oldSegment) {
+    _replaceUndoLogs.put(oldSegment, new ReplaceUndoLog());
+    try {
+      super.replaceSegment(segment, oldSegment);
+    } finally {
+      _replaceUndoLogs.remove(oldSegment);
+    }
   }
 
   @Override
@@ -74,6 +93,7 @@ public class ConcurrentMapPartitionUpsertMetadataManager extends BasePartitionUp
     }
     String segmentName = segment.getSegmentName();
     segment.enableUpsert(this, validDocIds, queryableDocIds);
+    ReplaceUndoLog undoLog = oldSegment != null ? _replaceUndoLogs.get(oldSegment) : null;
 
     AtomicInteger numKeysInWrongSegment = new AtomicInteger();
     while (recordInfoIterator.hasNext()) {
@@ -94,6 +114,17 @@ public class ConcurrentMapPartitionUpsertMetadataManager extends BasePartitionUp
               if (currentSegment == segment) {
                 if (comparisonResult >= 0) {
                   replaceDocId(segment, validDocIds, queryableDocIds, currentDocId, newDocId, recordInfo);
+                  if (undoLog != null) {
+                    if (comparisonResult > 0) {
+                      // Newer than the key's row before the replacement
+                      undoLog._notUndoable = true;
+                    } else {
+                      int oldDocId = undoLog._movedDocIds.remove(currentDocId);
+                      if (oldDocId >= 0) {
+                        undoLog._movedDocIds.put(newDocId, oldDocId);
+                      }
+                    }
+                  }
                   return new RecordLocation(segment, newDocId, newComparisonValue);
                 } else {
                   return currentRecordLocation;
@@ -115,6 +146,14 @@ public class ConcurrentMapPartitionUpsertMetadataManager extends BasePartitionUp
                     addDocId(segment, validDocIds, queryableDocIds, newDocId, recordInfo);
                     if (validDocIdsForOldSegment != null) {
                       validDocIdsForOldSegment.remove(currentDocId);
+                    }
+                  }
+                  if (undoLog != null) {
+                    if (comparisonResult > 0) {
+                      // Newer than the old segment's row
+                      undoLog._notUndoable = true;
+                    } else {
+                      undoLog._movedDocIds.put(newDocId, currentDocId);
                     }
                   }
                   if (_context.isTableTypeInconsistentDuringConsumption()
@@ -144,6 +183,10 @@ public class ConcurrentMapPartitionUpsertMetadataManager extends BasePartitionUp
                   if (_context.isTableTypeInconsistentDuringConsumption() && currentSegment instanceof MutableSegment) {
                     _previousKeyToRecordLocationMap.remove(primaryKey);
                   }
+                  if (undoLog != null) {
+                    // Taken from another segment
+                    undoLog._notUndoable = true;
+                  }
                   return new RecordLocation(segment, newDocId, newComparisonValue);
                 } else {
                   RecordLocation prevRecordLocation = _previousKeyToRecordLocationMap.get(primaryKey);
@@ -168,6 +211,10 @@ public class ConcurrentMapPartitionUpsertMetadataManager extends BasePartitionUp
                 if (_context.isTableTypeInconsistentDuringConsumption() && currentSegment instanceof MutableSegment) {
                   _previousKeyToRecordLocationMap.remove(primaryKey);
                 }
+                if (undoLog != null) {
+                  // Taken from another segment
+                  undoLog._notUndoable = true;
+                }
                 return new RecordLocation(segment, newDocId, newComparisonValue);
               } else {
                 RecordLocation prevRecordLocation = _previousKeyToRecordLocationMap.get(primaryKey);
@@ -182,6 +229,9 @@ public class ConcurrentMapPartitionUpsertMetadataManager extends BasePartitionUp
             } else {
               // New primary key
               addDocId(segment, validDocIds, queryableDocIds, newDocId, recordInfo);
+              if (undoLog != null) {
+                undoLog._notUndoable = true;
+              }
               return new RecordLocation(segment, newDocId, newComparisonValue);
             }
           });
@@ -209,6 +259,8 @@ public class ConcurrentMapPartitionUpsertMetadataManager extends BasePartitionUp
 
   @Override
   protected void removeSegment(IndexSegment segment, Iterator<PrimaryKey> primaryKeyIterator) {
+    // Set while the segment is replaced: the replacement removes its keys the new segment did not take
+    ReplaceUndoLog undoLog = _replaceUndoLogs.get(segment);
     while (primaryKeyIterator.hasNext()) {
       PrimaryKey primaryKey = primaryKeyIterator.next();
       _primaryKeyToRecordLocationMap.computeIfPresent(HashUtils.hashPrimaryKey(primaryKey, _hashFunction),
@@ -216,6 +268,9 @@ public class ConcurrentMapPartitionUpsertMetadataManager extends BasePartitionUp
             if (recordLocation.getSegment() == segment) {
               if (_context.isTableTypeInconsistentDuringConsumption() && segment instanceof MutableSegment) {
                 _previousKeyToRecordLocationMap.remove(pk);
+              }
+              if (undoLog != null) {
+                undoLog._removedDocIds.add(recordLocation.getDocId());
               }
               return null;
             }
@@ -304,6 +359,103 @@ public class ConcurrentMapPartitionUpsertMetadataManager extends BasePartitionUp
           String.format("Caught exception while removing segment: %s, table: %s, message: %s", segment.getSegmentName(),
               _tableNameWithType, e.getMessage()), e);
     }
+  }
+
+  /// Undoes a failed replacement from its undo log, so that the keys of the old segment point at it again:
+  ///
+  /// - A key moved to the new segment goes back to its row in the old segment. A key that moved on to a newer row
+  ///   keeps it, and the old row is invalidated.
+  /// - A moved key that left the map keeps out of it. If its row in the new segment is still valid, the metadata TTL
+  ///   removed it there, and the old row stays valid. Otherwise the key moved on before it left the map, or the
+  ///   deleted keys TTL removed it, and the old row is invalidated.
+  /// - A key the replacement removed for an old row it did not take is put back. If a row was added for the key
+  ///   meanwhile, the two rows are compared as if that row had been added with the old row in the map.
+  ///
+  /// The undo is only done when the new segment holds the same data as the old segment, as when a consuming segment
+  /// is committed, or a segment is reloaded or compacted: the new segment moved each key it took at an equal
+  /// comparison value, from the old segment only, and added no key. No row of another segment then lost to the new
+  /// segment, and the new segment did not raise the largest seen comparison value. The undo is not done when:
+  ///
+  /// - the new segment has other data, e.g. when a refresh downloaded it. A refresh may also have replaced the old
+  ///   segment's directory, so that the old segment's bitmap no longer matches the files there.
+  /// - the table is inconsistent during consumption, as its previous record locations are not logged.
+  ///
+  /// The changes then stay as they are.
+  @Override
+  protected boolean undoFailedReplaceSegment(ImmutableSegment segment, IndexSegment oldSegment) {
+    ReplaceUndoLog undoLog = _replaceUndoLogs.get(oldSegment);
+    ThreadSafeMutableRoaringBitmap oldValidDocIds = oldSegment.getValidDocIds();
+    ThreadSafeMutableRoaringBitmap validDocIds = segment.getValidDocIds();
+    if (undoLog == null || undoLog._notUndoable || oldValidDocIds == null || validDocIds == null
+        || _context.isTableTypeInconsistentDuringConsumption() || (oldSegment instanceof ImmutableSegment
+        && oldSegment.getSegmentMetadata().getCrc() != segment.getSegmentMetadata().getCrc())) {
+      return false;
+    }
+    ThreadSafeMutableRoaringBitmap oldQueryableDocIds = oldSegment.getQueryableDocIds();
+    try (UpsertUtils.RecordInfoReader recordInfoReader = new UpsertUtils.RecordInfoReader(oldSegment,
+        _primaryKeyColumns, _comparisonColumns, _deleteRecordColumn)) {
+      // Keys moved to the new segment
+      for (Int2IntMap.Entry entry : undoLog._movedDocIds.int2IntEntrySet()) {
+        int newDocId = entry.getIntKey();
+        int docId = entry.getIntValue();
+        RecordInfo recordInfo = recordInfoReader.getRecordInfo(docId);
+        _primaryKeyToRecordLocationMap.compute(HashUtils.hashPrimaryKey(recordInfo.getPrimaryKey(), _hashFunction),
+            (primaryKey, recordLocation) -> {
+              if (recordLocation == null) {
+                if (validDocIds.contains(newDocId)) {
+                  // The metadata TTL removed the key at the new segment, keeping the row valid
+                  addDocId(oldSegment, oldValidDocIds, oldQueryableDocIds, docId, recordInfo);
+                } else if (oldValidDocIds.contains(docId)) {
+                  removeDocId(oldSegment, docId);
+                }
+                return null;
+              }
+              if (recordLocation.getSegment() == segment) {
+                replaceDocId(oldSegment, oldValidDocIds, oldQueryableDocIds, segment, recordLocation.getDocId(), docId,
+                    recordInfo);
+                return new RecordLocation(oldSegment, docId, recordInfo.getComparisonValue());
+              }
+              // The key moved on to a newer row. Under consistency mode NONE, the replacement did not invalidate the
+              // old row.
+              if (oldValidDocIds.contains(docId)) {
+                removeDocId(oldSegment, docId);
+              }
+              return recordLocation;
+            });
+      }
+      // Keys the replacement removed for the old rows it did not take. Their rows are still valid.
+      PeekableIntIterator docIdIterator = undoLog._removedDocIds.getIntIterator();
+      while (docIdIterator.hasNext()) {
+        int docId = docIdIterator.next();
+        RecordInfo recordInfo = recordInfoReader.getRecordInfo(docId);
+        Comparable comparisonValue = recordInfo.getComparisonValue();
+        _primaryKeyToRecordLocationMap.compute(HashUtils.hashPrimaryKey(recordInfo.getPrimaryKey(), _hashFunction),
+            (primaryKey, recordLocation) -> {
+              if (recordLocation == null) {
+                return new RecordLocation(oldSegment, docId, comparisonValue);
+              }
+              // A row added for the key meanwhile was accepted as new. It keeps the key if it would also have won
+              // against the old row: a consuming row wins ties, and other rows win them as segment adds decide.
+              IndexSegment currentSegment = recordLocation.getSegment();
+              int comparisonResult = comparisonValue.compareTo(recordLocation.getComparisonValue());
+              if (comparisonResult > 0 || (comparisonResult == 0 && !(currentSegment instanceof MutableSegment)
+                  && !shouldReplaceOnComparisonTie(currentSegment.getSegmentName(), oldSegment.getSegmentName(),
+                  getAuthoritativeUpdateOrCreationTime(currentSegment),
+                  getAuthoritativeUpdateOrCreationTime(oldSegment)))) {
+                replaceDocId(oldSegment, oldValidDocIds, oldQueryableDocIds, currentSegment, recordLocation.getDocId(),
+                    docId, recordInfo);
+                return new RecordLocation(oldSegment, docId, comparisonValue);
+              }
+              removeDocId(oldSegment, docId);
+              return recordLocation;
+            });
+      }
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
+    // The old segment's bitmap changed again since it was last marked
+    trackUpdatedSegmentsSinceLastSnapshot(oldSegment);
+    return true;
   }
 
   @Override
@@ -490,6 +642,20 @@ public class ConcurrentMapPartitionUpsertMetadataManager extends BasePartitionUp
 
     public Comparable getComparisonValue() {
       return _comparisonValue;
+    }
+  }
+
+  /// What a replacement changed, to undo it when it fails. Written by the replacing thread only.
+  private static class ReplaceUndoLog {
+    // Docs of the old segment whose keys moved to the new segment, by the key's newest doc in the new segment
+    final Int2IntOpenHashMap _movedDocIds = new Int2IntOpenHashMap();
+    // Docs of the old segment whose keys the replacement removed, as the new segment did not take them
+    final MutableRoaringBitmap _removedDocIds = new MutableRoaringBitmap();
+    // Whether the new segment took a key at a newer comparison value, took one from another segment, or added one
+    boolean _notUndoable;
+
+    ReplaceUndoLog() {
+      _movedDocIds.defaultReturnValue(-1);
     }
   }
 }
