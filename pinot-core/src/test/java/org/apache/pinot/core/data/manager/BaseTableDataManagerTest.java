@@ -974,6 +974,106 @@ public class BaseTableDataManagerTest {
     assertEquals(new SegmentMetadataImpl(indexDir).getTotalDocs(), 5);
   }
 
+  /// The deep-store copy has no validDocIds snapshot, so a force-download reload of an upsert segment copies the local
+  /// snapshot into the download after the download was synced. The copy is synced before the backup, which holds the
+  /// only other copy, is removed.
+  @Test
+  public void testReloadSegmentForceDownloadSyncsRestoredValidDocIdsSnapshot()
+      throws Exception {
+    File indexDir = createSegment(SegmentVersion.v3, 5);
+    SegmentZKMetadata zkMetadata = makeRawSegment(indexDir,
+        new File(TEMP_DIR, SEGMENT_NAME + TarCompressionUtils.TAR_COMPRESSED_FILE_EXTENSION), false);
+    File snapshotFile = writeValidDocIdsSnapshot(indexDir);
+    BaseTableDataManager tableDataManager = createUpsertTableManagerWithSnapshots();
+    ImmutableSegment segment = registerUpsertSegment(tableDataManager, indexDir, zkMetadata);
+
+    try (MockedStatic<org.apache.pinot.common.utils.FileUtils> fileUtils =
+        mockStatic(org.apache.pinot.common.utils.FileUtils.class, CALLS_REAL_METHODS)) {
+      boolean[] synced = new boolean[1];
+      fileUtils.when(() -> org.apache.pinot.common.utils.FileUtils.syncFile(snapshotFile)).thenAnswer(invocation -> {
+        assertTrue(getBackupDir(indexDir).exists(), "Snapshot must be synced before the backup is removed");
+        synced[0] = true;
+        return invocation.callRealMethod();
+      });
+      tableDataManager.reloadSegment(SEGMENT_NAME, new IndexLoadingConfig(), zkMetadata, segment.getSegmentMetadata(),
+          true);
+      assertTrue(synced[0]);
+      fileUtils.verify(() -> org.apache.pinot.common.utils.FileUtils.syncDirectory(snapshotFile.getParentFile()));
+    }
+    assertFalse(getBackupDir(indexDir).exists());
+    assertEquals(FileUtils.readFileToString(snapshotFile, StandardCharsets.UTF_8), "server-local");
+  }
+
+  /// A failure to sync the validDocIds snapshot copied into the download fails the reload, which restores the backup:
+  /// the original segment and its snapshot.
+  @Test
+  public void testReloadSegmentForceDownloadSnapshotSyncFailureRestoresBackup()
+      throws Exception {
+    File indexDir = createSegment(SegmentVersion.v3, 5);
+    SegmentZKMetadata zkMetadata = makeRawSegment(indexDir,
+        new File(TEMP_DIR, SEGMENT_NAME + TarCompressionUtils.TAR_COMPRESSED_FILE_EXTENSION), false);
+    File snapshotFile = writeValidDocIdsSnapshot(indexDir);
+    // A server-local file that the deep-store copy does not have, to tell the original copy from the download.
+    File localOnlyFile = new File(indexDir, "local-only");
+    FileUtils.touch(localOnlyFile);
+    BaseTableDataManager tableDataManager = createUpsertTableManagerWithSnapshots();
+    ImmutableSegment segment = registerUpsertSegment(tableDataManager, indexDir, zkMetadata);
+
+    try (MockedStatic<org.apache.pinot.common.utils.FileUtils> fileUtils =
+        mockStatic(org.apache.pinot.common.utils.FileUtils.class, CALLS_REAL_METHODS)) {
+      fileUtils.when(() -> org.apache.pinot.common.utils.FileUtils.syncFile(snapshotFile))
+          .thenThrow(new IOException("sync failed"));
+      IOException e = expectThrows(IOException.class,
+          () -> tableDataManager.reloadSegment(SEGMENT_NAME, new IndexLoadingConfig(), zkMetadata,
+              segment.getSegmentMetadata(), true));
+      assertEquals(e.getMessage(), "sync failed");
+    }
+    // The original copy, with its snapshot, is restored, no backup is left over, and the original segment is served.
+    assertFalse(getBackupDir(indexDir).exists());
+    assertTrue(localOnlyFile.exists());
+    assertEquals(FileUtils.readFileToString(snapshotFile, StandardCharsets.UTF_8), "server-local");
+    assertSame(((ImmutableSegmentDataManager) tableDataManager.getSegmentDataManager(SEGMENT_NAME)).getSegment(),
+        segment);
+  }
+
+  private static File writeValidDocIdsSnapshot(File indexDir)
+      throws IOException {
+    File snapshotFile = new File(SegmentDirectoryPaths.findSegmentDirectory(indexDir),
+        V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME);
+    FileUtils.writeStringToFile(snapshotFile, "server-local", StandardCharsets.UTF_8);
+    return snapshotFile;
+  }
+
+  /// Returns a table manager for an upsert table with metadata TTL and snapshots, whose reloads keep the validDocIds
+  /// snapshot of the reloaded segment.
+  private BaseTableDataManager createUpsertTableManagerWithSnapshots() {
+    BaseTableDataManager tableDataManager = createTableManager();
+    UpsertContext upsertContext = mock(UpsertContext.class);
+    when(upsertContext.isSnapshotEnabled()).thenReturn(true);
+    when(upsertContext.getMetadataTTL()).thenReturn(100.0);
+    when(upsertContext.getConsistencyMode()).thenReturn(UpsertConfig.ConsistencyMode.NONE);
+    TableUpsertMetadataManager tableUpsertMetadataManager = mock(TableUpsertMetadataManager.class);
+    when(tableUpsertMetadataManager.getContext()).thenReturn(upsertContext);
+    when(tableUpsertMetadataManager.getOrCreatePartitionManager(0)).thenReturn(
+        mock(PartitionUpsertMetadataManager.class));
+    tableDataManager._tableUpsertMetadataManager = tableUpsertMetadataManager;
+    return tableDataManager;
+  }
+
+  /// Loads and registers the segment as one whose upsert metadata is initialized.
+  private static ImmutableSegment registerUpsertSegment(BaseTableDataManager tableDataManager, File indexDir,
+      SegmentZKMetadata zkMetadata)
+      throws Exception {
+    zkMetadata.setPartitionMetadata(new SegmentPartitionMetadata(
+        Map.of(STRING_COLUMN, new ColumnPartitionMetadata("Modulo", 1, Set.of(0), null))));
+    ImmutableSegment segment =
+        ImmutableSegmentLoader.load(indexDir, new IndexLoadingConfig(DEFAULT_TABLE_CONFIG, SCHEMA));
+    ImmutableSegmentDataManager segmentDataManager = new ImmutableSegmentDataManager(segment);
+    segmentDataManager.markPartitionMetadataInitialized();
+    tableDataManager.registerSegment(SEGMENT_NAME, segmentDataManager);
+    return segment;
+  }
+
   @DataProvider
   public Object[][] crcChanged() {
     return new Object[][]{{false}, {true}};

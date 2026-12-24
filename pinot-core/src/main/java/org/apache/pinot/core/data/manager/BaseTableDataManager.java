@@ -1453,9 +1453,15 @@ public abstract class BaseTableDataManager implements TableDataManager {
           }
           loadDir = downloadSegment(zkMetadata);
           if (backupValidDocIdsOnDiskBitmapFile != null && backupValidDocIdsOnDiskBitmapFile.exists()) {
-            FileUtils.copyFile(backupValidDocIdsOnDiskBitmapFile, new File(
-                SegmentDirectoryPaths.findSegmentDirectory(loadDir),
-                V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME));
+            File validDocIdsOnDiskBitmapFile = new File(SegmentDirectoryPaths.findSegmentDirectory(loadDir),
+                V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME);
+            FileUtils.copyFile(backupValidDocIdsOnDiskBitmapFile, validDocIdsOnDiskBitmapFile);
+            // The download was synced before this copy was added to it, and removeBackup() below deletes the only other
+            // copy, so make the copy durable first. A failure restores the backup.
+            if (_syncSegmentOnLoad) {
+              org.apache.pinot.common.utils.FileUtils.syncFile(validDocIdsOnDiskBitmapFile);
+              org.apache.pinot.common.utils.FileUtils.syncDirectory(validDocIdsOnDiskBitmapFile.getParentFile());
+            }
           }
         } else {
           _logger.info("Reloading existing segment: {} on tier: {}", segmentName,
@@ -1509,7 +1515,8 @@ public abstract class BaseTableDataManager implements TableDataManager {
         ImmutableSegment segment = ImmutableSegmentLoader.load(loadDir, indexLoadingConfig,
             _segmentOperationsThrottlerSet, zkMetadata);
         // removeBackup() below deletes the only other copy, so make the reloaded segment durable first. A downloaded
-        // segment already is: the download, a move to another tier and any reprocessing each synced what they wrote.
+        // segment already is: the download, the validDocIds snapshot copied into it, a move to another tier and any
+        // reprocessing each synced what they wrote.
         // A segment copied back from the backup is not, as the copy is not synced.
         if (_syncSegmentOnLoad && !shouldDownload) {
           try {
