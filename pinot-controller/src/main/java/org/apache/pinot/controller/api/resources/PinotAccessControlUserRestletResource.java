@@ -29,6 +29,7 @@ import io.swagger.annotations.SwaggerDefinition;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import javax.inject.Inject;
 import javax.ws.rs.DELETE;
 import javax.ws.rs.GET;
@@ -271,6 +272,9 @@ public class PinotAccessControlUserRestletResource {
         request.put(UserConfig.PASSWORD_KEY, current.getSimpleField(UserConfig.PASSWORD_KEY));
       }
       UserConfig userConfig = JsonUtils.jsonNodeToObject(request, UserConfig.class);
+      if (userConfig.getPermissions() != null && userConfig.getPermissions().stream().anyMatch(Objects::isNull)) {
+        throw new IllegalArgumentException("Permissions must not contain null entries");
+      }
       AccessControlUserConfigUtils.validateFineGrainedPermissions(userConfig.getFineGrainedPermissions());
       if (passwordChanged) {
         userConfig.setPassword(BcryptUtils.encrypt(userConfig.getPassword()));

@@ -76,12 +76,14 @@ public class PinotAccessControlUserRestletResourceTest {
     assertEquals(JsonUtils.stringToJsonNode(users).get("users").get(key), user);
 
     user.put("role", "ADMIN");
+    user.remove(UserConfig.PERMISSIONS_KEY);
     client.updateUser(username, "CONTROLLER", false, user.toString());
     UserConfig stored = ZKMetadataProvider.getUserConfig(TEST_INSTANCE.getPropertyStore(), key);
     assertEquals(stored.getRoleType(), RoleType.ADMIN);
     assertTrue(BcryptUtils.checkpw(config.getPassword(), stored.getPassword()));
 
     user.put("password", "654321");
+    user.putNull(UserConfig.PERMISSIONS_KEY);
     JsonNode response = JsonUtils.stringToJsonNode(client.updateUser(username, "CONTROLLER", true, user.toString()));
     assertTrue(response.has("status"));
     stored = ZKMetadataProvider.getUserConfig(TEST_INSTANCE.getPropertyStore(), key);
@@ -114,6 +116,12 @@ public class PinotAccessControlUserRestletResourceTest {
     ControllerApplicationException blankPermission = expectThrows(ControllerApplicationException.class,
         () -> resource.updateUserConfig(username, "CONTROLLER", false, edit.toString()));
     assertEquals(blankPermission.getResponse().getStatus(), 400);
+
+    edit.remove(UserConfig.FINE_GRAINED_PERMISSIONS_KEY);
+    edit.putArray(UserConfig.PERMISSIONS_KEY).addNull();
+    ControllerApplicationException nullPermission = expectThrows(ControllerApplicationException.class,
+        () -> resource.updateUserConfig(username, "CONTROLLER", false, edit.toString()));
+    assertEquals(nullPermission.getResponse().getStatus(), 400);
     assertEquals(ZKMetadataProvider.getZnRecord(TEST_INSTANCE.getPropertyStore(), path).getVersion(), version);
   }
 
