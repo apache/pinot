@@ -2317,7 +2317,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     boolean useApproximateFunction =
         approximateFunctionSettings.isEnabled(queryOptionOverride, useApproximateFunctionOverride);
     return new HandlerContext(disableGroovy, useApproximateFunction,
-        approximateFunctionSettings.useXXH128ForDistinctCount(queryOptions),
+        approximateFunctionSettings.useXXH128ForDistinctCount(queryOptions, useApproximateFunctionOverride),
         approximateFunctionSettings._distinctCountParams, approximateFunctionSettings._percentileParams);
   }
 

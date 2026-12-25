@@ -573,7 +573,12 @@ public class InstancePlanMakerImplV2 implements PlanMaker {
         continue;
       }
       ForwardIndexReader<?> forward = source.getForwardIndex();
-      if (forward == null || !forward.isDictionaryEncoded() || source.getDictionary() == null) {
+      // Only ordinary aggregations can resolve a dictionary-only column without reading rows.
+      if (forward == null ? queryContext.getGroupByExpressions() != null || queryContext.hasFilteredAggregations()
+          : !forward.isDictionaryEncoded()) {
+        continue;
+      }
+      if (source.getDictionary() == null) {
         continue;
       }
       if (replacements == null) {

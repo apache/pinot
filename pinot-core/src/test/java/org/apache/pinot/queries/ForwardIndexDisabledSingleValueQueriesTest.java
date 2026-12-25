@@ -1633,6 +1633,19 @@ public class ForwardIndexDisabledSingleValueQueriesTest extends BaseQueriesTest 
   }
 
   @Test
+  public void testDictionaryOnlyDistinctCount()
+      throws Exception {
+    disableForwardIndexForSomeColumns();
+    BrokerResponseNative response = getBrokerResponse(
+        "SELECT COUNT(DISTINCT column11), COUNT(DISTINCT xxh3_128(toUtf8(column11))) FROM testTable");
+    assertTrue(response.getExceptions().isEmpty());
+    assertEquals(response.getNumEntriesScannedPostFilter(), 0L);
+    Object[] row = response.getResultTable().getRows().get(0);
+    assertEquals(row[0], 5);
+    assertEquals(row[1], row[0]);
+  }
+
+  @Test
   public void testSelectWithAggregationQueriesWithReload()
       throws Exception {
     // Transform inside aggregation not involving any forwardIndexDisabled column with group by order by
