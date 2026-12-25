@@ -204,38 +204,39 @@ public class PlanNodeSerDeTest extends QueryEnvironmentTestBase {
     Plan.PlanNode serialized = PlanNodeSerializer.process(
         buildMatchNode(MatchNode.AfterMatchSkipMode.PAST_LAST_ROW, MatchNode.NO_SKIP_TO_SYMBOL));
 
-    assertEquals(Plan.PlanNode.getDescriptor().findFieldByName("matchNode").getNumber(), 20);
+    assertEquals(Plan.PlanNode.getDescriptor().findFieldByName("matchNode").getNumber(), 21);
     Descriptors.Descriptor legacyPlanNodeDescriptor = buildLegacyPlanNodeDescriptor();
     DynamicMessage legacyPlanNode = DynamicMessage.parseFrom(legacyPlanNodeDescriptor, serialized.toByteArray());
 
-    // A server schema predating MATCH_RECOGNIZE preserves field 20 but does not select a node in its oneof. Its plan
+    // A server schema predating MATCH_RECOGNIZE preserves field 21 but does not select a node in its oneof. Its plan
     // deserializer therefore observes NODE_NOT_SET and cannot execute the stage, which is why the broker plans
     // MATCH_RECOGNIZE only once every server advertises the instance capability MSE_MATCH_RECOGNIZE.
     assertNull(legacyPlanNode.getOneofFieldDescriptor(legacyPlanNodeDescriptor.getOneofs().get(0)));
-    assertEquals(legacyPlanNode.getUnknownFields().getField(20).getLengthDelimitedList().size(), 1);
+    assertEquals(legacyPlanNode.getUnknownFields().getField(21).getLengthDelimitedList().size(), 1);
   }
 
   private static Descriptors.Descriptor buildLegacyPlanNodeDescriptor()
       throws Descriptors.DescriptorValidationException {
-    DescriptorProtos.DescriptorProto legacyUnnestNode = DescriptorProtos.DescriptorProto.newBuilder()
-        .setName("UnnestNode")
+    // A reader that knows the merge receiver at field 20 must never interpret MATCH as a mailbox receive.
+    DescriptorProtos.DescriptorProto legacyMergeReceiveNode = DescriptorProtos.DescriptorProto.newBuilder()
+        .setName("MailboxMergeReceiveNode")
         .build();
     DescriptorProtos.DescriptorProto legacyPlanNode = DescriptorProtos.DescriptorProto.newBuilder()
         .setName("PlanNode")
         .addOneofDecl(DescriptorProtos.OneofDescriptorProto.newBuilder().setName("node"))
         .addField(DescriptorProtos.FieldDescriptorProto.newBuilder()
-            .setName("unnestNode")
-            .setNumber(18)
+            .setName("mailboxMergeReceiveNode")
+            .setNumber(20)
             .setLabel(DescriptorProtos.FieldDescriptorProto.Label.LABEL_OPTIONAL)
             .setType(DescriptorProtos.FieldDescriptorProto.Type.TYPE_MESSAGE)
-            .setTypeName(".legacy.UnnestNode")
+            .setTypeName(".legacy.MailboxMergeReceiveNode")
             .setOneofIndex(0))
         .build();
     DescriptorProtos.FileDescriptorProto legacyFile = DescriptorProtos.FileDescriptorProto.newBuilder()
         .setName("legacy_plan.proto")
         .setPackage("legacy")
         .setSyntax("proto3")
-        .addMessageType(legacyUnnestNode)
+        .addMessageType(legacyMergeReceiveNode)
         .addMessageType(legacyPlanNode)
         .build();
     return Descriptors.FileDescriptor.buildFrom(legacyFile, new Descriptors.FileDescriptor[0])
