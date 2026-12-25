@@ -120,7 +120,7 @@ public class AccessControlTest {
 
     _adminApiApplication = new AdminApiApplication(serverInstance, basicAuthAccessFactory,
         mock(ServerReloadJobStatusCache.class), new ReingestionConsumptionTimeout(serverConf),
-        serverConf);
+        serverConf, () -> true);
 
     int adminApiApplicationPort = getAvailablePort();
     _adminApiApplication.start(List.of(

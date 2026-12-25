@@ -18,14 +18,17 @@
  */
 package org.apache.pinot.server.starter.helix;
 
+import java.util.Map;
 import java.util.concurrent.ScheduledExecutorService;
 import org.apache.helix.HelixManager;
 import org.apache.pinot.common.config.DefaultClusterConfigChangeHandler;
 import org.apache.pinot.common.evaluator.GroovyFunctionEvaluator;
+import org.apache.pinot.common.utils.ServiceStatus;
 import org.apache.pinot.core.data.manager.InstanceDataManager;
 import org.apache.pinot.server.starter.ServerInstance;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants.Helix;
+import org.apache.pinot.spi.utils.CommonConstants.Server;
 import org.apache.pinot.spi.utils.NetUtils;
 import org.mockito.MockedStatic;
 import org.testng.annotations.Test;
@@ -35,10 +38,62 @@ import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 
 public class BaseServerStarterTest {
+  @Test
+  public void testBrokerRoutingReadinessAuthConfiguration() {
+    HelixServerStarter serverStarter = new HelixServerStarter();
+    serverStarter._serverConf = new PinotConfiguration(Map.of(
+        Server.CONFIG_OF_STARTUP_BROKER_ROUTING_CHECK_AUTH_PREFIX + ".prefix", "Bearer",
+        Server.CONFIG_OF_STARTUP_BROKER_ROUTING_CHECK_AUTH_PREFIX + ".token", "test-token"));
+    serverStarter._helixManager = mock(HelixManager.class);
+    serverStarter._instanceId = "Server_localhost_8098";
+    when(serverStarter._helixManager.getInstanceName()).thenReturn(serverStarter._instanceId);
+
+    try (BrokerRoutingReadyChecker checker = serverStarter.createBrokerRoutingReadyChecker()) {
+      assertEquals(checker.getAuthProvider().getRequestHeaders(), Map.of("Authorization", "Bearer test-token"));
+    }
+  }
+
+  @Test
+  public void testBrokerRoutingReadinessRollout() {
+    assertFalse(Server.DEFAULT_STARTUP_ENABLE_BROKER_ROUTING_CHECK);
+    assertFalse(Server.DEFAULT_STARTUP_BROKER_ROUTING_CHECK_FAIL_OPEN);
+
+    HelixServerStarter serverStarter = new HelixServerStarter();
+    serverStarter._instanceId = "Server_localhost_8098";
+    ServiceStatus.ServiceStatusCallback serviceStatusCallback = mock(ServiceStatus.ServiceStatusCallback.class);
+    ServiceStatus.setServiceStatusCallback(serverStarter._instanceId, serviceStatusCallback);
+    try {
+      when(serviceStatusCallback.getServiceStatus()).thenReturn(ServiceStatus.Status.STARTING);
+      assertFalse(serverStarter.isServerReadyForHealthCheck());
+
+      serverStarter._isServerReadyToServeQueries = true;
+      assertFalse(serverStarter.isServerReadyForHealthCheck());
+
+      when(serviceStatusCallback.getServiceStatus()).thenReturn(ServiceStatus.Status.BAD);
+      assertFalse(serverStarter.isServerReadyForHealthCheck());
+
+      when(serviceStatusCallback.getServiceStatus()).thenReturn(ServiceStatus.Status.GOOD);
+      assertTrue(serverStarter.isServerReadyForHealthCheck());
+
+      BrokerRoutingReadyChecker brokerRoutingReadyChecker = mock(BrokerRoutingReadyChecker.class);
+      serverStarter._brokerRoutingReadyChecker = brokerRoutingReadyChecker;
+      when(brokerRoutingReadyChecker.isReady()).thenReturn(false);
+      assertFalse(serverStarter.isServerReadyForHealthCheck());
+
+      when(brokerRoutingReadyChecker.isReady()).thenReturn(true);
+      assertTrue(serverStarter.isServerReadyForHealthCheck());
+    } finally {
+      ServiceStatus.removeServiceStatusCallback(serverStarter._instanceId);
+    }
+  }
+
   @Test
   public void testMissingClusterConfigCallbackCleansUpStartedServerResources() {
     HelixServerStarter starter = new HelixServerStarter();

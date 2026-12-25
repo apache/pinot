@@ -22,6 +22,7 @@ import it.unimi.dsi.fastutil.objects.Object2LongOpenHashMap;
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -121,6 +122,9 @@ public abstract class BaseInstanceSelector implements InstanceSelector {
 
   // _segmentStates is needed for instance selection (multi-threaded), so it is made volatile.
   protected volatile SegmentStates _segmentStates;
+  // Includes disabled instances assigned to ONLINE/CONSUMING segments. Published atomically with each assignment
+  // update so the routing manager can scope server-readiness acknowledgement to relevant tables.
+  protected volatile Set<String> _assignedInstances = Set.of();
   protected Map<String, ServerInstance> _enabledServerStore;
 
   @Override
@@ -239,14 +243,21 @@ public abstract class BaseInstanceSelector implements InstanceSelector {
       Object2LongOpenHashMap<String> newSegmentCreationTimeMap) {
     Map<String, Map<String, String>> idealStateAssignment = idealState.getRecord().getMapFields();
     Map<String, Map<String, String>> externalViewAssignment = externalView.getRecord().getMapFields();
+    Set<String> assignedInstances = new HashSet<>();
     SegmentGroupsBuilder segmentGroupsBuilder =
         new SegmentGroupsBuilder(_tableNameWithType, newSegmentCreationTimeMap, onlineSegments.size(),
             isStrictReplicaGroupRouting(), this::getPool);
     for (String segment : onlineSegments) {
       Map<String, String> idealStateInstanceStateMap = idealStateAssignment.get(segment);
       assert idealStateInstanceStateMap != null;
+      for (Map.Entry<String, String> assignment : idealStateInstanceStateMap.entrySet()) {
+        if (SegmentGroupsBuilder.isOnlineForRouting(assignment.getValue())) {
+          assignedInstances.add(assignment.getKey());
+        }
+      }
       segmentGroupsBuilder.addSegment(segment, idealStateInstanceStateMap, externalViewAssignment.get(segment));
     }
+    _assignedInstances = Set.copyOf(assignedInstances);
     if (_emitSinglePoolSegmentsMetric) {
       _brokerMetrics.addMeteredTableValue(_tableNameWithType, BrokerMeter.SINGLE_POOL_SEGMENTS,
           segmentGroupsBuilder.getNumSinglePoolSegments());
@@ -437,6 +448,11 @@ public abstract class BaseInstanceSelector implements InstanceSelector {
   @Override
   public Set<String> getServingInstances() {
     return _segmentStates.getServingInstances();
+  }
+
+  @Override
+  public boolean isServerAssigned(String instanceId) {
+    return _assignedInstances.contains(instanceId);
   }
 
   private int getPool(String instanceID) {

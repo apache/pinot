@@ -35,13 +35,17 @@ public class HttpClientConfig {
   private final int _maxConnPerRoute;
   private final boolean _disableDefaultUserAgent;
   private final int _connectionTimeoutMs;
+  private final boolean _followRedirects;
+  private final boolean _automaticRetries;
 
   private HttpClientConfig(int maxConnTotal, int maxConnPerRoute, boolean disableDefaultUserAgent,
-      int connectionTimeout) {
+      int connectionTimeout, boolean followRedirects, boolean automaticRetries) {
     _maxConnTotal = maxConnTotal;
     _maxConnPerRoute = maxConnPerRoute;
     _disableDefaultUserAgent = disableDefaultUserAgent;
     _connectionTimeoutMs = connectionTimeout;
+    _followRedirects = followRedirects;
+    _automaticRetries = automaticRetries;
   }
 
   public int getMaxConnTotal() {
@@ -58,6 +62,14 @@ public class HttpClientConfig {
 
   public int getConnectionTimeoutMs() {
     return _connectionTimeoutMs;
+  }
+
+  public boolean isFollowRedirects() {
+    return _followRedirects;
+  }
+
+  public boolean isAutomaticRetries() {
+    return _automaticRetries;
   }
 
   /// Creates a [HttpClientConfig.Builder] and initializes it with relevant configs from the provided
@@ -83,7 +95,7 @@ public class HttpClientConfig {
     return builder;
   }
 
-  private static Builder newBuilder() {
+  public static Builder newBuilder() {
     return new Builder();
   }
 
@@ -92,6 +104,8 @@ public class HttpClientConfig {
     private int _maxConnsPerRoute = -1;
     private boolean _disableDefaultUserAgent = false;
     private int _connectionTimeoutMs = -1;
+    private boolean _followRedirects = true;
+    private boolean _automaticRetries = true;
 
     private Builder() {
     }
@@ -116,8 +130,19 @@ public class HttpClientConfig {
       return this;
     }
 
+    public Builder withFollowRedirects(boolean followRedirects) {
+      _followRedirects = followRedirects;
+      return this;
+    }
+
+    public Builder withAutomaticRetries(boolean automaticRetries) {
+      _automaticRetries = automaticRetries;
+      return this;
+    }
+
     public HttpClientConfig build() {
-      return new HttpClientConfig(_maxConns, _maxConnsPerRoute, _disableDefaultUserAgent, _connectionTimeoutMs);
+      return new HttpClientConfig(_maxConns, _maxConnsPerRoute, _disableDefaultUserAgent, _connectionTimeoutMs,
+          _followRedirects, _automaticRetries);
     }
   }
 }
