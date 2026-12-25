@@ -3342,22 +3342,24 @@ public class PinotHelixResourceManager {
 
   public Map<String, Integer> reloadSegments(String tableNameWithType, boolean forceDownload,
       Map<String, List<String>> instanceToSegmentsMap, String reloadJobId) {
-    return reloadSegments(tableNameWithType, forceDownload, false, instanceToSegmentsMap, reloadJobId);
+    return reloadSegments(tableNameWithType, forceDownload, false, false, instanceToSegmentsMap, reloadJobId);
   }
 
   /// Sends reload messages for the given segments to their target instances. When `onlyIfNeeded` is true, servers
-  /// reload only the segments whose loaded copy is out of date and skip the rest.
+  /// reload only the segments whose loaded copy is out of date and skip the rest. When `repair` is true, servers
+  /// rebuild the upsert metadata of each segment.
   public Map<String, Integer> reloadSegments(String tableNameWithType, boolean forceDownload, boolean onlyIfNeeded,
-      Map<String, List<String>> instanceToSegmentsMap, String reloadJobId) {
-    LOGGER.info("Sending reload messages for table: {} with forceDownload: {}, onlyIfNeeded: {}, and "
-        + "instanceToSegmentsMap: {}", tableNameWithType, forceDownload, onlyIfNeeded, instanceToSegmentsMap);
+      boolean repair, Map<String, List<String>> instanceToSegmentsMap, String reloadJobId) {
+    LOGGER.info("Sending reload messages for table: {} with forceDownload: {}, onlyIfNeeded: {}, repair: {}, and "
+        + "instanceToSegmentsMap: {}", tableNameWithType, forceDownload, onlyIfNeeded, repair, instanceToSegmentsMap);
 
     ClusterMessagingService messagingService = _helixZkManager.getMessagingService();
     Map<String, Integer> instanceMsgInfoMap = new HashMap<>();
     for (Map.Entry<String, List<String>> entry : instanceToSegmentsMap.entrySet()) {
       String targetInstance = entry.getKey();
       SegmentReloadMessage message =
-          new SegmentReloadMessage(tableNameWithType, entry.getValue(), forceDownload, onlyIfNeeded, reloadJobId);
+          new SegmentReloadMessage(tableNameWithType, entry.getValue(), forceDownload, onlyIfNeeded, repair,
+              reloadJobId);
       int numMessagesSent =
           MessagingServiceUtils.send(messagingService, message, tableNameWithType, null, targetInstance);
       if (numMessagesSent > 0) {
@@ -3373,19 +3375,20 @@ public class PinotHelixResourceManager {
 
   public Pair<Integer, String> reloadAllSegments(String tableNameWithType, boolean forceDownload,
       @Nullable String targetInstance) {
-    return reloadAllSegments(tableNameWithType, forceDownload, false, targetInstance);
+    return reloadAllSegments(tableNameWithType, forceDownload, false, false, targetInstance);
   }
 
   /// Sends a reload message for all segments of the table. When `onlyIfNeeded` is true, servers reload only the
   /// segments whose loaded copy is out of date and skip the rest.
   public Pair<Integer, String> reloadAllSegments(String tableNameWithType, boolean forceDownload,
-      boolean onlyIfNeeded, @Nullable String targetInstance) {
-    LOGGER.info("Sending reload message for table: {} with forceDownload: {}, onlyIfNeeded: {}, and target: {}",
-        tableNameWithType, forceDownload, onlyIfNeeded, targetInstance == null ? "every instance" : targetInstance);
+      boolean onlyIfNeeded, boolean repair, @Nullable String targetInstance) {
+    LOGGER.info("Sending reload message for table: {} with forceDownload: {}, onlyIfNeeded: {}, repair: {}, and "
+            + "target: {}", tableNameWithType, forceDownload, onlyIfNeeded, repair,
+        targetInstance == null ? "every instance" : targetInstance);
 
     ClusterMessagingService messagingService = _helixZkManager.getMessagingService();
     SegmentReloadMessage message =
-        new SegmentReloadMessage(tableNameWithType, null, forceDownload, onlyIfNeeded, null);
+        new SegmentReloadMessage(tableNameWithType, null, forceDownload, onlyIfNeeded, repair, null);
     int numMessagesSent =
         MessagingServiceUtils.send(messagingService, message, tableNameWithType, null, targetInstance);
     if (numMessagesSent > 0) {
@@ -3399,20 +3402,20 @@ public class PinotHelixResourceManager {
 
   public Pair<Integer, String> reloadSegment(String tableNameWithType, String segmentName, boolean forceDownload,
       @Nullable String targetInstance) {
-    return reloadSegment(tableNameWithType, segmentName, forceDownload, false, targetInstance);
+    return reloadSegment(tableNameWithType, segmentName, forceDownload, false, false, targetInstance);
   }
 
   /// Sends a reload message for a single segment. When `onlyIfNeeded` is true, servers skip the reload if the loaded
   /// copy is already up to date.
   public Pair<Integer, String> reloadSegment(String tableNameWithType, String segmentName, boolean forceDownload,
-      boolean onlyIfNeeded, @Nullable String targetInstance) {
-    LOGGER.info("Sending reload message for segment: {} in table: {} with forceDownload: {}, onlyIfNeeded: {}, and "
-            + "target: {}", segmentName, tableNameWithType, forceDownload, onlyIfNeeded,
+      boolean onlyIfNeeded, boolean repair, @Nullable String targetInstance) {
+    LOGGER.info("Sending reload message for segment: {} in table: {} with forceDownload: {}, onlyIfNeeded: {}, "
+            + "repair: {}, and target: {}", segmentName, tableNameWithType, forceDownload, onlyIfNeeded, repair,
         targetInstance == null ? "every instance" : targetInstance);
 
     ClusterMessagingService messagingService = _helixZkManager.getMessagingService();
     SegmentReloadMessage message =
-        new SegmentReloadMessage(tableNameWithType, List.of(segmentName), forceDownload, onlyIfNeeded, null);
+        new SegmentReloadMessage(tableNameWithType, List.of(segmentName), forceDownload, onlyIfNeeded, repair, null);
     int numMessagesSent =
         MessagingServiceUtils.send(messagingService, message, tableNameWithType, segmentName, targetInstance);
     if (numMessagesSent > 0) {

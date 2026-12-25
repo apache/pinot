@@ -393,6 +393,14 @@ public abstract class BaseTableDataManager implements TableDataManager {
   /// @param immutableSegment Immutable segment to add
   @Override
   public void addSegment(ImmutableSegment immutableSegment, @Nullable SegmentZKMetadata zkMetadata) {
+    addSegment(immutableSegment, zkMetadata, false);
+  }
+
+  /// Adds or replaces an immutable segment. `rebuildUpsertMetadata` is true when the segment comes from a reload that
+  /// forced a download or asked for a repair, so an upsert table rebuilds its metadata from the rows instead of keeping
+  /// the old copy's state.
+  protected void addSegment(ImmutableSegment immutableSegment, @Nullable SegmentZKMetadata zkMetadata,
+      boolean rebuildUpsertMetadata) {
     boolean admitted;
     synchronized (_segmentDataManagerMap) {
       admitted = !_shutDown;
@@ -407,7 +415,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
           + immutableSegment.getSegmentName() + " to table: " + _tableNameWithType);
     }
     try {
-      doAddSegment(immutableSegment, zkMetadata);
+      doAddSegment(immutableSegment, zkMetadata, rebuildUpsertMetadata);
     } finally {
       _immutableSegmentAdds.arriveAndDeregister();
     }
@@ -415,7 +423,8 @@ public abstract class BaseTableDataManager implements TableDataManager {
 
   /// Adds an admitted immutable segment, including its metadata and replacement cleanup. Shutdown waits for this
   /// operation to finish before stopping partition managers and draining registered segments.
-  protected void doAddSegment(ImmutableSegment immutableSegment, @Nullable SegmentZKMetadata zkMetadata) {
+  protected void doAddSegment(ImmutableSegment immutableSegment, @Nullable SegmentZKMetadata zkMetadata,
+      boolean rebuildUpsertMetadata) {
     String segmentName = immutableSegment.getSegmentName();
     _logger.info("Adding immutable segment: {}", segmentName);
     _serverMetrics.addValueToTableGauge(_tableNameWithType, ServerGauge.DOCUMENT_COUNT,
@@ -571,7 +580,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
     String segmentName = segmentDataManager.getSegmentName();
     _logger.info("Reloading segment: {} because its upsert metadata is not initialized", segmentName);
     SegmentMetadata localMetadata = segmentDataManager.getSegment().getSegmentMetadata();
-    reloadSegment(segmentName, indexLoadingConfig, zkMetadata, localMetadata, false);
+    reloadSegment(segmentName, indexLoadingConfig, zkMetadata, localMetadata, false, false);
   }
 
   @Override
@@ -748,42 +757,46 @@ public abstract class BaseTableDataManager implements TableDataManager {
   }
 
   @Override
-  public void reloadSegment(String segmentName, boolean forceDownload, boolean onlyIfNeeded, String reloadJobId)
+  public void reloadSegment(String segmentName, boolean forceDownload, boolean onlyIfNeeded, boolean repair,
+      String reloadJobId)
       throws Exception {
     Preconditions.checkState(!_shutDown,
         "Table data manager is already shut down, cannot reload segment: %s in table: %s", segmentName,
         _tableNameWithType);
-    _logger.info("Reloading segment: {} with forceDownload: {}, onlyIfNeeded: {}", segmentName, forceDownload,
-        onlyIfNeeded);
+    _logger.info("Reloading segment: {} with forceDownload: {}, onlyIfNeeded: {}, repair: {}", segmentName,
+        forceDownload, onlyIfNeeded, repair);
     SegmentDataManager segmentDataManager = _segmentDataManagerMap.get(segmentName);
     if (segmentDataManager != null) {
       IndexLoadingConfig indexLoadingConfig = fetchIndexLoadingConfig();
-      if (onlyIfNeeded && !forceDownload && !checkReloadNeeded(segmentDataManager, indexLoadingConfig)) {
+      logRepairStart(repair, 1, reloadJobId);
+      if (onlyIfNeeded && !forceDownload && !repair && !checkReloadNeeded(segmentDataManager, indexLoadingConfig)) {
         _logger.info("Skipped segment: {} with onlyIfNeeded as it is already up to date", segmentName);
         if (reloadJobId != null) {
           _reloadJobStatusCache.recordSkipped(reloadJobId, List.of(segmentName));
         }
         return;
       }
-      reloadSegment(segmentDataManager, indexLoadingConfig, forceDownload);
+      reloadSegment(segmentDataManager, indexLoadingConfig, forceDownload, repair);
     } else {
       _logger.warn("Failed to find segment: {}, skipping reloading it", segmentName);
     }
   }
 
   @Override
-  public void reloadAllSegments(boolean forceDownload, boolean onlyIfNeeded, String reloadJobId)
+  public void reloadAllSegments(boolean forceDownload, boolean onlyIfNeeded, boolean repair, String reloadJobId)
       throws Exception {
     Preconditions.checkState(!_shutDown,
         "Table data manager is already shut down, cannot reload all segments in table: %s", _tableNameWithType);
-    _logger.info("Reloading all segments with forceDownload: {}, onlyIfNeeded: {}", forceDownload, onlyIfNeeded);
+    _logger.info("Reloading all segments with forceDownload: {}, onlyIfNeeded: {}, repair: {}", forceDownload,
+        onlyIfNeeded, repair);
     List<SegmentDataManager> segmentDataManagers = new ArrayList<>(_segmentDataManagerMap.values());
     if (!segmentDataManagers.isEmpty()) {
       IndexLoadingConfig indexLoadingConfig = fetchIndexLoadingConfig();
-      List<SegmentDataManager> segmentsToReload = onlyIfNeeded && !forceDownload
+      logRepairStart(repair, segmentDataManagers.size(), reloadJobId);
+      List<SegmentDataManager> segmentsToReload = onlyIfNeeded && !forceDownload && !repair
           ? selectSegmentsNeedingReload(segmentDataManagers, indexLoadingConfig, reloadJobId) : segmentDataManagers;
       if (!segmentsToReload.isEmpty()) {
-        reloadSegments(segmentsToReload, indexLoadingConfig, forceDownload, reloadJobId);
+        reloadSegments(segmentsToReload, indexLoadingConfig, forceDownload, repair, reloadJobId);
       }
     }
     _logger.info("Reloaded all {} segments with forceDownload: {}, onlyIfNeeded: {}", segmentDataManagers.size(),
@@ -791,14 +804,14 @@ public abstract class BaseTableDataManager implements TableDataManager {
   }
 
   @Override
-  public void reloadSegments(List<String> segmentNames, boolean forceDownload, boolean onlyIfNeeded,
+  public void reloadSegments(List<String> segmentNames, boolean forceDownload, boolean onlyIfNeeded, boolean repair,
       String reloadJobId)
       throws Exception {
     Preconditions.checkState(!_shutDown,
         "Table data manager is already shut down, cannot reload segments: %s in table: %s", segmentNames,
         _tableNameWithType);
-    _logger.info("Reloading segments: {} with forceDownload: {}, onlyIfNeeded: {}", segmentNames, forceDownload,
-        onlyIfNeeded);
+    _logger.info("Reloading segments: {} with forceDownload: {}, onlyIfNeeded: {}, repair: {}", segmentNames,
+        forceDownload, onlyIfNeeded, repair);
     List<SegmentDataManager> segmentDataManagers = new ArrayList<>(segmentNames.size());
     List<String> missingSegments = new ArrayList<>();
     for (String segmentName : segmentNames) {
@@ -811,10 +824,11 @@ public abstract class BaseTableDataManager implements TableDataManager {
     }
     if (!segmentDataManagers.isEmpty()) {
       IndexLoadingConfig indexLoadingConfig = fetchIndexLoadingConfig();
-      List<SegmentDataManager> segmentsToReload = onlyIfNeeded && !forceDownload
+      logRepairStart(repair, segmentDataManagers.size(), reloadJobId);
+      List<SegmentDataManager> segmentsToReload = onlyIfNeeded && !forceDownload && !repair
           ? selectSegmentsNeedingReload(segmentDataManagers, indexLoadingConfig, reloadJobId) : segmentDataManagers;
       if (!segmentsToReload.isEmpty()) {
-        reloadSegments(segmentsToReload, indexLoadingConfig, forceDownload, reloadJobId);
+        reloadSegments(segmentsToReload, indexLoadingConfig, forceDownload, repair, reloadJobId);
       }
     }
     if (missingSegments.isEmpty()) {
@@ -823,6 +837,13 @@ public abstract class BaseTableDataManager implements TableDataManager {
     } else {
       _logger.warn("Reloaded {}/{} segments with forceDownload: {}, onlyIfNeeded: {}, missing segments: {}",
           segmentDataManagers.size(), segmentNames.size(), forceDownload, onlyIfNeeded, missingSegments);
+    }
+  }
+
+  private void logRepairStart(boolean repair, int numSegments, @Nullable String reloadJobId) {
+    if (repair) {
+      _logger.info("Repairing {} segments of table: {} from local copies, reload job: {}", numSegments,
+          _tableNameWithType, reloadJobId);
     }
   }
 
@@ -1039,7 +1060,8 @@ public abstract class BaseTableDataManager implements TableDataManager {
     partitionManager.preloadSegments(indexLoadingConfig);
   }
 
-  protected void handleUpsert(ImmutableSegment immutableSegment, @Nullable SegmentZKMetadata zkMetadata) {
+  protected void handleUpsert(ImmutableSegment immutableSegment, @Nullable SegmentZKMetadata zkMetadata,
+      boolean rebuildUpsertMetadata) {
     String segmentName = immutableSegment.getSegmentName();
     _logger.info("Adding immutable segment: {} with upsert enabled", segmentName);
     Integer partitionId;
@@ -1095,7 +1117,8 @@ public abstract class BaseTableDataManager implements TableDataManager {
         // while the replacement moves keys from other segments to it.
         partitionUpsertMetadataManager.trackNewlyAddedSegment(segmentName);
       }
-      replaceUpsertSegment(segmentName, oldSegmentManager, newSegmentManager, partitionUpsertMetadataManager);
+      replaceUpsertSegment(segmentName, oldSegmentManager, newSegmentManager, partitionUpsertMetadataManager,
+          rebuildUpsertMetadata);
     }
   }
 
@@ -1109,10 +1132,26 @@ public abstract class BaseTableDataManager implements TableDataManager {
   /// moved to the new segment are then not served until the transition replaces the old segment. Otherwise, under SYNC
   /// and SNAPSHOT, the `DuoSegmentDataManager` stays registered and keeps serving both segments.
   protected void replaceUpsertSegment(String segmentName, SegmentDataManager oldSegmentManager,
-      ImmutableSegmentDataManager newSegmentManager, PartitionUpsertMetadataManager partitionUpsertMetadataManager) {
+      ImmutableSegmentDataManager newSegmentManager, PartitionUpsertMetadataManager partitionUpsertMetadataManager,
+      boolean rebuildUpsertMetadata) {
     IndexSegment oldSegment = oldSegmentManager.getSegment();
     ImmutableSegment immutableSegment = newSegmentManager.getSegment();
     UpsertConfig.ConsistencyMode consistencyMode = _tableUpsertMetadataManager.getContext().getConsistencyMode();
+    // A new copy of the same data, such as a reload that kept the local files, can take over the old copy's upsert
+    // state without a replay. The two copies then share their valid docs, so the new copy replaces the old one in a
+    // single registration, without the window below where queries can see both. A forced download and a repair always
+    // replay, so an operator can rebuild the upsert state that the in place path would keep. On a table with snapshots
+    // and a metadata or deleted keys TTL, that replay reads only the valid docs of the old copy's snapshot, so it does
+    // not repair them. A segment whose add failed always replays too, because its old copy holds partial valid docs
+    // that the replay must rebuild.
+    if (!rebuildUpsertMetadata && !hasUninitializedUpsertMetadata(oldSegmentManager)
+        && partitionUpsertMetadataManager.tryReplaceSegmentInPlace(immutableSegment, oldSegment)) {
+      newSegmentManager.markPartitionMetadataInitialized();
+      registerSegment(segmentName, newSegmentManager, partitionUpsertMetadataManager);
+      oldSegmentManager.offload();
+      releaseSegment(oldSegmentManager);
+      return;
+    }
     SegmentDataManager duoSegmentDataManager = null;
     if (consistencyMode != UpsertConfig.ConsistencyMode.NONE) {
       // For consistency modes, keep both old and new segments visible to queries during replacement so that queries
@@ -1285,14 +1324,14 @@ public abstract class BaseTableDataManager implements TableDataManager {
   }
 
   protected void reloadSegments(List<SegmentDataManager> segmentDataManagers, IndexLoadingConfig indexLoadingConfig,
-      boolean forceDownload, String reloadJobId)
+      boolean forceDownload, boolean repair, String reloadJobId)
       throws Exception {
     List<String> failedSegments = new ArrayList<>();
     AtomicReference<Throwable> sampleException = new AtomicReference<>();
     CompletableFuture.allOf(segmentDataManagers.stream().map(segmentDataManager -> CompletableFuture.runAsync(() -> {
       String segmentName = segmentDataManager.getSegmentName();
       try {
-        reloadSegment(segmentDataManager, indexLoadingConfig, forceDownload);
+        reloadSegment(segmentDataManager, indexLoadingConfig, forceDownload, repair);
       } catch (Throwable t) {
         _logger.error("Caught exception while reloading segment: {}", segmentName, t);
         failedSegments.add(segmentName);
@@ -1310,7 +1349,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
   }
 
   protected void reloadSegment(SegmentDataManager segmentDataManager, IndexLoadingConfig indexLoadingConfig,
-      boolean forceDownload)
+      boolean forceDownload, boolean repair)
       throws Exception {
     String segmentName = segmentDataManager.getSegmentName();
     if (segmentDataManager instanceof RealtimeSegmentDataManager) {
@@ -1347,13 +1386,15 @@ public abstract class BaseTableDataManager implements TableDataManager {
     } else {
       SegmentZKMetadata zkMetadata = fetchZKMetadata(segmentName);
       SegmentMetadata localMetadata = segmentDataManager.getSegment().getSegmentMetadata();
-      reloadSegment(segmentName, indexLoadingConfig, zkMetadata, localMetadata, forceDownload);
+      reloadSegment(segmentName, indexLoadingConfig, zkMetadata, localMetadata, forceDownload, repair);
     }
   }
 
+  /// `repair` keeps the local copy, like a plain reload, but makes an upsert table rebuild the segment's upsert
+  /// metadata from its rows, like a forced download.
   @VisibleForTesting
   public void reloadSegment(String segmentName, IndexLoadingConfig indexLoadingConfig, SegmentZKMetadata zkMetadata,
-      SegmentMetadata localMetadata, boolean forceDownload)
+      SegmentMetadata localMetadata, boolean forceDownload, boolean repair)
       throws Exception {
     String segmentTier = getSegmentCurrentTier(segmentName);
     indexLoadingConfig = indexLoadingConfig.copyWithSegmentTier(segmentTier);
@@ -1464,7 +1505,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
                 segmentName);
             // No reprocessing needed, reuse the same segment
             ImmutableSegment segment = ImmutableSegmentLoader.load(segmentDirectory, indexLoadingConfig);
-            addSegment(segment, zkMetadata);
+            addSegment(segment, zkMetadata, forceDownload || repair);
             return;
           }
           if (reusableDirectory != null) {
@@ -1472,7 +1513,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
               // The validDocIds bitmap lives only in the local copy, so the reload must carry it over by copying.
               closeSegmentDirectoryQuietly(reusableDirectory);
             } else if (tryLoadReusedDirectory(indexDir, segmentDirectory, reusableDirectory, indexLoadingConfig,
-                zkMetadata)) {
+                zkMetadata, repair)) {
               return;
             }
           }
@@ -1496,7 +1537,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
             TierConfigUtils.normalizeTierName(zkMetadata.getTier()));
         ImmutableSegment segment = ImmutableSegmentLoader.load(indexDir, indexLoadingConfig,
             _segmentOperationsThrottlerSet, zkMetadata);
-        addSegment(segment, zkMetadata);
+        addSegment(segment, zkMetadata, forceDownload || repair);
 
         // Remove backup directory to mark the completion of segment reloading.
         removeBackup(indexDir);
@@ -1576,7 +1617,8 @@ public abstract class BaseTableDataManager implements TableDataManager {
   /// that the reload copies `currentDirectory` out and reprocesses it instead of failing on the same directory every
   /// time. An interrupt propagates, after closing both directories.
   private boolean tryLoadReusedDirectory(File indexDir, SegmentDirectory currentDirectory,
-      SegmentDirectory reusableDirectory, IndexLoadingConfig indexLoadingConfig, SegmentZKMetadata zkMetadata)
+      SegmentDirectory reusableDirectory, IndexLoadingConfig indexLoadingConfig, SegmentZKMetadata zkMetadata,
+      boolean repair)
       throws Exception {
     String segmentName = zkMetadata.getSegmentName();
     String targetTier = TierConfigUtils.normalizeTierName(zkMetadata.getTier());
@@ -1596,7 +1638,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
       return false;
     }
     closeSegmentDirectoryQuietly(currentDirectory);
-    addSegment(segment, zkMetadata);
+    addSegment(segment, zkMetadata, repair);
     removeLocalCopy(indexDir);
     return true;
   }
