@@ -211,6 +211,16 @@ public final class TableConfigRedactionUtils {
     return value != null && isPlaceholder(value);
   }
 
+  /// Internal controller guard that rejects redaction markers in table configurations submitted for persistence.
+  ///
+  /// @throws UnresolvedCredentialException if a credential is still represented by a marker
+  public static void rejectRedactedValues(TableConfig tableConfig) {
+    Objects.requireNonNull(tableConfig, "tableConfig must not be null");
+    if (containsRestorableMarker(tableConfigTree(tableConfig), null, false)) {
+      throw new UnresolvedCredentialException();
+    }
+  }
+
   /// Returns a deep-copied submitted config with unchanged redaction markers restored from the unresolved stored
   /// config. New literal values are retained as intentional credential replacements.
   ///
