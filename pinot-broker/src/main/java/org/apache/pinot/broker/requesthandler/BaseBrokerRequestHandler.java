@@ -49,6 +49,7 @@ import org.apache.pinot.common.metrics.BrokerQueryPhase;
 import org.apache.pinot.common.response.BrokerResponse;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
 import org.apache.pinot.common.response.broker.QueryProcessingException;
+import org.apache.pinot.common.utils.config.QueryOptionsUtils;
 import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.TargetType;
@@ -78,6 +79,8 @@ import org.slf4j.LoggerFactory;
 public abstract class BaseBrokerRequestHandler implements BrokerRequestHandler, PinotClusterConfigChangeListener {
   private static final Logger LOGGER = LoggerFactory.getLogger(BaseBrokerRequestHandler.class);
   private static final String ALL_ROLES_QUERY_FINGERPRINTING = "pinot.all.enable.query.fingerprinting";
+  private static final String CURSOR_UNAVAILABLE =
+      "Cursor pagination is unavailable for this query. Run a regular query without a cursor.";
   protected final PinotConfiguration _config;
   protected final String _brokerId;
   protected final RoutingManager _routingManager;
@@ -276,6 +279,11 @@ public abstract class BaseBrokerRequestHandler implements BrokerRequestHandler, 
     BrokerResponse brokerResponse =
         handleRequest(requestId, query, sqlNodeAndOptions, request, requesterIdentity, requestContext, httpHeaders,
             accessControl);
+    if (QueryOptionsUtils.isGetCursor(sqlNodeAndOptions.getOptions()) && brokerResponse.getExceptionsSize() == 0
+        && !canStoreCursor(brokerResponse, requestContext, requesterIdentity, httpHeaders, accessControl)) {
+      requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
+      brokerResponse = new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION, CURSOR_UNAVAILABLE);
+    }
     brokerResponse.setBrokerId(_brokerId);
     brokerResponse.setRequestId(Long.toString(requestId));
     onQueryCompletion(requestContext, brokerResponse);
@@ -296,6 +304,28 @@ public abstract class BaseBrokerRequestHandler implements BrokerRequestHandler, 
       JsonNode request, @Nullable RequesterIdentity requesterIdentity, RequestContext requestContext,
       @Nullable HttpHeaders httpHeaders, AccessControl accessControl)
       throws Exception;
+
+  /// Check each subquery before consuming its result. The outer response only reports its own filters,
+  /// and a later policy lookup may no longer return the filters applied by the subquery.
+  protected static void recordCursorSubquery(RequestContext parentContext, BrokerResponse response) {
+    if (response.getRLSFiltersApplied()) {
+      parentContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
+      throw QueryErrorCode.QUERY_VALIDATION.asException(CURSOR_UNAVAILABLE);
+    }
+    parentContext.addCursorSubqueryTables(response.getTablesQueried());
+  }
+
+  private boolean canStoreCursor(BrokerResponse response, RequestContext context, @Nullable RequesterIdentity requester,
+      @Nullable HttpHeaders headers, AccessControl accessControl) {
+    Set<String> tables = context.getAuthorizedQueryTables();
+    Set<String> logicalTables = context.getAuthorizedLogicalTables();
+    Set<String> physicalTables = context.getAuthorizedPhysicalTables();
+    return !response.getRLSFiltersApplied() && tables != null && logicalTables != null && physicalTables != null
+        && (!tables.isEmpty() || response.getTablesQueried().isEmpty())
+        && context.getAuthorizedLookupTables() != null && context.getCursorSubqueryTables() != null
+        && AccessControl.authorizeCursorTables(accessControl, requester, headers, tables, logicalTables,
+            physicalTables, _enableRowColumnLevelAuth).hasAccess();
+  }
 
   /// Validates whether the requester has access to all the tables.
   protected TableAuthorizationResult hasTableAccess(RequesterIdentity requesterIdentity, Set<String> tableNames,

@@ -32,6 +32,18 @@ public class JsonResponseSerde {
   public void serializeCursorMetadata(CursorResponse response, OutputStream stream)
       throws IOException {
     ObjectNode metadata = (ObjectNode) JsonUtils.objectToJsonNode(response);
+    Set<String> authorizedQueryTables = response.getAuthorizedQueryTables();
+    if (authorizedQueryTables != null) {
+      metadata.set("authorizedQueryTables", JsonUtils.objectToJsonNode(authorizedQueryTables));
+    }
+    Set<String> authorizedLogicalTables = response.getAuthorizedLogicalTables();
+    if (authorizedLogicalTables != null) {
+      metadata.set("authorizedLogicalTables", JsonUtils.objectToJsonNode(authorizedLogicalTables));
+    }
+    Set<String> authorizedPhysicalTables = response.getAuthorizedPhysicalTables();
+    if (authorizedPhysicalTables != null) {
+      metadata.set("authorizedPhysicalTables", JsonUtils.objectToJsonNode(authorizedPhysicalTables));
+    }
     Set<String> authorizedLookupTables = response.getAuthorizedLookupTables();
     if (authorizedLookupTables != null) {
       metadata.set("authorizedLookupTables", JsonUtils.objectToJsonNode(authorizedLookupTables));
