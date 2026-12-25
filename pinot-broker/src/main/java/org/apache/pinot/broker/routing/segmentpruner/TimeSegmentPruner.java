@@ -21,6 +21,7 @@ package org.apache.pinot.broker.routing.segmentpruner;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -42,6 +43,7 @@ import org.apache.pinot.common.request.Literal;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.data.DateTimeFieldSpec;
 import org.apache.pinot.spi.data.DateTimeFormatSpec;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.CommonConstants.Query.Range;
 import org.apache.pinot.sql.FilterKind;
@@ -54,11 +56,12 @@ import org.slf4j.LoggerFactory;
 /// supports queries with filter (or nested filter) of EQUALITY and RANGE predicates.
 ///
 /// The pruner compares the times that values and literals name, while the server compares the column's stored values.
-/// A range predicate prunes only when the values sort as the times they name (see [#valuesSortAsTimes]), and an
+/// A predicate prunes only when the values sort as the times they name (see [#valuesSortAsTimes]), and an
 /// exclusive bound or a NOT moves by a millisecond only when no two values share one (see [#isExactInMillis]).
 public class TimeSegmentPruner implements SegmentPruner {
   private static final Logger LOGGER = LoggerFactory.getLogger(TimeSegmentPruner.class);
-  private static final long MIN_START_TIME = 0;
+  /// Not 0: a value can name a time before 1970, such as a `1900-01-01` placeholder, which `< '1950-01-01'` matches.
+  private static final long MIN_START_TIME = Long.MIN_VALUE;
   private static final long MAX_END_TIME = Long.MAX_VALUE;
   private static final Interval DEFAULT_INTERVAL = new Interval(MIN_START_TIME, MAX_END_TIME);
   /// The rank of the hour in a simple date format pattern (see [#fieldRank]).
@@ -67,8 +70,7 @@ public class TimeSegmentPruner implements SegmentPruner {
   private final String _tableNameWithType;
   private final String _timeColumn;
   private final DateTimeFormatSpec _timeFormatSpec;
-  /// Whether the server's order of the column's values is the order of the times they name, so the range of values a
-  /// range predicate matches covers the same times. Range predicates are not pruned otherwise.
+  /// Whether the stored extrema bound every value after conversion to time.
   private final boolean _valuesSortAsTimes;
   /// Whether each value names a whole millisecond and no two values name the same one, so a value above (or below) a
   /// literal is at least a millisecond above (or below) it. An exclusive bound and a NOT can only use the millisecond
@@ -91,7 +93,7 @@ public class TimeSegmentPruner implements SegmentPruner {
     _timeColumn = timeFieldSpec.getName();
     _timeFormatSpec = timeFieldSpec.getFormatSpec();
     _valuesSortAsTimes = valuesSortAsTimes(timeFieldSpec);
-    _exactInMillis = isExactInMillis(_timeFormatSpec);
+    _exactInMillis = isExactInMillis(timeFieldSpec);
   }
 
   /// Whether the column's values sort as the times they name. An epoch or timestamp number does, but not its text:
@@ -183,15 +185,27 @@ public class TimeSegmentPruner implements SegmentPruner {
     }
   }
 
-  /// Whether the format's values name whole milliseconds, one value to a millisecond at most. An epoch in microseconds
-  /// or nanoseconds does not: many values share a millisecond, and converting one truncates it.
+  /// Whether the column's values name whole milliseconds, one value to a millisecond at most. An epoch in microseconds
+  /// or nanoseconds does not: many values share a millisecond, and converting one truncates it. Neither does an epoch
+  /// that is not stored as a whole number, nor text with more than three fraction digits. Text that does not sort as
+  /// its times may name one time in two ways, as with a zone.
   @VisibleForTesting
-  static boolean isExactInMillis(DateTimeFormatSpec formatSpec) {
-    if (formatSpec.getTimeFormat() != DateTimeFieldSpec.TimeFormat.EPOCH) {
-      return true;
+  static boolean isExactInMillis(DateTimeFieldSpec timeFieldSpec) {
+    DateTimeFormatSpec formatSpec = timeFieldSpec.getFormatSpec();
+    DataType storedType = timeFieldSpec.getDataType().getStoredType();
+    boolean wholeNumber = storedType == DataType.INT || storedType == DataType.LONG;
+    switch (formatSpec.getTimeFormat()) {
+      case EPOCH:
+        long stepNanos = formatSpec.getColumnUnit().toNanos(formatSpec.getColumnSize());
+        return wholeNumber && stepNanos % TimeUnit.MILLISECONDS.toNanos(1) == 0;
+      case TIMESTAMP:
+        return wholeNumber;
+      case SIMPLE_DATE_FORMAT:
+        // The fraction is one run of 'S' in a pattern that sorts as its times
+        return valuesSortAsTimes(timeFieldSpec) && !formatSpec.getSDFPattern().contains("SSSS");
+      default:
+        return false;
     }
-    long stepNanos = formatSpec.getColumnUnit().toNanos(formatSpec.getColumnSize());
-    return stepNanos % TimeUnit.MILLISECONDS.toNanos(1) == 0;
   }
 
   @Override
@@ -273,13 +287,17 @@ public class TimeSegmentPruner implements SegmentPruner {
   ///       M: # of qualified intersected segments).
   @Override
   public Set<String> prune(BrokerRequest brokerRequest, Set<String> segments) {
+    // The writer parses the stored min and max. Even equality can match outside that interval.
+    if (!_valuesSortAsTimes) {
+      return segments;
+    }
     IntervalTree<String> intervalTree = _intervalTree;
     Expression filterExpression = brokerRequest.getPinotQuery().getFilterExpression();
     if (filterExpression == null) {
       return segments;
     }
 
-    List<Interval> intervals = getFilterTimeIntervals(filterExpression);
+    List<Interval> intervals = getFilterTimeIntervals(filterExpression, false);
     if (intervals == null) {
       // Cannot prune based on time for input request
       return segments;
@@ -306,33 +324,40 @@ public class TimeSegmentPruner implements SegmentPruner {
   ///         time > 100')
   ///         Sorted time intervals without overlapping if time condition is valid
   ///
+  /// An AND may ignore a child it cannot place, such as `MOD(time, 2) = 1`, since its other children's intervals still
+  /// hold every time it matches. Their complement does not hold every time a NOT of it matches, so with `exact`, set
+  /// below a NOT, such an AND returns null.
+  ///
   /// TODO: 1. Merge adjacent intervals
   ///       2. Set interval boundary using time granularity instead of millis
   @Nullable
-  private List<Interval> getFilterTimeIntervals(Expression filterExpression) {
+  private List<Interval> getFilterTimeIntervals(Expression filterExpression, boolean exact) {
     Function function = filterExpression.getFunctionCall();
     FilterKind filterKind = FilterKind.valueOf(function.getOperator());
     List<Expression> operands = function.getOperands();
     switch (filterKind) {
       case AND:
         List<List<Interval>> andIntervals = new ArrayList<>();
+        boolean ignoredChild = false;
         for (Expression child : operands) {
-          List<Interval> childIntervals = getFilterTimeIntervals(child);
+          List<Interval> childIntervals = getFilterTimeIntervals(child, exact);
           if (childIntervals != null) {
             if (childIntervals.isEmpty()) {
               return List.of();
             }
             andIntervals.add(childIntervals);
+          } else {
+            ignoredChild = true;
           }
         }
-        if (andIntervals.isEmpty()) {
+        if (andIntervals.isEmpty() || exact && ignoredChild) {
           return null;
         }
         return getIntersectionSortedIntervals(andIntervals);
       case OR:
         List<List<Interval>> orIntervals = new ArrayList<>();
         for (Expression child : operands) {
-          List<Interval> childIntervals = getFilterTimeIntervals(child);
+          List<Interval> childIntervals = getFilterTimeIntervals(child, exact);
           if (childIntervals == null) {
             return null;
           } else {
@@ -347,7 +372,7 @@ public class TimeSegmentPruner implements SegmentPruner {
           // complement may leave out values the NOT matches
           return null;
         }
-        List<Interval> childIntervals = getFilterTimeIntervals(operands.get(0));
+        List<Interval> childIntervals = getFilterTimeIntervals(operands.get(0), true);
         if (childIntervals == null) {
           return null;
         } else {
@@ -355,8 +380,8 @@ public class TimeSegmentPruner implements SegmentPruner {
         }
       case EQUALS:
         if (isTimeColumn(operands.get(0))) {
-          long timestamp = toMillisSinceEpoch(operands.get(1));
-          return List.of(new Interval(timestamp, timestamp));
+          Long timestamp = toMillisSinceEpoch(operands.get(1));
+          return timestamp != null ? List.of(new Interval(timestamp, timestamp)) : null;
         }
         return null;
       case IN:
@@ -364,39 +389,50 @@ public class TimeSegmentPruner implements SegmentPruner {
           int numOperands = operands.size();
           List<Interval> intervals = new ArrayList<>(numOperands - 1);
           for (int i = 1; i < numOperands; i++) {
-            long timestamp = toMillisSinceEpoch(operands.get(i));
+            Long timestamp = toMillisSinceEpoch(operands.get(i));
+            if (timestamp == null) {
+              return null;
+            }
             intervals.add(new Interval(timestamp, timestamp));
           }
+          // The query lists the values in any order, and the callers need sorted intervals
+          Collections.sort(intervals);
           return intervals;
         }
         return null;
       case GREATER_THAN:
-        if (isTimeRange(operands.get(0))) {
-          return getInterval(toMillisSinceEpoch(operands.get(1)) + exclusiveStep(), MAX_END_TIME);
+        if (isTimeColumn(operands.get(0))) {
+          Long lower = toMillisSinceEpoch(operands.get(1));
+          return lower != null ? getInterval(lower, true, MAX_END_TIME, false) : null;
         }
         return null;
       case GREATER_THAN_OR_EQUAL:
-        if (isTimeRange(operands.get(0))) {
-          return getInterval(toMillisSinceEpoch(operands.get(1)), MAX_END_TIME);
+        if (isTimeColumn(operands.get(0))) {
+          Long lower = toMillisSinceEpoch(operands.get(1));
+          return lower != null ? getInterval(lower, MAX_END_TIME) : null;
         }
         return null;
       case LESS_THAN:
-        if (isTimeRange(operands.get(0))) {
-          return getInterval(MIN_START_TIME, toMillisSinceEpoch(operands.get(1)) - exclusiveStep());
+        if (isTimeColumn(operands.get(0))) {
+          Long upper = toMillisSinceEpoch(operands.get(1));
+          return upper != null ? getInterval(MIN_START_TIME, false, upper, true) : null;
         }
         return null;
       case LESS_THAN_OR_EQUAL:
-        if (isTimeRange(operands.get(0))) {
-          return getInterval(MIN_START_TIME, toMillisSinceEpoch(operands.get(1)));
+        if (isTimeColumn(operands.get(0))) {
+          Long upper = toMillisSinceEpoch(operands.get(1));
+          return upper != null ? getInterval(MIN_START_TIME, upper) : null;
         }
         return null;
       case BETWEEN:
-        if (isTimeRange(operands.get(0))) {
-          return getInterval(toMillisSinceEpoch(operands.get(1)), toMillisSinceEpoch(operands.get(2)));
+        if (isTimeColumn(operands.get(0))) {
+          Long lower = toMillisSinceEpoch(operands.get(1));
+          Long upper = toMillisSinceEpoch(operands.get(2));
+          return lower != null && upper != null ? getInterval(lower, upper) : null;
         }
         return null;
       case RANGE:
-        if (isTimeRange(operands.get(0))) {
+        if (isTimeColumn(operands.get(0))) {
           return parseInterval(operands.get(1).getLiteral().getStringValue());
         }
         return null;
@@ -511,18 +547,21 @@ public class TimeSegmentPruner implements SegmentPruner {
     return identifier != null && identifier.getName().equals(_timeColumn);
   }
 
-  /// Whether `expression` is the time column and a range predicate on it can be pruned.
-  private boolean isTimeRange(Expression expression) {
-    return _valuesSortAsTimes && isTimeColumn(expression);
+  /// Only exact values can exclude the entire boundary millisecond. Never wrap an empty range into a full one.
+  private List<Interval> getInterval(long start, boolean startExclusive, long end, boolean endExclusive) {
+    if (_exactInMillis) {
+      if ((startExclusive && start == MAX_END_TIME) || (endExclusive && end == MIN_START_TIME)) {
+        return List.of();
+      }
+      return getInterval(startExclusive ? start + 1 : start, endExclusive ? end - 1 : end);
+    }
+    return getInterval(start, end);
   }
 
-  /// How far an exclusive bound moves the interval past the literal's millisecond. A value of a format that is not
-  /// exact in milliseconds may share the literal's millisecond, so the bound keeps that millisecond.
-  private long exclusiveStep() {
-    return _exactInMillis ? 1 : 0;
-  }
-
-  private long toMillisSinceEpoch(Expression expression) {
+  /// The time a literal names, or null if it cannot be placed among the column's values (see
+  /// [#toMillisSinceEpoch(String)]).
+  @Nullable
+  private Long toMillisSinceEpoch(Expression expression) {
     Literal literal = expression.getLiteral();
     Preconditions.checkArgument(literal != null, "Literal is required for time column filter, got: %s", expression);
     String value;
@@ -540,33 +579,52 @@ public class TimeSegmentPruner implements SegmentPruner {
       default:
         throw new IllegalStateException("Unsupported literal type: " + type + " as time column filter");
     }
-    return _timeFormatSpec.fromFormatToMillis(value);
+    return toMillisSinceEpoch(value);
   }
 
-  /// Parse interval to millisecond as \[min, max\] with both sides included.
-  /// E.g. '(\* 16311\]' is parsed as \[0, 16311\], '(1455 16311)' is parsed as \[1456, 16310\] when values are
-  /// exact in milliseconds (see [#exclusiveStep])
+  /// A permissively parsed date can sort apart from its time, e.g. 2026-3-5 after 2026-12-01.
+  @Nullable
+  private Long toMillisSinceEpoch(String text) {
+    if (_timeFormatSpec.getTimeFormat() != DateTimeFieldSpec.TimeFormat.SIMPLE_DATE_FORMAT) {
+      return _timeFormatSpec.fromFormatToMillis(text);
+    }
+    try {
+      long timeMs = _timeFormatSpec.fromFormatToMillis(text);
+      return text.equals(_timeFormatSpec.fromMillisToFormat(timeMs)) ? timeMs : null;
+    } catch (IllegalArgumentException e) {
+      return null;
+    }
+  }
+
+  /// Parse interval to millisecond as \[min, max\] with both sides included, or null if a bound cannot be placed.
+  /// E.g. '(\* 16311\]' is parsed as \[MIN_START_TIME, 16311\], '(1455 16311)' is parsed as \[1456, 16310\] when
+  /// values are exact in milliseconds
+  @Nullable
   private List<Interval> parseInterval(String rangeString) {
     long startTime = MIN_START_TIME;
     long endTime = MAX_END_TIME;
     int length = rangeString.length();
-    boolean startExclusive = rangeString.charAt(0) == Range.LOWER_EXCLUSIVE;
-    boolean endExclusive = rangeString.charAt(length - 1) == Range.UPPER_EXCLUSIVE;
+    boolean startExclusive = false;
+    boolean endExclusive = false;
     String interval = rangeString.substring(1, length - 1);
     String[] split = StringUtils.split(interval, Range.DELIMITER);
     if (!split[0].equals(Range.UNBOUNDED)) {
-      startTime = _timeFormatSpec.fromFormatToMillis(split[0]);
-      if (startExclusive) {
-        startTime += exclusiveStep();
+      Long lower = toMillisSinceEpoch(split[0]);
+      if (lower == null) {
+        return null;
       }
+      startTime = lower;
+      startExclusive = rangeString.charAt(0) == Range.LOWER_EXCLUSIVE;
     }
     if (!split[1].equals(Range.UNBOUNDED)) {
-      endTime = _timeFormatSpec.fromFormatToMillis(split[1]);
-      if (endExclusive) {
-        endTime -= exclusiveStep();
+      Long upper = toMillisSinceEpoch(split[1]);
+      if (upper == null) {
+        return null;
       }
+      endTime = upper;
+      endExclusive = rangeString.charAt(length - 1) == Range.UPPER_EXCLUSIVE;
     }
-    return getInterval(startTime, endTime);
+    return getInterval(startTime, startExclusive, endTime, endExclusive);
   }
 
   private static List<Interval> getInterval(long inclusiveStart, long inclusiveEnd) {

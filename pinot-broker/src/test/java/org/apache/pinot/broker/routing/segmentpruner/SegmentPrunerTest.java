@@ -40,6 +40,7 @@ import org.apache.pinot.common.metadata.ZKMetadataProvider;
 import org.apache.pinot.common.metadata.segment.SegmentPartitionMetadata;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.request.BrokerRequest;
+import org.apache.pinot.common.request.Function;
 import org.apache.pinot.controller.helix.ControllerTest;
 import org.apache.pinot.segment.spi.partition.metadata.ColumnPartitionMetadata;
 import org.apache.pinot.spi.config.table.ColumnPartitionConfig;
@@ -709,12 +710,22 @@ public class SegmentPrunerTest extends ControllerTest {
     assertEquals(segmentPruner.prune(brokerRequest6, input), input);
   }
 
-  /// The server compares the column's stored values, so a range predicate prunes only when they sort as the times they
-  /// name. `dd-MM-yyyy` text sorts by day of month first, so the server matches `"31-01-2026"` for `> '15-03-2026'`,
-  /// though January 31 is before March 15, and an epoch stored as text sorts `"1000"` below `"999"`. Equality still
-  /// prunes: equal text names equal times.
   @Test
-  public void testTimeSegmentPrunerKeepsRangesOverTextNotInTimeOrder() {
+  public void testTimeSegmentPrunerKeepsInteriorTextValue() {
+    DateTimeFieldSpec days =
+        new DateTimeFieldSpec(TIME_COLUMN, DataType.STRING, "SIMPLE_DATE_FORMAT|yyyy-M-d", "1:DAYS");
+    // October sorts between January and February in the stored text.
+    TimeSegmentPruner pruner = initSingleSegmentPruner(days, days.getFormatSpec().fromFormatToMillis("2026-1-5"),
+        days.getFormatSpec().fromFormatToMillis("2026-2-1"));
+    assertTrue(isKept(pruner, "timeColumn = '2026-10-3'"));
+    assertTrue(isKept(pruner, "timeColumn IN ('2026-10-3', '2026-11-1')"));
+  }
+
+  /// The server compares the column's stored values, so a predicate prunes only when they sort as the times they
+  /// name. `dd-MM-yyyy` text sorts by day of month first, so the server matches `"31-01-2026"` for `> '15-03-2026'`,
+  /// though January 31 is before March 15, and an epoch stored as text sorts `"1000"` below `"999"`.
+  @Test
+  public void testTimeSegmentPrunerKeepsPredicatesOverTextNotInTimeOrder() {
     DateTimeFieldSpec days = new DateTimeFieldSpec(TIME_COLUMN, DataType.STRING, "SIMPLE_DATE_FORMAT|dd-MM-yyyy",
         "1:DAYS");
     TimeSegmentPruner dayPruner = initSingleSegmentPruner(days, days.getFormatSpec().fromFormatToMillis("31-01-2026"),
@@ -725,15 +736,15 @@ public class SegmentPrunerTest extends ControllerTest {
         "NOT timeColumn <= '15-03-2026'", "timeColumn > '15-03-2026' AND timeColumn <> '30-03-2026'")) {
       assertTrue(isKept(dayPruner, filter), filter);
     }
-    assertFalse(isKept(dayPruner, "timeColumn = '30-03-2026'"));
-    assertFalse(isKept(dayPruner, "timeColumn IN ('30-03-2026', '15-01-2026')"));
+    assertTrue(isKept(dayPruner, "timeColumn = '30-03-2026'"));
+    assertTrue(isKept(dayPruner, "timeColumn IN ('30-03-2026', '15-01-2026')"));
     assertTrue(isKept(dayPruner, "timeColumn IN ('30-03-2026', '31-01-2026')"));
 
     DateTimeFieldSpec textEpoch = new DateTimeFieldSpec(TIME_COLUMN, DataType.STRING, "1:MILLISECONDS:EPOCH",
         "1:MILLISECONDS");
     TimeSegmentPruner textEpochPruner = initSingleSegmentPruner(textEpoch, 1000, 2000);
     assertTrue(isKept(textEpochPruner, "timeColumn < 999"));
-    assertFalse(isKept(textEpochPruner, "timeColumn = 999"));
+    assertTrue(isKept(textEpochPruner, "timeColumn = 999"));
 
     // Text that sorts as its times still prunes ranges
     DateTimeFieldSpec isoDays = new DateTimeFieldSpec(TIME_COLUMN, DataType.STRING, "SIMPLE_DATE_FORMAT|yyyy-MM-dd",
@@ -808,20 +819,124 @@ public class SegmentPrunerTest extends ControllerTest {
     assertFalse(isKept(millisPruner, "timeColumn > 1700000000000"));
     assertFalse(isKept(millisPruner, "timeColumn < 1700000000000"));
     assertFalse(isKept(millisPruner, "NOT timeColumn <= 1700000000000"));
+    assertTrue(isKept(millisPruner, "NOT timeColumn > '9223372036854775807'"));
+    assertTrue(isKept(millisPruner, "NOT timeColumn < '-9223372036854775808'"));
   }
 
   @Test(dataProvider = "millisecondExactness")
-  public void testIsExactInMillis(String format, boolean exact) {
-    assertEquals(TimeSegmentPruner.isExactInMillis(new DateTimeFormatSpec(format)), exact, format);
+  public void testIsExactInMillis(DataType dataType, String format, boolean exact) {
+    assertEquals(TimeSegmentPruner.isExactInMillis(new DateTimeFieldSpec(TIME_COLUMN, dataType, format, "1:DAYS")),
+        exact, dataType + " " + format);
   }
 
   @DataProvider
   public Object[][] millisecondExactness() {
     return new Object[][]{
-        {"1:MILLISECONDS:EPOCH", true}, {"1:DAYS:EPOCH", true}, {"5:MINUTES:EPOCH", true},
-        {"1000:MICROSECONDS:EPOCH", true}, {"1:MICROSECONDS:EPOCH", false}, {"1500:MICROSECONDS:EPOCH", false},
-        {"1:NANOSECONDS:EPOCH", false}, {"SIMPLE_DATE_FORMAT|yyyy-MM-dd", true}, {"TIMESTAMP", true}
+        {DataType.LONG, "1:MILLISECONDS:EPOCH", true}, {DataType.INT, "1:DAYS:EPOCH", true},
+        {DataType.LONG, "5:MINUTES:EPOCH", true}, {DataType.LONG, "1000:MICROSECONDS:EPOCH", true},
+        {DataType.LONG, "1:MICROSECONDS:EPOCH", false}, {DataType.LONG, "1500:MICROSECONDS:EPOCH", false},
+        {DataType.LONG, "1:NANOSECONDS:EPOCH", false}, {DataType.BIG_DECIMAL, "1:MILLISECONDS:EPOCH", false},
+        {DataType.DOUBLE, "1:MILLISECONDS:EPOCH", false}, {DataType.STRING, "1:MILLISECONDS:EPOCH", false},
+        {DataType.TIMESTAMP, "TIMESTAMP", true}, {DataType.STRING, "TIMESTAMP", false},
+        {DataType.STRING, "SIMPLE_DATE_FORMAT|yyyy-MM-dd", true},
+        {DataType.STRING, "SIMPLE_DATE_FORMAT|yyyy-MM-dd HH:mm:ss.SSS", true},
+        {DataType.STRING, "SIMPLE_DATE_FORMAT|yyyy-MM-dd HH:mm:ss.SSSSSS", false},
+        {DataType.STRING, "SIMPLE_DATE_FORMAT|yyyy-MM-dd'T'HH:mm:ssZ", false}
     };
+  }
+
+  /// Text with microseconds and a decimal epoch put many values in one millisecond, as a microsecond epoch does. The
+  /// segment holds `.123001` and `.123002`, or 1700000000000.25 and 1700000000000.75, all matched by each filter.
+  @Test
+  public void testTimeSegmentPrunerKeepsTheMillisecondOfTextAndDecimalFractions() {
+    DateTimeFieldSpec text = new DateTimeFieldSpec(TIME_COLUMN, DataType.STRING,
+        "SIMPLE_DATE_FORMAT|yyyy-MM-dd HH:mm:ss.SSSSSS", "1:MILLISECONDS");
+    long timeMs = text.getFormatSpec().fromFormatToMillis("2026-01-02 00:00:00.123001");
+    TimeSegmentPruner textPruner = initSingleSegmentPruner(text, timeMs, timeMs);
+    for (String filter : List.of("timeColumn > '2026-01-02 00:00:00.123000'",
+        "timeColumn < '2026-01-02 00:00:00.123003'", "NOT timeColumn <= '2026-01-02 00:00:00.123000'",
+        "NOT timeColumn = '2026-01-02 00:00:00.123000'")) {
+      assertTrue(isKept(textPruner, filter), filter);
+    }
+    assertFalse(isKept(textPruner, "timeColumn > '2026-01-02 00:00:00.124000'"));
+    // The format cannot round-trip sub-millisecond digits, so skip this bound.
+    assertTrue(isKept(textPruner, "timeColumn < '2026-01-02 00:00:00.122999'"));
+
+    DateTimeFieldSpec decimal = new DateTimeFieldSpec(TIME_COLUMN, DataType.BIG_DECIMAL, "1:MILLISECONDS:EPOCH",
+        "1:MILLISECONDS");
+    TimeSegmentPruner decimalPruner = initSingleSegmentPruner(decimal, 1700000000000L, 1700000000000L);
+    assertTrue(isKept(decimalPruner, "timeColumn > 1700000000000"));
+    assertTrue(isKept(decimalPruner, "NOT timeColumn <= 1700000000000"));
+    assertFalse(isKept(decimalPruner, "timeColumn > 1700000000001"));
+  }
+
+  /// `2026-3-1` parses as `yyyy-MM-dd`, but the server compares its text, and `"2026-12-01"` sorts before it. A
+  /// literal the format would write differently cannot be placed among the times, so the pruner ignores its predicate.
+  @Test
+  public void testTimeSegmentPrunerIgnoresLiteralsNotWrittenAsFormatted() {
+    DateTimeFieldSpec days =
+        new DateTimeFieldSpec(TIME_COLUMN, DataType.STRING, "SIMPLE_DATE_FORMAT|yyyy-MM-dd", "1:DAYS");
+    long december = days.getFormatSpec().fromFormatToMillis("2026-12-01");
+    TimeSegmentPruner dayPruner = initSingleSegmentPruner(days, december, december);
+    for (String filter : List.of("timeColumn < '2026-3-1'", "timeColumn <= '2026-3-1'",
+        "timeColumn BETWEEN '2026-01-01' AND '2026-3-1'", "NOT timeColumn > '2026-3-1'",
+        "NOT timeColumn = '2026-12-1'", "timeColumn > '2026-01-01' AND timeColumn < '2026-3-1'")) {
+      assertTrue(isKept(dayPruner, filter), filter);
+    }
+    assertFalse(isKept(dayPruner, "timeColumn < '2026-03-01'"));
+    assertFalse(isKept(dayPruner, "timeColumn < '2026-3-1' AND timeColumn < '2026-03-01'"));
+
+    for (String range : List.of("[2026-01-01\0002026-3-5)", "[2027-1-5\0002027-12-31]")) {
+      BrokerRequest request =
+          CalciteSqlCompiler.compileToBrokerRequest("SELECT * FROM testTable WHERE timeColumn < 'x'");
+      Function function = request.getPinotQuery().getFilterExpression().getFunctionCall();
+      function.setOperator("RANGE");
+      function.getOperands().get(1).getLiteral().setStringValue(range);
+      assertEquals(dayPruner.prune(request, Set.of("segment")), Set.of("segment"));
+    }
+
+    // As a number, 2026121 is below 20261201
+    DateTimeFieldSpec dayNumbers =
+        new DateTimeFieldSpec(TIME_COLUMN, DataType.INT, "SIMPLE_DATE_FORMAT|yyyyMMdd", "1:DAYS");
+    TimeSegmentPruner numberPruner = initSingleSegmentPruner(dayNumbers, december, december);
+    assertTrue(isKept(numberPruner, "timeColumn > 2026121"));
+    assertFalse(isKept(numberPruner, "timeColumn < 20261130"));
+  }
+
+  /// Combining filters needs their intervals in time order, whatever order an IN lists its values in.
+  @Test
+  public void testTimeSegmentPrunerKeepsTheSegmentForAnyInOrder() {
+    DateTimeFieldSpec millis =
+        new DateTimeFieldSpec(TIME_COLUMN, DataType.LONG, "1:MILLISECONDS:EPOCH", "1:MILLISECONDS");
+    TimeSegmentPruner segmentPruner = initSingleSegmentPruner(millis, 1000, 1000);
+    for (String values : List.of("(1000, 5000)", "(5000, 1000)", "(5000, 1000, 5000)")) {
+      String in = "timeColumn IN " + values;
+      assertTrue(isKept(segmentPruner, in), in);
+      assertTrue(isKept(segmentPruner, in + " AND (timeColumn <= 2000 OR timeColumn >= 4000)"), in);
+      assertFalse(isKept(segmentPruner, in + " AND (timeColumn <= 500 OR timeColumn >= 4000)"), in);
+      assertFalse(isKept(segmentPruner, "NOT " + in), in);
+    }
+  }
+
+  /// An AND ignores a condition the pruner cannot place, which only widens its own intervals but would narrow a NOT's.
+  @Test
+  public void testTimeSegmentPrunerKeepsTheSegmentForANotOfAnIgnoredCondition() {
+    DateTimeFieldSpec millis =
+        new DateTimeFieldSpec(TIME_COLUMN, DataType.LONG, "1:MILLISECONDS:EPOCH", "1:MILLISECONDS");
+    TimeSegmentPruner segmentPruner = initSingleSegmentPruner(millis, 1000, 1000);
+    for (String filter : List.of("NOT (timeColumn = 1000 AND MOD(timeColumn, 2) = 1)",
+        "NOT (MOD(timeColumn, 2) = 1 AND timeColumn = 1000)",
+        "NOT (timeColumn < 500 OR (timeColumn = 1000 AND memberId = 1))",
+        "NOT (timeColumn = 1000 AND NOT (timeColumn = 2000 AND memberId = 1))",
+        "NOT (NOT (timeColumn = 1000 AND memberId = 1))")) {
+      assertTrue(isKept(segmentPruner, filter), filter);
+    }
+    // Every condition is placed, or one matches no time at all, so the NOT is exact
+    assertFalse(isKept(segmentPruner, "NOT (timeColumn >= 1000 AND timeColumn < 2000)"));
+    assertTrue(isKept(segmentPruner, "NOT (memberId = 1 AND timeColumn BETWEEN 2000 AND 1000)"));
+    // An ignored condition outside a NOT still prunes
+    assertFalse(isKept(segmentPruner, "timeColumn = 2000 AND memberId = 1"));
+    assertFalse(isKept(segmentPruner, "memberId = 1 AND NOT timeColumn = 1000"));
   }
 
   /// A time pruner over one segment whose ZK interval is `[startMs, endMs]`.
