@@ -23,6 +23,7 @@ import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
+import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import org.apache.pinot.common.function.DateTimePatternHandler;
 import org.apache.pinot.common.function.DateTimeUtils;
@@ -1079,9 +1080,11 @@ public class DateTimeFunctions {
 
   private static long dateTrunc(String unit, long timeValue, String inputTimeUnit, ISOChronology chronology,
       String outputTimeUnit) {
-    return TimeUnit.valueOf(outputTimeUnit.toUpperCase()).convert(DateTimeUtils.getTimestampField(chronology, unit)
-            .roundFloor(TimeUnit.MILLISECONDS.convert(timeValue, TimeUnit.valueOf(inputTimeUnit.toUpperCase()))),
-        TimeUnit.MILLISECONDS);
+    TimeUnit inputUnit = TimeUnit.valueOf(inputTimeUnit.toUpperCase(Locale.ROOT));
+    TimeUnit outputUnit = TimeUnit.valueOf(outputTimeUnit.toUpperCase(Locale.ROOT));
+    long truncatedMillis = DateTimeUtils.getTimestampField(chronology, unit)
+        .roundFloor(TimeUnit.MILLISECONDS.convert(timeValue, inputUnit));
+    return outputUnit.convert(truncatedMillis, TimeUnit.MILLISECONDS);
   }
 
   /// Aligns a given timestamp to the bin boundary at or before it, where bins are defined by the specified duration

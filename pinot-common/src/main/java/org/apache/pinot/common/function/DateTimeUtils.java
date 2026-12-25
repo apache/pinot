@@ -18,6 +18,8 @@
  */
 package org.apache.pinot.common.function;
 
+import java.util.Locale;
+
 import org.joda.time.Chronology;
 import org.joda.time.DateTimeField;
 import org.joda.time.DateTimeFieldType;
@@ -42,7 +44,7 @@ public class DateTimeUtils {
   private static final Chronology CHRONOLOGY_UTC = ISOChronology.getInstanceUTC();
 
   public static DateTimeField getTimestampField(ISOChronology chronology, String unitString) {
-    switch (unitString.toLowerCase()) {
+    switch (unitString.toLowerCase(Locale.ROOT)) {
       case "millisecond":
         return chronology.millisOfSecond();
       case "second":
