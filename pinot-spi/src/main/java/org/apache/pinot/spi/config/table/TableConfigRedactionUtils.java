@@ -31,11 +31,13 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.annotation.Nullable;
@@ -123,6 +125,7 @@ public final class TableConfigRedactionUtils {
       Pattern.compile(GROOVY_LITERAL_PATTERN + "|[^\\s;(){}\\[\\],'\"]++");
   private static final Pattern GROOVY_SCRIPT_TOKEN_PATTERN = Pattern.compile(GROOVY_LITERAL_PATTERN
       + "|(?<![\\w$])(?<key>[a-zA-Z_$][\\w$]*+)\\s*+=(?!=|~)\\s*+");
+  private static final Pattern GROOVY_INPUT_REFERENCE_PATTERN = Pattern.compile("([a-zA-Z_$][\\w$]*+)\\s*+(?=;|\\z)");
   private static final Pattern NON_ALPHANUMERIC_PATTERN = Pattern.compile("[^a-z0-9]");
 
   private TableConfigRedactionUtils() {
@@ -687,17 +690,23 @@ public final class TableConfigRedactionUtils {
     List<ExpressionValue> values = new ArrayList<>();
     int scriptEnd = findGroovyScriptEnd(expression);
     if (scriptEnd >= 0) {
+      Set<String> inputs = getGroovyInputs(expression, scriptEnd);
       Matcher tokens = GROOVY_SCRIPT_TOKEN_PATTERN.matcher(expression).region(GROOVY_SCRIPT_OPEN.length(), scriptEnd);
       Matcher assignmentValue = GROOVY_ASSIGNMENT_VALUE_PATTERN.matcher(expression);
+      Matcher inputReference = GROOVY_INPUT_REFERENCE_PATTERN.matcher(expression);
       while (tokens.find()) {
         String key = tokens.group("key");
         if (key == null) {
           values.add(ExpressionValue.quoted(tokens, ExpressionSyntax.GROOVY));
         } else if (isSensitiveKey(key) && assignmentValue.region(tokens.end(), scriptEnd).lookingAt()) {
+          tokens.region(assignmentValue.end(), scriptEnd);
+          if (!inputs.isEmpty() && inputReference.region(assignmentValue.start(), scriptEnd).lookingAt()
+              && inputs.contains(inputReference.group(1))) {
+            continue;
+          }
           values.add(assignmentValue.group("single") == null && assignmentValue.group("double") == null
               ? new ExpressionValue(assignmentValue.start(), assignmentValue.end(), "", ExpressionSyntax.ASSIGNMENT)
               : ExpressionValue.quoted(assignmentValue, ExpressionSyntax.ASSIGNMENT));
-          tokens.region(assignmentValue.end(), scriptEnd);
         }
       }
     }
@@ -726,6 +735,19 @@ public final class TableConfigRedactionUtils {
     }
     int closingBrace = closingParen - 1;
     return expression.charAt(closingBrace) == '}' ? closingBrace : expression.lastIndexOf("},", closingBrace - 2);
+  }
+
+  private static Set<String> getGroovyInputs(String expression, int scriptEnd) {
+    if (expression.charAt(scriptEnd + 1) != ',') {
+      return Set.of();
+    }
+    Set<String> inputs = new HashSet<>();
+    for (String argument : expression.substring(scriptEnd + 2, expression.length() - 1).split(",")) {
+      inputs.add(argument.trim());
+    }
+    // These names resolve to Groovy's own values.
+    inputs.removeAll(Set.of("true", "false", "null", "this", "super"));
+    return inputs;
   }
 
   private static void addExpressionUris(String expression, int start, int end, List<ExpressionValue> values) {

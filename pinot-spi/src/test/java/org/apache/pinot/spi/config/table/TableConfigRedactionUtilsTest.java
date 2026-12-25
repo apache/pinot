@@ -166,6 +166,26 @@ public class TableConfigRedactionUtilsTest {
   }
 
   @Test
+  public void testLegacyReadPreservesGroovyInputAssignments() {
+    String reference = "Groovy({def token = text; token.toLowerCase()}, text)";
+    IngestionConfig ingestion = new IngestionConfig();
+    ingestion.setTransformConfigs(List.of(new TransformConfig("output", reference)));
+    TableConfig stored = new TableConfigBuilder(TableType.OFFLINE).setTableName("groovyInputs").build();
+    stored.setIngestionConfig(ingestion);
+
+    TableConfig legacy = TableConfigRedactionUtils.redactForLegacyRead(stored);
+    assertEquals(legacy.getIngestionConfig().getTransformConfigs().get(0).getTransformFunction(), reference);
+
+    String literal = "Groovy({def token = 'text'; token.toLowerCase()}, text)";
+    ingestion.setTransformConfigs(List.of(new TransformConfig("output", literal)));
+    TableConfig redacted = TableConfigRedactionUtils.redact(stored);
+    assertEquals(redacted.getIngestionConfig().getTransformConfigs().get(0).getTransformFunction(),
+        literal.replace("'text'", "'" + MARKER + "'"));
+    assertThrows(TableConfigRedactionUtils.RedactedExpressionException.class,
+        () -> TableConfigRedactionUtils.redactForLegacyRead(stored));
+  }
+
+  @Test
   public void testExpressionComparisonsAndCredentialLiterals() {
     String transform = "Groovy({device_token == null ? 0 : 1}, device_token)";
     String groovyAssignment = "Groovy({def password = 'groovy\\'password'; def apiKey = \"groovy\\\"key\"; "
