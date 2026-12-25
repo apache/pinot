@@ -488,10 +488,16 @@ public class TimePredicateFilterOptimizer implements FilterOptimizer {
       Long upperValue =
           upperOutput != null ? ceilToPeriodStart(field, upperOutput, outputTimeUnit, inputTimeUnit) : null;
 
-      // An INT column cannot be compared with a value out of the INT range
+      // DATE_TRUNC reads longs, but a range compares in the input type. Floating point can collapse adjacent
+      // bounds and string ordering is lexicographic. Leave unresolved expressions (e.g. COALESCE) alone as well.
       Expression expression = dateTruncOperands.get(1);
-      if ((isOutOfIntRange(lowerValue) || isOutOfIntRange(upperValue)) && schema != null
-          && NumericalFilterOptimizer.getDataType(expression, schema) == DataType.INT) {
+      DataType type = schema != null ? NumericalFilterOptimizer.getDataType(expression, schema) : null;
+      if (type != DataType.INT && type != DataType.LONG && type != DataType.TIMESTAMP) {
+        return;
+      }
+      // The raw range evaluator subtracts one from an exclusive upper bound.
+      if (type == DataType.INT && (isOutOfIntRange(lowerValue) || isOutOfIntRange(upperValue)
+          || (upperValue != null && upperValue == Integer.MIN_VALUE))) {
         return;
       }
 

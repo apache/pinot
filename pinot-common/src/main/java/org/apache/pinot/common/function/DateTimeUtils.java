@@ -41,6 +41,13 @@ public class DateTimeUtils {
   private static final DateTimeFieldType QUARTER_OF_YEAR = new QuarterOfYearDateTimeField();
   private static final Chronology CHRONOLOGY_UTC = ISOChronology.getInstanceUTC();
 
+  /// Joda can wrap to a positive timestamp when the start of the period precedes Long.MIN_VALUE.
+  /// Saturate like TimeUnit.convert so that DATE_TRUNC remains monotonic.
+  public static long truncateMillis(DateTimeField field, long millis) {
+    long start = field.roundFloor(millis);
+    return start > millis ? Long.MIN_VALUE : start;
+  }
+
   public static DateTimeField getTimestampField(ISOChronology chronology, String unitString) {
     switch (unitString.toLowerCase()) {
       case "millisecond":

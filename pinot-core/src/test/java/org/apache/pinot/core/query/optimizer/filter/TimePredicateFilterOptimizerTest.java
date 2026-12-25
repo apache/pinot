@@ -278,8 +278,9 @@ public class TimePredicateFilterOptimizerTest {
     testInvalidFilterOptimizer("datetrunc('DAY', intCol, 'DAYS') BETWEEN 18759 AND 2147483647");
     // With a cast, the target type matters instead of the type of the column
     testInvalidFilterOptimizer("datetrunc('DAY', CAST(col AS INT), 'DAYS') BETWEEN 18759 AND 2147483647");
-    testDateTrunc("datetrunc('DAY', CAST(intCol AS DOUBLE), 'SECONDS') < 4102444800",
-        new Range(null, false, 4102444800L, false));
+    testInvalidFilterOptimizer("datetrunc('DAY', CAST(intCol AS DOUBLE), 'SECONDS') < 4102444800");
+    testInvalidFilterOptimizer("datetrunc('SECOND', COALESCE(intCol, intCol), 'SECONDS') = 2147483647");
+    testInvalidFilterOptimizer("datetrunc('SECOND', CAST(col AS INT), 'SECONDS') < -2147483648");
   }
 
   @Test
@@ -316,6 +317,8 @@ public class TimePredicateFilterOptimizerTest {
     for (TimeUnit inputTimeUnit : TimeUnit.values()) {
       for (TimeUnit outputTimeUnit : TimeUnit.values()) {
         TreeMap<Long, Long> valueToOutput = new TreeMap<>();
+        valueToOutput.put(Long.MIN_VALUE,
+            DateTimeFunctions.dateTrunc(unit, Long.MIN_VALUE, inputTimeUnit.name(), "UTC", outputTimeUnit.name()));
         TreeSet<Long> literals = new TreeSet<>();
         for (long time : times) {
           long timeValue = inputTimeUnit.convert(time, TimeUnit.MILLISECONDS);

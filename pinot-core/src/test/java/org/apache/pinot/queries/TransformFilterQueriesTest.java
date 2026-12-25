@@ -56,6 +56,7 @@ public class TransformFilterQueriesTest extends BaseQueriesTest {
 
   private static final int NUM_ROWS = 4;
 
+  private Schema _schema;
   private IndexSegment _indexSegment;
   private List<IndexSegment> _indexSegments;
 
@@ -93,11 +94,11 @@ public class TransformFilterQueriesTest extends BaseQueriesTest {
     rows.add(createRecord(3, "carrot"));
     rows.add(createRecord(4, "fruit"));
 
-    Schema schema = new Schema.SchemaBuilder().addSingleValueDimension(INT_COLUMN, FieldSpec.DataType.INT)
+    _schema = new Schema.SchemaBuilder().addSingleValueDimension(INT_COLUMN, FieldSpec.DataType.INT)
         .addSingleValueDimension(STRING_COLUMN, FieldSpec.DataType.STRING).build();
     TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME)
         .setNoDictionaryColumns(List.of(STRING_COLUMN, INT_COLUMN)).build();
-    SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
+    SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, _schema);
     config.setOutDir(INDEX_DIR.getPath());
     config.setTableName(TABLE_NAME);
     config.setSegmentName(SEGMENT_NAME);
@@ -116,6 +117,22 @@ public class TransformFilterQueriesTest extends BaseQueriesTest {
   public void tearDown() {
     _indexSegment.destroy();
     FileUtils.deleteQuietly(INDEX_DIR);
+  }
+
+  @Test
+  public void testDateTruncInputTypes() {
+    // Exercise the actual input evaluators. The four rows have intColumn values 1..4.
+    for (String filter : List.of(
+        "dateTrunc('SECOND', CAST(intColumn + 1699999999 AS FLOAT), 'SECONDS') = 1700000000",
+        "dateTrunc('SECOND', CAST(CAST(intColumn + 999999998 AS INT) AS VARCHAR), 'SECONDS') = 999999999",
+        "dateTrunc('SECOND', COALESCE(intColumn, intColumn), 'SECONDS') = 2147483647",
+        "dateTrunc('SECOND', CAST(intColumn AS INT), 'SECONDS') < -2147483648",
+        "dateTrunc('SECOND', CAST(intColumn + 2147483642 AS INT), 'SECONDS') = 2147483646")) {
+      String query = "SELECT COUNT(*) FROM testTable WHERE " + filter;
+      Object expected = getBrokerResponse(query).getResultTable().getRows().get(0)[0];
+      assertEquals(getBrokerResponseForOptimizedQuery(query, _schema).getResultTable().getRows().get(0)[0], expected,
+          filter);
+    }
   }
 
   @Test

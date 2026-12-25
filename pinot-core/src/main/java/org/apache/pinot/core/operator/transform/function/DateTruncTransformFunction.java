@@ -111,9 +111,8 @@ public class DateTruncTransformFunction extends BaseTransformFunction {
     initLongValuesSV(length);
     long[] input = _mainTransformFunction.transformToLongValuesSV(valueBlock);
     for (int i = 0; i < length; i++) {
-      _longValuesSV[i] =
-          _outputTimeUnit.convert(_field.roundFloor(TimeUnit.MILLISECONDS.convert(input[i], _inputTimeUnit)),
-              TimeUnit.MILLISECONDS);
+      long millis = TimeUnit.MILLISECONDS.convert(input[i], _inputTimeUnit);
+      _longValuesSV[i] = _outputTimeUnit.convert(DateTimeUtils.truncateMillis(_field, millis), TimeUnit.MILLISECONDS);
     }
     return _longValuesSV;
   }
