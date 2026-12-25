@@ -18,6 +18,8 @@
  */
 package org.apache.pinot.common.compression;
 
+import java.util.Locale;
+
 import org.apache.pinot.spi.utils.CommonConstants;
 
 
@@ -41,7 +43,7 @@ public class CompressionFactory {
   }
 
   public static Compressor getCompressor(String type) {
-    switch (type.toUpperCase()) {
+    switch (type.toUpperCase(Locale.ROOT)) {
       case "LZ4":
       case "LZ4_FAST":
         return Lz4Compressor.FAST_INSTANCE;
