@@ -138,8 +138,10 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
@@ -694,6 +696,66 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     BrokerResponseNative response = handleRequest(handler,
         "SELECT * FROM myTable WHERE IN_SUBQUERY(created_15min, 'SELECT ID_SET(created_15min) FROM') = 1", null);
     assertSingleException(response, QueryErrorCode.SQL_PARSING, "Failed to parse subquery");
+  }
+
+  @Test
+  public void testSubqueryValidationErrorOmitsInnerSql()
+      throws Exception {
+    PinotConfiguration config = new PinotConfiguration(Map.of(Broker.DISABLE_GROOVY, true));
+    BaseSingleStageBrokerRequestHandler handler = createHybridHandlerWithTimeBoundary(new AtomicReference<>(), config);
+    String innerSql = "SELECT ID_SET(created_15min) FROM myTable WHERE "
+        + "groovy('{\"returnType\":\"INT\",\"isSingleValue\":true}', 'arg0 + 314159', created_15min) > 0";
+    String sql = "SELECT COUNT(*) FROM myTable WHERE IN_SUBQUERY(created_15min, '"
+        + innerSql.replace("'", "''") + "') = 1";
+    BrokerResponseNative response = handleRequest(handler, sql, null);
+    assertSingleException(response, QueryErrorCode.QUERY_VALIDATION,
+        "Groovy transform functions are disabled for queries");
+    assertFalse(response.getExceptions().get(0).getMessage().contains("314159"));
+  }
+
+  @Test
+  public void testPartitionedSubqueryValidationReusesCompilationPerRequest()
+      throws Exception {
+    PinotConfiguration config = new PinotConfiguration();
+    config.setProperty(Broker.DISABLE_GROOVY, false);
+    BaseSingleStageBrokerRequestHandler handler = createHybridHandlerWithTimeBoundary(new AtomicReference<>(), config);
+    String innerSql = "SELECT ID_SET(created_15min) FROM myTable WHERE "
+        + "groovy('{\"returnType\":\"INT\",\"isSingleValue\":true}', created_15min) > 0";
+    String sql = "SELECT COUNT(*) FROM myTable WHERE IN_PARTITIONED_SUBQUERY(created_15min, '"
+        + innerSql.replace("'", "''") + "') = 1";
+    try (MockedStatic<CalciteSqlParser> parser = mockStatic(CalciteSqlParser.class, Mockito.CALLS_REAL_METHODS)) {
+      for (int request = 1; request <= 2; request++) {
+        assertSingleException(handleRequest(handler, sql, null), QueryErrorCode.QUERY_VALIDATION,
+            "Second argument of GROOVY must be a string literal");
+        parser.verify(() -> CalciteSqlParser.compileToPinotQuery(innerSql), times(request));
+      }
+    }
+  }
+
+  @DataProvider
+  public Object[][] invalidSubqueryScriptOperands() {
+    return new Object[][]{
+        {"42", "Second argument of GROOVY must be a string literal"},
+        {"'arg0 +\n1'", "Invalid Groovy script format"},
+        {"'arg0 +'", "Invalid Groovy script"},
+    };
+  }
+
+  @Test(dataProvider = "invalidSubqueryScriptOperands")
+  public void testPartitionedSubqueryWithInvalidScript(String scriptOperand, String expectedMessage)
+      throws Exception {
+    PinotConfiguration config = new PinotConfiguration();
+    config.setProperty(Broker.DISABLE_GROOVY, false);
+    BaseSingleStageBrokerRequestHandler handler = createHybridHandlerWithTimeBoundary(new AtomicReference<>(), config);
+    String innerSql = "SELECT ID_SET(created_15min) FROM myTable WHERE "
+        + "groovy('{\"returnType\":\"INT\",\"isSingleValue\":true}', " + scriptOperand + ", created_15min) > 0";
+    String sql = "SELECT COUNT(*) FROM myTable WHERE IN_PARTITIONED_SUBQUERY(created_15min, '"
+        + innerSql.replace("'", "''") + "') = 1";
+    BrokerResponseNative response = handleRequest(handler, sql, null);
+    assertEquals(response.getExceptions().size(), 1);
+    QueryProcessingException error = response.getExceptions().get(0);
+    assertEquals(error.getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
+    assertEquals(error.getMessage(), QueryErrorCode.QUERY_VALIDATION.getDefaultMessage() + ": " + expectedMessage);
   }
 
   @Test

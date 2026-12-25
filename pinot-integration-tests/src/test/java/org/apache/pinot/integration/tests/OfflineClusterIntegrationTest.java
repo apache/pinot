@@ -2382,34 +2382,20 @@ public class OfflineClusterIntegrationTest extends BaseClusterIntegrationTestSet
     String groovyQuery = "SELECT GROOVY('{\"returnType\":\"STRING\",\"isSingleValue\":true}', "
         + "'arg0 + arg1', FlightNum, Origin) FROM mytable";
 
-    // Query should not throw exception
-    postQuery(groovyQuery);
+    assertTrue(postQuery(groovyQuery).get("exceptions").isEmpty());
 
     // Remove query config
     TableConfig tableConfig = createOfflineTableConfig();
     tableConfig.setQueryConfig(null);
     updateTableConfig(tableConfig);
-    TestUtils.waitForCondition(aVoid -> {
-      try {
-        postQuery(groovyQuery);
-        return false;
-      } catch (Exception e) {
-        // expected
-        return true;
-      }
-    }, 60_000L, "Failed to reject Groovy query without query table config override");
-
-    // Reset query config
-    updateTableConfig(_tableConfig);
-    TestUtils.waitForCondition(aVoid -> {
-      try {
-        // Query should not throw exception
-        postQuery(groovyQuery);
-        return true;
-      } catch (Exception e) {
-        return false;
-      }
-    }, 60_000L, "Failed to accept Groovy query with table override");
+    try {
+      TestUtils.waitForCondition(() -> failsWithGroovyDisabled(groovyQuery), 100L, 60_000L,
+          "Failed to reject Groovy query without query table config override", null);
+    } finally {
+      updateTableConfig(_tableConfig);
+    }
+    TestUtils.waitForCondition(() -> postQuery(groovyQuery).get("exceptions").isEmpty(), 100L, 60_000L,
+        "Failed to accept Groovy query with table override", null);
   }
 
   @Test(dataProvider = "useBothQueryEngines")
