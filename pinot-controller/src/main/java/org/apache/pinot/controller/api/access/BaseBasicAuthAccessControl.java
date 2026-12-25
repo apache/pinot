@@ -126,8 +126,9 @@ abstract class BaseBasicAuthAccessControl<P extends BasicAuthPrincipal> implemen
     if (Actions.Cluster.GET_ZNODE.equals(action)) {
       return principal.filter(p -> p.hasExplicitActionPermission(Actions.Cluster.GET_ZNODE)).isPresent();
     }
-    if (targetType == TargetType.CLUSTER && (Actions.Cluster.CREATE_USER.equals(action)
-        || Actions.Cluster.UPDATE_USER.equals(action) || Actions.Cluster.DELETE_USER.equals(action))) {
+    if (targetType == TargetType.CLUSTER && (Actions.Cluster.GET_USER.equals(action)
+        || Actions.Cluster.CREATE_USER.equals(action) || Actions.Cluster.UPDATE_USER.equals(action)
+        || Actions.Cluster.DELETE_USER.equals(action))) {
       return principal.filter(BaseBasicAuthAccessControl::canManageUsers).isPresent();
     }
     // AuthenticationFilter already checked CRUD and table scope, including for table requests with cluster actions.

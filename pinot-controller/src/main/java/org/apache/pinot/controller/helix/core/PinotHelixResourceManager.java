@@ -2559,9 +2559,14 @@ public class PinotHelixResourceManager {
 
   public void updateUserConfig(UserConfig userConfig)
       throws IOException {
-    String usernameWithComponent = userConfig.getUsernameWithComponent();
-    ZKMetadataProvider.setUserConfig(_propertyStore, usernameWithComponent,
-        AccessControlUserConfigUtils.toZNRecord(userConfig));
+    updateUserConfig(userConfig, -1);
+  }
+
+  public boolean updateUserConfig(UserConfig userConfig, int expectedVersion)
+      throws IOException {
+    String path = ZKMetadataProvider.constructPropertyStorePathForUserConfig(userConfig.getUsernameWithComponent());
+    return _propertyStore.set(path, AccessControlUserConfigUtils.toZNRecord(userConfig), expectedVersion,
+        AccessOption.PERSISTENT);
   }
 
   /// Validate the table config and update it
