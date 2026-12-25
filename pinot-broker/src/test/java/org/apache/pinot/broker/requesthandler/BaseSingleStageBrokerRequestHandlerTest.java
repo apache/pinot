@@ -1759,6 +1759,25 @@ public class BaseSingleStageBrokerRequestHandlerTest {
   }
 
   @Test
+  public void testCursorChecksFiltersAppliedToBrokerOnlyAggregate()
+      throws Exception {
+    Map<String, List<String>> policies = spy(new HashMap<>());
+    // Only the initial policy lookup returns a row filter.
+    doReturn(List.of(ROW_FILTER), List.of()).when(policies).getOrDefault(eq("faroEvents"), any());
+    AtomicReference<BrokerRequest> dispatched = new AtomicReference<>();
+    BaseSingleStageBrokerRequestHandler handler = newRlsHandler(true, policies, dispatched,
+        BrokerResponseNative.empty(), (cache, routing) -> { });
+    String sql = "SET getCursor = true; SET cursorNumRows = 1; SELECT COUNT(*) FROM faroEvents WHERE FALSE";
+    assertSingleException((BrokerResponseNative) handler.handleRequest(sql), QueryErrorCode.QUERY_VALIDATION,
+        "regular query");
+
+    BrokerResponse unfiltered = handler.handleRequest(sql);
+    assertTrue(unfiltered.getExceptions().isEmpty());
+    assertEquals(unfiltered.getResultTable().getRows().getFirst()[0], 0L);
+    assertNull(dispatched.get());
+  }
+
+  @Test
   public void testCursorRejectsFilteredNestedSubquery()
       throws Exception {
     Map<String, List<String>> policies = new HashMap<>();

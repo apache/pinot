@@ -934,7 +934,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
 
     if (offlineBrokerRequest == null && realtimeBrokerRequest == null) {
       return getEmptyBrokerOnlyResponse(pinotQuery, serverPinotQuery, requestContext, tableName, requesterIdentity,
-          schema, query, database, workloadName, queryWasLogged);
+          schema, query, database, workloadName, queryWasLogged, rlsFiltersApplied);
     }
 
     if (offlineBrokerRequest != null && isFilterAlwaysTrue(offlineBrokerRequest.getPinotQuery())) {
@@ -1013,7 +1013,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       } else {
         // If no route is found, send an empty response
         return getEmptyBrokerOnlyResponse(pinotQuery, serverPinotQuery, requestContext, tableName, requesterIdentity,
-            schema, query, database, workloadName, queryWasLogged);
+            schema, query, database, workloadName, queryWasLogged, rlsFiltersApplied);
       }
     }
     long routingEndTimeNs = System.nanoTime();
@@ -1784,14 +1784,16 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
 
   private BrokerResponseNative getEmptyBrokerOnlyResponse(PinotQuery pinotQuery, PinotQuery serverPinotQuery,
       RequestContext requestContext, String tableName, @Nullable RequesterIdentity requesterIdentity, Schema schema,
-      String query, String database, String workloadName, boolean queryWasLogged) {
+      String query, String database, String workloadName, boolean queryWasLogged, boolean rlsFiltersApplied) {
+    BrokerResponseNative brokerResponse = new BrokerResponseNative();
+    brokerResponse.setRLSFiltersApplied(rlsFiltersApplied);
     if (pinotQuery.isExplain()) {
-      // EXPLAIN PLAN results to show that query is evaluated exclusively by Broker.
-      return BrokerResponseNative.BROKER_ONLY_EXPLAIN_PLAN_OUTPUT;
+      // Share only the plan. The applied-filter flag belongs to this request.
+      brokerResponse.setResultTable(BrokerResponseNative.BROKER_ONLY_EXPLAIN_PLAN_OUTPUT.getResultTable());
+      return brokerResponse;
     }
 
     // Send empty response since we don't need to evaluate either offline or realtime request.
-    BrokerResponseNative brokerResponse = new BrokerResponseNative();
     try {
       QueryContext serverQueryContext = QueryContextConverterUtils.getQueryContext(serverPinotQuery);
       ResultTable resultTable = EmptyResponseUtils.buildEmptyResultTable(serverQueryContext);
