@@ -34,6 +34,7 @@ import org.apache.pinot.broker.broker.AccessControlFactory;
 import org.apache.pinot.broker.broker.AllowAllAccessControlFactory;
 import org.apache.pinot.broker.grpc.GrpcRequesterIdentity;
 import org.apache.pinot.broker.queryquota.QueryQuotaManager;
+import org.apache.pinot.common.cursors.AbstractResponseStore;
 import org.apache.pinot.common.failuredetector.FailureDetector;
 import org.apache.pinot.common.metrics.BrokerMetrics;
 import org.apache.pinot.common.proto.Broker;
@@ -52,6 +53,7 @@ import org.apache.pinot.query.QueryEnvironmentTestBase;
 import org.apache.pinot.query.routing.WorkerManager;
 import org.apache.pinot.spi.accounting.ThreadAccountantUtils;
 import org.apache.pinot.spi.auth.TableAuthorizationResult;
+import org.apache.pinot.spi.auth.TableRowColAccessResultImpl;
 import org.apache.pinot.spi.auth.broker.RequesterIdentity;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.env.PinotConfiguration;
@@ -60,16 +62,21 @@ import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.exception.QueryException;
 import org.apache.pinot.spi.trace.DefaultRequestContext;
 import org.apache.pinot.spi.trace.RequestContext;
+import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.Grpc;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 import org.apache.pinot.spi.utils.CommonConstants.MultiStageQueryRunner;
+import org.apache.pinot.spi.utils.JsonUtils;
 import org.apache.pinot.spi.utils.NetUtils;
 import org.apache.pinot.sql.parsers.SqlNodeAndOptions;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -151,6 +158,10 @@ public class MultiStageIdSetSubqueryTest {
     SqlNodeAndOptions sqlNodeAndOptions = RequestUtils.parseQuery(sql);
     long startTimeMs = System.currentTimeMillis();
     handleRequest(newHandler(new AllowAllAccessControlFactory(), subqueryContext -> {
+      subqueryContext.addAuthorizedQueryTable("b");
+      subqueryContext.addAuthorizedQueryTable("nested");
+      subqueryContext.addAuthorizedLogicalTable("nested");
+      subqueryContext.addAuthorizedPhysicalTables(Set.of("archive_OFFLINE"));
       subqueryContext.addCursorSubqueryTables(Set.of("nested"));
       subqueryContext.addAuthorizedLookupTables(Set.of("dimension_OFFLINE"));
     }), sql, sqlNodeAndOptions);
@@ -186,6 +197,9 @@ public class MultiStageIdSetSubqueryTest {
     assertSame(_completedRequests.get(0), request._requestContext);
 
     RequestContext outerContext = _requests.get(0)._requestContext;
+    assertEquals(outerContext.getAuthorizedQueryTables(), Set.of("a", "b", "nested"));
+    assertEquals(outerContext.getAuthorizedLogicalTables(), Set.of("nested"));
+    assertEquals(outerContext.getAuthorizedPhysicalTables(), Set.of("archive_OFFLINE"));
     assertEquals(outerContext.getCursorSubqueryTables(), Set.of("b", "nested"));
     assertEquals(outerContext.getAuthorizedLookupTables(), Set.of("dimension_OFFLINE"));
   }
@@ -334,6 +348,53 @@ public class MultiStageIdSetSubqueryTest {
   }
 
   @Test
+  public void testExplainCursorUsesCompiledTablesAndFilterDecision()
+      throws Exception {
+    AccessControl control = spy(new AllowAllAccessControlFactory().create());
+    AccessControlFactory factory = mock(AccessControlFactory.class);
+    when(factory.create()).thenReturn(control);
+    MultiStageBrokerRequestHandler handler = newHandler(factory, context -> { }, true);
+    String sql = "SET useMultistageEngine = true; SET getCursor = true; SET cursorNumRows = 1; "
+        + "EXPLAIN PLAN FOR SELECT COUNT(*) FROM a";
+    BrokerResponse plan = handleRequest(handler, sql, RequestUtils.parseQuery(sql));
+    assertTrue(plan.getTablesQueried().isEmpty());
+    assertEquals(_requests.getFirst()._requestContext.getAuthorizedQueryTables(), Set.of("a"));
+
+    // Even if a subsequent lookup returns no filters, the plan was built with one.
+    doReturn(new TableRowColAccessResultImpl(List.of("col1 > 0")), TableRowColAccessResultImpl.unrestricted())
+        .when(control).getRowColFilters(_requesterIdentity, "a");
+    AbstractResponseStore store = mock(AbstractResponseStore.class);
+    BrokerRequestHandlerDelegate delegate = new BrokerRequestHandlerDelegate(null, handler, null, store);
+    BrokerResponse response = delegate.handleRequest(JsonUtils.newObjectNode().put(CommonConstants.Broker.Request.SQL,
+        sql), null, _requesterIdentity, new DefaultRequestContext(), _httpHeaders);
+    assertEquals(response.getExceptions().getFirst().getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
+    verifyNoInteractions(store);
+  }
+
+  @Test
+  public void testCursorRejectsFilteredNestedSubquery()
+      throws Exception {
+    // The child applied a filter, even though the current policy returns no filters.
+    BrokerResponse filtered = idSetResponse(ID_SET);
+    filtered.setRLSFiltersApplied(true);
+    _subqueryResponses.put(SUBQUERY, filtered);
+    MultiStageBrokerRequestHandler handler = newHandler(new AllowAllAccessControlFactory(), context -> { }, true);
+    AbstractResponseStore store = mock(AbstractResponseStore.class);
+    BrokerRequestHandlerDelegate delegate = new BrokerRequestHandlerDelegate(null, handler, null, store);
+    String sql = "SET useMultistageEngine = true; SET getCursor = true; SET cursorNumRows = 1; "
+        + "SELECT COUNT(*) FROM a WHERE IN_SUBQUERY(col1, 'SET getCursor = false; "
+        + "SELECT IDSET(col1) FROM a WHERE IN_SUBQUERY(col1, ''" + SUBQUERY + "'') = 1') = 1";
+    DefaultRequestContext context = new DefaultRequestContext();
+    BrokerResponse response = delegate.handleRequest(JsonUtils.newObjectNode().put(CommonConstants.Broker.Request.SQL,
+        sql), null, _requesterIdentity, context, _httpHeaders);
+    assertEquals(_requests.getLast()._query, SUBQUERY);
+    assertEquals(context.getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
+    assertEquals(response.getExceptions().getFirst().getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
+    assertTrue(response.getExceptions().getFirst().getMessage().contains("regular query"));
+    verifyNoInteractions(store);
+  }
+
+  @Test
   public void testExplainRunsNoSubqueries()
       throws Exception {
     MultiStageBrokerRequestHandler handler = newHandler(new AllowAllAccessControlFactory());
@@ -451,6 +512,12 @@ public class MultiStageIdSetSubqueryTest {
   private MultiStageBrokerRequestHandler newHandler(AccessControlFactory accessControlFactory,
       Consumer<RequestContext> populateSubqueryContext)
       throws IOException {
+    return newHandler(accessControlFactory, populateSubqueryContext, false);
+  }
+
+  private MultiStageBrokerRequestHandler newHandler(AccessControlFactory accessControlFactory,
+      Consumer<RequestContext> populateSubqueryContext, boolean enableRowFilters)
+      throws IOException {
     int port1 = NetUtils.findOpenPort();
     int port2 = NetUtils.findOpenPort();
     MockRoutingManagerFactory factory = new MockRoutingManagerFactory(port1, port2);
@@ -464,6 +531,7 @@ public class MultiStageIdSetSubqueryTest {
         new WorkerManager("Broker_localhost", "localhost", NetUtils.findOpenPort(), routingManager);
 
     PinotConfiguration config = new PinotConfiguration();
+    config.setProperty(CommonConstants.Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH, enableRowFilters);
     config.setProperty(MultiStageQueryRunner.KEY_OF_QUERY_RUNNER_HOSTNAME, "localhost");
     config.setProperty(MultiStageQueryRunner.KEY_OF_QUERY_RUNNER_PORT, Integer.toString(NetUtils.findOpenPort()));
     BrokerQueryEventListenerFactory.init(config);
