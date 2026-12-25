@@ -36,11 +36,16 @@ public class ApproximateFunctionOverrideProviderTest {
   public void testFingerprintDefaultAndLiveOverrides() {
     ApproximateFunctionOverrideProvider provider = newProvider(Map.of());
     assertFalse(provider.getSettings().useXXH128ForDistinctCount(null));
+    assertFalse(provider.getSettings().useXXH128ForDistinctCount(null, true));
     String key = Broker.USE_XXH3_128_FOR_DISTINCT_COUNT;
     onChange(provider, key, "true");
     ApproximateFunctionOverrideProvider.Settings snapshot = provider.getSettings();
     assertTrue(snapshot.useXXH128ForDistinctCount(Map.of()));
     assertFalse(snapshot.isEnabled(null, null));
+    assertFalse(snapshot.useXXH128ForDistinctCount(null, false));
+    assertTrue(snapshot.useXXH128ForDistinctCount(null, true));
+    assertTrue(snapshot.useXXH128ForDistinctCount(Map.of(QueryOptionKey.USE_XXH3_128_FOR_DISTINCT_COUNT, "true"),
+        false));
     assertFalse(snapshot.useXXH128ForDistinctCount(Map.of(QueryOptionKey.USE_XXH3_128_FOR_DISTINCT_COUNT, "false")));
     assertFalse(snapshot.useXXH128ForDistinctCount(Map.of(QueryOptionKey.USE_APPROXIMATE_FUNCTION, "false")));
     assertTrue(snapshot.useXXH128ForDistinctCount(Map.of(QueryOptionKey.USE_APPROXIMATE_FUNCTION, "false",

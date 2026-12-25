@@ -160,6 +160,11 @@ public class ApproximateFunctionOverrideProvider implements PinotClusterConfigCh
     /// A request explicitly asking for exact functions also opts out of fingerprinting, unless it requests
     /// fingerprinting separately. The existing SMART rewrite takes precedence wherever it applies.
     boolean useXXH128ForDistinctCount(@Nullable Map<String, String> queryOptions) {
+      return useXXH128ForDistinctCount(queryOptions, null);
+    }
+
+    boolean useXXH128ForDistinctCount(@Nullable Map<String, String> queryOptions,
+        @Nullable Boolean tableConfigOverride) {
       if (queryOptions != null) {
         Boolean override = QueryOptionsUtils.useXXH128ForDistinctCount(queryOptions);
         if (override != null) {
@@ -169,7 +174,7 @@ public class ApproximateFunctionOverrideProvider implements PinotClusterConfigCh
           return false;
         }
       }
-      return _useXXH128ForDistinctCount;
+      return _useXXH128ForDistinctCount && !Boolean.FALSE.equals(tableConfigOverride);
     }
 
     /// Applies the precedence query option > table config > cluster config > broker conf. `null` means unset.
