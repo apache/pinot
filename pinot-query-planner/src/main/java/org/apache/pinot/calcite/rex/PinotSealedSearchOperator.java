@@ -53,9 +53,9 @@ import org.apache.calcite.util.Sarg;
 ///   [Strong#isNull] gives for `SEARCH`, so a null-rejecting filter above an outer join still makes it an inner join.
 /// - It is deterministic and safe (it never throws), like `SEARCH`. It is not a dynamic function: Pinot does not
 ///   relocate dynamic functions (see `PinotRuleUtils#isRelocatable`), and the result only depends on the operand.
-///   A call with a literal operand is not folded during optimization. Pinot's optimizer has no `RexExecutor`, so
-///   `ReduceExpressionsRule` does not evaluate calls, and `PinotEvaluateLiteralRule` only evaluates registered scalar
-///   functions. `RexExpressionUtils` evaluates such a call after optimization, as it does for `SEARCH`.
+///   A call with a literal operand is not folded during optimization: both `PinotRexExecutor` and
+///   `PinotEvaluateLiteralRule` only evaluate registered Pinot scalar functions, and `$SEARCH#...` is not registered.
+///   `RexExpressionUtils` evaluates such a call after optimization, as it does for `SEARCH`.
 /// - Equality is identity. [SearchSealer] shares one instance per distinct Sarg within a query.
 ///
 /// Instances are immutable and thread safe.
