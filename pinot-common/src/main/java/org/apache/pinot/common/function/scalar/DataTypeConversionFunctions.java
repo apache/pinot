@@ -21,6 +21,7 @@ package org.apache.pinot.common.function.scalar;
 import com.google.common.base.Preconditions;
 import java.math.BigDecimal;
 import java.util.Base64;
+import java.util.Locale;
 import org.apache.pinot.spi.annotations.ScalarFunction;
 import org.apache.pinot.spi.utils.BigDecimalUtils;
 import org.apache.pinot.spi.utils.BytesUtils;
@@ -41,7 +42,7 @@ public class DataTypeConversionFunctions {
     // TODO: Support cast for MV
     Preconditions.checkArgument(!clazz.isArray() || clazz == byte[].class, "%s must not be an array type", clazz);
     PinotDataType sourceType = PinotDataType.getSingleValueType(value);
-    String transformed = targetTypeLiteral.toUpperCase();
+    String transformed = targetTypeLiteral.toUpperCase(Locale.ROOT);
     PinotDataType targetDataType;
     switch (transformed) {
       case "BIGINT":
