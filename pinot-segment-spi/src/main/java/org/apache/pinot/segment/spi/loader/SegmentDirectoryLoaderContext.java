@@ -37,11 +37,12 @@ public class SegmentDirectoryLoaderContext {
   private final Map<String, Map<String, String>> _instanceTierConfigs;
   private final Map<String, String> _segmentCustomConfigs;
   private final boolean _mappedMetadataEnabled;
+  private final boolean _syncSegmentOnLoad;
 
   private SegmentDirectoryLoaderContext(ReadMode readMode, TableConfig tableConfig, Schema schema, String instanceId,
       String tableDataDir, String segmentName, long segmentCrc, String segmentTier,
       Map<String, Map<String, String>> instanceTierConfigs, Map<String, String> segmentCustomConfigs,
-      boolean mappedMetadataEnabled) {
+      boolean mappedMetadataEnabled, boolean syncSegmentOnLoad) {
     _readMode = readMode;
     _tableConfig = tableConfig;
     _schema = schema;
@@ -53,6 +54,7 @@ public class SegmentDirectoryLoaderContext {
     _instanceTierConfigs = instanceTierConfigs;
     _segmentCustomConfigs = segmentCustomConfigs;
     _mappedMetadataEnabled = mappedMetadataEnabled;
+    _syncSegmentOnLoad = syncSegmentOnLoad;
   }
 
   public ReadMode getReadMode() {
@@ -100,10 +102,16 @@ public class SegmentDirectoryLoaderContext {
     return _mappedMetadataEnabled;
   }
 
+  /// Whether a loader that writes the segment to a new local location (e.g. a move to another tier) should sync it to
+  /// durable storage. Defaults to true.
+  public boolean isSyncSegmentOnLoad() {
+    return _syncSegmentOnLoad;
+  }
+
   /// Requests a guarded eager snapshot for a local directory that may become the mapped serving view.
   public SegmentDirectoryLoaderContext withMappedMetadataEnabled() {
     return new SegmentDirectoryLoaderContext(_readMode, _tableConfig, _schema, _instanceId, _tableDataDir, _segmentName,
-        _segmentCrc, _segmentTier, _instanceTierConfigs, _segmentCustomConfigs, true);
+        _segmentCrc, _segmentTier, _instanceTierConfigs, _segmentCustomConfigs, true, _syncSegmentOnLoad);
   }
 
   public static class Builder {
@@ -117,6 +125,7 @@ public class SegmentDirectoryLoaderContext {
     private String _segmentTier;
     private Map<String, Map<String, String>> _instanceTierConfigs;
     private Map<String, String> _segmentCustomConfigs;
+    private boolean _syncSegmentOnLoad = true;
 
     public Builder setReadMode(ReadMode readMode) {
       _readMode = readMode;
@@ -168,9 +177,15 @@ public class SegmentDirectoryLoaderContext {
       return this;
     }
 
+    public Builder setSyncSegmentOnLoad(boolean syncSegmentOnLoad) {
+      _syncSegmentOnLoad = syncSegmentOnLoad;
+      return this;
+    }
+
     public SegmentDirectoryLoaderContext build() {
       return new SegmentDirectoryLoaderContext(_readMode, _tableConfig, _schema, _instanceId, _tableDataDir,
-          _segmentName, _segmentCrc, _segmentTier, _instanceTierConfigs, _segmentCustomConfigs, false);
+          _segmentName, _segmentCrc, _segmentTier, _instanceTierConfigs, _segmentCustomConfigs, false,
+          _syncSegmentOnLoad);
     }
   }
 }

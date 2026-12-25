@@ -42,10 +42,14 @@ import org.apache.pinot.segment.spi.memory.PinotDataBuffer;
 import org.apache.pinot.segment.spi.memory.PinotDataBufferMemoryManager;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.util.TestUtils;
+import org.mockito.MockedStatic;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
+
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.mockStatic;
 
 
 public class CLPForwardIndexCreatorV2Test implements PinotBuffersAfterClassCheckRule {
@@ -216,6 +220,37 @@ public class CLPForwardIndexCreatorV2Test implements PinotBuffersAfterClassCheck
       creator.close();
       Assert.assertEquals(creator.getRawForwardIndexUncompressedValueSizeInBytes(), -1L,
           "getRawForwardIndexUncompressedValueSizeInBytes() should be unavailable when tracking is disabled");
+    }
+  }
+
+  /// The intermediate files live under the segment directory, so a failure to delete them must fail the build instead
+  /// of leaving them to be included in the segment.
+  @Test
+  public void testCloseFailsWhenIntermediateFilesCannotBeDeleted()
+      throws IOException {
+    try (CLPMutableForwardIndexV2 mutable = new CLPMutableForwardIndexV2(COLUMN_NAME, _memoryManager)) {
+      int numDocs = 10;
+      for (int i = 0; i < numDocs; i++) {
+        mutable.setString(i, _logMessages.get(i));
+      }
+      TestUtils.ensureDirectoriesExistAndEmpty(TEMP_DIR);
+      File intermediateFilesDir =
+          new File(TEMP_DIR, COLUMN_NAME + V1Constants.Indexes.RAW_SV_FORWARD_INDEX_FILE_EXTENSION + ".clp.tmp");
+      CLPForwardIndexCreatorV2 creator =
+          new CLPForwardIndexCreatorV2(TEMP_DIR, mutable, ChunkCompressionType.ZSTANDARD);
+      for (int i = 0; i < numDocs; i++) {
+        creator.putString(mutable.getString(i));
+      }
+      creator.seal();
+      Assert.assertTrue(intermediateFilesDir.isDirectory());
+
+      try (MockedStatic<FileUtils> fileUtils = mockStatic(FileUtils.class, CALLS_REAL_METHODS)) {
+        fileUtils.when(() -> FileUtils.deleteDirectory(intermediateFilesDir))
+            .thenThrow(new IOException("delete failed"));
+        IOException e = Assert.expectThrows(IOException.class, creator::close);
+        Assert.assertEquals(e.getMessage(), "delete failed");
+      }
+      FileUtils.deleteDirectory(intermediateFilesDir);
     }
   }
 }

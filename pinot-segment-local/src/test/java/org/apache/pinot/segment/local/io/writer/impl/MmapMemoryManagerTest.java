@@ -19,13 +19,17 @@
 package org.apache.pinot.segment.local.io.writer.impl;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.stream.Collectors;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.segment.local.PinotBuffersAfterMethodCheckRule;
+import org.apache.pinot.segment.spi.memory.PinotBufferFactory;
 import org.apache.pinot.segment.spi.memory.PinotDataBuffer;
 import org.apache.pinot.segment.spi.memory.PinotDataBufferMemoryManager;
 import org.testng.Assert;
@@ -34,6 +38,10 @@ import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
+
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 
 public class MmapMemoryManagerTest implements PinotBuffersAfterMethodCheckRule {
@@ -188,5 +196,51 @@ public class MmapMemoryManagerTest implements PinotBuffersAfterMethodCheckRule {
       throw new AssertionError("Expected no allocation contexts but got: \n"
           + allocationContexts.stream().collect(Collectors.joining("\n")));
     }
+  }
+
+  /// A mapping that fails to close, e.g. because its msync fails, must not leave the other mappings mapped or the
+  /// files on disk, and the failure must surface as an IOException.
+  @Test
+  public void testCloseUnmapsAndDeletesEverythingWhenOneBufferFailsToClose()
+      throws Exception {
+    String segmentName = "closeFailureSegment";
+    PinotBufferFactory originalFactory = PinotDataBuffer.getFactory();
+    List<PinotDataBuffer> mappedBuffers = new ArrayList<>();
+    PinotDataBuffer.useFactory(new PinotBufferFactory() {
+      @Override
+      public PinotDataBuffer allocateDirect(long size, ByteOrder byteOrder) {
+        return originalFactory.allocateDirect(size, byteOrder);
+      }
+
+      @Override
+      public PinotDataBuffer mapFile(File file, boolean readOnly, long offset, long size, ByteOrder byteOrder)
+          throws IOException {
+        PinotDataBuffer buffer = spy(originalFactory.mapFile(file, readOnly, offset, size, byteOrder));
+        if (mappedBuffers.isEmpty()) {
+          doThrow(new RuntimeException("msync failed")).when(buffer).flush();
+        }
+        mappedBuffers.add(buffer);
+        return buffer;
+      }
+    });
+    File dir = new File(_tmpDir);
+    try {
+      MmapMemoryManager memoryManager = new MmapMemoryManager(_tmpDir, segmentName);
+      // The first allocation fills a whole file, so the second one maps a second file.
+      memoryManager.allocate(MmapMemoryManager.getDefaultFileLength(), "col1");
+      memoryManager.allocate(1000, "col2");
+      Assert.assertEquals(mappedBuffers.size(), 2);
+      Assert.assertEquals(dir.listFiles((d, name) -> name.startsWith(segmentName)).length, 2);
+
+      IOException e = Assert.expectThrows(IOException.class, memoryManager::close);
+      Assert.assertEquals(e.getCause().getMessage(), "msync failed");
+    } finally {
+      PinotDataBuffer.useFactory(originalFactory);
+    }
+
+    // The mapping after the failing one is still closed, nothing stays mapped, and both files are deleted.
+    verify(mappedBuffers.get(1)).close();
+    Assert.assertEquals(PinotDataBuffer.getBufferInfo().size(), 0);
+    Assert.assertEquals(dir.listFiles((d, name) -> name.startsWith(segmentName)).length, 0);
   }
 }

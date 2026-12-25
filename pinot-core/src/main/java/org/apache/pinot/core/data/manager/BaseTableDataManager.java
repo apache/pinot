@@ -24,6 +24,8 @@ import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import java.io.File;
 import java.io.IOException;
+import java.io.SyncFailedException;
+import java.io.UncheckedIOException;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -168,6 +170,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
   protected String _peerDownloadScheme;
   protected long _streamSegmentDownloadUntarRateLimitBytesPerSec;
   protected boolean _isStreamSegmentDownloadUntar;
+  protected boolean _syncSegmentOnLoad;
   @Nullable
   protected SegmentOperationsThrottlerSet _segmentOperationsThrottlerSet;
 
@@ -258,6 +261,10 @@ public abstract class BaseTableDataManager implements TableDataManager {
     _streamSegmentDownloadUntarRateLimitBytesPerSec =
         instanceDataManagerConfig.getStreamSegmentDownloadUntarRateLimit();
     _isStreamSegmentDownloadUntar = instanceDataManagerConfig.isStreamSegmentDownloadUntar();
+    _syncSegmentOnLoad = instanceDataManagerConfig.shouldSyncSegmentOnLoad();
+    if (!_syncSegmentOnLoad) {
+      LOGGER.warn("Syncing segments to disk on download and reload is disabled for table: {}", _tableNameWithType);
+    }
     if (_isStreamSegmentDownloadUntar) {
       LOGGER.info("Using streamed download-untar for segment download! "
               + "The rate limit interval for streamed download-untar is {} bytes/s",
@@ -580,11 +587,28 @@ public abstract class BaseTableDataManager implements TableDataManager {
     String segmentName = zkMetadata.getSegmentName();
     _logger.info("Downloading and loading segment: {}", segmentName);
     File indexDir = downloadSegment(zkMetadata);
-    ImmutableSegment immutableSegment =
-        ImmutableSegmentLoader.load(indexDir, indexLoadingConfig, _segmentOperationsThrottlerSet, zkMetadata);
+    ImmutableSegment immutableSegment = loadDownloadedSegment(indexDir, indexLoadingConfig, zkMetadata);
     addSegment(immutableSegment, zkMetadata);
     _logger.info("Downloaded and loaded segment: {} with CRC: {} on tier: {}", segmentName, zkMetadata.getCrc(),
         TierConfigUtils.normalizeTierName(zkMetadata.getTier()));
+  }
+
+  /// Loads a segment just downloaded to `indexDir`, reprocessing it in place if needed. The download has no
+  /// server-local state, so when the server syncs segments on load and the download fails to load, e.g. because its
+  /// reprocessed files cannot be synced, it is deleted. A later load then downloads it again, rather than finding what
+  /// reprocessing left of it, whose CRC still matches, and serving it without reprocessing or syncing it. A copy that
+  /// the loader already moved to another tier was synced by the move, and is left there.
+  protected ImmutableSegment loadDownloadedSegment(File indexDir, IndexLoadingConfig indexLoadingConfig,
+      SegmentZKMetadata zkMetadata)
+      throws Exception {
+    try {
+      return ImmutableSegmentLoader.load(indexDir, indexLoadingConfig, _segmentOperationsThrottlerSet, zkMetadata);
+    } catch (Exception e) {
+      if (indexLoadingConfig.isSyncSegmentOnLoad()) {
+        FileUtils.deleteQuietly(indexDir);
+      }
+      throw e;
+    }
   }
 
   @Override
@@ -1358,6 +1382,8 @@ public abstract class BaseTableDataManager implements TableDataManager {
     String segmentTier = getSegmentCurrentTier(segmentName);
     indexLoadingConfig = indexLoadingConfig.copyWithSegmentTier(segmentTier);
     indexLoadingConfig.setTableDataDir(_tableDataDir);
+    // The segment's directory on its current tier. The backup is created next to it, so failure recovery and backup
+    // removal must use this path even when the reload loads the segment from somewhere else (see loadDir below).
     File indexDir = getSegmentDataDir(segmentName, segmentTier, indexLoadingConfig.getTableConfig());
     // Acquire segmentLock first, then _segmentReloadSemaphore second to prevent AB-BA deadlock with
     // replaceSegmentInternal/doReplaceSegment which acquires them in the same order (Issue #19611).
@@ -1365,6 +1391,9 @@ public abstract class BaseTableDataManager implements TableDataManager {
     segmentLock.lock();
     try {
       _segmentReloadSemaphore.acquire(segmentName, _logger);
+      // The directory the reloaded segment is loaded from: indexDir, unless the segment is downloaded, which places it
+      // on the default tier. The loader may then move it to the segment's target tier.
+      File loadDir = indexDir;
       try {
         // Re-validate under the segment lock: the caller's map read in reloadSegment(String, boolean, String) is
         // unlocked, so a concurrent offloadSegment can remove the entry between that read and this lock acquisition.
@@ -1439,11 +1468,17 @@ public abstract class BaseTableDataManager implements TableDataManager {
             _logger.info("Downloading segment: {} because its CRC has changed from: {} to: {}", segmentName,
                 localMetadata.getCrc(), zkMetadata.getCrc());
           }
-          indexDir = downloadSegment(zkMetadata);
+          loadDir = downloadSegment(zkMetadata);
           if (backupValidDocIdsOnDiskBitmapFile != null && backupValidDocIdsOnDiskBitmapFile.exists()) {
-            FileUtils.copyFile(backupValidDocIdsOnDiskBitmapFile, new File(
-                SegmentDirectoryPaths.findSegmentDirectory(indexDir),
-                V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME));
+            File validDocIdsOnDiskBitmapFile = new File(SegmentDirectoryPaths.findSegmentDirectory(loadDir),
+                V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME);
+            FileUtils.copyFile(backupValidDocIdsOnDiskBitmapFile, validDocIdsOnDiskBitmapFile);
+            // The download was synced before this copy was added to it, and removeBackup() below deletes the only other
+            // copy, so make the copy durable first. A failure restores the backup.
+            if (_syncSegmentOnLoad) {
+              org.apache.pinot.common.utils.FileUtils.syncFile(validDocIdsOnDiskBitmapFile);
+              org.apache.pinot.common.utils.FileUtils.syncDirectory(validDocIdsOnDiskBitmapFile.getParentFile());
+            }
           }
         } else {
           _logger.info("Reloading existing segment: {} on tier: {}", segmentName,
@@ -1489,18 +1524,35 @@ public abstract class BaseTableDataManager implements TableDataManager {
           }
         }
 
-        // Load from indexDir and replace the old segment in memory. What's inside indexDir
+        // Load from loadDir and replace the old segment in memory. What's inside loadDir
         // may come from SegmentDirectory.copyTo() or the segment downloaded from deep store.
         indexLoadingConfig.setSegmentTier(zkMetadata.getTier());
-        _logger.info("Loading segment: {} from indexDir: {} to tier: {}", segmentName, indexDir,
+        _logger.info("Loading segment: {} from indexDir: {} to tier: {}", segmentName, loadDir,
             TierConfigUtils.normalizeTierName(zkMetadata.getTier()));
-        ImmutableSegment segment = ImmutableSegmentLoader.load(indexDir, indexLoadingConfig,
+        ImmutableSegment segment = ImmutableSegmentLoader.load(loadDir, indexLoadingConfig,
             _segmentOperationsThrottlerSet, zkMetadata);
+        // removeBackup() below deletes the only other copy, so make the reloaded segment durable first. A downloaded
+        // segment already is: the download, the validDocIds snapshot copied into it, a move to another tier and any
+        // reprocessing each synced what they wrote.
+        // A segment copied back from the backup is not, as the copy is not synced.
+        if (_syncSegmentOnLoad && !shouldDownload) {
+          try {
+            syncLoadedSegmentDirectory(segment);
+          } catch (Exception e) {
+            segment.destroy();
+            throw e;
+          }
+        }
         addSegment(segment, zkMetadata);
 
         // Remove backup directory to mark the completion of segment reloading.
         removeBackup(indexDir);
       } catch (Exception reloadFailureException) {
+        if (!loadDir.equals(indexDir)) {
+          // The download was not moved to the segment's tier, e.g. as the moved copy could not be synced. The segment
+          // is restored on its tier below, so delete the download.
+          FileUtils.deleteQuietly(loadDir);
+        }
         try {
           LoaderUtils.reloadFailureRecovery(indexDir);
         } catch (Exception recoveryFailureException) {
@@ -1852,14 +1904,18 @@ public abstract class BaseTableDataManager implements TableDataManager {
     Preconditions.checkState(!_shutDown,
         "Table data manager is already shut down, cannot replace data directory of segment: %s of table: %s",
         segmentName, _tableNameWithType);
+    // Every download ends here. The untar wrote the files without syncing them, so make the downloaded segment durable
+    // before it replaces the segment's directory and is loaded. If it cannot be synced, the directory is left as it
+    // was and the downloaded segment is deleted with the temp dir.
     try {
-      FileUtils.deleteDirectory(indexDir);
-      FileUtils.moveDirectory(untarredSegmentDir, indexDir);
-      return indexDir;
+      org.apache.pinot.common.utils.FileUtils.moveDirectoryDurably(untarredSegmentDir, indexDir, _syncSegmentOnLoad);
+    } catch (SyncFailedException e) {
+      throw e;
     } catch (Exception e) {
       _serverMetrics.addMeteredTableValue(_tableNameWithType, ServerMeter.SEGMENT_DIR_MOVEMENT_FAILURES, 1);
       throw e;
     }
+    return indexDir;
   }
 
   @VisibleForTesting
@@ -1923,6 +1979,20 @@ public abstract class BaseTableDataManager implements TableDataManager {
         "Failed to rename index directory: %s to segment backup directory: %s", indexDir, segmentBackupDir);
   }
 
+  /// Syncs the directory a reloaded segment was loaded from to durable storage before its backup is removed: every
+  /// file, every directory bottom-up, and the segment directory's own entry in its parent. The reload may have copied,
+  /// downloaded or rewritten it. The loaded directory is used rather than the original path because a tier-aware
+  /// loader may have moved the segment. Segments without a local directory are skipped.
+  private static void syncLoadedSegmentDirectory(ImmutableSegment segment)
+      throws IOException {
+    File loadedDir = segment.getSegmentMetadata().getIndexDir();
+    if (loadedDir == null) {
+      return;
+    }
+    org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(loadedDir);
+    org.apache.pinot.common.utils.FileUtils.syncDirectory(loadedDir.getParentFile());
+  }
+
   /// Remove the backup directory to mark the completion of segment reloading.
   /// First rename then delete is as renaming is an atomic operation, but deleting is not.
   /// When we rename the segment backup directory to segment temporary directory, we know the reload
@@ -1955,6 +2025,12 @@ public abstract class BaseTableDataManager implements TableDataManager {
   /// Just Loads a segment from the existing on-disk copy without registering it in `_segmentDataManagerMap` or
   /// invoking other hooks.
   /// Returns `null` when the on-disk copy is absent, has a stale CRC under or fails to load
+  ///
+  /// When the copy must be reprocessed to match the latest table config and schema and the server syncs segments on
+  /// load, a copy of it is reprocessed and synced, then swapped in for it. The on-disk copy holds server-local state
+  /// that the deep-store copy lacks, such as the upsert validDocIds snapshot. So if the copy cannot be made,
+  /// reprocessed or synced, this throws instead of returning `null`: the segment fails to load rather than being
+  /// replaced by a download, and the on-disk copy is left as it was, so that a retry reprocesses and syncs it again.
   @Nullable
   public ImmutableSegment tryLoadExistingSegmentWithoutRegistering(SegmentZKMetadata zkMetadata,
       IndexLoadingConfig indexLoadingConfig) {
@@ -2002,19 +2078,53 @@ public abstract class BaseTableDataManager implements TableDataManager {
       _logger.info("Skipping CRC check for segment: {} as configured. Proceed to load segment.", segmentName);
     }
 
+    // If the segment is still kept by the server, then we can
+    // either load it directly if it's still consistent with latest table config and schema;
+    // or reprocess it to reflect latest table config and schema before loading.
+    // The directory the segment is reprocessed in: indexDir, or a copy of the segment when one is made.
+    File preprocessDir = indexDir;
     try {
-      // If the segment is still kept by the server, then we can
-      // either load it directly if it's still consistent with latest table config and schema;
-      // or reprocess it to reflect latest table config and schema before loading.
       if (!ImmutableSegmentLoader.needPreprocess(segmentDirectory, indexLoadingConfig)) {
         _logger.info("Segment: {} is consistent with latest table config and schema", segmentName);
       } else {
         _logger.info("Segment: {} needs reprocess to reflect latest table config and schema", segmentName);
         indexLoadingConfig = indexLoadingConfig.withStagedVectorIndexes(segmentDirectory, zkMetadata.getTier());
-        segmentDirectory.copyTo(indexDir);
+        if (indexLoadingConfig.isSyncSegmentOnLoad()) {
+          // Reprocess a copy, so that the on-disk copy is unchanged until the reprocessed one is durable. The copy is
+          // placed at the segment temporary directory, which the failure recovery at the start of a load deletes.
+          // Without syncing, the reprocessed segment cannot be made durable anyway, so it is reprocessed in place.
+          preprocessDir =
+              new File(indexDir.getParentFile(), indexDir.getName() + CommonConstants.Segment.SEGMENT_TEMP_DIR_SUFFIX);
+          if (preprocessDir.exists()) {
+            FileUtils.forceDelete(preprocessDir);
+          }
+        }
+        segmentDirectory.copyTo(preprocessDir);
         // Close the stale SegmentDirectory object and recreate it with reprocessed segment.
         closeSegmentDirectoryQuietly(segmentDirectory);
-        ImmutableSegmentLoader.preprocess(indexDir, indexLoadingConfig, _segmentOperationsThrottlerSet, zkMetadata);
+        segmentDirectory = null;
+        ImmutableSegmentLoader.preprocess(preprocessDir, indexLoadingConfig, _segmentOperationsThrottlerSet,
+            zkMetadata, false);
+      }
+    } catch (Exception e) {
+      _logger.error("Failed to reprocess existing segment: {} with CRC: {} on tier: {}", segmentName,
+          zkMetadata.getCrc(), TierConfigUtils.normalizeTierName(segmentTier), e);
+      closeSegmentDirectoryQuietly(segmentDirectory);
+      if (!preprocessDir.equals(indexDir)) {
+        // Only the copy failed to be made or reprocessed, so the on-disk copy is unchanged. It may hold server-local
+        // state that the deep-store copy lacks, so fail the load instead of replacing it with a download.
+        FileUtils.deleteQuietly(preprocessDir);
+        throw new RuntimeException("Failed to reprocess a copy of segment: " + segmentName, e);
+      }
+      return null;
+    }
+    if (!preprocessDir.equals(indexDir)) {
+      // Outside the try above: a sync failure fails the load instead of falling back to a download.
+      swapInReprocessedCopy(segmentName, preprocessDir, indexDir);
+    }
+
+    try {
+      if (segmentDirectory == null) {
         segmentDirectory = initSegmentDirectory(segmentName, zkMetadata.getCrc(), indexLoadingConfig, zkMetadata);
       }
       ImmutableSegment segment = ImmutableSegmentLoader.load(segmentDirectory, indexLoadingConfig);
@@ -2029,11 +2139,43 @@ public abstract class BaseTableDataManager implements TableDataManager {
     }
   }
 
+  /// Syncs the reprocessed copy of a segment and swaps it in for the segment's index directory, keeping the index
+  /// directory as the backup until the swap is durable. A crash part way through leaves the backup, from which the
+  /// next load restores the index directory, or the staging directory alone, which the next load deletes.
+  ///
+  /// @throws UncheckedIOException if the copy cannot be synced, in which case the copy is deleted and the index
+  ///                              directory is left as it was. A failure to swap it in also throws, and the next load
+  ///                              restores the index directory from the backup.
+  private void swapInReprocessedCopy(String segmentName, File stagingDir, File indexDir) {
+    try {
+      org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(stagingDir);
+    } catch (IOException e) {
+      FileUtils.deleteQuietly(stagingDir);
+      throw new UncheckedIOException(
+          "Failed to sync reprocessed segment: " + segmentName + " of table: " + _tableNameWithType, e);
+    }
+    try {
+      createBackup(indexDir);
+      Preconditions.checkState(stagingDir.renameTo(indexDir), "Failed to rename: %s to: %s", stagingDir, indexDir);
+      org.apache.pinot.common.utils.FileUtils.syncDirectory(indexDir.getParentFile());
+      removeBackup(indexDir);
+    } catch (IOException e) {
+      throw new UncheckedIOException(
+          "Failed to swap in reprocessed segment: " + segmentName + " of table: " + _tableNameWithType, e);
+    }
+  }
+
   @Nullable
   protected SegmentDirectory tryInitSegmentDirectory(String segmentName, long segmentCrc,
       IndexLoadingConfig indexLoadingConfig, @Nullable SegmentZKMetadata zkMetadata) {
     try {
       return initSegmentDirectory(segmentName, segmentCrc, indexLoadingConfig, zkMetadata);
+    } catch (SyncFailedException e) {
+      // The segment was to be moved to another tier, but the moved copy cannot be made durable. The segment is left
+      // where it was, and may hold server-local state the deep-store copy lacks, so fail the load instead of
+      // downloading the segment.
+      throw new UncheckedIOException(
+          "Failed to sync segment: " + segmentName + " of table: " + _tableNameWithType + " moved to another tier", e);
     } catch (Exception e) {
       _logger.warn("Failed to initialize SegmentDirectory for segment: {} with error: {}", segmentName, e.getMessage());
       return null;
@@ -2398,6 +2540,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
         .setSegmentTier(indexLoadingConfig.getSegmentTier())
         .setInstanceTierConfigs(indexLoadingConfig.getInstanceTierConfigs())
         .setSegmentCustomConfigs(zkMetadata != null ? zkMetadata.getCustomMap() : Map.of())
+        .setSyncSegmentOnLoad(indexLoadingConfig.isSyncSegmentOnLoad())
         .build();
     return indexLoadingConfig.isMappedSegmentMetadataEnabled() ? loaderContext.withMappedMetadataEnabled()
         : loaderContext;

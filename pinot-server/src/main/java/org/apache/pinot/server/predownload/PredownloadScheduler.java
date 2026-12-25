@@ -492,8 +492,11 @@ public class PredownloadScheduler {
     try {
       File indexDir =
           predownloadSegmentInfo.getSegmentDataDir(_tableInfoMap.get(predownloadSegmentInfo.getTableNameWithType()));
-      FileUtils.deleteDirectory(indexDir);
-      FileUtils.moveDirectory(untaredSegDir, indexDir);
+      // The untar wrote the segment's files without syncing them. When the server starts, it loads a predownloaded
+      // segment as an existing local copy without syncing it, so make it durable before it replaces the segment's
+      // directory, unless the server config turns off syncing segments on load.
+      org.apache.pinot.common.utils.FileUtils.moveDirectoryDurably(untaredSegDir, indexDir,
+          _instanceDataManagerConfig.shouldSyncSegmentOnLoad());
       return indexDir;
     } catch (Exception e) {
       LOGGER.error("Failed to move segment: {} of table: {}", predownloadSegmentInfo.getSegmentName(),
@@ -515,8 +518,9 @@ public class PredownloadScheduler {
       // Replace the existing index directory.
       File indexDir =
           predownloadSegmentInfo.getSegmentDataDir(_tableInfoMap.get(predownloadSegmentInfo.getTableNameWithType()));
-      FileUtils.deleteDirectory(indexDir);
-      FileUtils.moveDirectory(untaredSegDir, indexDir);
+      // Made durable before it replaces the index directory, as in moveSegment.
+      org.apache.pinot.common.utils.FileUtils.moveDirectoryDurably(untaredSegDir, indexDir,
+          _instanceDataManagerConfig.shouldSyncSegmentOnLoad());
       LOGGER.info("Successfully downloaded segment: {} of table: {} to index dir: {}", segmentName, tableNameWithType,
           indexDir);
       return indexDir;

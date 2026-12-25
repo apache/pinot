@@ -486,10 +486,15 @@ class SingleFileIndexDirectory extends ColumnIndexDirectory {
   @Override
   public void close()
       throws IOException {
-    for (PinotDataBuffer buf : _allocBuffers) {
-      buf.close();
+    try {
+      PinotDataBuffer.closeAll(_allocBuffers.toArray(new PinotDataBuffer[0]));
+    } catch (IOException e) {
+      // A buffer failed to flush, so the index file may not hold what was written to it: do not rewrite it, neither now
+      // nor on a later close, which finds the buffers closed and no longer fails.
+      _shouldCleanupRemovedIndices = false;
+      throw e;
     }
-    // Cleanup removed indices after closing and flushing buffers, so
+    // Cleanup removed indices after closing buffers (close() flushes writable ones), so
     // that potential index updates can be persisted across cleanups.
     if (_shouldCleanupRemovedIndices) {
       cleanupRemovedIndices();
@@ -568,6 +573,9 @@ class SingleFileIndexDirectory extends ColumnIndexDirectory {
         retained.add(new IndexEntry(index._key, nextOffset, index._size));
         nextOffset += index._size;
       }
+      // Not forced here: this runs while preprocessing a segment, and the loader syncs the whole segment (this file,
+      // the rename that swaps it in and the rewritten index_map) after preprocessing, unless the server config turns
+      // off syncing segments on load.
     }
     return retained;
   }

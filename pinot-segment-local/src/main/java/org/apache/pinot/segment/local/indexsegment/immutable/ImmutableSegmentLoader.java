@@ -28,6 +28,7 @@ import java.util.Set;
 import javax.annotation.Nullable;
 import org.apache.commons.configuration2.ex.ConfigurationException;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
+import org.apache.pinot.common.utils.FileUtils;
 import org.apache.pinot.segment.local.segment.index.column.PhysicalColumnIndexContainer;
 import org.apache.pinot.segment.local.segment.index.converter.SegmentFormatConverterFactory;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
@@ -148,6 +149,7 @@ public class ImmutableSegmentLoader {
         .setSegmentTier(indexLoadingConfig.getSegmentTier())
         .setInstanceTierConfigs(indexLoadingConfig.getInstanceTierConfigs())
         .setSegmentCustomConfigs(zkMetadata != null ? zkMetadata.getCustomMap() : Map.of())
+        .setSyncSegmentOnLoad(indexLoadingConfig.isSyncSegmentOnLoad())
         .build();
     if (needPreprocess) {
       // Probe with the default (non-tier-aware) loader so this check never physically moves the segment across
@@ -174,8 +176,18 @@ public class ImmutableSegmentLoader {
     }
   }
 
+  /// Preprocesses the segment in place, then syncs it unless the config turns off syncing segments on load.
   public static void preprocess(File indexDir, IndexLoadingConfig indexLoadingConfig,
       @Nullable SegmentOperationsThrottlerSet segmentOperationsThrottlerSet, SegmentZKMetadata zkMetadata)
+      throws Exception {
+    preprocess(indexDir, indexLoadingConfig, segmentOperationsThrottlerSet, zkMetadata,
+        indexLoadingConfig.isSyncSegmentOnLoad());
+  }
+
+  /// Preprocesses the segment in place, and syncs it only if `sync` is set. A caller that preprocesses a copy of a
+  /// segment passes `false` and syncs the copy itself, so that it can tell a sync failure from a preprocessing failure.
+  public static void preprocess(File indexDir, IndexLoadingConfig indexLoadingConfig,
+      @Nullable SegmentOperationsThrottlerSet segmentOperationsThrottlerSet, SegmentZKMetadata zkMetadata, boolean sync)
       throws Exception {
     Preconditions.checkArgument(indexDir.isDirectory(), "Index directory: %s does not exist or is not a directory",
         indexDir);
@@ -192,6 +204,11 @@ public class ImmutableSegmentLoader {
         if (indexLoadingConfig.getTableConfig() != null && indexLoadingConfig.getSchema() != null) {
           preprocessSegment(indexDir, segmentMetadata.getName(), segmentMetadata.getCrc(), indexLoadingConfig,
               segmentOperationsThrottlerSet, zkMetadata);
+        }
+        // The segment was rewritten in place, and it is the only local copy. Make it durable before it is loaded and
+        // served. Its entry in the parent directory is unchanged, so only the segment's own tree needs syncing.
+        if (sync) {
+          FileUtils.syncDirectoryRecursively(indexDir);
         }
       } finally {
         if (segmentOperationsThrottlerSet != null) {

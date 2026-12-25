@@ -107,11 +107,19 @@ public class VarLengthValueWriter implements Closeable {
       throws IOException {
     int fileLength = _valueBuffer.position();
     _offsetBuffer.putInt(fileLength);
-    _fileChannel.truncate(fileLength);
-    _fileChannel.close();
-    if (CleanerUtil.UNMAP_SUPPORTED) {
-      CleanerUtil.BufferCleaner cleaner = CleanerUtil.getCleaner();
-      cleaner.freeBuffer(_offsetBuffer);
+    try {
+      _fileChannel.truncate(fileLength);
+    } finally {
+      // Always release the channel and the mapping, even if truncate failed. Durability of the final segment output is
+      // handled once at the end of the segment build, not per writer.
+      try {
+        _fileChannel.close();
+      } finally {
+        if (CleanerUtil.UNMAP_SUPPORTED) {
+          CleanerUtil.BufferCleaner cleaner = CleanerUtil.getCleaner();
+          cleaner.freeBuffer(_offsetBuffer);
+        }
+      }
     }
   }
 }

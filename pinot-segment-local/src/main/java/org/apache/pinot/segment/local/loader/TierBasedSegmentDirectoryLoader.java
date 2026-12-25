@@ -90,10 +90,13 @@ public class TierBasedSegmentDirectoryLoader implements SegmentDirectoryLoader {
       LOGGER.info("Move segment: {} from srcDir: {} to destDir: {} on targetTier: {}", segmentName, srcDir, destDir,
           targetTierName);
       if (destDir.exists()) {
-        LOGGER.warn("The destDir: {} exists on targetTier: {} and cleans it firstly", destDir, targetTierName);
-        FileUtils.deleteQuietly(destDir);
+        LOGGER.warn("The destDir: {} exists on targetTier: {} and is replaced", destDir, targetTierName);
       }
-      FileUtils.moveDirectory(srcDir, destDir);
+      // Across filesystems the move copies the segment and deletes the source, leaving the copy as the only local one,
+      // so the copy is made durable before the source is deleted. If it cannot be synced, a SyncFailedException is
+      // thrown and the segment is left at the source.
+      org.apache.pinot.common.utils.FileUtils.moveDirectoryDurably(srcDir, destDir,
+          segmentLoaderContext.isSyncSegmentOnLoad());
     }
     SegmentDirectory segmentDirectory;
     if (!destDir.exists()) {
