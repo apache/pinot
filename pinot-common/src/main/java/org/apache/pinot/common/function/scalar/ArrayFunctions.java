@@ -642,17 +642,25 @@ public class ArrayFunctions {
   }
 
   /// Length of the `float` sequence `start, start + inc, ...` bounded by `end`, inclusive. The step count is computed
-  /// in `float` arithmetic, as the single-stage engine always did, and snapped to the nearest integer when rounding
-  /// leaves `(end - start) / inc` within ULP tolerance below that integer.
+  /// in `float` arithmetic, as the single-stage engine always did, and snapped up to the nearest integer when
+  /// floating-point rounding leaves `(end - start) / inc` slightly below an integer that still stays within `end` in
+  /// exact decimal arithmetic (using the shortest decimal representation of each `float` argument).
   private static int generatedArrayLength(float start, float end, float inc) {
     checkFloatingPointArguments(start, end, inc);
     float rawSteps = (end - start) / inc;
     if (Float.isFinite(rawSteps) && rawSteps < MAX_GENERATED_ARRAY_LENGTH) {
       float nearest = (float) Math.rint(rawSteps);
       if (nearest > rawSteps && Float.isFinite(start + nearest * inc)) {
-        float tolerance = Math.min(0.25f, (Math.ulp(start) + Math.ulp(end) + nearest * Math.ulp(inc)) / Math.abs(inc));
+        float tolerance =
+            (Math.ulp(start) + Math.ulp(end) + nearest * Math.ulp(inc)) / Math.abs(inc) + Math.ulp(rawSteps);
         if (nearest - rawSteps <= tolerance) {
-          return checkGeneratedArrayLength((long) nearest);
+          long nearestSteps = (long) nearest;
+          BigDecimal endpoint = new BigDecimal(Float.toString(start))
+              .add(new BigDecimal(Float.toString(inc)).multiply(BigDecimal.valueOf(nearestSteps)));
+          int cmp = endpoint.compareTo(new BigDecimal(Float.toString(end)));
+          if (inc > 0 ? cmp <= 0 : cmp >= 0) {
+            return checkGeneratedArrayLength(nearestSteps);
+          }
         }
       }
     }
@@ -660,17 +668,25 @@ public class ArrayFunctions {
   }
 
   /// Length of the `double` sequence `start, start + inc, ...` bounded by `end`, inclusive. The step count is snapped
-  /// to the nearest integer when floating-point rounding leaves `(end - start) / inc` within ULP tolerance below that
-  /// integer.
+  /// up to the nearest integer when floating-point rounding leaves `(end - start) / inc` slightly below an integer
+  /// that still stays within `end` in exact decimal arithmetic (using the shortest decimal representation of each
+  /// `double` argument).
   private static int generatedArrayLength(double start, double end, double inc) {
     checkFloatingPointArguments(start, end, inc);
     double rawSteps = (end - start) / inc;
     if (Double.isFinite(rawSteps) && rawSteps < MAX_GENERATED_ARRAY_LENGTH) {
       double nearest = Math.rint(rawSteps);
       if (nearest > rawSteps && Double.isFinite(start + nearest * inc)) {
-        double tolerance = Math.min(0.25, (Math.ulp(start) + Math.ulp(end) + nearest * Math.ulp(inc)) / Math.abs(inc));
+        double tolerance =
+            (Math.ulp(start) + Math.ulp(end) + nearest * Math.ulp(inc)) / Math.abs(inc) + Math.ulp(rawSteps);
         if (nearest - rawSteps <= tolerance) {
-          return checkGeneratedArrayLength((long) nearest);
+          long nearestSteps = (long) nearest;
+          BigDecimal endpoint = BigDecimal.valueOf(start)
+              .add(BigDecimal.valueOf(inc).multiply(BigDecimal.valueOf(nearestSteps)));
+          int cmp = endpoint.compareTo(BigDecimal.valueOf(end));
+          if (inc > 0 ? cmp <= 0 : cmp >= 0) {
+            return checkGeneratedArrayLength(nearestSteps);
+          }
         }
       }
     }

@@ -98,9 +98,24 @@ public class GenerateArrayFunctionsTest {
     assertThrows(IllegalArgumentException.class, () -> ArrayFunctions.generateDoubleArray(0.1, 10000.1, 0.1));
     assertEquals(ArrayFunctions.generateFloatArray(0.1f, 10000.0f, 0.1f).length, 100000);
     assertThrows(IllegalArgumentException.class, () -> ArrayFunctions.generateFloatArray(0.1f, 10000.1f, 0.1f));
-    // A genuinely fractional step count near the limit with an integer increment must not snap up past the limit.
+    // A genuinely fractional step count near the limit must not snap up past the limit, even 1-2 ULPs below 100,000.
     assertEquals(ArrayFunctions.generateFloatArray(0f, 99999.96f, 1f).length, 100000);
     assertEquals(ArrayFunctions.generateFloatArray(99999.96f, 0f, -1f).length, 100000);
+    assertEquals(ArrayFunctions.generateFloatArray(0f, 99999.984375f, 1f).length, 100000);
+    assertEquals(ArrayFunctions.generateFloatArray(99999.984375f, 0f, -1f).length, 100000);
+    float floatJustBelowLimit = Math.nextDown(100000f);
+    assertEquals(ArrayFunctions.generateFloatArray(0f, floatJustBelowLimit, 1f).length, 100000);
+    assertEquals(ArrayFunctions.generateFloatArray(floatJustBelowLimit, 0f, -1f).length, 100000);
+    assertEquals(ArrayFunctions.generateFloatArray(0f, 49999.9921875f, 0.5f).length, 100000);
+    assertEquals(ArrayFunctions.generateFloatArray(49999.9921875f, 0f, -0.5f).length, 100000);
+    assertEquals(ArrayFunctions.generateFloatArray(0f, Math.nextDown(10000.0f), 0.1f).length, 100000);
+    assertEquals(ArrayFunctions.generateFloatArray(Math.nextDown(10000.0f), 0f, -0.1f).length, 100000);
+
+    double doubleJustBelowLimit = Math.nextDown(100000.0);
+    assertEquals(ArrayFunctions.generateDoubleArray(0.0, doubleJustBelowLimit, 1.0).length, 100000);
+    assertEquals(ArrayFunctions.generateDoubleArray(doubleJustBelowLimit, 0.0, -1.0).length, 100000);
+    assertEquals(ArrayFunctions.generateDoubleArray(0.0, Math.nextDown(10000.0), 0.1).length, 100000);
+    assertEquals(ArrayFunctions.generateDoubleArray(Math.nextDown(10000.0), 0.0, -0.1).length, 100000);
   }
 
   @Test
