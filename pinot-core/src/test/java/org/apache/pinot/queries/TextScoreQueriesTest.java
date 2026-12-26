@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.queries;
 
+import it.unimi.dsi.fastutil.ints.Int2FloatMap;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -25,8 +26,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import org.apache.commons.io.FileUtils;
+import org.apache.pinot.common.request.context.LiteralContext;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
+import org.apache.pinot.core.operator.ColumnContext;
+import org.apache.pinot.core.operator.blocks.ValueBlock;
+import org.apache.pinot.core.operator.transform.function.IdentifierTransformFunction;
+import org.apache.pinot.core.operator.transform.function.LiteralTransformFunction;
+import org.apache.pinot.core.operator.transform.function.TextScoreTransformFunction;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
@@ -34,6 +41,10 @@ import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
+import org.apache.pinot.segment.spi.datasource.DataSource;
+import org.apache.pinot.segment.spi.index.reader.MultiColumnTextIndexReader;
+import org.apache.pinot.segment.spi.index.reader.TextIndexReader;
+import org.apache.pinot.segment.spi.index.reader.TextScoreStats;
 import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.config.table.MultiColumnTextIndexConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
@@ -48,6 +59,15 @@ import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.nullable;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
@@ -223,6 +243,115 @@ public class TextScoreQueriesTest extends BaseQueriesTest {
         .get(0)[0];
     assertEquals(viaScore, viaMatch);
     assertEquals(viaMatch, 5L * 4);
+  }
+
+  @Test
+  public void testSelectiveFiltersLimitAndDescendingOrderMatchFullScanScores() {
+    for (String column : List.of(TITLE_COL, DESCR_COL)) {
+      Map<Integer, Double> fullUsbScores = scoresById(column, "usb");
+      Map<Integer, Double> fullPhraseScores = scoresById(column, "\"usb charger\"");
+
+      // Narrow selective filter (single doc and multi-doc IN)
+      BrokerResponseNative narrowResponse = getBrokerResponse(
+          "SELECT id, TEXT_SCORE(" + column + ", 'usb') FROM products WHERE id IN (0, 2, 4) LIMIT 100");
+      assertTrue(narrowResponse.getExceptions().isEmpty(), narrowResponse.getExceptions().toString());
+      assertEquals(narrowResponse.getResultTable().getRows().size(), 3 * 4);
+      for (Object[] row : narrowResponse.getResultTable().getRows()) {
+        int id = (Integer) row[0];
+        assertEquals((Double) row[1], fullUsbScores.get(id), 0.0, column + " narrow id=" + id);
+      }
+
+      // Unfiltered LIMIT query
+      BrokerResponseNative limitResponse = getBrokerResponse(
+          "SELECT id, TEXT_SCORE(" + column + ", 'usb') FROM products LIMIT 2");
+      assertTrue(limitResponse.getExceptions().isEmpty(), limitResponse.getExceptions().toString());
+      assertEquals(limitResponse.getResultTable().getRows().size(), 2);
+      for (Object[] row : limitResponse.getResultTable().getRows()) {
+        int id = (Integer) row[0];
+        assertEquals((Double) row[1], fullUsbScores.get(id), 0.0, column + " limit id=" + id);
+      }
+
+      // Descending ORDER BY ... LIMIT (exercises ReverseDocIdSetOperator / Phase-2 scoring)
+      BrokerResponseNative descResponse = getBrokerResponse(
+          "SELECT id, TEXT_SCORE(" + column + ", 'usb') FROM products ORDER BY id DESC LIMIT 4");
+      assertTrue(descResponse.getExceptions().isEmpty(), descResponse.getExceptions().toString());
+      assertEquals(descResponse.getResultTable().getRows().size(), 4);
+      for (Object[] row : descResponse.getResultTable().getRows()) {
+        int id = (Integer) row[0];
+        assertEquals((Double) row[1], fullUsbScores.get(id), 0.0, column + " desc id=" + id);
+      }
+
+      // Expression filter (ExpressionFilterOperator) + phrase query (TwoPhaseIterator)
+      BrokerResponseNative exprResponse = getBrokerResponse(
+          "SELECT id, TEXT_SCORE(" + column + ", '\"usb charger\"') FROM products WHERE MOD(id, 2) = 0 LIMIT 100");
+      assertTrue(exprResponse.getExceptions().isEmpty(), exprResponse.getExceptions().toString());
+      assertEquals(exprResponse.getResultTable().getRows().size(), 3 * 4);
+      for (Object[] row : exprResponse.getResultTable().getRows()) {
+        int id = (Integer) row[0];
+        assertEquals((Double) row[1], fullPhraseScores.get(id), 0.0, column + " expr phrase id=" + id);
+      }
+    }
+  }
+
+  /// Verifies that `TextScoreTransformFunction` actually routes immutable single-column and multi-column segments
+  /// through lazy `createDocScorer(...)` rather than calling eager `getDocScores(...)`.
+  @Test
+  public void testTransformFunctionUsesLazyCreateDocScorer() {
+    int numDocs = TITLES.length;
+    int[] blockDocIds = {0, 2, 4};
+
+    // Single-column immutable Lucene text index
+    DataSource titleDs = _indexSegment.getDataSource(TITLE_COL, SCHEMA);
+    TextIndexReader realTitleReader = titleDs.getTextIndex();
+    Int2FloatMap expectedTitleScores = realTitleReader.getDocScores("usb", null, numDocs);
+    TextIndexReader spyTitleReader = spy(realTitleReader);
+    DataSource mockTitleDs = mock(DataSource.class);
+    when(mockTitleDs.getTextIndex()).thenReturn(spyTitleReader);
+    when(mockTitleDs.getDataSourceMetadata()).thenReturn(titleDs.getDataSourceMetadata());
+    when(mockTitleDs.getDictionary()).thenReturn(titleDs.getDictionary());
+
+    TextScoreTransformFunction titleFn = new TextScoreTransformFunction();
+    titleFn.init(List.of(new IdentifierTransformFunction(TITLE_COL, ColumnContext.fromDataSource(mockTitleDs)),
+            new LiteralTransformFunction(new LiteralContext(DataType.STRING, "usb"))),
+        Map.of(TITLE_COL, ColumnContext.fromDataSource(mockTitleDs)));
+
+    ValueBlock block = mock(ValueBlock.class);
+    when(block.getNumDocs()).thenReturn(blockDocIds.length);
+    when(block.getDocIds()).thenReturn(blockDocIds);
+
+    double[] titleScores = titleFn.transformToDoubleValuesSV(block);
+    verify(spyTitleReader, times(1)).createDocScorer("usb", null, null, numDocs);
+    verify(spyTitleReader, never()).getDocScores(anyString(), nullable(String.class), anyInt());
+    verify(spyTitleReader, never()).getDocScores(anyString(), nullable(String.class), nullable(TextScoreStats.class),
+        anyInt());
+    for (int i = 0; i < blockDocIds.length; i++) {
+      assertEquals(titleScores[i], (double) expectedTitleScores.getOrDefault(blockDocIds[i], 0f), 0.0);
+    }
+
+    // Multi-column immutable Lucene text index
+    DataSource descrDs = _indexSegment.getDataSource(DESCR_COL, SCHEMA);
+    MultiColumnTextIndexReader realDescrReader = descrDs.getMultiColumnTextIndex();
+    Int2FloatMap expectedDescrScores = realDescrReader.getDocScores(DESCR_COL, "usb", (String) null, numDocs);
+    MultiColumnTextIndexReader spyDescrReader = spy(realDescrReader);
+    DataSource mockDescrDs = mock(DataSource.class);
+    when(mockDescrDs.getTextIndex()).thenReturn(null);
+    when(mockDescrDs.getMultiColumnTextIndex()).thenReturn(spyDescrReader);
+    when(mockDescrDs.getDataSourceMetadata()).thenReturn(descrDs.getDataSourceMetadata());
+    when(mockDescrDs.getDictionary()).thenReturn(descrDs.getDictionary());
+
+    TextScoreTransformFunction descrFn = new TextScoreTransformFunction();
+    descrFn.init(List.of(new IdentifierTransformFunction(DESCR_COL, ColumnContext.fromDataSource(mockDescrDs)),
+            new LiteralTransformFunction(new LiteralContext(DataType.STRING, "usb"))),
+        Map.of(DESCR_COL, ColumnContext.fromDataSource(mockDescrDs)));
+
+    double[] descrScores = descrFn.transformToDoubleValuesSV(block);
+    verify(spyDescrReader, times(1)).createDocScorer(DESCR_COL, "usb", null, null, numDocs);
+    verify(spyDescrReader, never()).getDocScores(anyString(), anyString(), nullable(String.class), anyInt());
+    verify(spyDescrReader, never()).getDocScores(anyString(), anyString(), nullable(String.class),
+        nullable(TextScoreStats.class), anyInt());
+    for (int i = 0; i < blockDocIds.length; i++) {
+      assertEquals(descrScores[i], (double) expectedDescrScores.getOrDefault(blockDocIds[i], 0f), 0.0);
+    }
   }
 
   @Test
