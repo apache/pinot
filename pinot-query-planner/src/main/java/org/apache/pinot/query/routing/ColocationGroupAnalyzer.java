@@ -31,8 +31,14 @@ import javax.annotation.Nullable;
 import org.apache.calcite.rel.RelDistribution;
 import org.apache.pinot.query.planner.PlanFragment;
 import org.apache.pinot.query.planner.physical.DispatchablePlanMetadata;
+import org.apache.pinot.query.planner.plannode.AggregateNode;
+import org.apache.pinot.query.planner.plannode.FilterNode;
+import org.apache.pinot.query.planner.plannode.MailboxReceiveNode;
 import org.apache.pinot.query.planner.plannode.MailboxSendNode;
 import org.apache.pinot.query.planner.plannode.PlanNode;
+import org.apache.pinot.query.planner.plannode.ProjectNode;
+import org.apache.pinot.query.planner.plannode.SetOpNode;
+import org.apache.pinot.query.planner.plannode.SortNode;
 
 
 /// Finds the groups of plan fragments that are tied together by direct (1-to-1) exchanges, so that [WorkerManager] can
@@ -61,6 +67,7 @@ class ColocationGroupAnalyzer {
     Map<Integer, Integer> parents = new HashMap<>();
     Set<Integer> fragmentsWithUnsafePrePartitionedSend = new HashSet<>();
     Set<Integer> fragmentsWithShuffledInput = new HashSet<>();
+    Set<Integer> fragmentsWithDirectInput = new HashSet<>();
     for (PlanFragment fragment : fragmentMap.values()) {
       PlanNode fragmentRoot = fragment.getFragmentRoot();
       if (!(fragmentRoot instanceof MailboxSendNode)) {
@@ -92,6 +99,13 @@ class ColocationGroupAnalyzer {
       }
       for (int receiverFragmentId : sendNode.getReceiverStageIds()) {
         union(parents, senderFragmentId, receiverFragmentId);
+        fragmentsWithDirectInput.add(receiverFragmentId);
+      }
+    }
+    Set<Integer> fragmentsPairingWorkersById = new HashSet<>();
+    for (int fragmentId : fragmentsWithDirectInput) {
+      if (!onlyPassesOnUnionAll(fragmentMap.get(fragmentId))) {
+        fragmentsPairingWorkersById.add(fragmentId);
       }
     }
 
@@ -107,12 +121,47 @@ class ColocationGroupAnalyzer {
           || !Collections.disjoint(members, fragmentsWithShuffledInput)) {
         continue;
       }
-      ColocationGroup group = toReducibleGroup(members, fragmentMap, metadataMap);
+      boolean pairsWorkersById = !Collections.disjoint(members, fragmentsPairingWorkersById);
+      ColocationGroup group = toReducibleGroup(members, pairsWorkersById, fragmentMap, metadataMap);
       if (group != null) {
         reducibleGroups.add(group);
       }
     }
     return reducibleGroups;
+  }
+
+  /// Returns whether the given fragment only passes on the rows of a UNION ALL of the stages it receives from, through
+  /// nothing but projects, filters, sorts and aggregates whose results are merged after another exchange. Its result
+  /// is then the same whichever of its workers each row arrives on, so the stages that send to it do not have to agree
+  /// on what a worker id stands for.
+  private static boolean onlyPassesOnUnionAll(PlanFragment fragment) {
+    PlanNode node = fragment.getFragmentRoot();
+    if (!(node instanceof MailboxSendNode)) {
+      return false;
+    }
+    List<PlanNode> inputs = node.getInputs();
+    while (inputs.size() == 1 && passesOnRowsOfAnyWorker(inputs.get(0))) {
+      inputs = inputs.get(0).getInputs();
+    }
+    if (inputs.size() != 1
+        || !(inputs.get(0) instanceof SetOpNode setOp)
+        || setOp.getSetOpType() != SetOpNode.SetOpType.UNION
+        || !setOp.isAll()) {
+      return false;
+    }
+    for (PlanNode input : setOp.getInputs()) {
+      if (!(input instanceof MailboxReceiveNode)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static boolean passesOnRowsOfAnyWorker(PlanNode node) {
+    if (node instanceof AggregateNode aggregate) {
+      return aggregate.getAggType().isOutputIntermediateFormat() && !aggregate.isLeafReturnFinalResult();
+    }
+    return node instanceof ProjectNode || node instanceof FilterNode || node instanceof SortNode;
   }
 
   /// Collects every fragment reachable from the given root, keyed by fragment id. With spools the plan is a DAG rather
@@ -137,16 +186,16 @@ class ColocationGroupAnalyzer {
   /// agreement to another stage and it keeps that assignment; beyond that, and beyond holding a partitioned leaf to
   /// reduce at all, a group qualifies only when:
   ///
-  /// - all of its partitioned leaves share the same hinted partition size, function and parallelism, so a worker id
-  ///   means the same class on all of them. The function matters as much as the size: class `j` of a `Murmur`
-  ///   partitioned table and class `j` of a `HashCode` one hold different keys, so unioning their empty classes would
-  ///   union two different class spaces;
+  /// - all of its partitioned leaves share the same hinted partition size and parallelism, and the same partition
+  ///   function (`Murmur` when not hinted), so a worker id means the same class on all of them. The function matters as
+  ///   much as the size: class `j` of a `Murmur` partitioned table and class `j` of a `HashCode` one hold different
+  ///   keys, so unioning their empty classes would union two different class spaces;
   /// - none of its leaves is assigned over servers rather than partitions. Such a leaf (the `is_colocated_by_join_keys`
   ///   escape hatch on a table without partition metadata) gets one worker per server, so changing the worker count of
   ///   its partitioned peers would change whether the exchange between them is wired 1-to-1.
   @Nullable
-  private static ColocationGroup toReducibleGroup(List<Integer> members, Map<Integer, PlanFragment> fragmentMap,
-      Map<Integer, DispatchablePlanMetadata> metadataMap) {
+  private static ColocationGroup toReducibleGroup(List<Integer> members, boolean pairsWorkersById,
+      Map<Integer, PlanFragment> fragmentMap, Map<Integer, DispatchablePlanMetadata> metadataMap) {
     if (members.size() < 2) {
       return null;
     }
@@ -185,14 +234,14 @@ class ColocationGroupAnalyzer {
       if (hints.getPartitionKey() == null) {
         return null;
       }
-      String leafPartitionFunction = hints.getHintedPartitionFunction();
+      String leafPartitionFunction = hints.getPartitionFunction();
       if (partitionedLeafFragments.isEmpty()) {
         partitionSize = hints.getPartitionSize();
         partitionParallelism = hints.getPartitionParallelism();
         partitionFunction = leafPartitionFunction;
       } else if (partitionSize != hints.getPartitionSize()
           || partitionParallelism != hints.getPartitionParallelism()
-          || !isSamePartitionFunction(partitionFunction, leafPartitionFunction)) {
+          || !partitionFunction.equalsIgnoreCase(leafPartitionFunction)) {
         return null;
       }
       partitionedLeafFragments.add(fragment);
@@ -200,16 +249,7 @@ class ColocationGroupAnalyzer {
     if (partitionedLeafFragments.isEmpty()) {
       return null;
     }
-    return new ColocationGroup(partitionSize, partitionedLeafFragments);
-  }
-
-  /// Compares two `partition_function` hints the way the rest of the engine compares partition function names:
-  /// case-insensitively, with a missing hint matching only another missing one (see
-  /// `MailboxAssignmentVisitor#isDirectExchangeCompatible`). Comparing the hints rather than the resolved names (see
-  /// [LeafPartitionHints#getPartitionFunction()]) is the stricter choice; it only leaves more groups alone, which costs
-  /// nothing but the reduction.
-  private static boolean isSamePartitionFunction(@Nullable String first, @Nullable String second) {
-    return first != null ? first.equalsIgnoreCase(second) : second == null;
+    return new ColocationGroup(partitionSize, partitionedLeafFragments, pairsWorkersById);
   }
 
   private static void union(Map<Integer, Integer> parents, int first, int second) {
@@ -245,10 +285,15 @@ class ColocationGroupAnalyzer {
     /// The members whose data decides which classes survive. The whole fragment rather than its id because deciding
     /// survival reads each member's own filter off its leaf stage tree, see `WorkerManager#assignPartitionClasses`.
     final List<PlanFragment> _partitionedLeafFragments;
+    /// Whether a stage of the group pairs the rows of the workers that send to it by worker id, as a join does. It
+    /// is `false` when every such stage only passes on a UNION ALL of its inputs. The members can then each drop a
+    /// class that another member keeps.
+    final boolean _pairsWorkersById;
 
-    ColocationGroup(int partitionSize, List<PlanFragment> partitionedLeafFragments) {
+    ColocationGroup(int partitionSize, List<PlanFragment> partitionedLeafFragments, boolean pairsWorkersById) {
       _partitionSize = partitionSize;
       _partitionedLeafFragments = partitionedLeafFragments;
+      _pairsWorkersById = pairsWorkersById;
     }
   }
 }

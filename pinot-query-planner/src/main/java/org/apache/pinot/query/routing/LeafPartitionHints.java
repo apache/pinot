@@ -93,14 +93,6 @@ class LeafPartitionHints {
     return _hintedPartitionFunction != null ? _hintedPartitionFunction : DEFAULT_PARTITION_FUNCTION;
   }
 
-  /// Returns the `partition_function` hint exactly as given, i.e. `null` when it is absent. Unlike
-  /// [#getPartitionFunction()], which fills the default in, so comparing two leaves through this never lets an omitted
-  /// hint match an explicit one.
-  @Nullable
-  String getHintedPartitionFunction() {
-    return _hintedPartitionFunction;
-  }
-
   private static int parsePositive(Map<String, String> tableOptions, String option, int defaultValue) {
     String value = tableOptions.get(option);
     if (value == null) {

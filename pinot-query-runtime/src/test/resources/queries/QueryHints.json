@@ -799,6 +799,14 @@
       "sql": "SELECT /*+ joinOptions(right_distribution_type = 'local') */ {tbl1}.num, {tbl1}.name, {tbl2}.num, {tbl2}.val FROM {tbl1} JOIN {tbl2} /*+ tableOptions(is_replicated='true') */ ON {tbl1}.num = {tbl2}.num"
     },
     {
+      "description": "Local JOIN of a UNION ALL, whose inputs have different numbers of workers, and a replicated table that a colocated IN filter splits across its workers",
+      "sql": "SET useSpools=false; SELECT /*+ joinOptions(left_distribution_type = 'local', right_distribution_type = 'local') */ f.num, d.val FROM (SELECT num FROM {tbl1} UNION ALL SELECT MAX(num) FROM {tbl1}) f JOIN (SELECT /*+ joinOptions(is_colocated_by_join_keys = 'true') */ num, val FROM {tbl2} /*+ tableOptions(is_replicated='true') */ WHERE num IN (SELECT num FROM {tbl1})) d ON f.num = d.num"
+    },
+    {
+      "description": "Local JOIN of two joins on different keys that each read a replicated table that a colocated IN filter splits across its workers",
+      "sql": "SET useSpools=false; SELECT /*+ joinOptions(left_distribution_type = 'local', right_distribution_type = 'local') */ a.num, a.val FROM (SELECT /*+ joinOptions(left_distribution_type = 'local', right_distribution_type = 'broadcast') */ d.num, d.val FROM (SELECT /*+ joinOptions(is_colocated_by_join_keys = 'true') */ num, val FROM {tbl2} /*+ tableOptions(is_replicated='true') */ WHERE num IN (SELECT num FROM {tbl1})) d LEFT JOIN {tbl1} v ON d.num = v.num) a JOIN (SELECT /*+ joinOptions(left_distribution_type = 'local', right_distribution_type = 'broadcast') */ d.num, d.val FROM (SELECT /*+ joinOptions(is_colocated_by_join_keys = 'true') */ num, val FROM {tbl2} /*+ tableOptions(is_replicated='true') */ WHERE num IN (SELECT num FROM {tbl1})) d LEFT JOIN {tbl1} v ON d.num = v.num AND d.val = v.name) b ON a.num = b.num AND a.val = b.val"
+    },
+    {
       "description": "Local JOIN between two replicated tables repeats the join result once per worker",
       "sql": "SELECT /*+ joinOptions(left_distribution_type = 'local', right_distribution_type = 'local') */ {tbl1}.num, {tbl1}.name, {tbl2}.num, {tbl2}.val FROM {tbl1} /*+ tableOptions(is_replicated='true') */ JOIN {tbl2} /*+ tableOptions(is_replicated='true') */ ON {tbl1}.num > {tbl2}.num",
       "expectedException": ".*Cannot give every worker the whole of both sides of the join.*",
