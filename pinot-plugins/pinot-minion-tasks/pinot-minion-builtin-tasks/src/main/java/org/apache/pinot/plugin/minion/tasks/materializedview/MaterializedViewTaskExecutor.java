@@ -199,8 +199,8 @@ public class MaterializedViewTaskExecutor extends BaseTaskExecutor {
     String definedSQL = configs.get(MaterializedViewTask.DEFINED_SQL_KEY);
     LOGGER.info("MaterializedViewTask for table: {}, window: [{}, {})", tableName, windowStartMs, windowEndMs);
 
-    TableConfig tableConfig = getTableConfig(tableName);
     Schema schema = getSchema(tableName);
+    TableConfig tableConfig = getTableConfig(tableName);
 
     eventObserver.notifyProgress(pinotTaskConfig, "Executing query for MV table: " + tableName);
     AuthProvider readAuthProvider = resolveAuthProvider(configs);

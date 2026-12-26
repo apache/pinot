@@ -18,18 +18,23 @@
  */
 package org.apache.pinot.controller.validation;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.ConcurrentModificationException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pinot.common.metrics.ControllerMetrics;
 import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.LeadControllerManager;
 import org.apache.pinot.controller.api.resources.Constants;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
 import org.apache.pinot.controller.helix.core.periodictask.RealtimeOffsetAutoResetHandler;
+import org.apache.pinot.controller.helix.core.periodictask.RealtimeOffsetAutoResetKafkaHandler;
 import org.apache.pinot.controller.helix.core.realtime.PinotLLCRealtimeSegmentManager;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
@@ -44,10 +49,17 @@ import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertTrue;
 
 
 public class RealtimeOffsetAutoResetManagerTest {
@@ -267,6 +279,59 @@ public class RealtimeOffsetAutoResetManagerTest {
     // We can verify this by checking that the process completes without exception
   }
 
+  @Test
+  public void testBackfillRetriesOnlyRegistrationAndStopsAtReplacement()
+      throws Exception {
+    AtomicInteger starts = new AtomicInteger();
+    RealtimeOffsetAutoResetKafkaHandler handler = new RealtimeOffsetAutoResetKafkaHandler() {
+      @Override
+      protected Map<String, String> triggerDataReplicationAndGetTopicInfo(String table, StreamConfig config,
+          String topic, int partition, long from, long to) {
+        starts.incrementAndGet();
+        return Map.of("stream.kafka.topic.name", "backfill");
+      }
+
+      @Override
+      public void ensureBackfillJobsRunning(String table, Collection<String> topics) {
+      }
+
+      @Override
+      public void close() {
+      }
+
+      @Override
+      public boolean isTopicBackfillJobComplete(String table, String topic) {
+        return false;
+      }
+    };
+    handler.init(_llcRealtimeSegmentManager, _pinotHelixResourceManager);
+    TableConfig original = createTableConfigWithoutHandlerClass();
+    TableConfig migrated = createTableConfigWithoutHandlerClass();
+    when(_pinotHelixResourceManager.getConfigMigrationGeneration("testTable")).thenReturn(7);
+    when(_pinotHelixResourceManager.getTableConfigWithVersion(REALTIME_TABLE_NAME, false, false))
+        .thenReturn(Pair.of(original, 3)).thenReturn(Pair.of(migrated, 4));
+    doThrow(new ConcurrentModificationException()).when(_pinotHelixResourceManager)
+        .updateTableConfigAtVersion(any(), eq(false), eq(3), eq(7));
+    assertTrue(handler.triggerBackfillJob(REALTIME_TABLE_NAME, null, TOPIC_NAME, 0, 100, 200));
+    verify(_pinotHelixResourceManager).updateTableConfigAtVersion(migrated, false, 4, 7);
+    assertEquals(starts.get(), 1);
+    var streams = migrated.getIngestionConfig().getStreamIngestionConfig().getStreamConfigMaps();
+    assertEquals(streams.size(), 2);
+    assertEquals(streams.get(1).get("stream.kafka.topic.name"), "backfill");
+
+    when(_pinotHelixResourceManager.getConfigMigrationGeneration("testTable")).thenReturn(7, 7, 8);
+    when(_pinotHelixResourceManager.getTableConfigWithVersion(REALTIME_TABLE_NAME, false, false))
+        .thenAnswer(call -> Pair.of(createTableConfigWithoutHandlerClass(), 3));
+    assertFalse(handler.triggerBackfillJob(REALTIME_TABLE_NAME, null, TOPIC_NAME, 0, 200, 300));
+    verify(_pinotHelixResourceManager, times(2)).updateTableConfigAtVersion(any(), eq(false), eq(3), eq(7));
+    assertEquals(starts.get(), 2);
+
+    when(_pinotHelixResourceManager.getConfigMigrationGeneration("testTable")).thenReturn(7);
+    assertFalse(handler.triggerBackfillJob(REALTIME_TABLE_NAME, null, TOPIC_NAME, 0, 300, 400));
+    verify(_pinotHelixResourceManager, times(5)).updateTableConfigAtVersion(any(), eq(false), eq(3), eq(7));
+    assertEquals(starts.get(), 3);
+  }
+
   private TableConfig createTableConfigWithoutHandlerClass() {
     TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME).setTableName(REALTIME_TABLE_NAME).build();
     IngestionConfig ingestionConfig = new IngestionConfig();
@@ -275,7 +340,7 @@ public class RealtimeOffsetAutoResetManagerTest {
     streamConfigMap.put("stream.kafka.topic.name", TOPIC_NAME);
     streamConfigMap.put("realtime.segment.offsetAutoReset.timeSecThreshold", "1800");
     streamConfigMap.put("stream.kafka.decoder.class.name", "testDecoder");
-    StreamIngestionConfig streamIngestionConfig = new StreamIngestionConfig(List.of(streamConfigMap));
+    StreamIngestionConfig streamIngestionConfig = new StreamIngestionConfig(new ArrayList<>(List.of(streamConfigMap)));
     streamIngestionConfig.setRealtimeOffsetAutoResetHandlerClass(null);
     ingestionConfig.setStreamIngestionConfig(streamIngestionConfig);
     tableConfig.setIngestionConfig(ingestionConfig);

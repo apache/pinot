@@ -231,14 +231,19 @@ public class PinotIngestionRestletResource {
         .checkState(tableType != null, "Must provide table name with type suffix for table: %s", tableNameWithType);
     Preconditions
         .checkState(TableType.REALTIME != tableType, "Cannot ingest file into REALTIME table: %s", tableNameWithType);
-    TableConfig tableConfig = _pinotHelixResourceManager.getTableConfig(tableNameWithType);
-    Preconditions.checkState(tableConfig != null, "Table: %s not found", tableNameWithType);
-    ResourceUtils.checkMaterializedViewWrite(tableNameWithType, tableConfig, headers, _pinotHelixResourceManager,
+    TableConfig initialTableConfig = _pinotHelixResourceManager.getTableConfig(tableNameWithType);
+    Preconditions.checkState(initialTableConfig != null, "Table: %s not found", tableNameWithType);
+    ResourceUtils.checkMaterializedViewWrite(tableNameWithType, initialTableConfig, headers, _pinotHelixResourceManager,
         _accessControlFactory, LOGGER);
     Map<String, String> batchConfigMap =
         JsonUtils.stringToObject(batchConfigMapStr, new TypeReference<Map<String, String>>() {
         });
+    // Fetch the schema before the ingestion config so a concurrent migration cannot leave both without a transform.
     Schema schema = _pinotHelixResourceManager.getTableSchema(tableNameWithType);
+    TableConfig tableConfig = _pinotHelixResourceManager.getTableConfig(tableNameWithType);
+    Preconditions.checkState(tableConfig != null, "Table: %s not found", tableNameWithType);
+    ResourceUtils.checkMaterializedViewWrite(tableNameWithType, tableConfig, headers, _pinotHelixResourceManager,
+        _accessControlFactory, LOGGER);
 
     AuthProvider authProvider = AuthProviderUtils.extractAuthProvider(_controllerConf,
         CommonConstants.Controller.PREFIX_OF_CONFIG_OF_SEGMENT_FETCHER_FACTORY + ".auth");

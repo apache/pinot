@@ -53,6 +53,7 @@ import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.FieldSpec.FieldType;
 import org.apache.pinot.spi.utils.EqualityUtils;
 import org.apache.pinot.spi.utils.JsonUtils;
+import org.apache.pinot.spi.utils.SqlUtils;
 import org.apache.pinot.spi.utils.StringUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -85,6 +86,12 @@ public final class Schema implements Serializable {
   // so it survives a read-modify-write by this version, or null for the default mode.
   @Nullable
   private String _columnNameMode;
+  // Highest config-migration version applied to this schema by the controller's startup migration
+  // chain (see org.apache.pinot.spi.config.migration). 0 means "written before the migration
+  // framework existed". This is migration bookkeeping, not part of the schema's logical identity, so
+  // it is intentionally excluded from equals()/hashCode(). Older controllers ignore the JSON field
+  // via @JsonIgnoreProperties(ignoreUnknown = true), keeping rollback safe.
+  private int _configMigrationVersion;
   private final List<DimensionFieldSpec> _dimensionFieldSpecs = new ArrayList<>();
   private final List<MetricFieldSpec> _metricFieldSpecs = new ArrayList<>();
   @SuppressWarnings("deprecation")
@@ -254,6 +261,16 @@ public final class Schema implements Serializable {
     } else {
       setColumnNameMode(mode);
     }
+  }
+
+  /// The highest config-migration version applied to this schema. See
+  /// [org.apache.pinot.spi.config.migration.ConfigMigrationUtils] for how this marker is used.
+  public int getConfigMigrationVersion() {
+    return _configMigrationVersion;
+  }
+
+  public void setConfigMigrationVersion(int configMigrationVersion) {
+    _configMigrationVersion = configMigrationVersion;
   }
 
   @Nullable
@@ -456,6 +473,7 @@ public final class Schema implements Serializable {
     newSchema.setTags(_tags);
     newSchema.setEnableColumnBasedNullHandling(isEnableColumnBasedNullHandling());
     newSchema._columnNameMode = _columnNameMode;
+    newSchema.setConfigMigrationVersion(_configMigrationVersion);
     List<String> primaryKeyColumns = getPrimaryKeyColumns();
     if (primaryKeyColumns != null) {
       newSchema.setPrimaryKeyColumns(primaryKeyColumns.stream()
@@ -582,6 +600,11 @@ public final class Schema implements Serializable {
     jsonObject.set("enableColumnBasedNullHandling", JsonUtils.objectToJsonNode(_enableColumnBasedNullHandling));
     if (_columnNameMode != null) {
       jsonObject.put("columnNameMode", _columnNameMode);
+    }
+    // Only emit the migration marker once it has advanced past the initial version, so schemas that
+    // predate the migration framework keep serializing to identical JSON.
+    if (_configMigrationVersion != 0) {
+      jsonObject.put("configMigrationVersion", _configMigrationVersion);
     }
     if (!_dimensionFieldSpecs.isEmpty()) {
       ArrayNode jsonArray = JsonUtils.newArrayNode();
@@ -1076,7 +1099,7 @@ public final class Schema implements Serializable {
     if (timeFieldSpec.getTransformFunction() != null) {
       dateTimeFieldSpec.setTransformFunction(timeFieldSpec.getTransformFunction());
     } else if (!incomingGranularitySpec.equals(outgoingGranularitySpec)) {
-      String incomingName = incomingGranularitySpec.getName();
+      String incomingName = SqlUtils.quoteIdentifier(incomingGranularitySpec.getName());
       int incomingTimeSize = incomingGranularitySpec.getTimeUnitSize();
       TimeUnit incomingTimeUnit = incomingGranularitySpec.getTimeType();
       String incomingTimeFormat = incomingGranularitySpec.getTimeFormat();
