@@ -138,8 +138,17 @@ A scan gets a partition hint in one of two ways:
 
 The hint `tableOptions(is_replicated='true')` marks a table that every server holds in full (for example, a dimension table).
 The leaf stage gets no workers of its own.
-The parent stage gives it the workers of a local exchange peer, or its own workers.
-Each worker then scans the whole table locally.
+Its parent stage assigns them, when the parent is an intermediate stage that is not a singleton.
+Each worker scans the whole table locally.
+
+- If the leaf stage sends over a local exchange, the parent stage gives it the workers of a local exchange peer.
+  If there is no peer, it gets one worker on each server of the parent stage.
+  Each parent worker reads the copy on its own server.
+  With `stageParallelism` > 1, the parent workers on a server split that copy by hash.
+- Otherwise (for example, a hash or broadcast exchange), the leaf stage gets one worker.
+  Each parent worker receives rows from all the leaf workers, so a second leaf worker would send each row two times.
+  The worker runs on one of the servers from `getCandidateServersForReplicatedLeaf`, by default the servers of the parent stage.
+  The index is `(requestId + stageId) % numCandidates`, over the candidates sorted by instance id.
 
 ### Lookup join
 
@@ -200,6 +209,7 @@ The code sorts the servers by instance id before it gives out worker ids, so tha
 |---|---|
 | Non-partitioned leaf servers | Instance selector (request id, or adaptive stats) |
 | Partitioned leaf servers | `(requestId + partitionId) % numCandidates` |
+| Replicated leaf over a non-local exchange | `(requestId + stageId) % numCandidates` |
 | Singleton intermediate stage | `Random` |
 | No-table stage | `Random` |
 | Other intermediate stages | All candidate servers, sorted |
@@ -243,3 +253,5 @@ Lite mode (`useLiteMode`) and `runInBroker` exist only in this path.
   With round robin, two scans of one table get the same servers, because they use the same request id.
   With adaptive selection, they can get different servers.
 - The MSE does not support optional segments. A non-partitioned leaf drops the new segments that the instance selector marks as optional.
+- A replicated leaf stage that sends over a local exchange into a stage that is not a join, such as a UNION ALL,
+  still gets several workers. That stage then gets each row once per leaf worker.

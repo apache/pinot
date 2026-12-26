@@ -29,6 +29,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -560,9 +561,7 @@ public class WorkerManager {
   }
 
   private boolean isLocalExchange(PlanFragment fragment, DispatchablePlanContext context) {
-    PlanNode planNode = fragment.getFragmentRoot();
-    if (planNode instanceof MailboxSendNode
-        && ((MailboxSendNode) planNode).getDistributionType() == RelDistribution.Type.SINGLETON) {
+    if (sendsOverLocalExchange(fragment)) {
       DispatchablePlanMetadata dispatchablePlanMetadata =
           context.getDispatchablePlanMetadataMap().get(fragment.getFragmentId());
       // NOTE: Do not count replicated table as local exchange because it needs to follow the worker assignment for its
@@ -570,6 +569,14 @@ public class WorkerManager {
       return dispatchablePlanMetadata.getReplicatedSegments() == null;
     }
     return false;
+  }
+
+  /// Returns whether the given fragment sends its rows over a local exchange, which the planner represents as a
+  /// SINGLETON distribution.
+  private static boolean sendsOverLocalExchange(PlanFragment fragment) {
+    PlanNode planNode = fragment.getFragmentRoot();
+    return planNode instanceof MailboxSendNode
+        && ((MailboxSendNode) planNode).getDistributionType() == RelDistribution.Type.SINGLETON;
   }
 
   /// A stage adopts the worker assignment of the FIRST of its local exchange children (every branch of a UNION ALL
@@ -724,7 +731,12 @@ public class WorkerManager {
       }
     }
 
-    // Handle replicated leaf stage, fill worker ids based on the assignment from:
+    // Handle replicated leaf stage. Each of its workers scans the whole table. Over a local exchange into a join, each
+    // worker of this stage reads the copy on its own server, so the leaf stage can have several workers. Any other
+    // exchange delivers each row once per leaf worker, so the leaf stage gets a single worker.
+    // TODO: A local exchange into a stage that is not a join, like a UNION ALL, still delivers each row once per leaf
+    //       worker.
+    // Over a local exchange, fill worker ids based on the assignment from:
     // - Local exchange peer if exists
     // - Intermediate stage workers
     // Do not include workers resulted from parallelism to reduce repeated work
@@ -735,9 +747,14 @@ public class WorkerManager {
         // Fill worker ids for the replicated
         assert
             childMetadata.getWorkerIdToServerInstanceMap() == null && childMetadata.getWorkerIdToSegmentsMap() == null;
+        boolean sendsOverLocalExchange = sendsOverLocalExchange(child);
         Map<Integer, QueryServerInstance> childWorkerIdToServerInstanceMap;
         Map<Integer, Map<String, SegmentsToQuery>> childWorkerIdToSegmentsMap;
-        if (localExchangeChildMetadata != null) {
+        if (!sendsOverLocalExchange) {
+          childWorkerIdToServerInstanceMap = Map.of(0, pickReplicatedLeafServer(context, child.getFragmentId(),
+              getDistinctServers(workerIdToServerInstanceMap)));
+          childWorkerIdToSegmentsMap = Map.of(0, replicatedSegments);
+        } else if (localExchangeChildMetadata != null) {
           childWorkerIdToServerInstanceMap = localExchangeChildMetadata.getWorkerIdToServerInstanceMap();
           childWorkerIdToSegmentsMap = Maps.newHashMapWithExpectedSize(childWorkerIdToServerInstanceMap.size());
           for (Integer workerId : childWorkerIdToServerInstanceMap.keySet()) {
@@ -756,10 +773,10 @@ public class WorkerManager {
         }
         childMetadata.setWorkerIdToServerInstanceMap(childWorkerIdToServerInstanceMap);
         childMetadata.setWorkerIdToSegmentsMap(childWorkerIdToSegmentsMap);
-        // With a local exchange peer the worker map is copied from it, so the classes come along; without one it comes
-        // from the candidate servers, whose worker ids are not classes at all.
-        childMetadata.setPartitionClassIds(
-            inheritPartitioning ? localExchangeChildMetadata.getPartitionClassIds() : null);
+        // Over a local exchange with a peer the worker map is copied from the peer, so the classes come along.
+        // Otherwise it comes from the candidate servers, whose worker ids are not classes at all.
+        childMetadata.setPartitionClassIds(sendsOverLocalExchange && inheritPartitioning
+            ? localExchangeChildMetadata.getPartitionClassIds() : null);
       }
     }
 
@@ -896,17 +913,44 @@ public class WorkerManager {
     return candidateServers;
   }
 
-  /// Returns the instances to assign to replicated leaf stage children when there is no local exchange peer. By
-  /// default, uses the same candidates as the intermediate stage. Also returns the instances to assign to a lookup join
-  /// stage over an intermediate input, which are by default the workers of that input. Return that list unchanged, in
-  /// the same order, to keep the exchange local and the input's partitioning. Any other list makes the exchange
-  /// redistribute the rows.
+  /// Returns the instances that can run the replicated leaf stage children of an intermediate stage, given the servers
+  /// of the intermediate stage workers. By default, returns these servers. A child that sends over a local exchange,
+  /// when the stage has no local exchange peer, gets a worker on each returned instance. A child that sends over any
+  /// other exchange gets a single worker, on one returned instance that the request id picks. Also returns the
+  /// instances to assign to a lookup join stage over an intermediate input, which are by default the workers of that
+  /// input. Return that list unchanged, in the same order, to keep the exchange local and the input's partitioning.
+  /// Any other list makes the exchange redistribute the rows.
   ///
   /// Subclasses can override to use different instances for replicated leaf stages (e.g., when intermediate stages
   /// run on non-server instances that cannot scan segments).
   protected List<QueryServerInstance> getCandidateServersForReplicatedLeaf(DispatchablePlanContext context,
       List<QueryServerInstance> intermediateStageWorkers) {
     return intermediateStageWorkers;
+  }
+
+  /// Returns the server of the single worker of a replicated leaf stage that does not send over a local exchange. Each
+  /// worker of a replicated leaf stage scans the whole table, and any exchange but a local one sends the rows of every
+  /// worker on, so a second worker would send each row a second time. The server is one of the instances that
+  /// [#getCandidateServersForReplicatedLeaf] returns. They are sorted by instance id, and the request id plus the
+  /// fragment id picks one, so that the scans are spread across them.
+  private QueryServerInstance pickReplicatedLeafServer(DispatchablePlanContext context, int fragmentId,
+      List<QueryServerInstance> intermediateStageWorkers) {
+    List<QueryServerInstance> servers =
+        new ArrayList<>(getCandidateServersForReplicatedLeaf(context, intermediateStageWorkers));
+    Preconditions.checkState(!servers.isEmpty(), "Failed to find any server for replicated leaf stage: %s",
+        fragmentId);
+    servers.sort(Comparator.comparing(QueryServerInstance::getInstanceId));
+    return servers.get((int) (((context.getRequestId() + fragmentId) & Long.MAX_VALUE) % servers.size()));
+  }
+
+  /// Returns the distinct servers of the given workers, in worker id order.
+  private static List<QueryServerInstance> getDistinctServers(
+      Map<Integer, QueryServerInstance> workerIdToServerInstanceMap) {
+    Set<QueryServerInstance> servers = new LinkedHashSet<>();
+    for (int workerId = 0; workerId < workerIdToServerInstanceMap.size(); workerId++) {
+      servers.add(workerIdToServerInstanceMap.get(workerId));
+    }
+    return new ArrayList<>(servers);
   }
 
   private void assignWorkersToLeafFragment(PlanFragment fragment, DispatchablePlanContext context) {
