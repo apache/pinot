@@ -18,10 +18,12 @@
  */
 package org.apache.pinot.core.data.manager;
 
+import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.CacheLoader;
 import com.google.common.cache.LoadingCache;
 import java.net.URI;
+import java.time.Duration;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -42,11 +44,14 @@ import org.apache.pinot.spi.utils.CommonConstants;
 /// and publishes immutable snapshots so cached hits do not wait for a refresh.
 final class ControllerOriginResolver {
   private static final long TTL_NANOS = TimeUnit.SECONDS.toNanos(30);
-  private static final long MISS_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(1);
 
   // Weak keys compare manager identity. The resolver must not retain the manager or its accessor.
   private static final LoadingCache<HelixManager, ControllerOriginResolver> BY_MANAGER =
       CacheBuilder.newBuilder().weakKeys().build(CacheLoader.from(ignored -> new ControllerOriginResolver()));
+
+  // Alternating misses share the throttle across tables, without delaying discovery of a different origin.
+  private final Cache<HttpOrigin, Boolean> _misses =
+      CacheBuilder.newBuilder().maximumSize(64).expireAfterWrite(Duration.ofSeconds(1)).build();
 
   @Nullable
   private volatile Snapshot _snapshot;
@@ -69,19 +74,20 @@ final class ControllerOriginResolver {
       if (snapshot.origins().contains(origin)) {
         return true;
       }
-      if (origin.equals(snapshot.missedOrigin())
-          && System.nanoTime() - snapshot.loadedNanos() < MISS_INTERVAL_NANOS) {
+      if (_misses.getIfPresent(origin) != null) {
         return false;
       }
     }
     Set<HttpOrigin> origins = getControllerOrigins(accessor.get());
-    boolean found = origins.contains(origin);
-    // Throttle only repeats of this miss. Other tables may need to discover a newly registered VIP.
-    _snapshot = new Snapshot(origins, System.nanoTime(), found ? null : origin);
-    return found;
+    _snapshot = new Snapshot(origins, System.nanoTime());
+    if (origins.contains(origin)) {
+      return true;
+    }
+    _misses.put(origin, Boolean.TRUE);
+    return false;
   }
 
-  private record Snapshot(Set<HttpOrigin> origins, long loadedNanos, @Nullable HttpOrigin missedOrigin) {
+  private record Snapshot(Set<HttpOrigin> origins, long loadedNanos) {
     boolean expired() {
       return System.nanoTime() - loadedNanos >= TTL_NANOS;
     }

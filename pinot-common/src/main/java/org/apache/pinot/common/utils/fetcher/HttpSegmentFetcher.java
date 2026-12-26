@@ -125,20 +125,8 @@ public class HttpSegmentFetcher extends BaseSegmentFetcher {
             dest.length(), statusCode);
         return true;
       } catch (HttpErrorStatusException e) {
-        int statusCode = e.getStatusCode();
-        if (statusCode == HttpStatus.SC_NOT_FOUND || statusCode >= 500) {
-          // Temporary exception
-          // 404 is treated as a temporary exception, as the downloadURI may be backed by multiple hosts,
-          // if singe host is down, can retry with another host.
-          _logger.warn("Got temporary error status code: {} while downloading segment from: {} to: {}", statusCode,
-              source, dest, e);
-          return false;
-        } else {
-          // Permanent exception
-          _logger.error("Got permanent error status code: {} while downloading segment from: {} to: {}, won't retry",
-              statusCode, source, dest, e);
-          throw e;
-        }
+        handleDownloadError(e, source, dest);
+        return false;
       } catch (Exception e) {
         if (mode.isGuarded()) {
           _logger.warn("Could not download segment from {}: {}", source, e.getClass().getSimpleName());
@@ -148,6 +136,20 @@ public class HttpSegmentFetcher extends BaseSegmentFetcher {
         return false;
       }
     });
+  }
+
+  private void handleDownloadError(HttpErrorStatusException e, Object source, File dest)
+      throws HttpErrorStatusException {
+    int statusCode = e.getStatusCode();
+    // Another host behind the same download URI may have the segment even if this one returned 404.
+    if (statusCode == HttpStatus.SC_NOT_FOUND || statusCode >= 500) {
+      _logger.warn("Got temporary error status code: {} while downloading segment from: {} to: {}", statusCode,
+          source, dest, e);
+      return;
+    }
+    _logger.error("Got permanent error status code: {} while downloading segment from: {} to: {}, won't retry",
+        statusCode, source, dest, e);
+    throw e;
   }
 
   private static RoundRobinURIProvider createUriProvider(URI downloadURI, FetchMode mode)
@@ -236,21 +238,8 @@ public class HttpSegmentFetcher extends BaseSegmentFetcher {
 
               return true;
             } catch (HttpErrorStatusException e) {
-              int statusCode = e.getStatusCode();
-              if (statusCode == HttpStatus.SC_NOT_FOUND || statusCode >= 500) {
-                // Temporary exception
-                // 404 is treated as a temporary exception, as the downloadURI may be backed by multiple hosts,
-                // if singe host is down, can retry with another host.
-                _logger.warn("Got temporary error status code: {} while downloading segment from: {} to: {}",
-                    statusCode, source, dest, e);
-                return false;
-              } else {
-                // Permanent exception
-                _logger.error(
-                    "Got permanent error status code: {} while downloading segment from: {} to: {}, won't retry",
-                    statusCode, source, dest, e);
-                throw e;
-              }
+              handleDownloadError(e, source, dest);
+              return false;
             } catch (Exception e) {
               if (mode.isGuarded()) {
                 _logger.warn("Could not stream segment from {}: {}", source, e.getClass().getSimpleName());

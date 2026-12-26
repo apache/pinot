@@ -24,6 +24,8 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import org.apache.commons.io.FileUtils;
 import org.apache.helix.HelixDataAccessor;
@@ -33,18 +35,24 @@ import org.apache.helix.model.InstanceConfig;
 import org.apache.helix.model.LiveInstance;
 import org.apache.pinot.common.helix.ExtraInstanceConfig;
 import org.apache.pinot.common.utils.URIUtils;
+import org.apache.pinot.common.utils.fetcher.PinotFSSegmentFetcher;
+import org.apache.pinot.common.utils.fetcher.SegmentFetcherFactory;
 import org.apache.pinot.spi.config.instance.InstanceDataManagerConfig;
+import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants.Helix;
+import org.mockito.MockedStatic;
 import org.testng.annotations.Test;
 
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertThrows;
+import static org.testng.Assert.assertTrue;
 
 
 public class StoredSegmentSourcePolicyTest {
@@ -149,43 +157,65 @@ public class StoredSegmentSourcePolicyTest {
     assertEquals(secondPolicy.validate(newRoute, TABLE, SEGMENT), URI.create(newRoute));
     verify(accessor).getProperty(updatedKeys, true);
 
-    // The first unknown origin triggers a refresh, repeated misses share its result across tables.
-    assertThrows(IllegalArgumentException.class, () -> secondPolicy.validate(unknownRoute, TABLE, SEGMENT));
-    assertThrows(IllegalArgumentException.class, () -> firstPolicy.validate(unknownRoute, TABLE, SEGMENT));
-    verify(accessor, times(3)).getChildNames(keys.instanceConfigs());
+    // Alternating misses for two retired VIPs trigger one scan each across the shared manager.
+    String retiredRoute = URIUtils.constructDownloadUrl("https://retired.example.test", "other", SEGMENT);
+    for (int i = 0; i < 2; i++) {
+      assertThrows(IllegalArgumentException.class, () -> firstPolicy.validate(unknownRoute, TABLE, SEGMENT));
+      assertThrows(IllegalArgumentException.class, () -> secondPolicy.validate(retiredRoute, "other_OFFLINE", SEGMENT));
+    }
+    verify(accessor, times(4)).getChildNames(keys.instanceConfigs());
 
-    // A miss on one table must not hide a different VIP registered immediately afterwards.
+    // A third VIP forces discovery and the new positive snapshot takes precedence over a cached miss.
     new ExtraInstanceConfig(added).setControllerVipUrl("https://next-vip.example.test");
+    new ExtraInstanceConfig(controller).setControllerVipUrl("https://unknown.example.test");
     String nextRoute = URIUtils.constructDownloadUrl("https://next-vip.example.test", "other", SEGMENT);
     assertEquals(secondPolicy.validate(nextRoute, "other_OFFLINE", SEGMENT), URI.create(nextRoute));
-    verify(accessor, times(4)).getChildNames(keys.instanceConfigs());
+    assertEquals(firstPolicy.validate(unknownRoute, TABLE, SEGMENT), URI.create(unknownRoute));
+    verify(accessor, times(5)).getChildNames(keys.instanceConfigs());
   }
 
   @Test
   public void testTransientLocalResolution()
       throws Exception {
-    Path root = Files.createTempDirectory("segment-resolution");
-    try {
+    Path workspace = Files.createTempDirectory("segment-resolution");
+    try (MockedStatic<SegmentFetcherFactory> factory = mockStatic(SegmentFetcherFactory.class, CALLS_REAL_METHODS)) {
+      Path root = Files.createDirectory(workspace.resolve("staging"));
+      StoredSegmentSourcePolicy policy = policy(null, List.of(localUri(root)), () -> null);
+      PinotFSSegmentFetcher fetcher = new PinotFSSegmentFetcher();
+      fetcher.init(new PinotConfiguration(
+          Map.of("retry.count", 4, "retry.wait.ms", 110, "retry.delay.scale.factor", 1.0)));
+      factory.when(() -> SegmentFetcherFactory.getSegmentFetcher("file")).thenReturn(fetcher);
+
+      // The configured fourth attempt is beyond the old fixed 200 ms window.
       Path file = root.resolve("segment.tar.gz");
       Path source = mock(Path.class);
       when(source.startsWith(root)).thenReturn(true);
-      when(source.toRealPath()).thenThrow(new NoSuchFileException(file.toString()))
+      NoSuchFileException missing = new NoSuchFileException(file.toString());
+      when(source.toRealPath()).thenThrow(missing, missing, missing)
           .thenAnswer(invocation -> Files.createFile(file).toRealPath());
-      assertEquals(StoredSegmentSourcePolicy.resolveWithin(source, root, root), file.toRealPath());
-      verify(source, times(2)).toRealPath();
+      long start = System.nanoTime();
+      assertEquals(policy.validateLocal(source, "metrics"), URI.create(localUri(file.toRealPath())));
+      assertTrue(System.nanoTime() - start >= TimeUnit.MILLISECONDS.toNanos(300));
+      verify(source, times(4)).toRealPath();
+
+      Path unavailable = mock(Path.class);
+      when(unavailable.startsWith(root)).thenReturn(true);
+      when(unavailable.toRealPath()).thenThrow(missing);
+      assertThrows(IllegalArgumentException.class, () -> policy.validateLocal(unavailable, "metrics"));
+      verify(unavailable, times(4)).toRealPath();
 
       Path redirected = mock(Path.class);
-      Path otherRoot = Files.createDirectory(root.resolve("other"));
-      when(redirected.startsWith(otherRoot)).thenReturn(true);
-      when(redirected.toRealPath()).thenThrow(new NoSuchFileException("missing")).thenReturn(file.toRealPath());
-      assertNull(StoredSegmentSourcePolicy.resolveWithin(redirected, otherRoot, otherRoot));
+      when(redirected.startsWith(root)).thenReturn(true);
+      Path sibling = Files.createFile(workspace.resolve("sibling.tar.gz"));
+      when(redirected.toRealPath()).thenThrow(missing).thenReturn(sibling.toRealPath());
+      assertThrows(IllegalArgumentException.class, () -> policy.validateLocal(redirected, "metrics"));
       verify(redirected, times(2)).toRealPath();
 
       Path outside = mock(Path.class);
-      assertNull(StoredSegmentSourcePolicy.resolveWithin(outside, root, root));
+      assertThrows(IllegalArgumentException.class, () -> policy.validateLocal(outside, "metrics"));
       verify(outside, never()).toRealPath();
     } finally {
-      FileUtils.deleteDirectory(root.toFile());
+      FileUtils.deleteDirectory(workspace.toFile());
     }
   }
 

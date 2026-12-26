@@ -1618,6 +1618,20 @@ public class BaseTableDataManagerTest {
   }
 
   @Test
+  public void testMissingStoredFileFallsBackToPeers()
+      throws Exception {
+    SegmentZKMetadata metadata = mock(SegmentZKMetadata.class);
+    when(metadata.getSegmentName()).thenReturn(SEGMENT_NAME);
+    when(metadata.getDownloadUrl()).thenReturn(new File(TEMP_DIR, "missing.tar.gz").toURI().toString());
+    BaseTableDataManager tableDataManager = spy(createTableManager());
+    tableDataManager._peerDownloadScheme = "http";
+    File peerResult = new File(TEMP_DIR, "peer-result");
+    doReturn(peerResult).when(tableDataManager).downloadSegmentFromPeers(metadata);
+    assertEquals(tableDataManager.downloadSegment(metadata), peerResult);
+    verify(tableDataManager).downloadSegmentFromPeers(metadata);
+  }
+
+  @Test
   public void testUntarAndMoveSegment()
       throws IOException {
     BaseTableDataManager tableDataManager = createTableManager();

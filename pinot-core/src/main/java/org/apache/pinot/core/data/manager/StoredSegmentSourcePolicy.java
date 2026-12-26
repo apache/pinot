@@ -26,6 +26,7 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import javax.annotation.Nullable;
@@ -33,17 +34,17 @@ import org.apache.helix.HelixDataAccessor;
 import org.apache.helix.HelixManager;
 import org.apache.pinot.common.utils.URIUtils;
 import org.apache.pinot.common.utils.URIUtils.HttpOrigin;
+import org.apache.pinot.common.utils.fetcher.SegmentFetcherFactory;
 import org.apache.pinot.spi.config.instance.InstanceDataManagerConfig;
 import org.apache.pinot.spi.filesystem.LocalPinotFS;
 import org.apache.pinot.spi.filesystem.PinotFSFactory;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
+import org.apache.pinot.spi.utils.retry.AttemptFailureException;
 
 
 /// Thread-safe policy that authorizes stored segment locations before server-side retrieval.
 public final class StoredSegmentSourcePolicy {
-  private static final int LOCAL_RESOLUTION_ATTEMPTS = 3;
-  private static final int LOCAL_RETRY_DELAY_MS = 100;
   private static final String NOT_ALLOWED = "Stored segment source is not allowed";
   private static final String FILE = PinotFSFactory.LOCAL_PINOT_FS_SCHEME;
   private static final Pattern DOT_SEGMENT = Pattern.compile("(^|/)\\.{1,2}([/;]|$)");
@@ -129,7 +130,7 @@ public final class StoredSegmentSourcePolicy {
       throw notAllowed();
     }
     if (scheme == null || FILE.equalsIgnoreCase(scheme)) {
-      return validateLocal(source, rawTableName);
+      return validateLocal(localPath(source), rawTableName);
     }
     // Peer-only metadata uses the empty marker. Peer URLs are discovered separately from Helix.
     if ("peer".equalsIgnoreCase(scheme) || PinotFSFactory.isSchemeRegisteredWith(scheme, LocalPinotFS.class)) {
@@ -138,54 +139,73 @@ public final class StoredSegmentSourcePolicy {
     return source;
   }
 
-  private URI validateLocal(URI source, String rawTableName) {
-    Path path = localPath(source);
+  URI validateLocal(Path path, String rawTableName) {
+    // Use one retry window across all roots. Only an I/O failure on a candidate path warrants another attempt.
+    AtomicReference<Path> result = new AtomicReference<>();
+    try {
+      SegmentFetcherFactory.getLocalPathRetryPolicy().attempt(() -> {
+        try {
+          result.set(resolveLocal(path, rawTableName));
+          return true;
+        } catch (IOException e) {
+          return false;
+        }
+      });
+    } catch (AttemptFailureException e) {
+      if (e.getCause() instanceof InterruptedException) {
+        Thread.currentThread().interrupt();
+      }
+      throw notAllowed();
+    }
+    if (result.get() == null) {
+      throw notAllowed();
+    }
+    return URIUtils.toLocalUri(result.get());
+  }
+
+  @Nullable
+  private Path resolveLocal(Path path, String rawTableName)
+      throws IOException {
     if (_localSegmentStore != null && isName(rawTableName)) {
       // LocalPinotFS form-decodes '+' in the managed URI. Keep the table name a literal path component otherwise.
       Path tableRoot = _localSegmentStore.resolve(rawTableName.replace('+', ' '));
       Path allowedPath = resolveWithin(path, tableRoot, _localSegmentStore);
       if (allowedPath != null) {
-        return URIUtils.toLocalUri(allowedPath);
+        return allowedPath;
       }
     }
     for (Path root : _allowedSources.localStagingRoots()) {
       Path allowedPath = resolveWithin(path, root, root);
       if (allowedPath != null) {
-        return URIUtils.toLocalUri(allowedPath);
+        return allowedPath;
       }
     }
-    throw notAllowed();
+    return null;
   }
 
   @Nullable
-  static Path resolveWithin(Path path, Path root, Path boundary) {
-    boolean underRoot = path.startsWith(root);
-    boolean candidate = underRoot;
-    for (int attempt = 1; ; attempt++) {
-      try {
-        Path realRoot = root.toRealPath();
-        candidate = underRoot || path.startsWith(realRoot);
-        if (!candidate || !realRoot.equals(boundary.toRealPath().resolve(boundary.relativize(root)))) {
-          return null;
-        }
-        Path realPath = path.toRealPath();
-        if (realPath.equals(realRoot) || !realPath.startsWith(realRoot)) {
-          return null;
-        }
-        return Files.readAttributes(realPath, BasicFileAttributes.class).isRegularFile() ? realPath : null;
-      } catch (IOException e) {
-        // A local copy can briefly remove the old file. Revalidate containment on every attempt.
-        if (!candidate || attempt == LOCAL_RESOLUTION_ATTEMPTS) {
-          return null;
-        }
-        try {
-          Thread.sleep(LOCAL_RETRY_DELAY_MS);
-        } catch (InterruptedException interrupted) {
-          Thread.currentThread().interrupt();
-          return null;
-        }
+  private static Path resolveWithin(Path path, Path root, Path boundary)
+      throws IOException {
+    Path realRoot;
+    try {
+      realRoot = root.toRealPath();
+    } catch (IOException e) {
+      if (path.startsWith(root)) {
+        throw e;
       }
+      return null;
     }
+    if (!path.startsWith(root) && !path.startsWith(realRoot)) {
+      return null;
+    }
+    if (!root.equals(boundary) && !realRoot.equals(boundary.toRealPath().resolve(boundary.relativize(root)))) {
+      return null;
+    }
+    Path realPath = path.toRealPath();
+    if (realPath.equals(realRoot) || !realPath.startsWith(realRoot)) {
+      return null;
+    }
+    return Files.readAttributes(realPath, BasicFileAttributes.class).isRegularFile() ? realPath : null;
   }
 
   @Nullable
