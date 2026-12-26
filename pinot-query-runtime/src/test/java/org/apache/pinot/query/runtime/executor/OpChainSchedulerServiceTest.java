@@ -52,6 +52,7 @@ import org.mockito.MockitoAnnotations;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.mockito.Mockito.clearInvocations;
@@ -62,6 +63,7 @@ import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 
 public class OpChainSchedulerServiceTest {
@@ -136,6 +138,28 @@ public class OpChainSchedulerServiceTest {
     }
 
     assertTrue(latch.await(10, TimeUnit.SECONDS), "expected await to be called in less than 10 seconds");
+  }
+
+  @DataProvider(name = "executorFailures")
+  public Object[][] executorFailures() {
+    return new Object[][]{
+        {new IllegalStateException("Tasks limit exceeded.")},
+        {new OutOfMemoryError("unable to create native thread (test)")}
+    };
+  }
+
+  /// The callers handle a RuntimeException, but not an Error.
+  @Test(dataProvider = "executorFailures")
+  public void shouldThrowRuntimeExceptionWhenExecutorFails(Throwable failure) {
+    ExecutorService failingExecutor = mock(ExecutorService.class);
+    Mockito.doThrow(failure).when(failingExecutor).execute(Mockito.any());
+    OpChainSchedulerService schedulerService = new OpChainSchedulerService(failingExecutor);
+    try (QueryThreadContext ignore = QueryThreadContext.openForMseTest()) {
+      OpChain opChain = getChain(_operatorA);
+      RuntimeException thrown = expectThrows(RuntimeException.class, () -> schedulerService.register(opChain));
+      assertSame(failure instanceof RuntimeException ? thrown : thrown.getCause(), failure);
+    }
+    assertEquals(schedulerService.activeRequestCount(), 0);
   }
 
   @Test
