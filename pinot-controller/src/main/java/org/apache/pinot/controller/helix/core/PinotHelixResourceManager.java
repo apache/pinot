@@ -1727,24 +1727,40 @@ public class PinotHelixResourceManager {
    * Schema APIs
    */
 
+  /// Schema and generation used by a single validation and write. A null schema requires a create-only write.
+  public record SchemaSnapshot(@Nullable Schema schema, int version, int generation) {
+  }
+
+  public SchemaSnapshot getSchemaForUpdate(String schemaName) {
+    promoteFallbackRecord(ZKMetadataProvider.constructPropertyStorePathForSchema(schemaName));
+    int generation = getConfigMigrationGeneration(schemaName);
+    Pair<Schema, Integer> stored = getSchemaWithVersion(schemaName);
+    return stored == null ? new SchemaSnapshot(null, -1, generation)
+        : new SchemaSnapshot(stored.getLeft(), stored.getRight(), generation);
+  }
+
   public void addSchema(Schema schema, boolean override, boolean force)
       throws SchemaAlreadyExistsException, SchemaBackwardIncompatibleException {
-    String schemaName = schema.getSchemaName();
-    LOGGER.info("Adding schema: {} with override: {}", schemaName, override);
+    addSchema(schema, override, force, getSchemaForUpdate(schema.getSchemaName()));
+  }
 
-    Schema oldSchema = ZKMetadataProvider.getSchema(_propertyStore, schemaName);
-    if (oldSchema != null) {
-      // Update existing schema
-      if (override) {
-        persistSchemaUpdate(schema, oldSchema, force);
-        refreshTablesUsingSchema(schemaName);
-      } else {
+  public void addSchema(Schema schema, boolean override, boolean force, SchemaSnapshot snapshot)
+      throws SchemaAlreadyExistsException, SchemaBackwardIncompatibleException {
+    String schemaName = schema.getSchemaName();
+    if (snapshot.schema() != null && !override) {
+      throw new SchemaAlreadyExistsException("Schema: " + schemaName + " already exists");
+    }
+    try {
+      persistSchemaUpdate(schema, snapshot, force);
+    } catch (ConcurrentModificationException e) {
+      if (!override && e.getCause() instanceof KeeperException.NodeExistsException
+          && ZKMetadataProvider.isSchemaExists(_propertyStore, schemaName)) {
         throw new SchemaAlreadyExistsException("Schema: " + schemaName + " already exists");
       }
-    } else {
-      // Add new schema
-      ZKMetadataProvider.setSchema(_propertyStore, schema);
-      LOGGER.info("Added schema: {}", schemaName);
+      throw e;
+    }
+    if (snapshot.schema() != null) {
+      refreshTablesUsingSchema(schemaName);
     }
   }
 
@@ -1761,15 +1777,16 @@ public class PinotHelixResourceManager {
 
   public void updateSchema(Schema schema, boolean reload, boolean forceTableSchemaUpdate)
       throws SchemaNotFoundException, SchemaBackwardIncompatibleException, TableNotFoundException {
-    String schemaName = schema.getSchemaName();
-    LOGGER.info("Updating schema: {} with reload: {}", schemaName, reload);
+    updateSchema(schema, reload, forceTableSchemaUpdate, getSchemaForUpdate(schema.getSchemaName()));
+  }
 
-    Schema oldSchema = ZKMetadataProvider.getSchema(_propertyStore, schemaName);
-    if (oldSchema == null) {
+  public void updateSchema(Schema schema, boolean reload, boolean forceTableSchemaUpdate, SchemaSnapshot snapshot)
+      throws SchemaNotFoundException, SchemaBackwardIncompatibleException, TableNotFoundException {
+    String schemaName = schema.getSchemaName();
+    if (snapshot.schema() == null) {
       throw new SchemaNotFoundException("Schema: " + schemaName + " does not exist");
     }
-
-    persistSchemaUpdate(schema, oldSchema, forceTableSchemaUpdate);
+    persistSchemaUpdate(schema, snapshot, forceTableSchemaUpdate);
     refreshSchema(schemaName, reload);
   }
 
@@ -1935,15 +1952,30 @@ public class PinotHelixResourceManager {
     }
   }
 
-  /// Helper method to update the schema, or throw SchemaBackwardIncompatibleException when the new schema is not
-  /// backward-compatible with the existing schema.
-  private void persistSchemaUpdate(Schema schema, Schema oldSchema, boolean forceTableSchemaUpdate)
+  /// Even a no-op must check the snapshot before acknowledging the validated schema.
+  private void persistSchemaUpdate(Schema schema, SchemaSnapshot snapshot, boolean force)
       throws SchemaBackwardIncompatibleException {
-    if (!prepareSchemaUpdate(schema, oldSchema, forceTableSchemaUpdate)) {
-      return;
+    String name = schema.getSchemaName();
+    String path = ZKMetadataProvider.constructPropertyStorePathForSchema(name);
+    ZkMultiWriteBuilder transaction = versionedConfigWrite(name, snapshot.generation(), false);
+    if (snapshot.schema() == null) {
+      String parent = path.substring(0, path.lastIndexOf('/'));
+      _propertyStore.create(parent, new ZNRecord(parent.substring(parent.lastIndexOf('/') + 1)),
+          AccessOption.PERSISTENT);
+      transaction.create(path, SchemaSerDeUtils.toZNRecord(schema));
+    } else if (prepareSchemaUpdate(schema, snapshot.schema(), force)) {
+      transaction.set(path, SchemaSerDeUtils.toZNRecord(schema), snapshot.version());
+    } else {
+      transaction.check(path, snapshot.version());
     }
-    ZKMetadataProvider.setSchema(_propertyStore, schema);
-    LOGGER.info("Updated schema: {}", schema.getSchemaName());
+    try {
+      transaction.execute();
+    } catch (KeeperException.BadVersionException | KeeperException.NoNodeException
+        | KeeperException.NodeExistsException e) {
+      throw new ConcurrentModificationException("Schema changed during validation: " + name, e);
+    } catch (KeeperException e) {
+      throw new IllegalStateException("Failed to store schema: " + name, e);
+    }
   }
 
   /// Applies compatibility-preserving normalization and validates an update without writing it.
@@ -2218,7 +2250,8 @@ public class PinotHelixResourceManager {
     finishAddingTable(tableConfig, streamMetadataList);
   }
 
-  private void validateTableAddition(TableConfig tableConfig, List<StreamMetadata> streamMetadataList) {
+  /// Preflight grouped creation before writing its schema. Creation repeats these checks after the schema write.
+  public void validateTableAddition(TableConfig tableConfig, List<StreamMetadata> streamMetadataList) {
     String tableNameWithType = tableConfig.getTableName();
     LOGGER.info("Adding table {}: Start", tableNameWithType);
     if (streamMetadataList != null && !streamMetadataList.isEmpty()) {

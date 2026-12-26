@@ -32,6 +32,7 @@ import io.swagger.annotations.SwaggerDefinition;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.ConcurrentModificationException;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -69,6 +70,7 @@ import org.apache.pinot.controller.api.events.MetadataEventNotifierFactory;
 import org.apache.pinot.controller.api.events.SchemaEventType;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
+import org.apache.pinot.controller.helix.core.PinotHelixResourceManager.SchemaSnapshot;
 import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.Authorize;
 import org.apache.pinot.core.auth.ManualAuthorization;
@@ -205,6 +207,7 @@ public class PinotSchemaRestletResource {
   @ApiOperation(value = "Update a schema", notes = "Updates a schema")
   @ApiResponses(value = {
       @ApiResponse(code = 200, message = "Successfully updated schema"),
+      @ApiResponse(code = 409, message = "Schema changed during validation"),
       @ApiResponse(code = 404, message = "Schema not found"),
       @ApiResponse(code = 400, message = "Missing or invalid request body"),
       @ApiResponse(code = 500, message = "Internal error")
@@ -235,6 +238,7 @@ public class PinotSchemaRestletResource {
   @ApiOperation(value = "Update a schema", notes = "Updates a schema")
   @ApiResponses(value = {
       @ApiResponse(code = 200, message = "Successfully updated schema"),
+      @ApiResponse(code = 409, message = "Schema changed during validation"),
       @ApiResponse(code = 404, message = "Schema not found"),
       @ApiResponse(code = 400, message = "Missing or invalid request body"),
       @ApiResponse(code = 500, message = "Internal error")
@@ -340,7 +344,7 @@ public class PinotSchemaRestletResource {
     schema.setSchemaName(schemaName);
     ResourceUtils.checkPermissionAndAccess(schemaName, request, httpHeaders,
         AccessType.READ, Actions.Table.VALIDATE_SCHEMA, _accessControlFactory, LOGGER);
-    validateSchemaInternal(schema);
+    validateSchemaInternal(schema, _pinotHelixResourceManager.getSchema(schema.getSchemaName()));
     ObjectNode response = schema.toJsonObject();
     response.set("unrecognizedProperties", JsonUtils.objectToJsonNode(schemaAndUnrecognizedProps.getRight()));
     try {
@@ -371,7 +375,7 @@ public class PinotSchemaRestletResource {
     schema.setSchemaName(schemaName);
     ResourceUtils.checkPermissionAndAccess(schemaName, request, httpHeaders,
         AccessType.READ, Actions.Table.VALIDATE_SCHEMA, _accessControlFactory, LOGGER);
-    validateSchemaInternal(schema);
+    validateSchemaInternal(schema, _pinotHelixResourceManager.getSchema(schema.getSchemaName()));
     ObjectNode response = schema.toJsonObject();
     response.set("unrecognizedProperties", JsonUtils.objectToJsonNode(schemaAndUnrecognizedProps.getRight()));
     try {
@@ -407,17 +411,32 @@ public class PinotSchemaRestletResource {
     }
   }
 
-  private void validateSchemaInternal(Schema schema) {
+  private void validateSchemaInternal(Schema schema, Schema existingSchema) {
     try {
       TableConfigValidationUtils.validateSchemaGroovy(schema, _controllerConf);
       List<TableConfig> tableConfigs = _pinotHelixResourceManager.getTableConfigsForSchema(schema.getSchemaName());
       boolean isIgnoreCase = _pinotHelixResourceManager.getTableCache().isIgnoreCase();
-      Schema existingSchema = _pinotHelixResourceManager.getSchema(schema.getSchemaName());
       SchemaUtils.validate(schema, tableConfigs, isIgnoreCase, existingSchema);
     } catch (Exception e) {
       throw new ControllerApplicationException(LOGGER,
           "Invalid schema: " + schema.getSchemaName() + ". Reason: " + e.getMessage(), Response.Status.BAD_REQUEST, e);
     }
+  }
+
+  private SchemaSnapshot validateSchemaForUpdate(Schema schema) {
+    try {
+      SchemaSnapshot snapshot = _pinotHelixResourceManager.getSchemaForUpdate(schema.getSchemaName());
+      validateSchemaInternal(schema, snapshot.schema());
+      return snapshot;
+    } catch (ConcurrentModificationException e) {
+      throw schemaConflict();
+    }
+  }
+
+  private ControllerApplicationException schemaConflict() {
+    _controllerMetrics.addMeteredGlobalValue(ControllerMeter.CONTROLLER_SCHEMA_UPLOAD_ERROR, 1L);
+    return new ControllerApplicationException(LOGGER, "Schema changed during validation; retry with the current schema",
+        Response.Status.CONFLICT);
   }
 
   /// Internal method to add schema
@@ -426,10 +445,10 @@ public class PinotSchemaRestletResource {
   /// @param force set to true to skip all rules and force to override the existing schema with the same name
   private SuccessResponse addSchema(Schema schema, boolean override, boolean force) {
     String schemaName = schema.getSchemaName();
-    validateSchemaInternal(schema);
+    SchemaSnapshot snapshot = validateSchemaForUpdate(schema);
 
     try {
-      _pinotHelixResourceManager.addSchema(schema, override, force);
+      _pinotHelixResourceManager.addSchema(schema, override, force, snapshot);
       // Best effort notification. If controller fails at this point, no notification is given.
       LOGGER.info("Notifying metadata event for adding new schema {}", schemaName);
       _metadataEventNotifierFactory.create().notifyOnSchemaEvents(schema, SchemaEventType.CREATE);
@@ -438,6 +457,8 @@ public class PinotSchemaRestletResource {
     } catch (SchemaAlreadyExistsException e) {
       _controllerMetrics.addMeteredGlobalValue(ControllerMeter.CONTROLLER_SCHEMA_UPLOAD_ERROR, 1L);
       throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.CONFLICT, e);
+    } catch (ConcurrentModificationException e) {
+      throw schemaConflict();
     } catch (SchemaBackwardIncompatibleException e) {
       _controllerMetrics.addMeteredGlobalValue(ControllerMeter.CONTROLLER_SCHEMA_UPLOAD_ERROR, 1L);
       throw new ControllerApplicationException(LOGGER, e.getMessage(), Response.Status.BAD_REQUEST, e);
@@ -454,8 +475,6 @@ public class PinotSchemaRestletResource {
   /// @param reload  set to true to reload the tables using the schema, so committed segments can pick up the new schema
   /// @return SuccessResponse
   private SuccessResponse updateSchema(String schemaName, Schema schema, boolean reload, boolean force) {
-    validateSchemaInternal(schema);
-
     if (!schemaName.equals(schema.getSchemaName())) {
       _controllerMetrics.addMeteredGlobalValue(ControllerMeter.CONTROLLER_SCHEMA_UPLOAD_ERROR, 1L);
       throw new ControllerApplicationException(LOGGER,
@@ -463,8 +482,9 @@ public class PinotSchemaRestletResource {
               schema.getSchemaName(), schemaName), Response.Status.BAD_REQUEST);
     }
 
+    SchemaSnapshot snapshot = validateSchemaForUpdate(schema);
     try {
-      _pinotHelixResourceManager.updateSchema(schema, reload, force);
+      _pinotHelixResourceManager.updateSchema(schema, reload, force, snapshot);
       // Best effort notification. If controller fails at this point, no notification is given.
       LOGGER.info("Notifying metadata event for updating schema: {}", schemaName);
       _metadataEventNotifierFactory.create().notifyOnSchemaEvents(schema, SchemaEventType.UPDATE);
@@ -474,6 +494,8 @@ public class PinotSchemaRestletResource {
       _controllerMetrics.addMeteredGlobalValue(ControllerMeter.CONTROLLER_SCHEMA_UPLOAD_ERROR, 1L);
       throw new ControllerApplicationException(LOGGER, String.format("Failed to find schema %s", schemaName),
           Response.Status.NOT_FOUND, e);
+    } catch (ConcurrentModificationException e) {
+      throw schemaConflict();
     } catch (SchemaBackwardIncompatibleException e) {
       _controllerMetrics.addMeteredGlobalValue(ControllerMeter.CONTROLLER_SCHEMA_UPLOAD_ERROR, 1L);
       throw new ControllerApplicationException(LOGGER,

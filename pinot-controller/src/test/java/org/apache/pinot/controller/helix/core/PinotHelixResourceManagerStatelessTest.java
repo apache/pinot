@@ -1481,6 +1481,9 @@ public class PinotHelixResourceManagerStatelessTest extends ControllerTest {
         candidate.getValidationConfig().setRetentionTimeUnit("DAYS");
         candidate.getValidationConfig().setRetentionTimeValue("10");
         TableConfigUtils.validate(candidate, schemaAndVersion.getLeft(), null, tableAndVersion.getLeft());
+        var schemaSnapshot = _helixResourceManager.getSchemaForUpdate(schemaName);
+        Schema edit = createDummySchema(schemaName);
+        edit.getFieldSpecFor("dimA").setTransformFunction("upper(sourceDimA)");
         Schema migratedSchema = createDummySchema(schemaName);
         TableConfig migratedTable = new TableConfig(tableAndVersion.getLeft());
         if (!hasOverride) {
@@ -1505,6 +1508,11 @@ public class PinotHelixResourceManagerStatelessTest extends ControllerTest {
         assertThrows(ConcurrentModificationException.class,
             () -> updateManager.updateTableConfig(candidate, false, tableAndVersion.getRight(),
                 schemaAndVersion.getRight(), generation));
+        // Both REST write paths must reject edits validated before the transform moved into the table.
+        assertThrows(ConcurrentModificationException.class,
+            () -> _helixResourceManager.updateSchema(edit, false, true, schemaSnapshot));
+        assertThrows(ConcurrentModificationException.class,
+            () -> _helixResourceManager.addSchema(edit, true, true, schemaSnapshot));
         var updatedSchema = ZKMetadataProvider.getSchemaWithVersion(propertyStore, schemaName);
         var updatedTable = ZKMetadataProvider.getTableConfigWithVersion(propertyStore, tableName, false, false);
         assertNotNull(updatedSchema);
@@ -1583,6 +1591,7 @@ public class PinotHelixResourceManagerStatelessTest extends ControllerTest {
         .setRetentionTimeUnit("DAYS").setRetentionTimeValue("7").build();
     int firstGeneration = _helixResourceManager.getConfigMigrationGeneration(schemaName);
     var firstSchema = ZKMetadataProvider.getSchemaWithVersion(_propertyStore, schemaName);
+    var schemaSnapshot = _helixResourceManager.getSchemaForUpdate(schemaName);
     TableConfigUtils.validate(candidate, firstSchema.getLeft(), null, null);
 
     try {
@@ -1591,6 +1600,8 @@ public class PinotHelixResourceManagerStatelessTest extends ControllerTest {
       ZKMetadataProvider.setSchema(_propertyStore, schema);
       var secondSchema = ZKMetadataProvider.getSchemaWithVersion(_propertyStore, schemaName);
       assertEquals(secondSchema.getRight(), firstSchema.getRight());
+      assertThrows(ConcurrentModificationException.class,
+          () -> _helixResourceManager.updateSchema(firstSchema.getLeft(), false, false, schemaSnapshot));
       assertThrows(ConcurrentModificationException.class,
           () -> _helixResourceManager.addTable(candidate, List.of(), firstSchema.getRight(), firstGeneration));
       assertFalse(ZKMetadataProvider.isTableConfigExists(_propertyStore, tableName));

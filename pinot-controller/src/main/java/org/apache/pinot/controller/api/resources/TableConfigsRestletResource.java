@@ -301,6 +301,7 @@ public class TableConfigsRestletResource {
         applyTuning(offlineTableConfig, schema);
         MaterializedViewSourceAuthorization.check(offlineTableConfig, httpHeaders, _pinotHelixResourceManager,
             _accessControlFactory);
+        _pinotHelixResourceManager.validateTableAddition(offlineTableConfig, List.of());
         if (!ignoreActiveTasks) {
           PinotTableRestletResource.tableTasksValidation(offlineTableConfig, _pinotHelixTaskResourceManager);
         }
@@ -309,6 +310,7 @@ public class TableConfigsRestletResource {
         applyTuning(realtimeTableConfig, schema);
         MaterializedViewSourceAuthorization.check(realtimeTableConfig, httpHeaders, _pinotHelixResourceManager,
             _accessControlFactory);
+        _pinotHelixResourceManager.validateTableAddition(realtimeTableConfig, List.of());
         if (!ignoreActiveTasks) {
           PinotTableRestletResource.tableTasksValidation(realtimeTableConfig, _pinotHelixTaskResourceManager);
         }

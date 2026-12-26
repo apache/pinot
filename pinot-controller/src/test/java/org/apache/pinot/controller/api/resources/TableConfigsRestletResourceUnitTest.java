@@ -51,6 +51,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
@@ -110,6 +111,68 @@ public class TableConfigsRestletResourceUnitTest {
       verify(manager).addTable(any(TableConfig.class), eq(List.of()), eq(3), eq(7));
       verify(manager).updateTableConfigsAtomically(any(Schema.class), eq(3), anyMap(),
           eq(Map.of(TableType.REALTIME, 5)), eq(false), eq(false), eq(7));
+    }
+  }
+
+  @Test
+  public void testSchemaPutAndOverrideRejectStaleSnapshot()
+      throws Exception {
+    PinotSchemaRestletResource resource = new PinotSchemaRestletResource();
+    PinotHelixResourceManager manager = mock(PinotHelixResourceManager.class);
+    resource._pinotHelixResourceManager = manager;
+    resource._controllerConf = new ControllerConf();
+    resource._controllerMetrics = mock(ControllerMetrics.class);
+    resource._accessControlFactory = new AllowAllAccessFactory();
+    Request request = mock(Request.class);
+    when(request.getRequestURL()).thenReturn(new StringBuilder("http://localhost/schemas"));
+    when(manager.getTableCache()).thenReturn(mock(TableCache.class));
+    var snapshot = new PinotHelixResourceManager.SchemaSnapshot(schema(), 3, 7);
+    when(manager.getSchemaForUpdate("events")).thenReturn(snapshot);
+    doThrow(new ConcurrentModificationException()).when(manager)
+        .updateSchema(any(), eq(false), eq(false), eq(snapshot));
+    doThrow(new ConcurrentModificationException()).when(manager).addSchema(any(), eq(true), eq(false), eq(snapshot));
+    String body = schema().toSingleLineJsonString();
+    HttpHeaders headers = mock(HttpHeaders.class);
+    assertEquals(expectThrows(ControllerApplicationException.class,
+        () -> resource.updateSchema("events", false, false, headers, body)).getResponse().getStatus(), 409);
+    assertEquals(expectThrows(ControllerApplicationException.class,
+        () -> resource.addSchema(true, false, body, headers, request)).getResponse().getStatus(), 409);
+  }
+
+  @Test
+  public void testInvalidRealtimeTenantDoesNotLeavePartialHybridCreate()
+      throws Exception {
+    TableConfigsRestletResource resource = resource();
+    resource._accessControlFactory = new AllowAllAccessFactory();
+    Request request = mock(Request.class);
+    when(request.getRequestURL()).thenReturn(new StringBuilder("http://localhost/tableConfigs"));
+    PinotHelixResourceManager manager = resource._pinotHelixResourceManager;
+    doCallRealMethod().when(manager).validateTableAddition(any(), any());
+    doCallRealMethod().when(manager).validateTableTenantConfig(any());
+    when(manager.getInstancesWithTag("broker_BROKER")).thenReturn(List.of("broker"));
+    when(manager.getInstancesWithTag("server_OFFLINE")).thenReturn(List.of("offline"));
+    when(manager.getInstancesWithTag("server_REALTIME")).thenReturn(List.of("realtime"));
+    Schema schema = schema();
+    TableConfig offline = new TableConfigBuilder(TableType.OFFLINE).setTableName("events")
+        .setTimeColumnName("ts").setBrokerTenant("broker").setServerTenant("server").build();
+    TableConfig realtime = new TableConfigBuilder(TableType.REALTIME).setTableName("events")
+        .setTimeColumnName("ts").setBrokerTenant("broker").setServerTenant("missing").build();
+    TableConfigs configs = new TableConfigs("events", schema, offline, realtime);
+    HttpHeaders headers = mock(HttpHeaders.class);
+    ControllerApplicationException failure = expectThrows(ControllerApplicationException.class,
+        () -> resource.addConfig(configs.toJsonString(), "ALL", true, headers, request));
+    assertEquals(failure.getResponse().getStatus(), 400);
+    verify(manager, never()).addSchema(any(), eq(false), eq(false));
+    verify(manager, never()).addTable(any(), any(), anyInt(), anyInt());
+
+    realtime.setTenantConfig(offline.getTenantConfig());
+    try (MockedStatic<ZKMetadataProvider> metadata = mockStatic(ZKMetadataProvider.class)) {
+      metadata.when(() -> ZKMetadataProvider.getSchemaWithVersion(null, "events"))
+          .thenReturn(ImmutablePair.of(schema, 0));
+      resource.addConfig(configs.toJsonString(), "ALL", true, headers, request);
+      verify(manager).addSchema(any(), eq(false), eq(false));
+      verify(manager).addTable(any(), any(), eq(0), eq(0));
+      verify(manager).addTable(any(), any(), eq(0), eq(1));
     }
   }
 
