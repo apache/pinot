@@ -292,19 +292,6 @@ public class FileUploadDownloadClient implements AutoCloseable {
     return requestBuilder.build();
   }
 
-  private static ClassicHttpRequest getDeleteFileRequest(String method, URI uri, ContentBody contentBody,
-      @Nullable List<Header> headers, @Nullable List<NameValuePair> parameters) {
-    // Build the Http entity
-    HttpEntity entity = MultipartEntityBuilder.create().setMode(HttpMultipartMode.LEGACY)
-        .addPart(contentBody.getFilename(), contentBody).build();
-
-    // Build the request
-    ClassicRequestBuilder requestBuilder =
-        ClassicRequestBuilder.create(method).setVersion(HttpVersion.HTTP_1_1).setUri(uri).setEntity(entity);
-    HttpClient.addHeadersAndParameters(requestBuilder, headers, parameters);
-    return requestBuilder.build();
-  }
-
   private static ClassicHttpRequest getAddSchemaRequest(URI uri, String schemaName, File schemaFile,
       @Nullable List<Header> headers, @Nullable List<NameValuePair> parameters) {
     return getUploadFileRequest(HttpPost.METHOD_NAME, uri, getContentBody(schemaName, schemaFile), headers, parameters);

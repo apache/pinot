@@ -19,13 +19,7 @@
 package org.apache.pinot.core.util;
 
 import com.google.common.base.Preconditions;
-import java.io.File;
-import java.io.FileOutputStream;
-import java.io.InputStream;
-import java.io.OutputStream;
 import java.net.URI;
-import java.net.URL;
-import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -35,7 +29,6 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 import nl.altindag.ssl.SSLFactory;
-import org.apache.commons.io.IOUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pinot.common.config.TlsConfig;
 import org.apache.pinot.common.utils.tls.PinotInsecureMode;
@@ -323,26 +316,5 @@ public final class ListenerConfigUtil {
     return StringUtils.join(listenerConfigs.stream()
         .map(listener -> listener.getProtocol() + "://" + listener.getHost() + ":" + listener.getPort())
         .toArray(), ", ");
-  }
-
-  private static File cacheInTempFile(String sourceUrl) {
-    try {
-      URL url = TlsUtils.makeKeyOrTrustStoreUrl(sourceUrl);
-      if ("file".equals(url.getProtocol())) {
-        return new File(url.getPath());
-      }
-
-      File tempFile = Files.createTempFile("pinot-keystore-", null).toFile();
-      tempFile.deleteOnExit();
-
-      try (InputStream is = url.openStream();
-          OutputStream os = new FileOutputStream(tempFile)) {
-        IOUtils.copy(is, os);
-      }
-
-      return tempFile;
-    } catch (Exception e) {
-      throw new IllegalStateException("Could not retrieve and cache keystore from '" + sourceUrl + "'", e);
-    }
   }
 }
