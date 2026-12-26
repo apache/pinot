@@ -85,8 +85,8 @@ public class PinotNameMatcher implements SqlNameMatcher {
   @Nullable
   @Override
   public RelDataTypeField field(RelDataType rowType, String fieldName) {
-    if (rowType instanceof QueryNameRecordType) {
-      return ((QueryNameRecordType) rowType).getFieldByQueryName(fieldName);
+    if (rowType instanceof QueryNameRowType) {
+      return ((QueryNameRowType) rowType).getFieldByQueryName(fieldName);
     }
     return rowType.getField(fieldName, _caseSensitive, false);
   }

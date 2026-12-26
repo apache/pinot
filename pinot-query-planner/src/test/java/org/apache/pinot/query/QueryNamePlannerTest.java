@@ -18,12 +18,16 @@
  */
 package org.apache.pinot.query;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import javax.annotation.Nullable;
 import org.apache.calcite.rel.type.RelDataType;
+import org.apache.calcite.rel.type.RelDataTypeField;
+import org.apache.pinot.common.catalog.DerivedQueryNameRecordType;
 import org.apache.pinot.common.catalog.QueryNameRecordType;
+import org.apache.pinot.common.catalog.QueryNameRowType;
 import org.apache.pinot.common.config.provider.ColumnNameResolver;
 import org.apache.pinot.query.catalog.PinotTable;
 import org.apache.pinot.query.planner.physical.DispatchablePlanFragment;
@@ -42,6 +46,8 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotEquals;
 import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 
 
@@ -150,6 +156,54 @@ public class QueryNamePlannerTest {
     Schema nameMode = QueryEnvironmentTestBase.getSchemaBuilder("u").build();
     assertFalse(new PinotTable(nameMode, false, ColumnNameResolver.create(nameMode, true))
         .getRowType(TypeFactory.INSTANCE) instanceof QueryNameRecordType);
+  }
+
+  /// The row type of a copy of the columns with `*` carries their other query names, and is not a plain record type
+  @Test
+  public void testDerivedRowTypeCarriesQueryNames() {
+    Schema schema = QueryEnvironmentTestBase.getSchemaBuilder("t").setColumnNameMode(ColumnNameMode.NAME_AND_ALIASES)
+        .build();
+    schema.getFieldSpecFor("col1").setAliases(List.of("x"));
+    QueryNameRecordType tableRowType = (QueryNameRecordType) new PinotTable(schema, false,
+        ColumnNameResolver.create(schema, true)).getRowType(TypeFactory.INSTANCE);
+    RelDataTypeField col1 = tableRowType.getField("col1", true, false);
+    assertEquals(tableRowType.getQueryNamesOtherThanFieldName(col1), List.of("x"));
+    assertEquals(tableRowType.getQueryNamesOtherThanFieldName(tableRowType.getField("col2", true, false)), List.of());
+
+    RelDataType plainRowType = TypeFactory.INSTANCE.createStructType(tableRowType.getFieldList());
+    List<List<String>> queryNames = new ArrayList<>();
+    for (RelDataTypeField field : tableRowType.getFieldList()) {
+      queryNames.add(tableRowType.getQueryNamesOtherThanFieldName(field));
+    }
+    RelDataType rowType = DerivedQueryNameRecordType.create(plainRowType, queryNames, true);
+    assertTrue(rowType instanceof DerivedQueryNameRecordType);
+    assertEquals(rowType.getFieldList(), plainRowType.getFieldList());
+    // Calcite's type cache must not use one for the other
+    assertNotEquals(rowType, plainRowType);
+    DerivedQueryNameRecordType derivedRowType = (DerivedQueryNameRecordType) rowType;
+    assertEquals(derivedRowType.getFieldByQueryName("x").getName(), "col1");
+    assertEquals(derivedRowType.getFieldByQueryName("X").getName(), "col1");
+    assertEquals(derivedRowType.getFieldByQueryName("col2").getName(), "col2");
+    assertNull(derivedRowType.getFieldByQueryName("y"));
+    // Matching case only
+    assertNull(((QueryNameRowType) DerivedQueryNameRecordType.create(plainRowType, queryNames, false))
+        .getFieldByQueryName("X"));
+
+    // A copy without other query names keeps the plain row type, as does a name that is a field name, or that an
+    // earlier field carries
+    List<List<String>> noQueryNames = new ArrayList<>();
+    for (RelDataTypeField field : plainRowType.getFieldList()) {
+      noQueryNames.add(field.getName().equals("col3") ? List.of("col2") : List.of());
+    }
+    assertSame(DerivedQueryNameRecordType.create(plainRowType, noQueryNames, true), plainRowType);
+    List<List<String>> repeatedQueryNames = new ArrayList<>();
+    for (int i = 0; i < plainRowType.getFieldCount(); i++) {
+      repeatedQueryNames.add(List.of("x"));
+    }
+    DerivedQueryNameRecordType firstWins =
+        (DerivedQueryNameRecordType) DerivedQueryNameRecordType.create(plainRowType, repeatedQueryNames, true);
+    assertEquals(firstWins.getFieldByQueryName("x"), plainRowType.getFieldList().get(0));
+    assertEquals(firstWins.getQueryNamesOtherThanFieldName(plainRowType.getFieldList().get(1)), List.of());
   }
 
   /// A schema in the default mode keeps the row type it had before the mode existed, even when it has aliases, for
