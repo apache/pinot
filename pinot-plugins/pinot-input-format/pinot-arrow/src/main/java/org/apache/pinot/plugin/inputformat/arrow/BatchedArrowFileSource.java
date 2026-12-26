@@ -28,6 +28,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import javax.annotation.Nullable;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.FieldVector;
@@ -80,7 +81,9 @@ final class BatchedArrowFileSource implements Closeable {
   private final Map<Long, String[]> _stringsByDictionaryId = new HashMap<>();
   private long _remainingStringCacheBytes = STRING_DICTIONARY_BUDGET_BYTES;
 
-  BatchedArrowFileSource(File dataFile, long allocatorLimit, boolean extractRawTimeValues)
+  /// @param columns the columns to read; one that appears more than once in the file's schema is rejected with
+  ///                [IllegalArgumentException]
+  BatchedArrowFileSource(File dataFile, Set<String> columns, long allocatorLimit, boolean extractRawTimeValues)
       throws IOException {
     _allocator = ArrowAllocators.newRootAllocator(allocatorLimit);
     _extractRawTimeValues = extractRawTimeValues;
@@ -92,10 +95,16 @@ final class BatchedArrowFileSource implements Closeable {
       _blocks = _reader.getRecordBlocks();
       _dictionaries = _reader.getDictionaryVectors();
 
-      // VectorSchemaRoot.getVector(String) scans the schema. Index its stable vector handles once.
+      // VectorSchemaRoot.getVector(String) scans the schema. Index the requested columns' stable vector handles once.
       Map<String, FieldVector> vectors = new LinkedHashMap<>();
       for (Field field : _root.getSchema().getFields()) {
-        vectors.putIfAbsent(field.getName(), _root.getVector(field));
+        String name = field.getName();
+        // An unnamed field is never requested, and `contains(null)` throws on an immutable set.
+        if (name != null && columns.contains(name)) {
+          Preconditions.checkArgument(!vectors.containsKey(name),
+              "Arrow column '%s' appears more than once in the schema", name);
+          vectors.put(name, _root.getVector(field));
+        }
       }
       _vectors = Collections.unmodifiableMap(vectors);
 
@@ -122,6 +131,7 @@ final class BatchedArrowFileSource implements Closeable {
     return _blocks.size();
   }
 
+  /// Returns whether `columnName` is a requested column the file has.
   boolean hasColumn(String columnName) {
     return _vectors.containsKey(columnName);
   }
