@@ -122,7 +122,7 @@ public class MultiColumnRealtimeLuceneTextIndex implements MultiColumnTextIndexR
           MultiColumnTextIndexConstants.INDEX_DIR_NAME,
           llcSegmentName.getPartitionGroupId(), _indexCreator::getNumDocs);
       _searcherManager.addListener(_refreshListener);
-      _analyzer = _indexCreator.getIndexWriter().getConfig().getAnalyzer();
+      _analyzer = _indexCreator.getAnalyzer();
       _queryParserClassConstructor =
           TextIndexUtils.getQueryParserWithStringAndAnalyzerTypeConstructor(config.getLuceneQueryParserClass());
       _enablePrefixSuffixMatchingInPhraseQueries = config.isEnablePrefixSuffixMatchingInPhraseQueries();
@@ -446,7 +446,6 @@ public class MultiColumnRealtimeLuceneTextIndex implements MultiColumnTextIndexR
       _searcherManager = null;
       _refreshListener.close(); // clean up metrics prior to closing _indexCreator, as they contain a reference to it
       _indexCreator.close();
-      _analyzer.close();
     } catch (Exception e) {
       LOGGER.error("Failed while closing the realtime text index for columns {}, exception {}", _columns,
           e.getMessage());

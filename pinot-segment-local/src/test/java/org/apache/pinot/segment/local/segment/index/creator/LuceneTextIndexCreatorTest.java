@@ -26,6 +26,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.apache.commons.io.FileUtils;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.lucene.analysis.standard.StandardAnalyzer;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
@@ -49,6 +50,7 @@ import org.apache.pinot.segment.local.segment.index.readers.text.LuceneTextIndex
 import org.apache.pinot.segment.local.segment.index.readers.text.LuceneTextIndexReader;
 import org.apache.pinot.segment.local.segment.index.text.TextIndexConfigBuilder;
 import org.apache.pinot.segment.local.segment.store.TextIndexUtils;
+import org.apache.pinot.segment.local.utils.LuceneIndexTestUtils.FailingAnalyzer;
 import org.apache.pinot.segment.spi.V1Constants;
 import org.apache.pinot.segment.spi.creator.ColumnStatistics;
 import org.apache.pinot.segment.spi.creator.IndexCreationContext;
@@ -409,6 +411,48 @@ public class LuceneTextIndexCreatorTest {
     try (LuceneTextIndexReader reader = new LuceneTextIndexReader(column, INDEX_DIR, 2, config)) {
       assertEquals(reader.getDocIds("alpha", null, 2).toArray(), new int[]{1});
       assertEquals(reader.getDocIds("*:* ", null, 2).toArray(), new int[]{0, 1});
+    }
+  }
+
+  @Test
+  public void testAddValueAnalyzerFailsOn()
+      throws IOException {
+    String column = "values";
+    TextIndexConfig config = new TextIndexConfigBuilder()
+        .withLuceneAnalyzerClass(FailingAnalyzer.class.getName())
+        .build();
+    try (LuceneTextIndexCreator creator =
+        new LuceneTextIndexCreator(column, INDEX_DIR, true, false, null, null, config)) {
+      creator.add("alpha");
+      creator.add("bad|x");
+      creator.add(new String[]{"beta", "bad|x"}, 2);
+      creator.add("gamma");
+      creator.seal();
+    }
+    try (LuceneTextIndexReader reader = new LuceneTextIndexReader(column, INDEX_DIR, 4, config)) {
+      assertEquals(reader.getDocIds("alpha", null, 4).toArray(), new int[]{0});
+      assertEquals(reader.getDocIds("beta", null, 4).toArray(), new int[0]);
+      assertEquals(reader.getDocIds("gamma", null, 4).toArray(), new int[]{3});
+      assertEquals(reader.getDocIds("*:*", null, 4).toArray(), new int[]{0, 1, 2, 3});
+    }
+  }
+
+  @Test
+  public void testAddRethrowsTransientAnalyzerFailure()
+      throws IOException {
+    TextIndexConfig config = new TextIndexConfigBuilder()
+        .withLuceneAnalyzerClass(FailingAnalyzer.class.getName())
+        .build();
+    try (LuceneTextIndexCreator creator =
+        new LuceneTextIndexCreator("values", INDEX_DIR, true, false, null, null, config)) {
+      creator.add("alpha");
+      RuntimeException e = expectThrows(RuntimeException.class, () -> creator.add("unreadable"));
+      assertTrue(ExceptionUtils.indexOfType(e, IOException.class) >= 0);
+      e = expectThrows(RuntimeException.class, () -> creator.add(new String[]{"beta", "unclosable"}, 2));
+      assertTrue(ExceptionUtils.indexOfType(e, IOException.class) >= 0);
+      try (DirectoryReader reader = DirectoryReader.open(creator.getIndexWriter())) {
+        assertEquals(reader.numDocs(), 3);
+      }
     }
   }
 
