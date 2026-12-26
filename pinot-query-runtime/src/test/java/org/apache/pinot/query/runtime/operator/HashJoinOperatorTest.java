@@ -18,6 +18,8 @@
  */
 package org.apache.pinot.query.runtime.operator;
 
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import org.apache.calcite.rel.core.JoinRelType;
@@ -867,6 +869,122 @@ public class HashJoinOperatorTest {
         "Max rows in join should be reached");
     assertEquals(statMap.getLong(HashJoinOperator.StatKey.MAX_ROWS_IN_JOIN), 5,
         "Max rows in join should reflect the joined output size, not the right table size");
+  }
+
+  @Test
+  public void shouldMatchNullsOnNullSafeKey() {
+    // STRING key at 1 and INT key at 0: a primitive key type must not use a primitive lookup table
+    for (int key : new int[]{0, 1}) {
+      Object matched = key == 0 ? 1 : "Aa";
+      Object leftOnly = key == 0 ? 2 : "BB";
+      Object rightOnly = key == 0 ? 3 : "CC";
+      Object[] left1 = nullSafeRow(key, matched, 10);
+      Object[] left2 = nullSafeRow(key, null, 20);
+      Object[] left3 = nullSafeRow(key, leftOnly, 30);
+      Object[] right1 = nullSafeRow(key, matched, 40);
+      Object[] right2 = nullSafeRow(key, null, 50);
+      Object[] right3 = nullSafeRow(key, null, 60);
+      Object[] right4 = nullSafeRow(key, rightOnly, 70);
+      List<Object[]> left = List.of(left1, left2, left3);
+      List<Object[]> right = List.of(right1, right2, right3, right4);
+      Object[] none = new Object[2];
+
+      List<Object[]> matches = List.of(concat(left1, right1), concat(left2, right2), concat(left2, right3));
+      List<Object[]> unmatchedLeft = List.<Object[]>of(concat(left3, none));
+      List<Object[]> unmatchedRight = List.<Object[]>of(concat(none, right4));
+      assertNullSafeJoin(JoinRelType.INNER, key, left, right, matches);
+      assertNullSafeJoin(JoinRelType.LEFT, key, left, right, union(matches, unmatchedLeft));
+      assertNullSafeJoin(JoinRelType.RIGHT, key, left, right, union(matches, unmatchedRight));
+      assertNullSafeJoin(JoinRelType.FULL, key, left, right, union(matches, union(unmatchedLeft, unmatchedRight)));
+      assertNullSafeJoin(JoinRelType.SEMI, key, left, right, List.of(left1, left2));
+      assertNullSafeJoin(JoinRelType.ANTI, key, left, right, List.<Object[]>of(left3));
+
+      // A null key without a null on the other side stays unmatched
+      List<Object[]> rightWithoutNull = List.<Object[]>of(right1);
+      assertNullSafeJoin(JoinRelType.SEMI, key, left, rightWithoutNull, List.<Object[]>of(left1));
+      assertNullSafeJoin(JoinRelType.ANTI, key, left, rightWithoutNull, List.of(left2, left3));
+    }
+  }
+
+  @Test
+  public void shouldMatchNullsOnlyOnNullSafeKeyOfCompositeKey() {
+    // int_col uses EQUALS, string_col uses IS NOT DISTINCT FROM
+    BlockListMultiStageOperator.Builder left = new BlockListMultiStageOperator.Builder(DEFAULT_CHILD_SCHEMA)
+        .addRow(1, "Aa")
+        .addRow(2, null)
+        .addRow(null, "BB")
+        .addRow(null, null);
+    BlockListMultiStageOperator.Builder right = new BlockListMultiStageOperator.Builder(DEFAULT_CHILD_SCHEMA)
+        .addRow(1, "Aa")
+        .addRow(1, null)
+        .addRow(2, null)
+        .addRow(null, "BB")
+        .addRow(null, null);
+    _leftInput = left.buildWithEos();
+    _rightInput = right.buildWithEos();
+    HashJoinOperator operator = getNullSafeOperator(JoinRelType.FULL, List.of(0, 1), List.of(1));
+
+    assertSameRows(drain(operator), List.of(
+        new Object[]{1, "Aa", 1, "Aa"},
+        new Object[]{2, null, 2, null},
+        new Object[]{null, "BB", null, null},
+        new Object[]{null, null, null, null},
+        new Object[]{null, null, 1, null},
+        new Object[]{null, null, null, "BB"},
+        new Object[]{null, null, null, null}));
+  }
+
+  private void assertNullSafeJoin(JoinRelType joinType, int key, List<Object[]> leftRows, List<Object[]> rightRows,
+      List<Object[]> expectedRows) {
+    BlockListMultiStageOperator.Builder left = new BlockListMultiStageOperator.Builder(DEFAULT_CHILD_SCHEMA);
+    leftRows.forEach(left::addRow);
+    BlockListMultiStageOperator.Builder right = new BlockListMultiStageOperator.Builder(DEFAULT_CHILD_SCHEMA);
+    rightRows.forEach(right::addRow);
+    _leftInput = left.buildWithEos();
+    _rightInput = right.buildWithEos();
+    assertSameRows(drain(getNullSafeOperator(joinType, List.of(key), List.of(0))), expectedRows);
+  }
+
+  private HashJoinOperator getNullSafeOperator(JoinRelType joinType, List<Integer> keys,
+      List<Integer> nullSafeKeyPositions) {
+    DataSchema resultSchema = joinType.projectsRight()
+        ? new DataSchema(new String[]{"int_col1", "string_col1", "int_col2", "string_col2"}, new ColumnDataType[]{
+            ColumnDataType.INT, ColumnDataType.STRING, ColumnDataType.INT, ColumnDataType.STRING})
+        : DEFAULT_CHILD_SCHEMA;
+    return new HashJoinOperator(OperatorTestUtil.getTracingContext(), _leftInput, DEFAULT_CHILD_SCHEMA, _rightInput,
+        new JoinNode(-1, resultSchema, PlanNode.NodeHint.EMPTY, List.of(), joinType, keys, keys, List.of(),
+            JoinNode.JoinStrategy.HASH, null, nullSafeKeyPositions));
+  }
+
+  /// Returns an (int_col, string_col) row with the key at the given column and a tag in the other column.
+  private static Object[] nullSafeRow(int keyColumn, Object key, int tag) {
+    return keyColumn == 0 ? new Object[]{key, String.valueOf(tag)} : new Object[]{tag, key};
+  }
+
+  private static Object[] concat(Object[] left, Object[] right) {
+    return new Object[]{left[0], left[1], right[0], right[1]};
+  }
+
+  private static List<Object[]> union(List<Object[]> first, List<Object[]> second) {
+    List<Object[]> rows = new ArrayList<>(first);
+    rows.addAll(second);
+    return rows;
+  }
+
+  private static List<Object[]> drain(HashJoinOperator operator) {
+    List<Object[]> rows = new ArrayList<>();
+    MseBlock block = operator.nextBlock();
+    while (block.isData()) {
+      rows.addAll(((MseBlock.Data) block).asRowHeap().getRows());
+      block = operator.nextBlock();
+    }
+    assertTrue(block.isSuccess());
+    return rows;
+  }
+
+  private static void assertSameRows(List<Object[]> actual, List<Object[]> expected) {
+    assertEquals(actual.stream().map(Arrays::toString).sorted().toList(),
+        expected.stream().map(Arrays::toString).sorted().toList());
   }
 
   private HashJoinOperator getOperator(DataSchema leftSchema, DataSchema resultSchema, JoinRelType joinType,

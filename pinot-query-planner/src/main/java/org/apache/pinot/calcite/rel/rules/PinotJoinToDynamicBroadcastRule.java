@@ -127,10 +127,11 @@ public class PinotJoinToDynamicBroadcastRule extends RelOptRule {
       return false;
     }
 
-    // Do not apply this rule if it is not a SEMI join
+    // Do not apply this rule if it is not a SEMI join, or if the key is compared with IS NOT DISTINCT FROM: the leaf
+    // stage evaluates the join as an IN filter, which never matches NULL
     JoinInfo joinInfo = join.analyzeCondition();
     return join.getJoinType() == JoinRelType.SEMI && joinInfo.nonEquiConditions.isEmpty()
-        && joinInfo.leftKeys.size() == 1;
+        && joinInfo.leftKeys.size() == 1 && joinInfo.nullExclusionFlags.get(0);
   }
 
   @Override
