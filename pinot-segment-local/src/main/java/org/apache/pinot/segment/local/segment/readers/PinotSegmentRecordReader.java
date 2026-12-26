@@ -32,7 +32,6 @@ import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoa
 import org.apache.pinot.segment.local.segment.readers.sort.PinotSegmentSorter;
 import org.apache.pinot.segment.spi.ColumnMetadata;
 import org.apache.pinot.segment.spi.IndexSegment;
-import org.apache.pinot.segment.spi.MutableSegment;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.datasource.OpenStructDataSource;
 import org.apache.pinot.spi.data.Schema;
@@ -155,7 +154,7 @@ public class PinotSegmentRecordReader implements RecordReader {
     } catch (Exception e) {
       throw new RuntimeException("Caught exception while loading the segment from: " + indexDir, e);
     }
-    init(indexSegment, true, fieldsToRead, null, sortOrder, skipDefaultNullValues, primaryKeyColumns);
+    init(indexSegment, true, fieldsToRead, sortOrder, skipDefaultNullValues, primaryKeyColumns);
   }
 
   /// Initializes the record reader from an index directory with an option to skip column-level secondary indexes.
@@ -176,22 +175,14 @@ public class PinotSegmentRecordReader implements RecordReader {
   /// @param indexSegment Index segment to read from
   /// @param primaryKeyColumns Columns which are marked as primary keys
   public void init(IndexSegment indexSegment, @Nullable List<String> primaryKeyColumns) {
-    init(indexSegment, false, null, null, null, false, primaryKeyColumns);
+    init(indexSegment, false, null, null, false, primaryKeyColumns);
   }
 
   /// Initializes the record reader from a segment.
   ///
   /// @param indexSegment Index segment to read from
   public void init(IndexSegment indexSegment) {
-    init(indexSegment, false, null, null, null, false, null);
-  }
-
-  /// Initializes the record reader from a mutable segment with optional sorted document ids.
-  ///
-  /// @param mutableSegment Mutable segment
-  /// @param sortedDocIds Array of sorted document ids
-  public void init(MutableSegment mutableSegment, @Nullable int[] sortedDocIds) {
-    init(mutableSegment, false, null, sortedDocIds, null, false, null);
+    init(indexSegment, false, null, null, false, null);
   }
 
   /// Initializes the record reader.
@@ -199,12 +190,10 @@ public class PinotSegmentRecordReader implements RecordReader {
   /// @param indexSegment Index segment to read from
   /// @param destroySegmentOnClose Whether to destroy the segment when closing the record reader
   /// @param fieldsToRead The fields to read from the segment. If null or empty, reads all fields
-  /// @param sortedDocIds Array of sorted document ids
   /// @param sortOrder List of sorted columns
   /// @param skipDefaultNullValues Whether to skip putting default null values into the record
   private void init(IndexSegment indexSegment, boolean destroySegmentOnClose, @Nullable Set<String> fieldsToRead,
-      @Nullable int[] sortedDocIds, @Nullable List<String> sortOrder, boolean skipDefaultNullValues,
-      @Nullable List<String> primaryKeyColumns) {
+      @Nullable List<String> sortOrder, boolean skipDefaultNullValues, @Nullable List<String> primaryKeyColumns) {
     _indexSegment = indexSegment;
     _destroySegmentOnClose = destroySegmentOnClose;
     _numDocs = _indexSegment.getSegmentMetadata().getTotalDocs();
@@ -230,14 +219,10 @@ public class PinotSegmentRecordReader implements RecordReader {
         }
       }
 
-      if (sortedDocIds != null) {
-        _sortedDocIds = sortedDocIds;
+      if (CollectionUtils.isNotEmpty(sortOrder)) {
+        _sortedDocIds = new PinotSegmentSorter(_numDocs, _columnReaderMap).getSortedDocIds(sortOrder);
       } else {
-        if (CollectionUtils.isNotEmpty(sortOrder)) {
-          _sortedDocIds = new PinotSegmentSorter(_numDocs, _columnReaderMap).getSortedDocIds(sortOrder);
-        } else {
-          _sortedDocIds = null;
-        }
+        _sortedDocIds = null;
       }
 
       _skipDefaultNullValues = skipDefaultNullValues;
@@ -279,12 +264,6 @@ public class PinotSegmentRecordReader implements RecordReader {
     }
     ColumnMetadata columnMetadata = _indexSegment.getSegmentMetadata().getColumnMetadataFor(column);
     return columnMetadata != null && columnMetadata.isMaterializedChild();
-  }
-
-  /// Returns the sorted document ids.
-  @Nullable
-  public int[] getSortedDocIds() {
-    return _sortedDocIds;
   }
 
   @Override

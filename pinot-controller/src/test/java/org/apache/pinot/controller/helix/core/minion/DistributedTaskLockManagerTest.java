@@ -19,13 +19,13 @@
 package org.apache.pinot.controller.helix.core.minion;
 
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.helix.AccessOption;
 import org.apache.helix.store.zk.ZkHelixPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.pinot.common.metrics.ControllerMetrics;
 import org.apache.pinot.common.metrics.ControllerTimer;
 import org.apache.zookeeper.data.Stat;
-import org.testng.Assert;
 import org.testng.annotations.Test;
 
 import static org.mockito.Mockito.any;
@@ -39,10 +39,81 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 
 
 public class DistributedTaskLockManagerTest {
+
+  /// A property store whose create stores the lock node but then reports NODE_EXISTS or throws, as a create retried
+  /// after a ZK ConnectionLoss does when its first try had already created the node.
+  private static ZkHelixPropertyStore<ZNRecord> storeWhoseCreateIsNotReported(AtomicReference<ZNRecord> node,
+      boolean throwOnCreate) {
+    ZkHelixPropertyStore<ZNRecord> store = mock(ZkHelixPropertyStore.class);
+    when(store.get(anyString(), any(), eq(AccessOption.EPHEMERAL))).thenAnswer(invocation -> node.get());
+    when(store.create(anyString(), any(ZNRecord.class), eq(AccessOption.EPHEMERAL))).thenAnswer(invocation -> {
+      node.set(invocation.getArgument(1));
+      if (throwOnCreate) {
+        throw new RuntimeException("ConnectionLoss");
+      }
+      return false;
+    });
+    return store;
+  }
+
+  @Test
+  public void testLockTakenWhenCreateReportsNodeExistsForItsOwnNode() {
+    AtomicReference<ZNRecord> node = new AtomicReference<>();
+    DistributedTaskLockManager lockManager =
+        new DistributedTaskLockManager(storeWhoseCreateIsNotReported(node, false), "controller1");
+    DistributedTaskLockManager.TaskLock lock = lockManager.acquireLock("testTable");
+    assertNotNull(lock, "The node this attempt created must be taken as its lock");
+    assertEquals(lock.getOwner(), "controller1");
+    assertEquals(lock.getLockZNodePath(), "/MINION_TASK_METADATA/testTable-Lock");
+  }
+
+  @Test
+  public void testLockTakenWhenCreateThrowsAfterCreatingItsNode() {
+    AtomicReference<ZNRecord> node = new AtomicReference<>();
+    DistributedTaskLockManager lockManager =
+        new DistributedTaskLockManager(storeWhoseCreateIsNotReported(node, true), "controller1");
+    assertNotNull(lockManager.acquireLock("testTable"));
+  }
+
+  @Test
+  public void testLockNotTakenWhenTheNodeBelongsToAnotherAttempt() {
+    // Another attempt of the same controller (e.g. a concurrent scheduling thread) created the node first
+    AtomicReference<ZNRecord> node = new AtomicReference<>();
+    ZkHelixPropertyStore<ZNRecord> store = mock(ZkHelixPropertyStore.class);
+    when(store.get(anyString(), any(), eq(AccessOption.EPHEMERAL))).thenAnswer(invocation -> node.get());
+    when(store.create(anyString(), any(ZNRecord.class), eq(AccessOption.EPHEMERAL))).thenAnswer(invocation -> {
+      ZNRecord other = new ZNRecord("controller1");
+      other.setSimpleField("lockOwner", "controller1");
+      other.setSimpleField("lockId", "another-attempt");
+      node.set(other);
+      return false;
+    });
+    DistributedTaskLockManager lockManager = new DistributedTaskLockManager(store, "controller1");
+    assertNull(lockManager.tryAcquireSessionBasedLock("testTable"));
+  }
+
+  @Test
+  public void testLockNotTakenWhenTheNodeHasNoLockId() {
+    // A node written by a controller from before lock ids, e.g. during a rolling upgrade
+    AtomicReference<ZNRecord> node = new AtomicReference<>();
+    ZkHelixPropertyStore<ZNRecord> store = mock(ZkHelixPropertyStore.class);
+    when(store.get(anyString(), any(), eq(AccessOption.EPHEMERAL))).thenAnswer(invocation -> node.get());
+    when(store.create(anyString(), any(ZNRecord.class), eq(AccessOption.EPHEMERAL))).thenAnswer(invocation -> {
+      ZNRecord older = new ZNRecord("controller1");
+      older.setSimpleField("lockOwner", "controller1");
+      node.set(older);
+      return false;
+    });
+    DistributedTaskLockManager lockManager = new DistributedTaskLockManager(store, "controller1");
+    assertNull(lockManager.tryAcquireSessionBasedLock("testTable"));
+  }
 
   @Test
   public void testEphemeralLockAcquisitionAndRelease() {
@@ -58,16 +129,16 @@ public class DistributedTaskLockManagerTest {
 
     // Test lock acquisition
     DistributedTaskLockManager.TaskLock lock = lockManager.acquireLock("testTable");
-    Assert.assertNotNull(lock, "Should successfully acquire lock");
+    assertNotNull(lock, "Should successfully acquire lock");
     assertEquals(lock.getOwner(), "controller1");
-    Assert.assertNotNull(lock.getLockZNodePath(), "Lock ZNode path should not be null");
+    assertNotNull(lock.getLockZNodePath(), "Lock ZNode path should not be null");
     assertEquals(lock.getLockZNodePath(), "/MINION_TASK_METADATA/testTable-Lock");
     assertTrue(lock.getAge() >= 0, "Lock should have valid age");
 
     // Test lock release
     when(mockPropertyStore.exists(eq(lock.getLockZNodePath()), eq(AccessOption.EPHEMERAL))).thenReturn(true);
     boolean released = lockManager.releaseLock(lock);
-    Assert.assertTrue(released, "Should successfully release lock");
+    assertTrue(released, "Should successfully release lock");
 
     // Verify ephemeral node interactions
     verify(mockPropertyStore, times(1)).create(eq(lock.getLockZNodePath()), any(ZNRecord.class),
@@ -90,7 +161,7 @@ public class DistributedTaskLockManagerTest {
 
     // Test lock acquisition should fail because create returned false
     DistributedTaskLockManager.TaskLock lock = lockManager.acquireLock("testTable");
-    Assert.assertNull(lock, "Should fail to acquire lock when create returns false");
+    assertNull(lock, "Should fail to acquire lock when create returns false");
 
     // Verify that create was called. No need to clean-up the lock so remove should not have been called
     verify(mockPropertyStore, times(1)).create(anyString(), any(ZNRecord.class),
@@ -118,12 +189,12 @@ public class DistributedTaskLockManagerTest {
 
     // Test that we can detect task generation in progress
     boolean inProgress = lockManager.isTaskGenerationInProgress("testTable");
-    Assert.assertTrue(inProgress, "Should detect task generation in progress when ephemeral nodes exist");
+    assertTrue(inProgress, "Should detect task generation in progress when ephemeral nodes exist");
 
     // Test that we detect that the task generation is not in progress when we don't have any task lock
     when(mockPropertyStore.get(contains("testTable"), any(Stat.class), eq(AccessOption.EPHEMERAL))).thenReturn(null);
     inProgress = lockManager.isTaskGenerationInProgress("testTable");
-    Assert.assertFalse(inProgress, "Should detect task generation in not progress when ephemeral nodes don't exist");
+    assertFalse(inProgress, "Should detect task generation in not progress when ephemeral nodes don't exist");
   }
 
   @Test
@@ -154,7 +225,7 @@ public class DistributedTaskLockManagerTest {
 
       // Call the method that should update the metric
       boolean inProgress = lockManager.isTaskGenerationInProgress(tableNameWithType);
-      Assert.assertTrue(inProgress, "Should detect task generation in progress when lock record exists");
+      assertTrue(inProgress, "Should detect task generation in progress when lock record exists");
 
       // Verify that addTimedValue was called with a non-zero duration (approximately 5000ms)
       verify(mockControllerMetrics, times(1)).addTimedValue(
@@ -176,7 +247,7 @@ public class DistributedTaskLockManagerTest {
 
       // Call the method that should update the metric
       boolean inProgress = lockManager.isTaskGenerationInProgress(tableNameWithType);
-      Assert.assertFalse(inProgress, "Should detect task generation not in progress when no lock record exists");
+      assertFalse(inProgress, "Should detect task generation not in progress when no lock record exists");
 
 
       // Verify that addTimedValue was called with 0 duration (no lock held)
@@ -206,7 +277,7 @@ public class DistributedTaskLockManagerTest {
 
     // Acquire a lock first
     DistributedTaskLockManager.TaskLock lock = lockManager.acquireLock(tableNameWithType);
-    Assert.assertNotNull(lock, "Should successfully acquire lock");
+    assertNotNull(lock, "Should successfully acquire lock");
 
     // Configure mock for lock release - simulate failure on first 2 attempts, success on 3rd attempt
     when(mockPropertyStore.exists(eq(lock.getLockZNodePath()), eq(AccessOption.EPHEMERAL)))
@@ -226,18 +297,18 @@ public class DistributedTaskLockManagerTest {
     long elapsedTime = System.currentTimeMillis() - startTime;
 
     // Verify that the lock was eventually released
-    Assert.assertTrue(released, "Should successfully release lock after retries");
+    assertTrue(released, "Should successfully release lock after retries");
 
     // Verify that remove was called 3 times (2 failures + 1 success)
     verify(mockPropertyStore, times(3)).remove(eq(lock.getLockZNodePath()), eq(AccessOption.EPHEMERAL));
 
     // Verify that the total time includes retry delays
     // Expected delays: 100ms + 200ms = 300ms minimum (plus some execution overhead)
-    Assert.assertTrue(elapsedTime >= 250,
+    assertTrue(elapsedTime >= 250,
         "Should have waited for retry delays. Elapsed time: " + elapsedTime + "ms");
 
     // Should not take too long (max 3 seconds for safety, accounting for test environment variability)
-    Assert.assertTrue(elapsedTime < 3000,
+    assertTrue(elapsedTime < 3000,
         "Should not take too long. Elapsed time: " + elapsedTime + "ms");
   }
 
@@ -258,7 +329,7 @@ public class DistributedTaskLockManagerTest {
 
     // Acquire a lock first
     DistributedTaskLockManager.TaskLock lock = lockManager.acquireLock(tableNameWithType);
-    Assert.assertNotNull(lock, "Should successfully acquire lock");
+    assertNotNull(lock, "Should successfully acquire lock");
 
     // Configure mock for lock release - simulate failure on all attempts
     when(mockPropertyStore.exists(eq(lock.getLockZNodePath()), eq(AccessOption.EPHEMERAL)))
@@ -271,7 +342,7 @@ public class DistributedTaskLockManagerTest {
     boolean released = lockManager.releaseLock(lock);
 
     // Verify that the lock release failed
-    Assert.assertFalse(released, "Should fail to release lock after max retries");
+    assertFalse(released, "Should fail to release lock after max retries");
 
     // Verify that remove was called exactly MAX_RETRIES times (3 times)
     verify(mockPropertyStore, times(3)).remove(eq(lock.getLockZNodePath()), eq(AccessOption.EPHEMERAL));
@@ -294,7 +365,7 @@ public class DistributedTaskLockManagerTest {
 
     // Acquire a lock first
     DistributedTaskLockManager.TaskLock lock = lockManager.acquireLock(tableNameWithType);
-    Assert.assertNotNull(lock, "Should successfully acquire lock");
+    assertNotNull(lock, "Should successfully acquire lock");
 
     // Configure mock for lock release - simulate:
     // 1. First exists() call in releaseLock(): lock exists, so it calls removeWithRetries()
@@ -309,7 +380,7 @@ public class DistributedTaskLockManagerTest {
     boolean released = lockManager.releaseLock(lock);
 
     // Verify that the lock release succeeded
-    Assert.assertTrue(released, "Should succeed when lock disappears between retry attempts");
+    assertTrue(released, "Should succeed when lock disappears between retry attempts");
 
     // Verify that remove was never called because lock disappeared before retry
     verify(mockPropertyStore, times(0)).remove(eq(lock.getLockZNodePath()), eq(AccessOption.EPHEMERAL));
@@ -335,7 +406,7 @@ public class DistributedTaskLockManagerTest {
 
     // Acquire a lock first
     DistributedTaskLockManager.TaskLock lock = lockManager.acquireLock(tableNameWithType);
-    Assert.assertNotNull(lock, "Should successfully acquire lock");
+    assertNotNull(lock, "Should successfully acquire lock");
 
     // Configure mock for lock release - simulate:
     // 1. First exists() call in releaseLock(): lock exists
@@ -354,7 +425,7 @@ public class DistributedTaskLockManagerTest {
     boolean released = lockManager.releaseLock(lock);
 
     // Verify that the lock release succeeded
-    Assert.assertTrue(released, "Should succeed after retry");
+    assertTrue(released, "Should succeed after retry");
 
     // Verify that remove was called twice (first fails, second succeeds)
     verify(mockPropertyStore, times(2)).remove(eq(lock.getLockZNodePath()), eq(AccessOption.EPHEMERAL));

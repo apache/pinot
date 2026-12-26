@@ -21,6 +21,7 @@ package org.apache.pinot.client.grpc;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.grpc.StatusRuntimeException;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -228,8 +229,16 @@ public class GrpcConnection implements AutoCloseable {
     if (response.hasNext()) {
       brokerResponseJson.setAll(GrpcUtils.extractMetadataJson(response.next()));
     }
-    // Directly return when there is exception
     if (brokerResponseJson.has("exceptions") && !brokerResponseJson.get("exceptions").isEmpty()) {
+      // A partial result can include schema and data blocks after the error metadata. Drain the RPC to release them.
+      try {
+        while (response.hasNext()) {
+          response.next();
+        }
+      } catch (StatusRuntimeException e) {
+        // Keep the query exceptions already returned in the metadata.
+        LOGGER.debug("gRPC stream failed after returning query exceptions", e);
+      }
       return brokerResponseJson;
     }
     // Process schema

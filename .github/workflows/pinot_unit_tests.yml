@@ -20,28 +20,37 @@
 name: Pinot Unit Tests
 
 on:
+  workflow_call:
+    inputs:
+      run_pr_shards:
+        type: boolean
+        required: true
+    secrets:
+      CODECOV_TOKEN:
+        required: false
+      DEVELOCITY_ACCESS_KEY:
+        required: false
+    outputs:
+      all_shards_passed:
+        value: >-
+          ${{ jobs.unit-test-shards.outputs.testset_1 == 'passed' &&
+              jobs.unit-test-shards.outputs.testset_2 == 'passed' &&
+              jobs.unit-test-shards.outputs.testset_3 == 'passed' }}
   push:
     branches:
       - master
-    paths-ignore:
+    paths-ignore: &unit_exclusions
       - "contrib/**"
       - "docs/**"
       - "docker/**"
       - "kubernetes/**"
       - "licenses/**"
       - "licenses-binary/**"
-      - "**.md"
+      - "**/*.md"
   pull_request:
     branches:
       - master
-    paths-ignore:
-      - "contrib/**"
-      - "docs/**"
-      - "docker/**"
-      - "kubernetes/**"
-      - "licenses/**"
-      - "licenses-binary/**"
-      - "**.md"
+    paths-ignore: *unit_exclusions
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -49,7 +58,7 @@ concurrency:
 
 jobs:
   linter-test:
-    if: github.repository == 'apache/pinot'
+    if: github.repository == 'apache/pinot' && !inputs.run_pr_shards
     runs-on: ubuntu-latest
     name: Pinot Linter Test Set
     steps:
@@ -83,17 +92,29 @@ jobs:
         timeout-minutes: 120
         run: |
           .github/workflows/scripts/.pinot_linter.sh
-  unit-test:
-    if: github.repository == 'apache/pinot'
+  unit-test-shards:
+    # The PR check invokes these shards after classifying the full diff. The filtered PR trigger runs the linter.
+    if: github.repository == 'apache/pinot' && (github.event_name == 'push' || inputs.run_pr_shards)
     runs-on: ubuntu-latest
     strategy:
       # Changed to false in order to improve coverage using unsafe buffers
       fail-fast: false
       matrix:
-        testset: [ 1, 2 ]
+        testset: [ 1, 2, 3 ]
         java: [ 25 ]
         distribution: [ "temurin" ]
-    name: Pinot Unit Test Set ${{ matrix.testset }} (${{matrix.distribution}}-${{matrix.java}})
+        include:
+          - testset: 1
+            legacy_testset: 1
+          - testset: 2
+            legacy_testset: 2
+          - testset: 3
+            legacy_testset: 1
+    name: Pinot Unit Shard ${{ matrix.testset }} (${{matrix.distribution}}-${{matrix.java}})
+    outputs:
+      testset_1: ${{ steps.completed.outputs.testset_1 }}
+      testset_2: ${{ steps.completed.outputs.testset_2 }}
+      testset_3: ${{ steps.completed.outputs.testset_3 }}
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Set up JDK ${{ matrix.java }}-${{ matrix.distribution }}
@@ -133,11 +154,11 @@ jobs:
             --add-opens=java.base/java.lang.reflect=ALL-UNNAMED
             --add-opens=java.base/jdk.internal.misc=ALL-UNNAMED
             -Dio.netty.tryReflectionSetAccessible=true
-            -Dio.grpc.netty.shaded.io.netty.tryReflectionSetAccessible=true
         timeout-minutes: 120
         run: |
           .github/workflows/scripts/pr-tests/.pinot_tests_build.sh
       - name: Unit Test
+        id: run-tests
         env:
           RUN_INTEGRATION_TESTS: false
           RUN_TEST_SET: ${{ matrix.testset }}
@@ -159,17 +180,23 @@ jobs:
             --add-opens=java.base/java.lang.reflect=ALL-UNNAMED
             --add-opens=java.base/jdk.internal.misc=ALL-UNNAMED
             -Dio.netty.tryReflectionSetAccessible=true
-            -Dio.grpc.netty.shaded.io.netty.tryReflectionSetAccessible=true
         timeout-minutes: 120
         run: |
           .github/workflows/scripts/pr-tests/.pinot_tests_unit.sh
+      - name: Record shard completion
+        id: completed
+        if: ${{ success() && steps.run-tests.outcome == 'success' }}
+        env:
+          TEST_SET: ${{ matrix.testset }}
+        run: |
+          echo "testset_${TEST_SET}=passed" >> "$GITHUB_OUTPUT"
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7
         continue-on-error: true
         timeout-minutes: 5
         with:
-          flags: unittests,unittests${{ matrix.testset }},${{matrix.distribution}},java-${{matrix.java}}
-          name: codecov-unit-tests
+          flags: unittests,unittests${{ matrix.legacy_testset }},${{matrix.distribution}},java-${{matrix.java}}
+          name: codecov-unit-tests-${{ matrix.testset }}
           token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: false
           verbose: true

@@ -30,16 +30,20 @@ import org.apache.pinot.common.response.broker.ResultTable;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.core.operator.BaseOperator;
 import org.apache.pinot.core.operator.blocks.results.SelectionResultsBlock;
+import org.apache.pinot.core.operator.query.FastFilteredCountOperator;
+import org.apache.pinot.core.operator.query.NonScanBasedAggregationOperator;
 import org.apache.pinot.core.operator.query.SelectionPartiallyOrderedByDescOperation;
 import org.apache.pinot.core.plan.DocIdSetPlanNode;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl;
 import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImplTestUtils;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
+import org.apache.pinot.segment.spi.index.mutable.MutableDictionary;
+import org.apache.pinot.segment.spi.index.reader.NullValueVectorReader;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.FieldSpec;
@@ -82,6 +86,7 @@ public class NullHandlingEnabledQueriesTest extends BaseQueriesTest {
           .setNoDictionaryColumns(List.of(COLUMN1))
           .setRangeIndexColumns(List.of(COLUMN1))
           .build();
+  private static final TableConfig TABLE_CONFIG_WITH_LEGACY_RANGE_INDEX_COLUMN = getTableConfigWithLegacyRangeIndex();
   private static final int NUM_OF_SEGMENT_COPIES = 4;
   private static final Map<String, String> QUERY_OPTIONS = Map.of("enableNullHandling", "true");
 
@@ -113,8 +118,8 @@ public class NullHandlingEnabledQueriesTest extends BaseQueriesTest {
     segmentGeneratorConfig.setDefaultNullHandlingEnabled(true);
     segmentGeneratorConfig.setOutDir(INDEX_DIR.getPath());
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(segmentGeneratorConfig, new GenericRowRecordReader(_rows));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig,
+        new GenericRowRecordReader(_rows));
     driver.build();
 
     ImmutableSegment immutableSegment = ImmutableSegmentLoader.load(new File(INDEX_DIR, SEGMENT_NAME), ReadMode.mmap);
@@ -382,6 +387,72 @@ public class NullHandlingEnabledQueriesTest extends BaseQueriesTest {
     assertEquals(getRows(String.format("SELECT COUNT(*) FROM testTable WHERE NOT (%s = 2)", COLUMN1)).get(0)[0], 0L);
   }
 
+  /// A multi-value column always gets the legacy range index, which is not exact: the documents of a range that the
+  /// predicate covers only in part are found by a scan. The null row is left out once, from the combined result.
+  @Test
+  public void testRangeFilterOnMultiValueColumnWithLegacyRangeIndex()
+      throws Exception {
+    initializeRows();
+    for (int i = 0; i < 30; i++) {
+      insertRow(new Object[]{i, i + 1});
+    }
+    insertRow(null);
+    Schema schema = schemaBuilder().addMultiValueDimension(COLUMN1, DataType.INT).build();
+    setUpSegments(TABLE_CONFIG_WITH_RANGE_INDEX_COLUMN, schema);
+
+    // Rows 4 to 29 hold a value above 4
+    assertEquals(getRows(String.format("SELECT COUNT(*) FROM testTable WHERE %s > 4", COLUMN1)).get(0)[0],
+        (long) 26 * NUM_OF_SEGMENT_COPIES);
+    // Rows 0 to 3 hold no value above 4, and the null row is UNKNOWN
+    assertEquals(getRows(String.format("SELECT COUNT(*) FROM testTable WHERE NOT (%s > 4)", COLUMN1)).get(0)[0],
+        (long) 4 * NUM_OF_SEGMENT_COPIES);
+    // Rows 4 to 20 hold a value from 5 to 20
+    assertEquals(
+        getRows(String.format("SELECT COUNT(*) FROM testTable WHERE %s BETWEEN 5 AND 20", COLUMN1)).get(0)[0],
+        (long) 17 * NUM_OF_SEGMENT_COPIES);
+    // Rows 0 to 4 hold a value below 5. The default value stored for the null row is below 5 as well, so this checks
+    // that the null row is left out of the combined result.
+    assertEquals(getRows(String.format("SELECT COUNT(*) FROM testTable WHERE %s < 5", COLUMN1)).get(0)[0],
+        (long) 5 * NUM_OF_SEGMENT_COPIES);
+  }
+
+  /// A single-value column gets the legacy range index when the table sets `rangeIndexVersion` to 1, and goes through
+  /// the same partial range scan as a multi-value column.
+  @Test
+  public void testRangeFilterOnSingleValueColumnWithLegacyRangeIndex()
+      throws Exception {
+    initializeRows();
+    for (int i = 0; i < 30; i++) {
+      insertRow(i);
+    }
+    insertRow(null);
+    Schema schema = schemaBuilder().addSingleValueDimension(COLUMN1, DataType.INT).build();
+    setUpSegments(TABLE_CONFIG_WITH_LEGACY_RANGE_INDEX_COLUMN, schema);
+
+    // Rows 5 to 29 hold a value above 4
+    assertEquals(getRows(String.format("SELECT COUNT(*) FROM testTable WHERE %s > 4", COLUMN1)).get(0)[0],
+        (long) 25 * NUM_OF_SEGMENT_COPIES);
+    // Rows 0 to 4 hold a value of at most 4, and the null row is UNKNOWN
+    assertEquals(getRows(String.format("SELECT COUNT(*) FROM testTable WHERE NOT (%s > 4)", COLUMN1)).get(0)[0],
+        (long) 5 * NUM_OF_SEGMENT_COPIES);
+    // Rows 5 to 20 hold a value from 5 to 20
+    assertEquals(
+        getRows(String.format("SELECT COUNT(*) FROM testTable WHERE %s BETWEEN 5 AND 20", COLUMN1)).get(0)[0],
+        (long) 16 * NUM_OF_SEGMENT_COPIES);
+    // Rows 0 to 4 hold a value below 5. The default value stored for the null row is below 5 as well, so this checks
+    // that the null row is left out of the combined result.
+    assertEquals(getRows(String.format("SELECT COUNT(*) FROM testTable WHERE %s < 5", COLUMN1)).get(0)[0],
+        (long) 5 * NUM_OF_SEGMENT_COPIES);
+  }
+
+  private static TableConfig getTableConfigWithLegacyRangeIndex() {
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME)
+        .setRangeIndexColumns(List.of(COLUMN1))
+        .build();
+    tableConfig.getIndexingConfig().setRangeIndexVersion(1);
+    return tableConfig;
+  }
+
   /// A consuming segment reports its null rows through a vector that grows with ingestion and hands out a copy on each
   /// read. The filter takes that copy once, and the index-based count has to leave those rows out as on a sealed
   /// segment.
@@ -409,6 +480,79 @@ public class NullHandlingEnabledQueriesTest extends BaseQueriesTest {
         FieldSpec.DEFAULT_DIMENSION_NULL_VALUE_OF_INT)).get(0)[0], 0L);
     assertEquals(getRows(String.format("SELECT COUNT(*) FROM testTable WHERE NOT (%s = 1)", COLUMN1)).get(0)[0],
         (long) NUM_OF_SEGMENT_COPIES);
+  }
+
+  /// A consuming segment keeps a null value vector for a nullable column that holds no null yet. A null check on such
+  /// a column is a constant, and has to be planned as one: only then can COUNT be answered from the segment metadata
+  /// instead of the filter.
+  @Test
+  public void testNullCheckOnMutableSegmentColumnWithoutNullsIsPlannedAsConstant()
+      throws Exception {
+    Schema schema = schemaBuilder().addSingleValueDimension(COLUMN1, DataType.INT).build();
+    MutableSegmentImpl mutableSegment =
+        MutableSegmentImplTestUtils.createMutableSegmentImpl(schema, Set.of(), Set.of(), Set.of(COLUMN1), false, true);
+    for (int value : new int[]{1, 2, 2}) {
+      GenericRow row = new GenericRow();
+      row.putValue(COLUMN1, value);
+      mutableSegment.index(row, null);
+    }
+    _indexSegment = mutableSegment;
+    _indexSegments = List.of(mutableSegment, mutableSegment);
+    NullValueVectorReader nullValueVector = mutableSegment.getDataSource(COLUMN1).getNullValueVector();
+    assertNotNull(nullValueVector);
+    assertTrue(nullValueVector.getNullBitmap(3).isEmpty());
+
+    for (String options : new String[]{"", "SET enableNullHandling = true; "}) {
+      String query = String.format("%sSELECT COUNT(*) FROM testTable WHERE %s IS NOT NULL", options, COLUMN1);
+      BaseOperator<?> operator = getOperator(query);
+      assertTrue(operator instanceof NonScanBasedAggregationOperator, "Got: " + operator.getClass().getSimpleName());
+      operator.nextBlock();
+      assertEquals(operator.getExecutionStatistics().getNumDocsScanned(), 3L);
+      assertEquals(operator.getExecutionStatistics().getNumEntriesScannedPostFilter(), 0L);
+    }
+    // COUNT of the column needs no more than the number of rows either, as no counted row is null
+    String countQuery = String.format("SET enableNullHandling = true; SELECT COUNT(%s) FROM testTable", COLUMN1);
+    BaseOperator<?> countOperator = getOperator(countQuery);
+    assertTrue(countOperator instanceof NonScanBasedAggregationOperator,
+        "Got: " + countOperator.getClass().getSimpleName());
+    countOperator = getOperator(String.format("%s WHERE %s = 2", countQuery, COLUMN1));
+    assertTrue(countOperator instanceof FastFilteredCountOperator, "Got: " + countOperator.getClass().getSimpleName());
+
+    assertEquals(getRows(String.format("SELECT DISTINCTCOUNT(%1$s), COUNT(*) FROM testTable WHERE %1$s IS NOT NULL",
+        COLUMN1)).get(0), new Object[]{2, 3L * NUM_OF_SEGMENT_COPIES});
+    assertEquals(getRows(String.format("SELECT COUNT(*) FROM testTable WHERE %s IS NULL", COLUMN1)).get(0)[0], 0L);
+    assertEquals(getRows(String.format("SELECT COUNT(%s) FROM testTable", COLUMN1)).get(0)[0],
+        3L * NUM_OF_SEGMENT_COPIES);
+    assertEquals(getRows(String.format("SELECT COUNT(%1$s) FROM testTable WHERE %1$s = 2", COLUMN1)).get(0)[0],
+        2L * NUM_OF_SEGMENT_COPIES);
+  }
+
+  /// A consuming segment adds a row's values to the dictionary before it records the row's nulls and counts the row,
+  /// so its dictionary can already hold the default null value of a null row being ingested. Queries with null handling
+  /// read the counted rows of the segment, which leave that value out.
+  @Test
+  public void testDictionaryValueOfUncountedNullRowOnMutableSegment()
+      throws Exception {
+    Schema schema = schemaBuilder().addSingleValueDimension(COLUMN1, DataType.INT).build();
+    MutableSegmentImpl mutableSegment =
+        MutableSegmentImplTestUtils.createMutableSegmentImpl(schema, Set.of(), Set.of(), Set.of(), false, true);
+    for (int value : new int[]{1, 2}) {
+      GenericRow row = new GenericRow();
+      row.putValue(COLUMN1, value);
+      mutableSegment.index(row, null);
+    }
+    // The null row being ingested, past adding its value to the dictionary
+    ((MutableDictionary) mutableSegment.getDataSource(COLUMN1).getDictionary()).index(
+        FieldSpec.DEFAULT_DIMENSION_NULL_VALUE_OF_INT);
+    _indexSegment = mutableSegment;
+    _indexSegments = List.of(mutableSegment, mutableSegment);
+
+    List<Object[]> rows = getRows(String.format("SELECT DISTINCT %s FROM testTable ORDER BY %s", COLUMN1, COLUMN1));
+    assertEquals(rows.size(), 2);
+    assertEquals(rows.get(0)[0], 1);
+    assertEquals(rows.get(1)[0], 2);
+    assertEquals(getRows(String.format("SELECT MIN(%s), DISTINCTCOUNT(%s) FROM testTable", COLUMN1, COLUMN1)).get(0),
+        new Object[]{1.0, 2});
   }
 
   /// The index-based distinct takes the filter's bitmap as its set of rows, so the null row has to be gone from the

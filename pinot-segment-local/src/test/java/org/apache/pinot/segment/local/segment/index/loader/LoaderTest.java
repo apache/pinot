@@ -26,7 +26,7 @@ import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.segment.creator.SegmentTestUtils;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.converter.SegmentV1V2ToV3FormatConverter;
 import org.apache.pinot.segment.local.segment.index.text.TextIndexConfigBuilder;
 import org.apache.pinot.segment.local.segment.store.SegmentLocalFSDirectory;
@@ -129,8 +129,7 @@ public class LoaderTest {
     SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
     config.setInputFilePath(_avroFile.getAbsolutePath());
     config.setOutDir(INDEX_DIR.getAbsolutePath());
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config);
     driver.build();
 
     _indexDir = new File(INDEX_DIR, driver.getSegmentName());
@@ -249,7 +248,8 @@ public class LoaderTest {
       assertEquals(dataSource.getDictionary().get(0), FieldSpec.DEFAULT_DIMENSION_NULL_VALUE_OF_TIMESTAMP);
       NullValueVectorReader nullValueVector = dataSource.getNullValueVector();
       assertNotNull(nullValueVector, "Missing null value vector for virtual column: " + column);
-      assertEquals(nullValueVector.getNullBitmap().getCardinality(), segmentMetadata.getTotalDocs());
+      assertEquals(nullValueVector.getNullBitmap(segmentMetadata.getTotalDocs()).getCardinality(),
+          segmentMetadata.getTotalDocs());
     }
   }
 
@@ -309,8 +309,7 @@ public class LoaderTest {
     SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
     config.setInputFilePath(_avroFile.getAbsolutePath());
     config.setOutDir(INDEX_DIR.getAbsolutePath());
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config);
     driver.build();
 
     _indexDir = new File(INDEX_DIR, driver.getSegmentName());
@@ -458,8 +457,7 @@ public class LoaderTest {
     SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
     config.setInputFilePath(_avroFile.getAbsolutePath());
     config.setOutDir(INDEX_DIR.getAbsolutePath());
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config);
     driver.build();
 
     _indexDir = new File(INDEX_DIR, driver.getSegmentName());
@@ -615,8 +613,7 @@ public class LoaderTest {
     SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
     config.setInputFilePath(_avroFile.getAbsolutePath());
     config.setOutDir(INDEX_DIR.getAbsolutePath());
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config);
     driver.build();
 
     _indexDir = new File(INDEX_DIR, driver.getSegmentName());
@@ -796,8 +793,9 @@ public class LoaderTest {
     assertEquals(TextIndexUtils.getUpdatedConfigFromPropertiesFile(propertiesFile,
         new TextIndexConfigBuilder().build())
         .getDocIdTranslatorMode(), DocIdTranslatorMode.Skip);
-    assertEquals(indexSegment.getDataSource(TEXT_INDEX_COL_NAME).getTextIndex().getDocIds("*:*", null).getCardinality(),
-        indexSegment.getSegmentMetadata().getTotalDocs());
+    int numDocs = indexSegment.getSegmentMetadata().getTotalDocs();
+    assertEquals(indexSegment.getDataSource(TEXT_INDEX_COL_NAME).getTextIndex().getDocIds("*:*", null, numDocs)
+        .getCardinality(), numDocs);
   }
 
   private void constructSegmentWithVectorIndex(SegmentVersion segmentVersion)
@@ -809,8 +807,7 @@ public class LoaderTest {
     SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
     config.setInputFilePath(_vectorAvroFile.getAbsolutePath());
     config.setOutDir(INDEX_DIR.getAbsolutePath());
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config);
     driver.build();
 
     _indexDir = new File(INDEX_DIR, driver.getSegmentName());

@@ -30,7 +30,7 @@ import org.apache.commons.io.FileUtils;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.ImmutableSegment;
@@ -152,9 +152,8 @@ public class TextScoreGlobalStatsQueriesTest extends BaseQueriesTest {
     SegmentGeneratorConfig config = new SegmentGeneratorConfig(TABLE_CONFIG, SCHEMA);
     config.setOutDir(INDEX_DIR.getPath());
     config.setSegmentName(segmentName);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
     try (RecordReader recordReader = new GenericRowRecordReader(rows)) {
-      driver.init(config, recordReader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, recordReader);
       driver.build();
     }
     return ImmutableSegmentLoader.load(new File(INDEX_DIR, segmentName), new IndexLoadingConfig(TABLE_CONFIG, SCHEMA));
@@ -373,8 +372,9 @@ public class TextScoreGlobalStatsQueriesTest extends BaseQueriesTest {
   /// Per-segment scores of the union index, keyed by union doc id; non-matches are absent (0)
   private Int2FloatMap unionScores(String column, String query) {
     DataSource dataSource = _unionSegment.getDataSource(column, SCHEMA);
-    return dataSource.getTextIndex() != null ? dataSource.getTextIndex().getDocScores(query, (String) null)
-        : dataSource.getMultiColumnTextIndex().getDocScores(column, query, (String) null);
+    int numDocs = dataSource.getDataSourceMetadata().getNumDocs();
+    return dataSource.getTextIndex() != null ? dataSource.getTextIndex().getDocScores(query, null, numDocs)
+        : dataSource.getMultiColumnTextIndex().getDocScores(column, query, (String) null, numDocs);
   }
 
   private TextScoreStats unionStats(String column, String query, String options) {

@@ -38,16 +38,19 @@ import org.apache.pinot.common.request.context.FunctionContext;
 import org.apache.pinot.common.request.context.OrderByExpressionContext;
 import org.apache.pinot.common.request.context.RequestContextUtils;
 import org.apache.pinot.common.utils.config.QueryOptionsUtils;
+import org.apache.pinot.core.operator.docidsets.AndRestrictionPushdown;
 import org.apache.pinot.core.plan.maker.InstancePlanMakerImplV2;
 import org.apache.pinot.core.query.aggregation.function.AggregationFunction;
 import org.apache.pinot.core.query.aggregation.function.AggregationFunctionFactory;
 import org.apache.pinot.core.util.GroupByUtils;
+import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.index.reader.QueryScopedCache;
 import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.CommonConstants.Server;
+import org.apache.pinot.spi.utils.CommonConstants.Server.ExpressionDictFilterMode;
 import org.apache.pinot.spi.utils.CommonConstants.Server.SortedSelectionMergeMode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -83,6 +86,7 @@ public class QueryContext implements QueryScopedCache {
   private final Expression _rowFilterExpression;
   @Nullable
   private FilterContext _rowFilter;
+  private Map<IndexSegment, SegmentRowFilter> _segmentRowFilters = Map.of();
   @Nullable
   private Map<Expression, Expression> _rowFilterExpressionOverrideMap;
   private final List<ExpressionContext> _groupByExpressions;
@@ -93,6 +97,8 @@ public class QueryContext implements QueryScopedCache {
   private final Map<String, String> _queryOptions;
   private final Map<ExpressionContext, ExpressionContext> _expressionOverrideHints;
   private final ExplainMode _explain;
+  // Supplied by the server transport, independently of query options.
+  private final boolean _groovyDisabled;
 
   // Values that the segments of the query share, by value type. The query context owns the map, so the values can be
   // collected with it. A ClassValue would keep each value in its type's cache until later queries clear it.
@@ -127,9 +133,9 @@ public class QueryContext implements QueryScopedCache {
   private final LongAdder _rowFilterTimeNs = new LongAdder();
   // Entries scanned to materialize the row-level security bitmap, summed over the segments. Kept out of the response.
   private final LongAdder _rowFilterNumEntriesScanned = new LongAdder();
-  // Whether an AND may push the document ids it has matched into its composite (AND/OR/NOT) children.
+  // How an AND pushes the document ids it has matched into its children.
   // Resolved from the query option and the server default by InstancePlanMakerImplV2#applyQueryOptions.
-  private boolean _andRestrictionPushdownEnabled;
+  private AndRestrictionPushdown _andRestrictionPushdown = AndRestrictionPushdown.OFF;
   // Maximum number of threads used to execute the query
   private int _maxExecutionThreads = Server.DEFAULT_QUERY_EXECUTOR_MAX_EXECUTION_THREADS;
   // The following properties apply to group-by queries
@@ -171,6 +177,10 @@ public class QueryContext implements QueryScopedCache {
       Server.DEFAULT_SORTED_SELECTION_MERGE_AUTO_MIN_SORTED_RATIO;
   /// Output block size (rows) for the streaming selection ORDER BY combine
   private int _sortedSelectionMergeBlockSize = Server.DEFAULT_SORTED_SELECTION_MERGE_BLOCK_SIZE;
+  /// Largest dictionary on which a filter expression is evaluated once per dictionary value; 0 turns it off
+  private int _expressionDictSizeThreshold = Server.DEFAULT_EXPRESSION_DICT_SIZE_THRESHOLD;
+  /// How a filter expression on one dictionary-encoded column is evaluated
+  private ExpressionDictFilterMode _expressionDictFilterMode = Server.DEFAULT_EXPRESSION_DICT_FILTER_MODE;
   // Guards the one-time warning in isSortedSelectionMergeEnabled() so that an unresolved AUTO does not log once per
   // segment/combine call for the same query.
   private volatile boolean _unresolvedSortedSelectionMergeModeWarned;
@@ -196,7 +206,7 @@ public class QueryContext implements QueryScopedCache {
       @Nullable List<ExpressionContext> groupByExpressions, @Nullable FilterContext havingFilter,
       @Nullable List<OrderByExpressionContext> orderByExpressions, int limit, int offset,
       Map<String, String> queryOptions, @Nullable Map<ExpressionContext, ExpressionContext> expressionOverrideHints,
-      ExplainMode explain) {
+      ExplainMode explain, boolean groovyDisabled) {
     _tableName = tableName;
     _subquery = subquery;
     _selectExpressions = selectExpressions;
@@ -213,6 +223,7 @@ public class QueryContext implements QueryScopedCache {
     _queryOptions = queryOptions;
     _expressionOverrideHints = expressionOverrideHints;
     _explain = explain;
+    _groovyDisabled = groovyDisabled;
   }
 
   private boolean isSameOrderAndGroupByColumns(QueryContext context) {
@@ -246,6 +257,10 @@ public class QueryContext implements QueryScopedCache {
     return _subquery;
   }
 
+  public boolean isGroovyDisabled() {
+    return _groovyDisabled;
+  }
+
   /// Returns a list of expressions in the SELECT clause.
   public List<ExpressionContext> getSelectExpressions() {
     return _selectExpressions;
@@ -275,6 +290,40 @@ public class QueryContext implements QueryScopedCache {
   @Nullable
   public FilterContext getRowFilter() {
     return _rowFilter;
+  }
+
+  /// Returns the policy for this segment, including a single-table query's shared policy.
+  @Nullable
+  public FilterContext getRowFilter(IndexSegment segment) {
+    if (_segmentRowFilters.isEmpty()) {
+      return _rowFilter;
+    }
+    SegmentRowFilter rowFilter = _segmentRowFilters.get(segment);
+    return rowFilter != null ? rowFilter.filter() : null;
+  }
+
+  /// Returns a backing table policy and the schema used to resolve virtual columns in it.
+  @Nullable
+  public SegmentRowFilter getSegmentRowFilter(IndexSegment segment) {
+    return _segmentRowFilters.get(segment);
+  }
+
+  /// Returns whether any scan in this query has a row-level security filter.
+  public boolean hasRowFilter() {
+    return _rowFilter != null || !_segmentRowFilters.isEmpty();
+  }
+
+  public boolean hasSegmentRowFilters() {
+    return !_segmentRowFilters.isEmpty();
+  }
+
+  /// Sets the policies for a logical table before planning, keyed by acquired segment identity.
+  public void setSegmentRowFilters(Map<IndexSegment, SegmentRowFilter> segmentRowFilters) {
+    _segmentRowFilters = Collections.unmodifiableMap(segmentRowFilters);
+  }
+
+  /// The compiled policy and its physical table schema. Both are shared read-only during execution.
+  public record SegmentRowFilter(FilterContext filter, Schema schema) {
   }
 
   /// Returns the row-level security (RLS) filter as the broker sent it, before any optimization, or `null` if the
@@ -566,6 +615,12 @@ public class QueryContext implements QueryScopedCache {
   }
 
   public boolean isSkipStarTree() {
+    // Planners that do not verify segment policy coverage must skip star-tree.
+    return _skipStarTree || hasSegmentRowFilters();
+  }
+
+  /// Returns the requested skip setting for a planner that also verifies any segment policy.
+  public boolean isStarTreeDisabledByQueryOption() {
     return _skipStarTree;
   }
 
@@ -581,19 +636,32 @@ public class QueryContext implements QueryScopedCache {
     _skipScanFilterReorder = skipScanFilterReorder;
   }
 
-  /// Whether an AND may hand the document ids matched by its index-based children to its composite (AND/OR/NOT)
-  /// children, so that a scan-based predicate nested inside an OR is only evaluated on the documents that can still
-  /// match. See [org.apache.pinot.spi.utils.CommonConstants.Server.AndRestrictionPushdownMode].
+  /// How an AND hands the document ids matched by its index-based children to its other children, so that a
+  /// scan-based predicate, also one nested inside an OR, is only evaluated on the documents that can still match. See
+  /// [org.apache.pinot.spi.utils.CommonConstants.Server.AndRestrictionPushdownMode].
   ///
-  /// Always `true` for a query with a row-level security filter, whatever the query option and the server default
-  /// say: every nested AND must restrict its composite children to the documents the RLS filter matches, so that no
-  /// user expression is evaluated on a row the RLS filter hides.
-  public boolean isAndRestrictionPushdownEnabled() {
-    return _andRestrictionPushdownEnabled || _rowFilter != null;
+  /// Never [AndRestrictionPushdown#OFF] for a query with a row-level security filter, whatever the query option and
+  /// the server default say: every nested AND must restrict its composite children to the documents the RLS filter
+  /// matches, so that no user expression is evaluated on a row the RLS filter hides. The plan maker picks the
+  /// strategy; if it did not, this falls back to [AndRestrictionPushdown#EAGER].
+  public AndRestrictionPushdown getAndRestrictionPushdown() {
+    AndRestrictionPushdown andRestrictionPushdown = _andRestrictionPushdown;
+    return hasRowFilter() && !andRestrictionPushdown.isEnabled() ? AndRestrictionPushdown.EAGER
+        : andRestrictionPushdown;
   }
 
+  /// Whether an AND may hand its matched document ids to its composite children. See [#getAndRestrictionPushdown()].
+  public boolean isAndRestrictionPushdownEnabled() {
+    return getAndRestrictionPushdown().isEnabled();
+  }
+
+  public void setAndRestrictionPushdown(AndRestrictionPushdown andRestrictionPushdown) {
+    _andRestrictionPushdown = andRestrictionPushdown;
+  }
+
+  /// Sets [AndRestrictionPushdown#EAGER] for `true` and [AndRestrictionPushdown#OFF] for `false`.
   public void setAndRestrictionPushdownEnabled(boolean andRestrictionPushdownEnabled) {
-    _andRestrictionPushdownEnabled = andRestrictionPushdownEnabled;
+    setAndRestrictionPushdown(AndRestrictionPushdown.of(andRestrictionPushdownEnabled));
   }
 
   public int getMaxExecutionThreads() {
@@ -752,6 +820,22 @@ public class QueryContext implements QueryScopedCache {
 
   public void setSortedSelectionMergeBlockSize(int sortedSelectionMergeBlockSize) {
     _sortedSelectionMergeBlockSize = sortedSelectionMergeBlockSize;
+  }
+
+  public int getExpressionDictSizeThreshold() {
+    return _expressionDictSizeThreshold;
+  }
+
+  public void setExpressionDictSizeThreshold(int expressionDictSizeThreshold) {
+    _expressionDictSizeThreshold = expressionDictSizeThreshold;
+  }
+
+  public ExpressionDictFilterMode getExpressionDictFilterMode() {
+    return _expressionDictFilterMode;
+  }
+
+  public void setExpressionDictFilterMode(ExpressionDictFilterMode expressionDictFilterMode) {
+    _expressionDictFilterMode = expressionDictFilterMode;
   }
 
   public boolean isNullHandlingEnabled() {
@@ -927,6 +1011,7 @@ public class QueryContext implements QueryScopedCache {
     private Map<String, String> _queryOptions;
     private Map<ExpressionContext, ExpressionContext> _expressionOverrideHints;
     private ExplainMode _explain = ExplainMode.NONE;
+    private boolean _groovyDisabled;
 
     public Builder() {
       _selectExpressions = List.of();
@@ -1019,6 +1104,11 @@ public class QueryContext implements QueryScopedCache {
       return this;
     }
 
+    public Builder setGroovyDisabled(boolean groovyDisabled) {
+      _groovyDisabled = groovyDisabled;
+      return this;
+    }
+
     public QueryContext build() {
       // TODO: Add validation logic here
 
@@ -1028,7 +1118,7 @@ public class QueryContext implements QueryScopedCache {
       QueryContext queryContext =
           new QueryContext(_tableName, _subquery, _selectExpressions, _distinct, _aliasList,
               _filter, _rowFilterExpression, _rowFilter, _groupByExpressions, _havingFilter, _orderByExpressions,
-              _limit, _offset, _queryOptions, _expressionOverrideHints, _explain);
+              _limit, _offset, _queryOptions, _expressionOverrideHints, _explain, _groovyDisabled);
       queryContext.setNullHandlingEnabled(QueryOptionsUtils.isNullHandlingEnabled(_queryOptions));
       queryContext.setServerReturnFinalResult(QueryOptionsUtils.isServerReturnFinalResult(_queryOptions));
       queryContext.setServerReturnFinalResultKeyUnpartitioned(

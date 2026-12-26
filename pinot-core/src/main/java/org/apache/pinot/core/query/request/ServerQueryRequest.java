@@ -27,7 +27,6 @@ import org.apache.pinot.common.metrics.ServerMetrics;
 import org.apache.pinot.common.proto.Server;
 import org.apache.pinot.common.request.BrokerRequest;
 import org.apache.pinot.common.request.InstanceRequest;
-import org.apache.pinot.common.request.PinotQuery;
 import org.apache.pinot.common.request.TableSegmentsInfo;
 import org.apache.pinot.common.utils.config.QueryOptionsUtils;
 import org.apache.pinot.core.query.request.context.QueryContext;
@@ -94,7 +93,7 @@ public class ServerQueryRequest {
     _enableStreaming = enableStreaming;
     _segmentsToQuery = instanceRequest.getSearchSegments();
     _optionalSegments = instanceRequest.getOptionalSegments();
-    _queryContext = getQueryContext(instanceRequest.getQuery().getPinotQuery());
+    _queryContext = QueryContextConverterUtils.getQueryContext(instanceRequest.getQuery().getPinotQuery());
     _tableType = TableNameBuilder.getTableTypeFromTableName(_queryContext.getTableName());
     _queryId = QueryIdUtils.getQueryId(_brokerId, _requestId, _tableType);
     _queryHash = QueryOptionsUtils.getQueryHash(_queryContext.getQueryOptions());
@@ -141,7 +140,8 @@ public class ServerQueryRequest {
     } else {
       throw new UnsupportedOperationException("Unsupported payloadType: " + payloadType);
     }
-    _queryContext = getQueryContext(brokerRequest.getPinotQuery());
+    // The gRPC query service accepts clients directly, so its requests carry no proof of broker Groovy validation.
+    _queryContext = QueryContextConverterUtils.getQueryContext(brokerRequest.getPinotQuery(), true);
     _tableType = TableNameBuilder.getTableTypeFromTableName(_queryContext.getTableName());
     _queryId = QueryIdUtils.getQueryId(_brokerId, _requestId, _tableType);
     _queryHash = QueryOptionsUtils.getQueryHash(_queryContext.getQueryOptions());
@@ -189,10 +189,6 @@ public class ServerQueryRequest {
     _tableSegmentsContexts = null;
   }
 
-  private static QueryContext getQueryContext(PinotQuery pinotQuery) {
-    return QueryContextConverterUtils.getQueryContext(pinotQuery);
-  }
-
   public long getRequestId() {
     return _requestId;
   }
@@ -226,7 +222,8 @@ public class ServerQueryRequest {
     return _segmentsToQuery;
   }
 
-  /// Whether this request has at least one segment to read, whichever of the two representations carries them.
+  /// Whether this request has at least one segment to read, whichever of the two representations carries them. An
+  /// optional segment counts, as the server reads it when it has loaded it.
   ///
   /// A request holds its segments either flat in [#getSegmentsToQuery()], for a plain table, or grouped per
   /// referenced table in [#getTableSegmentsContexts()], for a logical table; the other one is null. Resolving that
@@ -234,13 +231,14 @@ public class ServerQueryRequest {
   public boolean hasSegmentsToQuery() {
     if (_tableSegmentsContexts != null) {
       for (TableSegmentsContext tableSegmentsContext : _tableSegmentsContexts) {
-        if (CollectionUtils.isNotEmpty(tableSegmentsContext.getSegments())) {
+        if (CollectionUtils.isNotEmpty(tableSegmentsContext.getSegments())
+            || CollectionUtils.isNotEmpty(tableSegmentsContext.getOptionalSegments())) {
           return true;
         }
       }
       return false;
     }
-    return CollectionUtils.isNotEmpty(_segmentsToQuery);
+    return CollectionUtils.isNotEmpty(_segmentsToQuery) || CollectionUtils.isNotEmpty(_optionalSegments);
   }
 
   public List<String> getOptionalSegments() {

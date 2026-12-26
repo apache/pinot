@@ -75,18 +75,21 @@ public class OfflineTableDataManager extends BaseTableDataManager {
     SegmentDataManager segmentDataManager = _segmentDataManagerMap.get(segmentName);
     if (segmentDataManager == null) {
       addNewOnlineSegment(zkMetadata, indexLoadingConfig);
+    } else if (hasUninitializedUpsertMetadata(segmentDataManager)) {
+      reloadUninitializedUpsertSegment(segmentDataManager, zkMetadata, indexLoadingConfig);
     } else {
       replaceSegmentIfCrcMismatch(segmentDataManager, zkMetadata, indexLoadingConfig);
     }
   }
 
   @Override
-  protected void doAddSegment(ImmutableSegment immutableSegment, @Nullable SegmentZKMetadata zkMetadata) {
+  protected void doAddSegment(ImmutableSegment immutableSegment, @Nullable SegmentZKMetadata zkMetadata,
+      boolean rebuildUpsertMetadata) {
     if (isUpsertEnabled()) {
-      handleUpsert(immutableSegment, zkMetadata);
+      handleUpsert(immutableSegment, zkMetadata, rebuildUpsertMetadata);
       return;
     }
-    super.doAddSegment(immutableSegment, zkMetadata);
+    super.doAddSegment(immutableSegment, zkMetadata, rebuildUpsertMetadata);
   }
 
   @Override

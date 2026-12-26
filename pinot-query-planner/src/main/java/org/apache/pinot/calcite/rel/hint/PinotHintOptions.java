@@ -67,7 +67,9 @@ public class PinotHintOptions {
     /// Throw an exception on reaching num_groups_limit instead of just setting a flag.
     public static final String ERROR_ON_NUM_GROUPS_LIMIT = "error_on_num_groups_limit";
 
-    /// Max number of keys produced by MSQE aggregation.
+    /// Max number of groups kept by an aggregate in the multi-stage engine, overriding the `numGroupsLimit` query
+    /// option and server config. Applies to both the leaf stage (per segment in the single-stage engine) and
+    /// intermediate stages.
     public static final String NUM_GROUPS_LIMIT = "num_groups_limit";
 
     public static final String MAX_INITIAL_RESULT_HOLDER_CAPACITY = "max_initial_result_holder_capacity";
@@ -137,6 +139,9 @@ public class PinotHintOptions {
 
     public static final String LEFT_DISTRIBUTION_TYPE = "left_distribution_type";
     public static final String RIGHT_DISTRIBUTION_TYPE = "right_distribution_type";
+
+    /// Keep consecutive broadcast inner joins in the same stage when the probe rows are already distributed.
+    public static final String FUSE_BROADCAST_JOINS = "fuse_broadcast_joins";
 
     /// Max rows allowed to build the right table hash collection.
     public static final String MAX_ROWS_IN_JOIN = "max_rows_in_join";
@@ -243,5 +248,10 @@ public class PinotHintOptions {
     /// Indicates whether the table is replicated across all workers. When table is replicated across all workers,
     /// we can execute the same query on all workers to achieve broadcast without network shuffle.
     public static final String IS_REPLICATED = "is_replicated";
+
+    /// Returns whether the given table hint options declare the table replicated across all workers.
+    public static boolean isReplicated(Map<String, String> tableOptions) {
+      return Boolean.parseBoolean(tableOptions.get(IS_REPLICATED));
+    }
   }
 }

@@ -22,6 +22,7 @@ import it.unimi.dsi.fastutil.booleans.BooleanList;
 import it.unimi.dsi.fastutil.ints.Int2FloatMap;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import java.io.File;
+import java.io.IOException;
 import java.lang.reflect.Constructor;
 import java.util.List;
 import java.util.Map;
@@ -32,11 +33,13 @@ import javax.annotation.Nullable;
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.index.IndexWriter;
+import org.apache.lucene.index.StoredFields;
 import org.apache.lucene.queryparser.classic.QueryParserBase;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.SearcherManager;
 import org.apache.pinot.common.utils.LLCSegmentName;
+import org.apache.pinot.common.utils.RoaringBitmapUtils;
 import org.apache.pinot.segment.local.segment.creator.impl.text.LuceneTextIndexCreator;
 import org.apache.pinot.segment.local.segment.creator.impl.text.MultiColumnLuceneTextIndexCreator;
 import org.apache.pinot.segment.local.segment.index.readers.text.LuceneDocScoreCollector;
@@ -147,12 +150,26 @@ public class MultiColumnRealtimeLuceneTextIndex implements MultiColumnTextIndexR
   }
 
   @Override
-  public MutableRoaringBitmap getDocIds(String searchQuery) {
+  public MutableRoaringBitmap getDocIds(String searchQuery, int numDocs) {
     throw new UnsupportedOperationException("Multi-column text index requires column name to query!");
   }
 
   @Override
-  public MutableRoaringBitmap getDocIds(String column, String searchQuery, @Nullable String optionsString) {
+  public MutableRoaringBitmap getDocIds(String column, String searchQuery, @Nullable String optionsString,
+      int numDocs) {
+    MutableRoaringBitmap docIds = searchDocIds(column, searchQuery, optionsString);
+    RoaringBitmapUtils.truncate(docIds, numDocs);
+    return docIds;
+  }
+
+  @Override
+  public MutableRoaringBitmap getDocIds(String column, String searchQuery, int numDocs) {
+    MutableRoaringBitmap docIds = getDocIdsWithoutOptions(column, searchQuery);
+    RoaringBitmapUtils.truncate(docIds, numDocs);
+    return docIds;
+  }
+
+  private MutableRoaringBitmap searchDocIds(String column, String searchQuery, @Nullable String optionsString) {
     if (optionsString != null && !optionsString.trim().isEmpty()) {
       LuceneTextIndexUtils.LuceneTextIndexOptions options = LuceneTextIndexUtils.createOptions(optionsString);
       Map<String, String> optionsMap = options.getOptions();
@@ -160,11 +177,6 @@ public class MultiColumnRealtimeLuceneTextIndex implements MultiColumnTextIndexR
         return getDocIdsWithOptions(column, searchQuery, options);
       }
     }
-    return getDocIdsWithoutOptions(column, searchQuery);
-  }
-
-  @Override
-  public MutableRoaringBitmap getDocIds(String column, String searchQuery) {
     return getDocIdsWithoutOptions(column, searchQuery);
   }
 
@@ -258,15 +270,15 @@ public class MultiColumnRealtimeLuceneTextIndex implements MultiColumnTextIndexR
   }
 
   @Override
-  public Int2FloatMap getDocScores(String column, String searchQuery, @Nullable String optionsString) {
-    return getDocScores(column, searchQuery, optionsString, null);
+  public Int2FloatMap getDocScores(String column, String searchQuery, @Nullable String optionsString, int numDocs) {
+    return getDocScores(column, searchQuery, optionsString, null, numDocs);
   }
 
   @Override
   public Int2FloatMap getDocScores(String column, String searchQuery, @Nullable String optionsString,
-      @Nullable TextScoreStats globalStats) {
+      @Nullable TextScoreStats globalStats, int numDocs) {
     // Created here so an interrupted query thread can cancel the search it stops waiting for
-    LuceneDocScoreCollector collector = LuceneDocScoreCollector.forConsumingSegment();
+    LuceneDocScoreCollector collector = LuceneDocScoreCollector.forConsumingSegment(numDocs);
     return runOnSearcherPool(() -> {
       Query query = parseQuery(column, searchQuery, optionsString);
       IndexSearcher acquiredSearcher = _searcherManager.acquire();
@@ -379,9 +391,10 @@ public class MultiColumnRealtimeLuceneTextIndex implements MultiColumnTextIndexR
     IntIterator luceneDocIDIterator = luceneDocIds.getIntIterator();
     MutableRoaringBitmap actualDocIDs = new MutableRoaringBitmap();
     try {
+      StoredFields storedFields = indexSearcher.storedFields();
       while (luceneDocIDIterator.hasNext()) {
         int luceneDocId = luceneDocIDIterator.next();
-        Document document = indexSearcher.doc(luceneDocId);
+        Document document = storedFields.document(luceneDocId);
         int pinotDocId = Integer.parseInt(document.get(LuceneTextIndexCreator.PINOT_DOC_ID_STORED_FIELD_NAME));
         actualDocIDs.add(pinotDocId);
       }
@@ -391,27 +404,6 @@ public class MultiColumnRealtimeLuceneTextIndex implements MultiColumnTextIndexR
       throw new RuntimeException(e);
     }
     return actualDocIDs;
-  }
-
-  private Constructor<QueryParserBase> getQueryParserWithStringAndAnalyzerTypeConstructor(String queryParserClassName)
-      throws ReflectiveOperationException {
-    // Fail-fast if the query parser is specified class is not QueryParseBase class
-    final Class<?> queryParserClass = Class.forName(queryParserClassName);
-    if (!QueryParserBase.class.isAssignableFrom(queryParserClass)) {
-      throw new ReflectiveOperationException("The specified lucene query parser class " + queryParserClassName
-          + " is not assignable from " + QueryParserBase.class.getName());
-    }
-    // Fail-fast if the query parser does not have the required constructor used by this class
-    try {
-      queryParserClass.getConstructor(String.class, Analyzer.class);
-    } catch (NoSuchMethodException ex) {
-      throw new NoSuchMethodException("The specified lucene query parser class " + queryParserClassName
-          + " is not assignable because the class does not have the required constructor method with parameter "
-          + "type [String.class, Analyzer.class]"
-      );
-    }
-
-    return (Constructor<QueryParserBase>) queryParserClass.getConstructor(String.class, Analyzer.class);
   }
 
   public void commit() {
@@ -464,6 +456,23 @@ public class MultiColumnRealtimeLuceneTextIndex implements MultiColumnTextIndexR
 
   public SearcherManager getSearcherManager() {
     return _searcherManager;
+  }
+
+  @Override
+  public int getSearchableDocCount() {
+    IndexSearcher indexSearcher;
+    try {
+      indexSearcher = _searcherManager.acquire();
+    } catch (IOException e) {
+      throw new RuntimeException("Failed to get searchable document count for realtime text index for segment "
+          + _segmentName + " for columns " + _columns, e);
+    }
+    try {
+      // Lucene can keep a document it rejects as a deleted one, so only live documents are counted.
+      return indexSearcher.getIndexReader().numDocs();
+    } finally {
+      releaseSearcher(indexSearcher);
+    }
   }
 
   public Object2IntOpenHashMap getMapping() {

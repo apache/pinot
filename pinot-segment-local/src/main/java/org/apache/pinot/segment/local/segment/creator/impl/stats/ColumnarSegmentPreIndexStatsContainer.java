@@ -21,10 +21,11 @@ package org.apache.pinot.segment.local.segment.creator.impl.stats;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Maps;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.Collection;
 import java.util.Map;
 import java.util.Set;
-import org.apache.pinot.segment.local.segment.creator.impl.ColumnarValueNormalizer;
+import java.util.function.BiConsumer;
 import org.apache.pinot.segment.spi.creator.ColumnStatistics;
 import org.apache.pinot.segment.spi.creator.SegmentPreIndexStatsContainer;
 import org.apache.pinot.segment.spi.creator.StatsCollectorConfig;
@@ -33,51 +34,70 @@ import org.apache.pinot.segment.spi.index.FieldIndexConfigsUtil;
 import org.apache.pinot.segment.spi.partition.PartitionFunction;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.data.readers.BatchColumnReaderFactory.ColumnBatchConsumer;
 import org.apache.pinot.spi.data.readers.ColumnReader;
 import org.apache.pinot.spi.utils.PinotDataType;
 
 
-/// [SegmentPreIndexStatsContainer] that collects column statistics directly from [ColumnReader] instances — one column
-/// at a time via the reader's sequential (rewind + next)
-/// contract — rather than row by row. For a columnar source this keeps peak working memory to a single
-/// column (or, for a batch-bounded reader, a single batch) instead of holding the whole row set, at
-/// the cost of re-reading the source once per column. The values feed the same underlying collectors
-/// as the row-based `SegmentPreIndexStatsCollectorImpl`.
+/// [SegmentPreIndexStatsContainer] that collects column statistics directly from [ColumnReader] instances rather than
+/// row by row: either one whole column at a time, or all columns of one batch of documents at a time. The values feed
+/// the same underlying collectors as the row-based `SegmentPreIndexStatsCollectorImpl`.
 ///
-/// Handles columns present in the source, new columns materialized from their defaults, and the
-/// type coercion schema evolution requires (applied per value via [ColumnarValueNormalizer]).
+/// The readers serve the values in the form the segment stores them, as the readers of
+/// `ColumnarSegmentCreationDataSource` do, and the values are collected as served: [ColumnReader#getValue(int)] returns
+/// the value to collect for every document, the default null value of a null document included.
 public class ColumnarSegmentPreIndexStatsContainer implements SegmentPreIndexStatsContainer {
   private final Map<String, ColumnStatistics> _columnStatisticsMap;
   private final int _totalDocCount;
 
-  public ColumnarSegmentPreIndexStatsContainer(StatsCollectorConfig statsCollectorConfig,
+  /// Collects the statistics one whole column at a time.
+  ///
+  /// @param totalDocs number of documents of every reader
+  /// @param columnReaders reader of each physical column of the schema
+  public ColumnarSegmentPreIndexStatsContainer(StatsCollectorConfig statsCollectorConfig, int totalDocs,
       Map<String, ColumnReader> columnReaders) {
-    _totalDocCount = resolveTotalDocs(columnReaders);
+    _totalDocCount = totalDocs;
 
-    Schema schema = statsCollectorConfig.getSchema();
-    Collection<FieldSpec> fieldSpecs = schema.getAllFieldSpecs();
+    Collection<FieldSpec> fieldSpecs = statsCollectorConfig.getSchema().getAllFieldSpecs();
     _columnStatisticsMap = Maps.newHashMapWithExpectedSize(fieldSpecs.size());
     if (_totalDocCount == 0) {
       buildEmptyStatistics(statsCollectorConfig, fieldSpecs);
     } else {
-      collectColumnStatistics(statsCollectorConfig, schema, fieldSpecs, columnReaders);
+      forEachCollector(statsCollectorConfig, (columnName, statsCollector) -> {
+        ColumnReader columnReader = columnReaders.get(columnName);
+        Preconditions.checkState(columnReader != null, "Failed to find column reader for column: %s", columnName);
+        collectColumn(columnName, columnReader, statsCollector);
+        statsCollector.seal();
+        _columnStatisticsMap.put(columnName, statsCollector);
+      });
     }
   }
 
-  /// Validate that every reader agrees on the doc count and return it (throws if there are none).
-  private static int resolveTotalDocs(Map<String, ColumnReader> columnReaders) {
-    int totalDocs = -1;
-    for (ColumnReader columnReader : columnReaders.values()) {
-      if (totalDocs < 0) {
-        totalDocs = columnReader.getTotalDocs();
-      } else {
-        Preconditions.checkState(columnReader.getTotalDocs() == totalDocs,
-            "ColumnReader totalDocs mismatch for column: %s. Expected: %s, got: %s", columnReader.getColumnName(),
-            totalDocs, columnReader.getTotalDocs());
-      }
+  /// Collects the statistics of all columns of one batch at a time, so every collector stays open until the last batch.
+  ///
+  /// @param batchScan scan over each physical column of the schema
+  public ColumnarSegmentPreIndexStatsContainer(StatsCollectorConfig statsCollectorConfig, BatchScan batchScan) {
+    Collection<FieldSpec> fieldSpecs = statsCollectorConfig.getSchema().getAllFieldSpecs();
+    Map<String, AbstractColumnStatisticsCollector> statsCollectors =
+        Maps.newHashMapWithExpectedSize(fieldSpecs.size());
+    try {
+      _totalDocCount = batchScan.scan((startDocId, columnReader) -> {
+        if (statsCollectors.isEmpty()) {
+          forEachCollector(statsCollectorConfig, statsCollectors::put);
+        }
+        String columnName = columnReader.getColumnName();
+        collectColumn(columnName, columnReader, statsCollectors.get(columnName));
+      });
+    } catch (IOException e) {
+      throw new UncheckedIOException("Failed reading column batches for segment statistics", e);
     }
-    Preconditions.checkState(totalDocs >= 0, "Total docs must not be negative, got: %s", totalDocs);
-    return totalDocs;
+    _columnStatisticsMap = Maps.newHashMapWithExpectedSize(fieldSpecs.size());
+    if (_totalDocCount == 0) {
+      buildEmptyStatistics(statsCollectorConfig, fieldSpecs);
+    } else {
+      statsCollectors.values().forEach(AbstractColumnStatisticsCollector::seal);
+      _columnStatisticsMap.putAll(statsCollectors);
+    }
   }
 
   /// Zero-doc segment: every non-virtual column gets empty statistics, mirroring the row-major path.
@@ -92,11 +112,12 @@ public class ColumnarSegmentPreIndexStatsContainer implements SegmentPreIndexSta
     }
   }
 
-  private void collectColumnStatistics(StatsCollectorConfig statsCollectorConfig, Schema schema,
-      Collection<FieldSpec> fieldSpecs, Map<String, ColumnReader> columnReaders) {
+  private static void forEachCollector(StatsCollectorConfig statsCollectorConfig,
+      BiConsumer<String, AbstractColumnStatisticsCollector> consumer) {
+    Schema schema = statsCollectorConfig.getSchema();
     Map<String, FieldIndexConfigs> indexConfigsByCol =
         FieldIndexConfigsUtil.createIndexConfigsByColName(statsCollectorConfig.getTableConfig(), schema);
-    for (FieldSpec fieldSpec : fieldSpecs) {
+    for (FieldSpec fieldSpec : schema.getAllFieldSpecs()) {
       if (fieldSpec.isVirtualColumn()) {
         continue;
       }
@@ -104,133 +125,77 @@ public class ColumnarSegmentPreIndexStatsContainer implements SegmentPreIndexSta
       AbstractColumnStatisticsCollector statsCollector =
           StatsCollectorUtil.createStatsCollector(columnName, fieldSpec, indexConfigsByCol.get(columnName),
               statsCollectorConfig);
-      ColumnReader columnReader = columnReaders.get(columnName);
-      Preconditions.checkState(columnReader != null, "Failed to find column reader for column: %s", columnName);
-      collectColumn(columnName, fieldSpec, columnReader, statsCollector);
-      statsCollector.seal();
-      _columnStatisticsMap.put(columnName, statsCollector);
+      consumer.accept(columnName, statsCollector);
     }
   }
 
-  /// Consume one column by document ID and feed each normalized value to its collector.
-  ///
-  /// The column-major driver runs with no transform pipeline, so each value must be normalized here
-  /// the way the row-major `NullValueTransformer` + `DataTypeTransformer` would: substitute
-  /// the column default for nulls and coerce to the column's stored type (e.g. Boolean -> Integer for a
-  /// BOOLEAN column stored as INT, Timestamp -> Long for TIMESTAMP). Without it a non-segment source
-  /// (e.g. Arrow) feeds nulls / source-typed values into the typed collectors' `collect(Object)`
-  /// cast convention and NPEs / ClassCastExceptions. Shared with the index-write path via [ColumnarValueNormalizer] ;
-  /// closes the null/type-handling gap in `buildColumnar()`
-  /// (apache/pinot#18629).
-  private static void collectColumn(String columnName, FieldSpec fieldSpec, ColumnReader columnReader,
+  /// Consumes one column, or one batch of it, by document ID and feeds each value to its collector. A single-value
+  /// column whose reader serves a primitive through its typed accessor ([ColumnReader#getValueType()]) is read through
+  /// that accessor, which avoids boxing each value; a null document is still collected through
+  /// [ColumnReader#getValue(int)].
+  private static void collectColumn(String columnName, ColumnReader columnReader,
       AbstractColumnStatisticsCollector statsCollector) {
-    PinotDataType destDataType = PinotDataType.getPinotDataTypeForIngestion(fieldSpec);
     try {
+      // The readers of one factory may share a forward scan position that the previous column has moved on.
+      columnReader.rewind();
       int numDocs = columnReader.getTotalDocs();
-      // Typed fast path: when the reader can serve a single-value column as a primitive directly
-      // (ColumnReader.getValueType()), read it with the type-specific accessor and feed the matching
-      // AbstractColumnStatisticsCollector.collect(primitive) overload. This avoids the
-      // Integer/Long/Float/Double box that getValue(docId) -> collect(Object) incurs on every value, plus the
-      // per-value normalize() allocation. Anything the reader cannot type directly — multi-value,
-      // BIG_DECIMAL/STRING/BYTES, or a column needing coercion (BOOLEAN/TIMESTAMP) — falls through to
-      // the shared, normalize()-based Object path below, which stays the single source of truth for
-      // null and type handling.
-      if (fieldSpec.isSingleValueField()
-          && collectSingleValuePrimitive(columnName, fieldSpec, destDataType, columnReader, statsCollector, numDocs)) {
+      PinotDataType valueType = columnReader.getValueType();
+      if (valueType != null && collectPrimitive(valueType, columnReader, statsCollector, numDocs)) {
         return;
       }
       for (int docId = 0; docId < numDocs; docId++) {
-        statsCollector.collect(
-            ColumnarValueNormalizer.normalize(columnName, fieldSpec, destDataType, columnReader.getValue(docId)));
+        statsCollector.collect(columnReader.getValue(docId));
       }
     } catch (IOException e) {
       throw new RuntimeException("Caught exception collecting stats for column: " + columnName, e);
     }
   }
 
-  /// Typed, allocation-free stats collection for a single-value primitive column. Returns `true`
-  /// if it consumed the column (the reader served it as INT / LONG / FLOAT / DOUBLE directly), or
-  /// `false` — without advancing the reader — if the caller should fall back to the Object path.
-  ///
-  /// A `null` value is collected as the column's default, pre-normalized once via [ColumnarValueNormalizer] so it
-  /// matches the value the Object path would collect (segment metadata
-  /// stays identical between the two paths). The reader's `getValueType()` check guards each typed
-  /// accessor, so a column the reader cannot type natively (e.g. BOOLEAN or TIMESTAMP read from a
-  /// non-native vector) returns `false` here rather than risking a wrong typed read.
-  private static boolean collectSingleValuePrimitive(String columnName, FieldSpec fieldSpec,
-      PinotDataType destDataType, ColumnReader columnReader, AbstractColumnStatisticsCollector statsCollector,
-      int numDocs)
+  /// Collects a single-value column through the typed accessor of the given value type, without boxing each value.
+  /// Returns `false`, without reading any value, when the type is not INT / LONG / FLOAT / DOUBLE.
+  private static boolean collectPrimitive(PinotDataType valueType, ColumnReader columnReader,
+      AbstractColumnStatisticsCollector statsCollector, int numDocs)
       throws IOException {
-    PinotDataType valueType = columnReader.getValueType();
-    switch (fieldSpec.getDataType()) {
-      case INT: {
-        if (valueType != PinotDataType.INT) {
-          return false;
-        }
+    switch (valueType) {
+      case INT:
         for (int docId = 0; docId < numDocs; docId++) {
           if (columnReader.isNull(docId)) {
-            collectNull(columnName, fieldSpec, destDataType, columnReader, statsCollector, docId);
+            statsCollector.collect(columnReader.getValue(docId));
           } else {
             statsCollector.collect(columnReader.getInt(docId));
           }
         }
         return true;
-      }
-      case LONG: {
-        if (valueType != PinotDataType.LONG) {
-          return false;
-        }
+      case LONG:
         for (int docId = 0; docId < numDocs; docId++) {
           if (columnReader.isNull(docId)) {
-            collectNull(columnName, fieldSpec, destDataType, columnReader, statsCollector, docId);
+            statsCollector.collect(columnReader.getValue(docId));
           } else {
             statsCollector.collect(columnReader.getLong(docId));
           }
         }
         return true;
-      }
-      case FLOAT: {
-        if (valueType != PinotDataType.FLOAT) {
-          return false;
-        }
+      case FLOAT:
         for (int docId = 0; docId < numDocs; docId++) {
           if (columnReader.isNull(docId)) {
-            collectNull(columnName, fieldSpec, destDataType, columnReader, statsCollector, docId);
+            statsCollector.collect(columnReader.getValue(docId));
           } else {
             statsCollector.collect(columnReader.getFloat(docId));
           }
         }
         return true;
-      }
-      case DOUBLE: {
-        if (valueType != PinotDataType.DOUBLE) {
-          return false;
-        }
+      case DOUBLE:
         for (int docId = 0; docId < numDocs; docId++) {
           if (columnReader.isNull(docId)) {
-            collectNull(columnName, fieldSpec, destDataType, columnReader, statsCollector, docId);
+            statsCollector.collect(columnReader.getValue(docId));
           } else {
             statsCollector.collect(columnReader.getDouble(docId));
           }
         }
         return true;
-      }
       default:
         return false;
     }
-  }
-
-  /// Collect a null doc on the typed fast path by routing it through the same [ColumnarValueNormalizer#normalize] call
-  /// `collectColumn` uses, so this path records exactly
-  /// what the Object path would: a source that returns `null` at a null doc (e.g. Arrow) yields
-  /// the column default, and one that surfaces a stored sentinel (e.g. a Pinot-segment reader) yields
-  /// that sentinel — both identical to the Object path. Null docs are rare, so the box this incurs is
-  /// immaterial; the non-null hot path stays primitive.
-  private static void collectNull(String columnName, FieldSpec fieldSpec, PinotDataType destDataType,
-      ColumnReader columnReader, AbstractColumnStatisticsCollector statsCollector, int docId)
-      throws IOException {
-    statsCollector.collect(
-        ColumnarValueNormalizer.normalize(columnName, fieldSpec, destDataType, columnReader.getValue(docId)));
   }
 
   @Override
@@ -241,5 +206,12 @@ public class ColumnarSegmentPreIndexStatsContainer implements SegmentPreIndexSta
   @Override
   public int getTotalDocCount() {
     return _totalDocCount;
+  }
+
+  /// Passes each column in each batch of the input to the consumer and returns the number of documents of the input.
+  @FunctionalInterface
+  public interface BatchScan {
+    int scan(ColumnBatchConsumer consumer)
+        throws IOException;
   }
 }

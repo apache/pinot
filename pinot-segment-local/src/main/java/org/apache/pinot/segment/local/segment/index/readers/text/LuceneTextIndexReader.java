@@ -31,7 +31,10 @@ import javax.annotation.Nullable;
 import org.apache.commons.configuration2.Configuration;
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.IndexFormatTooOldException;
 import org.apache.lucene.index.IndexReader;
+import org.apache.lucene.index.SegmentInfos;
+import org.apache.lucene.index.StandardDirectoryReader;
 import org.apache.lucene.queryparser.classic.QueryParser;
 import org.apache.lucene.queryparser.classic.QueryParserBase;
 import org.apache.lucene.search.Collector;
@@ -84,12 +87,24 @@ public class LuceneTextIndexReader implements TextIndexReader {
   /// parsed query only when these are equal. Computed once; immutable, with structural equality.
   private final ParseConfig _parseConfig;
 
+  /// Retains support for immutable Lucene 8 text indexes through Lucene's backward codecs.
+  /// The default reader only accepts indexes created with the current or previous major version.
+  static DirectoryReader openIndexReader(Directory directory)
+      throws IOException {
+    try {
+      return DirectoryReader.open(directory);
+    } catch (IndexFormatTooOldException e) {
+      // This lower-level reader accepts the Lucene 8 commit rejected by the default version check.
+      return StandardDirectoryReader.open(directory, SegmentInfos.readLatestCommit(directory, 8), null, null, null);
+    }
+  }
+
   public LuceneTextIndexReader(String column, File indexDir, int numDocs, TextIndexConfig config) {
     _column = column;
     try {
       File indexFile = getTextIndexFile(indexDir);
       _indexDirectory = FSDirectory.open(indexFile.toPath());
-      _indexReader = DirectoryReader.open(_indexDirectory);
+      _indexReader = openIndexReader(_indexDirectory);
       _indexSearcher = new IndexSearcher(_indexReader);
       if (!config.isEnableQueryCache()) {
         // Disable Lucene query result cache. While it helps a lot with performance for
@@ -162,7 +177,7 @@ public class LuceneTextIndexReader implements TextIndexReader {
 
       // Initialize from components
       _indexDirectory = indexDirectory;
-      _indexReader = DirectoryReader.open(_indexDirectory);
+      _indexReader = openIndexReader(_indexDirectory);
       _indexSearcher = new IndexSearcher(_indexReader);
 
       if (!config.isEnableQueryCache()) {
@@ -250,18 +265,18 @@ public class LuceneTextIndexReader implements TextIndexReader {
 
   @Deprecated
   @Override
-  public MutableRoaringBitmap getDocIds(String searchQuery) {
-    return getDocIds(searchQuery, null);
+  public MutableRoaringBitmap getDocIds(String searchQuery, int numDocs) {
+    return getDocIds(searchQuery, null, numDocs);
   }
 
   @Override
-  public MutableRoaringBitmap getDocIds(String searchQuery, @Nullable String optionsString) {
-    return getDocIds(searchQuery, optionsString, null);
+  public MutableRoaringBitmap getDocIds(String searchQuery, @Nullable String optionsString, int numDocs) {
+    return getDocIds(searchQuery, optionsString, null, numDocs);
   }
 
   @Override
   public MutableRoaringBitmap getDocIds(String searchQuery, @Nullable String optionsString,
-      @Nullable QueryScopedCache queryScopedCache) {
+      @Nullable QueryScopedCache queryScopedCache, int numDocs) {
     requirePerRowIndex();
     return getMatchingIds(searchQuery, optionsString, queryScopedCache);
   }
@@ -297,13 +312,13 @@ public class LuceneTextIndexReader implements TextIndexReader {
   }
 
   @Override
-  public Int2FloatMap getDocScores(String searchQuery, @Nullable String optionsString) {
-    return getDocScores(searchQuery, optionsString, null);
+  public Int2FloatMap getDocScores(String searchQuery, @Nullable String optionsString, int numDocs) {
+    return getDocScores(searchQuery, optionsString, null, numDocs);
   }
 
   @Override
   public Int2FloatMap getDocScores(String searchQuery, @Nullable String optionsString,
-      @Nullable TextScoreStats globalStats) {
+      @Nullable TextScoreStats globalStats, int numDocs) {
     requirePerRowIndex();
     try {
       validateDocCount();
@@ -395,13 +410,13 @@ public class LuceneTextIndexReader implements TextIndexReader {
   }
 
   @Override
-  public int getNumMatchingDocs(String searchQuery, @Nullable String optionsString) {
-    return getNumMatchingDocs(searchQuery, optionsString, null);
+  public int getNumMatchingDocs(String searchQuery, @Nullable String optionsString, int numDocs) {
+    return getNumMatchingDocs(searchQuery, optionsString, null, numDocs);
   }
 
   @Override
   public int getNumMatchingDocs(String searchQuery, @Nullable String optionsString,
-      @Nullable QueryScopedCache queryScopedCache) {
+      @Nullable QueryScopedCache queryScopedCache, int numDocs) {
     requirePerRowIndex();
     try {
       validateDocCount();
@@ -428,7 +443,7 @@ public class LuceneTextIndexReader implements TextIndexReader {
   /// Parses a search string into a Lucene query, honouring the options string when one is given, and
   /// reusing the query already parsed for this request when a cache is given.
   ///
-  /// Both [#getDocIds(String, String)] and [#getNumMatchingDocs] go through this method, so a `count(*)` and
+  /// Both [#getDocIds(String, String, int)] and [#getNumMatchingDocs] go through this method, so a `count(*)` and
   /// the filter it counts cannot interpret the same query differently. Keep it that way: any new entry point
   /// that parses a search string itself reintroduces that divergence.
   ///

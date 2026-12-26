@@ -56,7 +56,6 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 
@@ -65,13 +64,36 @@ public class LuceneTextIndexCompatibleTest {
   private static final String COLUMN = "Text";
   private static final int[] PINOT_IDS = {2, 0, 3, 1};
 
-  @Test
-  public void testLucene80IndexReader()
+  @DataProvider
+  public Object[][] legacyIndexLayouts() {
+    return new Object[][]{{false}, {true}};
+  }
+
+  @Test(dataProvider = "legacyIndexLayouts")
+  public void testLucene80IndexReader(boolean packed)
       throws IOException {
-    File indexPath =
+    File fixturePath =
         new File(LuceneTextIndexCompatibleTest.class.getClassLoader().getResource("data/lucene_80_index").getPath());
-    try (LuceneTextIndexReader lucene80Index = new LuceneTextIndexReader("Text", indexPath, 1000, Map.of())) {
-      assertNotNull(lucene80Index);
+    File indexPath = Files.createTempDirectory("lucene80-compatibility").toFile();
+    try {
+      FileUtils.copyDirectory(fixturePath, indexPath);
+      if (packed) {
+        File luceneDir = new File(indexPath, COLUMN + V1Constants.Indexes.LUCENE_TEXT_INDEX_FILE_EXTENSION);
+        File combinedFile = new File(indexPath, COLUMN + V1Constants.Indexes.LUCENE_COMBINE_TEXT_INDEX_FILE_EXTENSION);
+        LuceneTextIndexCombined.combineLuceneIndexFiles(luceneDir, combinedFile.getAbsolutePath());
+        TextIndexConfig config = new TextIndexConfigBuilder().setStoreInSegmentFile(true).build();
+        try (PinotDataBuffer buffer = PinotDataBuffer.mapFile(combinedFile, true, 0, combinedFile.length(),
+            ByteOrder.LITTLE_ENDIAN, "Lucene 8 packed text index");
+            LuceneTextIndexReader reader = new LuceneTextIndexReader(COLUMN, buffer, 1000, config)) {
+          assertEquals(reader.getDocIds("1", null, 1000).getCardinality(), 35);
+        }
+      } else {
+        try (LuceneTextIndexReader reader = new LuceneTextIndexReader(COLUMN, indexPath, 1000, Map.of())) {
+          assertEquals(reader.getDocIds("1", null, 1000).getCardinality(), 35);
+        }
+      }
+    } finally {
+      FileUtils.deleteDirectory(indexPath);
     }
   }
 
@@ -126,15 +148,15 @@ public class LuceneTextIndexCompatibleTest {
           new TextIndexConfigBuilder().withDocIdTranslatorMode(translatorMode.name()).build();
       // Document ids are permuted and span multiple leaves. A deletion must not shift the remaining mappings.
       try (LuceneTextIndexReader reader = new LuceneTextIndexReader(COLUMN, segmentDir, PINOT_IDS.length, config)) {
-        assertEquals(reader.getDocIds("tokenzero", null).toArray(), new int[]{2});
-        assertEquals(reader.getDocIds("tokentwo", null).toArray(), new int[]{3});
-        assertEquals(reader.getDocIds("tokenthree", null).toArray(), new int[]{1});
-        assertEquals(reader.getDocIds("matchall", null).toArray(),
+        assertEquals(reader.getDocIds("tokenzero", null, PINOT_IDS.length).toArray(), new int[]{2});
+        assertEquals(reader.getDocIds("tokentwo", null, PINOT_IDS.length).toArray(), new int[]{3});
+        assertEquals(reader.getDocIds("tokenthree", null, PINOT_IDS.length).toArray(), new int[]{1});
+        assertEquals(reader.getDocIds("matchall", null, PINOT_IDS.length).toArray(),
             deleteDocument ? new int[]{1, 2, 3} : new int[]{0, 1, 2, 3});
       }
       // A reload uses the persisted mapping generated from whichever representation each leaf provided.
       try (LuceneTextIndexReader reader = new LuceneTextIndexReader(COLUMN, segmentDir, PINOT_IDS.length, config)) {
-        assertEquals(reader.getDocIds("matchall", null).toArray(),
+        assertEquals(reader.getDocIds("matchall", null, PINOT_IDS.length).toArray(),
             deleteDocument ? new int[]{1, 2, 3} : new int[]{0, 1, 2, 3});
       }
     } finally {
@@ -157,9 +179,9 @@ public class LuceneTextIndexCompatibleTest {
           ByteOrder.LITTLE_ENDIAN, "legacy combined text index test")) {
         assertNull(LuceneTextIndexBufferReader.extractDocIdMappingBuffer(buffer, COLUMN));
         try (LuceneTextIndexReader reader = new LuceneTextIndexReader(COLUMN, buffer, PINOT_IDS.length, config)) {
-          assertEquals(reader.getDocIds("tokenzero", null).toArray(), new int[]{2});
-          assertEquals(reader.getDocIds("tokentwo", null).toArray(), new int[]{3});
-          assertEquals(reader.getDocIds("matchall", null).toArray(), new int[]{0, 1, 2, 3});
+          assertEquals(reader.getDocIds("tokenzero", null, PINOT_IDS.length).toArray(), new int[]{2});
+          assertEquals(reader.getDocIds("tokentwo", null, PINOT_IDS.length).toArray(), new int[]{3});
+          assertEquals(reader.getDocIds("matchall", null, PINOT_IDS.length).toArray(), new int[]{0, 1, 2, 3});
         }
       }
     } finally {

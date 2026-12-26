@@ -39,6 +39,7 @@ import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.data.readers.ColumnReaderFactory;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.data.readers.RecordReader;
 import org.apache.pinot.spi.data.readers.RecordReaderConfig;
@@ -175,14 +176,13 @@ public abstract class ColumnarSegmentBuildingTestBase {
 
     SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
     config.setOutDir(outputDir.getAbsolutePath());
-    config.setSegmentName(SEGMENT_NAME + "_" + dirName);
+    config.setSegmentName(SEGMENT_NAME);
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
     TestRecordReader recordReader = new TestRecordReader(_testData);
-    driver.init(config, recordReader);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, recordReader);
     driver.build();
 
-    return new File(outputDir, SEGMENT_NAME + "_" + dirName);
+    return new File(outputDir, SEGMENT_NAME);
   }
 
   protected TableConfig createTableConfigWithNoDictionary() {
@@ -257,59 +257,39 @@ public abstract class ColumnarSegmentBuildingTestBase {
 
   protected File createColumnarSegment(File sourceSegmentDir)
       throws Exception {
-    File outputDir = new File(_tempDir, "columnarSegment");
-    FileUtils.deleteQuietly(outputDir);
-    outputDir.mkdirs();
+    return createColumnarSegment(sourceSegmentDir, _originalSchema, "columnarSegment");
+  }
 
-    // Load the source segment
+  /// Builds with the extended schema, whose new columns do not exist in the source segment.
+  protected File createColumnarSegmentWithNewColumns(File sourceSegmentDir)
+      throws Exception {
+    return createColumnarSegment(sourceSegmentDir, _extendedSchema, "columnarSegmentWithNewColumns");
+  }
+
+  private File createColumnarSegment(File sourceSegmentDir, Schema schema, String dirName)
+      throws Exception {
     ImmutableSegment sourceSegment = ImmutableSegmentLoader.load(sourceSegmentDir, ReadMode.mmap);
-
-    try {
-      SegmentGeneratorConfig config = new SegmentGeneratorConfig(_tableConfig, _originalSchema);
-      config.setOutDir(outputDir.getAbsolutePath());
-      config.setSegmentName(SEGMENT_NAME + "_columnar");
-
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-
-      // Use the new columnar building approach with config
-      try (PinotSegmentColumnReaderFactory factory = new PinotSegmentColumnReaderFactory(sourceSegment)) {
-        driver.init(config, factory);
-        driver.build();
-      }
-
-      return new File(outputDir, SEGMENT_NAME + "_columnar");
+    try (PinotSegmentColumnReaderFactory factory =
+        new PinotSegmentColumnReaderFactory(sourceSegment, schema.getPhysicalColumnNames(), false)) {
+      return createColumnarSegment(factory, schema, dirName);
     } finally {
       sourceSegment.destroy();
     }
   }
 
-  protected File createColumnarSegmentWithNewColumns(File sourceSegmentDir)
+  /// Builds a columnar segment from the column readers of the given factory, which stays owned by the caller. Returns
+  /// the segment directory.
+  protected File createColumnarSegment(ColumnReaderFactory factory, Schema schema, String dirName)
       throws Exception {
-    File outputDir = new File(_tempDir, "columnarSegmentWithNewColumns");
+    File outputDir = new File(_tempDir, dirName);
     FileUtils.deleteQuietly(outputDir);
     outputDir.mkdirs();
 
-    // Load the source segment
-    ImmutableSegment sourceSegment = ImmutableSegmentLoader.load(sourceSegmentDir, ReadMode.mmap);
-
-    try {
-      // Use extended schema with new columns
-      SegmentGeneratorConfig config = new SegmentGeneratorConfig(_tableConfig, _extendedSchema);
-      config.setOutDir(outputDir.getAbsolutePath());
-      config.setSegmentName(SEGMENT_NAME + "_withNewColumns");
-
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-
-      // Use columnar building with extended schema
-      try (PinotSegmentColumnReaderFactory factory = new PinotSegmentColumnReaderFactory(sourceSegment)) {
-        driver.init(config, factory);
-        driver.build();
-      }
-
-      return new File(outputDir, SEGMENT_NAME + "_withNewColumns");
-    } finally {
-      sourceSegment.destroy();
-    }
+    SegmentGeneratorConfig config = new SegmentGeneratorConfig(_tableConfig, schema);
+    config.setOutDir(outputDir.getAbsolutePath());
+    config.setSegmentName(SEGMENT_NAME);
+    new SegmentIndexCreationDriver(config, factory).build();
+    return new File(outputDir, SEGMENT_NAME);
   }
 
   protected File createRowMajorSegmentWithExtendedSchema(File originalSegmentDir)
@@ -320,20 +300,20 @@ public abstract class ColumnarSegmentBuildingTestBase {
 
     SegmentGeneratorConfig config = new SegmentGeneratorConfig(_tableConfig, _extendedSchema);
     config.setOutDir(outputDir.getAbsolutePath());
-    config.setSegmentName(SEGMENT_NAME + "_rowMajorExtended");
-
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
+    config.setSegmentName(SEGMENT_NAME);
 
     // Use PinotSegmentRecordReader to read from the original segment, similar to RefreshSegmentTaskExecutor
     try (PinotSegmentRecordReader recordReader = new PinotSegmentRecordReader()) {
       recordReader.init(originalSegmentDir, null, null);
-      driver.init(config, recordReader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, recordReader);
       driver.build();
     }
 
-    return new File(outputDir, SEGMENT_NAME + "_rowMajorExtended");
+    return new File(outputDir, SEGMENT_NAME);
   }
 
+  /// Asserts that the two segments hold the same metadata and values, and have the same bytes in every file but the
+  /// creation metadata. Both segments must have the same name, which is part of their metadata.
   protected void validateSegmentsIdentical(File segment1Dir, File segment2Dir)
       throws Exception {
     ImmutableSegment segment1 = ImmutableSegmentLoader.load(segment1Dir, ReadMode.mmap);
@@ -349,6 +329,11 @@ public abstract class ColumnarSegmentBuildingTestBase {
         validateColumnMetadata(segment1, segment2, columnName);
         validateColumnData(segment1, segment2, columnName);
       }
+
+      Assert.assertEquals(segment1.getSegmentMetadata().getDataCrc(), segment2.getSegmentMetadata().getDataCrc(),
+          "Forward index or dictionary bytes differ");
+      Assert.assertEquals(segment1.getSegmentMetadata().getCrc(), segment2.getSegmentMetadata().getCrc(),
+          "Segment bytes differ");
     } finally {
       segment1.destroy();
       segment2.destroy();

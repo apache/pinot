@@ -18,18 +18,18 @@
  */
 package org.apache.pinot.core.common;
 
+import java.util.List;
 import org.apache.pinot.common.utils.RoaringBitmapUtils;
 import org.apache.pinot.core.operator.dociditerators.AndDocIdIterator;
-import org.apache.pinot.core.operator.dociditerators.BitmapBasedDocIdIterator;
 import org.apache.pinot.core.operator.dociditerators.BitmapDocIdIterator;
 import org.apache.pinot.core.operator.dociditerators.EmptyDocIdIterator;
 import org.apache.pinot.core.operator.dociditerators.OrDocIdIterator;
-import org.apache.pinot.core.operator.dociditerators.RangelessBitmapDocIdIterator;
+import org.apache.pinot.core.operator.dociditerators.RestrictedNotDocIdIterator;
+import org.apache.pinot.core.operator.dociditerators.RestrictedScanDocIdIterator;
 import org.apache.pinot.core.operator.dociditerators.ScanBasedDocIdIterator;
 import org.apache.pinot.core.operator.dociditerators.SortedDocIdIterator;
 import org.apache.pinot.core.operator.docidsets.BitmapDocIdSet;
 import org.apache.pinot.core.operator.docidsets.EmptyDocIdSet;
-import org.apache.pinot.core.operator.docidsets.RangelessBitmapDocIdSet;
 import org.apache.pinot.segment.spi.Constants;
 import org.roaringbitmap.RoaringBitmapWriter;
 import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
@@ -97,8 +97,8 @@ public interface BlockDocIdSet {
       // The scan only visits the candidate documents, which is the whole point of the push-down
       return ((ScanBasedDocIdIterator) docIdIterator).applyAnd(docIds);
     }
-    if (docIdIterator instanceof BitmapBasedDocIdIterator) {
-      return ImmutableRoaringBitmap.and(((BitmapBasedDocIdIterator) docIdIterator).getDocIds(), docIds);
+    if (docIdIterator instanceof BitmapDocIdIterator) {
+      return ImmutableRoaringBitmap.and(((BitmapDocIdIterator) docIdIterator).getDocIds(), docIds);
     }
     if (docIdIterator instanceof SortedDocIdIterator) {
       MutableRoaringBitmap matchingDocIds =
@@ -107,8 +107,41 @@ public interface BlockDocIdSet {
       return matchingDocIds;
     }
     // Generic fallback: drive the iterator from the candidate set so that it is only asked about candidate documents
-    return collect(new AndDocIdIterator(
-        new BlockDocIdIterator[]{new RangelessBitmapDocIdIterator(docIds), docIdIterator}));
+    return collect(new AndDocIdIterator(new BlockDocIdIterator[]{new BitmapDocIdIterator(docIds), docIdIterator}));
+  }
+
+  /// Returns an iterator over the document ids matching this DocIdSet that are also in `docIds`: the lazy counterpart
+  /// of [#applyAnd]. A scan is only evaluated on the candidate documents that the consumer pulls, one chunk at a time,
+  /// so a consumer that stops early only pays for what it read. Index lookups stay eager: they are cheap.
+  ///
+  /// `docIds` is never modified. Like [#applyAnd], this method consumes the DocIdSet: call it at most once, and never
+  /// together with [#iterator] or [#applyAnd]. [#getNumEntriesScannedInFilter] stays valid and grows as the returned
+  /// iterator is read.
+  ///
+  /// The returned iterator closes what it holds when it reaches its end. It never evaluates a scan on a document
+  /// outside `docIds`.
+  default BlockDocIdIterator restrictedIterator(ImmutableRoaringBitmap docIds) {
+    if (docIds.isEmpty()) {
+      // Nothing is evaluated, so the iterator will not close itself
+      release();
+      return EmptyDocIdIterator.getInstance();
+    }
+    BlockDocIdIterator docIdIterator = iterator();
+    if (docIdIterator instanceof ScanBasedDocIdIterator) {
+      return new RestrictedScanDocIdIterator(docIds.getIntIterator(), List.of((ScanBasedDocIdIterator) docIdIterator));
+    }
+    if (docIdIterator instanceof BitmapDocIdIterator) {
+      return new BitmapDocIdIterator(
+          ImmutableRoaringBitmap.and(((BitmapDocIdIterator) docIdIterator).getDocIds(), docIds));
+    }
+    if (docIdIterator instanceof SortedDocIdIterator) {
+      MutableRoaringBitmap matchingDocIds =
+          RoaringBitmapUtils.fromInclusiveRanges(((SortedDocIdIterator) docIdIterator).getDocIdRanges());
+      matchingDocIds.and(docIds);
+      return new BitmapDocIdIterator(matchingDocIds);
+    }
+    // Generic fallback: drive the iterator from the candidate set so that it is only asked about candidate documents
+    return new AndDocIdIterator(new BlockDocIdIterator[]{new BitmapDocIdIterator(docIds), docIdIterator});
   }
 
   /// Releases a DocIdSet that will not be evaluated, e.g. an OR branch a short-circuit skipped past.
@@ -138,15 +171,13 @@ public interface BlockDocIdSet {
     // NOTE: AND and OR DocIdIterator might contain scan-based DocIdIterator
     // TODO: This scan is not counted in the execution stats
     if (docIdIterator instanceof ScanBasedDocIdIterator || docIdIterator instanceof AndDocIdIterator
-        || docIdIterator instanceof OrDocIdIterator) {
-      return RangelessBitmapDocIdSet.create(collect(docIdIterator));
+        || docIdIterator instanceof OrDocIdIterator || docIdIterator instanceof RestrictedScanDocIdIterator
+        || docIdIterator instanceof RestrictedNotDocIdIterator) {
+      return BitmapDocIdSet.create(collect(docIdIterator));
     }
 
-    // NOTE: AND and OR DocIdSet might return BitmapBasedDocIdIterator after processing the iterators. Create a new
-    //       DocIdSet to prevent processing the iterators again
-    if (docIdIterator instanceof RangelessBitmapDocIdIterator) {
-      return RangelessBitmapDocIdSet.create((RangelessBitmapDocIdIterator) docIdIterator);
-    }
+    // NOTE: AND and OR DocIdSet might return BitmapDocIdIterator after processing the iterators. Create a new DocIdSet
+    //       to prevent processing the iterators again
     if (docIdIterator instanceof BitmapDocIdIterator) {
       return BitmapDocIdSet.create((BitmapDocIdIterator) docIdIterator);
     }

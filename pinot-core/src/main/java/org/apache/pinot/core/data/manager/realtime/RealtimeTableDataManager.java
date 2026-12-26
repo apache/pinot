@@ -341,8 +341,28 @@ public class RealtimeTableDataManager extends BaseTableDataManager {
   @Override
   protected void doShutdown() {
     // Make sure we do metric cleanup when we shut down the table.
-    // Do this first, so we do not show ingestion lag during shutdown.
-    _ingestionDelayTracker.shutdown();
+    // Do this first, so we do not show ingestion lag during shutdown. A failure here must not skip releasing the
+    // segments below, which is what stops the table's consumers.
+    try {
+      _ingestionDelayTracker.shutdown();
+    } catch (Exception e) {
+      _logger.error("Caught exception while shutting down the ingestion delay tracker", e);
+    }
+    // The tracker leaves the caller's interrupt set when its bounded wait is interrupted. Releasing the segments waits
+    // on an executor, and that wait gives up at once under an interrupt and drops the queued offloads, which would
+    // leave consuming segments running after the table is gone. So run the cleanup with the interrupt cleared and
+    // restore it afterwards.
+    boolean interrupted = Thread.interrupted();
+    try {
+      releaseSegmentsAndStopLeaseExtender();
+    } finally {
+      if (interrupted) {
+        Thread.currentThread().interrupt();
+      }
+    }
+  }
+
+  private void releaseSegmentsAndStopLeaseExtender() {
     if (_tableUpsertMetadataManager != null || _tableDedupMetadataManager != null) {
       // Stop the upsert metadata manager first to prevent removing metadata when destroying segments
       if (_tableUpsertMetadataManager != null) {
@@ -539,6 +559,9 @@ public class RealtimeTableDataManager extends BaseTableDataManager {
       } finally {
         releaseSegment(segmentDataManager);
       }
+    } else if (hasUninitializedUpsertMetadata(segmentDataManager)) {
+      // Rebuild regardless of the commit status: the reload replaces the local copy only for a completed segment.
+      reloadUninitializedUpsertSegment(segmentDataManager, zkMetadata, indexLoadingConfig);
     } else if (zkMetadata.getStatus().isCompleted()) {
       // For pauseless ingestion, the segment is marked ONLINE before it's built and before the COMMIT_END_METADATA
       // call completes.
@@ -821,9 +844,10 @@ public class RealtimeTableDataManager extends BaseTableDataManager {
   }
 
   @Override
-  protected void doAddSegment(ImmutableSegment immutableSegment, @Nullable SegmentZKMetadata zkMetadata) {
+  protected void doAddSegment(ImmutableSegment immutableSegment, @Nullable SegmentZKMetadata zkMetadata,
+      boolean rebuildUpsertMetadata) {
     if (isUpsertEnabled()) {
-      handleUpsert(immutableSegment, zkMetadata);
+      handleUpsert(immutableSegment, zkMetadata, rebuildUpsertMetadata);
       return;
     }
 
@@ -832,7 +856,7 @@ public class RealtimeTableDataManager extends BaseTableDataManager {
       handleDedup((ImmutableSegmentImpl) immutableSegment);
     }
 
-    super.doAddSegment(immutableSegment, zkMetadata);
+    super.doAddSegment(immutableSegment, zkMetadata, rebuildUpsertMetadata);
   }
 
   private void handleDedup(ImmutableSegmentImpl immutableSegment) {

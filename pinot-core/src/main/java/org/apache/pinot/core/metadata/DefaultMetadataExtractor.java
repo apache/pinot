@@ -21,8 +21,11 @@ package org.apache.pinot.core.metadata;
 import java.io.File;
 import java.io.IOException;
 import java.util.List;
+import javax.annotation.Nullable;
+import org.apache.commons.configuration2.ex.ConfigurationException;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.common.utils.TarCompressionUtils;
+import org.apache.pinot.common.utils.TarCompressionUtils.ArchivePathBudget;
 import org.apache.pinot.segment.spi.SegmentMetadata;
 import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
 
@@ -36,9 +39,27 @@ public class DefaultMetadataExtractor implements MetadataExtractor {
   @Override
   public SegmentMetadata extractMetadata(File tarredSegmentFile, File unzippedSegmentDir)
       throws Exception {
-    // NOTE: While there is TarGzCompressionUtils.untarOneFile(), we use untar() here to unpack all files in the segment
-    //       in order to ensure the segment is not corrupted.
-    List<File> untarredFiles = TarCompressionUtils.untar(tarredSegmentFile, unzippedSegmentDir);
+    return extractMetadata(tarredSegmentFile, unzippedSegmentDir, null);
+  }
+
+  public SegmentMetadata extractMetadata(File tarredSegmentFile, File unzippedSegmentDir,
+      @Nullable ArchivePathBudget pathBudget)
+      throws Exception {
+    // Unpack all files so extraction fails if the archive is corrupt.
+    return readMetadata(TarCompressionUtils.untar(tarredSegmentFile, unzippedSegmentDir, pathBudget),
+        unzippedSegmentDir);
+  }
+
+  /// Extracts metadata after unpacking the archive with limits on expanded bytes, entries, and path work.
+  public SegmentMetadata extractMetadata(File tarredSegmentFile, File unzippedSegmentDir, long maxExpandedBytes,
+      int maxEntries, ArchivePathBudget pathBudget)
+      throws IOException, ConfigurationException {
+    return readMetadata(TarCompressionUtils.untarWithLimits(tarredSegmentFile, unzippedSegmentDir, maxExpandedBytes,
+        maxEntries, pathBudget), unzippedSegmentDir);
+  }
+
+  private static SegmentMetadata readMetadata(List<File> untarredFiles, File unzippedSegmentDir)
+      throws IOException, ConfigurationException {
     File indexDir = untarredFiles.get(0);
     if (indexDir.isDirectory()) {
       return new SegmentMetadataImpl(indexDir);

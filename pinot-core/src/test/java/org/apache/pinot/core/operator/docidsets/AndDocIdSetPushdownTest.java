@@ -24,7 +24,7 @@ import java.util.OptionalInt;
 import java.util.Random;
 import org.apache.pinot.core.common.BlockDocIdIterator;
 import org.apache.pinot.core.common.BlockDocIdSet;
-import org.apache.pinot.core.operator.dociditerators.RangelessBitmapDocIdIterator;
+import org.apache.pinot.core.operator.dociditerators.BitmapDocIdIterator;
 import org.apache.pinot.core.operator.dociditerators.ScanBasedDocIdIterator;
 import org.apache.pinot.segment.spi.Constants;
 import org.apache.pinot.spi.utils.Pairs.IntPair;
@@ -96,7 +96,7 @@ public class AndDocIdSetPushdownTest {
 
     CountingScanDocIdSet scan = new CountingScanDocIdSet(scanMatches);
     BlockDocIdSet docIdSet = new AndDocIdSet(
-        List.of(BitmapDocIdSet.create(selective, NUM_DOCS), new NotDocIdSet(scan, NUM_DOCS)), null, true);
+        List.of(BitmapDocIdSet.create(selective), new NotDocIdSet(scan, NUM_DOCS)), null, true);
 
     assertEquals(collectDocIds(docIdSet), expected.toArray());
     assertEquals(scan.getNumEntriesScannedInFilter(), selective.getCardinality(),
@@ -117,56 +117,54 @@ public class AndDocIdSetPushdownTest {
 
     // One scan-based branch keeps the OR deferrable, and without an index-based child the outer AND has no seed
     BlockDocIdSet or = new OrDocIdSet(
-        List.of(BitmapDocIdSet.create(firstBranch, NUM_DOCS), new CountingScanDocIdSet(secondBranch)), NUM_DOCS);
+        List.of(BitmapDocIdSet.create(firstBranch), new CountingScanDocIdSet(secondBranch)));
     assertTrue(or.isApplyAndDeferrable());
     BlockDocIdSet docIdSet = new AndDocIdSet(List.of(new CountingScanDocIdSet(scanMatches), or), null, true);
 
     assertEquals(collectDocIds(docIdSet), expected.toArray());
   }
 
-  /// The push-down must never change the matching documents, whatever the shape of the filter tree.
+  /// The push-down must never change the matching documents, whatever the shape of the filter tree and the strategy.
+  /// `streaming(0)` makes every AND with candidates stream, which is the hardest case for the lazy path.
   @Test
   public void testRandomTreesMatchTheSameDocumentsWithAndWithoutPushdown() {
-    for (int i = 0; i < 200; i++) {
+    for (int i = 0; i < 300; i++) {
       long seed = RANDOM_SEED + i;
-      BlockDocIdSet withPushdown = randomTree(new Random(seed), 3, true);
-      BlockDocIdSet withoutPushdown = randomTree(new Random(seed), 3, false);
-      assertEquals(collectDocIds(withPushdown), collectDocIds(withoutPushdown), ERROR_MESSAGE + ", iteration: " + i);
+      int[] expected = collectDocIds(randomTree(new Random(seed), 3, AndRestrictionPushdown.OFF));
+      String message = ERROR_MESSAGE + ", iteration: " + i;
+      assertEquals(collectDocIds(randomTree(new Random(seed), 3, AndRestrictionPushdown.EAGER)), expected, message);
+      assertEquals(collectDocIds(randomTree(new Random(seed), 3, AndRestrictionPushdown.streaming(0))), expected,
+          message);
+      assertEquals(collectDocIds(randomTree(new Random(seed), 3, AndRestrictionPushdown.streaming(50))), expected,
+          message);
     }
   }
 
-  /// The candidate set can carry document ids beyond numDocs, because `BitmapDocIdIterator#getDocIds()` hands out the
-  /// raw bitmap while its `next()` stops at numDocs. An AND cannot introduce such ids, but a NOT can, so the bound has
-  /// to survive the push-down.
+  /// Consumers such as `AndDocIdIterator` read their children through `advance()`. The lazy path must return the same
+  /// documents when it is read through a mix of `next()` and `advance()` with random targets.
   @Test
-  public void testNotDoesNotEmitDocumentIdsBeyondNumDocs() {
-    int numDocs = 100;
-    // The candidate bitmap deliberately reaches past numDocs, as a live mutable-segment bitmap can
-    MutableRoaringBitmap candidates = new MutableRoaringBitmap();
-    candidates.add(0L, 150L);
-    BlockDocIdSet child = BitmapDocIdSet.create(MutableRoaringBitmap.bitmapOf(1, 2, 3), numDocs);
-
-    ImmutableRoaringBitmap docIds = new NotDocIdSet(child, numDocs).applyAnd(candidates);
-
-    assertTrue(docIds.isEmpty() || docIds.last() < numDocs,
-        "NOT must not emit document ids at or beyond numDocs, but emitted " + docIds.last());
-    assertEquals(docIds.getCardinality(), numDocs - 3);
-    // The iterator path is the reference implementation: both must agree
-    assertEquals(docIds.toArray(), collectDocIds(new AndDocIdSet(
-        List.of(BitmapDocIdSet.create(candidates, numDocs), new NotDocIdSet(
-            BitmapDocIdSet.create(MutableRoaringBitmap.bitmapOf(1, 2, 3), numDocs), numDocs)), null, false)));
+  public void testRandomTreesMatchTheSameDocumentsThroughAdvance() {
+    for (int i = 0; i < 300; i++) {
+      long seed = RANDOM_SEED + i;
+      String message = ERROR_MESSAGE + ", iteration: " + i;
+      int[] eager = collectDocIdsThroughAdvance(randomTree(new Random(seed), 3, AndRestrictionPushdown.EAGER),
+          new Random(seed));
+      int[] streaming = collectDocIdsThroughAdvance(
+          randomTree(new Random(seed), 3, AndRestrictionPushdown.streaming(0)), new Random(seed));
+      assertEquals(streaming, eager, message);
+    }
   }
 
-  @Test
-  public void testMatchAllDoesNotEmitDocumentIdsBeyondNumDocs() {
-    int numDocs = 100;
-    MutableRoaringBitmap candidates = new MutableRoaringBitmap();
-    candidates.add(0L, 150L);
-
-    ImmutableRoaringBitmap docIds = new MatchAllDocIdSet(numDocs).applyAnd(candidates);
-
-    assertEquals(docIds.getCardinality(), numDocs);
-    assertTrue(docIds.last() < numDocs);
+  /// Reads the iterator with `advance()` to a random target ahead of the last returned document, or with `next()`.
+  private static int[] collectDocIdsThroughAdvance(BlockDocIdSet docIdSet, Random random) {
+    BlockDocIdIterator iterator = docIdSet.iterator();
+    List<Integer> docIds = new ArrayList<>();
+    int docId = random.nextBoolean() ? iterator.next() : iterator.advance(random.nextInt(200));
+    while (docId != Constants.EOF) {
+      docIds.add(docId);
+      docId = random.nextBoolean() ? iterator.next() : iterator.advance(docId + 1 + random.nextInt(200));
+    }
+    return docIds.stream().mapToInt(Integer::intValue).toArray();
   }
 
   /// The OR short-circuits once every candidate is matched. The branches it skips were never evaluated, so nothing
@@ -176,32 +174,11 @@ public class AndDocIdSetPushdownTest {
     ImmutableRoaringBitmap candidates = range(0, 100);
     // The first branch matches every candidate, so the second is never evaluated
     ReleaseTrackingDocIdSet skipped = new ReleaseTrackingDocIdSet(range(0, 100));
-    BlockDocIdSet or =
-        new OrDocIdSet(List.of(BitmapDocIdSet.create(range(0, 100), NUM_DOCS), skipped), NUM_DOCS);
+    BlockDocIdSet or = new OrDocIdSet(List.of(BitmapDocIdSet.create(range(0, 100)), skipped));
 
     or.applyAnd(candidates);
 
     assertTrue(skipped.isReleased(), "A branch skipped by the short-circuit must still be released");
-  }
-
-  /// A bitmap branch under an OR is intersected through its raw bitmap, which can reach past numDocs just like the
-  /// candidate set can. The iterator path drops those ids, so the push-down has to drop them too.
-  @Test
-  public void testOrDoesNotEmitDocumentIdsBeyondNumDocs() {
-    int numDocs = 100;
-    MutableRoaringBitmap candidates = new MutableRoaringBitmap();
-    candidates.add(0L, 150L);
-
-    ImmutableRoaringBitmap docIds = new OrDocIdSet(
-        List.of(BitmapDocIdSet.create(range(90, 150), numDocs), new CountingScanDocIdSet(range(0, 10))), numDocs)
-        .applyAnd(candidates);
-
-    assertTrue(docIds.last() < numDocs, "OR must not emit document ids at or beyond numDocs, but emitted "
-        + docIds.last());
-    // The iterator path is the reference implementation: both must agree
-    assertEquals(docIds.toArray(), collectDocIds(new AndDocIdSet(List.of(BitmapDocIdSet.create(candidates, numDocs),
-        new OrDocIdSet(List.of(BitmapDocIdSet.create(range(90, 150), numDocs), new CountingScanDocIdSet(range(0, 10))),
-            numDocs)), null, false)));
   }
 
   /// A DocIdSet handed no candidate is never evaluated, so it has to be released instead.
@@ -214,16 +191,12 @@ public class AndDocIdSetPushdownTest {
     assertTrue(leaf.isReleased(), "A leaf handed no candidate must be released");
 
     ReleaseTrackingDocIdSet orBranch = new ReleaseTrackingDocIdSet(range(0, 10));
-    new OrDocIdSet(List.of(orBranch), NUM_DOCS).applyAnd(noCandidates);
+    new OrDocIdSet(List.of(orBranch)).applyAnd(noCandidates);
     assertTrue(orBranch.isReleased(), "An OR branch must be released when the OR is handed no candidate");
 
-    // Every candidate is at or beyond numDocs, so the NOT drops them all before reaching its child
-    int numDocs = 100;
-    MutableRoaringBitmap candidatesBeyondNumDocs = new MutableRoaringBitmap();
-    candidatesBeyondNumDocs.add(100L, 150L);
     ReleaseTrackingDocIdSet notChild = new ReleaseTrackingDocIdSet(range(0, 10));
-    new NotDocIdSet(notChild, numDocs).applyAnd(candidatesBeyondNumDocs);
-    assertTrue(notChild.isReleased(), "A NOT child must be released when no candidate is below numDocs");
+    new NotDocIdSet(notChild, NUM_DOCS).applyAnd(noCandidates);
+    assertTrue(notChild.isReleased(), "A NOT child must be released when the NOT is handed no candidate");
   }
 
   private static final class ReleaseTrackingDocIdSet implements BlockDocIdSet {
@@ -240,7 +213,7 @@ public class AndDocIdSetPushdownTest {
 
     @Override
     public BlockDocIdIterator iterator() {
-      return new RangelessBitmapDocIdIterator(_docIds);
+      return new BitmapDocIdIterator(_docIds);
     }
 
     @Override
@@ -259,59 +232,58 @@ public class AndDocIdSetPushdownTest {
   @Test
   public void testOnlyScanBearingSubtreesAreDeferred() {
     BlockDocIdSet indexOnlyOr = new OrDocIdSet(
-        List.of(BitmapDocIdSet.create(range(0, 10), NUM_DOCS), BitmapDocIdSet.create(range(20, 30), NUM_DOCS)),
-        NUM_DOCS);
+        List.of(BitmapDocIdSet.create(range(0, 10)), BitmapDocIdSet.create(range(20, 30))));
     assertFalse(indexOnlyOr.isApplyAndDeferrable(), "An index-only OR gains nothing from a candidate set");
 
     BlockDocIdSet scanBearingOr = new OrDocIdSet(
-        List.of(BitmapDocIdSet.create(range(0, 10), NUM_DOCS), new CountingScanDocIdSet(range(20, 30))), NUM_DOCS);
+        List.of(BitmapDocIdSet.create(range(0, 10)), new CountingScanDocIdSet(range(20, 30))));
     assertTrue(scanBearingOr.isApplyAndDeferrable());
 
     // The scan two levels down still counts: that is the shape from the issue
-    BlockDocIdSet nested = new OrDocIdSet(List.of(BitmapDocIdSet.create(range(0, 10), NUM_DOCS),
-        new AndDocIdSet(List.of(BitmapDocIdSet.create(range(20, 30), NUM_DOCS),
-            new CountingScanDocIdSet(range(20, 30))), null, true)), NUM_DOCS);
+    BlockDocIdSet nested = new OrDocIdSet(List.of(BitmapDocIdSet.create(range(0, 10)),
+        new AndDocIdSet(List.of(BitmapDocIdSet.create(range(20, 30)),
+            new CountingScanDocIdSet(range(20, 30))), null, true)));
     assertTrue(nested.isApplyAndDeferrable());
 
-    assertFalse(new NotDocIdSet(BitmapDocIdSet.create(range(0, 10), NUM_DOCS), NUM_DOCS).isApplyAndDeferrable());
+    assertFalse(new NotDocIdSet(BitmapDocIdSet.create(range(0, 10)), NUM_DOCS).isApplyAndDeferrable());
     assertTrue(new NotDocIdSet(new CountingScanDocIdSet(range(0, 10)), NUM_DOCS).isApplyAndDeferrable());
   }
 
   private static BlockDocIdSet orBranchTree(boolean pushdownEnabled, BlockDocIdSet scan,
       ImmutableRoaringBitmap selective, ImmutableRoaringBitmap indexedInBranch, ImmutableRoaringBitmap otherBranch) {
     BlockDocIdSet branch =
-        new AndDocIdSet(List.of(BitmapDocIdSet.create(indexedInBranch, NUM_DOCS), scan), null, pushdownEnabled);
-    BlockDocIdSet or = new OrDocIdSet(List.of(branch, BitmapDocIdSet.create(otherBranch, NUM_DOCS)), NUM_DOCS);
-    return new AndDocIdSet(List.of(BitmapDocIdSet.create(selective, NUM_DOCS), or), null, pushdownEnabled);
+        new AndDocIdSet(List.of(BitmapDocIdSet.create(indexedInBranch), scan), null, pushdownEnabled);
+    BlockDocIdSet or = new OrDocIdSet(List.of(branch, BitmapDocIdSet.create(otherBranch)));
+    return new AndDocIdSet(List.of(BitmapDocIdSet.create(selective), or), null, pushdownEnabled);
   }
 
   /// Builds a random filter tree. Two calls with equally seeded [Random] instances build the same tree, which is what
   /// lets the same tree be evaluated with and without the push-down.
-  private static BlockDocIdSet randomTree(Random random, int depth, boolean pushdownEnabled) {
+  private static BlockDocIdSet randomTree(Random random, int depth, AndRestrictionPushdown pushdown) {
     if (depth == 0) {
       return randomLeaf(random);
     }
     switch (random.nextInt(5)) {
       case 0: {
-        List<BlockDocIdSet> children = randomChildren(random, depth, pushdownEnabled);
-        return new AndDocIdSet(children, null, pushdownEnabled);
+        List<BlockDocIdSet> children = randomChildren(random, depth, pushdown);
+        return new AndDocIdSet(children, null, pushdown);
       }
       case 1: {
-        List<BlockDocIdSet> children = randomChildren(random, depth, pushdownEnabled);
-        return new OrDocIdSet(children, NUM_DOCS);
+        List<BlockDocIdSet> children = randomChildren(random, depth, pushdown);
+        return new OrDocIdSet(children);
       }
       case 2:
-        return new NotDocIdSet(randomTree(random, depth - 1, pushdownEnabled), NUM_DOCS);
+        return new NotDocIdSet(randomTree(random, depth - 1, pushdown), NUM_DOCS);
       default:
         return randomLeaf(random);
     }
   }
 
-  private static List<BlockDocIdSet> randomChildren(Random random, int depth, boolean pushdownEnabled) {
+  private static List<BlockDocIdSet> randomChildren(Random random, int depth, AndRestrictionPushdown pushdown) {
     int numChildren = 2 + random.nextInt(2);
     List<BlockDocIdSet> children = new ArrayList<>(numChildren);
     for (int i = 0; i < numChildren; i++) {
-      children.add(randomTree(random, depth - 1, pushdownEnabled));
+      children.add(randomTree(random, depth - 1, pushdown));
     }
     return children;
   }
@@ -341,7 +313,7 @@ public class AndDocIdSetPushdownTest {
       case 5:
         return new CountingScanDocIdSet(randomBitmap(random));
       default:
-        return BitmapDocIdSet.create(randomBitmap(random), NUM_DOCS);
+        return BitmapDocIdSet.create(randomBitmap(random));
     }
   }
 
@@ -437,6 +409,18 @@ public class AndDocIdSetPushdownTest {
         }
       }
       return docIds;
+    }
+
+    @Override
+    public int matchDocIds(int[] docIds, int limit) {
+      int numMatchingDocIds = 0;
+      for (int i = 0; i < limit; i++) {
+        _numEntriesScanned++;
+        if (_matchingDocIds.contains(docIds[i])) {
+          docIds[numMatchingDocIds++] = docIds[i];
+        }
+      }
+      return numMatchingDocIds;
     }
 
     @Override

@@ -75,6 +75,7 @@ import org.apache.pinot.segment.spi.loader.SegmentDirectoryLoaderRegistry;
 import org.apache.pinot.segment.spi.partition.PartitionFunction;
 import org.apache.pinot.segment.spi.store.SegmentDirectory;
 import org.apache.pinot.segment.spi.store.SegmentDirectoryPaths;
+import org.apache.pinot.segment.spi.utils.SegmentMetadataUtils;
 import org.apache.pinot.spi.config.instance.InstanceType;
 import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.config.table.IndexConfig;
@@ -469,8 +470,11 @@ public abstract class BaseSegmentCreator implements SegmentCreator {
                 timeUnit = TimeUnit.MILLISECONDS;
               } else {
                 // by default, time column type is TimeColumnType.EPOCH
-                startTime = Long.parseLong(startTimeStr);
-                endTime = Long.parseLong(endTimeStr);
+                // The metadata has no field for the format size, so a value in '5:MINUTES:EPOCH' is written in minutes
+                DateTimeFormatSpec formatSpec = _config.getDateTimeFormatSpec();
+                int size = formatSpec != null ? formatSpec.getColumnSize() : 1;
+                startTime = Math.multiplyExact(Long.parseLong(startTimeStr), size);
+                endTime = Math.multiplyExact(Long.parseLong(endTimeStr), size);
                 timeUnit = Preconditions.checkNotNull(_config.getSegmentTimeUnit());
               }
             } else {
@@ -620,8 +624,8 @@ public abstract class BaseSegmentCreator implements SegmentCreator {
 
     SegmentZKPropsConfig segmentZKPropsConfig = _config.getSegmentZKPropsConfig();
     if (segmentZKPropsConfig != null) {
-      properties.setProperty(Realtime.START_OFFSET, segmentZKPropsConfig.getStartOffset());
-      properties.setProperty(Realtime.END_OFFSET, segmentZKPropsConfig.getEndOffset());
+      SegmentMetadataUtils.setStreamOffset(properties, Realtime.START_OFFSET, segmentZKPropsConfig.getStartOffset());
+      SegmentMetadataUtils.setStreamOffset(properties, Realtime.END_OFFSET, segmentZKPropsConfig.getEndOffset());
     }
     CommonsConfigurationUtils.saveToFile(properties, metadataFile);
   }

@@ -27,7 +27,7 @@ import java.util.List;
 import java.util.Map;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.index.loader.invertedindex.TextIndexHandler;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
@@ -221,9 +221,9 @@ public class LuceneTextIndexConfigReloadTest {
     config.setSegmentName("testSegment");
     config.setSegmentVersion(SegmentVersion.v3);
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
+    SegmentIndexCreationDriver driver;
     try (RecordReader recordReader = new GenericRowRecordReader(testData)) {
-      driver.init(config, recordReader);
+      driver = new SegmentIndexCreationDriver(config, recordReader);
       driver.build();
     }
 
@@ -300,7 +300,7 @@ public class LuceneTextIndexConfigReloadTest {
     try {
       LOGGER.debug("Testing query: '{}' - {}", query, description);
 
-      MutableRoaringBitmap results = textIndexReader.getDocIds(query);
+      MutableRoaringBitmap results = textIndexReader.getDocIds(query, TEST_DOCUMENTS.length);
       Assert.assertNotNull(results, "Search results should not be null");
 
       int resultCount = results.getCardinality();

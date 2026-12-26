@@ -31,7 +31,6 @@ import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.miscellaneous.PerFieldAnalyzerWrapper;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.DocumentStoredFieldVisitor;
-import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexableField;
@@ -181,7 +180,7 @@ public class MultiColumnLuceneTextIndexReader implements MultiColumnTextIndexRea
     try {
       File indexFile = getTextIndexFile(indexDir);
       _indexDirectory = FSDirectory.open(indexFile.toPath());
-      _indexReader = DirectoryReader.open(_indexDirectory);
+      _indexReader = LuceneTextIndexReader.openIndexReader(_indexDirectory);
       _indexSearcher = new IndexSearcher(_indexReader);
       if (!config.isEnableQueryCache()) {
         // Disable Lucene query result cache. While it helps a lot with performance for
@@ -340,12 +339,13 @@ public class MultiColumnLuceneTextIndexReader implements MultiColumnTextIndexRea
   }
 
   @Override
-  public MutableRoaringBitmap getDocIds(String searchQuery) {
+  public MutableRoaringBitmap getDocIds(String searchQuery, int numDocs) {
     throw new UnsupportedOperationException("Multi-column text index requires column name to query!");
   }
 
   @Override
-  public MutableRoaringBitmap getDocIds(String column, String searchQuery, @Nullable String optionsString) {
+  public MutableRoaringBitmap getDocIds(String column, String searchQuery, @Nullable String optionsString,
+      int numDocs) {
     if (optionsString != null && !optionsString.trim().isEmpty()) {
       LuceneTextIndexUtils.LuceneTextIndexOptions options = LuceneTextIndexUtils.createOptions(optionsString);
       if (!options.getOptions().isEmpty()) {
@@ -387,13 +387,13 @@ public class MultiColumnLuceneTextIndexReader implements MultiColumnTextIndexRea
   }
 
   @Override
-  public Int2FloatMap getDocScores(String column, String searchQuery, @Nullable String optionsString) {
-    return getDocScores(column, searchQuery, optionsString, null);
+  public Int2FloatMap getDocScores(String column, String searchQuery, @Nullable String optionsString, int numDocs) {
+    return getDocScores(column, searchQuery, optionsString, null, numDocs);
   }
 
   @Override
   public Int2FloatMap getDocScores(String column, String searchQuery, @Nullable String optionsString,
-      @Nullable TextScoreStats globalStats) {
+      @Nullable TextScoreStats globalStats, int numDocs) {
     try {
       Query query = parseQuery(column, searchQuery, optionsString);
       IndexSearcher searcher = LuceneTextScoreStatsUtils.scoringSearcher(_indexSearcher, query, column, globalStats);
@@ -574,8 +574,9 @@ public class MultiColumnLuceneTextIndexReader implements MultiColumnTextIndexRea
             return new DefaultDocIdTranslator(buffer);
           }
         } else {
+          StoredFields storedFields = indexSearcher.storedFields();
           for (int i = 0; i < numDocs; i++) {
-            Document document = indexSearcher.storedFields().document(i);
+            Document document = storedFields.document(i);
             IndexableField field = document.getField(LuceneTextIndexCreator.PINOT_DOC_ID_STORED_FIELD_NAME);
             int pinotDocId = Integer.parseInt(field.stringValue());
             buffer.putInt(i * Integer.BYTES, pinotDocId);

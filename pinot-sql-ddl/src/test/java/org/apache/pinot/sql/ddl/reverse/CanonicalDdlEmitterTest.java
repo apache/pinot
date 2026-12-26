@@ -20,11 +20,13 @@ package org.apache.pinot.sql.ddl.reverse;
 
 import java.math.BigDecimal;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableCustomConfig;
 import org.apache.pinot.spi.config.table.TableTaskConfig;
 import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.data.ColumnNameMode;
 import org.apache.pinot.spi.data.DateTimeFieldSpec;
 import org.apache.pinot.spi.data.DimensionFieldSpec;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
@@ -36,6 +38,7 @@ import org.testng.annotations.Test;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 
 /// Golden-output unit tests for [CanonicalDdlEmitter]. Every test asserts the exact emitted
@@ -168,6 +171,32 @@ public class CanonicalDdlEmitterTest {
     assertTrue(emitted.contains("blob BYTES DIMENSION"), emitted);
     assertFalse(emitted.contains("DEFAULT"),
         "BYTES column at natural default must not emit a DEFAULT clause; got:\n" + emitted);
+  }
+
+  /// The DDL grammar cannot express a column name mode, so replaying the emitted DDL would silently drop it.
+  @Test
+  public void rejectsNonDefaultColumnNameMode() {
+    Schema schema = new Schema();
+    schema.setSchemaName("t");
+    schema.addField(new DimensionFieldSpec("a", DataType.INT, true));
+    schema.setColumnNameMode(ColumnNameMode.NAME_AND_ALIASES);
+
+    TableConfig config = new TableConfigBuilder(TableType.OFFLINE).setTableName("t").build();
+    IllegalArgumentException e =
+        expectThrows(IllegalArgumentException.class, () -> CanonicalDdlEmitter.emit(schema, config));
+    assertTrue(e.getMessage().contains("columnNameMode"), e.getMessage());
+  }
+
+  @Test
+  public void rejectsUnrecognizedColumnNameMode()
+      throws Exception {
+    // Acts as the default mode, but replaying the DDL would drop the value
+    Schema schema = Schema.fromString("{\"schemaName\":\"t\",\"columnNameMode\":\"SOME_FUTURE_MODE\","
+        + "\"dimensionFieldSpecs\":[{\"name\":\"a\",\"dataType\":\"INT\"}]}");
+    TableConfig config = new TableConfigBuilder(TableType.OFFLINE).setTableName("t").build();
+    IllegalArgumentException e =
+        expectThrows(IllegalArgumentException.class, () -> CanonicalDdlEmitter.emit(schema, config));
+    assertTrue(e.getMessage().contains("columnNameMode"), e.getMessage());
   }
 
   /// Regression: BigDecimal.toString() can emit scientific notation (1E+30) which Calcite's
@@ -419,6 +448,27 @@ public class CanonicalDdlEmitterTest {
       org.testng.Assert.fail("Expected IllegalArgumentException for shadowing streamType key");
     } catch (IllegalArgumentException expected) {
       assertTrue(expected.getMessage().contains("streamType"), expected.getMessage());
+    }
+  }
+
+  @Test
+  public void commaBearingValueIsNotIncludedInErrorMessage() {
+    String valueContainingSecret = "team,do-not-log-this-value";
+    Schema schema = new Schema.SchemaBuilder()
+        .setSchemaName("t")
+        .addSingleValueDimension("id", DataType.INT)
+        .build();
+    TableConfig config = new TableConfigBuilder(TableType.OFFLINE)
+        .setTableName("t")
+        .setTags(List.of(valueContainingSecret))
+        .build();
+
+    try {
+      CanonicalDdlEmitter.emit(schema, config);
+      org.testng.Assert.fail("Expected IllegalArgumentException for comma-bearing tag");
+    } catch (IllegalArgumentException expected) {
+      assertFalse(expected.getMessage().contains(valueContainingSecret), "Error message contained the property value");
+      assertTrue(expected.getMessage().contains("tags"));
     }
   }
 

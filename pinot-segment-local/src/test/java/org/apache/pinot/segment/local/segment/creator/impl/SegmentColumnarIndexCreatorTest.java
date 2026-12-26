@@ -22,6 +22,7 @@ import java.io.File;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.IntStream;
 import org.apache.commons.configuration2.PropertiesConfiguration;
 import org.apache.commons.io.FileUtils;
@@ -146,12 +147,12 @@ public class SegmentColumnarIndexCreatorTest implements PinotBuffersAfterClassCh
     buildMultiValueSegment(unlimitedConfig, 1001);
     ImmutableSegment sourceSegment =
         ImmutableSegmentLoader.load(new File(unlimitedConfig.getOutDir(), "unlimited"), ReadMode.heap);
-    try (PinotSegmentColumnReaderFactory factory = new PinotSegmentColumnReaderFactory(sourceSegment)) {
+    try (PinotSegmentColumnReaderFactory factory =
+        new PinotSegmentColumnReaderFactory(sourceSegment, Set.of(COLUMN_NAME), false)) {
       assertEquals(sourceSegment.getSegmentMetadata().getColumnMetadataFor(COLUMN_NAME).getMaxNumberOfMultiValues(),
           1001);
       limitedConfig.setSegmentName("overLimitColumnar");
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(limitedConfig, factory);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(limitedConfig, factory);
       assertEquals(expectThrows(IllegalStateException.class, driver::build).getMessage(),
           "Number of values: 1001 in MV column: " + COLUMN_NAME + " exceeds the maximum allowed: " + limit);
     } finally {
@@ -191,8 +192,8 @@ public class SegmentColumnarIndexCreatorTest implements PinotBuffersAfterClassCh
     Object[] values = IntStream.range(0, numValues).asLongStream().boxed().toArray();
     GenericRow row = new GenericRow();
     row.putValue(COLUMN_NAME, values);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(List.of(row)));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config,
+        new GenericRowRecordReader(List.of(row)));
     driver.build();
   }
 
@@ -219,8 +220,7 @@ public class SegmentColumnarIndexCreatorTest implements PinotBuffersAfterClassCh
       row.putValue(timeColumn, testDateTime);
       List<GenericRow> rows = List.of(row);
 
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(config, new GenericRowRecordReader(rows));
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, new GenericRowRecordReader(rows));
       driver.build();
       indexSegment = ImmutableSegmentLoader.load(new File(indexDirPath, segmentName), ReadMode.heap);
       SegmentMetadata md = indexSegment.getSegmentMetadata();

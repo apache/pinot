@@ -43,21 +43,29 @@ import org.apache.pinot.spi.query.QueryThreadContext;
 /// filter needs a score, not only the top ones.
 ///
 /// Immutable segments translate index-wide Lucene document IDs through the segment mapping. Consuming segments
-/// read the stored Pinot document ID from the current leaf.
+/// read the stored Pinot document ID from the current leaf, and leave out the documents at or above the number of
+/// documents the caller counted.
 ///
 /// Not thread-safe: one instance serves one search.
 public class LuceneDocScoreCollector implements Collector {
   private final Int2FloatMap _scores = new Int2FloatOpenHashMap();
   @Nullable
   private final IntUnaryOperator _docIdMapper;
+  private final int _numDocs;
   private volatile boolean _shouldCancel;
 
   public LuceneDocScoreCollector(@Nullable IntUnaryOperator docIdMapper) {
-    _docIdMapper = docIdMapper;
+    this(docIdMapper, Integer.MAX_VALUE);
   }
 
-  public static LuceneDocScoreCollector forConsumingSegment() {
-    return new LuceneDocScoreCollector(null);
+  private LuceneDocScoreCollector(@Nullable IntUnaryOperator docIdMapper, int numDocs) {
+    _docIdMapper = docIdMapper;
+    _numDocs = numDocs;
+  }
+
+  /// Creates a collector for a consuming segment, which collects the documents below `numDocs`.
+  public static LuceneDocScoreCollector forConsumingSegment(int numDocs) {
+    return new LuceneDocScoreCollector(null, numDocs);
   }
 
   /// Lucene 9's single-collector API keeps one score map on one thread, with one cancellation flag for the search.
@@ -96,7 +104,9 @@ public class LuceneDocScoreCollector implements Collector {
         QueryThreadContext.checkTerminationAndSampleUsagePeriodically(_numDocsCollected++, "LuceneDocScoreCollector");
         int pinotDocId = storedDocIds != null ? storedDocIds.getPinotDocId(doc)
             : _docIdMapper.applyAsInt(context.docBase + doc);
-        _scores.put(pinotDocId, _scorer.score());
+        if (pinotDocId < _numDocs) {
+          _scores.put(pinotDocId, _scorer.score());
+        }
       }
     };
   }

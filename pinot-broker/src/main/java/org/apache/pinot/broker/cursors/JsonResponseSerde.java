@@ -18,13 +18,39 @@
  */
 package org.apache.pinot.broker.cursors;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.Set;
+import org.apache.pinot.common.response.CursorResponse;
 import org.apache.pinot.spi.utils.JsonUtils;
 
 
 public class JsonResponseSerde {
+  /// Explicitly writes the internal permission scope that is omitted from client JSON.
+  public void serializeCursorMetadata(CursorResponse response, OutputStream stream)
+      throws IOException {
+    ObjectNode metadata = (ObjectNode) JsonUtils.objectToJsonNode(response);
+    Set<String> authorizedQueryTables = response.getAuthorizedQueryTables();
+    if (authorizedQueryTables != null) {
+      metadata.set("authorizedQueryTables", JsonUtils.objectToJsonNode(authorizedQueryTables));
+    }
+    Set<String> authorizedLogicalTables = response.getAuthorizedLogicalTables();
+    if (authorizedLogicalTables != null) {
+      metadata.set("authorizedLogicalTables", JsonUtils.objectToJsonNode(authorizedLogicalTables));
+    }
+    Set<String> authorizedPhysicalTables = response.getAuthorizedPhysicalTables();
+    if (authorizedPhysicalTables != null) {
+      metadata.set("authorizedPhysicalTables", JsonUtils.objectToJsonNode(authorizedPhysicalTables));
+    }
+    Set<String> authorizedLookupTables = response.getAuthorizedLookupTables();
+    if (authorizedLookupTables != null) {
+      metadata.set("authorizedLookupTables", JsonUtils.objectToJsonNode(authorizedLookupTables));
+    }
+    serialize(metadata, stream);
+  }
+
   public void serialize(Object object, OutputStream stream)
       throws IOException {
     JsonUtils.objectToOutputStream(object, stream);

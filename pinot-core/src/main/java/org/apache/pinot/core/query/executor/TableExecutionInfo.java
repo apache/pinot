@@ -82,7 +82,7 @@ public interface TableExecutionInfo {
   /// @return A list of segments that are missing
   List<String> getMissingSegments();
 
-  /// Get the number of segments acquired.
+  /// Get the number of segments acquired. A data manager counts as [SegmentDataManager#getNumReportableSegments()].
   /// @return The number of segments acquired
   int getNumSegmentsAcquired();
 

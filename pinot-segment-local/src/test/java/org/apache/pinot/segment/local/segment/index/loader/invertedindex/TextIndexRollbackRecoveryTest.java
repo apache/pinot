@@ -34,9 +34,10 @@ import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.store.FSDirectory;
+import org.apache.lucene.util.Version;
 import org.apache.pinot.segment.local.PinotBuffersAfterClassCheckRule;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.creator.impl.text.LuceneTextIndexCombined;
 import org.apache.pinot.segment.local.segment.creator.impl.text.LuceneTextIndexCreator;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
@@ -53,6 +54,7 @@ import org.apache.pinot.segment.spi.creator.SegmentVersion;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.index.StandardIndexes;
 import org.apache.pinot.segment.spi.index.multicolumntext.MultiColumnTextIndexConstants;
+import org.apache.pinot.segment.spi.index.reader.TextIndexReader;
 import org.apache.pinot.segment.spi.store.SegmentDirectory;
 import org.apache.pinot.segment.spi.store.SegmentDirectoryPaths;
 import org.apache.pinot.segment.spi.utils.SegmentMetadataUtils;
@@ -65,6 +67,7 @@ import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.utils.ReadMode;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
+import org.testng.SkipException;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
@@ -77,8 +80,10 @@ import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 
 
-/// Exercises server loading with real Lucene 10 indexes and retained Pinot source values on Lucene 9.12.
+/// Exercises cross-version text index loading and recovery from retained Pinot source values.
 public class TextIndexRollbackRecoveryTest implements PinotBuffersAfterClassCheckRule {
+  private static final int NUM_DOCS = 2;
+
   private File _tempDir;
   private File _fixtures;
 
@@ -121,17 +126,14 @@ public class TextIndexRollbackRecoveryTest implements PinotBuffersAfterClassChec
     }
     ImmutableSegment segment = ImmutableSegmentLoader.load(segmentDir, loadingConfig, true);
     try {
-      assertEquals(segment.getDataSource("text").getTextIndex().getDocIds("hello", null).toArray(), new int[]{0});
-      assertEquals(segment.getDataSource("text").getTextIndex().getDocIds("other", null).toArray(), new int[]{1});
+      TextIndexReader textIndex = segment.getDataSource("text").getTextIndex();
+      assertEquals(textIndex.getDocIds("hello", null, NUM_DOCS).toArray(), new int[]{0});
+      assertEquals(textIndex.getDocIds("other", null, NUM_DOCS).toArray(), new int[]{1});
       // For MV fields, original values contain duplicate terms and a phrase inside one value.
-      assertEquals(segment.getDataSource("text").getTextIndex().getDocIds("\"hello world\"", null).toArray(),
-          new int[]{0});
+      assertEquals(textIndex.getDocIds("\"hello world\"", null, NUM_DOCS).toArray(), new int[]{0});
       if (multiValue) {
-        assertEquals(
-            segment.getDataSource("text").getTextIndex().getDocIds("\"hello world hello world\"", null).toArray(),
-            new int[]{0});
-        assertEquals(segment.getDataSource("text").getTextIndex().getDocIds("\"value other\"", null).toArray(),
-            new int[]{1});
+        assertEquals(textIndex.getDocIds("\"hello world hello world\"", null, NUM_DOCS).toArray(), new int[]{0});
+        assertEquals(textIndex.getDocIds("\"value other\"", null, NUM_DOCS).toArray(), new int[]{1});
       }
     } finally {
       segment.destroy();
@@ -185,6 +187,33 @@ public class TextIndexRollbackRecoveryTest implements PinotBuffersAfterClassChec
   }
 
   @Test(dataProvider = "multiColumnVersions")
+  public void testLoadingRetainsLucene912MultiColumnIndex(SegmentVersion version)
+      throws Exception {
+    Schema schema = schema(false);
+    TableConfig tableConfig = tableConfig(true, false, false);
+    File segmentDir = buildSegment(tableConfig, schema, version, false);
+    File fixtures = LuceneIndexTestUtils.extractLucene912Fixtures(new File(_tempDir, "lucene912"));
+    File luceneDir = SegmentDirectoryPaths.findTextIndexIndexFile(segmentDir,
+        MultiColumnTextIndexConstants.INDEX_DIR_NAME);
+    FileUtils.deleteDirectory(luceneDir);
+    FileUtils.copyDirectory(new File(fixtures, "multi"), luceneDir);
+
+    IndexLoadingConfig loadingConfig = new IndexLoadingConfig(tableConfig, schema);
+    try (SegmentDirectory directory = new SegmentLocalFSDirectory(segmentDir, ReadMode.mmap)) {
+      assertFalse(ImmutableSegmentLoader.needPreprocess(directory, loadingConfig));
+    }
+    ImmutableSegment segment = ImmutableSegmentLoader.load(segmentDir, loadingConfig, true);
+    try {
+      MultiColumnLuceneTextIndexReader reader = (MultiColumnLuceneTextIndexReader) segment.getMultiColumnTextIndex();
+      // The fixture's terms are absent from the forward index, so rebuilding would change these results.
+      assertEquals(reader.getDocIds("text", "\"legacy world\"", (String) null, NUM_DOCS).toArray(), new int[]{1});
+      assertEquals(reader.getDocIds("other", "delta", (String) null, NUM_DOCS).toArray(), new int[]{0});
+    } finally {
+      segment.destroy();
+    }
+  }
+
+  @Test(dataProvider = "multiColumnVersions")
   public void testMultiColumnRollback(SegmentVersion version)
       throws Exception {
     Schema schema = schema(false);
@@ -198,8 +227,8 @@ public class TextIndexRollbackRecoveryTest implements PinotBuffersAfterClassChec
     ImmutableSegment segment = ImmutableSegmentLoader.load(segmentDir, loadingConfig, true);
     try {
       MultiColumnLuceneTextIndexReader reader = (MultiColumnLuceneTextIndexReader) segment.getMultiColumnTextIndex();
-      assertEquals(reader.getDocIds("text", "hello", (String) null).toArray(), new int[]{0});
-      assertEquals(reader.getDocIds("other", "beta", (String) null).toArray(), new int[]{1});
+      assertEquals(reader.getDocIds("text", "hello", (String) null, NUM_DOCS).toArray(), new int[]{0});
+      assertEquals(reader.getDocIds("other", "beta", (String) null, NUM_DOCS).toArray(), new int[]{1});
     } finally {
       segment.destroy();
     }
@@ -223,9 +252,9 @@ public class TextIndexRollbackRecoveryTest implements PinotBuffersAfterClassChec
     ImmutableSegment segment = ImmutableSegmentLoader.load(segmentDir, loadingConfig, true);
     try {
       MultiColumnLuceneTextIndexReader reader = (MultiColumnLuceneTextIndexReader) segment.getMultiColumnTextIndex();
-      assertEquals(reader.getDocIds("text", "hello", (String) null).toArray(), new int[]{0});
-      assertEquals(reader.getDocIds("other", "beta", (String) null).toArray(), new int[]{1});
-      assertEquals(reader.getDocIds("added", "defaultvalue", (String) null).toArray(), new int[]{0, 1});
+      assertEquals(reader.getDocIds("text", "hello", (String) null, NUM_DOCS).toArray(), new int[]{0});
+      assertEquals(reader.getDocIds("other", "beta", (String) null, NUM_DOCS).toArray(), new int[]{1});
+      assertEquals(reader.getDocIds("added", "defaultvalue", (String) null, NUM_DOCS).toArray(), new int[]{0, 1});
     } finally {
       segment.destroy();
     }
@@ -310,13 +339,14 @@ public class TextIndexRollbackRecoveryTest implements PinotBuffersAfterClassChec
     try {
       if (multiColumn) {
         MultiColumnLuceneTextIndexReader reader = (MultiColumnLuceneTextIndexReader) segment.getMultiColumnTextIndex();
-        assertEquals(reader.getDocIds("text", "hello", (String) null).toArray(), new int[]{0});
-        assertEquals(reader.getDocIds("text", "other", (String) null).toArray(), new int[]{1});
-        assertTrue(reader.getDocIds("text", "partial", (String) null).isEmpty());
+        assertEquals(reader.getDocIds("text", "hello", (String) null, NUM_DOCS).toArray(), new int[]{0});
+        assertEquals(reader.getDocIds("text", "other", (String) null, NUM_DOCS).toArray(), new int[]{1});
+        assertTrue(reader.getDocIds("text", "partial", (String) null, NUM_DOCS).isEmpty());
       } else {
-        assertEquals(segment.getDataSource("text").getTextIndex().getDocIds("hello", null).toArray(), new int[]{0});
-        assertEquals(segment.getDataSource("text").getTextIndex().getDocIds("other", null).toArray(), new int[]{1});
-        assertTrue(segment.getDataSource("text").getTextIndex().getDocIds("partial", null).isEmpty());
+        TextIndexReader textIndex = segment.getDataSource("text").getTextIndex();
+        assertEquals(textIndex.getDocIds("hello", null, NUM_DOCS).toArray(), new int[]{0});
+        assertEquals(textIndex.getDocIds("other", null, NUM_DOCS).toArray(), new int[]{1});
+        assertTrue(textIndex.getDocIds("partial", null, NUM_DOCS).isEmpty());
       }
     } finally {
       segment.destroy();
@@ -461,14 +491,16 @@ public class TextIndexRollbackRecoveryTest implements PinotBuffersAfterClassChec
     second.putValue("text", multiValue ? new String[]{"other value", "other"} : "other value");
     second.putValue("other", "beta");
     rows.add(second);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(rows));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, new GenericRowRecordReader(rows));
     driver.build();
     return new File(_tempDir, "segment");
   }
 
   private void installLucene10(File segmentDir, SegmentVersion version, boolean multiColumn, boolean combined)
       throws Exception {
+    if (Version.LATEST.major != 9) {
+      throw new SkipException("Lucene 10 fixture exercises rollback recovery on Lucene 9 only");
+    }
     String column = multiColumn ? MultiColumnTextIndexConstants.INDEX_DIR_NAME : "text";
     File actualDirectory = SegmentDirectoryPaths.segmentDirectoryFor(segmentDir, version);
     File luceneDir = new File(actualDirectory, column + V1Constants.Indexes.LUCENE_V912_TEXT_INDEX_FILE_EXTENSION);

@@ -33,11 +33,17 @@ public class NullValueVectorReaderImpl implements NullValueVectorReader {
   }
 
   public boolean isNull(int docId) {
-    return getNullBitmap().contains(docId);
+    return _nullBitmap.contains(docId);
   }
 
   @Override
-  public ImmutableRoaringBitmap getNullBitmap() {
+  public ImmutableRoaringBitmap getNullBitmap(int numDocs) {
     return _nullBitmap;
+  }
+
+  @Override
+  public boolean isNonNull() {
+    // The bitmap keeps its container count on heap, so this does not read the buffer
+    return _nullBitmap.isEmpty();
   }
 }

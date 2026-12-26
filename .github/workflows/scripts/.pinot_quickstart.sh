@@ -101,12 +101,16 @@ jdk_version() {
 }
 JAVA_VER="$(jdk_version)"
 
-# Build
-echo "Building Pinot Using JDK ${JAVA_VER}"
+# Build. PINOT_DIST_LAYOUT=thin-plugins builds the distribution without plugin fat jars.
+PROFILES=bin-dist
+if [ "${PINOT_DIST_LAYOUT}" = "thin-plugins" ]; then
+  PROFILES=bin-dist,thin-plugins
+fi
+echo "Building Pinot Using JDK ${JAVA_VER} with profiles ${PROFILES}"
 PASS=0
 for i in $(seq 1 2)
 do
-  mvn clean install -B -ntp -T1C -DskipTests -Pbin-dist -Dmaven.javadoc.skip=true
+  mvn clean install -B -ntp -T1C -DskipTests -P${PROFILES} -Dmaven.javadoc.skip=true
   if [ $? -eq 0 ]; then
     PASS=1
     break;
@@ -114,6 +118,19 @@ do
 done
 if [ "${PASS}" != 1 ]; then
     exit 1;
+fi
+
+# Users also start the launchers with "sh bin/pinot-admin.sh", so they must parse as POSIX shell.
+# On Ubuntu, sh is dash.
+for SCRIPT in build/bin/*.sh; do
+  sh -n "${SCRIPT}" || { echo "${SCRIPT} does not parse with sh"; exit 1; }
+done
+
+# Check the layout and the class linkage of a thin distribution before starting it.
+if [ "${PINOT_DIST_LAYOUT}" = "thin-plugins" ]; then
+  java .github/workflows/scripts/thin-plugins/ThinDistributionCheck.java build \
+    --known .github/workflows/scripts/thin-plugins/known-linkage-problems.txt \
+    --descriptor pinot-distribution/pinot-assembly.xml || exit 1
 fi
 
 # Quickstart
@@ -312,6 +329,23 @@ wait_for_query 8000 \
   'select ts, $ts$DAY, $ts$WEEK, $ts$MONTH from airlineStats limit 1' \
   '(.exceptions | length) == 0 and (.resultTable.rows | length) == 1' \
   'timestamp index generated columns on airlineStats' || PASS=0
+
+# OFFLINE upsert: one row per order with its latest status, deleted orders hidden, and every row with skipUpsert
+wait_for_query 8000 \
+  'select orderId, status from upsertOrders order by orderId limit 20' \
+  '(.exceptions | length) == 0 and .resultTable.rows == [["o1","DELIVERED"],["o10","PLACED"],["o12","SHIPPED"],["o14","PACKED"],["o2","SHIPPED"],["o3","PACKED"],["o5","PLACED"],["o6","SHIPPED"],["o7","PLACED"],["o8","PLACED"],["o9","PLACED"]]' \
+  'latest row of each order on upsertOrders' || PASS=0
+
+# o10 is deleted on day three and placed again on day five: the visible row must be the day-five one
+wait_for_query 8000 \
+  "select updatedAt from upsertOrders where orderId = 'o10'" \
+  '(.exceptions | length) == 0 and .resultTable.rows == [[1767578400000]]' \
+  'reinserted order o10 on upsertOrders' || PASS=0
+
+wait_for_query 8000 \
+  'SET skipUpsert=true; select count(*) from upsertOrders' \
+  '(.exceptions | length) == 0 and .resultTable.rows[0][0] == 36' \
+  'all rows of upsertOrders with skipUpsert' || PASS=0
 
 cleanup "${PID}"
 if [ "${PASS}" -eq 0 ]; then

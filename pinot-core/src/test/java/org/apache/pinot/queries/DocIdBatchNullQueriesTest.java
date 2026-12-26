@@ -33,7 +33,7 @@ import org.apache.pinot.common.response.broker.ResultTable;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.core.plan.DocIdSetPlanNode;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
@@ -94,9 +94,8 @@ public class DocIdBatchNullQueriesTest extends BaseQueriesTest {
       config.setSegmentName(segmentName);
       config.setSegmentVersion(SegmentVersion.v3);
       config.setDefaultNullHandlingEnabled(true);
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
       try (GenericRowRecordReader reader = new GenericRowRecordReader(rows)) {
-        driver.init(config, reader);
+        SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, reader);
         driver.build();
       }
       IndexSegment segment = ImmutableSegmentLoader.load(new File(_directory, segmentName), ReadMode.mmap);

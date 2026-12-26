@@ -18,6 +18,8 @@
  */
 package org.apache.pinot.materializedview.executor;
 
+import com.google.protobuf.ByteString;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -36,7 +38,10 @@ import org.testng.annotations.Test;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
 
 
@@ -183,10 +188,12 @@ public class GrpcMaterializedViewQueryExecutorTest {
   @Test
   public void testBuildMaterializationRequestForcesRewriteOffViaMetadata() {
     String baseSql = "SELECT a, SUM(b) FROM t WHERE ts >= 1 AND ts < 2 GROUP BY a LIMIT 10";
-    Map<String, String> authHeaders = Map.of("Authorization", "Bearer token");
+    Map<String, String> authHeaders = Map.of("Authorization", "Bearer token",
+        CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_REFRESH, "false",
+        CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_NAME, "ignored");
 
     Broker.BrokerRequest request =
-        GrpcMaterializedViewQueryExecutor.buildMaterializationRequest(baseSql, authHeaders);
+        GrpcMaterializedViewQueryExecutor.buildMaterializationRequest(baseSql, authHeaders, "mv_OFFLINE");
 
     /// The materialization SQL is sent verbatim — no SET injection that an option already present in
     /// the user-authored definedSQL could override.
@@ -198,8 +205,57 @@ public class GrpcMaterializedViewQueryExecutorTest {
         request.getMetadataMap().get(CommonConstants.Broker.Request.QueryOptionKey.ENABLE_MATERIALIZED_VIEW_REWRITE),
         "false", "Materialization request must force enableMaterializedViewRewrite=false via metadata");
 
-    /// Auth headers are preserved alongside the forced flag.
+    assertEquals(request.getMetadataMap().get(CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_REFRESH), "true");
+    assertEquals(request.getMetadataMap().get(CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_NAME), "mv_OFFLINE");
     assertEquals(request.getMetadataMap().get("Authorization"), "Bearer token", "Auth headers must be preserved");
+    assertFalse(GrpcMaterializedViewQueryExecutor.buildMaterializationRequest(baseSql, authHeaders, null)
+        .containsMetadata(CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_NAME));
+  }
+
+  @Test
+  public void testRefreshRequiresPolicyAcknowledgmentAndSanitizesBrokerErrors()
+      throws IOException {
+    Pair<String, Integer> broker = Pair.of("broker", 8090);
+    String versionKey = CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_REFRESH_POLICY_VERSION;
+    Broker.BrokerResponse.Builder response = Broker.BrokerResponse.newBuilder()
+        .setPayload(ByteString.copyFromUtf8("{}"));
+
+    IOException unsupported = expectThrows(IOException.class,
+        () -> GrpcMaterializedViewQueryExecutor.validateResponseMetadata(broker, response.build()));
+    assertTrue(unsupported.getMessage().contains("did not acknowledge"));
+    assertEquals(GrpcMaterializedViewQueryExecutor.safeQueryExecutionFailure(unsupported).getMessage(),
+        unsupported.getMessage());
+
+    response.setPayload(ByteString.copyFromUtf8("{\"exceptions\":[{\"message\":\"Refresh denied\"}]}"));
+    IOException denied = expectThrows(IOException.class,
+        () -> GrpcMaterializedViewQueryExecutor.validateResponseMetadata(broker, response.build()));
+    assertEquals(denied.getMessage(), "Broker returned one or more query execution exceptions");
+    assertNull(denied.getCause());
+
+    response.putMetadata(versionKey, CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_REFRESH_POLICY_VERSION_1);
+    denied = expectThrows(IOException.class,
+        () -> GrpcMaterializedViewQueryExecutor.validateResponseMetadata(broker, response.build()));
+    assertEquals(denied.getMessage(), "Broker returned one or more query execution exceptions");
+
+    response.setPayload(ByteString.copyFromUtf8("{}"));
+    GrpcMaterializedViewQueryExecutor.validateResponseMetadata(broker, response.build());
+  }
+
+  @Test
+  public void testFailureDiagnosticsDoNotExposeExceptionMessages() {
+    String opaqueLiteral = "opaque-resolved-literal";
+
+    IOException executionFailure = GrpcMaterializedViewQueryExecutor.safeQueryExecutionFailure(
+        new IOException("Broker rejected SQL containing " + opaqueLiteral));
+    RuntimeException streamFailure = GrpcMaterializedViewQueryExecutor.safeQueryStreamFailure(
+        new IllegalStateException("Remote stream failed for " + opaqueLiteral));
+
+    assertTrue(executionFailure.getMessage().contains(IOException.class.getName()));
+    assertFalse(executionFailure.getMessage().contains(opaqueLiteral));
+    assertNull(executionFailure.getCause());
+    assertTrue(streamFailure.getMessage().contains(IllegalStateException.class.getName()));
+    assertFalse(streamFailure.getMessage().contains(opaqueLiteral));
+    assertNull(streamFailure.getCause());
   }
 
   private InstanceConfig buildBrokerConfig(String instanceName, String hostname, int grpcPort) {

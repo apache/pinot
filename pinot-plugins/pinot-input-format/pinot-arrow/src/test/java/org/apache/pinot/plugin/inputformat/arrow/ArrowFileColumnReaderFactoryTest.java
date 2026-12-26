@@ -21,15 +21,20 @@ package org.apache.pinot.plugin.inputformat.arrow;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Timestamp;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.BaseIntVector;
 import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.Float4Vector;
 import org.apache.arrow.vector.Float8Vector;
@@ -40,28 +45,33 @@ import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.complex.ListVector;
 import org.apache.arrow.vector.complex.impl.UnionListWriter;
+import org.apache.arrow.vector.dictionary.Dictionary;
+import org.apache.arrow.vector.dictionary.DictionaryProvider;
 import org.apache.arrow.vector.ipc.ArrowFileWriter;
 import org.apache.arrow.vector.types.FloatingPointPrecision;
 import org.apache.arrow.vector.types.TimeUnit;
 import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.DictionaryEncoding;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
-import org.apache.pinot.spi.data.DimensionFieldSpec;
-import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.readers.ColumnReader;
 import org.apache.pinot.spi.data.readers.MultiValueResult;
 import org.apache.pinot.spi.utils.PinotDataType;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
+import static org.testng.Assert.fail;
 
 
 /// Unit tests for [ArrowFileColumnReaderFactory] and [ArrowColumnReader].
@@ -72,6 +82,8 @@ import static org.testng.Assert.assertTrue;
 public class ArrowFileColumnReaderFactoryTest {
 
   private static final int ROWS = 8;
+  private static final Set<String> PRIMITIVE_COLUMNS =
+      Set.of("intCol", "longCol", "floatCol", "doubleCol", "stringCol", "bytesCol");
   private Path _tempDir;
 
   @BeforeMethod
@@ -100,24 +112,21 @@ public class ArrowFileColumnReaderFactoryTest {
   public void testReadAllPrimitiveTypes()
       throws IOException {
     File arrowFile = writePrimitiveFixture("primitive.arrow");
-    org.apache.pinot.spi.data.Schema schema = primitiveSchema();
 
-    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(arrowFile)) {
-      factory.init(schema);
-
-      Map<String, ColumnReader> readers = factory.getAllColumnReaders();
-      assertEquals(readers.size(), 6);
-      for (ColumnReader r : readers.values()) {
-        assertEquals(r.getTotalDocs(), ROWS);
-        assertNotNull(r.getValueType());
+    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(arrowFile, PRIMITIVE_COLUMNS)) {
+      assertEquals(factory.getTotalDocs(), ROWS);
+      for (String column : PRIMITIVE_COLUMNS) {
+        ColumnReader reader = factory.getColumnReader(column);
+        assertEquals(reader.getTotalDocs(), ROWS);
+        assertNotNull(reader.getValueType());
       }
 
-      ColumnReader intReader = readers.get("intCol");
-      ColumnReader longReader = readers.get("longCol");
-      ColumnReader floatReader = readers.get("floatCol");
-      ColumnReader doubleReader = readers.get("doubleCol");
-      ColumnReader stringReader = readers.get("stringCol");
-      ColumnReader bytesReader = readers.get("bytesCol");
+      ColumnReader intReader = factory.getColumnReader("intCol");
+      ColumnReader longReader = factory.getColumnReader("longCol");
+      ColumnReader floatReader = factory.getColumnReader("floatCol");
+      ColumnReader doubleReader = factory.getColumnReader("doubleCol");
+      ColumnReader stringReader = factory.getColumnReader("stringCol");
+      ColumnReader bytesReader = factory.getColumnReader("bytesCol");
 
       assertEquals(intReader.getValueType(), PinotDataType.INT);
       assertEquals(longReader.getValueType(), PinotDataType.LONG);
@@ -150,10 +159,8 @@ public class ArrowFileColumnReaderFactoryTest {
   public void testRandomAccessByDocId()
       throws IOException {
     File arrowFile = writePrimitiveFixture("random.arrow");
-    org.apache.pinot.spi.data.Schema schema = primitiveSchema();
 
-    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(arrowFile)) {
-      factory.init(schema);
+    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(arrowFile, PRIMITIVE_COLUMNS)) {
       ColumnReader intReader = factory.getColumnReader("intCol");
       ColumnReader longReader = factory.getColumnReader("longCol");
 
@@ -171,10 +178,8 @@ public class ArrowFileColumnReaderFactoryTest {
   public void testGetValueHandlesNulls()
       throws IOException {
     File arrowFile = writePrimitiveFixture("generic.arrow");
-    org.apache.pinot.spi.data.Schema schema = primitiveSchema();
 
-    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(arrowFile)) {
-      factory.init(schema);
+    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(arrowFile, PRIMITIVE_COLUMNS)) {
       ColumnReader stringReader = factory.getColumnReader("stringCol");
 
       int nullCount = 0;
@@ -195,13 +200,8 @@ public class ArrowFileColumnReaderFactoryTest {
   public void testMultiValueIntColumn()
       throws IOException {
     File arrowFile = writeMultiValueIntFixture("mv-int.arrow");
-    org.apache.pinot.spi.data.Schema schema = new org.apache.pinot.spi.data.Schema.SchemaBuilder()
-        .setSchemaName("mv")
-        .addMultiValueDimension("intArr", FieldSpec.DataType.INT)
-        .build();
 
-    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(arrowFile)) {
-      factory.init(schema);
+    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(arrowFile, Set.of("intArr"))) {
       ColumnReader reader = factory.getColumnReader("intArr");
       assertNotNull(reader);
       assertEquals(reader.getValueType(), PinotDataType.INT_ARRAY);
@@ -229,13 +229,8 @@ public class ArrowFileColumnReaderFactoryTest {
   public void testMultiValueColumnTypePredicates()
       throws IOException {
     File arrowFile = writeMultiValueIntFixture("mv-predicates.arrow");
-    org.apache.pinot.spi.data.Schema schema = new org.apache.pinot.spi.data.Schema.SchemaBuilder()
-        .setSchemaName("mv")
-        .addMultiValueDimension("intArr", FieldSpec.DataType.INT)
-        .build();
 
-    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(arrowFile)) {
-      factory.init(schema);
+    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(arrowFile, Set.of("intArr"))) {
       ColumnReader reader = factory.getColumnReader("intArr");
       assertNotNull(reader);
       assertEquals(reader.getValueType(), PinotDataType.INT_ARRAY);
@@ -249,10 +244,8 @@ public class ArrowFileColumnReaderFactoryTest {
   public void testTypeMismatchAccessorsThrow()
       throws IOException {
     File arrowFile = writePrimitiveFixture("type-mismatch.arrow");
-    org.apache.pinot.spi.data.Schema schema = primitiveSchema();
 
-    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(arrowFile)) {
-      factory.init(schema);
+    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(arrowFile, PRIMITIVE_COLUMNS)) {
       ColumnReader intReader = factory.getColumnReader("intCol");
       ColumnReader stringReader = factory.getColumnReader("stringCol");
 
@@ -265,7 +258,7 @@ public class ArrowFileColumnReaderFactoryTest {
     }
   }
 
-  /// `CONFIG_EXTRACT_RAW_TIME_VALUES` must flow through the factory to each column reader,
+  /// `extractRawTimeValues` must flow through the factory to each column reader,
   /// mirroring the row-major `ArrowRecordExtractorConfig.EXTRACT_RAW_TIME_VALUES`: with it set, a
   /// TIMESTAMP column surfaces the raw epoch `long`; without it (the default), it surfaces a
   /// canonical [Timestamp]. Same fixture, two factories — proves the flag flips the behavior.
@@ -274,15 +267,10 @@ public class ArrowFileColumnReaderFactoryTest {
       throws IOException {
     long[] epochMillis = {0L, 1_000L, 1_718_265_600_000L};
     File arrowFile = writeTimestampFixture("timestamps.arrow", epochMillis);
-    org.apache.pinot.spi.data.Schema schema = new org.apache.pinot.spi.data.Schema.SchemaBuilder()
-        .setSchemaName("ts")
-        .addSingleValueDimension("tsCol", FieldSpec.DataType.TIMESTAMP)
-        .build();
 
     // Raw mode: surfaces the raw epoch long.
-    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(arrowFile)) {
-      factory.init(schema, null,
-          Map.of(ArrowFileColumnReaderFactory.CONFIG_EXTRACT_RAW_TIME_VALUES, "true"));
+    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(arrowFile, Set.of("tsCol"),
+        ArrowFileColumnReaderFactory.DEFAULT_ALLOCATOR_LIMIT, true)) {
       ColumnReader reader = factory.getColumnReader("tsCol");
       assertNotNull(reader);
       for (int i = 0; i < epochMillis.length; i++) {
@@ -293,8 +281,7 @@ public class ArrowFileColumnReaderFactoryTest {
     }
 
     // Default mode: surfaces a java.sql.Timestamp carrying the same instant.
-    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(arrowFile)) {
-      factory.init(schema);
+    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(arrowFile, Set.of("tsCol"))) {
       ColumnReader reader = factory.getColumnReader("tsCol");
       assertNotNull(reader);
       for (int i = 0; i < epochMillis.length; i++) {
@@ -306,18 +293,17 @@ public class ArrowFileColumnReaderFactoryTest {
   }
 
   @Test
-  public void testInitSubsetOfColumns()
+  public void testSubsetOfColumns()
       throws IOException {
     File arrowFile = writePrimitiveFixture("subset.arrow");
-    org.apache.pinot.spi.data.Schema schema = primitiveSchema();
 
-    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(arrowFile)) {
-      factory.init(schema, java.util.Set.of("intCol", "stringCol"), Map.of());
-      Map<String, ColumnReader> readers = factory.getAllColumnReaders();
-      assertEquals(readers.size(), 2);
-      assertTrue(readers.containsKey("intCol"));
-      assertTrue(readers.containsKey("stringCol"));
+    try (ArrowFileColumnReaderFactory factory =
+        new ArrowFileColumnReaderFactory(arrowFile, Set.of("intCol", "stringCol", "missingCol"))) {
+      // Only a requested column that the file has gets a reader.
+      assertNotNull(factory.getColumnReader("intCol"));
+      assertNotNull(factory.getColumnReader("stringCol"));
       assertNull(factory.getColumnReader("longCol"));
+      assertNull(factory.getColumnReader("missingCol"));
     }
   }
 
@@ -325,13 +311,8 @@ public class ArrowFileColumnReaderFactoryTest {
   public void testMultiBatchConcatenation()
       throws IOException {
     File arrowFile = writeMultiBatchFixture("multi-batch.arrow", 3, 4);
-    org.apache.pinot.spi.data.Schema schema = new org.apache.pinot.spi.data.Schema.SchemaBuilder()
-        .setSchemaName("multiBatch")
-        .addSingleValueDimension("seqCol", FieldSpec.DataType.INT)
-        .build();
 
-    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(arrowFile)) {
-      factory.init(schema);
+    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(arrowFile, Set.of("seqCol"))) {
       ColumnReader reader = factory.getColumnReader("seqCol");
       assertNotNull(reader);
       assertEquals(reader.getTotalDocs(), 12, "Expected 3 batches of 4 rows = 12 docs total");
@@ -350,20 +331,6 @@ public class ArrowFileColumnReaderFactoryTest {
   }
 
   @Test
-  public void testGetAvailableColumnsIncludesAllSourceColumns()
-      throws IOException {
-    File arrowFile = writePrimitiveFixture("available.arrow");
-    org.apache.pinot.spi.data.Schema schema = primitiveSchema();
-
-    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(arrowFile)) {
-      factory.init(schema, java.util.Set.of("intCol"), Map.of());
-      // getAvailableColumns reflects the source schema, not the requested subset.
-      assertTrue(factory.getAvailableColumns().containsAll(
-          Arrays.asList("intCol", "longCol", "floatCol", "doubleCol", "stringCol", "bytesCol")));
-    }
-  }
-
-  @Test
   public void testInterleavedReadersAcrossBatchesStayConsistent()
       throws Exception {
     // Two readers over a multi-batch file, accessed interleaved so they fight over the single shared
@@ -371,8 +338,7 @@ public class ArrowFileColumnReaderFactoryTest {
     // when the shared source has been moved by the other reader, rather than reading whichever batch
     // the other reader last loaded.
     File arrowFile = writeTwoColumnMultiBatchFixture("interleave.arrow", 3, 4); // 12 docs
-    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(arrowFile)) {
-      factory.init(twoColumnSchema());
+    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(arrowFile, Set.of("aCol", "bCol"))) {
       ColumnReader a = factory.getColumnReader("aCol");
       ColumnReader b = factory.getColumnReader("bCol");
       assertNotNull(a);
@@ -390,8 +356,7 @@ public class ArrowFileColumnReaderFactoryTest {
   public void testEmptyFileRandomAccessThrowsBounds()
       throws Exception {
     File emptyFile = writeEmptyFixture("empty.arrow");
-    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(emptyFile)) {
-      factory.init(oneIntColumnSchema("seqCol"));
+    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(emptyFile, Set.of("seqCol"))) {
       ColumnReader reader = factory.getColumnReader("seqCol");
       assertNotNull(reader);
       assertEquals(reader.getTotalDocs(), 0);
@@ -415,10 +380,8 @@ public class ArrowFileColumnReaderFactoryTest {
     File arrowFile = writeMultiBatchFixture("mem-bound.arrow", batchCount, rowsPerBatch);
     long oneMebibyte = 1L << 20;               // below the total footprint, well above one batch
 
-    org.apache.pinot.spi.data.Schema schema = oneIntColumnSchema("seqCol");
-    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(arrowFile)) {
-      factory.init(schema, null,
-          Map.of(ArrowFileColumnReaderFactory.CONFIG_ALLOCATOR_LIMIT, Long.toString(oneMebibyte)));
+    try (ArrowFileColumnReaderFactory factory =
+        new ArrowFileColumnReaderFactory(arrowFile, Set.of("seqCol"), oneMebibyte, false)) {
       ColumnReader reader = factory.getColumnReader("seqCol");
       assertNotNull(reader);
       assertEquals(reader.getTotalDocs(), total);
@@ -433,22 +396,177 @@ public class ArrowFileColumnReaderFactoryTest {
     }
   }
 
+  @Test
+  public void testFirstRandomReadPropagatesOffsetScanIOException()
+      throws IOException {
+    File file = writeMultiBatchFixture("io-error.arrow", 2, 4);
+    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(file, Set.of("seqCol"))) {
+      ColumnReader reader = factory.getColumnReader("seqCol");
+      Files.write(file.toPath(), new byte[0]); // The footer is already read; the payload read must now fail.
+      assertThrows(IOException.class, () -> reader.isNull(0));
+      assertThrows(IOException.class, () -> reader.getValue(0));
+      assertThrows(IOException.class, () -> reader.getInt(0));
+      assertThrows(UncheckedIOException.class, reader::getTotalDocs);
+    }
+  }
+
+  @Test
+  public void testReloadRejectsChangedBatchLengthBeforeVisitingColumns()
+      throws IOException {
+    File file = writeMultiBatchFixture("changed.arrow", 2, 4);
+    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(file, Set.of("seqCol"))) {
+      assertEquals(factory.scanBatches(Set.of("seqCol"), (start, reader) -> assertEquals(reader.getTotalDocs(), 4)), 8);
+      // Three and four Int32 values have the same padded IPC body size. The old footer still locates both blocks.
+      writeMultiBatchFixture("changed.arrow", 2, 3);
+      IOException error = expectThrows(IOException.class, () -> factory.scanBatches(Set.of("seqCol"),
+          (start, reader) -> fail("Must not visit a batch with stale offsets")));
+      assertTrue(error.getMessage().contains("record batch 0: expected 4, got 3"), error.getMessage());
+    }
+  }
+
+  @Test
+  public void testScanBorrowsResidentDecodedVector()
+      throws IOException {
+    String value = "wide-".repeat(300);
+    Integer[] keys = new Integer[256];
+    Arrays.fill(keys, 0);
+    // Int64 keys use the vector decode fallback. One expanded vector fits; a second concurrent copy does not.
+    File file = writeStringDictionaryFixture("resident.arrow", 64, new String[]{value}, keys, 1);
+    try (ArrowFileColumnReaderFactory factory =
+        new ArrowFileColumnReaderFactory(file, Set.of("color"), 1 << 20, false)) {
+      ColumnReader wholeColumn = factory.getColumnReader("color");
+      assertEquals(wholeColumn.getString(0), value);
+      assertEquals(factory.scanBatches(Set.of("color"),
+          (start, reader) -> assertEquals(reader.getValue(255), value)), 256);
+      assertEquals(wholeColumn.getString(255), value, "The scan must not close the borrowed vector");
+    }
+  }
+
+  @Test
+  public void testBatchScansReuseLogicalDictionaryStrings()
+      throws IOException {
+    String value = "r\u00e9d";
+    Integer[] keys = {1, null, 0, 2, 1};
+    File file = writeStringDictionaryFixture("color.arrow", 32, new String[]{null, value, ""}, keys, 2);
+    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(file, Set.of("color"))) {
+      String[] first = new String[1];
+      for (int pass = 0; pass < 2; pass++) {
+        assertEquals(factory.scanBatches(Set.of("color"), (start, reader) -> {
+          assertEquals(reader.getTotalDocs(), keys.length);
+          assertEquals(reader.getValueType(), PinotDataType.STRING);
+          assertEquals(reader.getValue(0), value);
+          if (first[0] == null) {
+            first[0] = reader.getString(0);
+          }
+          assertSame(reader.getValue(4), first[0], "One immutable string per dictionary entry across both scans");
+          assertTrue(reader.isNull(1));  // null key
+          assertNull(reader.getString(1));
+          assertTrue(reader.isNull(2));  // key points to a null dictionary entry
+          assertNull(reader.getValue(2));
+          assertFalse(reader.isNull(3));
+          assertEquals(reader.getValue(3), "");
+          assertThrows(IOException.class, () -> reader.getInt(0));
+          assertThrows(IndexOutOfBoundsException.class, () -> reader.getValue(keys.length));
+        }), keys.length * 2);
+      }
+    }
+  }
+
+  @DataProvider
+  public Object[][] invalidKeys() {
+    return new Object[][]{{-1}, {2}};
+  }
+
+  @Test
+  public void testStringDictionaryCacheIsBoundedAcrossColumns()
+      throws IOException {
+    // Either small dictionary fits the file's budget, but not both; the third exceeds the entry limit.
+    String padding = "x".repeat(1 << 20);
+    String[] many = new String[4097];
+    Arrays.fill(many, "many");
+    Map<String, String[]> dictionaries =
+        Map.of("first", new String[]{"first", padding}, "second", new String[]{"second", padding}, "many", many);
+    File file = writeStringDictionaryFixture("budget.arrow", 32, dictionaries, new Integer[]{0, 0}, 1);
+    Set<String> columns = new LinkedHashSet<>(List.of("first", "second", "many"));
+    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(file, columns)) {
+      List<String> directlyRead = new ArrayList<>();
+      factory.scanBatches(columns, (start, reader) -> {
+        assertEquals(reader.getValue(0), reader.getColumnName());
+        if (reader instanceof DictionaryStringColumnReader) {
+          directlyRead.add(reader.getColumnName());
+        }
+      });
+      assertEquals(directlyRead, List.of("first"));
+    }
+  }
+
+  @Test(dataProvider = "invalidKeys")
+  public void testDirectDictionaryLookupRejectsInvalidKey(int invalidKey)
+      throws IOException {
+    File file = writeStringDictionaryFixture("invalid.arrow", 32, new String[]{"red", "green"},
+        new Integer[]{invalidKey}, 1);
+    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(file, Set.of("color"))) {
+      IllegalArgumentException error = expectThrows(IllegalArgumentException.class,
+          () -> factory.scanBatches(Set.of("color"), (start, reader) -> reader.getValue(0)));
+      assertTrue(error.getMessage().contains("dictionary key " + invalidKey + " for column color"), error.getMessage());
+    }
+  }
+
+  private File writeStringDictionaryFixture(String name, int keyWidth, String[] values, Integer[] keys, int batches)
+      throws IOException {
+    return writeStringDictionaryFixture(name, keyWidth, Map.of("color", values), keys, batches);
+  }
+
+  private File writeStringDictionaryFixture(String name, int keyWidth, Map<String, String[]> dictionaries,
+      Integer[] keys, int batches)
+      throws IOException {
+    File file = _tempDir.resolve(name).toFile();
+    ArrowType.Int keyType = new ArrowType.Int(keyWidth, true);
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+        var provider = new DictionaryProvider.MapDictionaryProvider()) {
+      List<Field> fields = new ArrayList<>();
+      for (var entry : dictionaries.entrySet()) {
+        DictionaryEncoding encoding = new DictionaryEncoding(fields.size(), false, keyType);
+        VarCharVector dictionary = new VarCharVector(entry.getKey(), allocator);
+        provider.put(new Dictionary(dictionary, encoding));
+        fields.add(new Field(entry.getKey(), new FieldType(true, keyType, encoding), null));
+        String[] values = entry.getValue();
+        dictionary.allocateNew();
+        for (int i = 0; i < values.length; i++) {
+          if (values[i] == null) {
+            dictionary.setNull(i);
+          } else {
+            dictionary.setSafe(i, values[i].getBytes(StandardCharsets.UTF_8));
+          }
+        }
+        dictionary.setValueCount(values.length);
+      }
+      try (VectorSchemaRoot root = VectorSchemaRoot.create(new Schema(fields), allocator);
+          FileOutputStream fos = new FileOutputStream(file);
+          ArrowFileWriter writer = new ArrowFileWriter(root, provider, fos.getChannel())) {
+        writer.start();
+        for (int b = 0; b < batches; b++) {
+          root.allocateNew();
+          for (var vector : root.getFieldVectors()) {
+            BaseIntVector indices = (BaseIntVector) vector;
+            for (int i = 0; i < keys.length; i++) {
+              if (keys[i] == null) {
+                indices.setNull(i);
+              } else {
+                indices.setWithPossibleTruncate(i, keys[i]);
+              }
+            }
+          }
+          root.setRowCount(keys.length);
+          writer.writeBatch();
+        }
+        writer.end();
+      }
+    }
+    return file;
+  }
+
   // ===== Fixture builders =====
-
-  private org.apache.pinot.spi.data.Schema oneIntColumnSchema(String columnName) {
-    return new org.apache.pinot.spi.data.Schema.SchemaBuilder()
-        .setSchemaName("oneInt")
-        .addSingleValueDimension(columnName, FieldSpec.DataType.INT)
-        .build();
-  }
-
-  private org.apache.pinot.spi.data.Schema twoColumnSchema() {
-    return new org.apache.pinot.spi.data.Schema.SchemaBuilder()
-        .setSchemaName("twoCol")
-        .addSingleValueDimension("aCol", FieldSpec.DataType.INT)
-        .addSingleValueDimension("bCol", FieldSpec.DataType.INT)
-        .build();
-  }
 
   private File writeEmptyFixture(String fileName)
       throws IOException {
@@ -500,18 +618,6 @@ public class ArrowFileColumnReaderFactoryTest {
       }
     }
     return out;
-  }
-
-  private org.apache.pinot.spi.data.Schema primitiveSchema() {
-    org.apache.pinot.spi.data.Schema schema = new org.apache.pinot.spi.data.Schema();
-    schema.setSchemaName("primitive");
-    schema.addField(new DimensionFieldSpec("intCol", FieldSpec.DataType.INT, true));
-    schema.addField(new DimensionFieldSpec("longCol", FieldSpec.DataType.LONG, true));
-    schema.addField(new DimensionFieldSpec("floatCol", FieldSpec.DataType.FLOAT, true));
-    schema.addField(new DimensionFieldSpec("doubleCol", FieldSpec.DataType.DOUBLE, true));
-    schema.addField(new DimensionFieldSpec("stringCol", FieldSpec.DataType.STRING, true));
-    schema.addField(new DimensionFieldSpec("bytesCol", FieldSpec.DataType.BYTES, true));
-    return schema;
   }
 
   private File writePrimitiveFixture(String fileName)

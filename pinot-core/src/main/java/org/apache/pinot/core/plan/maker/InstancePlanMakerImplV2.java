@@ -21,11 +21,13 @@ package org.apache.pinot.core.plan.maker;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -43,6 +45,8 @@ import org.apache.pinot.common.request.context.OrderByExpressionContext;
 import org.apache.pinot.common.request.context.RequestContextUtils;
 import org.apache.pinot.common.request.context.predicate.Predicate;
 import org.apache.pinot.common.utils.config.QueryOptionsUtils;
+import org.apache.pinot.core.operator.docidsets.AndRestrictionPushdown;
+import org.apache.pinot.core.operator.docidsets.AndRestrictionPushdown.Strategy;
 import org.apache.pinot.core.plan.AcquireReleaseColumnsSegmentPlanNode;
 import org.apache.pinot.core.plan.AggregationPlanNode;
 import org.apache.pinot.core.plan.CombinePlanNode;
@@ -76,6 +80,7 @@ import org.apache.pinot.spi.query.QueryThreadContext;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 import org.apache.pinot.spi.utils.CommonConstants.Server;
 import org.apache.pinot.spi.utils.CommonConstants.Server.AndRestrictionPushdownMode;
+import org.apache.pinot.spi.utils.CommonConstants.Server.ExpressionDictFilterMode;
 import org.apache.pinot.spi.utils.CommonConstants.Server.SortedSelectionMergeMode;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.slf4j.Logger;
@@ -110,6 +115,9 @@ public class InstancePlanMakerImplV2 implements PlanMaker {
   // Server-wide defaults for the streaming selection ORDER BY merge; the query options override them
   private double _sortedSelectionMergeAutoMinSortedRatio = Server.DEFAULT_SORTED_SELECTION_MERGE_AUTO_MIN_SORTED_RATIO;
   private int _sortedSelectionMergeBlockSize = Server.DEFAULT_SORTED_SELECTION_MERGE_BLOCK_SIZE;
+  // Server-wide default for the dictionary evaluation of filter expressions; the query option overrides it
+  private int _expressionDictSizeThreshold = Server.DEFAULT_EXPRESSION_DICT_SIZE_THRESHOLD;
+  private ExpressionDictFilterMode _expressionDictFilterMode = Server.DEFAULT_EXPRESSION_DICT_FILTER_MODE;
 
   @Override
   public void init(PinotConfiguration queryExecutorConfig) {
@@ -154,13 +162,28 @@ public class InstancePlanMakerImplV2 implements PlanMaker {
         Server.DEFAULT_SORTED_SELECTION_MERGE_BLOCK_SIZE);
     Preconditions.checkState(_sortedSelectionMergeBlockSize > 0,
         "Invalid configuration: sortedSelectionMergeBlockSize: %s must be positive", _sortedSelectionMergeBlockSize);
+    _expressionDictSizeThreshold = queryExecutorConfig.getProperty(Server.EXPRESSION_DICT_SIZE_THRESHOLD,
+        Server.DEFAULT_EXPRESSION_DICT_SIZE_THRESHOLD);
+    Preconditions.checkState(_expressionDictSizeThreshold >= 0,
+        "Invalid configuration: expressionDictSizeThreshold: %s must not be negative", _expressionDictSizeThreshold);
+    String expressionDictFilterMode = queryExecutorConfig.getProperty(Server.EXPRESSION_DICT_FILTER_MODE,
+        Server.DEFAULT_EXPRESSION_DICT_FILTER_MODE.name());
+    try {
+      _expressionDictFilterMode =
+          ExpressionDictFilterMode.valueOf(expressionDictFilterMode.trim().toUpperCase(Locale.ROOT));
+    } catch (IllegalArgumentException e) {
+      throw new IllegalStateException(
+          String.format("Invalid configuration: expressionDictFilterMode: %s must be one of %s",
+              expressionDictFilterMode, Arrays.toString(ExpressionDictFilterMode.values())), e);
+    }
     LOGGER.info("Initialized plan maker with maxExecutionThreads: {}, defaultExecutionThreads: {}, "
             + "maxInitialResultHolderCapacity: {}, numGroupsLimit: {}, minSegmentGroupTrimSize: {}, "
             + "minServerGroupTrimSize: {}, groupByTrimThreshold: {}, sortedSelectionMergeAutoMinSortedRatio: {}, "
-            + "sortedSelectionMergeBlockSize: {}",
+            + "sortedSelectionMergeBlockSize: {}, expressionDictSizeThreshold: {}, expressionDictFilterMode: {}",
         _maxExecutionThreads, _defaultExecutionThreads, _maxInitialResultHolderCapacity, _numGroupsLimit,
         _minSegmentGroupTrimSize, _minServerGroupTrimSize, _groupByTrimThreshold,
-        _sortedSelectionMergeAutoMinSortedRatio, _sortedSelectionMergeBlockSize);
+        _sortedSelectionMergeAutoMinSortedRatio, _sortedSelectionMergeBlockSize, _expressionDictSizeThreshold,
+        _expressionDictFilterMode);
   }
 
   @VisibleForTesting
@@ -241,6 +264,7 @@ public class InstancePlanMakerImplV2 implements PlanMaker {
       ExecutorService executorService) {
     applyQueryOptions(queryContext);
     rewriteQueryContextWithHints(queryContext, segmentContexts);
+    applyAndRestrictionPushdown(queryContext, true);
     boundGroupingSetsBaseAggregation(segmentContexts, queryContext);
     // No ResultsBlockStreamer here, so nothing can stream. SelectionPlanNode gates the streaming leaf on this same
     // option and cannot see the streamer, so clear it for the whole plan rather than let it be half-honored.
@@ -266,33 +290,64 @@ public class InstancePlanMakerImplV2 implements PlanMaker {
         new InstanceResponsePlanNode(combinePlanNode, fetchSegmentContexts, fetchContexts, queryContext));
   }
 
-  /// Resolves [AndRestrictionPushdownMode] for a query.
+  /// Resolves [AndRestrictionPushdownMode] for a query into an [AndRestrictionPushdown].
   ///
-  /// The push-down materializes the filter result instead of streaming it, so under AUTO it is only applied to a
-  /// query that is going to read every matching document anyway. That is exactly the aggregation and group-by
-  /// queries:
+  /// - `NEVER`: no push-down.
+  /// - `ALWAYS`: the eager push-down, which materializes the filter result.
+  /// - `STREAMING`: the streaming push-down for unordered selections with a finite LIMIT; eager otherwise.
+  /// - `AUTO`: eager for aggregation and group-by queries with a positive LIMIT; off for other queries.
   ///
-  /// - a selection query without ORDER BY stops as soon as it has LIMIT rows;
-  /// - a DISTINCT query without ORDER BY stops the same way, in `DistinctOperator#getNextBlock`;
-  /// - whether a selection query *with* ORDER BY can stop early is decided per segment, because
-  ///   [org.apache.pinot.core.plan.SelectionPlanNode] picks `SelectionPartiallyOrderedBy*` from the segment's sorted
-  ///   column, so it cannot be ruled out here and is excluded conservatively;
-  /// - LIMIT 0 reads nothing at all.
-  ///
-  /// Use ALWAYS to push down on a workload known not to terminate early.
-  private static boolean isAndRestrictionPushdownEnabled(AndRestrictionPushdownMode mode, QueryContext queryContext) {
+  /// Under row-level security (RLS), `NEVER`, `AUTO`, and `STREAMING` stream a single eligible user predicate.
+  /// All other RLS queries use the eager restriction.
+  private static AndRestrictionPushdown resolveAndRestrictionPushdown(AndRestrictionPushdownMode mode,
+      QueryContext queryContext) {
+    if (queryContext.hasRowFilter()) {
+      boolean canStream =
+          mode != AndRestrictionPushdownMode.ALWAYS && QueryContextUtils.getRlsStreamingPredicate(queryContext) != null;
+      return canStream
+          ? AndRestrictionPushdown.streaming(getMaxDocsToRead(queryContext))
+          : AndRestrictionPushdown.EAGER;
+    }
     switch (mode) {
       case ALWAYS:
-        return true;
+        return AndRestrictionPushdown.EAGER;
       case NEVER:
-        return false;
+        return AndRestrictionPushdown.OFF;
+      case STREAMING:
+        return canStopAtSelectionLimit(queryContext)
+            ? AndRestrictionPushdown.streaming(getMaxDocsToRead(queryContext))
+            : AndRestrictionPushdown.EAGER;
       case AUTO:
-        // NOTE: DISTINCT is modelled as an aggregation function, so it has to be excluded explicitly
+        // DISTINCT is modelled as an aggregation function, but its LIMIT counts distinct values.
         return queryContext.getLimit() > 0 && QueryContextUtils.isAggregationQuery(queryContext)
-            && !QueryContextUtils.isDistinctQuery(queryContext);
+            && !QueryContextUtils.isDistinctQuery(queryContext)
+            ? AndRestrictionPushdown.EAGER
+            : AndRestrictionPushdown.OFF;
       default:
         throw new IllegalStateException("Unsupported AND restriction push-down mode: " + mode);
     }
+  }
+
+  /// Resolves the strategy after expression hints have rewritten the policy and WHERE predicates.
+  private void applyAndRestrictionPushdown(QueryContext queryContext, boolean canCloseEarly) {
+    AndRestrictionPushdownMode mode = QueryOptionsUtils.getAndRestrictionPushdownMode(queryContext.getQueryOptions());
+    AndRestrictionPushdown pushdown =
+        resolveAndRestrictionPushdown(mode != null ? mode : _andRestrictionPushdownMode, queryContext);
+    // The transport's streaming selection operators can stop before EOF without closing the filter iterator.
+    if (!canCloseEarly && pushdown.getStrategy() == Strategy.STREAMING) {
+      pushdown = AndRestrictionPushdown.EAGER;
+    }
+    queryContext.setAndRestrictionPushdown(pushdown);
+  }
+
+  private static boolean canStopAtSelectionLimit(QueryContext queryContext) {
+    return queryContext.getLimit() > 0 && QueryContextUtils.isSelectionOnlyQuery(queryContext)
+        && getMaxDocsToRead(queryContext) < Integer.MAX_VALUE;
+  }
+
+  /// Returns the most matching documents that the query reads from one segment: its limit plus its offset.
+  private static int getMaxDocsToRead(QueryContext queryContext) {
+    return (int) Math.min((long) queryContext.getLimit() + queryContext.getOffset(), Integer.MAX_VALUE);
   }
 
   /// Optimizes the row-level security (RLS) filter with the schema of the table, as the WHERE clause that holds the
@@ -347,14 +402,15 @@ public class InstancePlanMakerImplV2 implements PlanMaker {
 
     optimizeRowFilter(queryContext);
 
-    // Set andRestrictionPushdown, letting the query option override the server default. A query with a row-level
-    // security filter always pushes down, see QueryContext#isAndRestrictionPushdownEnabled().
-    AndRestrictionPushdownMode andRestrictionPushdownMode =
-        QueryOptionsUtils.getAndRestrictionPushdownMode(queryOptions);
-    queryContext.setAndRestrictionPushdownEnabled(isAndRestrictionPushdownEnabled(
-        andRestrictionPushdownMode != null ? andRestrictionPushdownMode : _andRestrictionPushdownMode, queryContext));
-
     queryContext.setSkipIndexes(QueryOptionsUtils.getSkipIndexes(queryOptions));
+
+    // Set the dictionary evaluation of filter expressions
+    Integer expressionDictSizeThreshold = QueryOptionsUtils.getExpressionDictSizeThreshold(queryOptions);
+    queryContext.setExpressionDictSizeThreshold(
+        expressionDictSizeThreshold != null ? expressionDictSizeThreshold : _expressionDictSizeThreshold);
+    ExpressionDictFilterMode expressionDictFilterMode = QueryOptionsUtils.getExpressionDictFilterMode(queryOptions);
+    queryContext.setExpressionDictFilterMode(
+        expressionDictFilterMode != null ? expressionDictFilterMode : _expressionDictFilterMode);
 
     // Set maxExecutionThreads
     // Resolution order:
@@ -500,6 +556,7 @@ public class InstancePlanMakerImplV2 implements PlanMaker {
       ExecutorService executorService, ResultsBlockStreamer streamer) {
     applyQueryOptions(queryContext);
     rewriteQueryContextWithHints(queryContext, segmentContexts);
+    applyAndRestrictionPushdown(queryContext, false);
     boundGroupingSetsBaseAggregation(segmentContexts, queryContext);
     resolveSortedSelectionMergeMode(segmentContexts, queryContext);
 
@@ -817,7 +874,7 @@ public class InstancePlanMakerImplV2 implements PlanMaker {
     }
     Map<ExpressionContext, ExpressionContext> applicableHints = getApplicableHints(hints, segmentContexts);
     if (!applicableHints.isEmpty()) {
-      rewriteQueryContextWithHints(queryContext, applicableHints);
+      rewriteQueryContextWithHints(queryContext, applicableHints, segmentContexts);
     }
   }
 
@@ -889,7 +946,7 @@ public class InstancePlanMakerImplV2 implements PlanMaker {
   }
 
   private static void rewriteQueryContextWithHints(QueryContext queryContext,
-      Map<ExpressionContext, ExpressionContext> hints) {
+      Map<ExpressionContext, ExpressionContext> hints, List<SegmentContext> segmentContexts) {
     Set<FunctionContext> changedFunctions = Collections.newSetFromMap(new IdentityHashMap<>());
     Map<String, Set<Integer>> hintFunctionArities = getHintFunctionArities(hints);
     // FILTER predicates have separate contexts; aggregation inputs are visited through SELECT/HAVING/ORDER-BY.
@@ -922,14 +979,25 @@ public class InstancePlanMakerImplV2 implements PlanMaker {
     if (queryContext.getFilter() != null) {
       overrideWithExpressionHints(queryContext.getFilter(), hints, hintFunctionArities, changedFunctions);
     }
-    if (queryContext.getRowFilter() != null) {
-      overrideWithExpressionHints(queryContext.getRowFilter(), hints, hintFunctionArities, changedFunctions);
+    FilterContext rowFilter = queryContext.getRowFilter();
+    if (rowFilter != null) {
+      overrideWithExpressionHints(rowFilter, hints, hintFunctionArities, changedFunctions);
     }
     if (queryContext.getHavingFilter() != null) {
       overrideWithExpressionHints(queryContext.getHavingFilter(), hints, hintFunctionArities, changedFunctions);
     }
     if (!changedFunctions.isEmpty()) {
       queryContext.prepareForExecution(changedFunctions);
+    }
+    if (rowFilter == null && queryContext.hasRowFilter()) {
+      // Segments from the same backing table share a policy. Apply the common hints once per policy.
+      Set<FilterContext> rewrittenFilters = Collections.newSetFromMap(new IdentityHashMap<>());
+      for (SegmentContext segmentContext : segmentContexts) {
+        FilterContext segmentRowFilter = queryContext.getRowFilter(segmentContext.getIndexSegment());
+        if (segmentRowFilter != null && rewrittenFilters.add(segmentRowFilter)) {
+          overrideWithExpressionHints(segmentRowFilter, hints, hintFunctionArities, changedFunctions);
+        }
+      }
     }
   }
 

@@ -84,14 +84,9 @@ public class MinionConstants {
   /// Segment download thread pool size to be set at task level.
   public static final String SEGMENT_DOWNLOAD_PARALLELISM = "segmentDownloadParallelism";
 
-  /// Valid doc ids consensus mode enforced by both the task generators (pre-scheduling) and the executors.
-  public enum ValidDocIdsConsensusMode {
-    UNSAFE, EQUAL, MOST_VALID_DOCS
-  }
-
-  /// Where validDocIds consensus is enforced. STRICT (default) runs the checks in both the task generator
-  /// (pre-scheduling) and the executor; EXECUTOR_ONLY skips the generator-side checks and leaves the executor as the
-  /// sole gate.
+  /// Where all replicas must agree on the valid docs before a segment is compacted or merged. STRICT (default) checks
+  /// in both the task generator (pre-scheduling) and the executor; EXECUTOR_ONLY leaves the executor as the sole gate.
+  /// Segments are deleted by the generator, so a delete always needs every assigned replica to agree.
   public enum ValidDocIdsValidationMode {
     STRICT, EXECUTOR_ONLY
   }
@@ -243,14 +238,13 @@ public class MinionConstants {
     /// number of segments to query in one batch to fetch valid doc id metadata, by default 500
     public static final String NUM_SEGMENTS_BATCH_PER_SERVER_REQUEST = "numSegmentsBatchPerServerRequest";
 
-    /// Valid doc ids consensus mode used by both the task generators (pre-scheduling) and the executors. UNSAFE =
-    /// first server with matching CRC and GOOD status; EQUAL (default) = all replicas must agree; MOST_VALID_DOCS =
-    /// the replica with the most valid docs. Shared by UpsertCompactionTask and UpsertCompactMergeTask.
+    /// No longer supported: a segment is only compacted, merged or deleted when all its replicas agree on the valid
+    /// docs. The key is kept to warn about table configs that still set it.
+    @Deprecated
     public static final String VALID_DOC_IDS_CONSENSUS_MODE_KEY = "validDocIdsConsensusMode";
-    public static final String DEFAULT_VALID_DOC_IDS_CONSENSUS_MODE = "EQUAL";
 
-    /// Whether the consensus checks also run in the generator. STRICT (default) = generator + executor;
-    /// EXECUTOR_ONLY = executor only. Shared by UpsertCompactionTask and UpsertCompactMergeTask.
+    /// Whether the replica checks also run in the generator before it schedules a segment. STRICT (default) = generator
+    /// + executor; EXECUTOR_ONLY = executor only. Shared by UpsertCompactionTask and UpsertCompactMergeTask.
     public static final String VALID_DOC_IDS_VALIDATION_MODE_KEY = "validDocIdsValidationMode";
     public static final String DEFAULT_VALID_DOC_IDS_VALIDATION_MODE = "STRICT";
   }

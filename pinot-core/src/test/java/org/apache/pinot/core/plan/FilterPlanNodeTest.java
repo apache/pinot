@@ -25,6 +25,7 @@ import javax.annotation.Nullable;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.request.context.FilterContext;
+import org.apache.pinot.common.request.context.predicate.IsNotNullPredicate;
 import org.apache.pinot.common.request.context.predicate.IsNullPredicate;
 import org.apache.pinot.common.request.context.predicate.Predicate;
 import org.apache.pinot.common.request.context.predicate.RegexpLikePredicate;
@@ -121,6 +122,61 @@ public class FilterPlanNodeTest {
     verify(metadata, never()).isMutableSegment();
   }
 
+  /// A snapshot that has every document does not restrict a sealed segment, so the filter matches all the documents. On
+  /// a consuming segment it is applied, because a newer document can replace one in the snapshot.
+  @Test(dataProvider = "nonVectorFilterShapes")
+  public void testSnapshotWithEveryDocument(FilterContext filter) {
+    BaseFilterOperator sealedOperator = planWithEveryDocumentInSnapshot(filter, false);
+    assertTrue(sealedOperator.isResultMatchingAll());
+    assertEquals(sealedOperator.getNumMatchingDocs(), 4);
+
+    BaseFilterOperator consumingOperator = planWithEveryDocumentInSnapshot(filter, true);
+    assertFalse(consumingOperator.isResultMatchingAll());
+    assertEquals(getFilteredDocIds(consumingOperator), bitmapOf(0, 1, 2, 3));
+  }
+
+  private static BaseFilterOperator planWithEveryDocumentInSnapshot(@Nullable FilterContext filter,
+      boolean isMutableSegment) {
+    IndexSegment segment = mock(IndexSegment.class);
+    SegmentMetadata metadata = mock(SegmentMetadata.class);
+    when(metadata.getTotalDocs()).thenReturn(4);
+    when(metadata.isMutableSegment()).thenReturn(isMutableSegment);
+    when(segment.getSegmentMetadata()).thenReturn(metadata);
+    QueryContext queryContext = mock(QueryContext.class);
+    when(queryContext.getFilter()).thenReturn(filter);
+    SegmentContext segmentContext = new SegmentContext(segment);
+    segmentContext.setDocIdsSnapshot(bitmapOf(0, 1, 2, 3));
+    return new FilterPlanNode(segmentContext, queryContext).run();
+  }
+
+  /// A snapshot that has every document does not restrict the candidates of a vector search on a sealed segment, so the
+  /// search runs as without a snapshot. On a consuming segment the candidates are restricted to the snapshot.
+  @Test
+  public void testSnapshotWithEveryDocumentRestrictsVectorSearchOnlyOnConsumingSegment() {
+    float[] queryVector = {1.0f, 0.0f};
+    FilterAwareVectorIndexReader vectorReader = mock(FilterAwareVectorIndexReader.class);
+    when(vectorReader.supportsPreFilter()).thenReturn(true);
+    when(vectorReader.getDocIds(eq(queryVector), eq(2), Mockito.anyInt())).thenReturn(bitmapOf(0, 1));
+    when(vectorReader.getDocIds(eq(queryVector), eq(2), any(ImmutableRoaringBitmap.class))).thenReturn(bitmapOf(2, 3));
+    DataSource dataSource = mock(DataSource.class);
+    when(dataSource.getVectorIndex()).thenReturn(vectorReader);
+    IndexSegment segment = mock(IndexSegment.class);
+    SegmentMetadata metadata = mock(SegmentMetadata.class);
+    when(metadata.getTotalDocs()).thenReturn(4);
+    when(segment.getSegmentMetadata()).thenReturn(metadata);
+    when(segment.getDataSource("embedding", null)).thenReturn(dataSource);
+    QueryContext queryContext = mock(QueryContext.class);
+    when(queryContext.getFilter()).thenReturn(FilterContext.forPredicate(new VectorSimilarityPredicate(
+        ExpressionContext.forIdentifier("embedding"), queryVector, 2)));
+    SegmentContext segmentContext = new SegmentContext(segment);
+    segmentContext.setDocIdsSnapshot(bitmapOf(0, 1, 2, 3));
+
+    assertEquals(getFilteredDocIds(new FilterPlanNode(segmentContext, queryContext).run()), bitmapOf(0, 1));
+
+    when(metadata.isMutableSegment()).thenReturn(true);
+    assertEquals(getFilteredDocIds(new FilterPlanNode(segmentContext, queryContext).run()), bitmapOf(2, 3));
+  }
+
   @Test(dataProvider = "nestedVectorSubtreeShapes")
   public void testNestedVectorSimilaritySubtreeIsNeverMaterializedAsMetadata(String shape) {
     FilterAwareVectorIndexReader directVectorReader = mock(FilterAwareVectorIndexReader.class);
@@ -135,7 +191,7 @@ public class FilterPlanNodeTest {
     when(nestedVectorDataSource.getVectorIndex()).thenReturn(nestedVectorReader);
     DataSource metadataDataSource = mock(DataSource.class);
     NullValueVectorReader nullValueVectorReader = mock(NullValueVectorReader.class);
-    when(nullValueVectorReader.getNullBitmap()).thenReturn(bitmapOf(1));
+    when(nullValueVectorReader.getNullBitmap(Mockito.anyInt())).thenReturn(bitmapOf(1));
     when(metadataDataSource.getNullValueVector()).thenReturn(nullValueVectorReader);
 
     IndexSegment segment = mock(IndexSegment.class);
@@ -173,7 +229,7 @@ public class FilterPlanNodeTest {
     segmentContext.setDocIdsSnapshot(bitmapOf(0, 1, 2, 3));
     new FilterPlanNode(segmentContext, queryContext).run();
 
-    verify(nestedVectorReader, never()).getDocIds(Mockito.any(float[].class), Mockito.anyInt());
+    verify(nestedVectorReader, never()).getDocIds(Mockito.any(float[].class), Mockito.anyInt(), Mockito.anyInt());
     verify(nestedVectorReader, never()).getDocIds(Mockito.any(float[].class), Mockito.anyInt(),
         any(ImmutableRoaringBitmap.class));
     verify(directVectorReader, never()).getDocIds(Mockito.any(float[].class), Mockito.anyInt(),
@@ -198,7 +254,7 @@ public class FilterPlanNodeTest {
     when(nestedDataSource.getVectorIndex()).thenReturn(nestedVectorReader);
     IndexSegment segment = mock(IndexSegment.class);
     SegmentMetadata metadata = mock(SegmentMetadata.class);
-    when(metadata.getTotalDocs()).thenReturn(2);
+    when(metadata.getTotalDocs()).thenReturn(3);
     when(segment.getSegmentMetadata()).thenReturn(metadata);
     when(segment.getDataSource("embeddingA", null)).thenReturn(directDataSource);
     when(segment.getDataSource("embeddingB", null)).thenReturn(nestedDataSource);
@@ -224,7 +280,7 @@ public class FilterPlanNodeTest {
     float[] queryVector = {1.0f, 0.0f};
     FilterAwareVectorIndexReader vectorReader = mock(FilterAwareVectorIndexReader.class);
     when(vectorReader.supportsPreFilter()).thenReturn(true);
-    when(vectorReader.getDocIds(queryVector, 2)).thenReturn(bitmapOf(0, 1));
+    when(vectorReader.getDocIds(eq(queryVector), eq(2), Mockito.anyInt())).thenReturn(bitmapOf(0, 1));
     when(vectorReader.getDocIds(eq(queryVector), eq(2), any(ImmutableRoaringBitmap.class)))
         .thenReturn(bitmapOf(2, 3));
 
@@ -248,7 +304,7 @@ public class FilterPlanNodeTest {
     ArgumentCaptor<ImmutableRoaringBitmap> filterCaptor = ArgumentCaptor.forClass(ImmutableRoaringBitmap.class);
     verify(vectorReader).getDocIds(eq(queryVector), eq(2), filterCaptor.capture());
     Assert.assertEquals(filterCaptor.getValue(), bitmapOf(2, 3));
-    verify(vectorReader, never()).getDocIds(queryVector, 2);
+    verify(vectorReader, never()).getDocIds(eq(queryVector), eq(2), Mockito.anyInt());
   }
 
   @Test
@@ -276,7 +332,7 @@ public class FilterPlanNodeTest {
   public void testNullDocIdSnapshotPreservesUnfilteredVectorSearch() {
     float[] queryVector = {1.0f, 0.0f};
     FilterAwareVectorIndexReader vectorReader = mock(FilterAwareVectorIndexReader.class);
-    when(vectorReader.getDocIds(queryVector, 2)).thenReturn(bitmapOf(0, 1));
+    when(vectorReader.getDocIds(eq(queryVector), eq(2), Mockito.anyInt())).thenReturn(bitmapOf(0, 1));
     DataSource dataSource = mock(DataSource.class);
     when(dataSource.getVectorIndex()).thenReturn(vectorReader);
     IndexSegment segment = mock(IndexSegment.class);
@@ -291,7 +347,7 @@ public class FilterPlanNodeTest {
 
     Assert.assertEquals(getFilteredDocIds(new FilterPlanNode(new SegmentContext(segment), queryContext).run()),
         bitmapOf(0, 1));
-    verify(vectorReader).getDocIds(queryVector, 2);
+    verify(vectorReader).getDocIds(eq(queryVector), eq(2), Mockito.anyInt());
     verify(vectorReader, never()).getDocIds(eq(queryVector), eq(2), any(ImmutableRoaringBitmap.class));
   }
 
@@ -317,7 +373,7 @@ public class FilterPlanNodeTest {
     segmentContext.setDocIdsSnapshot(bitmapOf(2, 3));
 
     Assert.assertEquals(getFilteredDocIds(new FilterPlanNode(segmentContext, queryContext).run()), bitmapOf(3));
-    verify(vectorReader, never()).getDocIds(queryVector, 2);
+    verify(vectorReader, never()).getDocIds(eq(queryVector), eq(2), Mockito.anyInt());
   }
 
   @Test
@@ -325,13 +381,13 @@ public class FilterPlanNodeTest {
     float[] queryVector = {1.0f, 0.0f};
     FilterAwareVectorIndexReader vectorReader = mock(FilterAwareVectorIndexReader.class);
     when(vectorReader.supportsPreFilter()).thenReturn(true);
-    when(vectorReader.getDocIds(queryVector, 2)).thenReturn(bitmapOf(0, 1));
+    when(vectorReader.getDocIds(eq(queryVector), eq(2), Mockito.anyInt())).thenReturn(bitmapOf(0, 1));
 
     DataSource vectorDataSource = mock(DataSource.class);
     when(vectorDataSource.getVectorIndex()).thenReturn(vectorReader);
     DataSource metadataDataSource = mock(DataSource.class);
     NullValueVectorReader nullValueVectorReader = mock(NullValueVectorReader.class);
-    when(nullValueVectorReader.getNullBitmap()).thenReturn(bitmapOf(2, 3));
+    when(nullValueVectorReader.getNullBitmap(Mockito.anyInt())).thenReturn(bitmapOf(2, 3));
     when(metadataDataSource.getNullValueVector()).thenReturn(nullValueVectorReader);
 
     IndexSegment segment = mock(IndexSegment.class);
@@ -349,7 +405,7 @@ public class FilterPlanNodeTest {
     when(queryContext.getFilter()).thenReturn(FilterContext.forAnd(List.of(vectorFilter, metadataFilter)));
 
     Assert.assertTrue(getFilteredDocIds(new FilterPlanNode(new SegmentContext(segment), queryContext).run()).isEmpty());
-    verify(vectorReader).getDocIds(queryVector, 2);
+    verify(vectorReader).getDocIds(eq(queryVector), eq(2), Mockito.anyInt());
     verify(vectorReader, never()).getDocIds(eq(queryVector), eq(2), any(ImmutableRoaringBitmap.class));
   }
 
@@ -377,7 +433,7 @@ public class FilterPlanNodeTest {
 
     BaseFilterOperator operator = new FilterPlanNode(segmentContext, queryContext).run();
     Assert.assertEquals(getFilteredDocIds(operator), bitmapOf(2, 3));
-    verify(vectorReader, never()).getDocIds(any(float[].class), eq(2));
+    verify(vectorReader, never()).getDocIds(any(float[].class), eq(2), Mockito.anyInt());
     verify(forwardIndexReader, never()).getFloatMV(eq(0), any());
     verify(forwardIndexReader, never()).getFloatMV(eq(1), any());
     verify(forwardIndexReader).getFloatMV(eq(2), any());
@@ -428,7 +484,7 @@ public class FilterPlanNodeTest {
 
     BaseFilterOperator operator = new FilterPlanNode(segmentContext, queryContext).run();
     Assert.assertEquals(getFilteredDocIds(operator), bitmapOf(50_003, 99_991));
-    verify(vectorReader, never()).getDocIds(any(float[].class), Mockito.anyInt());
+    verify(vectorReader, never()).getDocIds(any(float[].class), Mockito.anyInt(), Mockito.anyInt());
     verify(vectorReader, never()).getDocIds(any(float[].class), Mockito.anyInt(),
         any(ImmutableRoaringBitmap.class));
     verify(forwardIndexReader).getFloatMV(eq(17), any());
@@ -475,7 +531,7 @@ public class FilterPlanNodeTest {
     verify(vectorReader).getDocIds(eq(queryVector), eq(2), requiredScope.capture());
     Assert.assertEquals(requiredScope.getValue().getCardinality(), 5_000);
     Assert.assertTrue(requiredScope.getValue().contains(4_999));
-    verify(vectorReader, never()).getDocIds(queryVector, 2);
+    verify(vectorReader, never()).getDocIds(eq(queryVector), eq(2), Mockito.anyInt());
     verifyNoInteractions(forwardIndexReader);
     Assert.assertNull(findOperator(operator, ExactVectorScanFilterOperator.class));
     VectorSimilarityFilterOperator filteredAnn = findOperator(operator, VectorSimilarityFilterOperator.class);
@@ -511,7 +567,7 @@ public class FilterPlanNodeTest {
         ArgumentCaptor.forClass(ImmutableRoaringBitmap.class);
     verify(vectorReader).getDocIds(eq(queryVector), eq(1), requiredScope.capture());
     Assert.assertEquals(requiredScope.getValue(), bitmapOf(17, 50_003, 99_991));
-    verify(vectorReader, never()).getDocIds(queryVector, 1);
+    verify(vectorReader, never()).getDocIds(eq(queryVector), eq(1), Mockito.anyInt());
     Assert.assertNull(findOperator(operator, ExactVectorScanFilterOperator.class));
     VectorSimilarityFilterOperator filteredAnn = findOperator(operator, VectorSimilarityFilterOperator.class);
     Assert.assertNotNull(filteredAnn);
@@ -577,6 +633,38 @@ public class FilterPlanNodeTest {
     updater.join();
   }
 
+  /// Without a consistent upsert view, a consuming segment marks a row valid before adding it, so the snapshot can hold
+  /// documents past the count.
+  @Test
+  public void testSnapshotTrimmedToNumDocs() {
+    IndexSegment segment = mock(IndexSegment.class);
+    SegmentMetadata metadata = mock(SegmentMetadata.class);
+    when(metadata.getTotalDocs()).thenReturn(3);
+    when(segment.getSegmentMetadata()).thenReturn(metadata);
+    SegmentContext segmentContext = new SegmentContext(segment);
+    segmentContext.setDocIdsSnapshot(bitmapOf(0, 2, 3, 4));
+    assertEquals(getFilteredDocIds(new FilterPlanNode(segmentContext, mock(QueryContext.class)).run()), bitmapOf(0, 2));
+  }
+
+  /// A plan given the number of documents covers those documents, however many the segment holds when it runs.
+  @Test
+  public void testGivenNumDocs() {
+    IndexSegment segment = mock(IndexSegment.class);
+    SegmentMetadata metadata = mock(SegmentMetadata.class);
+    when(metadata.getTotalDocs()).thenReturn(5);
+    when(segment.getSegmentMetadata()).thenReturn(metadata);
+    SegmentContext segmentContext = new SegmentContext(segment);
+    QueryContext queryContext = mock(QueryContext.class);
+
+    FilterPlanNode filterPlanNode = new FilterPlanNode(segmentContext, queryContext, null, 3);
+    assertEquals(getFilteredDocIds(filterPlanNode.run()), bitmapOf(0, 1, 2));
+    assertEquals(filterPlanNode.getNumDocs(), 3);
+
+    filterPlanNode = new FilterPlanNode(segmentContext, queryContext);
+    assertEquals(getFilteredDocIds(filterPlanNode.run()), bitmapOf(0, 1, 2, 3, 4));
+    assertEquals(filterPlanNode.getNumDocs(), 5);
+  }
+
   @Test
   public void testMutableVectorFallbackReasonForUnsupportedBackend()
       throws Exception {
@@ -615,6 +703,54 @@ public class FilterPlanNodeTest {
 
     String reason = (String) method.invoke(null, null, true);
     assertEquals(reason, "vector_index_missing_on_mutable_segment");
+  }
+
+  @DataProvider(name = "nullValueVectorsWithoutNulls")
+  public Object[][] nullValueVectorsWithoutNulls() {
+    NullValueVectorReader emptyNullValueVector = mock(NullValueVectorReader.class);
+    when(emptyNullValueVector.getNullBitmap(Mockito.anyInt())).thenReturn(bitmapOf());
+    return new Object[][]{{null}, {emptyNullValueVector}};
+  }
+
+  /// A column without any null row gives the null checks a constant answer, whether the segment has no null value
+  /// vector for the column or an empty one. The callers that look for a match-all or empty filter (for example to
+  /// aggregate from the dictionary) only see it when the planner returns the constant operator.
+  @Test(dataProvider = "nullValueVectorsWithoutNulls")
+  public void testNullChecksAreConstantOnColumnWithoutNulls(@Nullable NullValueVectorReader nullValueVector) {
+    assertTrue(planNullCheck(nullValueVector, false).isResultEmpty());
+    assertTrue(planNullCheck(nullValueVector, true).isResultMatchingAll());
+  }
+
+  @Test
+  public void testNullChecksReadTheNullValueVectorOnColumnWithNulls() {
+    NullValueVectorReader nullValueVector = mock(NullValueVectorReader.class);
+    when(nullValueVector.getNullBitmap(Mockito.anyInt())).thenReturn(bitmapOf(1, 3));
+
+    BaseFilterOperator isNull = planNullCheck(nullValueVector, false);
+    assertFalse(isNull.isResultEmpty());
+    assertEquals(getFilteredDocIds(isNull), bitmapOf(1, 3));
+
+    BaseFilterOperator isNotNull = planNullCheck(nullValueVector, true);
+    assertFalse(isNotNull.isResultMatchingAll());
+    assertEquals(getFilteredDocIds(isNotNull), bitmapOf(0, 2, 4));
+  }
+
+  /// Plans `col IS NULL` or `col IS NOT NULL` on a segment of 5 documents.
+  private static BaseFilterOperator planNullCheck(@Nullable NullValueVectorReader nullValueVector,
+      boolean isNotNull) {
+    DataSource dataSource = mock(DataSource.class);
+    when(dataSource.getNullValueVector()).thenReturn(nullValueVector);
+    IndexSegment segment = mock(IndexSegment.class);
+    SegmentMetadata metadata = mock(SegmentMetadata.class);
+    when(metadata.getTotalDocs()).thenReturn(5);
+    when(segment.getSegmentMetadata()).thenReturn(metadata);
+    when(segment.getDataSource("col", null)).thenReturn(dataSource);
+
+    ExpressionContext column = ExpressionContext.forIdentifier("col");
+    QueryContext queryContext = mock(QueryContext.class);
+    when(queryContext.getFilter()).thenReturn(
+        FilterContext.forPredicate(isNotNull ? new IsNotNullPredicate(column) : new IsNullPredicate(column)));
+    return new FilterPlanNode(new SegmentContext(segment), queryContext).run();
   }
 
   private int getNumberOfFilteredDocs(SegmentContext segmentContext, QueryContext queryContext) {

@@ -37,7 +37,7 @@ import org.apache.pinot.core.segment.processing.partitioner.PartitionerFactory;
 import org.apache.pinot.core.segment.processing.timehandler.TimeHandler;
 import org.apache.pinot.core.segment.processing.timehandler.TimeHandlerConfig;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.segment.readers.PinotSegmentColumnReader;
 import org.apache.pinot.segment.spi.AggregationFunctionType;
@@ -197,8 +197,7 @@ public abstract class BaseSegmentProcessorFrameworkTest {
       SegmentGeneratorConfig segmentGeneratorConfig = new SegmentGeneratorConfig(_tableConfigNullValueEnabled, schema);
       segmentGeneratorConfig.setOutDir(inputDir.getPath());
       segmentGeneratorConfig.setSequenceId(idx++);
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(segmentGeneratorConfig, recordReader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig, recordReader);
       driver.build();
       segmentDirs.add(driver.getOutputDirectory());
     }
@@ -252,8 +251,7 @@ public abstract class BaseSegmentProcessorFrameworkTest {
         new SegmentGeneratorConfig(_tableConfigWithComplexType, _schemaWithComplexType);
     segmentGeneratorConfig.setOutDir(complexTypeInputDir.getPath());
     segmentGeneratorConfig.setSequenceId(0);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(segmentGeneratorConfig, recordReader);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig, recordReader);
     driver.build();
     List<File> segmentDirs = List.of(driver.getOutputDirectory());
 
@@ -335,11 +333,11 @@ public abstract class BaseSegmentProcessorFrameworkTest {
     campaignDataSource = segment.getDataSource("campaign");
     NullValueVectorReader campaignNullValueVector = campaignDataSource.getNullValueVector();
     assertNotNull(campaignNullValueVector);
-    assertEquals(campaignNullValueVector.getNullBitmap().toArray(), new int[]{1, 5, 7});
+    assertEquals(campaignNullValueVector.getNullBitmap(segmentMetadata.getTotalDocs()).toArray(), new int[]{1, 5, 7});
     clicksDataSource = segment.getDataSource("clicks");
     NullValueVectorReader clicksNullValueVector = clicksDataSource.getNullValueVector();
     assertNotNull(clicksNullValueVector);
-    assertEquals(clicksNullValueVector.getNullBitmap().toArray(), new int[]{2, 5});
+    assertEquals(clicksNullValueVector.getNullBitmap(segmentMetadata.getTotalDocs()).toArray(), new int[]{2, 5});
     timeDataSource = segment.getDataSource("time");
     assertNull(timeDataSource.getNullValueVector());
     assertEquals(segmentMetadata.getName(), "myTable_1597719600000_1597892400000_0");
@@ -540,7 +538,7 @@ public abstract class BaseSegmentProcessorFrameworkTest {
     DataSource campaignDataSource = segment.getDataSource("campaign");
     NullValueVectorReader campaignNullValueVector = campaignDataSource.getNullValueVector();
     assertNotNull(campaignNullValueVector);
-    assertEquals(campaignNullValueVector.getNullBitmap().toArray(), new int[]{0});
+    assertEquals(campaignNullValueVector.getNullBitmap(segmentMetadata.getTotalDocs()).toArray(), new int[]{0});
     DataSource clicksDataSource = segment.getDataSource("clicks");
     assertNull(clicksDataSource.getNullValueVector());
     DataSource timeDataSource = segment.getDataSource("time");
@@ -566,7 +564,7 @@ public abstract class BaseSegmentProcessorFrameworkTest {
     timeDataSource = segment.getDataSource("campaign");
     campaignNullValueVector = timeDataSource.getNullValueVector();
     assertNotNull(campaignNullValueVector);
-    assertEquals(campaignNullValueVector.getNullBitmap().toArray(), new int[]{0});
+    assertEquals(campaignNullValueVector.getNullBitmap(segmentMetadata.getTotalDocs()).toArray(), new int[]{0});
     clicksDataSource = segment.getDataSource("clicks");
     assertNull(clicksDataSource.getNullValueVector());
     timeDataSource = segment.getDataSource("time");
@@ -613,8 +611,7 @@ public abstract class BaseSegmentProcessorFrameworkTest {
       SegmentGeneratorConfig segmentGeneratorConfig = new SegmentGeneratorConfig(_tableConfigNullValueEnabled, schema);
       segmentGeneratorConfig.setOutDir(inputDir.getPath());
       segmentGeneratorConfig.setSequenceId(idx++);
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(segmentGeneratorConfig, recordReader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig, recordReader);
       driver.build();
       segmentDirs.add(driver.getOutputDirectory());
     }
@@ -659,8 +656,7 @@ public abstract class BaseSegmentProcessorFrameworkTest {
         schemaWithInvalidColumn);
     segmentGeneratorConfig.setOutDir(inputDir.getPath());
     segmentGeneratorConfig.setSequenceId(0);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(segmentGeneratorConfig, recordReader);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig, recordReader);
     driver.build();
     return List.of(driver.getOutputDirectory());
   }
@@ -1271,8 +1267,8 @@ public abstract class BaseSegmentProcessorFrameworkTest {
     SegmentGeneratorConfig segmentGeneratorConfig = new SegmentGeneratorConfig(tableConfig, schema);
     segmentGeneratorConfig.setOutDir(inputDir.getPath());
     segmentGeneratorConfig.setSequenceId(0);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(segmentGeneratorConfig, new GenericRowRecordReader(inputRows));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig,
+        new GenericRowRecordReader(inputRows));
     driver.build();
 
     Map<String, AggregationFunctionType> aggregationTypes = new HashMap<>();
@@ -1354,8 +1350,8 @@ public abstract class BaseSegmentProcessorFrameworkTest {
     SegmentGeneratorConfig segmentGeneratorConfig = new SegmentGeneratorConfig(tableConfig, schema);
     segmentGeneratorConfig.setOutDir(inputDir.getPath());
     segmentGeneratorConfig.setSequenceId(0);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(segmentGeneratorConfig, new GenericRowRecordReader(inputRows));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig,
+        new GenericRowRecordReader(inputRows));
     driver.build();
 
     Map<String, AggregationFunctionType> aggregationTypes = new HashMap<>();

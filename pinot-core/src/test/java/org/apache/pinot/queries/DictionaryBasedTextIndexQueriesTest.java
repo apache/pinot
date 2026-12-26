@@ -31,13 +31,14 @@ import org.apache.pinot.core.common.Operator;
 import org.apache.pinot.core.operator.blocks.results.AggregationResultsBlock;
 import org.apache.pinot.core.operator.blocks.results.SelectionResultsBlock;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.utils.TableConfigUtils;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
+import org.apache.pinot.segment.spi.index.reader.NullValueVectorReader;
 import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.config.table.FieldConfig.EncodingType;
 import org.apache.pinot.spi.config.table.FieldConfig.IndexType;
@@ -168,9 +169,8 @@ public class DictionaryBasedTextIndexQueriesTest extends BaseQueriesTest {
     config.setOutDir(INDEX_DIR.getPath());
     config.setTableName(TABLE_NAME);
     config.setSegmentName(segmentName);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
     try (RecordReader recordReader = new GenericRowRecordReader(rows)) {
-      driver.init(config, recordReader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, recordReader);
       driver.build();
     }
     return ImmutableSegmentLoader.load(new File(INDEX_DIR, segmentName),
@@ -216,7 +216,8 @@ public class DictionaryBasedTextIndexQueriesTest extends BaseQueriesTest {
         _indexSegment = segment;
         _indexSegments = List.of(segment);
         try {
-          assertEquals(segment.getDataSource(SV_COL).getNullValueVector().getNullBitmap().getCardinality(), 1);
+          NullValueVectorReader nullValueVector = segment.getDataSource(SV_COL).getNullValueVector();
+          assertEquals(nullValueVector.getNullBitmap(rows.size()).getCardinality(), 1);
           for (int i = 0; i < filters.length; i++) {
             String query = "SET enableNullHandling = true; SELECT COUNT(*) FROM " + TABLE_NAME + " WHERE " + filters[i];
             assertEquals(count(query), (buildOnDictionary ? dictionaryExpected : perRowExpected)[i],
@@ -328,9 +329,8 @@ public class DictionaryBasedTextIndexQueriesTest extends BaseQueriesTest {
     config.setOutDir(INDEX_DIR.getPath());
     config.setTableName(TABLE_NAME);
     config.setSegmentName("reload");
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
     try (RecordReader recordReader = new GenericRowRecordReader(createTestData())) {
-      driver.init(config, recordReader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, recordReader);
       driver.build();
     }
 
@@ -454,10 +454,9 @@ public class DictionaryBasedTextIndexQueriesTest extends BaseQueriesTest {
     config.setOutDir(INDEX_DIR.getPath());
     config.setTableName(TABLE_NAME);
     config.setSegmentName("unsupported_" + column);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
     try (RecordReader recordReader = new GenericRowRecordReader(createTestData())) {
       TableConfigUtils.validate(tableConfig, SCHEMA);
-      driver.init(config, recordReader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, recordReader);
       driver.build();
       fail("Expected buildOnDictionary to reject column: " + column);
     } catch (Exception e) {

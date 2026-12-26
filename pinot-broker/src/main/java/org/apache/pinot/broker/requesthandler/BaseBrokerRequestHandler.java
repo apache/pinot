@@ -49,6 +49,7 @@ import org.apache.pinot.common.metrics.BrokerQueryPhase;
 import org.apache.pinot.common.response.BrokerResponse;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
 import org.apache.pinot.common.response.broker.QueryProcessingException;
+import org.apache.pinot.common.utils.config.QueryOptionsUtils;
 import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.TargetType;
@@ -78,6 +79,8 @@ import org.slf4j.LoggerFactory;
 public abstract class BaseBrokerRequestHandler implements BrokerRequestHandler, PinotClusterConfigChangeListener {
   private static final Logger LOGGER = LoggerFactory.getLogger(BaseBrokerRequestHandler.class);
   private static final String ALL_ROLES_QUERY_FINGERPRINTING = "pinot.all.enable.query.fingerprinting";
+  private static final String CURSOR_UNAVAILABLE =
+      "Cursor pagination is unavailable for this query. Run a regular query without a cursor.";
   protected final PinotConfiguration _config;
   protected final String _brokerId;
   protected final RoutingManager _routingManager;
@@ -231,16 +234,17 @@ public abstract class BaseBrokerRequestHandler implements BrokerRequestHandler, 
     String query = sql.textValue();
     requestContext.setQuery(query);
 
-    // Parse the query if needed
-    if (sqlNodeAndOptions == null) {
-      try {
+    try {
+      if (sqlNodeAndOptions == null) {
         sqlNodeAndOptions = RequestUtils.parseQuery(query, request);
-      } catch (Exception e) {
-        // Do not log or emit metric here because it is pure user error
-        QueryErrorCode errorCode = QueryErrorCode.fromThrowable(e, QueryErrorCode.SQL_PARSING);
-        requestContext.setErrorCode(errorCode);
-        return new BrokerResponseNative(errorCode, e.getMessage());
+      } else {
+        RequestUtils.validateClientQueryOptions(sqlNodeAndOptions.getOptions());
       }
+    } catch (Exception e) {
+      // Do not log or emit metric here because it is pure user error
+      QueryErrorCode errorCode = QueryErrorCode.fromThrowable(e, QueryErrorCode.SQL_PARSING);
+      requestContext.setErrorCode(errorCode);
+      return new BrokerResponseNative(errorCode, e.getMessage());
     }
 
     // check app qps before doing anything
@@ -275,6 +279,11 @@ public abstract class BaseBrokerRequestHandler implements BrokerRequestHandler, 
     BrokerResponse brokerResponse =
         handleRequest(requestId, query, sqlNodeAndOptions, request, requesterIdentity, requestContext, httpHeaders,
             accessControl);
+    if (QueryOptionsUtils.isGetCursor(sqlNodeAndOptions.getOptions()) && brokerResponse.getExceptionsSize() == 0
+        && !canStoreCursor(brokerResponse, requestContext, requesterIdentity, httpHeaders, accessControl)) {
+      requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
+      brokerResponse = new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION, CURSOR_UNAVAILABLE);
+    }
     brokerResponse.setBrokerId(_brokerId);
     brokerResponse.setRequestId(Long.toString(requestId));
     onQueryCompletion(requestContext, brokerResponse);
@@ -296,13 +305,54 @@ public abstract class BaseBrokerRequestHandler implements BrokerRequestHandler, 
       @Nullable HttpHeaders httpHeaders, AccessControl accessControl)
       throws Exception;
 
+  /// Check each subquery before consuming its result. The outer response only reports its own filters,
+  /// and a later policy lookup may no longer return the filters applied by the subquery.
+  protected static void recordCursorSubquery(RequestContext parentContext, BrokerResponse response) {
+    if (response.getRLSFiltersApplied()) {
+      parentContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
+      throw QueryErrorCode.QUERY_VALIDATION.asException(CURSOR_UNAVAILABLE);
+    }
+    parentContext.addCursorSubqueryTables(response.getTablesQueried());
+  }
+
+  private boolean canStoreCursor(BrokerResponse response, RequestContext context, @Nullable RequesterIdentity requester,
+      @Nullable HttpHeaders headers, AccessControl accessControl) {
+    Set<String> tables = context.getAuthorizedQueryTables();
+    Set<String> logicalTables = context.getAuthorizedLogicalTables();
+    Set<String> physicalTables = context.getAuthorizedPhysicalTables();
+    return !response.getRLSFiltersApplied() && tables != null && logicalTables != null && physicalTables != null
+        && (!tables.isEmpty() || response.getTablesQueried().isEmpty())
+        && context.getAuthorizedLookupTables() != null && context.getCursorSubqueryTables() != null
+        && AccessControl.authorizeCursorTables(accessControl, requester, headers, tables, logicalTables,
+            physicalTables, _enableRowColumnLevelAuth).hasAccess();
+  }
+
   /// Validates whether the requester has access to all the tables.
   protected TableAuthorizationResult hasTableAccess(RequesterIdentity requesterIdentity, Set<String> tableNames,
       RequestContext requestContext, HttpHeaders httpHeaders) {
+    return hasTableAccess(requesterIdentity, tableNames, requestContext, httpHeaders, false);
+  }
+
+  protected TableAuthorizationResult hasTableAccess(RequesterIdentity requesterIdentity, Set<String> tableNames,
+      RequestContext requestContext, HttpHeaders httpHeaders, boolean lookupTables) {
+    return hasTableAccess(requesterIdentity, tableNames, requestContext, httpHeaders,
+        lookupTables ? TableAccessType.LOOKUP : TableAccessType.QUERY);
+  }
+
+  protected enum TableAccessType {
+    QUERY, LOOKUP, PHYSICAL
+  }
+
+  protected TableAuthorizationResult hasTableAccess(RequesterIdentity requesterIdentity, Set<String> tableNames,
+      RequestContext requestContext, HttpHeaders httpHeaders, TableAccessType type) {
     final long startTimeNs = System.nanoTime();
     AccessControl accessControl = _accessControlFactory.create();
 
-    TableAuthorizationResult tableAuthorizationResult = accessControl.authorize(requesterIdentity, tableNames);
+    TableAuthorizationResult tableAuthorizationResult = switch (type) {
+      case QUERY -> accessControl.authorize(requesterIdentity, tableNames);
+      case LOOKUP -> accessControl.authorizeLookupTables(requesterIdentity, tableNames);
+      case PHYSICAL -> accessControl.authorizePhysicalTables(requesterIdentity, tableNames);
+    };
 
     Set<String> failedTables = tableNames.stream()
         .filter(table -> !accessControl.hasAccess(httpHeaders, TargetType.TABLE, table, Actions.Table.QUERY))

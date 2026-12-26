@@ -57,6 +57,7 @@ import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexWindowExclusion;
 import org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.calcite.sql.type.SqlTypeUtil;
 import org.apache.pinot.calcite.rel.hint.PinotHintOptions;
 import org.apache.pinot.calcite.rel.logical.PinotLogicalAggregate;
 import org.apache.pinot.calcite.rel.logical.PinotLogicalExchange;
@@ -71,6 +72,7 @@ import org.apache.pinot.common.metrics.BrokerMetrics;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.common.utils.DatabaseUtils;
+import org.apache.pinot.query.catalog.PinotTable;
 import org.apache.pinot.query.planner.plannode.AggregateNode;
 import org.apache.pinot.query.planner.plannode.BasePlanNode;
 import org.apache.pinot.query.planner.plannode.ExchangeNode;
@@ -544,6 +546,13 @@ public final class RelToPlanNodeConverter {
     if (expr instanceof RexFieldAccess) {
       RexFieldAccess fieldAccess = (RexFieldAccess) expr;
       if (fieldAccess.getReferenceExpr() instanceof RexCorrelVariable) {
+        // The field index refers to the correlation variable's row type, which is the left input's row type. Prefer
+        // it over the name: the left input's field names need not match the names used in the query, e.g. when the
+        // left input is an aggregate whose output fields are named like agg#0.
+        Integer idx = resolveCorrelFieldByIndex(fieldAccess, leftRowType);
+        if (idx != null) {
+          return idx;
+        }
         String fieldName = fieldAccess.getField().getName();
         List<RelDataTypeField> fields = leftRowType.getFieldList();
         // SQL field names are case-insensitive by default in Calcite, so we use equalsIgnoreCase for matching.
@@ -571,6 +580,23 @@ public final class RelToPlanNodeConverter {
       }
     }
     return null;
+  }
+
+  /// Resolves a correlated field reference by position, as long as the correlation variable's row type still lines
+  /// up with the left input's row type (same field count and the same field type at that position). Returns null
+  /// otherwise, so that the caller can fall back to matching by name.
+  @Nullable
+  private static Integer resolveCorrelFieldByIndex(RexFieldAccess fieldAccess, RelDataType leftRowType) {
+    RelDataType correlRowType = fieldAccess.getReferenceExpr().getType();
+    if (!correlRowType.isStruct() || correlRowType.getFieldCount() != leftRowType.getFieldCount()) {
+      return null;
+    }
+    int index = fieldAccess.getField().getIndex();
+    if (index < 0 || index >= leftRowType.getFieldCount()) {
+      return null;
+    }
+    RelDataType leftFieldType = leftRowType.getFieldList().get(index).getType();
+    return SqlTypeUtil.equalSansNullability(leftFieldType, fieldAccess.getField().getType()) ? index : null;
   }
 
   private ExchangeNode convertLogicalExchange(Exchange node) {
@@ -925,11 +951,8 @@ public final class RelToPlanNodeConverter {
 
   private TableScanNode convertPinotLogicalTableScan(PinotLogicalTableScan node) {
     String tableName = getTableNameFromTableScan(node);
-    List<RelDataTypeField> fields = node.getRowType().getFieldList();
-    List<String> columns = new ArrayList<>(fields.size());
-    for (RelDataTypeField field : fields) {
-      columns.add(field.getName());
-    }
+    // Servers read the physical columns, which can differ from the field names; see [PinotTable]
+    List<String> columns = PinotTable.getPhysicalColumnNames(node);
     return new TableScanNode(DEFAULT_STAGE_ID, toDataSchema(node.getRowType()), NodeHint.fromRelHints(node.getHints()),
         convertInputs(node.getInputs()), tableName, columns);
   }
@@ -1131,6 +1154,9 @@ public final class RelToPlanNodeConverter {
   ///
   /// [org.apache.pinot.common.utils.request.RequestUtils#getLiteralExpression(
 ///     org.apache.calcite.sql.SqlLiteral)]
+  ///
+  /// `ArithmeticFunctionUtils#normalizeDecimalType` (pinot-common) uses the same precision limit for a fractional
+  /// decimal to type the polymorphic arithmetic scalar functions. Keep the two in sync.
   /// @param relDataType the DECIMAL rel data type.
   /// @param isArray
   /// @return proper [ColumnDataType].

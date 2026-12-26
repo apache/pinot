@@ -33,15 +33,18 @@ import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.StoredField;
 import org.apache.lucene.document.TextField;
+import org.apache.lucene.index.ConcurrentMergeScheduler;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LogByteSizeMergePolicy;
+import org.apache.lucene.index.StoredFields;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FSDirectory;
 import org.apache.lucene.store.NRTCachingDirectory;
+import org.apache.lucene.util.BytesRefHash.MaxBytesLengthExceededException;
 import org.apache.pinot.segment.local.realtime.impl.invertedindex.LuceneNRTCachingMergePolicy;
 import org.apache.pinot.segment.local.segment.index.readers.text.MultiColumnLuceneTextIndexReader;
 import org.apache.pinot.segment.local.segment.index.readers.text.MultiColumnLuceneTextIndexReader.ColumnConfig;
@@ -62,6 +65,12 @@ import org.slf4j.LoggerFactory;
 /// and realtime from [org.apache.pinot.segment.local.realtime.impl.invertedindex.RealtimeLuceneTextIndex]
 /// While this is an index creator, it consumes values for multiple columns in a single call,
 /// which doesn't fit IndexCreator.
+///
+/// Each document takes the next doc id. A document Lucene rejects for a term longer than it allows is replaced by a
+/// document that holds only its doc id and no text, so it still has one live Lucene document and the documents after it
+/// keep their doc ids. A consuming index (`commit` false) then rethrows the failure for the segment to record, and an
+/// immutable index logs it and builds on, as the segment keeps the row. Any other failure to add a document is
+/// rethrown.
 public class MultiColumnLuceneTextIndexCreator implements Closeable {
   private static final Logger LOGGER = LoggerFactory.getLogger(MultiColumnLuceneTextIndexCreator.class);
   public static final String LUCENE_INDEX_DOC_ID_COLUMN_NAME = "DocID";
@@ -138,6 +147,10 @@ public class MultiColumnLuceneTextIndexCreator implements Closeable {
       indexWriterConfig.setRAMBufferSizeMB(config.getLuceneMaxBufferSizeMB());
       indexWriterConfig.setCommitOnClose(commit);
       indexWriterConfig.setUseCompoundFile(config.isLuceneUseCompoundFile());
+      // Preserve merge I/O throttling, which Lucene 10 disables by default.
+      ConcurrentMergeScheduler mergeScheduler = new ConcurrentMergeScheduler();
+      mergeScheduler.enableAutoIOThrottle();
+      indexWriterConfig.setMergeScheduler(mergeScheduler);
 
       // Also, for the realtime segment, we set the OpenMode to CREATE to ensure that any existing artifacts
       // will be overwritten. This is necessary because the realtime segment can be created multiple times
@@ -256,11 +269,12 @@ public class MultiColumnLuceneTextIndexCreator implements Closeable {
     try (PinotDataBuffer buffer = PinotDataBuffer.mapFile(docIdMappingFile, /* readOnly */ false, 0, length,
         ByteOrder.LITTLE_ENDIAN, desc)) {
       try {
+        StoredFields storedFields = indexSearcher.storedFields();
         // If immutableToMutableIdMap is null, then docIds should not change between the mutable and immutable segments.
         // Therefore, the mapping file can be built without doing an additional docId conversion
         if (immutableToMutableIdMap == null) {
           for (int i = 0; i < numDocs; i++) {
-            Document document = indexSearcher.doc(i);
+            Document document = storedFields.document(i);
             int pinotDocId =
                 Integer.parseInt(document.get(MultiColumnLuceneTextIndexCreator.LUCENE_INDEX_DOC_ID_COLUMN_NAME));
             buffer.putInt(i * Integer.BYTES, pinotDocId);
@@ -269,7 +283,7 @@ public class MultiColumnLuceneTextIndexCreator implements Closeable {
         }
 
         for (int i = 0; i < numDocs; i++) {
-          Document document = indexSearcher.doc(i);
+          Document document = storedFields.document(i);
           int mutablePinotDocId =
               Integer.parseInt(document.get(MultiColumnLuceneTextIndexCreator.LUCENE_INDEX_DOC_ID_COLUMN_NAME));
           int immutablePinotDocId = immutableToMutableIdMap[mutablePinotDocId];
@@ -291,6 +305,7 @@ public class MultiColumnLuceneTextIndexCreator implements Closeable {
       return; // no-op
     }
 
+    int docId = _nextDocId++;
     Document docToIndex = new Document();
     for (int i = 0, n = _textColumns.size(); i < n; i++) {
       if (_textColumnsSV.getBoolean(i)) {
@@ -312,12 +327,11 @@ public class MultiColumnLuceneTextIndexCreator implements Closeable {
       }
     }
 
-    docToIndex.add(new StoredField(LUCENE_INDEX_DOC_ID_COLUMN_NAME, _nextDocId++));
+    docToIndex.add(new StoredField(LUCENE_INDEX_DOC_ID_COLUMN_NAME, docId));
     try {
       _indexWriter.addDocument(docToIndex);
     } catch (Exception e) {
-      throw new RuntimeException(
-          "Caught exception while adding a new document to the Lucene index for columns: " + _textColumns, e);
+      handleAddFailure(docId, e);
     }
   }
 
@@ -332,6 +346,7 @@ public class MultiColumnLuceneTextIndexCreator implements Closeable {
 
     assert documents.size() == lengths.length;
 
+    int docId = _nextDocId++;
     Document docToIndex = new Document();
     for (int col = 0, n = _textColumns.size(); col < n; col++) {
       if (_textColumnsSV.getBoolean(col)) {
@@ -353,13 +368,36 @@ public class MultiColumnLuceneTextIndexCreator implements Closeable {
       }
     }
 
-    docToIndex.add(new StoredField(LUCENE_INDEX_DOC_ID_COLUMN_NAME, _nextDocId++));
+    docToIndex.add(new StoredField(LUCENE_INDEX_DOC_ID_COLUMN_NAME, docId));
     try {
       _indexWriter.addDocument(docToIndex);
     } catch (Exception e) {
-      throw new RuntimeException(
-          "Caught exception while adding a new document to the Lucene index for columns: " + _textColumns, e);
+      handleAddFailure(docId, e);
     }
+  }
+
+  /// Handles a failure to add the document with `docId`. A document Lucene rejected for a term longer than it allows is
+  /// replaced by a document that holds only `docId`, and the failure is then rethrown in a consuming index or logged in
+  /// an immutable one. Any other failure is rethrown, as Lucene can also fail after it has added the document.
+  private void handleAddFailure(int docId, Exception failure) {
+    String errorMessage =
+        "Caught exception while adding document: " + docId + " to the Lucene index for columns: " + _textColumns;
+    if (!(failure instanceof IllegalArgumentException
+        && failure.getCause() instanceof MaxBytesLengthExceededException)) {
+      throw new RuntimeException(errorMessage, failure);
+    }
+    Document placeholder = new Document();
+    placeholder.add(new StoredField(LUCENE_INDEX_DOC_ID_COLUMN_NAME, docId));
+    try {
+      _indexWriter.addDocument(placeholder);
+    } catch (Exception e) {
+      failure.addSuppressed(e);
+      throw new RuntimeException(errorMessage, failure);
+    }
+    if (!_commitOnClose) {
+      throw new RuntimeException(errorMessage, failure);
+    }
+    LOGGER.warn("{}, added a document without text in its place", errorMessage, failure);
   }
 
   //@Override

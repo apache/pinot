@@ -33,8 +33,10 @@ import java.util.stream.Collectors;
 import org.apache.calcite.rel.RelDistribution;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.query.QueryEnvironment.CompiledQuery;
 import org.apache.pinot.query.planner.PlannerUtils;
+import org.apache.pinot.query.planner.logical.RelToPlanNodeConverter;
 import org.apache.pinot.query.planner.physical.DispatchablePlanFragment;
 import org.apache.pinot.query.planner.physical.DispatchableSubPlan;
 import org.apache.pinot.query.planner.plannode.AggregateNode;
@@ -323,6 +325,42 @@ public class QueryCompilationTest extends QueryEnvironmentTestBase {
         "SELECT abs(col3), negate(col7), least(col4, col4), greatest(col4, col4), positiveModulo(col3, col6), "
             + "moduloOrZero(col4, col4) FROM a");
     assertNotNull(dispatchableSubPlan);
+  }
+
+  /// A fractional `DECIMAL` operand of a polymorphic arithmetic function is typed by Pinot's own decimal mapping, the
+  /// one the runtime uses to pick the implementation. A decimal literal such as `1.0` is `DECIMAL(2, 1)`, which Pinot
+  /// runs as `DOUBLE`, so `greatest(doubleExpr, 1.0)` runs `doubleGreatest` and must be typed `DOUBLE`, not
+  /// `BIG_DECIMAL`.
+  /// A scale-zero `DECIMAL` operand keeps the `DECIMAL` result.
+  @Test(dataProvider = "polymorphicArithmeticDecimalOperandDataProvider")
+  public void testPolymorphicArithmeticScalarFunctionDecimalOperandType(String expression,
+      ColumnDataType expectedType) {
+    try (CompiledQuery compiledQuery = _queryEnvironment.compile("SELECT " + expression + " FROM a")) {
+      RelDataType resultType = compiledQuery.getRelRoot().validatedRowType.getFieldList().get(0).getType();
+      assertEquals(RelToPlanNodeConverter.convertToColumnDataType(resultType), expectedType, expression);
+    }
+  }
+
+  @DataProvider
+  public Object[][] polymorphicArithmeticDecimalOperandDataProvider() {
+    // col3 is INT, col4 is BIG_DECIMAL and col7 is LONG.
+    return new Object[][]{
+        {"greatest(CAST(col3 AS DOUBLE), 1.0)", ColumnDataType.DOUBLE},
+        {"least(CAST(col3 AS DOUBLE), 1.0)", ColumnDataType.DOUBLE},
+        {"greatest(col3, 1.5)", ColumnDataType.DOUBLE},
+        {"moduloOrZero(col7, 2.5)", ColumnDataType.DOUBLE},
+        {"positiveModulo(col3, 2.5)", ColumnDataType.DOUBLE},
+        {"negate(col3 * 1.5)", ColumnDataType.DOUBLE},
+        // A scale-zero decimal keeps the DECIMAL result, so that the enclosing arithmetic keeps decimal semantics.
+        {"greatest(col3, CAST(2 AS DECIMAL(5, 0)))", ColumnDataType.BIG_DECIMAL},
+        {"greatest(col7, CAST(2 AS DECIMAL(20, 0)))", ColumnDataType.BIG_DECIMAL},
+        {"greatest(CAST(col3 AS REAL), CAST(2 AS DECIMAL(8, 0)))", ColumnDataType.BIG_DECIMAL},
+        // A real BIG_DECIMAL operand keeps the BIG_DECIMAL result.
+        {"greatest(col4, 1.0)", ColumnDataType.BIG_DECIMAL},
+        {"greatest(CAST(col3 AS DOUBLE), CAST(col7 AS DECIMAL(40, 0)))", ColumnDataType.BIG_DECIMAL},
+        {"greatest(CAST(col3 AS DOUBLE), CAST(col7 AS DECIMAL(35, 2)))", ColumnDataType.BIG_DECIMAL},
+        {"negate(col4)", ColumnDataType.BIG_DECIMAL}
+    };
   }
 
   @Test
@@ -2081,6 +2119,49 @@ public class QueryCompilationTest extends QueryEnvironmentTestBase {
         + "UNNEST(COALESCE(generateArray(CAST(NULL AS INTEGER), 4), ARRAY[7])) AS g(x)",
         RANDOM_REQUEST_ID_GEN.nextLong());
     assertTrue(explain.contains("ARRAY(7)"), "expected the COALESCE fallback, got:\n" + explain);
+  }
+
+  @Test
+  public void testAggregateFunctionRewritePreservesSum0EmptyContract() {
+    String explain = _queryEnvironment.explainQuery(
+        "SET autoRewriteAggregationType=true; EXPLAIN PLAN FOR SELECT SUM(a.col3) FROM a",
+        RANDOM_REQUEST_ID_GEN.nextLong());
+    assertTrue(explain.contains("SUMINT("), "expected SUM0 to be rewritten to SUMINT, got:\n" + explain);
+    assertTrue(explain.contains("CASE(IS NOT NULL($0), $0, 0:BIGINT)"),
+        "expected rewritten SUM0 to preserve empty-is-zero contract, got:\n" + explain);
+
+    String unionCountExplain = _queryEnvironment.explainQuery(
+        "SET autoRewriteAggregationType=true; EXPLAIN PLAN FOR "
+            + "SELECT COUNT(*) FROM (SELECT col1 FROM a UNION ALL SELECT col1 FROM b) t",
+        RANDOM_REQUEST_ID_GEN.nextLong());
+    assertTrue(unionCountExplain.contains("SUMLONG("),
+        "expected rolled-up SUM0 to be rewritten to SUMLONG, got:\n" + unionCountExplain);
+    assertTrue(unionCountExplain.contains("CASE(IS NOT NULL($0), $0, 0:BIGINT)"),
+        "expected rolled-up SUM0 rewrite to coalesce NULL to 0, got:\n" + unionCountExplain);
+
+    // Non-empty GROUP BY over a non-nullable operand cannot produce NULL for SUMINT/SUMLONG, so no COALESCE
+    // wrapper Project should be inserted and SortAggregate group trim must stay intact.
+    String groupTrimExplain = _queryEnvironment.explainQuery(
+        "SET autoRewriteAggregationType=true; EXPLAIN PLAN FOR "
+            + "SELECT /*+ aggOptions(is_enable_group_trim='true') */ a.col1, SUM(a.col3) AS total "
+            + "FROM a GROUP BY a.col1 ORDER BY total DESC LIMIT 10",
+        RANDOM_REQUEST_ID_GEN.nextLong());
+    assertTrue(groupTrimExplain.contains("SUMINT("),
+        "expected SUM0 to be rewritten to SUMINT, got:\n" + groupTrimExplain);
+    assertFalse(groupTrimExplain.contains("IS NOT NULL"),
+        "expected no redundant COALESCE wrapper for non-nullable GROUP BY, got:\n" + groupTrimExplain);
+    assertTrue(groupTrimExplain.contains("limit=[10]"),
+        "expected SortAggregate group trim to remain enabled, got:\n" + groupTrimExplain);
+
+    // ROLLUP includes an empty grouping set (), so rewritten SUM0 must still be coalesced to 0.
+    String rollupExplain = _queryEnvironment.explainQuery(
+        "SET autoRewriteAggregationType=true; EXPLAIN PLAN FOR "
+            + "SELECT a.col1, SUM(a.col3) FROM a GROUP BY ROLLUP(a.col1)",
+        RANDOM_REQUEST_ID_GEN.nextLong());
+    assertTrue(rollupExplain.contains("SUMINT("),
+        "expected ROLLUP SUM0 to be rewritten to SUMINT, got:\n" + rollupExplain);
+    assertTrue(rollupExplain.contains("CASE(IS NOT NULL($1), $1, 0:BIGINT)"),
+        "expected ROLLUP SUM0 rewrite to coalesce NULL to 0 for the empty grouping set, got:\n" + rollupExplain);
   }
 
   private SqlTypeName generateArrayElementType(String arguments) {
