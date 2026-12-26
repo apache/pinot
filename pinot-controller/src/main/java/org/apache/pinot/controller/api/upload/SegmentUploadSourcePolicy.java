@@ -43,6 +43,7 @@ import org.apache.pinot.spi.plugin.PluginManager;
 public final class SegmentUploadSourcePolicy {
   private static final String NOT_ALLOWED = "Segment upload source URI is not allowed";
   private static final Pattern DOT_SEGMENT = Pattern.compile("(?:^|/)\\.{1,2}(?:/|$)");
+  private static final Pattern ENCODED_OCTET = Pattern.compile("%[0-9a-fA-F]{2}");
 
   private final URI _dataDir;
   private final List<URI> _allowedSources;
@@ -229,7 +230,9 @@ public final class SegmentUploadSourcePolicy {
   }
 
   private static boolean isNormalizedStoragePath(String path, Path storagePath) {
-    return path.indexOf('%') < 0 && path.indexOf('\\') < 0 && storagePath.equals(storagePath.normalize());
+    // A literal percent is valid in an object key. A remaining escape could change the path if decoded again.
+    return !ENCODED_OCTET.matcher(path).find() && path.indexOf('\\') < 0
+        && storagePath.equals(storagePath.normalize());
   }
 
   private static URI parseAllowedSource(String value) {

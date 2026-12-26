@@ -149,17 +149,19 @@ public class PinotSegmentUploadAuthorizationTest extends ControllerTest {
       Assert.assertEquals(segmentDownloadCount.get(), downloadsBeforeDeniedSource);
       assertNoSegmentState(TABLE_A, TABLE_A_WITH_TYPE, SEGMENT_A);
 
-      String unconfiguredStagingFile = new File(_controllerConfig.getDataDir(), "separate-staging/part.tar.gz")
-          .toURI().toString();
+      File unconfiguredStagingFile = new File(_controllerConfig.getDataDir(), "separate-staging/part.tar.gz");
+      FileUtils.copyFile(_segmentA, unconfiguredStagingFile);
       List<Header> copyHeaders = List.of(
           new BasicHeader(FileUploadDownloadClient.CustomHeaders.UPLOAD_TYPE, "METADATA"),
           new BasicHeader(FileUploadDownloadClient.CustomHeaders.COPY_SEGMENT_TO_DEEP_STORE, "true"),
-          new BasicHeader(FileUploadDownloadClient.CustomHeaders.DOWNLOAD_URI, unconfiguredStagingFile));
+          new BasicHeader(FileUploadDownloadClient.CustomHeaders.DOWNLOAD_URI,
+              unconfiguredStagingFile.toURI().toString()));
       HttpErrorStatusException stagingError = assertHttpStatus(Response.Status.BAD_REQUEST,
           () -> client.uploadSegmentMetadata(uploadUri, _segmentA.getName(), _segmentA, copyHeaders,
               uploadParameters(TABLE_A), HttpClient.DEFAULT_SOCKET_TIMEOUT_MS));
       Assert.assertTrue(stagingError.getMessage().contains(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES));
       assertNoSegmentState(TABLE_A, TABLE_A_WITH_TYPE, SEGMENT_A);
+      assertSegmentDownloadNotFound(TABLE_A, SEGMENT_A);
 
       SimpleHttpResponse uploadResponse = uploadMultipart(client, uploadUri, _segmentA, TABLE_A, List.of());
       Assert.assertEquals(uploadResponse.getStatusCode(), Response.Status.OK.getStatusCode());
@@ -387,6 +389,70 @@ public class PinotSegmentUploadAuthorizationTest extends ControllerTest {
     }
   }
 
+  @Test
+  public void testBatchMetadataCopyRequiresApprovedStaging()
+      throws Exception {
+    String segmentName = "batchMetadataCopy";
+    File segment = buildSegment(TABLE_A, segmentName, segmentName, 1);
+    File batchMetadata = createBatchMetadataTar(segment, segmentName, segment.toURI().toString());
+    URI batchUploadUri = FileUploadDownloadClient.getBatchSegmentUploadURI(URI.create(getControllerBaseApiUrl()));
+    List<Header> copyHeaders = List.of(
+        new BasicHeader(FileUploadDownloadClient.CustomHeaders.UPLOAD_TYPE,
+            FileUploadDownloadClient.FileUploadType.METADATA.name()),
+        new BasicHeader(FileUploadDownloadClient.CustomHeaders.COPY_SEGMENT_TO_DEEP_STORE, "true"));
+    try (FileUploadDownloadClient client = new FileUploadDownloadClient()) {
+      HttpErrorStatusException denied = assertHttpStatus(Response.Status.BAD_REQUEST,
+          () -> client.uploadSegmentMetadata(batchUploadUri, batchMetadata.getName(), batchMetadata, copyHeaders,
+              uploadParameters(TABLE_A), HttpClient.DEFAULT_SOCKET_TIMEOUT_MS));
+      Assert.assertTrue(denied.getMessage().contains(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES));
+      assertNoSegmentState(TABLE_A, TABLE_A_WITH_TYPE, segmentName);
+      assertSegmentDownloadNotFound(TABLE_A, segmentName);
+
+      _controllerConfig.setProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, _testDir.toURI().toString());
+      Assert.assertEquals(client.uploadSegmentMetadata(batchUploadUri, batchMetadata.getName(), batchMetadata,
+          copyHeaders, uploadParameters(TABLE_A), HttpClient.DEFAULT_SOCKET_TIMEOUT_MS).getStatusCode(),
+          Response.Status.OK.getStatusCode());
+      Assert.assertNotNull(_helixResourceManager.getSegmentMetadataZnRecord(TABLE_A_WITH_TYPE, segmentName));
+      File storedSegment = new File(new File(_controllerConfig.getDataDir(), TABLE_A), segmentName);
+      Assert.assertEquals(Files.mismatch(storedSegment.toPath(), segment.toPath()), -1L);
+    } finally {
+      _controllerConfig.clearProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES);
+    }
+  }
+
+  @Test
+  public void testReingestionMetadataCopyRequiresApprovedStaging()
+      throws Exception {
+    String segmentName = "reingestionMetadataCopy";
+    File segment = buildSegment(TABLE_A, segmentName, segmentName, 1);
+    String realtimeTableName = TableNameBuilder.REALTIME.tableNameWithType(TABLE_A);
+    URI reingestionUri = FileUploadDownloadClient.getReingestedSegmentUploadURI(URI.create(getControllerBaseApiUrl()));
+    List<NameValuePair> parameters =
+        List.of(new BasicNameValuePair(FileUploadDownloadClient.QueryParameters.TABLE_NAME, TABLE_A));
+    List<Header> copyHeaders = List.of(
+        new BasicHeader(FileUploadDownloadClient.CustomHeaders.UPLOAD_TYPE,
+            FileUploadDownloadClient.FileUploadType.METADATA.name()),
+        new BasicHeader(FileUploadDownloadClient.CustomHeaders.COPY_SEGMENT_TO_DEEP_STORE, "true"),
+        new BasicHeader(FileUploadDownloadClient.CustomHeaders.DOWNLOAD_URI, segment.toURI().toString()));
+    try (FileUploadDownloadClient client = new FileUploadDownloadClient()) {
+      HttpErrorStatusException denied = assertHttpStatus(Response.Status.BAD_REQUEST,
+          () -> client.uploadSegmentMetadata(reingestionUri, segmentName, segment, copyHeaders, parameters,
+              HttpClient.DEFAULT_SOCKET_TIMEOUT_MS));
+      Assert.assertTrue(denied.getMessage().contains(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES));
+      assertNoSegmentState(TABLE_A, realtimeTableName, segmentName);
+
+      _controllerConfig.setProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, _testDir.toURI().toString());
+      // Approved staging proceeds to the segment metadata lookup. No real-time commit is staged in this fixture.
+      HttpErrorStatusException missingMetadata = assertHttpStatus(Response.Status.NOT_FOUND,
+          () -> client.uploadSegmentMetadata(reingestionUri, segmentName, segment, copyHeaders, parameters,
+              HttpClient.DEFAULT_SOCKET_TIMEOUT_MS));
+      Assert.assertTrue(missingMetadata.getMessage().contains("Failed to find segment ZK metadata"));
+      assertNoSegmentState(TABLE_A, realtimeTableName, segmentName);
+    } finally {
+      _controllerConfig.clearProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES);
+    }
+  }
+
   private void addTable(String tableName)
       throws Exception {
     Schema schema = new Schema.SchemaBuilder().setSchemaName(tableName)
@@ -480,6 +546,13 @@ public class PinotSegmentUploadAuthorizationTest extends ControllerTest {
   private void assertNoSegmentState(String rawTableName, String tableNameWithType, String segmentName) {
     Assert.assertNull(_helixResourceManager.getSegmentMetadataZnRecord(tableNameWithType, segmentName));
     Assert.assertFalse(new File(new File(_controllerConfig.getDataDir(), rawTableName), segmentName).exists());
+  }
+
+  private void assertSegmentDownloadNotFound(String rawTableName, String segmentName)
+      throws IOException {
+    URI uri = URI.create(_controllerRequestURLBuilder.forSegmentDownload(rawTableName, segmentName));
+    Assert.assertEquals(getHttpClient().sendGetRequest(uri, null).getStatusCode(),
+        Response.Status.NOT_FOUND.getStatusCode());
   }
 
   private static HttpErrorStatusException assertHttpStatus(Response.Status expectedStatus, ThrowingRunnable request)
