@@ -23,12 +23,14 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pinot.common.request.PinotQuery;
 import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.request.context.FilterContext;
 import org.apache.pinot.common.request.context.FunctionContext;
 import org.apache.pinot.common.request.context.OrderByExpressionContext;
+import org.apache.pinot.common.request.context.RequestContextUtils;
 import org.apache.pinot.common.request.context.predicate.EqPredicate;
 import org.apache.pinot.common.request.context.predicate.InPredicate;
 import org.apache.pinot.common.request.context.predicate.Predicate;
@@ -38,6 +40,7 @@ import org.apache.pinot.core.query.aggregation.function.AggregationFunction;
 import org.apache.pinot.core.query.aggregation.function.CountAggregationFunction;
 import org.apache.pinot.core.query.aggregation.function.MinAggregationFunction;
 import org.apache.pinot.core.query.aggregation.function.SumAggregationFunction;
+import org.apache.pinot.core.query.optimizer.QueryOptimizer;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
@@ -831,6 +834,118 @@ public class BrokerRequestToQueryContextConverterTest {
     query = "SELECT * FROM testTable WHERE NOT 1 = 0";
     queryContext = QueryContextConverterUtils.getQueryContext(query);
     assertNull(queryContext.getFilter());
+  }
+
+  @Test
+  public void testTextMatchBooleanTest() {
+    assertTextMatchBooleanTest(BrokerRequestToQueryContextConverterTest::getFilter);
+    assertTextMatchBooleanTest(BrokerRequestToQueryContextConverterTest::getOptimizedFilter);
+    assertTextMatchBooleanTest(BrokerRequestToQueryContextConverterTest::getExpressionFilter);
+    assertTextMatchBooleanTest(BrokerRequestToQueryContextConverterTest::getAggregationFilter);
+
+    // REGEXP_LIKE is also a scalar function, which evaluates the test
+    Predicate regexpLikeComparison = getFilter("REGEXP_LIKE(foo, 'bar') = FALSE").getPredicate();
+    assertEquals(regexpLikeComparison.getType(), Predicate.Type.EQ);
+    assertEquals(regexpLikeComparison.getLhs().getFunction().getFunctionName(), "regexp_like");
+    Predicate regexpLikeIsFalse = getFilter("REGEXP_LIKE(foo, 'bar') IS FALSE").getPredicate();
+    assertEquals(regexpLikeIsFalse.getType(), Predicate.Type.EQ);
+    assertEquals(regexpLikeIsFalse.getLhs().getFunction().getFunctionName(), "isfalse");
+  }
+
+  private static void assertTextMatchBooleanTest(Function<String, FilterContext> filterProvider) {
+    String textMatch = "TEXT_MATCH(foo, 'bar')";
+    FilterContext filter = filterProvider.apply(textMatch);
+    assertEquals(filter.getType(), FilterContext.Type.PREDICATE);
+    List<String> tests = List.of(
+        textMatch + " = TRUE",
+        textMatch + " <> FALSE",
+        textMatch + " IS TRUE",
+        textMatch + " IS NOT FALSE",
+        "TRUE = " + textMatch,
+        textMatch + " = 'true'",
+        textMatch + " = 1",
+        textMatch + " IN (TRUE)",
+        textMatch + " IN ('true', TRUE)",
+        textMatch + " IN (TRUE, 'true')",
+        textMatch + " NOT IN (FALSE)",
+        "NOT (" + textMatch + " = FALSE)",
+        "(" + textMatch + " = FALSE) IS NOT TRUE",
+        "(NOT " + textMatch + ") IS FALSE"
+    );
+    for (String test : tests) {
+      assertEquals(filterProvider.apply(test), filter, test);
+    }
+
+    FilterContext negatedFilter = FilterContext.forNot(filter);
+    List<String> negatedTests = List.of(
+        "NOT " + textMatch,
+        textMatch + " = FALSE",
+        textMatch + " <> TRUE",
+        textMatch + " IS FALSE",
+        textMatch + " IS NOT TRUE",
+        "FALSE = " + textMatch,
+        textMatch + " = 'false'",
+        textMatch + " = 0",
+        textMatch + " IN (FALSE)",
+        textMatch + " IN ('false', FALSE)",
+        textMatch + " IN (FALSE, 'false')",
+        textMatch + " NOT IN (TRUE)",
+        "NOT (" + textMatch + " IS TRUE)",
+        "NOT (" + textMatch + " = TRUE)",
+        "(NOT " + textMatch + ") = TRUE",
+        "(" + textMatch + " = TRUE) IS FALSE"
+    );
+    for (String test : negatedTests) {
+      assertEquals(filterProvider.apply(test), negatedFilter, test);
+    }
+
+    // A test that is true for both values of the function is the filter OR its negation
+    FilterContext eitherFilter = FilterContext.forOr(List.of(filter, negatedFilter));
+    List<String> eitherTests = List.of(
+        textMatch + " IN (TRUE, FALSE)",
+        textMatch + " IN (FALSE, TRUE)",
+        textMatch + " = TRUE OR " + textMatch + " = FALSE"
+    );
+    for (String test : eitherTests) {
+      assertEquals(filterProvider.apply(test), eitherFilter, test);
+    }
+
+    // A test that is true for no value of the function is the filter AND its negation
+    FilterContext neitherFilter = FilterContext.forAnd(List.of(filter, negatedFilter));
+    List<String> neitherTests = List.of(
+        textMatch + " NOT IN (TRUE, FALSE)",
+        "(" + textMatch + " IN (TRUE, FALSE)) = FALSE"
+    );
+    for (String test : neitherTests) {
+      assertEquals(filterProvider.apply(test), neitherFilter, test);
+    }
+
+    // A boolean test of a column stays a predicate on the column
+    Predicate columnTest = filterProvider.apply("foo = TRUE").getPredicate();
+    assertEquals(columnTest.getType(), Predicate.Type.EQ);
+    assertEquals(columnTest.getLhs().getIdentifier(), "foo");
+  }
+
+  private static FilterContext getFilter(String filter) {
+    return QueryContextConverterUtils.getQueryContext("SELECT * FROM testTable WHERE " + filter).getFilter();
+  }
+
+  /// Returns the filter of a query that is optimized before it is converted.
+  private static FilterContext getOptimizedFilter(String filter) {
+    PinotQuery pinotQuery = CalciteSqlParser.compileToPinotQuery("SELECT * FROM testTable WHERE " + filter);
+    new QueryOptimizer().optimize(pinotQuery, null);
+    return QueryContextConverterUtils.getQueryContext(pinotQuery).getFilter();
+  }
+
+  /// Returns the filter of an expression that is compiled without the query rewriters.
+  private static FilterContext getExpressionFilter(String filter) {
+    return RequestContextUtils.getFilter(CalciteSqlParser.compileToExpression(filter));
+  }
+
+  private static FilterContext getAggregationFilter(String filter) {
+    QueryContext queryContext =
+        QueryContextConverterUtils.getQueryContext("SELECT COUNT(*) FILTER(WHERE " + filter + ") FROM testTable");
+    return queryContext.getFilteredAggregationFunctions().get(0).getRight();
   }
 
   @Test
