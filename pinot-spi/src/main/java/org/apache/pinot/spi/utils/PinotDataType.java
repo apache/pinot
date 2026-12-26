@@ -544,7 +544,12 @@ public enum PinotDataType {
 
     @Override
     public boolean toBoolean(Object value) {
-      return !value.equals(BigDecimal.ZERO);
+      // BigDecimal.equals() is scale-sensitive (0.0 does not equal ZERO), so test the numerical value.
+      // A mixed-type MV array can dispatch a non-BigDecimal element here when the source type is inferred
+      // from the first element; fall back to the element's own type instead of casting to BigDecimal.
+      return value instanceof BigDecimal
+          ? ((BigDecimal) value).signum() != 0
+          : getSingleValueType(value).toBoolean(value);
     }
 
     @Override
@@ -1655,7 +1660,11 @@ public enum PinotDataType {
       BigDecimal[] bigDecimalArray = new BigDecimal[length];
       PinotDataType singleValueType = getSingleValueType();
       for (int i = 0; i < length; i++) {
-        bigDecimalArray[i] = singleValueType.toBigDecimal(valueArray[i]);
+        try {
+          bigDecimalArray[i] = singleValueType.toBigDecimal(valueArray[i]);
+        } catch (ClassCastException e) {
+          bigDecimalArray[i] = anyToBigDecimal(valueArray[i]);
+        }
       }
       return bigDecimalArray;
     }
@@ -1673,7 +1682,11 @@ public enum PinotDataType {
       boolean[] booleanArray = new boolean[length];
       PinotDataType singleValueType = getSingleValueType();
       for (int i = 0; i < length; i++) {
-        booleanArray[i] = singleValueType.toBoolean(valueArray[i]);
+        try {
+          booleanArray[i] = singleValueType.toBoolean(valueArray[i]);
+        } catch (ClassCastException e) {
+          booleanArray[i] = anyToBoolean(valueArray[i]);
+        }
       }
       return booleanArray;
     }
@@ -1691,7 +1704,11 @@ public enum PinotDataType {
       Boolean[] booleanArray = new Boolean[length];
       PinotDataType singleValueType = getSingleValueType();
       for (int i = 0; i < length; i++) {
-        booleanArray[i] = singleValueType.toBoolean(valueArray[i]);
+        try {
+          booleanArray[i] = singleValueType.toBoolean(valueArray[i]);
+        } catch (ClassCastException e) {
+          booleanArray[i] = anyToBoolean(valueArray[i]);
+        }
       }
       return booleanArray;
     }
@@ -1709,7 +1726,11 @@ public enum PinotDataType {
       Timestamp[] timestampArray = new Timestamp[length];
       PinotDataType singleValueType = getSingleValueType();
       for (int i = 0; i < length; i++) {
-        timestampArray[i] = singleValueType.toTimestamp(valueArray[i]);
+        try {
+          timestampArray[i] = singleValueType.toTimestamp(valueArray[i]);
+        } catch (ClassCastException e) {
+          timestampArray[i] = anyToTimestamp(valueArray[i]);
+        }
       }
       return timestampArray;
     }
@@ -1727,7 +1748,18 @@ public enum PinotDataType {
       String[] stringArray = new String[length];
       PinotDataType singleValueType = getSingleValueType();
       for (int i = 0; i < length; i++) {
-        stringArray[i] = singleValueType.toString(valueArray[i]);
+        Object element = valueArray[i];
+        try {
+          // The source type is inferred from the first element, so mixed-type arrays (e.g. JSON [1.5, 2])
+          // can hold elements of other types. A BigDecimal element must still use toPlainString(): the
+          // other types' permissive value.toString() would silently keep exponent form ("1E+7") without
+          // throwing ClassCastException.
+          stringArray[i] = element instanceof BigDecimal
+              ? anyToString(element)
+              : singleValueType.toString(element);
+        } catch (ClassCastException e) {
+          stringArray[i] = anyToString(element);
+        }
       }
       return stringArray;
     }
@@ -2016,6 +2048,22 @@ public enum PinotDataType {
 
   private static double anyToDouble(Object val) {
     return getSingleValueType(val).toDouble(val);
+  }
+
+  private static BigDecimal anyToBigDecimal(Object val) {
+    return getSingleValueType(val).toBigDecimal(val);
+  }
+
+  private static String anyToString(Object val) {
+    return getSingleValueType(val).toString(val);
+  }
+
+  private static boolean anyToBoolean(Object val) {
+    return getSingleValueType(val).toBoolean(val);
+  }
+
+  private static Timestamp anyToTimestamp(Object val) {
+    return getSingleValueType(val).toTimestamp(val);
   }
 
   /// Returns the [PinotDataType] for the given [FieldSpec] for data ingestion purpose. Returns object array
