@@ -29,11 +29,13 @@ import javax.annotation.Nullable;
 import org.apache.calcite.rel.RelFieldCollation;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.query.planner.plannode.AggregateNode;
+import org.apache.pinot.query.planner.plannode.BaseMailboxReceiveNode;
 import org.apache.pinot.query.planner.plannode.EnrichedJoinNode;
 import org.apache.pinot.query.planner.plannode.ExchangeNode;
 import org.apache.pinot.query.planner.plannode.ExplainedNode;
 import org.apache.pinot.query.planner.plannode.FilterNode;
 import org.apache.pinot.query.planner.plannode.JoinNode;
+import org.apache.pinot.query.planner.plannode.MailboxMergeReceiveNode;
 import org.apache.pinot.query.planner.plannode.MailboxReceiveNode;
 import org.apache.pinot.query.planner.plannode.MailboxSendNode;
 import org.apache.pinot.query.planner.plannode.MvAggregateNode;
@@ -405,11 +407,25 @@ public class EquivalentStagesFinder {
       }
 
       @Override
+      @SuppressWarnings("deprecation") // Legacy plans can still differ in their sender ordering flag.
       public Match visitMailboxReceive(MailboxReceiveNode node1, PlanNode node2) {
         if (!(node2 instanceof MailboxReceiveNode)) {
           return null;
         }
         MailboxReceiveNode that = (MailboxReceiveNode) node2;
+        return node1.isSort() == that.isSort() && node1.isSortedOnSender() == that.isSortedOnSender()
+            ? areReceivesEquivalent(node1, that)
+            : null;
+      }
+
+      @Override
+      public Match visitMailboxMergeReceive(MailboxMergeReceiveNode node1, PlanNode node2) {
+        return node2 instanceof MailboxMergeReceiveNode
+            ? areReceivesEquivalent(node1, (MailboxMergeReceiveNode) node2)
+            : null;
+      }
+
+      private Match areReceivesEquivalent(BaseMailboxReceiveNode node1, BaseMailboxReceiveNode that) {
         MailboxSendNode node1Sender = node1.getSender();
         String nullSenderMessage = "This method should only be called at planning time, when the sender for a receiver "
             + "node shall be not null.";
@@ -421,21 +437,19 @@ public class EquivalentStagesFinder {
         // already visited, so they are equivalent only if they are in the same group.
         Preconditions.checkState(
             _equivalentStages.containsStage(node1Sender) && _equivalentStages.containsStage(node2Sender),
-            "The senders of stages %s and %s were not visited yet", node1.getStageId(), node2.getStageId());
-        if (!_equivalentStages.getGroup(node1Sender).contains(node2Sender) || !sameHints(node1, node2)) {
+            "The senders of stages %s and %s were not visited yet", node1.getStageId(), that.getStageId());
+        if (!_equivalentStages.getGroup(node1Sender).contains(node2Sender) || !sameHints(node1, that)) {
           return null;
         }
         List<Object> ids1 = spoolColumnIds(node1Sender);
         List<Object> ids2 = spoolColumnIds(node2Sender);
 
-        // Fields of MailboxReceiveNode that are deliberately not compared here are listed, with the reason, in
+        // Fields of BaseMailboxReceiveNode that are deliberately not compared here are listed, with the reason, in
         // NodeEquivalenceFieldCoverageTest.NOT_COMPARED.
         if (!mapKeys(node1.getKeys(), ids1).equals(mapKeys(that.getKeys(), ids2))
             || node1.getDistributionType() != that.getDistributionType()
             // TODO: Sort, sort on sender and collations can probably be removed from the equivalence check, but would
             //  require some extra checks or transformation on the spooling logic. We are not doing that for now.
-            || node1.isSort() != that.isSort()
-            || node1.isSortedOnSender() != that.isSortedOnSender()
             || !mapCollations(node1.getCollations(), ids1).equals(mapCollations(that.getCollations(), ids2))
             || node1.getExchangeType() != that.getExchangeType()) {
           return null;
