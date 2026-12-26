@@ -20,6 +20,7 @@ package org.apache.pinot.broker.routing.instanceselector;
 
 import java.util.Collection;
 import java.util.Map;
+import javax.annotation.Nullable;
 import org.apache.pinot.broker.routing.adaptiveserverselector.PriorityPoolInstanceSelector;
 import org.apache.pinot.broker.routing.adaptiveserverselector.ServerSelectionContext;
 
@@ -38,6 +39,8 @@ import org.apache.pinot.broker.routing.adaptiveserverselector.ServerSelectionCon
 /// If AdaptiveServerSelection is disabled, the selection algorithm will always evenly distribute the traffic to all
 /// replicas of each segment, and will try to select different replica id for each segment. The algorithm is very
 /// light-weight and will do best effort to balance the number of segments served by each selected server instance.
+/// When the query sets `orderedPreferredPools`, it does so among the replicas in the first preferred pool that has one
+/// (see [PreferredPoolFilter]).
 public class BalancedInstanceSelector extends BaseInstanceSelector {
 
   @Override
@@ -48,9 +51,10 @@ public class BalancedInstanceSelector extends BaseInstanceSelector {
     if (_priorityPoolInstanceSelector != null) {
       collector = selectAdaptive(segments, segmentStates, ctx);
     } else if (ctx.isUseFixedReplica()) {
-      collector = selectSameCandidateIndex(segments, segmentStates, _tableNameHashForFixedReplicaRouting);
+      collector = selectSameCandidateIndex(segments, segmentStates, _tableNameHashForFixedReplicaRouting,
+          PreferredPoolFilter.forQuery(ctx));
     } else {
-      collector = selectRoundRobin(segments, requestId, segmentStates);
+      collector = selectRoundRobin(segments, requestId, segmentStates, PreferredPoolFilter.forQuery(ctx));
     }
     collector.emitPoolSegQueries(_brokerMetrics, queryOptions);
     return collector.build();
@@ -72,14 +76,20 @@ public class BalancedInstanceSelector extends BaseInstanceSelector {
   }
 
   /// Selects, for the i-th routable segment, the candidate at index `(requestId + i) % numCandidates`, so that
-  /// consecutive segments are selected on different candidates.
-  private SelectionCollector selectRoundRobin(Collection<String> segments, int requestId, SegmentStates segmentStates) {
+  /// consecutive segments are selected on different candidates. With a preferred pool filter, the index is taken among
+  /// the candidates the filter considers instead.
+  private SelectionCollector selectRoundRobin(Collection<String> segments, int requestId, SegmentStates segmentStates,
+      @Nullable PreferredPoolFilter preferredPoolFilter) {
     SelectionCollector collector = new SelectionCollector(segmentStates, segments.size(), true);
     int numCandidates = 0;
     int candidateIndex = 0;
     for (String segment : segments) {
       GroupRouting routing = collector.resolveRouting(segment);
       if (routing != null) {
+        if (preferredPoolFilter != null) {
+          collector.add(routing, preferredPoolFilter.select(routing, requestId++), segment);
+          continue;
+        }
         if (routing.getNumCandidates() != numCandidates) {
           numCandidates = routing.getNumCandidates();
           candidateIndex = requestId % numCandidates;

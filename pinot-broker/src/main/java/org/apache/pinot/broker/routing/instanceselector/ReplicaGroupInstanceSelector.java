@@ -53,6 +53,11 @@ import org.apache.pinot.common.utils.config.QueryOptionsUtils;
 /// is much greater than available servers, then ReplicaGroupInstanceSelector will behave similar to
 /// BalancedInstanceSelector.
 ///
+/// If the query option ORDERED_PREFERRED_POOLS is provided and AdaptiveServerSelection is disabled, the candidate index
+/// is taken among the instances in the first preferred pool that has one for the segment, or among all the instances
+/// when none has (see [PreferredPoolFilter]). As the segments of mirror servers have the same instances, they are still
+/// selected on the same instance.
+///
 /// If AdaptiveServerSelection is enabled, a single snapshot of the server ranking is fetched. This ranking is
 /// referenced to pick the best available server for each segment. The algorithm ends up picking the minimum number of
 /// servers required to process a query because it references a single snapshot of the server rankings. Currently,
@@ -86,16 +91,19 @@ public class ReplicaGroupInstanceSelector extends BaseInstanceSelector {
     Integer numReplicaGroupsToQuery = QueryOptionsUtils.getNumReplicaGroupsToQuery(ctx.getQueryOptions());
     // With fixed replica routing, the candidate index is derived from the raw table name instead of the request id
     int baseIndex = ctx.isUseFixedReplica() ? _tableNameHashForFixedReplicaRouting : requestId;
+    // Without the adaptive server selection, the preferred pools narrow the candidates the rule below applies to
+    PreferredPoolFilter preferredPoolFilter = PreferredPoolFilter.forQuery(ctx);
     SelectionCollector collector = numReplicaGroupsToQuery != null && numReplicaGroupsToQuery > 1
-        ? selectRotatingCandidateIndex(segments, segmentStates, baseIndex, numReplicaGroupsToQuery)
-        : selectSameCandidateIndex(segments, segmentStates, baseIndex);
+        ? selectRotatingCandidateIndex(segments, segmentStates, baseIndex, numReplicaGroupsToQuery, preferredPoolFilter)
+        : selectSameCandidateIndex(segments, segmentStates, baseIndex, preferredPoolFilter);
     collector.emitPoolSegQueries(_brokerMetrics, ctx.getQueryOptions());
     return collector.build();
   }
 
   /// Spreads the segments over the given number of replica groups, by advancing the candidate index for each segment.
+  /// With a preferred pool filter, the index is taken among the candidates the filter considers.
   private SelectionCollector selectRotatingCandidateIndex(Collection<String> segments, SegmentStates segmentStates,
-      int baseIndex, int numReplicaGroupsToQuery) {
+      int baseIndex, int numReplicaGroupsToQuery, @Nullable PreferredPoolFilter preferredPoolFilter) {
     SelectionCollector collector = new SelectionCollector(segmentStates, segments.size(), true);
     int numReplicaGroups = numReplicaGroupsToQuery;
     int replicaOffset = 0;
@@ -104,8 +112,16 @@ public class ReplicaGroupInstanceSelector extends BaseInstanceSelector {
       if (routing == null) {
         continue;
       }
-      int numCandidates = routing.getNumCandidates();
-      collector.add(routing, Math.floorMod(baseIndex + replicaOffset, numCandidates), segment);
+      int numCandidates;
+      int candidateIndex;
+      if (preferredPoolFilter != null) {
+        numCandidates = preferredPoolFilter.getNumCandidates(routing);
+        candidateIndex = preferredPoolFilter.select(routing, baseIndex + replicaOffset);
+      } else {
+        numCandidates = routing.getNumCandidates();
+        candidateIndex = Math.floorMod(baseIndex + replicaOffset, numCandidates);
+      }
+      collector.add(routing, candidateIndex, segment);
       if (numReplicaGroups > numCandidates) {
         numReplicaGroups = numCandidates;
       }

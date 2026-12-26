@@ -1590,14 +1590,16 @@ public class WorkerManager {
 
     Map<Integer, QueryServerInstance> workerIdToServerInstanceMap = new HashMap<>();
     Map<Integer, Map<String, SegmentsToQuery>> workerIdToSegmentsMap = new HashMap<>();
+    // The colocated workers follow the query's preferred pools like the other leaf stages
+    List<Integer> preferredPools = QueryOptionsUtils.getOrderedPreferredPools(context.getPlannerContext().getOptions());
     if (numPartitionsPerWorker == 1) {
       assignOnePartitionPerWorker(tableName, context.getRequestId(), partitionInfoMap, partitionClassIds,
-          partitionsToKeep, paddingInfo, _routingManager.getEnabledServerInstanceMap(), workerIdToServerInstanceMap,
-          workerIdToSegmentsMap);
+          partitionsToKeep, paddingInfo, _routingManager.getEnabledServerInstanceMap(), preferredPools,
+          workerIdToServerInstanceMap, workerIdToSegmentsMap);
     } else {
       assignMultiplePartitionsPerWorker(tableName, context.getRequestId(), numWorkers, partitionInfoMap,
           partitionClassIds, partitionsToKeep, paddingInfo, _routingManager.getEnabledServerInstanceMap(),
-          workerIdToServerInstanceMap, workerIdToSegmentsMap);
+          preferredPools, workerIdToServerInstanceMap, workerIdToSegmentsMap);
     }
     checkLeafWorkerAssignment(tableName, partitionClassIds, workerIdToServerInstanceMap, workerIdToSegmentsMap);
     metadata.setWorkerIdToServerInstanceMap(workerIdToServerInstanceMap);
@@ -1695,7 +1697,7 @@ public class WorkerManager {
   /// a partition id; which of them get a worker is decided by [#selectPartitionsToAssign].
   private void assignOnePartitionPerWorker(String tableName, long requestId, PartitionInfo[] partitionInfoMap,
       @Nullable int[] partitionClassIds, @Nullable Set<Integer> partitionsToKeep, @Nullable PaddingInfo paddingInfo,
-      Map<String, ServerInstance> enabledServerInstanceMap,
+      Map<String, ServerInstance> enabledServerInstanceMap, List<Integer> preferredPools,
       Map<Integer, QueryServerInstance> workerIdToServerInstanceMap,
       Map<Integer, Map<String, SegmentsToQuery>> workerIdToSegmentsMap) {
     int[] partitionIds = selectPartitionsToAssign(partitionInfoMap.length, partitionClassIds, partitionsToKeep);
@@ -1709,15 +1711,16 @@ public class WorkerManager {
         //       won't be able to directly return empty response.
         Preconditions.checkState(paddingInfo != null && paddingInfo._classCandidates.containsKey(partitionId),
             "Failed to find any segment for table: %s, partition: %s", tableName, partitionId);
-        assignPaddedWorker(tableName, requestId, partitionId, paddingInfo, enabledServerInstanceMap, workerId,
-            workerIdToServerInstanceMap, workerIdToSegmentsMap);
+        assignPaddedWorker(tableName, requestId, partitionId, paddingInfo, enabledServerInstanceMap, preferredPools,
+            workerId, workerIdToServerInstanceMap, workerIdToSegmentsMap);
         continue;
       }
       // NOTE: Pick worker based on the request id plus the partition id (not a running counter) so that the same worker
       //       is picked across different table scans when the segments for the same partition are colocated, and so
       //       that skipping pruned or empty partitions does not shift the server assignment of the surviving ones.
       ServerInstance serverInstance =
-          pickEnabledServer(partitionInfo._fullyReplicatedServers, enabledServerInstanceMap, requestId + partitionId);
+          pickEnabledServer(partitionInfo._fullyReplicatedServers, enabledServerInstanceMap, requestId + partitionId,
+              preferredPools);
       Preconditions.checkState(serverInstance != null,
           "Failed to find enabled fully replicated server for table: %s, partition: %s", tableName, partitionId);
       workerIdToServerInstanceMap.put(workerId, new QueryServerInstance(serverInstance));
@@ -1767,7 +1770,7 @@ public class WorkerManager {
   private void assignMultiplePartitionsPerWorker(String tableName, long requestId, int numWorkers,
       PartitionInfo[] partitionInfoMap, @Nullable int[] partitionClassIds, @Nullable Set<Integer> partitionsToKeep,
       @Nullable PaddingInfo paddingInfo, Map<String, ServerInstance> enabledServerInstanceMap,
-      Map<Integer, QueryServerInstance> workerIdToServerInstanceMap,
+      List<Integer> preferredPools, Map<Integer, QueryServerInstance> workerIdToServerInstanceMap,
       Map<Integer, Map<String, SegmentsToQuery>> workerIdToSegmentsMap) {
     int numPartitions = partitionInfoMap.length;
     int numPartitionsPerWorker = numPartitions / numWorkers;
@@ -1798,8 +1801,8 @@ public class WorkerManager {
       if (fullyReplicatedServers == null) {
         // Pad a class the colocated group keeps but this table has no data in, see assignPaddedWorker.
         if (paddingInfo != null && paddingInfo._classCandidates.containsKey(classId)) {
-          assignPaddedWorker(tableName, requestId, classId, paddingInfo, enabledServerInstanceMap, workerId,
-              workerIdToServerInstanceMap, workerIdToSegmentsMap);
+          assignPaddedWorker(tableName, requestId, classId, paddingInfo, enabledServerInstanceMap, preferredPools,
+              workerId, workerIdToServerInstanceMap, workerIdToSegmentsMap);
           workerId++;
           continue;
         }
@@ -1814,7 +1817,7 @@ public class WorkerManager {
       //       worker is picked across different table scans when the segments for the same partition are colocated, and
       //       so that skipping fully-pruned or dropped classes does not shift the assignment of the surviving ones.
       ServerInstance serverInstance =
-          pickEnabledServer(fullyReplicatedServers, enabledServerInstanceMap, requestId + classId);
+          pickEnabledServer(fullyReplicatedServers, enabledServerInstanceMap, requestId + classId, preferredPools);
       Preconditions.checkState(serverInstance != null,
           "Failed to find enabled fully replicated server for table: %s, partition class: %s, partitions per worker: "
               + "%s", tableName, classId, numPartitionsPerWorker);
@@ -1839,17 +1842,19 @@ public class WorkerManager {
   /// [#collectHostingServers]), because the server resolves one data manager per key in the map and fails the query
   /// when it is missing.
   private static void assignPaddedWorker(String tableName, long requestId, int classId, PaddingInfo paddingInfo,
-      Map<String, ServerInstance> enabledServerInstanceMap, int workerId,
+      Map<String, ServerInstance> enabledServerInstanceMap, List<Integer> preferredPools, int workerId,
       Map<Integer, QueryServerInstance> workerIdToServerInstanceMap,
       Map<Integer, Map<String, SegmentsToQuery>> workerIdToSegmentsMap) {
     Set<String> peerServers = paddingInfo._classCandidates.get(classId);
     // The callers only pad a class the colocated group decided to pad, so there is always a candidate set for it.
     assert peerServers != null;
     Map<String, String> hostingServers = paddingInfo._hostingServers;
-    ServerInstance serverInstance = pickEnabledServer(peerServers, enabledServerInstanceMap, requestId + classId);
+    ServerInstance serverInstance =
+        pickEnabledServer(peerServers, enabledServerInstanceMap, requestId + classId, preferredPools);
     String tableType = serverInstance != null ? hostingServers.get(serverInstance.getInstanceId()) : null;
     if (tableType == null) {
-      serverInstance = pickEnabledServer(hostingServers.keySet(), enabledServerInstanceMap, requestId + classId);
+      serverInstance =
+          pickEnabledServer(hostingServers.keySet(), enabledServerInstanceMap, requestId + classId, preferredPools);
       Preconditions.checkState(serverInstance != null,
           "Failed to find an enabled server hosting table: %s for the empty worker of partition class: %s", tableName,
           classId);
@@ -2214,6 +2219,31 @@ public class WorkerManager {
   /// that has all the other segments, and queries the deferred ones only if that server has loaded them.
   private static SegmentsToQuery toSegmentsToQuery(TablePartitionReplicatedServersInfo.PartitionInfo partitionInfo) {
     return new SegmentsToQuery(partitionInfo._segments, partitionInfo._optionalSegments);
+  }
+
+  /// Picks an enabled server deterministically based on the given index to pick, among the candidates in the first of
+  /// the given preferred pools that has an enabled one, or among all the candidates when none has. The pick depends
+  /// only on the candidates, the index and the pools, so the scans of colocated tables still pick the same server for
+  /// the same partition, in the query's pool.
+  @VisibleForTesting
+  @Nullable
+  static ServerInstance pickEnabledServer(Set<String> candidates, Map<String, ServerInstance> enabledServerInstanceMap,
+      long indexToPick, List<Integer> preferredPools) {
+    for (int pool : preferredPools) {
+      List<String> candidatesInPool = new ArrayList<>();
+      for (String candidate : candidates) {
+        ServerInstance serverInstance = enabledServerInstanceMap.get(candidate);
+        if (serverInstance != null && serverInstance.getPool() == pool) {
+          candidatesInPool.add(candidate);
+        }
+      }
+      if (!candidatesInPool.isEmpty()) {
+        candidatesInPool.sort(null);
+        return enabledServerInstanceMap.get(
+            candidatesInPool.get((int) ((indexToPick & Long.MAX_VALUE) % candidatesInPool.size())));
+      }
+    }
+    return pickEnabledServer(candidates, enabledServerInstanceMap, indexToPick);
   }
 
   /// Picks an enabled server deterministically based on the given index to pick.
