@@ -16,6 +16,7 @@
  * specific language governing permissions and limitations
  * under the License.
  */
+
 package org.apache.pinot.spi.eventlistener.query;
 
 import com.google.common.base.Preconditions;
@@ -48,7 +49,7 @@ public class BrokerQueryEventListenerFactory {
   }
 
   /// Initializes BrokerQueryEventListener with event-listener configurations.
-  /// @param config The subset of the configuration containing the event-listener-related keys
+  /// @param config        The subset of the configuration containing the event-listener-related keys
   private static void initializeBrokerQueryEventListener(PinotConfiguration config) {
     String brokerQueryEventListenerClassName =
         config.getProperty(CONFIG_OF_BROKER_EVENT_LISTENER_CLASS_NAME, DEFAULT_BROKER_EVENT_LISTENER_CLASS_NAME);
