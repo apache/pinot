@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.spi.config.table;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonPropertyDescription;
 import com.google.common.base.Preconditions;
 import java.util.List;
@@ -113,8 +114,9 @@ public class UpsertConfig extends BaseJsonConfig {
   @JsonPropertyDescription("Whether to enable compaction during segment commit time to remove invalid records")
   private boolean _enableCommitTimeCompaction;
 
-  @JsonPropertyDescription("Configure the way to provide consistent view for upsert table")
-  private ConsistencyMode _consistencyMode = ConsistencyMode.NONE;
+  @JsonPropertyDescription("Configure the way to provide consistent view for upsert table. Defaults to NONE")
+  @Nullable
+  private ConsistencyMode _consistencyMode;
 
   @JsonPropertyDescription("Refresh interval when using the snapshot consistency mode")
   private long _upsertViewRefreshIntervalMs = 3000;
@@ -309,7 +311,17 @@ public class UpsertConfig extends BaseJsonConfig {
     _enableCommitTimeCompaction = enableCommitTimeCompaction;
   }
 
+  /// Returns the consistency mode, or `NONE` when it is not set.
   public ConsistencyMode getConsistencyMode() {
+    return _consistencyMode != null ? _consistencyMode : ConsistencyMode.NONE;
+  }
+
+  /// Returns the consistency mode as configured, or `null` when it is not set. This lets a caller that creates tables
+  /// apply its own default without overriding an explicit `NONE`. Read it before the config is serialized: the JSON
+  /// contains the value from [#getConsistencyMode()], so an unset mode reads back as an explicit `NONE`.
+  @JsonIgnore
+  @Nullable
+  public ConsistencyMode getConfiguredConsistencyMode() {
     return _consistencyMode;
   }
 

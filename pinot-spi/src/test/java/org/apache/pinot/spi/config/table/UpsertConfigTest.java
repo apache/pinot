@@ -18,12 +18,16 @@
  */
 package org.apache.pinot.spi.config.table;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import org.apache.pinot.spi.utils.JsonUtils;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNull;
 
 
 public class UpsertConfigTest {
@@ -52,5 +56,28 @@ public class UpsertConfigTest {
     UpsertConfig upsertConfig = new UpsertConfig(UpsertConfig.Mode.PARTIAL);
     assertEquals(upsertConfig.getHashFunction(), HashFunction.NONE);
     assertEquals(upsertConfig.getDefaultPartialUpsertStrategy(), UpsertConfig.Strategy.OVERWRITE);
+    assertEquals(upsertConfig.getConsistencyMode(), UpsertConfig.ConsistencyMode.NONE);
+  }
+
+  @Test
+  public void testConfiguredConsistencyMode()
+      throws Exception {
+    // Not set: resolves to NONE, and the raw value is null
+    UpsertConfig unset = JsonUtils.stringToObject("{\"mode\":\"FULL\"}", UpsertConfig.class);
+    assertEquals(unset.getConsistencyMode(), UpsertConfig.ConsistencyMode.NONE);
+    assertNull(unset.getConfiguredConsistencyMode());
+
+    // The JSON contains the resolved value only
+    JsonNode json = unset.toJsonNode();
+    assertEquals(json.get("consistencyMode").asText(), "NONE");
+    assertFalse(json.has("configuredConsistencyMode"));
+
+    // Explicit values, including NONE, are kept
+    for (UpsertConfig.ConsistencyMode mode : UpsertConfig.ConsistencyMode.values()) {
+      UpsertConfig explicit =
+          JsonUtils.stringToObject("{\"consistencyMode\":\"" + mode + "\"}", UpsertConfig.class);
+      assertEquals(explicit.getConsistencyMode(), mode);
+      assertEquals(explicit.getConfiguredConsistencyMode(), mode);
+    }
   }
 }
