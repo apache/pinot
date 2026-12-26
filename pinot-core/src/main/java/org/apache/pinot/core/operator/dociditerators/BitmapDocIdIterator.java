@@ -20,7 +20,7 @@ package org.apache.pinot.core.operator.dociditerators;
 
 import org.apache.pinot.core.common.BlockDocIdIterator;
 import org.apache.pinot.segment.spi.Constants;
-import org.roaringbitmap.PeekableIntIterator;
+import org.roaringbitmap.BatchIterator;
 import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 
 
@@ -28,11 +28,15 @@ import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 /// [#getDocIds], so that bitmaps can be combined directly instead of being iterated.
 public final class BitmapDocIdIterator implements BlockDocIdIterator {
   private final ImmutableRoaringBitmap _docIds;
-  private final PeekableIntIterator _docIdIterator;
+  // Reads the bitmap a batch at a time; next, advance and nextBatch share the buffered cursor.
+  private final BatchIterator _batchIterator;
+  private final int[] _buffer = new int[OPTIMAL_ITERATOR_BATCH_SIZE];
+  private int _position;
+  private int _size;
 
   public BitmapDocIdIterator(ImmutableRoaringBitmap docIds) {
     _docIds = docIds;
-    _docIdIterator = docIds.getIntIterator();
+    _batchIterator = docIds.getBatchIterator();
   }
 
   /// Returns a bitmap of the matching document ids.
@@ -42,12 +46,46 @@ public final class BitmapDocIdIterator implements BlockDocIdIterator {
 
   @Override
   public int next() {
-    return _docIdIterator.hasNext() ? _docIdIterator.next() : Constants.EOF;
+    if (_position == _size && !refill()) {
+      return Constants.EOF;
+    }
+    return _buffer[_position++];
+  }
+
+  @Override
+  public int nextBatch(int[] output, int maxDocs) {
+    int size = 0;
+    while (size < maxDocs) {
+      if (_position == _size && !refill()) {
+        break;
+      }
+      int count = Math.min(maxDocs - size, _size - _position);
+      System.arraycopy(_buffer, _position, output, size, count);
+      _position += count;
+      size += count;
+    }
+    return size;
   }
 
   @Override
   public int advance(int targetDocId) {
-    _docIdIterator.advanceIfNeeded(targetDocId);
-    return next();
+    while (true) {
+      while (_position < _size && _buffer[_position] < targetDocId) {
+        _position++;
+      }
+      if (_position < _size) {
+        return next();
+      }
+      _batchIterator.advanceIfNeeded(targetDocId);
+      if (!refill()) {
+        return Constants.EOF;
+      }
+    }
+  }
+
+  private boolean refill() {
+    _position = 0;
+    _size = _batchIterator.hasNext() ? _batchIterator.nextBatch(_buffer) : 0;
+    return _size > 0;
   }
 }
