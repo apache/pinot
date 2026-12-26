@@ -2734,6 +2734,16 @@ public class CommonConstants {
     public static final String CRYPTER_NAME = "segment.crypter";
     public static final String PARTITION_METADATA = "segment.partition.metadata";
     public static final String CUSTOM_MAP = "custom.map";
+    /// A key in the segment's [#CUSTOM_MAP]: the earliest time, in milliseconds since epoch, that a query may read from
+    /// the segment's time column, when it is earlier than the segment's [#START_TIME]. It lets a segment whose reader
+    /// serves a placeholder for a null time (such as 0) keep the start time of its data, which the controller
+    /// validates, while the broker's time pruner keeps the segment for the placeholder's time.
+    public static final String PRUNING_START_TIME_MS = "pruningStartTimeMs";
+    /// A key in the segment's [#CUSTOM_MAP]: the latest time, in milliseconds since epoch, that a query may read from
+    /// the segment's time column, when it is later than the segment's [#END_TIME]; the end's counterpart of
+    /// [#PRUNING_START_TIME_MS]. A pruning start time of `Long.MIN_VALUE` with a pruning end time of
+    /// `Long.MAX_VALUE` keeps the segment for every time.
+    public static final String PRUNING_END_TIME_MS = "pruningEndTimeMs";
     public static final String SIZE_IN_BYTES = "segment.size.in.bytes";
 
     /// This field is used for parallel push protection to lock the segment globally.
