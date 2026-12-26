@@ -26,17 +26,21 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.apache.commons.io.FileUtils;
+import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.index.loader.SegmentPreProcessor;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.segment.store.SegmentLocalFSDirectory;
 import org.apache.pinot.segment.spi.ColumnMetadata;
+import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.V1Constants;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
+import org.apache.pinot.segment.spi.datasource.OpenStructDataSource;
 import org.apache.pinot.segment.spi.index.IndexType;
 import org.apache.pinot.segment.spi.index.StandardIndexes;
 import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
+import org.apache.pinot.segment.spi.index.reader.ForwardIndexReaderContext;
 import org.apache.pinot.segment.spi.store.SegmentDirectory;
 import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.config.table.OpenStructIndexConfig;
@@ -55,6 +59,7 @@ import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
+import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 
@@ -294,6 +299,31 @@ public class OpenStructPerKeyIndexReloadTest {
 
     assertTrue(hasIndex(segmentDir, OpenStructNaming.sparseColumnName(COLUMN), StandardIndexes.json()),
         "an index named under sparseFieldConfig.indexes must be built on the blob");
+  }
+
+  @Test
+  public void testSparseValuesRemainReadableAfterReloadWithDictionaryEncodingRequested()
+      throws Exception {
+    ObjectNode indexes = JsonUtils.newObjectNode();
+    indexes.putObject("forward").put("encodingType", "DICTIONARY");
+    FieldConfig blob = new FieldConfig.Builder("blob").withIndexes(indexes).build();
+    OpenStructIndexConfig sparseConfig =
+        new OpenStructIndexConfig(false, null, 0, null, 0.0, null, null, null, null, null, blob);
+    File segmentDir = buildSegment("sparseRawEncoding", sparseConfig);
+    reload(segmentDir, sparseConfig);
+
+    ImmutableSegment segment = ImmutableSegmentLoader.load(segmentDir, ReadMode.mmap);
+    try {
+      OpenStructDataSource props = (OpenStructDataSource) segment.getDataSource(COLUMN);
+      var reader = (SparseKeyDataSource.SparseKeyForwardIndexReader) props.getDataSource(KEY).getForwardIndex();
+      try (ForwardIndexReaderContext context = reader.createContext()) {
+        assertEquals(reader.getString(0, context), "us");
+        assertEquals(reader.getString(1, context), "eu");
+      }
+      assertFalse(hasIndex(segmentDir, OpenStructNaming.sparseColumnName(COLUMN), StandardIndexes.dictionary()));
+    } finally {
+      segment.destroy();
+    }
   }
 
   private static OpenStructIndexConfig withSparseJsonIndex() {
