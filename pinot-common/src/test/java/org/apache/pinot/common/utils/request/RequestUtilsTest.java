@@ -39,6 +39,7 @@ import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.UuidUtils;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
 import org.apache.pinot.sql.parsers.PinotSqlType;
+import org.apache.pinot.sql.parsers.SqlCompilationException;
 import org.apache.pinot.sql.parsers.SqlNodeAndOptions;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -142,6 +143,79 @@ public class RequestUtilsTest {
         "SELECT ARRAYS_OVERLAP(ARRAY[X'00', X'0102'], ARRAY[X'03', X'0102'])").getSelectList().get(0);
     assertTrue(expression.isSetLiteral());
     assertTrue(expression.getLiteral().getBoolValue());
+  }
+
+  /// The literal `INTERVAL '7' DAY` must not lose its unit and turn into the text `7`, which arithmetic then reads as
+  /// 7 milliseconds.
+  @Test
+  public void testIntervalLiteralKeepsItsUnit() {
+    Expression filter = CalciteSqlParser.compileToPinotQuery(
+        "SELECT COUNT(*) FROM myTable WHERE ts < 1700000000000 + INTERVAL '7' DAY").getFilterExpression();
+    assertEquals(filter.getFunctionCall().getOperands().get(1), RequestUtils.getLiteralExpression(1700604800000L));
+  }
+
+  @DataProvider(name = "intervalMillisProvider")
+  public Object[][] intervalMillisProvider() {
+    return new Object[][]{
+        {"INTERVAL '2' WEEK", 1_209_600_000L},
+        {"INTERVAL '7' DAY", 604_800_000L},
+        {"INTERVAL '5' HOUR", 18_000_000L},
+        {"INTERVAL '90' MINUTE", 5_400_000L},
+        {"INTERVAL '600' SECOND", 600_000L},
+        {"INTERVAL '7' DAYS", 604_800_000L},
+        {"INTERVAL '100' DAY(3)", 8_640_000_000L},
+        {"INTERVAL '2147483647' DAY", 185_542_587_100_800_000L},
+        {"INTERVAL '0' DAY", 0L},
+        // More than one unit
+        {"INTERVAL '1 2' DAY TO HOUR", 93_600_000L},
+        {"INTERVAL '1 02:03' DAY TO MINUTE", 93_780_000L},
+        {"INTERVAL '1 02:03:04' DAY TO SECOND", 93_784_000L},
+        {"INTERVAL '30:05' HOUR TO MINUTE", 108_300_000L},
+        {"INTERVAL '30:05:06' HOUR TO SECOND", 108_306_000L},
+        {"INTERVAL '90:05' MINUTE TO SECOND", 5_405_000L},
+        // Fractions of a second, cut to milliseconds
+        {"INTERVAL '0.001' SECOND", 1L},
+        {"INTERVAL '1.5' SECOND", 1_500L},
+        {"INTERVAL '1.002999' SECOND", 1_002L},
+        {"INTERVAL '1 02:03:04.5' DAY TO SECOND", 93_784_500L},
+        {"INTERVAL '90:05.06' MINUTE TO SECOND", 5_405_060L},
+        // The sign can stand before the text, in the text or in both places
+        {"INTERVAL -'7' DAY", -604_800_000L},
+        {"INTERVAL '-7' DAY", -604_800_000L},
+        {"INTERVAL -'-7' DAY", 604_800_000L},
+        {"INTERVAL +'+7' DAY", 604_800_000L},
+        {"INTERVAL '-1 02:03:04.5' DAY TO SECOND", -93_784_500L},
+        {"INTERVAL -'0.25' SECOND", -250L}
+    };
+  }
+
+  /// An interval from weeks to seconds is a LONG literal with its number of milliseconds. A small one is not an INT,
+  /// which GROUP BY and ORDER BY would take for the position of a select expression.
+  @Test(dataProvider = "intervalMillisProvider")
+  public void testIntervalLiteralIsMillis(String interval, long millis) {
+    assertEquals(CalciteSqlParser.compileToExpression(interval), RequestUtils.getLiteralExpression(millis));
+  }
+
+  @DataProvider(name = "invalidIntervalProvider")
+  public Object[][] invalidIntervalProvider() {
+    return new Object[][]{
+        {"INTERVAL '1 day' DAY"},
+        {"INTERVAL '1.5' DAY"},
+        {"INTERVAL '1000' DAY(3)"},
+        {"INTERVAL '25' HOUR TO MINUTE"},
+        {"INTERVAL '1 24' DAY TO HOUR"},
+        {"INTERVAL '1.0000001' SECOND"},
+        {"INTERVAL '1.5' MONTH"},
+        {"INTERVAL '0-12' YEAR TO MONTH"}
+    };
+  }
+
+  /// The multi-stage engine rejects the same literals.
+  @Test(dataProvider = "invalidIntervalProvider")
+  public void testInvalidIntervalLiteral(String interval) {
+    SqlCompilationException exception = expectThrows(SqlCompilationException.class,
+        () -> CalciteSqlParser.compileToExpression("ts + " + interval));
+    assertEquals(exception.getMessage(), "Invalid interval literal: " + interval);
   }
 
   @Test

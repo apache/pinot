@@ -37,6 +37,7 @@ import org.apache.pinot.common.request.Join;
 import org.apache.pinot.common.request.JoinType;
 import org.apache.pinot.common.request.Literal;
 import org.apache.pinot.common.request.PinotQuery;
+import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.segment.spi.AggregationFunctionType;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.sql.FilterKind;
@@ -44,6 +45,7 @@ import org.apache.pinot.sql.parsers.parser.ParseException;
 import org.apache.pinot.sql.parsers.parser.SqlInsertFromFile;
 import org.apache.pinot.sql.parsers.rewriter.CompileTimeFunctionsInvoker;
 import org.testng.Assert;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
@@ -3706,5 +3708,134 @@ public class CalciteSqlCompilerTest {
       + "NOT_EQUALS filter is not supported")
   public void testInEqualFilterWithNullFails() {
     compileToPinotQuery("SELECT * FROM testTable WHERE column1 != null");
+  }
+
+  @DataProvider
+  public Object[][] queriesWithInterval() {
+    return new Object[][]{
+        {"SELECT %s FROM t"},
+        {"SELECT ts + %1$s, ts - %1$s, %1$s + ts FROM t"},
+        {"SELECT MAX(ts) - %s FROM t"},
+        {"SELECT SUM(ts - %s) FROM t"},
+        {"SELECT DATETRUNC('DAY', ts + %s) FROM t"},
+        {"SELECT CAST(ts - %s AS TIMESTAMP) FROM t"},
+        {"SELECT SUM(CASE WHEN ts < 1700000000000 + %s THEN 1 ELSE 0 END) FROM t"},
+        {"SELECT COUNT(*) FILTER (WHERE ts > 1700000000000 - %s) FROM t"},
+        {"SELECT * FROM t WHERE ts < 1700000000000 + %s"},
+        {"SELECT * FROM t WHERE ts < %s + 1700000000000"},
+        {"SELECT * FROM t WHERE 1700000000000 - %s <= ts"},
+        {"SELECT * FROM t WHERE ts < FROMDATETIME('2023-11-15', 'yyyy-MM-dd') - %s"},
+        {"SELECT * FROM t WHERE ts BETWEEN 1700000000000 - %1$s AND 1700000000000 + %1$s"},
+        {"SELECT * FROM t WHERE ts NOT BETWEEN 1700000000000 - %1$s AND 1700000000000 + %1$s"},
+        {"SELECT * FROM t WHERE ts IN (1700000000000 - %1$s, 1700000000000 + %1$s)"},
+        {"SELECT * FROM t WHERE ts - %s = 1700000000000"},
+        {"SELECT * FROM t WHERE ts - 1700000000000 < %s"},
+        {"SELECT * FROM t WHERE %s > ts - 1700000000000"},
+        {"SELECT * FROM t WHERE ts < 1700000000000 + (%1$s + %1$s)"},
+        {"SELECT * FROM t WHERE ts < 1700000000000 + %s * 2"},
+        {"SELECT * FROM t WHERE ts < 1700000000000 + (- %s)"},
+        {"SELECT ts + %1$s, COUNT(*) FROM t GROUP BY ts + %1$s"},
+        {"SELECT city, MAX(ts) FROM t GROUP BY city HAVING MAX(ts) - %s > 1700000000000"},
+        {"SELECT city, MAX(ts) FROM t GROUP BY city HAVING MAX(ts) > 1700000000000 + %s"},
+        {"SELECT city FROM t ORDER BY ABS(ts - 1700000000000 - %s)"}
+    };
+  }
+
+  /// `INTERVAL '30' DAY` must mean the same as its number of milliseconds wherever it can stand.
+  @Test(dataProvider = "queriesWithInterval")
+  public void testIntervalIsMillisEverywhere(String query) {
+    assertEquals(compileToPinotQuery(String.format(query, "INTERVAL '30' DAY")),
+        compileToPinotQuery(String.format(query, "2592000000")));
+  }
+
+  @Test
+  public void testIntervalIsNotAnOrdinal() {
+    // 1 millisecond, but not the first select expression
+    PinotQuery pinotQuery = compileToPinotQuery("SELECT id, city FROM t ORDER BY INTERVAL '0.001' SECOND, city");
+    assertEquals(pinotQuery.getOrderByList(), List.of(compileToExpression("asc(city)")));
+    pinotQuery = compileToPinotQuery("SELECT city, COUNT(*) FROM t GROUP BY INTERVAL '0.001' SECOND, city");
+    assertEquals(pinotQuery.getGroupByList(),
+        List.of(RequestUtils.getLiteralExpression(1L), compileToExpression("city")));
+  }
+
+  @DataProvider
+  public Object[][] monthArithmetic() {
+    return new Object[][]{
+        {"ts + INTERVAL '1' MONTH", "TIMESTAMPADD(MONTH, 1, ts)"},
+        {"INTERVAL '1' MONTH + ts", "TIMESTAMPADD(MONTH, 1, ts)"},
+        {"ts - INTERVAL '1' MONTH", "TIMESTAMPADD(MONTH, -1, ts)"},
+        {"ts + INTERVAL -'1' MONTH", "TIMESTAMPADD(MONTH, -1, ts)"},
+        {"ts - INTERVAL '-1' MONTH", "TIMESTAMPADD(MONTH, 1, ts)"},
+        {"ts + INTERVAL '2' QUARTER", "TIMESTAMPADD(MONTH, 6, ts)"},
+        {"ts + INTERVAL '1' YEAR", "TIMESTAMPADD(MONTH, 12, ts)"},
+        {"ts - INTERVAL '1-2' YEAR TO MONTH", "TIMESTAMPADD(MONTH, -14, ts)"},
+        {"MAX(ts) - INTERVAL '1' MONTH", "TIMESTAMPADD(MONTH, -1, MAX(ts))"},
+        {"ts - INTERVAL '30' DAY - INTERVAL '1' MONTH", "TIMESTAMPADD(MONTH, -1, ts - 2592000000)"},
+        {"ts + INTERVAL '1' MONTH + INTERVAL '30' DAY", "TIMESTAMPADD(MONTH, 1, ts) + 2592000000"},
+        {"ts + INTERVAL '1' MONTH + INTERVAL '1' YEAR", "TIMESTAMPADD(MONTH, 12, TIMESTAMPADD(MONTH, 1, ts))"}
+    };
+  }
+
+  /// Months, quarters and years have no fixed length, so they are not added as milliseconds.
+  @Test(dataProvider = "monthArithmetic")
+  public void testMonthArithmetic(String expression, String expected) {
+    assertEquals(compileToPinotQuery("SELECT " + expression + " FROM t"),
+        compileToPinotQuery("SELECT " + expected + " FROM t"));
+  }
+
+  @DataProvider
+  public Object[][] monthArithmeticOnConstants() {
+    return new Object[][]{
+        {"1700000000000 + INTERVAL '1' MONTH", "2023-12-14T22:13:20Z"},
+        {"1700000000000 - INTERVAL '1-1' YEAR TO MONTH", "2022-10-14T22:13:20Z"},
+        {"1700000000000 + INTERVAL '1' MONTH - INTERVAL '1 12' DAY TO HOUR", "2023-12-13T10:13:20Z"},
+        // The day is cut to the last day of a shorter month
+        {"FROMDATETIME('2023-01-31', 'yyyy-MM-dd') + INTERVAL '1' MONTH", "2023-02-28T00:00:00Z"},
+        {"FROMDATETIME('2024-02-29', 'yyyy-MM-dd') - INTERVAL '1' YEAR", "2023-02-28T00:00:00Z"}
+    };
+  }
+
+  @Test(dataProvider = "monthArithmeticOnConstants")
+  public void testMonthArithmeticOnConstants(String expression, String expected) {
+    assertEquals(compileToPinotQuery("SELECT " + expression + " FROM t").getSelectList(),
+        List.of(RequestUtils.getLiteralExpression(Instant.parse(expected).toEpochMilli())));
+  }
+
+  @DataProvider
+  public Object[][] unsupportedMonths() {
+    return new Object[][]{
+        {"INTERVAL '1' MONTH"},
+        {"- INTERVAL '1' MONTH"},
+        {"ts < INTERVAL '1' MONTH"},
+        {"INTERVAL '1' MONTH - ts"},
+        {"ts + INTERVAL '1' MONTH * 2"},
+        {"PLUS(ts, INTERVAL '1' MONTH)"},
+        // Not a time that months can be added to
+        {"ts + (INTERVAL '1' MONTH + INTERVAL '1' MONTH)"},
+        {"ts + (INTERVAL '15' DAY + INTERVAL '1' MONTH)"},
+        {"ts - (INTERVAL '1' MONTH - INTERVAL '15' DAY)"},
+        {"ts + (INTERVAL '1' DAY * 2 + INTERVAL '1' MONTH)"},
+        {"ts + (INTERVAL '1' DAY + INTERVAL '1' HOUR + INTERVAL '1' MONTH)"},
+        {"ts + (- INTERVAL '1' DAY + INTERVAL '1' MONTH)"}
+    };
+  }
+
+  @Test(dataProvider = "unsupportedMonths")
+  public void testUnsupportedMonths(String expression) {
+    SqlCompilationException exception =
+        expectThrows(SqlCompilationException.class, () -> compileToExpression(expression));
+    assertEquals(exception.getMessage(), "Unsupported use of INTERVAL '1' MONTH: months, quarters and years have no "
+        + "fixed length, so they can only be added to or subtracted from a time value");
+  }
+
+  /// In standard SQL, `INTERVAL '7' DAY` casts to the number 7, so its milliseconds would be a wrong result.
+  @Test
+  public void testUnsupportedCastOfInterval() {
+    for (String expression : List.of("CAST(INTERVAL '7' DAY AS BIGINT)", "CAST(INTERVAL '7' DAY AS VARCHAR)",
+        "CAST(INTERVAL '7' DAY * 2 AS INTEGER)", "CAST(INTERVAL '1' MONTH AS BIGINT)")) {
+      SqlCompilationException exception =
+          expectThrows(SqlCompilationException.class, () -> compileToExpression("ts + " + expression));
+      assertEquals(exception.getMessage(), "Unsupported cast of an interval: " + expression);
+    }
   }
 }

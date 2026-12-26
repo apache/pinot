@@ -169,15 +169,15 @@ public class DeleteStatement implements DataManipulationStatement {
   /// (`INTERVAL 30 DAY` or `INTERVAL (expr) DAY`, a [SqlCall] of kind [SqlKind#INTERVAL]), which the parser accepts
   /// with its BABEL conformance.
   private static final String INTERVAL_MESSAGE = "Unsupported WHERE clause in DELETE, interval literals are not "
-      + "supported in a DELETE predicate, their unit is lost (INTERVAL '30' DAY) or not evaluated (INTERVAL 30 DAY): "
-      + "use TIMESTAMPADD or a millisecond value";
+      + "supported in a DELETE predicate: use TIMESTAMPADD or a millisecond value";
 
   /// Rejects the WHERE clause nodes whose single-stage [Expression] selects other rows than the SQL, so that the
   /// round-trip check of [#toPinotSql] cannot catch them, and the window functions, whose window specification is
   /// compiled into a string literal that hides the functions it calls from [#checkFunctions]. Runs on the parsed
   /// [SqlNode] before it is compiled, so that the statement fails with a clear message.
   ///
-  /// - A quoted interval literal compiles to its bare value: `INTERVAL '30' DAY` becomes the literal `'30'`. An
+  /// - A quoted interval literal compiled to its bare value in older versions: `INTERVAL '30' DAY` became the literal
+  ///   `'30'`. The executor compiles the predicate again, possibly on another role that still runs such a version. An
   ///   unquoted one, `INTERVAL 30 DAY`, compiles to a call of a function `interval` that no engine evaluates.
   /// - `BETWEEN SYMMETRIC` compiles to a plain `BETWEEN`, which never matches an inverted range.
   /// - `LIKE ... ESCAPE` compiles to a three-operand `LIKE` whose escape character the single-stage filter ignores:

@@ -40,6 +40,7 @@ import org.apache.calcite.sql.SqlDataTypeSpec;
 import org.apache.calcite.sql.SqlDelete;
 import org.apache.calcite.sql.SqlExplain;
 import org.apache.calcite.sql.SqlIdentifier;
+import org.apache.calcite.sql.SqlIntervalLiteral;
 import org.apache.calcite.sql.SqlJoin;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlLiteral;
@@ -1332,6 +1333,16 @@ public class CalciteSqlParser {
         }
         caseOperands.add(elseExpression);
         return RequestUtils.getFunctionExpression("case", caseOperands);
+      case PLUS:
+      case MINUS:
+        Expression monthArithmetic = compileMonthArithmetic((SqlBasicCall) node);
+        return monthArithmetic != null ? monthArithmetic : compileFunctionExpression((SqlBasicCall) node);
+      case CAST:
+        // In standard SQL, INTERVAL '7' DAY casts to the number 7 and not to its milliseconds
+        if (isInterval(((SqlBasicCall) node).operand(0))) {
+          throw new SqlCompilationException("Unsupported cast of an interval: " + node);
+        }
+        return compileFunctionExpression((SqlBasicCall) node);
       default:
         if (node instanceof SqlDataTypeSpec) {
           // This is to handle expression like: CAST(col AS INT)
@@ -1433,6 +1444,49 @@ public class CalciteSqlParser {
       return RequestUtils.getFunctionExpression(FilterKind.NOT.name(), functionExpression);
     } else {
       return functionExpression;
+    }
+  }
+
+  /// Compiles the addition or subtraction of months, quarters or years, e.g. `ts - INTERVAL '1' YEAR`, to the same
+  /// expression as `TIMESTAMPADD(MONTH, -12, ts)`. They have no fixed length, so they cannot be added as milliseconds
+  /// like the other intervals. Returns `null` for any other addition or subtraction.
+  @Nullable
+  private static Expression compileMonthArithmetic(SqlBasicCall functionNode) {
+    if (functionNode.operandCount() != 2) {
+      return null;
+    }
+    boolean subtract = functionNode.getKind() == SqlKind.MINUS;
+    SqlNode time = functionNode.operand(0);
+    SqlNode interval = functionNode.operand(1);
+    if (!subtract && RequestUtils.isYearMonthInterval(time)) {
+      time = functionNode.operand(1);
+      interval = functionNode.operand(0);
+    }
+    if (!RequestUtils.isYearMonthInterval(interval) || isInterval(time)) {
+      return null;
+    }
+    long months = RequestUtils.getIntervalValue((SqlIntervalLiteral) interval);
+    if (subtract) {
+      months = -months;
+    }
+    SqlLiteral numMonths = SqlLiteral.createExactNumeric(Long.toString(months), SqlParserPos.ZERO);
+    return RequestUtils.getFunctionExpression("timestampadd", RequestUtils.getLiteralExpression("MONTH"),
+        RequestUtils.getLiteralExpression(numMonths), toExpression(time));
+  }
+
+  /// Returns whether the node is an interval, e.g. `INTERVAL '1' DAY * 2`, and not a time like `ts - INTERVAL '1' DAY`.
+  private static boolean isInterval(SqlNode node) {
+    switch (node.getKind()) {
+      case PLUS:
+      case MINUS:
+        return ((SqlCall) node).getOperandList().stream().allMatch(CalciteSqlParser::isInterval);
+      case TIMES:
+      case DIVIDE:
+      case MINUS_PREFIX:
+      case PLUS_PREFIX:
+        return ((SqlCall) node).getOperandList().stream().anyMatch(CalciteSqlParser::isInterval);
+      default:
+        return node instanceof SqlIntervalLiteral;
     }
   }
 
