@@ -217,6 +217,15 @@ public enum ControllerGauge implements AbstractMetrics.Gauge {
   /// Published once when each configured pass completes; absent when size retention is disabled or unsupported.
   SIZE_RETENTION_BLOCKED("sizeRetentionBlocked", false),
 
+  // Number of segments the latest retention run asked to delete for a table
+  SEGMENTS_TO_DELETE_BY_RETENTION("segments", false),
+
+  // Number of tasks waiting in the segment deletion executor queue
+  SEGMENT_DELETION_QUEUE_SIZE("tasks", true),
+
+  // How long the next due task in the segment deletion executor queue has waited past its scheduled time
+  SEGMENT_DELETION_QUEUE_LAG_MS("milliseconds", true),
+
   // Gauge to reflect whether pauseless is enabled or not
   PAUSELESS_CONSUMPTION_ENABLED("pauselessConsumptionEnabled", false),
 

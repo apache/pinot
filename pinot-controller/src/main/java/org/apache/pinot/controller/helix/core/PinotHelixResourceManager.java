@@ -356,6 +356,9 @@ public class PinotHelixResourceManager {
     _controllerMetrics = controllerMetrics;
     _segmentDeletionManager = createSegmentDeletionManager(_dataDir, _helixAdmin, _helixClusterName, _propertyStore,
         _deletedSegmentsRetentionInDays);
+    if (controllerMetrics != null) {
+      _segmentDeletionManager.setControllerMetrics(controllerMetrics);
+    }
     ZKMetadataProvider.setClusterTenantIsolationEnabled(_propertyStore, _isSingleTenantCluster);
 
     // Add listener on instance config changes to invalidate _instanceAdminEndpointCache
