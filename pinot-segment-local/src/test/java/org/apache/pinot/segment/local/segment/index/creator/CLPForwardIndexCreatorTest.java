@@ -26,6 +26,8 @@ import java.util.Map;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.segment.local.PinotBuffersAfterMethodCheckRule;
 import org.apache.pinot.segment.local.segment.creator.impl.fwd.CLPForwardIndexCreatorV1;
+import org.apache.pinot.segment.local.segment.creator.impl.stats.AbstractColumnStatisticsCollector;
+import org.apache.pinot.segment.local.segment.creator.impl.stats.NoDictColumnStatisticsCollector;
 import org.apache.pinot.segment.local.segment.creator.impl.stats.StringColumnPreIndexStatsCollector;
 import org.apache.pinot.segment.local.segment.index.readers.forward.CLPForwardIndexReaderV1;
 import org.apache.pinot.segment.spi.V1Constants;
@@ -119,7 +121,58 @@ public class CLPForwardIndexCreatorTest implements PinotBuffersAfterMethodCheckR
     }
   }
 
+  /// The optimized no-dictionary collector must feed the CLP V1 writer the same stats as the default collector, so
+  /// both produce an identical forward index.
+  @Test
+  public void testCLPWriterWithNoDictStatsCollector()
+      throws Exception {
+    List<String> logLines = List.of(
+        "2023/10/26 00:03:10.168 INFO [PropertyCache] Refreshed 35 property LiveInstance took 5 ms",
+        "2023/10/26 00:03:10.169 INFO [PropertyCache] Refreshed 81 property LiveInstance took 4 ms",
+        "2023/10/27 16:35:10.470 INFO [ControllerResponseFilter] GET https://0.0.0.0:8443/health status code 200",
+        "null");
+    File defaultDir = new File(TEMP_DIR, "defaultCollector");
+    File noDictDir = new File(TEMP_DIR, "noDictCollector");
+    TestUtils.ensureDirectoriesExistAndEmpty(defaultDir, noDictDir);
+
+    File defaultIndex = writeCLPIndex(defaultDir, logLines, createStatsCollector(logLines));
+    NoDictColumnStatisticsCollector noDictCollector = new NoDictColumnStatisticsCollector("column1",
+        createStatsCollectorConfig());
+    logLines.forEach(noDictCollector::collect);
+    noDictCollector.seal();
+    File noDictIndex = writeCLPIndex(noDictDir, logLines, noDictCollector);
+
+    Assert.assertTrue(FileUtils.contentEquals(noDictIndex, defaultIndex));
+    try (PinotDataBuffer pinotDataBuffer = PinotDataBuffer.mapReadOnlyBigEndianFile(noDictIndex)) {
+      CLPForwardIndexReaderV1 reader = new CLPForwardIndexReaderV1(pinotDataBuffer, logLines.size());
+      for (int i = 0; i < logLines.size(); i++) {
+        Assert.assertEquals(reader.getString(i, reader.createContext()), logLines.get(i));
+      }
+    }
+  }
+
+  private static File writeCLPIndex(File dir, List<String> logLines, AbstractColumnStatisticsCollector stats)
+      throws Exception {
+    try (CLPForwardIndexCreatorV1 creator = new CLPForwardIndexCreatorV1(dir, "column1", logLines.size(), stats)) {
+      for (String logLine : logLines) {
+        creator.putString(logLine);
+      }
+      creator.seal();
+    }
+    return new File(dir, "column1" + V1Constants.Indexes.RAW_SV_FORWARD_INDEX_FILE_EXTENSION);
+  }
+
   private static StringColumnPreIndexStatsCollector createStatsCollector(List<String> logLines) {
+    StringColumnPreIndexStatsCollector statsCollector =
+        new StringColumnPreIndexStatsCollector("column1", createStatsCollectorConfig());
+    for (String logLine : logLines) {
+      statsCollector.collect(logLine);
+    }
+    statsCollector.seal();
+    return statsCollector;
+  }
+
+  private static StatsCollectorConfig createStatsCollectorConfig() {
     Schema schema = new Schema();
     schema.addField(new DimensionFieldSpec("column1", FieldSpec.DataType.STRING, true));
     TableConfig tableConfig =
@@ -128,14 +181,7 @@ public class CLPForwardIndexCreatorTest implements PinotBuffersAfterMethodCheckR
             null, null, null, null, null, null, null, null, false, null, null, null, null);
     tableConfig.setFieldConfigList(List.of(new FieldConfig("column1", FieldConfig.EncodingType.RAW, List.of(),
         FieldConfig.CompressionCodec.CLP, Map.of())));
-    StatsCollectorConfig statsCollectorConfig = new StatsCollectorConfig(tableConfig, schema, null);
-    StringColumnPreIndexStatsCollector statsCollector =
-        new StringColumnPreIndexStatsCollector("column1", statsCollectorConfig);
-    for (String logLine : logLines) {
-      statsCollector.collect(logLine);
-    }
-    statsCollector.seal();
-    return statsCollector;
+    return new StatsCollectorConfig(tableConfig, schema, null);
   }
 
   @AfterClass

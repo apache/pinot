@@ -30,8 +30,10 @@ import java.util.Random;
 import java.util.Set;
 import org.apache.pinot.segment.spi.creator.StatsCollectorConfig;
 import org.apache.pinot.spi.config.table.ColumnPartitionConfig;
+import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.config.table.SegmentPartitionConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.DimensionFieldSpec;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
@@ -42,6 +44,8 @@ import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 
 
@@ -851,5 +855,61 @@ public class NoDictColumnStatisticsCollectorTest {
     }
     assertEquals(noDictCollector.getPartitions(), expectedCollector.getPartitions(),
         "Partitions mismatch - " + context);
+  }
+
+  @Test
+  public void testCLPStatsMatchDefaultCollector() {
+    String[] logLines = {
+        "2023/10/26 00:03:10.168 INFO [PropertyCache] Refreshed 35 property LiveInstance took 5 ms",
+        "2023/10/26 00:03:10.169 INFO [PropertyCache] Refreshed 81 property LiveInstance took 4 ms",
+        "2023/10/27 16:35:10.470 INFO [ControllerResponseFilter] GET https://0.0.0.0:8443/health status code 200"
+    };
+    Object[][] mvRows = {new Object[]{logLines[0], logLines[1]}, new Object[]{logLines[2]}};
+    for (boolean isSingleValue : new boolean[]{true, false}) {
+      StatsCollectorConfig config = newCLPConfig(isSingleValue);
+      NoDictColumnStatisticsCollector noDictCollector = new NoDictColumnStatisticsCollector("col", config);
+      StringColumnPreIndexStatsCollector expectedCollector = new StringColumnPreIndexStatsCollector("col", config);
+      for (Object row : isSingleValue ? logLines : mvRows) {
+        noDictCollector.collect(row);
+        expectedCollector.collect(row);
+      }
+      noDictCollector.seal();
+      expectedCollector.seal();
+
+      CLPStatsProvider.CLPStats actual = noDictCollector.getCLPStats();
+      CLPStatsProvider.CLPStats expected = expectedCollector.getCLPStats();
+      String context = isSingleValue ? "SV" : "MV";
+      assertEquals(actual.getSortedLogTypeValues(), expected.getSortedLogTypeValues(), context);
+      assertEquals(actual.getSortedDictVarValues(), expected.getSortedDictVarValues(), context);
+      assertEquals(actual.getTotalNumberOfDictVars(), expected.getTotalNumberOfDictVars(), context);
+      assertEquals(actual.getTotalNumberOfEncodedVars(), expected.getTotalNumberOfEncodedVars(), context);
+      assertEquals(actual.getMaxNumberOfEncodedVars(), expected.getMaxNumberOfEncodedVars(), context);
+      // The bounded stats are unaffected by CLP collection.
+      assertNull(noDictCollector.getUniqueValuesSet(), context);
+    }
+  }
+
+  @Test
+  public void testCLPStatsUnavailable() {
+    NoDictColumnStatisticsCollector clpCollector = new NoDictColumnStatisticsCollector("col", newCLPConfig(true));
+    clpCollector.collect("INFO took 5 ms");
+    assertThrows(IllegalStateException.class, clpCollector::getCLPStats);
+
+    NoDictColumnStatisticsCollector plainCollector =
+        new NoDictColumnStatisticsCollector("col", newConfig(DataType.STRING, true));
+    plainCollector.collect("INFO took 5 ms");
+    plainCollector.seal();
+    assertThrows(IllegalStateException.class, plainCollector::getCLPStats);
+  }
+
+  private static StatsCollectorConfig newCLPConfig(boolean isSingleValue) {
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE)
+        .setTableName("testTable").setNoDictionaryColumns(List.of("col"))
+        .setFieldConfigList(List.of(new FieldConfig("col", FieldConfig.EncodingType.RAW, List.of(),
+            FieldConfig.CompressionCodec.CLP, Map.of())))
+        .build();
+    Schema schema = new Schema();
+    schema.addField(new DimensionFieldSpec("col", DataType.STRING, isSingleValue));
+    return new StatsCollectorConfig(tableConfig, schema, null);
   }
 }
