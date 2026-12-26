@@ -43,6 +43,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -234,7 +235,6 @@ public class PinotHelixResourceManager {
   private static final Logger LOGGER = LoggerFactory.getLogger(PinotHelixResourceManager.class);
   private static final long CACHE_ENTRY_EXPIRE_TIME_HOURS = 6L;
   private static final RetryPolicy DEFAULT_RETRY_POLICY = RetryPolicies.exponentialBackoffRetryPolicy(5, 1000L, 2.0f);
-  private static final int DEFAULT_SEGMENT_LINEAGE_UPDATE_NUM_RETRY = 5;
   private static final int MAX_SEGMENT_ZK_METADATA_REMOVAL_ATTEMPTS = 5;
   public static final String APPEND = "APPEND";
   private static final int DEFAULT_LINEAGE_UPDATER_LOCKERS_SIZE = 500;
@@ -1183,21 +1183,103 @@ public class PinotHelixResourceManager {
   /// @return Request response
   public PinotResourceManagerResponse deleteSegments(String tableNameWithType, List<String> segmentNames,
       @Nullable String retentionPeriod) {
-    return deleteSegmentsInternal(tableNameWithType, segmentNames, retentionPeriod, false);
+    return deleteSegmentsInternal(tableNameWithType, segmentNames, retentionPeriod);
   }
 
-  /// Lineage-aware delete path that skips the cross-check against the live lineage entries. Reserved for callers
-  /// that have already coordinated with the lineage lifecycle: proactive cleanup in `startReplaceSegments`,
-  /// post-revert cleanup in `revertReplaceSegments`, and `RetentionManager`'s lineage-cleanup pass.
+  /// Lineage-aware delete path for callers that have already derived an authorized cleanup batch from a specific
+  /// lineage version. The lineage znode is version-bumped in the same ZooKeeper transaction that removes the
+  /// segments from IdealState. This fences every concurrent lineage mutation: either it commits first and this
+  /// delete is rejected, or this delete commits first and the mutation must retry against the updated lineage and
+  /// IdealState.
+  ///
   /// External call sites (REST handlers, retention based on table config, minion task generators, push-failure
   /// cleanup) must continue to use the public [#deleteSegments] overloads.
+  ///
+  /// @param expectedLineageVersion lineage version used to derive `segmentNames`
   public PinotResourceManagerResponse deleteSegmentsForLineageCleanup(String tableNameWithType,
-      List<String> segmentNames) {
-    return deleteSegmentsInternal(tableNameWithType, segmentNames, null, true);
+      List<String> segmentNames, int expectedLineageVersion) {
+    if (segmentNames.isEmpty()) {
+      return PinotResourceManagerResponse.success("No segments to delete");
+    }
+    try {
+      Preconditions.checkArgument(TableNameBuilder.isTableResource(tableNameWithType),
+          "Table name: %s is not a valid table name with type suffix", tableNameWithType);
+
+      String lineagePath = ZKMetadataProvider.constructPropertyStorePathForSegmentLineage(tableNameWithType);
+      String fullLineagePath = PropertyPathBuilder.propertyStore(_helixClusterName) + lineagePath;
+      PropertyKey idealStateKey = _helixDataAccessor.keyBuilder().idealStates(tableNameWithType);
+
+      ZNRecord lineageRecord =
+          SegmentLineageAccessHelper.getSegmentLineageZNRecord(_propertyStore, tableNameWithType);
+      if (lineageRecord == null || lineageRecord.getVersion() != expectedLineageVersion) {
+        return PinotResourceManagerResponse.failure(
+            "Segment lineage changed before cleanup for table: " + tableNameWithType);
+      }
+
+      IdealState idealState = _helixDataAccessor.getProperty(idealStateKey);
+      if (idealState == null) {
+        return PinotResourceManagerResponse.failure("IdealState does not exist for table: " + tableNameWithType);
+      }
+      IdealState updatedIdealState = HelixHelper.cloneIdealState(idealState);
+      boolean idealStateChanged = updatedIdealState.getPartitionSet().removeAll(segmentNames);
+      // An unassigned name can belong to an upload between metadata creation and IdealState assignment. Only
+      // schedule orphan znodes that exist and are not being uploaded. Fence their versions alongside IdealState.
+      List<String> orphans = new ArrayList<>(segmentNames);
+      orphans.removeAll(idealState.getPartitionSet());
+      List<String> toDelete = new ArrayList<>(segmentNames);
+      Map<String, Integer> orphanVersions = new HashMap<>();
+      if (!orphans.isEmpty()) {
+        List<Stat> stats = new ArrayList<>();
+        List<SegmentZKMetadata> metadata =
+            ZKMetadataProvider.getSegmentsZKMetadata(_propertyStore, tableNameWithType, orphans, stats, true);
+        for (int i = 0; i < orphans.size(); i++) {
+          if (metadata.get(i) == null) {
+            continue;
+          }
+          long uploadStart = metadata.get(i).getSegmentUploadStartTime();
+          if (uploadStart > 0
+              && System.currentTimeMillis() - uploadStart <= _controllerConf.getSegmentUploadTimeoutInMillis()) {
+            return PinotResourceManagerResponse.failure("Segment upload in progress for: " + orphans.get(i));
+          }
+          orphanVersions.put(orphans.get(i), stats.get(i).getVersion());
+        }
+        toDelete.removeIf(name -> !idealState.getPartitionSet().contains(name) && !orphanVersions.containsKey(name));
+      }
+
+      try {
+        // Bypass Helix's IdealState group commit so both writes share the same lineage version fence.
+        // This transaction spans the property-store and IdealState roots, so both paths are absolute.
+        ZkMultiWriteBuilder builder = new ZkMultiWriteBuilder(getOrBuildMultiWriteZkClient(), "")
+            .set(fullLineagePath, lineageRecord, expectedLineageVersion);
+        orphanVersions.forEach((segment, version) -> builder.check(PropertyPathBuilder.propertyStore(_helixClusterName)
+            + ZKMetadataProvider.constructPropertyStorePathForSegment(tableNameWithType, segment), version));
+        if (idealStateChanged) {
+          builder.set(idealStateKey.getPath(), updatedIdealState.getRecord(), idealState.getRecord().getVersion());
+        } else {
+          // Even an orphan absent from IdealState must stay absent until this authorization is committed. Otherwise a
+          // concurrent upload can assign the same name while this transaction only fences lineage.
+          builder.check(idealStateKey.getPath(), idealState.getRecord().getVersion());
+        }
+        builder.execute();
+
+        TableConfig tableConfig = ZKMetadataProvider.getTableConfig(_propertyStore, tableNameWithType);
+        _segmentDeletionManager.deleteSegments(tableNameWithType, toDelete, tableConfig);
+        return PinotResourceManagerResponse.success("Segment " + toDelete + " deleted");
+      } catch (KeeperException.BadVersionException e) {
+        // A new IdealState snapshot can contain an upload or a new incarnation of a cleanup candidate. Never reuse
+        // names authorized against the old snapshot; let the caller re-derive cleanup from fresh lineage and metadata.
+        return PinotResourceManagerResponse.failure(
+            "IdealState or segment lineage changed before cleanup for table: " + tableNameWithType);
+      }
+    } catch (Exception e) {
+      LOGGER.error("Caught exception during lineage cleanup of segments: {} from table: {}", segmentNames,
+          tableNameWithType, e);
+      return PinotResourceManagerResponse.failure(e.getMessage());
+    }
   }
 
   private PinotResourceManagerResponse deleteSegmentsInternal(String tableNameWithType, List<String> segmentNames,
-      @Nullable String retentionPeriod, boolean bypassLineageCheck) {
+      @Nullable String retentionPeriod) {
     if (segmentNames.isEmpty()) {
       return PinotResourceManagerResponse.success("No segments to delete");
     }
@@ -1205,7 +1287,7 @@ public class PinotHelixResourceManager {
       LOGGER.info("Trying to delete segments: {} from table: {} ", segmentNames, tableNameWithType);
       Preconditions.checkArgument(TableNameBuilder.isTableResource(tableNameWithType),
           "Table name: %s is not a valid table name with type suffix", tableNameWithType);
-      if (!bypassLineageCheck && isLineageExclusiveDeleteEnabled()) {
+      if (isLineageExclusiveDeleteEnabled()) {
         // Reject the whole batch if any target segment participates in a live lineage entry.
         rejectIfTargetsLineageLockedSegments(tableNameWithType, segmentNames);
       }
@@ -4862,7 +4944,7 @@ public class PinotHelixResourceManager {
   /// proactively set the previous lineage to be "REVERTED" and move forward with the existing replacement attempt.
   ///
   /// Update is done with retry logic along with read-modify-write block for achieving atomic update of the lineage
-  /// metadata.
+  /// metadata. A version conflict retries the operation; a failed segment validation aborts the request.
   ///
   /// @param tableNameWithType Table name with type
   /// @param segmentsFrom a list of segments to be merged
@@ -4881,11 +4963,15 @@ public class PinotHelixResourceManager {
     Set<String> segmentsFromSet = new HashSet<>(segmentsFrom);
     Set<String> segmentsToSet = new HashSet<>(segmentsTo);
     List<String> segmentsToCleanUp = new ArrayList<>();
+    int[] cleanupLineageVersion = {-1};
     int attemptCount;
     synchronized (getLineageUpdaterLock(tableNameWithType)) {
       try {
         attemptCount = DEFAULT_RETRY_POLICY.attempt(() -> {
           long startReplaceSegmentsTsForAttempt = System.currentTimeMillis();
+          Set<String> segmentsToCleanUpForAttempt = new LinkedHashSet<>();
+          Map<String, Integer> authorizedCleanupReferenceCounts = new HashMap<>();
+
           // Fetch table config
           TableConfig tableConfig = ZKMetadataProvider.getTableConfig(_propertyStore, tableNameWithType);
           Preconditions.checkState(tableConfig != null, "Failed to find table config for table: %s", tableNameWithType);
@@ -4925,7 +5011,8 @@ public class PinotHelixResourceManager {
             if (lineageEntry.getState() == LineageEntryState.REVERTED) {
               // When 'forceCleanup' is enabled, proactively clean up 'segmentsTo' since it's safe to do so.
               if (forceCleanup) {
-                segmentsToCleanUp.addAll(lineageEntry.getSegmentsTo());
+                addAuthorizedCleanupSegments(segmentsToCleanUpForAttempt, authorizedCleanupReferenceCounts,
+                    lineageEntry.getSegmentsTo());
               }
               continue;
             }
@@ -4971,7 +5058,8 @@ public class PinotHelixResourceManager {
                 }
 
                 // Add segments for proactive clean-up.
-                segmentsToCleanUp.addAll(segmentsToForEntryToRevert);
+                addAuthorizedCleanupSegments(segmentsToCleanUpForAttempt, authorizedCleanupReferenceCounts,
+                    segmentsToForEntryToRevert);
               } else if (lineageEntry.getState() == LineageEntryState.COMPLETED && "REFRESH".equalsIgnoreCase(
                   IngestionConfigUtils.getBatchSegmentIngestionType(tableConfig)) && CollectionUtils.isEqualCollection(
                   segmentsFrom, lineageEntry.getSegmentsTo())) {
@@ -4990,7 +5078,8 @@ public class PinotHelixResourceManager {
                     "Proactively deleting the replaced segments for REFRESH table to avoid the excessive disk waste. "
                         + "tableNameWithType={}, segmentsToCleanUp={}", tableNameWithType,
                     lineageEntry.getSegmentsFrom());
-                segmentsToCleanUp.addAll(lineageEntry.getSegmentsFrom());
+                addAuthorizedCleanupSegments(segmentsToCleanUpForAttempt, authorizedCleanupReferenceCounts,
+                    lineageEntry.getSegmentsFrom());
               }
             } else {
               // Check that any segment from 'segmentsFrom' does not appear twice.
@@ -5024,8 +5113,16 @@ public class PinotHelixResourceManager {
 
           _lineageManager.updateLineageForStartReplaceSegments(tableConfig, segmentLineageEntryId, customMap,
               segmentLineage);
+          // A cleanup authorization only covers the exact reference that produced it. If the same segment is also
+          // referenced by another entry (including the new entry above or an entry added by the lineage manager), it
+          // must not be deleted.
+          removeCleanupCandidatesReferencedOutsideAuthorization(segmentLineage, segmentsToCleanUpForAttempt,
+              authorizedCleanupReferenceCounts);
           // Write back to the lineage entry to the property store
           if (SegmentLineageAccessHelper.writeSegmentLineage(_propertyStore, segmentLineage, expectedVersion)) {
+            segmentsToCleanUp.clear();
+            segmentsToCleanUp.addAll(segmentsToCleanUpForAttempt);
+            cleanupLineageVersion[0] = expectedVersion + 1;
             LOGGER.info("startReplaceSegments completed in {} ms.",
                 System.currentTimeMillis() - startReplaceSegmentsTsForAttempt);
             return true;
@@ -5043,11 +5140,15 @@ public class PinotHelixResourceManager {
       }
     }
 
-    // Trigger the proactive segment clean up if needed. Once the lineage is updated in the property store, it
-    // is safe to physically delete segments.
+    // A non-empty batch implies the version was set on the same successful lineage write.
     if (!segmentsToCleanUp.isEmpty()) {
       LOGGER.info("Cleaning up the segments while startReplaceSegments: {}", segmentsToCleanUp);
-      deleteSegmentsForLineageCleanup(tableNameWithType, segmentsToCleanUp);
+      PinotResourceManagerResponse cleanupResponse =
+          deleteSegmentsForLineageCleanup(tableNameWithType, segmentsToCleanUp, cleanupLineageVersion[0]);
+      if (!cleanupResponse.isSuccessful()) {
+        LOGGER.warn("Skipped proactive cleanup while startReplaceSegments for table: {}. {}", tableNameWithType,
+            cleanupResponse.getMessage());
+      }
     }
 
     // Only successful attempt can reach here
@@ -5056,6 +5157,29 @@ public class PinotHelixResourceManager {
         System.currentTimeMillis() - startReplaceSegmentsTs, attemptCount + 1, tableNameWithType, segmentsFrom,
         segmentsTo, segmentLineageEntryId);
     return segmentLineageEntryId;
+  }
+
+  private static void addAuthorizedCleanupSegments(Set<String> cleanupCandidates,
+      Map<String, Integer> authorizedReferenceCounts, List<String> segments) {
+    for (String segment : new HashSet<>(segments)) {
+      cleanupCandidates.add(segment);
+      authorizedReferenceCounts.merge(segment, 1, Integer::sum);
+    }
+  }
+
+  private static void removeCleanupCandidatesReferencedOutsideAuthorization(SegmentLineage segmentLineage,
+      Set<String> cleanupCandidates, Map<String, Integer> authorizedReferenceCounts) {
+    Map<String, Integer> referenceCounts = new HashMap<>();
+    for (LineageEntry entry : segmentLineage.getLineageEntries().values()) {
+      for (String segment : new HashSet<>(entry.getSegmentsFrom())) {
+        referenceCounts.merge(segment, 1, Integer::sum);
+      }
+      for (String segment : new HashSet<>(entry.getSegmentsTo())) {
+        referenceCounts.merge(segment, 1, Integer::sum);
+      }
+    }
+    cleanupCandidates.removeIf(segment -> referenceCounts.getOrDefault(segment, 0)
+        > authorizedReferenceCounts.getOrDefault(segment, 0));
   }
 
   /// Checks that every segment in 'segmentsFrom' is served and no segment in 'segmentsTo' is. 'servedSegments' must
@@ -5090,9 +5214,11 @@ public class PinotHelixResourceManager {
       attemptCount = _endReplaceSegmentsRetryPolicy.attempt(() -> {
         long endReplaceSegmentsTsForAttempt = System.currentTimeMillis();
         // Fetch the segment lineage and look up the lineage entry based on the entry id.
-        SegmentLineage segmentLineage = SegmentLineageAccessHelper.getSegmentLineage(_propertyStore, tableNameWithType);
-        Preconditions.checkState(segmentLineage != null, "Failed to find segment lineage for table: %s",
+        ZNRecord segmentLineageZNRecord =
+            SegmentLineageAccessHelper.getSegmentLineageZNRecord(_propertyStore, tableNameWithType);
+        Preconditions.checkState(segmentLineageZNRecord != null, "Failed to find segment lineage for table: %s",
             tableNameWithType);
+        SegmentLineage segmentLineage = SegmentLineage.fromZNRecord(segmentLineageZNRecord);
 
         LineageEntry lineageEntry = segmentLineage.getLineageEntry(segmentLineageEntryId);
         Preconditions.checkState(lineageEntry != null, "Failed to find entry id: %s from segment lineage for table: %s",
@@ -5162,8 +5288,10 @@ public class PinotHelixResourceManager {
         TableConfig tableConfig = ZKMetadataProvider.getTableConfig(_propertyStore, tableNameWithType);
         Map<String, String> customMap =
             endReplaceSegmentsRequest == null ? null : endReplaceSegmentsRequest.getCustomMap();
-        if (writeLineageEntryWithLock(tableConfig, segmentLineageEntryId, lineageEntryToUpdate, lineageEntry,
-            _propertyStore, LineageUpdateType.END, customMap)) {
+        int writtenLineageVersion = writeLineageEntryWithLock(tableConfig, segmentLineageEntryId,
+            lineageEntryToUpdate, lineageEntry, segmentLineageZNRecord.getVersion(), _propertyStore,
+            LineageUpdateType.END, customMap);
+        if (writtenLineageVersion >= 0) {
           // If the segment lineage metadata is successfully updated, we need to trigger brokers to rebuild the
           // routing table because it is possible that there has been no EV change but the routing result may be
           // different after updating the lineage entry.
@@ -5299,8 +5427,10 @@ public class PinotHelixResourceManager {
         TableConfig tableConfig = ZKMetadataProvider.getTableConfig(_propertyStore, tableNameWithType);
         Map<String, String> customMap =
             revertReplaceSegmentsRequest == null ? null : revertReplaceSegmentsRequest.getCustomMap();
-        if (writeLineageEntryWithLock(tableConfig, segmentLineageEntryId, lineageEntryToUpdate, lineageEntry,
-            _propertyStore, LineageUpdateType.REVERT, customMap)) {
+        int writtenLineageVersion = writeLineageEntryWithLock(tableConfig, segmentLineageEntryId,
+            lineageEntryToUpdate, lineageEntry, segmentLineageZNRecord.getVersion(), _propertyStore,
+            LineageUpdateType.REVERT, customMap);
+        if (writtenLineageVersion >= 0) {
           // If the segment lineage metadata is successfully updated, we need to trigger brokers to rebuild the
           // routing table because it is possible that there has been no EV change but the routing result may be
           // different after updating the lineage entry.
@@ -5308,7 +5438,25 @@ public class PinotHelixResourceManager {
 
           // Invoke the proactive clean-up for segments that we no longer needs
           if (!segmentsTo.isEmpty()) {
-            deleteSegmentsForLineageCleanup(tableNameWithType, segmentsTo);
+            ZNRecord writtenLineageRecord =
+                SegmentLineageAccessHelper.getSegmentLineageZNRecord(_propertyStore, tableNameWithType);
+            if (writtenLineageRecord != null && writtenLineageRecord.getVersion() == writtenLineageVersion) {
+              Set<String> cleanupCandidates = new LinkedHashSet<>();
+              Map<String, Integer> authorizedReferenceCounts = new HashMap<>();
+              addAuthorizedCleanupSegments(cleanupCandidates, authorizedReferenceCounts, segmentsTo);
+              removeCleanupCandidatesReferencedOutsideAuthorization(
+                  SegmentLineage.fromZNRecord(writtenLineageRecord), cleanupCandidates,
+                  authorizedReferenceCounts);
+              PinotResourceManagerResponse cleanupResponse = deleteSegmentsForLineageCleanup(tableNameWithType,
+                  new ArrayList<>(cleanupCandidates), writtenLineageVersion);
+              if (!cleanupResponse.isSuccessful()) {
+                LOGGER.warn("Skipped proactive cleanup while revertReplaceSegments for table: {}. {}",
+                    tableNameWithType, cleanupResponse.getMessage());
+              }
+            } else {
+              LOGGER.warn("Skipped proactive cleanup while revertReplaceSegments because lineage changed for table: "
+                  + "{}", tableNameWithType);
+            }
           }
           return true;
         } else {
@@ -5335,56 +5483,58 @@ public class PinotHelixResourceManager {
   /// @param lineageEntryToUpdate lineage entry that needs to be updated
   /// @param lineageEntryToMatch lineage entry that needs to match with the entry from the newly fetched segment
   ///                            lineage.
+  /// @param validatedVersion lineage version used by the caller's segment-existence and routing validation
   /// @param propertyStore property store
   /// @param lineageUpdateType
   /// @param customMap
-  private boolean writeLineageEntryWithLock(TableConfig tableConfig, String lineageEntryId,
-      LineageEntry lineageEntryToUpdate, LineageEntry lineageEntryToMatch, ZkHelixPropertyStore<ZNRecord> propertyStore,
-      LineageUpdateType lineageUpdateType, Map<String, String> customMap) {
+  private int writeLineageEntryWithLock(TableConfig tableConfig, String lineageEntryId,
+      LineageEntry lineageEntryToUpdate, LineageEntry lineageEntryToMatch, int validatedVersion,
+      ZkHelixPropertyStore<ZNRecord> propertyStore, LineageUpdateType lineageUpdateType,
+      Map<String, String> customMap) {
     String tableNameWithType = tableConfig.getTableName();
     synchronized (getLineageUpdaterLock(tableNameWithType)) {
-      // retry attempts are made to account for the distributed update from other controllers
-      for (int i = 0; i < DEFAULT_SEGMENT_LINEAGE_UPDATE_NUM_RETRY; i++) {
-        // Fetch the segment lineage
-        ZNRecord segmentLineageToUpdateZNRecord =
-            SegmentLineageAccessHelper.getSegmentLineageZNRecord(propertyStore, tableConfig.getTableName());
-        int expectedVersion = segmentLineageToUpdateZNRecord.getVersion();
-        SegmentLineage segmentLineageToUpdate = SegmentLineage.fromZNRecord(segmentLineageToUpdateZNRecord);
-        LineageEntry currentLineageEntry = segmentLineageToUpdate.getLineageEntry(lineageEntryId);
+      // A changed version invalidates the segment-existence and routing checks performed by the caller. Let the
+      // outer retry re-read both lineage and IdealState rather than retrying only the write with stale validation.
+      ZNRecord segmentLineageToUpdateZNRecord =
+          SegmentLineageAccessHelper.getSegmentLineageZNRecord(propertyStore, tableConfig.getTableName());
+      if (segmentLineageToUpdateZNRecord == null || segmentLineageToUpdateZNRecord.getVersion() != validatedVersion) {
+        return -1;
+      }
+      int expectedVersion = segmentLineageToUpdateZNRecord.getVersion();
+      SegmentLineage segmentLineageToUpdate = SegmentLineage.fromZNRecord(segmentLineageToUpdateZNRecord);
+      LineageEntry currentLineageEntry = segmentLineageToUpdate.getLineageEntry(lineageEntryId);
 
-        // If the lineage entry doesn't match with the previously fetched lineage, we need to fail the request.
-        if (!currentLineageEntry.equals(lineageEntryToMatch)) {
-          String errorMsg =
-              "Aborting the to update lineage entry since we find that the entry has been modified for " + "table "
-                  + tableConfig.getTableName() + ", entry id: " + lineageEntryId;
-          LOGGER.error(errorMsg);
-          throw new RuntimeException(errorMsg);
-        }
+      // If the lineage entry doesn't match with the previously fetched lineage, we need to fail the request.
+      if (!lineageEntryToMatch.equals(currentLineageEntry)) {
+        String errorMsg = "Aborting the update of lineage entry since we find that the entry has been modified for "
+            + "table " + tableConfig.getTableName() + ", entry id: " + lineageEntryId;
+        LOGGER.error(errorMsg);
+        throw new RuntimeException(errorMsg);
+      }
 
-        // Update lineage entry
-        segmentLineageToUpdate.updateLineageEntry(lineageEntryId, lineageEntryToUpdate);
-        switch (lineageUpdateType) {
-          case END:
-            _lineageManager.updateLineageForEndReplaceSegments(tableConfig, lineageEntryId, customMap,
-                segmentLineageToUpdate);
-            break;
-          case REVERT:
-            _lineageManager.updateLineageForRevertReplaceSegments(tableConfig, lineageEntryId, customMap,
-                segmentLineageToUpdate);
-            break;
-          default:
-            String errorMsg = "Aborting the lineage entry update with type: " + lineageUpdateType + ", as the allowed "
-                + "update types in this method are END and REVERT";
-            throw new IllegalStateException(errorMsg);
-        }
+      // Update lineage entry
+      segmentLineageToUpdate.updateLineageEntry(lineageEntryId, lineageEntryToUpdate);
+      switch (lineageUpdateType) {
+        case END:
+          _lineageManager.updateLineageForEndReplaceSegments(tableConfig, lineageEntryId, customMap,
+              segmentLineageToUpdate);
+          break;
+        case REVERT:
+          _lineageManager.updateLineageForRevertReplaceSegments(tableConfig, lineageEntryId, customMap,
+              segmentLineageToUpdate);
+          break;
+        default:
+          String errorMsg = "Aborting the lineage entry update with type: " + lineageUpdateType + ", as the allowed "
+              + "update types in this method are END and REVERT";
+          throw new IllegalStateException(errorMsg);
+      }
 
-        // Write back to the lineage entry
-        if (SegmentLineageAccessHelper.writeSegmentLineage(propertyStore, segmentLineageToUpdate, expectedVersion)) {
-          return true;
-        }
+      // Write back to the lineage entry
+      if (SegmentLineageAccessHelper.writeSegmentLineage(propertyStore, segmentLineageToUpdate, expectedVersion)) {
+        return expectedVersion + 1;
       }
     }
-    return false;
+    return -1;
   }
 
   private boolean waitForSegmentsBecomeOnline(String tableNameWithType, List<String> segmentsToCheck)

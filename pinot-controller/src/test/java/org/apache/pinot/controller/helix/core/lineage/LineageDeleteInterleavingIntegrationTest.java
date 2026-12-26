@@ -22,7 +22,10 @@ import com.fasterxml.jackson.databind.JsonNode;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.pinot.common.lineage.LineageEntry;
 import org.apache.pinot.common.lineage.LineageEntryState;
 import org.apache.pinot.common.lineage.SegmentLineage;
@@ -33,6 +36,7 @@ import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.LeadControllerManager;
 import org.apache.pinot.controller.helix.ControllerTest;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
+import org.apache.pinot.controller.helix.core.PinotResourceManagerResponse;
 import org.apache.pinot.controller.helix.core.retention.RetentionManager;
 import org.apache.pinot.controller.util.BrokerServiceHelper;
 import org.apache.pinot.controller.utils.SegmentMetadataMockUtils;
@@ -47,7 +51,10 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
@@ -266,7 +273,9 @@ public class LineageDeleteInterleavingIntegrationTest {
 
     // Simulate the lost-race outcome via the bypass overload (the only path that can produce this state — the
     // public REST DELETE would be rejected by the new check).
-    _resourceManager.deleteSegmentsForLineageCleanup(OFFLINE_TABLE_NAME, List.of(s1));
+    int lineageVersion = SegmentLineageAccessHelper.getSegmentLineageZNRecord(_resourceManager.getPropertyStore(),
+        OFFLINE_TABLE_NAME).getVersion();
+    _resourceManager.deleteSegmentsForLineageCleanup(OFFLINE_TABLE_NAME, List.of(s1), lineageVersion);
     assertFalse(getSegments(OFFLINE_TABLE_NAME).contains(s1));
     // Lineage entry must NOT mutate as a side effect of the bypass delete.
     assertLineageEntry(OFFLINE_TABLE_NAME, entryId, LineageEntryState.IN_PROGRESS, List.of(s1),
@@ -309,7 +318,9 @@ public class LineageDeleteInterleavingIntegrationTest {
 
     String entryId = postStartReplaceSegments(OFFLINE_TABLE_NAME, List.of(s1),
         List.of(s2));
-    _resourceManager.deleteSegmentsForLineageCleanup(OFFLINE_TABLE_NAME, List.of(s1));
+    int lineageVersion = SegmentLineageAccessHelper.getSegmentLineageZNRecord(_resourceManager.getPropertyStore(),
+        OFFLINE_TABLE_NAME).getVersion();
+    _resourceManager.deleteSegmentsForLineageCleanup(OFFLINE_TABLE_NAME, List.of(s1), lineageVersion);
     addSegments(OFFLINE_TABLE_NAME, s2);
 
     // Attempting revertReplaceSegments without forceRevert against an IN_PROGRESS entry should fail.
@@ -385,6 +396,141 @@ public class LineageDeleteInterleavingIntegrationTest {
         "Expected sExpired to be removed from IdealState by the lineage-cleanup pass");
     assertTrue(getSegments(RETENTION_OFFLINE_TABLE_NAME).contains(sNew));
     assertTrue(segmentsAfterFirstPass.contains(sKept));
+  }
+
+  @Test
+  public void testLineageCleanupPreservesDestinationReusedByCompletedEntry() {
+    String sourceSegment = "t5b_source";
+    String destinationSegment = "t5b_destination";
+    addSegments(OFFLINE_TABLE_NAME, sourceSegment, destinationSegment);
+
+    long nowMs = System.currentTimeMillis();
+    SegmentLineage lineage = new SegmentLineage(OFFLINE_TABLE_NAME);
+    lineage.addLineageEntry("reverted",
+        new LineageEntry(List.of(sourceSegment), List.of(destinationSegment), LineageEntryState.REVERTED,
+            nowMs - TimeUnit.DAYS.toMillis(2L)));
+    lineage.addLineageEntry("completed",
+        new LineageEntry(List.of(sourceSegment), List.of(destinationSegment), LineageEntryState.COMPLETED, nowMs));
+    assertTrue(SegmentLineageAccessHelper.writeSegmentLineage(_resourceManager.getPropertyStore(), lineage, -1));
+
+    _retentionManager.runProcessTable(OFFLINE_TABLE_NAME);
+
+    assertTrue(getSegments(OFFLINE_TABLE_NAME).contains(destinationSegment),
+        "Lineage cleanup must not delete a destination reused by a successful replacement");
+    SegmentLineage updatedLineage =
+        SegmentLineageAccessHelper.getSegmentLineage(_resourceManager.getPropertyStore(), OFFLINE_TABLE_NAME);
+    assertNotNull(updatedLineage);
+    assertFalse(updatedLineage.getLineageEntries().containsKey("reverted"));
+    assertTrue(updatedLineage.getLineageEntries().containsKey("completed"));
+  }
+
+  @Test
+  public void testRevertRevalidatesWhenCleanupAdvancesLineageFence() {
+    String source = "t5d_source";
+    String destination = "t5d_destination";
+    addSegments(OFFLINE_TABLE_NAME, source, destination);
+    SegmentLineage lineage = new SegmentLineage(OFFLINE_TABLE_NAME);
+    lineage.addLineageEntry("completed",
+        new LineageEntry(List.of(source), List.of(destination), LineageEntryState.COMPLETED,
+            System.currentTimeMillis()));
+    assertTrue(SegmentLineageAccessHelper.writeSegmentLineage(_resourceManager.getPropertyStore(), lineage, -1));
+
+    AtomicBoolean deleted = new AtomicBoolean();
+    AtomicInteger validationReads = new AtomicInteger();
+    PinotHelixResourceManager resourceManager = spy(_resourceManager);
+    doAnswer(invocation -> {
+      @SuppressWarnings("unchecked")
+      Set<String> online = (Set<String>) invocation.callRealMethod();
+      validationReads.incrementAndGet();
+      if (deleted.compareAndSet(false, true)) {
+        assertTrue(online.contains(source), "The source must have passed the first lifecycle validation");
+        int lineageVersion = SegmentLineageAccessHelper.getSegmentLineageZNRecord(
+            _resourceManager.getPropertyStore(), OFFLINE_TABLE_NAME).getVersion();
+        PinotResourceManagerResponse response = _resourceManager.deleteSegmentsForLineageCleanup(
+            OFFLINE_TABLE_NAME, List.of(source), lineageVersion);
+        assertTrue(response.isSuccessful(), response.getMessage());
+      }
+      return online;
+    }).when(resourceManager).getOnlineSegmentsFromIdealState(OFFLINE_TABLE_NAME, true);
+
+    expectThrows(RuntimeException.class,
+        () -> resourceManager.revertReplaceSegments(OFFLINE_TABLE_NAME, "completed", false, null));
+    assertTrue(deleted.get());
+    assertTrue(validationReads.get() >= 2, "A changed cleanup fence must restart lifecycle validation");
+    assertFalse(getSegments(OFFLINE_TABLE_NAME).contains(source));
+    assertTrue(getSegments(OFFLINE_TABLE_NAME).contains(destination));
+    assertLineageEntry(OFFLINE_TABLE_NAME, "completed", LineageEntryState.COMPLETED, List.of(source),
+        List.of(destination));
+  }
+
+  @Test
+  public void testCompletionRevalidatesWhenCleanupAdvancesLineageFence() {
+    String source = "t5e_source";
+    String destination = "t5e_destination";
+    addSegments(OFFLINE_TABLE_NAME, source, destination);
+    SegmentLineage lineage = new SegmentLineage(OFFLINE_TABLE_NAME);
+    lineage.addLineageEntry("inProgress",
+        new LineageEntry(List.of(source), List.of(destination), LineageEntryState.IN_PROGRESS,
+            System.currentTimeMillis()));
+    assertTrue(SegmentLineageAccessHelper.writeSegmentLineage(_resourceManager.getPropertyStore(), lineage, -1));
+
+    AtomicBoolean deleted = new AtomicBoolean();
+    AtomicInteger validationReads = new AtomicInteger();
+    PinotHelixResourceManager resourceManager = spy(_resourceManager);
+    doAnswer(invocation -> {
+      @SuppressWarnings("unchecked")
+      List<String> segments = (List<String>) invocation.callRealMethod();
+      validationReads.incrementAndGet();
+      if (deleted.compareAndSet(false, true)) {
+        assertTrue(segments.contains(destination), "The destination must pass the first lifecycle validation");
+        int lineageVersion = SegmentLineageAccessHelper.getSegmentLineageZNRecord(
+            _resourceManager.getPropertyStore(), OFFLINE_TABLE_NAME).getVersion();
+        PinotResourceManagerResponse response = _resourceManager.deleteSegmentsForLineageCleanup(
+            OFFLINE_TABLE_NAME, List.of(destination), lineageVersion);
+        assertTrue(response.isSuccessful(), response.getMessage());
+      }
+      return segments;
+    }).when(resourceManager).getSegmentsFor(OFFLINE_TABLE_NAME, false);
+    // The external view may lag the IdealState removal; hold its ONLINE view fixed for this interleaving.
+    doReturn(Set.of(destination)).when(resourceManager).getOnlineSegmentsFromExternalView(OFFLINE_TABLE_NAME);
+
+    expectThrows(RuntimeException.class, () -> resourceManager.endReplaceSegments(OFFLINE_TABLE_NAME,
+        "inProgress", null));
+    assertTrue(deleted.get());
+    assertTrue(validationReads.get() >= 2, "A changed cleanup fence must restart completion validation");
+    assertTrue(getSegments(OFFLINE_TABLE_NAME).contains(source));
+    assertFalse(getSegments(OFFLINE_TABLE_NAME).contains(destination));
+    assertLineageEntry(OFFLINE_TABLE_NAME, "inProgress", LineageEntryState.IN_PROGRESS, List.of(source),
+        List.of(destination));
+  }
+
+  @Test
+  public void testForceCleanupPreservesDestinationReusedByCompletedEntry() {
+    String sourceSegment = "t5c_source";
+    String reusedSegment = "t5c_reused";
+    String unrelatedSource = "t5c_unrelated";
+    String newDestination = "t5c_new";
+    addSegments(OFFLINE_TABLE_NAME, sourceSegment, reusedSegment, unrelatedSource);
+
+    SegmentLineage lineage = new SegmentLineage(OFFLINE_TABLE_NAME);
+    lineage.addLineageEntry("reverted",
+        new LineageEntry(List.of(sourceSegment), List.of(reusedSegment), LineageEntryState.REVERTED,
+            System.currentTimeMillis()));
+    lineage.addLineageEntry("completed",
+        new LineageEntry(List.of(sourceSegment), List.of(reusedSegment), LineageEntryState.COMPLETED,
+            System.currentTimeMillis()));
+    assertTrue(SegmentLineageAccessHelper.writeSegmentLineage(_resourceManager.getPropertyStore(), lineage, -1));
+
+    String newEntryId = _resourceManager.startReplaceSegments(OFFLINE_TABLE_NAME, List.of(unrelatedSource),
+        List.of(newDestination), true, null);
+
+    assertTrue(getSegments(OFFLINE_TABLE_NAME).contains(reusedSegment),
+        "Force cleanup must preserve a destination reused by a completed replacement");
+    SegmentLineage updatedLineage =
+        SegmentLineageAccessHelper.getSegmentLineage(_resourceManager.getPropertyStore(), OFFLINE_TABLE_NAME);
+    assertNotNull(updatedLineage);
+    assertTrue(updatedLineage.getLineageEntries().containsKey("completed"));
+    assertEquals(updatedLineage.getLineageEntry(newEntryId).getSegmentsFrom(), List.of(unrelatedSource));
   }
 
   // ---------------------------------------------------------------------------------------------------------------
