@@ -245,8 +245,9 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
   // Minimum interval between the data-loss ERROR log line and segment error entry for a segment. The
   // STREAM_DATA_LOSS gauge is still set for every batch that reports loss; only the diagnostics are throttled.
   private static final long DATA_LOSS_REPORT_INTERVAL_MS = TimeUnit.MINUTES.toMillis(1);
-  // 8 min max timeout for the retry policy
-  private static final RetryPolicy CONSUMER_RECREATE_RETRY_POLICY =
+  // 8 min max timeout for both initial creation on the consumer thread and mid-consumption recreation.
+  @VisibleForTesting
+  static final RetryPolicy CONSUMER_RECREATE_RETRY_POLICY =
       RetryPolicies.exponentialBackoffRetryPolicy(10, 1000L, 2.0f);
 
   // Interrupt consumer thread every 10 seconds in case it doesn't stop, e.g. interrupt flag getting cleared somehow
@@ -262,6 +263,11 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
   private final Schema _schema;
   private final LLCSegmentName _llcSegmentName;
   private final AtomicBoolean _streamConsumerClosed = new AtomicBoolean(false);
+  // Serializes publishing a started consumer, claiming it for recreation or offload, and reopening it for catch-up.
+  private final Object _streamConsumerLock = new Object();
+  // Set when the segment is offloaded. The build for a failed commit also closes the consumer, but CATCH_UP can reopen
+  // it then. Offload is terminal: no consumer is published after it. Guarded by _streamConsumerLock.
+  private boolean _streamConsumerOffloaded;
   // Semaphore for each partitionGroupId only, which is to prevent two different stream consumers
   // from consuming with the same partitionGroupId in parallel in the same host.
   // See the comments in {@link RealtimeTableDataManager}.
@@ -337,7 +343,9 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
   private final PartitionGroupConsumptionStatus _partitionGroupConsumptionStatus;
   final String _clientId;
   private final TransformPipeline _transformPipeline;
-  private PartitionGroupConsumer _partitionGroupConsumer = null;
+  private volatile PartitionGroupConsumer _partitionGroupConsumer;
+  // Set by the consumer thread once snapshot/TTL initialization completes; read by the ONLINE transition.
+  private volatile boolean _consumptionInitialized;
   private StreamMetadataProvider _partitionMetadataProvider = null;
   private final File _resourceTmpDir;
   private final String _tableNameWithType;
@@ -1071,6 +1079,9 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
         _segmentLogger.info("Starting consumption on segment: {}, maxRowCount: {}, maxEndTime: {}.", _llcSegmentName,
             _segmentMaxRowCount, new DateTime(_consumeEndTime, DateTimeZone.UTC));
 
+        // Run the snapshot and TTL work as soon as this worker owns the permit, before a stop can end startup. ONLINE
+        // either catches up with the consumer created below or downloads the committed segment, and both update the
+        // primary-key map that this work prepares.
         // TODO:
         //   When reaching here, the current consuming segment has already acquired the consumer semaphore, but there is
         //   no guarantee that the previous consuming segment is already persisted (replaced with immutable segment). It
@@ -1113,6 +1124,14 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
         if (_partitionDedupMetadataManager != null
             && _partitionDedupMetadataManager.getContext().getMetadataTTL() > 0) {
           _partitionDedupMetadataManager.removeExpiredPrimaryKeys();
+        }
+        _consumptionInitialized = true;
+
+        if (_shouldStop || _streamConsumerClosed.get()) {
+          return;
+        }
+        if (_partitionGroupConsumer == null && !makeStreamConsumer("Starting")) {
+          return;
         }
 
         // NOTE: _shouldStop is set to true when stop() is called to terminate the consumer thread. We check this flag
@@ -1158,6 +1177,10 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
                 // Something wrong with the controller. Back off and try again.
                 _segmentLogger.error("Invalid catchup offset {} in controller response, current offset {}", rspOffset,
                     _currentOffset);
+                hold();
+              } else if (_streamConsumerClosed.get() && !reopenStreamConsumerForCatchup()) {
+                // The consumer closed for a failed commit cannot be reopened, e.g. the next consuming segment took the
+                // released permit. Keep holding; ONLINE downloads the committed segment.
                 hold();
               } else {
                 _state = State.CATCHING_UP;
@@ -1768,11 +1791,17 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
   /// Closes the stream consumer so that no more data can be consumed into this segment. Does NOT release the consumer
   /// semaphore, see [#closeStreamConsumerAndReleaseSemaphore()] and [#doOffload()].
   private void closeStreamConsumer() {
-    if (_streamConsumerClosed.compareAndSet(false, true)) {
-      closePartitionGroupConsumer();
-      closePartitionMetadataProvider();
-      _transformPipeline.reportStats();
+    PartitionGroupConsumer consumer;
+    synchronized (_streamConsumerLock) {
+      if (!_streamConsumerClosed.compareAndSet(false, true)) {
+        return;
+      }
+      // Keep the reference for a retry of COMMIT, which may still checkpoint after closing for a previous build.
+      consumer = _partitionGroupConsumer;
     }
+    closePartitionGroupConsumer(consumer);
+    closePartitionMetadataProvider();
+    _transformPipeline.reportStats();
   }
 
   /// Closes the stream consumer and releases the consumer semaphore so that the next consuming segment of the
@@ -1794,9 +1823,12 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
     return _hasReleasedConsumerSemaphore;
   }
 
-  private void closePartitionGroupConsumer() {
+  private void closePartitionGroupConsumer(@Nullable PartitionGroupConsumer consumer) {
+    if (consumer == null) {
+      return;
+    }
     try {
-      _partitionGroupConsumer.close();
+      consumer.close();
     } catch (Exception e) {
       _segmentLogger.warn("Could not close stream consumer", e);
     }
@@ -2046,16 +2078,15 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
             }
           } else {
             boolean success = false;
-            // Since online helix transition for a segment can arrive before segment's consumer acquires the
-            // semaphore, check _consumerSemaphoreAcquired before catching up.
-            // This is to avoid consuming in parallel to another segment's consumer.
-            if (_consumerSemaphoreAcquired.get()) {
+            // A successful stream start alone does not make it safe to catch up. The consumer must still own the
+            // permit and have completed snapshot/TTL initialization.
+            if (_consumerSemaphoreAcquired.get() && _consumptionInitialized && !_streamConsumerClosed.get()
+                && _partitionGroupConsumer != null) {
               _segmentLogger.info("Attempting to catch up from offset {} to {} ", _currentOffset, endOffset);
               success = catchupToFinalOffset(endOffset,
                   TimeUnit.MILLISECONDS.convert(MAX_TIME_FOR_CONSUMING_TO_ONLINE_IN_SECONDS, TimeUnit.SECONDS));
             } else {
-              _segmentLogger.warn("Consumer semaphore was not acquired, Skipping catch up from offset {} to {} ",
-                  _currentOffset, endOffset);
+              _segmentLogger.warn("Consumer is not ready to catch up from offset {} to {}", _currentOffset, endOffset);
             }
 
             if (success) {
@@ -2169,7 +2200,11 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
     } catch (Exception e) {
       _segmentLogger.error("Caught exception while stopping the consumer thread", e);
     }
-    // Close the stream consumer first so that nothing can consume into the segment once it is offloaded.
+    // Close the stream consumer first so that nothing can consume into the segment once it is offloaded. Marking it
+    // offloaded also keeps a catch-up reopen from publishing a new consumer.
+    synchronized (_streamConsumerLock) {
+      _streamConsumerOffloaded = true;
+    }
     closeStreamConsumer();
     // Remove this segment's upsert/dedup metadata BEFORE releasing the consumer semaphore. For partial upsert in
     // PROTECTED consistency mode, offload() reverts the primary keys owned by this consuming segment to their previous
@@ -2400,7 +2435,7 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
       // Initialize stopOnDecodeError configuration with proper validation
       _stopOnDecodeError = parseStopOnDecodeErrorConfig(_streamConfig);
 
-      makeStreamConsumer("Starting");
+      // Retry initial stream consumer creation on the consumer thread without blocking this Helix transition.
       createPartitionMetadataProvider("Starting");
       setPartitionParameters(realtimeSegmentConfigBuilder, indexingConfig.getSegmentPartitionConfig());
       _realtimeSegment = new MutableSegmentImpl(realtimeSegmentConfigBuilder.build(), serverMetrics);
@@ -2574,21 +2609,35 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
     }
   }
 
-  /// Creates a new stream consumer
-  private void makeStreamConsumer(String reason) {
-    if (_partitionGroupConsumer != null) {
-      closePartitionGroupConsumer();
+  /// Creates and starts a local consumer before publishing it to the segment. If start fails or offload wins the
+  /// publication race, this method still owns the consumer and closes it.
+  private boolean makeStreamConsumer(String reason) {
+    if (_streamConsumerClosed.get()) {
+      return false;
     }
-    _segmentLogger.info("Creating new stream consumer for topic partition {} , reason: {}", _clientId, reason);
+    _segmentLogger.info("Creating new stream consumer for topic partition {}, reason: {}", _clientId, reason);
+    PartitionGroupConsumer consumer = null;
+    boolean published = false;
     try {
-      _partitionGroupConsumer =
-          _streamConsumerFactory.createPartitionGroupConsumer(_clientId, _partitionGroupConsumptionStatus);
-      _partitionGroupConsumer.start(_currentOffset);
+      consumer = _streamConsumerFactory.createPartitionGroupConsumer(_clientId, _partitionGroupConsumptionStatus,
+          CONSUMER_RECREATE_RETRY_POLICY);
+      consumer.start(_currentOffset);
+      synchronized (_streamConsumerLock) {
+        if (!_streamConsumerClosed.get() && !_streamConsumerOffloaded) {
+          _partitionGroupConsumer = consumer;
+          published = true;
+        }
+      }
+      return published;
     } catch (Exception e) {
       _segmentLogger.error("Faced exception while trying to create stream consumer for topic partition {} reason {}",
           _clientId, reason, e);
       _serverMetrics.addMeteredTableValue(_clientId, ServerMeter.STREAM_CONSUMER_CREATE_EXCEPTIONS, 1L);
       throw e;
+    } finally {
+      if (!published) {
+        closePartitionGroupConsumer(consumer);
+      }
     }
   }
 
@@ -2596,19 +2645,45 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
   /// Assumes there is a valid instance of [PartitionGroupConsumer]
   private void recreateStreamConsumer(String reason) {
     _segmentLogger.info("Recreating stream consumer for topic partition {}, reason: {}", _clientId, reason);
-    _currentOffset = _partitionGroupConsumer.checkpoint(_currentOffset);
-    closePartitionGroupConsumer();
-    try {
-      _partitionGroupConsumer =
-          _streamConsumerFactory.createPartitionGroupConsumer(_clientId, _partitionGroupConsumptionStatus,
-              CONSUMER_RECREATE_RETRY_POLICY);
-      _partitionGroupConsumer.start(_currentOffset);
-    } catch (Exception e) {
-      _segmentLogger.error("Faced exception while trying to recreate stream consumer for topic partition {}", _clientId,
-          e);
-      _serverMetrics.addMeteredTableValue(_clientId, ServerMeter.STREAM_CONSUMER_CREATE_EXCEPTIONS, 1L);
-      throw e;
+    PartitionGroupConsumer previous = _partitionGroupConsumer;
+    _currentOffset = previous.checkpoint(_currentOffset);
+    synchronized (_streamConsumerLock) {
+      // Closed for a build, download or offload. CATCH_UP reopens a consumer closed for a failed commit before
+      // consuming, see reopenStreamConsumerForCatchup().
+      if (_streamConsumerClosed.get()) {
+        return;
+      }
+      _partitionGroupConsumer = null;
     }
+    closePartitionGroupConsumer(previous);
+    makeStreamConsumer(reason);
+  }
+
+  /// Reopens the stream consumer that the build for a failed commit closed, so that the worker can catch up when the
+  /// controller picks a committer at a higher offset. That build also released the partition permit, so the worker
+  /// first takes it back without waiting. If the next consuming segment holds it, or the segment is offloaded, nothing
+  /// is reopened. The next build closes the new consumer and releases the permit again. Called on the consumer thread.
+  /// @return whether a new consumer was published
+  private boolean reopenStreamConsumerForCatchup() {
+    synchronized (_streamConsumerLock) {
+      if (_streamConsumerOffloaded) {
+        return false;
+      }
+      if (!_consumerSemaphoreAcquired.get()) {
+        if (!_consumerCoordinator.tryReacquireUnsealed(_segmentNameStr)) {
+          _segmentLogger.warn("Cannot reopen the stream consumer to catch up from offset {}: the consumer semaphore is "
+              + "held by another consumer", _currentOffset);
+          return false;
+        }
+        _consumerSemaphoreAcquired.set(true);
+        _hasReleasedConsumerSemaphore = false;
+        _segmentLogger.info("Reacquired consumer semaphore to catch up from offset: {}", _currentOffset);
+      }
+      // The closed consumer was checkpointed before the build. Drop it so that only a started consumer is published.
+      _partitionGroupConsumer = null;
+      _streamConsumerClosed.set(false);
+    }
+    return makeStreamConsumer("Catch up after failed commit");
   }
 
   /// Creates a new stream metadata provider
@@ -2707,6 +2782,12 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
     } finally {
       _decodeRetryBackoffLock.unlock();
     }
+  }
+
+  @VisibleForTesting
+  @Nullable
+  PartitionGroupConsumer getPartitionGroupConsumer() {
+    return _partitionGroupConsumer;
   }
 
   @VisibleForTesting
