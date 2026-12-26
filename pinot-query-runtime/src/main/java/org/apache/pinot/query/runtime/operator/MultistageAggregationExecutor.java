@@ -159,9 +159,9 @@ public class MultistageAggregationExecutor {
   private void processMerge(MseBlock.Data block) {
     for (int i = 0; i < _aggFunctions.length; i++) {
       AggregationFunction aggFunction = _aggFunctions[i];
-      DataBlock serializedResults = AggregateOperator.getSerializedIntermediateResults(aggFunction, block);
+      int colId = AggregateOperator.getIntermediateResultColId(aggFunction);
+      DataBlock serializedResults = AggregateOperator.getSerializedIntermediateResults(block, colId);
       if (serializedResults != null) {
-        int colId = AggregateOperator.getIntermediateResultColId(aggFunction);
         int numRows = serializedResults.getNumberOfRows();
         for (int rowId = 0; rowId < numRows; rowId++) {
           _mergeResultHolder[i] = AggregationFunctionUtils.mergeSerialized(aggFunction, _mergeResultHolder[i],
@@ -169,7 +169,7 @@ public class MultistageAggregationExecutor {
         }
         continue;
       }
-      Object[] intermediateResults = AggregateOperator.getIntermediateResults(aggFunction, block);
+      Object[] intermediateResults = AggregateOperator.getIntermediateResults(aggFunction, block, colId);
       for (Object intermediateResult : intermediateResults) {
         _mergeResultHolder[i] = AggregationFunctionUtils.merge(aggFunction, _mergeResultHolder[i], intermediateResult);
       }
@@ -179,7 +179,8 @@ public class MultistageAggregationExecutor {
   private void processMergeFinalResults(MseBlock.Data block) {
     for (int i = 0; i < _aggFunctions.length; i++) {
       AggregationFunction aggFunction = _aggFunctions[i];
-      Object[] finalResults = AggregateOperator.getIntermediateResults(aggFunction, block);
+      int colId = AggregateOperator.getIntermediateResultColId(aggFunction);
+      Object[] finalResults = AggregateOperator.getIntermediateResults(aggFunction, block, colId);
       for (Object finalResult : finalResults) {
         _mergeResultHolder[i] =
             AggregationFunctionUtils.mergeFinalResult(aggFunction, _mergeResultHolder[i], finalResult);
