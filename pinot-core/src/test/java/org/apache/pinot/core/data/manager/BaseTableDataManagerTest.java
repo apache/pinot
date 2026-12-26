@@ -1282,6 +1282,7 @@ public class BaseTableDataManagerTest {
     TableUpsertMetadataManager tableUpsertMetadataManager = mock(TableUpsertMetadataManager.class);
     when(tableUpsertMetadataManager.getContext()).thenReturn(upsertContext);
     PartitionUpsertMetadataManager partitionUpsertMetadataManager = mock(PartitionUpsertMetadataManager.class);
+    when(partitionUpsertMetadataManager.getContext()).thenReturn(upsertContext);
     when(tableUpsertMetadataManager.getOrCreatePartitionManager(0)).thenReturn(partitionUpsertMetadataManager);
     // The partition manager would take the in place path, which must not keep the partial valid docs of a failed add
     when(partitionUpsertMetadataManager.tryReplaceSegmentInPlace(any(), any())).thenReturn(true);
