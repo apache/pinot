@@ -49,7 +49,7 @@ branch; adding the files in an unmerged PR does not deploy it.
   commits to `master` do not spend quota when the PR diff is unchanged.
 - Set repository variable `PR_FLOW_ENABLED=false` to stop generation. Any other
   value, including an unset variable, enables it. `PR_FLOW_MODEL` selects the
-  model; its default is `nvidia/nemotron-3-super-120b-a12b:free`.
+  model; its default is `nvidia/nemotron-3.5-super-vl:free`.
 
 Only model IDs ending in `:free` are accepted, with routing restricted to zero
 input/output prices. There is no paid fallback. Free model availability,
