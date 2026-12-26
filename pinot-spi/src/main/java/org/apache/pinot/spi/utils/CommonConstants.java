@@ -603,8 +603,8 @@ public class CommonConstants {
     public static final boolean DEFAULT_USE_APPROXIMATE_FUNCTION = false;
 
     /// Makes COUNT(DISTINCT) on single-valued STRING and BYTES columns count 16-byte XXH3-128 fingerprints.
-    /// Collisions can undercount. Fingerprinted queries bypass star-tree DISTINCTCOUNT cells that store the original
-    /// values, which can increase latency for queries that otherwise use those cells.
+    /// Collisions can undercount. The OSS star-tree builder does not support plain DISTINCTCOUNT. If a custom
+    /// implementation stores original values for DISTINCTCOUNT, fingerprinted queries bypass those cells.
     /// Disabled by default. Enable only after all brokers, servers and multi-stage workers support xxh3_128.
     /// Disable before downgrading. Changes affect new queries. Set useXXH3_128ForDistinctCount=false per query.
     public static final String USE_XXH3_128_FOR_DISTINCT_COUNT = "pinot.broker.use.xxh3_128.for.distinct.count";

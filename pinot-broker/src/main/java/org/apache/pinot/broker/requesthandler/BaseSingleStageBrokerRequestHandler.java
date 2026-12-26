@@ -839,7 +839,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     Map<Expression, Expression> realtimeOverrides =
         realtimeTableName != null ? _tableCache.getExpressionOverrideMap(realtimeTableName) : null;
     if (handlerContext._useXXH128ForDistinctCount && schema != null && !materializedViewContext.isSplitRewrite()) {
-      handleXXH128DistinctCountOverride(serverPinotQuery, schema, offlineOverrides, realtimeOverrides);
+      handleXXH128DistinctCountOverride(pinotQuery, serverPinotQuery, schema, offlineOverrides, realtimeOverrides);
     }
     if (materializedViewRefresh) {
       if (hasCrossTableOverride(offlineOverrides)) {
@@ -2468,8 +2468,13 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
   /// Rewrites remaining ordinary distinct counts only for single-valued schema-bound STRING and BYTES columns.
   /// The SSE AST does not carry resolved return types for arbitrary transform expressions.
   @VisibleForTesting
-  static void handleXXH128DistinctCountOverride(PinotQuery query, Schema schema,
+  static void handleXXH128DistinctCountOverride(PinotQuery brokerQuery, PinotQuery query, Schema schema,
       @Nullable Map<Expression, Expression> offlineOverrides, @Nullable Map<Expression, Expression> realtimeOverrides) {
+    // GAPFILL matches the original inner expressions before alias restoration. EXPR_MIN/MAX remove their hidden
+    // parent column before aliases are applied, so a synthetic alias cannot preserve the result header either.
+    if (brokerQuery != query || findFunction(query.getSelectList(), CHILD_EXPR_MIN_MAX_FUNCTIONS) != null) {
+      return;
+    }
     // Both halves of a hybrid query must receive the same aggregate before their table-specific overrides run.
     Set<Expression> overriddenExpressions = new HashSet<>();
     if (offlineOverrides != null) {
