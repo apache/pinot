@@ -36,6 +36,11 @@ public class DoubleLookupTable extends PrimitiveLookupTable {
   }
 
   @Override
+  protected void addKeyIfAbsentNotNullKey(Object key) {
+    _lookupTable.putIfAbsent((double) key, KEY_ONLY_ROW);
+  }
+
+  @Override
   public void finishNotNullKey() {
     if (!_keysUnique) {
       for (Double2ObjectMap.Entry<Object> entry : _lookupTable.double2ObjectEntrySet()) {

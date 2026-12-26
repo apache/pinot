@@ -126,6 +126,8 @@ public class PinotQueryRuleSets {
           .withDescription(PlannerRuleNames.JOIN_PUSH_EXPRESSIONS).toRule(),
 
       // join and semi-join rules
+      PinotAggregateJoinToSemiJoinRule
+          .instanceWithDescription(PlannerRuleNames.AGGREGATE_JOIN_TO_SEMI_JOIN),
       SemiJoinRule.ProjectToSemiJoinRule.ProjectToSemiJoinRuleConfig.DEFAULT
           .withDescription(PlannerRuleNames.PROJECT_TO_SEMI_JOIN).toRule(),
       PinotSemiJoinDistinctProjectRule

@@ -117,6 +117,9 @@ public class HashJoinOperator extends BaseJoinOperator {
   @Override
   protected void addRowsToRightTable(List<Object[]> rows) {
     assert _rightTable != null : "Right table should not be null when adding rows";
+    // SEMI and ANTI probes only check that the key exists, so keep each distinct key once instead of the rows
+    boolean keysOnly =
+        (_joinType == JoinRelType.SEMI || _joinType == JoinRelType.ANTI) && _nonEquiEvaluators.isEmpty();
     for (Object[] row : rows) {
       Object key = _rightKeySelector.getKey(row);
       // Skip rows with null join keys - they should not participate in equi-joins per SQL standard
@@ -128,7 +131,11 @@ public class HashJoinOperator extends BaseJoinOperator {
         continue;
       }
       checkTerminationAndSampleUsagePeriodically(_rightTable.size(), ADD_ROWS_TO_RIGHT_TABLE_SCOPE);
-      _rightTable.addRow(key, row);
+      if (keysOnly) {
+        _rightTable.addKeyIfAbsent(key);
+      } else {
+        _rightTable.addRow(key, row);
+      }
     }
   }
 
