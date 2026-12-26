@@ -313,6 +313,11 @@ public class AggregationPlanNode implements PlanNode {
       return false;
     }
 
+    if (functionType == DISTINCTCOUNTHLLXXH3128) {
+      DataType type = dataSource.getDataSourceMetadata().getDataType();
+      return dataSource.getDictionary() != null && dataSource.getDataSourceMetadata().isSingleValue()
+          && (type == DataType.STRING || type == DataType.BYTES);
+    }
     if (dataSource.getDictionary() != null && DICTIONARY_BASED_FUNCTIONS.contains(functionType)) {
       return true;
     }
