@@ -38,6 +38,7 @@ import org.apache.pinot.segment.local.utils.TableConfigUtils;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
+import org.apache.pinot.segment.spi.index.reader.NullValueVectorReader;
 import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.config.table.FieldConfig.EncodingType;
 import org.apache.pinot.spi.config.table.FieldConfig.IndexType;
@@ -215,7 +216,8 @@ public class DictionaryBasedTextIndexQueriesTest extends BaseQueriesTest {
         _indexSegment = segment;
         _indexSegments = List.of(segment);
         try {
-          assertEquals(segment.getDataSource(SV_COL).getNullValueVector().getNullBitmap().getCardinality(), 1);
+          NullValueVectorReader nullValueVector = segment.getDataSource(SV_COL).getNullValueVector();
+          assertEquals(nullValueVector.getNullBitmap(rows.size()).getCardinality(), 1);
           for (int i = 0; i < filters.length; i++) {
             String query = "SET enableNullHandling = true; SELECT COUNT(*) FROM " + TABLE_NAME + " WHERE " + filters[i];
             assertEquals(count(query), (buildOnDictionary ? dictionaryExpected : perRowExpected)[i],

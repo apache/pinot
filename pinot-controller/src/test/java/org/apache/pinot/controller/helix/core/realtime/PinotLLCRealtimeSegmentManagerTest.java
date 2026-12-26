@@ -46,6 +46,7 @@ import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import javax.annotation.Nullable;
@@ -116,6 +117,7 @@ import org.apache.pinot.spi.stream.StreamConsumerFactory;
 import org.apache.pinot.spi.stream.StreamConsumerFactoryProvider;
 import org.apache.pinot.spi.stream.StreamMetadata;
 import org.apache.pinot.spi.stream.StreamMetadataProvider;
+import org.apache.pinot.spi.stream.StreamPartitionMsgOffset;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.CommonConstants.Helix;
 import org.apache.pinot.spi.utils.CommonConstants.Helix.Instance;
@@ -543,6 +545,64 @@ public class PinotLLCRealtimeSegmentManagerTest {
     assertEquals(capturedConfig[0], batchConfig, "pauseConsumption should forward the supplied batch config");
     assertEquals(pauseStatusDetails.getConsumingSegments(), Set.of(consumingSegment),
         "pauseConsumption should include consuming segments from the updated ideal state");
+  }
+
+  /// Pausing and resuming the only topic of a table acts on the table. With more topics, the topic pause and the
+  /// table pause stay independent.
+  @Test
+  public void testPauseAndResumeTopics() {
+    FakePinotLLCRealtimeSegmentManager segmentManager = new FakePinotLLCRealtimeSegmentManager();
+    segmentManager._numReplicas = 1;
+    segmentManager.makeTableConfig();
+    segmentManager._idealState = new IdealState(REALTIME_TABLE_NAME);
+    when(segmentManager._mockResourceManager.getTableConfig(REALTIME_TABLE_NAME)).thenAnswer(
+        invocation -> segmentManager._tableConfig);
+    try (MockedStatic<HelixHelper> helixHelper = mockStatic(HelixHelper.class)) {
+      helixHelper.when(() -> HelixHelper.updateIdealState(any(), eq(REALTIME_TABLE_NAME), any(), any()))
+          .thenAnswer(invocation -> {
+            Function<IdealState, IdealState> updater = invocation.getArgument(2);
+            segmentManager._idealState = updater.apply(segmentManager._idealState);
+            return segmentManager._idealState;
+          });
+
+      PauseState pauseState = segmentManager.pauseTopicsConsumption(REALTIME_TABLE_NAME, List.of(0));
+      assertTrue(pauseState.isPaused());
+      assertEquals(pauseState.getIndexOfInactiveTopics(), List.of());
+      assertTrue(segmentManager.getPauseStatusDetails(REALTIME_TABLE_NAME).getPauseFlag());
+
+      // Also clear the topic pause set by a controller that did not pause the table
+      setPauseState(segmentManager._idealState, true, List.of(0));
+      pauseState = segmentManager.resumeTopicsConsumption(REALTIME_TABLE_NAME, List.of(0));
+      assertFalse(pauseState.isPaused());
+      assertEquals(pauseState.getIndexOfInactiveTopics(), List.of());
+      assertEquals(
+          segmentManager._idealState.getRecord().getSimpleField(PinotLLCRealtimeSegmentManager.IS_TABLE_PAUSED),
+          "false");
+
+      // Same as resumeConsumption, clear a table pause regardless of its reason
+      segmentManager.updatePauseStateInIdealState(REALTIME_TABLE_NAME, true,
+          PauseState.ReasonCode.STORAGE_QUOTA_EXCEEDED, null);
+      assertFalse(segmentManager.resumeTopicsConsumption(REALTIME_TABLE_NAME, List.of(0)).isPaused());
+
+      segmentManager.pauseTopicsConsumption(REALTIME_TABLE_NAME, List.of(0));
+      Map<String, String> streamConfigMap = segmentManager._streamConfigs.get(0).getStreamConfigsMap();
+      IngestionConfig ingestionConfig = new IngestionConfig();
+      ingestionConfig.setStreamIngestionConfig(new StreamIngestionConfig(List.of(streamConfigMap, streamConfigMap)));
+      segmentManager._tableConfig.setIngestionConfig(ingestionConfig);
+      // The table was paused with its only topic, then a topic was added. Only resuming the table clears the pause.
+      assertTrue(segmentManager.resumeTopicsConsumption(REALTIME_TABLE_NAME, List.of(0)).isPaused());
+      segmentManager.updatePauseStateInIdealState(REALTIME_TABLE_NAME, false, PauseState.ReasonCode.ADMINISTRATIVE,
+          null);
+
+      pauseState = segmentManager.pauseTopicsConsumption(REALTIME_TABLE_NAME, List.of(0));
+      assertFalse(pauseState.isPaused());
+      assertEquals(pauseState.getIndexOfInactiveTopics(), List.of(0));
+
+      setPauseState(segmentManager._idealState, true, List.of(0, 1));
+      pauseState = segmentManager.resumeTopicsConsumption(REALTIME_TABLE_NAME, List.of(0));
+      assertTrue(pauseState.isPaused());
+      assertEquals(pauseState.getIndexOfInactiveTopics(), List.of(1));
+    }
   }
 
   @Test
@@ -2946,6 +3006,76 @@ public class PinotLLCRealtimeSegmentManagerTest {
         .getNewStreamMetadataList(streamConfigs, partitionGroupConsumptionStatusList, idealState);
     partitionIds = segmentManagerSpy.getPartitionIds(streamConfigs, idealState);
     Assert.assertEquals(partitionIds.size(), 2);
+  }
+
+  @DataProvider
+  public Object[][] smallestOffsetStreamCounts() {
+    return new Object[][]{{1, false}, {2, false}, {2, true}, {3, true}};
+  }
+
+  @Test(dataProvider = "smallestOffsetStreamCounts")
+  public void testFetchPartitionGroupIdToSmallestOffset(int numStreams, boolean mixedCriteria) {
+    FakePinotLLCRealtimeSegmentManager segmentManager = spy(new FakePinotLLCRealtimeSegmentManager());
+    List<StreamConfig> streamConfigs = new ArrayList<>();
+    List<OffsetCriteria> originalCriteria = new ArrayList<>();
+    for (int streamIndex = 0; streamIndex < numStreams; streamIndex++) {
+      StreamConfig streamConfig = FakeStreamConfigUtils.getDefaultLowLevelStreamConfigs();
+      OffsetCriteria offsetCriteria = mixedCriteria && streamIndex % 2 == 1
+          ? OffsetCriteria.SMALLEST_OFFSET_CRITERIA : OffsetCriteria.LARGEST_OFFSET_CRITERIA;
+      streamConfig.setOffsetCriteria(offsetCriteria);
+      streamConfigs.add(streamConfig);
+      originalCriteria.add(offsetCriteria);
+    }
+    IdealState idealState = mock(IdealState.class);
+    doAnswer(invocation -> {
+      List<StreamMetadata> streamMetadataList = new ArrayList<>();
+      for (int streamIndex = 0; streamIndex < streamConfigs.size(); streamIndex++) {
+        StreamConfig streamConfig = streamConfigs.get(streamIndex);
+        long offset = streamConfig.getOffsetCriteria().isSmallest() ? 10L : 100L;
+        List<PartitionGroupMetadata> partitionGroupMetadataList = new ArrayList<>();
+        for (int partitionId = 0; partitionId < 2; partitionId++) {
+          partitionGroupMetadataList.add(new PartitionGroupMetadata(
+              IngestionConfigUtils.getPinotPartitionIdFromStreamPartitionId(partitionId, streamIndex),
+              new LongMsgOffset(offset + partitionId)));
+        }
+        streamMetadataList.add(new StreamMetadata(streamConfig, 2, partitionGroupMetadataList));
+      }
+      return streamMetadataList;
+    }).when(segmentManager).getNewStreamMetadataList(eq(streamConfigs), any(), eq(idealState), eq(true));
+
+    Map<Integer, StreamPartitionMsgOffset> smallestOffsets =
+        segmentManager.fetchPartitionGroupIdToSmallestOffset(streamConfigs, idealState, Map.of());
+
+    assertEquals(smallestOffsets.size(), numStreams * 2);
+    for (int streamIndex = 0; streamIndex < numStreams; streamIndex++) {
+      for (int partitionId = 0; partitionId < 2; partitionId++) {
+        int pinotPartitionId =
+            IngestionConfigUtils.getPinotPartitionIdFromStreamPartitionId(partitionId, streamIndex);
+        assertEquals(smallestOffsets.get(pinotPartitionId).compareTo(new LongMsgOffset(10L + partitionId)), 0);
+      }
+      assertSame(streamConfigs.get(streamIndex).getOffsetCriteria(), originalCriteria.get(streamIndex));
+    }
+    verify(segmentManager).getNewStreamMetadataList(eq(streamConfigs), any(), eq(idealState), eq(true));
+  }
+
+  @Test
+  public void testFetchSmallestOffsetRestoresCriteriaOnFailure() {
+    FakePinotLLCRealtimeSegmentManager segmentManager = spy(new FakePinotLLCRealtimeSegmentManager());
+    StreamConfig firstStreamConfig = FakeStreamConfigUtils.getDefaultLowLevelStreamConfigs();
+    firstStreamConfig.setOffsetCriteria(OffsetCriteria.LARGEST_OFFSET_CRITERIA);
+    StreamConfig secondStreamConfig = FakeStreamConfigUtils.getDefaultLowLevelStreamConfigs();
+    secondStreamConfig.setOffsetCriteria(OffsetCriteria.SMALLEST_OFFSET_CRITERIA);
+    List<StreamConfig> streamConfigs = List.of(firstStreamConfig, secondStreamConfig);
+    IdealState idealState = mock(IdealState.class);
+    RuntimeException failure = new RuntimeException("Failed to fetch stream metadata");
+    doThrow(failure).when(segmentManager)
+        .getNewStreamMetadataList(eq(streamConfigs), any(), eq(idealState), eq(true));
+
+    assertSame(expectThrows(RuntimeException.class,
+        () -> segmentManager.fetchPartitionGroupIdToSmallestOffset(streamConfigs, idealState, Map.of())), failure);
+
+    assertSame(firstStreamConfig.getOffsetCriteria(), OffsetCriteria.LARGEST_OFFSET_CRITERIA);
+    assertSame(secondStreamConfig.getOffsetCriteria(), OffsetCriteria.SMALLEST_OFFSET_CRITERIA);
   }
 
   /// Verifies that `buildPartitionGroupConsumptionStatusFromZKMetadata` produces the same results as

@@ -154,13 +154,13 @@ public class BasicAuthAccessControlFactoryTest {
   }
 
   @Test
-  public void testUserMutationAuthorization()
+  public void testUserManagementAuthorization()
       throws Exception {
     AccessControl zk = createZkAccessControl();
     AccessControl file = createStaticAccessControl();
     HttpHeaders fullUser = headers(FULL_USER, FULL_PASSWORD);
     HttpHeaders admin = headers("admin", FULL_PASSWORD);
-    for (String action : List.of(Actions.Cluster.CREATE_USER, Actions.Cluster.UPDATE_USER,
+    for (String action : List.of(Actions.Cluster.GET_USER, Actions.Cluster.CREATE_USER, Actions.Cluster.UPDATE_USER,
         Actions.Cluster.DELETE_USER)) {
       assertFalse(zk.hasAccess(fullUser, TargetType.CLUSTER, null, action), action);
       assertTrue(zk.hasAccess(admin, TargetType.CLUSTER, null, action), action);

@@ -153,6 +153,11 @@ public class ServerPlanRequestUtils {
   }
 
   /// Entry point to construct a list of [InstanceRequest]s for executing leaf-stage v1 runner.
+  ///
+  /// Each request is compiled on its own deep copy of the given [PinotQuery], so the given query does not change. The
+  /// compilation adds the table type and the request's side of the time boundary to the query. A caller can build the
+  /// requests from the same query again, and a query that kept them would get the boundary twice: the OFFLINE request
+  /// of a hybrid table would then hold both sides of it and match no row.
   public static List<InstanceRequest> constructServerQueryRequests(OpChainExecutionContext executionContext,
       PinotQuery pinotQuery, InstanceDataManager instanceDataManager) {
     StageMetadata stageMetadata = executionContext.getStageMetadata();
@@ -163,19 +168,18 @@ public class ServerPlanRequestUtils {
     int numRequests = tableSegmentsMap.size();
     if (numRequests == 1) {
       Map.Entry<String, SegmentsToQuery> entry = tableSegmentsMap.entrySet().iterator().next();
-      return List.of(compileInstanceRequest(executionContext, pinotQuery, timeBoundary,
+      return List.of(compileInstanceRequest(executionContext, new PinotQuery(pinotQuery), timeBoundary,
           TableType.valueOf(entry.getKey()), rawTableName, entry.getValue(), instanceDataManager));
     } else {
       assert numRequests == 2;
       SegmentsToQuery offlineSegments = tableSegmentsMap.get(TableType.OFFLINE.name());
       SegmentsToQuery realtimeSegments = tableSegmentsMap.get(TableType.REALTIME.name());
       assert offlineSegments != null && realtimeSegments != null;
-      // NOTE: Make a deep copy of PinotQuery for OFFLINE request.
       return List.of(
           compileInstanceRequest(executionContext, new PinotQuery(pinotQuery), timeBoundary, TableType.OFFLINE,
               rawTableName, offlineSegments, instanceDataManager),
-          compileInstanceRequest(executionContext, pinotQuery, timeBoundary, TableType.REALTIME, rawTableName,
-              realtimeSegments, instanceDataManager));
+          compileInstanceRequest(executionContext, new PinotQuery(pinotQuery), timeBoundary, TableType.REALTIME,
+              rawTableName, realtimeSegments, instanceDataManager));
     }
   }
 
@@ -285,11 +289,13 @@ public class ServerPlanRequestUtils {
     return !optionalSegments.isEmpty() ? new ArrayList<>(optionalSegments) : null;
   }
 
-  /// Helper method to update query options.
-  private static void updateQueryOptions(PinotQuery pinotQuery, OpChainExecutionContext executionContext) {
+  /// Merges opchain metadata into the leaf query options, keeping options already stamped on the query (for example
+  /// from aggregate hints at the leaf boundary) ahead of the query-level metadata.
+  @VisibleForTesting
+  static void updateQueryOptions(PinotQuery pinotQuery, OpChainExecutionContext executionContext) {
     Map<String, String> queryOptions = pinotQuery.getQueryOptions();
     if (queryOptions != null) {
-      queryOptions.putAll(executionContext.getOpChainMetadata());
+      executionContext.getOpChainMetadata().forEach(queryOptions::putIfAbsent);
     } else {
       queryOptions = new HashMap<>(executionContext.getOpChainMetadata());
       pinotQuery.setQueryOptions(queryOptions);

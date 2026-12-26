@@ -21,6 +21,7 @@ package org.apache.pinot.segment.local.realtime.impl.invertedindex;
 import com.google.common.base.Preconditions;
 import java.util.ArrayList;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import org.apache.pinot.common.utils.RoaringBitmapUtils;
 import org.apache.pinot.segment.spi.index.mutable.MutableInvertedIndex;
 import org.apache.pinot.segment.spi.index.mutable.ThreadSafeMutableRoaringBitmap;
 import org.roaringbitmap.buffer.MutableRoaringBitmap;
@@ -74,8 +75,10 @@ public class RealtimeInvertedIndex implements MutableInvertedIndex {
     }
   }
 
+  /// Returns the documents with the given dictionary id among the first `numDocs` documents, in a bitmap that is new on
+  /// each call, so the caller can modify it.
   @Override
-  public MutableRoaringBitmap getDocIds(int dictId) {
+  public MutableRoaringBitmap getDocIds(int dictId, int numDocs) {
     ThreadSafeMutableRoaringBitmap bitmap;
     try {
       _readLock.lock();
@@ -90,7 +93,9 @@ public class RealtimeInvertedIndex implements MutableInvertedIndex {
     } finally {
       _readLock.unlock();
     }
-    return bitmap.getMutableRoaringBitmap();
+    MutableRoaringBitmap docIds = bitmap.getMutableRoaringBitmap();
+    RoaringBitmapUtils.truncate(docIds, numDocs);
+    return docIds;
   }
 
   @Override

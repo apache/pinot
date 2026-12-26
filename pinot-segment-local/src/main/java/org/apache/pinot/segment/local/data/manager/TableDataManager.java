@@ -19,6 +19,7 @@
 package org.apache.pinot.segment.local.data.manager;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Preconditions;
 import com.google.common.cache.Cache;
 import java.io.File;
 import java.util.List;
@@ -31,6 +32,7 @@ import org.apache.commons.lang3.tuple.Pair;
 import org.apache.helix.HelixManager;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.restlet.resources.SegmentErrorInfo;
+import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentImpl;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.upsert.TableUpsertMetadataManager;
 import org.apache.pinot.segment.local.utils.SegmentLocks;
@@ -181,7 +183,15 @@ public interface TableDataManager {
   ///
   /// This does not cover settings that only take effect when a segment is loaded (e.g. read mode or tier storage
   /// properties) or rebuilding derived state such as upsert metadata; a full reload is still needed for those.
-  void reloadSegment(String segmentName, boolean forceDownload, boolean onlyIfNeeded, String reloadJobId)
+  default void reloadSegment(String segmentName, boolean forceDownload, boolean onlyIfNeeded, String reloadJobId)
+      throws Exception {
+    reloadSegment(segmentName, forceDownload, onlyIfNeeded, false, reloadJobId);
+  }
+
+  /// Same as [#reloadSegment(String, boolean, boolean, String)], but when `repair` is true an upsert table rebuilds the
+  /// segment's upsert metadata from its rows instead of keeping it, and `onlyIfNeeded` is ignored.
+  void reloadSegment(String segmentName, boolean forceDownload, boolean onlyIfNeeded, boolean repair,
+      String reloadJobId)
       throws Exception;
 
   /// Reloads all segments.
@@ -192,7 +202,13 @@ public interface TableDataManager {
 
   /// Reloads all segments, skipping up-to-date ones when `onlyIfNeeded` is true. See
   /// [#reloadSegment(String, boolean, boolean, String)].
-  void reloadAllSegments(boolean forceDownload, boolean onlyIfNeeded, String reloadJobId)
+  default void reloadAllSegments(boolean forceDownload, boolean onlyIfNeeded, String reloadJobId)
+      throws Exception {
+    reloadAllSegments(forceDownload, onlyIfNeeded, false, reloadJobId);
+  }
+
+  /// Reloads all segments. See [#reloadSegment(String, boolean, boolean, boolean, String)].
+  void reloadAllSegments(boolean forceDownload, boolean onlyIfNeeded, boolean repair, String reloadJobId)
       throws Exception;
 
   /// Reloads a list of segments.
@@ -203,7 +219,15 @@ public interface TableDataManager {
 
   /// Reloads a list of segments, skipping up-to-date ones when `onlyIfNeeded` is true. See
   /// [#reloadSegment(String, boolean, boolean, String)].
-  void reloadSegments(List<String> segmentNames, boolean forceDownload, boolean onlyIfNeeded, String reloadJobId)
+  default void reloadSegments(List<String> segmentNames, boolean forceDownload, boolean onlyIfNeeded,
+      String reloadJobId)
+      throws Exception {
+    reloadSegments(segmentNames, forceDownload, onlyIfNeeded, false, reloadJobId);
+  }
+
+  /// Reloads a list of segments. See [#reloadSegment(String, boolean, boolean, boolean, String)].
+  void reloadSegments(List<String> segmentNames, boolean forceDownload, boolean onlyIfNeeded, boolean repair,
+      String reloadJobId)
       throws Exception;
 
   /// Get the segment data directory, considering the segment tier if provided.
@@ -252,6 +276,38 @@ public interface TableDataManager {
   ///
   /// @param segmentDataManager Segment data manager
   void releaseSegment(SegmentDataManager segmentDataManager);
+
+  /// Copies the files of a loaded immutable segment into `dest`. See [ImmutableSegmentImpl#copyTo(File)].
+  ///
+  /// Holds the segment lock and a reference to the segment for the whole copy, so the segment's files do not change
+  /// and the segment is not destroyed while they are read. The lock is taken first, the same order as a reload, so the
+  /// acquired segment is the one whose files are copied. This waits for any reload of the segment to finish, and the
+  /// segment's upsert doc ids snapshot is not written during the copy.
+  ///
+  /// @param segmentName Name of the segment to copy
+  /// @param dest the destination directory, which must not exist yet. It is deleted if the copy fails.
+  /// @throws IllegalStateException if the segment is not loaded, is not an immutable segment, or cannot be copied
+  default void copySegment(String segmentName, File dest)
+      throws Exception {
+    Lock segmentLock = getSegmentLock(segmentName);
+    segmentLock.lock();
+    try {
+      SegmentDataManager segmentDataManager = acquireSegment(segmentName);
+      Preconditions.checkState(segmentDataManager != null, "Segment: %s is not loaded", segmentName);
+      try {
+        IndexSegment segment = segmentDataManager.getSegment();
+        if (!(segment instanceof ImmutableSegmentImpl immutableSegment)) {
+          throw new IllegalStateException(
+              "Segment: " + segmentName + " is not an immutable segment: " + segment.getClass().getSimpleName());
+        }
+        immutableSegment.copyTo(dest);
+      } finally {
+        releaseSegment(segmentDataManager);
+      }
+    } finally {
+      segmentLock.unlock();
+    }
+  }
 
   /// Returns the number of segments managed by this instance.
   int getNumSegments();

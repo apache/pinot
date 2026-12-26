@@ -196,8 +196,8 @@ public class UpsertCompactionTaskExecutorTest {
         // Valid doc ids are fetched from the servers over HTTP, so stub them
         minionTaskUtils.when(
             () -> MinionTaskUtils.getValidDocIdFromServerMatchingCrc(Mockito.eq(REALTIME_TABLE_NAME),
-                Mockito.eq(segmentName), Mockito.anyString(), Mockito.any(), Mockito.anyLong(), Mockito.anyLong(),
-                Mockito.anyString())).thenReturn(validDocIds);
+                Mockito.eq(segmentName), Mockito.anyString(), Mockito.any(), Mockito.anyLong(),
+                Mockito.anyLong())).thenReturn(validDocIds);
         compactedIndexDir =
             executor.convert(pinotTaskConfig, originalIndexDir, new File(tempDir, "compactedSegment")).getFile();
       }

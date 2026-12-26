@@ -79,7 +79,14 @@ public class PinotTableReloadResource {
   private static final Logger LOG = LoggerFactory.getLogger(PinotTableReloadResource.class);
   private static final String ONLY_IF_NEEDED_DESCRIPTION = "Reload only the segments whose loaded copy is out of "
       + "date (CRC changed, tier changed, or index/schema preprocessing needed); up-to-date segments are skipped and "
-      + "counted as successful. Ignored when forceDownload is true";
+      + "counted as successful. Ignored when forceDownload or repair is true";
+  private static final String REPAIR_DESCRIPTION = "Rebuild the upsert metadata of each reloaded segment from the "
+      + "segment on the server, instead of keeping it when the segment did not change, and skip no segment, even with "
+      + "onlyIfNeeded. Nothing is downloaded unless forceDownload is set or the segment's CRC changed, and on a table "
+      + "with snapshots and a metadataTTL or deletedKeysTTL a changed CRC fails the reload instead. Consuming segments "
+      + "are force committed or skipped as in any reload. On a table without upsert it is a plain reload. If the "
+      + "table has a metadataTTL or deletedKeysTTL, some missing rows may not come back, and some expired or deleted "
+      + "rows may show again";
 
   private final PinotTableReloadService _service;
   private final PinotTableReloadStatusReporter _statusReporter;
@@ -111,9 +118,12 @@ public class PinotTableReloadResource {
       @QueryParam("forceDownload") @DefaultValue("false") boolean forceDownload,
       @ApiParam(value = ONLY_IF_NEEDED_DESCRIPTION, defaultValue = "false")
       @QueryParam("onlyIfNeeded") @DefaultValue("false") boolean onlyIfNeeded,
+      @ApiParam(value = REPAIR_DESCRIPTION, defaultValue = "false")
+      @QueryParam("repair") @DefaultValue("false") boolean repair,
       @ApiParam(value = "Target specific server instance") @QueryParam("targetInstance") @Nullable
       String targetInstance, @Context HttpHeaders headers) {
-    return _service.reloadSegment(tableName, segmentName, forceDownload, onlyIfNeeded, targetInstance, headers);
+    return _service.reloadSegment(tableName, segmentName, forceDownload, onlyIfNeeded, repair, targetInstance,
+        headers);
   }
 
   @POST
@@ -140,6 +150,8 @@ public class PinotTableReloadResource {
       @QueryParam("forceDownload") @DefaultValue("false") boolean forceDownload,
       @ApiParam(value = ONLY_IF_NEEDED_DESCRIPTION, defaultValue = "false")
       @QueryParam("onlyIfNeeded") @DefaultValue("false") boolean onlyIfNeeded,
+      @ApiParam(value = REPAIR_DESCRIPTION, defaultValue = "false")
+      @QueryParam("repair") @DefaultValue("false") boolean repair,
       @ApiParam(value = "Start timestamp (inclusive) in milliseconds. Omit for an unbounded lower bound.")
       @QueryParam("startTimestamp") String startTimestampStr,
       @ApiParam(value = "End timestamp (exclusive) in milliseconds. Omit for an unbounded upper bound.")
@@ -151,7 +163,7 @@ public class PinotTableReloadResource {
       @ApiParam(value = "JSON map of instance to segment lists (overrides targetInstance)")
       @QueryParam("instanceToSegmentsMap") @Nullable String instanceToSegmentsMapInJson, @Context HttpHeaders headers)
       throws IOException {
-    return _service.reloadAllSegments(tableName, tableTypeStr, forceDownload, onlyIfNeeded, targetInstance,
+    return _service.reloadAllSegments(tableName, tableTypeStr, forceDownload, onlyIfNeeded, repair, targetInstance,
         instanceToSegmentsMapInJson, startTimestampStr, endTimestampStr, excludeOverlapping, headers);
   }
 

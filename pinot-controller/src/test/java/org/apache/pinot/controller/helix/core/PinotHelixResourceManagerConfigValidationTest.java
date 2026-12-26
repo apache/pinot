@@ -33,7 +33,9 @@ import org.apache.helix.zookeeper.zkclient.DataUpdater;
 import org.apache.pinot.common.exception.TableConfigBackwardIncompatibleException;
 import org.apache.pinot.common.metadata.ZKMetadataProvider;
 import org.apache.pinot.common.utils.config.InstanceUtils;
+import org.apache.pinot.common.utils.config.TableConfigSerDeUtils;
 import org.apache.pinot.common.utils.helix.FakePropertyStore;
+import org.apache.pinot.common.utils.helix.ZkMultiWriteBuilder;
 import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.api.exception.TableAlreadyExistsException;
 import org.apache.pinot.controller.helix.core.lineage.LineageManager;
@@ -49,6 +51,7 @@ import org.apache.pinot.spi.utils.CommonConstants.MaterializedViewTask;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.apache.pinot.sql.ddl.compile.DdlCompiler;
 import org.apache.pinot.sql.ddl.compile.MaterializedViewDdlHandler;
+import org.mockito.ArgumentCaptor;
 import org.mockito.ArgumentMatchers;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
@@ -139,6 +142,22 @@ public class PinotHelixResourceManagerConfigValidationTest {
       assertEquals(legacy.getTaskConfig().getTaskTypeConfigsMap(), Map.of("LegacyRefresh", definition));
       // REST callers supply the canonical form after checking source access.
       manager.setExistingTableConfig(canonical);
+
+      ZkMultiWriteBuilder multiWrite = mock(ZkMultiWriteBuilder.class);
+      doReturn(multiWrite).when(manager).multiWriteZK();
+      doNothing().when(manager).validateTableTenantConfig(any());
+      doNothing().when(manager).validateTableTaskMinionInstanceTagConfig(any());
+      int version = manager.getTableConfigWithVersion(table, false, false).getRight();
+      manager.updateTableConfigsAtomically(Map.of(TableType.OFFLINE, legacy),
+          Map.of(TableType.OFFLINE, version), false);
+
+      ArgumentCaptor<ZNRecord> record = ArgumentCaptor.forClass(ZNRecord.class);
+      verify(multiWrite).set(eq(ZKMetadataProvider.constructPropertyStorePathForResourceConfig(table)),
+          record.capture(), eq(version));
+      verify(multiWrite).execute();
+      assertEquals(TableConfigSerDeUtils.fromZNRecord(record.getValue()).getTaskConfig().getTaskTypeConfigsMap(),
+          canonical.getTaskConfig().getTaskTypeConfigsMap());
+      assertEquals(legacy.getTaskConfig().getTaskTypeConfigsMap(), Map.of("LegacyRefresh", definition));
     }
   }
 

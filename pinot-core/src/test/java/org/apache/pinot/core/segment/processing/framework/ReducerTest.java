@@ -21,8 +21,8 @@ package org.apache.pinot.core.segment.processing.framework;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -165,13 +165,17 @@ public class ReducerTest {
     reducedFileManager.cleanUp();
   }
 
+  /// Records are sorted, and the ones with equal sort values keep their input order.
   @Test
   public void testConcatWithSort()
       throws Exception {
     TableConfig tableConfig =
         new TableConfigBuilder(TableType.OFFLINE).setTableName("testTable").setSortedColumn("d").build();
-    Schema schema =
-        new Schema.SchemaBuilder().setSchemaName("testTable").addSingleValueDimension("d", DataType.INT).build();
+    Schema schema = new Schema.SchemaBuilder()
+        .setSchemaName("testTable")
+        .addSingleValueDimension("d", DataType.INT)
+        .addMetric("m", DataType.INT)
+        .build();
     Pair<List<FieldSpec>, Integer> result =
         SegmentProcessorUtils.getFieldSpecs(schema, MergeType.CONCAT, List.of("d"));
     GenericRowFileManager fileManager =
@@ -179,18 +183,19 @@ public class ReducerTest {
 
     GenericRowFileWriter fileWriter = fileManager.getFileWriter();
     int numRecords = 100;
-    int[] expectedValues = new int[numRecords];
+    List<int[]> expectedValues = new ArrayList<>(numRecords);
     GenericRow row = new GenericRow();
     for (int i = 0; i < numRecords; i++) {
       row.clear();
-      int value = RANDOM.nextInt();
-      row.putValue("d", value);
+      int d = RANDOM.nextInt(10);
+      row.putValue("d", d);
+      row.putValue("m", i);
       fileWriter.write(row);
-      expectedValues[i] = value;
+      expectedValues.add(new int[]{d, i});
     }
     fileManager.closeFileWriter();
 
-    Arrays.sort(expectedValues);
+    expectedValues.sort(Comparator.<int[]>comparingInt(values -> values[0]).thenComparingInt(values -> values[1]));
     SegmentProcessorConfig config = new SegmentProcessorConfig.Builder().setTableConfig(tableConfig).setSchema(schema)
         .setMergeType(MergeType.CONCAT).build();
     Reducer reducer = ReducerFactory.getReducer("0", fileManager, config, REDUCER_OUTPUT_DIR);
@@ -201,8 +206,9 @@ public class ReducerTest {
       row.clear();
       recordReader.read(i, row);
       Map<String, Object> fieldToValueMap = row.getFieldToValueMap();
-      assertEquals(fieldToValueMap.size(), 1);
-      assertEquals(fieldToValueMap.get("d"), expectedValues[i]);
+      assertEquals(fieldToValueMap.size(), 2);
+      assertEquals(fieldToValueMap.get("d"), expectedValues.get(i)[0]);
+      assertEquals(fieldToValueMap.get("m"), expectedValues.get(i)[1]);
     }
     reducedFileManager.cleanUp();
   }

@@ -2266,31 +2266,36 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
         instancePartitionsMap);
   }
 
-  private Map<Integer, StreamPartitionMsgOffset> fetchPartitionGroupIdToSmallestOffset(List<StreamConfig> streamConfigs,
+  @VisibleForTesting
+  Map<Integer, StreamPartitionMsgOffset> fetchPartitionGroupIdToSmallestOffset(List<StreamConfig> streamConfigs,
       IdealState idealState, Map<Integer, SegmentZKMetadata> latestSegmentZKMetadataMap) {
     // Build consumption status from pre-computed ZK metadata map instead of rescanning IdealState (O(1) vs O(N))
     List<PartitionGroupConsumptionStatus> currentPartitionGroupConsumptionStatusList =
         buildPartitionGroupConsumptionStatusFromZKMetadata(latestSegmentZKMetadataMap, streamConfigs);
 
-    Map<Integer, StreamPartitionMsgOffset> partitionGroupIdToSmallestOffset = new HashMap<>();
-    for (StreamConfig streamConfig : streamConfigs) {
-      OffsetCriteria originalOffsetCriteria = streamConfig.getOffsetCriteria();
-      streamConfig.setOffsetCriteria(OffsetCriteria.SMALLEST_OFFSET_CRITERIA);
-
+    List<OffsetCriteria> originalOffsetCriteria = streamConfigs.stream().map(StreamConfig::getOffsetCriteria).toList();
+    try {
+      for (StreamConfig streamConfig : streamConfigs) {
+        streamConfig.setOffsetCriteria(OffsetCriteria.SMALLEST_OFFSET_CRITERIA);
+      }
       // Kinesis shard-split flow requires us to pass currentPartitionGroupConsumptionStatusList so that
       // we can check if it is completely consumed. Kafka needs stream offsets for every partition in this path, so
       // forceGetOffsetFromStream lets its metadata provider fetch offsets from the stream instead of reusing
       // current status offsets.
       List<StreamMetadata> streamMetadataList = getNewStreamMetadataList(
           streamConfigs, currentPartitionGroupConsumptionStatusList, idealState, true);
-      streamConfig.setOffsetCriteria(originalOffsetCriteria);
+      Map<Integer, StreamPartitionMsgOffset> partitionGroupIdToSmallestOffset = new HashMap<>();
       for (StreamMetadata streamMetadata : streamMetadataList) {
         for (PartitionGroupMetadata metadata : streamMetadata.getPartitionGroupMetadataList()) {
           partitionGroupIdToSmallestOffset.put(metadata.getPartitionGroupId(), metadata.getStartOffset());
         }
       }
+      return partitionGroupIdToSmallestOffset;
+    } finally {
+      for (int streamIndex = 0; streamIndex < streamConfigs.size(); streamIndex++) {
+        streamConfigs.get(streamIndex).setOffsetCriteria(originalOffsetCriteria.get(streamIndex));
+      }
     }
-    return partitionGroupIdToSmallestOffset;
   }
 
   /// Builds [PartitionGroupConsumptionStatus] list from the pre-computed latest segment ZK metadata map,
@@ -3023,7 +3028,15 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
     return updatedIdealState;
   }
 
+  /// Pauses the given topics. Pausing the only topic of a table pauses the table, so that everything that honors a
+  /// paused table (e.g. segment validation and the ingestion metrics) honors this pause as well.
   public PauseState pauseTopicsConsumption(String tableNameWithType, List<Integer> indexOfPausedTopics) {
+    if (indexOfPausedTopics.contains(0)
+        && IngestionConfigUtils.getStreamConfigMaps(getTableConfig(tableNameWithType)).size() == 1) {
+      pauseConsumption(tableNameWithType, PauseState.ReasonCode.ADMINISTRATIVE, null);
+      return extractTablePauseState(getIdealState(tableNameWithType));
+    }
+
     // Validate force commit is allowed BEFORE modifying IdealState to avoid leaving table in paused state on failure
     validateForceCommitAllowed(tableNameWithType);
 
@@ -3056,7 +3069,10 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
     return pauseState != null && pauseState.getIndexOfInactiveTopics().contains(topicIndex);
   }
 
+  /// Resumes the given topics. Resuming the only topic of a table also resumes the table.
   public PauseState resumeTopicsConsumption(String tableNameWithType, List<Integer> indexOfPausedTopics) {
+    boolean resumeTable = indexOfPausedTopics.contains(0)
+        && IngestionConfigUtils.getStreamConfigMaps(getTableConfig(tableNameWithType)).size() == 1;
     IdealState updatedIdealState = HelixHelper.updateIdealState(_helixManager, tableNameWithType, idealState -> {
       PauseState pauseState = extractTablePauseState(idealState);
       if (pauseState == null) {
@@ -3064,6 +3080,10 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
       }
       pauseState.getIndexOfInactiveTopics().removeAll(indexOfPausedTopics);
       ZNRecord znRecord = idealState.getRecord();
+      if (resumeTable) {
+        pauseState.setPaused(false);
+        znRecord.setSimpleField(IS_TABLE_PAUSED, Boolean.FALSE.toString());
+      }
       znRecord.setSimpleField(PAUSE_STATE, pauseState.toJsonString());
       LOGGER.info("Set 'pauseState' to {} in the Ideal State for table {}. " + "to resume topics with indices {}.",
           pauseState, tableNameWithType, indexOfPausedTopics);

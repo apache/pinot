@@ -81,7 +81,9 @@ public class DistMappingGenerator {
       return PinotDistMapping.identity(source.getRowType().getFieldCount());
     } else if (destination instanceof SetOp) {
       SetOp setOp = (SetOp) destination;
-      if (setOp.isHomogeneous(true)) {
+      // A set op matches the columns of its inputs by position, so their names do not matter. Comparing names would
+      // also compare the row type objects, which differ when an input reads a table whose schema resolves aliases.
+      if (setOp.isHomogeneous(false)) {
         return PinotDistMapping.identity(source.getRowType().getFieldCount());
       }
       // TODO(mse-physical): Handle heterogeneous set ops. Currently we drop al mapping refs.
