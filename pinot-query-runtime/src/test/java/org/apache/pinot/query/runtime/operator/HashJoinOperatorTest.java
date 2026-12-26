@@ -28,16 +28,23 @@ import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.query.planner.logical.RexExpression;
 import org.apache.pinot.query.planner.plannode.JoinNode;
 import org.apache.pinot.query.planner.plannode.PlanNode;
+import org.apache.pinot.query.planner.plannode.ValueNode;
 import org.apache.pinot.query.routing.VirtualServerAddress;
 import org.apache.pinot.query.runtime.blocks.ErrorMseBlock;
 import org.apache.pinot.query.runtime.blocks.MseBlock;
 import org.apache.pinot.spi.exception.QueryErrorCode;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.Mockito;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.MockitoAnnotations.openMocks;
 import static org.testng.Assert.assertEquals;
@@ -867,6 +874,179 @@ public class HashJoinOperatorTest {
         "Max rows in join should be reached");
     assertEquals(statMap.getLong(HashJoinOperator.StatKey.MAX_ROWS_IN_JOIN), 5,
         "Max rows in join should reflect the joined output size, not the right table size");
+  }
+
+  @Test
+  public void shouldEarlyTerminateLeftInputWhenRightTableIsEmptyForInnerJoin() {
+    List<List<RexExpression.Literal>> leftRows = List.of(
+        List.of(new RexExpression.Literal(ColumnDataType.INT, 1),
+            new RexExpression.Literal(ColumnDataType.STRING, "Aa")),
+        List.of(new RexExpression.Literal(ColumnDataType.INT, 2),
+            new RexExpression.Literal(ColumnDataType.STRING, "BB")));
+    LiteralValueOperator leftLiteralOperator = new LiteralValueOperator(OperatorTestUtil.getTracingContext(),
+        new ValueNode(-1, DEFAULT_CHILD_SCHEMA, PlanNode.NodeHint.EMPTY, List.of(), leftRows));
+    _leftInput = spy(leftLiteralOperator);
+    _rightInput = new BlockListMultiStageOperator.Builder(DEFAULT_CHILD_SCHEMA).buildWithEos();
+    DataSchema resultSchema = new DataSchema(new String[]{"int_col1", "string_col1", "int_col2", "string_col2"},
+        new ColumnDataType[]{ColumnDataType.INT, ColumnDataType.STRING, ColumnDataType.INT, ColumnDataType.STRING});
+    HashJoinOperator operator = getOperator(resultSchema, JoinRelType.INNER, List.of(0), List.of(0), List.of());
+
+    assertTrue(operator.nextBlock().isSuccess());
+    assertTrue(operator.nextBlock().isSuccess());
+    assertFalse(operator.hasBufferedState());
+
+    InOrder leftOrder = inOrder(_leftInput);
+    leftOrder.verify(_leftInput).earlyTerminate();
+    leftOrder.verify(_leftInput).nextBlock();
+    verify(_leftInput, times(1)).nextBlock();
+
+    StatMap<LiteralValueOperator.StatKey> leftStats =
+        OperatorTestUtil.getStatMap(LiteralValueOperator.StatKey.class, _leftInput.calculateStats());
+    assertEquals(leftStats.getLong(LiteralValueOperator.StatKey.EMITTED_ROWS), 0);
+
+    StatMap<HashJoinOperator.StatKey> statMap =
+        OperatorTestUtil.getStatMap(HashJoinOperator.StatKey.class, operator.calculateStats());
+    assertEquals(statMap.getLong(HashJoinOperator.StatKey.MAX_ROWS_IN_JOIN), 0);
+  }
+
+  @Test
+  public void shouldEarlyTerminateLeftInputWhenRightTableIsEmptyForSemiJoin() {
+    _leftInput = new BlockListMultiStageOperator.Builder(DEFAULT_CHILD_SCHEMA)
+        .spied()
+        .addRow(1, "Aa")
+        .addRow(2, "BB")
+        .buildWithEos();
+    _rightInput = new BlockListMultiStageOperator.Builder(DEFAULT_CHILD_SCHEMA).buildWithEos();
+    DataSchema resultSchema = new DataSchema(new String[]{"int_col1", "string_col1"},
+        new ColumnDataType[]{ColumnDataType.INT, ColumnDataType.STRING});
+    HashJoinOperator operator = getOperator(resultSchema, JoinRelType.SEMI, List.of(0), List.of(0), List.of());
+
+    assertTrue(operator.nextBlock().isSuccess());
+    assertFalse(operator.hasBufferedState());
+
+    InOrder leftOrder = inOrder(_leftInput);
+    leftOrder.verify(_leftInput).earlyTerminate();
+    leftOrder.verify(_leftInput, times(2)).nextBlock();
+    verify(_leftInput, times(2)).nextBlock();
+
+    StatMap<HashJoinOperator.StatKey> statMap =
+        OperatorTestUtil.getStatMap(HashJoinOperator.StatKey.class, operator.calculateStats());
+    assertEquals(statMap.getLong(HashJoinOperator.StatKey.MAX_ROWS_IN_JOIN), 0);
+  }
+
+  @Test
+  public void shouldEarlyTerminateLeftInputWhenRightTableHasOnlyNullKeys() {
+    _leftInput = new BlockListMultiStageOperator.Builder(DEFAULT_CHILD_SCHEMA)
+        .spied()
+        .addRow(1, "Aa")
+        .addRow(2, null)
+        .buildWithEos();
+    _rightInput = new BlockListMultiStageOperator.Builder(DEFAULT_CHILD_SCHEMA)
+        .addRow(1, null)
+        .addRow(2, null)
+        .buildWithEos();
+    DataSchema innerResultSchema = new DataSchema(new String[]{"int_col1", "string_col1", "int_col2", "string_col2"},
+        new ColumnDataType[]{ColumnDataType.INT, ColumnDataType.STRING, ColumnDataType.INT, ColumnDataType.STRING});
+    HashJoinOperator innerOperator =
+        getOperator(innerResultSchema, JoinRelType.INNER, List.of(1), List.of(1), List.of());
+
+    assertTrue(innerOperator.nextBlock().isSuccess());
+    verify(_leftInput).earlyTerminate();
+    assertFalse(innerOperator.hasBufferedState());
+    StatMap<HashJoinOperator.StatKey> statMap =
+        OperatorTestUtil.getStatMap(HashJoinOperator.StatKey.class, innerOperator.calculateStats());
+    assertEquals(statMap.getLong(HashJoinOperator.StatKey.MAX_ROWS_IN_JOIN), 2);
+
+    DataSchema compositeSchema = new DataSchema(new String[]{"int_col", "string_col", "double_col"},
+        new ColumnDataType[]{ColumnDataType.INT, ColumnDataType.STRING, ColumnDataType.DOUBLE});
+    _leftInput = new BlockListMultiStageOperator.Builder(compositeSchema)
+        .spied()
+        .addRow(1, "Aa", 1.0)
+        .buildWithEos();
+    _rightInput = new BlockListMultiStageOperator.Builder(compositeSchema)
+        .addRow(1, null, 1.0)
+        .addRow(2, "BB", null)
+        .buildWithEos();
+    HashJoinOperator semiOperator = getOperator(compositeSchema, compositeSchema, JoinRelType.SEMI,
+        List.of(1, 2), List.of(1, 2), List.of(), PlanNode.NodeHint.EMPTY);
+
+    assertTrue(semiOperator.nextBlock().isSuccess());
+    verify(_leftInput).earlyTerminate();
+    assertFalse(semiOperator.hasBufferedState());
+  }
+
+  @Test
+  public void shouldPropagateLeftErrorWhenRightTableIsEmpty() {
+    _leftInput = new BlockListMultiStageOperator.Builder(DEFAULT_CHILD_SCHEMA)
+        .spied()
+        .addRow(1, "Aa")
+        .buildWithError(ErrorMseBlock.fromException(new Exception("testEmptyRightLeftError")));
+    _rightInput = new BlockListMultiStageOperator.Builder(DEFAULT_CHILD_SCHEMA).buildWithEos();
+    DataSchema resultSchema = new DataSchema(new String[]{"int_col1", "string_col1", "int_col2", "string_col2"},
+        new ColumnDataType[]{ColumnDataType.INT, ColumnDataType.STRING, ColumnDataType.INT, ColumnDataType.STRING});
+    HashJoinOperator operator = getOperator(resultSchema, JoinRelType.INNER, List.of(0), List.of(0), List.of());
+
+    MseBlock block = operator.nextBlock();
+    assertTrue(block.isError());
+    assertTrue(((ErrorMseBlock) block).getErrorMessages()
+        .get(QueryErrorCode.UNKNOWN).contains("testEmptyRightLeftError"));
+    verify(_leftInput).earlyTerminate();
+    assertFalse(operator.hasBufferedState());
+  }
+
+  @Test
+  public void shouldNotEarlyTerminateNonInnerOrSemiJoinsWhenRightTableIsEmpty() {
+    DataSchema joinSchema = new DataSchema(new String[]{"int_col1", "string_col1", "int_col2", "string_col2"},
+        new ColumnDataType[]{ColumnDataType.INT, ColumnDataType.STRING, ColumnDataType.INT, ColumnDataType.STRING});
+    DataSchema antiSchema = new DataSchema(new String[]{"int_col1", "string_col1"},
+        new ColumnDataType[]{ColumnDataType.INT, ColumnDataType.STRING});
+
+    // LEFT join must still emit unmatched left rows
+    _leftInput = new BlockListMultiStageOperator.Builder(DEFAULT_CHILD_SCHEMA).spied().addRow(1, "Aa").buildWithEos();
+    _rightInput = new BlockListMultiStageOperator.Builder(DEFAULT_CHILD_SCHEMA).buildWithEos();
+    HashJoinOperator leftJoin = getOperator(joinSchema, JoinRelType.LEFT, List.of(0), List.of(0), List.of());
+    List<Object[]> leftRows = ((MseBlock.Data) leftJoin.nextBlock()).asRowHeap().getRows();
+    assertEquals(leftRows.size(), 1);
+    assertEquals(leftRows.get(0), new Object[]{1, "Aa", null, null});
+    assertTrue(leftJoin.nextBlock().isSuccess());
+    verify(_leftInput, never()).earlyTerminate();
+
+    // FULL join must still emit unmatched left rows
+    _leftInput = new BlockListMultiStageOperator.Builder(DEFAULT_CHILD_SCHEMA).spied().addRow(1, "Aa").buildWithEos();
+    _rightInput = new BlockListMultiStageOperator.Builder(DEFAULT_CHILD_SCHEMA).buildWithEos();
+    HashJoinOperator fullJoin = getOperator(joinSchema, JoinRelType.FULL, List.of(0), List.of(0), List.of());
+    List<Object[]> fullRows = ((MseBlock.Data) fullJoin.nextBlock()).asRowHeap().getRows();
+    assertEquals(fullRows.size(), 1);
+    assertEquals(fullRows.get(0), new Object[]{1, "Aa", null, null});
+    assertTrue(fullJoin.nextBlock().isSuccess());
+    verify(_leftInput, never()).earlyTerminate();
+
+    // ANTI join must still emit all left rows
+    _leftInput = new BlockListMultiStageOperator.Builder(DEFAULT_CHILD_SCHEMA).spied().addRow(1, "Aa").buildWithEos();
+    _rightInput = new BlockListMultiStageOperator.Builder(DEFAULT_CHILD_SCHEMA).buildWithEos();
+    HashJoinOperator antiJoin = getOperator(antiSchema, JoinRelType.ANTI, List.of(0), List.of(0), List.of());
+    List<Object[]> antiRows = ((MseBlock.Data) antiJoin.nextBlock()).asRowHeap().getRows();
+    assertEquals(antiRows.size(), 1);
+    assertEquals(antiRows.get(0), new Object[]{1, "Aa"});
+    assertTrue(antiJoin.nextBlock().isSuccess());
+    verify(_leftInput, never()).earlyTerminate();
+
+    // RIGHT join with empty right table should not early-terminate left input
+    _leftInput = new BlockListMultiStageOperator.Builder(DEFAULT_CHILD_SCHEMA).spied().addRow(1, "Aa").buildWithEos();
+    _rightInput = new BlockListMultiStageOperator.Builder(DEFAULT_CHILD_SCHEMA).buildWithEos();
+    HashJoinOperator emptyRightJoin = getOperator(joinSchema, JoinRelType.RIGHT, List.of(0), List.of(0), List.of());
+    assertTrue(emptyRightJoin.nextBlock().isSuccess());
+    verify(_leftInput, never()).earlyTerminate();
+
+    // RIGHT join with only null-key right rows has _rightTable.size() == 0 but must emit those right rows
+    _leftInput = new BlockListMultiStageOperator.Builder(DEFAULT_CHILD_SCHEMA).spied().addRow(1, "Aa").buildWithEos();
+    _rightInput = new BlockListMultiStageOperator.Builder(DEFAULT_CHILD_SCHEMA).addRow(3, null).buildWithEos();
+    HashJoinOperator rightJoin = getOperator(joinSchema, JoinRelType.RIGHT, List.of(1), List.of(1), List.of());
+    List<Object[]> rightRows = ((MseBlock.Data) rightJoin.nextBlock()).asRowHeap().getRows();
+    assertEquals(rightRows.size(), 1);
+    assertEquals(rightRows.get(0), new Object[]{null, null, 3, null});
+    assertTrue(rightJoin.nextBlock().isSuccess());
+    verify(_leftInput, never()).earlyTerminate();
   }
 
   private HashJoinOperator getOperator(DataSchema leftSchema, DataSchema resultSchema, JoinRelType joinType,
