@@ -470,6 +470,12 @@ public class TimePredicateFilterOptimizer implements FilterOptimizer {
           throw new IllegalStateException();
       }
 
+      // A saturated output includes all earlier inputs. Converting MIN_VALUE back loses that open end.
+      if ((lowerOutput != null && lowerOutput == Long.MIN_VALUE)
+          || (upperOutput != null && upperOutput == Long.MIN_VALUE)) {
+        return;
+      }
+
       // Step 2: Convert output range to input range
       // dateTrunc(col) returns the start of the period that contains col, so with ceil(n) being the first start of a
       // period at or after n:
@@ -495,6 +501,11 @@ public class TimePredicateFilterOptimizer implements FilterOptimizer {
       if (type != DataType.INT && type != DataType.LONG && type != DataType.TIMESTAMP) {
         return;
       }
+      // Keep the range index usable even when the forward index is disabled.
+      boolean includeUpper = type == DataType.INT && upperValue != null && upperValue == (long) Integer.MAX_VALUE + 1;
+      if (includeUpper) {
+        upperValue = (long) Integer.MAX_VALUE;
+      }
       // The raw range evaluator subtracts one from an exclusive upper bound.
       if (type == DataType.INT && (isOutOfIntRange(lowerValue) || isOutOfIntRange(upperValue)
           || (upperValue != null && upperValue == Integer.MIN_VALUE))) {
@@ -502,7 +513,7 @@ public class TimePredicateFilterOptimizer implements FilterOptimizer {
       }
 
       // Step 3: Rewrite the filter function
-      String rangeString = new Range(lowerValue, true, upperValue, false).getRangeString();
+      String rangeString = new Range(lowerValue, true, upperValue, includeUpper).getRangeString();
       rewriteToRange(filterFunction, expression, rangeString);
     } catch (Exception e) {
       LOGGER.warn("Caught exception while optimizing DATE_TRUNC predicate: {}, skipping the optimization",

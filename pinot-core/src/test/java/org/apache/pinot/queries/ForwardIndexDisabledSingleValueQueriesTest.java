@@ -184,6 +184,15 @@ public class ForwardIndexDisabledSingleValueQueriesTest extends BaseQueriesTest 
   }
 
   @Test
+  public void testDateTruncIntUpperBound() {
+    String query = "SELECT COUNT(*) FROM testTable WHERE dateTrunc('SECOND', column6, 'SECONDS') "
+        + "BETWEEN 1700000000 AND 2147483647";
+    String control = "SELECT COUNT(*) FROM testTable WHERE column6 >= 1700000000";
+    assertEquals(getBrokerResponseForOptimizedQuery(query, SCHEMA).getResultTable().getRows().get(0)[0],
+        getBrokerResponse(control).getResultTable().getRows().get(0)[0]);
+  }
+
+  @Test
   public void testSelectStarQueries() {
     // Select * without any filters
     try {

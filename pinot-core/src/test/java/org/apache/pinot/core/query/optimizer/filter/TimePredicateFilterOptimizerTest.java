@@ -268,6 +268,16 @@ public class TimePredicateFilterOptimizerTest {
   }
 
   @Test
+  public void testDateTruncSaturatedOutput() {
+    long output = DateTimeFunctions.dateTrunc("DAY", Long.MIN_VALUE, "MILLISECONDS", "UTC", "NANOSECONDS");
+    assertEquals(output, Long.MIN_VALUE);
+    testInvalidFilterOptimizer("dateTrunc('DAY', col, 'MILLISECONDS', 'UTC', 'NANOSECONDS') = '" + output + "'");
+    // Toronto skipped midnight on 1919-03-31. Joda resolves it to 05:00 UTC.
+    assertEquals(DateTimeFunctions.dateTrunc("DAY", -1601752500000L, "MILLISECONDS", "America/Toronto",
+        "MILLISECONDS"), -1601751600000L);
+  }
+
+  @Test
   public void testDateTruncOptimizerIntColumn() {
     testDateTrunc("datetrunc('DAY', intCol, 'SECONDS') BETWEEN 1620777600 AND 1620864000",
         new Range(1620777600L, true, 1620950400L, false));
@@ -275,9 +285,11 @@ public class TimePredicateFilterOptimizerTest {
     testDateTrunc("datetrunc('DAY', col, 'SECONDS') < 4102444800", new Range(null, false, 4102444800L, false));
     testInvalidFilterOptimizer("datetrunc('DAY', intCol, 'SECONDS') < 4102444800");
     testInvalidFilterOptimizer("datetrunc('DAY', intCol, 'SECONDS') >= -4102444800");
-    testInvalidFilterOptimizer("datetrunc('DAY', intCol, 'DAYS') BETWEEN 18759 AND 2147483647");
+    testDateTrunc("datetrunc('DAY', intCol, 'DAYS') BETWEEN 18759 AND 2147483647",
+        new Range(18759L, true, 2147483647L, true));
     // With a cast, the target type matters instead of the type of the column
-    testInvalidFilterOptimizer("datetrunc('DAY', CAST(col AS INT), 'DAYS') BETWEEN 18759 AND 2147483647");
+    testDateTrunc("datetrunc('DAY', CAST(col AS INT), 'DAYS') BETWEEN 18759 AND 2147483647",
+        new Range(18759L, true, 2147483647L, true));
     testInvalidFilterOptimizer("datetrunc('DAY', CAST(intCol AS DOUBLE), 'SECONDS') < 4102444800");
     testInvalidFilterOptimizer("datetrunc('SECOND', COALESCE(intCol, intCol), 'SECONDS') = 2147483647");
     testInvalidFilterOptimizer("datetrunc('SECOND', CAST(col AS INT), 'SECONDS') < -2147483648");

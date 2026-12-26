@@ -45,7 +45,8 @@ public class DateTimeUtils {
   /// Saturate like TimeUnit.convert so that DATE_TRUNC remains monotonic.
   public static long truncateMillis(DateTimeField field, long millis) {
     long start = field.roundFloor(millis);
-    return start > millis ? Long.MIN_VALUE : start;
+    // A skipped local midnight can also round forward a little. Only a wrapped result overflows the difference.
+    return start > millis && start - millis < 0 ? Long.MIN_VALUE : start;
   }
 
   public static DateTimeField getTimestampField(ISOChronology chronology, String unitString) {

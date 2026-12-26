@@ -79,6 +79,7 @@ public class TransformFilterQueriesTest extends BaseQueriesTest {
     GenericRow record = new GenericRow();
     record.putValue(INT_COLUMN, intValue);
     record.putValue(STRING_COLUMN, stringValue);
+    record.putValue("ts", intValue == 1 ? "1700000000" : null);
 
     return record;
   }
@@ -95,10 +96,12 @@ public class TransformFilterQueriesTest extends BaseQueriesTest {
     rows.add(createRecord(4, "fruit"));
 
     _schema = new Schema.SchemaBuilder().addSingleValueDimension(INT_COLUMN, FieldSpec.DataType.INT)
-        .addSingleValueDimension(STRING_COLUMN, FieldSpec.DataType.STRING).build();
+        .addSingleValueDimension(STRING_COLUMN, FieldSpec.DataType.STRING)
+        .addSingleValueDimension("ts", FieldSpec.DataType.STRING).build();
     TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME)
         .setNoDictionaryColumns(List.of(STRING_COLUMN, INT_COLUMN)).build();
     SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, _schema);
+    config.setDefaultNullHandlingEnabled(true);
     config.setOutDir(INDEX_DIR.getPath());
     config.setTableName(TABLE_NAME);
     config.setSegmentName(SEGMENT_NAME);
@@ -117,6 +120,13 @@ public class TransformFilterQueriesTest extends BaseQueriesTest {
   public void tearDown() {
     _indexSegment.destroy();
     FileUtils.deleteQuietly(INDEX_DIR);
+  }
+
+  @Test
+  public void testDateTruncNullableString() {
+    String query = "SELECT COUNT(*) FROM testTable WHERE dateTrunc('SECOND', ts, 'SECONDS') = 1700000000 "
+        + "OPTION(enableNullHandling=true)";
+    assertEquals(getBrokerResponseForOptimizedQuery(query, _schema).getResultTable().getRows().get(0)[0], 4L);
   }
 
   @Test
