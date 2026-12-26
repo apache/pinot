@@ -250,6 +250,16 @@ public class AggregationPlanNode implements PlanNode {
             break;
           case FUNCTION:
             DataSource resolvedDs = resolveDataSource(argument);
+            // The scalar fingerprint preserves nulls. Check its source only for nullability, never for dictionary
+            // resolution of the scalar result. A raw sibling must not force dictionary-only columns to scan.
+            if (resolvedDs == null && functionType == DISTINCTCOUNT) {
+              for (QueryContext.FingerprintedDistinctCount candidate : _queryContext.getFingerprintedDistinctCounts()) {
+                if (_queryContext.getAggregationFunctions()[candidate.index()] == aggregationFunction) {
+                  resolvedDs = resolveDataSource(candidate.column());
+                  break;
+                }
+              }
+            }
             if (resolvedDs == null) {
               return true;
             }

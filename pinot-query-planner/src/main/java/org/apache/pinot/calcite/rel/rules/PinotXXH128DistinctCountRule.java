@@ -31,10 +31,13 @@ import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.Aggregate;
 import org.apache.calcite.rel.core.AggregateCall;
 import org.apache.calcite.rel.core.Project;
+import org.apache.calcite.rel.core.Union;
 import org.apache.calcite.rel.logical.LogicalAggregate;
+import org.apache.calcite.rel.logical.LogicalProject;
 import org.apache.calcite.rel.metadata.RelColumnOrigin;
 import org.apache.calcite.rel.metadata.RelMetadataQuery;
 import org.apache.calcite.rex.RexBuilder;
+import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.type.SqlTypeName;
@@ -68,7 +71,14 @@ public class PinotXXH128DistinctCountRule extends RelOptRule {
     Aggregate aggregate = call.rel(0);
     RelNode input = PinotRuleUtils.unboxRel(aggregate.getInput());
     RexBuilder builder = aggregate.getCluster().getRexBuilder();
-    List<RexNode> fingerprints = new ArrayList<>();
+    List<RexNode> projects = new ArrayList<>();
+    if (input instanceof Project project) {
+      projects.addAll(project.getProjects());
+    } else {
+      for (int i = 0; i < input.getRowType().getFieldCount(); i++) {
+        projects.add(input instanceof Union union ? unionField(union, i) : builder.makeInputRef(input, i));
+      }
+    }
     Map<Integer, Integer> indexes = new HashMap<>();
     List<AggregateCall> calls = new ArrayList<>(aggregate.getAggCallList().size());
     for (AggregateCall aggCall : aggregate.getAggCallList()) {
@@ -84,22 +94,58 @@ public class PinotXXH128DistinctCountRule extends RelOptRule {
         continue;
       }
       int index = indexes.computeIfAbsent(arg, i -> {
-        RexNode value = input instanceof Project project
-            ? project.getProjects().get(i)
-            : builder.makeInputRef(input, i);
+        RexNode value = projects.get(i);
         if (SqlTypeName.CHAR_TYPES.contains(type)) {
           value = builder.makeCall(FunctionRegistry.FUNCTION_MAP.get("toutf8").toPinotSqlFunction(), value);
         }
-        fingerprints.add(builder.makeCall(FunctionRegistry.FUNCTION_MAP.get("xxh3128").toPinotSqlFunction(), value));
-        return input.getRowType().getFieldCount() + fingerprints.size() - 1;
+        RexNode fingerprint =
+            builder.makeCall(FunctionRegistry.FUNCTION_MAP.get("xxh3128").toPinotSqlFunction(), value);
+        // A direct aggregate exchanges this entire project. Keep the original payload only if another use needs it.
+        if (needsOriginal(aggregate, i)) {
+          projects.add(fingerprint);
+          return projects.size() - 1;
+        }
+        projects.set(i, fingerprint);
+        return i;
       });
       calls.add(aggCall.withArgList(List.of(index)));
     }
-    if (!fingerprints.isEmpty()) {
-      RelNode projected = PinotRuleUtils.appendAggregateExpressions(aggregate.getInput(), fingerprints);
+    if (!indexes.isEmpty()) {
+      RelNode projected = input instanceof Project project
+          ? LogicalProject.create(project.getInput(), project.getHints(), projects, (List<String>) null, Set.of())
+          : LogicalProject.create(aggregate.getInput(), List.of(), projects, (List<String>) null, Set.of());
       call.transformTo(aggregate.copy(aggregate.getTraitSet(), projected, aggregate.getGroupSet(),
           aggregate.getGroupSets(), calls));
     }
+  }
+
+  private static boolean needsOriginal(Aggregate aggregate, int index) {
+    if (aggregate.getGroupSet().get(index)) {
+      return true;
+    }
+    for (AggregateCall call : aggregate.getAggCallList()) {
+      if (call.filterArg == index || call.getCollation().getKeys().contains(index)
+          || (call.distinctKeys != null && call.distinctKeys.get(index))
+          || (call.getArgList().contains(index) && (call.getArgList().size() != 1 || !isDistinctCount(call)))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // The split rules stop at the first project. Keep literals such as PERCENTILE's second argument visible there.
+  private static RexNode unionField(Union union, int index) {
+    RexNode literal = null;
+    for (RelNode branch : union.getInputs()) {
+      RelNode input = PinotRuleUtils.unboxRel(branch);
+      RexNode value = input instanceof Project project ? project.getProjects().get(index)
+          : input instanceof Union nested ? unionField(nested, index) : null;
+      if (!(value instanceof RexLiteral) || (literal != null && !literal.equals(value))) {
+        return union.getCluster().getRexBuilder().makeInputRef(union, index);
+      }
+      literal = value;
+    }
+    return literal;
   }
 
   private static boolean isDistinctCount(AggregateCall call) {

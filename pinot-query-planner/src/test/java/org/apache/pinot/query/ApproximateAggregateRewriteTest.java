@@ -195,6 +195,26 @@ public class ApproximateAggregateRewriteTest extends QueryEnvironmentTestBase {
   }
 
   @Test
+  public void testXXH128Projection() {
+    for (boolean physical : List.of(false, true)) {
+      QueryEnvironment env = newQueryEnvironment(false, "", "", physical, true);
+      String direct = explain(env, "SELECT /*+ aggOptions(is_skip_leaf_stage_group_by='true') */ col2, "
+          + "COUNT(DISTINCT col1) FROM a GROUP BY col2");
+      String union = explain(env, "SELECT COUNT(DISTINCT col1), PERCENTILE(col3, 50) FROM "
+          + "(SELECT col1, col3 FROM a UNION ALL SELECT col1, col3 FROM b) t");
+      assertTrue(direct.contains("aggType=[DIRECT]"), direct);
+      assertTrue(direct.contains("Project($f0=[$1], $f1=[XXH3128(TOUTF8($0))])"), direct);
+      assertTrue(union.contains("XXH3128(TOUTF8("), union);
+      assertTrue(union.contains("PERCENTILE($1, 50)], aggType=[LEAF]"), union);
+      assertTrue(union.contains("PERCENTILE($1, 50)], aggType=[FINAL]"), union);
+
+      String shared = explain(env, "SELECT MIN(col1), COUNT(DISTINCT col1) FROM a");
+      assertTrue(shared.contains("MIN($0)"), shared);
+      assertTrue(shared.contains("DISTINCTCOUNT($1)"), shared);
+    }
+  }
+
+  @Test
   public void testXXH128DistinctCount() {
     String sql = "SELECT col2, COUNT(DISTINCT valueAlias) FILTER (WHERE col3 > 0) AS dc, "
         + "DISTINCTCOUNT(payloadBytes) AS db FROM (SELECT col1 AS valueAlias, col2, col3, payloadBytes FROM a) "
