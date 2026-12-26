@@ -18,13 +18,16 @@
  */
 package org.apache.pinot.broker.routing.instanceselector;
 
+import it.unimi.dsi.fastutil.objects.Object2IntMap;
 import it.unimi.dsi.fastutil.objects.Object2LongOpenHashMap;
+import it.unimi.dsi.fastutil.objects.ObjectIterator;
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 import javax.annotation.Nullable;
 import org.apache.helix.AccessOption;
 import org.apache.helix.model.ExternalView;
@@ -121,6 +124,9 @@ public abstract class BaseInstanceSelector implements InstanceSelector {
 
   // _segmentStates is needed for instance selection (multi-threaded), so it is made volatile.
   protected volatile SegmentStates _segmentStates;
+  // Last request counted as fail-open eligible, so that a request routing this table more than once (e.g. one routing
+  // per leaf scan in a multi-stage self-join, or a pruned routing retried unpruned) is counted once
+  private final AtomicLong _lastFailOpenEligibleRequestId = new AtomicLong(Long.MIN_VALUE);
   protected Map<String, ServerInstance> _enabledServerStore;
 
   @Override
@@ -261,8 +267,9 @@ public abstract class BaseInstanceSelector implements InstanceSelector {
   /// health. Reuses the routing of every group whose candidates did not change enabled state since the published
   /// segment states, when they are of the same segment groups.
   ///
-  /// Apart from the DEBUG log of the unavailable segments, the cost depends on the number of groups and instances, not
-  /// on the number of segments.
+  /// Apart from the DEBUG log of the unavailable segments, and counting the segments that became fail-open eligible
+  /// across a change of segment groups, the cost depends on the number of groups and instances, not on the number of
+  /// segments.
   private void refreshSegmentStates(SegmentGroups segmentGroups) {
     int numSlots = segmentGroups.getNumSlots();
     boolean[] enabledBySlot = new boolean[numSlots];
@@ -282,6 +289,9 @@ public abstract class BaseInstanceSelector implements InstanceSelector {
     // minimum, so that the pair published below always describes the same population.
     int numSegmentsAtMinPercentOfReplicas = 0;
     int numUnavailableSegments = 0;
+    // Fail-open eligible groups, only tracked when the segment groups changed, to count their transitions per segment
+    boolean[] failOpenEligibleGroups = null;
+    int numNewFailOpenEligibleSegments = 0;
     for (int groupId = 0; groupId < numGroups; groupId++) {
       CandidateGroup group = segmentGroups._groups[groupId];
       GroupRouting routing =
@@ -311,14 +321,38 @@ public abstract class BaseInstanceSelector implements InstanceSelector {
       }
       if (numServingReplicas == 0) {
         numUnavailableSegments += groupSize;
-        LOGGER.warn("Failed to find servers hosting {} old segments (e.g. {}) for table: {} (all candidate instances: "
-                + "{} are disabled, counting segments as unavailable)", groupSize, group._sampleSegment,
-            _tableNameWithType, getCandidateInstances(group));
+        if (group._routing.getNumCandidates() == 0) {
+          LOGGER.warn("Failed to find servers hosting {} old segments (e.g. {}) for table: {} (no candidate instances, "
+              + "counting segments as unavailable)", groupSize, group._sampleSegment, _tableNameWithType);
+        } else {
+          LOGGER.warn("Failed to find servers hosting {} old segments (e.g. {}) for table: {} (all candidate "
+                  + "instances: {} are disabled, counting segments as unavailable)", groupSize, group._sampleSegment,
+              _tableNameWithType, getCandidateInstances(group));
+          // Counts only the transition into the fail-open eligible state, not every refresh that finds it there
+          if (previousEnabledBySlot != null) {
+            // Same segment groups, so the group was fail-open eligible before iff its segments were
+            if (!previousSegmentStates.isFailOpenEligible(groupId)) {
+              numNewFailOpenEligibleSegments += groupSize;
+            }
+          } else if (previousSegmentStates == null) {
+            numNewFailOpenEligibleSegments += groupSize;
+          } else {
+            if (failOpenEligibleGroups == null) {
+              failOpenEligibleGroups = new boolean[numGroups];
+            }
+            failOpenEligibleGroups[groupId] = true;
+          }
+        }
         _brokerMetrics.addMeteredTableValue(_tableNameWithType, BrokerMeter.NO_SERVING_HOST_FOR_SEGMENT, groupSize);
       }
     }
+    if (failOpenEligibleGroups != null) {
+      numNewFailOpenEligibleSegments +=
+          countNewFailOpenEligibleSegments(segmentGroups, failOpenEligibleGroups, previousSegmentStates);
+    }
     SegmentStates segmentStates = new SegmentStates(segmentGroups, routings, enabledBySlot,
-        new TableReplicaHealth(minPercentOfReplicas, numSegmentsAtMinPercentOfReplicas, numUnavailableSegments));
+        new TableReplicaHealth(minPercentOfReplicas, numSegmentsAtMinPercentOfReplicas, numUnavailableSegments,
+            numNewFailOpenEligibleSegments));
     if (numUnavailableSegments > 0 && LOGGER.isDebugEnabled()) {
       List<String> unavailableSegments = new ArrayList<>(numUnavailableSegments);
       segmentGroups._segmentToGroupId.object2IntEntrySet().fastForEach(entry -> {
@@ -330,6 +364,26 @@ public abstract class BaseInstanceSelector implements InstanceSelector {
           _tableNameWithType);
     }
     _segmentStates = segmentStates;
+  }
+
+  /// Returns the number of segments of the given fail-open eligible groups that were not fail-open eligible in the
+  /// given previous segment states, which are of other segment groups.
+  private static int countNewFailOpenEligibleSegments(SegmentGroups segmentGroups, boolean[] failOpenEligibleGroups,
+      SegmentStates previousSegmentStates) {
+    int numNewFailOpenEligibleSegments = 0;
+    ObjectIterator<Object2IntMap.Entry<String>> iterator =
+        segmentGroups._segmentToGroupId.object2IntEntrySet().fastIterator();
+    while (iterator.hasNext()) {
+      Object2IntMap.Entry<String> entry = iterator.next();
+      if (failOpenEligibleGroups[entry.getIntValue()]) {
+        int previousGroupId = previousSegmentStates.getGroupId(entry.getKey());
+        if (previousGroupId == SegmentStates.UNKNOWN_SEGMENT
+            || !previousSegmentStates.isFailOpenEligible(previousGroupId)) {
+          numNewFailOpenEligibleSegments++;
+        }
+      }
+    }
+    return numNewFailOpenEligibleSegments;
   }
 
   private static boolean hasEnabledStateChange(CandidateGroup group, boolean[] previousEnabledBySlot,
@@ -412,7 +466,23 @@ public abstract class BaseInstanceSelector implements InstanceSelector {
             : Map.of();
     int requestIdInt = (int) (requestId % MAX_REQUEST_ID);
     // Read the volatile reference once, so that the whole selection has a consistent view of the state
-    return select(segments, requestIdInt, _segmentStates, queryOptions);
+    SegmentStates segmentStates = _segmentStates;
+    // Count before subclass selection, which can throw on unavailable segments (e.g. multi-stage replica-group)
+    if (segmentStates.hasFailOpenEligibleSegments() && hasFailOpenEligibleSegment(segments, segmentStates)
+        && _lastFailOpenEligibleRequestId.getAndSet(requestId) != requestId) {
+      _brokerMetrics.addMeteredGlobalValue(BrokerMeter.FAIL_OPEN_ELIGIBLE_REQUESTS, 1);
+    }
+    return select(segments, requestIdInt, segmentStates, queryOptions);
+  }
+
+  private static boolean hasFailOpenEligibleSegment(Collection<String> segments, SegmentStates segmentStates) {
+    for (String segment : segments) {
+      int groupId = segmentStates.getGroupId(segment);
+      if (groupId != SegmentStates.UNKNOWN_SEGMENT && segmentStates.isFailOpenEligible(groupId)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   @Override
