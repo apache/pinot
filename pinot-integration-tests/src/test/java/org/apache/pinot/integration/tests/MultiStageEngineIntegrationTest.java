@@ -1595,6 +1595,34 @@ public class MultiStageEngineIntegrationTest extends BaseClusterIntegrationTestS
     };
   }
 
+  /// `ARRAY_TO_MV(mvCol) IN (subquery)` runs as a filter of the leaf stage. It returns the rows that the literal IN
+  /// list with the values of the subquery returns. Unlike the in-process query tests, this table has no null vectors.
+  @Test
+  public void testArrayToMvInSubquery()
+      throws Exception {
+    String filter = "Origin IN ('SFO', 'LAX', 'ORD', 'DFW', 'ATL', 'DEN')";
+    for (String[] columns : new String[][]{{"RandomAirports", "Origin"}, {"DivAirportIDs", "OriginAirportID"}}) {
+      String mvColumn = columns[0];
+      String subqueryColumn = columns[1];
+      JsonNode values = postQuery("SELECT DISTINCT " + subqueryColumn + " FROM mytable WHERE " + filter);
+      assertNoError(values);
+      List<String> literals = new ArrayList<>();
+      for (JsonNode row : values.get("resultTable").get("rows")) {
+        literals.add(row.get(0).isTextual() ? "'" + row.get(0).asText() + "'" : row.get(0).asText());
+      }
+      assertFalse(literals.isEmpty(), mvColumn);
+      JsonNode literalIn = postQuery("SELECT COUNT(*) FROM mytable WHERE ARRAY_TO_MV(" + mvColumn + ") IN ("
+          + String.join(", ", literals) + ")");
+      assertNoError(literalIn);
+      long expected = literalIn.get("resultTable").get("rows").get(0).get(0).asLong();
+      assertTrue(expected > 0, mvColumn);
+      JsonNode subqueryIn = postQuery("SELECT FlightNum FROM mytable WHERE ARRAY_TO_MV(" + mvColumn + ") IN (SELECT "
+          + subqueryColumn + " FROM mytable WHERE " + filter + ") LIMIT 1000000");
+      assertNoError(subqueryIn);
+      assertEquals(subqueryIn.get("resultTable").get("rows").size(), expected, mvColumn);
+    }
+  }
+
   private String explainPlan(String explainQuery)
       throws Exception {
     JsonNode jsonNode = postQuery(explainQuery);

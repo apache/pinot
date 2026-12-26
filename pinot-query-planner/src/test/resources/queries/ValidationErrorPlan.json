@@ -17,6 +17,41 @@
         "expectedException": ".*ARRAY_TO_MV found in PROJECT.*CROSS JOIN UNNEST.*ARRAY_TO_MV is supported only.*"
       },
       {
+        "description": "ARRAY_TO_MV IN subquery with the hash join strategy fails: the semi join does not run in the leaf stage",
+        "sql": "EXPLAIN PLAN FOR SELECT /*+ joinOptions(join_strategy='hash') */ col1 FROM e WHERE ARRAY_TO_MV(mcol1) IN (SELECT col1 FROM a WHERE col2 = 'x')",
+        "expectedException": ".*ARRAY_TO_MV found in PROJECT in the leaf stage.*ARRAY_TO_MV is supported only.*"
+      },
+      {
+        "description": "ARRAY_TO_MV IN subquery with the colocated hint fails: each worker receives a part of the subquery result",
+        "sql": "EXPLAIN PLAN FOR SELECT /*+ joinOptions(is_colocated_by_join_keys='true') */ col1 FROM e WHERE ARRAY_TO_MV(mcol1) IN (SELECT col1 FROM a WHERE col2 = 'x')",
+        "expectedException": ".*ARRAY_TO_MV found in PROJECT in the leaf stage. In ARRAY_TO_MV\\(expr\\) IN \\(subquery\\), the IN must be ANDed with the other WHERE conditions on one table scan.*ARRAY_TO_MV is supported only.*"
+      },
+      {
+        "description": "ARRAY_TO_MV IN subquery fails when the key is selected through an alias",
+        "sql": "EXPLAIN PLAN FOR SELECT c, m FROM (SELECT col1 AS c, ARRAY_TO_MV(mcol1) AS m FROM e) WHERE m IN (SELECT col1 FROM a WHERE col2 = 'x')",
+        "expectedException": ".*ARRAY_TO_MV found in PROJECT in the leaf stage. In ARRAY_TO_MV\\(expr\\) IN \\(subquery\\), the left side must be exactly ARRAY_TO_MV\\(expr\\).*must not be selected or used outside the IN.*ARRAY_TO_MV is supported only.*"
+      },
+      {
+        "description": "ARRAY_TO_MV IN subquery fails with a cast on ARRAY_TO_MV (STRING MV with an INT subquery column)",
+        "sql": "EXPLAIN PLAN FOR SELECT col1 FROM e WHERE ARRAY_TO_MV(mcol1) IN (SELECT col3 FROM a)",
+        "expectedException": ".*ARRAY_TO_MV found in PROJECT in the leaf stage. In ARRAY_TO_MV\\(expr\\) IN \\(subquery\\), the left side must be exactly ARRAY_TO_MV\\(expr\\) \\(to compare with another type, cast the subquery column.*ARRAY_TO_MV is supported only.*"
+      },
+      {
+        "description": "ARRAY_TO_MV NOT IN subquery fails",
+        "sql": "EXPLAIN PLAN FOR SELECT col1 FROM e WHERE ARRAY_TO_MV(mcol1) NOT IN (SELECT col1 FROM a WHERE col2 = 'x')",
+        "expectedException": ".*ARRAY_TO_MV found in PROJECT in the leaf stage.*ARRAY_TO_MV is supported only.*"
+      },
+      {
+        "description": "ARRAY_TO_MV IN subquery fails with the physical optimizer: it plans no dynamic-filter semi join",
+        "sql": "SET usePhysicalOptimizer=true; EXPLAIN PLAN FOR SELECT col1 FROM e WHERE ARRAY_TO_MV(mcol1) IN (SELECT col1 FROM a WHERE col2 = 'x')",
+        "expectedException": ".*ARRAY_TO_MV found in PROJECT in the leaf stage.*ARRAY_TO_MV is supported only.*"
+      },
+      {
+        "description": "Two ARRAY_TO_MV IN subqueries on one alias fail",
+        "sql": "EXPLAIN PLAN FOR SELECT c FROM (SELECT col1 AS c, ARRAY_TO_MV(mcol1) AS m FROM e) WHERE m IN (SELECT col1 FROM a WHERE col1 = 'k') AND m IN (SELECT col2 FROM b)",
+        "expectedException": ".*ARRAY_TO_MV found in PROJECT in the leaf stage. One ARRAY_TO_MV column is the left side of more than one IN subquery.*ARRAY_TO_MV is supported only.*"
+      },
+      {
         "description": "Select * with negative limit -1",
         "sql": "EXPLAIN PLAN FOR SELECT * FROM d LIMIT -1",
         "expectedException": "Encountered.*LIMIT.*"
