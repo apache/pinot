@@ -43,6 +43,7 @@
     <module>pinot-bson</module>
     <module>pinot-clp-log</module>
     <module>pinot-confluent-avro</module>
+    <module>pinot-confluent-common</module>
     <module>pinot-confluent-json</module>
     <module>pinot-confluent-protobuf</module>
     <module>pinot-orc</module>
