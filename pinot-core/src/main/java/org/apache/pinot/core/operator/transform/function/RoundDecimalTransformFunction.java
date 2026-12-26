@@ -23,6 +23,7 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.util.List;
 import java.util.Map;
+import org.apache.pinot.common.function.scalar.ArithmeticFunctions;
 import org.apache.pinot.core.operator.ColumnContext;
 import org.apache.pinot.core.operator.blocks.ValueBlock;
 import org.apache.pinot.core.operator.transform.TransformResultMetadata;
@@ -119,12 +120,7 @@ public class RoundDecimalTransformFunction extends BaseTransformFunction {
       }
     } else {
       for (int i = 0; i < length; i++) {
-        double value = leftValues[i];
-        if (Double.isNaN(value) || Double.isInfinite(value)) {
-          _doubleValuesSV[i] = value;
-          continue;
-        }
-        _doubleValuesSV[i] = Math.round(value);
+        _doubleValuesSV[i] = ArithmeticFunctions.roundDecimal(leftValues[i]);
       }
     }
     return _doubleValuesSV;
