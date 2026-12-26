@@ -19,7 +19,6 @@
 package org.apache.pinot.controller.api.upload;
 
 import com.google.common.base.Preconditions;
-import java.io.File;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Files;
@@ -31,6 +30,7 @@ import java.util.Objects;
 import java.util.regex.Pattern;
 import javax.annotation.Nullable;
 import org.apache.pinot.common.utils.URIUtils;
+import org.apache.pinot.common.utils.URIUtils.HttpOrigin;
 import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.spi.filesystem.LocalPinotFS;
 import org.apache.pinot.spi.filesystem.PinotFS;
@@ -69,7 +69,7 @@ public final class SegmentUploadSourcePolicy {
   /// when they connect. The returned local URI uses the resolved path that passed validation.
   public URI validate(URI source, @Nullable String rawTableName, Mode mode) {
     validateShape(source);
-    if (isHttp(source)) {
+    if (URIUtils.isHttp(source)) {
       Preconditions.checkArgument(mode == Mode.URI_COPY
           && _allowedSources.stream().anyMatch(prefix -> matchesHttp(source, prefix)), NOT_ALLOWED);
       return source;
@@ -113,7 +113,7 @@ public final class SegmentUploadSourcePolicy {
       Preconditions.checkArgument(Files.isRegularFile(sourcePath, LinkOption.NOFOLLOW_LINKS)
           || (allowMissing && Files.notExists(sourcePath, LinkOption.NOFOLLOW_LINKS)), NOT_ALLOWED);
       if (rawTableName != null) {
-        Path managedRoot = localStoragePath(_dataDir).toRealPath().resolve(URIUtils.decode(rawTableName));
+        Path managedRoot = URIUtils.toLocalPath(_dataDir).toRealPath().resolve(URIUtils.decode(rawTableName));
         if (managedRoot.equals(sourcePath.getParent())) {
           // Preserve the controller's URI spelling for in-place pushes and their sidecar checks.
           return URIUtils.getUri(_dataDir.toString(), rawTableName,
@@ -121,7 +121,7 @@ public final class SegmentUploadSourcePolicy {
         }
       }
       if (_allowedSources.stream().anyMatch(prefix -> isLocalStagingSource(sourcePath, prefix))) {
-        return URI.create(sourcePath.toUri().toASCIIString().replace("+", "%2B"));
+        return URIUtils.toLocalUri(sourcePath);
       }
     } catch (IOException e) {
       throw new IllegalArgumentException(NOT_ALLOWED);
@@ -140,14 +140,9 @@ public final class SegmentUploadSourcePolicy {
         && uri.getRawQuery() == null && uri.getRawFragment() == null;
   }
 
-  private static Path localStoragePath(URI uri) {
-    // Match LocalPinotFS, which form-decodes the raw URI path.
-    return new File(URIUtils.decode(uri.getRawPath())).toPath();
-  }
-
   private static Path resolveLocalStoragePath(URI uri)
       throws IOException {
-    Path path = localStoragePath(uri);
+    Path path = URIUtils.toLocalPath(uri);
     if (!path.isAbsolute() || !path.equals(path.normalize())) {
       throw new IllegalArgumentException("Storage path must be normalized");
     }
@@ -237,14 +232,14 @@ public final class SegmentUploadSourcePolicy {
       URI uri = URIUtils.getUri(value);
       validateShape(uri);
       Preconditions.checkArgument(uri.getRawQuery() == null, NOT_ALLOWED);
-      if (!isHttp(uri)) {
+      if (!URIUtils.isHttp(uri)) {
         if (uri.getRawAuthority() != null && uri.getRawPath().isEmpty()
             && !PinotFSFactory.LOCAL_PINOT_FS_SCHEME.equals(uri.getScheme())) {
           uri = URI.create(value + "/");
         }
         Preconditions.checkArgument(isAbsoluteStoragePath(uri), NOT_ALLOWED);
         if (PinotFSFactory.LOCAL_PINOT_FS_SCHEME.equals(uri.getScheme())) {
-          Path path = localStoragePath(uri);
+          Path path = URIUtils.toLocalPath(uri);
           Preconditions.checkArgument(uri.getRawAuthority() == null && path.isAbsolute()
               && path.equals(path.normalize()), NOT_ALLOWED);
         } else {
@@ -265,29 +260,18 @@ public final class SegmentUploadSourcePolicy {
     Preconditions.checkArgument(uri.isAbsolute() && !uri.isOpaque() && uri.getRawFragment() == null && path != null
         && path.indexOf('\\') < 0 && !DOT_SEGMENT.matcher(path).find()
         && path.chars().noneMatch(Character::isISOControl), NOT_ALLOWED);
-    if (isHttp(uri)) {
+    if (URIUtils.isHttp(uri)) {
       // Avoid interpreting an encoded separator or repeatedly decoded path differently at the destination.
-      int port = uri.getPort();
-      Preconditions.checkArgument(uri.getScheme().equals(uri.getScheme().toLowerCase(Locale.ROOT))
-          && uri.getHost() != null && uri.getRawUserInfo() == null && port != 0 && port <= 65535
+      Preconditions.checkArgument(HttpOrigin.isValid(uri)
+          && uri.getScheme().equals(uri.getScheme().toLowerCase(Locale.ROOT))
           && path.indexOf('%') < 0 && !uri.getRawPath().toLowerCase(Locale.ROOT).contains("%2f"), NOT_ALLOWED);
     }
   }
 
-  private static boolean isHttp(URI uri) {
-    return "http".equalsIgnoreCase(uri.getScheme()) || "https".equalsIgnoreCase(uri.getScheme());
-  }
-
   private static boolean matchesHttp(URI source, URI prefix) {
     String path = source.getPath().isEmpty() ? "/" : source.getPath();
-    return source.getScheme().equals(prefix.getScheme()) && source.getHost().equalsIgnoreCase(prefix.getHost())
-        && effectivePort(source) == effectivePort(prefix)
+    return URIUtils.isHttp(prefix) && HttpOrigin.from(source).equals(HttpOrigin.from(prefix))
         && (prefix.getPath().isEmpty() || path.equals(prefix.getPath()) || isWithin(path, prefix.getPath()));
-  }
-
-  private static int effectivePort(URI uri) {
-    int port = uri.getPort();
-    return port >= 0 ? port : "https".equals(uri.getScheme()) ? 443 : 80;
   }
 
   private static boolean isWithin(String path, String directory) {

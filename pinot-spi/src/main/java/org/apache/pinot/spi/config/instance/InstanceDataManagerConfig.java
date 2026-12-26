@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.spi.config.instance;
 
+import java.util.List;
 import java.util.Map;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.ReadMode;
@@ -38,6 +39,10 @@ public interface InstanceDataManagerConfig {
   String getTableDataManagerProviderClass();
 
   String getSegmentStoreUri();
+
+  default List<String> getSegmentDownloadAllowedSources() {
+    return List.of();
+  }
 
   String getConsumerClientIdSuffix();
 

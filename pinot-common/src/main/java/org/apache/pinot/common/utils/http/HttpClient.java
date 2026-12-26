@@ -403,20 +403,9 @@ public class HttpClient implements AutoCloseable {
       throws IOException, HttpErrorStatusException {
     ClassicHttpRequest request = getDownloadFileRequest(uri, authProvider, httpHeaders);
 
-    RequestConfig requestConfig =
-        RequestConfig.custom().setConnectionRequestTimeout(Timeout.ofMilliseconds(connectionRequestTimeoutMs))
-            .setResponseTimeout(Timeout.ofMilliseconds(socketTimeoutMs)).setRedirectsEnabled(followRedirects).build();
-    HttpClientContext clientContext = HttpClientContext.create();
-    clientContext.setRequestConfig(requestConfig);
-
+    HttpClientContext clientContext = downloadContext(connectionRequestTimeoutMs, socketTimeoutMs, followRedirects);
     try (CloseableHttpResponse response = _httpClient.execute(request, clientContext)) {
-      int statusCode = response.getCode();
-      if (statusCode >= 300) {
-        String message = followRedirects ? HttpClient.getErrorMessage(request, response)
-            : "Unexpected HTTP download status: " + statusCode;
-        throw new HttpErrorStatusException(message, statusCode);
-      }
-
+      int statusCode = checkDownloadStatus(request, response, followRedirects);
       HttpEntity entity = response.getEntity();
       try (InputStream inputStream = response.getEntity().getContent();
           OutputStream outputStream = new BufferedOutputStream(new FileOutputStream(dest))) {
@@ -467,26 +456,26 @@ public class HttpClient implements AutoCloseable {
   public File downloadUntarFileStreamed(URI uri, int connectionRequestTimeoutMs, int socketTimeoutMs, File dest,
       AuthProvider authProvider, List<Header> httpHeaders, long maxStreamRateInByte)
       throws IOException, HttpErrorStatusException {
+    return downloadUntarFileStreamed(uri, connectionRequestTimeoutMs, socketTimeoutMs, dest, authProvider, httpHeaders,
+        maxStreamRateInByte, true);
+  }
+
+  /// Downloads and extracts a segment using the requested redirect policy.
+  public File downloadUntarFileStreamed(URI uri, int connectionRequestTimeoutMs, int socketTimeoutMs, File dest,
+      AuthProvider authProvider, List<Header> httpHeaders, long maxStreamRateInByte, boolean followRedirects)
+      throws IOException, HttpErrorStatusException {
     ClassicHttpRequest request = getDownloadFileRequest(uri, authProvider, httpHeaders);
     File ret;
 
-    RequestConfig requestConfig =
-        RequestConfig.custom().setConnectionRequestTimeout(Timeout.ofMilliseconds(connectionRequestTimeoutMs))
-            .setResponseTimeout(Timeout.ofMilliseconds(socketTimeoutMs)).build();
-    HttpClientContext clientContext = HttpClientContext.create();
-    clientContext.setRequestConfig(requestConfig);
-
+    HttpClientContext clientContext = downloadContext(connectionRequestTimeoutMs, socketTimeoutMs, followRedirects);
     try (CloseableHttpResponse response = _httpClient.execute(request, clientContext)) {
-      int statusCode = response.getCode();
-      if (statusCode >= 300) {
-        throw new HttpErrorStatusException(HttpClient.getErrorMessage(request, response), statusCode);
-      }
-
+      int statusCode = checkDownloadStatus(request, response, followRedirects);
       try (InputStream inputStream = response.getEntity().getContent()) {
         ret = TarCompressionUtils.untarWithRateLimiter(inputStream, dest, maxStreamRateInByte).get(0);
       }
 
-      LOGGER.info("Downloaded from: {} to: {} with rate limiter; Response status code: {}", uri, dest, statusCode);
+      LOGGER.info("Downloaded from: {} to: {} with rate limiter; Response status code: {}",
+          followRedirects ? uri : uri.getHost(), dest, statusCode);
 
       return ret;
     }
@@ -592,6 +581,29 @@ public class HttpClient implements AutoCloseable {
           String.format("%s to controller: %s, version: %s", errorMessage, controllerHost, controllerVersion);
     }
     return errorMessage;
+  }
+
+  private static HttpClientContext downloadContext(int connectionRequestTimeoutMs, int socketTimeoutMs,
+      boolean followRedirects) {
+    RequestConfig requestConfig =
+        RequestConfig.custom().setConnectionRequestTimeout(Timeout.ofMilliseconds(connectionRequestTimeoutMs))
+            .setResponseTimeout(Timeout.ofMilliseconds(socketTimeoutMs)).setRedirectsEnabled(followRedirects).build();
+    HttpClientContext clientContext = HttpClientContext.create();
+    clientContext.setRequestConfig(requestConfig);
+    return clientContext;
+  }
+
+  private static int checkDownloadStatus(ClassicHttpRequest request, CloseableHttpResponse response,
+      boolean followRedirects)
+      throws HttpErrorStatusException {
+    int statusCode = response.getCode();
+    if (statusCode >= 300) {
+      String message = followRedirects
+          ? getErrorMessage(request, response)
+          : "Unexpected HTTP download status: " + statusCode;
+      throw new HttpErrorStatusException(message, statusCode);
+    }
+    return statusCode;
   }
 
   private static ClassicHttpRequest getDownloadFileRequest(URI uri, AuthProvider authProvider,
