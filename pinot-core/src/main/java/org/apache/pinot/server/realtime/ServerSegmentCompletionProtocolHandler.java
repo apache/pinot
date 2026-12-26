@@ -294,7 +294,8 @@ public class ServerSegmentCompletionProtocolHandler {
           List.of(new BasicNameValuePair(FileUploadDownloadClient.QueryParameters.TABLE_NAME, _rawTableName));
 
       URI reingestedSegmentUploadURI = FileUploadDownloadClient.getReingestedSegmentUploadURI(new URI(controllerUrl));
-      LOGGER.info("Uploading segment metadata to: {} with headers: {}", reingestedSegmentUploadURI, headers);
+      // Do not log the headers: they carry the credentials of the segment uploader auth provider.
+      LOGGER.info("Uploading segment metadata to: {} with download URI: {}", reingestedSegmentUploadURI, destUriStr);
 
       // Perform the metadata upload
       SimpleHttpResponse response =
