@@ -19,6 +19,7 @@
 package org.apache.pinot.queries;
 
 import java.io.File;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -26,13 +27,26 @@ import java.util.Random;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.RandomStringUtils;
 import org.apache.pinot.common.response.broker.ResultTable;
+import org.apache.pinot.common.utils.RoaringBitmapUtils;
+import org.apache.pinot.core.common.Operator;
+import org.apache.pinot.core.operator.blocks.results.AggregationResultsBlock;
+import org.apache.pinot.core.operator.query.FilteredAggregationOperator;
+import org.apache.pinot.core.operator.query.SharedFilteredAggregationOperator;
+import org.apache.pinot.core.query.request.context.QueryContext;
+import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.IndexSegment;
+import org.apache.pinot.segment.spi.SegmentContext;
+import org.apache.pinot.segment.spi.SegmentMetadata;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
+import org.apache.pinot.segment.spi.datasource.DataSource;
+import org.apache.pinot.segment.spi.index.reader.Dictionary;
+import org.apache.pinot.segment.spi.index.reader.ForwardIndexReader;
+import org.apache.pinot.segment.spi.index.reader.TextIndexReader;
 import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
@@ -40,13 +54,31 @@ import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.data.readers.RecordReader;
+import org.apache.pinot.spi.exception.QueryErrorCode;
+import org.apache.pinot.spi.exception.TerminationException;
+import org.apache.pinot.spi.query.QueryScanCostContext;
+import org.apache.pinot.spi.query.QueryThreadContext;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
+import org.mockito.ArgumentCaptor;
+import org.roaringbitmap.buffer.MutableRoaringBitmap;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.Mockito.any;
+import static org.mockito.Mockito.anyInt;
+import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 
 public class FilteredAggregationsTest extends BaseQueriesTest {
@@ -54,6 +86,10 @@ public class FilteredAggregationsTest extends BaseQueriesTest {
   private static final String TABLE_NAME = "MyTable";
   private static final String FIRST_SEGMENT_NAME = "firstTestSegment";
   private static final String SECOND_SEGMENT_NAME = "secondTestSegment";
+  private static final String RAW_LONG_COL = "RAW_LONG_COL";
+  private static final String RAW_FLOAT_COL = "RAW_FLOAT_COL";
+  private static final String RAW_DOUBLE_COL = "RAW_DOUBLE_COL";
+  private static final String RAW_DECIMAL_COL = "RAW_DECIMAL_COL";
   private static final String INT_COL_NAME = "INT_COL";
   private static final String NO_INDEX_INT_COL_NAME = "NO_INDEX_COL";
   private static final String STATIC_INT_COL_NAME = "STATIC_INT_COL";
@@ -65,9 +101,14 @@ public class FilteredAggregationsTest extends BaseQueriesTest {
       .addSingleValueDimension(STATIC_INT_COL_NAME, FieldSpec.DataType.INT)
       .addSingleValueDimension(BOOLEAN_COL_NAME, FieldSpec.DataType.BOOLEAN)
       .addSingleValueDimension(STRING_COL_NAME, FieldSpec.DataType.STRING)
+      .addMetric(RAW_LONG_COL, FieldSpec.DataType.LONG)
+      .addMetric(RAW_FLOAT_COL, FieldSpec.DataType.FLOAT)
+      .addMetric(RAW_DOUBLE_COL, FieldSpec.DataType.DOUBLE)
+      .addMetric(RAW_DECIMAL_COL, FieldSpec.DataType.BIG_DECIMAL)
       .addMetric(INT_COL_NAME, FieldSpec.DataType.INT).build();
   private static final List<FieldConfig> FIELD_CONFIGS = new ArrayList<>();
   private static final TableConfig TABLE_CONFIG = new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME)
+      .setNoDictionaryColumns(List.of(RAW_LONG_COL, RAW_FLOAT_COL, RAW_DOUBLE_COL, RAW_DECIMAL_COL))
       .setInvertedIndexColumns(List.of(INT_COL_NAME)).setRangeIndexColumns(List.of(INT_COL_NAME))
       .setFieldConfigList(FIELD_CONFIGS).build();
 
@@ -118,6 +159,16 @@ public class FilteredAggregationsTest extends BaseQueriesTest {
     for (int i = 0; i < NUM_ROWS; i++) {
       GenericRow row = new GenericRow();
       row.putValue(INT_COL_NAME, i);
+      // Adjacent values above 2^53 must remain distinct even when MIN also consumes the projection.
+      row.putValue(RAW_LONG_COL, (1L << 53) + i);
+      row.putValue(RAW_FLOAT_COL, (i % 97) * 0.125f);
+      row.putValue(RAW_DOUBLE_COL, switch (i) {
+        case 9999 -> 1e16;
+        case 10000 -> -1e16;
+        case 10001 -> 1.0;
+        default -> i * 0.25;
+      });
+      row.putValue(RAW_DECIMAL_COL, BigDecimal.valueOf(i, 2));
       row.putValue(NO_INDEX_INT_COL_NAME, i);
       row.putValue(STATIC_INT_COL_NAME, 10);
       row.putValue(BOOLEAN_COL_NAME, random.nextBoolean());
@@ -151,6 +202,300 @@ public class FilteredAggregationsTest extends BaseQueriesTest {
     for (int i = 0; i < filterQueryRows.size(); i++) {
       assertEquals(filterQueryRows.get(i), nonFilterQueryRows.get(i));
     }
+  }
+
+  @Test
+  public void testSharedFilteredProjection() {
+    // Three overlapping inputs spanning multiple blocks. A row in both filters must contribute to both sets.
+    String key = "intDiv(NO_INDEX_COL, 2)";
+    String query = "SELECT DISTINCTCOUNT(" + key + ") FILTER(WHERE INT_COL < 20000), "
+        + "MIN(" + key + ") FILTER(WHERE INT_COL >= 10000), DISTINCTCOUNT(" + key + "), "
+        + "DISTINCTCOUNT(" + key + ") FILTER(WHERE INT_COL >= 10000), "
+        + "MIN(" + key + ") FILTER(WHERE INT_COL < 20000) FROM MyTable WHERE INT_COL >= 2";
+    assertEquals(getBrokerResponse(query).getResultTable().getRows().getFirst(),
+        new Object[]{9999, 5000.0, 14999, 10000, 1.0});
+
+    var operator = getOperator(query);
+    operator.nextBlock();
+    assertEquals(operator.getExecutionStatistics().getNumEntriesScannedPostFilter(), 29998L);
+    assertEquals(operator.getExecutionStatistics().getNumDocsScanned(), 29998L);
+  }
+
+  @Test
+  public void testSharedProjectionReadCount() {
+    String sql = "SELECT DISTINCTCOUNT(RAW_LONG_COL), DISTINCTCOUNT(RAW_LONG_COL) FILTER(WHERE INT_COL < 20000), "
+        + "MIN(RAW_LONG_COL) FILTER(WHERE INT_COL >= 10000), "
+        + "DISTINCTCOUNT(RAW_LONG_COL) FILTER(WHERE INT_COL >= 10000) FROM MyTable WHERE INT_COL >= 2";
+    assertEquals(getBrokerResponse(sql).getResultTable().getRows().getFirst(),
+        new Object[]{29998, 19998, (double) ((1L << 53) + 10000), 20000});
+
+    // The fixture has no nulls. Enabling null handling selects the independent projection path on the same rows.
+    assertEquals(countProjectedValues("SET enableNullHandling=true; " + sql, RAW_LONG_COL), 69996);
+    assertEquals(countProjectedValues(sql, RAW_LONG_COL), 29998);
+    assertEquals(countProjectedValues(sql.replace(RAW_LONG_COL, NO_INDEX_INT_COL_NAME), NO_INDEX_INT_COL_NAME), 29998);
+  }
+
+  private int countProjectedValues(String sql, String column) {
+    DataSource source = _indexSegment.getDataSource(column);
+    ForwardIndexReader<?> reader = mock(ForwardIndexReader.class, delegatesTo(source.getForwardIndex()));
+    DataSource trackedSource = mock(DataSource.class, delegatesTo(source));
+    doReturn(reader).when(trackedSource).getForwardIndex();
+    IndexSegment segment = mock(IndexSegment.class, delegatesTo(_indexSegment));
+    doReturn(trackedSource).when(segment).getDataSource(eq(column), any());
+    QueryContext context = QueryContextConverterUtils.getQueryContext(sql);
+    QueryScanCostContext scanCost = new QueryScanCostContext();
+    try (QueryThreadContext thread = QueryThreadContext.openForSseTest()) {
+      thread.getExecutionContext().setQueryScanCostContext(scanCost);
+      Operator<?> operator = PLAN_MAKER.makeSegmentPlanNode(new SegmentContext(segment), context).run();
+      operator.nextBlock();
+      assertEquals(scanCost.getNumDocsScanned(), operator.getExecutionStatistics().getNumDocsScanned());
+      assertEquals(scanCost.getNumEntriesScannedPostFilter(),
+          operator.getExecutionStatistics().getNumEntriesScannedPostFilter());
+    }
+    ArgumentCaptor<Integer> lengths = ArgumentCaptor.forClass(Integer.class);
+    if (reader.isDictionaryEncoded()) {
+      verify(reader, atLeastOnce()).readDictIds(any(int[].class), lengths.capture(), any(int[].class), any());
+    } else {
+      verify(reader, atLeastOnce()).readValuesSV(any(int[].class), lengths.capture(), any(long[].class), any());
+      if (!context.isNullHandlingEnabled()) {
+        verify(reader, never()).readValuesSV(any(int[].class), anyInt(), any(double[].class), any());
+      }
+    }
+    return lengths.getAllValues().stream().mapToInt(Integer::intValue).sum();
+  }
+
+  @Test
+  public void testSharedArgumentsWithIndependentColumns() {
+    // Two shared inputs, a WHERE-only projection and a second argument needed only on matching rows.
+    String sql = "SELECT SUM(RAW_LONG_COL), AVG(RAW_LONG_COL) FILTER(WHERE INT_COL < 20000), "
+        + "PERCENTILE95(RAW_LONG_COL) FILTER(WHERE INT_COL >= 9999), MAX(RAW_DOUBLE_COL), "
+        + "MIN(RAW_FLOAT_COL), COVAR_POP(RAW_FLOAT_COL, NO_INDEX_COL) FILTER(WHERE INT_COL >= 9999) "
+        + "FROM MyTable WHERE INT_COL NOT IN (1, 25000)";
+    assertSharedResults(sql);
+    assertEquals(countProjectedValues(sql, RAW_LONG_COL), 29998);
+    assertEquals(countProjectedValues(sql, NO_INDEX_INT_COL_NAME), 20000);
+    var operator = getOperator(sql);
+    operator.nextBlock();
+    assertEquals(operator.getExecutionStatistics().getNumEntriesScannedPostFilter(), 3 * 29998L + 20000);
+    assertEquals(operator.getExecutionStatistics().getNumDocsScanned(), 29998L + 20000);
+
+    // factorial rejects values above 20. Only evaluate this independent argument on matching rows.
+    assertSharedResults("SELECT SUM(NO_INDEX_COL), AVG(NO_INDEX_COL) FILTER(WHERE INT_COL < 10), "
+        + "MAX(factorial(INT_COL)) FILTER(WHERE INT_COL < 10) FROM MyTable");
+  }
+
+  @Test
+  public void testSharedProjectionTypes() {
+    for (String input : List.of(NO_INDEX_INT_COL_NAME, RAW_LONG_COL, RAW_FLOAT_COL, RAW_DOUBLE_COL, RAW_DECIMAL_COL)) {
+      assertSharedResults("SELECT MAX(" + input + "), SUM(" + input + ") FILTER(WHERE INT_COL >= 9999), "
+          + "AVG(" + input + ") FILTER(WHERE INT_COL >= 9999), COUNT(*) FILTER(WHERE INT_COL >= 9999), "
+          + "MAX(" + input + ") FILTER(WHERE INT_COL >= 9999), "
+          + "DISTINCTCOUNT(" + input + ") FILTER(WHERE INT_COL < 20009), "
+          + "MINMAXRANGE(" + input + ") FILTER(WHERE INT_COL < 20009) FROM MyTable WHERE INT_COL NOT IN (1, 25000)");
+    }
+    for (String input : List.of(STRING_COL_NAME, "substr(STRING_COL, 0, 2)")) {
+      assertSharedResults("SELECT MINSTRING(" + input + "), MAXSTRING(" + input + ") FILTER(WHERE INT_COL >= 9999), "
+          + "DISTINCTCOUNT(" + input + ") FILTER(WHERE INT_COL IN (1, 10000, 29999)) FROM MyTable");
+    }
+    assertSharedResults("SELECT DISTINCTCOUNT(BOOLEAN_COL), DISTINCTCOUNT(BOOLEAN_COL) FILTER(WHERE INT_COL < 100), "
+        + "DISTINCTCOUNT(toUtf8(STRING_COL)), DISTINCTCOUNTOFFHEAP(toUtf8(STRING_COL)) "
+        + "FILTER(WHERE INT_COL BETWEEN 9999 AND 20000) FROM MyTable");
+    assertSharedResults("SELECT MAXLONG(RAW_LONG_COL), MINLONG(RAW_LONG_COL) FILTER(WHERE INT_COL = 1), "
+        + "SUMLONG(RAW_LONG_COL) FILTER(WHERE INT_COL IN (1, 2, 3)) FROM MyTable");
+    assertSharedResults("SELECT SUMINT(NO_INDEX_COL), DISTINCTSUM(NO_INDEX_COL) FILTER(WHERE INT_COL < 10001), "
+        + "DISTINCTAVG(NO_INDEX_COL) FILTER(WHERE INT_COL >= 9999) FROM MyTable");
+  }
+
+  private void assertSharedResults(String sql) {
+    assertTrue(getOperator(sql) instanceof SharedFilteredAggregationOperator, sql);
+    testQuery(sql, "SET enableNullHandling=true; " + sql);
+  }
+
+  @Test
+  public void testFilteredSumKeepsBatchBoundaries() {
+    // The three matches straddle a WHERE block boundary. Splitting after 1e16 would lose the final 1.
+    String sql = "SELECT MIN(RAW_DOUBLE_COL), SUM(RAW_DOUBLE_COL) FILTER(WHERE INT_COL BETWEEN 9999 AND 10001), "
+        + "AVG(RAW_DOUBLE_COL) FILTER(WHERE INT_COL BETWEEN 9999 AND 10001) FROM MyTable";
+    assertSharedResults(sql);
+    assertEquals(getBrokerResponse(sql).getResultTable().getRows().getFirst()[2], 1.0 / 3);
+  }
+
+  @Test
+  public void testSharedProjectionEmptySubsetAndNestedExpression() {
+    String key = "hexDecimalToLong(substr(concat('1', STRING_COL), 0, 1))";
+    String sql = "SELECT DISTINCTCOUNT(" + key + ") FILTER(WHERE INT_COL = 0), "
+        + "MIN(" + key + "), DISTINCTCOUNT(" + key + ") FILTER(WHERE INT_COL = 2) "
+        + "FROM MyTable WHERE INT_COL IN (2, 4, 6)";
+    assertTrue(getOperator(sql) instanceof SharedFilteredAggregationOperator);
+    assertEquals(getBrokerResponse(sql).getResultTable().getRows().getFirst(), new Object[]{0, 1.0, 1});
+  }
+
+  @Test
+  public void testSkippedArgumentBlocks() {
+    // ANY_VALUE stops reading after the first batch. Evaluating the last batch would call factorial(21).
+    String value = "factorial(intDiv(INT_COL, 1000))";
+    String sql = "SELECT ANY_VALUE(" + value + ", 'LONG'), MAX(" + value + ") FILTER(WHERE INT_COL < 20001), "
+        + "SUM(NO_INDEX_COL), MIN(NO_INDEX_COL) FILTER(WHERE INT_COL < 20001) FROM MyTable";
+    assertSharedResults(sql);
+  }
+
+  @Test
+  public void testIndependentProjections() {
+    String sql = "SELECT MIN(RAW_LONG_COL), DISTINCTCOUNT(RAW_LONG_COL) FILTER(WHERE INT_COL = 2) FROM MyTable";
+    assertTrue(getOperator("SET enableNullHandling=true; " + sql) instanceof FilteredAggregationOperator);
+    assertTrue(getOperator(sql.replace("MIN(RAW_LONG_COL)", "COUNT(*)")) instanceof FilteredAggregationOperator);
+    assertTrue(getOperator(sql.replace("INT_COL = 2", "intDiv(NO_INDEX_COL, 2) = 2"))
+        instanceof FilteredAggregationOperator);
+    assertTrue(getOperator(sql.replace("RAW_LONG_COL", "intDiv(rand(), 2)")) instanceof FilteredAggregationOperator);
+    assertTrue(getOperator(sql.replace("MIN(RAW_LONG_COL)", "MIN(INT_COL)")) instanceof FilteredAggregationOperator);
+    assertTrue(getOperator(sql.replace("MIN(RAW_LONG_COL)", "MIN(RAW_LONG_COL) FILTER(WHERE INT_COL < 5)"))
+        instanceof FilteredAggregationOperator);
+  }
+
+  private Operator<?> planWithStringSource(String sql, DataSource stringSource) {
+    IndexSegment segment = mock(IndexSegment.class, delegatesTo(_indexSegment));
+    doReturn(stringSource).when(segment).getDataSource(eq(STRING_COL_NAME), any());
+    QueryContext context = QueryContextConverterUtils.getQueryContext(sql);
+    context.setServerReturnFinalResult(true);
+    return PLAN_MAKER.makeSegmentPlanNode(new SegmentContext(segment), context).run();
+  }
+
+  private Operator<?> planWithTextIndex(String sql, TextIndexReader reader) {
+    DataSource source = mock(DataSource.class, delegatesTo(_indexSegment.getDataSource(STRING_COL_NAME)));
+    doReturn(reader).when(source).getTextIndex();
+    Operator<?> operator = planWithStringSource(sql, source);
+    assertTrue(operator instanceof SharedFilteredAggregationOperator);
+    return operator;
+  }
+
+  @Test
+  public void testSharedProjectionHonorsSearchableDocCount() {
+    // A refresh after planning makes doc 2 visible to the text reader but not to this query.
+    TextIndexReader reader = mock(TextIndexReader.class);
+    doReturn(2, 3).when(reader).getSearchableDocCount();
+    doAnswer(invocation -> {
+      MutableRoaringBitmap hits = MutableRoaringBitmap.bitmapOf(0, 2);
+      RoaringBitmapUtils.truncate(hits, invocation.getArgument(3));
+      return hits;
+    }).when(reader).getDocIds(eq("red"), any(), any(), anyInt());
+    String sql = "SELECT MIN(RAW_LONG_COL), DISTINCTCOUNT(RAW_LONG_COL) FILTER(WHERE TEXT_MATCH(STRING_COL, 'red')) "
+        + "FROM MyTable";
+    var result = (AggregationResultsBlock) planWithTextIndex(sql, reader).nextBlock();
+    assertEquals(result.getRows().getFirst(), new Object[]{(double) (1L << 53), 1});
+    verify(reader).getDocIds(eq("red"), any(), any(), eq(2));
+  }
+
+  @Test
+  public void testFilteredProjectionsShareMainFilterDocCount() {
+    // The segment grows after WHERE. A scan filter forces fallback before the text filter is planned.
+    for (boolean shared : List.of(true, false)) {
+      SegmentMetadata metadata = mock(SegmentMetadata.class);
+      doReturn(true).when(metadata).isMutableSegment();
+      doReturn(2, 3).when(metadata).getTotalDocs();
+      IndexSegment segment = mock(IndexSegment.class, delegatesTo(_indexSegment));
+      doReturn(metadata).when(segment).getSegmentMetadata();
+      TextIndexReader reader = mock(TextIndexReader.class);
+      doReturn(3).when(reader).getSearchableDocCount();
+      doReturn(MutableRoaringBitmap.bitmapOf(0)).when(reader).getDocIds(eq("red"), any(), any(), eq(2));
+      DataSource source = mock(DataSource.class, delegatesTo(_indexSegment.getDataSource(STRING_COL_NAME)));
+      doReturn(reader).when(source).getTextIndex();
+      doReturn(source).when(segment).getDataSource(eq(STRING_COL_NAME), any());
+
+      String scan = shared ? "" : "DISTINCTCOUNT(RAW_LONG_COL) FILTER(WHERE intDiv(NO_INDEX_COL, 2) = 1), ";
+      String sql = "SELECT DISTINCTCOUNT(RAW_LONG_COL), " + scan
+          + "DISTINCTCOUNT(RAW_LONG_COL) FILTER(WHERE TEXT_MATCH(STRING_COL, 'red')) FROM MyTable";
+      QueryContext context = QueryContextConverterUtils.getQueryContext(sql);
+      context.setServerReturnFinalResult(true);
+      Operator<?> operator = PLAN_MAKER.makeSegmentPlanNode(new SegmentContext(segment), context).run();
+      assertEquals(operator instanceof SharedFilteredAggregationOperator, shared);
+      var result = (AggregationResultsBlock) operator.nextBlock();
+      assertEquals(result.getRows().getFirst(), shared ? new Object[]{2, 1} : new Object[]{2, 0, 1});
+      verify(reader).getDocIds(eq("red"), any(), any(), eq(2));
+      assertEquals(operator.getExecutionStatistics().getNumTotalDocs(), 2L);
+    }
+  }
+
+  @Test
+  public void testEmptyWhereSkipsAggregateFilter() {
+    TextIndexReader reader = mock(TextIndexReader.class);
+    doReturn(-1).when(reader).getSearchableDocCount();
+    doReturn(new MutableRoaringBitmap()).when(reader).getDocIds(eq("absent"), any(), any(), anyInt());
+    doReturn(MutableRoaringBitmap.bitmapOf(1, 3)).when(reader).getDocIds(eq("common"), any(), any(), anyInt());
+    String sql = "SELECT MIN(RAW_LONG_COL), DISTINCTCOUNT(RAW_LONG_COL) FILTER(WHERE TEXT_MATCH(STRING_COL, 'common')) "
+        + "FROM MyTable WHERE TEXT_MATCH(STRING_COL, 'absent')";
+    var result = (AggregationResultsBlock) planWithTextIndex(sql, reader).nextBlock();
+    assertEquals(result.getRows().getFirst()[1], 0);
+    verify(reader).getDocIds(eq("absent"), any(), any(), anyInt());
+    verify(reader, never()).getDocIds(eq("common"), any(), any(), anyInt());
+  }
+
+  @Test
+  public void testScanFallbackPlansEachFilterOnce() {
+    // No inverted index. The eager REGEXP_LIKE evaluator reads the dictionary while constructing the scan filter.
+    for (boolean main : List.of(true, false)) {
+      Dictionary dictionary = mock(Dictionary.class);
+      doReturn(2).when(dictionary).length();
+      doReturn("abc").when(dictionary).getStringValue(0);
+      doReturn("xyz").when(dictionary).getStringValue(1);
+      DataSource source = mock(DataSource.class, delegatesTo(_indexSegment.getDataSource(STRING_COL_NAME)));
+      doReturn(dictionary).when(source).getDictionary();
+      String regex = "REGEXP_LIKE(STRING_COL, '^ab')";
+      String sql = "SELECT MIN(RAW_LONG_COL), DISTINCTCOUNT(RAW_LONG_COL) FILTER(WHERE "
+          + (main ? "INT_COL = 2" : regex) + ") FROM MyTable" + (main ? " WHERE " + regex : "");
+      assertTrue(planWithStringSource(sql, source) instanceof FilteredAggregationOperator);
+      verify(dictionary).getStringValue(0);
+      verify(dictionary).getStringValue(1);
+    }
+  }
+
+  @Test
+  public void testSharedProjectionCancellation() {
+    String sql = "SELECT MIN(RAW_LONG_COL), DISTINCTCOUNT(RAW_LONG_COL) FILTER(WHERE TEXT_MATCH(STRING_COL, 'red')), "
+        + "DISTINCTCOUNT(RAW_LONG_COL) FILTER(WHERE TEXT_MATCH(STRING_COL, 'blue')) FROM MyTable";
+    try (QueryThreadContext thread = QueryThreadContext.openForSseTest()) {
+      TextIndexReader reader = mock(TextIndexReader.class);
+      doReturn(-1).when(reader).getSearchableDocCount();
+      doAnswer(invocation -> {
+        thread.getExecutionContext().terminate(QueryErrorCode.QUERY_CANCELLATION, "cancel between filters");
+        return MutableRoaringBitmap.bitmapOf(0);
+      }).when(reader).getDocIds(eq("red"), any(), any(), anyInt());
+      var operator = planWithTextIndex(sql, reader);
+      expectThrows(TerminationException.class, operator::nextBlock);
+      verify(reader).getDocIds(eq("red"), any(), any(), anyInt());
+      verify(reader, never()).getDocIds(eq("blue"), any(), any(), anyInt());
+    }
+  }
+
+  @Test
+  public void testSparseFiltersAcrossBlocks() {
+    String sql = "SELECT MIN(RAW_LONG_COL), DISTINCTCOUNT(RAW_LONG_COL) FILTER(WHERE INT_COL IN (1, 20001, 29999)), "
+        + "DISTINCTCOUNT(RAW_LONG_COL) FILTER(WHERE INT_COL = 0) FROM MyTable WHERE INT_COL >= 2";
+    assertTrue(getOperator(sql) instanceof SharedFilteredAggregationOperator);
+    assertEquals(getBrokerResponse(sql).getResultTable().getRows().getFirst(),
+        new Object[]{(double) ((1L << 53) + 2), 2, 0});
+  }
+
+  @Test
+  public void testSharedProjectionWithGapsAndEmptyFilters() {
+    String sql = "SELECT MIN(RAW_LONG_COL), DISTINCTCOUNT(RAW_LONG_COL) FILTER(WHERE INT_COL IN (0, 1, 3, 10002, "
+        + "20004, 29999)), DISTINCTCOUNT(RAW_LONG_COL) FILTER(WHERE INT_COL = -1) FROM MyTable "
+        + "WHERE INT_COL NOT IN (1, 10002, 20004)";
+    assertTrue(getOperator(sql) instanceof SharedFilteredAggregationOperator);
+    assertEquals(getBrokerResponse(sql).getResultTable().getRows().getFirst(),
+        new Object[]{(double) (1L << 53), 3, 0});
+    assertEquals(getBrokerResponse(sql.replace("INT_COL = -1", "INT_COL >= 0")).getResultTable().getRows().getFirst(),
+        new Object[]{(double) (1L << 53), 3, 29997});
+  }
+
+  @Test
+  public void testSortedFilterAcrossGappedAndContiguousBlocks() {
+    // The middle block is contiguous and can use range offsets. The next block must resume past that slice.
+    String sql = "SELECT DISTINCTCOUNT(RAW_LONG_COL) FILTER(WHERE INT_COL >= 9990), "
+        + "MIN(RAW_LONG_COL) FILTER(WHERE INT_COL >= 9990), DISTINCTCOUNT(RAW_LONG_COL) FILTER(WHERE INT_COL < 20009), "
+        + "MIN(RAW_LONG_COL) FROM MyTable WHERE INT_COL NOT IN (1, 9992, 25000)";
+    assertTrue(getOperator(sql) instanceof SharedFilteredAggregationOperator);
+    assertEquals(getBrokerResponse(sql).getResultTable().getRows().getFirst(),
+        new Object[]{20008, (double) ((1L << 53) + 9990), 20007, (double) (1L << 53)});
   }
 
   @Test
