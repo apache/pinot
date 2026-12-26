@@ -24,6 +24,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import org.apache.commons.io.FileUtils;
 import org.apache.helix.HelixManagerFactory;
@@ -167,6 +168,9 @@ public class NativeServerStarterTest {
     private final UUID _history = UUID.randomUUID();
     private final UUID _activation = UUID.randomUUID();
     private final AtomicLong _index = new AtomicLong(1);
+    private final Thread _bootstrapThread = Thread.currentThread();
+    private boolean _backgroundSnapshotsReleased;
+    private boolean _snapshotWaitTimedOut;
     private volatile MetadataRpc.ParticipantToken _token;
     private volatile MetadataRpc.ParticipantSession _drained;
     private volatile MetadataRpc.ParticipantSession _unregistered;
@@ -242,7 +246,12 @@ public class NativeServerStarterTest {
               .setHistoryId(_history.toString()).setIndex(1)).build();
     }
 
-    private MetadataRpc.InstallationSnapshot snapshot() {
+    private MetadataRpc.InstallationSnapshot snapshot() throws IOException, InterruptedException {
+      // Lifecycle assertions observe the coherent startup image. A periodic refresh deliberately fences readiness
+      // while applying its snapshot, so hold background RPC replies until shutdown instead of racing that transition.
+      if (Thread.currentThread() != _bootstrapThread) {
+        awaitBackgroundSnapshotRelease();
+      }
       return MetadataRpc.InstallationSnapshot.newBuilder().setStatus(ResultStatus.OK).setRevision(revision())
           .setParticipant(participant()).setControl(MetadataRpc.MembershipControl.newBuilder()
               .setClockBarrierIndex(1).setMinimumTickDelayMillis(100).setMaxConfiguredPermitLifetimeMillis(100)
@@ -262,9 +271,28 @@ public class NativeServerStarterTest {
           .build();
     }
 
+    private synchronized void awaitBackgroundSnapshotRelease() throws IOException, InterruptedException {
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+      while (!_backgroundSnapshotsReleased) {
+        long remaining = deadline - System.nanoTime();
+        if (remaining <= 0) {
+          _snapshotWaitTimedOut = true;
+          throw new IOException("Lifecycle fixture did not release its background snapshot");
+        }
+        TimeUnit.NANOSECONDS.timedWait(this, remaining);
+      }
+    }
+
     @Override
     public void close() throws IOException {
+      boolean timedOut;
+      synchronized (this) {
+        _backgroundSnapshotsReleased = true;
+        notifyAll();
+        timedOut = _snapshotWaitTimedOut;
+      }
       FileUtils.deleteDirectory(_directory.toFile());
+      assertFalse(timedOut, "Lifecycle fixture timed out while holding a background snapshot");
     }
   }
 }
