@@ -479,6 +479,15 @@ public class StringFunctionsTest {
     assertEquals(StringFunctions.space(-1), "");
   }
 
+  @Test
+  public void testSubstringLengthOverflow() {
+    assertEquals(StringFunctions.substring("abc", 2, 1), "b");
+    assertEquals(StringFunctions.substring("abc", 2, Integer.MAX_VALUE - 1), "bc");
+    assertEquals(StringFunctions.substring("abc", 2, Integer.MAX_VALUE), "bc");
+    assertEquals(StringFunctions.substring("abc", 3, Integer.MAX_VALUE), "c");
+    assertEquals(StringFunctions.substring("abc", 4, Integer.MAX_VALUE), "");
+  }
+
   // ==================== Tests for substringIndex ====================
 
   @Test
