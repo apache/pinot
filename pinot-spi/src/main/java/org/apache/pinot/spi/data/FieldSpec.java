@@ -953,7 +953,7 @@ public abstract class FieldSpec implements Comparable<FieldSpec>, Serializable {
           case VARIANT:
             byte[] envelope = BytesUtils.toBytes(value);
             if (envelope.length != 0) {
-              VariantEnvelope.decode(envelope);
+              VariantEnvelope.validateAndGetMetadataLength(envelope);
             }
             return envelope;
           case UUID:
@@ -1069,7 +1069,7 @@ public abstract class FieldSpec implements Comparable<FieldSpec>, Serializable {
           case VARIANT:
             byte[] envelope = BytesUtils.toBytes(value);
             if (envelope.length != 0) {
-              VariantEnvelope.decode(envelope);
+              VariantEnvelope.validateAndGetMetadataLength(envelope);
             }
             return new ByteArray(envelope);
           case UUID:
