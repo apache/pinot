@@ -631,7 +631,7 @@ public class SegmentPrunerTest extends ControllerTest {
     TableConfig tableConfig =
         new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME).setTimeColumnName(TIME_COLUMN).build();
     DateTimeFieldSpec timeFieldSpec =
-        new DateTimeFieldSpec(TIME_COLUMN, DataType.STRING, "SIMPLE_DATE_FORMAT|" + SDF_PATTERN, "1:DAYS");
+        new DateTimeFieldSpec(TIME_COLUMN, DataType.INT, "SIMPLE_DATE_FORMAT|" + SDF_PATTERN, "1:DAYS");
     TimeSegmentPruner segmentPruner = new TimeSegmentPruner(tableConfig, timeFieldSpec);
     SegmentZkMetadataFetcher segmentZkMetadataFetcher =
         new SegmentZkMetadataFetcher(REALTIME_TABLE_NAME, _propertyStore);
@@ -710,6 +710,57 @@ public class SegmentPrunerTest extends ControllerTest {
     assertEquals(segmentPruner.prune(brokerRequest6, input), input);
   }
 
+  @Test(dataProvider = "unsupportedTimeFormats")
+  public void testTimeSegmentPrunerUnsupportedFormat(DataType type, String format) {
+    DateTimeFieldSpec field = new DateTimeFieldSpec(TIME_COLUMN, type, format, "1:DAYS");
+    assertTrue(isKept(initSingleSegmentPruner(field, 1000, 2000), "timeColumn > 3000"));
+  }
+
+  @DataProvider
+  public Object[][] unsupportedTimeFormats() {
+    return new Object[][]{
+        {DataType.STRING, "SIMPLE_DATE_FORMAT"}, {DataType.STRING, "1:DAYS:SIMPLE_DATE_FORMAT"},
+        {DataType.LONG, "1:WEEKS:EPOCH"}, {DataType.INT, "SIMPLE_DATE_FORMAT"}
+    };
+  }
+
+  @Test(dataProvider = "outOfOrderDates")
+  public void testTimeSegmentPrunerKeepsMatchingDateText(String stored, String bound) {
+    DateTimeFieldSpec days =
+        new DateTimeFieldSpec(TIME_COLUMN, DataType.STRING, "SIMPLE_DATE_FORMAT|yyyy-MM-dd", "1:DAYS");
+    long time = days.getFormatSpec().fromFormatToMillis(stored);
+    assertTrue(stored.compareTo(bound) > 0);
+    assertTrue(time < days.getFormatSpec().fromFormatToMillis(bound));
+    assertTrue(isKept(initSingleSegmentPruner(days, time, time), "timeColumn > '" + bound + "'"));
+  }
+
+  @DataProvider
+  public Object[][] outOfOrderDates() {
+    return new Object[][]{{"2026-01-01", "10000-01-01"}, {"2026-3-1", "2026-12-01"}};
+  }
+
+  @Test
+  public void testTimeSegmentPrunerKeepsOverflowingEpoch() {
+    DateTimeFieldSpec field =
+        new DateTimeFieldSpec(TIME_COLUMN, DataType.LONG, "2:MILLISECONDS:EPOCH", "1:MILLISECONDS");
+    TimeSegmentPruner pruner = initSingleSegmentPruner(field, 1700000000000L, 1700000000000L);
+    assertTrue(isKept(pruner, "timeColumn < 4611686018427387904"));
+    assertFalse(isKept(pruner, "timeColumn < 850000000000"));
+  }
+
+  @Test
+  public void testTimeSegmentPrunerKeepsOverflowingRange() {
+    DateTimeFieldSpec field =
+        new DateTimeFieldSpec(TIME_COLUMN, DataType.LONG, "2:MILLISECONDS:EPOCH", "1:MILLISECONDS");
+    TimeSegmentPruner pruner = initSingleSegmentPruner(field, 1700000000000L, 1700000000000L);
+    BrokerRequest request =
+        CalciteSqlCompiler.compileToBrokerRequest("SELECT * FROM testTable WHERE timeColumn < 'x'");
+    Function function = request.getPinotQuery().getFilterExpression().getFunctionCall();
+    function.setOperator("RANGE");
+    function.getOperands().get(1).getLiteral().setStringValue("(*\0004611686018427387904)");
+    assertEquals(pruner.prune(request, Set.of("segment")), Set.of("segment"));
+  }
+
   @Test
   public void testTimeSegmentPrunerKeepsInteriorTextValue() {
     DateTimeFieldSpec days =
@@ -745,15 +796,6 @@ public class SegmentPrunerTest extends ControllerTest {
     TimeSegmentPruner textEpochPruner = initSingleSegmentPruner(textEpoch, 1000, 2000);
     assertTrue(isKept(textEpochPruner, "timeColumn < 999"));
     assertTrue(isKept(textEpochPruner, "timeColumn = 999"));
-
-    // Text that sorts as its times still prunes ranges
-    DateTimeFieldSpec isoDays = new DateTimeFieldSpec(TIME_COLUMN, DataType.STRING, "SIMPLE_DATE_FORMAT|yyyy-MM-dd",
-        "1:DAYS");
-    TimeSegmentPruner isoDayPruner = initSingleSegmentPruner(isoDays,
-        isoDays.getFormatSpec().fromFormatToMillis("2026-01-31"), isoDays.getFormatSpec().fromFormatToMillis(
-            "2026-02-01"));
-    assertFalse(isKept(isoDayPruner, "timeColumn > '2026-03-15'"));
-    assertTrue(isKept(isoDayPruner, "timeColumn > '2026-01-15'"));
   }
 
   @Test(dataProvider = "timeOrderedPatterns")
@@ -773,16 +815,12 @@ public class SegmentPrunerTest extends ControllerTest {
     };
   }
 
-  /// Text with a clock time repeats an hour when daylight saving time ends, so it sorts as its times only in a fixed
-  /// time zone. Dates alone sort as their times in any zone.
   @Test
   public void testValuesSortAsTimesNeedsAFixedZoneForClockTimes() {
-    assertFalse(TimeSegmentPruner.valuesSortAsTimes(new DateTimeFieldSpec(TIME_COLUMN, DataType.STRING,
-        "SIMPLE_DATE_FORMAT|yyyy-MM-dd HH|America/Los_Angeles", "1:HOURS")));
-    assertTrue(TimeSegmentPruner.valuesSortAsTimes(new DateTimeFieldSpec(TIME_COLUMN, DataType.STRING,
-        "SIMPLE_DATE_FORMAT|yyyy-MM-dd HH|UTC", "1:HOURS")));
-    assertTrue(TimeSegmentPruner.valuesSortAsTimes(new DateTimeFieldSpec(TIME_COLUMN, DataType.STRING,
-        "SIMPLE_DATE_FORMAT|yyyy-MM-dd|America/Los_Angeles", "1:DAYS")));
+    assertFalse(TimeSegmentPruner.valuesSortAsTimes(new DateTimeFieldSpec(TIME_COLUMN, DataType.LONG,
+        "SIMPLE_DATE_FORMAT|yyyyMMddHH|America/Los_Angeles", "1:HOURS")));
+    assertTrue(TimeSegmentPruner.valuesSortAsTimes(new DateTimeFieldSpec(TIME_COLUMN, DataType.LONG,
+        "SIMPLE_DATE_FORMAT|yyyyMMddHH|UTC", "1:HOURS")));
     assertTrue(TimeSegmentPruner.valuesSortAsTimes(new DateTimeFieldSpec(TIME_COLUMN, DataType.INT,
         "SIMPLE_DATE_FORMAT|yyyyMMdd", "1:DAYS")));
     assertFalse(TimeSegmentPruner.valuesSortAsTimes(new DateTimeFieldSpec(TIME_COLUMN, DataType.INT,
@@ -838,8 +876,8 @@ public class SegmentPrunerTest extends ControllerTest {
         {DataType.LONG, "1:NANOSECONDS:EPOCH", false}, {DataType.BIG_DECIMAL, "1:MILLISECONDS:EPOCH", false},
         {DataType.DOUBLE, "1:MILLISECONDS:EPOCH", false}, {DataType.STRING, "1:MILLISECONDS:EPOCH", false},
         {DataType.TIMESTAMP, "TIMESTAMP", true}, {DataType.STRING, "TIMESTAMP", false},
-        {DataType.STRING, "SIMPLE_DATE_FORMAT|yyyy-MM-dd", true},
-        {DataType.STRING, "SIMPLE_DATE_FORMAT|yyyy-MM-dd HH:mm:ss.SSS", true},
+        {DataType.STRING, "SIMPLE_DATE_FORMAT|yyyy-MM-dd", false},
+        {DataType.LONG, "SIMPLE_DATE_FORMAT|yyyyMMddHHmmssSSS", true},
         {DataType.STRING, "SIMPLE_DATE_FORMAT|yyyy-MM-dd HH:mm:ss.SSSSSS", false},
         {DataType.STRING, "SIMPLE_DATE_FORMAT|yyyy-MM-dd'T'HH:mm:ssZ", false}
     };
@@ -858,8 +896,7 @@ public class SegmentPrunerTest extends ControllerTest {
         "NOT timeColumn = '2026-01-02 00:00:00.123000'")) {
       assertTrue(isKept(textPruner, filter), filter);
     }
-    assertFalse(isKept(textPruner, "timeColumn > '2026-01-02 00:00:00.124000'"));
-    // The format cannot round-trip sub-millisecond digits, so skip this bound.
+    assertTrue(isKept(textPruner, "timeColumn > '2026-01-02 00:00:00.124000'"));
     assertTrue(isKept(textPruner, "timeColumn < '2026-01-02 00:00:00.122999'"));
 
     DateTimeFieldSpec decimal = new DateTimeFieldSpec(TIME_COLUMN, DataType.BIG_DECIMAL, "1:MILLISECONDS:EPOCH",
@@ -882,17 +919,6 @@ public class SegmentPrunerTest extends ControllerTest {
         "timeColumn BETWEEN '2026-01-01' AND '2026-3-1'", "NOT timeColumn > '2026-3-1'",
         "NOT timeColumn = '2026-12-1'", "timeColumn > '2026-01-01' AND timeColumn < '2026-3-1'")) {
       assertTrue(isKept(dayPruner, filter), filter);
-    }
-    assertFalse(isKept(dayPruner, "timeColumn < '2026-03-01'"));
-    assertFalse(isKept(dayPruner, "timeColumn < '2026-3-1' AND timeColumn < '2026-03-01'"));
-
-    for (String range : List.of("[2026-01-01\0002026-3-5)", "[2027-1-5\0002027-12-31]")) {
-      BrokerRequest request =
-          CalciteSqlCompiler.compileToBrokerRequest("SELECT * FROM testTable WHERE timeColumn < 'x'");
-      Function function = request.getPinotQuery().getFilterExpression().getFunctionCall();
-      function.setOperator("RANGE");
-      function.getOperands().get(1).getLiteral().setStringValue(range);
-      assertEquals(dayPruner.prune(request, Set.of("segment")), Set.of("segment"));
     }
 
     // As a number, 2026121 is below 20261201

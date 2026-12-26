@@ -20,6 +20,7 @@ package org.apache.pinot.broker.routing.segmentpruner;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -96,27 +97,32 @@ public class TimeSegmentPruner implements SegmentPruner {
     _exactInMillis = isExactInMillis(timeFieldSpec);
   }
 
-  /// Whether the column's values sort as the times they name. An epoch or timestamp number does, but not its text:
-  /// `"999"` sorts after `"1000"`. Text in a simple date format does when [#patternSortsAsTime] holds for its pattern;
-  /// with a clock time it also needs a fixed time zone, since text repeats when daylight saving time ends.
+  /// The interval does not retain the spelling of stored strings. Even yyyy-MM-dd accepts 2026-3-1, which
+  /// sorts after 2026-12-01, and yyyy can render more than four digits. A pattern alone cannot prove text order.
   @VisibleForTesting
   static boolean valuesSortAsTimes(DateTimeFieldSpec timeFieldSpec) {
     DateTimeFormatSpec formatSpec = timeFieldSpec.getFormatSpec();
+    if (!timeFieldSpec.getDataType().getStoredType().isNumeric()) {
+      return false;
+    }
     switch (formatSpec.getTimeFormat()) {
       case EPOCH:
+        return formatSpec.getColumnUnit() != null;
       case TIMESTAMP:
-        return timeFieldSpec.getDataType().getStoredType().isNumeric();
+        return true;
       case SIMPLE_DATE_FORMAT:
-        int finestField = finestFieldSortingAsTime(formatSpec.getSDFPattern());
+        String pattern = formatSpec.getSDFPattern();
+        if (pattern == null) {
+          return false;
+        }
+        int finestField = finestFieldSortingAsTime(pattern);
         return finestField >= 0 && (finestField < HOUR_RANK || formatSpec.getDateTimezone().isFixed());
       default:
         return false;
     }
   }
 
-  /// Whether text in the simple date format `pattern` sorts as the times it names: each field is a number of fixed
-  /// width, and each is finer than the one before it. That holds for `yyyy-MM-dd` and `yyyyMMddHH`, but not for
-  /// `dd-MM-yyyy`, a month or weekday name, a two-digit year, a 12-hour clock or a zone.
+  /// Checks only the declared field widths and order. It cannot guarantee the spelling of stored strings.
   @VisibleForTesting
   static boolean patternSortsAsTime(String pattern) {
     return finestFieldSortingAsTime(pattern) >= 0;
@@ -196,7 +202,11 @@ public class TimeSegmentPruner implements SegmentPruner {
     boolean wholeNumber = storedType == DataType.INT || storedType == DataType.LONG;
     switch (formatSpec.getTimeFormat()) {
       case EPOCH:
-        long stepNanos = formatSpec.getColumnUnit().toNanos(formatSpec.getColumnSize());
+        TimeUnit unit = formatSpec.getColumnUnit();
+        if (unit == null) {
+          return false;
+        }
+        long stepNanos = unit.toNanos(formatSpec.getColumnSize());
         return wholeNumber && stepNanos % TimeUnit.MILLISECONDS.toNanos(1) == 0;
       case TIMESTAMP:
         return wholeNumber;
@@ -582,16 +592,24 @@ public class TimeSegmentPruner implements SegmentPruner {
     return toMillisSinceEpoch(value);
   }
 
-  /// A permissively parsed date can sort apart from its time, e.g. 2026-3-5 after 2026-12-01.
+  /// Ignore bounds that cannot be converted without overflow or interpreted in the stored order.
   @Nullable
   private Long toMillisSinceEpoch(String text) {
-    if (_timeFormatSpec.getTimeFormat() != DateTimeFieldSpec.TimeFormat.SIMPLE_DATE_FORMAT) {
-      return _timeFormatSpec.fromFormatToMillis(text);
-    }
     try {
+      if (_timeFormatSpec.getTimeFormat() == DateTimeFieldSpec.TimeFormat.EPOCH) {
+        // DateTimeFormatSpec multiplies before converting units. Neither wrap nor saturate a pruning bound.
+        long scaled = Math.multiplyExact(new BigDecimal(text).longValueExact(), _timeFormatSpec.getColumnSize());
+        TimeUnit unit = _timeFormatSpec.getColumnUnit();
+        long millisPerUnit = unit.toMillis(1);
+        return millisPerUnit == 0 ? unit.toMillis(scaled) : Math.multiplyExact(scaled, millisPerUnit);
+      }
       long timeMs = _timeFormatSpec.fromFormatToMillis(text);
-      return text.equals(_timeFormatSpec.fromMillisToFormat(timeMs)) ? timeMs : null;
-    } catch (IllegalArgumentException e) {
+      if (_timeFormatSpec.getTimeFormat() == DateTimeFieldSpec.TimeFormat.SIMPLE_DATE_FORMAT
+          && !text.equals(_timeFormatSpec.fromMillisToFormat(timeMs))) {
+        return null;
+      }
+      return timeMs;
+    } catch (IllegalArgumentException | ArithmeticException e) {
       return null;
     }
   }
