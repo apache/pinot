@@ -364,6 +364,8 @@ public class ControllerConf extends PinotConfiguration {
   // Deleted_Segments_Metadata/<table>/ when the segment is deleted with retention > 0; otherwise (or when disabled) it
   // is deleted with the segment.
   public static final String DELETED_SEGMENTS_PRESERVE_METADATA = "controller.deleted.segments.preserveMetadata";
+  // Number of threads that delete segments. Tasks of different tables run in parallel, at most one per table.
+  public static final String SEGMENT_DELETION_NUM_THREADS = "controller.segment.deletion.numThreads";
   public static final String TABLE_MIN_REPLICAS = "table.minReplicas";
   public static final String JERSEY_ADMIN_API_PORT = "jersey.admin.api.port";
   public static final String JERSEY_ADMIN_IS_PRIMARY = "jersey.admin.isprimary";
@@ -465,6 +467,7 @@ public class ControllerConf extends PinotConfiguration {
   public static final int DEFAULT_SEGMENT_METADATA_MAX_ENTRY_LIMIT = 100_000;
   public static final int DEFAULT_DELETED_SEGMENTS_RETENTION_IN_DAYS = 7;
   public static final boolean DEFAULT_DELETED_SEGMENTS_PRESERVE_METADATA = false;
+  public static final int DEFAULT_SEGMENT_DELETION_NUM_THREADS = 1;
   public static final int DEFAULT_TABLE_MIN_REPLICAS = 1;
   public static final int DEFAULT_JERSEY_ADMIN_PORT = 21000;
   public static final boolean DEFAULT_INGEST_FROM_URI_ALLOW_LOCAL_FILE_SYSTEM = false;
@@ -1208,6 +1211,10 @@ public class ControllerConf extends PinotConfiguration {
 
   public boolean isDeletedSegmentsPreserveMetadata() {
     return getProperty(DELETED_SEGMENTS_PRESERVE_METADATA, DEFAULT_DELETED_SEGMENTS_PRESERVE_METADATA);
+  }
+
+  public int getSegmentDeletionNumThreads() {
+    return getProperty(SEGMENT_DELETION_NUM_THREADS, DEFAULT_SEGMENT_DELETION_NUM_THREADS);
   }
 
   public boolean isSkipLateCronSchedule() {

@@ -18,6 +18,8 @@
  */
 package org.apache.pinot.controller.helix.core;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import java.io.IOException;
 import java.net.URI;
 import java.net.URISyntaxException;
@@ -27,6 +29,7 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -36,7 +39,6 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import javax.annotation.Nullable;
@@ -102,6 +104,18 @@ public class SegmentDeletionManager {
   private final boolean _preserveDeletedSegmentMetadata;
   private volatile MaterializedViewConsistencyManager _materializedViewConsistencyManager;
 
+  // Guards _pendingSegments, _retryingSegments and _busyRawTables.
+  private final Object _taskLock = new Object();
+  // Segments that wait for deletion. One waiting task serves each table and retention pair.
+  private final Map<PendingKey, Set<String>> _pendingSegments = new HashMap<>();
+  // Segments that wait for a retry, for each table and retention pair.
+  private final Map<PendingKey, Set<String>> _retryingSegments = new HashMap<>();
+  // Raw names of tables with a running task. OFFLINE and REALTIME tables can share one deep-store directory.
+  private final Set<String> _busyRawTables = new HashSet<>();
+
+  private record PendingKey(String tableName, @Nullable Long deletedSegmentsRetentionMs) {
+  }
+
   public SegmentDeletionManager(String dataDir, HelixAdmin helixAdmin, String helixClusterName,
       ZkHelixPropertyStore<ZNRecord> propertyStore, int deletedSegmentsRetentionInDays) {
     this(dataDir, helixAdmin, helixClusterName, propertyStore, deletedSegmentsRetentionInDays, false);
@@ -110,20 +124,30 @@ public class SegmentDeletionManager {
   public SegmentDeletionManager(String dataDir, HelixAdmin helixAdmin, String helixClusterName,
       ZkHelixPropertyStore<ZNRecord> propertyStore, int deletedSegmentsRetentionInDays,
       boolean preserveDeletedSegmentMetadata) {
+    this(dataDir, helixAdmin, helixClusterName, propertyStore, deletedSegmentsRetentionInDays,
+        preserveDeletedSegmentMetadata, 1);
+  }
+
+  public SegmentDeletionManager(String dataDir, HelixAdmin helixAdmin, String helixClusterName,
+      ZkHelixPropertyStore<ZNRecord> propertyStore, int deletedSegmentsRetentionInDays,
+      boolean preserveDeletedSegmentMetadata, int numThreads) {
+    this(dataDir, helixAdmin, helixClusterName, propertyStore, deletedSegmentsRetentionInDays,
+        preserveDeletedSegmentMetadata, Executors.newScheduledThreadPool(Math.max(1, numThreads),
+            new ThreadFactoryBuilder().setNameFormat("PinotHelixResourceManagerExecutorService-%d").build()));
+  }
+
+  /// Lets tests control when scheduled tasks run.
+  @VisibleForTesting
+  protected SegmentDeletionManager(String dataDir, HelixAdmin helixAdmin, String helixClusterName,
+      ZkHelixPropertyStore<ZNRecord> propertyStore, int deletedSegmentsRetentionInDays,
+      boolean preserveDeletedSegmentMetadata, ScheduledExecutorService executorService) {
     _dataDir = dataDir;
     _helixAdmin = helixAdmin;
     _helixClusterName = helixClusterName;
     _propertyStore = propertyStore;
     _defaultDeletedSegmentsRetentionMs = TimeUnit.DAYS.toMillis(deletedSegmentsRetentionInDays);
 
-    _executorService = Executors.newSingleThreadScheduledExecutor(new ThreadFactory() {
-      @Override
-      public Thread newThread(Runnable runnable) {
-        Thread thread = new Thread(runnable);
-        thread.setName("PinotHelixResourceManagerExecutorService");
-        return thread;
-      }
-    });
+    _executorService = executorService;
     _preserveDeletedSegmentMetadata = preserveDeletedSegmentMetadata;
   }
 
@@ -182,24 +206,106 @@ public class SegmentDeletionManager {
     deleteSegments(tableName, segmentIds, getRetentionMsFromTableConfig(tableConfig));
   }
 
+  /// Adds the segments to the waiting task of the table and retention. Segments that already wait, or wait for a retry
+  /// with the same retention, are skipped, so callers that send a segment again do not repeat the work.
   public void deleteSegments(String tableName, Collection<String> segmentIds,
       @Nullable Long deletedSegmentsRetentionMs) {
-    deleteSegmentsWithDelay(tableName, segmentIds, deletedSegmentsRetentionMs, DEFAULT_DELETION_DELAY_SECONDS);
+    PendingKey pendingKey = new PendingKey(tableName, deletedSegmentsRetentionMs);
+    synchronized (_taskLock) {
+      Set<String> retryingSegments = _retryingSegments.getOrDefault(pendingKey, Set.of());
+      Set<String> pendingSegments = _pendingSegments.get(pendingKey);
+      boolean hasWaitingTask = pendingSegments != null;
+      if (!hasWaitingTask) {
+        pendingSegments = new LinkedHashSet<>();
+      }
+      for (String segmentId : segmentIds) {
+        if (!retryingSegments.contains(segmentId)) {
+          pendingSegments.add(segmentId);
+        }
+      }
+      if (hasWaitingTask || pendingSegments.isEmpty()) {
+        return;
+      }
+      _pendingSegments.put(pendingKey, pendingSegments);
+    }
+    scheduleTask(tableName, pendingKey, null, deletedSegmentsRetentionMs, DEFAULT_DELETION_DELAY_SECONDS,
+        DEFAULT_DELETION_DELAY_SECONDS);
   }
 
+  /// Schedules a retry of the given segments. Retries keep their own back-off and do not join the waiting task.
+  /// Segments that already wait for a retry with the same retention are skipped.
   protected void deleteSegmentsWithDelay(String tableName, Collection<String> segmentIds,
       Long deletedSegmentsRetentionMs, long deletionDelaySeconds) {
-    _executorService.schedule(new Runnable() {
-      @Override
-      public void run() {
-        deleteSegmentFromPropertyStoreAndLocal(tableName, segmentIds, deletedSegmentsRetentionMs, deletionDelaySeconds);
+    List<String> segmentsToRetry = new ArrayList<>(segmentIds.size());
+    synchronized (_taskLock) {
+      Set<String> retryingSegments = _retryingSegments.computeIfAbsent(
+          new PendingKey(tableName, deletedSegmentsRetentionMs), k -> new HashSet<>());
+      for (String segmentId : segmentIds) {
+        if (retryingSegments.add(segmentId)) {
+          segmentsToRetry.add(segmentId);
+        }
       }
-    }, deletionDelaySeconds, TimeUnit.SECONDS);
+    }
+    if (!segmentsToRetry.isEmpty()) {
+      scheduleTask(tableName, null, segmentsToRetry, deletedSegmentsRetentionMs, deletionDelaySeconds,
+          deletionDelaySeconds);
+    }
   }
 
-  protected synchronized void deleteSegmentFromPropertyStoreAndLocal(String tableName, Collection<String> segmentIds,
+  /// Runs the waiting task of `pendingKey`, or else the given `segmentIds`.
+  private void scheduleTask(String tableName, @Nullable PendingKey pendingKey, @Nullable Collection<String> segmentIds,
+      @Nullable Long deletedSegmentsRetentionMs, long deletionDelaySeconds, long scheduleDelaySeconds) {
+    _executorService.schedule(
+        () -> runTask(tableName, pendingKey, segmentIds, deletedSegmentsRetentionMs, deletionDelaySeconds),
+        scheduleDelaySeconds, TimeUnit.SECONDS);
+  }
+
+  private void runTask(String tableName, @Nullable PendingKey pendingKey, @Nullable Collection<String> segmentIds,
+      @Nullable Long deletedSegmentsRetentionMs, long deletionDelaySeconds) {
+    String rawTableName = TableNameBuilder.extractRawTableName(tableName);
+    Collection<String> segmentsToDelete;
+    synchronized (_taskLock) {
+      if (!_busyRawTables.add(rawTableName)) {
+        // Another task of this raw table runs. Check again later, so one slow table holds at most one thread.
+        scheduleTask(tableName, pendingKey, segmentIds, deletedSegmentsRetentionMs, deletionDelaySeconds,
+            DEFAULT_DELETION_DELAY_SECONDS);
+        return;
+      }
+      if (pendingKey != null) {
+        segmentsToDelete = _pendingSegments.remove(pendingKey);
+      } else {
+        segmentsToDelete = segmentIds;
+        _retryingSegments.computeIfPresent(new PendingKey(tableName, deletedSegmentsRetentionMs), (k, retrying) -> {
+          retrying.removeAll(segmentIds);
+          return retrying.isEmpty() ? null : retrying;
+        });
+      }
+    }
+    try {
+      deleteSegmentFromPropertyStoreAndLocal(tableName, segmentsToDelete, deletedSegmentsRetentionMs,
+          deletionDelaySeconds);
+    } catch (Exception e) {
+      // Do not replay the batch. The queue is in memory, and retention sends segments with ZK metadata again.
+      LOGGER.error("Failed to delete {} segments from table: {}, dropping the batch", segmentsToDelete.size(),
+          tableName, e);
+    } finally {
+      synchronized (_taskLock) {
+        _busyRawTables.remove(rawTableName);
+      }
+    }
+  }
+
+  protected void deleteSegmentFromPropertyStoreAndLocal(String tableName, Collection<String> segmentIds,
       Long deletedSegmentsRetentionMs, long deletionDelay) {
-    List<String> segmentsToDelete = filterSegmentsToDelete(tableName, segmentIds);
+    List<String> segmentsToDelete;
+    try {
+      segmentsToDelete = filterSegmentsToDelete(tableName, segmentIds);
+    } catch (Exception e) {
+      LOGGER.error("Failed to read deletion eligibility for {} segments from table: {}", segmentIds.size(), tableName,
+          e);
+      rescheduleRetry(tableName, segmentIds, deletedSegmentsRetentionMs, deletionDelay);
+      return;
+    }
     if (segmentsToDelete == null) {
       // ExternalView or IdealState was unavailable; skip the whole batch
       return;
@@ -219,7 +325,12 @@ public class SegmentDeletionManager {
       // Best effort remove segments from deep store.
       // If this fails (e.g. controller crashes, deep store unavailable), future runs of RetentionManager
       // will attempt to delete orphan deep store entries. Check getSegmentsToDeleteFromDeepstore()
-      removeSegmentsFromStoreInBatch(tableName, deletedSegments, deletedSegmentsRetentionMs);
+      try {
+        removeSegmentsFromStoreInBatch(tableName, deletedSegments, deletedSegmentsRetentionMs);
+      } catch (Exception e) {
+        LOGGER.error("Failed to remove {} segments of table: {} from deep store", deletedSegments.size(), tableName,
+            e);
+      }
     }
 
     Set<String> segmentsToRetryLater = new HashSet<>(segmentIds);
@@ -274,6 +385,8 @@ public class SegmentDeletionManager {
     }
 
     boolean[] deleteSuccessful = _propertyStore.remove(propStorePathList, AccessOption.PERSISTENT);
+    int numFailed = 0;
+    Exception firstFailure = null;
     for (int i = 0; i < deleteSuccessful.length; i++) {
       final String segmentId = segmentsToDelete.get(i);
       if (deleteSuccessful[i]) {
@@ -284,21 +397,39 @@ public class SegmentDeletionManager {
         // recursive delete on the same NotEmpty failure. Skip when the znode is already gone
         // (the batch call may have failed simply because the entry did not exist).
         String segmentPath = propStorePathList.get(i);
-        if (_propertyStore.exists(segmentPath, AccessOption.PERSISTENT)
-            && !_propertyStore.remove(segmentPath, AccessOption.PERSISTENT)) {
+        boolean exists;
+        try {
+          exists = _propertyStore.exists(segmentPath, AccessOption.PERSISTENT);
+        } catch (Exception e) {
+          // The segment is not added to deletedSegments, so the caller retries it.
+          numFailed++;
+          if (firstFailure == null) {
+            firstFailure = e;
+          }
+          continue;
+        }
+        // A remove that throws is not caught: it can have deleted the record, so a retry is not safe.
+        if (exists && !_propertyStore.remove(segmentPath, AccessOption.PERSISTENT)) {
           LOGGER.info("Could not delete {} from propertystore", segmentPath);
         } else {
           deletedSegments.add(segmentId);
         }
       }
     }
+    if (numFailed > 0) {
+      LOGGER.warn("Failed to delete {} segments of table: {} from propertystore, retrying them", numFailed, tableName,
+          firstFailure);
+    }
     return deletedSegments;
   }
 
   /// Reschedules the segments that could not be deleted this pass, applying the exponential back-off
-  /// (capped at [#MAX_DELETION_DELAY_SECONDS]). No-op when there is nothing to retry.
+  /// (capped at [#MAX_DELETION_DELAY_SECONDS]). No-op when empty, interrupted, or shutting down.
   protected void rescheduleRetry(String tableName, Collection<String> segmentsToRetryLater,
       Long deletedSegmentsRetentionMs, long deletionDelay) {
+    if (segmentsToRetryLater.isEmpty() || _executorService.isShutdown() || Thread.currentThread().isInterrupted()) {
+      return;
+    }
     long effectiveDeletionDelay = Math.min(deletionDelay * 2, MAX_DELETION_DELAY_SECONDS);
     LOGGER.info("Postponing deletion of {} segments from table {}", segmentsToRetryLater.size(), tableName);
     deleteSegmentsWithDelay(tableName, segmentsToRetryLater, deletedSegmentsRetentionMs, effectiveDeletionDelay);
@@ -339,31 +470,45 @@ public class SegmentDeletionManager {
       preserveMetadata = false;
     }
 
+    int numFailed = 0;
+    Exception firstFailure = null;
     for (String segmentId : segments) {
-      if (sharedView != null && ZKMetadataProvider.isSegmentExisted(_propertyStore, sharedView, segmentId)) {
-        LOGGER.debug("Preserving segment {} still referenced by materialized view {}", segmentId, sharedView);
-        continue;
-      }
-      URI fileToDeleteURI = getFileToDeleteURI(rawTableName, segmentId);
-      if (fileToDeleteURI == null) {
-        continue;
-      }
-      if (retentionMs <= 0) {
-        filesToDelete.add(fileToDeleteURI);
-      } else {
-        moveSegmentsToDeletedDir(segmentId, deletedSegmentsRetentionMs, rawTableName, pinotFS, fileToDeleteURI,
-            preserveMetadata);
-      }
-      // Segment metadata in deep store is an optimization, to avoid downloading the segment to parse its metadata.
-      // With retention > 0 and preservation enabled it is kept together with the segment (see
-      // moveSegmentsToDeletedDir); otherwise it is deleted.
-      if (!preserveMetadata) {
-        try {
-          metadataFilesToDelete.add(SegmentPushUtils.generateSegmentMetadataURI(fileToDeleteURI.toString(), segmentId));
-        } catch (URISyntaxException e) {
-          LOGGER.warn("Could not generate segment metadata URI for segment: {}", segmentId, e);
+      try {
+        if (sharedView != null && ZKMetadataProvider.isSegmentExisted(_propertyStore, sharedView, segmentId)) {
+          LOGGER.debug("Preserving segment {} still referenced by materialized view {}", segmentId, sharedView);
+          continue;
+        }
+        URI fileToDeleteURI = getFileToDeleteURI(rawTableName, segmentId);
+        if (fileToDeleteURI == null) {
+          continue;
+        }
+        if (retentionMs <= 0) {
+          filesToDelete.add(fileToDeleteURI);
+        } else {
+          moveSegmentsToDeletedDir(segmentId, deletedSegmentsRetentionMs, rawTableName, pinotFS, fileToDeleteURI,
+              preserveMetadata);
+        }
+        // Segment metadata in deep store is an optimization, to avoid downloading the segment to parse its metadata.
+        // With retention > 0 and preservation enabled it is kept together with the segment (see
+        // moveSegmentsToDeletedDir); otherwise it is deleted.
+        if (!preserveMetadata) {
+          try {
+            metadataFilesToDelete.add(
+                SegmentPushUtils.generateSegmentMetadataURI(fileToDeleteURI.toString(), segmentId));
+          } catch (URISyntaxException e) {
+            LOGGER.warn("Could not generate segment metadata URI for segment: {}", segmentId, e);
+          }
+        }
+      } catch (Exception e) {
+        // One failing segment does not stop the others. Retention removes the files it leaves in deep store.
+        numFailed++;
+        if (firstFailure == null) {
+          firstFailure = e;
         }
       }
+    }
+    if (numFailed > 0) {
+      LOGGER.warn("Failed to remove {} segments of table: {} from deep store", numFailed, rawTableName, firstFailure);
     }
 
     try {

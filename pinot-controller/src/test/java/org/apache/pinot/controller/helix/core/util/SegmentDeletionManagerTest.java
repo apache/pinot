@@ -39,6 +39,9 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TimeZone;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
@@ -75,13 +78,21 @@ import org.testng.annotations.Test;
 
 import static org.apache.pinot.common.metadata.ZKMetadataProvider.constructPropertyStorePathForResourceConfig;
 import static org.apache.pinot.common.metadata.ZKMetadataProvider.constructPropertyStorePathForSegment;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertSame;
+import static org.testng.Assert.assertTrue;
 
 
 public class SegmentDeletionManagerTest {
@@ -265,6 +276,345 @@ public class SegmentDeletionManagerTest {
     Assert.assertEquals(deletionManager._segmentsToRetry.size(), 0);
     Assert.assertEquals(deletionManager._segmentsRemovedFromStore.size(), segments.size());
     Assert.assertTrue(deletionManager._segmentsRemovedFromStore.containsAll(segments));
+  }
+
+  @Test
+  public void testRepeatedDeletesJoinTheWaitingTask() {
+    ManualScheduler scheduler = new ManualScheduler();
+    RecordingDeletionManager deletionManager = new RecordingDeletionManager(scheduler._executor);
+    deletionManager.deleteSegments(TABLE_NAME, List.of("a", "b"), (Long) null);
+    deletionManager.deleteSegments(TABLE_NAME, List.of("b", "c"), (Long) null);
+    Assert.assertEquals(scheduler._tasks.size(), 1);
+
+    scheduler.runScheduled();
+    Assert.assertEquals(deletionManager._batches, List.of(Set.of("a", "b", "c")));
+
+    deletionManager.deleteSegments(TABLE_NAME, List.of("d"), (Long) null);
+    scheduler.runScheduled();
+    Assert.assertEquals(deletionManager._batches, List.of(Set.of("a", "b", "c"), Set.of("d")));
+  }
+
+  @Test
+  public void testDifferentRetentionUsesSeparateTask() {
+    ManualScheduler scheduler = new ManualScheduler();
+    RecordingDeletionManager deletionManager = new RecordingDeletionManager(scheduler._executor);
+    deletionManager.deleteSegments(TABLE_NAME, List.of("a"), (Long) null);
+    deletionManager.deleteSegments(TABLE_NAME, List.of("b"), 0L);
+    Assert.assertEquals(scheduler._tasks.size(), 2);
+
+    scheduler.runScheduled();
+    Assert.assertEquals(deletionManager._batches, List.of(Set.of("a"), Set.of("b")));
+    Assert.assertEquals(deletionManager._retentions, Arrays.asList(null, 0L));
+  }
+
+  @Test
+  public void testSegmentsSentDuringARunJoinTheNextTaskAndTableRunsOneTaskAtATime() {
+    ManualScheduler scheduler = new ManualScheduler();
+    RecordingDeletionManager deletionManager = new RecordingDeletionManager(scheduler._executor);
+    deletionManager._duringFirstBatch = () -> {
+      // "b" can be uploaded again and deleted again while the first task runs, so it is not skipped.
+      deletionManager.deleteSegments(TABLE_NAME, List.of("b", "c"), (Long) null);
+      deletionManager.deleteSegments("otherTable", List.of("x"), (Long) null);
+      scheduler.runScheduled();
+      // The busy table checks again after the default delay. The other table is not blocked.
+      Assert.assertEquals(scheduler._delaysSeconds, List.of(2L));
+    };
+    deletionManager.deleteSegments(TABLE_NAME, List.of("a", "b"), (Long) null);
+
+    scheduler.runScheduled();
+    Assert.assertEquals(deletionManager._batches, List.of(Set.of("a", "b"), Set.of("x")));
+
+    scheduler.runScheduled();
+    Assert.assertEquals(deletionManager._batches, List.of(Set.of("a", "b"), Set.of("x"), Set.of("b", "c")));
+  }
+
+  @Test
+  public void testOfflineAndRealtimeTablesOfOneRawTableRunOneTaskAtATime() {
+    ManualScheduler scheduler = new ManualScheduler();
+    RecordingDeletionManager deletionManager = new RecordingDeletionManager(scheduler._executor);
+    deletionManager._duringFirstBatch = () -> {
+      deletionManager.deleteSegments("foo_REALTIME", List.of("s"), (Long) null);
+      scheduler.runScheduled();
+      // Both tables can use the same deep-store directory, so the REALTIME task waits.
+      Assert.assertEquals(scheduler._delaysSeconds, List.of(2L));
+    };
+    deletionManager.deleteSegments("foo_OFFLINE", List.of("s"), (Long) null);
+
+    scheduler.runScheduled();
+    Assert.assertEquals(deletionManager._batches, List.of(Set.of("s")));
+
+    scheduler.runScheduled();
+    Assert.assertEquals(deletionManager._batches, List.of(Set.of("s"), Set.of("s")));
+  }
+
+  @Test
+  public void testRetryWaitsForTheRunningTaskAndKeepsItsBackOff() {
+    ManualScheduler scheduler = new ManualScheduler();
+    RecordingDeletionManager deletionManager = new RecordingDeletionManager(scheduler._executor);
+    deletionManager._duringFirstBatch = () -> {
+      deletionManager.retry(List.of("r"), 8);
+      Assert.assertEquals(scheduler._delaysSeconds, List.of(8L));
+      scheduler.runScheduled();
+      // The table is busy, so the retry checks again after the default delay.
+      Assert.assertEquals(scheduler._delaysSeconds, List.of(2L));
+    };
+    deletionManager.deleteSegments(TABLE_NAME, List.of("a"), (Long) null);
+
+    scheduler.runScheduled();
+    Assert.assertEquals(deletionManager._batches, List.of(Set.of("a")));
+
+    scheduler.runScheduled();
+    Assert.assertEquals(deletionManager._batches, List.of(Set.of("a"), Set.of("r")));
+    // The retry runs with its own back-off delay, not the delay of the busy check.
+    Assert.assertEquals(deletionManager._deletionDelays, List.of(2L, 8L));
+  }
+
+  @Test
+  public void testSegmentsWaitingForRetryAreSkipped() {
+    ManualScheduler scheduler = new ManualScheduler();
+    RecordingDeletionManager deletionManager = new RecordingDeletionManager(scheduler._executor);
+    deletionManager.retry(List.of("r"), 8);
+    deletionManager.deleteSegments(TABLE_NAME, List.of("r", "a"), (Long) null);
+
+    scheduler.runScheduled();
+    Assert.assertEquals(deletionManager._batches, List.of(Set.of("r"), Set.of("a")));
+
+    // After the retry runs, the segment is accepted again.
+    deletionManager.deleteSegments(TABLE_NAME, List.of("r"), (Long) null);
+    scheduler.runScheduled();
+    Assert.assertEquals(deletionManager._batches.get(2), Set.of("r"));
+  }
+
+  @Test
+  public void testRetryDoesNotSkipSegmentsWithADifferentRetention() {
+    ManualScheduler scheduler = new ManualScheduler();
+    RecordingDeletionManager deletionManager = new RecordingDeletionManager(scheduler._executor);
+    deletionManager.retry(List.of("r"), 8);
+    deletionManager.deleteSegments(TABLE_NAME, List.of("r"), 0L);
+    Assert.assertEquals(scheduler._tasks.size(), 2);
+
+    scheduler.runScheduled();
+    Assert.assertEquals(deletionManager._batches, List.of(Set.of("r"), Set.of("r")));
+    Assert.assertEquals(deletionManager._retentions, Arrays.asList(null, 0L));
+  }
+
+  @Test
+  public void testSegmentWaitsForOneRetryOnly() {
+    ManualScheduler scheduler = new ManualScheduler();
+    RecordingDeletionManager deletionManager = new RecordingDeletionManager(scheduler._executor);
+    deletionManager.retry(List.of("r"), 8);
+    deletionManager.retry(List.of("r", "s"), 4);
+    Assert.assertEquals(scheduler._delaysSeconds, List.of(8L, 4L));
+
+    scheduler.runScheduled();
+    Assert.assertEquals(deletionManager._batches, List.of(Set.of("r"), Set.of("s")));
+  }
+
+  @Test
+  public void testFailedTaskWithUnknownProgressIsNotReplayedAndFreesItsTable() {
+    ManualScheduler scheduler = new ManualScheduler();
+    RecordingDeletionManager deletionManager = new RecordingDeletionManager(scheduler._executor);
+    deletionManager._duringFirstBatch = () -> {
+      throw new IllegalStateException("task failure");
+    };
+    deletionManager.deleteSegments(TABLE_NAME, List.of("a"), 7L);
+    deletionManager.deleteSegments(TABLE_NAME, List.of("b"), 7L);
+    scheduler.runScheduled();
+    assertTrue(scheduler._tasks.isEmpty());
+
+    deletionManager.deleteSegments(TABLE_NAME, List.of("c"), 7L);
+    scheduler.runScheduled();
+    assertEquals(deletionManager._batches, List.of(Set.of("a", "b"), Set.of("c")));
+    assertEquals(deletionManager._deletionDelays, List.of(2L, 2L));
+    assertEquals(deletionManager._retentions, List.of(7L, 7L));
+  }
+
+  @Test
+  public void testEligibilityReadFailureRetriesMergedBatchWithRetention()
+      throws Exception {
+    File dataDir = Files.createTempDirectory("pinot-deletion-retry-").toFile();
+    try {
+      PinotFSFactory.init(new PinotConfiguration(Map.of(
+          CommonConstants.Controller.PREFIX_OF_CONFIG_OF_PINOT_FS_FACTORY + ".class", LocalPinotFS.class.getName())));
+      File tableDir = createLiveSegment(dataDir, "a", true, true);
+      createLiveSegment(dataDir, "b", true, true);
+      HelixAdmin admin = makeHelixAdmin();
+      ExternalView externalView = admin.getResourceExternalView(CLUSTER_NAME, TABLE_NAME);
+      when(admin.getResourceExternalView(CLUSTER_NAME, TABLE_NAME))
+          .thenThrow(new IllegalStateException("read failed")).thenReturn(externalView);
+      ZkHelixPropertyStore<ZNRecord> store = makePropertyStore();
+      Set<String> metadata = new HashSet<>(List.of(constructPropertyStorePathForSegment(TABLE_NAME, "a"),
+          constructPropertyStorePathForSegment(TABLE_NAME, "b")));
+      when(store.remove(anyList(), anyInt())).thenAnswer(invocation -> {
+        List<String> paths = invocation.getArgument(0);
+        boolean[] removed = new boolean[paths.size()];
+        for (int index = 0; index < paths.size(); index++) {
+          removed[index] = metadata.remove(paths.get(index));
+        }
+        return removed;
+      });
+      ManualScheduler scheduler = new ManualScheduler();
+      SegmentDeletionManager manager = new ScheduledDeletionManager(dataDir.getAbsolutePath(), admin, store, scheduler);
+      long retentionMs = TimeUnit.DAYS.toMillis(1);
+      manager.deleteSegments(TABLE_NAME, List.of("a"), retentionMs);
+      manager.deleteSegments(TABLE_NAME, List.of("b"), retentionMs);
+      scheduler.runScheduled();
+      assertEquals(scheduler._delaysSeconds, List.of(4L));
+      assertEquals(metadata.size(), 2);
+      assertEquals(sortedNames(tableDir).size(), 4);
+      scheduler.runScheduled();
+      assertTrue(metadata.isEmpty());
+      assertTrue(sortedNames(tableDir).isEmpty());
+      File deletedTableDir = new File(dataDir, SegmentDeletionManager.DELETED_SEGMENTS + "/" + TABLE_NAME);
+      assertEquals(sortedNames(deletedTableDir).size(), 2);
+      assertTrue(scheduler._tasks.isEmpty());
+    } finally {
+      FileUtils.deleteDirectory(dataDir);
+    }
+  }
+
+  @Test
+  public void testPartialMetadataWriteDoesNotReplayAgainstReupload() {
+    ManualScheduler scheduler = new ManualScheduler();
+    ZkHelixPropertyStore<ZNRecord> store = makePropertyStore();
+    String segmentPath = constructPropertyStorePathForSegment(TABLE_NAME, "a");
+    Map<String, ZNRecord> metadata = new HashMap<>();
+    metadata.put(segmentPath, new ZNRecord("old"));
+    when(store.remove(anyList(), anyInt())).thenAnswer(invocation -> {
+      metadata.remove(segmentPath);
+      throw new IllegalStateException("write failed after removing a");
+    });
+    SegmentDeletionManager manager = new ScheduledDeletionManager(null, makeHelixAdmin(), store, scheduler);
+    manager.deleteSegments(TABLE_NAME, List.of("a", "b"));
+    scheduler.runScheduled();
+    assertFalse(metadata.containsKey(segmentPath));
+    ZNRecord reuploaded = new ZNRecord("new");
+    metadata.put(segmentPath, reuploaded);
+    assertTrue(scheduler._tasks.isEmpty());
+    scheduler.runScheduled();
+    assertSame(metadata.get(segmentPath), reuploaded);
+  }
+
+  @Test
+  public void testEligibilityReadRetriesBackOffAndStopAtShutdown() {
+    ManualScheduler scheduler = new ManualScheduler();
+    HelixAdmin admin = makeHelixAdmin();
+    when(admin.getResourceExternalView(CLUSTER_NAME, TABLE_NAME)).thenThrow(new IllegalStateException("read failed"));
+    SegmentDeletionManager manager = new ScheduledDeletionManager(null, admin, makePropertyStore(), scheduler);
+    manager.deleteSegments(TABLE_NAME, List.of("a"));
+    for (long delay : List.of(4L, 8L, 16L, 32L, 64L, 128L, 256L, 300L, 300L)) {
+      scheduler.runScheduled();
+      assertEquals(scheduler._delaysSeconds, List.of(delay));
+    }
+    when(scheduler._executor.isShutdown()).thenReturn(true);
+    scheduler.runScheduled();
+    assertTrue(scheduler._tasks.isEmpty());
+  }
+
+  @Test
+  public void testInterruptedEligibilityReadDoesNotRetry() {
+    ManualScheduler scheduler = new ManualScheduler();
+    HelixAdmin admin = makeHelixAdmin();
+    when(admin.getResourceExternalView(CLUSTER_NAME, TABLE_NAME)).thenAnswer(invocation -> {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException("interrupted");
+    });
+    SegmentDeletionManager manager = new ScheduledDeletionManager(null, admin, makePropertyStore(), scheduler);
+    manager.deleteSegments(TABLE_NAME, List.of("a"));
+    try {
+      scheduler.runScheduled();
+      assertTrue(Thread.currentThread().isInterrupted());
+      assertTrue(scheduler._tasks.isEmpty());
+    } finally {
+      Thread.interrupted();
+    }
+  }
+
+  @Test
+  public void testFailingPropertyStoreCallRetriesOnlyThatSegment() {
+    ManualScheduler scheduler = new ManualScheduler();
+    ZkHelixPropertyStore<ZNRecord> store = mock(ZkHelixPropertyStore.class);
+    String pathA = constructPropertyStorePathForSegment(TABLE_NAME, "a");
+    String pathB = constructPropertyStorePathForSegment(TABLE_NAME, "b");
+    when(store.remove(anyList(), anyInt())).thenReturn(new boolean[]{false, false}, new boolean[]{false});
+    when(store.exists(pathA, AccessOption.PERSISTENT)).thenThrow(new IllegalStateException("ZK timeout"))
+        .thenReturn(false);
+    SegmentDeletionManager manager = new ScheduledDeletionManager(null, makeHelixAdmin(), store, scheduler);
+    manager.deleteSegments(TABLE_NAME, List.of("a", "b"));
+    scheduler.runScheduled();
+    // Only a goes to a retry. The ZK record of b is already gone, so b counts as deleted.
+    assertEquals(scheduler._delaysSeconds, List.of(4L));
+    scheduler.runScheduled();
+    assertTrue(scheduler._tasks.isEmpty());
+    verify(store, times(2)).exists(pathA, AccessOption.PERSISTENT);
+    verify(store, times(1)).exists(pathB, AccessOption.PERSISTENT);
+  }
+
+  @Test
+  public void testFailingPropertyStoreRemoveIsNotRetried() {
+    ManualScheduler scheduler = new ManualScheduler();
+    ZkHelixPropertyStore<ZNRecord> store = mock(ZkHelixPropertyStore.class);
+    String pathA = constructPropertyStorePathForSegment(TABLE_NAME, "a");
+    when(store.remove(anyList(), anyInt())).thenReturn(new boolean[]{false});
+    when(store.exists(pathA, AccessOption.PERSISTENT)).thenReturn(true);
+    when(store.remove(pathA, AccessOption.PERSISTENT)).thenThrow(new IllegalStateException("connection lost"));
+    SegmentDeletionManager manager = new ScheduledDeletionManager(null, makeHelixAdmin(), store, scheduler);
+    manager.deleteSegments(TABLE_NAME, List.of("a"));
+    scheduler.runScheduled();
+    // The remove can have deleted the record, so a retry could delete a new upload of the same name.
+    assertTrue(scheduler._tasks.isEmpty());
+  }
+
+  @Test
+  public void testDeepStoreFailureKeepsRetryOfSegmentsStillInIdealState() {
+    ManualScheduler scheduler = new ManualScheduler();
+    // No file system is registered for this scheme, so the deep-store step throws before its per-segment loop.
+    SegmentDeletionManager manager =
+        new ScheduledDeletionManager("unknownfs://bucket/data", makeHelixAdmin(), makePropertyStore(), scheduler);
+    manager.deleteSegments(TABLE_NAME, List.of("seg1", "seg11"));
+    scheduler.runScheduled();
+    // seg11 is still in the IdealState, so it goes to a retry.
+    assertEquals(scheduler._delaysSeconds, List.of(4L));
+  }
+
+  @Test
+  public void testFailingSegmentDoesNotStopDeepStoreMoveOfOthers()
+      throws Exception {
+    File dataDir = Files.createTempDirectory("pinot-deletion-poison-").toFile();
+    PinotFSFactory.register(PinotFSFactory.LOCAL_PINOT_FS_SCHEME, ThrowingMoveFs.class.getName(), null);
+    try {
+      File tableDir = createLiveSegment(dataDir, "poison", true, false);
+      createLiveSegment(dataDir, "good", true, false);
+      ManualScheduler scheduler = new ManualScheduler();
+      SegmentDeletionManager manager =
+          new ScheduledDeletionManager(dataDir.getAbsolutePath(), makeHelixAdmin(), makePropertyStore(), scheduler);
+      manager.deleteSegments(TABLE_NAME, List.of("poison", "good"), TimeUnit.DAYS.toMillis(1));
+      scheduler.runScheduled();
+      // good is moved although poison fails. poison stays for the deep-store cleanup of retention.
+      assertEquals(sortedNames(tableDir), List.of("poison"));
+      File deletedTableDir = new File(dataDir, SegmentDeletionManager.DELETED_SEGMENTS + "/" + TABLE_NAME);
+      assertEquals(deletedTableDir.list().length, 1);
+      assertTrue(scheduler._tasks.isEmpty());
+    } finally {
+      PinotFSFactory.register(PinotFSFactory.LOCAL_PINOT_FS_SCHEME, LocalPinotFS.class.getName(), null);
+      FileUtils.deleteDirectory(dataDir);
+    }
+  }
+
+  @Test
+  public void testOtherTableRunsOnFreeThreadWhileTableIsBusy()
+      throws Exception {
+    BlockingDeletionManager deletionManager = new BlockingDeletionManager(2);
+    try {
+      deletionManager.deleteSegments(TABLE_NAME, List.of("a"), (Long) null);
+      Assert.assertTrue(deletionManager._blocked.await(10, TimeUnit.SECONDS), "The first table must start");
+      deletionManager.deleteSegments("otherTable", List.of("x"), (Long) null);
+      Assert.assertTrue(deletionManager._otherTableDone.await(10, TimeUnit.SECONDS),
+          "The other table must not wait for the busy table");
+    } finally {
+      deletionManager._release.countDown();
+      deletionManager.stop();
+    }
   }
 
   private void testAllFailed(List<String> segments) {
@@ -1141,7 +1491,105 @@ public class SegmentDeletionManagerTest {
     }
   }
 
+  /// Captures scheduled tasks, so a test runs them on its own thread in a fixed order.
+  private static class ManualScheduler {
+    final List<Runnable> _tasks = new ArrayList<>();
+    final List<Long> _delaysSeconds = new ArrayList<>();
+    final ScheduledExecutorService _executor = mock(ScheduledExecutorService.class);
+
+    ManualScheduler() {
+      when(_executor.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class))).thenAnswer(invocation -> {
+        long delay = invocation.getArgument(1);
+        TimeUnit timeUnit = invocation.getArgument(2);
+        _tasks.add(invocation.getArgument(0));
+        _delaysSeconds.add(timeUnit.toSeconds(delay));
+        return mock(ScheduledFuture.class);
+      });
+    }
+
+    /// Runs the tasks scheduled so far. Tasks that they schedule wait for the next call.
+    void runScheduled() {
+      List<Runnable> tasks = new ArrayList<>(_tasks);
+      _tasks.clear();
+      _delaysSeconds.clear();
+      tasks.forEach(Runnable::run);
+    }
+  }
+
+  /// Injects a caller-driven scheduler while retaining the production deletion body; used only on the test thread.
+  private static class ScheduledDeletionManager extends SegmentDeletionManager {
+    ScheduledDeletionManager(String dataDir, HelixAdmin admin, ZkHelixPropertyStore<ZNRecord> store,
+        ManualScheduler scheduler) {
+      super(dataDir, admin, CLUSTER_NAME, store, 0, false, scheduler._executor);
+    }
+  }
+
+  /// Records each deletion batch instead of deleting. Runs a hook inside the first batch, while its task is in flight.
+  private class RecordingDeletionManager extends SegmentDeletionManager {
+    final List<Set<String>> _batches = new ArrayList<>();
+    final List<Long> _deletionDelays = new ArrayList<>();
+    final List<Long> _retentions = new ArrayList<>();
+    Runnable _duringFirstBatch;
+
+    RecordingDeletionManager(ScheduledExecutorService executorService) {
+      super(null, makeHelixAdmin(), CLUSTER_NAME, makePropertyStore(), 0, false, executorService);
+    }
+
+    void retry(Collection<String> segmentIds, long delaySeconds) {
+      deleteSegmentsWithDelay(TABLE_NAME, segmentIds, null, delaySeconds);
+    }
+
+    @Override
+    protected void deleteSegmentFromPropertyStoreAndLocal(String tableName, Collection<String> segmentIds,
+        Long deletedSegmentsRetentionMs, long deletionDelay) {
+      _batches.add(new HashSet<>(segmentIds));
+      _deletionDelays.add(deletionDelay);
+      _retentions.add(deletedSegmentsRetentionMs);
+      if (_batches.size() == 1 && _duringFirstBatch != null) {
+        _duringFirstBatch.run();
+      }
+    }
+  }
+
+  /// Uses a real thread pool. Blocks the task of TABLE_NAME until released.
+  private class BlockingDeletionManager extends SegmentDeletionManager {
+    final CountDownLatch _blocked = new CountDownLatch(1);
+    final CountDownLatch _release = new CountDownLatch(1);
+    final CountDownLatch _otherTableDone = new CountDownLatch(1);
+
+    BlockingDeletionManager(int numThreads) {
+      super(null, makeHelixAdmin(), CLUSTER_NAME, makePropertyStore(), 0, false, numThreads);
+    }
+
+    @Override
+    protected void deleteSegmentFromPropertyStoreAndLocal(String tableName, Collection<String> segmentIds,
+        Long deletedSegmentsRetentionMs, long deletionDelay) {
+      if (!tableName.equals(TABLE_NAME)) {
+        _otherTableDone.countDown();
+        return;
+      }
+      _blocked.countDown();
+      try {
+        _release.await();
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    }
+  }
+
   /// Like S3 and GCS, listing a plain file as a directory returns an empty listing instead of failing.
+  /// Fails the move of any segment named poison.
+  public static class ThrowingMoveFs extends LocalPinotFS {
+    @Override
+    public boolean move(URI srcUri, URI dstUri, boolean overwrite)
+        throws IOException {
+      if (srcUri.getPath().endsWith("/poison")) {
+        throw new IllegalStateException("move failed");
+      }
+      return super.move(srcUri, dstUri, overwrite);
+    }
+  }
+
   public static class ObjectStoreLikeFs extends LocalPinotFS {
     // Every URI listed, so tests can assert that a directory was never listed.
     static final Set<String> LISTED = ConcurrentHashMap.newKeySet();
