@@ -5024,8 +5024,14 @@ public class PinotHelixResourceManager {
 
           _lineageManager.updateLineageForStartReplaceSegments(tableConfig, segmentLineageEntryId, customMap,
               segmentLineage);
-          // Write back to the lineage entry to the property store
-          if (SegmentLineageAccessHelper.writeSegmentLineage(_propertyStore, segmentLineage, expectedVersion)) {
+          // Write back to the lineage entry to the property store. The lineage lock only covers this controller, so if
+          // there was no lineage, create it instead of writing it with version -1, which would overwrite a lineage that
+          // another controller created in the meantime. If the create fails (e.g. the lineage exists now), the next
+          // attempt reads the lineage again and re-runs the checks against it.
+          boolean success = segmentLineageZNRecord == null
+              ? SegmentLineageAccessHelper.createSegmentLineage(_propertyStore, segmentLineage)
+              : SegmentLineageAccessHelper.writeSegmentLineage(_propertyStore, segmentLineage, expectedVersion);
+          if (success) {
             LOGGER.info("startReplaceSegments completed in {} ms.",
                 System.currentTimeMillis() - startReplaceSegmentsTsForAttempt);
             return true;

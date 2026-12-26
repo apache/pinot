@@ -22,6 +22,7 @@ import org.apache.helix.AccessOption;
 import org.apache.helix.store.zk.ZkHelixPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.helix.zookeeper.zkclient.exception.ZkBadVersionException;
+import org.apache.helix.zookeeper.zkclient.exception.ZkNodeExistsException;
 import org.apache.pinot.common.metadata.ZKMetadataProvider;
 import org.apache.zookeeper.data.Stat;
 import org.slf4j.Logger;
@@ -65,11 +66,38 @@ public class SegmentLineageAccessHelper {
     return segmentMergeLineage;
   }
 
+  /// Create the segment lineage znode in the property store. Fails if the znode already exists, so a caller that read
+  /// no lineage cannot overwrite a lineage that another controller created in the meantime. Use
+  /// [#writeSegmentLineage] with the version that was read to update an existing lineage.
+  ///
+  /// @param propertyStore a property store
+  /// @param segmentLineage a segment lineage
+  /// @return true if the znode is created. false otherwise (e.g. it already exists).
+  public static boolean createSegmentLineage(ZkHelixPropertyStore<ZNRecord> propertyStore,
+      SegmentLineage segmentLineage) {
+    String tableNameWithType = segmentLineage.getTableNameWithType();
+    String path = ZKMetadataProvider.constructPropertyStorePathForSegmentLineage(tableNameWithType);
+    try {
+      long createSegmentLineageTs = System.currentTimeMillis();
+      boolean result = propertyStore.create(path, segmentLineage.toZNRecord(), AccessOption.PERSISTENT);
+      if (result) {
+        LOGGER.info("Created segment lineage in prop store in {} ms",
+            System.currentTimeMillis() - createSegmentLineageTs);
+      }
+      return result;
+    } catch (ZkNodeExistsException e) {
+      // Helix returns false when the znode exists, this covers property stores that throw instead
+      return false;
+    }
+  }
+
   /// Write the segment lineage to the property store
   ///
   /// @param propertyStore a property store
   /// @param segmentLineage a segment lineage
-  /// @param expectedVersion expected version of ZNRecord. -1 for indicating to match any version.
+  /// @param expectedVersion expected version of ZNRecord. -1 for indicating to match any version. Note that -1 also
+  ///                        overwrites a lineage written concurrently by another controller; to create a new lineage,
+  ///                        use [#createSegmentLineage] instead.
   /// @return true if update is successful. false otherwise.
   public static boolean writeSegmentLineage(ZkHelixPropertyStore<ZNRecord> propertyStore, SegmentLineage segmentLineage,
       int expectedVersion) {
