@@ -20,6 +20,8 @@ package org.apache.pinot.core.segment.processing.partitioner;
 
 import com.google.common.base.Preconditions;
 import java.util.List;
+import org.apache.pinot.spi.data.FieldSpec;
+import org.apache.pinot.spi.data.Schema;
 
 
 /// Factory for Partitioner and PartitionFilter
@@ -39,8 +41,9 @@ public final class PartitionerFactory {
     TABLE_PARTITION_CONFIG
   }
 
-  /// Construct a Partitioner using the PartitioningConfig
-  public static Partitioner getPartitioner(PartitionerConfig config) {
+  /// Constructs a Partitioner using the PartitionerConfig. The schema provides the data type of the partition column
+  /// for a `TABLE_PARTITION_CONFIG` partitioner.
+  public static Partitioner getPartitioner(PartitionerConfig config, Schema schema) {
 
     Partitioner partitioner = null;
     switch (config.getPartitionerType()) {
@@ -67,7 +70,10 @@ public final class PartitionerFactory {
             "Must provide columnName for TABLE_PARTITION_CONFIG Partitioner");
         Preconditions.checkState(config.getColumnPartitionConfig() != null,
             "Must provide columnPartitionConfig for TABLE_PARTITION_CONFIG Partitioner");
-        partitioner = new TableConfigPartitioner(config.getColumnName(), config.getColumnPartitionConfig());
+        FieldSpec fieldSpec = schema.getFieldSpecFor(config.getColumnName());
+        Preconditions.checkState(fieldSpec != null, "Failed to find partition column: %s in schema",
+            config.getColumnName());
+        partitioner = new TableConfigPartitioner(fieldSpec, config.getColumnPartitionConfig());
         break;
       default:
         break;
@@ -78,11 +84,11 @@ public final class PartitionerFactory {
   /// Create partitioner array from configuration.
   ///
   /// @return Array of partitioners
-  public static Partitioner[] getPartitioners(List<PartitionerConfig> partitionerConfigs) {
+  public static Partitioner[] getPartitioners(List<PartitionerConfig> partitionerConfigs, Schema schema) {
     int numPartitioners = partitionerConfigs.size();
     Partitioner[] partitioners = new Partitioner[numPartitioners];
     for (int i = 0; i < numPartitioners; i++) {
-      partitioners[i] = PartitionerFactory.getPartitioner(partitionerConfigs.get(i));
+      partitioners[i] = getPartitioner(partitionerConfigs.get(i), schema);
     }
     return partitioners;
   }
