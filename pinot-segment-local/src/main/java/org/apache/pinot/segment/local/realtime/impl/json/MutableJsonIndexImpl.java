@@ -706,6 +706,12 @@ public class MutableJsonIndexImpl implements MutableJsonIndex {
       String arrayIndex = key.substring(leftBracketIndex + 1, rightBracketIndex);
       String rightPart = key.substring(rightBracketIndex + 1);
 
+      if (isQuotedKey(arrayIndex)) {
+        // "$['a.b']" names the object key "a.b", which is flattened the same way as "$.a.b"
+        key = leftPart + JsonUtils.KEY_SEPARATOR + arrayIndex.substring(1, arrayIndex.length() - 1) + rightPart;
+        continue;
+      }
+
       if (!arrayIndex.equals(JsonUtils.WILDCARD)) {
         // "[0]"=1 -> ".$index"='0' && "."='1'
         // ".foo[1].bar"='abc' -> ".foo.$index"=1 && ".foo..bar"='abc'
@@ -829,5 +835,14 @@ public class MutableJsonIndexImpl implements MutableJsonIndex {
           "Caught exception while updating mutable json index memory usage for segment: {}, column: {}, value: {}",
           _segmentName, _columnName, _bytesSize, e);
     }
+  }
+
+  private static boolean isQuotedKey(String bracketContent) {
+    int length = bracketContent.length();
+    if (length < 2) {
+      return false;
+    }
+    char first = bracketContent.charAt(0);
+    return (first == '\'' || first == '"') && bracketContent.charAt(length - 1) == first;
   }
 }
