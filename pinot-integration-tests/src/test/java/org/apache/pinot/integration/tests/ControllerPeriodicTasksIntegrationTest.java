@@ -117,6 +117,7 @@ public class ControllerPeriodicTasksIntegrationTest extends BaseClusterIntegrati
     properties.put(ControllerPeriodicTasksConf.STATUS_CHECKER_INITIAL_DELAY_IN_SECONDS,
         PERIODIC_TASK_INITIAL_DELAY_SECONDS);
     properties.put(ControllerPeriodicTasksConf.STATUS_CHECKER_FREQUENCY_PERIOD, PERIODIC_TASK_FREQUENCY_PERIOD);
+    properties.put(ControllerPeriodicTasksConf.STATUS_CHECKER_SEGMENT_CHILDREN_BYTE_SIZE_METRIC_ENABLED, true);
     properties.put(ControllerPeriodicTasksConf.SEGMENT_RELOCATOR_INITIAL_DELAY_IN_SECONDS,
         PERIODIC_TASK_INITIAL_DELAY_SECONDS);
     properties.put(ControllerPeriodicTasksConf.SEGMENT_RELOCATOR_FREQUENCY_PERIOD, PERIODIC_TASK_FREQUENCY_PERIOD);
@@ -337,6 +338,13 @@ public class ControllerPeriodicTasksIntegrationTest extends BaseClusterIntegrati
       long bytesSize = MetricValueUtils.getTableGaugeValue(ControllerMetrics.get(), tableNameWithType,
           ControllerGauge.PROPERTYSTORE_SEGMENT_CHILDREN_BYTE_SIZE);
       if (bytesSize != expectedBytesSize) {
+        return false;
+      }
+
+      // The number of children comes from the znode's stat, without listing them
+      long childrenCount = MetricValueUtils.getTableGaugeValue(ControllerMetrics.get(), tableNameWithType,
+          ControllerGauge.PROPERTYSTORE_SEGMENT_CHILDREN_COUNT);
+      if (childrenCount != (segmentNames != null ? segmentNames.size() : 0)) {
         return false;
       }
     }
