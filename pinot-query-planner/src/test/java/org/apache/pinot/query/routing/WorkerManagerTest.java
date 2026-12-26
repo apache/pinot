@@ -1105,14 +1105,55 @@ public class WorkerManagerTest {
             + "/*+ tableOptions(partition_function='hashcode', partition_key='col1', partition_size='4') */ "
             + "WHERE col1 = 'foo'")) {
       DispatchableSubPlan dispatchableSubPlan = compiledQuery.planQuery(0).getQueryPlan();
-      // Pruned = both segments of partitions 0 and 3.
-      assertEquals(dispatchableSubPlan.getNumSegmentsPrunedByBroker(), 4);
+      // Pruned = both segments of partitions 0 and 3, plus segO1 and segR2 of the kept partitions.
+      assertEquals(dispatchableSubPlan.getNumSegmentsPrunedByBroker(), 6);
       DispatchablePlanFragment leaf = leafFragment(dispatchableSubPlan);
       assertNotNull(leaf);
       assertEquals(leaf.getWorkerIdToSegmentsMap().size(), 2);
-      // Pruning is partition-level: surviving partitions dispatch ALL their segments, so the non-matching segO1 and
-      // segR2 are still included alongside the matching segR1 and segO2.
-      assertEquals(new HashSet<>(assignedSegments(leaf)), Set.of("segO1", "segR1", "segO2", "segR2"));
+      // A kept partition dispatches only its segments that are not provably pruned. A worker drops the table type whose
+      // segments are all pruned, so it does not send an empty request for it.
+      assertEquals(new HashSet<>(leaf.getWorkerIdToSegmentsMap().values()), Set.of(
+          Map.of(TableType.REALTIME.name(), new SegmentsToQuery(List.of("segR1"), List.of())),
+          Map.of(TableType.OFFLINE.name(), new SegmentsToQuery(List.of("segO2"), List.of()))));
+    }
+  }
+
+  @Test
+  public void testBrokerPruningPartitionedLeafKeepsSameSegmentNameOfTheOtherTableType() {
+    // Segment names are unique per physical table only, so both sides of a hybrid table can hold a segment "s". The
+    // filter prunes the offline one, which proves nothing about the realtime one.
+    QueryEnvironment queryEnvironment = newSingleServerHybridPartitionedQueryEnvironment(
+        List.of(List.of("s")), List.of(List.of("s", "t")), List.of(), List.of("s", "t"));
+    try (QueryEnvironment.CompiledQuery compiledQuery = queryEnvironment.compile(
+        "SET useBrokerPruning=true; SELECT col2 FROM testTable "
+            + "/*+ tableOptions(partition_function='hashcode', partition_key='col1', partition_size='1') */ "
+            + "WHERE col1 = 'foo'")) {
+      DispatchableSubPlan dispatchableSubPlan = compiledQuery.planQuery(0).getQueryPlan();
+      assertEquals(dispatchableSubPlan.getNumSegmentsPrunedByBroker(), 1);
+      DispatchablePlanFragment leaf = leafFragment(dispatchableSubPlan);
+      assertNotNull(leaf);
+      assertEquals(leaf.getWorkerIdToSegmentsMap(), Map.of(
+          0, Map.of(TableType.REALTIME.name(), new SegmentsToQuery(List.of("s", "t"), List.of()))));
+    }
+  }
+
+  @Test
+  public void testBrokerPruningPartitionedLeafKeepsPartitionWithSameSegmentNameOfTheOtherTableType() {
+    // Partition 0 holds only a segment "s" on each side, and the filter prunes the offline one. The realtime one must
+    // keep the partition. Partition 1 is pruned on both sides.
+    QueryEnvironment queryEnvironment = newSingleServerHybridPartitionedQueryEnvironment(
+        List.of(List.of("s"), List.of("u")), List.of(List.of("s"), List.of("v")), List.of(), List.of("s"));
+    try (QueryEnvironment.CompiledQuery compiledQuery = queryEnvironment.compile(
+        "SET useBrokerPruning=true; SELECT col2 FROM testTable "
+            + "/*+ tableOptions(partition_function='hashcode', partition_key='col1', partition_size='2') */ "
+            + "WHERE col1 = 'foo'")) {
+      DispatchableSubPlan dispatchableSubPlan = compiledQuery.planQuery(0).getQueryPlan();
+      // Offline "s", plus "u" and "v" of the dropped partition.
+      assertEquals(dispatchableSubPlan.getNumSegmentsPrunedByBroker(), 3);
+      DispatchablePlanFragment leaf = leafFragment(dispatchableSubPlan);
+      assertNotNull(leaf);
+      assertEquals(leaf.getWorkerIdToSegmentsMap(), Map.of(
+          0, Map.of(TableType.REALTIME.name(), new SegmentsToQuery(List.of("s"), List.of()))));
     }
   }
 
@@ -1475,6 +1516,30 @@ public class WorkerManagerTest {
   }
 
   @Test
+  public void testBrokerPruningPartitionedLeafDoesNotEditTheBrokerSegmentLists() {
+    // Broker pruning removes the pruned segments of the kept partitions in place, so it must do it on copies. The
+    // query with pruning removes segO1 and segR2 from its workers. The broker's own lists must still hold them, which
+    // the same query without pruning shows.
+    QueryEnvironment queryEnvironment = newHybridPartitionedQueryEnvironment(List.of("segO2"), List.of("segR1"));
+    String query = "SELECT col2 FROM testTable "
+        + "/*+ tableOptions(partition_function='hashcode', partition_key='col1', partition_size='4') */ "
+        + "WHERE col1 = 'foo'";
+    try (QueryEnvironment.CompiledQuery compiledQuery = queryEnvironment.compile(
+        "SET useBrokerPruning=true; " + query)) {
+      DispatchablePlanFragment leaf = leafFragment(compiledQuery.planQuery(0).getQueryPlan());
+      assertNotNull(leaf);
+      assertEquals(new HashSet<>(assignedSegments(leaf)), Set.of("segR1", "segO2"));
+    }
+    try (QueryEnvironment.CompiledQuery compiledQuery = queryEnvironment.compile(
+        "SET useBrokerPruning=false; " + query)) {
+      DispatchablePlanFragment leaf = leafFragment(compiledQuery.planQuery(1).getQueryPlan());
+      assertNotNull(leaf);
+      assertEquals(new HashSet<>(assignedSegments(leaf)),
+          Set.of("segO0", "segR0", "segO1", "segR1", "segO2", "segR2", "segO3", "segR3"));
+    }
+  }
+
+  @Test
   public void testPartitionedLeafWorkersCarryOptionalSegments() {
     QueryEnvironment queryEnvironment = newPartitionedQueryEnvironmentWithOptionalSegments();
     try (QueryEnvironment.CompiledQuery compiledQuery = queryEnvironment.compile(
@@ -1510,6 +1575,38 @@ public class WorkerManagerTest {
   }
 
   @Test
+  public void testBrokerPruningPartitionedLeafRemovesPrunedSegmentsWithMultiplePartitionsPerWorker() {
+    QueryEnvironment queryEnvironment = newPartitionedQueryEnvironmentWithOptionalSegments();
+    String query = "SELECT col2 FROM testTable "
+        + "/*+ tableOptions(partition_function='hashcode', partition_key='col1', partition_size='2') */ "
+        + "WHERE col1 = 'foo'";
+    try (QueryEnvironment.CompiledQuery compiledQuery = queryEnvironment.compile(
+        "SET useBrokerPruning=true; " + query)) {
+      DispatchableSubPlan dispatchableSubPlan = compiledQuery.planQuery(0).getQueryPlan();
+      // seg0, seg2 and seg3 are pruned. Partition 2 is dropped. Partitions 0 and 3 are kept for their optional
+      // segments, and the merged lists of their workers lose seg0 and seg3.
+      assertEquals(dispatchableSubPlan.getNumSegmentsPrunedByBroker(), 3);
+      DispatchablePlanFragment leaf = leafFragment(dispatchableSubPlan);
+      assertNotNull(leaf);
+      // Worker 0 scans partitions 0 and 2, worker 1 partitions 1 and 3
+      assertEquals(leaf.getWorkerIdToSegmentsMap(), Map.of(
+          0, offlineSegments(List.of(), List.of("newSeg0")),
+          1, offlineSegments(List.of("seg1"), List.of("newSeg3"))
+      ));
+    }
+    // The removal above works on the merged copies, so the same query without pruning still sees every segment.
+    try (QueryEnvironment.CompiledQuery compiledQuery = queryEnvironment.compile(
+        "SET useBrokerPruning=false; " + query)) {
+      DispatchablePlanFragment leaf = leafFragment(compiledQuery.planQuery(1).getQueryPlan());
+      assertNotNull(leaf);
+      assertEquals(leaf.getWorkerIdToSegmentsMap(), Map.of(
+          0, offlineSegments(List.of("seg0", "seg2"), List.of("newSeg0")),
+          1, offlineSegments(List.of("seg1", "seg3"), List.of("newSeg3"))
+      ));
+    }
+  }
+
+  @Test
   public void testBrokerPruningPartitionedLeafKeepsPartitionWithUnprunedOptionalSegment() {
     QueryEnvironment queryEnvironment = newPartitionedQueryEnvironmentWithOptionalSegments();
     try (QueryEnvironment.CompiledQuery compiledQuery = queryEnvironment.compile(
@@ -1518,39 +1615,85 @@ public class WorkerManagerTest {
             + "WHERE col1 = 'foo'")) {
       DispatchableSubPlan dispatchableSubPlan = compiledQuery.planQuery(0).getQueryPlan();
       // seg0, seg2 and seg3 are pruned. Only partition 2 is dropped for it: the optional segments of partitions 0 and
-      // 3 are not pruned, so their workers stay to query them.
-      assertEquals(dispatchableSubPlan.getNumSegmentsPrunedByBroker(), 1);
+      // 3 are not pruned, so their workers stay to query them, without the pruned seg0 and seg3.
+      assertEquals(dispatchableSubPlan.getNumSegmentsPrunedByBroker(), 3);
       DispatchablePlanFragment leaf = leafFragment(dispatchableSubPlan);
       assertNotNull(leaf);
       assertEquals(leaf.getWorkerIdToSegmentsMap(), Map.of(
-          0, offlineSegments(List.of("seg0"), List.of("newSeg0")),
+          0, offlineSegments(List.of(), List.of("newSeg0")),
           1, offlineSegments("seg1"),
-          2, offlineSegments(List.of("seg3"), List.of("newSeg3"))
+          2, offlineSegments(List.of(), List.of("newSeg3"))
       ));
     }
+  }
+
+  @Test
+  public void testBrokerPruningPartitionedLeafRemovesPrunedOptionalSegment() {
+    // Partition 0 is kept for seg0 and newSeg0b. Its other optional segment, newSeg0a, is pruned and must not be sent.
+    QueryEnvironment queryEnvironment = newPartitionedQueryEnvironmentWithOptionalSegments(
+        mutable("newSeg0a", "newSeg0b"), List.of("seg0", "newSeg0b"));
+    String query = "SELECT col2 FROM testTable "
+        + "/*+ tableOptions(partition_function='hashcode', partition_key='col1', partition_size='4') */ "
+        + "WHERE col1 = 'foo'";
+    try (QueryEnvironment.CompiledQuery compiledQuery = queryEnvironment.compile(
+        "SET useBrokerPruning=true; " + query)) {
+      DispatchableSubPlan dispatchableSubPlan = compiledQuery.planQuery(0).getQueryPlan();
+      // newSeg0a, plus seg1, seg2, seg3 and newSeg3 of the dropped partitions.
+      assertEquals(dispatchableSubPlan.getNumSegmentsPrunedByBroker(), 5);
+      DispatchablePlanFragment leaf = leafFragment(dispatchableSubPlan);
+      assertNotNull(leaf);
+      assertEquals(leaf.getWorkerIdToSegmentsMap(), Map.of(
+          0, offlineSegments(List.of("seg0"), List.of("newSeg0b"))));
+    }
+    // The removal works on a copy, so the same query without pruning still sees both optional segments.
+    try (QueryEnvironment.CompiledQuery compiledQuery = queryEnvironment.compile(
+        "SET useBrokerPruning=false; " + query)) {
+      DispatchablePlanFragment leaf = leafFragment(compiledQuery.planQuery(1).getQueryPlan());
+      assertNotNull(leaf);
+      assertEquals(leaf.getWorkerIdToSegmentsMap(), Map.of(
+          0, offlineSegments(List.of("seg0"), List.of("newSeg0a", "newSeg0b")),
+          1, offlineSegments("seg1"),
+          2, offlineSegments("seg2"),
+          3, offlineSegments(List.of("seg3"), List.of("newSeg3"))
+      ));
+    }
+  }
+
+  /// Returns a mutable list, like the lists the broker publishes, so that a test fails when the assignment edits them.
+  private static List<String> mutable(String... values) {
+    return new ArrayList<>(List.of(values));
   }
 
   /// Builds a QueryEnvironment for an offline partitioned table "testTable" (function Hashcode on col1) with 4
   /// partitions, where partitions 0 and 2 are fully replicated on server 1, and partitions 1 and 3 on server 2.
   /// Partition `p` holds the segment `"seg{p}"`. Partitions 0 and 3 also hold a new segment `"newSeg{p}"` that is
-  /// still waiting for replicas, which the broker lists as an optional segment. The [RoutingManager] reports `seg1` as
-  /// the only segment that survives broker pruning.
+  /// still waiting for replicas, which the broker lists as an optional segment. The [RoutingManager] reports `seg1` and
+  /// the optional segments as the ones that survive broker pruning.
   private static QueryEnvironment newPartitionedQueryEnvironmentWithOptionalSegments() {
+    return newPartitionedQueryEnvironmentWithOptionalSegments(mutable("newSeg0"),
+        List.of("seg1", "newSeg0", "newSeg3"));
+  }
+
+  /// Same as [#newPartitionedQueryEnvironmentWithOptionalSegments()], with the given optional segments in partition 0
+  /// and the given segments, optional or not, that survive broker pruning.
+  private static QueryEnvironment newPartitionedQueryEnvironmentWithOptionalSegments(
+      List<String> optionalSegmentsOfPartition0, List<String> survivingSegments) {
     ServerInstance server1 = getServerInstance("localhost", 1);
     ServerInstance server2 = getServerInstance("localhost", 2);
     Set<String> servers1 = Set.of(server1.getInstanceId());
     Set<String> servers2 = Set.of(server2.getInstanceId());
     TablePartitionReplicatedServersInfo.PartitionInfo[] partitionInfoMap =
         new TablePartitionReplicatedServersInfo.PartitionInfo[]{
-            new TablePartitionReplicatedServersInfo.PartitionInfo(servers1, List.of("seg0"), List.of("newSeg0")),
-            new TablePartitionReplicatedServersInfo.PartitionInfo(servers2, List.of("seg1")),
-            new TablePartitionReplicatedServersInfo.PartitionInfo(servers1, List.of("seg2")),
-            new TablePartitionReplicatedServersInfo.PartitionInfo(servers2, List.of("seg3"), List.of("newSeg3"))
+            new TablePartitionReplicatedServersInfo.PartitionInfo(servers1, mutable("seg0"),
+                optionalSegmentsOfPartition0),
+            new TablePartitionReplicatedServersInfo.PartitionInfo(servers2, mutable("seg1")),
+            new TablePartitionReplicatedServersInfo.PartitionInfo(servers1, mutable("seg2")),
+            new TablePartitionReplicatedServersInfo.PartitionInfo(servers2, mutable("seg3"), mutable("newSeg3"))
         };
     TablePartitionReplicatedServersInfo tablePartitionInfo = new TablePartitionReplicatedServersInfo(
         PARTITIONED_TABLE_OFFLINE, "col1", "Hashcode", 4, partitionInfoMap, List.of(), Set.of());
     RoutingTable prunedRoutingTable =
-        new RoutingTable(Map.of(server2, new SegmentsToQuery(List.of("seg1"), List.of())), List.of(), 0);
+        new RoutingTable(Map.of(server2, new SegmentsToQuery(survivingSegments, List.of())), List.of(), 0);
     return newPartitionedTableQueryEnvironment(new PartitionedRoutingManager(
         Map.of(server1.getInstanceId(), server1, server2.getInstanceId(), server2),
         Map.of(PARTITIONED_TABLE_OFFLINE, tablePartitionInfo), Map.of(PARTITIONED_TABLE_OFFLINE, prunedRoutingTable),
@@ -2997,10 +3140,44 @@ public class WorkerManagerTest {
         realtimeTableName, "col1", "Hashcode", numPartitions, realtimePartitions,
         realtimeSegmentsWithInvalidPartition, Set.of());
 
+    return newHybridPartitionedQueryEnvironment(enabledServers, offlineInfo, realtimeInfo,
+        hybridRoutingTable(servers, survivingOfflineSegments), hybridRoutingTable(servers, survivingRealtimeSegments));
+  }
+
+  /// Builds a QueryEnvironment for a hybrid partitioned table "testTable" (function Hashcode on col1) with one
+  /// partition per entry of the given lists, all on one server. Entry `p` lists the segments of partition `p`. The
+  /// [RoutingManager] reports the given surviving segments for the filtered routing query of each table type.
+  private static QueryEnvironment newSingleServerHybridPartitionedQueryEnvironment(List<List<String>> offlineSegments,
+      List<List<String>> realtimeSegments, List<String> survivingOfflineSegments,
+      List<String> survivingRealtimeSegments) {
+    ServerInstance server = getServerInstance("localhost", 1);
+    return newHybridPartitionedQueryEnvironment(Map.of(server.getInstanceId(), server),
+        singleServerPartitionInfo(PARTITIONED_TABLE_OFFLINE, server, offlineSegments),
+        singleServerPartitionInfo(PARTITIONED_TABLE + "_REALTIME", server, realtimeSegments),
+        new RoutingTable(Map.of(server, new SegmentsToQuery(survivingOfflineSegments, List.of())), List.of(), 0),
+        new RoutingTable(Map.of(server, new SegmentsToQuery(survivingRealtimeSegments, List.of())), List.of(), 0));
+  }
+
+  private static TablePartitionReplicatedServersInfo singleServerPartitionInfo(String tableNameWithType,
+      ServerInstance server, List<List<String>> segmentsPerPartition) {
+    int numPartitions = segmentsPerPartition.size();
+    TablePartitionReplicatedServersInfo.PartitionInfo[] partitions =
+        new TablePartitionReplicatedServersInfo.PartitionInfo[numPartitions];
+    for (int p = 0; p < numPartitions; p++) {
+      partitions[p] = new TablePartitionReplicatedServersInfo.PartitionInfo(Set.of(server.getInstanceId()),
+          new ArrayList<>(segmentsPerPartition.get(p)));
+    }
+    return new TablePartitionReplicatedServersInfo(tableNameWithType, "col1", "Hashcode", numPartitions, partitions,
+        List.of(), Set.of());
+  }
+
+  private static QueryEnvironment newHybridPartitionedQueryEnvironment(Map<String, ServerInstance> enabledServers,
+      TablePartitionReplicatedServersInfo offlineInfo, TablePartitionReplicatedServersInfo realtimeInfo,
+      RoutingTable offlineRoutingTable, RoutingTable realtimeRoutingTable) {
+    String realtimeTableName = PARTITIONED_TABLE + "_REALTIME";
     PartitionedRoutingManager routingManager = new PartitionedRoutingManager(enabledServers,
         Map.of(PARTITIONED_TABLE_OFFLINE, offlineInfo, realtimeTableName, realtimeInfo),
-        Map.of(PARTITIONED_TABLE_OFFLINE, hybridRoutingTable(servers, survivingOfflineSegments),
-            realtimeTableName, hybridRoutingTable(servers, survivingRealtimeSegments)),
+        Map.of(PARTITIONED_TABLE_OFFLINE, offlineRoutingTable, realtimeTableName, realtimeRoutingTable),
         false, new TimeBoundaryInfo("col3", "100"));
 
     Map<String, String> tableNameMap = new HashMap<>();
@@ -3568,16 +3745,7 @@ public class WorkerManagerTest {
     @Override
     public SegmentsToQuery getSegmentsToQuery(BrokerRequest brokerRequest, @Nullable String samplerName) {
       String tableNameWithType = brokerRequest.getQuerySource().getTableName();
-      List<String> optionalSegments = new ArrayList<>();
-      TablePartitionReplicatedServersInfo partitionInfo = _partitionInfoByTable.get(tableNameWithType);
-      if (partitionInfo != null) {
-        for (TablePartitionReplicatedServersInfo.PartitionInfo entry : partitionInfo.getPartitionInfoMap()) {
-          if (entry != null) {
-            optionalSegments.addAll(entry._optionalSegments);
-          }
-        }
-      }
-      return new SegmentsToQuery(allSegments(tableNameWithType), optionalSegments);
+      return new SegmentsToQuery(allSegments(tableNameWithType), allOptionalSegments(tableNameWithType));
     }
 
     /// Derives the pruned set the way `BaseBrokerRoutingManager` does -- everything selection offered minus what the
@@ -3591,7 +3759,9 @@ public class WorkerManagerTest {
       }
       validatePrunableFilter(brokerRequest.getPinotQuery().getFilterExpression());
       String tableNameWithType = brokerRequest.getQuerySource().getTableName();
+      // Segment selection offers the optional segments too, so the pruners can prune them like the others.
       Set<String> prunedSegments = new HashSet<>(allSegments(tableNameWithType));
+      prunedSegments.addAll(allOptionalSegments(tableNameWithType));
       String filterLiteral = firstStringLiteral(brokerRequest.getPinotQuery().getFilterExpression());
       List<String> survivingSegments =
           filterLiteral != null ? _survivingSegmentsByFilterLiteral.get(filterLiteral) : null;
@@ -3634,6 +3804,20 @@ public class WorkerManagerTest {
         }
       }
       return null;
+    }
+
+    private List<String> allOptionalSegments(String tableNameWithType) {
+      TablePartitionReplicatedServersInfo partitionInfo = _partitionInfoByTable.get(tableNameWithType);
+      if (partitionInfo == null) {
+        return List.of();
+      }
+      List<String> optionalSegments = new ArrayList<>();
+      for (TablePartitionReplicatedServersInfo.PartitionInfo entry : partitionInfo.getPartitionInfoMap()) {
+        if (entry != null) {
+          optionalSegments.addAll(entry._optionalSegments);
+        }
+      }
+      return optionalSegments;
     }
 
     private List<String> allSegments(String tableNameWithType) {
