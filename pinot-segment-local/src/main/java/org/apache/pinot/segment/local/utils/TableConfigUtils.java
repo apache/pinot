@@ -122,6 +122,7 @@ import org.apache.pinot.spi.utils.DataSizeUtils;
 import org.apache.pinot.spi.utils.Enablement;
 import org.apache.pinot.spi.utils.IngestionConfigUtils;
 import org.apache.pinot.spi.utils.JsonUtils;
+import org.apache.pinot.spi.utils.PinotDataType;
 import org.apache.pinot.spi.utils.PinotMd5Mode;
 import org.apache.pinot.spi.utils.TimeUtils;
 import org.apache.pinot.spi.utils.TimestampIndexUtils;
@@ -1073,7 +1074,9 @@ public final class TableConfigUtils {
   }
 
   /// Validates the requirements shared by upsert and dedup tables: the primary key columns exist in the schema and are
-  /// single-valued, the routing uses strict replica-group, and a REALTIME table has no tenant tag override.
+  /// single-valued, no source field config converts a UUID primary key to bytes (see
+  /// [#validateUuidPrimaryKeySourceFieldConfigs]), the routing uses strict replica-group, and a REALTIME table has no
+  /// tenant tag override.
   ///
   /// The segment assignment requirements shared with strict replica-group routing (one instance per partition, no
   /// COMPLETED segment relocation) are validated by [#validateStrictReplicaGroupRouting].
@@ -1089,6 +1092,7 @@ public final class TableConfigUtils {
             String.format("Upsert/Dedup primary key column: %s cannot be of multi-value type", primaryKeyColumn));
       }
     }
+    validateUuidPrimaryKeySourceFieldConfigs(tableConfig, schema);
     // replica group is configured for routing
     Preconditions.checkState(
         tableConfig.getRoutingConfig() != null && isRoutingStrategyAllowedForUpsert(tableConfig.getRoutingConfig()),
@@ -1099,6 +1103,55 @@ public final class TableConfigUtils {
                   && tableConfig.getTenantConfig().getTagOverrideConfig().getRealtimeCompleted() == null),
           "Invalid tenant tag override used for Upsert/Dedup table");
     }
+  }
+
+  /// Rejects a source field config that converts a UUID primary-key column (see
+  /// [DataTypeTransformerUtils#getUuidPrimaryKeyColumns]) to `BYTES` or `BYTES_ARRAY`. That conversion decodes strings
+  /// as hex, while the conversion of such a source field rejects every string that is not a UUID in canonical form (see
+  /// [DataTypeTransformerUtils#transformUuidPrimaryKeyValue]), so it accepts no string at all. `UUID` and `UUID_ARRAY`
+  /// accept the canonical form.
+  ///
+  /// A source field converted before the complex type transformation is matched under its name after
+  /// `prefixesToRename`, and one converted after it under its own name.
+  private static void validateUuidPrimaryKeySourceFieldConfigs(TableConfig tableConfig, Schema schema) {
+    IngestionConfig ingestionConfig = tableConfig.getIngestionConfig();
+    if (ingestionConfig == null || CollectionUtils.isEmpty(ingestionConfig.getSourceFieldConfigs())) {
+      return;
+    }
+    Set<String> uuidPrimaryKeyColumns = DataTypeTransformerUtils.getUuidPrimaryKeyColumns(tableConfig, schema);
+    if (uuidPrimaryKeyColumns.isEmpty()) {
+      return;
+    }
+    ComplexTypeConfig complexTypeConfig = ingestionConfig.getComplexTypeConfig();
+    Map<String, String> prefixesToRename = complexTypeConfig != null ? complexTypeConfig.getPrefixesToRename() : null;
+    for (SourceFieldConfig sourceFieldConfig : ingestionConfig.getSourceFieldConfigs()) {
+      PinotDataType dataType = sourceFieldConfig.getDataType();
+      if (dataType != PinotDataType.BYTES && dataType != PinotDataType.BYTES_ARRAY) {
+        continue;
+      }
+      String field = sourceFieldConfig.getName();
+      String column = sourceFieldConfig.isPreComplexTypeTransform() ? renamePrefix(field, prefixesToRename) : field;
+      PinotDataType uuidDataType = dataType == PinotDataType.BYTES ? PinotDataType.UUID : PinotDataType.UUID_ARRAY;
+      Preconditions.checkState(!uuidPrimaryKeyColumns.contains(column),
+          "Source field: %s of UUID primary key column: %s cannot be converted to %s, which decodes strings as hex, "
+              + "while a UUID primary key only accepts strings in canonical UUID form. Configure the source field as "
+              + "%s, or remove its SourceFieldConfig", field, column, dataType, uuidDataType);
+    }
+  }
+
+  /// Returns the name of the field after the complex type transformation renames it: the replacement of the first
+  /// prefix in `prefixesToRename` that the field starts with, followed by the rest of the field, or the field itself
+  /// when no prefix matches.
+  private static String renamePrefix(String field, @Nullable Map<String, String> prefixesToRename) {
+    if (prefixesToRename != null) {
+      for (Map.Entry<String, String> entry : prefixesToRename.entrySet()) {
+        String prefix = entry.getKey();
+        if (field.startsWith(prefix)) {
+          return entry.getValue() + field.substring(prefix.length());
+        }
+      }
+    }
+    return field;
   }
 
   /// Validates the upsert config of a table with upsert enabled: checks the requirements shared with dedup (see
