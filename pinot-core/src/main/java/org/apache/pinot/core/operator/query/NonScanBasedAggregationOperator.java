@@ -53,8 +53,13 @@ public class NonScanBasedAggregationOperator extends BaseOperator<AggregationRes
   private final int _numTotalDocs;
 
   public NonScanBasedAggregationOperator(QueryContext queryContext, DataSource[] dataSources, int numTotalDocs) {
+    this(queryContext, queryContext.getAggregationFunctions(), dataSources, numTotalDocs);
+  }
+
+  public NonScanBasedAggregationOperator(QueryContext queryContext, AggregationFunction[] aggregationFunctions,
+      DataSource[] dataSources, int numTotalDocs) {
     _queryContext = queryContext;
-    _aggregationFunctions = queryContext.getAggregationFunctions();
+    _aggregationFunctions = aggregationFunctions;
     _dataSources = dataSources;
     _numTotalDocs = numTotalDocs;
   }

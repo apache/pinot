@@ -1633,6 +1633,26 @@ public class ForwardIndexDisabledSingleValueQueriesTest extends BaseQueriesTest 
   }
 
   @Test
+  public void testDictionaryOnlyDistinctCount()
+      throws Exception {
+    disableForwardIndexForSomeColumns(true);
+    BrokerResponseNative response = getBrokerResponse(
+        "SELECT COUNT(DISTINCT column11), COUNT(DISTINCT xxh3_128(toUtf8(column11))) FROM testTable");
+    assertTrue(response.getExceptions().isEmpty());
+    assertEquals(response.getNumEntriesScannedPostFilter(), 0L);
+    Object[] row = response.getResultTable().getRows().get(0);
+    assertEquals(row[0], 5);
+    assertEquals(row[1], row[0]);
+
+    assertNull(_indexSegment.getDataSource("column12").getDictionary());
+    Object[] expected = getBrokerResponse("SET enableNullHandling = true; "
+        + "SELECT COUNT(DISTINCT column11), COUNT(DISTINCT column12) FROM testTable").getResultTable().getRows().get(0);
+    response = getBrokerResponse("SET enableNullHandling = true; SELECT COUNT(DISTINCT xxh3_128(toUtf8(column11))), "
+        + "COUNT(DISTINCT xxh3_128(toUtf8(column12))) FROM testTable");
+    assertEquals(response.getResultTable().getRows().get(0), expected);
+  }
+
+  @Test
   public void testSelectWithAggregationQueriesWithReload()
       throws Exception {
     // Transform inside aggregation not involving any forwardIndexDisabled column with group by order by
@@ -1879,10 +1899,16 @@ public class ForwardIndexDisabledSingleValueQueriesTest extends BaseQueriesTest 
 
   private void disableForwardIndexForSomeColumns()
       throws Exception {
+    disableForwardIndexForSomeColumns(false);
+  }
+
+  private void disableForwardIndexForSomeColumns(boolean rawSibling)
+      throws Exception {
     // Now disable forward index for column9 and column11 in the index loading config, while enabling inverted index
     // and range index for column9. column11 already has inverted index enabled.
     TableConfig tableConfig =
-        createTableConfig(List.of(), List.of("column6", "column7", "column9", "column11", "column17", "column18"),
+        createTableConfig(rawSibling ? List.of("column12") : List.of(),
+            List.of("column6", "column7", "column9", "column11", "column17", "column18"),
             List.of("column6", "column9"), List.of("column6", "column7", "column9", "column11"));
     IndexLoadingConfig indexLoadingConfig = new IndexLoadingConfig(tableConfig, SCHEMA);
 

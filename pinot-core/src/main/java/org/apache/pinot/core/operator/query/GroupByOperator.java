@@ -79,7 +79,7 @@ public class GroupByOperator extends BaseOperator<GroupByResultsBlock> {
   public GroupByOperator(QueryContext queryContext, AggregationInfo aggregationInfo, long numTotalDocs) {
     assert queryContext.getAggregationFunctions() != null && queryContext.getGroupByExpressions() != null;
     _queryContext = queryContext;
-    _aggregationFunctions = queryContext.getAggregationFunctions();
+    _aggregationFunctions = aggregationInfo.getFunctions();
     _groupByExpressions = queryContext.getGroupByExpressions().toArray(new ExpressionContext[0]);
     _projectOperator = aggregationInfo.getProjectOperator();
     _starTreeFunctionColumnPairs = aggregationInfo.getStarTreeFunctionColumnPairs();
@@ -151,10 +151,11 @@ public class GroupByOperator extends BaseOperator<GroupByResultsBlock> {
     GroupByExecutor groupByExecutor;
     // TODO: pass trimGroupSize to executor, who creates the result holder
     if (_starTreeFunctionColumnPairs != null) {
-      groupByExecutor = new StarTreeGroupByExecutor(_queryContext, _groupByExpressions, _projectOperator,
-          _starTreeFunctionColumnPairs);
+      groupByExecutor = new StarTreeGroupByExecutor(_queryContext, _aggregationFunctions, _groupByExpressions,
+          _projectOperator, _starTreeFunctionColumnPairs, null);
     } else {
-      groupByExecutor = new DefaultGroupByExecutor(_queryContext, _groupByExpressions, _projectOperator);
+      groupByExecutor = new DefaultGroupByExecutor(_queryContext, _aggregationFunctions, _groupByExpressions,
+          _projectOperator, null);
     }
     ValueBlock valueBlock;
 
@@ -210,14 +211,14 @@ public class GroupByOperator extends BaseOperator<GroupByResultsBlock> {
         baseBlock.setNumGroupsWarningLimitReached(numGroupsWarningLimitReached);
         return baseBlock;
       }
-      return GroupByUtils.buildGroupingSetsResultsBlock(_queryContext, _dataSchema,
+      return GroupByUtils.buildGroupingSetsResultsBlock(_queryContext, _dataSchema, _aggregationFunctions,
           groupByExecutor.getGroupKeyGenerator(), groupByExecutor.getGroupByResultHolders(),
           groupByExecutor.getNumGroups(), _groupByExpressions.length, numGroupsLimitReached,
           numGroupsWarningLimitReached);
     }
     // sort and trim segment results if needed
     if (trimSize > 0 && groupByExecutor.getNumGroups() > trimSize) {
-      TableResizer tableResizer = new TableResizer(_dataSchema, _queryContext);
+      TableResizer tableResizer = new TableResizer(_dataSchema, false, _queryContext, _aggregationFunctions);
       // intermediateRecords is always sorted after trim
       List<IntermediateRecord> intermediateRecords =
           groupByExecutor.trimGroupByResult(trimSize, tableResizer, !unsafeTrim);
@@ -238,7 +239,7 @@ public class GroupByOperator extends BaseOperator<GroupByResultsBlock> {
       // if sort-aggregate, sort the array even if it's smaller than trimSize
       // to benefit combining. This is not very large overhead since the
       // limit threshold of sort-aggregate is small
-      TableResizer tableResizer = new TableResizer(_dataSchema, _queryContext);
+      TableResizer tableResizer = new TableResizer(_dataSchema, false, _queryContext, _aggregationFunctions);
       List<IntermediateRecord> intermediateRecords =
           tableResizer.sortInSegmentResults(groupByExecutor.getGroupKeyGenerator(),
               groupByExecutor.getGroupByResultHolders(), trimSize);
