@@ -56,6 +56,7 @@ import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexWindowExclusion;
+import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.sql.type.SqlTypeUtil;
 import org.apache.pinot.calcite.rel.hint.PinotHintOptions;
@@ -1050,7 +1051,21 @@ public final class RelToPlanNodeConverter {
 
     return new JoinNode(DEFAULT_STAGE_ID, dataSchema, NodeHint.fromRelHints(join.getHints()), inputs, joinType,
         joinInfo.leftKeys, joinInfo.rightKeys, RexExpressionUtils.fromRexNodes(joinInfo.nonEquiConditions),
-        JoinNode.JoinStrategy.ASOF, RexExpressionUtils.fromRexNode(join.getMatchCondition()));
+        JoinNode.JoinStrategy.ASOF,
+        putLeftColumnFirst((RexExpression.FunctionCall) matchCondition, numLeftColumns));
+  }
+
+  /// Returns the ASOF match condition with the column of the left input as the first operand, which is the order that
+  /// the ASOF join operator requires. SQL allows both orders, so `right.x <= left.x` becomes `left.x >= right.x`.
+  private static RexExpression.FunctionCall putLeftColumnFirst(RexExpression.FunctionCall matchCondition,
+      int numLeftColumns) {
+    List<RexExpression> operands = matchCondition.getFunctionOperands();
+    if (((RexExpression.InputRef) operands.get(0)).getIndex() < numLeftColumns) {
+      return matchCondition;
+    }
+    SqlKind reversed = SqlKind.valueOf(matchCondition.getFunctionName()).reverse();
+    return new RexExpression.FunctionCall(matchCondition.getDataType(), reversed.name(),
+        List.of(operands.get(1), operands.get(0)));
   }
 
   private List<PlanNode> convertInputs(List<RelNode> inputs) {
