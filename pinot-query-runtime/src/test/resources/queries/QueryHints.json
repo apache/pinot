@@ -183,9 +183,8 @@
         "ignoreV2Optimizer": true
       },
       {
-        "description": "SEMI join broadcasting the left side emits a left row once per worker holding a match",
+        "description": "SEMI join broadcasting the left side and reading the right side locally: tbl2 is partitioned by num, so the right rows sharing a key are on one worker",
         "sql": "SELECT /*+ joinOptions(join_strategy = 'hash', left_distribution_type = 'broadcast', right_distribution_type = 'local') */ {tbl1}.num, {tbl1}.name FROM {tbl1} WHERE {tbl1}.num IN (SELECT {tbl2}.num FROM {tbl2})",
-        "expectedException": ".*SEMI join requires every right row on each worker.*",
         "ignoreV2Optimizer": true
       },
       {
@@ -766,6 +765,21 @@
         [8, "z"]
       ],
       "replicated": true
+    },
+    "tbl3" : {
+      "schema": [
+        {"name": "num", "type": "INT"},
+        {"name": "name", "type": "STRING"}
+      ],
+      "inputs": [
+        [1, "g"],
+        [4, "h"],
+        [5, "i"],
+        [8, "j"]
+      ],
+      "partitionColumns": [
+        "num"
+      ]
     }
   },
   "queries": [
@@ -814,6 +828,36 @@
       "sql": "SELECT /*+ joinOptions(right_distribution_type = 'local') */ {tbl1}.num, {tbl1}.name, {tbl2}.num, {tbl2}.val FROM {tbl1} JOIN {tbl2} /*+ tableOptions(is_replicated='true') */ ON {tbl1}.num = {tbl2}.num"
     },
     {
+      "description": "Dynamic broadcast SEMI join reading the right side from a local scan of a replicated table",
+      "sql": "SELECT /*+ joinOptions(join_strategy = 'dynamic_broadcast', right_distribution_type = 'local') */ {tbl1}.num, {tbl1}.name FROM {tbl1} WHERE {tbl1}.num IN (SELECT {tbl2}.num FROM {tbl2} /*+ tableOptions(is_replicated='true') */)",
+      "ignoreV2Optimizer": true
+    },
+    {
+      "description": "Two local dynamic broadcast SEMI joins on the same replicated table with spools on: tbl1 is on two servers and tbl3 on one, so each join needs its own scan",
+      "sql": "SET useSpools=true; SELECT /*+ joinOptions(join_strategy = 'dynamic_broadcast', right_distribution_type = 'local') */ {tbl1}.num, {tbl1}.name FROM {tbl1} WHERE {tbl1}.num IN (SELECT {tbl2}.num FROM {tbl2} /*+ tableOptions(is_replicated='true') */) UNION ALL SELECT /*+ joinOptions(join_strategy = 'dynamic_broadcast', right_distribution_type = 'local') */ {tbl3}.num, {tbl3}.name FROM {tbl3} WHERE {tbl3}.num IN (SELECT {tbl2}.num FROM {tbl2} /*+ tableOptions(is_replicated='true') */)",
+      "ignoreV2Optimizer": true
+    },
+    {
+      "description": "Local JOIN over a replicated table filtered by a local scan of a replicated table",
+      "sql": "SELECT /*+ joinOptions(left_distribution_type = 'local', right_distribution_type = 'local') */ {tbl1}.num, {tbl1}.name FROM {tbl1} JOIN (SELECT /*+ joinOptions(join_strategy = 'dynamic_broadcast', right_distribution_type = 'local') */ {tbl2}.num FROM {tbl2} /*+ tableOptions(is_replicated='true') */ WHERE {tbl2}.num IN (SELECT {tbl2}.num FROM {tbl2} /*+ tableOptions(is_replicated='true') */ WHERE {tbl2}.val <> 'z')) r ON {tbl1}.num = r.num",
+      "ignoreV2Optimizer": true
+    },
+    {
+      "description": "Local JOIN over the distinct values of a replicated table: every worker computes all of them",
+      "sql": "SELECT /*+ joinOptions(left_distribution_type = 'local', right_distribution_type = 'local') */ {tbl1}.name, r.num FROM {tbl1} JOIN (SELECT DISTINCT {tbl2}.num FROM {tbl2} /*+ tableOptions(is_replicated='true') */) r ON {tbl1}.num = r.num",
+      "ignoreV2Optimizer": true
+    },
+    {
+      "description": "Local JOIN over a replicated table grouped on the worker that scans it",
+      "sql": "SELECT /*+ joinOptions(left_distribution_type = 'local', right_distribution_type = 'local') */ {tbl1}.num, {tbl1}.name, r.cnt FROM {tbl1} JOIN (SELECT {tbl2}.num, COUNT(*) AS cnt FROM {tbl2} /*+ tableOptions(is_replicated='true') */ GROUP BY {tbl2}.num) r ON {tbl1}.num = r.num",
+      "ignoreV2Optimizer": true
+    },
+    {
+      "description": "Local scan of a replicated table against a hashed side with several workers per server: each server splits the table across its workers the way the other side is hashed",
+      "sql": "SET stageParallelism=2; SELECT /*+ joinOptions(left_distribution_type = 'hash', right_distribution_type = 'local') */ {tbl1}.num, {tbl1}.name, {tbl2}.val FROM {tbl1} JOIN {tbl2} /*+ tableOptions(is_replicated='true') */ ON {tbl1}.num = {tbl2}.num",
+      "ignoreV2Optimizer": true
+    },
+    {
       "description": "Local JOIN of a UNION ALL, whose inputs have different numbers of workers, and a replicated table that a colocated IN filter splits across its workers",
       "sql": "SET useSpools=false; SELECT /*+ joinOptions(left_distribution_type = 'local', right_distribution_type = 'local') */ f.num, d.val FROM (SELECT num FROM {tbl1} UNION ALL SELECT MAX(num) FROM {tbl1}) f JOIN (SELECT /*+ joinOptions(is_colocated_by_join_keys = 'true') */ num, val FROM {tbl2} /*+ tableOptions(is_replicated='true') */ WHERE num IN (SELECT num FROM {tbl1})) d ON f.num = d.num"
     },
@@ -849,9 +893,20 @@
       "ignoreV2Optimizer": true
     },
     {
+      "description": "JOIN hashing the left side against the same filtered replicated table",
+      "sql": "SELECT /*+ joinOptions(left_distribution_type = 'hash', right_distribution_type = 'local') */ {tbl1}.num, {tbl1}.name FROM {tbl1} JOIN (SELECT {tbl2}.num FROM {tbl2} /*+ tableOptions(is_replicated='true') */ WHERE {tbl2}.num IN (SELECT {tbl1}.num FROM {tbl1} WHERE {tbl1}.name <> 'z')) r ON {tbl1}.num = r.num",
+      "ignoreV2Optimizer": true
+    },
+    {
       "description": "RIGHT JOIN reading locally a replicated table filtered by a dynamic broadcast SEMI join that broadcasts its right side: every worker keeps the same rows of the table and would emit the unmatched ones",
       "sql": "SELECT /*+ joinOptions(left_distribution_type = 'local', right_distribution_type = 'local') */ {tbl1}.num, r.num FROM {tbl1} RIGHT JOIN (SELECT {tbl2}.num FROM {tbl2} /*+ tableOptions(is_replicated='true') */ WHERE {tbl2}.num IN (SELECT {tbl1}.num FROM {tbl1} WHERE {tbl1}.name <> 'z')) r ON {tbl1}.num = r.num",
       "expectedException": ".*RIGHT join requires every left row on each worker.*",
+      "ignoreV2Optimizer": true
+    },
+    {
+      "description": "Grouped count over a replicated table filtered by a dynamic broadcast SEMI join: every worker counts every row of the table",
+      "sql": "SELECT /*+ joinOptions(left_distribution_type = 'local', right_distribution_type = 'broadcast') */ {tbl2}.val, COUNT(*) FROM {tbl2} /*+ tableOptions(is_replicated='true') */ WHERE {tbl2}.num IN (SELECT {tbl1}.num FROM {tbl1}) GROUP BY {tbl2}.val",
+      "expectedException": ".*Cannot send the rows of table.*",
       "ignoreV2Optimizer": true
     },
     {

@@ -92,10 +92,10 @@ public class MailboxAssignmentVisitor extends DefaultPostOrderTraversalVisitor<V
               && sendNode.getKeys().isEmpty()
               && (DispatchablePlanMetadata.UNKNOWN_PARTITION_FUNCTION.equals(senderMetadata.getPartitionFunction())
                   || ((hasServerWorkerIds(senderMetadata) || hasServerWorkerIds(receiverMetadata))
-                      && !senderServerMap.equals(receiverServerMap)))) {
+                      && !standForSameServers(senderMetadata, receiverMetadata)))) {
             // The build side of a dynamic broadcast join whose worker ids do not pair with those of the receiver: the
-            // rows of the sender follow no partitioning, or the worker ids of one of the stages stand for its servers
-            // and the stages have different workers, which broker pruning can leave them with. Send the values to
+            // rows of the sender follow no partitioning, or the worker ids of one of the stages stand for servers and
+            // the two stand for different ones, which broker pruning can leave them with. Send the values to
             // every receiver instead, which filters the same rows as long as each row of the receiver is on one
             // worker. A replicated table is on every worker, and its plan counts on the values to leave each of its
             // rows on one of them, which only a single worker does.
@@ -141,10 +141,13 @@ public class MailboxAssignmentVisitor extends DefaultPostOrderTraversalVisitor<V
                   MailboxInfo::ofSenders);
             }
           }
-        } else if (senderMetadata.isPrePartitioned() && isDirectExchangeCompatible(senderMetadata, receiverMetadata)) {
+        } else if (originalDistributionType != RelDistribution.Type.BROADCAST_DISTRIBUTED
+            && senderMetadata.isPrePartitioned()
+            && isDirectExchangeCompatible(senderMetadata, receiverMetadata)) {
           // Direct exchange: the data is already pre-partitioned, so send it 1-to-1 to the worker with the same worker
           // id (with parallelism, fan out each sender worker to a contiguous range of receiver workers). The
-          // co-location handling is the same as SINGLETON, see computeDirectExchange.
+          // co-location handling is the same as SINGLETON, see computeDirectExchange. A broadcast is never direct:
+          // every receiver needs every row, however the rows are partitioned.
           int parallelism = numReceivers / numSenders;
           computeDirectExchange(senderMailboxesMap, receiverMailboxesMap, senderStageId, receiverStageId,
               senderServerMap, receiverServerMap, numSenders, parallelism, senderMetadata, receiverMetadata);
@@ -165,6 +168,12 @@ public class MailboxAssignmentVisitor extends DefaultPostOrderTraversalVisitor<V
   /// partitions of that stage, and none otherwise.
   private static boolean hasServerWorkerIds(DispatchablePlanMetadata metadata) {
     return metadata.getPartitionFunction() == null;
+  }
+
+  /// Returns whether the worker ids of the two stages stand for the same servers, see
+  /// [DispatchablePlanMetadata#getWorkerIdToPairedServerInstanceMap].
+  private static boolean standForSameServers(DispatchablePlanMetadata first, DispatchablePlanMetadata second) {
+    return first.getWorkerIdToPairedServerInstanceMap().equals(second.getWorkerIdToPairedServerInstanceMap());
   }
 
   /// Returns whether worker `k` of the sender of a local exchange pairs with worker `k` of the receiver, or with its
