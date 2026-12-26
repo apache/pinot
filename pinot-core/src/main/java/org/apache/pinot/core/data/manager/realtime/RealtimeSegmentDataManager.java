@@ -63,6 +63,7 @@ import org.apache.pinot.segment.local.data.manager.SegmentDataManager;
 import org.apache.pinot.segment.local.dedup.DedupContext;
 import org.apache.pinot.segment.local.dedup.PartitionDedupMetadataManager;
 import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl;
+import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl.IndexingOutcome;
 import org.apache.pinot.segment.local.io.writer.impl.DirectMemoryManager;
 import org.apache.pinot.segment.local.io.writer.impl.MmapMemoryManager;
 import org.apache.pinot.segment.local.realtime.DecodeRetryTracker;
@@ -876,28 +877,46 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
           for (GenericRow transformedRow : transformedRows) {
             try {
               canTakeMore = _realtimeSegment.index(transformedRow, metadata);
-              indexedMessageCount++;
-              _lastRowMetadata = metadata;
-              _lastConsumedTimestampMs = System.currentTimeMillis();
-              realtimeRowsConsumedMeter =
-                  _serverMetrics.addMeteredTableValue(_clientId, ServerMeter.REALTIME_ROWS_CONSUMED, 1,
-                      realtimeRowsConsumedMeter);
-              _serverMetrics.addMeteredGlobalValue(ServerMeter.REALTIME_ROWS_CONSUMED, 1L);
-
-              int recordSerializedValueLength = _lastRowMetadata.getRecordSerializedSize();
-              if (recordSerializedValueLength > 0) {
-                realtimeBytesIngestedMeter =
-                    _serverMetrics.addMeteredTableValue(_clientId, ServerMeter.REALTIME_BYTES_CONSUMED,
-                        recordSerializedValueLength, realtimeBytesIngestedMeter);
-                _serverMetrics.addMeteredGlobalValue(ServerMeter.REALTIME_BYTES_CONSUMED, recordSerializedValueLength);
-              }
             } catch (Exception e) {
-              _numRowsErrored++;
-              _numBytesDropped += rowSizeInBytes;
               String errorMessage =
                   "Caught exception while indexing the record at offset: " + offset + " , row: " + transformedRow;
               _segmentLogger.error(errorMessage, e);
               _realtimeTableDataManager.addSegmentError(_segmentNameStr, new SegmentErrorInfo(now(), errorMessage, e));
+              // continueOnError=false finishes a repairable row, then rethrows. Count a completed row as consumed.
+              boolean published = _realtimeSegment.getLastIndexingOutcome() == IndexingOutcome.PUBLISHED;
+              if (!published) {
+                _numRowsErrored++;
+                _numBytesDropped += rowSizeInBytes;
+              }
+              if (_realtimeSegment.hasUnrecoverableIndexingFailure()) {
+                throw new RuntimeException(errorMessage, e);
+              }
+              canTakeMore = _realtimeSegment.canTakeMoreRows();
+              if (!published) {
+                continue;
+              }
+            }
+            if (_realtimeSegment.getLastIndexingOutcome() == IndexingOutcome.REJECTED) {
+              // continueOnError=true rolled back a metric rollup and returned normally. Count it as an errored row,
+              // not a consumed one; the offset still advances past it.
+              _numRowsErrored++;
+              _numBytesDropped += rowSizeInBytes;
+              continue;
+            }
+            indexedMessageCount++;
+            _lastRowMetadata = metadata;
+            _lastConsumedTimestampMs = System.currentTimeMillis();
+            realtimeRowsConsumedMeter =
+                _serverMetrics.addMeteredTableValue(_clientId, ServerMeter.REALTIME_ROWS_CONSUMED, 1,
+                    realtimeRowsConsumedMeter);
+            _serverMetrics.addMeteredGlobalValue(ServerMeter.REALTIME_ROWS_CONSUMED, 1L);
+
+            int recordSerializedValueLength = metadata.getRecordSerializedSize();
+            if (recordSerializedValueLength > 0) {
+              realtimeBytesIngestedMeter =
+                  _serverMetrics.addMeteredTableValue(_clientId, ServerMeter.REALTIME_BYTES_CONSUMED,
+                      recordSerializedValueLength, realtimeBytesIngestedMeter);
+              _serverMetrics.addMeteredGlobalValue(ServerMeter.REALTIME_BYTES_CONSUMED, recordSerializedValueLength);
             }
           }
         }
@@ -1721,10 +1740,18 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
   /// Confirmed CRC mismatches are counted via {@link ServerMeter#SEGMENT_BUILD_WITH_CRC_MISMATCH} regardless of
   /// whether the caller's download fallback succeeds. Build failures and CRC-read errors are not counted.
   ///
+  /// Never builds a consuming segment that has an unrecoverable indexing failure.
+  ///
   /// @param committedSegmentZKMetadata committed ZK metadata carrying the CRC, or `null` to skip the check
   /// @return `true` if the consuming segment was replaced with the local copy; `false` if the caller should download
   protected boolean buildSegmentAndReplace(@Nullable SegmentZKMetadata committedSegmentZKMetadata)
       throws Exception {
+    if (_realtimeSegment.hasUnrecoverableIndexingFailure()) {
+      // Covers the KEEP response and a successful catch-up: a terminal segment must be downloaded, never built.
+      _segmentLogger.warn("Skipping local build of segment: {} after an unrecoverable indexing failure",
+          _segmentNameStr);
+      return false;
+    }
     SegmentBuildDescriptor descriptor;
     try {
       descriptor = buildSegmentInternal(false);
@@ -1988,6 +2015,14 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
         case HOLDING:
         case COMMITTING:
         case INITIAL_CONSUMING:
+          if (_realtimeSegment.hasUnrecoverableIndexingFailure()) {
+            // The consumer thread hit a terminal indexing failure; once stopping, run() swallows it, so the state
+            // never became ERROR. The in-memory rows cannot be sealed, so never build them locally.
+            _segmentLogger.warn("State {}. Consuming segment has an unrecoverable indexing failure. Downloading to "
+                + "replace", _state);
+            downloadSegmentAndReplace(segmentZKMetadata);
+            break;
+          }
           // WARNING: DOWNLOAD mode with pauseless ingestion can trigger a race condition where the
           // committing (lead) server downloads the segment instead of building it locally, causing it
           // to go missing. See https://github.com/apache/pinot/pull/17885 for details.
@@ -2357,7 +2392,8 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
         .setTextIndexConfig(consumingIndexLoadingConfig.getMultiColTextIndexConfig())
         .setDropRecordOnPartitionMismatch(ingestionConfig != null
             && ingestionConfig.getStreamIngestionConfig() != null
-            && ingestionConfig.getStreamIngestionConfig().isDropRecordOnPartitionMismatch());
+            && ingestionConfig.getStreamIngestionConfig().isDropRecordOnPartitionMismatch())
+        .setContinueOnError(ingestionConfig != null && ingestionConfig.isContinueOnError());
 
     // Create message decoder
     Set<String> fieldsToRead = IngestionUtils.getFieldsForRecordExtractor(_tableConfig, _schema);

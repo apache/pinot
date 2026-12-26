@@ -528,6 +528,26 @@ public class ConcurrentMapPartitionUpsertMetadataManagerForConsistentDeletes
   }
 
   @Override
+  public boolean supportsOutOfOrderRecordCheck() {
+    // Exact class: a subclass overriding doAddRecord() keeps the addRecord()-first order unless it opts in.
+    return getClass() == ConcurrentMapPartitionUpsertMetadataManagerForConsistentDeletes.class;
+  }
+
+  @Override
+  public boolean isOutOfOrderRecord(RecordInfo recordInfo) {
+    if (!startOperation()) {
+      return true;
+    }
+    try {
+      RecordLocation current = _primaryKeyToRecordLocationMap.get(
+          HashUtils.hashPrimaryKey(recordInfo.getPrimaryKey(), _hashFunction));
+      return current != null && recordInfo.getComparisonValue().compareTo(current.getComparisonValue()) < 0;
+    } finally {
+      finishOperation();
+    }
+  }
+
+  @Override
   protected boolean doAddRecord(MutableSegment segment, RecordInfo recordInfo) {
     AtomicBoolean isOutOfOrderRecord = new AtomicBoolean(false);
     ThreadSafeMutableRoaringBitmap validDocIds = Objects.requireNonNull(segment.getValidDocIds());
@@ -567,9 +587,13 @@ public class ConcurrentMapPartitionUpsertMetadataManagerForConsistentDeletes
               if (segment == currentSegment) {
                 return currentRecordLocation;
               } else {
+                // With the order precheck, the consuming segment drops out-of-order records before writing them, so
+                // a record reaching here was written: a newer record arrived after the precheck. It occurs in this
+                // segment, and removeSegment() will decrement for it, so count it.
+                boolean recordDropped = _context.isDropOutOfOrderRecord() && !supportsOutOfOrderRecordCheck();
                 return new RecordLocation(currentSegment, currentRecordLocation.getDocId(),
                     currentRecordLocation.getComparisonValue(),
-                    _context.isDropOutOfOrderRecord() ? currentRecordLocation.getDistinctSegmentCount()
+                    recordDropped ? currentRecordLocation.getDistinctSegmentCount()
                         : RecordLocation.incrementSegmentCount(currentRecordLocation.getDistinctSegmentCount()));
               }
             }

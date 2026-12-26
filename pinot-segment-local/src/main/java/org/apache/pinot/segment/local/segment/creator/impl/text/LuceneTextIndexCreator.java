@@ -63,9 +63,9 @@ import org.slf4j.LoggerFactory;
 ///
 /// Each document takes the next doc id. A document Lucene rejects for a term longer than it allows is replaced by a
 /// document that holds only its doc id and no text, so it still has one live Lucene document and the documents after it
-/// keep their doc ids. A consuming index (`commit` false) then rethrows the failure for the segment to record, and an
-/// immutable index logs it and builds on, as the segment keeps the row. Any other failure to add a document is
-/// rethrown.
+/// keep their doc ids. A consuming index (`commit` false) then throws a [RejectedTextDocumentException] for the segment
+/// to record, and an immutable index logs the failure and builds on, as the segment keeps the row. Any other failure to
+/// add a document is rethrown.
 public class LuceneTextIndexCreator extends AbstractTextIndexCreator {
   private static final Logger LOGGER = LoggerFactory.getLogger(LuceneTextIndexCreator.class);
   /// Stored Pinot document ID used by mutable and legacy immutable indexes.
@@ -390,7 +390,7 @@ public class LuceneTextIndexCreator extends AbstractTextIndexCreator {
       throw new RuntimeException(errorMessage, failure);
     }
     if (!_commitOnClose) {
-      throw new RuntimeException(errorMessage, failure);
+      throw new RejectedTextDocumentException(errorMessage, failure);
     }
     LOGGER.warn("{}, added a document without text in its place", errorMessage, failure);
   }
