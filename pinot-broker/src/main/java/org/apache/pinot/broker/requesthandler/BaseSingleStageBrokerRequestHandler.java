@@ -994,17 +994,19 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       }
     }
 
-    int numUnavailableSegments = unavailableSegments.size();
+    int numUnavailableSegments = selectedRoutingManager.getNumSegments(tableName, unavailableSegments);
     requestContext.setNumUnavailableSegments(numUnavailableSegments);
 
-    if (numUnavailableSegments > 0) {
+    if (!unavailableSegments.isEmpty()) {
       String errorMessage;
-      if (numUnavailableSegments > MAX_UNAVAILABLE_SEGMENTS_TO_PRINT_IN_QUERY_EXCEPTION) {
-        errorMessage = String.format("%d segments unavailable, sampling %d: %s", numUnavailableSegments,
+      String entries = describeIdealStateEntries(unavailableSegments.size(), numUnavailableSegments);
+      if (unavailableSegments.size() > MAX_UNAVAILABLE_SEGMENTS_TO_PRINT_IN_QUERY_EXCEPTION) {
+        errorMessage = String.format("%d segments unavailable%s, sampling %d: %s", numUnavailableSegments, entries,
             MAX_UNAVAILABLE_SEGMENTS_TO_PRINT_IN_QUERY_EXCEPTION,
             unavailableSegments.subList(0, MAX_UNAVAILABLE_SEGMENTS_TO_PRINT_IN_QUERY_EXCEPTION));
       } else {
-        errorMessage = String.format("%d segments unavailable: %s", numUnavailableSegments, unavailableSegments);
+        errorMessage =
+            String.format("%d segments unavailable%s: %s", numUnavailableSegments, entries, unavailableSegments);
       }
       String realtimeRoutingPolicy = realtimeBrokerRequest != null ? getRoutingPolicy(realtimeTableConfig) : null;
       String offlineRoutingPolicy = offlineBrokerRequest != null ? getRoutingPolicy(offlineTableConfig) : null;

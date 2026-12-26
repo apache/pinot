@@ -19,6 +19,7 @@
 package org.apache.pinot.broker.routing.manager;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -106,6 +107,11 @@ public class MultiClusterRoutingManager implements RoutingManager {
   public RoutingTable getRoutingTable(BrokerRequest brokerRequest, String tableNameWithType, long requestId) {
     RoutingTable localTable = _localClusterRoutingManager.getRoutingTable(brokerRequest, tableNameWithType, requestId);
     return combineRoutingTables(localTable, tableNameWithType, brokerRequest, requestId);
+  }
+
+  @Override
+  public int getNumSegments(String tableName, Collection<String> segmentNames) {
+    return _localClusterRoutingManager.getNumSegments(tableName, segmentNames);
   }
 
   private RoutingTable combineRoutingTables(@Nullable RoutingTable localTable, String tableNameWithType,
