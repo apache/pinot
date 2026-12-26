@@ -24,8 +24,12 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URL;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Random;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import org.apache.commons.io.FileUtils;
 import org.apache.helix.AccessOption;
 import org.apache.helix.HelixManager;
@@ -40,11 +44,13 @@ import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoa
 import org.apache.pinot.segment.local.segment.creator.SegmentTestUtils;
 import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
+import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.utils.SegmentLocks;
 import org.apache.pinot.segment.local.utils.SegmentOperationsThrottler;
 import org.apache.pinot.segment.local.utils.SegmentOperationsThrottlerSet;
 import org.apache.pinot.segment.local.utils.SegmentReloadSemaphore;
 import org.apache.pinot.segment.local.utils.ServerReloadJobStatusCache;
+import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.SegmentMetadata;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
@@ -373,6 +379,70 @@ public class DimensionTableDataManagerTest {
     // confirm table is cleaned up
     assertFalse(tableDataManager.containsKey(key));
     assertNull(tableDataManager.lookupRow(key));
+  }
+
+  @Test
+  public void testConcurrentLookupWithoutPreLoad()
+      throws Exception {
+    TableConfig tableConfig = getTableConfig(true, false);
+    Schema schema = new Schema.SchemaBuilder()
+        .setSchemaName("dimBaseballTeams")
+        .addSingleValueDimension("teamID", DataType.STRING)
+        .addSingleValueDimension("teamRank", DataType.INT)
+        .setPrimaryKeyColumns(List.of("teamID"))
+        .build();
+    int numTeams = 1000;
+    List<GenericRow> rows = new ArrayList<>(numTeams);
+    for (int i = 0; i < numTeams; i++) {
+      GenericRow row = new GenericRow();
+      row.putValue("teamID", "team" + i);
+      row.putValue("teamRank", i);
+      rows.add(row);
+    }
+    File outDir = new File(TEMP_DIR, "teamRanks");
+    SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
+    config.setOutDir(outDir.getAbsolutePath());
+    config.setSegmentName("teamRanks");
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, new GenericRowRecordReader(rows));
+    driver.build();
+    ImmutableSegment segment = ImmutableSegmentLoader.load(new File(outDir, "teamRanks"),
+        new IndexLoadingConfig(tableConfig, schema), SEGMENT_OPERATIONS_THROTTLER);
+    // The forward index of a sorted column keeps the position of the last read in its reader context
+    assertTrue(segment.getDataSource("teamRank").getDataSourceMetadata().isSorted());
+    DimensionTableDataManager tableDataManager = makeTableDataManager(tableConfig, schema);
+    tableDataManager.addSegment(segment);
+
+    int numThreads = 8;
+    int numLookupsPerThread = 10_000;
+    ExecutorService executorService = Executors.newFixedThreadPool(numThreads);
+    try {
+      List<Future<?>> futures = new ArrayList<>(numThreads);
+      for (int i = 0; i < numThreads; i++) {
+        Random random = new Random(i);
+        futures.add(executorService.submit(() -> {
+          for (int j = 0; j < numLookupsPerThread; j++) {
+            int rank = random.nextInt(numTeams);
+            PrimaryKey key = new PrimaryKey(new Object[]{"team" + rank});
+            switch (j % 3) {
+              case 0:
+                assertEquals(tableDataManager.lookupRow(key).getValue("teamRank"), rank);
+                break;
+              case 1:
+                assertEquals(tableDataManager.lookupValue(key, "teamRank"), rank);
+                break;
+              default:
+                assertEquals(tableDataManager.lookupValues(key, new String[]{"teamRank"}), new Object[]{rank});
+                break;
+            }
+          }
+        }));
+      }
+      for (Future<?> future : futures) {
+        future.get();
+      }
+    } finally {
+      executorService.shutdownNow();
+    }
   }
 
   @DataProvider(name = "options")

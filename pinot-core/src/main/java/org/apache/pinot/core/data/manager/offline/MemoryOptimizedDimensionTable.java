@@ -36,6 +36,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 
+/// Dimension table that keeps only the primary keys in memory, each mapped to the segment and the document holding its
+/// row, and reads the other values from the segments on each lookup.
+///
+/// Lookups can run concurrently. A [PinotSegmentRecordReader] is not thread-safe: it keeps read state per column, such
+/// as the position of a sorted forward index or the decompressed chunk of a raw one, so lookups on the same segment
+/// synchronize on its record reader.
 public class MemoryOptimizedDimensionTable implements DimensionTable {
   private static final Logger LOGGER = LoggerFactory.getLogger(MemoryOptimizedDimensionTable.class);
 
@@ -96,7 +102,9 @@ public class MemoryOptimizedDimensionTable implements DimensionTable {
     int readerIdx = (int) (readerIdxAndDocId >> 32);
 
     PinotSegmentRecordReader recordReader = _recordReaders.get(readerIdx);
-    recordReader.getRecord(docId, reuse);
+    synchronized (recordReader) {
+      recordReader.getRecord(docId, reuse);
+    }
     for (String column : _primaryKeyColumns) {
       Object value = reuse.getValue(column);
       if (value instanceof byte[]) {
@@ -118,7 +126,10 @@ public class MemoryOptimizedDimensionTable implements DimensionTable {
     int readerIdx = (int) (readerIdxAndDocId >> 32);
 
     PinotSegmentRecordReader recordReader = _recordReaders.get(readerIdx);
-    Object value = recordReader.getValue(docId, columnName);
+    Object value;
+    synchronized (recordReader) {
+      value = recordReader.getValue(docId, columnName);
+    }
     if (_primaryKeyColumns.contains(columnName) && value instanceof byte[]) {
       value = new ByteArray((byte[]) value);
     }
@@ -139,10 +150,12 @@ public class MemoryOptimizedDimensionTable implements DimensionTable {
 
     int numColumns = columnNames.length;
     Object[] values = new Object[numColumns];
-    for (int i = 0; i < numColumns; i++) {
-      values[i] = recordReader.getValue(docId, columnNames[i]);
-      if (_primaryKeyColumns.contains(columnNames[i]) && values[i] instanceof byte[]) {
-        values[i] = new ByteArray((byte[]) values[i]);
+    synchronized (recordReader) {
+      for (int i = 0; i < numColumns; i++) {
+        values[i] = recordReader.getValue(docId, columnNames[i]);
+        if (_primaryKeyColumns.contains(columnNames[i]) && values[i] instanceof byte[]) {
+          values[i] = new ByteArray((byte[]) values[i]);
+        }
       }
     }
     return values;
