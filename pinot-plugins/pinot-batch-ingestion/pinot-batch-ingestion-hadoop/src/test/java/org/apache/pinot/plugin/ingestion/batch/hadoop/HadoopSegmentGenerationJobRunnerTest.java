@@ -21,13 +21,17 @@ package org.apache.pinot.plugin.ingestion.batch.hadoop;
 import com.google.common.collect.Lists;
 import com.google.gson.Gson;
 import java.io.File;
+import java.io.IOException;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.pinot.plugin.ingestion.batch.common.SegmentGenerationJobUtils;
 import org.apache.pinot.plugin.inputformat.csv.CSVRecordReader;
 import org.apache.pinot.plugin.inputformat.csv.CSVRecordReaderConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
@@ -35,7 +39,9 @@ import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.Schema.SchemaBuilder;
+import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.filesystem.LocalPinotFS;
+import org.apache.pinot.spi.filesystem.PinotFSFactory;
 import org.apache.pinot.spi.ingestion.batch.spec.ExecutionFrameworkSpec;
 import org.apache.pinot.spi.ingestion.batch.spec.PinotFSSpec;
 import org.apache.pinot.spi.ingestion.batch.spec.RecordReaderSpec;
@@ -45,6 +51,11 @@ import org.apache.pinot.spi.plugin.PluginManager;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.testng.Assert;
 import org.testng.annotations.Test;
+
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 public class HadoopSegmentGenerationJobRunnerTest {
 
@@ -169,5 +180,111 @@ public class HadoopSegmentGenerationJobRunnerTest {
     Assert.assertTrue(newSegmentFile.length() > 0);
 
     // FUTURE - validate contents of file?
+
+    // Now make the final move from staging fail. The overwrite deletes the old output first, so the staging directory
+    // holds the only copy of the new segment and has to be kept.
+    PinotFSSpec failingFSSpec = new PinotFSSpec();
+    failingFSSpec.setScheme("file");
+    failingFSSpec.setClassName(FailingMoveLocalPinotFS.class.getName());
+    jobSpec.setPinotFSSpecs(List.of(failingFSSpec));
+    try {
+      HadoopSegmentGenerationJobRunner failingJobRunner = new HadoopSegmentGenerationJobRunner(jobSpec);
+      Assert.expectThrows(IOException.class, failingJobRunner::run);
+    } finally {
+      PinotFSFactory.register("file", LocalPinotFS.class.getName(), new PinotConfiguration());
+    }
+    Assert.assertFalse(newSegmentFile.exists());
+    Assert.assertTrue(new File(stagingDir, "segmentTar/" + outputFilename).length() > 0);
+  }
+
+  @Test
+  public void testFailedStagingCleanupAbortsBeforeJob()
+      throws Exception {
+    File testDir = Files.createTempDirectory("testFailedStagingCleanupAbortsBeforeJob-").toFile();
+    File inputDir = new File(testDir, "input");
+    inputDir.mkdirs();
+    FileUtils.writeLines(new File(inputDir, "input.csv"), Lists.newArrayList("col1,col2", "value1,1", "value2,2"));
+
+    File outputDir = new File(testDir, "output");
+    File schemaFile = new File(testDir, "myTable.schema");
+    Schema schema = new SchemaBuilder()
+        .setSchemaName("myTable")
+        .addSingleValueDimension("col1", DataType.STRING)
+        .addMetric("col2", DataType.INT)
+        .build();
+    FileUtils.write(schemaFile, schema.toPrettyJsonString(), StandardCharsets.UTF_8);
+
+    File tableConfigFile = new File(testDir, "myTable.table");
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE)
+        .setTableName("myTable")
+        .setNumReplicas(1)
+        .build();
+    FileUtils.write(tableConfigFile, tableConfig.toJsonString(), StandardCharsets.UTF_8);
+
+    File stagingDir = new File(testDir, "staging");
+    File stagingSegmentTarDir = new File(stagingDir, "segmentTar");
+    stagingSegmentTarDir.mkdirs();
+    FileUtils.writeStringToFile(new File(stagingSegmentTarDir, "myTable_OFFLINE_retained.tar.gz"), "retained",
+        StandardCharsets.UTF_8);
+
+    SegmentGenerationJobSpec jobSpec = new SegmentGenerationJobSpec();
+    jobSpec.setJobType("SegmentCreation");
+    jobSpec.setInputDirURI(inputDir.toURI().toString());
+    jobSpec.setOutputDirURI(outputDir.toURI().toString());
+    jobSpec.setOverwriteOutput(true);
+
+    RecordReaderSpec recordReaderSpec = new RecordReaderSpec();
+    recordReaderSpec.setDataFormat("csv");
+    recordReaderSpec.setClassName(CSVRecordReader.class.getName());
+    recordReaderSpec.setConfigClassName(CSVRecordReaderConfig.class.getName());
+    jobSpec.setRecordReaderSpec(recordReaderSpec);
+
+    TableSpec tableSpec = new TableSpec();
+    tableSpec.setTableName("myTable");
+    tableSpec.setSchemaURI(schemaFile.toURI().toString());
+    tableSpec.setTableConfigURI(tableConfigFile.toURI().toString());
+    jobSpec.setTableSpec(tableSpec);
+
+    ExecutionFrameworkSpec efSpec = new ExecutionFrameworkSpec();
+    efSpec.setName("hadoop");
+    efSpec.setSegmentGenerationJobRunnerClassName(HadoopSegmentGenerationJobRunner.class.getName());
+    efSpec.setExtraConfigs(new HashMap<>(Map.of(SegmentGenerationJobUtils.STAGING_DIR, stagingDir.toURI().toString())));
+    jobSpec.setExecutionFrameworkSpec(efSpec);
+
+    PinotFSSpec failingDeleteFSSpec = new PinotFSSpec();
+    failingDeleteFSSpec.setScheme("file");
+    failingDeleteFSSpec.setClassName(FailingDeleteLocalPinotFS.class.getName());
+    jobSpec.setPinotFSSpecs(List.of(failingDeleteFSSpec));
+
+    IOException thrown;
+    try {
+      thrown = expectThrows(IOException.class, () -> new HadoopSegmentGenerationJobRunner(jobSpec).run());
+    } finally {
+      PinotFSFactory.register("file", LocalPinotFS.class.getName(), new PinotConfiguration());
+    }
+
+    assertTrue(thrown.getMessage().contains(stagingDir.toURI().toString()));
+    assertEquals(outputDir.list(), new String[0]);
+    assertFalse(new File(stagingDir, "input").exists());
+    assertEquals(Set.of(stagingSegmentTarDir.list()), Set.of("myTable_OFFLINE_retained.tar.gz"));
+  }
+
+  /// Fails every move, like a deep store that breaks during the final move from staging. The mappers only copy files
+  /// into staging, so only that final move is affected.
+  public static class FailingMoveLocalPinotFS extends LocalPinotFS {
+    @Override
+    public boolean doMove(URI srcUri, URI dstUri)
+        throws IOException {
+      throw new IOException("Injected failure moving " + srcUri);
+    }
+  }
+
+  /// Returns `false` from [#delete] without removing the path, simulating a filesystem whose cleanup fails without
+  /// throwing.
+  public static class FailingDeleteLocalPinotFS extends LocalPinotFS {
+    @Override
+    public boolean delete(URI segmentUri, boolean forceDelete) {
+      return false;
+    }
   }
 }
