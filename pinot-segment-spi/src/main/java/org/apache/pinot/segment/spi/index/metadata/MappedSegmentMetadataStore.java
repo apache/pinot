@@ -100,7 +100,7 @@ final class MappedSegmentMetadataStore implements Closeable {
   }
 
   private static final int MAGIC = 0x504d4431; // PMD1
-  private static final int VERSION = 2;
+  private static final int VERSION = 3;
   // A mapped sidecar starts on a page boundary. With a 72-byte header and 192-byte records, each record's min/max
   // fields (bytes 56 to 87) then start on a 64-byte boundary, so pruning reads one cache line per column instead of
   // sometimes two. Heap read mode copies the file into memory that may be less aligned.
