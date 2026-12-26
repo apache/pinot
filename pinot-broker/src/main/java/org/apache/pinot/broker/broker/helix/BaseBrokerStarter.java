@@ -173,8 +173,7 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
   // Dedicated handler for listening to cluster config changes
   @Nullable
   private ContinuousJfrStarter _continuousJfrStarter;
-  protected final DefaultClusterConfigChangeHandler _clusterConfigChangeHandler =
-      new DefaultClusterConfigChangeHandler();
+  protected DefaultClusterConfigChangeHandler _clusterConfigChangeHandler;
 
   // TODO To be removed in favor of _clusterConfigChangeHandler to manage config related changes.
   //      Please use this only if you are reliant specifically on the ClusterChangeMediator infra.
@@ -232,6 +231,7 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
   public void init(PinotConfiguration brokerConf)
       throws Exception {
     _brokerConf = brokerConf;
+    _clusterConfigChangeHandler = new DefaultClusterConfigChangeHandler(_brokerConf, ServiceRole.BROKER);
     // Remove all white-spaces from the list of zkServers (if any).
     _zkServers = brokerConf.getProperty(Helix.CONFIG_OF_ZOOKEEPER_SERVER).replaceAll("\\s+", "");
     _clusterName = brokerConf.getProperty(Helix.CONFIG_OF_CLUSTER_NAME);
@@ -244,7 +244,9 @@ public abstract class BaseBrokerStarter implements ServiceStartable {
         _brokerConf.getProperty(Broker.CONFIG_OF_BROKER_QUERY_INFER_ANY_VALUE_TYPE,
             Broker.DEFAULT_BROKER_QUERY_INFER_ANY_VALUE_TYPE));
     ServiceStartableUtils.applyClusterConfig(_brokerConf, _zkServers, _clusterName, ServiceRole.BROKER);
+    PinotConfiguration beforeCustomConfigs = _brokerConf.clone();
     applyCustomConfigs(brokerConf);
+    _clusterConfigChangeHandler.initializeEffectiveConfigs(beforeCustomConfigs, _brokerConf);
     TableSamplerFactory.init(_brokerConf.subset(CommonConstants.Broker.TABLE_SAMPLER_CONFIG_PREFIX));
     BrokerContext.getInstance().setQueryOperatorFactoryProvider(createQueryOperatorFactoryProvider(_brokerConf));
 

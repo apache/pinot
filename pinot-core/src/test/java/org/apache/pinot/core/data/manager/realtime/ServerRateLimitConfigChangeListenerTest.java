@@ -25,6 +25,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
+import org.apache.helix.model.ClusterConfig;
+import org.apache.pinot.common.config.DefaultClusterConfigChangeHandler;
 import org.apache.pinot.common.metrics.ServerGauge;
 import org.apache.pinot.common.metrics.ServerMetrics;
 import org.apache.pinot.spi.env.PinotConfiguration;
@@ -37,6 +39,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertSame;
 
 
 public class ServerRateLimitConfigChangeListenerTest {
@@ -44,6 +47,58 @@ public class ServerRateLimitConfigChangeListenerTest {
   private static final PinotConfiguration SERVER_CONFIG = mock(PinotConfiguration.class);
   private static final double DELTA = 0.0001;
   private static final ServerMetrics MOCK_SERVER_METRICS = mock(ServerMetrics.class);
+
+  @Test
+  public void testStartupRegistrationRetainsLimiterWithSplitInstanceAndClusterSettings() {
+    String messageLimit = CommonConstants.Server.CONFIG_OF_SERVER_CONSUMPTION_RATE_LIMIT;
+    String byteLimit = CommonConstants.Server.CONFIG_OF_SERVER_CONSUMPTION_RATE_LIMIT_BYTES;
+    PinotConfiguration serverConfig = new PinotConfiguration(Map.of(messageLimit, "0"));
+    DefaultClusterConfigChangeHandler handler = new DefaultClusterConfigChangeHandler(serverConfig);
+    serverConfig.setProperty(byteLimit, "1000");
+    handler.initializeEffectiveConfigs(serverConfig);
+
+    RealtimeConsumptionRateManager manager = RealtimeConsumptionRateManager.getInstance();
+    try {
+      RealtimeConsumptionRateManager.ConsumptionRateLimiter initialLimiter =
+          manager.createServerRateLimiter(serverConfig, MOCK_SERVER_METRICS);
+      handler.registerClusterConfigChangeListener(new ServerRateLimitConfigChangeListener(MOCK_SERVER_METRICS));
+      assertSame(manager.getServerRateLimiter(), initialLimiter);
+
+      ClusterConfig clusterConfig = new ClusterConfig("testCluster");
+      clusterConfig.getRecord().setSimpleFields(Map.of(byteLimit, "1000"));
+      handler.onClusterConfigChange(clusterConfig, null);
+      assertSame(manager.getServerRateLimiter(), initialLimiter);
+    } finally {
+      manager.createServerRateLimiter(new PinotConfiguration(Map.of(messageLimit, "0")), MOCK_SERVER_METRICS);
+    }
+  }
+
+  @Test
+  public void testExternalExpressionIsNotExpandedForInvalidRateLimit() {
+    String messageLimit = CommonConstants.Server.CONFIG_OF_SERVER_CONSUMPTION_RATE_LIMIT;
+    String byteLimit = CommonConstants.Server.CONFIG_OF_SERVER_CONSUMPTION_RATE_LIMIT_BYTES;
+    String property = "pinot.test.dummy.secret";
+    String expression = "${sys:" + property + "}";
+    System.setProperty(property, "dummy-not-a-number");
+    RealtimeConsumptionRateManager manager = RealtimeConsumptionRateManager.getInstance();
+    try {
+      PinotConfiguration serverConfig = new PinotConfiguration(Map.of(messageLimit, "0", byteLimit, "1000"));
+      RealtimeConsumptionRateManager.ConsumptionRateLimiter initialLimiter =
+          manager.createServerRateLimiter(serverConfig, MOCK_SERVER_METRICS);
+      DefaultClusterConfigChangeHandler handler = new DefaultClusterConfigChangeHandler(new PinotConfiguration());
+      handler.registerClusterConfigChangeListener(new ServerRateLimitConfigChangeListener(MOCK_SERVER_METRICS));
+      ClusterConfig clusterConfig = new ClusterConfig("testCluster");
+      clusterConfig.getRecord().setSimpleFields(Map.of(messageLimit, "0", byteLimit, expression));
+
+      handler.onClusterConfigChange(clusterConfig, null);
+
+      assertEquals(handler.getClusterConfigs().get(byteLimit), expression);
+      assertSame(manager.getServerRateLimiter(), initialLimiter);
+    } finally {
+      System.clearProperty(property);
+      manager.createServerRateLimiter(new PinotConfiguration(Map.of(messageLimit, "0")), MOCK_SERVER_METRICS);
+    }
+  }
 
   @Test
   public void testRateLimitUpdate()

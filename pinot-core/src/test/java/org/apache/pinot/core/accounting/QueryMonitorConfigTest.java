@@ -22,6 +22,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import org.apache.pinot.core.accounting.PerQueryCPUMemAccountantFactory.PerQueryCPUMemResourceUsageAccountant;
+import org.apache.pinot.spi.accounting.ThreadAccountantUtils;
 import org.apache.pinot.spi.config.instance.InstanceType;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants.Accounting;
@@ -49,6 +50,84 @@ public class QueryMonitorConfigTest {
 
   private static final long EXPECTED_OOM_PAUSE_TIMEOUT_MS = 2000;
   private static final boolean EXPECTED_OOM_PAUSE_ON_PANIC_ENABLED = true;
+
+  @Test
+  public void testRegistrationReplayPreservesSubsetRelativeInterpolation() {
+    String prefix = "pinot.server.query.accounting.";
+    Map<String, String> properties = Map.of(
+        prefix + "sleep.ms", "${sleeptime}",
+        prefix + "sleeptime", "1000",
+        prefix + "oom.enable.killing.query", "${enableoom}",
+        prefix + "enableoom", "true");
+    QueryMonitorConfig initial = new QueryMonitorConfig(ThreadAccountantUtils.extractAccountingConfig(
+        new PinotConfiguration(properties), InstanceType.SERVER), 1024);
+    assertEquals(initial.getNormalSleepTime(), 1000);
+    assertTrue(initial.isOomKillQueryEnabled());
+
+    ThreadAccountantUtils.AccountingConfigChange change = ThreadAccountantUtils.filterAccountingConfigChange(
+        properties.keySet(), properties, InstanceType.SERVER);
+    QueryMonitorConfig replayed =
+        new QueryMonitorConfig(initial, change.getChangedConfigs(), change.getClusterConfigs());
+    assertEquals(replayed.getNormalSleepTime(), initial.getNormalSleepTime());
+    assertEquals(replayed.isOomKillQueryEnabled(), initial.isOomKillQueryEnabled());
+  }
+
+  @Test
+  public void testReferenceSourceRemovalRestoresAccountingDefault() {
+    String prefix = "pinot.server.query.accounting.";
+    QueryMonitorConfig initial = new QueryMonitorConfig(new PinotConfiguration(Map.of("sleep.ms", "1000")), 1024);
+    ThreadAccountantUtils.AccountingConfigChange change = ThreadAccountantUtils.filterAccountingConfigChange(
+        Set.of(prefix + "sleeptime"), Map.of(prefix + "sleep.ms", "${sleeptime}"), InstanceType.SERVER);
+
+    QueryMonitorConfig updated =
+        new QueryMonitorConfig(initial, change.getChangedConfigs(), change.getClusterConfigs());
+
+    assertEquals(updated.getNormalSleepTime(), Accounting.DEFAULT_SLEEP_TIME_MS);
+  }
+
+  @Test
+  public void testOpaqueExternalReferenceDoesNotResetStartupOrUnrelatedAccountingUpdate() {
+    String property = "pinot.test.sleep.ms";
+    String prefix = "pinot.server.query.accounting.";
+    Map<String, String> properties = Map.of(
+        prefix + "sleep.ms", "${sys:" + property + "}",
+        prefix + "oom.enable.killing.query", "true");
+    System.setProperty(property, "1000");
+    try {
+      QueryMonitorConfig initial = new QueryMonitorConfig(ThreadAccountantUtils.extractAccountingConfig(
+          new PinotConfiguration(properties), InstanceType.SERVER), 1024);
+      assertEquals(initial.getNormalSleepTime(), 1000);
+
+      ThreadAccountantUtils.AccountingConfigChange replay = ThreadAccountantUtils.filterAccountingConfigChange(
+          properties.keySet(), properties, InstanceType.SERVER);
+      QueryMonitorConfig afterReplay = new QueryMonitorConfig(initial, replay.getChangedConfigs(),
+          replay.getClusterConfigs());
+      assertEquals(afterReplay.getNormalSleepTime(), 1000);
+
+      ThreadAccountantUtils.AccountingConfigChange unrelated = ThreadAccountantUtils.filterAccountingConfigChange(
+          Set.of(prefix + "oom.enable.killing.query"), properties, InstanceType.SERVER);
+      QueryMonitorConfig afterUnrelated = new QueryMonitorConfig(afterReplay, unrelated.getChangedConfigs(),
+          unrelated.getClusterConfigs());
+      assertEquals(afterUnrelated.getNormalSleepTime(), 1000);
+
+      QueryMonitorConfig priorConcrete = new QueryMonitorConfig(
+          new PinotConfiguration(Map.of("sleep.ms", "2000")), 1024);
+      ThreadAccountantUtils.AccountingConfigChange changedToExternal =
+          ThreadAccountantUtils.filterAccountingConfigChange(Set.of(prefix + "sleep.ms"), properties,
+              InstanceType.SERVER);
+      QueryMonitorConfig afterExternalUpdate = new QueryMonitorConfig(priorConcrete,
+          changedToExternal.getChangedConfigs(), changedToExternal.getClusterConfigs());
+      assertEquals(afterExternalUpdate.getNormalSleepTime(), 2000);
+
+      ThreadAccountantUtils.AccountingConfigChange removed = ThreadAccountantUtils.filterAccountingConfigChange(
+          Set.of(prefix + "sleep.ms"), Map.of(), InstanceType.SERVER);
+      QueryMonitorConfig afterRemoval = new QueryMonitorConfig(afterExternalUpdate,
+          removed.getChangedConfigs(), removed.getClusterConfigs());
+      assertEquals(afterRemoval.getNormalSleepTime(), Accounting.DEFAULT_SLEEP_TIME_MS);
+    } finally {
+      System.clearProperty(property);
+    }
+  }
 
   @BeforeClass
   public void setUp() {

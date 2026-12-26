@@ -109,12 +109,14 @@ public abstract class BaseMinionStarter implements ServiceStartable {
   public void init(PinotConfiguration config)
       throws Exception {
     _config = new MinionConf(config.toMap());
-    _clusterConfigChangeHandler = new DefaultClusterConfigChangeHandler();
-    _clusterConfigChangeHandler.registerClusterConfigChangeListener(new IngestionGroovyConfigListener());
+    _clusterConfigChangeHandler = new DefaultClusterConfigChangeHandler(_config, ServiceRole.MINION);
+    _clusterConfigChangeHandler.registerClusterPolicyListener(new IngestionGroovyConfigListener());
     String zkAddress = _config.getZkAddress();
     String helixClusterName = _config.getHelixClusterName();
     ServiceStartableUtils.applyClusterConfig(_config, zkAddress, helixClusterName, ServiceRole.MINION);
+    PinotConfiguration beforeCustomConfigs = _config.clone();
     applyCustomConfigs(_config);
+    _clusterConfigChangeHandler.initializeEffectiveConfigs(beforeCustomConfigs, _config);
 
     PinotInsecureMode.setPinotInInsecureMode(_config.getProperty(CommonConstants.CONFIG_OF_PINOT_INSECURE_MODE, false));
     PinotMd5Mode.setPinotMd5Disabled(_config.getProperty(CommonConstants.CONFIG_OF_PINOT_MD5_DISABLED,
