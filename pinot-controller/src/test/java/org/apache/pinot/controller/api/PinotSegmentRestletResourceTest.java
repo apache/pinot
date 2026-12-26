@@ -18,16 +18,26 @@
  */
 package org.apache.pinot.controller.api;
 
+import java.net.URI;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
+import org.apache.hc.core5.http.HttpHeaders;
+import org.apache.helix.zookeeper.datamodel.ZNRecord;
+import org.apache.helix.zookeeper.util.ZNRecordUtil;
 import org.apache.pinot.client.admin.PinotAdminClient;
 import org.apache.pinot.common.lineage.SegmentLineage;
 import org.apache.pinot.common.lineage.SegmentLineageAccessHelper;
+import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
+import org.apache.pinot.common.metadata.segment.SegmentZKMetadataCustomMapModifier;
+import org.apache.pinot.common.utils.FileUploadDownloadClient;
+import org.apache.pinot.common.utils.SimpleHttpResponse;
 import org.apache.pinot.controller.helix.ControllerTest;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
 import org.apache.pinot.controller.utils.SegmentMetadataMockUtils;
@@ -174,6 +184,128 @@ public class PinotSegmentRestletResourceTest {
 
     // Check crc api
     checkCrcRequest(adminClient, rawTableName, segmentMetadataTable, 9);
+  }
+
+  @Test
+  public void testUpdateSegmentZKMetadataCustomMapApi()
+      throws Exception {
+    String rawTableName = "metadataUpdateTestTable";
+    String offlineTableName = TableNameBuilder.OFFLINE.tableNameWithType(rawTableName);
+    String segmentName = "metadata+UpdateSegment";
+    TEST_INSTANCE.addDummySchema(rawTableName);
+    TEST_INSTANCE.getHelixResourceManager().addTable(
+        new TableConfigBuilder(TableType.OFFLINE).setTableName(rawTableName).setNumReplicas(1).build());
+    SegmentMetadata segmentMetadata = SegmentMetadataMockUtils.mockSegmentMetadata(rawTableName, segmentName);
+    TEST_INSTANCE.getHelixResourceManager().addNewSegment(offlineTableName, segmentMetadata, "downloadUrl");
+
+    SegmentZKMetadata originalMetadata =
+        TEST_INSTANCE.getHelixResourceManager().getSegmentZKMetadata(offlineTableName, segmentName);
+    assertNotNull(originalMetadata);
+    long originalCrc = originalMetadata.getCrc();
+    long originalRefreshTime = originalMetadata.getRefreshTime();
+    URI endpoint = FileUploadDownloadClient.getUpdateSegmentZKMetadataURI(
+        URI.create(TEST_INSTANCE.getControllerBaseApiUrl()), offlineTableName, segmentName);
+    String modifier = new SegmentZKMetadataCustomMapModifier(
+        SegmentZKMetadataCustomMapModifier.ModifyMode.UPDATE, Map.of("task.lastProcessedTime", "1234"))
+        .toJsonString();
+
+    SimpleHttpResponse response = ControllerTest.getHttpClient().sendJsonPutRequest(endpoint, modifier,
+        Map.of(HttpHeaders.IF_MATCH, Long.toString(originalCrc)));
+    assertEquals(response.getStatusCode(), 200);
+    SegmentZKMetadata updatedMetadata =
+        TEST_INSTANCE.getHelixResourceManager().getSegmentZKMetadata(offlineTableName, segmentName);
+    assertNotNull(updatedMetadata);
+    // Updating custom metadata does not replace the segment, so its refresh time must keep its documented meaning.
+    // Callers that need the metadata mutation time can use the ZK node mtime.
+    assertEquals(updatedMetadata.getRefreshTime(), originalRefreshTime);
+    assertEquals(updatedMetadata.getCustomMap(), Map.of("task.lastProcessedTime", "1234"));
+    assertEquals(updatedMetadata.getCrc(), originalCrc);
+    assertEquals(updatedMetadata.getDownloadUrl(), "downloadUrl");
+
+    response = ControllerTest.getHttpClient().sendJsonPutRequest(endpoint, modifier, Map.of());
+    assertEquals(response.getStatusCode(), 400);
+
+    response = ControllerTest.getHttpClient().sendJsonPutRequest(endpoint, "not-json",
+        Map.of(HttpHeaders.IF_MATCH, Long.toString(originalCrc)));
+    assertEquals(response.getStatusCode(), 400);
+
+    response = ControllerTest.getHttpClient().sendJsonPutRequest(endpoint, "x".repeat(64 * 1024 + 1),
+        Map.of(HttpHeaders.IF_MATCH, Long.toString(originalCrc)));
+    assertEquals(response.getStatusCode(), 413);
+
+    for (String malformedModifier : List.of(
+        "[]",
+        "{}",
+        "{\"mapModifyMode\":null,\"map\":{}}",
+        "{\"mapModifyMode\":1,\"map\":{}}",
+        "{\"mapModifyMode\":\"UPDATE\",\"map\":[]}",
+        "{\"mapModifyMode\":\"UPDATE\",\"map\":{\"key\":1}}",
+        "{\"mapModifyMode\":\"UPDATE\",\"map\":{\"key\":{\"nested\":\"value\"}}}")) {
+      response = ControllerTest.getHttpClient().sendJsonPutRequest(endpoint, malformedModifier,
+          Map.of(HttpHeaders.IF_MATCH, Long.toString(originalCrc)));
+      assertEquals(response.getStatusCode(), 400);
+    }
+
+    response = ControllerTest.getHttpClient().sendJsonPutRequest(endpoint, modifier,
+        Map.of(HttpHeaders.IF_MATCH, Long.toString(originalCrc + 1)));
+    assertEquals(response.getStatusCode(), 412);
+
+    URI missing = FileUploadDownloadClient.getUpdateSegmentZKMetadataURI(
+        URI.create(TEST_INSTANCE.getControllerBaseApiUrl()), offlineTableName, segmentName + "-missing");
+    response = ControllerTest.getHttpClient().sendJsonPutRequest(missing, modifier,
+        Map.of(HttpHeaders.IF_MATCH, Long.toString(originalCrc)));
+    assertEquals(response.getStatusCode(), 404);
+
+    // Reproduce the upload interleaving: the uploader has acquired the ZK lock but has not yet replaced the segment.
+    PinotHelixResourceManager resourceManager = TEST_INSTANCE.getHelixResourceManager();
+    ZNRecord metadataRecord = resourceManager.getSegmentMetadataZnRecord(offlineTableName, segmentName);
+    SegmentZKMetadata lockedMetadata = new SegmentZKMetadata(metadataRecord);
+    lockedMetadata.setSegmentUploadStartTime(System.currentTimeMillis());
+    assertTrue(resourceManager.updateZkMetadataWithoutDataChange(offlineTableName, lockedMetadata,
+        metadataRecord.getVersion()));
+
+    String conflictingModifier = new SegmentZKMetadataCustomMapModifier(
+        SegmentZKMetadataCustomMapModifier.ModifyMode.UPDATE, Map.of("task.lastProcessedTime", "blocked"))
+        .toJsonString();
+    try {
+      response = ControllerTest.getHttpClient().sendJsonPutRequest(endpoint, conflictingModifier,
+          Map.of(HttpHeaders.IF_MATCH, Long.toString(originalCrc)));
+      assertEquals(response.getStatusCode(), 409);
+      SegmentZKMetadata afterRejectedUpdate = resourceManager.getSegmentZKMetadata(offlineTableName, segmentName);
+      assertEquals(afterRejectedUpdate.getSegmentUploadStartTime(), lockedMetadata.getSegmentUploadStartTime());
+      assertEquals(afterRejectedUpdate.getCustomMap(), updatedMetadata.getCustomMap());
+    } finally {
+      ZNRecord lockedRecord = resourceManager.getSegmentMetadataZnRecord(offlineTableName, segmentName);
+      SegmentZKMetadata unlockedMetadata = new SegmentZKMetadata(lockedRecord);
+      unlockedMetadata.setSegmentUploadStartTime(-1);
+      assertTrue(resourceManager.updateZkMetadataWithoutDataChange(offlineTableName, unlockedMetadata,
+          lockedRecord.getVersion()));
+    }
+
+    // Seed a record just below the actual Helix limit. Use deterministic random data so compression cannot
+    // shrink the payload enough for the next modification to fit.
+    ZNRecord record = resourceManager.getSegmentMetadataZnRecord(offlineTableName, segmentName);
+    int limit = ZNRecordUtil.getSerializerWriteSizeLimit();
+    int payloadSize = limit - 32 * 1024;
+    byte[] payload = new byte[ZNRecordUtil.shouldCompress(record, limit + 1) ? payloadSize : payloadSize * 3 / 4];
+    Random random = new Random(10458);
+    random.nextBytes(payload);
+    SegmentZKMetadata large = new SegmentZKMetadata(record);
+    large.getSimpleFields().put("padding", Base64.getEncoder().encodeToString(payload));
+    assertTrue(resourceManager.updateZkMetadataWithoutDataChange(offlineTableName, large, record.getVersion()));
+    response = ControllerTest.getHttpClient().sendJsonPutRequest(endpoint, modifier,
+        Map.of(HttpHeaders.IF_MATCH, Long.toString(originalCrc)));
+    assertEquals(response.getStatusCode(), 200);
+    int version = resourceManager.getSegmentMetadataZnRecord(offlineTableName, segmentName).getVersion();
+    byte[] extra = new byte[45 * 1024];
+    random.nextBytes(extra);
+    String growth = new SegmentZKMetadataCustomMapModifier(SegmentZKMetadataCustomMapModifier.ModifyMode.UPDATE,
+        Map.of("extra", Base64.getEncoder().encodeToString(extra))).toJsonString();
+    assertTrue(growth.length() < 64 * 1024);
+    response = ControllerTest.getHttpClient().sendJsonPutRequest(endpoint, growth,
+        Map.of(HttpHeaders.IF_MATCH, Long.toString(originalCrc)));
+    assertEquals(response.getStatusCode(), 413);
+    assertEquals(resourceManager.getSegmentMetadataZnRecord(offlineTableName, segmentName).getVersion(), version);
   }
 
   @Test
