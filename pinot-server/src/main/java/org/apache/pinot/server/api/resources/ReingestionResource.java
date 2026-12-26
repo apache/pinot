@@ -58,6 +58,9 @@ import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.metrics.ServerMeter;
 import org.apache.pinot.common.utils.LLCSegmentName;
 import org.apache.pinot.common.utils.URIUtils;
+import org.apache.pinot.core.auth.Actions;
+import org.apache.pinot.core.auth.Authorize;
+import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.core.data.manager.realtime.RealtimeTableDataManager;
 import org.apache.pinot.segment.local.realtime.writer.StatelessRealtimeSegmentWriter;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
@@ -133,6 +136,7 @@ public class ReingestionResource {
   /// New API to get all running re-ingestion jobs.
   @GET
   @Path("/reingestSegment/jobs")
+  @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_REINGESTION_JOBS)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation("Get all running re-ingestion jobs, including the ones waiting for a re-ingestion thread, along with "
       + "job IDs")
@@ -143,6 +147,7 @@ public class ReingestionResource {
 
   @POST
   @Path("/reingestSegment/{segmentName}")
+  @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.REINGEST_SEGMENT)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Re-ingest segment asynchronously", notes = "Returns a jobId immediately; ingestion runs in "
       + "background.")

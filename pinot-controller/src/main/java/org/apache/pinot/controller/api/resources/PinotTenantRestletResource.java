@@ -218,6 +218,7 @@ public class PinotTenantRestletResource {
     String _tenantName;
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tenants")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TENANT)
@@ -241,6 +242,7 @@ public class PinotTenantRestletResource {
     return tenants;
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tenants/{tenantName}")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TENANT)
@@ -286,6 +288,7 @@ public class PinotTenantRestletResource {
   /// @param tenantName
   /// @param tenantType
   /// @return
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tenants/{tenantName}/tables")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TENANT)
@@ -534,6 +537,7 @@ public class PinotTenantRestletResource {
     return resourceGetRet.toString();
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tenants/{tenantName}/metadata")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TENANT)
@@ -844,6 +848,7 @@ public class PinotTenantRestletResource {
     return tenantRebalanceJobStatusResponse;
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tenants/{tenantName}/rebalanceJobs")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_REBALANCE_STATUS)

@@ -173,6 +173,7 @@ public class PinotTaskRestletResource {
   @Context
   private UriInfo _uriInfo;
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/tasktypes")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK)
@@ -188,6 +189,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/summary")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK)
@@ -208,6 +210,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/{taskType}/state")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK)
@@ -225,6 +228,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/{taskType}/tasks")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK)
@@ -244,6 +248,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/{taskType}/tasks/count")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK_COUNT)
@@ -260,6 +265,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/{taskType}/{tableNameWithType}/state")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK, tableScopeParam = "tableNameWithType")
@@ -280,6 +286,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/{taskType}/{tableNameWithType}/metadata")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK, tableScopeParam = "tableNameWithType")
@@ -317,6 +324,7 @@ public class PinotTaskRestletResource {
             tableNameWithType));
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/{taskType}/taskcounts")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK)
@@ -368,6 +376,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/{taskType}/debug")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.DEBUG_TASK)
@@ -391,6 +400,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/{taskType}/{tableNameWithType}/debug")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.DEBUG_TASK,
@@ -418,6 +428,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/tasks/generator/{tableNameWithType}/{taskType}/debug")
@@ -484,6 +495,7 @@ public class PinotTaskRestletResource {
     return JsonUtils.objectToString(result);
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/task/{taskName}/debug")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.DEBUG_TASK)
@@ -513,6 +525,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/{taskType}/taskstates")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK)
@@ -530,6 +543,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/task/{taskName}/state")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK)
@@ -547,6 +561,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/subtask/{taskName}/state")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK)
@@ -564,6 +579,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/task/{taskName}/config")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK)
@@ -584,6 +600,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/task/{taskName}/runtime/config")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK)
@@ -601,6 +618,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/subtask/{taskName}/config")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK)
@@ -622,6 +640,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/subtask/{taskName}/progress")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK)
@@ -671,6 +690,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/subtask/workers/progress")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK)
@@ -728,6 +748,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/scheduler/information")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_SCHEDULER_INFO)
@@ -767,6 +788,7 @@ public class PinotTaskRestletResource {
     return schedulerMetaData;
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/scheduler/jobKeys")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_SCHEDULER_INFO)
@@ -785,6 +807,7 @@ public class PinotTaskRestletResource {
     return jobKeys;
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/scheduler/jobDetails")
   @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_SCHEDULER_JOB_DETAILS)

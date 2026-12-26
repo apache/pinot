@@ -41,7 +41,8 @@ public abstract class QueryAccessControlFactory {
   /// Build a QueryAccessControlFactory from a `PinotConfiguration`.
   ///
   /// @param configuration Populated PinotConfiguration
-  /// @return Concrete QueryAccessControlFactory instance or null if there is an error
+  /// @return the initialized factory, or null only when channel access control was not configured
+  /// @throws IllegalArgumentException if the configured factory cannot be loaded or initialized
   @Nullable
   public static QueryAccessControlFactory fromConfig(PinotConfiguration configuration) {
     String configuredClass = configuration.getProperty(CONFIG_OF_MULTI_STAGE_CHANNEL_ACCESS_CONTROL_FACTORY_CLASS);
@@ -51,16 +52,15 @@ public abstract class QueryAccessControlFactory {
       return null;
     }
     try {
-      QueryAccessControlFactory factory = PluginManager.get().createInstance(configuredClass);
-      LOGGER.info("Built QueryAccessControlFactory from configured class {}", configuredClass);
+      QueryAccessControlFactory factory =
+          PluginManager.get().createTypedInstance(configuredClass, QueryAccessControlFactory.class);
       factory.init(configuration);
+      LOGGER.info("Built QueryAccessControlFactory from configured class {}", configuredClass);
       return factory;
     } catch (Exception ex) {
-      LOGGER.error("Caught exception attempting to load QueryAccessControlFactory {}", configuredClass, ex);
-      // TODO: Consider raising a RunTime error to capture if a user's provided AccessControlFactory is not able
-      //     to load. Returning null implies that we should not check access at all (failing open) but generally
-      //     users who configure this value would want us to fail closed (raising an exception)
-      return null;
+      throw new IllegalArgumentException(
+          "Cannot initialize " + CONFIG_OF_MULTI_STAGE_CHANNEL_ACCESS_CONTROL_FACTORY_CLASS + ": " + configuredClass,
+          ex);
     }
   }
 }

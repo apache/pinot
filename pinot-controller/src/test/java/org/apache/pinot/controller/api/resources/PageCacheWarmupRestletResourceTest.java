@@ -33,6 +33,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 
 
@@ -53,6 +54,9 @@ public class PageCacheWarmupRestletResourceTest {
       assertEquals(resource.getWarmupQueries("default.events", "OFFLINE", null, null).getEntity(),
           List.of("SELECT COUNT(*) FROM events"));
       resource.storeWarmupQueries("events", "OFFLINE", null, headers, "[\"SELECT MAX(ts) FROM events\"]");
+      assertTrue(Files.exists(dataDir.resolve("analytics.events_OFFLINE/queries")));
+      assertEquals(resource.getWarmupQueries("events_OFFLINE", "OFFLINE", null, headers).getEntity(),
+          List.of("SELECT MAX(ts) FROM events"));
       assertEquals(resource.getWarmupQueries("events", "OFFLINE", null, headers).getEntity(),
           List.of("SELECT MAX(ts) FROM events"));
       assertEquals(resource.getWarmupQueries("analytics.events", "OFFLINE", null, null).getEntity(),
@@ -65,6 +69,18 @@ public class PageCacheWarmupRestletResourceTest {
     } finally {
       FileUtils.deleteDirectory(dataDir.toFile());
     }
+  }
+
+  @Test
+  public void testInvalidTableType() {
+    PageCacheWarmupRestletResource resource = new PageCacheWarmupRestletResource(new ControllerConf());
+    assertEquals(expectThrows(ControllerApplicationException.class,
+        () -> resource.storeWarmupQueries("events", "INVALID", null, null, "[\"SELECT 1\"]"))
+        .getResponse().getStatus(), 400);
+    assertEquals(expectThrows(ControllerApplicationException.class,
+        () -> resource.getWarmupQueries("events", "INVALID", null, null)).getResponse().getStatus(), 400);
+    assertEquals(expectThrows(ControllerApplicationException.class,
+        () -> resource.deleteWarmupQueries("events", "INVALID", null, null)).getResponse().getStatus(), 400);
   }
 
   @Test

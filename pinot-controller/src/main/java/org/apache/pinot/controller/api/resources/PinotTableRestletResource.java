@@ -309,6 +309,7 @@ public class PinotTableRestletResource {
     }
   }
 
+  @Authenticate(AccessType.CREATE)
   @POST
   @Path("/tables/{tableName}/copy")
   @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.CREATE_TABLE)
@@ -560,6 +561,7 @@ public class PinotTableRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/tables")
@@ -649,6 +651,7 @@ public class PinotTableRestletResource {
     NAME, CREATIONTIME, LASTMODIFIEDTIME
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tables/{tableName}")
   @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_TABLE_CONFIG)
@@ -1369,6 +1372,7 @@ public class PinotTableRestletResource {
     return _tableRebalanceManager.getRebalanceStatus(jobId);
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/tables/{tableName}/state")
@@ -1417,6 +1421,13 @@ public class PinotTableRestletResource {
     } else {
       throw new ControllerApplicationException(LOGGER, "Unknown state '" + state + "'", Response.Status.BAD_REQUEST);
     }
+    // The filter enforces UPDATE and defaultAccess. The requested state determines the fine-grained action.
+    String action = stateType == StateType.ENABLE ? Actions.Table.ENABLE_TABLE : Actions.Table.DISABLE_TABLE;
+    String rawTableName = TableNameBuilder.extractRawTableName(tableNameWithType);
+    if (!_accessControlFactory.create().hasAccess(headers, TargetType.TABLE, rawTableName, action)) {
+      throw new ControllerApplicationException(LOGGER, "Access denied to " + action + " for table: " + rawTableName,
+          Response.Status.FORBIDDEN);
+    }
     if (!_pinotHelixResourceManager.hasTable(tableNameWithType)) {
       throw new ControllerApplicationException(LOGGER, "Table '" + tableName + "' does not exist",
           Response.Status.NOT_FOUND);
@@ -1431,6 +1442,7 @@ public class PinotTableRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tables/{tableName}/stats")
   @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_METADATA)
@@ -1467,6 +1479,7 @@ public class PinotTableRestletResource {
     return TableNameBuilder.forType(tableType).tableNameWithType(tableName);
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tables/{tableName}/status")
   @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_METADATA)
@@ -1507,6 +1520,7 @@ public class PinotTableRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("tables/{tableName}/metadata")
   @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_METADATA)
@@ -1552,6 +1566,7 @@ public class PinotTableRestletResource {
     return segmentsMetadata;
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tables/{tableNameWithType}/aggregateMetadata")
   @Authorize(targetType = TargetType.TABLE, paramName = "tableNameWithType", action = Actions.Table.GET_METADATA)
@@ -1609,6 +1624,7 @@ public class PinotTableRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("tables/{tableName}/validDocIdsMetadata")
   @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_METADATA)
@@ -1654,6 +1670,7 @@ public class PinotTableRestletResource {
     return validDocIdsMetadata;
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("tables/{tableName}/indexes")
   @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_METADATA)
@@ -1738,6 +1755,7 @@ public class PinotTableRestletResource {
         includeColumnCompressionStats);
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("table/{tableName}/jobs")
   @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_CONTROLLER_JOBS)

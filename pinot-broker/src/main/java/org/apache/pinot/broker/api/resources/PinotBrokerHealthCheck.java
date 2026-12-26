@@ -44,6 +44,7 @@ import org.apache.pinot.common.metrics.BrokerMetrics;
 import org.apache.pinot.common.utils.ServiceStatus;
 import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.Authorize;
+import org.apache.pinot.core.auth.PublicAccess;
 import org.apache.pinot.core.auth.TargetType;
 
 import static org.apache.pinot.spi.utils.CommonConstants.SWAGGER_AUTHORIZATION_KEY;
@@ -69,6 +70,7 @@ public class PinotBrokerHealthCheck {
   @GET
   @Produces(MediaType.TEXT_PLAIN)
   @Path("health")
+  @PublicAccess
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_HEALTH)
   @ApiOperation(value = "Checking broker health")
   @ApiResponses(value = {

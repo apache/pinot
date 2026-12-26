@@ -175,9 +175,8 @@ public class PinotQueryResourceTest {
     String response = postSql("DELETE FROM T WHERE a = 1", "db1");
 
     assertFalse(response.contains("errorCode"), response);
-    // READ and QUERY on the table because the WHERE clause reads it, then DELETE and DELETE_ROWS on it: stricter than
-    // the query path of the controller, which only checks READ. No check without a table: the cluster-wide check of
-    // basic auth would deny a principal scoped to the table
+    // The WHERE clause requires READ and QUERY. Deleting rows also requires DELETE and DELETE_ROWS.
+    // A cluster-wide check would deny a principal scoped to the table.
     assertEquals(accessControl._checks, List.of("READ db1.t", Actions.Table.QUERY + " TABLE db1.t", "DELETE db1.t",
         Actions.Table.DELETE_ROWS + " TABLE db1.t"));
     DeleteStatement statement = executedDelete();
@@ -826,11 +825,31 @@ public class PinotQueryResourceTest {
         any(Boolean.class))).thenReturn(true);
     AccessControl accessControl = mock(AccessControl.class);
     when(accessControl.hasAccess(any(AccessType.class), any(), any())).thenReturn(true);
+    when(accessControl.hasAccess(any(), eq(AccessType.READ), any(), eq(Actions.Table.QUERY))).thenReturn(true);
+    when(accessControl.hasAccess(any(), eq(TargetType.TABLE), any(), eq(Actions.Table.QUERY))).thenReturn(true);
     when(_accessControlFactory.create()).thenReturn(accessControl);
 
     String response = streamingOutputToString(_pinotQueryResource.handleGetSql(sql, null, null, null));
 
     assertTrue(response.contains("\"errorCode\":" + expectedError.getId()), response);
+  }
+
+  @Test
+  public void testMultiStageQueryChecksTableActionBeforeRouting() {
+    Schema schema = new Schema.SchemaBuilder().setSchemaName("a")
+        .addSingleValueDimension("id", FieldSpec.DataType.INT).build();
+    when(_resourceManager.getTableCache()).thenReturn(new StaticTableCache(
+        List.of(new TableConfigBuilder(TableType.OFFLINE).setTableName("a").build()), List.of(schema), null, false));
+    when(_resourceManager.getActualTableName(any(), any())).then(AdditionalAnswers.returnsFirstArg());
+    when(_controllerConf.getProperty(eq(CommonConstants.Helix.CONFIG_OF_MULTI_STAGE_ENGINE_ENABLED),
+        any(Boolean.class))).thenReturn(true);
+    RecordingAccessControl accessControl = new RecordingAccessControl(Actions.Table.QUERY + " TABLE a");
+    when(_accessControlFactory.create()).thenReturn(accessControl);
+
+    String response = postSql("SET useMultistageEngine = 'true'; SELECT id FROM a", null);
+    assertTrue(response.contains("\"errorCode\":" + QueryErrorCode.ACCESS_DENIED.getId()), response);
+    assertTrue(accessControl._checks.contains(Actions.Table.QUERY + " TABLE a"), accessControl._checks.toString());
+    verify(_resourceManager, never()).hasOfflineTable(any());
   }
 
   @Test
@@ -963,6 +982,18 @@ public class PinotQueryResourceTest {
   }
 
   @Test
+  public void testLogicalQueryNeedsQueryActionOnLogicalAndPhysicalNames() {
+    mockLogicalTable("lt", Map.of("orders_REALTIME", new PhysicalTableConfig()));
+    for (String target : List.of("lt", "orders", "orders_REALTIME")) {
+      RecordingAccessControl access = new RecordingAccessControl(Actions.Table.QUERY + " TABLE " + target);
+      when(_accessControlFactory.create()).thenReturn(access);
+      String response = postSql("SELECT COUNT(*) FROM lt", null);
+      assertTrue(response.contains("\"errorCode\":" + QueryErrorCode.ACCESS_DENIED.getId()), target + " " + response);
+      verify(_resourceManager, never()).getBrokerInstancesFor(any());
+    }
+  }
+
+  @Test
   public void testLogicalQueryResolvesDatabaseAndCaseForAuthorizationAndBrokerSelection() {
     when(_resourceManager.getActualTableName("LT", "db1")).thenReturn("db1.lt");
     when(_tableCache.getActualLogicalTableName("db1.lt")).thenReturn("db1.LogicalTable");
@@ -972,12 +1003,15 @@ public class PinotQueryResourceTest {
     AccessControl accessControl = mock(AccessControl.class);
     when(accessControl.hasAccess(eq("db1.PhysicalTable"), eq(AccessType.READ), any(), eq(Actions.Table.QUERY)))
         .thenReturn(true);
+    when(accessControl.hasAccess(any(), eq(TargetType.TABLE), any(), eq(Actions.Table.QUERY))).thenReturn(true);
     when(_accessControlFactory.create()).thenReturn(accessControl);
 
     String response = postSql("SELECT COUNT(*) FROM LT", "db1");
 
     assertTrue(response.contains(String.valueOf(QueryErrorCode.BROKER_RESOURCE_MISSING.getId())), response);
     verify(accessControl).hasAccess(eq("db1.PhysicalTable"), eq(AccessType.READ), any(), eq(Actions.Table.QUERY));
+    verify(accessControl).hasAccess(any(), eq(TargetType.TABLE), eq("db1.PhysicalTable"), eq(Actions.Table.QUERY));
+    verify(accessControl).hasAccess(any(), eq(TargetType.TABLE), eq("db1.LogicalTable"), eq(Actions.Table.QUERY));
     verify(_resourceManager).getBrokerInstancesFor("db1.LogicalTable");
   }
 
@@ -996,6 +1030,7 @@ public class PinotQueryResourceTest {
     when(_resourceManager.getActualTableName(any(), any())).then(AdditionalAnswers.returnsFirstArg());
     AccessControl accessControl = mock(AccessControl.class);
     when(accessControl.hasAccess(any(), eq(AccessType.READ), any(), any())).thenReturn(true);
+    when(accessControl.hasAccess(any(), eq(TargetType.TABLE), any(), eq(Actions.Table.QUERY))).thenReturn(true);
     when(_accessControlFactory.create()).thenReturn(accessControl);
   }
 

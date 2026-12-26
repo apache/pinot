@@ -93,6 +93,7 @@ public class PinotInstanceAssignmentRestletResource {
   @Inject
   PinotHelixResourceManager _resourceManager;
 
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/tables/{tableName}/instancePartitions")

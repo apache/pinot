@@ -34,6 +34,9 @@ import javax.ws.rs.QueryParam;
 import javax.ws.rs.core.MediaType;
 import javax.ws.rs.core.Response;
 import org.apache.pinot.common.utils.WorkloadBudgetUtils;
+import org.apache.pinot.core.auth.Actions;
+import org.apache.pinot.core.auth.Authorize;
+import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.server.api.AdminApiApplication;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -66,6 +69,7 @@ public class QueryWorkloadConfigResource {
   /// @return HTTP 200 (success), 400 (bad request), or 500 (error)
   @POST
   @Path("/queryWorkloadConfigs")
+  @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.UPDATE_QUERY_WORKLOAD_CONFIG)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Refresh query workload configuration",
       notes = "Adds or updates workload budget configuration on this instance. Supports batch updates.")
@@ -89,6 +93,7 @@ public class QueryWorkloadConfigResource {
   /// @return JSON string with workload budget statistics (single object or array)
   @GET
   @Path("/queryWorkloadConfigs")
+  @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_INSTANCE_QUERY_WORKLOAD_CONFIG)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Get instance cost information for workloads",
       notes = "Returns all workloads if workloadNames is not specified, otherwise returns specified workloads")
@@ -119,6 +124,7 @@ public class QueryWorkloadConfigResource {
   /// @return HTTP 200 (success), 400 (bad request), or 500 (error)
   @DELETE
   @Path("/queryWorkloadConfigs")
+  @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.DELETE_QUERY_WORKLOAD_CONFIG)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Delete query workload configuration",
       notes = "Removes workload budget configuration from this instance. Supports batch deletions")

@@ -303,6 +303,7 @@ public class PinotRunningQueryResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/queries")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_RUNNING_QUERY)

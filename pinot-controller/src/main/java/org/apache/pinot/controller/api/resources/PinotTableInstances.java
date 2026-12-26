@@ -86,6 +86,7 @@ public class PinotTableInstances {
   @Inject
   PinotHelixResourceManager _pinotHelixResourceManager;
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tables/{tableName}/instances")
   @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_INSTANCE)
@@ -157,6 +158,7 @@ public class PinotTableInstances {
     return ret.toString();
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tables/livebrokers")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_BROKER)

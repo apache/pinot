@@ -115,8 +115,13 @@ public class PageCacheWarmupServerQueryExecutor {
         CommonConstants.Server.DEFAULT_MAX_PAGECACHE_REFRESH_WARMUP_QPS_RATE);
     _serverMetrics = ServerMetrics.get();
     _helixManager = helixManager;
-    _authProvider = AuthProviderUtils.extractAuthProvider(
-        config.subset(CommonConstants.Server.INSTANCE_DATA_MANAGER_CONFIG_PREFIX), CommonConstants.KEY_OF_AUTH);
+    _authProvider = createControllerAuthProvider(config);
+  }
+
+  @VisibleForTesting
+  static AuthProvider createControllerAuthProvider(PinotConfiguration config) {
+    PinotConfiguration instanceConfig = config.subset(CommonConstants.Server.INSTANCE_DATA_MANAGER_CONFIG_PREFIX);
+    return AuthProviderUtils.extractAuthProvider(instanceConfig, CommonConstants.Server.CONFIG_OF_AUTH);
   }
 
   public void startWarmupOnRestart() {

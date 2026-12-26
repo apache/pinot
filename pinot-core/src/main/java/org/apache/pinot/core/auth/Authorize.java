@@ -44,6 +44,10 @@ public @interface Authorize {
   /// authorization still uses targetType.
   String tableScopeParam() default "";
 
+  /// Keep the provider's default policy as an additional requirement when assigning an action to a method
+  /// that previously used [FineGrainedAccessControl#defaultAccess] alone.
+  boolean checkDefaultAccess() default false;
+
   // action to validate on the specific resource
   String action();
 }

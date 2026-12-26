@@ -21,9 +21,6 @@ package org.apache.pinot.broker.broker;
 
 import java.io.IOException;
 import java.lang.reflect.Method;
-import java.util.Arrays;
-import java.util.HashSet;
-import java.util.Set;
 import javax.inject.Inject;
 import javax.inject.Provider;
 import javax.ws.rs.WebApplicationException;
@@ -37,20 +34,15 @@ import javax.ws.rs.core.UriInfo;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pinot.broker.api.AccessControl;
 import org.apache.pinot.broker.api.HttpRequesterIdentity;
-import org.apache.pinot.common.auth.AuthProviderUtils;
 import org.apache.pinot.core.auth.FineGrainedAuthUtils;
 import org.apache.pinot.core.auth.ManualAuthorization;
 import org.apache.pinot.spi.auth.AuthorizationResult;
 import org.glassfish.grizzly.http.server.Request;
 
 
-/// A container filter class responsible for automatic authentication of REST endpoints. Any rest endpoints not
-/// annotated with [org.apache.pinot.core.auth.ManualAuthorization] annotation, will go through authentication.
+/// Authenticates the matched resource method unless it is public or performs its own authorization.
 @javax.ws.rs.ext.Provider
 public class AuthenticationFilter implements ContainerRequestFilter {
-  private static final Set<String> UNPROTECTED_PATHS =
-      new HashSet<>(Arrays.asList("", "help", "health", "help#"));
-
   @Inject
   Provider<Request> _requestProvider;
 
@@ -66,23 +58,18 @@ public class AuthenticationFilter implements ContainerRequestFilter {
   @Override
   public void filter(ContainerRequestContext requestContext)
       throws IOException {
-    Request request = _requestProvider.get();
-
     Method endpointMethod = _resourceInfo.getResourceMethod();
+    if (endpointMethod == null) {
+      throw new WebApplicationException(Response.Status.FORBIDDEN);
+    }
+    if (FineGrainedAuthUtils.isPublicEndpoint(endpointMethod)
+        || endpointMethod.isAnnotationPresent(ManualAuthorization.class)) {
+      return;
+    }
+
     AccessControl accessControl = _accessControlFactory.create();
+    Request request = _requestProvider.get();
     UriInfo uriInfo = requestContext.getUriInfo();
-
-    // exclude public/unprotected paths
-    if (isBaseFile(AuthProviderUtils.stripMatrixParams(uriInfo.getPath()))
-        || UNPROTECTED_PATHS.contains(AuthProviderUtils.stripMatrixParams(uriInfo.getPath()))) {
-      return;
-    }
-
-    // check if the method's authorization is disabled (i.e. performed manually within method)
-    if (endpointMethod.isAnnotationPresent(ManualAuthorization.class)) {
-      return;
-    }
-
     HttpRequesterIdentity httpRequestIdentity = HttpRequesterIdentity.fromRequest(request);
 
     AuthorizationResult authorizationResult = accessControl.authorize(httpRequestIdentity);
@@ -98,9 +85,5 @@ public class AuthenticationFilter implements ContainerRequestFilter {
     }
 
     FineGrainedAuthUtils.validateFineGrainedAuth(endpointMethod, uriInfo, _httpHeaders, accessControl);
-  }
-
-  private static boolean isBaseFile(String path) {
-    return !path.contains("/") && path.contains(".");
   }
 }

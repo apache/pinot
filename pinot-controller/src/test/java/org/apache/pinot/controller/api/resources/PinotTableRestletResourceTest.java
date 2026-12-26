@@ -30,8 +30,11 @@ import org.apache.pinot.controller.api.access.AccessControlFactory;
 import org.apache.pinot.controller.api.access.AccessType;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
+import org.apache.pinot.controller.helix.core.PinotResourceManagerResponse;
 import org.apache.pinot.controller.helix.core.WatermarkInductionResult;
 import org.apache.pinot.controller.helix.core.realtime.PinotLLCRealtimeSegmentManager;
+import org.apache.pinot.core.auth.Actions;
+import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableConfigValidator;
 import org.apache.pinot.spi.config.table.TableConfigValidatorRegistry;
@@ -43,6 +46,7 @@ import org.apache.pinot.spi.exception.ConfigValidationException;
 import org.apache.pinot.spi.stream.LongMsgOffset;
 import org.apache.pinot.spi.stream.StreamConfig;
 import org.apache.pinot.spi.stream.StreamMetadata;
+import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.CommonConstants.MaterializedViewTask;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
@@ -53,6 +57,7 @@ import org.testng.annotations.Test;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
@@ -82,6 +87,30 @@ public class PinotTableRestletResourceTest {
     assertEquals(roundTripped.getTagPoolReplacementMap(), payload.getTagPoolReplacementMap());
     assertEquals(roundTripped.getCredentialOverrides(), overrides);
     assertEquals(roundTripped.getCredentialOverrides().get(passwordPointer), "literal-password");
+  }
+
+  @Test
+  public void testToggleTableStateChecksRequestedAction() {
+    PinotTableRestletResource resource = new PinotTableRestletResource();
+    PinotHelixResourceManager manager = mock(PinotHelixResourceManager.class);
+    resource._pinotHelixResourceManager = manager;
+    AccessControl access = mock(AccessControl.class);
+    resource._accessControlFactory = () -> access;
+    HttpHeaders headers = mock(HttpHeaders.class);
+    when(headers.getHeaderString(CommonConstants.DATABASE)).thenReturn("sales");
+    when(access.hasAccess(headers, TargetType.TABLE, "sales.orders", Actions.Table.ENABLE_TABLE)).thenReturn(true);
+
+    ControllerApplicationException denied = expectThrows(ControllerApplicationException.class,
+        () -> resource.toggleTableState("orders", "OFFLINE", "disable", headers));
+    assertEquals(denied.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
+    verify(access).hasAccess(headers, TargetType.TABLE, "sales.orders", Actions.Table.DISABLE_TABLE);
+    verifyNoInteractions(manager);
+
+    when(manager.hasTable("sales.orders_OFFLINE")).thenReturn(true);
+    when(manager.toggleTableState("sales.orders_OFFLINE", StateType.ENABLE))
+        .thenReturn(PinotResourceManagerResponse.SUCCESS);
+    resource.toggleTableState("orders", "OFFLINE", "ENABLE", headers);
+    verify(manager).toggleTableState("sales.orders_OFFLINE", StateType.ENABLE);
   }
 
   @Test

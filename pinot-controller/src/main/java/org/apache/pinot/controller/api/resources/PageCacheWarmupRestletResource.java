@@ -55,9 +55,11 @@ import org.apache.pinot.controller.api.exception.ControllerApplicationException;
 import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.Authorize;
 import org.apache.pinot.core.auth.TargetType;
+import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.filesystem.PinotFS;
 import org.apache.pinot.spi.filesystem.PinotFSFactory;
 import org.apache.pinot.spi.utils.JsonUtils;
+import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -116,7 +118,8 @@ public class PageCacheWarmupRestletResource {
   @GET
   @Path("/pagecache/queries/{tableName}")
   @Authenticate(AccessType.READ)
-  @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_TABLE_CONFIG)
+  @Authorize(targetType = TargetType.TABLE, paramName = "tableName",
+      action = Actions.Table.GET_PAGE_CACHE_WARMUP_QUERIES, checkDefaultAccess = true)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Fetches Warmup queries for a table", notes = "Fetches Warmup queries for a table")
   public Response getWarmupQueries(
@@ -156,11 +159,13 @@ public class PageCacheWarmupRestletResource {
 
   private static String validateAndResolveTableName(String tableName, String tableType, String queryFileName,
       HttpHeaders headers) {
+    // Resolve the same raw table name as the authorization filter before choosing the directory.
+    tableName = TableNameBuilder.extractRawTableName(tableName);
     if (tableName == null || tableName.isEmpty()) {
       throw new ControllerApplicationException(LOGGER, "Table name is required", 400);
     }
-    if (tableType == null || tableType.isEmpty()) {
-      throw new ControllerApplicationException(LOGGER, "Table type is required", 400);
+    if (!TableType.OFFLINE.name().equals(tableType) && !TableType.REALTIME.name().equals(tableType)) {
+      throw new ControllerApplicationException(LOGGER, "Table type must be OFFLINE or REALTIME", 400);
     }
     if (queryFileName != null
         && (queryFileName.contains("..") || queryFileName.contains("/") || queryFileName.contains("\\"))) {
@@ -194,7 +199,8 @@ public class PageCacheWarmupRestletResource {
   @POST
   @Path("/pagecache/queries/{tableName}")
   @Authenticate(AccessType.CREATE)
-  @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.UPDATE_TABLE_CONFIG)
+  @Authorize(targetType = TargetType.TABLE, paramName = "tableName",
+      action = Actions.Table.STORE_PAGE_CACHE_WARMUP_QUERIES, checkDefaultAccess = true)
   @Consumes(MediaType.APPLICATION_JSON)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Stores warmup queries for a table",
@@ -276,7 +282,8 @@ public class PageCacheWarmupRestletResource {
   @DELETE
   @Path("/pagecache/queries/{tableName}")
   @Authenticate(AccessType.DELETE)
-  @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.UPDATE_TABLE_CONFIG)
+  @Authorize(targetType = TargetType.TABLE, paramName = "tableName",
+      action = Actions.Table.DELETE_PAGE_CACHE_WARMUP_QUERIES, checkDefaultAccess = true)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Deletes Warmup queries for a table",
       notes = "Deletes Warmup queries for a specific table and table type")

@@ -35,7 +35,8 @@ public class AuthorizationInterceptor implements ServerInterceptor {
   public <T, R> ServerCall.Listener<T> interceptCall(ServerCall<T, R> call, Metadata headers,
       ServerCallHandler<T, R> next) {
     if (!_accessControlFactory.create().hasAccess(call.getAttributes(), headers)) {
-      call.close(Status.PERMISSION_DENIED.withDescription("MSE Access Denied"), headers);
+      // Request metadata may include credentials. Never return it as response trailers.
+      call.close(Status.PERMISSION_DENIED.withDescription("MSE Access Denied"), new Metadata());
       // Skip any future operations since we have closed the call
       return new ServerCall.Listener<T>() {
       };

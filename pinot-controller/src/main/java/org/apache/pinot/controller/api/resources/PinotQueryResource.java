@@ -23,6 +23,7 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Preconditions;
 import io.swagger.annotations.ApiOperation;
 import java.io.BufferedOutputStream;
 import java.io.IOException;
@@ -81,6 +82,7 @@ import org.apache.pinot.controller.api.access.AccessType;
 import org.apache.pinot.controller.api.access.Authenticate;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
 import org.apache.pinot.core.auth.Actions;
+import org.apache.pinot.core.auth.Authorize;
 import org.apache.pinot.core.auth.ManualAuthorization;
 import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.core.query.executor.sql.SqlQueryExecutor;
@@ -209,6 +211,8 @@ public class PinotQueryResource {
       }
 
       return executeTimeSeriesQueryCatching(httpHeaders, language, query, start, end, step, queryOptions, mode, true);
+    } catch (WebApplicationException e) {
+      throw e;
     } catch (Exception e) {
       LOGGER.error("Caught exception while processing POST timeseries request", e);
       return constructQueryExceptionResponse(QueryErrorCode.INTERNAL, e.getMessage());
@@ -217,6 +221,8 @@ public class PinotQueryResource {
 
   @POST
   @Path("validateMultiStageQuery")
+  @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.VALIDATE_MULTI_STAGE_QUERY,
+      checkDefaultAccess = true)
   @Authenticate(AccessType.READ)
   public List<MultiStageQueryValidationResponse> validateMultiStageQuery(MultiStageQueryValidationRequest request,
       @Context HttpHeaders httpHeaders) {
@@ -274,6 +280,7 @@ public class PinotQueryResource {
 
   @POST
   @Path("query/tableNames")
+  @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.EXTRACT_TABLE_NAMES, checkDefaultAccess = true)
   @Consumes(MediaType.APPLICATION_JSON)
   @Produces(MediaType.APPLICATION_JSON)
   @Authenticate(AccessType.READ)
@@ -591,8 +598,7 @@ public class PinotQueryResource {
   /// keyed on the typed name cannot be bypassed by sending the statement to the controller rather than to a broker,
   /// nor a rule keyed on the raw name by adding the suffix.
   ///
-  /// This is stricter than the controller's query path, which only checks the `READ` access type with `"Query"` as
-  /// the endpoint and no fine-grained action. It applies no row-level security: the controller [AccessControl] has no
+  /// This applies no row-level security: the controller [AccessControl] has no
   /// row-level security surface, while a broker denies a `DELETE` on a table its row-level security filters. A
   /// deployment that relies on the row-level security of its brokers must therefore not install an executor that
   /// deletes rows on the controller (see `BaseControllerStarter#createSqlQueryExecutor`), or must enforce equivalent
@@ -635,6 +641,10 @@ public class PinotQueryResource {
 
     String database = DatabaseUtils.extractDatabaseFromQueryRequest(sqlNodeAndOptions.getOptions(), httpHeaders);
     List<String> tableNames = getTableNames(query, sqlNodeAndOptions, database);
+    for (String tableName : tableNames) {
+      String actualName = _pinotHelixResourceManager.getActualTableName(tableName, database);
+      authorizeQueryTable(actualName, accessControl, httpHeaders);
+    }
     List<String> instanceIds = getInstanceIds(query, tableNames, database);
     String instanceId = selectRandomInstanceId(instanceIds);
     return sendRequestToBroker(query, instanceId, requestJson, httpHeaders);
@@ -716,8 +726,7 @@ public class PinotQueryResource {
 
   private StreamingOutput getQueryResponse(String query, SqlNodeAndOptions sqlNodeAndOptions, ObjectNode requestJson,
       HttpHeaders httpHeaders) {
-    // Get resource table name.
-    String tableName;
+    List<String> tables;
     String database;
     try {
       database = DatabaseUtils.extractDatabaseFromQueryRequest(sqlNodeAndOptions.getOptions(), httpHeaders);
@@ -725,9 +734,9 @@ public class PinotQueryResource {
       throw QueryErrorCode.QUERY_VALIDATION.asException(e);
     }
     try {
-      String inputTableName = RequestUtils.getTableNames(
-          CalciteSqlParser.compileSqlNodeToPinotQuery(sqlNodeAndOptions.getSqlNode())).iterator().next();
-      tableName = _pinotHelixResourceManager.getActualTableName(inputTableName, database);
+      tables = RequestUtils.getTableNames(CalciteSqlParser.compileSqlNodeToPinotQuery(sqlNodeAndOptions.getSqlNode()))
+          .stream().map(name -> _pinotHelixResourceManager.getActualTableName(name, database)).toList();
+      Preconditions.checkArgument(!tables.isEmpty(), "Expected a table for a single-stage query");
     } catch (Exception e) {
       LOGGER.error("Caught exception while compiling query: {}", query, e);
 
@@ -741,29 +750,38 @@ public class PinotQueryResource {
         throw QueryErrorCode.SQL_PARSING.asException(e);
       }
     }
-    TableCache tableCache = _pinotHelixResourceManager.getTableCache();
-    String logicalTableName = tableCache.getActualLogicalTableName(tableName);
-    LogicalTableConfig logicalTableConfig =
-        logicalTableName != null ? tableCache.getLogicalTableConfig(logicalTableName) : null;
-    String rawTableName = TableNameBuilder.extractRawTableName(
-        logicalTableConfig != null ? logicalTableName : tableName);
-
-    // Authorize every physical table of a logical query, matching the broker's table-level check.
-    Set<String> tablesToAuthorize = logicalTableConfig != null
-        ? logicalTableConfig.getPhysicalTableConfigMap().keySet()
-        : Set.of(rawTableName);
+    // Keep the routing table selection unchanged, but require access to every source in the parsed request.
     AccessControl accessControl = _accessControlFactory.create();
-    for (String tableToAuthorize : tablesToAuthorize) {
-      if (!accessControl.hasAccess(TableNameBuilder.extractRawTableName(tableToAuthorize), AccessType.READ,
-          httpHeaders, Actions.Table.QUERY)) {
-        throw QueryErrorCode.ACCESS_DENIED.asException();
-      }
+    String rawTableName = authorizeQueryTable(tables.getFirst(), accessControl, httpHeaders);
+    for (int i = 1; i < tables.size(); i++) {
+      authorizeQueryTable(tables.get(i), accessControl, httpHeaders);
     }
-
     // Get brokers for the resource table.
     List<String> instanceIds = _pinotHelixResourceManager.getBrokerInstancesFor(rawTableName);
     String instanceId = selectRandomInstanceId(instanceIds);
     return sendRequestToBroker(query, instanceId, requestJson, httpHeaders);
+  }
+
+  /// Authorize the resolved query target and its physical sources before selecting a broker.
+  /// A typed name must satisfy policies on both the raw table and the requested physical table.
+  private String authorizeQueryTable(String tableName, AccessControl accessControl, HttpHeaders headers) {
+    TableCache tableCache = _pinotHelixResourceManager.getTableCache();
+    String logicalName = tableCache.getActualLogicalTableName(tableName);
+    LogicalTableConfig logical = logicalName != null ? tableCache.getLogicalTableConfig(logicalName) : null;
+    Set<String> sources = logical != null ? logical.getPhysicalTableConfigMap().keySet() : Set.of(tableName);
+    for (String source : sources) {
+      String rawName = TableNameBuilder.extractRawTableName(source);
+      if (!accessControl.hasAccess(rawName, AccessType.READ, headers, Actions.Table.QUERY)
+          || !accessControl.hasAccess(headers, TargetType.TABLE, rawName, Actions.Table.QUERY)
+          || (!rawName.equals(source)
+              && !accessControl.hasAccess(headers, TargetType.TABLE, source, Actions.Table.QUERY))) {
+        throw QueryErrorCode.ACCESS_DENIED.asException();
+      }
+    }
+    if (logical != null && !accessControl.hasAccess(headers, TargetType.TABLE, logicalName, Actions.Table.QUERY)) {
+      throw QueryErrorCode.ACCESS_DENIED.asException();
+    }
+    return TableNameBuilder.extractRawTableName(logical != null ? logicalName : tableName);
   }
 
   // given a list of tables, returns the list of tableConfigs
@@ -938,7 +956,7 @@ public class PinotQueryResource {
     try {
       LOGGER.debug("Language: {}, Query: {}, Start: {}, End: {}, Step: {}, UseBrokerAPI: {}",
           language, query, start, end, step, useBrokerCompatibleApi);
-      String instanceId = retrieveBrokerForTimeSeriesQuery(query, language, start, end);
+      String instanceId = retrieveBrokerForTimeSeriesQuery(query, language, start, end, httpHeaders);
       return sendTimeSeriesRequestToBroker(language, query, start, end, step, queryOptions, mode, instanceId,
           httpHeaders, useBrokerCompatibleApi);
     } catch (QueryException ex) {
@@ -953,13 +971,20 @@ public class PinotQueryResource {
     }
   }
 
-  private String retrieveBrokerForTimeSeriesQuery(String query, String language, String start, String end) {
+  private String retrieveBrokerForTimeSeriesQuery(String query, String language, String start, String end,
+      HttpHeaders httpHeaders) {
     TimeSeriesLogicalPlanner planner = TimeSeriesQueryEnvironment.buildLogicalPlanner(language, _controllerConf);
     TimeSeriesLogicalPlanResult planResult = planner.plan(
         new RangeTimeSeriesRequest(language, query, Integer.parseInt(start), Long.parseLong(end),
             60L, Duration.ofMinutes(1), 100, 100, "", Map.of()),
         new TimeSeriesTableMetadataProvider(_pinotHelixResourceManager.getTableCache()));
+    AccessControl accessControl = _accessControlFactory.create();
     String tableName = planner.getTableName(planResult);
+    Set<String> targets = new HashSet<>(TimeSeriesQueryEnvironment.leafTableNames(planResult.getPlanNode()));
+    targets.add(tableName);
+    for (String target : targets) {
+      authorizeQueryTable(_pinotHelixResourceManager.getActualTableName(target, null), accessControl, httpHeaders);
+    }
     String rawTableName = TableNameBuilder.extractRawTableName(tableName);
     List<String> instanceIds = _pinotHelixResourceManager.getBrokerInstancesFor(rawTableName);
     return selectRandomInstanceId(instanceIds);
