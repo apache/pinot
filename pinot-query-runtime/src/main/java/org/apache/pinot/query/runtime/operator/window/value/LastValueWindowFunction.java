@@ -24,6 +24,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import javax.annotation.Nullable;
 import org.apache.calcite.rel.RelFieldCollation;
 import org.apache.pinot.common.collections.DualValueList;
 import org.apache.pinot.common.utils.DataSchema;
@@ -31,6 +32,7 @@ import org.apache.pinot.core.data.table.Key;
 import org.apache.pinot.query.planner.logical.RexExpression;
 import org.apache.pinot.query.planner.plannode.WindowNode;
 import org.apache.pinot.query.runtime.operator.utils.AggregationUtils;
+import org.apache.pinot.query.runtime.operator.window.RangeWindowFrameBounds;
 import org.apache.pinot.query.runtime.operator.window.WindowFrame;
 
 
@@ -42,15 +44,21 @@ public class LastValueWindowFunction extends ValueWindowFunction {
   }
 
   @Override
-  public List<Object> processRows(List<Object[]> rows) {
+  public List<Object> processRows(List<Object[]> rows, @Nullable RangeWindowFrameBounds.Frames rangeFrames) {
     if (!_windowFrame.isExcludeNoOthers()) {
-      return processWithExclude(rows);
+      return processWithExclude(rows, rangeFrames);
     }
     if (_windowFrame.isRowType()) {
       if (_ignoreNulls) {
         return processRowsWindowIgnoreNulls(rows);
       } else {
         return processRowsWindow(rows);
+      }
+    } else if (_windowFrame.isRangeOffsetFrame()) {
+      if (_ignoreNulls) {
+        return processRangeOffsetWindowIgnoreNulls(rows, rangeFrames);
+      } else {
+        return processRangeOffsetWindow(rows, rangeFrames);
       }
     } else {
       if (_ignoreNulls) {
@@ -62,9 +70,10 @@ public class LastValueWindowFunction extends ValueWindowFunction {
   }
 
   /// LAST_VALUE for a non-default EXCLUDE clause. Computes the last non-excluded index for each row in O(1) using the
-  /// precomputed peer-group boundaries; if `IGNORE NULLS` is set, scans backward past null values respecting the
-  /// exclude rules.
-  private List<Object> processWithExclude(List<Object[]> rows) {
+  /// precomputed peer-group boundaries. If `IGNORE NULLS` is set, it then skips the null values and the excluded rows
+  /// in turn, backward. The previous non-null index of each row skips a run of nulls in one step, and the excluded rows
+  /// are at most two ranges, so this is also O(1) for each row.
+  private List<Object> processWithExclude(List<Object[]> rows, @Nullable RangeWindowFrameBounds.Frames rangeFrames) {
     int numRows = rows.size();
     WindowNode.WindowExclusion exclude = _windowFrame.getExclude();
     int[] peerStart = null;
@@ -74,17 +83,21 @@ public class LastValueWindowFunction extends ValueWindowFunction {
       peerEnd = new int[numRows];
       computePeerBoundaries(rows, peerStart, peerEnd);
     }
+    // For a RANGE frame with an offset bound, the base frame comes from the value of the ORDER BY key
+    int[] rangeStarts = rangeFrames != null ? rangeFrames.getStarts() : null;
+    int[] rangeEnds = rangeFrames != null ? rangeFrames.getEnds() : null;
+    int[] prevNonNull = _ignoreNulls ? computePrevNonNull(rows) : null;
 
     List<Object> result = new ArrayList<>(numRows);
     for (int i = 0; i < numRows; i++) {
       int pStart = peerStart != null ? peerStart[i] : i;
       int pEnd = peerEnd != null ? peerEnd[i] : i;
-      int fs = frameStartForRow(i, pStart, numRows);
-      int fe = frameEndForRow(i, pEnd, numRows);
+      int fs = rangeStarts != null ? rangeStarts[i] : frameStartForRow(i, pStart, numRows);
+      int fe = rangeEnds != null ? rangeEnds[i] : frameEndForRow(i, pEnd, numRows);
       int idx = lastNonExcluded(fs, fe, i, pStart, pEnd, exclude);
-      if (_ignoreNulls) {
-        while (idx != -1 && extractValueFromRow(rows.get(idx)) == null) {
-          idx = lastNonExcluded(fs, idx - 1, i, pStart, pEnd, exclude);
+      if (prevNonNull != null) {
+        while (idx != -1 && prevNonNull[idx] != idx) {
+          idx = lastNonExcluded(fs, prevNonNull[idx], i, pStart, pEnd, exclude);
         }
       }
       result.add(idx == -1 ? null : extractValueFromRow(rows.get(idx)));
@@ -184,9 +197,10 @@ public class LastValueWindowFunction extends ValueWindowFunction {
       return Collections.nCopies(numRows, extractValueFromRow(rows.get(numRows - 1)));
     }
 
-    // The upper bound has to be CURRENT ROW here since we don't support RANGE windows with offset value
+    // The upper bound has to be CURRENT ROW since a RANGE frame with an offset bound is handled by
+    // processRangeOffsetWindow
     Preconditions.checkState(_windowFrame.isUpperBoundCurrentRow(),
-        "RANGE window frame with offset PRECEDING / FOLLOWING is not supported");
+        "Unexpected RANGE window frame upper bound: " + _windowFrame);
 
     List<Object> result = new ArrayList<>(numRows);
     Map<Key, Object> lastValueForKey = new HashMap<>();
@@ -288,7 +302,56 @@ public class LastValueWindowFunction extends ValueWindowFunction {
       return new DualValueList<>(lastNonNullValue, fillBoundary, null, numRows - fillBoundary);
     }
 
-    throw new IllegalStateException("RANGE window frame with offset PRECEDING / FOLLOWING is not supported");
+    // A RANGE frame with an offset bound is handled by processRangeOffsetWindowIgnoreNulls
+    throw new IllegalStateException("Unexpected RANGE window frame: " + _windowFrame);
+  }
+
+  /// LAST_VALUE for a RANGE frame with an offset PRECEDING / FOLLOWING bound: the value of the last row of each base
+  /// frame.
+  private List<Object> processRangeOffsetWindow(List<Object[]> rows, RangeWindowFrameBounds.Frames rangeFrames) {
+    int numRows = rows.size();
+    int[] starts = rangeFrames.getStarts();
+    int[] ends = rangeFrames.getEnds();
+    List<Object> result = new ArrayList<>(numRows);
+    for (int i = 0; i < numRows; i++) {
+      // Empty frame (start > end) yields null.
+      result.add(starts[i] <= ends[i] ? extractValueFromRow(rows.get(ends[i])) : null);
+    }
+    return result;
+  }
+
+  /// LAST_VALUE IGNORE NULLS for a RANGE frame with an offset PRECEDING / FOLLOWING bound: the last non-null value of
+  /// each base frame. An array with the previous non-null index of each row makes this O(n) for the partition.
+  private List<Object> processRangeOffsetWindowIgnoreNulls(List<Object[]> rows,
+      RangeWindowFrameBounds.Frames rangeFrames) {
+    int numRows = rows.size();
+    int[] starts = rangeFrames.getStarts();
+    int[] ends = rangeFrames.getEnds();
+    int[] prevNonNull = computePrevNonNull(rows);
+    List<Object> result = new ArrayList<>(numRows);
+    for (int i = 0; i < numRows; i++) {
+      if (starts[i] > ends[i]) {
+        result.add(null);
+        continue;
+      }
+      int idx = prevNonNull[ends[i]];
+      result.add(idx >= starts[i] ? extractValueFromRow(rows.get(idx)) : null);
+    }
+    return result;
+  }
+
+  /// Returns an array where entry `i` is the largest index `<= i` whose value is not null, or `-1` if there is none.
+  private int[] computePrevNonNull(List<Object[]> rows) {
+    int numRows = rows.size();
+    int[] prevNonNull = new int[numRows];
+    int last = -1;
+    for (int i = 0; i < numRows; i++) {
+      if (extractValueFromRow(rows.get(i)) != null) {
+        last = i;
+      }
+      prevNonNull[i] = last;
+    }
+    return prevNonNull;
   }
 
   private List<Object> processUnboundedWindowIgnoreNulls(List<Object[]> rows) {

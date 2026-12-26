@@ -221,6 +221,46 @@ public class EquivalentStagesFinderTest extends StagesTestBase {
     assertEquals(result.toString(), "[[0], [1], [2]]");
   }
 
+  /// Two windows with the same RANGE offset frame are equivalent: the check must compare the offsets, not reject them.
+  @Test
+  public void sameWindowRangeOffsetKeepEquivalence() {
+    when(
+        join(
+            exchange(1, rangeOffsetWindow(tableScan("T1"), lastValueRespectingNulls(), 5, 10)),
+            exchange(2, rangeOffsetWindow(tableScan("T1"), lastValueRespectingNulls(), 5, 10))
+        )
+    );
+    GroupedStages result = EquivalentStagesFinder.findEquivalentStages(stage(0));
+    assertEquals(result.toString(), "[[0], [1, 2]]");
+  }
+
+  /// `RANGE BETWEEN 5 PRECEDING AND 10 FOLLOWING` and `RANGE BETWEEN 10 PRECEDING AND 5 FOLLOWING` have the same int
+  /// bounds, which only give the direction of the offsets. The offsets themselves must break equivalence.
+  @Test
+  public void differentWindowRangeOffsetBreakEquivalence() {
+    when(
+        join(
+            exchange(1, rangeOffsetWindow(tableScan("T1"), lastValueRespectingNulls(), 5, 10)),
+            exchange(2, rangeOffsetWindow(tableScan("T1"), lastValueRespectingNulls(), 10, 5))
+        )
+    );
+    GroupedStages result = EquivalentStagesFinder.findEquivalentStages(stage(0));
+    assertEquals(result.toString(), "[[0], [1], [2]]");
+  }
+
+  /// Same when only one of the two offsets differs.
+  @Test
+  public void differentWindowRangeUpperOffsetBreakEquivalence() {
+    when(
+        join(
+            exchange(1, rangeOffsetWindow(tableScan("T1"), lastValueRespectingNulls(), 5, 10)),
+            exchange(2, rangeOffsetWindow(tableScan("T1"), lastValueRespectingNulls(), 5, 11))
+        )
+    );
+    GroupedStages result = EquivalentStagesFinder.findEquivalentStages(stage(0));
+    assertEquals(result.toString(), "[[0], [1], [2]]");
+  }
+
   /// The group keys only hold the union of the grouping columns, so `ROLLUP(col1, col2)` and `CUBE(col1, col2)` agree
   /// on every other field (including the data schema) and are only told apart by the grouping sets themselves.
   @Test
