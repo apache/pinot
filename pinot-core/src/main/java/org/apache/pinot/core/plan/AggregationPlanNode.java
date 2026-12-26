@@ -83,6 +83,16 @@ public class AggregationPlanNode implements PlanNode {
     _queryContext = queryContext;
   }
 
+  /// Returns `true` if the given function may be answered from a column's dictionary or metadata, without scanning the
+  /// segment, once the filter matches all documents. Every function this node answers that way passes this check, so
+  /// `false` means the function is never answered from the dictionary or metadata. `true` does not promise it: that
+  /// also depends on the column and the query (e.g. the column type, or null handling).
+  ///
+  /// `TEXT_SCORE_STATS` returns `false`. It skips the scan too, but reads the text index and ignores the filter.
+  public static boolean isDictionaryOrMetadataBased(AggregationFunctionType functionType) {
+    return DICTIONARY_BASED_FUNCTIONS.contains(functionType) || METADATA_BASED_FUNCTIONS.contains(functionType);
+  }
+
   @Override
   public Operator<AggregationResultsBlock> run() {
     assert _queryContext.getAggregationFunctions() != null;
@@ -280,6 +290,11 @@ public class AggregationPlanNode implements PlanNode {
   private boolean isFitForNonScanBasedPlan(AggregationFunction<?, ?> aggregationFunction,
       @Nullable DataSource dataSource, boolean canUseColumnMetadata) {
     AggregationFunctionType functionType = aggregationFunction.getType();
+    // Callers outside this class rely on this check covering every function answered below
+    if (!isDictionaryOrMetadataBased(functionType)) {
+      return false;
+    }
+
     if (functionType == COUNT) {
       return true;
     }
