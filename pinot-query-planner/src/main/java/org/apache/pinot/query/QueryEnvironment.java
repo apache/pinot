@@ -546,21 +546,45 @@ public class QueryEnvironment {
   /// further optimized by applying Pinot specific. But this is the further we can go with Calcite.
   private RelNode optimize(RelRoot relRoot, PlannerContext plannerContext) {
     // TODO: add support for cost factory
+    RelOptPlanner optPlanner = plannerContext.getRelOptPlanner();
+    RexExecutor originalOptExecutor = optPlanner.getExecutor();
+    if (originalOptExecutor == null) {
+      optPlanner.setExecutor(PinotRexExecutor.INSTANCE);
+    }
     try {
-      RelOptPlanner optPlanner = plannerContext.getRelOptPlanner();
       optPlanner.setRoot(relRoot.rel);
       RuleTimingPlannerListener listener = new RuleTimingPlannerListener(plannerContext);
       optPlanner.addListener(listener);
       RelNode optimized = optPlanner.findBestExp();
       listener.printRuleTimings();
       listener.populateRuleTimings();
+      if (originalOptExecutor == null && isFilterLiteralEvaluationSkipped(plannerContext)) {
+        // Restore before traitPlanner runs CoreRules.FILTER_REDUCE_EXPRESSIONS (which reads cluster.getPlanner(),
+        // i.e. optPlanner) so explicitly disabling PinotEvaluateLiteralFilter is respected.
+        optPlanner.setExecutor(null);
+      }
       RelOptPlanner traitPlanner = plannerContext.getRelTraitPlanner();
       traitPlanner.setRoot(optimized);
       // Everything after optimization (EXPLAIN, plan node conversion, physical planning) sees plain SEARCH calls.
       return plannerContext.getSearchSealer().unseal(traitPlanner.findBestExp());
     } catch (Throwable e) {
       throw QueryErrorCode.QUERY_PLANNING.asException("Error optimizing query: " + e.getMessage(), e);
+    } finally {
+      optPlanner.setExecutor(originalOptExecutor);
     }
+  }
+
+  /// Returns whether filter literal evaluation was explicitly disabled via `skipPlannerRules` (or server defaults).
+  /// When disabled, `traitPlanner` keeps its executor unset so `CoreRules.FILTER_REDUCE_EXPRESSIONS` does not bypass
+  /// the opt-out and fold filter literals during post-optimization.
+  private boolean isFilterLiteralEvaluationSkipped(PlannerContext plannerContext) {
+    String ruleName = CommonConstants.Broker.PlannerRuleNames.EVALUATE_LITERAL_FILTER;
+    Map<String, String> options = plannerContext.getOptions();
+    if (QueryOptionsUtils.getSkipPlannerRules(options).contains(ruleName)) {
+      return true;
+    }
+    return _defaultDisabledPlannerRules.contains(ruleName)
+        && !QueryOptionsUtils.getUsePlannerRules(options).contains(ruleName);
   }
 
   private DispatchableSubPlan toDispatchableSubPlan(RelRoot relRoot, PlannerContext plannerContext) {

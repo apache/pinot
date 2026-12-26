@@ -135,22 +135,25 @@ public class ConstantCastPlanningTest extends QueryEnvironmentTestBase {
         {"FLOAT", "1.25", "CAST(1.25 AS FLOAT)", SqlTypeName.FLOAT},
         {"DOUBLE", "1.25", "CAST(1.25 AS DOUBLE)", SqlTypeName.DOUBLE},
         {"DECIMAL(6, 2)", "1234.50", "CAST(1234.50 AS DECIMAL(6, 2))", SqlTypeName.DECIMAL},
-        {"DECIMAL(20, 4)", "9007199254740993.1250", "CAST(9007199254740993.1250 AS DECIMAL(20, 4))",
-            SqlTypeName.DECIMAL},
+        {"DECIMAL", "9007199254740993.1250", "CAST(9007199254740993.1250 AS DECIMAL)", SqlTypeName.DECIMAL},
         {"BOOLEAN", "true", "TRUE", SqlTypeName.BOOLEAN},
         {"BOOLEAN", "false", "FALSE", SqlTypeName.BOOLEAN},
         {"DATE", "2024-02-29", "DATE '2024-02-29'", SqlTypeName.DATE},
-        {"TIME", "12:34:56", "TIME '12:34:56'", SqlTypeName.TIME},
-        {"CHAR(3)", "abcdef", "'abc'", SqlTypeName.CHAR}
+        {"TIME", "12:34:56", "TIME '12:34:56'", SqlTypeName.TIME}
     };
   }
 
   @Test(dataProvider = "scalarCastQueries")
+  @SuppressWarnings("try") // The resource scopes the thread-local fallback-reducer hook.
   public void testConstantScalarCastPlanning(String targetType, String value, String literal,
       SqlTypeName expectedType) {
     String castQuery = "SELECT CAST('" + value + "' AS " + targetType + ") AS cast_value, col3 FROM a WHERE col3 > 0";
     String literalQuery = "SELECT " + literal + " AS cast_value, col3 FROM a WHERE col3 > 0";
+    AtomicInteger reductions = new AtomicInteger();
     try (QueryEnvironment.CompiledQuery literalPlan = _queryEnvironment.compile(literalQuery);
+        Hook.Closeable ignored = Hook.EXPRESSION_REDUCER.addThread(v -> {
+          reductions.incrementAndGet();
+        });
         QueryEnvironment.CompiledQuery castPlan = _queryEnvironment.compile(castQuery)) {
       assertEquals(RelOptUtil.toString(castPlan.getRelNode()), RelOptUtil.toString(literalPlan.getRelNode()));
       assertEquals(castPlan.getRelRoot().validatedRowType, literalPlan.getRelRoot().validatedRowType);
@@ -158,10 +161,54 @@ public class ConstantCastPlanningTest extends QueryEnvironmentTestBase {
           expectedType);
       assertEquals(castPlan.getTableNames(), literalPlan.getTableNames());
       assertNull(castPlan.getPlannerContext().getRelOptPlanner().getExecutor());
+      assertNull(castPlan.getPlannerContext().getRelTraitPlanner().getExecutor());
+      assertEquals(reductions.get(), 0,
+          "Scalar casts must fold with Pinot semantics without triggering Calcite Janino codegen");
       // Exercise conversion to dispatchable stages as well as SQL-to-rel conversion and optimization.
       assertNotNull(literalPlan.planQuery(0).getQueryPlan());
       assertNotNull(castPlan.planQuery(0).getQueryPlan());
     }
+  }
+
+  @Test
+  @SuppressWarnings("try") // The resource scopes the thread-local fallback-reducer hook.
+  public void testPinotRuntimeSemanticsForConstantCastsAndFilters() {
+    // Pinot runtime does not truncate strings on CHAR(n) casts, evaluates bounded DECIMAL(20, 4) as DOUBLE,
+    // formats BOOLEAN -> VARCHAR in lowercase ("true"/"false"), and truncates sub-ms TIMESTAMP(3) strings.
+    AtomicInteger reductions = new AtomicInteger();
+    try (Hook.Closeable ignored = Hook.EXPRESSION_REDUCER.addThread(v -> {
+      reductions.incrementAndGet();
+    })) {
+      try (QueryEnvironment.CompiledQuery charCast = _queryEnvironment.compile(
+          "SELECT CAST('abcdef' AS CHAR(3)) AS cast_value, col3 FROM a WHERE col3 > 0")) {
+        String plan = RelOptUtil.toString(charCast.getRelNode());
+        assertEquals(plan,
+            "LogicalProject(cast_value=[CAST(_UTF-8'abcdef'):CHAR(3) CHARACTER SET \"UTF-8\" NOT NULL], col3=[$2])\n"
+                + "  LogicalFilter(condition=[>($2, 0)])\n"
+                + "    PinotLogicalTableScan(table=[[default, a]])\n");
+        assertNotNull(charCast.planQuery(0).getQueryPlan());
+      }
+      try (QueryEnvironment.CompiledQuery boolCast = _queryEnvironment.compile(
+          "SELECT CAST(TRUE AS VARCHAR) AS cast_value FROM a WHERE col1 = CAST(FALSE AS VARCHAR)")) {
+        String plan = RelOptUtil.toString(boolCast.getRelNode());
+        assertEquals(plan,
+            "LogicalProject(cast_value=[_UTF-8'true':VARCHAR CHARACTER SET \"UTF-8\"])\n"
+                + "  LogicalFilter(condition=[=($0, _UTF-8'false')])\n"
+                + "    PinotLogicalTableScan(table=[[default, a]])\n");
+        assertNotNull(boolCast.planQuery(0).getQueryPlan());
+      }
+      try (QueryEnvironment.CompiledQuery decCast = _queryEnvironment.compile(
+          "SELECT CAST('9007199254740993.1250' AS DECIMAL(20, 4)) AS cast_value, col3 FROM a WHERE col3 > 0")) {
+        String plan = RelOptUtil.toString(decCast.getRelNode());
+        assertEquals(plan,
+            "LogicalProject(cast_value=[9007199254740994.0000:DECIMAL(20, 4)], col3=[$2])\n"
+                + "  LogicalFilter(condition=[>($2, 0)])\n"
+                + "    PinotLogicalTableScan(table=[[default, a]])\n");
+        assertNotNull(decCast.planQuery(0).getQueryPlan());
+      }
+    }
+    assertEquals(reductions.get(), 0,
+        "Full compile (SQL-to-rel + Hep + post rules) must not invoke Calcite Janino expression reduction");
   }
 
   private static String bigintQuery(String value, boolean window) {
