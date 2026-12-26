@@ -34,6 +34,9 @@ import org.testng.Assert;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 
 public class SegmentZKMetadataTest {
@@ -73,6 +76,24 @@ public class SegmentZKMetadataTest {
     assertEquals(SegmentZKMetadata.fromJsonString(doneSegmentMetadata.toJsonString()), doneSegmentMetadata);
     Assert.assertFalse(inProgressSegmentMetadata.toJsonString().contains("\"customMap\""));
     Assert.assertFalse(doneSegmentMetadata.toJsonString().contains("\"customMap\""));
+  }
+
+  @Test
+  public void testEndOfPartitionGroupEvidenceIsBoundToEndOffset() {
+    SegmentZKMetadata metadata = getTestDoneRealtimeSegmentZKMetadata();
+    metadata.setEndOffset("closed-offset");
+    assertFalse(metadata.isEndOffsetConfirmedEndOfPartitionGroup());
+    metadata.markEndOffsetAsEndOfPartitionGroup();
+    SegmentZKMetadata recovered = new SegmentZKMetadata(metadata.toZNRecord());
+    assertTrue(recovered.isEndOffsetConfirmedEndOfPartitionGroup());
+
+    recovered.setEndOffset("replacement-offset");
+    assertFalse(recovered.isEndOffsetConfirmedEndOfPartitionGroup());
+
+    // The marker needs an end offset to bind to
+    SegmentZKMetadata inProgress = new SegmentZKMetadata("inProgressSegment");
+    expectThrows(IllegalStateException.class, inProgress::markEndOffsetAsEndOfPartitionGroup);
+    assertFalse(inProgress.isEndOffsetConfirmedEndOfPartitionGroup());
   }
 
   @Test
