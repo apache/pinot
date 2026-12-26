@@ -679,6 +679,18 @@ public class StatisticalQueriesTest extends BaseQueriesTest {
   }
 
   @Test
+  public void testStandardSqlAliasesMatchSampleFunctions() {
+    // STDDEV and VARIANCE are the sample variants in standard SQL.
+    Object[] aliased = getBrokerResponse(
+        "SELECT STDDEV(intColumnX), VARIANCE(intColumnX), STDDEV(doubleColumnX), VARIANCE(doubleColumnX) "
+            + "FROM testTable").getResultTable().getRows().get(0);
+    Object[] expected = getBrokerResponse(
+        "SELECT STDDEV_SAMP(intColumnX), VAR_SAMP(intColumnX), STDDEV_SAMP(doubleColumnX), VAR_SAMP(doubleColumnX) "
+            + "FROM testTable").getResultTable().getRows().get(0);
+    assertEquals(aliased, expected);
+  }
+
+  @Test
   public void testStandardDeviationAggreagtionGroupBy() {
     // Compute expected group results
     StandardDeviation[] expectedGroupByResult = new StandardDeviation[NUM_GROUPS];
