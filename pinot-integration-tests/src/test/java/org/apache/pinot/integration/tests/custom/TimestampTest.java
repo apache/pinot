@@ -390,6 +390,30 @@ public class TimestampTest extends CustomDataQueryClusterIntegrationTest {
     }
   }
 
+  @Test
+  public void testIntervalArithmeticMultiStage()
+      throws Exception {
+    setUseMultiStageQueryEngine(true);
+    // Each condition is true for every row
+    for (String condition : List.of("tsBase + INTERVAL '12' HOUR = tsHalfDayAfter",
+        "longBase + INTERVAL '1' DAY = longOneDayAfter", "longOneWeekAfter - INTERVAL '1' WEEK = tsBase",
+        "tsBase + INTERVAL '1' MONTH = longOneMonthAfter", "longBase + INTERVAL '1' QUARTER = tsOneQuarterAfter",
+        "INTERVAL '1' YEAR + longBase = longOneYearAfter", "tsOneWeekAfter - tsBase = INTERVAL '7' DAY",
+        "longOneMonthAfter - longBase BETWEEN INTERVAL '28' DAY AND INTERVAL '31' DAY",
+        "tsOneMonthAfter - tsBase IN (INTERVAL '28' DAY, INTERVAL '29' DAY, INTERVAL '30' DAY, INTERVAL '31' DAY)")) {
+      JsonNode response = postQuery(String.format("SELECT COUNT(*) FROM %s WHERE %s", getTableName(), condition));
+      assertNoError(response);
+      assertEquals(getLongCellValue(response, 0, 0), getCountStarResult(), condition);
+    }
+
+    // After the leaf stage
+    JsonNode response = postQuery(String.format("SELECT MIN(longBase) - INTERVAL '7' DAY, "
+        + "CAST(MIN(tsBase) + INTERVAL '1' MONTH AS BIGINT) FROM %s HAVING MAX(longBase) - MIN(longBase) = "
+        + "INTERVAL '999' DAY", getTableName()));
+    assertNoError(response);
+    assertEquals(response.get("resultTable").get("rows").toString(), "[[\"2018-12-25 00:00:00.0\",1548979200000]]");
+  }
+
   @Test(dataProvider = "useBothQueryEngines")
   public void testToDateTimeQueries(boolean useMultiStageQueryEngine)
       throws Exception {

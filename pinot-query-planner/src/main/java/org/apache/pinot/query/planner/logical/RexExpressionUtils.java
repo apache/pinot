@@ -32,6 +32,8 @@ import java.util.Set;
 import java.util.UUID;
 import javax.annotation.Nullable;
 import org.apache.calcite.avatica.util.ByteString;
+import org.apache.calcite.avatica.util.DateTimeUtils;
+import org.apache.calcite.avatica.util.TimeUnit;
 import org.apache.calcite.rel.core.AggregateCall;
 import org.apache.calcite.rel.core.Window;
 import org.apache.calcite.rel.type.RelDataType;
@@ -49,6 +51,7 @@ import org.apache.calcite.sql.SqlOperator;
 import org.apache.calcite.sql.SqlSyntax;
 import org.apache.calcite.sql.parser.SqlParserPos;
 import org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.calcite.sql.type.SqlTypeUtil;
 import org.apache.calcite.sql.validate.SqlNameMatchers;
 import org.apache.calcite.tools.RelBuilder;
 import org.apache.calcite.util.DateString;
@@ -56,6 +59,7 @@ import org.apache.calcite.util.NlsString;
 import org.apache.calcite.util.Sarg;
 import org.apache.calcite.util.TimeString;
 import org.apache.calcite.util.TimestampString;
+import org.apache.pinot.calcite.rel.rules.PinotEvaluateLiteralRule;
 import org.apache.pinot.calcite.rex.PinotSealedSearchOperator;
 import org.apache.pinot.calcite.sql.fun.PinotOperatorTable;
 import org.apache.pinot.common.function.FunctionRegistry;
@@ -264,6 +268,8 @@ public class RexExpressionUtils {
     ColumnDataType dataType = RelToPlanNodeConverter.convertToColumnDataType(rexLiteral.getType());
     if (rexLiteral.isNull()) {
       return new RexExpression.Literal(dataType, null);
+    } else if (SqlTypeUtil.isInterval(rexLiteral.getType())) {
+      return new RexExpression.Literal(dataType, getIntervalValue(rexLiteral));
     } else {
       return fromRexLiteralValue(dataType, rexLiteral.getValue());
     }
@@ -321,6 +327,9 @@ public class RexExpressionUtils {
       // conversion runs before that.
       return handleSearch(rexCall.operands.get(0), ((PinotSealedSearchOperator) rexCall.op).getSargLiteral());
     }
+    if (isDatetimeIntervalArithmetic(rexCall)) {
+      return handleDatetimeIntervalArithmetic(rexCall, ColumnDataType.TIMESTAMP);
+    }
     switch (rexCall.op.kind) {
       case ITEM: {
         ColumnDataType resultType = RelToPlanNodeConverter.convertToColumnDataType(rexCall.type);
@@ -345,6 +354,10 @@ public class RexExpressionUtils {
       case SEARCH:
         assert rexCall.operands.size() == 2;
         return handleSearch(rexCall.operands.get(0), (RexLiteral) rexCall.operands.get(1));
+      case CHECKED_TIMES:
+        // Calcite converts `INTERVAL 7 DAY`, without quotes, to `7 * INTERVAL '1' DAY` with this operator
+        return new RexExpression.FunctionCall(RelToPlanNodeConverter.convertToColumnDataType(rexCall.type),
+            SqlKind.TIMES.name(), fromRexNodes(rexCall.operands));
       case MINUS_PREFIX:
         // Without this explicit case the default branch calls getFunctionName(), which returns
         // SqlKind.MINUS_PREFIX.name() = "MINUS_PREFIX". That canonicalizes to "minusprefix", which is
@@ -354,6 +367,8 @@ public class RexExpressionUtils {
         return new RexExpression.FunctionCall(RelToPlanNodeConverter.convertToColumnDataType(rexCall.type),
             NegateScalarFunction.FUNCTION_NAME, fromRexNodes(rexCall.operands));
       default:
+        Preconditions.checkArgument(!readsIntervalFields(rexCall), "Unsupported %s of an interval: %s", rexCall.op.kind,
+            rexCall);
         String functionName = getFunctionName(rexCall.op);
         List<RexExpression> operands = fromRexNodes(rexCall.operands);
         if (TransformFunctionType.isJsonExtractScalar(FunctionRegistry.canonicalize(functionName))
@@ -432,15 +447,141 @@ public class RexExpressionUtils {
     }
   }
 
-  private static RexExpression.FunctionCall handleCast(RexCall rexCall) {
+  private static RexExpression handleCast(RexCall rexCall) {
     // CAST is being rewritten into "rexCall.CAST<targetType>(inputValue)",
     //   - e.g. result type has already been converted into the CAST RexCall, so we assert single operand.
     assert rexCall.operands.size() == 1;
-    List<RexExpression> operands = new ArrayList<>(2);
-    operands.add(fromRexNode(rexCall.operands.get(0)));
+    RexNode operand = rexCall.operands.get(0);
+    // In SQL, a cast between an interval and a number or a string uses the unit of the interval: 7 DAY is 7. The
+    // servers would use the number of milliseconds.
+    Preconditions.checkArgument(SqlTypeUtil.isInterval(operand.getType()) == SqlTypeUtil.isInterval(rexCall.type),
+        "Unsupported cast of an interval: %s", rexCall);
     ColumnDataType castType = RelToPlanNodeConverter.convertToColumnDataType(rexCall.type);
-    operands.add(new RexExpression.Literal(ColumnDataType.STRING, castType.name()));
-    return new RexExpression.FunctionCall(castType, SqlKind.CAST.name(), operands);
+    if (castType == ColumnDataType.LONG && operand instanceof RexCall
+        && isDatetimeIntervalArithmetic((RexCall) operand)) {
+      // The validator adds this cast to compare `ts + INTERVAL ...` with a number
+      return handleDatetimeIntervalArithmetic((RexCall) operand, castType);
+    }
+    return cast(fromRexNode(operand), castType);
+  }
+
+  private static RexExpression.FunctionCall cast(RexExpression operand, ColumnDataType castType) {
+    return new RexExpression.FunctionCall(castType, SqlKind.CAST.name(),
+        List.of(operand, new RexExpression.Literal(ColumnDataType.STRING, castType.name())));
+  }
+
+  /// Returns whether the call is `datetime + interval` (Calcite's `DATETIME_PLUS`) or `datetime - interval`
+  /// (`MINUS_DATE`). Calcite puts the interval second for both.
+  public static boolean isDatetimeIntervalArithmetic(RexCall rexCall) {
+    SqlKind kind = rexCall.getKind();
+    List<RexNode> operands = rexCall.getOperands();
+    return (kind == SqlKind.PLUS || kind == SqlKind.MINUS) && SqlTypeUtil.isDatetime(rexCall.getType())
+        && operands.size() == 2 && SqlTypeUtil.isInterval(operands.get(1).getType());
+  }
+
+  /// Returns whether the call splits an interval into fields, for example `EXTRACT(HOUR FROM INTERVAL '90' MINUTE)`.
+  /// The servers cannot do that: they would take the number of milliseconds as a time since epoch.
+  public static boolean readsIntervalFields(RexCall rexCall) {
+    switch (rexCall.getKind()) {
+      case CEIL:
+      case FLOOR:
+        return SqlTypeUtil.isInterval(rexCall.getOperands().get(0).getType());
+      case EXTRACT:
+        return SqlTypeUtil.isInterval(rexCall.getOperands().get(1).getType());
+      default:
+        return false;
+    }
+  }
+
+  /// Returns whether the type is an interval of years, quarters or months. Calcite stores such an interval as a number
+  /// of months, and every other interval as a number of milliseconds.
+  public static boolean isYearMonthInterval(RelDataType type) {
+    return SqlTypeName.YEAR_INTERVAL_TYPES.contains(type.getSqlTypeName());
+  }
+
+  /// Converts `datetime + interval` or `datetime - interval` to a LONG, the number of milliseconds since epoch, or to a
+  /// TIMESTAMP.
+  private static RexExpression handleDatetimeIntervalArithmetic(RexCall rexCall, ColumnDataType resultType) {
+    // In the condition of a join, constants such as `2 * INTERVAL '1' MONTH` are not evaluated yet
+    RexNode evaluated = PinotEvaluateLiteralRule.evaluateLiterals(rexCall);
+    if (evaluated instanceof RexLiteral) {
+      return new RexExpression.Literal(resultType, fromRexLiteral((RexLiteral) evaluated).getValue());
+    }
+    RexExpression.FunctionCall millis = addInterval((RexCall) evaluated);
+    // The servers compute a LONG or a DOUBLE, but some functions, for example `CASE` and a `CAST` to STRING, check the
+    // type of their arguments at runtime
+    return resultType == ColumnDataType.LONG ? millis : cast(millis, resultType);
+  }
+
+  /// Converts `datetime + interval` or `datetime - interval` to functions on numbers, because the servers do not have
+  /// intervals:
+  /// - An interval of weeks to seconds is a number of milliseconds, which `PLUS` or `MINUS` adds. It is a DOUBLE,
+  ///   because leaf stages and the single-stage engine always add in DOUBLE, but an intermediate stage adds two LONGs
+  ///   in LONG. There, a week before a missing time, which is `Long.MIN_VALUE` when null handling is disabled, would
+  ///   wrap around to the far future.
+  /// - Years, quarters and months have no fixed length. `TIMESTAMP_ADD` adds their number of months with calendar
+  ///   arithmetic, so `ts + INTERVAL '1' MONTH` is the same as `TIMESTAMPADD(MONTH, 1, ts)`.
+  private static RexExpression.FunctionCall addInterval(RexCall rexCall) {
+    SqlTypeName resultType = rexCall.getType().getSqlTypeName();
+    Preconditions.checkArgument(resultType == SqlTypeName.TIMESTAMP || resultType == SqlTypeName.DATE,
+        "Unsupported interval arithmetic on %s: %s", resultType, rexCall);
+    RexExpression datetime = toMillis(rexCall.getOperands().get(0));
+    RexNode interval = rexCall.getOperands().get(1);
+    if (!(interval instanceof RexLiteral)) {
+      // Like Calcite, add only the whole days of an interval to a DATE. A server cannot cut off the rest.
+      Preconditions.checkArgument(resultType != SqlTypeName.DATE,
+          "Unsupported arithmetic on DATE with an interval that is not a constant: %s", rexCall);
+      return new RexExpression.FunctionCall(ColumnDataType.LONG, rexCall.getKind().name(),
+          List.of(datetime, cast(fromRexNode(interval), ColumnDataType.DOUBLE)));
+    }
+    Long intervalValue = getIntervalValue((RexLiteral) interval);
+    if (isYearMonthInterval(interval.getType())) {
+      if (intervalValue != null && rexCall.getKind() == SqlKind.MINUS) {
+        intervalValue = -intervalValue;
+      }
+      return new RexExpression.FunctionCall(ColumnDataType.LONG, SqlKind.TIMESTAMP_ADD.name(),
+          List.of(new RexExpression.Literal(ColumnDataType.STRING, TimeUnit.MONTH.name()),
+              new RexExpression.Literal(ColumnDataType.LONG, intervalValue), datetime));
+    }
+    if (intervalValue != null && resultType == SqlTypeName.DATE) {
+      intervalValue = intervalValue / DateTimeUtils.MILLIS_PER_DAY * DateTimeUtils.MILLIS_PER_DAY;
+    }
+    return new RexExpression.FunctionCall(ColumnDataType.LONG, rexCall.getKind().name(), List.of(datetime,
+        new RexExpression.Literal(ColumnDataType.DOUBLE, intervalValue != null ? intervalValue.doubleValue() : null)));
+  }
+
+  /// Converts a datetime expression, but leaves out a cast from or to the number of milliseconds since epoch.
+  private static RexExpression toMillis(RexNode datetime) {
+    if (datetime instanceof RexCall && isDatetimeIntervalArithmetic((RexCall) datetime)) {
+      return addInterval((RexCall) datetime);
+    }
+    if (datetime.getType().getSqlTypeName() == SqlTypeName.DATE && !(datetime instanceof RexLiteral)) {
+      // The servers keep the time of day in a CAST to DATE. For a missing time in a LONG column, which is
+      // `Long.MIN_VALUE` when null handling is disabled, DATE_TRUNC wraps around.
+      return new RexExpression.FunctionCall(ColumnDataType.LONG, TransformFunctionType.DATE_TRUNC.getName(),
+          List.of(new RexExpression.Literal(ColumnDataType.STRING, TimeUnit.DAY.name()), fromRexNode(datetime)));
+    }
+    if (datetime.getKind() == SqlKind.CAST) {
+      RexNode operand = ((RexCall) datetime).getOperands().get(0);
+      if (operand.getType().getSqlTypeName() == SqlTypeName.BIGINT) {
+        // The validator adds this cast to a BIGINT next to an interval
+        return fromRexNode(operand);
+      }
+    }
+    return fromRexNode(datetime);
+  }
+
+  /// Returns the number of months of a year-month interval or the number of milliseconds of any other interval.
+  @Nullable
+  private static Long getIntervalValue(RexLiteral interval) {
+    if (interval.isNull()) {
+      return null;
+    }
+    try {
+      return ((BigDecimal) interval.getValue()).longValueExact();
+    } catch (ArithmeticException e) {
+      throw new IllegalArgumentException("Interval out of range: " + interval, e);
+    }
   }
 
   /// Reinterpret is a pass-through function that does not change the type of the input.
@@ -717,6 +858,7 @@ public class RexExpressionUtils {
       return -1;
     }
     Preconditions.checkArgument(in instanceof RexLiteral, "expected literal, got " + in);
+    Preconditions.checkArgument(!SqlTypeUtil.isInterval(in.getType()), "Expected a number, got an interval: %s", in);
     RexLiteral literal = (RexLiteral) in;
     return literal.getValueAs(Integer.class);
   }

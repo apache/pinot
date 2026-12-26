@@ -48,15 +48,18 @@ import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.sql.type.SqlTypeUtil;
 import org.apache.calcite.tools.RelBuilderFactory;
 import org.apache.calcite.util.DateString;
+import org.apache.pinot.calcite.rex.PinotRexBuilder;
 import org.apache.pinot.common.function.FunctionInfo;
 import org.apache.pinot.common.function.FunctionRegistry;
 import org.apache.pinot.common.function.QueryFunctionInvoker;
 import org.apache.pinot.common.function.TransformFunctionType;
 import org.apache.pinot.common.function.scalar.DateTimeFunctions;
+import org.apache.pinot.common.function.scalar.arithmetic.NegateScalarFunction;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.query.planner.logical.RelToPlanNodeConverter;
 import org.apache.pinot.query.planner.logical.RexExpression;
 import org.apache.pinot.query.planner.logical.RexExpressionUtils;
+import org.apache.pinot.query.type.TypeFactory;
 import org.apache.pinot.spi.utils.BooleanUtils;
 import org.apache.pinot.spi.utils.TimestampUtils;
 import org.apache.pinot.sql.parsers.SqlCompilationException;
@@ -67,8 +70,12 @@ import org.apache.pinot.sql.parsers.SqlCompilationException;
 /// The function gets each literal as the Java value that the runtime passes for it, so that the result is the same as
 /// the result of the call at runtime.
 public class PinotEvaluateLiteralRule {
+  private static final RexBuilder REX_BUILDER = new PinotRexBuilder(TypeFactory.INSTANCE);
   private static final BigDecimal MIN_INT = BigDecimal.valueOf(Integer.MIN_VALUE);
   private static final BigDecimal MAX_INT = BigDecimal.valueOf(Integer.MAX_VALUE);
+
+  private PinotEvaluateLiteralRule() {
+  }
 
   public static class Project extends RelOptRule {
     public static final Project INSTANCE = new Project(PinotRuleUtils.PINOT_REL_FACTORY, null);
@@ -144,6 +151,12 @@ public class PinotEvaluateLiteralRule {
     }
   }
 
+  /// Evaluates all the calls with literal only operands in the expression. The rules only do this for projections and
+  /// filters, so the condition of a join can still have such calls.
+  public static RexNode evaluateLiterals(RexNode expression) {
+    return expression.accept(new EvaluateLiteralShuttle(REX_BUILDER));
+  }
+
   /// A RexShuttle that recursively evaluates all the calls with literal only operands.
   private static class EvaluateLiteralShuttle extends RexShuttle {
     final RexBuilder _rexBuilder;
@@ -174,9 +187,29 @@ public class PinotEvaluateLiteralRule {
         operand -> operand instanceof RexLiteral || (operand instanceof RexCall && ((RexCall) operand).getOperands()
             .stream().allMatch(op -> op instanceof RexLiteral)));
 
+    if (!operands.stream().allMatch(RexLiteral.class::isInstance)) {
+      // Function operands cannot be evaluated, skip
+      return rexCall;
+    }
+    if (RexExpressionUtils.isDatetimeIntervalArithmetic(rexCall)) {
+      // The conversion for the servers rejects a TIME
+      return rexCall.getType().getSqlTypeName() == SqlTypeName.TIME ? rexCall
+          : evaluateDatetimeIntervalArithmetic(rexCall, rexBuilder);
+    }
+    if (isIntervalArithmetic(rexCall)) {
+      return evaluateIntervalArithmetic(rexCall, rexBuilder);
+    }
+    if (RexExpressionUtils.readsIntervalFields(rexCall)) {
+      // The conversion for the servers rejects it
+      return rexCall;
+    }
+
     int numArguments = operands.size();
     ColumnDataType[] argumentTypes = new ColumnDataType[numArguments];
-    String canonicalName = FunctionRegistry.canonicalize(PinotRuleUtils.extractFunctionName(rexCall));
+    // The function for a minus sign, for example in `INTERVAL -7 DAY`, does not have the name of its SqlKind
+    String canonicalName = FunctionRegistry.canonicalize(
+        rexCall.getKind() == SqlKind.MINUS_PREFIX ? NegateScalarFunction.FUNCTION_NAME
+            : PinotRuleUtils.extractFunctionName(rexCall));
     // A SQL NULL JSON input or default becomes either SQL NULL or a type placeholder based on the query's
     // null-handling option. This Calcite rule does not carry that option, so leave those calls for the
     // leaf/intermediate runtime. A NULL path or result type is always NULL and remains safe to fold.
@@ -186,12 +219,10 @@ public class PinotEvaluateLiteralRule {
       return rexCall;
     }
     for (int i = 0; i < numArguments; i++) {
-      RexNode rexNode = operands.get(i);
-      if (!(rexNode instanceof RexLiteral)) {
-        // Function operands cannot be evaluated, skip
-        return rexCall;
-      }
-      argumentTypes[i] = RelToPlanNodeConverter.convertToColumnDataType(rexNode.getType());
+      RelDataType type = operands.get(i).getType();
+      // The servers have no type for a year-month interval, but a function can still get its number of months here
+      argumentTypes[i] = RexExpressionUtils.isYearMonthInterval(type) ? ColumnDataType.OBJECT
+          : RelToPlanNodeConverter.convertToColumnDataType(type);
     }
     widenIntArgumentTypes(operands, argumentTypes);
     if (TransformFunctionType.isJsonExtractScalar(canonicalName) && numArguments > 3) {
@@ -199,12 +230,6 @@ public class PinotEvaluateLiteralRule {
           RexExpressionUtils.fromJsonExtractScalarDefaultLiteral((RexLiteral) operands.get(3)).getDataType();
     }
 
-    if (isDatetimeIntervalArithmetic(rexCall)) {
-      return evaluateDatetimeIntervalArithmetic(rexCall, rexBuilder);
-    }
-    if (isIntervalArithmetic(rexCall)) {
-      return evaluateIntervalArithmetic(rexCall, rexBuilder);
-    }
     ColumnDataType castTargetType = null;
     if (rexCall.getKind() == SqlKind.CAST) {
       // Handle separately because the CAST operator only has one operand (the value to be cast) and the type to be cast
@@ -282,6 +307,11 @@ public class PinotEvaluateLiteralRule {
     if (resultValue == null) {
       return rexBuilder.makeNullLiteral(rexNodeType);
     }
+    if (rexNodeType.getSqlTypeName() == SqlTypeName.TIMESTAMP
+        && !PinotRexBuilder.hasTimestampLiteral((Long) resultValue)) {
+      // The servers evaluate it
+      return rexCall;
+    }
     try {
       if (rexNodeType instanceof ArraySqlType) {
         RelDataType componentType = rexNodeType.getComponentType();
@@ -309,16 +339,6 @@ public class PinotEvaluateLiteralRule {
     }
   }
 
-  /// Returns whether the call is `datetime + interval` (Calcite's `DATETIME_PLUS`) or `datetime - interval`
-  /// (`MINUS_DATE`) with a `TIMESTAMP` or `DATE` result. Calcite puts the interval second for both.
-  private static boolean isDatetimeIntervalArithmetic(RexCall rexCall) {
-    SqlKind kind = rexCall.getKind();
-    SqlTypeName resultType = rexCall.getType().getSqlTypeName();
-    List<RexNode> operands = rexCall.getOperands();
-    return (kind == SqlKind.PLUS || kind == SqlKind.MINUS) && (resultType == SqlTypeName.TIMESTAMP
-        || resultType == SqlTypeName.DATE) && operands.size() == 2 && SqlTypeUtil.isInterval(operands.get(1).getType());
-  }
-
   /// Evaluates `datetime + interval` or `datetime - interval` with the same semantics as Calcite. It cannot use Pinot's
   /// `plus` / `minus` functions, because Calcite stores a day-time interval as milliseconds but a year-month interval
   /// as months: they would add `INTERVAL '1' MONTH` as 1 millisecond. Months are added with the same calendar
@@ -341,13 +361,17 @@ public class PinotEvaluateLiteralRule {
       }
       boolean isDate = resultType.getSqlTypeName() == SqlTypeName.DATE;
       long resultMillis;
-      if (SqlTypeName.YEAR_INTERVAL_TYPES.contains(interval.getType().getSqlTypeName())) {
+      if (RexExpressionUtils.isYearMonthInterval(interval.getType())) {
         resultMillis = DateTimeFunctions.timestampAdd("MONTH", intervalValue, millis);
       } else {
         if (isDate) {
           intervalValue = intervalValue / DateTimeUtils.MILLIS_PER_DAY * DateTimeUtils.MILLIS_PER_DAY;
         }
         resultMillis = Math.addExact(millis, intervalValue);
+      }
+      if (!PinotRexBuilder.hasTimestampLiteral(resultMillis)) {
+        // The servers evaluate it
+        return rexCall;
       }
       resultValue = isDate ? DateString.fromDaysSinceEpoch(
           Math.toIntExact(Math.floorDiv(resultMillis, DateTimeUtils.MILLIS_PER_DAY))) : resultMillis;
@@ -363,8 +387,9 @@ public class PinotEvaluateLiteralRule {
   private static boolean isIntervalArithmetic(RexCall rexCall) {
     SqlKind kind = rexCall.getKind();
     List<RexNode> operands = rexCall.getOperands();
-    return (kind == SqlKind.PLUS || kind == SqlKind.MINUS || kind == SqlKind.TIMES || kind == SqlKind.DIVIDE)
-        && SqlTypeUtil.isInterval(rexCall.getType()) && operands.size() == 2 && operands.stream()
+    return (kind == SqlKind.PLUS || kind == SqlKind.MINUS || kind == SqlKind.TIMES || kind == SqlKind.CHECKED_TIMES
+        || kind == SqlKind.DIVIDE) && SqlTypeUtil.isInterval(rexCall.getType()) && operands.size() == 2
+        && operands.stream()
         .allMatch(operand -> SqlTypeUtil.isInterval(operand.getType()) || SqlTypeUtil.isNumeric(operand.getType()));
   }
 
@@ -391,6 +416,7 @@ public class PinotEvaluateLiteralRule {
           resultValue = leftValue.subtract(rightValue);
           break;
         case TIMES:
+        case CHECKED_TIMES:
           resultValue = leftValue.multiply(rightValue);
           break;
         default:
@@ -408,7 +434,7 @@ public class PinotEvaluateLiteralRule {
   /// Converts a number to the value that Calcite stores for an interval: a whole number of months for a year-month
   /// interval, and milliseconds for a day-time interval (like Calcite, fractions of a millisecond are dropped).
   private static BigDecimal toIntervalValue(BigDecimal value, RelDataType intervalType) {
-    if (SqlTypeName.YEAR_INTERVAL_TYPES.contains(intervalType.getSqlTypeName())) {
+    if (RexExpressionUtils.isYearMonthInterval(intervalType)) {
       // Intentionally stricter than Calcite, which truncates to whole months (INTERVAL '1' MONTH / 2 is 0 months):
       // reject the query instead of silently dropping a fraction of a month
       Preconditions.checkArgument(value.stripTrailingZeros().scale() <= 0,

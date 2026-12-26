@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.query.validate;
 
+import java.util.List;
 import org.apache.pinot.query.QueryEnvironment;
 import org.apache.pinot.query.QueryEnvironmentTestBase;
 import org.testng.annotations.Test;
@@ -177,6 +178,58 @@ public class PinotTypeCoercionTest extends QueryEnvironmentTestBase {
     // literal. We do not change arithmetic coercion here.
     assertTrue(plan.contains("CAST(" + TS_TIMESTAMP_ORD + "):BIGINT"),
         "TIMESTAMP column must be cast to BIGINT for binary arithmetic. Got:\n" + plan);
+  }
+
+  /// `BETWEEN` and `IN` cast the numbers and not the TIMESTAMP column, like the binary comparisons.
+  @Test
+  public void testTimestampColumnBetweenOrInBigintLiteralsKeepsColumnUnwrapped() {
+    for (String condition : List.of("BETWEEN 1746022135000 AND 1746022136000", "IN (1746022135000, 1746022136000)")) {
+      for (String not : List.of("", "NOT ")) {
+        String plan = explain("SELECT ts_timestamp FROM a WHERE ts_timestamp " + not + condition);
+        assertFalse(plan.contains("CAST("), "Expected the literals to be cast to TIMESTAMP. Got:\n" + plan);
+        assertTrue(plan.contains("SEARCH(" + TS_TIMESTAMP_ORD + ", ") && plan.contains(TS_LITERAL_RENDERED + ":")
+            && plan.contains("2025-04-30 14:08:56:"), "Expected a search for TIMESTAMP literals. Got:\n" + plan);
+      }
+    }
+  }
+
+  /// Symmetric case: `BETWEEN` and `IN` cast the TIMESTAMP literals and not the BIGINT column.
+  @Test
+  public void testBigintColumnBetweenOrInTimestampLiteralsKeepsColumnUnwrapped() {
+    for (String condition : List.of("BETWEEN TIMESTAMP '2025-04-30 14:08:55' AND TIMESTAMP '2025-04-30 14:08:56'",
+        "IN (TIMESTAMP '2025-04-30 14:08:55', TIMESTAMP '2025-04-30 14:08:56')")) {
+      String plan = explain("SELECT col7 FROM a WHERE col7 " + condition);
+      assertFalse(plan.contains("CAST("), "Expected the literals to be cast to BIGINT. Got:\n" + plan);
+      assertTrue(plan.contains("SEARCH(" + COL7_ORD + ", ") && plan.contains("1746022135000L:BIGINT")
+          && plan.contains("1746022136000L:BIGINT"), "Expected a search for BIGINT literals. Got:\n" + plan);
+    }
+  }
+
+  /// A number with a fraction is never cast to TIMESTAMP, because the cast would drop the fraction.
+  @Test
+  public void testTimestampColumnVsNumberWithFractionComparesNumbers() {
+    for (String condition : List.of("> 1746022135000.5", "BETWEEN 1746022135000.5 AND 1746022136000.5",
+        "> (SELECT AVG(ts_timestamp) FROM a)")) {
+      String plan = explain("SELECT ts_timestamp FROM a WHERE ts_timestamp " + condition);
+      assertTrue(plan.contains("CAST(" + TS_TIMESTAMP_ORD + "):"),
+          "Expected the column to be cast to a number. Got:\n" + plan);
+      assertFalse(plan.contains("TIMESTAMP(3)"), "Expected no cast to TIMESTAMP. Got:\n" + plan);
+    }
+  }
+
+  /// An interval counts as its number of milliseconds next to a number or a difference of two times.
+  @Test
+  public void testIntervalVsNumberComparesMilliseconds() {
+    for (String value : List.of("col7", "ts_timestamp - ts", "ts_timestamp - ts_timestamp", "col3 * 0.5")) {
+      // The difference of two TIMESTAMPs is a TIMESTAMP
+      String expected = value.equals("ts_timestamp - ts_timestamp") ? "1970-01-01 00:01:00" : "60000";
+      for (String condition : List.of("< INTERVAL '1' MINUTE", "BETWEEN INTERVAL '1' SECOND AND INTERVAL '1' MINUTE",
+          "IN (INTERVAL '1' SECOND, INTERVAL '1' MINUTE)")) {
+        String plan = explain("SELECT col1 FROM a WHERE " + value + " " + condition);
+        assertTrue(plan.contains(expected), "Expected the interval to be 60000 milliseconds. Got:\n" + plan);
+        assertFalse(plan.contains("INTERVAL"), "Expected no interval in the plan. Got:\n" + plan);
+      }
+    }
   }
 
   /// Regression test for issue #18881: a TIMESTAMP column compared to a sub-second epoch-millis literal must preserve

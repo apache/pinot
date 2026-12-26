@@ -38,9 +38,12 @@ import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlIdentifier;
+import org.apache.calcite.sql.SqlIntervalQualifier;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+import org.apache.calcite.sql.parser.SqlParserPos;
 import org.apache.calcite.sql.type.ArraySqlType;
 import org.apache.calcite.sql.type.BasicSqlType;
+import org.apache.calcite.sql.type.IntervalSqlType;
 import org.apache.calcite.sql.type.ObjectSqlType;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.util.ImmutableBitSet;
@@ -111,6 +114,28 @@ public class RelToPlanNodeConverterTest {
     Assert.assertEquals(RelToPlanNodeConverter.convertToColumnDataType(
             new ObjectSqlType(SqlTypeName.OTHER, SqlIdentifier.STAR, true, null, null)),
         DataSchema.ColumnDataType.OBJECT);
+  }
+
+  @Test
+  public void testConvertIntervalTypes() {
+    // An interval of weeks to seconds is a number of milliseconds. Months, quarters and years have no fixed length.
+    for (SqlTypeName typeName : SqlTypeName.DAY_INTERVAL_TYPES) {
+      RelDataType type = new IntervalSqlType(RelDataTypeSystem.DEFAULT,
+          new SqlIntervalQualifier(typeName.getStartUnit(), typeName.getEndUnit(), SqlParserPos.ZERO), true);
+      Assert.assertEquals(type.getSqlTypeName(), typeName);
+      Assert.assertEquals(RelToPlanNodeConverter.convertToColumnDataType(type), DataSchema.ColumnDataType.LONG);
+      Assert.assertEquals(RelToPlanNodeConverter.convertToColumnDataType(new ArraySqlType(type, true)),
+          DataSchema.ColumnDataType.LONG_ARRAY);
+    }
+    for (SqlTypeName typeName : SqlTypeName.YEAR_INTERVAL_TYPES) {
+      RelDataType type = new IntervalSqlType(RelDataTypeSystem.DEFAULT,
+          new SqlIntervalQualifier(typeName.getStartUnit(), typeName.getEndUnit(), SqlParserPos.ZERO), true);
+      Assert.assertEquals(type.getSqlTypeName(), typeName);
+      IllegalArgumentException exception = Assert.expectThrows(IllegalArgumentException.class,
+          () -> RelToPlanNodeConverter.convertToColumnDataType(type));
+      Assert.assertTrue(exception.getMessage().contains("interval of months, quarters or years"),
+          exception.getMessage());
+    }
   }
 
   @Test
