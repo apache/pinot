@@ -58,8 +58,10 @@ public abstract class WindowFunction extends AggregationUtils.Accumulator {
   /// Note, the input and output list size should be the same.
   ///
   /// @param rows List of rows to process
+  /// @param rangeFrames The base frame of each row when the frame is a RANGE frame with an offset bound, null for any
+  ///                    other frame. The operator computes it once per partition for all its window functions.
   /// @return List of rows with the window function applied
-  public abstract List<Object> processRows(List<Object[]> rows);
+  public abstract List<Object> processRows(List<Object[]> rows, @Nullable RangeWindowFrameBounds.Frames rangeFrames);
 
   @Nullable
   protected Object extractValueFromRow(Object[] row) {
@@ -136,7 +138,8 @@ public abstract class WindowFunction extends AggregationUtils.Accumulator {
   }
 
   /// Returns the inclusive lower index of the base frame for the row at index `i` given its peer group
-  /// `[pStart, pEnd]` and the total `numRows` in the partition.
+  /// `[pStart, pEnd]` and the total `numRows` in the partition. Not valid for a RANGE frame with an offset bound, whose
+  /// base frames come from [RangeWindowFrameBounds].
   protected int frameStartForRow(int i, int pStart, int numRows) {
     if (_windowFrame.isRowType()) {
       int lb = _windowFrame.getLowerBound();
@@ -146,7 +149,8 @@ public abstract class WindowFunction extends AggregationUtils.Accumulator {
   }
 
   /// Returns the inclusive upper index of the base frame for the row at index `i` given its peer group
-  /// `[pStart, pEnd]` and the total `numRows` in the partition.
+  /// `[pStart, pEnd]` and the total `numRows` in the partition. Not valid for a RANGE frame with an offset bound, whose
+  /// base frames come from [RangeWindowFrameBounds].
   protected int frameEndForRow(int i, int pEnd, int numRows) {
     if (_windowFrame.isRowType()) {
       int ub = _windowFrame.getUpperBound();
