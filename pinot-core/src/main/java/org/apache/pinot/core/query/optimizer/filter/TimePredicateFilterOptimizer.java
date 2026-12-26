@@ -18,7 +18,6 @@
  */
 package org.apache.pinot.core.query.optimizer.filter;
 
-import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import java.util.ArrayList;
 import java.util.List;
@@ -37,9 +36,11 @@ import org.apache.pinot.core.operator.transform.function.TimeConversionTransform
 import org.apache.pinot.spi.data.DateTimeFieldSpec.TimeFormat;
 import org.apache.pinot.spi.data.DateTimeFormatSpec;
 import org.apache.pinot.spi.data.DateTimeGranularitySpec;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.utils.TimeUtils;
 import org.apache.pinot.sql.FilterKind;
+import org.joda.time.DateTimeField;
 import org.joda.time.chrono.ISOChronology;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -55,15 +56,14 @@ import org.slf4j.LoggerFactory;
 ///
 ///   NOTE: Other predicates such as NOT_EQUALS, IN, NOT_IN are not supported for now because these predicates are
 ///   not common on time column, and they cannot be optimized to a single range predicate.
-/// - Optimizes DATE_TRUNC function with range/equality predicates by either rounding up or down to closest
-///   granularity step
+/// - Optimizes DATE_TRUNC function with range/equality predicate to directly apply the predicate to the inner
+///   expression. Each bound of the new range is the start of a period (day, week, month etc.).
 ///
-///   E.g. "dateTrunc('DAY', col, 'MILLISECONDS') > 1620777600000" will be optimized
-///   to "col > 1620863999999" as 1620863999999 is the largest value that can be truncated to 1620777600000
+///   E.g. "dateTrunc('DAY', col, 'MILLISECONDS') > 1620777600000" will be optimized to "col >= 1620864000000", the
+///   start of the next day.
 ///
-///   E.g. "datetrunc('DAY', col, 'MILLISECONDS') <= 1620777600010" will be optimized
-///   to col <= 1620863999999 as the next granularity step lower than 1620777600010 is 1620777600000 and 1620863999999
-///   is the largest value that truncates to be lower than the specified literal.
+///   E.g. "dateTrunc('MONTH', col, 'MILLISECONDS') = 1698796800000" will be optimized to "col >= 1698796800000 AND
+///   col < 1701388800000", the start of that month and the start of the next month.
 ///
 ///   NOTE: Other predicates such as NOT_EQUALS, IN, NOT_IN are not supported for now because these predicates are
 ///   not common on time column, and they cannot be optimized to a single range predicate.
@@ -76,18 +76,16 @@ public class TimePredicateFilterOptimizer implements FilterOptimizer {
 
   @Override
   public Expression optimize(Expression filterExpression, @Nullable Schema schema) {
-    return filterExpression.getType() == ExpressionType.FUNCTION ? optimize(filterExpression) : filterExpression;
-  }
-
-  @VisibleForTesting
-  static Expression optimize(Expression filterExpression) {
+    if (filterExpression.getType() != ExpressionType.FUNCTION) {
+      return filterExpression;
+    }
     Function filterFunction = filterExpression.getFunctionCall();
     FilterKind filterKind = FilterKind.valueOf(filterFunction.getOperator());
     List<Expression> operands = filterFunction.getOperands();
     if (filterKind == FilterKind.AND || filterKind == FilterKind.OR || filterKind == FilterKind.NOT) {
       // NOTE: We don't need to replace the children because all the changes are applied in-place
       for (Expression operand : operands) {
-        optimize(operand);
+        optimize(operand, schema);
       }
     } else if (filterKind.isRange() || filterKind == FilterKind.EQUALS) {
       Expression expression = operands.get(0);
@@ -99,7 +97,7 @@ public class TimePredicateFilterOptimizer implements FilterOptimizer {
         } else if (functionName.equalsIgnoreCase(DateTimeConversionTransformFunction.FUNCTION_NAME)) {
           optimizeDateTimeConvert(filterFunction, filterKind);
         } else if (functionName.equalsIgnoreCase(DateTruncTransformFunction.FUNCTION_NAME)) {
-          optimizeDateTrunc(filterFunction, filterKind);
+          optimizeDateTrunc(filterFunction, filterKind, schema);
         }
       }
     }
@@ -423,109 +421,104 @@ public class TimePredicateFilterOptimizer implements FilterOptimizer {
     }
   }
 
-  private static void optimizeDateTrunc(Function filterFunction, FilterKind filterKind) {
+  /// Helper method to optimize DATE_TRUNC function with range/equality predicate to directly apply the predicate to the
+  /// inner expression. Changes are applied in-place of the filter function.
+  private static void optimizeDateTrunc(Function filterFunction, FilterKind filterKind, @Nullable Schema schema) {
     List<Expression> filterOperands = filterFunction.getOperands();
     List<Expression> dateTruncOperands = filterOperands.get(0).getFunctionCall().getOperands();
+    int numDateTruncOperands = dateTruncOperands.size();
 
-    long lowerMillis;
-    long upperMillis;
-    boolean lowerInclusive = true;
-    boolean upperInclusive = true;
-    String unit = dateTruncOperands.get(0).getLiteral().getStringValue();
-    String inputTimeUnit = (dateTruncOperands.size() >= 3) ? dateTruncOperands.get(2).getLiteral().getStringValue()
-        : TimeUnit.MILLISECONDS.name();
-    if (dateTruncOperands.size() >= 4) {
-      if (!dateTruncOperands.get(3).getLiteral().getStringValue().equals("UTC")) {
-        // Leave query unoptimized if working with non-UTC time zones
+    try {
+      // dateTrunc with non-UTC time zone is not optimized yet
+      if (numDateTruncOperands >= 4 && !dateTruncOperands.get(3).getLiteral().getStringValue().equals("UTC")) {
         return;
       }
-    }
-    ISOChronology chronology = ISOChronology.getInstanceUTC();
-    // Same default as DateTruncTransformFunction: the output unit is the input unit when unspecified
-    String outputTimeUnit = (dateTruncOperands.size() == 5) ? dateTruncOperands.get(4).getLiteral().getStringValue()
-        : inputTimeUnit;
 
-    switch (filterKind) {
-      case EQUALS: {
-        long timeValue = getLongValue(filterOperands.get(1));
-        upperMillis = dateTruncCeil(unit, timeValue, outputTimeUnit);
-        lowerMillis = dateTruncFloor(timeValue, outputTimeUnit);
-        // If the roundFloor of the lowerMillis does not equal lowerMillis, this implies that lowerMillis (the literal
-        // comparative in the filter) is not aligned with the interval step of the unit. Therefore, the filter is
-        // impossible and is converted to an impossible filter that is optimized away downstream
-        if (lowerMillis != DateTimeUtils.getTimestampField(chronology, unit).roundFloor(lowerMillis)) {
-          lowerMillis = Long.MAX_VALUE;
-          upperMillis = Long.MIN_VALUE;
-          String rangeString = new Range(lowerMillis, lowerInclusive, upperMillis, upperInclusive).getRangeString();
-          rewriteToRange(filterFunction, dateTruncOperands.get(1), rangeString);
-          return;
-        }
-        break;
-      }
-      case GREATER_THAN: {
-        long timeValue = getLongValue(filterOperands.get(1));
-        lowerMillis = dateTruncCeil(unit, timeValue, outputTimeUnit);
-        lowerInclusive = false;
-        upperMillis = Long.MAX_VALUE;
-        break;
-      }
-      case GREATER_THAN_OR_EQUAL: {
-        long timeValue = getLongValue(filterOperands.get(1));
-        lowerMillis = dateTruncFloor(timeValue, outputTimeUnit);
-        upperMillis = Long.MAX_VALUE;
-        // If the roundFloor of the lowerMillis does not equal lowerMillis, this implies that lowerMillis (the literal
-        // comparative in the filter) is not aligned with the interval step of the unit. Therefore, the equality portion
-        // of the filter is impossible and is converted to a regular greater than filter
-        if (lowerMillis != DateTimeUtils.getTimestampField(chronology, unit).roundFloor(lowerMillis)) {
-          lowerInclusive = false;
-          lowerMillis = dateTruncCeil(unit, timeValue, outputTimeUnit);
-        }
-        break;
-      }
-      case LESS_THAN: {
-        long timeValue = getLongValue(filterOperands.get(1));
-        lowerMillis = Long.MIN_VALUE;
-        upperInclusive = false;
-        upperMillis = dateTruncFloor(timeValue, outputTimeUnit);
-        // If the roundFloor of the upperMillis does not equal upperMillis, this implies that upperMillis (the literal
-        // comparative in the filter) is not aligned with the interval step of the unit. Therefore, the maximum value
-        // that will truncate to a value lower than the literal will be equal to the ceiling of the inverse
-        if (upperMillis != DateTimeUtils.getTimestampField(chronology, unit).roundFloor(upperMillis)) {
-          upperInclusive = true;
-          upperMillis = dateTruncCeil(unit, timeValue, outputTimeUnit);
-        }
-        break;
-      }
-      case LESS_THAN_OR_EQUAL: {
-        long timeValue = getLongValue(filterOperands.get(1));
-        lowerMillis = Long.MIN_VALUE;
-        upperMillis = dateTruncCeil(unit, timeValue, outputTimeUnit);
-        break;
-      }
-      case BETWEEN: {
-        long timeValue = getLongValue(filterOperands.get(1));
-        lowerMillis = dateTruncFloor(timeValue, outputTimeUnit);
-        // If the roundFloor of the lowerMillis does not equal lowerMillis, this implies that lowerMillis (the literal
-        // comparative in the filter) is not aligned with the interval step of the unit. Therefore, the lowerMillis must
-        // be equal to the ceiling (non-inclusive) of the inverse
-        if (TimeUnit.valueOf(outputTimeUnit).convert(lowerMillis, TimeUnit.MILLISECONDS)
-            != getLongValue(filterOperands.get(1))) {
-          lowerInclusive = false;
-          lowerMillis = dateTruncCeil(unit, timeValue, outputTimeUnit);
-        }
-        timeValue = getLongValue(filterOperands.get(2));
-        upperMillis = dateTruncCeil(unit, timeValue, outputTimeUnit);
-        break;
-      }
-      default:
-        throw new IllegalStateException();
-    }
+      DateTimeField field = DateTimeUtils.getTimestampField(ISOChronology.getInstanceUTC(),
+          dateTruncOperands.get(0).getLiteral().getStringValue());
+      // Same defaults as DateTruncTransformFunction when unspecified: the input unit is milliseconds, and the output
+      // unit is the input unit
+      TimeUnit inputTimeUnit =
+          numDateTruncOperands >= 3 ? getTimeUnit(dateTruncOperands.get(2)) : TimeUnit.MILLISECONDS;
+      TimeUnit outputTimeUnit = numDateTruncOperands >= 5 ? getTimeUnit(dateTruncOperands.get(4)) : inputTimeUnit;
 
-    // Convert values back into columnar unit
-    lowerMillis = TimeUnit.valueOf(inputTimeUnit).convert(lowerMillis, TimeUnit.MILLISECONDS);
-    upperMillis = TimeUnit.valueOf(inputTimeUnit).convert(upperMillis, TimeUnit.MILLISECONDS);
-    String rangeString = new Range(lowerMillis, lowerInclusive, upperMillis, upperInclusive).getRangeString();
-    rewriteToRange(filterFunction, dateTruncOperands.get(1), rangeString);
+      // Step 1: Convert the predicate to a range of output values: lowerOutput <= dateTrunc(col) < upperOutput
+      Long lowerOutput = null;
+      Long upperOutput = null;
+      switch (filterKind) {
+        case GREATER_THAN:
+          lowerOutput = Math.addExact(getLongValue(filterOperands.get(1)), 1);
+          break;
+        case GREATER_THAN_OR_EQUAL:
+          lowerOutput = getLongValue(filterOperands.get(1));
+          break;
+        case LESS_THAN:
+          upperOutput = getLongValue(filterOperands.get(1));
+          break;
+        case LESS_THAN_OR_EQUAL:
+          upperOutput = Math.addExact(getLongValue(filterOperands.get(1)), 1);
+          break;
+        case BETWEEN:
+          lowerOutput = getLongValue(filterOperands.get(1));
+          upperOutput = Math.addExact(getLongValue(filterOperands.get(2)), 1);
+          break;
+        case EQUALS:
+          lowerOutput = getLongValue(filterOperands.get(1));
+          upperOutput = Math.addExact(lowerOutput, 1);
+          break;
+        default:
+          throw new IllegalStateException();
+      }
+
+      // A saturated output includes all earlier inputs. Converting MIN_VALUE back loses that open end.
+      if ((lowerOutput != null && lowerOutput == Long.MIN_VALUE)
+          || (upperOutput != null && upperOutput == Long.MIN_VALUE)) {
+        return;
+      }
+
+      // Step 2: Convert output range to input range
+      // dateTrunc(col) returns the start of the period that contains col, so with ceil(n) being the first start of a
+      // period at or after n:
+      // dateTrunc(col) >= n
+      // -> col >= ceil(n)
+      // dateTrunc(col) < n
+      // -> col < ceil(n)
+      //
+      // E.g.
+      // dateTrunc('DAY', col) >= 1620777600000
+      // -> col >= 1620777600000
+      // dateTrunc('DAY', col) >= 1620777600001
+      // -> col >= 1620864000000
+      Long lowerValue =
+          lowerOutput != null ? ceilToPeriodStart(field, lowerOutput, outputTimeUnit, inputTimeUnit) : null;
+      Long upperValue =
+          upperOutput != null ? ceilToPeriodStart(field, upperOutput, outputTimeUnit, inputTimeUnit) : null;
+
+      // DATE_TRUNC reads longs, but a range compares in the input type. Floating point can collapse adjacent
+      // bounds and string ordering is lexicographic. Leave unresolved expressions (e.g. COALESCE) alone as well.
+      Expression expression = dateTruncOperands.get(1);
+      DataType type = schema != null ? NumericalFilterOptimizer.getDataType(expression, schema) : null;
+      if (type != DataType.INT && type != DataType.LONG && type != DataType.TIMESTAMP) {
+        return;
+      }
+      // Keep the range index usable even when the forward index is disabled.
+      boolean includeUpper = type == DataType.INT && upperValue != null && upperValue == (long) Integer.MAX_VALUE + 1;
+      if (includeUpper) {
+        upperValue = (long) Integer.MAX_VALUE;
+      }
+      // The raw range evaluator subtracts one from an exclusive upper bound.
+      if (type == DataType.INT && (isOutOfIntRange(lowerValue) || isOutOfIntRange(upperValue)
+          || (upperValue != null && upperValue == Integer.MIN_VALUE))) {
+        return;
+      }
+
+      // Step 3: Rewrite the filter function
+      String rangeString = new Range(lowerValue, true, upperValue, includeUpper).getRangeString();
+      rewriteToRange(filterFunction, expression, rangeString);
+    } catch (Exception e) {
+      LOGGER.warn("Caught exception while optimizing DATE_TRUNC predicate: {}, skipping the optimization",
+          filterFunction, e);
+    }
   }
 
   private static boolean isStringLiteral(Expression expression) {
@@ -548,6 +541,14 @@ public class TimePredicateFilterOptimizer implements FilterOptimizer {
     }
   }
 
+  private static boolean isOutOfIntRange(@Nullable Long value) {
+    return value != null && (value < Integer.MIN_VALUE || value > Integer.MAX_VALUE);
+  }
+
+  private static TimeUnit getTimeUnit(Expression expression) {
+    return TimeUnit.valueOf(expression.getLiteral().getStringValue().toUpperCase());
+  }
+
   /// Helper method to round up the given value based on the granularity.
   private static long ceil(long millisValue, long granularityMillis) {
     return (millisValue + granularityMillis - 1) / granularityMillis * granularityMillis;
@@ -562,17 +563,27 @@ public class TimePredicateFilterOptimizer implements FilterOptimizer {
     filterFunction.setOperands(newOperands);
   }
 
-  /// Helper function to find the floor of acceptable values truncating to a specified value
-  /// Computes floor inverse of date trunc function
-  private static long dateTruncFloor(long timeValue, String outputTimeUnit) {
-    return TimeUnit.MILLISECONDS.convert(timeValue, TimeUnit.valueOf(outputTimeUnit.toUpperCase()));
+  /// Helper method to round up the given time value to the start of a period of the given field, and convert it to the
+  /// target time unit.
+  private static long ceilToPeriodStart(DateTimeField field, long timeValue, TimeUnit timeUnit,
+      TimeUnit targetTimeUnit) {
+    long millis = convertCeil(timeValue, timeUnit, TimeUnit.MILLISECONDS);
+    long periodStartMillis = field.roundCeiling(millis);
+    // NOTE: DateTimeField does not check for overflow
+    Preconditions.checkState(periodStartMillis >= millis, "Time value out of range: %s %s", timeValue, timeUnit);
+    return convertCeil(periodStartMillis, TimeUnit.MILLISECONDS, targetTimeUnit);
   }
 
-  /// Helper function that finds the maximum value (ceiling) that truncates to specified value
-  /// Computes ceiling inverse of date trunc function
-  private static long dateTruncCeil(String unit, long timeValue, String outputTimeUnit) {
-    long floorMillis = dateTruncFloor(timeValue, outputTimeUnit);
-    return DateTimeUtils.getTimestampField(ISOChronology.getInstanceUTC(), unit).roundFloor(floorMillis)
-        + DateTimeUtils.getTimestampField(ISOChronology.getInstanceUTC(), unit).roundCeiling(1) - 1;
+  /// Helper method to find the smallest value in the target time unit that [TimeUnit] converts to the given time value
+  /// or a larger one. E.g. in milliseconds, it is 1000 for 1 second, but -999 for 0 seconds because [TimeUnit] rounds
+  /// towards zero.
+  private static long convertCeil(long timeValue, TimeUnit timeUnit, TimeUnit targetTimeUnit) {
+    boolean startAfterPrevious = timeValue <= 0 && targetTimeUnit.compareTo(timeUnit) < 0;
+    long targetTimeValue = targetTimeUnit.convert(startAfterPrevious ? timeValue - 1 : timeValue, timeUnit);
+    // NOTE: TimeUnit converts to the min/max long value on overflow
+    Preconditions.checkState(targetTimeValue != Long.MIN_VALUE && targetTimeValue != Long.MAX_VALUE,
+        "Time value out of range: %s %s", timeValue, timeUnit);
+    return startAfterPrevious || timeUnit.convert(targetTimeValue, targetTimeUnit) < timeValue ? targetTimeValue + 1
+        : targetTimeValue;
   }
 }
