@@ -19,8 +19,11 @@
 package org.apache.pinot.broker.requesthandler;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -131,6 +134,7 @@ import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
@@ -592,6 +596,80 @@ public class MultiStageBrokerRequestHandlerTest extends QueryEnvironmentTestBase
     PinotConfiguration config = new PinotConfiguration();
     config.setProperty(CommonConstants.Broker.CONFIG_OF_BROKER_MSE_PLANNER_DISABLED_RULES, "");
     assertEquals(MultiStageBrokerRequestHandler.getDefaultDisabledPlannerRules(config), Set.of());
+  }
+
+  @Test
+  public void testSinglePlannerRuleConfigsWithDefaultList() {
+    PinotConfiguration config = new PinotConfiguration();
+    config.setProperty("pinot.broker.mse.planner.rule.SortJoinCopy.enabled", "true");
+    config.setProperty(CommonConstants.Broker.mseRuleEnabledKey(PlannerRuleNames.FILTER_INTO_JOIN), "false");
+    Set<String> expected = new HashSet<>(CommonConstants.Broker.DEFAULT_DISABLED_RULES);
+    expected.remove(PlannerRuleNames.SORT_JOIN_COPY);
+    expected.add(PlannerRuleNames.FILTER_INTO_JOIN);
+    assertEquals(MultiStageBrokerRequestHandler.getDefaultDisabledPlannerRules(config), expected);
+  }
+
+  @Test
+  public void testSinglePlannerRuleConfigsOverrideList() {
+    // Same values through the constructor, which is how the configs of the properties file arrive
+    PinotConfiguration config = new PinotConfiguration(
+        Map.of(CommonConstants.Broker.CONFIG_OF_BROKER_MSE_PLANNER_DISABLED_RULES,
+            "SortJoinCopy,AggregateUnionAggregate",
+            CommonConstants.Broker.mseRuleEnabledKey(PlannerRuleNames.SORT_JOIN_COPY), "true",
+            CommonConstants.Broker.mseRuleEnabledKey(PlannerRuleNames.AGGREGATE_UNION_AGGREGATE), "false",
+            CommonConstants.Broker.mseRuleEnabledKey(PlannerRuleNames.PRUNE_EMPTY_SORT), "false"));
+    assertEquals(MultiStageBrokerRequestHandler.getDefaultDisabledPlannerRules(config),
+        Set.of(PlannerRuleNames.AGGREGATE_UNION_AGGREGATE, PlannerRuleNames.PRUNE_EMPTY_SORT));
+  }
+
+  @Test
+  public void testSinglePlannerRuleConfigOfUnknownRuleIsIgnored() {
+    PinotConfiguration config = new PinotConfiguration();
+    config.setProperty(CommonConstants.Broker.mseRuleEnabledKey("NoSuchRule"), "false");
+    assertEquals(MultiStageBrokerRequestHandler.getDefaultDisabledPlannerRules(config),
+        CommonConstants.Broker.DEFAULT_DISABLED_RULES);
+  }
+
+  @Test
+  public void testSinglePlannerRuleConfigValues() {
+    // Anything other than true or false keeps the state of the rule
+    for (String value : List.of("yes", "1", "ture", "")) {
+      PinotConfiguration config = new PinotConfiguration();
+      config.setProperty(CommonConstants.Broker.mseRuleEnabledKey(PlannerRuleNames.FILTER_INTO_JOIN), value);
+      config.setProperty(CommonConstants.Broker.mseRuleEnabledKey(PlannerRuleNames.SORT_JOIN_COPY), value);
+      assertEquals(MultiStageBrokerRequestHandler.getDefaultDisabledPlannerRules(config),
+          CommonConstants.Broker.DEFAULT_DISABLED_RULES, value);
+    }
+
+    PinotConfiguration config = new PinotConfiguration();
+    config.setProperty(CommonConstants.Broker.CONFIG_OF_BROKER_MSE_PLANNER_DISABLED_RULES, "SortJoinCopy");
+    config.setProperty(CommonConstants.Broker.mseRuleEnabledKey(PlannerRuleNames.SORT_JOIN_COPY), " TRUE ");
+    config.setProperty(CommonConstants.Broker.mseRuleEnabledKey(PlannerRuleNames.FILTER_INTO_JOIN), "False ");
+    assertEquals(MultiStageBrokerRequestHandler.getDefaultDisabledPlannerRules(config),
+        Set.of(PlannerRuleNames.FILTER_INTO_JOIN));
+  }
+
+  /// [PinotConfiguration] keeps the case of the keys of the files in `config.paths`, so the same key of the cluster
+  /// config does not replace it but is added next to it.
+  @Test
+  public void testSinglePlannerRuleConfigInConfigPathsFile()
+      throws Exception {
+    String key = CommonConstants.Broker.mseRuleEnabledKey(PlannerRuleNames.SORT_JOIN_COPY);
+    Path file = Files.createTempFile("broker", ".conf");
+    try {
+      Files.writeString(file, key + "=true\n");
+      PinotConfiguration config = new PinotConfiguration(Map.of("config.paths", file.toString()), Map.of());
+      Set<String> expected = new HashSet<>(CommonConstants.Broker.DEFAULT_DISABLED_RULES);
+      expected.remove(PlannerRuleNames.SORT_JOIN_COPY);
+      assertEquals(MultiStageBrokerRequestHandler.getDefaultDisabledPlannerRules(config), expected);
+
+      // Same steps as ServiceStartableUtils.applyClusterConfig
+      assertFalse(config.containsKey(key));
+      config.setProperty(key, "false");
+      assertEquals(MultiStageBrokerRequestHandler.getDefaultDisabledPlannerRules(config), expected);
+    } finally {
+      Files.delete(file);
+    }
   }
 
   @Test

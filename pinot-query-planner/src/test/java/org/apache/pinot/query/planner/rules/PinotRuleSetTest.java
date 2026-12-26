@@ -18,7 +18,9 @@
  */
 package org.apache.pinot.query.planner.rules;
 
+import java.util.EnumSet;
 import java.util.List;
+import java.util.Set;
 import org.apache.calcite.plan.RelOptRule;
 import org.apache.pinot.calcite.rel.rules.PinotQueryRuleSets;
 import org.apache.pinot.query.planner.spi.Phase;
@@ -84,6 +86,21 @@ public class PinotRuleSetTest {
 
     assertEquals(ruleSet.rulesFor(Phase.BASIC).size(), defaultSize - 1);
     assertTrue(ruleSet.rulesFor(Phase.BASIC).stream().noneMatch(r -> firstRuleName.equals(r.toString())));
+  }
+
+  @Test
+  public void configurableRuleNamesCoverOnlyTheFilteredPhases() {
+    RelOptRule rule = PinotQueryRuleSets.BASIC_RULES.get(0);
+    Set<Phase> configurablePhases = EnumSet.of(Phase.BASIC, Phase.FILTER_PUSHDOWN, Phase.PROJECT_PUSHDOWN, Phase.PRUNE);
+    for (Phase rulePhase : Phase.values()) {
+      PinotRuleSet ruleSet = new PinotRuleSet(List.of((phase, rules) -> {
+        if (phase == rulePhase) {
+          rules.add(rule);
+        }
+      }));
+      assertEquals(ruleSet.getConfigurableRuleNames(),
+          configurablePhases.contains(rulePhase) ? Set.of(rule.toString()) : Set.of(), rulePhase.name());
+    }
   }
 
   @Test

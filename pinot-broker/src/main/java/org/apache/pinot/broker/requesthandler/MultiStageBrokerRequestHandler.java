@@ -27,6 +27,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -95,6 +96,7 @@ import org.apache.pinot.query.planner.physical.DispatchablePlanFragment;
 import org.apache.pinot.query.planner.physical.DispatchableSubPlan;
 import org.apache.pinot.query.planner.plannode.JoinNode;
 import org.apache.pinot.query.planner.plannode.PlanNode;
+import org.apache.pinot.query.planner.rules.PinotRuleSet;
 import org.apache.pinot.query.routing.QueryServerInstance;
 import org.apache.pinot.query.routing.WorkerManager;
 import org.apache.pinot.query.routing.WorkerMetadata;
@@ -272,16 +274,67 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
         CommonConstants.Broker.DEFAULT_SPOOLS_MODE));
   }
 
-  /// Returns the planner rules disabled by default: the comma-separated list in
+  /// Returns the planner rules disabled by default. The base is the comma-separated list in
   /// [CommonConstants.Broker#CONFIG_OF_BROKER_MSE_PLANNER_DISABLED_RULES], or
   /// [CommonConstants.Broker#DEFAULT_DISABLED_RULES] when the config is not set. An empty value disables no rules.
+  /// Then the configs of single rules, see [CommonConstants.Broker#mseRuleEnabledKey(String)], add rules to the base or
+  /// remove them from it.
   @VisibleForTesting
   static Set<String> getDefaultDisabledPlannerRules(PinotConfiguration config) {
-    if (!config.containsKey(CommonConstants.Broker.CONFIG_OF_BROKER_MSE_PLANNER_DISABLED_RULES)) {
-      return CommonConstants.Broker.DEFAULT_DISABLED_RULES;
+    Set<String> disabledRules = new HashSet<>(
+        config.containsKey(CommonConstants.Broker.CONFIG_OF_BROKER_MSE_PLANNER_DISABLED_RULES)
+            ? config.getCommaSeparatedList(CommonConstants.Broker.CONFIG_OF_BROKER_MSE_PLANNER_DISABLED_RULES,
+            List.of()) : CommonConstants.Broker.DEFAULT_DISABLED_RULES);
+
+    Map<String, String> ruleConfigs = getPlannerRuleConfigs(config);
+    for (String ruleName : PinotRuleSet.defaultInstance().getConfigurableRuleNames()) {
+      String key = CommonConstants.Broker.mseRuleEnabledKey(ruleName);
+      String value = ruleConfigs.remove(normalizeConfigKey(key));
+      if (value == null) {
+        continue;
+      }
+      if (value.equalsIgnoreCase("true")) {
+        disabledRules.remove(ruleName);
+      } else if (value.equalsIgnoreCase("false")) {
+        disabledRules.add(ruleName);
+      } else {
+        LOGGER.warn("Ignoring config '{}': expected 'true' or 'false' but got '{}'", key, value);
+      }
     }
-    return Set.copyOf(
-        config.getCommaSeparatedList(CommonConstants.Broker.CONFIG_OF_BROKER_MSE_PLANNER_DISABLED_RULES, List.of()));
+    if (!ruleConfigs.isEmpty()) {
+      LOGGER.warn("Ignoring configs that do not match any configurable planner rule: {}", ruleConfigs.keySet());
+    }
+    LOGGER.info("Planner rules disabled by default: {}", disabledRules);
+    return Set.copyOf(disabledRules);
+  }
+
+  /// Returns the configs of single planner rules, from normalized key to trimmed value.
+  ///
+  /// This does not use [PinotConfiguration#subset(String)] or a lookup by key. [PinotConfiguration] normalizes all keys
+  /// except the ones of the files in `config.paths`. A lookup does not find those, and `subset` fails when the same key
+  /// is also in the cluster config. In that case the file wins, like for any other instance config.
+  private static Map<String, String> getPlannerRuleConfigs(PinotConfiguration config) {
+    String prefix = CommonConstants.Broker.MSE_PLANNER_RULE_CONFIG_PREFIX + ".";
+    Map<String, String> ruleConfigs = new HashMap<>();
+    for (Map.Entry<String, Object> entry : config.toMap().entrySet()) {
+      String key = entry.getKey();
+      String normalizedKey = normalizeConfigKey(key);
+      if (!normalizedKey.startsWith(prefix)) {
+        continue;
+      }
+      String value = String.valueOf(entry.getValue()).trim();
+      if (key.equals(normalizedKey)) {
+        ruleConfigs.putIfAbsent(normalizedKey, value);
+      } else {
+        ruleConfigs.put(normalizedKey, value);
+      }
+    }
+    return ruleConfigs;
+  }
+
+  /// Applies the relaxed binding of [PinotConfiguration] to a key.
+  private static String normalizeConfigKey(String key) {
+    return key.replace("-", "").replace("_", "").toLowerCase(Locale.ROOT);
   }
 
   @Override
