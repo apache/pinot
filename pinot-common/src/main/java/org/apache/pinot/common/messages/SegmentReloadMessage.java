@@ -34,6 +34,7 @@ public class SegmentReloadMessage extends Message {
 
   private static final String FORCE_DOWNLOAD_KEY = "forceDownload";
   private static final String ONLY_IF_NEEDED_KEY = "onlyIfNeeded";
+  private static final String REPAIR_KEY = "repair";
   private static final String SEGMENT_NAMES = "segmentNames";
   private static final String RELOAD_JOB_ID_KEY = "reloadJobId";
 
@@ -76,6 +77,13 @@ public class SegmentReloadMessage extends Message {
   /// @param reloadJobId       reload job id to associate with the reload operation
   public SegmentReloadMessage(String tableNameWithType, @Nullable List<String> segmentNames, boolean forceDownload,
       boolean onlyIfNeeded, @Nullable String reloadJobId) {
+    this(tableNameWithType, segmentNames, forceDownload, onlyIfNeeded, false, reloadJobId);
+  }
+
+  /// Same as above, and when `repair` is true the server rebuilds each segment's upsert metadata from its rows
+  /// instead of keeping it, and skips no segment. Servers that do not recognize this field do a plain reload.
+  public SegmentReloadMessage(String tableNameWithType, @Nullable List<String> segmentNames, boolean forceDownload,
+      boolean onlyIfNeeded, boolean repair, @Nullable String reloadJobId) {
     super(MessageType.USER_DEFINE_MSG, UUID.randomUUID().toString());
     setResourceName(tableNameWithType);
     setMsgSubType(RELOAD_SEGMENT_MSG_SUB_TYPE);
@@ -93,6 +101,9 @@ public class SegmentReloadMessage extends Message {
     znRecord.setBooleanField(FORCE_DOWNLOAD_KEY, forceDownload);
     if (onlyIfNeeded) {
       znRecord.setBooleanField(ONLY_IF_NEEDED_KEY, true);
+    }
+    if (repair) {
+      znRecord.setBooleanField(REPAIR_KEY, true);
     }
     if (CollectionUtils.isNotEmpty(segmentNames)) {
       // TODO: use the new List field and deprecate the partition name in next release.
@@ -114,6 +125,12 @@ public class SegmentReloadMessage extends Message {
 
   public boolean shouldReloadOnlyIfNeeded() {
     return getRecord().getBooleanField(ONLY_IF_NEEDED_KEY, false);
+  }
+
+  /// Whether the server must rebuild the upsert metadata of each reloaded segment. A message from an older controller
+  /// has no such field and reads as false.
+  public boolean shouldRepair() {
+    return getRecord().getBooleanField(REPAIR_KEY, false);
   }
 
   @Nullable

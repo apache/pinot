@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.SortedMap;
 import java.util.TreeMap;
 import javax.annotation.Nullable;
+import org.apache.pinot.spi.config.table.TableConfigRedactionUtils;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.TimeFieldSpec;
 import org.apache.pinot.spi.data.TimeGranularitySpec;
@@ -96,6 +97,15 @@ public class FunctionEvaluatorFactory {
       functionEvaluator = new MapFunctionEvaluator(sourceMapName, false);
     }
     return functionEvaluator;
+  }
+
+  /// Compiles an executable expression from a table config after checking for redacted credentials.
+  public static FunctionEvaluator getTableConfigExpressionEvaluator(String expression) {
+    if (TableConfigRedactionUtils.expressionContainsMarker(expression)) {
+      throw new IllegalArgumentException("Ingestion expression contains a redacted credential. "
+          + "Provide an explicit table config with the required credentials or unresolved references.");
+    }
+    return getExpressionEvaluator(expression);
   }
 
   public static FunctionEvaluator getExpressionEvaluator(String transformExpression) {

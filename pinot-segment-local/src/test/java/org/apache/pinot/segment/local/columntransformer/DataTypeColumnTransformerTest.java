@@ -46,8 +46,13 @@ public class DataTypeColumnTransformerTest {
   /// Mocks a [ColumnReader] whose [ColumnReader#getValueType()] returns the given type (`null` for a
   /// column with no directly-readable type, e.g. JSON / BOOLEAN).
   private static ColumnReader mockReader(@Nullable PinotDataType valueType) {
+    return mockReader(COLUMN_NAME, valueType);
+  }
+
+  /// Mocks a [ColumnReader] of the given column whose [ColumnReader#getValueType()] returns the given type.
+  private static ColumnReader mockReader(String columnName, @Nullable PinotDataType valueType) {
     ColumnReader reader = Mockito.mock(ColumnReader.class);
-    when(reader.getColumnName()).thenReturn(COLUMN_NAME);
+    when(reader.getColumnName()).thenReturn(columnName);
     when(reader.getValueType()).thenReturn(valueType);
     return reader;
   }
@@ -622,6 +627,46 @@ public class DataTypeColumnTransformerTest {
       RuntimeException e = expectThrows(RuntimeException.class, () -> transformer.transform(value));
       assertTrue(e.getCause().getMessage().startsWith("Non-canonical UUID primary key value '" + uppercaseUuid + "'"));
     }
+  }
+
+  /// A source field converted to bytes checks the strings of the UUID primary key, which the conversion hides from the
+  /// conversion of the schema column. A `BYTES` source field decodes a hex string, which is never a UUID in canonical
+  /// form. A source field that keeps the strings leaves the check to the conversion of the schema column. A UUID column
+  /// outside the primary key is not checked.
+  @Test
+  public void testSourceFieldUuidPrimaryKeyMustBeCanonical() {
+    String canonicalUuid = "550e8400-e29b-41d4-a716-446655440000";
+    String uppercaseUuid = "550E8400-E29B-41D4-A716-446655440000";
+    String hexUuid = "550e8400e29b41d4a716446655440000";
+    String otherUuidColumn = "otherUuidColumn";
+    Schema schema = new Schema.SchemaBuilder()
+        .addSingleValueDimension(COLUMN_NAME, FieldSpec.DataType.UUID)
+        .addSingleValueDimension(otherUuidColumn, FieldSpec.DataType.UUID)
+        .setPrimaryKeyColumns(List.of(COLUMN_NAME))
+        .build();
+    TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME)
+        .setTableName("testTable")
+        .setUpsertConfig(new UpsertConfig(UpsertConfig.Mode.FULL))
+        .build();
+
+    DataTypeColumnTransformer uuidTransformer =
+        new DataTypeColumnTransformer(tableConfig, schema, PinotDataType.UUID, mockReader(PinotDataType.STRING));
+    assertEquals(uuidTransformer.transform(canonicalUuid), UuidUtils.toBytes(canonicalUuid));
+    RuntimeException e = expectThrows(RuntimeException.class, () -> uuidTransformer.transform(uppercaseUuid));
+    assertTrue(e.getCause().getMessage().startsWith("Non-canonical UUID primary key value '" + uppercaseUuid + "'"));
+
+    DataTypeColumnTransformer bytesTransformer =
+        new DataTypeColumnTransformer(tableConfig, schema, PinotDataType.BYTES, mockReader(PinotDataType.STRING));
+    e = expectThrows(RuntimeException.class, () -> bytesTransformer.transform(hexUuid));
+    assertTrue(e.getCause().getMessage().startsWith("Non-canonical UUID primary key value '" + hexUuid + "'"));
+
+    DataTypeColumnTransformer stringTransformer =
+        new DataTypeColumnTransformer(tableConfig, schema, PinotDataType.STRING, mockReader(null));
+    assertEquals(stringTransformer.transform(uppercaseUuid), uppercaseUuid);
+
+    DataTypeColumnTransformer otherUuidTransformer = new DataTypeColumnTransformer(tableConfig, schema,
+        PinotDataType.UUID, mockReader(otherUuidColumn, PinotDataType.STRING));
+    assertEquals(otherUuidTransformer.transform(uppercaseUuid), UuidUtils.toBytes(canonicalUuid));
   }
 
   @Test

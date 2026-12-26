@@ -46,7 +46,7 @@ public class CustomFunctionEnricher implements RecordEnricher {
     for (Map.Entry<String, String> entry : config.getFieldToFunctionMap().entrySet()) {
       String column = entry.getKey();
       String function = entry.getValue();
-      FunctionEvaluator functionEvaluator = FunctionEvaluatorFactory.getExpressionEvaluator(function);
+      FunctionEvaluator functionEvaluator = FunctionEvaluatorFactory.getTableConfigExpressionEvaluator(function);
       _fieldToFunctionEvaluator.put(column, functionEvaluator);
       _fieldsToExtract.addAll(functionEvaluator.getArguments());
     }

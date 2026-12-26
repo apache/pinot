@@ -57,7 +57,8 @@ public class ArrowColumnReaderFactory implements ColumnReaderFactory {
   ///               yielding pre-populated record batches); read to its end here and not closed by this factory
   /// @param allocator caller-managed Arrow allocator used for the per-column accumulator allocations, whose sizing is
   ///                  the caller's responsibility; not closed by this factory
-  /// @param columns the columns to read
+  /// @param columns the columns to read; one that appears more than once in the reader's schema is rejected with
+  ///                [IllegalArgumentException]
   /// @param extractRawTimeValues whether temporal columns surface raw epoch values rather than canonical JDK types,
   ///                             mirroring [ArrowRecordExtractorConfig#EXTRACT_RAW_TIME_VALUES] on the row-major path
   public ArrowColumnReaderFactory(ArrowReader reader, BufferAllocator allocator, Set<String> columns,

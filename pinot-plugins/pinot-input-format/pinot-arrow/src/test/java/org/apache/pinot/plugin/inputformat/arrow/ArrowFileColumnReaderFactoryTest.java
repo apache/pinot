@@ -36,6 +36,7 @@ import java.util.Set;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.BaseIntVector;
 import org.apache.arrow.vector.BigIntVector;
+import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.Float4Vector;
 import org.apache.arrow.vector.Float8Vector;
 import org.apache.arrow.vector.IntVector;
@@ -304,6 +305,37 @@ public class ArrowFileColumnReaderFactoryTest {
       assertNotNull(factory.getColumnReader("stringCol"));
       assertNull(factory.getColumnReader("longCol"));
       assertNull(factory.getColumnReader("missingCol"));
+    }
+  }
+
+  @Test
+  public void testRejectsRequestedColumnWithDuplicateName()
+      throws IOException {
+    File arrowFile = writeIntFixture("duplicate.arrow", "aCol", "dupCol", "dupCol");
+
+    IllegalArgumentException error = expectThrows(IllegalArgumentException.class,
+        () -> new ArrowFileColumnReaderFactory(arrowFile, Set.of("aCol", "dupCol")));
+    assertEquals(error.getMessage(), "Arrow column 'dupCol' appears more than once in the schema");
+
+    // A duplicate name that is not requested does not affect the requested columns.
+    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(arrowFile, Set.of("aCol"))) {
+      ColumnReader reader = factory.getColumnReader("aCol");
+      assertNotNull(reader);
+      assertEquals(reader.getTotalDocs(), ROWS);
+      assertEquals(reader.getInt(1), 1);
+    }
+  }
+
+  @Test
+  public void testSkipsUnnamedColumn()
+      throws IOException {
+    File arrowFile = writeIntFixture("unnamed.arrow", "aCol", null);
+
+    try (ArrowFileColumnReaderFactory factory = new ArrowFileColumnReaderFactory(arrowFile, Set.of("aCol"))) {
+      ColumnReader reader = factory.getColumnReader("aCol");
+      assertNotNull(reader);
+      assertEquals(reader.getTotalDocs(), ROWS);
+      assertEquals(reader.getInt(1), 1);
     }
   }
 
@@ -615,6 +647,35 @@ public class ArrowFileColumnReaderFactoryTest {
           writer.writeBatch();
         }
         writer.end();
+      }
+    }
+    return out;
+  }
+
+  /// Writes an Arrow IPC file with one INT column per entry of `columnNames`, where a `null` entry leaves the field
+  /// unnamed. Row `i` holds `i` in every column.
+  private File writeIntFixture(String fileName, String... columnNames)
+      throws IOException {
+    File out = _tempDir.resolve(fileName).toFile();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      List<Field> fields = new ArrayList<>(columnNames.length);
+      for (String columnName : columnNames) {
+        fields.add(new Field(columnName, FieldType.nullable(new ArrowType.Int(32, true)), null));
+      }
+      Schema schema = new Schema(fields);
+
+      try (VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator)) {
+        for (FieldVector vector : root.getFieldVectors()) {
+          IntVector intVec = (IntVector) vector;
+          intVec.allocateNew(ROWS);
+          for (int i = 0; i < ROWS; i++) {
+            intVec.set(i, i);
+          }
+          intVec.setValueCount(ROWS);
+        }
+        root.setRowCount(ROWS);
+
+        writeIpc(out, root);
       }
     }
     return out;

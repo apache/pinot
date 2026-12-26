@@ -38,6 +38,8 @@ import org.slf4j.LoggerFactory;
 ///   the row-major build does.
 /// - Source fields: constructed from an explicit [PinotDataType] (see `IngestionConfig.sourceFieldConfigs`), it fixes
 ///   the data type of a source field before other transformers (such as the expression transformer) consume it.
+///   Constructed with the schema, it also rejects a UUID primary key that is not in canonical form when the conversion
+///   turns strings into bytes, as the row-major build does.
 public class DataTypeColumnTransformer implements ColumnTransformer {
   private static final Logger LOGGER = LoggerFactory.getLogger(DataTypeColumnTransformer.class);
 
@@ -67,6 +69,20 @@ public class DataTypeColumnTransformer implements ColumnTransformer {
   /// Creates a transformer that converts the values read from `columnReader` to the given [PinotDataType]. This is
   /// useful for fixing the data type of a source field before other transformers (such as the expression transformer)
   /// consume it.
+  ///
+  /// The source field is the column of the same name in the [Schema]. When that column is a UUID primary-key column of
+  /// a table that enables upsert or dedup, and the conversion turns strings into bytes (see
+  /// [DataTypeTransformerUtils#convertsStringToBytes]), the conversion hides the original strings from the conversion
+  /// of the schema column, so it checks that they are UUIDs in canonical form (see
+  /// [DataTypeTransformerUtils#transformUuidPrimaryKeyValue]).
+  public DataTypeColumnTransformer(TableConfig tableConfig, Schema schema, PinotDataType destDataType,
+      ColumnReader columnReader) {
+    this(tableConfig, destDataType, columnReader,
+        isUuidPrimaryKeyField(tableConfig, schema, destDataType, columnReader.getColumnName()));
+  }
+
+  /// Creates a transformer that converts the values read from `columnReader` to the given [PinotDataType], without the
+  /// primary-key check of [#DataTypeColumnTransformer(TableConfig, Schema, PinotDataType, ColumnReader)].
   public DataTypeColumnTransformer(TableConfig tableConfig, PinotDataType destDataType, ColumnReader columnReader) {
     this(tableConfig, destDataType, columnReader, false);
   }
@@ -79,6 +95,12 @@ public class DataTypeColumnTransformer implements ColumnTransformer {
     IngestionConfig ingestionConfig = tableConfig.getIngestionConfig();
     _continueOnError = ingestionConfig != null && ingestionConfig.isContinueOnError();
     _throttledLogger = new ThrottledLogger(LOGGER, ingestionConfig);
+  }
+
+  private static boolean isUuidPrimaryKeyField(TableConfig tableConfig, Schema schema, PinotDataType destDataType,
+      String field) {
+    return DataTypeTransformerUtils.convertsStringToBytes(destDataType)
+        && DataTypeTransformerUtils.getUuidPrimaryKeyColumns(tableConfig, schema).contains(field);
   }
 
   @Override

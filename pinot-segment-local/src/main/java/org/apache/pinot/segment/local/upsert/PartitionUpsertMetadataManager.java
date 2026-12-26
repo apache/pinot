@@ -74,6 +74,16 @@ public interface PartitionUpsertMetadataManager extends Closeable {
   /// Replaces the upsert metadata for the old segment with the new immutable segment.
   void replaceSegment(ImmutableSegment segment, IndexSegment oldSegment);
 
+  /// Hands the upsert state of `oldSegment` over to `segment` without replaying its rows, when `segment` is a new copy
+  /// of the same data, such as a reload that kept the local files. Returns `false`, having changed nothing, when the
+  /// manager does not support it or cannot prove the two copies hold the same rows with the same tie inputs; the
+  /// caller must then call [#replaceSegment]. On `true`, `segment` holds the bitmaps and record locations `oldSegment`
+  /// held, `oldSegment` is no longer tracked, and the caller must make `segment` the only copy queries can acquire,
+  /// without first exposing both copies together, since they share the same valid docs.
+  default boolean tryReplaceSegmentInPlace(ImmutableSegment segment, IndexSegment oldSegment) {
+    return false;
+  }
+
   /// Returns true when replacing the given segment reverts its keys to their previous locations.
   default boolean shouldRevertMetadataOnInconsistency(IndexSegment oldSegment) {
     return false;

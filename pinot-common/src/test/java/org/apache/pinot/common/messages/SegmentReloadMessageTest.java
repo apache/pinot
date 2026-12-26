@@ -51,6 +51,28 @@ public class SegmentReloadMessageTest {
   }
 
   @Test
+  public void testRepairSurvivesRoundTrip() {
+    SegmentReloadMessage message =
+        new SegmentReloadMessage("testTable_OFFLINE", List.of("seg_1"), false, false, true, "job-123");
+    SegmentReloadMessage received = new SegmentReloadMessage(new Message(message.getRecord()));
+
+    assertTrue(received.shouldRepair());
+    assertFalse(received.shouldForceDownload());
+    assertFalse(received.shouldReloadOnlyIfNeeded());
+    assertEquals(received.getReloadJobId(), "job-123");
+  }
+
+  /// A message from a controller that does not know repair has no such field, and a plain reload writes none.
+  @Test
+  public void testMessageWithoutRepairFieldReadsFalse() {
+    SegmentReloadMessage message =
+        new SegmentReloadMessage("testTable_OFFLINE", List.of("seg_1"), true, true, "job-123");
+    assertFalse(message.getRecord().getSimpleFields().containsKey("repair"));
+    assertFalse(new SegmentReloadMessage(new Message(message.getRecord())).shouldRepair());
+    assertFalse(new SegmentReloadMessage("testTable_OFFLINE", false).shouldRepair());
+  }
+
+  @Test
   public void testReloadJobIdOverrideAndSegments() {
     List<String> segments = List.of("seg_1", "seg_2");
     SegmentReloadMessage message = new SegmentReloadMessage("testTable_OFFLINE", segments, true, "job-123");

@@ -14,6 +14,7 @@ key_classes:
   - org.apache.pinot.query.routing.QueryServerInstance
   - org.apache.pinot.calcite.rel.hint.PinotHintOptions
   - org.apache.pinot.calcite.rel.rules.PinotImplicitTableHintRule
+  - org.apache.pinot.calcite.rel.rules.ReplicatedTableValidator
   - org.apache.pinot.core.routing.TablePartitionReplicatedServersInfo
 related: [routing/index.md, routing/routing-table.md, glossary.md]
 verified_at: 5b53f30d80
@@ -94,7 +95,7 @@ flowchart TD
    Two kinds of leaf stage are exceptions:
    - A lookup join stage takes the workers of its input stage. If the input is an intermediate stage, the second pass
      assigns the lookup join stage (`WorkerManager.isAssignedInLeafPass`).
-   - A replicated leaf stage gets its workers when its parent stage is assigned.
+   - A replicated leaf stage gets its workers from its parent stage, in the second pass.
 4. Each pass visits the stages in post-order, children first.
    With spools, the plan is a DAG. Each pass visits a stage only once.
 
@@ -123,12 +124,20 @@ A scan gets a partition hint in one of two ways:
 - `inferPartitionHint` is on. Then `PinotImplicitTableHintRule` reads the partition config of the table with
   `WorkerManager.inferTableOptions`, and adds the hint.
 
+A hint without `partition_function` uses `Murmur`.
+
 `assignWorkersToPartitionedLeafFragment` handles these scans:
 
 1. It reads `TablePartitionReplicatedServersInfo` from the routing manager.
    For each partition, this gives the segments and the **fully replicated servers**: the servers that hold all segments of the partition.
 2. It makes sure that the hint matches the table config (key, function, and number of partitions).
 3. Broker pruning removes the partitions in which all segments are pruned.
+   A colocated group decides this for all its members together when it drops or pads whole classes, or when the filter
+   of one member excludes a class that another member keeps. Otherwise that member would drop a worker that the other
+   one keeps, and their worker ids would stop standing for the same classes.
+   A group whose members only feed a `UNION ALL` is the exception: a `UNION ALL` does not pair its inputs by worker
+   id, so each member drops the classes that its own filter excludes. So is a group whose `UNION ALL` feeds a partial
+   aggregate, whose results are merged after another exchange.
 4. For each remaining partition, `pickEnabledServer` picks one fully replicated server.
    The index is `(requestId + partitionId) % numCandidates`, over the candidates sorted by name.
    Two scans of colocated tables pick the same server for the same partition.
@@ -139,7 +148,40 @@ A scan gets a partition hint in one of two ways:
 The hint `tableOptions(is_replicated='true')` marks a table that every server holds in full (for example, a dimension table).
 The leaf stage gets no workers of its own.
 The parent stage gives it the workers of a local exchange peer, or its own workers.
+If the parent is a leaf stage that the table filters (a dynamic broadcast semi-join), or has a single worker, it gives its own workers.
 Each worker then scans the whole table locally.
+When the leaf stage is the probe side of a dynamic broadcast semi-join that reads its values through a local exchange
+from a stage with workers of its own, each worker keeps the rows that match the values of its own sender worker.
+The workers then hold different rows.
+So do the workers of a replicated leaf stage that reads its values that way from such a leaf stage.
+If the parent or the local exchange peer runs on instances that cannot scan segments,
+`getCandidateServersForReplicatedLeaf` returns other instances.
+The leaf stage then keeps the workers of the peer, on those instances.
+Without a peer, a join reading through a local exchange gives each of its workers a leaf stage worker of its own,
+unless the workers of the leaf stage hold different rows.
+Otherwise the leaf stage gets one worker per returned instance.
+The stage takes its workers from its parent, so it can have only one parent. `EquivalentStagesReplacer` never shares
+it through a spool, and `WorkerManager` fails the query if the stage gets workers twice.
+
+The rows can only go into a join over a `local` exchange.
+`ReplicatedTableValidator` rejects every other use: when all the workers hold the same rows, it would repeat each row
+once per worker.
+It runs in a `QueryEnvironment` that has a worker manager, which is where the plan is dispatched.
+A controller compiles a query without one, to read its table names, and does not run it.
+A dynamic broadcast semi-join only takes `local` from a join hint that also names its strategy, so an `IN` subquery
+over the table needs `joinOptions(join_strategy='dynamic_broadcast', right_distribution_type='local')`.
+A `GROUP BY` or `DISTINCT` over the table runs in the leaf stage without an exchange, except over a hybrid table:
+a worker queries its offline and realtime parts separately, so it cannot complete the groups alone.
+A multi-value column cannot be a group key there. Use `ARRAY_TO_MV()`.
+Each worker computes its groups alone, so an aggregate whose result does not only depend on the set of its input rows
+can return a different value on each worker: a randomized sketch like `PERCENTILEKLL`, or one that depends on the order
+of the rows like `ARRAY_AGG` or `ANY_VALUE`.
+A join or filter on such a value can then lose a row or match it more than once, because each worker matches against
+its own value.
+An expression that each worker evaluates on its own, like `RAND()`, makes the rows differ from one worker to the next,
+also among the arguments of an `UNNEST`. So does the `$hostName` column, which holds the name of the server.
+The plan is rejected if such rows leave the stage.
+`ReplicatedScan` knows what each leaf stage operator does to these rows. Add a new leaf stage operator there.
 
 ### Lookup join
 
@@ -161,9 +203,9 @@ Then it gives one worker to each server, with the segments of all physical table
 | Rule | Condition | Workers |
 |---|---|---|
 | No tables | The query scans no table (for example, `SELECT 1`) | One worker on a random routable server. |
-| Pre-partitioned | All children have the same partitioning, and the exchange keeps it | The workers of the first child. |
 | Singleton | The stage needs one worker | One worker on a random candidate server. |
-| Local exchange | A child has a local exchange | The workers of that child. |
+| Pre-partitioned | All children come through pre-partitioned exchanges, and their worker ids stand for the same rows (see [Worker ids and determinism](#worker-ids-and-determinism)) | The workers of the first child. |
+| Local exchange | The children with a local exchange all have the same number of workers, and it is not 0 | The workers of the first of them. |
 | Default | Other cases | `stageParallelism` workers on each candidate server, sorted by instance id. |
 
 A stage needs a single worker for:
@@ -184,7 +226,27 @@ The **candidate servers** come from `getCandidateServers`:
 Worker ids are significant.
 In a direct exchange (a local exchange, or a pre-partitioned exchange), worker *k* of the sender stage sends to worker *k*
 of the receiver stage.
-With `partition_parallelism` greater than 1, sender worker *k* sends to a contiguous range of receiver workers.
+With `partition_parallelism` greater than 1, sender worker *k* sends to a contiguous range of receiver workers, also
+when they run on another server.
+A local exchange is direct only into a stage whose local exchange inputs have worker ids that stand for the same rows,
+or from a replicated leaf stage whose workers all hold the same rows into the stage that gave it its workers.
+The worker ids of the inputs stand for the same rows when the inputs have the same number of workers and one known
+partitioning, and, when their worker ids stand for servers, the same servers.
+Into any other stage, each keyed local exchange shuffles its rows over all the workers of the stage by hash, except into
+a `UNION ALL`, which pairs no rows.
+The rows of such a stage follow no known partitioning: a local exchange into it either keeps its wiring or hashes its
+rows on the keys of the stage, instead of keeping the partitioning that it asked for.
+Nor do the rows of a stage that takes its own workers and reads an input through a `random` exchange, or through a
+pre-partitioned exchange, which then shuffles its rows on the keys of the stage, not always those that its table is
+partitioned on.
+The worker ids of these stages stand for the same rows as those of no other stage.
+A stage does not pair with one of them, also when it is its only local exchange input, and a pre-partitioned exchange
+from one of them is not direct.
+When one of them sends the values of a dynamic broadcast semi-join `local`, they go to every worker of the stage that
+receives them.
+A stage that scans a replicated table on more than one worker cannot take them that way, and the query fails: each of
+its workers would keep the same rows.
+A pre-partitioned `broadcast` exchange is not direct: it goes to every worker of the receiver stage.
 
 The requirement is partition alignment: worker *k* must stand for the same partition class in both stages.
 Before it uses a direct exchange, `MailboxAssignmentVisitor` checks that both stages agree on the partition classes.
@@ -193,6 +255,19 @@ Process locality is not a requirement:
 - If the two workers are on the same server, they exchange the data in the process, with no network hop.
 - If they are on different servers, the exchange sends the data over the network.
   This occurs, for example, when a rolling restart moves a partition of one table to another replica.
+
+A leaf stage without partitions has one worker per server, so its worker ids stand for servers, not for partitions.
+So do the worker ids of a stage that takes its workers from it, and those of a replicated leaf stage without a local
+exchange peer.
+A dynamic broadcast semi-join can send its values `local` from or to such a stage, when the join hint asks for it.
+Worker *k* then sends to worker *k* only if both stages have the same workers on the same servers.
+For a replicated leaf stage that `getCandidateServersForReplicatedLeaf` moves to other instances, these are the servers
+of the stage that it takes its workers from.
+Broker pruning can remove different servers from the two stages. In that case, the values go to every worker.
+A stage that scans a replicated table cannot take them that way: every worker would keep the same rows of the table,
+and the plan counts on the values to leave each row on one worker. `MailboxAssignmentVisitor` fails such a query,
+unless the stage has a single worker.
+Use `right_distribution_type='broadcast'` for that join.
 
 The code sorts the servers by instance id before it gives out worker ids, so that worker ids are deterministic.
 
@@ -229,6 +304,7 @@ Lite mode (`useLiteMode`) and `runInBroker` exist only in this path.
   input and replicated leaf stages.
 - In a colocated group, worker *k* means the same partition class in every member.
 - A stage gets workers only once, also when the plan is a DAG.
+- The rows of a replicated leaf stage only go into a join over a `local` exchange.
 
 ## Gotchas
 

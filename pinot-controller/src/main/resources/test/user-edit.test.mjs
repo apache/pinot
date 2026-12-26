@@ -35,6 +35,7 @@ test('a password edit keeps table exclusions and fine-grained permissions', () =
   };
 
   const editedUser = toEditableUser(storedUser);
+  assert.equal(Object.hasOwn(toUserUpdate(editedUser), 'password'), false);
   editedUser.password = 'example-updated';
   const body = JSON.parse(JSON.stringify(toUserUpdate(editedUser)));
 

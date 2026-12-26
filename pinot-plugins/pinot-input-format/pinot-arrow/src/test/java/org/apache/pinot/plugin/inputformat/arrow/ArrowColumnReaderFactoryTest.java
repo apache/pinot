@@ -23,6 +23,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.channels.Channels;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
@@ -49,6 +50,7 @@ import org.testng.annotations.Test;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.expectThrows;
 
 
 /// Verifies [ArrowColumnReaderFactory] can consume a caller-managed [ArrowStreamReader]
@@ -115,6 +117,50 @@ public class ArrowColumnReaderFactoryTest {
         assertNull(factory.getColumnReader("stringCol"));
         assertNull(factory.getColumnReader("missingCol"));
         assertEquals(factory.getTotalDocs(), ROW_COUNT);
+      }
+    }
+  }
+
+  @Test
+  public void testRejectsRequestedColumnWithDuplicateName()
+      throws Exception {
+    try (RootAllocator callerAllocator = new RootAllocator(Long.MAX_VALUE)) {
+      byte[] ipcBytes = writeIntStream(callerAllocator, "intCol", "dupCol", "dupCol");
+
+      try (ArrowStreamReader streamReader = new ArrowStreamReader(
+          Channels.newChannel(new ByteArrayInputStream(ipcBytes)), callerAllocator)) {
+        IllegalArgumentException error = expectThrows(IllegalArgumentException.class,
+            () -> new ArrowColumnReaderFactory(streamReader, callerAllocator, Set.of("intCol", "dupCol")));
+        assertEquals(error.getMessage(), "Arrow column 'dupCol' appears more than once in the schema");
+      }
+
+      // A duplicate name that is not requested does not affect the requested columns.
+      try (ArrowStreamReader streamReader = new ArrowStreamReader(
+          Channels.newChannel(new ByteArrayInputStream(ipcBytes)), callerAllocator);
+          ArrowColumnReaderFactory factory =
+              new ArrowColumnReaderFactory(streamReader, callerAllocator, Set.of("intCol"))) {
+        ColumnReader intCol = factory.getColumnReader("intCol");
+        assertNotNull(intCol);
+        assertEquals(intCol.getTotalDocs(), ROW_COUNT);
+        assertEquals(intCol.getInt(1), 1);
+      }
+    }
+  }
+
+  @Test
+  public void testSkipsUnnamedColumn()
+      throws Exception {
+    try (RootAllocator callerAllocator = new RootAllocator(Long.MAX_VALUE)) {
+      byte[] ipcBytes = writeIntStream(callerAllocator, "intCol", null);
+
+      try (ArrowStreamReader streamReader = new ArrowStreamReader(
+          Channels.newChannel(new ByteArrayInputStream(ipcBytes)), callerAllocator);
+          ArrowColumnReaderFactory factory =
+              new ArrowColumnReaderFactory(streamReader, callerAllocator, Set.of("intCol"))) {
+        ColumnReader intCol = factory.getColumnReader("intCol");
+        assertNotNull(intCol);
+        assertEquals(intCol.getTotalDocs(), ROW_COUNT);
+        assertEquals(intCol.getInt(1), 1);
       }
     }
   }
@@ -199,6 +245,36 @@ public class ArrowColumnReaderFactoryTest {
       }
     } finally {
       dictVec.close();
+    }
+    return out.toByteArray();
+  }
+
+  /// Writes an Arrow IPC stream with one INT column per entry of `columnNames`, where a `null` entry leaves the field
+  /// unnamed. Row `i` holds `i` in every column.
+  private byte[] writeIntStream(RootAllocator allocator, String... columnNames)
+      throws IOException {
+    List<Field> fields = new ArrayList<>(columnNames.length);
+    for (String columnName : columnNames) {
+      fields.add(new Field(columnName, FieldType.nullable(new ArrowType.Int(32, true)), null));
+    }
+    Schema arrowSchema = new Schema(fields);
+
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    try (VectorSchemaRoot root = VectorSchemaRoot.create(arrowSchema, allocator);
+        ArrowStreamWriter writer = new ArrowStreamWriter(root, null, Channels.newChannel(out))) {
+      for (FieldVector vector : root.getFieldVectors()) {
+        IntVector intVec = (IntVector) vector;
+        intVec.allocateNew(ROW_COUNT);
+        for (int i = 0; i < ROW_COUNT; i++) {
+          intVec.set(i, i);
+        }
+        intVec.setValueCount(ROW_COUNT);
+      }
+      root.setRowCount(ROW_COUNT);
+
+      writer.start();
+      writer.writeBatch();
+      writer.end();
     }
     return out.toByteArray();
   }
