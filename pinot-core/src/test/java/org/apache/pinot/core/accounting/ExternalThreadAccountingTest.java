@@ -33,9 +33,13 @@ import org.apache.pinot.spi.query.QueryExecutionContext;
 import org.apache.pinot.spi.query.QueryThreadContext;
 import org.apache.pinot.spi.utils.CommonConstants.Accounting;
 import org.apache.pinot.spi.utils.ResourceUsageUtils;
+import org.mockito.MockedStatic;
 import org.testng.SkipException;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.times;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
@@ -43,6 +47,7 @@ import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 
 /// Exercises query-thread attribution and pause controls without cooperative Java samples on the query thread.
@@ -201,6 +206,80 @@ public class ExternalThreadAccountingTest {
         assertNotNull(sampler);
         tracker.clear();
         assertThrows(IllegalStateException.class, sampler::sampleUsage);
+      }
+    }
+  }
+
+  @DataProvider
+  public static Object[][] requestedSamplingMetrics() {
+    return new Object[][]{{true}, {false}};
+  }
+
+  @Test(dataProvider = "requestedSamplingMetrics")
+  public void testRejectsUnavailableRequestedSamplingMetric(boolean cpuSamplingEnabled) {
+    try (MockedStatic<ThreadResourceUsageProvider> provider = mockStatic(ThreadResourceUsageProvider.class);
+        QueryThreadContext context = QueryThreadContext.openForSseTest()) {
+      provider.when(ThreadResourceUsageProvider::getCurrentThreadCpuTime).thenReturn(100L);
+      provider.when(ThreadResourceUsageProvider::getCurrentThreadAllocatedBytes).thenReturn(100L);
+      provider.when(ThreadResourceUsageProvider::isCrossThreadCpuTimeMeasurementEnabled)
+          .thenReturn(!cpuSamplingEnabled);
+      provider.when(ThreadResourceUsageProvider::isCrossThreadMemoryMeasurementEnabled).thenReturn(cpuSamplingEnabled);
+      ThreadResourceTrackerImpl tracker = new ThreadResourceTrackerImpl();
+      tracker.setThreadContext(context);
+      try {
+        assertNull(tracker.captureExternalExecutionSampler(cpuSamplingEnabled, !cpuSamplingEnabled, () -> false));
+      } finally {
+        tracker.clear();
+      }
+    }
+  }
+
+  @DataProvider
+  public static Object[][] invalidSamplingCounters() {
+    return new Object[][]{{true, -1L}, {true, 99L}, {false, -1L}, {false, 99L}};
+  }
+
+  @Test(dataProvider = "invalidSamplingCounters")
+  public void testSamplingCounterFailurePropagatesAndClosesSampler(boolean cpuSamplingEnabled, long invalidCounter) {
+    try (MockedStatic<ThreadResourceUsageProvider> provider = mockStatic(ThreadResourceUsageProvider.class);
+        QueryThreadContext context = QueryThreadContext.openForSseTest()) {
+      provider.when(ThreadResourceUsageProvider::getCurrentThreadCpuTime).thenReturn(100L);
+      provider.when(ThreadResourceUsageProvider::getCurrentThreadAllocatedBytes).thenReturn(100L);
+      provider.when(ThreadResourceUsageProvider::isCrossThreadCpuTimeMeasurementEnabled).thenReturn(true);
+      provider.when(ThreadResourceUsageProvider::isCrossThreadMemoryMeasurementEnabled).thenReturn(true);
+      long threadId = Thread.currentThread().threadId();
+      provider.when(() -> ThreadResourceUsageProvider.getThreadCpuTime(threadId)).thenReturn(150L, invalidCounter);
+      provider.when(() -> ThreadResourceUsageProvider.getThreadAllocatedBytes(threadId))
+          .thenReturn(150L, invalidCounter);
+      ThreadResourceTrackerImpl tracker = new ThreadResourceTrackerImpl();
+      tracker.setThreadContext(context);
+      ExternalExecutionSampler sampler =
+          tracker.captureExternalExecutionSampler(cpuSamplingEnabled, !cpuSamplingEnabled, () -> true);
+      assertNotNull(sampler);
+      try {
+        sampler.sampleUsage();
+        assertTrue(sampler.isPaused());
+        IllegalStateException failure = expectThrows(IllegalStateException.class, () -> {
+          try (sampler) {
+            sampler.sampleUsage();
+          }
+        });
+        assertEquals(failure.getMessage(), cpuSamplingEnabled
+            ? "Query thread CPU sampling became unavailable"
+            : "Query thread heap-allocation sampling became unavailable");
+        assertEquals(tracker.getCpuTimeNs(), cpuSamplingEnabled ? 50L : 0L);
+        assertEquals(tracker.getAllocatedBytes(), cpuSamplingEnabled ? 0L : 50L);
+        provider.verify(() -> ThreadResourceUsageProvider.getThreadCpuTime(threadId),
+            times(cpuSamplingEnabled ? 2 : 0));
+        provider.verify(() -> ThreadResourceUsageProvider.getThreadAllocatedBytes(threadId),
+            times(cpuSamplingEnabled ? 0 : 2));
+        provider.clearInvocations();
+        sampler.sampleUsage();
+        assertFalse(sampler.isPaused());
+        provider.verifyNoInteractions();
+      } finally {
+        sampler.close();
+        tracker.clear();
       }
     }
   }
